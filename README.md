@@ -1,87 +1,194 @@
-# 灵桥小球 v2（LingoBall-v2）
+<div align="center">
 
-一款超轻量、免安装、带桌面发光灵珠悬浮球与安全审批护栏的 **本地 MCP 桥接工具**（基于 Tauri v2 + Rust）。
+<a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases">
+  <img src="./docs/assets/hero.png" alt="灵桥小球 v2（LingoBall-v2）桌面发光灵珠 MCP 桥接工具" width="100%" />
+</a>
 
-它把你的本地项目文件夹安全地桥接成标准 **MCP Streamable HTTP** 服务，让网页端或桌面端 AI（如 Muse、Claude、ChatGPT、Cherry Studio、Cursor 等）可以直接读写你指定目录的文件、搜索代码与执行命令——同时把权限边界、危险命令拦截、实时流量消耗与一键撤回牢牢握在你自己手里。
+<br />
+<br />
+
+<p>
+  <a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases"><img src="https://img.shields.io/badge/Version-v2.0.0-10b981?style=for-the-badge" alt="Version" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%2B%20Rust-6366f1?style=for-the-badge&logo=rust&logoColor=white" alt="Tauri v2 + Rust" />
+  <img src="https://img.shields.io/badge/Idle%20CPU-0.04%25-14b8a6?style=for-the-badge" alt="Idle CPU 0.04%" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=for-the-badge" alt="MIT License" /></a>
+</p>
+
+<h3>把你的本地项目安全桥接给网页端与桌面端 AI，轻盈、丝滑、零隐私上传</h3>
+
+<p>
+  <a href="#-快速下载与-3-步上手"><strong>立即下载</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#-实机界面一览">实机界面</a>
+  &nbsp;·&nbsp;
+  <a href="#-发光灵珠与流量环">发光灵珠</a>
+  &nbsp;·&nbsp;
+  <a href="#-多通道怎么选">通道对比</a>
+  &nbsp;·&nbsp;
+  <a href="#-安全与架构">安全架构</a>
+  &nbsp;·&nbsp;
+  <a href="#-开发者本地构建">本地构建</a>
+</p>
+
+</div>
 
 ---
 
-## 核心亮点
+## ✨ 为什么做灵桥小球 v2？
 
-- **极致轻量，待机零负担**：Windows 64 位单文件仅 **~9.8 MB**；小球采用事件驱动休眠，静置待机实测 **< 0.1% CPU**（几乎 0 占用），来流量或交互时秒醒。
-- **3 套发光灵珠皮肤 + 实时状态变色 + 悬浮流量环**：支持「冰透琉璃 / 玉瓷流云 / 液态极光」与拖图自定义皮肤，一眼看清网络快慢、Token 流量大小与 AI 当前动作。
-- **开箱免注册 + 多路抗断流**：新用户默认即用免注册 **Cloudflare HTTP/2 隧道**，同时内置原生 Rust **ngrok**、**Tailscale Funnel**、自建 frpc 与仅本机模式；自动在「系统代理 / 直连 TUN / 本地混合端口 SOCKS5」之间竞速择优，网络抖动自动静默自愈。
-- **一次审批，拒绝反复弹窗**：常规操作支持「信任本工作区（持久记忆）」，同意一次后续不再打扰；真正的高危红线命令（格式化磁盘、强制递归删除、越界路径等）始终强制弹窗拦截，并自动生成文件修改检查点支持一键撤回。
-- **纯本地、零隐私上传**：所有凭证使用 Windows DPAPI 本机加密存储，项目文件与日志均留在你自己的电脑中；绿色便携模式（带 `portable.flag`）所有数据收敛在同目录 `data/` 下，删文件夹即彻底卸载。
+想让 **Muse、Claude、ChatGPT、Cherry Studio、Cursor** 等 AI 直接读写本地项目、查代码、跑测试，但又不想配一堆黑框命令行、忍受动不动断线和反复弹窗？**灵桥小球 v2** 把标准 **MCP Streamable HTTP** 本地工作区桥接、多通道公网穿透和安全审批护栏，全部装进了一个 **9.85 MB** 的绿色单文件里。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>⚡ 极致轻量 · 待机几乎零耗电</h4>
+      <p>Windows 单文件仅 <strong>9.85 MB</strong>，无需安装即可运行；小球内置事件驱动休眠，静置待机实测 <strong>0.04% CPU</strong>，来流量或悬停时毫秒级唤醒。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🔮 发光灵珠 · 网速流量一眼看清</h4>
+      <p>内置「冰透琉璃 / 玉瓷流云 / 液态极光」三套 WebGL 实时着色器，随实时延迟平滑变色，球外顺时针悬浮流量环直观反馈 Token 吞吐量。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🛡️ 一次审批 · 拒绝反复弹窗骚扰</h4>
+      <p>常规操作支持「信任本工作区（持久记忆）」，同意一次后续自动放行；真正的高危红线命令始终强制弹窗拦截，并自带 5m / 15m 文件检查点一键撤回。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🌐 开箱免注册 · 多路竞速抗断流</h4>
+      <p>新用户默认即用免注册 <strong>Cloudflare HTTP/2</strong> 通道，同时原生集成 Rust <strong>ngrok</strong>、<strong>Tailscale Funnel</strong> 与自建中转；自动在代理 / 直连 TUN / SOCKS5 间竞速择优，网络抖动自动静默自愈。</p>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 快速上手（Windows 64 位，3 步搞定）
+## 📸 实机界面一览
 
-前往本仓库右侧 **[Releases](https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases)** 页面下载发布压缩包：
+<div align="center">
+  <img src="./docs/assets/showcase-ui.png" alt="深色烟熏与浅色瓷白磨砂主面板及无边框亚克力安全审批窗" width="100%" />
+</div>
 
-| 发布包 | 体积 | 适合谁 |
+- **深浅双主题磨砂主面板**：实时监控 Token 消耗速率、`ETag` 缓存节省量、Top Tools 调用排行与趋势曲线，一键切换目录、通道与读写/只读模式。
+- **无边框亚克力安全审批窗**：常规命令（黄）支持微调后放行并记住工作区；高危红线（红）锁定禁止免审，守住磁盘与系统底线。
+
+---
+
+## 🔮 发光灵珠与流量环
+
+<div align="center">
+  <img src="./docs/assets/showcase-orbs.png" alt="三套内置 WebGL 发光灵珠材质及网速变色与悬浮流量环演化" width="100%" />
+</div>
+
+<details>
+<summary><strong>🎨 展开查看完整「九色状态速查表」</strong></summary>
+
+<br />
+
+| 分类 | 颜色表现 | 触发条件与含义 |
 | --- | --- | --- |
-| **`LingoBall-v2-*-win-x64-portable-full.zip`（推荐）** | ~22 MB | **国内新手开箱即用**：已内置官方 `cloudflared.exe`，不开梯子也能解压双击 0 秒起通道 |
-| **`LingoBall-v2-*-win-x64-portable-lite.zip`** | ~4.2 MB | **极简轻量版**：解压单文件 9.85 MB，首次用 Cloudflare 时自动下载组件（已内置 GitHub + 镜像加速兜底），用 ngrok / Tailscale 无需下载 |
+| **系统状态** | 🔘 冷灰蓝（静止休眠） | 通道未启动 / 已停止，几乎 `0% CPU` |
+| **系统状态** | 🟡 暖金 + 天蓝（外圈旋转） | 通道正在启动或探活连接中 |
+| **系统状态** | 🟠 琥珀橙黄（缓慢呼吸） | 网络波动，后台正在自动自愈重连 |
+| **系统状态** | 🔴 玫红 + 右上角小红点 | 有高危或待确认的**安全审批**（最高优先级） |
+| **在线网速** | 🟢 翡翠青绿 | 网络流畅（延迟 ≤ 220ms） |
+| **在线网速** | 🟡 青绿偏暖金 | 延迟中等（220ms ~ 800ms） |
+| **在线网速** | 🟠 焦橙偏红 | 网络较慢（≥ 800ms，建议换代理节点或切 Cloudflare） |
+| **实时流量** | 🔵 电光靛蓝（外环亮 1/4 ~ 半圈） | AI 正在执行任务或轻～中等 Token 流量 |
+| **实时流量** | 🟣 炽紫品红 + 流金（外环接近 360°） | 大流量爆发 / 高频密集调用 |
 
-### 使用步骤
+> 拖入任意图片到小球即可自定义图片皮肤；拖入文件夹可直接热切换当前工作区。
 
-1. **解压运行**：把压缩包解压到任意英文或中文文件夹，双击 `LingoBall-v2.exe`。
-   > **首次打开若看到 Windows 蓝框提示「Windows 已保护你的电脑」**：因为个人免费开源软件未购买商业代码签名证书，属于正常提示；点左下角 **「更多信息」→「仍要运行」** 即可。
-2. **选目录并启动通道**：点击桌面悬浮球打开主面板，点「选目录」指定想让 AI 访问的文件夹，然后点 **「启动」**（默认 Cloudflare 免注册，几秒后变绿即通）。
-3. **复制地址贴给 AI**：点面板上的 **「复制」**（或下拉选择不同 AI 客户端格式），粘贴到你的 AI 工具的 MCP 服务器配置中即可开始使用。
-
----
-
-## 多通道怎么选？
-
-| 通道 | 需要注册？ | 域名是否固定 | 特点 |
-| --- | --- | --- | --- |
-| **Cloudflare（默认推荐）** | 免注册（Quick 模式） | 每次重启变化（绑定 Token 可固定） | 国内直达延迟低、免账号开箱即用 |
-| **ngrok** | 需免费账号 + Authtoken | 可免费领 1 个永久固定域名 | 内置 Rust 原生客户端，不用每次重贴链接 |
-| **Tailscale Funnel** | 需登录 Tailscale | 永久固定 `.ts.net` 域名 | 点对点加密稳定，适合已有 Tailscale 用户 |
-| **自建中转 / 仅本机** | 无需 | 自定义 / `127.0.0.1` | 适合自有服务器（frpc）或仅给本机桌面 AI 使用 |
+</details>
 
 ---
 
-## 悬浮球颜色速查
+## 🚀 快速下载与 3 步上手
 
-- **系统状态（最高优先级）**：
-  - **冷灰蓝**：未启动 / 已停止（休眠省电）
-  - **暖金 + 天蓝（外圈旋转）**：通道正在启动或探活中
-  - **琥珀橙黄（缓慢呼吸）**：网络波动，正在后台自动重连
-  - **玫红 + 右上角小红点**：有待你确认的安全审批操作
-- **在线网速底色（按延迟平滑渐变）**：
-  - **翡翠青绿**：流畅（≤ 220ms）
-  - **青绿偏暖金**：中等（220ms ~ 800ms）
-  - **焦橙偏红**：较慢（≥ 800ms，建议换代理节点或切 Cloudflare）
-- **AI 干活与实时流量（颜色叠加 + 球外顺时针流量环）**：
-  - **电光靛蓝**（外环亮 1/4 ~ 半圈）：轻~中流量或正在读写文件
-  - **炽紫品红 + 流金**（外环接近拉满 360°）：大流量爆发 / 高频密集调用
+前往右侧 **[Releases 页面](https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases)** 选择适合你的 Windows 64 位绿色便携包：
+
+| 版本 | 压缩包体积 | 适合人群 |
+| --- | :---: | --- |
+| **`portable-full.zip`（推荐）** | **~22 MB** | **国内新手开箱即用**：已内置官方 `cloudflared.exe`，不开梯子也能解压双击 0 秒起通道 |
+| **`portable-lite.zip`** | **~4.2 MB** | **极简轻量党**：仅单文件，首次用 Cloudflare 时自动下载组件（含多源镜像兜底）；用 ngrok / Tailscale 无需下载 |
+
+### 三步连上你的 AI
+
+1. **解压双击**：解压到任意目录，双击运行 `LingoBall-v2.exe`。
+2. **选目录并启动**：点桌面悬浮球打开主面板 → 点「选目录」开放指定文件夹 → 点 **「启动」**（默认免注册 Cloudflare，几秒变绿）。
+3. **复制贴给 AI**：点面板 **「复制」**（下拉可切换通用 JSON / 接口地址 / Token 格式），贴进你的 AI 客户端 MCP 配置即可开始干活。
+
+> [!TIP]
+> **首次运行遇到 Windows 蓝框提示「Windows 已保护你的电脑」？**  
+> 个人免费开源软件未购买商业代码签名证书，Windows SmartScreen 会弹出常规提醒。点击左下角 **「更多信息」→「仍要运行」** 即可（全部源码公开透明，且发布页附带 `SHA256SUMS.txt` 可自行校验）。
 
 ---
 
-## 开发者本地构建与打包
+## 🌐 多通道怎么选？
 
-环境要求：Node.js 22+、Rust stable（Windows 需 MSVC / WebView2）。
+| 通道 | 免注册？ | 固定域名？ | 适用场景与特点 |
+| --- | :---: | :---: | --- |
+| **Cloudflare（默认推荐）** | ✅ 免注册 | 可选（填 Token 固定） | 国内直达延迟低、免账号上手最快 |
+| **ngrok** | 需免费账号 | ✅ 免费 1 个固定域名 | 内置原生 Rust 客户端，不用每次换链接，多路代理自动兜底 |
+| **Tailscale Funnel** | 需登录客户端 | ✅ 永久 `.ts.net` | 点对点加密稳定，适合已有 Tailscale 组网用户 |
+| **自建中转 / 仅本机** | ✅ 无需 | 自定义 / `127.0.0.1` | 适合自有 `frpc` 服务器，或仅给本机桌面 AI 使用 |
+
+---
+
+## 🔐 安全与架构
+
+```mermaid
+flowchart LR
+    AI["云端 / 网页 / 桌面 AI\n(Muse · Claude · Cursor)"]
+    TUN["多路自适应公网通道\nCloudflare / ngrok / Tailscale\n(代理 · TUN · SOCKS5 竞速自愈)"]
+    GUARD["灵桥安全护栏\n192-bit 令牌 · 路径沙箱\n一次审批 + 红线强拦截 + 检查点撤回"]
+    WS["你指定的本地项目目录\n(严格隔离 · 绝不越界)"]
+
+    AI -- "HTTPS / MCP Streamable HTTP" --> TUN
+    TUN --> GUARD
+    GUARD -- "受控读写 & 终端执行" --> WS
+```
+
+- **纯本地、零隐私上传**：项目代码、日志与统计均保存在本地，凭证通过 **Windows DPAPI** 本机加密存储。
+- **绿色便携隔离**：同目录带有 `portable.flag` 时，所有运行数据统一收敛在同级 `data/` 文件夹，删除目录即彻底卸载不留残留。
+
+---
+
+## 🛠️ 开发者本地构建
+
+<details>
+<summary><strong>点击展开开发、测试与一键打净版发布包命令</strong></summary>
+
+<br />
+
+环境要求：Node.js 22+、Rust stable（Windows 需 MSVC 与 WebView2）。
 
 ```bash
+# 1. 安装前端依赖并跑测试 + 体积门禁（< 80 KB）
 npm install
 npm test
 npm run build
 node scripts/check_release_bundle.mjs
-cd src-tauri && cargo test && cargo build --release --bin LingoBall-v2 --features custom-protocol
-```
 
-一键生成不含任何个人数据的纯净双版发布包与 `SHA256SUMS.txt`：
+# 2. 运行 Rust 单元测试与集成测试并编译 Release
+cd src-tauri
+cargo test
+cargo build --release --bin LingoBall-v2 --features custom-protocol
 
-```bash
+# 3. 返回根目录一键生成零隐私双版压缩包与 SHA256SUMS.txt
+cd ..
 node scripts/package_release.mjs
 ```
 
+</details>
+
 ---
 
-## 开源协议
+<div align="center">
 
-本项目基于 [MIT License](./LICENSE) 开源。
+如果灵桥小球帮到了你，欢迎点一颗 ⭐ **Star** 支持！
+
+Made with ❤️ by [ningmengningmeng233-sys](https://github.com/ningmengningmeng233-sys) · Released under the [MIT License](./LICENSE)
+
+</div>
