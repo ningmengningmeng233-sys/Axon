@@ -46,18 +46,18 @@
       <p>Windows 单文件仅 <strong>9.85 MB</strong>，无需安装即可运行；小球内置事件驱动休眠，静置待机实测 <strong>0.04% CPU</strong>，来流量或悬停时毫秒级唤醒。</p>
     </td>
     <td width="50%" valign="top">
-      <h4>🔮 发光灵珠 · 网速流量一眼看清</h4>
-      <p>内置「冰透琉璃 / 玉瓷流云 / 液态极光」三套 WebGL 实时着色器，随实时延迟平滑变色，球外顺时针悬浮流量环直观反馈 Token 吞吐量。</p>
+      <h4>🔮 6 款开源发光灵珠 · 网速流量一眼看清</h4>
+      <p>内置 <strong>6 套 MIT 协议顶级开源 WebGL 着色器</strong>（彗星极光环 / 特斯拉离子球 / 球内微缩星河 / 琉璃液珠球 / 水波光学焦散 / 量子钛金虹彩），随延迟平滑变色，外圈顺时针悬浮流量环直观反馈 Token 吞吐量。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>🛡️ 一次审批 · 拒绝反复弹窗骚扰</h4>
-      <p>常规操作支持「信任本工作区（持久记忆）」，同意一次后续自动放行；真正的高危红线命令始终强制弹窗拦截，并自带 5m / 15m 文件检查点一键撤回。</p>
+      <h4>🛡️ 一次审批 · 动态可视 · 随时撤回</h4>
+      <p>常规操作支持「信任本工作区（持久记忆）」告别反复弹窗；高危红线强制弹窗拦截；主面板内置<strong>最近动态流水</strong>与 5m / 15m 文件检查点一键撤回，改错随时回滚。</p>
     </td>
     <td width="50%" valign="top">
-      <h4>🌐 开箱免注册 · 多路竞速抗断流</h4>
-      <p>新用户默认即用免注册 <strong>Cloudflare HTTP/2</strong> 通道，同时原生集成 Rust <strong>ngrok</strong>、<strong>Tailscale Funnel</strong> 与自建中转；自动在代理 / 直连 TUN / SOCKS5 间竞速择优，网络抖动自动静默自愈。</p>
+      <h4>🌐 开箱免注册 · 一键适配主流 AI</h4>
+      <p>默认即用免注册 <strong>Cloudflare HTTP/2</strong> 通道，同时集成原生 Rust <strong>ngrok</strong>、<strong>Tailscale</strong> 与自建中转；支持 Cursor / Cherry Studio / Bearer 头 / OAuth PIN 一键复制与多路代理自动竞速自愈。</p>
     </td>
   </tr>
 </table>
@@ -70,16 +70,18 @@
   <img src="./docs/assets/showcase-ui.png" alt="深色烟熏与浅色瓷白磨砂主面板及无边框亚克力安全审批窗" width="100%" />
 </div>
 
-- **深浅双主题磨砂主面板**：实时监控 Token 消耗速率、`ETag` 缓存节省量、Top Tools 调用排行与趋势曲线，一键切换目录、通道与读写/只读模式。
+- **深浅双主题磨砂主面板**：实时监控 Token 消耗速率、`ETag` 缓存节省量、Top Tools 排行与**最近动态流水**（支持单步一键撤销），点击工作区名称可秒切最近项目，一键复制适配 Cursor / Cherry Studio / ChatGPT & Claude 网页版（含 OAuth 5 分钟 PIN 配对）。
 - **无边框亚克力安全审批窗**：常规命令（黄）支持微调后放行并记住工作区；高危红线（红）锁定禁止免审，守住磁盘与系统底线。
 
 ---
 
-## 🔮 发光灵珠与流量环
+## 🔮 六款开源发光灵珠与流量环
 
 <div align="center">
-  <img src="./docs/assets/showcase-orbs.png" alt="三套内置 WebGL 发光灵珠材质及网速变色与悬浮流量环演化" width="100%" />
+  <img src="./docs/assets/showcase-orbs.png" alt="六套 MIT 开源 WebGL 发光灵珠材质及网速变色与悬浮流量环演化" width="100%" />
 </div>
+
+> 内置光球着色器致谢以下 MIT 开源项目：`DavidHDev/react-bits`（彗星极光环）、`zzzzshawn/orbkit`（SHDR-13 离子球 / SHDR-32 微缩星河 / SHDR-16 水波焦散 / SHDR-11 量子钛金）、`weeeha/AI-Orb`（琉璃液珠球）。右键小球或打开设置即可秒换。
 
 <details>
 <summary><strong>🎨 展开查看完整「九色状态速查表」</strong></summary>
@@ -157,7 +159,7 @@
 环境要求：Node.js 22+、Rust stable（Windows 需 MSVC 与 WebView2）。
 
 ```bash
-# 1. 安装前端依赖并跑测试 + 体积门禁（< 80 KB）
+# 1. 安装前端依赖并跑测试 + 体积门禁（< 100 KB）
 npm install
 npm test
 npm run build

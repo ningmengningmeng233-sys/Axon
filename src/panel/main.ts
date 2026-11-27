@@ -22,7 +22,7 @@ export type PeriodScope = (typeof PERIOD_SCOPES)[number];
 export const PANEL_VIEWS = ['overview', 'activity', 'channel', 'rules'] as const;
 export type PanelView = (typeof PANEL_VIEWS)[number];
 
-export type McpCopyMode = 'url' | 'json' | 'endpoint' | 'token';
+export type McpCopyMode = 'url' | 'json' | 'cherry' | 'header' | 'endpoint' | 'token';
 
 const VIEW_TITLES: Record<PanelView, string> = { overview: '概览', activity: '活动与撤回', channel: '通道与自诊', rules: '项目规矩' };
 const CUSTOM_SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
@@ -44,10 +44,31 @@ export const buildMcpConfigSnippet = (url: string) => JSON.stringify({ mcpServer
 export const isLocalFallbackState = (s: Pick<AppStateSnapshot, 'config' | 'tunnel_state'> | null) => Boolean(s && s.config.tunnel_kind !== 'none' && s.tunnel_state.phase !== 'Online');
 export function buildUniversalCopyPayload(mode: McpCopyMode, fullUrl: string): { text: string; label: string } {
   const { endpoint, token } = splitMcpEndpointAndToken(fullUrl);
-  if (mode === 'json') return { text: buildMcpConfigSnippet(fullUrl), label: '通用 JSON 配置' };
+  if (mode === 'json') return { text: buildMcpConfigSnippet(fullUrl), label: 'Cursor / 通用 JSON 配置' };
+  if (mode === 'cherry') return { text: JSON.stringify({ mcpServers: { lingoball: { type: 'streamableHttp', url: fullUrl.trim() } } }, null, 2), label: 'Cherry / VS Code 配置' };
+  if (mode === 'header') return { text: token ? JSON.stringify({ mcpServers: { lingoball: { url: endpoint, headers: { Authorization: `Bearer ${token}` } } } }, null, 2) : '', label: 'Bearer 鉴权头配置' };
   if (mode === 'endpoint') return { text: endpoint, label: '接口地址（/mcp）' };
   if (mode === 'token') return { text: token, label: '访问令牌（Token）' };
   return { text: fullUrl.trim(), label: '完整 MCP 地址' };
+}
+
+export function formatActivityTime(tsUnixMs: number, short = false): string {
+  if (!Number.isFinite(tsUnixMs) || tsUnixMs <= 0) return '--:--';
+  const d = new Date(tsUnixMs), p = (n: number) => String(n).padStart(2, '0');
+  return short ? `${p(d.getHours())}:${p(d.getMinutes())}` : `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export function countUndoableCheckpoints(
+  items: ReadonlyArray<Pick<ActivityEvent, 'ts_unix_ms' | 'checkpoint_id'>>,
+  nowMs = Date.now(),
+): { m5: number; m15: number } {
+  let m5 = 0, m15 = 0;
+  for (const it of items) {
+    if (!it.checkpoint_id) continue;
+    const age = Math.max(0, nowMs - it.ts_unix_ms);
+    if (age <= 900_000) { m15 += 1; if (age <= 300_000) m5 += 1; }
+  }
+  return { m5, m15 };
 }
 
 export function buildTrendPaths(
@@ -464,10 +485,43 @@ function initPanelUi(): void {
   const renderActivities = (items: ActivityEvent[]) => {
     activityList.replaceChildren();
     const badge = $('activity-badge');
-    if (badge) {
-      badge.hidden = items.length === 0;
-      badge.textContent = String(items.length);
+    if (badge) { badge.hidden = items.length === 0; badge.textContent = String(items.length); }
+    setTxt('btn-goto-activity', items.length ? `全部 (${items.length}) ›` : '全部 ›');
+
+    const undo = countUndoableCheckpoints(items);
+    setTxt('undo-hint', undo.m5 ? `最近 5m 有 ${undo.m5} 处改动可撤回` : undo.m15 ? `最近 15m 有 ${undo.m15} 处改动可撤回` : '改错文件可随时一键撤回');
+    setTxt('btn-undo-5m', undo.m5 ? `撤回 5m (${undo.m5})` : '撤回 5m');
+    setTxt('btn-undo-15m', undo.m15 ? `15m (${undo.m15})` : '15m');
+
+    const mkUndoBtn = (cid: string) => {
+      const b = mk('button', 'mini-pill', '撤销');
+      b.type = 'button';
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void ipc.undoCheckpoint(cid).then((r) => { showToast(`已撤销 ${r.length} 个文件改动`); return refreshState(); }).catch(failMsg('撤销失败'));
+      });
+      return b;
+    };
+
+    const miniList = $('recent-mini-list');
+    if (miniList) {
+      miniList.replaceChildren();
+      if (!items.length) {
+        miniList.appendChild(mk('li', 'recent-mini-empty', '等待 AI 操作…'));
+      } else {
+        for (const item of items.slice(0, 3)) {
+          const li = mk('li', 'recent-mini-row');
+          li.append(
+            mk('span', 'act-time', formatActivityTime(item.ts_unix_ms, true)),
+            mk('span', 'act-tool', TOOL_LABELS[item.tool] ?? item.tool),
+            mk('span', 'act-sum', item.summary),
+          );
+          if (item.checkpoint_id) li.appendChild(mkUndoBtn(item.checkpoint_id));
+          miniList.appendChild(li);
+        }
+      }
     }
+
     if (items.length === 0) {
       activityList.appendChild(mk('li', 'muted small', '暂无记录，AI 操作后将实时显示'));
       return;
@@ -475,18 +529,13 @@ function initPanelUi(): void {
     for (const item of items) {
       const li = mk('li', 'activity-item');
       const head = mk('div', 'activity-head');
-      head.appendChild(mk('strong', undefined, `${TOOL_LABELS[item.tool] ?? item.tool} · ${STATUS_LABELS[item.status] ?? item.status}`));
-      if (item.checkpoint_id) {
-        const undoBtn = mk('button', 'mini-pill', '撤销');
-        undoBtn.type = 'button';
-        undoBtn.addEventListener('click', () => {
-          void ipc
-            .undoCheckpoint(item.checkpoint_id ?? undefined)
-            .then((restored) => { showToast(`已撤销 ${restored.length} 个文件改动`); return refreshState(); })
-            .catch(failMsg('撤销失败'));
-        });
-        head.appendChild(undoBtn);
-      }
+      const titleWrap = mk('span', 'act-head-left');
+      titleWrap.append(
+        mk('strong', undefined, `${TOOL_LABELS[item.tool] ?? item.tool} · ${STATUS_LABELS[item.status] ?? item.status}`),
+        mk('span', 'act-time', formatActivityTime(item.ts_unix_ms)),
+      );
+      head.appendChild(titleWrap);
+      if (item.checkpoint_id) head.appendChild(mkUndoBtn(item.checkpoint_id));
       li.append(head, mk('div', 'muted small', item.summary));
       if (item.diff_preview) {
         const diffBox = mk('div', 'diff-box');
@@ -521,19 +570,27 @@ function initPanelUi(): void {
 
     if (wsSelectMenu) {
       wsSelectMenu.replaceChildren();
-      setHid('ws-select-trigger', !cfg.recent_workspaces.length);
       for (const bm of cfg.recent_workspaces) {
-        const btn = mk('button', `ws-menu-item${bm.path === cfg.active_workspace ? ' active' : ''}`);
-        btn.appendChild(mk('span', undefined, `${basenameOf(bm.path)} (${bm.path})`));
+        const isCur = bm.path === cfg.active_workspace;
+        const btn = mk('button', `ws-menu-item${isCur ? ' active' : ''}`);
+        const top = mk('div', 'ws-menu-top');
+        top.append(
+          mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只读' : ''}`),
+          mk('small', undefined, isCur ? '✓ 当前' : ''),
+        );
+        btn.append(top, mk('span', 'ws-menu-path', bm.path));
         btn.addEventListener('click', () => {
           closeMenus();
-          if (bm.path === currentSnap?.config.active_workspace) return;
+          if (isCur) return;
           void ipc.switchWorkspace(bm.path, false).then(async (res) => {
             if (await completeWorkspaceSwitch(res, bm.path, ipc.switchWorkspace, confirmJobSwitch)) { showToast('工作区已切换'); await refreshState(); }
           }).catch(failMsg('切换失败'));
         });
         wsSelectMenu.appendChild(btn);
       }
+      const addBtn = mk('button', 'ws-menu-add', '+ 选择其他工作文件夹…');
+      addBtn.addEventListener('click', () => { closeMenus(); $('btn-pick-ws')?.click(); });
+      wsSelectMenu.appendChild(addBtn);
     }
 
     setHid('legacy-banner', snap.has_ngrok_token && snap.tunnel_state.phase === 'Online');
@@ -658,6 +715,17 @@ function initPanelUi(): void {
     });
   });
 
+  on('btn-quick-oauth', 'click', () => {
+    closeMenus();
+    void ipc.startOAuthPairing(300).then((r) => {
+      setTxt('oauth-pin-badge', `PIN: ${r.pin} (${r.expires_in_secs}s)`);
+      setHid('oauth-pin-badge', false);
+      const ep = splitMcpEndpointAndToken(activeMcpUrl()).endpoint;
+      if (ep) void navigator.clipboard.writeText(ep).catch(() => {});
+      showToast(`OAuth 配对码 ${r.pin}（5分钟有效，已复制 /mcp 地址）`);
+    }).catch(failMsg('开启配对失败'));
+  });
+  on('btn-goto-activity', 'click', () => selectView('activity'));
   on('btn-tunnel-toggle', 'click', () => {
     if (!btnTunnelToggle) return;
     btnTunnelToggle.disabled = true;
@@ -726,11 +794,18 @@ function initPanelUi(): void {
 
   const skinGrid = $('skin-grid');
   if (skinGrid) {
-    for (const [id, name] of [['glass', '冰透琉璃'], ['light', '玉瓷流云'], ['bridge', '液态极光']] as const) {
+    for (const [id, name] of [
+      ['bridge', '彗星极光环'],
+      ['plasma', '特斯拉离子球'],
+      ['galaxy', '球内微缩星河'],
+      ['glass', '琉璃液珠球'],
+      ['caustic', '水波光学焦散'],
+      ['light', '量子钛金虹彩'],
+    ] as const) {
       const card = mk('button', 'skin-card');
       card.dataset.skin = id;
       card.append(mk('span', `skin-orb orb-p-${id}`), mk('span', 'skin-name', name));
-      card.addEventListener('click', () => { localStorage.removeItem(CUSTOM_SKIN_KEY); syncCustomSkinButton(); saveCfg({ skin: id }, '小球外观已切换'); });
+      card.addEventListener('click', () => { localStorage.removeItem(CUSTOM_SKIN_KEY); syncCustomSkinButton(); saveCfg({ skin: id }, `已切换「${name}」`); });
       skinGrid.appendChild(card);
     }
   }

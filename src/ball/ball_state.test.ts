@@ -237,11 +237,14 @@ test('computeEdgePeekPosition supports multi-monitor availLeft and isRightDocked
   assert.equal(isRightDocked(776, 236, 0, 1920, true), true);
 });
 
-test('normalizes orb skins and maps visual states to Thinking-Orbs motion modes', () => {
-  assert.equal(normalizeOrbSkin('glass'), 'glass');
-  assert.equal(normalizeOrbSkin('light'), 'light');
+test('normalizes all 6 MIT orb skins and maps visual states to motion modes', () => {
   assert.equal(normalizeOrbSkin('bridge'), 'bridge');
   assert.equal(normalizeOrbSkin('particles'), 'bridge');
+  assert.equal(normalizeOrbSkin('plasma'), 'plasma');
+  assert.equal(normalizeOrbSkin('galaxy'), 'galaxy');
+  assert.equal(normalizeOrbSkin('glass'), 'glass');
+  assert.equal(normalizeOrbSkin('caustic'), 'caustic');
+  assert.equal(normalizeOrbSkin('light'), 'light');
   assert.equal(normalizeOrbSkin('unknown'), 'glass');
   assert.equal(mapStateToMotionMode('off'), 'breathing');
   assert.equal(mapStateToMotionMode('starting'), 'connecting');

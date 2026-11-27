@@ -1250,13 +1250,9 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
                 trigger_tunnel_toggle_async(app.clone(), Arc::clone(st.inner()));
             }
         }
-        "skin_glass" | "skin_light" | "skin_bridge" => {
+        "skin_bridge" | "skin_plasma" | "skin_galaxy" | "skin_glass" | "skin_caustic" | "skin_light" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                let skin = match id {
-                    "skin_light" => "light",
-                    "skin_bridge" => "bridge",
-                    _ => "glass",
-                };
+                let skin = id.strip_prefix("skin_").unwrap_or("glass");
                 {
                     let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
                     cfg.skin = skin.to_string();
@@ -1901,12 +1897,25 @@ mod commands {
             .map_err(|e| AppError::Platform(e.to_string()))?;
         let sep1 = PredefinedMenuItem::separator(&app)
             .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_glass = MenuItem::with_id(&app, "skin_glass", "外观：冰透琉璃（流量光环）", true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_light = MenuItem::with_id(&app, "skin_light", "外观：玉瓷流云（流云光环）", true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_bridge = MenuItem::with_id(&app, "skin_bridge", "外观：液态极光（极光光环）", true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let cur_skin = state.config.read().unwrap_or_else(|p| p.into_inner()).skin.clone();
+        let mk_skin = |id: &str, name: &str| {
+            let key = id.strip_prefix("skin_").unwrap_or("");
+            let lbl = if cur_skin == key { format!("✓ {}", name) } else { name.to_string() };
+            MenuItem::with_id(&app, id, lbl, true, None::<&str>).map_err(|e| AppError::Platform(e.to_string()))
+        };
+        let s_bridge = mk_skin("skin_bridge", "彗星极光环")?;
+        let s_plasma = mk_skin("skin_plasma", "特斯拉离子球")?;
+        let s_galaxy = mk_skin("skin_galaxy", "球内微缩星河")?;
+        let s_glass = mk_skin("skin_glass", "琉璃液珠球")?;
+        let s_caustic = mk_skin("skin_caustic", "水波光学焦散")?;
+        let s_light = mk_skin("skin_light", "量子钛金虹彩")?;
+        let skin_sub = tauri::menu::Submenu::with_items(
+            &app,
+            "切换光球外观",
+            true,
+            &[&s_bridge, &s_plasma, &s_galaxy, &s_glass, &s_caustic, &s_light],
+        )
+        .map_err(|e| AppError::Platform(e.to_string()))?;
         let sep2 = PredefinedMenuItem::separator(&app)
             .map_err(|e| AppError::Platform(e.to_string()))?;
         let i_kill = MenuItem::with_id(&app, "kill", kill_label, true, None::<&str>)
@@ -1917,7 +1926,7 @@ mod commands {
         let menu = Menu::with_items(
             &app,
             &[
-                &i_toggle, &i_start, &sep1, &i_glass, &i_light, &i_bridge, &sep2, &i_kill, &i_quit,
+                &i_toggle, &i_start, &sep1, &skin_sub, &sep2, &i_kill, &i_quit,
             ],
         )
         .map_err(|e| AppError::Platform(e.to_string()))?;
@@ -2029,7 +2038,7 @@ mod commands {
                 tunnel_applied = true;
             }
             if let Some(ref skin) = loaded.preview.skin {
-                if matches!(skin.as_str(), "glass" | "light" | "bridge") {
+                if matches!(skin.as_str(), "bridge" | "plasma" | "galaxy" | "glass" | "caustic" | "light") {
                     cfg.skin = skin.clone();
                 }
             }

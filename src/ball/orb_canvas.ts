@@ -1,7 +1,21 @@
-// Luminous WebGL1 orbs with live network-health palette & floating outer traffic-volume gauge ring
+// Six MIT-licensed open-source WebGL1 orbs with live latency/traffic palette & outer traffic gauge ring:
+// M=0 bridge  : DavidHDev/react-bits Orb (MIT) — iridescent aurora ring & orbiting comet
+// M=1 plasma  : zzzzshawn/orbkit SHDR-13 (MIT) — 3D raymarched Tesla plasma filaments
+// M=2 galaxy  : zzzzshawn/orbkit SHDR-32 (MIT) — 3D volumetric spiral galaxy & starfield
+// M=3 glass   : weeeha/AI-Orb Vessel (MIT)     — liquid metaballs inside obsidian glass shell
+// M=4 caustic : zzzzshawn/orbkit SHDR-16 (MIT) — triplanar sunlit water caustics with RGB dispersion
+// M=5 light   : zzzzshawn/orbkit SHDR-11 (MIT) — hydrogen |psi|^2 quantum holographic titanium pearl
 import type { BallVisualState } from './main.ts';
 
-export type OrbSkinId = 'glass' | 'light' | 'bridge';
+export type OrbSkinId = 'bridge' | 'plasma' | 'galaxy' | 'glass' | 'caustic' | 'light';
+export const ORB_SKINS: ReadonlyArray<readonly [OrbSkinId, string, string]> = [
+  ['bridge', '彗星极光环', 'react-bits'],
+  ['plasma', '特斯拉离子球', 'SHDR-13'],
+  ['galaxy', '球内微缩星河', 'SHDR-32'],
+  ['glass', '琉璃液珠球', 'AI-Orb'],
+  ['caustic', '水波光学焦散', 'SHDR-16'],
+  ['light', '量子钛金虹彩', 'SHDR-11'],
+];
 export type OrbMotionMode = 'breathing' | 'connecting' | 'listening' | 'weaving' | 'searching' | 'alert';
 export type OrbNetTier = 'fast' | 'moderate' | 'slow';
 export type Rgb = readonly [number, number, number];
@@ -19,8 +33,12 @@ export interface OrbTelemetry {
   traffic: number;
 }
 
+const SKIN_INDEX: Record<OrbSkinId, number> = { bridge: 0, plasma: 1, galaxy: 2, glass: 3, caustic: 4, light: 5 };
+
 export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
-  return raw === 'light' ? 'light' : raw === 'bridge' || raw === 'particles' ? 'bridge' : 'glass';
+  if (raw === 'bridge' || raw === 'particles') return 'bridge';
+  if (raw === 'plasma' || raw === 'galaxy' || raw === 'glass' || raw === 'caustic' || raw === 'light') return raw;
+  return 'glass';
 }
 
 const MODES: Record<BallVisualState, OrbMotionMode> = {
@@ -67,30 +85,57 @@ export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | 
 }
 
 const VS = 'attribute vec2 P;varying vec2 U;void main(){U=P*.5+.5;gl_Position=vec4(P,0.,1.);}';
-// 0: Luminous sapphire crystal; 1: Alabaster silk cloud; 2: Sculpted liquid aurora; outer r=0.935 floating traffic arc
 const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#define X mix\n#define Z float\nvarying vec2 U;uniform Z F,O,K;uniform int M;uniform V A,B,C;uniform vec2 G;'
+  + 'Z h2(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}'
+  + 'Z n2(vec2 p){vec2 i=floor(p),f=fract(p);f*=f*(3.-2.*f);return X(X(h2(i),h2(i+vec2(1.,0.)),f.x),X(h2(i+vec2(0.,1.)),h2(i+vec2(1.,1.)),f.x),f.y);}'
+  + 'Z fb2(vec2 p){Z v=0.,a=.5;for(int i=0;i<4;i++){v+=a*n2(p);p=p*2.03+vec2(11.7,7.3);a*=.5;}return v;}'
   + 'V h3(V p){p=fract(p*V(.1031,.11369,.13787));p+=dot(p,p.yxz+19.19);return -1.+2.*fract(V(p.x+p.y,p.x+p.z,p.y+p.z)*p.zyx);}'
-  + 'Z sn(V p){V i=floor(p+(p.x+p.y+p.z)*.333333),d0=p-(i-(i.x+i.y+i.z)*.166667),e=step(V(0.),d0-d0.yzx),i1=e*(1.-e.zxy),i2=1.-e.zxy*(1.-e),d1=d0-(i1-.166667),d2=d0-(i2-.333333),d3=d0-.5;vec4 h=max(.6-vec4(dot(d0,d0),dot(d1,d1),dot(d2,d2),dot(d3,d3)),0.);return dot(vec4(31.316),h*h*h*h*vec4(dot(d0,h3(i)),dot(d1,h3(i+i1)),dot(d2,h3(i+i2)),dot(d3,h3(i+1.))));}'
-  + 'Z fb(vec2 p,Z t){return .62*sn(V(p,t))+.28*sn(V(p*2.1+3.1,t*1.3))+.1*sn(V(p*4.1-2.4,t*1.6));}'
-  + 'V tm(V x){return 1.-exp(-x*1.28);}'
-  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.82;Z r=length(p),sr=length(sp0),sAl=1.-S(.955,1.,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));'
-  + 'V col=V(0.),nm=normalize(V(sp0,bg)),L=normalize(V(-.36,.68,.64));Z nl=dot(nm,L),spc=pow(max(nl,0.),26.),rim=pow(1.-bg,2.8);'
-  + 'if(sAl>.001){if(M==0){vec2 sp=sp0/(.54+bg*.54)+G*K*.14;Z t=F*.34,n1=sn(V(sp*1.4,t))*.5+.5,n2=sn(V(sp*2.2-vec2(n1,-n1)*.75,-t*.8+2.4))*.5+.5;'
-  + 'V deep=X(A,B,n1)*(.38+.3*bg+.18*O)+V(.05,.09,.16),mist=X(A,C,S(.24,.86,n2))*(.36+.56*O)*(S(.18,.9,n1*n2*1.65)+.34*exp(-sr*sr*(2.8-1.2*O)));'
-  + 'col=tm(deep+mist)+X(B,C,.6)*rim*.38+C*S(.1,.92,-sp0.y)*(1.-bg)*.38+V(1.)*S(.62,.97,nl)*.2+spc*.4;}'
-  + 'else if(M==1){vec2 sp=sp0/(bg*.45+1.)*1.25+G*K*.15,qw=vec2(fb(sp,F*.14),fb(sp+vec2(4.2,1.9),-F*.12));'
-  + 'Z f=fb(sp*1.15+qw*(.95+.48*O),F*.16)*.5+.5,f2=fb(sp*1.8-qw*.7+2.3,F*.22)*.5+.5;V base=V(.93,.95,.98);'
-  + 'col=X(X(base,X(base,A,.52+.2*O),S(.26,.78,f)),X(base,B,.56+.2*O),S(.35,.84,f2)*.78);'
-  + 'col=X(col,X(C,V(1.),.5),S(.62,.94,f*f2*1.65)*.46)*(.86+.2*bg)-V(.13,.16,.24)*rim*.42+V(1.)*S(.56,.97,nl)*.22+spc*.26;}'
-  + 'else{vec2 sp=sp0/(.56+bg*.52)-G*K*.14;Z t=F*.48;V acc=V(0.);'
-  + 'for(int i=0;i<3;i++){Z fi=Z(i),a=t*(.42+fi*.16)+fi*2.094,ca=cos(a),sa=sin(a);vec2 q=mat2(ca,-sa,sa,ca)*sp,oc=q-vec2(cos(t*.55+fi*1.9)*.34,sin(t*.48+fi*2.3)*.34);'
-  + 'Z w=sin(q.x*(2.4+fi*.5)+t*(1.05+fi*.2)+sn(V(q*1.45,t*.38+fi*2.1))*(1.45+.7*O));'
-  + 'acc+=(fi<.5?A:(fi<1.5?B:X(A,C,.52)))*(exp(-abs(q.y-w*.34)*(4.2-1.1*O))*.46+exp(-dot(oc,oc)*(3.4-1.*O))*.34);}'
-  + 'col=tm(X(V(.07,.11,.22),X(A,B,.5)*.34,.55+.28*bg)+acc*(.72+.48*O))+X(B,C,.6)*rim*.46+C*S(.15,.92,-sp0.y)*(1.-bg)*.3+V(1.)*S(.66,.98,nl)*.18+spc*.38;}}'
+  + 'Z sn3(V p){V i=floor(p+(p.x+p.y+p.z)*.333333),d0=p-(i-(i.x+i.y+i.z)*.166667),e=step(V(0.),d0-d0.yzx),i1=e*(1.-e.zxy),i2=1.-e.zxy*(1.-e),d1=d0-(i1-.166667),d2=d0-(i2-.333333),d3=d0-.5;vec4 h=max(.6-vec4(dot(d0,d0),dot(d1,d1),dot(d2,d2),dot(d3,d3)),0.);return dot(vec4(31.316),h*h*h*h*vec4(dot(d0,h3(i)),dot(d1,h3(i+i1)),dot(d2,h3(i+i2)),dot(d3,h3(i+1.))));}'
+  + 'V t3(V x){x=clamp(x,-9.,9.);V e=exp(2.*x);return (e-1.)/(e+1.);}'
+  + 'mat2 r2(Z a){Z c=cos(a),s=sin(a);return mat2(c,-s,s,c);}'
+  + 'Z gD,gC,gF,cW;'
+  + 'Z gal(V p,Z t,out Z arm,out Z rh){rh=length(p.xz);Z h=p.y,ph=rh>1e-4?atan(p.z,p.x):0.,lr=log(max(rh,.02));V q=p*9.;Z f=1.;for(int k=0;k<4;k++){q+=cos(q.yzx*f+t)/f;f*=1.9;}Z n=(sin(q.x)+sin(q.y)+sin(q.z))/6.+.5;arm=pow(.5+.5*cos(ph*2.-3.4*lr+(n-.5)*3.),2.2);return (exp(-rh*gF)*exp(-abs(h)/(.04*(.12+rh)))*(.08+1.6*arm)*(.25+.75*S(.35,1.,n))+exp(-dot(p,p)*40.)*gC)*gD;}'
+  + 'Z stf(vec2 p,Z d,Z tw){vec2 id=floor(p),f=fract(p);Z a=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 o=vec2(Z(i),Z(j)),c=id+o;Z h=h2(c);if(h>d)continue;Z dd=length(f-o-vec2(h2(c+1.3),h2(c+2.7))),s=.14*(.5+1.2*h2(c+8.9)*h2(c+8.9));a+=(.55+.45*sin(tw*(1.5+5.*h2(c+5.1))+h*40.))*exp(-dd*dd/(s*s))*(.4+.6*h/max(d,.001));}return a;}'
+  + 'Z cNet(vec2 p,Z t){p+=cW*sin(p.yx*1.31+vec2(t*.9,-t*.7));p+=cW*.6*sin(p.yx*2.17+vec2(-t*1.3,t*1.1));p+=cW*.35*sin(p.yx*3.73+vec2(t*1.9,t*1.6));vec2 l=pow(1.-abs(sin(p)),vec2(2.4));return (l.x+l.y+2.*l.x*l.y)*.25;}'
+  + 'Z cTri(V sp,Z t){V w=sp*sp;w*=w;w/=(w.x+w.y+w.z);return w.x*cNet(sp.yz*8.2,t)+w.y*cNet(sp.zx*8.2,t)+w.z*cNet(sp.xy*8.2,t);}'
+  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.82;Z r=length(p),sr=length(sp0),sAl=1.-S(.955,1.,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
+  + 'if(sAl>.001){if(M==0){vec2 q=sp0*1.06+G*K*.05;Z len=length(q);vec2 dir=len>1e-4?q/len:vec2(1.,0.);Z ang=atan(dir.y,dir.x),n0=sn3(V(q*.65,F*.45))*.5+.5,r0=X(.76,.84,n0),d0=abs(len-r0);'
+  + 'Z v0=1./(1.+d0*10./(1.+.45*O))*S(r0*1.06,r0,len)*S(r0*.78,r0*.95,len),bd=S(.58,.80,len),cl=cos(ang+F*1.2)*.5+.5,orb=-F*.95;'
+  + 'vec2 hd=vec2(cos(orb),sin(orb));Z lag=atan(hd.x*dir.y-hd.y*dir.x,dot(dir,hd)),tr=S(0.,.35,lag)*exp(-max(lag,0.)*2.4),d=distance(q,hd*r0);'
+  + 'Z v1=(1.6/(1.+d*d*5.)+tr*.7)*(1.+.4*O)/(1.+d0*50.),v2=S(1.02,X(.6,1.,n0*.5),len),ht=pow(clamp(v0*v2*bd/.82,0.,1.),3.),bl=1./(1.+max(len-r0,0.)*max(len-r0,0.)*140.)*S(.35,0.,len-r0)*step(r0,len);'
+  + 'V cb=X(A,B,cl),rc=X(V(.03,.05,.11),cb,v0);rc=(rc+v1)*v2*bd*(1.15+.3*O)+X(cb,V(1.),.3)*ht*.4+cb*bl*.16;'
+  + 'Z cm=1.-S(r0-.02,r0+.03,len);V core=V(.035,.05,.095)*(0.7+0.35*bg)+cb*.08*bg;col=clamp(core*cm*.86+rc,0.,1.);oa=clamp(max(max(col.r,max(col.g,col.b))*1.25,cm*.84),0.,1.)*sAl;}'
+  + 'else if(M==1){Z t=F*.72,spn=F*.16,sh=4.*(1.-.25*O),wr=.9*(1.+.55*O),cg=1.6*(1.+.8*O),ek=11.*(1.-.28*O),rad=2.6,fls=6.+1.8*O;'
+  + 'V ro=V(0.,0.,7.),rd=normalize(V(sp0*.90,-2.25));Z prj=dot(-ro,rd),b2=dot(ro,ro)-prj*prj,hf=sqrt(max(rad*rad-b2,0.)),zN=prj-hf,sl=2.*hf/32.;zN+=(h2(gl_FragCoord.xy)-.5)*sl;'
+  + 'V ac=V(0.),ci=X(C,A,.52),ca=X(B,A,.3);Z T=1.;for(int i=0;i<32;i++){V q0=ro+rd*(zN+(Z(i)+.5)*sl);q0.xz=r2(spn)*q0.xz;q0.yz=r2(.4+G.y*K*.25)*q0.yz;Z rl=length(q0),rr=rl/rad;V dr=q0/max(rl,1e-4),q=dr*fls;'
+  + 'q+=wr*S(0.,rad*.35,rl)*V(sin(rl*1.6-t*1.2+q.y*1.8),sin(rl*1.33+t+q.z*1.8),sin(rl*1.9-t*.7+q.x*1.8));'
+  + 'Z f1=sin(q.x+t*.7)+sin(q.y*1.31-t*.5)+sin(q.z*1.13+t*.9),f2=sin(q.y*1.21+t*.6+1.7)+sin(q.z*1.43-t*.8+3.1)+sin(q.x*.87+t*.4+5.),g=1./((f1*f1+f2*f2)*sh+.06);'
+  + 'g*=1.+(1.8+.6*O)*S(.55,.95,rr);V w=min((X(ci,ca,S(.1,.75,rr))+V(.009)*g)*g+ci*(cg/(rl*rl*8.+.05))+V(.02),V(40.))*sl;ac+=T*w;T*=exp(-dot(w,V(.299,.587,.114))*.012);if(T<.004)break;}'
+  + 'col=t3(ac/max(ek,.01));Z lm=dot(col,V(.299,.587,.114));col=X(V(lm),col,1.25)+ca*.34*pow(1.-bg,2.4)+V(.025,.03,.07)*(1.-clamp(lm*2.,0.,1.))*.82;oa=sAl;}'
+  + 'else if(M==2){Z wv=.5+.5*cos(F*1.1);gD=15.*(1.+.28*O);gC=6.*(1.+.65*O)*(1.+.22*wv);gF=1.7/(1.+.22*O*wv);'
+  + 'V ro=V(0.,0.,7.),rd=normalize(V(sp0*.90,-2.25));Z tl=.86+.36*O+G.y*K*.22,ct=cos(tl),st=sin(tl),cs=cos(F*.22),sn=sin(F*.22),z=4.27,dt=5.46/28.;z+=dt*h2(gl_FragCoord.xy*.37);'
+  + 'V ac=V(0.),T=V(1.),ab=V(.7,1.,1.5)*3.2,cc=X(C,V(1.,.96,.85),.55),ci=X(B,C,.25),co=X(A,B,.35);'
+  + 'for(int i=0;i<28;i++){V q=ro+rd*z;Z ev=1.-S(2.39,2.6,length(q));if(ev>.001){V g=V(q.x,q.y*ct-q.z*st,q.y*st+q.z*ct);g=V(g.x*cs-g.z*sn,g.y,g.x*sn+g.z*cs);Z arm=0.,rh=0.,d=gal(g/2.6,F*.36,arm,rh)*ev;ac+=T*d*X(X(ci,co,S(.12,.6,rh)),cc,exp(-rh*rh*24.))*(.6+.6*arm)*dt;T*=exp(-d*ab*dt);}z+=dt;if(T.g<.004)break;}'
+  + 'V N=V(0.,ct,st);Z dn=dot(N,rd);if(abs(dn)>1e-4){Z th=-dot(N,ro)/dn;V q=ro+rd*th;if(th>0.&&dot(q,q)<6.08){V g=V(q.x,q.y*ct-q.z*st,q.y*st+q.z*ct)/2.6;vec2 gp=vec2(g.x*cs-g.z*sn,g.x*sn+g.z*cs);Z rh=length(gp),ph=rh>1e-4?atan(gp.y,gp.x):0.,aw=.5+.5*cos(ph*2.-3.4*log(max(rh,.02)));ac+=V(1.,.97,.9)*stf(gp*34.,.55*(.3+.7*aw),F*1.2)*1.5*exp(-rh*1.5)*(.25+.75*T.g);}}'
+  + 'col=pow(clamp(t3(ac/.95),0.,1.),V(1.1));Z lm=dot(col,V(.299,.587,.114));col=X(V(lm),col,1.35)+V(.02,.025,.065)*.9+X(B,C,.5)*.42*pow(1.-bg,2.3);oa=sAl;}'
+  + 'else if(M==3){vec2 q=sp0/(1.+.02*O)+G*K*.05;Z fl=F*.85,spr=.28+.15*O+.04*sin(fl*.3),ms=.155+.05*O,fd=0.;V ac=V(0.),nm=normalize(V(sp0,bg));'
+  + 'for(int i=0;i<3;i++){Z fi=Z(i),ob=spr+.05*sin(fl*.37+fi*1.7);vec2 c=vec2(cos(fl*.52+fi*2.094),sin(fl*.44+fi*2.094))*ob;Z w=ms/(dot(q-c,q-c)+.034);fd+=w;ac+=w*(fi<.5?A:(fi<1.5?B:C));}'
+  + 'col=X(V(.03,.04,.075),ac/max(fd,1e-4),S(.80,2.10,fd)*.96)+X(B,V(.52,.84,1.),.45)*S(.70,.98,sr)*S(1.,.86,sr)*.68+V(1.)*pow(1.-bg,7.)*.18+V(1.)*pow(max(dot(nm,normalize(V(-.4,.6,.69))),0.),44.)*.52;oa=sAl;}'
+  + 'else if(M==4){V nm=V(sp0,bg);Z cr=cos(F*.16+G.x*K*.3),s2=sin(F*.16+G.x*K*.3),t=F*.72;V sp=V(nm.x*cr-nm.z*s2,nm.y,nm.x*s2+nm.z*cr);cW=.82+.32*O;'
+  + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=X(A,B,.35)*.30+V(.02,.02,.04),sn=X(B,C,.65);'
+  + 'col=t3(pow(max(dp*(.35+.6*lm)+(sn*cL+(c-cL)*(.65+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.1)));oa=sAl;}'
+  + 'else{Z at=F*.72,ct=cos(at*.5+G.x*K*.3),st=sin(at*.5+G.x*K*.3),tl=sin(at*.21+1.7)*.35,cx=cos(tl),sx=sin(tl),ft=F*.32,ps=.55*(.85+.42*O),rp=.5*(.7+.8*O),rdc=1.2*(1.25-.48*O);'
+  + 'V sp=V(sp0,bg)*ps,pos=V(sp.x*ct-sp.z*st,sp.y,sp.x*st+sp.z*ct);pos=V(pos.x,pos.y*cx-pos.z*sx,pos.y*sx+pos.z*cx);'
+  + 'pos+=(V(fb2(pos.yz*.35+vec2(ft*.7,-ft*.4)),fb2(pos.zx*.35+vec2(-ft*.55,ft*.62)+3.7),fb2(pos.xy*.35+vec2(ft*.5,ft*.85)+7.1))-.5)*(.55*(.7+.6*O));'
+  + 'Z rl=length(pos)+.001,th=acos(clamp(pos.y/rl,-1.,1.)),ph=atan(pos.z,pos.x),rh=max(2.*rl/2.5,1e-4),psi=pow(rh,rp)*exp(-rh/rdc)*pow(max(sin(th),0.),3.)*cos(ph+at*.2);'
+  + 'Z pr=clamp(pow(max(psi*psi*(.85+.15*sin(ph*4.+th*2.5-at*2.))*(.65+.7*fb2(pos.xy*1.6+vec2(ft*.4,-ft*.3))),0.),.4*(1.3-.52*O))*3.2*(.75+.65*O),0.,1.);'
+  + 'Z fr=pow(1.-bg,1.5),co=ph*2.+th*1.5+at*.3+pr*3.,cs=.22*(.65+.95*O);V rb=V(sin(co)*.5+.5,sin(co+cs)*.5+.5,sin(co+cs*2.)*.5+.5);rb=normalize(rb+.01)*length(rb);'
+  + 'Z bf=co*3.+fr*2.4;V cb=V(sin(bf)*.5+.5,sin(bf+2.094)*.5+.5,sin(bf+4.189)*.5+.5),gc=X(pow(X(rb,cb,.14),V(.8)),X(A,B,.5),.18+.22*O);'
+  + 'V mc=X(V(.04,.06,.12),X(V(.9,.92,.95),gc,.72),S(0.,1.,pr*.7+fr*.3));col=X(mc,gc,clamp(pow((.28+fr*.6+pr*.8)*(.95+.5*O),.7),0.,1.))+X(V(1.),gc,.55)*pow(max(dot(V(sp0,bg),normalize(V(1.,1.,2.))),0.),32.)*.48+A*fr*.22;oa=sAl;}}'
   + 'Z rd=abs(r-.935),trk=1.-S(.026,.05,rd),cw=fract(atan(p.x,p.y)/6.2831853),av=S(.02,.1,O),sw=clamp(O,0.,1.);'
   + 'Z am=sw>.97?1.:S(0.,.022,cw)*(1.-S(sw-.022,sw+.01,cw)),td=abs(cw-sw),tip=exp(-min(td,1.-td)*26.)*exp(-rd*rd*520.)*S(.99,.9,sw);'
   + 'V rc=X(A,B,cw),rRGB=X(X(V(.4,.48,.6),rc,.4),X(X(rc,V(1.),.16),V(1.),tip*.78),clamp(am+tip,0.,1.));'
-  + 'Z rA=clamp(max(trk*(am*.98+.26),tip*.95)*av,0.,1.);gl_FragColor=vec4(clamp(col*sAl+rRGB*rA*(1.-sAl),0.,1.),max(sAl,rA));}';
+  + 'Z rA=clamp(max(trk*(am*.98+.26),tip*.95)*av,0.,1.);gl_FragColor=vec4(clamp(col*oa+rRGB*rA*(1.-oa),0.,1.),max(oa,rA));}';
 
 export interface OrbCanvasController {
   update: (state: BallVisualState, skin: OrbSkinId, customSkinActive: boolean) => void;
@@ -126,7 +171,7 @@ export function createOrbCanvasController(
 
   let state: BallVisualState = 'off', skin: OrbSkinId = 'glass', custom = false, hover = false, dragging = false;
   let px = 0, py = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
-  let raf: number | null = null, last = 0, lastCss = 0, flow = 0, cOut = 0, cSpd = 0.6, cAura = 0.3;
+  let raf: number | null = null, last = 0, lastCss = 0, flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_OFF[0]], [...P_OFF[1]], [...P_OFF[2]]];
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
@@ -152,7 +197,7 @@ export function createOrbCanvasController(
       const { gl, u } = g;
       gl.viewport(0, 0, sz, sz); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform1f(u.F, flow); gl.uniform1f(u.O, cOut); gl.uniform1f(u.K, ptr);
-      gl.uniform1i(u.M, skin === 'light' ? 1 : skin === 'bridge' ? 2 : 0);
+      gl.uniform1i(u.M, SKIN_INDEX[skin] ?? 3);
       [...'ABC'].forEach((k, i) => gl.uniform3f(u[k], cur[i][0] / 255, cur[i][1] / 255, cur[i][2] / 255));
       gl.uniform2f(u.G, px, -py); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     } else if (c2) { c2.fillStyle = rgbHex(cur[0]); c2.fillRect(0, 0, sz, sz); }

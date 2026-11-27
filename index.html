@@ -36,9 +36,12 @@
 <button id="btn-copy-mcp" class="pill-btn pill-accent" title="复制 MCP 地址">复制</button>
 <button id="btn-copy-menu" class="pill-btn pill-split-caret" aria-expanded="false" title="更多格式">▾</button>
 <div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
-<button class="copy-preset-btn" data-copy-mode="json">复制 JSON 配置</button>
-<button class="copy-preset-btn" data-copy-mode="endpoint">仅接口地址 (/mcp)</button>
-<button class="copy-preset-btn" data-copy-mode="token">仅访问令牌 (Token)</button>
+<button class="copy-preset-btn" data-copy-mode="json"><span>Cursor / 通用 JSON</span><small>URL</small></button>
+<button class="copy-preset-btn" data-copy-mode="cherry"><span>Cherry / VS Code</span><small>HTTP</small></button>
+<button class="copy-preset-btn" data-copy-mode="header"><span>Bearer 鉴权头 JSON</span><small>Header</small></button>
+<button class="copy-preset-btn" data-copy-mode="endpoint"><span>仅接口地址 (/mcp)</span><small>网页AI</small></button>
+<button class="copy-preset-btn" data-copy-mode="token"><span>仅访问令牌 (Token)</span></button>
+<button id="btn-quick-oauth" class="copy-oauth-btn" type="button"><span>OAuth 5m 配对码</span><small>PIN</small></button>
 </div>
 </div>
 <button id="btn-tunnel-toggle" class="pill-btn">启动</button>
@@ -47,9 +50,8 @@
 </div>
 <div class="ws-bar">
 <div class="ws-head">
-<span id="ws-name" class="ws-name">未选择工作区</span>
+<button id="ws-select-trigger" class="ws-name-btn" type="button" title="点击切换最近工作区"><span id="ws-name" class="ws-name">未选择工作区</span><span class="ws-caret">▾</span></button>
 <div class="ws-actions">
-<button id="ws-select-trigger" class="mini-pill" title="最近工作区">▾</button>
 <button id="btn-pick-ws" class="mini-pill">选目录</button>
 <button id="btn-open-ws" class="mini-pill" title="打开目录">打开</button>
 <button id="btn-ws-trust" class="mini-pill tr-pill" aria-pressed="false" title="本目录免审开关">护航</button>
@@ -62,6 +64,10 @@
 <div class="module-block">
 <div class="module-head"><span class="micro-label">TOP TOOLS</span><span id="tools-meta" class="module-meta">0 calls</span></div>
 <div id="top-tools-list" class="tools-list"></div>
+</div>
+<div class="module-block module-recent">
+<div class="module-head"><span class="micro-label">RECENT ACTIVITY</span><button id="btn-goto-activity" class="mini-link" type="button">全部 ›</button></div>
+<ul id="recent-mini-list" class="recent-mini-list"></ul>
 </div>
 <div class="module-block module-trend">
 <div class="module-head"><span class="micro-label">TREND</span><span id="trend-peak" class="module-meta">Peak 0</span></div>
@@ -77,7 +83,7 @@
 </section>
 <section class="view-panel" data-view-panel="activity" hidden>
 <div class="glass-card">
-<div class="toolbar"><span class="muted small">改错文件可随时一键撤回</span><div class="row-actions"><button id="btn-undo-5m" class="mini-pill">撤回 5m</button><button id="btn-undo-15m" class="mini-pill">15m</button></div></div>
+<div class="toolbar"><span id="undo-hint" class="muted small">改错文件可随时一键撤回</span><div class="row-actions"><button id="btn-undo-5m" class="mini-pill">撤回 5m</button><button id="btn-undo-15m" class="mini-pill">15m</button></div></div>
 <ul id="activity-list" class="activity-list"></ul>
 </div>
 <details id="log-details" class="glass-card">

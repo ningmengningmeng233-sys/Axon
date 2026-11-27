@@ -5,7 +5,9 @@ import {
   buildTrendPaths,
   buildUniversalCopyPayload,
   completeWorkspaceSwitch,
+  countUndoableCheckpoints,
   createWorkspaceRulesLoader,
+  formatActivityTime,
   formatCompactTokens,
   isLocalFallbackState,
   PANEL_VIEWS,
@@ -54,6 +56,27 @@ test('buildUniversalCopyPayload splits endpoint/token and builds universal JSON 
   assert.equal(buildUniversalCopyPayload('endpoint', url).text, 'https://demo.example.com/mcp');
   assert.equal(buildUniversalCopyPayload('token', url).text, 'tok_secret_123');
   assert.equal(buildUniversalCopyPayload('url', url).text, url);
+
+  const cherry = JSON.parse(buildUniversalCopyPayload('cherry', url).text);
+  assert.deepEqual(cherry, { mcpServers: { lingoball: { type: 'streamableHttp', url } } });
+  const header = JSON.parse(buildUniversalCopyPayload('header', url).text);
+  assert.deepEqual(header, { mcpServers: { lingoball: { url: 'https://demo.example.com/mcp', headers: { Authorization: 'Bearer tok_secret_123' } } } });
+
+  const now = 1_700_000_000_000;
+  assert.deepEqual(
+    countUndoableCheckpoints(
+      [
+        { ts_unix_ms: now - 60_000, checkpoint_id: 'cp1' },
+        { ts_unix_ms: now - 120_000, checkpoint_id: null },
+        { ts_unix_ms: now - 600_000, checkpoint_id: 'cp2' },
+        { ts_unix_ms: now - 1_200_000, checkpoint_id: 'cp3' },
+      ],
+      now,
+    ),
+    { m5: 1, m15: 2 },
+  );
+  assert.match(formatActivityTime(now), /^\d{2}:\d{2}:\d{2}$/);
+  assert.match(formatActivityTime(now, true), /^\d{2}:\d{2}$/);
 });
 
 test('buildTrendPaths handles empty, single, and multi-point series cleanly', () => {
