@@ -1,0 +1,2537 @@
+pub mod config;
+pub mod fs_ops;
+pub mod log_vault;
+pub mod mcp;
+pub mod platform;
+pub mod security;
+pub mod token_stats;
+pub mod tunnel;
+
+use crate::config::{
+    compute_workspace_id, default_secrets_store, generate_mcp_token_192bit,
+    load_or_rotate_secrets, AppConfig, AppDataPaths, LegacyImportPreview, ProxyMode,
+    SecretsBundle, SecretsStore, StealthConfig, TunnelKind, WorkspaceBookmark,
+    WorkspaceSafetyPolicy,
+};
+use crate::fs_ops::jobs::JobManager;
+use crate::log_vault::{ActivityEvent, LogVault};
+use crate::mcp::{
+    auth::AuthContext,
+    server::{start_mcp_http_server, McpServerHandle},
+    tools::{LingoMcpService, McpToolsPolicy},
+};
+pub use crate::mcp::tools::BallProgressPayload;
+use crate::platform::{default_driver, PlatformDriver};
+use crate::security::{
+    approval::{ApprovalGate, ApprovalKind, ApprovalRequest},
+    checkpoint::CheckpointStore,
+    cmd_guard::RiskLevel,
+    path_guard::PathGuard,
+};
+use crate::token_stats::{TokenStatsEngine, TokenStatsSnapshot};
+use crate::tunnel::{
+    cloudflare::CloudflareProvider,
+    custom::{CustomProvider, CustomTunnelOptions, LocalNoneProvider},
+    net_diag::{run_net_diag as exec_net_diag, NetDiagReport},
+    ngrok_native::{NgrokConfigOptions, NgrokNativeProvider},
+    tailscale::TailscaleFunnelProvider,
+    TunnelManager, TunnelProvider, TunnelState,
+};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
+};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub const EVENT_BALL_STATE: &str = "ball://state";
+pub const EVENT_ACTIVITY: &str = "activity://event";
+pub const EVENT_APPROVAL_REQUEST: &str = "approval://request";
+pub const EVENT_TUNNEL_STATE: &str = "tunnel://state";
+pub const EVENT_TOKEN_STATS: &str = "token://stats";
+pub const EVENT_BALL_PROGRESS: &str = "ball://progress";
+pub const EVENT_BALL_DROP_HOVER: &str = "ball://drop-hover";
+pub const EVENT_BALL_CUSTOM_SKIN: &str = "ball://custom-skin";
+pub const EVENT_BALL_DRAG_ENDED: &str = "ball://drag-ended";
+pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
+
+const SKIN_GLASS_PNG: &[u8] = include_bytes!("../assets/skin-glass.png");
+const SKIN_LIGHT_PNG: &[u8] = include_bytes!("../assets/skin-light.png");
+const SKIN_BRIDGE_SVG: &[u8] = include_bytes!("../assets/skin-bridge.svg");
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+pub enum AppError {
+    #[error("config error: {0}")]
+    Config(String),
+    #[error("security error: {0}")]
+    Security(String),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("mcp error: {0}")]
+    Mcp(String),
+    #[error("tunnel error: {0}")]
+    Tunnel(String),
+    #[error("platform error: {0}")]
+    Platform(String),
+    #[error("state error: {0}")]
+    State(String),
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for AppError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Config(err.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchWorkspaceOutcome {
+    pub switched: bool,
+    pub requires_job_confirm: bool,
+    pub active_job_count: usize,
+    pub workspace_id: String,
+    pub previous_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthClientSummary {
+    pub client_id: String,
+    pub name: String,
+    pub read_only: bool,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRulesPayload {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub root_path: String,
+    pub ignore_text: String,
+    pub rules_text: String,
+    pub ignore_exists: bool,
+    pub rules_exists: bool,
+    pub active_rules_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStateSnapshot {
+    pub config: AppConfig,
+    pub theme: String,
+    pub auto_approve_readonly_cmds: bool,
+    pub auto_approve_normal_writes: bool,
+    pub active_workspace_id: String,
+    pub active_workspace_readonly: bool,
+    pub workspace_trusted: bool,
+    pub mcp_local_url: String,
+    pub mcp_endpoint_url: String,
+    pub mcp_token_masked: String,
+    pub tunnel_state: TunnelState,
+    pub active_tunnel_kind: Option<TunnelKind>,
+    pub kill_switched: bool,
+    pub active_jobs_count: usize,
+    pub pending_approvals_count: usize,
+    pub oauth_window_open: bool,
+    pub oauth_clients: Vec<OAuthClientSummary>,
+    pub recent_activities: Vec<ActivityEvent>,
+    pub is_portable: bool,
+    pub needs_reauth_notice: bool,
+    pub has_ngrok_token: bool,
+    pub has_cf_token: bool,
+    pub has_custom_token: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallStatePayload {
+    pub tunnel_kind: TunnelKind,
+    pub tunnel_phase: String,
+    pub has_working_job: bool,
+    pub has_pending_approval: bool,
+    pub kill_switched: bool,
+    pub label: String,
+    pub skin: String,
+    pub edge_peek: bool,
+    pub latency_ms: Option<u64>,
+    pub rate_tok_per_min: u64,
+    pub workspace_trusted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequestEventPayload {
+    pub id: String,
+    pub workspace_id: String,
+    pub kind: ApprovalKind,
+    pub risk_level: RiskLevel,
+    pub title: String,
+    pub detail: String,
+    pub diff_preview: Option<String>,
+    pub allow_session_grant: bool,
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub editable_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveSettingsPayload {
+    pub tunnel_kind: Option<TunnelKind>,
+    pub proxy_mode: Option<ProxyMode>,
+    pub port: Option<u16>,
+    pub auto_approve_readonly_cmds: Option<bool>,
+    pub auto_approve_normal_writes: Option<bool>,
+    pub skin: Option<String>,
+    pub theme: Option<String>,
+    pub ngrok_domain: Option<String>,
+    pub custom_tunnel_url: Option<String>,
+    pub custom_tunnel_kind: Option<String>,
+    pub custom_tunnel_bin: Option<PathBuf>,
+    pub custom_tunnel_server: Option<String>,
+    pub custom_tunnel_config: Option<PathBuf>,
+    pub cf_named_tunnel: Option<bool>,
+    pub auto_connect: Option<bool>,
+    pub show_ball: Option<bool>,
+    pub ngrok_authtoken: Option<String>,
+    pub cloudflare_token: Option<String>,
+    pub custom_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyImportApplyOutcome {
+    pub preview: LegacyImportPreview,
+    pub workspace_applied: bool,
+    pub tunnel_applied: bool,
+    pub secrets_imported: bool,
+    pub snapshot: AppStateSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthPairingStartResponse {
+    pub pin: String,
+    pub expires_in_secs: u64,
+}
+
+pub struct AppRuntimeState {
+    paths: Option<AppDataPaths>,
+    config: RwLock<AppConfig>,
+    secrets_store: Option<Arc<dyn SecretsStore>>,
+    secrets: Arc<Mutex<SecretsBundle>>,
+    needs_reauth_notice: bool,
+    mcp_token_cached: String,
+    active_workspace_id: RwLock<String>,
+    active_workspace_readonly: RwLock<bool>,
+    path_guard: RwLock<Arc<PathGuard>>,
+    approval_gate: ApprovalGate,
+    checkpoints: CheckpointStore,
+    jobs: JobManager,
+    log_vault: LogVault,
+    auth: Arc<AuthContext>,
+    mcp_service: Arc<LingoMcpService>,
+    mcp_port: RwLock<u16>,
+    mcp_server: AsyncMutex<Option<McpServerHandle>>,
+    tunnel_manager: TunnelManager,
+    token_stats: Arc<TokenStatsEngine>,
+    driver: Arc<dyn PlatformDriver>,
+}
+
+impl AppRuntimeState {
+    pub fn new_for_test(initial_root: &Path) -> Self {
+        let driver = default_driver();
+        let guard = Arc::new(PathGuard::new(initial_root).expect("PathGuard::new"));
+        let ws_id = compute_workspace_id(guard.canonical_root());
+        let token = generate_mcp_token_192bit();
+        let secrets = Arc::new(Mutex::new(SecretsBundle {
+            mcp_token: token.clone(),
+            ..Default::default()
+        }));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lingoball_v2_runtime_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let log_vault = LogVault::new(&tmp_dir.join("logs"), 200).expect("LogVault");
+        let checkpoints =
+            CheckpointStore::new(&tmp_dir.join("checkpoints"), 20 * 1024 * 1024).expect("Checkpoint");
+        let gate = ApprovalGate::new(120);
+        let jobs = JobManager::new(Arc::clone(&driver));
+        let auth = Arc::new(AuthContext::new(token.clone(), Vec::new(), None, None));
+
+        let token_stats = Arc::new(TokenStatsEngine::new_in_memory());
+        let gate_sink = gate.clone();
+        let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(move |req| {
+            gate_sink.resolve(&req.id, false, false);
+        });
+        let mcp_service = Arc::new(
+            LingoMcpService::new_with_token_stats(
+                guard.canonical_root(),
+                false,
+                McpToolsPolicy::default(),
+                gate.clone(),
+                sink,
+                checkpoints.clone(),
+                jobs.clone(),
+                log_vault.clone(),
+                Arc::clone(&token_stats),
+            )
+            .expect("LingoMcpService"),
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
+        cfg.set_workspace_policy(&ws_id, WorkspaceSafetyPolicy::default());
+        cfg.record_workspace(WorkspaceBookmark {
+            workspace_id: ws_id.clone(),
+            path: guard.canonical_root().to_path_buf(),
+            read_only: false,
+            last_used_unix: now_unix_secs(),
+        });
+
+        Self {
+            paths: None,
+            config: RwLock::new(cfg),
+            secrets_store: None,
+            secrets,
+            needs_reauth_notice: false,
+            mcp_token_cached: token,
+            active_workspace_id: RwLock::new(ws_id),
+            active_workspace_readonly: RwLock::new(false),
+            path_guard: RwLock::new(guard),
+            approval_gate: gate,
+            checkpoints,
+            jobs,
+            log_vault,
+            auth,
+            mcp_service,
+            mcp_port: RwLock::new(3927),
+            mcp_server: AsyncMutex::new(None),
+            tunnel_manager: TunnelManager::new(),
+            token_stats,
+            driver,
+        }
+    }
+
+    pub fn init_for_app(paths: AppDataPaths) -> Result<Self, AppError> {
+        paths.ensure_dirs()?;
+        let mut cfg = AppConfig::load_or_default(&paths.config_file)?;
+        let token_stats = Arc::new(TokenStatsEngine::load_or_init(Some(
+            paths.token_stats_file.clone(),
+        )));
+        let secrets_store = default_secrets_store(&paths);
+        let (bundle, needs_reauth) = load_or_rotate_secrets(secrets_store.as_ref())?;
+        let token = bundle.mcp_token.clone();
+        let oauth_clients = bundle.oauth_clients.clone();
+        let secrets = Arc::new(Mutex::new(bundle));
+
+        let driver = default_driver();
+        let log_vault = LogVault::new(&paths.logs_dir, 500)?;
+        let checkpoints = CheckpointStore::new(&paths.checkpoints_dir, 100 * 1024 * 1024)?;
+        let gate = ApprovalGate::new(120);
+        let jobs = JobManager::new(Arc::clone(&driver));
+
+        let initial_ws = cfg
+            .active_workspace
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| paths.root.clone())
+            });
+        let guard = Arc::new(
+            PathGuard::new(&initial_ws).map_err(|e| AppError::Security(e.to_string()))?,
+        );
+        let ws_id = compute_workspace_id(guard.canonical_root());
+        let ws_policy = cfg.policy_for_workspace(&ws_id);
+        let read_only = ws_policy.read_only;
+        if ws_policy.trusted_auto_approve {
+            gate.trust_workspace(&ws_id);
+        }
+
+        cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
+        cfg.set_workspace_policy(&ws_id, ws_policy);
+        cfg.record_workspace(WorkspaceBookmark {
+            workspace_id: ws_id.clone(),
+            path: guard.canonical_root().to_path_buf(),
+            read_only,
+            last_used_unix: now_unix_secs(),
+        });
+        let _ = cfg.save(&paths.config_file);
+
+        let auth = Arc::new(AuthContext::new(
+            token.clone(),
+            oauth_clients,
+            Some(Arc::clone(&secrets_store)),
+            Some(Arc::clone(&secrets)),
+        ));
+        let policy = McpToolsPolicy {
+            auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
+            auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
+        };
+        let gate_sink = gate.clone();
+        let default_sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(move |req| {
+            let _ = req;
+            let _ = &gate_sink;
+        });
+        let mcp_service = Arc::new(LingoMcpService::new_with_token_stats(
+            guard.canonical_root(),
+            read_only,
+            policy,
+            gate.clone(),
+            default_sink,
+            checkpoints.clone(),
+            jobs.clone(),
+            log_vault.clone(),
+            Arc::clone(&token_stats),
+        )?);
+
+        Ok(Self {
+            paths: Some(paths),
+            config: RwLock::new(cfg.clone()),
+            secrets_store: Some(secrets_store),
+            secrets,
+            needs_reauth_notice: needs_reauth,
+            mcp_token_cached: token,
+            active_workspace_id: RwLock::new(ws_id),
+            active_workspace_readonly: RwLock::new(read_only),
+            path_guard: RwLock::new(guard),
+            approval_gate: gate,
+            checkpoints,
+            jobs,
+            log_vault,
+            auth,
+            mcp_service,
+            mcp_port: RwLock::new(cfg.port),
+            mcp_server: AsyncMutex::new(None),
+            tunnel_manager: TunnelManager::new(),
+            token_stats,
+            driver,
+        })
+    }
+
+    pub fn mcp_token(&self) -> &str {
+        &self.mcp_token_cached
+    }
+
+    pub fn tunnel_kind(&self) -> TunnelKind {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .tunnel_kind
+    }
+
+    pub fn active_workspace_id(&self) -> String {
+        self.active_workspace_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn approval_gate(&self) -> &ApprovalGate {
+        &self.approval_gate
+    }
+
+    pub fn job_manager(&self) -> &JobManager {
+        &self.jobs
+    }
+
+    pub fn path_guard(&self) -> Arc<PathGuard> {
+        Arc::clone(&self.path_guard.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub fn auth(&self) -> &Arc<AuthContext> {
+        &self.auth
+    }
+
+    pub fn mcp_service(&self) -> &Arc<LingoMcpService> {
+        &self.mcp_service
+    }
+
+    pub fn tunnel_manager(&self) -> &TunnelManager {
+        &self.tunnel_manager
+    }
+
+    pub fn token_stats(&self) -> &Arc<TokenStatsEngine> {
+        &self.token_stats
+    }
+
+    pub fn get_workspace_rules(&self) -> Result<WorkspaceRulesPayload, AppError> {
+        let ws_id = self.active_workspace_id();
+        let guard = self.path_guard();
+        let root = guard.canonical_root().to_path_buf();
+        let workspace_name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| root.display().to_string());
+        let lingo_dir = root.join(".lingo");
+        let ignore_path = lingo_dir.join("ignore");
+        let rules_path = lingo_dir.join("rules.md");
+        let ignore_exists = ignore_path.is_file();
+        let rules_exists = rules_path.is_file();
+        let ignore_text = if ignore_exists {
+            std::fs::read_to_string(&ignore_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let rules_text = if rules_exists {
+            std::fs::read_to_string(&rules_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let active_rules_source = [
+            (".lingo/rules.md", rules_path),
+            ("AGENTS.md", root.join("AGENTS.md")),
+            ("CLAUDE.md", root.join("CLAUDE.md")),
+        ]
+        .into_iter()
+        .find(|(_, p)| p.is_file())
+        .map(|(label, _)| label.to_string());
+
+        Ok(WorkspaceRulesPayload {
+            workspace_id: ws_id,
+            workspace_name,
+            root_path: root.display().to_string(),
+            ignore_text,
+            rules_text,
+            ignore_exists,
+            rules_exists,
+            active_rules_source,
+        })
+    }
+
+    pub fn save_workspace_rules(
+        &self,
+        ignore_text: &str,
+        rules_text: &str,
+    ) -> Result<WorkspaceRulesPayload, AppError> {
+        let guard = self.path_guard();
+        let root = guard.canonical_root().to_path_buf();
+        let lingo_dir = root.join(".lingo");
+        std::fs::create_dir_all(&lingo_dir)?;
+        crate::config::atomic_write_bytes(&lingo_dir.join("ignore"), ignore_text.as_bytes())?;
+        let new_guard = Arc::new(PathGuard::new(&root)?);
+        *self.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_guard);
+        self.mcp_service.hot_swap_path_guard(new_guard);
+
+        crate::config::atomic_write_bytes(&lingo_dir.join("rules.md"), rules_text.as_bytes())?;
+        self.log_vault
+            .emit_log("INFO", "rules", "Updated .lingo/ignore and .lingo/rules.md");
+        self.get_workspace_rules()
+    }
+
+    pub fn snapshot(&self) -> AppStateSnapshot {
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let ws_id = self.active_workspace_id();
+        let ro = *self
+            .active_workspace_readonly
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let theme = cfg.normalized_theme();
+        let ws_policy = cfg.policy_for_workspace(&ws_id);
+        let port = *self.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let tunnel_state = self.tunnel_manager.state();
+        let token = self.auth.mcp_token();
+        let mcp_local_url = format!("http://127.0.0.1:{}/mcp/{}", port, token);
+        let mcp_endpoint_url = tunnel_state
+            .public_url()
+            .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), token))
+            .unwrap_or_else(|| mcp_local_url.clone());
+
+        let masked = if token.len() > 8 {
+            format!("{}...{}", &token[..4], &token[token.len() - 4..])
+        } else {
+            "[REDACTED]".to_string()
+        };
+
+        let oauth_clients = self
+            .auth
+            .oauth()
+            .list_clients()
+            .into_iter()
+            .map(|c| OAuthClientSummary {
+                client_id: c.client_id,
+                name: c.name,
+                read_only: c.read_only,
+                expires_at_unix: c.expires_at_unix,
+            })
+            .collect();
+
+        let sec = self.secrets.lock().unwrap_or_else(|p| p.into_inner());
+        AppStateSnapshot {
+            config: cfg,
+            theme,
+            auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
+            auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
+            active_workspace_id: ws_id.clone(),
+            active_workspace_readonly: ro,
+            workspace_trusted: self.approval_gate.is_workspace_trusted(&ws_id),
+            mcp_local_url,
+            mcp_endpoint_url,
+            mcp_token_masked: masked,
+            tunnel_state,
+            active_tunnel_kind: self.tunnel_manager.active_kind(),
+            kill_switched: self.approval_gate.is_kill_switched(),
+            active_jobs_count: self.jobs.active_job_count(&ws_id),
+            pending_approvals_count: self.approval_gate.pending_count(),
+            oauth_window_open: self.auth.oauth().is_window_open(),
+            oauth_clients,
+            recent_activities: self
+                .log_vault
+                .list_activities(&ws_id)
+                .into_iter()
+                .rev()
+                .take(50)
+                .collect(),
+            is_portable: self.paths.as_ref().is_some_and(|p| p.is_portable),
+            needs_reauth_notice: self.needs_reauth_notice,
+            has_ngrok_token: sec
+                .ngrok_authtoken
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_cf_token: sec
+                .cloudflare_token
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_custom_token: sec
+                .custom_token
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        }
+    }
+
+    pub fn ball_payload(&self, label: String) -> BallStatePayload {
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let ws_id = self.active_workspace_id();
+        let st = self.tunnel_manager.state();
+        let latency_ms = match &st {
+            TunnelState::Online { latency_ms, .. } => Some(*latency_ms),
+            _ => None,
+        };
+        let rate_tok_per_min = self
+            .token_stats
+            .snapshot()
+            .rate_tok_per_min
+            .round()
+            .max(0.0) as u64;
+        BallStatePayload {
+            tunnel_kind: cfg.tunnel_kind,
+            tunnel_phase: st.phase_name().to_string(),
+            has_working_job: self.jobs.active_job_count(&ws_id) > 0,
+            has_pending_approval: self.approval_gate.pending_count() > 0,
+            kill_switched: self.approval_gate.is_kill_switched(),
+            label,
+            skin: cfg.skin,
+            edge_peek: cfg.stealth.edge_peek,
+            latency_ms,
+            rate_tok_per_min,
+            workspace_trusted: self.approval_gate.is_workspace_trusted(&ws_id),
+        }
+    }
+
+    fn persist_config(&self) {
+        if let Some(ref paths) = self.paths {
+            let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let _ = cfg.save(&paths.config_file);
+        }
+    }
+
+    fn persist_secrets(&self) -> Result<(), AppError> {
+        if let Some(ref store) = self.secrets_store {
+            let bundle = self
+                .secrets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            store.save(&bundle)?;
+        }
+        Ok(())
+    }
+
+    pub async fn start_local_mcp_server(&self) -> Result<u16, AppError> {
+        let preferred = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .port;
+        let handle = start_mcp_http_server(
+            preferred,
+            Arc::clone(&self.mcp_service),
+            Arc::clone(&self.auth),
+            15,
+        )
+        .await?;
+        let bound_port = handle.bound_addr.port();
+        *self.mcp_port.write().unwrap_or_else(|p| p.into_inner()) = bound_port;
+        *self.mcp_server.lock().await = Some(handle);
+        self.log_vault.emit_log(
+            "INFO",
+            "mcp_server",
+            &format!("MCP Streamable HTTP server bound on 127.0.0.1:{}", bound_port),
+        );
+        Ok(bound_port)
+    }
+
+    fn build_tunnel_provider(&self, kind: TunnelKind) -> Box<dyn TunnelProvider> {
+        let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let sec = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let bin_dir = self
+            .paths
+            .as_ref()
+            .map(|p| p.bin_dir.clone())
+            .unwrap_or_else(|| std::env::temp_dir().join("lingoball-v2-bin"));
+
+        match kind {
+            TunnelKind::Ngrok => Box::new(NgrokNativeProvider::new(
+                sec.ngrok_authtoken.unwrap_or_default(),
+                cfg.ngrok_domain,
+                cfg.proxy_mode,
+                NgrokConfigOptions::default(),
+            )),
+            TunnelKind::Cloudflare => Box::new(CloudflareProvider::new(
+                bin_dir,
+                if cfg.cf_named_tunnel {
+                    sec.cloudflare_token
+                } else {
+                    None
+                },
+                cfg.custom_tunnel_url,
+                cfg.proxy_mode,
+                Arc::clone(&self.driver),
+            )),
+            TunnelKind::Tailscale => Box::new(TailscaleFunnelProvider::new()),
+            TunnelKind::Custom => {
+                let inferred_kind = cfg
+                    .custom_tunnel_kind
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if cfg.custom_tunnel_config.is_some() {
+                            "frpc".into()
+                        } else {
+                            "url".into()
+                        }
+                    });
+                Box::new(CustomProvider::new(
+                    CustomTunnelOptions {
+                        kind: inferred_kind,
+                        public_url: cfg.custom_tunnel_url,
+                        bin_path: cfg.custom_tunnel_bin,
+                        server_addr: cfg.custom_tunnel_server,
+                        config_path: cfg.custom_tunnel_config,
+                        token: sec.custom_token,
+                        bin_dir,
+                    },
+                    Arc::clone(&self.driver),
+                ))
+            }
+            TunnelKind::None => Box::new(LocalNoneProvider),
+        }
+    }
+}
+
+pub async fn switch_workspace(
+    state: &AppRuntimeState,
+    new_root: &Path,
+    terminate_old_jobs: bool,
+) -> Result<SwitchWorkspaceOutcome, AppError> {
+    let new_guard =
+        Arc::new(PathGuard::new(new_root).map_err(|e| AppError::Security(e.to_string()))?);
+    let new_ws_id = compute_workspace_id(new_guard.canonical_root());
+    let old_ws_id = state.active_workspace_id();
+
+    let target_path = Some(new_guard.canonical_root().to_string_lossy().into_owned());
+    let active_jobs = state.jobs.active_job_count(&old_ws_id);
+    if active_jobs > 0 && !terminate_old_jobs {
+        return Ok(SwitchWorkspaceOutcome {
+            switched: false,
+            requires_job_confirm: true,
+            active_job_count: active_jobs,
+            workspace_id: old_ws_id,
+            previous_workspace_id: None,
+            target_path,
+        });
+    }
+
+    if active_jobs > 0 && terminate_old_jobs {
+        let _ = state.jobs.kill_workspace_jobs(&old_ws_id);
+    }
+
+    // Always clear session whitelist on workspace switch; preserve tunnel & MCP token!
+    state.approval_gate.clear_session_whitelist();
+
+    let ws_policy = {
+        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let pol = cfg.policy_for_workspace(&new_ws_id);
+        cfg.active_workspace = Some(new_guard.canonical_root().to_path_buf());
+        cfg.set_workspace_policy(&new_ws_id, pol);
+        cfg.record_workspace(WorkspaceBookmark {
+            workspace_id: new_ws_id.clone(),
+            path: new_guard.canonical_root().to_path_buf(),
+            read_only: pol.read_only,
+            last_used_unix: now_unix_secs(),
+        });
+        pol
+    };
+    let read_only = ws_policy.read_only;
+    if ws_policy.trusted_auto_approve {
+        state.approval_gate.trust_workspace(&new_ws_id);
+    }
+
+    *state.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_guard);
+    *state
+        .active_workspace_id
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = new_ws_id.clone();
+    *state
+        .active_workspace_readonly
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = read_only;
+
+    state
+        .mcp_service
+        .swap_workspace(new_guard, new_ws_id.clone(), read_only);
+    state.mcp_service.update_policy(McpToolsPolicy {
+        auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
+        auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
+    });
+    state.persist_config();
+
+    Ok(SwitchWorkspaceOutcome {
+        switched: true,
+        requires_job_confirm: false,
+        active_job_count: 0,
+        workspace_id: new_ws_id,
+        previous_workspace_id: Some(old_ws_id),
+        target_path,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrbDropAction {
+    SwitchWorkspace(PathBuf),
+    ApplyImageSkin(PathBuf),
+    CopyRelativePath(String),
+    Unsupported,
+}
+
+/// Classifies an OS drag-drop path onto the floating orb (modeled on Tauri 2 Quick-Pill / Pillar):
+/// - Folder -> switch active workspace
+/// - PNG/JPG/WebP image -> apply custom orb skin
+/// - File inside active workspace -> copy workspace-relative path to clipboard
+/// - File outside active workspace -> switch active workspace to its parent folder
+pub fn classify_orb_drop(path: &Path, active_workspace: Option<&Path>) -> OrbDropAction {
+    if path.is_dir() {
+        return OrbDropAction::SwitchWorkspace(path.to_path_buf());
+    }
+    if !path.is_file() {
+        return OrbDropAction::Unsupported;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return OrbDropAction::ApplyImageSkin(path.to_path_buf());
+    }
+    if let Some(ws_root) = active_workspace {
+        if let (Ok(c_path), Ok(c_root)) = (std::fs::canonicalize(path), std::fs::canonicalize(ws_root)) {
+            if let Ok(rel) = c_path.strip_prefix(&c_root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() {
+                    return OrbDropAction::CopyRelativePath(rel_str);
+                }
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if parent.is_dir() {
+            return OrbDropAction::SwitchWorkspace(parent.to_path_buf());
+        }
+    }
+    OrbDropAction::Unsupported
+}
+
+fn copy_text_to_clipboard_hidden(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut child = match Command::new("clip.exe")
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for u in text.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            let _ = stdin.write_all(&bytes);
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+fn handle_ball_native_drop(app: AppHandle, dropped_path: PathBuf) {
+    let Some(state_ref) = app.try_state::<Arc<AppRuntimeState>>() else {
+        return;
+    };
+    let state = Arc::clone(state_ref.inner());
+    let active_ws = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_workspace
+        .clone();
+
+    match classify_orb_drop(&dropped_path, active_ws.as_deref()) {
+        OrbDropAction::ApplyImageSkin(img_path) => {
+            if let Ok(bytes) = std::fs::read(&img_path) {
+                if bytes.len() <= 380_000 {
+                    let ext = img_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("png")
+                        .to_ascii_lowercase();
+                    let mime = match ext.as_str() {
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "webp" => "image/webp",
+                        _ => "image/png",
+                    };
+                    let data_url = format!(
+                        "data:{};base64,{}",
+                        mime,
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
+                    let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, data_url);
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已换自定义外观".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 2200,
+                        },
+                    );
+                } else {
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "图片超过 380KB".to_string(),
+                            kind: "warn".to_string(),
+                            ttl_ms: 2500,
+                        },
+                    );
+                }
+            }
+        }
+        OrbDropAction::CopyRelativePath(rel) => {
+            let short = rel.rsplit('/').next().unwrap_or(&rel);
+            let ok = copy_text_to_clipboard_hidden(&rel);
+            let _ = app.emit(
+                EVENT_BALL_PROGRESS,
+                BallProgressPayload {
+                    label: if ok {
+                        format!("已复制: {}", short)
+                    } else {
+                        format!("工作区文件: {}", short)
+                    },
+                    kind: "done".to_string(),
+                    ttl_ms: 2500,
+                },
+            );
+        }
+        OrbDropAction::SwitchWorkspace(folder) => {
+            let app_sw = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match switch_workspace(state.as_ref(), &folder, false).await {
+                    Ok(out) if out.switched => {
+                        let name = folder
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("工作区");
+                        let _ = app_sw.emit(EVENT_WORKSPACE_CHANGED, out.workspace_id);
+                        emit_ball_state(&app_sw, state.as_ref(), "");
+                        let _ = app_sw.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: format!("已切目录: {}", name),
+                                kind: "done".to_string(),
+                                ttl_ms: 3000,
+                            },
+                        );
+                    }
+                    Ok(out) if out.requires_job_confirm => {
+                        open_or_focus_main_panel(&app_sw);
+                        let _ = app_sw.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: "有后台任务，请确认".to_string(),
+                                kind: "warn".to_string(),
+                                ttl_ms: 3000,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            });
+        }
+        OrbDropAction::Unsupported => {}
+    }
+}
+
+fn emit_ball_state(app: &AppHandle, state: &AppRuntimeState, label: &str) {
+    let payload = state.ball_payload(label.to_string());
+    let _ = app.emit(EVENT_BALL_STATE, payload);
+}
+
+static MAIN_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static APPROVE_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventPayload {
+    let risk = match req.kind {
+        ApprovalKind::Command(lvl) => lvl,
+        ApprovalKind::ScriptWrite => RiskLevel::Red,
+        _ => RiskLevel::Yellow,
+    };
+    ApprovalRequestEventPayload {
+        id: req.id.clone(),
+        workspace_id: req.workspace_id.clone(),
+        kind: req.kind.clone(),
+        risk_level: risk,
+        title: req.title.clone(),
+        detail: req.detail.clone(),
+        diff_preview: req.diff_preview.clone(),
+        allow_session_grant: req.allow_session_grant,
+        timeout_secs: 120,
+        editable_command: req.editable_command.clone(),
+    }
+}
+
+fn trigger_kill_switch_ui(app: &AppHandle, state: &AppRuntimeState) {
+    state.approval_gate.trigger_kill_switch();
+    let _ = state.jobs.kill_all_jobs();
+    if let Some(win) = app.get_webview_window("approve") {
+        let _ = win.close();
+    }
+    emit_ball_state(app, state, "已熔断");
+}
+
+fn focus_or_open_approval(app: &AppHandle, state: &AppRuntimeState) -> bool {
+    let Some(next_req) = state.approval_gate.next_pending_request() else {
+        emit_ball_state(app, state, "");
+        return false;
+    };
+    let payload = approval_payload_from_request(&next_req);
+    if let Some(win) = app.get_webview_window("approve") {
+        let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
+        true
+    } else {
+        show_or_create_window_bg(
+            app.clone(),
+            "approve",
+            false,
+            Some(Box::new(move |app_ready| {
+                let app_d = app_ready.clone();
+                let p_d = payload.clone();
+                let _ = app_ready.emit(EVENT_APPROVAL_REQUEST, payload);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                    let _ = app_d.emit(EVENT_APPROVAL_REQUEST, p_d);
+                });
+            })),
+        );
+        true
+    }
+}
+
+fn request_graceful_exit(app: &AppHandle) {
+    if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+        app.exit(0);
+        return;
+    }
+    if SHUTDOWN_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let app_clone = app.clone();
+    let state_opt = app.try_state::<Arc<AppRuntimeState>>().map(|s| Arc::clone(s.inner()));
+    tauri::async_runtime::spawn(async move {
+        if let Some(st) = state_opt {
+            let _ = tokio::time::timeout(Duration::from_secs(4), async move {
+                st.approval_gate.trigger_kill_switch();
+                let _ = st.jobs.kill_all_jobs();
+                let _ = st.tunnel_manager.stop(None).await;
+                if let Some(srv) = st.mcp_server.lock().await.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), srv.shutdown()).await;
+                }
+                let _ = st.token_stats.flush_if_dirty();
+            })
+            .await;
+        }
+        SHUTDOWN_DONE.store(true, Ordering::SeqCst);
+        app_clone.exit(0);
+    });
+}
+
+fn show_or_create_window_bg(
+    app: AppHandle,
+    label: &'static str,
+    toggle_if_visible: bool,
+    after_ready: Option<Box<dyn FnOnce(&AppHandle) + Send>>,
+) {
+    if let Some(existing) = app.get_webview_window(label) {
+        if toggle_if_visible && existing.is_visible().unwrap_or(false) {
+            let _ = existing.hide();
+            crate::platform::trim_working_set();
+            return;
+        }
+        if label == "main" {
+            if let Some(ball_win) = app.get_webview_window("ball") {
+                if ball_win.is_visible().unwrap_or(false) {
+                    crate::platform::position_panel_near_ball(&ball_win, &existing);
+                }
+            }
+        }
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        if let Some(cb) = after_ready {
+            cb(&app);
+        }
+        return;
+    }
+
+    let flag = if label == "approve" {
+        &APPROVE_WINDOW_CREATING
+    } else {
+        &MAIN_WINDOW_CREATING
+    };
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    // CRITICAL on Windows WebView2: WebviewWindowBuilder::build() MUST run off the main UI thread
+    // (never inside a sync command / menu / tray callback) or COM STA deadlocks permanently.
+    let _ = std::thread::Builder::new()
+        .name(format!("lingoball-create-{}", label))
+        .spawn(move || {
+            let created = (|| -> Option<tauri::WebviewWindow> {
+                let cfg = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|w| w.label == label)?
+                    .clone();
+                let built = tauri::WebviewWindowBuilder::from_config(&app, &cfg)
+                    .ok()?
+                    .build()
+                    .ok()?;
+                if label == "main" {
+                    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                        let _ = st.driver.apply_window_vibrancy(&built);
+                        let is_dark = st
+                            .config
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .normalized_theme()
+                            == "dark";
+                        crate::platform::set_window_dark_mode(&built, is_dark);
+                    }
+                    if let Some(ball_win) = app.get_webview_window("ball") {
+                        if ball_win.is_visible().unwrap_or(false) {
+                            crate::platform::position_panel_near_ball(&ball_win, &built);
+                        }
+                    }
+                } else if label == "approve" {
+                    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                        let _ = st.driver.apply_window_vibrancy(&built);
+                        let is_dark = st
+                            .config
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .normalized_theme()
+                            == "dark";
+                        crate::platform::set_window_dark_mode(&built, is_dark);
+                    }
+                    let _ = built.center();
+                }
+                let _ = built.show();
+                let _ = built.set_focus();
+                Some(built)
+            })();
+
+            flag.store(false, Ordering::SeqCst);
+
+            if created.is_some() {
+                if let Some(cb) = after_ready {
+                    cb(&app);
+                }
+            }
+        });
+}
+
+fn toggle_main_panel(app: &AppHandle) {
+    show_or_create_window_bg(app.clone(), "main", true, None);
+}
+
+fn open_or_focus_main_panel(app: &AppHandle) {
+    show_or_create_window_bg(app.clone(), "main", false, None);
+}
+
+fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
+    tauri::async_runtime::spawn(async move {
+        let phase = state.tunnel_manager.state().phase_name();
+        let app_cb = app.clone();
+        let state_cb = Arc::clone(&state);
+        let cb = Arc::new(move |ts: &TunnelState| {
+            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+            emit_ball_state(&app_cb, &state_cb, "");
+        });
+        if phase == "Off" || phase == "Error" {
+            let (chosen, proxy_mode) = {
+                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+                (cfg.tunnel_kind, cfg.proxy_mode.clone())
+            };
+            let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+            let provider = state.build_tunnel_provider(chosen);
+            let _ = state
+                .tunnel_manager
+                .start_with_provider(chosen, port, proxy_mode, provider, Some(cb))
+                .await;
+        } else {
+            let _ = state.tunnel_manager.stop(Some(cb)).await;
+        }
+    });
+}
+
+fn handle_menu_action(app: &AppHandle, id: &str) {
+    match id {
+        "toggle" => toggle_main_panel(app),
+        "start_stop" => {
+            if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                trigger_tunnel_toggle_async(app.clone(), Arc::clone(st.inner()));
+            }
+        }
+        "skin_glass" | "skin_light" | "skin_bridge" => {
+            if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                let skin = match id {
+                    "skin_light" => "light",
+                    "skin_bridge" => "bridge",
+                    _ => "glass",
+                };
+                {
+                    let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.skin = skin.to_string();
+                }
+                st.persist_config();
+                let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
+                emit_ball_state(app, st.inner(), "");
+            }
+        }
+        "kill" => {
+            if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                if st.approval_gate.is_kill_switched() {
+                    st.approval_gate.release_kill_switch();
+                    emit_ball_state(app, st.inner(), "");
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已恢复".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 1500,
+                        },
+                    );
+                } else {
+                    trigger_kill_switch_ui(app, st.inner());
+                }
+            }
+        }
+        "quit" => {
+            request_graceful_exit(app);
+        }
+        _ => {}
+    }
+}
+
+mod commands {
+    use super::*;
+    use tauri::State;
+
+    #[tauri::command]
+    pub fn get_app_state(state: State<'_, Arc<AppRuntimeState>>) -> AppStateSnapshot {
+        state.snapshot()
+    }
+
+    #[tauri::command]
+    pub async fn switch_workspace(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        new_root: String,
+        terminate_old_jobs: bool,
+    ) -> Result<SwitchWorkspaceOutcome, AppError> {
+        let outcome =
+            super::switch_workspace(state.inner(), Path::new(&new_root), terminate_old_jobs)
+                .await?;
+        emit_ball_state(&app, state.inner(), "");
+        if outcome.switched {
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.workspace_id);
+        }
+        Ok(outcome)
+    }
+
+    #[tauri::command]
+    pub fn toggle_workspace_readonly(
+        state: State<'_, Arc<AppRuntimeState>>,
+        read_only: bool,
+    ) -> bool {
+        *state
+            .active_workspace_readonly
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = read_only;
+        state.mcp_service.set_read_only(read_only);
+        let ws_id = state.active_workspace_id();
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut pol = cfg.policy_for_workspace(&ws_id);
+            pol.read_only = read_only;
+            cfg.set_workspace_policy(&ws_id, pol);
+        }
+        state.persist_config();
+        read_only
+    }
+
+    #[tauri::command]
+    pub async fn trigger_kill_switch(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<(), AppError> {
+        state
+            .log_vault
+            .emit_log("WARN", "kill_switch", "Kill Switch triggered by user");
+        trigger_kill_switch_ui(&app, state.inner());
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn release_kill_switch(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) {
+        state.approval_gate.release_kill_switch();
+        state
+            .log_vault
+            .emit_log("INFO", "kill_switch", "Kill Switch released");
+        emit_ball_state(&app, state.inner(), "");
+        let _ = app.emit(
+            EVENT_BALL_PROGRESS,
+            BallProgressPayload {
+                label: "已恢复".to_string(),
+                kind: "done".to_string(),
+                ttl_ms: 1500,
+            },
+        );
+    }
+
+    #[tauri::command]
+    pub async fn start_tunnel(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        kind: Option<TunnelKind>,
+    ) -> Result<TunnelState, AppError> {
+        let chosen = if let Some(k) = kind {
+            state
+                .config
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .tunnel_kind = k;
+            state.persist_config();
+            k
+        } else {
+            state.tunnel_kind()
+        };
+
+        let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let proxy_mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        let provider = state.build_tunnel_provider(chosen);
+        let app_cb = app.clone();
+        let state_cb = Arc::clone(state.inner());
+        let cb = Arc::new(move |ts: &TunnelState| {
+            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+            emit_ball_state(&app_cb, &state_cb, "");
+        });
+        let final_state = state
+            .tunnel_manager
+            .start_with_provider(chosen, port, proxy_mode, provider, Some(cb))
+            .await;
+        Ok(final_state)
+    }
+
+    #[tauri::command]
+    pub async fn stop_tunnel(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<TunnelState, AppError> {
+        let app_cb = app.clone();
+        let state_cb = Arc::clone(state.inner());
+        let cb = Arc::new(move |ts: &TunnelState| {
+            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+            emit_ball_state(&app_cb, &state_cb, "");
+        });
+        Ok(state.tunnel_manager.stop(Some(cb)).await)
+    }
+
+    #[tauri::command]
+    pub fn save_settings(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        payload: SaveSettingsPayload,
+    ) -> Result<AppStateSnapshot, AppError> {
+        let mut tunnel_kind_changed = false;
+        let mut skin_changed = false;
+        let mut theme_dark_opt: Option<bool> = None;
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(k) = payload.tunnel_kind {
+                if cfg.tunnel_kind != k {
+                    tunnel_kind_changed = true;
+                }
+                cfg.tunnel_kind = k;
+            }
+            if let Some(pm) = payload.proxy_mode {
+                cfg.proxy_mode = pm;
+            }
+            if let Some(p) = payload.port {
+                cfg.port = p;
+            }
+            if let Some(v) = payload.auto_approve_readonly_cmds {
+                cfg.auto_approve_readonly_cmds = v;
+            }
+            if let Some(v) = payload.auto_approve_normal_writes {
+                cfg.auto_approve_normal_writes = v;
+            }
+            if let Some(s) = payload.skin {
+                cfg.skin = s;
+                skin_changed = true;
+            }
+            if let Some(t) = payload.theme {
+                let norm = t.trim().to_ascii_lowercase();
+                if norm == "light" || norm == "dark" {
+                    theme_dark_opt = Some(norm == "dark");
+                    cfg.theme = norm;
+                }
+            }
+            if let Some(dom) = payload.ngrok_domain {
+                cfg.ngrok_domain = crate::tunnel::ngrok_native::normalize_ngrok_domain(&dom);
+            }
+            if let Some(u) = payload.custom_tunnel_url {
+                let t = u.trim().to_string();
+                cfg.custom_tunnel_url = if t.is_empty() { None } else { Some(t) };
+            }
+            if let Some(k) = payload.custom_tunnel_kind {
+                let t = k.trim().to_string();
+                cfg.custom_tunnel_kind = if t.is_empty() { None } else { Some(t) };
+            }
+            if let Some(b) = payload.custom_tunnel_bin {
+                let t = b.to_string_lossy().trim().to_string();
+                cfg.custom_tunnel_bin = if t.is_empty() { None } else { Some(PathBuf::from(t)) };
+            }
+            if let Some(s) = payload.custom_tunnel_server {
+                let t = s.trim().to_string();
+                cfg.custom_tunnel_server = if t.is_empty() { None } else { Some(t) };
+            }
+            if let Some(c) = payload.custom_tunnel_config {
+                let t = c.to_string_lossy().trim().to_string();
+                cfg.custom_tunnel_config = if t.is_empty() { None } else { Some(PathBuf::from(t)) };
+            }
+            if let Some(v) = payload.cf_named_tunnel {
+                cfg.cf_named_tunnel = v;
+            }
+            if let Some(v) = payload.auto_connect {
+                cfg.auto_connect = v;
+            }
+            if let Some(v) = payload.show_ball {
+                cfg.show_ball = v;
+                if let Some(ball_win) = app.get_webview_window("ball") {
+                    if v {
+                        let _ = ball_win.show();
+                    } else {
+                        let _ = ball_win.hide();
+                    }
+                }
+            }
+            let ws_id = state.active_workspace_id();
+            let ro = *state
+                .active_workspace_readonly
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut ws_policy = cfg.policy_for_workspace(&ws_id);
+            ws_policy.read_only = ro;
+            ws_policy.auto_approve_readonly_cmds = cfg.auto_approve_readonly_cmds;
+            ws_policy.auto_approve_normal_writes = cfg.auto_approve_normal_writes;
+            cfg.set_workspace_policy(&ws_id, ws_policy);
+            state.mcp_service.update_policy(McpToolsPolicy {
+                auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
+                auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
+            });
+        }
+
+        let mut secrets_changed = false;
+        {
+            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tok) = payload.ngrok_authtoken.filter(|s| !s.trim().is_empty()) {
+                sec.ngrok_authtoken = Some(tok);
+                secrets_changed = true;
+            }
+            if let Some(tok) = payload.cloudflare_token.filter(|s| !s.trim().is_empty()) {
+                sec.cloudflare_token = Some(tok);
+                secrets_changed = true;
+            }
+            if let Some(tok) = payload.custom_token.filter(|s| !s.trim().is_empty()) {
+                sec.custom_token = Some(tok);
+                secrets_changed = true;
+            }
+        }
+
+        if tunnel_kind_changed {
+            let app_cb = app.clone();
+            let cb = Arc::new(move |ts: &TunnelState| {
+                let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+            });
+            state.tunnel_manager.clear_error_state(Some(cb));
+        }
+        if skin_changed {
+            let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
+        }
+        if let Some(is_dark) = theme_dark_opt {
+            if let Some(main_win) = app.get_webview_window("main") {
+                crate::platform::set_window_dark_mode(&main_win, is_dark);
+            }
+            if let Some(ap_win) = app.get_webview_window("approve") {
+                crate::platform::set_window_dark_mode(&ap_win, is_dark);
+            }
+        }
+
+        state.persist_config();
+        if secrets_changed {
+            state.persist_secrets()?;
+        }
+        emit_ball_state(&app, state.inner(), "");
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub async fn run_net_diag(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<NetDiagReport, AppError> {
+        let mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        Ok(exec_net_diag(&mode).await)
+    }
+
+    #[tauri::command]
+    pub fn start_oauth_pairing(
+        state: State<'_, Arc<AppRuntimeState>>,
+        ttl_secs: Option<u64>,
+    ) -> OAuthPairingStartResponse {
+        let ttl = ttl_secs.unwrap_or(300).clamp(30, 600);
+        let pin = state.auth.oauth().start_pairing_window(ttl);
+        OAuthPairingStartResponse {
+            pin,
+            expires_in_secs: ttl,
+        }
+    }
+
+    #[tauri::command]
+    pub fn revoke_oauth_client(
+        state: State<'_, Arc<AppRuntimeState>>,
+        client_id: String,
+    ) -> bool {
+        state.auth.oauth().revoke_client(&client_id)
+    }
+
+    #[tauri::command]
+    pub fn get_pending_approval(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Option<ApprovalRequestEventPayload> {
+        state
+            .approval_gate
+            .next_pending_request()
+            .map(|r| approval_payload_from_request(&r))
+    }
+
+    #[tauri::command]
+    pub fn clear_ball_custom_skin(app: AppHandle) {
+        let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
+    }
+
+    #[tauri::command]
+    pub fn resolve_approval(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        id: String,
+        approved: bool,
+        remember_session: bool,
+        edited_command: Option<String>,
+        trust_workspace: Option<bool>,
+    ) -> bool {
+        let trust_ws = approved && trust_workspace.unwrap_or(false);
+        let was_edited = approved
+            && edited_command
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        let ok = state.approval_gate.resolve_with_options(
+            &id,
+            approved,
+            remember_session,
+            trust_ws,
+            edited_command,
+        );
+        let ws_id = state.active_workspace_id();
+        let now_trusted = approved && !was_edited && state.approval_gate.is_workspace_trusted(&ws_id);
+        if now_trusted {
+            {
+                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                let mut pol = cfg.policy_for_workspace(&ws_id);
+                if !pol.trusted_auto_approve {
+                    pol.trusted_auto_approve = true;
+                    cfg.set_workspace_policy(&ws_id, pol);
+                }
+            }
+            state.persist_config();
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, ws_id);
+        }
+        if let Some(next_req) = state.approval_gate.next_pending_request() {
+            let payload = approval_payload_from_request(&next_req);
+            let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
+            if let Some(win) = app.get_webview_window("approve") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        } else {
+            if let Some(win) = app.get_webview_window("approve") {
+                let _ = win.close();
+            }
+            crate::platform::trim_working_set();
+            let _ = app.emit(
+                EVENT_BALL_PROGRESS,
+                BallProgressPayload {
+                    label: if !approved {
+                        "已拒绝"
+                    } else if was_edited {
+                        "已修改并放行"
+                    } else if trust_ws {
+                        "已信任本工作区"
+                    } else {
+                        "已放行"
+                    }
+                    .to_string(),
+                    kind: "done".to_string(),
+                    ttl_ms: 1800,
+                },
+            );
+        }
+        emit_ball_state(&app, state.inner(), "");
+        ok
+    }
+
+    #[tauri::command]
+    pub fn set_workspace_trust(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        trusted: bool,
+    ) -> bool {
+        let ws_id = state.active_workspace_id();
+        if trusted {
+            state.approval_gate.trust_workspace(&ws_id);
+            if let Some(next_req) = state.approval_gate.next_pending_request() {
+                let _ = app.emit(EVENT_APPROVAL_REQUEST, approval_payload_from_request(&next_req));
+            } else if let Some(win) = app.get_webview_window("approve") {
+                let _ = win.close();
+            }
+        } else {
+            state.approval_gate.revoke_workspace_trust(&ws_id);
+        }
+        let now_trusted = state.approval_gate.is_workspace_trusted(&ws_id);
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut pol = cfg.policy_for_workspace(&ws_id);
+            pol.trusted_auto_approve = now_trusted;
+            cfg.set_workspace_policy(&ws_id, pol);
+        }
+        state.persist_config();
+        let _ = app.emit(EVENT_WORKSPACE_CHANGED, ws_id);
+        emit_ball_state(&app, state.inner(), "");
+        now_trusted
+    }
+
+    #[tauri::command]
+    pub fn focus_approval_window(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> bool {
+        focus_or_open_approval(&app, state.inner())
+    }
+
+    #[tauri::command]
+    pub fn undo_checkpoint(
+        state: State<'_, Arc<AppRuntimeState>>,
+        checkpoint_id: Option<String>,
+        recent_minutes: Option<u64>,
+    ) -> Result<Vec<String>, AppError> {
+        let ws_id = state.active_workspace_id();
+        if let Some(id) = checkpoint_id {
+            let restored = state.checkpoints.undo_single(&ws_id, &id)?;
+            return Ok(vec![restored.display().to_string()]);
+        }
+        let mins = recent_minutes.unwrap_or(5).clamp(1, 1440);
+        let restored_count = state.checkpoints.undo_recent_minutes(&ws_id, mins)?;
+        Ok((0..restored_count)
+            .map(|i| format!("restored_item_{}", i + 1))
+            .collect())
+    }
+
+    #[tauri::command]
+    pub fn import_legacy_config_readonly(
+        legacy_path: Option<String>,
+    ) -> Result<LegacyImportPreview, AppError> {
+        let path = if let Some(p) = legacy_path.filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(p)
+        } else {
+            dirs::config_dir()
+                .ok_or_else(|| AppError::Config("cannot locate roaming config dir".into()))?
+                .join("LingoBall")
+                .join("config.json")
+        };
+        crate::config::import_legacy_config_readonly(&path)
+    }
+
+    #[tauri::command]
+    pub fn set_ball_stealth_options(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        stealth: StealthConfig,
+    ) -> Result<StealthConfig, AppError> {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.stealth = stealth.clone();
+        }
+        state.persist_config();
+        if let Some(ball_win) = app.get_webview_window("ball") {
+            let _ = state
+                .driver
+                .set_capture_stealth(&ball_win, stealth.capture_stealth);
+        }
+        emit_ball_state(&app, state.inner(), "");
+        Ok(stealth)
+    }
+
+    #[tauri::command]
+    pub async fn expand_ball_window(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        expanded: bool,
+        toggle_panel: Option<bool>,
+    ) -> Result<(), AppError> {
+        if toggle_panel.unwrap_or(false) {
+            if state.approval_gate.pending_count() > 0 {
+                focus_or_open_approval(&app, state.inner());
+            } else {
+                toggle_main_panel(&app);
+            }
+            return Ok(());
+        }
+        if let Some(ball_win) = app.get_webview_window("ball") {
+            crate::platform::set_ball_expanded(&ball_win, expanded);
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn get_builtin_skins() -> HashMap<String, String> {
+        let mut map = HashMap::with_capacity(3);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        map.insert(
+            "glass".to_string(),
+            format!("data:image/png;base64,{}", b64.encode(SKIN_GLASS_PNG)),
+        );
+        map.insert(
+            "light".to_string(),
+            format!("data:image/png;base64,{}", b64.encode(SKIN_LIGHT_PNG)),
+        );
+        map.insert(
+            "bridge".to_string(),
+            format!("data:image/svg+xml;base64,{}", b64.encode(SKIN_BRIDGE_SVG)),
+        );
+        map
+    }
+
+    #[tauri::command]
+    pub fn begin_ball_drag(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<bool, AppError> {
+        let Some(ball_win) = app.get_webview_window("ball") else {
+            return Ok(false);
+        };
+        let app_fin = app.clone();
+        let st_fin = Arc::clone(state.inner());
+        crate::platform::begin_ball_drag(
+            &ball_win,
+            Box::new(move |was_dragged, final_pos| {
+                if was_dragged {
+                    if let Some((x, y)) = final_pos {
+                        let save_x = crate::platform::adjust_ball_pos_for_save(x);
+                        {
+                            let mut cfg = st_fin.config.write().unwrap_or_else(|p| p.into_inner());
+                            cfg.ball_position = Some((save_x, y));
+                        }
+                        st_fin.persist_config();
+                    }
+                } else if st_fin.approval_gate.pending_count() > 0 {
+                    focus_or_open_approval(&app_fin, &st_fin);
+                } else {
+                    toggle_main_panel(&app_fin);
+                }
+                let _ = app_fin.emit(EVENT_BALL_DRAG_ENDED, was_dragged);
+            }),
+        )
+    }
+
+    #[tauri::command]
+    pub fn update_ball_drag(app: AppHandle, dx: i32, dy: i32) -> Result<(), AppError> {
+        let Some(ball_win) = app.get_webview_window("ball") else {
+            return Ok(());
+        };
+        crate::platform::update_ball_drag(&ball_win, dx, dy)
+    }
+
+    #[tauri::command]
+    pub fn end_ball_drag(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<Option<(i32, i32)>, AppError> {
+        let Some(ball_win) = app.get_webview_window("ball") else {
+            return Ok(None);
+        };
+        let final_pos = crate::platform::end_ball_drag(&ball_win);
+        if let Some((x, y)) = final_pos {
+            let save_x = crate::platform::adjust_ball_pos_for_save(x);
+            {
+                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.ball_position = Some((save_x, y));
+            }
+            state.persist_config();
+        }
+        Ok(final_pos)
+    }
+
+    #[tauri::command]
+    pub fn show_ball_context_menu(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<(), AppError> {
+        let Some(ball_win) = app.get_webview_window("ball") else {
+            return Ok(());
+        };
+        let phase = state.tunnel_manager.state().phase_name();
+        let is_running = phase != "Off" && phase != "Error";
+        let start_label = if is_running {
+            "停止灵桥隧道"
+        } else {
+            "启动灵桥隧道"
+        };
+        let kill_label = if state.approval_gate.is_kill_switched() {
+            "解除熔断保护"
+        } else {
+            "一键熔断 (Kill Switch)"
+        };
+
+        let i_toggle = MenuItem::with_id(&app, "toggle", "打开 / 收起控制面板", true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_start = MenuItem::with_id(&app, "start_stop", start_label, true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let sep1 = PredefinedMenuItem::separator(&app)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_glass = MenuItem::with_id(&app, "skin_glass", "外观：冰透琉璃（流量光环）", true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_light = MenuItem::with_id(&app, "skin_light", "外观：玉瓷流云（流云光环）", true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_bridge = MenuItem::with_id(&app, "skin_bridge", "外观：液态极光（极光光环）", true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let sep2 = PredefinedMenuItem::separator(&app)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_kill = MenuItem::with_id(&app, "kill", kill_label, true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_quit = MenuItem::with_id(&app, "quit", "退出灵桥小球 v2", true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+
+        let menu = Menu::with_items(
+            &app,
+            &[
+                &i_toggle, &i_start, &sep1, &i_glass, &i_light, &i_bridge, &sep2, &i_kill, &i_quit,
+            ],
+        )
+        .map_err(|e| AppError::Platform(e.to_string()))?;
+
+        ball_win
+            .popup_menu(&menu)
+            .map_err(|e| AppError::Platform(e.to_string()))
+    }
+
+    #[tauri::command]
+    pub async fn pick_workspace_folder(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<Option<SwitchWorkspaceOutcome>, AppError> {
+        use tauri_plugin_dialog::DialogExt;
+        let current_dir = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_workspace
+            .clone();
+        let app_for_dialog = app.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            let mut builder = app_for_dialog.dialog().file().set_title("选择灵桥工作文件夹");
+            if let Some(dir) = current_dir.filter(|p| p.is_dir()) {
+                builder = builder.set_directory(dir);
+            }
+            builder.blocking_pick_folder()
+        })
+        .await
+        .map_err(|e| AppError::Platform(e.to_string()))?;
+
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path_buf = file_path
+            .into_path()
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let outcome = super::switch_workspace(state.inner(), &path_buf, false).await?;
+        emit_ball_state(&app, state.inner(), "");
+        if outcome.switched {
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.workspace_id);
+        }
+        Ok(Some(outcome))
+    }
+
+    #[tauri::command]
+    pub fn open_path_in_explorer(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        target: String,
+    ) -> Result<(), AppError> {
+        use tauri_plugin_opener::OpenerExt;
+        let path: PathBuf = match target.as_str() {
+            "logs" => state
+                .paths
+                .as_ref()
+                .map(|p| p.logs_dir.join("lingoball.log"))
+                .filter(|p| p.exists())
+                .or_else(|| state.paths.as_ref().map(|p| p.logs_dir.clone()))
+                .ok_or_else(|| AppError::Io("日志目录不可用".into()))?,
+            _ => state
+                .config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_workspace
+                .clone()
+                .ok_or_else(|| AppError::Io("尚未选择工作文件夹".into()))?,
+        };
+        app.opener()
+            .open_path(path.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))
+    }
+
+    #[tauri::command]
+    pub async fn apply_legacy_import(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        legacy_path: Option<String>,
+    ) -> Result<LegacyImportApplyOutcome, AppError> {
+        let path = if let Some(p) = legacy_path.filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(p)
+        } else {
+            dirs::config_dir()
+                .ok_or_else(|| AppError::Config("cannot locate roaming config dir".into()))?
+                .join("LingoBall")
+                .join("config.json")
+        };
+        let loaded = crate::config::read_legacy_config_for_apply(&path)?;
+
+        let mut workspace_applied = false;
+        if let Some(ref ws) = loaded.preview.workspace {
+            if ws.is_dir() {
+                if let Ok(out) = super::switch_workspace(state.inner(), ws, false).await {
+                    workspace_applied = out.switched;
+                }
+            }
+        }
+
+        let mut tunnel_applied = false;
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(kind) = loaded.preview.tunnel_kind {
+                cfg.tunnel_kind = kind;
+                tunnel_applied = true;
+            }
+            if let Some(ref dom) = loaded.preview.ngrok_domain {
+                cfg.ngrok_domain = Some(dom.clone());
+                tunnel_applied = true;
+            }
+            if let Some(ref skin) = loaded.preview.skin {
+                if matches!(skin.as_str(), "glass" | "light" | "bridge") {
+                    cfg.skin = skin.clone();
+                }
+            }
+        }
+        state.persist_config();
+
+        let mut secrets_imported = false;
+        {
+            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tok) = loaded.ngrok_authtoken {
+                sec.ngrok_authtoken = Some(tok);
+                secrets_imported = true;
+            }
+            if let Some(tok) = loaded.cloudflare_token {
+                sec.cloudflare_token = Some(tok);
+                secrets_imported = true;
+            }
+        }
+        if secrets_imported {
+            state.persist_secrets()?;
+        }
+
+        emit_ball_state(&app, state.inner(), "");
+        if workspace_applied {
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, state.active_workspace_id());
+        }
+        Ok(LegacyImportApplyOutcome {
+            preview: loaded.preview,
+            workspace_applied,
+            tunnel_applied,
+            secrets_imported,
+            snapshot: state.snapshot(),
+        })
+    }
+
+    #[tauri::command]
+    pub fn reset_mcp_token(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<AppStateSnapshot, AppError> {
+        let new_token = generate_mcp_token_192bit();
+        state.auth.rotate_mcp_token(new_token.clone());
+        {
+            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
+            sec.mcp_token = new_token;
+        }
+        state.persist_secrets()?;
+        state
+            .log_vault
+            .emit_log("WARN", "auth", "MCP access token rotated by user");
+        emit_ball_state(&app, state.inner(), "");
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn get_recent_logs(state: State<'_, Arc<AppRuntimeState>>) -> Vec<String> {
+        let mut logs = state.log_vault.recent_logs();
+        if logs.len() > 80 {
+            logs = logs.split_off(logs.len() - 80);
+        }
+        logs
+    }
+
+    #[tauri::command]
+    pub fn get_autostart(app: AppHandle) -> bool {
+        use tauri_plugin_autostart::ManagerExt;
+        app.autolaunch().is_enabled().unwrap_or(false)
+    }
+
+    #[tauri::command]
+    pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, AppError> {
+        use tauri_plugin_autostart::ManagerExt;
+        let mgr = app.autolaunch();
+        if enabled {
+            mgr.enable().map_err(|e| AppError::Platform(e.to_string()))?;
+        } else {
+            mgr.disable().map_err(|e| AppError::Platform(e.to_string()))?;
+        }
+        Ok(mgr.is_enabled().unwrap_or(enabled))
+    }
+
+    #[tauri::command]
+    pub fn get_token_stats(state: State<'_, Arc<AppRuntimeState>>) -> TokenStatsSnapshot {
+        state.token_stats.snapshot()
+    }
+
+    #[tauri::command]
+    pub fn get_workspace_rules(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<WorkspaceRulesPayload, AppError> {
+        state.get_workspace_rules()
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub fn save_workspace_rules(
+        state: State<'_, Arc<AppRuntimeState>>,
+        ignore_text: String,
+        rules_text: String,
+    ) -> Result<WorkspaceRulesPayload, AppError> {
+        state.save_workspace_rules(&ignore_text, &rules_text)
+    }
+
+    #[tauri::command]
+    pub fn quit_app(app: AppHandle) {
+        request_graceful_exit(&app);
+    }
+}
+
+pub fn run() {
+    let paths = match AppDataPaths::resolve_current() {
+        Ok(p) => {
+            p.apply_webview2_env();
+            let _ = p.ensure_dirs();
+            p
+        }
+        Err(_) => return,
+    };
+
+    let runtime_state = match AppRuntimeState::init_for_app(paths) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("LingoBall-v2 init failed: {}", e);
+            return;
+        }
+    };
+
+    let state_for_setup = Arc::clone(&runtime_state);
+    let state_for_exit = Arc::clone(&runtime_state);
+
+    let builder = tauri::Builder::default()
+        .manage(runtime_state)
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            open_or_focus_main_panel(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        if let Some(state) = app.try_state::<Arc<AppRuntimeState>>() {
+                            trigger_kill_switch_ui(app, state.inner());
+                        }
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_state,
+            commands::switch_workspace,
+            commands::toggle_workspace_readonly,
+            commands::trigger_kill_switch,
+            commands::release_kill_switch,
+            commands::start_tunnel,
+            commands::stop_tunnel,
+            commands::save_settings,
+            commands::run_net_diag,
+            commands::start_oauth_pairing,
+            commands::revoke_oauth_client,
+            commands::get_pending_approval,
+            commands::clear_ball_custom_skin,
+            commands::resolve_approval,
+            commands::set_workspace_trust,
+            commands::focus_approval_window,
+            commands::undo_checkpoint,
+            commands::import_legacy_config_readonly,
+            commands::set_ball_stealth_options,
+            commands::expand_ball_window,
+            commands::get_builtin_skins,
+            commands::begin_ball_drag,
+            commands::update_ball_drag,
+            commands::end_ball_drag,
+            commands::show_ball_context_menu,
+            commands::pick_workspace_folder,
+            commands::open_path_in_explorer,
+            commands::apply_legacy_import,
+            commands::reset_mcp_token,
+            commands::get_recent_logs,
+            commands::get_autostart,
+            commands::set_autostart,
+            commands::get_token_stats,
+            commands::get_workspace_rules,
+            commands::save_workspace_rules,
+            commands::quit_app,
+        ])
+        .on_menu_event(|app, event| {
+            handle_menu_action(app, event.id.as_ref());
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                let label = window.label();
+                if label == "main" {
+                    // Hide main panel for instant 0ms reopen without recreating WebView2
+                    api.prevent_close();
+                    let _ = window.hide();
+                    crate::platform::trim_working_set();
+                } else if label == "ball" {
+                    // Never allow OS/Alt+F4 to permanently destroy the floating ball
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if label == "approve" {
+                    let app = window.app_handle();
+                    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                        let denied = st.approval_gate.deny_all_pending();
+                        if denied > 0 {
+                            let _ = app.emit(
+                                EVENT_BALL_PROGRESS,
+                                BallProgressPayload {
+                                    label: "已拒绝".to_string(),
+                                    kind: "done".to_string(),
+                                    ttl_ms: 1500,
+                                },
+                            );
+                        }
+                        emit_ball_state(app, st.inner(), "");
+                    }
+                    crate::platform::trim_working_set();
+                }
+            }
+            WindowEvent::DragDrop(drop_ev) if window.label() == "ball" => match drop_ev {
+                tauri::DragDropEvent::Enter { .. } => {
+                    let _ = window.app_handle().emit(EVENT_BALL_DROP_HOVER, true);
+                }
+                tauri::DragDropEvent::Leave => {
+                    let _ = window.app_handle().emit(EVENT_BALL_DROP_HOVER, false);
+                }
+                tauri::DragDropEvent::Drop { paths, .. } => {
+                    let _ = window.app_handle().emit(EVENT_BALL_DROP_HOVER, false);
+                    if let Some(first) = paths.first() {
+                        handle_ball_native_drop(window.app_handle().clone(), first.clone());
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // Register global Kill Switch shortcut (Ctrl+Shift+Alt+X)
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let _ = handle.global_shortcut().register("Ctrl+Shift+Alt+X");
+            }
+
+            // Configure stealth, non-activating floating ball, saved position & vibrancy
+            let (stealth, saved_ball_pos, show_ball, auto_connect) = {
+                let cfg = state_for_setup
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                (
+                    cfg.stealth.clone(),
+                    cfg.ball_position,
+                    cfg.show_ball,
+                    cfg.auto_connect,
+                )
+            };
+            if let Some(ball_win) = handle.get_webview_window("ball") {
+                let _ = state_for_setup.driver.set_no_activate(&ball_win, true);
+                let _ = state_for_setup
+                    .driver
+                    .set_capture_stealth(&ball_win, stealth.capture_stealth);
+                if let Some((bx, by)) = saved_ball_pos.or_else(|| crate::platform::default_ball_position(&ball_win)) {
+                    crate::platform::set_window_pos_physical(&ball_win, bx, by);
+                }
+                if !show_ball {
+                    let _ = ball_win.hide();
+                }
+            }
+            if let Some(main_win) = handle.get_webview_window("main") {
+                let _ = state_for_setup.driver.apply_window_vibrancy(&main_win);
+                let is_dark = state_for_setup
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .normalized_theme()
+                    == "dark";
+                crate::platform::set_window_dark_mode(&main_win, is_dark);
+            }
+
+            // Wire token stats live events & debounced background persistence (500ms coalesced)
+            {
+                let app_tok = handle.clone();
+                state_for_setup
+                    .token_stats
+                    .set_update_callback(Arc::new(move |snap| {
+                        let _ = app_tok.emit(EVENT_TOKEN_STATS, snap);
+                    }));
+                Arc::clone(&state_for_setup.token_stats).spawn_flush_loop();
+            }
+
+            // Wire live activity & floating-ball progress capsule sinks
+            {
+                let app_act = handle.clone();
+                state_for_setup
+                    .mcp_service
+                    .set_activity_sink(Arc::new(move |ev| {
+                        let _ = app_act.emit(EVENT_ACTIVITY, ev.clone());
+                    }));
+                let app_prog = handle.clone();
+                state_for_setup
+                    .mcp_service
+                    .set_progress_sink(Arc::new(move |payload| {
+                        let _ = app_prog.emit(EVENT_BALL_PROGRESS, payload.clone());
+                    }));
+            }
+
+            // Wire desktop approval UI sink (FIFO queue-safe: never overwrites active dialog mid-edit)
+            {
+                let app_ap = handle.clone();
+                let st_ap = Arc::clone(&state_for_setup);
+                state_for_setup.mcp_service.set_approval_sink(Arc::new(move |req| {
+                    let is_head = st_ap
+                        .approval_gate
+                        .next_pending_request()
+                        .map(|r| r.id == req.id)
+                        .unwrap_or(true);
+                    let payload = approval_payload_from_request(req);
+                    if is_head {
+                        let _ = app_ap.emit(EVENT_APPROVAL_REQUEST, payload.clone());
+                    }
+                    emit_ball_state(&app_ap, &st_ap, "待审批");
+                    let st_ready = Arc::clone(&st_ap);
+                    show_or_create_window_bg(
+                        app_ap.clone(),
+                        "approve",
+                        false,
+                        Some(Box::new(move |app_ready| {
+                            let app_delayed = app_ready.clone();
+                            let st_delayed = Arc::clone(&st_ready);
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                if let Some(head) = st_delayed.approval_gate.next_pending_request() {
+                                    let _ = app_delayed.emit(
+                                        EVENT_APPROVAL_REQUEST,
+                                        approval_payload_from_request(&head),
+                                    );
+                                }
+                            });
+                        })),
+                    );
+                }));
+
+                let app_settled = handle.clone();
+                let st_settled = Arc::clone(&state_for_setup);
+                state_for_setup.mcp_service.set_approval_settled_sink(Arc::new(move |_dec| {
+                    if let Some(next_req) = st_settled.approval_gate.next_pending_request() {
+                        let _ = app_settled.emit(
+                            EVENT_APPROVAL_REQUEST,
+                            approval_payload_from_request(&next_req),
+                        );
+                    } else if let Some(win) = app_settled.get_webview_window("approve") {
+                        let _ = win.close();
+                    }
+                    emit_ball_state(&app_settled, &st_settled, "");
+                }));
+            }
+
+            // Build system tray (menu events are handled once globally on Builder::on_menu_event)
+            if let Ok(item_toggle) = MenuItem::with_id(&handle, "toggle", "显示/隐藏面板", true, None::<&str>) {
+                if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止灵桥", true, None::<&str>) {
+                    if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
+                        if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出灵桥小球 v2", true, None::<&str>) {
+                            if let Ok(menu) = Menu::with_items(&handle, &[&item_toggle, &item_start, &item_kill, &item_quit]) {
+                                let mut tray = TrayIconBuilder::new()
+                                    .menu(&menu)
+                                    .show_menu_on_left_click(false)
+                                    .tooltip("灵桥小球 v2");
+                                if let Some(icon) = app.default_window_icon() {
+                                    tray = tray.icon(icon.clone());
+                                }
+                                let _ = tray
+                                    .on_tray_icon_event(|tray, event| {
+                                        if let TrayIconEvent::Click {
+                                            button: MouseButton::Left,
+                                            button_state: MouseButtonState::Up,
+                                            ..
+                                        } = event
+                                        {
+                                            toggle_main_panel(tray.app_handle());
+                                        }
+                                    })
+                                    .build(app);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Start local MCP server asynchronously (cold start keeps public tunnel Off unless auto_connect enabled)
+            let st_srv = Arc::clone(&state_for_setup);
+            let app_auto = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let bound_ok = st_srv.start_local_mcp_server().await.is_ok();
+                if bound_ok && auto_connect {
+                    trigger_tunnel_toggle_async(app_auto.clone(), Arc::clone(&st_srv));
+                } else {
+                    // On normal interactive launch, open main control panel beside the floating ball
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    open_or_focus_main_panel(&app_auto);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                crate::platform::trim_working_set();
+            });
+
+            // Register OS sleep/resume tunnel health check hook
+            let st_pow = Arc::clone(&state_for_setup);
+            let _ = state_for_setup.driver.register_power_resume(Arc::new(move || {
+                let st_clone = Arc::clone(&st_pow);
+                tauri::async_runtime::spawn(async move {
+                    st_clone.tunnel_manager.trigger_power_resume_check().await;
+                });
+            }));
+
+            // Fullscreen auto-hide polling loop (2s interval; avoid periodic working-set trim thrashing)
+            let app_fs = handle.clone();
+            let st_fs = Arc::clone(&state_for_setup);
+            tauri::async_runtime::spawn(async move {
+                let mut hidden_for_fs = false;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let (hide_fs, ball_enabled) = {
+                        let cfg = st_fs.config.read().unwrap_or_else(|p| p.into_inner());
+                        (cfg.stealth.hide_fullscreen, cfg.show_ball)
+                    };
+                    if !ball_enabled {
+                        continue;
+                    }
+                    if !hide_fs {
+                        if hidden_for_fs {
+                            if let Some(ball) = app_fs.get_webview_window("ball") {
+                                let _ = ball.show();
+                            }
+                            hidden_for_fs = false;
+                        }
+                        continue;
+                    }
+                    let main_open = app_fs
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if main_open {
+                        continue;
+                    }
+                    let fs_active = st_fs.driver.is_fullscreen_active(None);
+                    if fs_active && !hidden_for_fs {
+                        if let Some(ball) = app_fs.get_webview_window("ball") {
+                            let _ = ball.hide();
+                        }
+                        hidden_for_fs = true;
+                    } else if !fs_active && hidden_for_fs {
+                        if let Some(ball) = app_fs.get_webview_window("ball") {
+                            let _ = ball.show();
+                        }
+                        hidden_for_fs = false;
+                    }
+                }
+            });
+
+            Ok(())
+        });
+
+    if let Ok(app) = builder.build(tauri::generate_context!()) {
+        app.run(move |app_handle, event| match event {
+            RunEvent::ExitRequested { api, .. } => {
+                if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    request_graceful_exit(app_handle);
+                }
+            }
+            RunEvent::Exit => {
+                if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                    state_for_exit.approval_gate.trigger_kill_switch();
+                    let _ = state_for_exit.token_stats.flush_if_dirty();
+                    let _ = state_for_exit.jobs.kill_all_jobs();
+                    let st = Arc::clone(&state_for_exit);
+                    tauri::async_runtime::block_on(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                            let _ = st.tunnel_manager.stop(None).await;
+                            if let Some(srv) = st.mcp_server.lock().await.take() {
+                                srv.shutdown().await;
+                            }
+                        })
+                        .await;
+                    });
+                }
+            }
+            _ => {}
+        });
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

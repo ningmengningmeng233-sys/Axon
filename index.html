@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>灵桥小球 v2</title>
+<link rel="stylesheet" href="/src/panel/panel.css" />
+</head>
+<body>
+<main id="app-shell" class="shell">
+<header class="titlebar" data-tauri-drag-region>
+<div class="brand"><span class="brand-mark">灵桥</span><span id="live-dot" class="live-dot"></span></div>
+<div class="title-controls">
+<nav class="tabs" style="--period-index:0" aria-label="统计周期">
+<span class="tab-indicator" aria-hidden="true"></span>
+<button class="tab active" data-period="session">本次</button>
+<button class="tab" data-period="today">今日</button>
+<button class="tab" data-period="total">累计</button>
+</nav>
+<button id="btn-close-panel" class="icon-btn close-btn" title="隐藏面板">×</button>
+</div>
+</header>
+<div id="err-banner" class="err-banner" hidden></div>
+<div class="view-stage">
+<section class="view-panel active" data-view-panel="overview">
+<div class="hero-block">
+<div class="label-row"><span class="micro-label">MCP CONTEXT TOKENS</span><span id="etag-saved-badge" class="etag-badge">ETag 已省 0</span></div>
+<div class="hero-number-row"><div id="hero-tokens" class="total-number">0</div><span id="hero-rate" class="rate-chip">0 tok/min</span></div>
+<div id="hero-breakdown" class="hero-sub">读取 0 · 命令 0 · 入参 0</div>
+<div class="hero-actions">
+<div class="status-split">
+<button id="status-latency-pill" class="pill-status" aria-expanded="false" title="点击一键切换通道">未启动</button>
+<div id="ch-quick-menu" class="glass-menu ch-menu" hidden></div>
+</div>
+<div class="copy-split">
+<button id="btn-copy-mcp" class="pill-btn pill-accent" title="复制 MCP 地址">复制</button>
+<button id="btn-copy-menu" class="pill-btn pill-split-caret" aria-expanded="false" title="更多格式">▾</button>
+<div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
+<button class="copy-preset-btn" data-copy-mode="json">复制 JSON 配置</button>
+<button class="copy-preset-btn" data-copy-mode="endpoint">仅接口地址 (/mcp)</button>
+<button class="copy-preset-btn" data-copy-mode="token">仅访问令牌 (Token)</button>
+</div>
+</div>
+<button id="btn-tunnel-toggle" class="pill-btn">启动</button>
+<button id="btn-kill-switch" class="pill-btn pill-danger-subtle" title="熔断 Ctrl+Shift+Alt+X">熔断</button>
+</div>
+</div>
+<div class="ws-bar">
+<div class="ws-head">
+<span id="ws-name" class="ws-name">未选择工作区</span>
+<div class="ws-actions">
+<button id="ws-select-trigger" class="mini-pill" title="最近工作区">▾</button>
+<button id="btn-pick-ws" class="mini-pill">选目录</button>
+<button id="btn-open-ws" class="mini-pill" title="打开目录">打开</button>
+<button id="btn-ws-trust" class="mini-pill tr-pill" aria-pressed="false" title="本目录免审开关">护航</button>
+<button id="btn-ws-readonly" class="mini-pill ro-pill" aria-pressed="false">读写</button>
+</div>
+</div>
+<div id="ws-path" class="ws-path">—</div>
+<div id="ws-select-menu" class="glass-menu ws-menu" hidden></div>
+</div>
+<div class="module-block">
+<div class="module-head"><span class="micro-label">TOP TOOLS</span><span id="tools-meta" class="module-meta">0 calls</span></div>
+<div id="top-tools-list" class="tools-list"></div>
+</div>
+<div class="module-block module-trend">
+<div class="module-head"><span class="micro-label">TREND</span><span id="trend-peak" class="module-meta">Peak 0</span></div>
+<div class="home-area-chart">
+<svg id="trend-chart-svg" class="area-line" viewBox="0 0 324 64" preserveAspectRatio="none" aria-hidden="true">
+<defs><linearGradient id="area-line-grad" x1="0" y1="0" x2="0" y2="1"><stop class="area-line-grad-top" offset="0"></stop><stop class="area-line-grad-bottom" offset="1"></stop></linearGradient></defs>
+<path id="trend-area-path" class="area-line-fill" d=""></path>
+<path id="trend-line-path" class="area-line-stroke" d=""></path>
+</svg>
+</div>
+<div id="trend-labels" class="home-trend-dates"><span>—</span><span>—</span><span>—</span></div>
+</div>
+</section>
+<section class="view-panel" data-view-panel="activity" hidden>
+<div class="glass-card">
+<div class="toolbar"><span class="muted small">改错文件可随时一键撤回</span><div class="row-actions"><button id="btn-undo-5m" class="mini-pill">撤回 5m</button><button id="btn-undo-15m" class="mini-pill">15m</button></div></div>
+<ul id="activity-list" class="activity-list"></ul>
+</div>
+<details id="log-details" class="glass-card">
+<summary class="details-summary">运行日志（已脱敏）</summary>
+<div class="log-actions"><button id="btn-refresh-logs" class="mini-pill">刷新日志</button></div>
+<pre id="raw-log-box" class="code-box log-box">暂无日志</pre>
+</details>
+</section>
+<section class="view-panel" data-view-panel="channel" hidden>
+<div class="glass-card">
+<div class="card-head"><span class="micro-label">ACTIVE CHANNEL</span><span id="channel-latency-label" class="module-meta">—</span></div>
+<div id="ch-pills" class="ch-pills"></div>
+<div id="channel-guide" class="muted small"></div>
+<div id="channel-mode-label" class="channel-title">未启动</div>
+<div id="channel-endpoint-preview" class="code-box mono-line">—</div>
+<div class="row-actions"><button id="btn-open-tunnel-settings" class="pill-btn">编辑隧道凭证</button></div>
+</div>
+<div class="glass-card">
+<div class="card-head"><span class="micro-label">NETWORK DIAGNOSTICS</span></div>
+<div class="row-actions wrap"><button id="btn-run-diag" class="pill-btn pill-accent">网络自诊（Clash / 代理）</button><button id="btn-copy-clash" class="pill-btn" hidden>复制 Clash DIRECT</button></div>
+<pre id="diag-output" class="code-box" hidden></pre>
+</div>
+</section>
+<section class="view-panel" data-view-panel="rules" hidden>
+<div class="glass-card">
+<div class="card-head"><span class="micro-label">PROJECT RULES</span><span id="rules-active-source" class="etag-badge">未配置</span></div>
+<div class="muted small">常见禁读目录（写入 .lingo/ignore）</div>
+<div id="ignore-presets-grid" class="ignore-presets-grid"></div>
+<label class="field-label" for="rules-ignore-input">.lingo/ignore</label>
+<textarea id="rules-ignore-input" rows="4" spellcheck="false" placeholder="每行一条，如 *.key"></textarea>
+<label class="field-label" for="rules-md-input">.lingo/rules.md</label>
+<textarea id="rules-md-input" rows="5" spellcheck="false" placeholder="项目红线规矩..."></textarea>
+<button id="btn-save-rules" class="btn-pri">保存项目规矩</button>
+</div>
+</section>
+</div>
+<aside id="settings-drawer" class="settings-drawer" hidden>
+<div class="drawer-head"><span class="drawer-title">设置</span><button id="btn-close-drawer" class="icon-btn drawer-close" title="关闭设置">×</button></div>
+<div class="drawer-body">
+<div class="drawer-sec">
+<div class="card-head"><span class="micro-label">GLASS THEME &amp; ORB SKIN</span><button id="btn-clear-custom-skin" class="mini-pill" hidden>恢复内置</button></div>
+<div class="theme-seg"><button id="theme-toggle-dark" class="theme-btn active">深色烟熏</button><button id="theme-toggle-light" class="theme-btn">浅色瓷白</button></div>
+<div id="skin-grid" class="skin-grid"></div>
+<div class="muted small">拖文件夹切目录 · 拖图换肤 · 拖文件复制路径</div>
+</div>
+<div class="drawer-sec" id="tunnel-config-sec">
+<span class="micro-label">TUNNEL CREDENTIALS</span>
+<label class="opt"><input type="radio" name="tunnel" value="ngrok" /><span><strong>ngrok 固定链接</strong><small>内置 Rust 直连</small></span></label>
+<div id="box-ngrok" class="sub-box">
+<input id="input-ngrok-token" type="password" placeholder="粘贴 ngrok Authtoken" />
+<input id="input-ngrok-domain" type="text" placeholder="固定域名（可选）" />
+<div class="row-actions"><select id="sel-proxy-mode"><option value="auto">自动探测</option><option value="direct">强制直连</option><option value="system">跟随系统代理</option></select><button id="btn-save-ngrok" class="btn-pri nowrap">保存</button></div>
+</div>
+<label class="opt"><input type="radio" name="tunnel" value="cloudflare" /><span><strong>Cloudflare 隧道</strong><small>免注册或固定域名</small></span></label>
+<div id="box-cloudflare" class="sub-box" hidden>
+<label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用 Named Tunnel</span></label>
+<div id="cf-token-row" class="row-actions" hidden><input id="input-cf-token" type="password" placeholder="Cloudflare Tunnel Token" /><button id="btn-save-cf" class="btn-pri nowrap">保存</button></div>
+</div>
+<label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale Funnel</strong><small>本机零配置固定 HTTPS</small></span></label>
+<label class="opt"><input type="radio" name="tunnel" value="custom" /><span><strong>自建中转（frpc / bore）</strong></span></label>
+<div id="box-custom" class="sub-box" hidden>
+<input id="input-custom-url" type="text" placeholder="公网地址 https://..." />
+<input id="input-custom-cfg" type="text" placeholder="frpc.toml（可选）" />
+<button id="btn-save-custom" class="btn-pri">保存自建</button>
+</div>
+<label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机 (127.0.0.1)</strong></span></label>
+</div>
+<div id="legacy-banner" class="drawer-sec">
+<div class="row-between">
+<div><div class="small bold">1.0 旧版导入</div><div id="legacy-preview" class="muted small">只读导入，不改旧版</div></div>
+<button id="btn-import-legacy" class="mini-pill nowrap">导入</button>
+</div>
+</div>
+<div class="drawer-sec" id="perm-switches"><span class="micro-label">AI PERMISSIONS (PER WORKSPACE)</span></div>
+<div class="drawer-sec" id="gen-switches"><span class="micro-label">GENERAL &amp; STEALTH</span></div>
+<details class="drawer-sec">
+<summary class="details-summary">高级：OAuth 2.1 临时配对</summary>
+<div class="row-actions" style="margin-top:6px"><button id="btn-start-oauth" class="mini-pill">开启 5m 配对窗</button><span id="oauth-pin-badge" class="pin-badge" hidden></span></div>
+<ul id="oauth-client-list" class="mini-list"></ul>
+</details>
+<div class="drawer-foot">
+<span id="ver-label">灵桥小球 v2.0.0</span>
+<span class="foot-links"><a id="link-open-log" href="#">日志</a> · <a id="link-reset-token" href="#">重置令牌</a> · <a id="link-quit" href="#">退出</a></span>
+</div>
+</div>
+</aside>
+<footer class="footer">
+<div class="view-switcher">
+<button id="btn-view-switcher" class="view-switcher-btn" aria-expanded="false"><span class="vs-icon">⌂</span><span id="view-switcher-label">概览</span><span class="vs-caret">▾</span></button>
+<div id="view-switcher-menu" class="glass-menu view-switcher-menu" hidden>
+<button class="view-menu-item active" data-view="overview"><span>概览</span></button>
+<button class="view-menu-item" data-view="activity"><span>活动与撤回</span><span id="activity-badge" class="tab-badge" hidden>0</span></button>
+<button class="view-menu-item" data-view="channel"><span>通道与自诊</span></button>
+<button class="view-menu-item" data-view="rules"><span>项目规矩</span></button>
+</div>
+</div>
+<button id="btn-settings-drawer" class="icon-btn gear-btn" title="设置">⚙</button>
+</footer>
+<div id="toast-bar" class="toast" hidden></div>
+</main>
+<script type="module" src="/src/panel/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>灵桥安全审批</title>
+<link rel="stylesheet" href="/src/approve/approve.css" />
+</head>
+<body>
+<div id="approve-shell" class="sh" data-risk="Yellow">
+<header class="hd" data-tauri-drag-region>
+<div class="hl" data-tauri-drag-region><span class="rd"></span><strong id="req-title" class="tt">安全操作确认</strong><span id="risk-badge" class="badge risk-yellow" data-risk="Yellow">常规确认</span></div>
+<div class="hr"><span id="countdown-label" class="cd">120s</span><button id="btn-close" class="xb" type="button" title="拒绝并关闭">×</button></div>
+</header>
+<div class="pt"><div id="countdown-bar" class="pf"></div></div>
+<div class="bd">
+<div id="req-meta" class="mr" hidden><span id="req-reason" class="rc"></span><span id="req-hint" class="eh">可直接微调后放行</span></div>
+<div id="req-detail" class="db"></div>
+<div id="cmd-edit-wrap" class="cw" hidden><textarea id="cmd-edit" class="ce" rows="4" spellcheck="false"></textarea></div>
+<div id="req-diff" class="dv" hidden></div>
+</div>
+<label id="session-grant-wrap" class="gr"><input id="chk-session-grant" type="checkbox" checked /><span>记住本工作区（后续操作不再反复弹窗，面板可关）</span></label>
+<footer class="ac">
+<button id="btn-deny" class="pb b0" type="button">拒绝 (N)</button>
+<button id="btn-trust" class="pb b1" type="button" title="本次运行本目录常规操作免弹窗，红线仍拦截">信任本工作区 (A)</button>
+<button id="btn-allow" class="pb b2" type="button">允许 (Y)</button>
+</footer>
+</div>
+<script type="module" src="/src/approve/main.ts"></script>
+</body>
+</html>

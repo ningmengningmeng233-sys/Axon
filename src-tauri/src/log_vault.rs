@@ -1,0 +1,365 @@
+use crate::AppError;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityStatus {
+    Running,
+    Success,
+    Denied,
+    Unchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    pub id: String,
+    pub ts_unix_ms: u64,
+    pub workspace_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub status: ActivityStatus,
+    pub checkpoint_id: Option<String>,
+    pub diff_preview: Option<String>,
+}
+
+struct LogVaultInner {
+    log_path: PathBuf,
+    max_log_bytes: u64,
+    capacity: usize,
+    logs: VecDeque<String>,
+    activities: HashMap<String, VecDeque<ActivityEvent>>,
+}
+
+#[derive(Clone)]
+pub struct LogVault {
+    inner: Arc<Mutex<LogVaultInner>>,
+}
+
+enum RedactionRule {
+    Replace(Regex, &'static str),
+    SkipIfKeyContext(Regex, &'static str),
+}
+
+fn redaction_rules() -> &'static Vec<RedactionRule> {
+    static RULES: OnceLock<Vec<RedactionRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            RedactionRule::Replace(
+                Regex::new(r"/mcp/[A-Za-z0-9_-]{8,}").expect("valid redaction regex"),
+                "/mcp/[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"(?i)(Authorization:\s*(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]+")
+                    .expect("valid redaction regex"),
+                "${1}[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+                    .expect("valid redaction regex"),
+                "${1}[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r#"(?i)((?:--token|-t)(?:\s+|=)["']?)[A-Za-z0-9._~+/=-]+"#)
+                    .expect("valid redaction regex"),
+                "${1}[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r#"(?i)([?&](?:token|access_token|auth|key)=)[^&\s"']+"#)
+                    .expect("valid redaction regex"),
+                "${1}[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(
+                    r#"(?i)((?:ngrok_authtoken|cf_tunnel_token|cloudflare_token|tunnel_token|custom_token|access_token|mcp_token|authtoken|api_key|secret)["']?\s*[=:]\s*["']?)[A-Za-z0-9._~+/=-]+"#,
+                )
+                .expect("valid redaction regex"),
+                "${1}[REDACTED]",
+            ),
+            RedactionRule::SkipIfKeyContext(
+                Regex::new(r#"\b(?:cf|ngrok|tok)_[A-Za-z0-9_-]{8,}\b(\s*["']?\s*[=:])?"#)
+                    .expect("valid redaction regex"),
+                "[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b")
+                    .expect("valid redaction regex"),
+                "[REDACTED_JWT]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"eyJ[A-Za-z0-9_.-]{10,}").expect("valid redaction regex"),
+                "[REDACTED_JWT]",
+            ),
+        ]
+    })
+}
+
+pub fn redact_str(input: &str) -> String {
+    LogVault::redact(input)
+}
+
+impl LogVault {
+    pub fn new(logs_dir: &Path, capacity: usize) -> Result<Self, AppError> {
+        Self::new_with_max_bytes(logs_dir, capacity, DEFAULT_MAX_LOG_BYTES)
+    }
+
+    pub fn new_with_max_bytes(
+        logs_dir: &Path,
+        capacity: usize,
+        max_log_bytes: u64,
+    ) -> Result<Self, AppError> {
+        fs::create_dir_all(logs_dir)?;
+        let log_path = logs_dir.join("lingoball.log");
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+
+        Ok(Self {
+            inner: Arc::new(Mutex::new(LogVaultInner {
+                log_path,
+                max_log_bytes: max_log_bytes.max(1),
+                capacity: capacity.max(1),
+                logs: VecDeque::new(),
+                activities: HashMap::new(),
+            })),
+        })
+    }
+
+    pub fn redact(input: &str) -> String {
+        let mut out = input.to_string();
+        for rule in redaction_rules() {
+            match rule {
+                RedactionRule::Replace(re, rep) => {
+                    if re.is_match(&out) {
+                        out = re.replace_all(&out, *rep).into_owned();
+                    }
+                }
+                RedactionRule::SkipIfKeyContext(re, rep) => {
+                    if re.is_match(&out) {
+                        out = re
+                            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                                if caps.get(1).is_some() {
+                                    caps[0].to_string()
+                                } else {
+                                    (*rep).to_string()
+                                }
+                            })
+                            .into_owned();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn emit_log(&self, level: &str, target: &str, msg: &str) {
+        let clean = Self::redact(msg);
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let line = format!("[{}] [{}] [{}] {}", ts_ms, level, target, clean);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.logs.len() >= guard.capacity {
+            guard.logs.pop_front();
+        }
+        guard.logs.push_back(line.clone());
+
+        let current_len = fs::metadata(&guard.log_path).map(|m| m.len()).unwrap_or(0);
+        let write_len = line.len() as u64 + 1;
+        if current_len > 0 && current_len + write_len > guard.max_log_bytes {
+            let rotated = guard.log_path.with_file_name("lingoball.log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&guard.log_path, &rotated);
+        }
+
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&guard.log_path)
+        {
+            let _ = writeln!(file, "{}", line);
+        }
+    }
+
+    pub fn push_activity(&self, mut event: ActivityEvent) -> ActivityEvent {
+        event.summary = Self::redact(&event.summary);
+        event.diff_preview = event.diff_preview.as_deref().map(Self::redact);
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let cap = guard.capacity;
+        let bucket = guard
+            .activities
+            .entry(event.workspace_id.clone())
+            .or_default();
+        if bucket.len() >= cap {
+            bucket.pop_front();
+        }
+        bucket.push_back(event.clone());
+        event
+    }
+
+    pub fn list_activities(&self, workspace_id: &str) -> Vec<ActivityEvent> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .activities
+            .get(workspace_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn recent_logs(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.logs.iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_strips_mcp_path_bearer_authtoken_cf_token_and_jwt() {
+        let raw = "POST /mcp/abcDEF1234567890 Authorization: Bearer tok_test_secret_xyz authtoken=ngrok_dummy_12345 --token cf_dummy_token_999 eyJhbGciOiJIUzI1NiJ9.payload.sig";
+        let out = LogVault::redact(raw);
+        for leaked in [
+            "abcDEF1234567890",
+            "tok_test_secret_xyz",
+            "ngrok_dummy_12345",
+            "cf_dummy_token_999",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ] {
+            assert!(!out.contains(leaked), "redacted output leaked {}", leaked);
+        }
+        assert!(out.contains("/mcp/[REDACTED]"));
+    }
+
+    #[test]
+    fn activities_are_isolated_by_workspace_id_and_ring_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = LogVault::new(dir.path(), 2).unwrap();
+        vault.push_activity(ActivityEvent {
+            id: "1".into(),
+            ts_unix_ms: 1,
+            workspace_id: "ws_a".into(),
+            tool: "read_file".into(),
+            summary: "Bearer secret_1".into(),
+            status: ActivityStatus::Success,
+            checkpoint_id: None,
+            diff_preview: Some("?token=query_secret_1".into()),
+        });
+        vault.push_activity(ActivityEvent {
+            id: "2".into(),
+            ts_unix_ms: 2,
+            workspace_id: "ws_b".into(),
+            tool: "edit_file".into(),
+            summary: "ok".into(),
+            status: ActivityStatus::Success,
+            checkpoint_id: Some("cp1".into()),
+            diff_preview: None,
+        });
+        vault.push_activity(ActivityEvent {
+            id: "3".into(),
+            ts_unix_ms: 3,
+            workspace_id: "ws_a".into(),
+            tool: "write_file".into(),
+            summary: "second".into(),
+            status: ActivityStatus::Success,
+            checkpoint_id: None,
+            diff_preview: None,
+        });
+        vault.push_activity(ActivityEvent {
+            id: "4".into(),
+            ts_unix_ms: 4,
+            workspace_id: "ws_a".into(),
+            tool: "delete_path".into(),
+            summary: "third".into(),
+            status: ActivityStatus::Denied,
+            checkpoint_id: None,
+            diff_preview: None,
+        });
+        let a_list = vault.list_activities("ws_a");
+        assert_eq!(a_list.len(), 2);
+        assert_eq!(a_list[0].id, "3");
+        assert_eq!(a_list[1].id, "4");
+        assert_eq!(vault.list_activities("ws_b").len(), 1);
+        assert_eq!(vault.list_activities("ws_b")[0].id, "2");
+    }
+
+    #[test]
+    fn emit_log_redacts_to_memory_and_disk_and_rotates_at_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = LogVault::new_with_max_bytes(dir.path(), 4, 180).unwrap();
+        for i in 0..5 {
+            vault.emit_log(
+                "INFO",
+                "mcp",
+                &format!("req {} Authorization: Basic bXlfdXNlcjpwYXNz_{}", i, i),
+            );
+        }
+        let logs = vault.recent_logs();
+        assert_eq!(logs.len(), 4);
+        for line in &logs {
+            assert!(!line.contains("bXlfdXNlcjpwYXNz"));
+        }
+        let cur = std::fs::read_to_string(dir.path().join("lingoball.log")).unwrap();
+        let rot = std::fs::read_to_string(dir.path().join("lingoball.log.1")).unwrap();
+        assert!(!cur.contains("bXlfdXNlcjpwYXNz"));
+        assert!(!rot.contains("bXlfdXNlcjpwYXNz"));
+        assert!(!rot.is_empty());
+    }
+
+    #[test]
+    fn redact_strips_cli_equals_and_json_values_while_preserving_keys() {
+        let cases = [
+            (
+                "cloudflared tunnel run --token=raw_equals_cf_secret_111",
+                "raw_equals_cf_secret_111",
+                None,
+            ),
+            (
+                "tool -t=raw_short_eq_secret_222",
+                "raw_short_eq_secret_222",
+                None,
+            ),
+            (
+                r#"{"authtoken": "json_raw_ngrok_secret_333"}"#,
+                "json_raw_ngrok_secret_333",
+                Some("\"authtoken\""),
+            ),
+            (
+                r#"{"ngrok_authtoken": "json_raw_ngrok_secret_444"}"#,
+                "json_raw_ngrok_secret_444",
+                Some("\"ngrok_authtoken\""),
+            ),
+            (
+                r#"{"cloudflare_token": "cf_raw_val_555", "api_key": "key_raw_val_666"}"#,
+                "cf_raw_val_555",
+                Some("\"cloudflare_token\""),
+            ),
+            (
+                r#"{"cloudflare_token": "cf_raw_val_555", "api_key": "key_raw_val_666"}"#,
+                "key_raw_val_666",
+                Some("\"api_key\""),
+            ),
+        ];
+
+        for (input, secret, expected_key) in cases {
+            let out = LogVault::redact(input);
+            assert!(!out.contains(secret), "leaked {} in {}", secret, out);
+            if let Some(key) = expected_key {
+                assert!(out.contains(key), "corrupted key {} in {}", key, out);
+            }
+        }
+    }
+}

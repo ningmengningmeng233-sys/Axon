@@ -1,0 +1,43 @@
+import { defineConfig } from 'vite';
+import { resolve } from 'node:path';
+
+export default defineConfig({
+  clearScreen: false,
+  esbuild: { legalComments: 'none' },
+  plugins: [
+    {
+      name: 'trim-html',
+      transformIndexHtml: (html) => html.replace(/>\s+</g, '><').replace(/\s*\/>/g, '>').replace(/ (?:crossorigin|type="(?:text|button)")/g, '').trim(),
+    },
+  ],
+  server: {
+    port: 1420,
+    strictPort: true,
+  },
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+    target: 'es2022',
+    cssTarget: 'chrome115',
+    minify: 'esbuild',
+    modulePreload: false,
+    rollupOptions: {
+      input: {
+        main: resolve(__dirname, 'index.html'),
+        ball: resolve(__dirname, 'ball.html'),
+        approve: resolve(__dirname, 'approve.html'),
+      },
+      output: {
+        entryFileNames: 'a/[name].js',
+        chunkFileNames: 'a/[name].js',
+        assetFileNames: 'a/[name][extname]',
+        manualChunks(id) {
+          if (id.includes('@tauri-apps') || id.includes('src/shared') || id.includes('src\\shared')) {
+            return 's';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
+});

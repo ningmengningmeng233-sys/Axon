@@ -1,0 +1,68 @@
+name: Release LingoBall-v2
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: "--target x86_64-pc-windows-msvc"
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin"
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci || npm install
+
+      - name: Run frontend unit tests and bundle checks
+        run: |
+          node --test src/ball/ball_state.test.ts src/panel/ui_contract.test.ts
+          npm run build
+          node scripts/check_release_bundle.mjs
+
+      - name: Run Rust test suite
+        working-directory: src-tauri
+        run: cargo test -- --test-threads=4
+
+      - name: Build and sign Tauri release artifacts (Ed25519)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "LingoBall-v2 v__VERSION__"
+          releaseBody: "Cross-platform signed release for Windows x64 and macOS arm64/x64."
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

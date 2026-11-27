@@ -1,0 +1,13 @@
+node_modules/
+dist/
+data/
+release-portable/
+release-dist/
+portable.flag
+target/
+src-tauri/.cargo/config.toml
+*.log
+*.enc
+*.zip
+.DS_Store
+Thumbs.db

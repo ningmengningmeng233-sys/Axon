@@ -1,0 +1,300 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  classifyLatencyTier,
+  computeEdgePeekPosition,
+  computeOrbTelemetry,
+  createBallCapsuleController,
+  isRightDocked,
+  mapStateToMotionMode,
+  mapTunnelToBallState,
+  normalizeOrbSkin,
+} from './main.ts';
+import type { BallStateEvent } from '../shared/ipc.ts';
+
+function makeBaseState(overrides: Partial<BallStateEvent> = {}): BallStateEvent {
+  return {
+    tunnel_kind: 'ngrok',
+    tunnel_phase: 'Online',
+    has_working_job: false,
+    has_pending_approval: false,
+    kill_switched: false,
+    label: '',
+    skin: 'glass',
+    edge_peek: false,
+    ...overrides,
+  };
+}
+
+function createFakeTimers() {
+  let nextId = 1;
+  const tasks = new Map<number, { fn: () => void; ms: number }>();
+  return {
+    setTimer: (fn: () => void, ms: number) => {
+      const id = nextId++;
+      tasks.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: (id: unknown) => {
+      tasks.delete(id as number);
+    },
+    fireAll: () => {
+      for (const [id, task] of [...tasks.entries()]) {
+        tasks.delete(id);
+        task.fn();
+      }
+    },
+    pendingCount: () => tasks.size,
+    getTaskMs: (id: number) => tasks.get(id)?.ms,
+  };
+}
+
+test('maps 6 visual states with approval and working priority', () => {
+  assert.equal(mapTunnelToBallState('ngrok', 'Off', false, false), 'off');
+  assert.equal(mapTunnelToBallState('ngrok', 'Starting', false, false), 'starting');
+  assert.equal(mapTunnelToBallState('ngrok', 'Online', false, false), 'ready');
+  assert.equal(mapTunnelToBallState('ngrok', 'Online', true, false), 'working');
+  assert.equal(mapTunnelToBallState('ngrok', 'DegradedReconnecting', false, false), 'reconnecting');
+  assert.equal(mapTunnelToBallState('ngrok', 'Online', true, true), 'approval');
+});
+
+test('computes 8px crescent peek on left and right screen edges', () => {
+  assert.deepEqual(computeEdgePeekPosition(12, 200, 1920, 60), { edge: 'left', peekX: -52 });
+  assert.deepEqual(computeEdgePeekPosition(1855, 200, 1920, 60), { edge: 'right', peekX: 1912 });
+  assert.deepEqual(computeEdgePeekPosition(500, 200, 1920, 60), { edge: 'none', peekX: 500 });
+});
+
+test('transient ball://progress expands pill and auto-collapses after ttl_ms', () => {
+  const timers = createFakeTimers();
+  const expandCalls: boolean[] = [];
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    onExpandChange: (exp) => expandCalls.push(exp),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '读取 foo.ts', kind: 'read', ttl_ms: 3000 });
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '读取 foo.ts');
+  assert.equal(ctrl.getState().kind, 'read');
+  assert.equal(ctrl.getState().persistent, false);
+  assert.deepEqual(expandCalls, [true]);
+  assert.equal(timers.pendingCount(), 1);
+
+  timers.fireAll();
+  assert.equal(ctrl.isVisible(), false);
+  assert.deepEqual(expandCalls, [true, false]);
+});
+
+test('superseding progress resets timer and stale generation cannot collapse newer pill', () => {
+  const timers = createFakeTimers();
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '读取 a.ts', kind: 'read', ttl_ms: 3000 });
+  const staleGen = ctrl.getState().generation;
+  ctrl.handleProgress({ label: '修改 b.ts', kind: 'write', ttl_ms: 3000 });
+  assert.equal(ctrl.getState().label, '修改 b.ts');
+  assert.equal(ctrl.getState().kind, 'write');
+
+  // Stale generation expiry must be ignored
+  ctrl.expire(staleGen);
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '修改 b.ts');
+
+  timers.fireAll();
+  assert.equal(ctrl.isVisible(), false);
+});
+
+test('routine ball://state tick with empty label does not clobber active transient pill', () => {
+  const timers = createFakeTimers();
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '已放行', kind: 'done', ttl_ms: 1500 });
+  ctrl.handleState(makeBaseState({ label: '' }), 'ready');
+
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '已放行');
+
+  timers.fireAll();
+  assert.equal(ctrl.isVisible(), false);
+});
+
+test('persistent approval and kill_switched override transient pill and clear when resolved', () => {
+  const timers = createFakeTimers();
+  const expandCalls: boolean[] = [];
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    onExpandChange: (exp) => expandCalls.push(exp),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '读取 a.ts', kind: 'read', ttl_ms: 3000 });
+  ctrl.handleState(makeBaseState({ has_pending_approval: true, label: '待审批' }), 'approval');
+  assert.equal(ctrl.getState().persistent, true);
+  assert.equal(ctrl.getState().kind, 'approval');
+  assert.equal(timers.pendingCount(), 0);
+
+  // Resolving approval clears persistent capsule cleanly
+  ctrl.handleState(makeBaseState({ has_pending_approval: false, label: '' }), 'ready');
+  assert.equal(ctrl.isVisible(), false);
+  assert.deepEqual(expandCalls, [true, false]);
+
+  // Kill switch persistent pill
+  ctrl.handleState(makeBaseState({ kill_switched: true, label: '' }), 'approval');
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '已熔断');
+  assert.equal(ctrl.getState().persistent, true);
+});
+
+test('isRightDocked detects right-side and right-edge positions', () => {
+  assert.equal(isRightDocked(1740, 72, 0, 1920), true);
+  assert.equal(isRightDocked(1000, 72, 0, 1920), true);
+  assert.equal(isRightDocked(40, 72, 0, 1920), false);
+});
+
+test('empty-label persistent or approval progress does not interrupt active capsule', () => {
+  const timers = createFakeTimers();
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '读取 foo.ts', kind: 'read', ttl_ms: 3000 });
+  ctrl.handleProgress({ label: '   ', kind: 'approval', ttl_ms: 3000 });
+  ctrl.handleProgress({ label: '', kind: 'read', ttl_ms: 0 });
+
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '读取 foo.ts');
+  assert.equal(ctrl.getState().persistent, false);
+  assert.equal(timers.pendingCount(), 1);
+
+  timers.fireAll();
+  assert.equal(ctrl.isVisible(), false);
+});
+
+test('routine ball://state heartbeat does not clobber progress-originated persistent capsule', () => {
+  const timers = createFakeTimers();
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  // Case 1: persistent read/write via ttl_ms <= 0
+  ctrl.handleProgress({ label: '持久只读提示', kind: 'read', ttl_ms: -1 });
+  ctrl.handleState(makeBaseState({ has_pending_approval: false, kill_switched: false, label: '' }), 'ready');
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '持久只读提示');
+  assert.equal(ctrl.getState().persistent, true);
+
+  // Case 2: approval progress before ball://state flips has_pending_approval=true
+  ctrl.handleProgress({ label: '等待确认', kind: 'approval', ttl_ms: 3000 });
+  ctrl.handleState(makeBaseState({ has_pending_approval: false, kill_switched: false, label: '' }), 'ready');
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '等待确认');
+  assert.equal(ctrl.getState().persistent, true);
+
+  // Case 3: once state syncs has_pending_approval=true and then resolves, state clears cleanly
+  ctrl.handleState(makeBaseState({ has_pending_approval: true, label: '待审批' }), 'approval');
+  assert.equal(ctrl.isVisible(), true);
+  ctrl.handleState(makeBaseState({ has_pending_approval: false, label: '' }), 'ready');
+  assert.equal(ctrl.isVisible(), false);
+
+  // Case 4: transient progress after state-persistent does not leave stale persistentSource
+  ctrl.handleProgress({ label: '读取 bar.ts', kind: 'read', ttl_ms: 3000 });
+  assert.equal(ctrl.getState().persistent, false);
+  timers.fireAll();
+  assert.equal(ctrl.isVisible(), false);
+});
+
+test('computeEdgePeekPosition supports multi-monitor availLeft and isRightDocked is width-stable', () => {
+  // Right monitor [1920, 3840)
+  assert.deepEqual(computeEdgePeekPosition(1930, 200, 1920, 72, 1920), { edge: 'left', peekX: 1856 });
+  assert.deepEqual(computeEdgePeekPosition(3760, 200, 1920, 72, 1920), { edge: 'right', peekX: 3832 });
+  assert.deepEqual(computeEdgePeekPosition(2800, 200, 1920, 72, 1920), { edge: 'none', peekX: 2800 });
+
+  // Left monitor [-1920, 0)
+  assert.deepEqual(computeEdgePeekPosition(-1910, 200, 1920, 72, -1920), { edge: 'left', peekX: -1984 });
+  assert.deepEqual(computeEdgePeekPosition(-80, 200, 1920, 72, -1920), { edge: 'right', peekX: -8 });
+
+  // Stability across collapsed (72px) and expanded (236px) near centerline
+  assert.equal(isRightDocked(900, 72, 0, 1920), false);
+  assert.equal(isRightDocked(900, 236, 0, 1920, false), false);
+
+  // Right-docked shifted left on expand (orb at x=940, expanded window at x=776, pillLeft=true)
+  assert.equal(isRightDocked(940, 72, 0, 1920, false), true);
+  assert.equal(isRightDocked(776, 236, 0, 1920, true), true);
+});
+
+test('normalizes orb skins and maps visual states to Thinking-Orbs motion modes', () => {
+  assert.equal(normalizeOrbSkin('glass'), 'glass');
+  assert.equal(normalizeOrbSkin('light'), 'light');
+  assert.equal(normalizeOrbSkin('bridge'), 'bridge');
+  assert.equal(normalizeOrbSkin('particles'), 'bridge');
+  assert.equal(normalizeOrbSkin('unknown'), 'glass');
+  assert.equal(mapStateToMotionMode('off'), 'breathing');
+  assert.equal(mapStateToMotionMode('starting'), 'connecting');
+  assert.equal(mapStateToMotionMode('ready'), 'listening');
+  assert.equal(mapStateToMotionMode('working'), 'weaving');
+  assert.equal(mapStateToMotionMode('reconnecting'), 'searching');
+  assert.equal(mapStateToMotionMode('approval'), 'alert');
+});
+
+test('warn progress pill is non-persistent and auto-collapses after ttl_ms', () => {
+  const timers = createFakeTimers();
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '图片超过 380KB', kind: 'warn', ttl_ms: 2500 });
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().kind, 'warn');
+  assert.equal(ctrl.getState().persistent, false);
+  assert.equal(timers.pendingCount(), 1);
+
+  timers.fireAll();
+  assert.equal(ctrl.isVisible(), false);
+});
+
+test('orb telemetry adapts color & energy smoothly to network latency tiers and live traffic', () => {
+  assert.equal(classifyLatencyTier(null), 'fast');
+  assert.equal(classifyLatencyTier(180), 'fast');
+  assert.equal(classifyLatencyTier(680), 'moderate');
+  assert.equal(classifyLatencyTier(2014), 'slow');
+
+  const fastIdle = computeOrbTelemetry('ready', 40, 0, 0);
+  const midIdle = computeOrbTelemetry('ready', 680, 0, 0);
+  const slowIdle = computeOrbTelemetry('ready', 2014, 0, 0);
+  // Fast online: emerald-cyan (green >> red); slow online: amber-coral (red >> green)
+  assert.ok(fastIdle.c1[1] > fastIdle.c1[0] + 100);
+  assert.ok(slowIdle.c1[0] > slowIdle.c1[1] + 50);
+  assert.notDeepEqual(fastIdle.c2, midIdle.c2);
+  assert.notDeepEqual(midIdle.c1, slowIdle.c1);
+
+  // Heavy traffic burst shifts hues toward violet/magenta-gold and raises speed, wave amp, aura
+  const heavyFlow = computeOrbTelemetry('ready', 40, 9000, 1);
+  assert.ok(heavyFlow.traffic > 0.85);
+  assert.ok(heavyFlow.speed > fastIdle.speed + 1.2);
+  assert.ok(heavyFlow.amp > fastIdle.amp + 0.5);
+  assert.ok(heavyFlow.spinSec < fastIdle.spinSec - 3);
+  assert.ok(heavyFlow.c1[0] > fastIdle.c1[0] + 100);
+
+  // Approval and off preserve distinct palettes regardless of latency
+  const alert = computeOrbTelemetry('approval', 40, 0, 0);
+  assert.ok(alert.c1[0] > 220 && alert.c1[1] < 90);
+  const off = computeOrbTelemetry('off', 2014, 9000, 1);
+  assert.equal(off.traffic, 0);
+});

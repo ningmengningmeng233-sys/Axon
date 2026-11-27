@@ -1,0 +1,914 @@
+use crate::platform::{ManagedChild, PlatformDriver};
+use crate::AppError;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Duration;
+use win32job::{ExtendedLimitInfo, Job};
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW,
+    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
+    DWM_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::JobObjects::TerminateJobObject;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, CREATE_NO_WINDOW,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsWindowVisible, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    TranslateMessage, GWL_EXSTYLE, HWND_TOPMOST, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_OVERLAPPED,
+};
+
+pub struct WindowsPlatformDriver;
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut edges: Vec<(u32, u32)> = Vec::new();
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+
+            let root_pid = std::process::id();
+            let mut tree = vec![root_pid];
+            let mut idx = 0;
+            while idx < tree.len() {
+                let parent = tree[idx];
+                idx += 1;
+                for &(pid, ppid) in &edges {
+                    if ppid == parent && !tree.contains(&pid) {
+                        tree.push(pid);
+                    }
+                }
+            }
+            for pid in tree.into_iter().skip(1) {
+                if let Ok(h) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                ) {
+                    let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DragAnchor {
+    win_x0: i32,
+    win_y0: i32,
+    cur_x0: Option<i32>,
+    cur_y0: Option<i32>,
+    win_w: i32,
+    win_h: i32,
+}
+
+static DRAG_ANCHOR: OnceLock<Mutex<Option<DragAnchor>>> = OnceLock::new();
+static HARDWARE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Default)]
+struct BallExpandState {
+    expanded: bool,
+    shifted_left_by: i32,
+}
+
+static BALL_EXPAND_STATE: OnceLock<Mutex<BallExpandState>> = OnceLock::new();
+
+fn ball_expand_state_slot() -> &'static Mutex<BallExpandState> {
+    BALL_EXPAND_STATE.get_or_init(|| Mutex::new(BallExpandState::default()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BallExpandGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub next_expanded: bool,
+    pub next_shifted_left: i32,
+}
+
+pub fn compute_ball_expand_geometry(
+    cur_rect: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    scale: f64,
+    expanded: bool,
+    currently_expanded: bool,
+    prev_shifted_left: i32,
+) -> BallExpandGeometry {
+    let eff_scale = if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    };
+    let collapsed_w = (72.0 * eff_scale).round() as i32;
+    let expanded_w = (236.0 * eff_scale).round() as i32;
+    let h = (72.0 * eff_scale).round() as i32;
+    let delta = (expanded_w - collapsed_w).max(0);
+    let target_w = if expanded { expanded_w } else { collapsed_w };
+    let target_y = cur_rect.1.clamp(work.1, (work.3 - h).max(work.1));
+
+    if expanded && !currently_expanded {
+        let center_x = (cur_rect.0 + cur_rect.2) / 2;
+        let work_center_x = (work.0 + work.2) / 2;
+        let right_docked = center_x >= work_center_x || (cur_rect.0 + expanded_w) > work.2;
+        let target_x = if right_docked {
+            (cur_rect.0 - delta).clamp(work.0, (work.2 - expanded_w).max(work.0))
+        } else {
+            cur_rect.0.clamp(work.0, (work.2 - expanded_w).max(work.0))
+        };
+        let next_shifted = (cur_rect.0 - target_x).max(0);
+        BallExpandGeometry {
+            x: target_x,
+            y: target_y,
+            width: expanded_w,
+            height: h,
+            next_expanded: true,
+            next_shifted_left: next_shifted,
+        }
+    } else if !expanded && currently_expanded {
+        let target_x = (cur_rect.0 + prev_shifted_left)
+            .clamp(work.0, (work.2 - collapsed_w).max(work.0));
+        BallExpandGeometry {
+            x: target_x,
+            y: target_y,
+            width: collapsed_w,
+            height: h,
+            next_expanded: false,
+            next_shifted_left: 0,
+        }
+    } else {
+        let target_x = cur_rect.0.clamp(work.0, (work.2 - target_w).max(work.0));
+        BallExpandGeometry {
+            x: target_x,
+            y: target_y,
+            width: target_w,
+            height: h,
+            next_expanded: expanded,
+            next_shifted_left: if expanded { prev_shifted_left } else { 0 },
+        }
+    }
+}
+
+pub fn set_ball_expanded(window: &tauri::WebviewWindow, expanded: bool) {
+    if HARDWARE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let work = monitor_work_area_for_point(POINT {
+            x: (wr.left + wr.right) / 2,
+            y: (wr.top + wr.bottom) / 2,
+        });
+        let geom = {
+            let mut st = ball_expand_state_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let g = compute_ball_expand_geometry(
+                (wr.left, wr.top, wr.right, wr.bottom),
+                (work.left, work.top, work.right, work.bottom),
+                scale,
+                expanded,
+                st.expanded,
+                st.shifted_left_by,
+            );
+            st.expanded = g.next_expanded;
+            st.shifted_left_by = g.next_shifted_left;
+            g
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            geom.x,
+            geom.y,
+            geom.width,
+            geom.height,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn adjust_pos_for_collapsed_save(x: i32) -> i32 {
+    let st = ball_expand_state_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if st.expanded {
+        x + st.shifted_left_by
+    } else {
+        x
+    }
+}
+
+fn drag_anchor_slot() -> &'static Mutex<Option<DragAnchor>> {
+    DRAG_ANCHOR.get_or_init(|| Mutex::new(None))
+}
+
+fn primary_mouse_button_down() -> bool {
+    unsafe {
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON.0 as i32
+        } else {
+            VK_LBUTTON.0 as i32
+        };
+        (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+    }
+}
+
+fn monitor_work_area_for_point(pt: POINT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.0.is_null() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+}
+
+pub fn default_ball_position(window: &tauri::WebviewWindow) -> Option<(i32, i32)> {
+    let hwnd = window.hwnd().ok()?;
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let w = (wr.right - wr.left).max(72);
+        let h = (wr.bottom - wr.top).max(72);
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hmon.0.is_null() || !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        // Offset cleanly from bottom-right corner so v2 never overlaps v1 ball
+        let x = (mi.rcWork.right - w - 108).max(mi.rcWork.left + 8);
+        let y = (mi.rcWork.bottom - h - 180).max(mi.rcWork.top + 8);
+        Some((x, y))
+    }
+}
+
+pub fn set_window_pos_physical(window: &tauri::WebviewWindow, x: i32, y: i32) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        let mut wr = RECT::default();
+        let (w, h) = if GetWindowRect(hwnd, &mut wr).is_ok() {
+            ((wr.right - wr.left).max(40), (wr.bottom - wr.top).max(40))
+        } else {
+            (72, 72)
+        };
+        let work = monitor_work_area_for_point(POINT { x: x + w / 2, y: y + h / 2 });
+        let cx = x.clamp(work.left, (work.right - w).max(work.left));
+        let cy = y.clamp(work.top, (work.bottom - h).max(work.top));
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            cx,
+            cy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn snap_and_apply_window_rect(hwnd: HWND) -> Option<(i32, i32)> {
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let w = (wr.right - wr.left).max(40);
+        let h = (wr.bottom - wr.top).max(40);
+        let work = monitor_work_area_for_point(POINT {
+            x: wr.left + w / 2,
+            y: wr.top + h / 2,
+        });
+        let snap_margin = 26;
+        let rest_pad = 8;
+        let mut final_x = wr.left.clamp(work.left, (work.right - w).max(work.left));
+        let final_y = wr.top.clamp(work.top, (work.bottom - h).max(work.top));
+        if (final_x - work.left) <= snap_margin {
+            final_x = work.left + rest_pad;
+        } else if (work.right - (final_x + w)) <= snap_margin {
+            final_x = (work.right - w - rest_pad).max(work.left);
+        }
+        if final_x != wr.left || final_y != wr.top {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                final_x,
+                final_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        {
+            let mut st = ball_expand_state_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if st.expanded {
+                let center_x = final_x + w / 2;
+                let work_center_x = (work.left + work.right) / 2;
+                let right_docked =
+                    center_x >= work_center_x || (work.right - (final_x + w)) <= snap_margin;
+                st.shifted_left_by = if right_docked { (w - h).max(0) } else { 0 };
+            }
+        }
+        Some((final_x, final_y))
+    }
+}
+
+pub fn begin_ball_drag(
+    window: &tauri::WebviewWindow,
+    on_hardware_finish: Box<dyn FnOnce(bool, Option<(i32, i32)>) + Send>,
+) -> Result<bool, AppError> {
+    let hwnd = window
+        .hwnd()
+        .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+
+    let (wr, cursor_opt) = unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return Err(AppError::Platform("failed to query ball rect".into()));
+        }
+        let mut pt = POINT::default();
+        let cur = if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        };
+        (wr, cur)
+    };
+
+    let anchor = DragAnchor {
+        win_x0: wr.left,
+        win_y0: wr.top,
+        cur_x0: cursor_opt.map(|c| c.0),
+        cur_y0: cursor_opt.map(|c| c.1),
+        win_w: (wr.right - wr.left).max(40),
+        win_h: (wr.bottom - wr.top).max(40),
+    };
+    *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(anchor);
+
+    // On a real interactive Windows desktop (cursor readable + physical button held),
+    // run a 200Hz OS-level cursor tracker so WS_EX_NOACTIVATE can NEVER drop mouse capture
+    // when the cursor moves rapidly outside the 72x72 ball bounds.
+    if let (Some((cx0, cy0)), true) = (cursor_opt, primary_mouse_button_down()) {
+        if HARDWARE_DRAG_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let hwnd_raw = hwnd.0 as isize;
+            let _ = std::thread::Builder::new()
+                .name("lingoball-hw-drag".to_string())
+                .spawn(move || {
+                    let hwnd = HWND(hwnd_raw as *mut c_void);
+                    let mut dragged = false;
+                    let mut last_x = anchor.win_x0;
+                    let mut last_y = anchor.win_y0;
+
+                    while primary_mouse_button_down() {
+                        let mut pt = POINT::default();
+                        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                            let dx = pt.x - cx0;
+                            let dy = pt.y - cy0;
+                            if !dragged && (dx * dx + dy * dy) > 25 {
+                                dragged = true;
+                            }
+                            if dragged {
+                                let work = monitor_work_area_for_point(pt);
+                                let nx = (anchor.win_x0 + dx)
+                                    .clamp(work.left, (work.right - anchor.win_w).max(work.left));
+                                let ny = (anchor.win_y0 + dy)
+                                    .clamp(work.top, (work.bottom - anchor.win_h).max(work.top));
+                                if nx != last_x || ny != last_y {
+                                    last_x = nx;
+                                    last_y = ny;
+                                    unsafe {
+                                        // SWP_NOZORDER avoids DWM global Z-order re-evaluation every tick (eliminates drag stutter);
+                                        // HWND_TOPMOST is re-asserted once on release in snap_and_apply_window_rect.
+                                        let _ = SetWindowPos(
+                                            hwnd,
+                                            None,
+                                            nx,
+                                            ny,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+
+                    let final_pos = if dragged {
+                        snap_and_apply_window_rect(hwnd)
+                    } else {
+                        None
+                    };
+                    *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    HARDWARE_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+                    on_hardware_finish(dragged, final_pos);
+                });
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+pub fn update_ball_drag(window: &tauri::WebviewWindow, dx: i32, dy: i32) -> Result<(), AppError> {
+    if HARDWARE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let anchor = match *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) {
+        Some(a) => a,
+        None => {
+            let hwnd = window
+                .hwnd()
+                .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+            let wr = unsafe {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_err() {
+                    return Ok(());
+                }
+                r
+            };
+            let a = DragAnchor {
+                win_x0: wr.left,
+                win_y0: wr.top,
+                cur_x0: None,
+                cur_y0: None,
+                win_w: (wr.right - wr.left).max(40),
+                win_h: (wr.bottom - wr.top).max(40),
+            };
+            *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(a);
+            a
+        }
+    };
+    let hwnd = window
+        .hwnd()
+        .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+    unsafe {
+        let (eff_dx, eff_dy, ref_pt) = if let (Some(cx0), Some(cy0)) = (anchor.cur_x0, anchor.cur_y0)
+        {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                (pt.x - cx0, pt.y - cy0, pt)
+            } else {
+                (
+                    dx,
+                    dy,
+                    POINT {
+                        x: anchor.win_x0 + dx + anchor.win_w / 2,
+                        y: anchor.win_y0 + dy + anchor.win_h / 2,
+                    },
+                )
+            }
+        } else {
+            (
+                dx,
+                dy,
+                POINT {
+                    x: anchor.win_x0 + dx + anchor.win_w / 2,
+                    y: anchor.win_y0 + dy + anchor.win_h / 2,
+                },
+            )
+        };
+        let work = monitor_work_area_for_point(ref_pt);
+        let nx = (anchor.win_x0 + eff_dx)
+            .clamp(work.left, (work.right - anchor.win_w).max(work.left));
+        let ny = (anchor.win_y0 + eff_dy)
+            .clamp(work.top, (work.bottom - anchor.win_h).max(work.top));
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            nx,
+            ny,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    Ok(())
+}
+
+pub fn end_ball_drag(window: &tauri::WebviewWindow) -> Option<(i32, i32)> {
+    if HARDWARE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return None;
+    }
+    *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let hwnd = window.hwnd().ok()?;
+    snap_and_apply_window_rect(hwnd)
+}
+
+pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let dark_mode: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::WebviewWindow) {
+    let (Ok(ball_hwnd), Ok(panel_hwnd)) = (ball.hwnd(), panel.hwnd()) else {
+        return;
+    };
+    unsafe {
+        let mut br = RECT::default();
+        let mut pr = RECT::default();
+        if GetWindowRect(ball_hwnd, &mut br).is_err() || GetWindowRect(panel_hwnd, &mut pr).is_err() {
+            return;
+        }
+        let scale = panel.scale_factor().unwrap_or(1.0);
+        let pw = (pr.right - pr.left).max((328.0 * scale).round() as i32);
+        let ph = (pr.bottom - pr.top).max((460.0 * scale).round() as i32);
+        let center = POINT {
+            x: (br.left + br.right) / 2,
+            y: (br.top + br.bottom) / 2,
+        };
+        let work = monitor_work_area_for_point(center);
+        let gap = 12;
+
+        // Place panel to the left of the ball if there is room, otherwise to the right
+        let x = if br.left - gap - pw >= work.left {
+            br.left - gap - pw
+        } else if br.right + gap + pw <= work.right {
+            br.right + gap
+        } else {
+            (work.right - pw - 16).max(work.left)
+        };
+        let y = (br.bottom - ph).clamp(work.top + 8, (work.bottom - ph - 8).max(work.top + 8));
+
+        let _ = SetWindowPos(
+            panel_hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+}
+
+impl WindowsPlatformDriver {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for WindowsPlatformDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) fn terminate_job(job: &Job) -> Result<(), AppError> {
+    let handle = HANDLE(job.handle() as *mut c_void);
+    unsafe { TerminateJobObject(handle, 1) }
+        .map_err(|e| AppError::Platform(format!("TerminateJobObject failed: {}", e)))
+}
+
+static POWER_RESUME_CALLBACKS: OnceLock<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+static POWER_WATCHER_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+
+fn callbacks_registry() -> &'static Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> {
+    POWER_RESUME_CALLBACKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+unsafe extern "system" fn power_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_POWERBROADCAST {
+        let evt = wparam.0 as u32;
+        if evt == PBT_APMRESUMEAUTOMATIC || evt == PBT_APMRESUMESUSPEND {
+            let list = {
+                let guard = callbacks_registry().lock().unwrap_or_else(|p| p.into_inner());
+                guard.clone()
+            };
+            for cb in list {
+                cb();
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_power_watcher_started() -> Result<(), AppError> {
+    let res = POWER_WATCHER_INIT.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let spawn_res = std::thread::Builder::new()
+            .name("lingoball-power-watcher".to_string())
+            .spawn(move || unsafe {
+                let class_name = w!("LingoBallPowerWatcherClass");
+                let hmod = match GetModuleHandleW(None) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("GetModuleHandleW failed: {}", e)));
+                        return;
+                    }
+                };
+                let hinstance = HINSTANCE(hmod.0);
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(power_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let atom = RegisterClassW(&wc);
+                if atom == 0 {
+                    let _ = tx.send(Err("RegisterClassW failed".into()));
+                    return;
+                }
+
+                // Hidden top-level WS_OVERLAPPED window (NOT HWND_MESSAGE) so WM_POWERBROADCAST is delivered.
+                let hwnd = match CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    w!("LingoBallPowerWatcher"),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance),
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("CreateWindowExW failed: {}", e)));
+                        return;
+                    }
+                };
+                let _ = hwnd;
+                let _ = tx.send(Ok(()));
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
+
+        if let Err(e) = spawn_res {
+            return Err(format!("spawn power watcher thread failed: {}", e));
+        }
+        rx.recv()
+            .unwrap_or_else(|e| Err(format!("power watcher channel closed: {}", e)))
+    });
+
+    res.clone().map_err(AppError::Platform)
+}
+
+impl PlatformDriver for WindowsPlatformDriver {
+    fn spawn_managed_command(&self, cmd: &mut Command) -> Result<ManagedChild, AppError> {
+        let mut info = ExtendedLimitInfo::new();
+        info.limit_kill_on_job_close();
+        let job = Job::create_with_limit_info(&info)
+            .map_err(|e| AppError::Platform(format!("Job::create_with_limit_info failed: {}", e)))?;
+
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AppError::Platform(format!("spawn failed: {}", e)))?;
+
+        if let Err(err) = job.assign_process(child.as_raw_handle() as isize) {
+            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+            if !already_exited {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppError::Platform(format!("Job::assign_process failed: {}", err)));
+            }
+        }
+
+        Ok(ManagedChild {
+            child,
+            job: Some(job),
+            killed: false,
+        })
+    }
+
+    fn is_fullscreen_active(&self, self_hwnd: Option<isize>) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if let (Some(self_ptr), false) = (self_hwnd, fg.0.is_null()) {
+                if fg.0 as isize == self_ptr {
+                    return false;
+                }
+            }
+
+            if let Ok(state) = SHQueryUserNotificationState() {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                    return true;
+                }
+            }
+
+            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+                return false;
+            }
+
+            let mut class_buf = [0u16; 128];
+            let len = GetClassNameW(fg, &mut class_buf);
+            if len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+                if matches!(
+                    class_name.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                ) {
+                    return false;
+                }
+            }
+
+            let mut win_rect = RECT::default();
+            if GetWindowRect(fg, &mut win_rect).is_err() {
+                return false;
+            }
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if hmon.0.is_null() {
+                return false;
+            }
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return false;
+            }
+
+            win_rect.left <= mi.rcMonitor.left
+                && win_rect.top <= mi.rcMonitor.top
+                && win_rect.right >= mi.rcMonitor.right
+                && win_rect.bottom >= mi.rcMonitor.bottom
+        }
+    }
+
+    fn set_capture_stealth(
+        &self,
+        window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        let hwnd = window
+            .hwnd()
+            .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+        let affinity = if enabled {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        unsafe { SetWindowDisplayAffinity(hwnd, affinity) }
+            .map_err(|e| AppError::Platform(format!("SetWindowDisplayAffinity failed: {}", e)))
+    }
+
+    fn set_no_activate(
+        &self,
+        window: &tauri::WebviewWindow,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        let hwnd = window
+            .hwnd()
+            .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+        unsafe {
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let flag = WS_EX_NOACTIVATE.0 as isize;
+            let next = if enabled {
+                current | flag
+            } else {
+                current & !flag
+            };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+        Ok(())
+    }
+
+    fn apply_window_vibrancy(&self, window: &tauri::WebviewWindow) -> Result<(), AppError> {
+        let hwnd = window
+            .hwnd()
+            .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+        unsafe {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+            let dark_mode: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_mode as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+
+            let transient = DWMSBT_TRANSIENTWINDOW;
+            let res = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&transient as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+            if res.is_err() {
+                let main = DWMSBT_MAINWINDOW;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&main as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                    size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn register_power_resume(&self, on_resume: Arc<dyn Fn() + Send + Sync>) -> Result<(), AppError> {
+        ensure_power_watcher_started()?;
+        let mut guard = callbacks_registry().lock().unwrap_or_else(|p| p.into_inner());
+        guard.push(on_resume);
+        Ok(())
+    }
+}

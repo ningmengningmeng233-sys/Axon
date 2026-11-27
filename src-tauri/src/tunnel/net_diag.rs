@@ -1,0 +1,320 @@
+use crate::config::ProxyMode;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetDiagReport {
+    pub system_proxy: Option<String>,
+    pub clash_fake_ip_detected: bool,
+    pub dns_samples: Vec<(String, String)>,
+    pub tcp_443_direct_ms: Option<u64>,
+    pub tcp_443_proxy_ms: Option<u64>,
+    pub suggested_clash_rules: String,
+}
+
+pub fn is_fake_ip_198_18(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
+    let detected = tokio::task::spawn_blocking(detect_system_proxy)
+        .await
+        .ok()
+        .flatten();
+    let system_proxy = match proxy_mode {
+        ProxyMode::Custom(u) => normalize_proxy_entry(u).or(detected),
+        _ => detected,
+    };
+
+    let targets = [
+        "connect.ngrok-agent.com",
+        "region1.v2.argotunnel.com",
+    ];
+    let mut dns_samples = Vec::new();
+    let mut fake_ip_hit = false;
+
+    for host in targets {
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::lookup_host((host, 443)),
+        )
+        .await;
+        match lookup {
+            Ok(Ok(addrs)) => {
+                let ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).take(3).collect();
+                for ip in &ips {
+                    if is_fake_ip_198_18(*ip) {
+                        fake_ip_hit = true;
+                    }
+                }
+                let formatted = ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                dns_samples.push((host.to_string(), formatted));
+            }
+            _ => {
+                dns_samples.push((host.to_string(), "unresolved".to_string()));
+            }
+        }
+    }
+
+    let tcp_443_direct_ms = probe_tcp_ms("connect.ngrok-agent.com:443").await;
+    let tcp_443_proxy_ms = if let Some(ref proxy) = system_proxy {
+        if let Some(addr) = extract_host_port(proxy) {
+            probe_tcp_ms(&addr).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let suggested_clash_rules = [
+        "# 将以下规则加入 Clash / Mihomo rules 顶部以绕过 TUN Fake-IP 断流：",
+        "  - DOMAIN-SUFFIX,ngrok-agent.com,DIRECT",
+        "  - DOMAIN-SUFFIX,ngrok.io,DIRECT",
+        "  - DOMAIN-SUFFIX,ngrok-free.app,DIRECT",
+        "  - DOMAIN-SUFFIX,ngrok-free.dev,DIRECT",
+        "  - DOMAIN-SUFFIX,argotunnel.com,DIRECT",
+        "  - DOMAIN-SUFFIX,trycloudflare.com,DIRECT",
+        "  - PROCESS-NAME,LingoBall-v2.exe,DIRECT",
+        "  - PROCESS-NAME,cloudflared.exe,DIRECT",
+    ]
+    .join("\n");
+
+    NetDiagReport {
+        system_proxy,
+        clash_fake_ip_detected: fake_ip_hit,
+        dns_samples,
+        tcp_443_direct_ms,
+        tcp_443_proxy_ms,
+        suggested_clash_rules,
+    }
+}
+
+async fn probe_tcp_ms(addr: &str) -> Option<u64> {
+    let start = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await;
+    match res {
+        Ok(Ok(_stream)) => Some(start.elapsed().as_millis() as u64),
+        _ => None,
+    }
+}
+
+fn extract_host_port(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_start_matches("socks5://")
+        .split('/')
+        .next()?
+        .trim();
+    if cleaned.contains(':') {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn normalize_proxy_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let selected = if trimmed.contains('=') {
+        let mut https_val = None;
+        let mut http_val = None;
+        let mut socks_val = None;
+        let mut first_val = None;
+        for part in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if first_val.is_none() {
+                    first_val = Some((key.clone(), val.to_string()));
+                }
+                match key.as_str() {
+                    "https" => https_val = Some(val.to_string()),
+                    "http" => http_val = Some(val.to_string()),
+                    "socks" | "socks5" => socks_val = Some(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(v) = https_val.or(http_val) {
+            v
+        } else if let Some(v) = socks_val {
+            if v.contains("://") {
+                v
+            } else {
+                format!("socks5://{}", v)
+            }
+        } else if let Some((k, v)) = first_val {
+            if v.contains("://") {
+                v
+            } else if k.starts_with("socks") {
+                format!("socks5://{}", v)
+            } else {
+                v
+            }
+        } else {
+            return None;
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let lower = selected.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+        || lower.starts_with("socks4://")
+    {
+        Some(selected)
+    } else {
+        Some(format!("http://{}", selected))
+    }
+}
+
+pub fn parse_reg_proxy_server(output: &str) -> Option<String> {
+    let enabled = output.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("ProxyEnable") && (t.contains("0x1") || t.ends_with(" 1"))
+    });
+    if !enabled {
+        return None;
+    }
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("ProxyServer") {
+            let after_type = t
+                .split_once("REG_EXPAND_SZ")
+                .or_else(|| t.split_once("REG_SZ"))
+                .map(|(_, v)| v.trim())?;
+            if !after_type.is_empty() {
+                return normalize_proxy_entry(after_type);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_proxy_url(mode: &ProxyMode) -> Option<String> {
+    match mode {
+        ProxyMode::Direct => None,
+        ProxyMode::Custom(url) => normalize_proxy_entry(url),
+        ProxyMode::System | ProxyMode::Auto => detect_system_proxy(),
+    }
+}
+
+pub async fn resolve_proxy_url_async(mode: &ProxyMode) -> Option<String> {
+    match mode {
+        ProxyMode::Direct => None,
+        ProxyMode::Custom(url) => normalize_proxy_entry(url),
+        ProxyMode::System | ProxyMode::Auto => tokio::task::spawn_blocking(detect_system_proxy)
+            .await
+            .ok()
+            .flatten(),
+    }
+}
+
+fn detect_system_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if let Some(p) = parse_reg_proxy_server(&txt) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("ALL_PROXY"))
+        .ok()
+        .and_then(|s| normalize_proxy_entry(&s))
+}
+
+/// For local Clash / Mihomo / v2rayN mixed ports (`http://127.0.0.1:<port>`),
+/// derives the matching `socks5://` fallback URL on the same loopback port.
+pub fn derive_mixed_socks5_fallback(proxy_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(proxy_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port()?;
+    if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") {
+        Some(format!("socks5://{}:{}", host, port))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_registry_proxy_formats_and_ignores_blank_or_disabled() {
+        let blank_val = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    \r\n";
+        assert_eq!(parse_reg_proxy_server(blank_val), None);
+
+        let disabled = "    ProxyEnable    REG_DWORD    0x0\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n";
+        assert_eq!(parse_reg_proxy_server(disabled), None);
+
+        let simple = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n";
+        assert_eq!(
+            parse_reg_proxy_server(simple),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+
+        let multi = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892\r\n";
+        assert_eq!(
+            parse_reg_proxy_server(multi),
+            Some("http://127.0.0.1:7891".to_string())
+        );
+
+        assert_eq!(resolve_proxy_url(&ProxyMode::Direct), None);
+        assert_eq!(
+            resolve_proxy_url(&ProxyMode::Custom("127.0.0.1:10809".into())),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        assert_eq!(
+            derive_mixed_socks5_fallback("http://127.0.0.1:7897"),
+            Some("socks5://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(derive_mixed_socks5_fallback("socks5://127.0.0.1:7897"), None);
+        assert_eq!(derive_mixed_socks5_fallback("http://user:pass@127.0.0.1:7897"), None);
+        assert_eq!(derive_mixed_socks5_fallback("http://proxy.corp.local:8080"), None);
+    }
+}

@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = process.cwd();
+const wf = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+assert.match(wf, /windows-latest/);
+assert.match(wf, /aarch64-apple-darwin/);
+assert.match(wf, /x86_64-apple-darwin/);
+assert.match(wf, /secrets\.TAURI_SIGNING_PRIVATE_KEY/);
+assert.doesNotMatch(wf, /PRIVATE KEY-----/);
+
+const conf = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+const pubkey = conf?.plugins?.updater?.pubkey ?? '';
+assert.match(pubkey, /^RW[A-Za-z0-9+/]{40,}={0,2}$/, 'valid minisign base64 Ed25519 pubkey required');
+
+function dirSize(dir) {
+  let total = 0;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, ent.name);
+    total += ent.isDirectory() ? dirSize(p) : fs.statSync(p).size;
+  }
+  return total;
+}
+
+const distBytes = dirSize(path.join(root, 'dist'));
+assert.ok(distBytes < 81920, `frontend dist/ must be < 80 KB (got ${distBytes} bytes)`);
+
+// Check zero TODO/FIXME/unimplemented! in src/ and src-tauri/src/
+function scanFiles(dir, exts) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name === 'target') continue;
+    const p = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...scanFiles(p, exts));
+    else if (exts.some((ext) => ent.name.endsWith(ext))) out.push(p);
+  }
+  return out;
+}
+
+const codeFiles = [
+  ...scanFiles(path.join(root, 'src'), ['.ts', '.css']),
+  ...scanFiles(path.join(root, 'src-tauri/src'), ['.rs']),
+];
+for (const file of codeFiles) {
+  const txt = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(txt, /\/\/\s*(TODO|FIXME)\b|unimplemented!\(\)/, `placeholder found in ${file}`);
+}
+
+console.log(`check_release_bundle OK: dist=${distBytes} bytes, scanned=${codeFiles.length} files`);
