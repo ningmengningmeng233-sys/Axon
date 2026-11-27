@@ -138,17 +138,9 @@
 
 ## 🔐 安全与架构
 
-```mermaid
-flowchart LR
-    AI["云端 / 网页 / 桌面 AI\n(Muse · Claude · Cursor)"]
-    TUN["多路自适应公网通道\nCloudflare / ngrok / Tailscale\n(代理 · TUN · SOCKS5 竞速自愈)"]
-    GUARD["灵桥安全护栏\n192-bit 令牌 · 路径沙箱\n一次审批 + 红线强拦截 + 检查点撤回"]
-    WS["你指定的本地项目目录\n(严格隔离 · 绝不越界)"]
-
-    AI -- "HTTPS / MCP Streamable HTTP" --> TUN
-    TUN --> GUARD
-    GUARD -- "受控读写 & 终端执行" --> WS
-```
+<div align="center">
+  <img src="./docs/assets/architecture.png" alt="灵桥小球 v2 端到端安全桥接架构图" width="100%" />
+</div>
 
 - **纯本地、零隐私上传**：项目代码、日志与统计均保存在本地，凭证通过 **Windows DPAPI** 本机加密存储。
 - **绿色便携隔离**：同目录带有 `portable.flag` 时，所有运行数据统一收敛在同级 `data/` 文件夹，删除目录即彻底卸载不留残留。
