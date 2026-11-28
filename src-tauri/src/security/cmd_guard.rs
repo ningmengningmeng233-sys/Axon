@@ -1,4 +1,5 @@
 use crate::security::path_guard::PathGuard;
+use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -20,23 +21,123 @@ pub struct CmdClassification {
 
 pub struct CmdGuard;
 
-fn red_patterns() -> &'static Vec<(Regex, &'static str)> {
+fn hard_red_patterns() -> &'static Vec<(Regex, &'static str)> {
+    static PATS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    PATS.get_or_init(|| {
+        vec![
+            (Regex::new(r#"(?i)(?:^|[\s;&|("'`])format(?:\.com)?\s+(?:[a-z]:|/[a-z])|\b(format-volume|diskpart|bcdedit|cipher\s+/w)\b"#).unwrap(), "destructive disk/boot utility"),
+            (Regex::new(r"(?i)\breg\s+(add|delete|import)\b").unwrap(), "Windows registry modification"),
+            (Regex::new(r"(?i)\badd-mppreference\b|\bset-mppreference\b").unwrap(), "Defender exclusion/policy tampering"),
+            (Regex::new(r"(?i)\b(shutdown|reboot|restart-computer|stop-computer)\b").unwrap(), "system power control"),
+            (Regex::new(r"(?i)\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b").unwrap(), "remote script pipe execution"),
+            (Regex::new(r"(?i)(~/\.ssh|%appdata%|%localappdata%|\\\.ssh\\|c:\\windows\\|c:/windows/|/etc/passwd|/etc/shadow|appdata[\\/](?:roaming|local)[\\/]lingoball[\\/])").unwrap(), "access to sensitive external system/credential path"),
+        ]
+    })
+}
+
+fn delete_red_patterns() -> &'static Vec<(Regex, &'static str)> {
     static PATS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATS.get_or_init(|| {
         vec![
             (Regex::new(r"(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\brm\s+-rf\b").unwrap(), "recursive force deletion (rm -rf)"),
             (Regex::new(r"(?i)\bremove-item\b.*\s-(recurse|force)\b").unwrap(), "PowerShell recursive/force Remove-Item"),
             (Regex::new(r"(?i)\b(del|erase|rmdir|rd)\b.*(/s|/q)").unwrap(), "recursive Windows deletion"),
-            (Regex::new(r#"(?i)(?:^|[\s;&|("'`])format(?:\.com)?\s+(?:[a-z]:|/[a-z])|\b(format-volume|diskpart|bcdedit|cipher\s+/w)\b"#).unwrap(), "destructive disk/boot utility"),
-            (Regex::new(r"(?i)\breg\s+(add|delete|import)\b").unwrap(), "Windows registry modification"),
-            (Regex::new(r"(?i)\badd-mppreference\b|\bset-mppreference\b").unwrap(), "Defender exclusion/policy tampering"),
-            (Regex::new(r"(?i)\b(shutdown|reboot|restart-computer|stop-computer)\b").unwrap(), "system power control"),
-            (Regex::new(r"(?i)\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b").unwrap(), "remote script pipe execution"),
-            (Regex::new(r"(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b").unwrap(), "obfuscated PowerShell -EncodedCommand"),
-            (Regex::new(r"(?i)(^|\s)-(encodedcommand|enc)\s+[A-Za-z0-9+/=]{4,}").unwrap(), "obfuscated -EncodedCommand flag"),
-            (Regex::new(r"(?i)(~/\.ssh|%appdata%|%localappdata%|\\\.ssh\\|c:\\windows\\|c:/windows/|/etc/passwd|/etc/shadow|appdata[\\/](?:roaming|local)[\\/]lingoball[\\/])").unwrap(), "access to sensitive external system/credential path"),
         ]
     })
+}
+
+fn encoded_cmd_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|\s)-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+['"]?([A-Za-z0-9+/=]{4,})['"]?"#).unwrap()
+    })
+}
+
+fn ps_encoded_flag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b").unwrap()
+    })
+}
+
+fn decode_ps_encoded_command(b64: &str) -> Option<String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let utf16: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let decoded = String::from_utf16(&utf16).ok()?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn is_workspace_scoped_subpath_delete(trimmed: &str, path_guard: &PathGuard) -> bool {
+    if ["|", ">", "<", ";", "&&", "||", "`", "$(", "\n", "\r"]
+        .iter()
+        .any(|op| trimmed.contains(op))
+    {
+        return false;
+    }
+    let tokens = split_shell_tokens(trimmed);
+    let Some(first) = tokens.first().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if !matches!(first.as_str(), "rm" | "remove-item" | "del" | "erase" | "rmdir" | "rd") {
+        return false;
+    }
+    let mut targets = Vec::new();
+    for tok in tokens.iter().skip(1) {
+        let lower = tok.to_ascii_lowercase();
+        if tok.starts_with('-') || (matches!(first.as_str(), "del" | "erase" | "rmdir" | "rd") && is_win_dir_switch(tok)) {
+            continue;
+        }
+        if matches!(lower.as_str(), "." | "./" | ".\\" | ".." | "/" | "\\" | "*" | ".*")
+            || tok.contains('*')
+            || tok.contains('?')
+            || tok.starts_with('~')
+            || tok.starts_with('$')
+            || tok.contains('%')
+            || has_parent_traversal_segment(tok)
+        {
+            return false;
+        }
+        let norm = tok.replace('\\', "/").to_ascii_lowercase();
+        if norm == ".git" || norm.starts_with(".git/") || norm.contains("/.git/")
+            || norm == ".lingo" || norm.starts_with(".lingo/") || norm.contains("/.lingo/")
+        {
+            return false;
+        }
+        let Ok(validated) = path_guard.validate_write(tok) else {
+            return false;
+        };
+        if validated.as_path() == path_guard.canonical_root() {
+            return false;
+        }
+        targets.push(validated);
+    }
+    !targets.is_empty()
+}
+
+fn is_generic_keyword_only_token(candidate: &str, path_guard: &PathGuard) -> bool {
+    if candidate.contains('/') || candidate.contains('\\') || candidate.contains('.') {
+        return false;
+    }
+    let low = candidate.to_ascii_lowercase();
+    let matches_generic = low.contains("secret") || low.contains("credential") || low.contains("password");
+    if !matches_generic {
+        return false;
+    }
+    !path_guard.canonical_root().join(candidate).exists()
 }
 
 fn green_whitelist_prefixes() -> &'static [&'static str] {
@@ -96,8 +197,8 @@ impl CmdGuard {
             };
         }
 
-        // 1. Check Red patterns first (never allow session whitelist)
-        for (re, reason) in red_patterns() {
+        // 1. Check hard Red patterns first (never allow session whitelist)
+        for (re, reason) in hard_red_patterns() {
             if re.is_match(trimmed) {
                 return CmdClassification {
                     level: RiskLevel::Red,
@@ -107,10 +208,43 @@ impl CmdGuard {
             }
         }
 
+        // 1b. Recursive/force delete: safe workspace subpath cleanups downgrade to Yellow;
+        // root/wildcard/outside/chained deletes remain strictly Red.
+        for (re, reason) in delete_red_patterns() {
+            if re.is_match(trimmed) && !is_workspace_scoped_subpath_delete(trimmed, path_guard) {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: (*reason).to_string(),
+                    allow_session_whitelist: false,
+                };
+            }
+        }
+
+        // 1c. PowerShell -EncodedCommand: inspect decoded UTF-16LE script instead of blind-blocking UTF-8 Chinese commands
+        if ps_encoded_flag_regex().is_match(trimmed) || encoded_cmd_regex().is_match(trimmed) {
+            let decoded_safe = encoded_cmd_regex()
+                .captures(trimmed)
+                .and_then(|caps| caps.get(1))
+                .and_then(|m| decode_ps_encoded_command(m.as_str()))
+                .filter(|decoded| {
+                    let inner = Self::classify_without_encoded_recursion(decoded, path_guard);
+                    inner.level != RiskLevel::Red
+                });
+            if decoded_safe.is_none() {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: "obfuscated or dangerous PowerShell -EncodedCommand".into(),
+                    allow_session_whitelist: false,
+                };
+            }
+        }
+
         // Check if any token or compound/quoted subtoken references a .lingoignore sensitive file
         for sub_tok in extract_guard_subtokens(trimmed) {
             let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
-            if path_guard.is_ignored(Path::new(candidate)) {
+            if path_guard.is_ignored(Path::new(candidate))
+                && !is_generic_keyword_only_token(candidate, path_guard)
+            {
                 return CmdClassification {
                     level: RiskLevel::Red,
                     reason: format!("references sensitive .lingoignore path: {}", sub_tok),
@@ -153,6 +287,52 @@ impl CmdGuard {
         CmdClassification {
             level: RiskLevel::Yellow,
             reason: "standard development/execution command".into(),
+            allow_session_whitelist: true,
+        }
+    }
+
+    fn classify_without_encoded_recursion(command: &str, path_guard: &PathGuard) -> CmdClassification {
+        let trimmed = command.trim();
+        for (re, reason) in hard_red_patterns() {
+            if re.is_match(trimmed) {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: (*reason).to_string(),
+                    allow_session_whitelist: false,
+                };
+            }
+        }
+        for (re, reason) in delete_red_patterns() {
+            if re.is_match(trimmed) && !is_workspace_scoped_subpath_delete(trimmed, path_guard) {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: (*reason).to_string(),
+                    allow_session_whitelist: false,
+                };
+            }
+        }
+        if ps_encoded_flag_regex().is_match(trimmed) || encoded_cmd_regex().is_match(trimmed) {
+            return CmdClassification {
+                level: RiskLevel::Red,
+                reason: "nested PowerShell -EncodedCommand".into(),
+                allow_session_whitelist: false,
+            };
+        }
+        for sub_tok in extract_guard_subtokens(trimmed) {
+            let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
+            if path_guard.is_ignored(Path::new(candidate))
+                && !is_generic_keyword_only_token(candidate, path_guard)
+            {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: format!("references sensitive .lingoignore path: {}", sub_tok),
+                    allow_session_whitelist: false,
+                };
+            }
+        }
+        CmdClassification {
+            level: RiskLevel::Yellow,
+            reason: "decoded safe PowerShell command".into(),
             allow_session_whitelist: true,
         }
     }

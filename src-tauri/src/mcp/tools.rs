@@ -627,7 +627,7 @@ impl LingoMcpService {
             | ApprovalDecision::ApprovedEdited { .. } => Ok(dec),
             ApprovalDecision::Denied => Err(AppError::Security("operation denied by user".into())),
             ApprovalDecision::Timeout => {
-                self.emit_progress("审批超时", "done", 2000);
+                self.emit_progress("审批超时", "warn", 2600);
                 if let Some(cb) = self
                     .inner
                     .approval_settled_sink

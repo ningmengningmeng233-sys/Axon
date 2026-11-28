@@ -2353,7 +2353,11 @@ pub fn run() {
                 state_for_setup
                     .mcp_service
                     .set_progress_sink(Arc::new(move |payload| {
-                        let _ = app_prog.emit(EVENT_BALL_PROGRESS, payload.clone());
+                        // Only surface important notifications (approval / warn) on the floating capsule;
+                        // routine read/write/done activity stays quiet on the orb ring and logs in the panel.
+                        if matches!(payload.kind.as_str(), "approval" | "warn") {
+                            let _ = app_prog.emit(EVENT_BALL_PROGRESS, payload.clone());
+                        }
                     }));
             }
 
