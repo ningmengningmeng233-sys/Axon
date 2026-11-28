@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -246,7 +246,7 @@ pub struct MonitorEngine {
     exe_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     cache_path: Option<PathBuf>,
-    refreshing: AtomicBool,
+    refresh_lock: tokio::sync::Mutex<()>,
     last_self_sync_ms: AtomicU64,
     rate_state: RwLock<RateState>,
 }
@@ -297,7 +297,7 @@ impl MonitorEngine {
             exe_dir,
             data_dir,
             cache_path,
-            refreshing: AtomicBool::new(false),
+            refresh_lock: tokio::sync::Mutex::new(()),
             last_self_sync_ms: AtomicU64::new(0),
             rate_state: RwLock::new(initial_rate),
         }
@@ -378,25 +378,23 @@ impl MonitorEngine {
         cfg: &AppConfig,
         lingoball_stats: &TokenStatsSnapshot,
     ) -> MonitorSnapshot {
-        if !force
-            && self
-                .refreshing
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-        {
-            return self.get_snapshot();
-        }
-        if force {
-            self.refreshing.store(true, Ordering::SeqCst);
-        }
+        let _scan_guard = if force {
+            self.refresh_lock.lock().await
+        } else {
+            match self.refresh_lock.try_lock() {
+                Ok(g) => g,
+                Err(_) => return self.get_snapshot(),
+            }
+        };
 
-        struct Guard<'a>(&'a AtomicBool);
-        impl<'a> Drop for Guard<'a> {
+        struct LoadingResetGuard<'a>(&'a RwLock<MonitorSnapshot>);
+        impl<'a> Drop for LoadingResetGuard<'a> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                let mut g = self.0.write().unwrap_or_else(|p| p.into_inner());
+                g.loading = false;
             }
         }
-        let _guard = Guard(&self.refreshing);
+        let _loading_guard = LoadingResetGuard(&self.snapshot);
 
         {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());

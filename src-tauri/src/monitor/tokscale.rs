@@ -102,6 +102,13 @@ pub fn normalize_project_identity(
     if display_label.is_empty() {
         return None;
     }
+    if display_label.eq_ignore_ascii_case("unknown workspace") {
+        return Some((
+            "__unassigned_workspace__".to_string(),
+            "未归属工作区".to_string(),
+            None,
+        ));
+    }
 
     let full_path = key_clean
         .map(|s| s.replace('\\', "/").trim_end_matches('/').to_string())

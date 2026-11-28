@@ -10,25 +10,17 @@
   <div id="dashShell" class="shell dash-shell">
     <header class="dash-header" data-tauri-drag-region>
       <div class="dash-brand" data-tauri-drag-region>
-        <svg class="dash-brand-mark" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+        <svg class="dash-brand-mark" width="20" height="20" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
           <defs>
-            <linearGradient id="dashBrandArch" x1="2.6" y1="14.4" x2="17.4" y2="6.2" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stop-color="#7EE8C2" />
-              <stop offset="0.55" stop-color="#9BD9DE" />
-              <stop offset="1" stop-color="#63B3F6" />
+            <linearGradient id="dashPrismBg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#171A20" />
+              <stop offset="1" stop-color="#090B0F" />
             </linearGradient>
-            <radialGradient id="dashBrandOrb" cx="0.34" cy="0.28" r="0.86">
-              <stop offset="0" stop-color="#2C3852" />
-              <stop offset="0.58" stop-color="#131A29" />
-              <stop offset="1" stop-color="#070A10" />
-            </radialGradient>
           </defs>
-          <rect x="0" y="0" width="20" height="20" rx="5.4" fill="#0B0E14" />
-          <rect x="0.5" y="0.5" width="19" height="19" rx="4.9" fill="none" stroke="rgba(232,238,244,0.16)" />
-          <circle cx="10" cy="10" r="6.5" fill="url(#dashBrandOrb)" />
-          <ellipse cx="7.7" cy="7.4" rx="2.4" ry="1.7" fill="rgba(238,245,251,0.16)" transform="rotate(-24 7.7 7.4)" />
-          <path d="M2.9 13.5C4.4 9.3 7.2 7 10 7s5.6 2.3 7.1 6.5" fill="none" stroke="url(#dashBrandArch)" stroke-width="1.7" stroke-linecap="round" />
-          <path d="M5.5 14.7C6.8 11.4 8.3 9.9 10 9.9s3.2 1.5 4.5 4.8" fill="none" stroke="url(#dashBrandArch)" stroke-width="0.95" stroke-linecap="round" opacity="0.62" />
+          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#dashPrismBg)" stroke="rgba(240,246,255,0.2)" stroke-width="4" />
+          <polygon points="64,24 25,88 43,88 64,53" fill="#F5F9FE" />
+          <polygon points="64,24 103,88 85,88 64,53" fill="#A4B1C4" />
+          <polygon points="64,71 78,88 64,102 50,88" fill="#86EACA" />
         </svg>
         <span class="dash-title">灵桥 · 使用仪表板</span>
         <span id="dashStatusPill" class="dash-status-pill" data-state="idle">就绪</span>

@@ -2749,6 +2749,29 @@ pub fn run() {
         Err(_) => return,
     };
 
+    // Global panic forensic hook: capture unexpected crashes to data/crash.log
+    {
+        let crash_log = paths.root.join("crash.log");
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write;
+            let ts = crate::monitor::limits::now_unix_ms();
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let line = format!("[{}] PANIC at {}: {}\n", ts, loc, info);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&crash_log)
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+            prev_hook(info);
+        }));
+    }
+
     let runtime_state = match AppRuntimeState::init_for_app(paths) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -3013,6 +3036,9 @@ pub fn run() {
                 }
             }
             if let Some(main_win) = handle.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon() {
+                    let _ = main_win.set_icon(icon.clone());
+                }
                 apply_surface_appearance(&main_win, &state_for_setup);
                 let behavior = state_for_setup
                     .config
@@ -3138,11 +3164,29 @@ pub fn run() {
                 }
             }
 
-            // Start local MCP server asynchronously & auto-recover last active tunnel when enabled
+            // Start local MCP server asynchronously with retry backoff & auto-recover last active tunnel
             let st_srv = Arc::clone(&state_for_setup);
             let app_auto = handle.clone();
             tauri::async_runtime::spawn(async move {
-                let bound_ok = st_srv.start_local_mcp_server().await.is_ok();
+                let mut bound_ok = false;
+                for (attempt, delay_ms) in [0u64, 500, 1500].into_iter().enumerate() {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    match st_srv.start_local_mcp_server().await {
+                        Ok(_) => {
+                            bound_ok = true;
+                            break;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "LingoBall-v2 MCP bind attempt {} failed: {}",
+                                attempt + 1,
+                                e
+                            );
+                        }
+                    }
+                }
                 let auto_kind = if auto_reconnect_tunnel {
                     last_active_tunnel_kind.filter(|k| *k != TunnelKind::None)
                 } else {
@@ -3154,22 +3198,25 @@ pub fn run() {
                     } else if auto_connect {
                         trigger_tunnel_toggle_async(app_auto.clone(), Arc::clone(&st_srv));
                     } else {
-                        // On normal interactive launch, open main control panel beside the floating ball
                         tokio::time::sleep(Duration::from_millis(450)).await;
                         open_or_focus_main_panel(&app_auto);
                     }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    open_or_focus_main_panel(&app_auto);
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 crate::platform::trim_working_set();
             });
 
-            // Background full-machine AI usage & limits refresh loop (non-blocking startup)
+            // Background full-machine AI usage & limits refresh loop (midnight-aware + adaptive idle cadence)
             {
                 let st_mon = Arc::clone(&state_for_setup);
                 let app_mon = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let mut last_limits_refresh_ms: u64 = 0;
+                    let mut last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
                     loop {
                         let cfg_snap = st_mon
                             .config
@@ -3182,6 +3229,7 @@ pub fn run() {
                             .refresh_usage(false, &cfg_snap, &lb_stats)
                             .await;
                         let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap);
+                        last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
 
                         let now_ms = crate::monitor::limits::now_unix_ms();
                         if last_limits_refresh_ms == 0
@@ -3206,18 +3254,53 @@ pub fn run() {
                             let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
                         }
 
-                        let interval = cfg_snap.monitor.refresh_interval_sec.clamp(30, 3600) as u64;
-                        tokio::time::sleep(Duration::from_secs(interval)).await;
+                        let ui_visible = app_mon
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false)
+                            || app_mon
+                                .get_webview_window("dashboard")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false);
+                        let base_interval = cfg_snap.monitor.refresh_interval_sec.clamp(30, 3600) as u64;
+                        let target_secs = if ui_visible {
+                            base_interval
+                        } else {
+                            base_interval.max(120)
+                        };
+
+                        let mut waited = 0u64;
+                        while waited < target_secs {
+                            let step = (target_secs - waited).min(15);
+                            tokio::time::sleep(Duration::from_secs(step)).await;
+                            waited += step;
+                            if crate::token_stats::current_local_stamp().epoch_days != last_seen_day {
+                                break;
+                            }
+                        }
                     }
                 });
             }
 
-            // Register OS sleep/resume tunnel health check hook
+            // Register OS sleep/resume health check hook (recovers BOTH tunnel AND stale AI telemetry)
             let st_pow = Arc::clone(&state_for_setup);
+            let app_pow = handle.clone();
             let _ = state_for_setup.driver.register_power_resume(Arc::new(move || {
                 let st_clone = Arc::clone(&st_pow);
+                let app_clone = app_pow.clone();
                 tauri::async_runtime::spawn(async move {
                     st_clone.tunnel_manager.trigger_power_resume_check().await;
+                    let cfg_snap = st_clone
+                        .config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let lb_stats = st_clone.token_stats.snapshot();
+                    let snap = st_clone
+                        .monitor
+                        .refresh_usage(false, &cfg_snap, &lb_stats)
+                        .await;
+                    let _ = app_clone.emit(EVENT_MONITOR_UPDATED, &snap);
                 });
             }));
 

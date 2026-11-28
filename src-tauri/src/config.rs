@@ -540,9 +540,26 @@ impl AppConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(path)?;
-        let cfg: Self = serde_json::from_str(&raw)?;
-        Ok(cfg)
+        match fs::read_to_string(path).and_then(|raw| {
+            serde_json::from_str::<Self>(&raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
+            Ok(cfg) => Ok(cfg),
+            Err(err) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let backup = path.with_extension(format!("json.corrupt.{}.bak", ts));
+                let _ = fs::rename(path, &backup);
+                eprintln!(
+                    "LingoBall-v2 config.json corrupt ({}); backed up to {} and recovered defaults",
+                    err,
+                    backup.display()
+                );
+                Ok(Self::default())
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), AppError> {
@@ -1207,5 +1224,20 @@ mod merge_config_tests {
         store.save(&bundle).unwrap();
         let loaded_after = store.load_limit_credentials().unwrap();
         assert!(loaded_after.contains_key("deepseek"));
+    }
+
+    #[test]
+    fn recovers_cleanly_from_corrupt_config_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, "{broken json!!").unwrap();
+        let recovered = AppConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(recovered.port, 3927);
+        assert!(!cfg_path.exists());
+        let has_backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup);
     }
 }

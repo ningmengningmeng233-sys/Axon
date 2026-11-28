@@ -2573,7 +2573,35 @@ function initPanelUi(): void {
         if (optAutostart) optAutostart.checked = en;
       }),
     ]);
+
+    let lastRenderedDayKey = localTodayKey();
+    let lastVisibleRefreshMs = Date.now();
+    window.setInterval(() => {
+      const nowKey = localTodayKey();
+      if (nowKey !== lastRenderedDayKey) {
+        lastRenderedDayKey = nowKey;
+        quiet(refreshMonitor(false));
+      }
+    }, 60_000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      const nowMs = Date.now();
+      const nowKey = localTodayKey();
+      if (nowKey !== lastRenderedDayKey || nowMs - lastVisibleRefreshMs >= 30_000) {
+        lastRenderedDayKey = nowKey;
+        lastVisibleRefreshMs = nowMs;
+        quiet(refreshMonitor(false));
+        quiet(refreshState());
+      }
+    });
   }
+
+  window.addEventListener('error', (ev) => {
+    console.error('[LingoBall panel error]', ev.message);
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    console.error('[LingoBall panel rejection]', ev.reason);
+  });
 }
 
 if (typeof document !== 'undefined') {

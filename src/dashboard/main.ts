@@ -1841,6 +1841,30 @@ async function boot(): Promise<void> {
       }).catch(() => {});
     }),
   ]);
+
+  let lastDashDay = localTodayKey();
+  window.setInterval(() => {
+    const nowKey = localTodayKey();
+    if (nowKey !== lastDashDay) {
+      lastDashDay = nowKey;
+      void triggerRefresh(false);
+    }
+  }, 60_000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const nowKey = localTodayKey();
+      if (nowKey !== lastDashDay) {
+        lastDashDay = nowKey;
+        void triggerRefresh(false);
+      }
+    }
+  });
+  window.addEventListener('error', (ev) => {
+    console.error('[LingoBall dashboard error]', ev.message);
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    console.error('[LingoBall dashboard rejection]', ev.reason);
+  });
 }
 
 void boot();

@@ -11,22 +11,17 @@
     <!-- 1. 标题栏：灵桥标识 + 桥接状态胶囊 + 三态窗口按钮 ⇧ + 仪表板入口 + 设置 + 最小化/关闭 -->
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
-        <svg class="brand-mark-svg" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+        <svg class="brand-mark-svg" viewBox="0 0 128 128" width="18" height="18" aria-hidden="true">
           <defs>
-            <radialGradient id="lb-brand-orb-sphere" cx="38%" cy="30%" r="74%">
-              <stop offset="0" stop-color="#2b3546"/>
-              <stop offset="0.55" stop-color="#121822"/>
-              <stop offset="1" stop-color="#06090e"/>
-            </radialGradient>
-            <linearGradient id="lb-brand-orb-arch" x1="3" y1="14" x2="15" y2="4" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stop-color="#7EE8C2"/>
-              <stop offset="1" stop-color="#63B3F6"/>
+            <linearGradient id="lb-prism-bg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#171A20"/>
+              <stop offset="1" stop-color="#090B0F"/>
             </linearGradient>
           </defs>
-          <rect x="0.5" y="0.5" width="17" height="17" rx="5" fill="#0C1018" stroke="rgba(255,255,255,0.16)" stroke-width="0.8"/>
-          <circle cx="9" cy="9.4" r="5.1" fill="url(#lb-brand-orb-sphere)" stroke="rgba(255,255,255,0.12)" stroke-width="0.6"/>
-          <path d="M3.4 12.4 Q9 4.2 14.6 12.4" fill="none" stroke="url(#lb-brand-orb-arch)" stroke-width="1.5" stroke-linecap="round"/>
-          <circle cx="7.1" cy="7.5" r="0.9" fill="rgba(255,255,255,0.55)"/>
+          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#lb-prism-bg)" stroke="rgba(240,246,255,0.2)" stroke-width="4"/>
+          <polygon points="64,24 25,88 43,88 64,53" fill="#F5F9FE"/>
+          <polygon points="64,24 103,88 85,88 64,53" fill="#A4B1C4"/>
+          <polygon points="64,71 78,88 64,102 50,88" fill="#86EACA"/>
         </svg>
         <span class="brand-mark">灵桥</span>
         <span id="title-rate" class="title-rate" hidden></span>
