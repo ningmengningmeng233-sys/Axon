@@ -5,6 +5,7 @@ import type {
   BallStateEvent,
   SwitchWorkspaceOutcome,
   ThemeMode,
+  TokenHeatmapDay,
   TokenScopeStats,
   TokenStatsSnapshot,
   TunnelKind,
@@ -19,12 +20,28 @@ export type { DiffLine } from '../shared/diff.ts';
 export const PERIOD_SCOPES = ['session', 'today', 'total'] as const;
 export type PeriodScope = (typeof PERIOD_SCOPES)[number];
 
-export const PANEL_VIEWS = ['overview', 'activity', 'channel', 'rules'] as const;
+export const PANEL_VIEWS = ['overview', 'tokens', 'activity', 'channel', 'rules'] as const;
 export type PanelView = (typeof PANEL_VIEWS)[number];
 
 export type McpCopyMode = 'url' | 'json' | 'cherry' | 'header' | 'endpoint' | 'token';
 
-const VIEW_TITLES: Record<PanelView, string> = { overview: '概览', activity: '活动与撤回', channel: '通道与自诊', rules: '项目规矩' };
+const VIEW_TITLES: Record<PanelView, string> = {
+  overview: '概览',
+  tokens: '用量明细',
+  activity: '活动与撤回',
+  channel: '通道与自诊',
+  rules: '项目规矩',
+};
+const PERIOD_LABELS: Record<PeriodScope, string> = { session: '本次会话', today: '今日', total: '累计总览' };
+const VIEW_ICONS: Record<PanelView | 'settings', string> = {
+  overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .71-1.53l7-6a2 2 0 0 1 2.58 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  tokens: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14"/><path d="M5 12h10"/><path d="M5 17h7"/><circle cx="18" cy="17" r="1.5" fill="currentColor" stroke="none"/></svg>',
+  activity: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14"/><path d="M5 11h10"/><path d="M5 16h7"/><path d="M16 15h3v3"/><path d="m19 15-5 5"/></svg>',
+  channel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.48"/><path d="M7.76 16.24a6 6 0 0 1 0-8.48"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>',
+  rules: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3z"/><path d="m9 12 2 2 4-4"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.67 4.14a2.34 2.34 0 0 1 4.66 0 2.34 2.34 0 0 0 3.32 1.91 2.34 2.34 0 0 1 2.33 4.03 2.34 2.34 0 0 0 0 3.84 2.34 2.34 0 0 1-2.33 4.03 2.34 2.34 0 0 0-3.32 1.91 2.34 2.34 0 0 1-4.66 0 2.34 2.34 0 0 0-3.32-1.91 2.34 2.34 0 0 1-2.33-4.03 2.34 2.34 0 0 0 0-3.84 2.34 2.34 0 0 1 2.33-4.03 2.34 2.34 0 0 0 3.32-1.91"/><circle cx="12" cy="12" r="3"/></svg>',
+};
+
 const CUSTOM_SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
 const TOOL_LABELS: Record<string, string> = {
   workspace_info: '工作区', list_directory: '列目录', find_files: '找文件', search_text: '搜文本',
@@ -32,16 +49,21 @@ const TOOL_LABELS: Record<string, string> = {
   write_binary_file: '写二进制', delete_path: '删文件', move_path: '移文件', run_command: '跑命令', manage_job: '后台任务',
 };
 const STATUS_LABELS: Record<string, string> = { Running: '执行中', Success: '成功', Denied: '已拒绝', Unchanged: '未变更', Failed: '失败' };
-const BAR_COLORS = ['var(--blue)', 'var(--ac)', 'var(--orange)', 'var(--purple)', 'var(--yellow)'];
+const BAR_COLORS = ['var(--blue)', 'var(--ok)', 'var(--orange)', 'var(--purple)', 'var(--yellow)'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const maskMcpUrl = (url: string) => url.replace(/(\/mcp\/)(.{4}).*$/, '$1$2••••••••');
-export const formatCompactTokens = (n: number) => !Number.isFinite(n) || n <= 0 ? '0' : n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}K` : Math.round(n).toLocaleString('en-US');
-export const formatHeroTokens = (n: number) => !Number.isFinite(n) || n <= 0 ? '0' : Math.round(n).toLocaleString('en-US');
+
+export const formatCompactTokens = (n: number) =>
+  !Number.isFinite(n) || n <= 0 ? '0' : n >= 1e6 ? `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}K` : Math.round(n).toLocaleString('en-US');
+export const formatHeroTokens = (n: number) => (!Number.isFinite(n) || n <= 0 ? '0' : Math.round(n).toLocaleString('en-US'));
 export const splitMcpEndpointAndToken = (fullUrl: string) => {
   const t = fullUrl.trim().replace(/\/+$/, ''), i = t.lastIndexOf('/mcp/');
   return i === -1 ? { endpoint: t, token: '' } : { endpoint: t.slice(0, i + 4), token: t.slice(i + 5) };
 };
 export const buildMcpConfigSnippet = (url: string) => JSON.stringify({ mcpServers: { lingoball: { url: url.trim() } } }, null, 2);
-export const isLocalFallbackState = (s: Pick<AppStateSnapshot, 'config' | 'tunnel_state'> | null) => Boolean(s && s.config.tunnel_kind !== 'none' && s.tunnel_state.phase !== 'Online');
+export const isLocalFallbackState = (s: Pick<AppStateSnapshot, 'config' | 'tunnel_state'> | null) =>
+  Boolean(s && s.config.tunnel_kind !== 'none' && s.tunnel_state.phase !== 'Online');
+
 export function buildUniversalCopyPayload(mode: McpCopyMode, fullUrl: string): { text: string; label: string } {
   const { endpoint, token } = splitMcpEndpointAndToken(fullUrl);
   if (mode === 'json') return { text: buildMcpConfigSnippet(fullUrl), label: 'Cursor / 通用 JSON 配置' };
@@ -71,10 +93,60 @@ export function countUndoableCheckpoints(
   return { m5, m15 };
 }
 
+export function buildHeatmapModel(
+  days: ReadonlyArray<TokenHeatmapDay>,
+  cols = 22,
+): { cells: Array<{ col: number; row: number; level: 0 | 1 | 2 | 3 | 4; date: string; tokens: number; saved: number; calls: number }>; months: Array<{ col: number; label: string }>; activeDays: number } {
+  const totalSlots = cols * 7;
+  let list: TokenHeatmapDay[];
+  if (days.length > 0) {
+    list = days.slice(-totalSlots);
+  } else {
+    const today = new Date();
+    list = [];
+    for (let i = totalSlots - 1; i >= 0; i -= 1) {
+      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      list.push({ date: iso, tokens: 0, saved_tokens: 0, calls: 0, weekday: d.getDay() });
+    }
+  }
+
+  let maxTok = 0, activeDays = 0;
+  for (const d of list) {
+    const t = Number.isFinite(d.tokens) && d.tokens > 0 ? d.tokens : 0;
+    if (t > 0) activeDays += 1;
+    if (t > maxTok) maxTok = t;
+  }
+
+  const cells: Array<{ col: number; row: number; level: 0 | 1 | 2 | 3 | 4; date: string; tokens: number; saved: number; calls: number }> = [];
+  const months: Array<{ col: number; label: string }> = [];
+  let lastMonth = -1;
+  const pad = Math.max(0, totalSlots - list.length);
+
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const slot = pad + idx;
+    const col = Math.floor(slot / 7);
+    const row = slot % 7;
+    const d = list[idx];
+    const tok = Number.isFinite(d.tokens) && d.tokens > 0 ? d.tokens : 0;
+    const ratio = maxTok > 0 ? tok / maxTok : 0;
+    const level: 0 | 1 | 2 | 3 | 4 = tok <= 0 ? 0 : ratio >= 0.72 ? 4 : ratio >= 0.42 ? 3 : ratio >= 0.16 ? 2 : 1;
+    cells.push({ col, row, level, date: d.date, tokens: tok, saved: d.saved_tokens || 0, calls: d.calls || 0 });
+    const m = Number(d.date.slice(5, 7)) - 1;
+    if (row === 0 && m >= 0 && m < 12 && m !== lastMonth) {
+      if (months.length === 0 || col - months[months.length - 1].col >= 3) {
+        months.push({ col, label: MONTHS[m] });
+        lastMonth = m;
+      }
+    }
+  }
+  return { cells, months, activeDays };
+}
+
 export function buildTrendPaths(
   points: Array<{ label: string; tokens: number }>,
   width = 324,
-  height = 64,
+  height = 60,
 ): { linePath: string; areaPath: string; peak: number; labels: [string, string, string] } {
   const [padL, padT, plotW, plotH] = [2, 6, Math.max(1, width - 4), Math.max(1, height - 10)];
   const baseY = padT + plotH;
@@ -157,7 +229,7 @@ function emptyScopeStats(): TokenScopeStats {
 }
 
 function emptyTokenStats(): TokenStatsSnapshot {
-  return { session: emptyScopeStats(), today: emptyScopeStats(), total: emptyScopeStats(), rate_tok_per_min: 0, updated_at_ms: 0 };
+  return { session: emptyScopeStats(), today: emptyScopeStats(), total: emptyScopeStats(), heatmap: [], rate_tok_per_min: 0, updated_at_ms: 0 };
 }
 
 function basenameOf(p: string | null | undefined): string {
@@ -167,11 +239,7 @@ function basenameOf(p: string | null | undefined): string {
   return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
 }
 
-function mk<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
+function mk<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
   if (className) el.className = className;
   if (text !== undefined) el.textContent = text;
@@ -210,24 +278,12 @@ export interface WorkspaceRulesLoader {
 }
 
 export function createWorkspaceRulesLoader(hooks: WorkspaceRulesLoaderHooks): WorkspaceRulesLoader {
-  let reqSeq = 0;
-  let loadedWsId = '';
-  let loadingWsId = '';
+  let reqSeq = 0, loadedWsId = '', loadingWsId = '';
   let inFlight: Promise<void> | null = null;
-
-  const isCurrentWorkspace = (wsId: string): boolean => {
-    const active = hooks.getActiveWorkspaceId();
-    return !active || active === wsId;
-  };
-
+  const isCurrentWorkspace = (wsId: string): boolean => { const active = hooks.getActiveWorkspaceId(); return !active || active === wsId; };
   const invalidateForWorkspace = (wsId: string): void => {
-    if (loadingWsId && loadingWsId !== wsId) {
-      reqSeq += 1;
-      inFlight = null;
-      loadingWsId = '';
-    }
+    if (loadingWsId && loadingWsId !== wsId) { reqSeq += 1; inFlight = null; loadingWsId = ''; }
   };
-
   const load = (force = false): Promise<void> => {
     const wsId = hooks.getActiveWorkspaceId();
     if (!force && wsId && loadedWsId === wsId) return Promise.resolve();
@@ -243,16 +299,12 @@ export function createWorkspaceRulesLoader(hooks: WorkspaceRulesLoaderHooks): Wo
       } catch (err) {
         if (seq === reqSeq) hooks.onError?.(err);
       } finally {
-        if (seq === reqSeq) {
-          inFlight = null;
-          loadingWsId = '';
-        }
+        if (seq === reqSeq) { inFlight = null; loadingWsId = ''; }
       }
     })();
     inFlight = p;
     return p;
   };
-
   const save = async (ignoreText: string, rulesText: string): Promise<WorkspaceRulesPayload | null> => {
     const seq = ++reqSeq;
     inFlight = null;
@@ -263,7 +315,6 @@ export function createWorkspaceRulesLoader(hooks: WorkspaceRulesLoaderHooks): Wo
     hooks.onRender(payload);
     return payload;
   };
-
   return { load, save, invalidateForWorkspace, getLoadedWsId: () => loadedWsId };
 }
 
@@ -281,9 +332,14 @@ function initPanelUi(): void {
   const activityList = $('activity-list');
   if (!heroTokens || !topToolsList || !activityList) return;
 
+  $$<HTMLElement>('[data-icon]').forEach((el) => {
+    const k = el.dataset.icon as keyof typeof VIEW_ICONS | undefined;
+    if (k && VIEW_ICONS[k]) el.innerHTML = VIEW_ICONS[k];
+  });
+
   const tabsNav = document.querySelector<HTMLElement>('.tabs');
-  const [chQuickMenu, statusPillBtn, copyPresetMenu, wsSelectMenu, viewSwitcherMenu, settingsDrawer, toastBar, btnCopyMenu, btnViewSwitcher, btnWsTrust, btnWsReadonly, rawLogBox, diagOutput] =
-    ['ch-quick-menu', 'status-latency-pill', 'copy-preset-menu', 'ws-select-menu', 'view-switcher-menu', 'settings-drawer', 'toast-bar', 'btn-copy-menu', 'btn-view-switcher', 'btn-ws-trust', 'btn-ws-readonly', 'raw-log-box', 'diag-output'].map((id) => $(id));
+  const [chQuickMenu, statusPillBtn, copyPresetMenu, wsSelectMenu, viewSwitcherMenu, settingsDrawer, toastBar, btnCopyMenu, btnViewSwitcher, btnWsTrust, btnWsReadonly, rawLogBox, diagOutput, heatmapWrap, heatmapTip, tokensBreakdownList] =
+    ['ch-quick-menu', 'status-latency-pill', 'copy-preset-menu', 'ws-select-menu', 'view-switcher-menu', 'settings-drawer', 'toast-bar', 'btn-copy-menu', 'btn-view-switcher', 'btn-ws-trust', 'btn-ws-readonly', 'raw-log-box', 'diag-output', 'heatmap-wrap', 'heatmap-tip', 'tokens-breakdown-list'].map((id) => $(id));
   const btnTunnelToggle = $<HTMLButtonElement>('btn-tunnel-toggle');
   const btnSaveRules = $<HTMLButtonElement>('btn-save-rules');
   const btnCopyClash = $<HTMLButtonElement>('btn-copy-clash');
@@ -297,6 +353,7 @@ function initPanelUi(): void {
   const inputCustomUrl = $<HTMLInputElement>('input-custom-url');
   const inputCustomCfg = $<HTMLInputElement>('input-custom-cfg');
   const logDetails = $<HTMLDetailsElement>('log-details');
+
   const addSwitch = (parentId: string, id: string, label: string): HTMLInputElement | null => {
     const p = $(parentId);
     if (!p) return null;
@@ -328,6 +385,8 @@ function initPanelUi(): void {
   let currentStats: TokenStatsSnapshot = emptyTokenStats();
   let currentPeriod: PeriodScope = 'session';
   let currentView: PanelView = 'overview';
+  let expandedTool: string | null = null;
+  let userToggledTool = false;
   let lastClashRules = '';
   let toastTimer: number | null = null;
   let stateReqSeq = 0;
@@ -351,10 +410,9 @@ function initPanelUi(): void {
   };
 
   const applyTheme = (theme: ThemeMode) => {
-    const norm: ThemeMode = theme === 'light' ? 'light' : 'dark';
+    const norm: ThemeMode = theme === 'light' ? 'light' : theme === 'obsidian' ? 'obsidian' : 'dark';
     document.documentElement.dataset.theme = norm;
-    $('theme-toggle-dark')?.classList.toggle('active', norm === 'dark');
-    $('theme-toggle-light')?.classList.toggle('active', norm === 'light');
+    $$<HTMLButtonElement>('[data-theme-choice]').forEach((b) => b.classList.toggle('active', b.dataset.themeChoice === norm));
   };
 
   const syncRulesSaveBtn = () => {
@@ -390,6 +448,12 @@ function initPanelUi(): void {
     typeof window.confirm !== 'function' ||
     window.confirm(`当前工作区仍有 ${activeJobs} 个后台任务在运行，切换将终止这些任务，确定继续？`);
 
+  const syncViewIcon = (view: PanelView) => {
+    const slot = $('view-switcher-icon');
+    if (slot) slot.innerHTML = VIEW_ICONS[view];
+    setTxt('view-switcher-label', VIEW_TITLES[view]);
+  };
+
   const selectView = (view: PanelView) => {
     currentView = view;
     closeMenus();
@@ -400,49 +464,183 @@ function initPanelUi(): void {
       p.classList.toggle('active', m);
     });
     $$<HTMLElement>('.view-menu-item').forEach((el) => el.classList.toggle('active', el.dataset.view === view));
-    setTxt('view-switcher-label', VIEW_TITLES[view]);
+    syncViewIcon(view);
     if (view === 'rules') {
       syncRulesSaveBtn();
       void rulesLoader.load(!rulesDirty);
     }
   };
 
+  const renderHeatmap = () => {
+    if (!heatmapWrap) return;
+    const cols = 22, cell = 12, gap = 3, pitch = cell + gap;
+    const width = cols * cell + (cols - 1) * gap;
+    const gridH = 7 * cell + 6 * gap;
+    const totalH = gridH + 13;
+    const model = buildHeatmapModel(currentStats.heatmap ?? [], cols);
+    setTxt('heatmap-meta', model.activeDays > 0 ? `近 22 周 · ${model.activeDays} 天活跃` : '近 22 周');
+
+    const rects = model.cells
+      .map((c) => `<rect class="heat lvl-${c.level}" x="${c.col * pitch}" y="${c.row * pitch}" width="${cell}" height="${cell}" rx="2.5" data-date="${c.date}" data-tok="${c.tokens}" data-sav="${c.saved}" data-calls="${c.calls}"></rect>`)
+      .join('');
+    const labels = model.months
+      .map((m) => `<text class="heat-month" x="${m.col * pitch}" y="${gridH + 10}">${m.label}</text>`)
+      .join('');
+    heatmapWrap.innerHTML = `<svg class="heatmap-svg" viewBox="0 0 ${width} ${totalH}" aria-label="22 周活跃热力图">${rects}${labels}</svg>`;
+  };
+
+  heatmapWrap?.addEventListener('pointermove', (e) => {
+    if (!heatmapTip) return;
+    const t = e.target as SVGElement | null;
+    if (!t || !t.classList.contains('heat')) { heatmapTip.hidden = true; return; }
+    const d = t.dataset.date ?? '', tok = Number(t.dataset.tok || 0), sav = Number(t.dataset.sav || 0), calls = Number(t.dataset.calls || 0);
+    heatmapTip.textContent = tok > 0 ? `${d} · ${formatCompactTokens(tok)} tok · ${calls}次${sav > 0 ? ` · 省 ${formatCompactTokens(sav)}` : ''}` : `${d} · 无调用`;
+    heatmapTip.hidden = false;
+    const x = Math.min(window.innerWidth - heatmapTip.offsetWidth - 10, Math.max(10, e.clientX - heatmapTip.offsetWidth / 2));
+    const y = Math.max(10, e.clientY - 34);
+    heatmapTip.style.left = `${x}px`;
+    heatmapTip.style.top = `${y}px`;
+  });
+  heatmapWrap?.addEventListener('pointerleave', () => { if (heatmapTip) heatmapTip.hidden = true; });
+
+  const renderTokensView = (scope: TokenScopeStats) => {
+    setTxt('tokens-period-tag', PERIOD_LABELS[currentPeriod]);
+    setTxt('tokens-hero-total', formatHeroTokens(scope.total_tokens));
+    setTxt('tokens-hero-calls', `${scope.call_count} calls`);
+    const gross = scope.total_tokens + scope.saved_tokens;
+    const savePct = gross > 0 ? Math.round((scope.saved_tokens / gross) * 100) : 0;
+    setTxt('tokens-save-rate', scope.saved_tokens > 0 ? `ETag 已省 ${formatCompactTokens(scope.saved_tokens)} (${savePct}%)` : 'ETag 已省 0');
+
+    const splitBar = $('tokens-split-bar'), splitLegend = $('tokens-split-legend');
+    const parts = [
+      { label: '读取', val: scope.read_context, color: 'var(--blue)' },
+      { label: '命令', val: scope.cmd_output, color: 'var(--orange)' },
+      { label: '入参', val: scope.tool_args, color: 'var(--purple)' },
+    ];
+    const sum = Math.max(1, scope.total_tokens);
+    if (splitBar) {
+      splitBar.replaceChildren();
+      for (const p of parts) {
+        if (p.val <= 0) continue;
+        const seg = mk('div', 'split-seg');
+        seg.style.width = `${(p.val / sum) * 100}%`;
+        seg.style.background = p.color;
+        splitBar.appendChild(seg);
+      }
+    }
+    if (splitLegend) {
+      splitLegend.replaceChildren();
+      for (const p of parts) {
+        const item = mk('span', 'split-legend-item');
+        const dot = mk('span', 'dot-mark'); dot.style.background = p.color;
+        item.append(dot, mk('span', undefined, `${p.label} ${formatCompactTokens(p.val)}`));
+        splitLegend.appendChild(item);
+      }
+    }
+
+    if (!tokensBreakdownList) return;
+    tokensBreakdownList.replaceChildren();
+    if (scope.tools.length === 0) {
+      tokensBreakdownList.appendChild(mk('div', 'empty-quiet', '当前周期暂无 MCP 工具调用记录'));
+      return;
+    }
+    if (!userToggledTool && (!expandedTool || !scope.tools.some((t) => t.name === expandedTool))) {
+      expandedTool = scope.tools[0].name;
+    }
+
+    scope.tools.forEach((tool, idx) => {
+      const color = BAR_COLORS[idx % BAR_COLORS.length];
+      const isExp = expandedTool === tool.name;
+      const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
+      const head = mk('div', 'bd-head');
+      const left = mk('div', 'bd-name');
+      const dot = mk('span', 'dot-mark'); dot.style.background = color;
+      left.append(dot, mk('span', 'bd-title', TOOL_LABELS[tool.name] ?? tool.name), mk('span', 'bd-raw', tool.name));
+      const metrics = mk('div', 'bd-metrics');
+      const pct = Math.round(Math.max(0, Math.min(1, tool.share)) * 100);
+      metrics.append(
+        mk('span', 'bd-val', `${formatHeroTokens(tool.tokens)}`),
+        mk('span', 'bd-sub', `${tool.calls} 次 · ${pct}%${tool.saved_tokens > 0 ? ` · 省 ${formatCompactTokens(tool.saved_tokens)}` : ''}`),
+      );
+      head.append(left, metrics);
+
+      const bar = mk('div', 'bar'), fill = mk('div', 'bar-fill');
+      fill.style.setProperty('--bar-scale', String(Math.max(0.03, Math.min(1, tool.share))));
+      fill.style.background = color;
+      bar.appendChild(fill);
+
+      const acc = mk('div', 'row-accordion'), inner = mk('div', 'row-accordion-inner'), content = mk('div', 'acc-content');
+      const rc = tool.read_context ?? 0, co = tool.cmd_output ?? 0, ta = tool.tool_args ?? 0;
+      const tGross = tool.tokens + tool.saved_tokens;
+      const hitPct = tGross > 0 ? Math.round((tool.saved_tokens / tGross) * 100) : 0;
+      const avg = tool.calls > 0 ? Math.round(tool.tokens / tool.calls) : 0;
+      const addAcc = (lbl: string, val: string, ok = false) => {
+        const r = mk('div', 'acc-row');
+        r.append(mk('span', 'acc-lbl', lbl), mk('span', ok ? 'acc-val ok' : 'acc-val', val));
+        content.appendChild(r);
+      };
+      addAcc('读取上下文', formatHeroTokens(rc));
+      addAcc('命令输出', formatHeroTokens(co));
+      addAcc('工具入参', formatHeroTokens(ta));
+      addAcc('ETag 缓存省流', tool.saved_tokens > 0 ? `${formatHeroTokens(tool.saved_tokens)} (命中 ${hitPct}%)` : '0', tool.saved_tokens > 0);
+      addAcc('单次均值', `${formatHeroTokens(avg)} tok/次`);
+      inner.appendChild(content);
+      acc.appendChild(inner);
+
+      row.append(head, bar, acc);
+      row.addEventListener('click', () => {
+        userToggledTool = true;
+        expandedTool = expandedTool === tool.name ? null : tool.name;
+        renderTokensView(currentStats[currentPeriod]);
+      });
+      tokensBreakdownList.appendChild(row);
+    });
+  };
+
   const renderTokenStats = () => {
     const scope = currentStats[currentPeriod];
+    const rate = Math.round(currentStats.rate_tok_per_min || 0);
+    const gross = scope.total_tokens + scope.saved_tokens;
+    const savePct = gross > 0 ? Math.round((scope.saved_tokens / gross) * 100) : 0;
+
     heroTokens.textContent = formatHeroTokens(scope.total_tokens);
-    setTxt('hero-rate', `${formatCompactTokens(Math.round(currentStats.rate_tok_per_min || 0))} tok/min`);
-    setTxt('etag-saved-badge', `ETag 已省 ${formatCompactTokens(scope.saved_tokens)}`);
+    setTxt('hero-rate', `${formatCompactTokens(rate)} tok/m`);
+    const tr = $('title-rate');
+    if (tr) { tr.hidden = rate <= 0; tr.textContent = `${formatCompactTokens(rate)}/m`; }
+    setTxt('etag-saved-badge', scope.saved_tokens > 0 ? `ETag 已省 ${formatCompactTokens(scope.saved_tokens)} (${savePct}%)` : 'ETag 已省 0');
     setTxt('hero-breakdown', `读取 ${formatCompactTokens(scope.read_context)} · 命令 ${formatCompactTokens(scope.cmd_output)} · 入参 ${formatCompactTokens(scope.tool_args)}`);
-    setTxt('tools-meta', `${scope.call_count} calls`);
+    setTxt('tools-meta', `${scope.call_count} calls ›`);
 
     topToolsList.replaceChildren();
-    const topTools = scope.tools.slice(0, 4);
+    const topTools = scope.tools.slice(0, 3);
     if (topTools.length === 0) {
-      topToolsList.appendChild(mk('div', 'tools-empty', 'AI 调用工具后显示排行'));
+      topToolsList.appendChild(mk('div', 'empty-quiet', '暂无工具调用 · 连接 AI 后实时统计'));
     } else {
       topTools.forEach((tool, idx) => {
-        const row = mk('div', 'tool-bar-row');
-        const meta = mk('div', 'tool-bar-meta');
+        const row = mk('div', 'home-tool-row');
+        const dot = mk('span', 'dot-mark'); dot.style.background = BAR_COLORS[idx % BAR_COLORS.length];
         const pct = Math.round(Math.max(0, Math.min(1, tool.share)) * 100);
-        meta.append(
-          mk('span', 'tool-name', `${TOOL_LABELS[tool.name] ?? tool.name} · ${tool.calls}次`),
-          mk('span', 'tool-vals', `${formatCompactTokens(tool.tokens)} (${pct}%)`),
+        row.append(
+          dot,
+          mk('span', 'home-tool-name', `${TOOL_LABELS[tool.name] ?? tool.name} · ${tool.calls}次`),
+          mk('span', 'home-tool-val', formatCompactTokens(tool.tokens)),
+          mk('span', 'home-tool-pct', `${pct}%`),
         );
-        const track = mk('div', 'bar');
-        const fill = mk('div', 'bar-fill');
-        fill.style.setProperty('--bar-scale', String(Math.max(0.04, Math.min(1, tool.share))));
-        fill.style.background = BAR_COLORS[idx % BAR_COLORS.length];
-        track.appendChild(fill);
-        row.append(meta, track);
+        row.addEventListener('click', () => { userToggledTool = true; expandedTool = tool.name; selectView('tokens'); renderTokensView(currentStats[currentPeriod]); });
         topToolsList.appendChild(row);
       });
     }
 
+    renderHeatmap();
+
     const trend = buildTrendPaths(scope.trend);
     setTxt('trend-peak', `Peak ${formatCompactTokens(trend.peak)}`);
-    $('trend-area-path')?.setAttribute('d', trend.areaPath);
-    $('trend-line-path')?.setAttribute('d', trend.linePath);
+    $('trend-area-path')?.setAttribute('d', trend.peak > 0 ? trend.areaPath : '');
+    const lineEl = $('trend-line-path');
+    if (lineEl) { lineEl.setAttribute('d', trend.linePath); lineEl.classList.toggle('is-flat', trend.peak <= 0); }
     $('trend-labels')?.replaceChildren(...trend.labels.map((l) => mk('span', undefined, l)));
+
+    renderTokensView(scope);
   };
 
   const renderTunnelStatus = (st: TunnelState, kill: boolean, snap: AppStateSnapshot | null) => {
@@ -460,7 +658,7 @@ function initPanelUi(): void {
       : ph === 'DegradedReconnecting' ? `● 重连 #${st.attempt}`
       : ph === 'Error' ? `● ${lbl} 出错` : `${lbl} · 未启动`;
     if (statusPillBtn) {
-      statusPillBtn.className = kill ? 'pill-status killed' : ph === 'Online' ? `pill-status online${netCls}` : 'pill-status';
+      statusPillBtn.className = kill ? 'ctrl-status killed' : ph === 'Online' ? `ctrl-status online${netCls}` : 'ctrl-status';
       statusPillBtn.textContent = `${statusText} ▾`;
     }
     const err = $('err-banner');
@@ -494,7 +692,7 @@ function initPanelUi(): void {
     setTxt('btn-undo-15m', undo.m15 ? `15m (${undo.m15})` : '15m');
 
     const mkUndoBtn = (cid: string) => {
-      const b = mk('button', 'mini-pill', '撤销');
+      const b = mk('button', 'micro-btn', '撤销');
       b.type = 'button';
       b.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -507,7 +705,7 @@ function initPanelUi(): void {
     if (miniList) {
       miniList.replaceChildren();
       if (!items.length) {
-        miniList.appendChild(mk('li', 'recent-mini-empty', '等待 AI 操作…'));
+        miniList.appendChild(mk('li', 'empty-quiet', '等待 AI 操作…'));
       } else {
         for (const item of items.slice(0, 3)) {
           const li = mk('li', 'recent-mini-row');
@@ -523,7 +721,7 @@ function initPanelUi(): void {
     }
 
     if (items.length === 0) {
-      activityList.appendChild(mk('li', 'muted small', '暂无记录，AI 操作后将实时显示'));
+      activityList.appendChild(mk('li', 'empty-quiet', '暂无记录，AI 操作后将实时显示'));
       return;
     }
     for (const item of items) {
@@ -549,15 +747,12 @@ function initPanelUi(): void {
   };
 
   const syncCustomSkinButton = () => setHid('btn-clear-custom-skin', !localStorage.getItem(CUSTOM_SKIN_KEY));
-
-  const updateTunnelSubBoxes = (kind: TunnelKind) => {
-    for (const k of ['ngrok', 'cloudflare', 'custom']) setHid(`box-${k}`, kind !== k);
-  };
+  const updateTunnelSubBoxes = (kind: TunnelKind) => { for (const k of ['ngrok', 'cloudflare', 'custom']) setHid(`box-${k}`, kind !== k); };
 
   const renderSnapshot = (snap: AppStateSnapshot) => {
     currentSnap = snap;
     const cfg = snap.config;
-    applyTheme(snap.theme === 'light' ? 'light' : 'dark');
+    applyTheme(snap.theme);
     renderTunnelStatus(snap.tunnel_state, snap.kill_switched, snap);
 
     setTxt('ws-name', basenameOf(cfg.active_workspace));
@@ -574,10 +769,7 @@ function initPanelUi(): void {
         const isCur = bm.path === cfg.active_workspace;
         const btn = mk('button', `ws-menu-item${isCur ? ' active' : ''}`);
         const top = mk('div', 'ws-menu-top');
-        top.append(
-          mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只读' : ''}`),
-          mk('small', undefined, isCur ? '✓ 当前' : ''),
-        );
+        top.append(mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只读' : ''}`), mk('small', undefined, isCur ? '✓ 当前' : ''));
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
         btn.addEventListener('click', () => {
           closeMenus();
@@ -594,7 +786,6 @@ function initPanelUi(): void {
     }
 
     setHid('legacy-banner', snap.has_ngrok_token && snap.tunnel_state.phase === 'Online');
-
     $$<HTMLInputElement>('input[name="tunnel"]').forEach((r) => { r.checked = r.value === cfg.tunnel_kind; });
     $$<HTMLButtonElement>('.ch-pill,.ch-menu-item').forEach((b) => b.classList.toggle('active', b.dataset.ch === cfg.tunnel_kind));
     setTxt('channel-guide', CH_META.find((m) => m[0] === cfg.tunnel_kind)?.[3] ?? '');
@@ -625,7 +816,7 @@ function initPanelUi(): void {
       oauthList.replaceChildren();
       for (const client of snap.oauth_clients) {
         const li = mk('li', 'row-between');
-        const revBtn = mk('button', 'mini-pill', '吊销');
+        const revBtn = mk('button', 'micro-btn', '吊销');
         revBtn.type = 'button';
         revBtn.addEventListener('click', () => { void ipc.revokeOAuthClient(client.client_id).then(refreshState).catch(fail); });
         li.append(mk('span', 'small', `${client.name} (${client.read_only ? '只读' : '读写'})`), revBtn);
@@ -633,11 +824,7 @@ function initPanelUi(): void {
       }
     }
 
-    if (snap.needs_reauth_notice && !reauthNoticed) {
-      reauthNoticed = true;
-      showToast('凭证已刷新，请重新复制 MCP 地址');
-    }
-
+    if (snap.needs_reauth_notice && !reauthNoticed) { reauthNoticed = true; showToast('凭证已刷新，请重新复制 MCP 地址'); }
     renderActivities(snap.recent_activities);
     syncCustomSkinButton();
     const wsChanged = snap.active_workspace_id !== rulesLoader.getLoadedWsId();
@@ -649,24 +836,12 @@ function initPanelUi(): void {
     }
   };
 
-  const commitSnapshot = (snap: AppStateSnapshot) => {
-    stateReqSeq += 1;
-    renderSnapshot(snap);
-  };
-  const refreshState = async () => {
-    const seq = ++stateReqSeq;
-    const snap = await ipc.getAppState();
-    if (seq === stateReqSeq) renderSnapshot(snap);
-  };
+  const commitSnapshot = (snap: AppStateSnapshot) => { stateReqSeq += 1; renderSnapshot(snap); };
+  const refreshState = async () => { const seq = ++stateReqSeq; const snap = await ipc.getAppState(); if (seq === stateReqSeq) renderSnapshot(snap); };
   const refreshLogs = async () => {
     if (!rawLogBox) return;
-    try {
-      const lines = await ipc.getRecentLogs();
-      rawLogBox.textContent = lines.length > 0 ? lines.join('\n') : '暂无运行日志';
-      rawLogBox.scrollTop = rawLogBox.scrollHeight;
-    } catch (e) {
-      rawLogBox.textContent = `加载日志失败：${formatIpcError(e)}`;
-    }
+    try { const lines = await ipc.getRecentLogs(); rawLogBox.textContent = lines.length > 0 ? lines.join('\n') : '暂无运行日志'; rawLogBox.scrollTop = rawLogBox.scrollHeight; }
+    catch (e) { rawLogBox.textContent = `加载日志失败：${formatIpcError(e)}`; }
   };
 
   const activeMcpUrl = () => currentSnap?.mcp_endpoint_url || currentSnap?.mcp_local_url || '';
@@ -698,6 +873,10 @@ function initPanelUi(): void {
     });
   };
   on('btn-close-panel', 'click', () => { closeMenus(); void ipc.hideMainWindow().catch(() => {}); });
+  on('hero-open-tokens', 'click', () => selectView('tokens'));
+  on('btn-goto-tokens', 'click', () => selectView('tokens'));
+  on('btn-goto-activity', 'click', () => selectView('activity'));
+  $$<HTMLButtonElement>('[data-back-home]').forEach((b) => b.addEventListener('click', () => selectView('overview')));
   bindMenu('status-latency-pill', chQuickMenu, statusPillBtn);
   on('btn-copy-mcp', 'click', () => copyTextWithToast(activeMcpUrl(), '已复制完整 MCP 地址'));
   bindMenu('btn-copy-menu', copyPresetMenu, btnCopyMenu);
@@ -725,7 +904,6 @@ function initPanelUi(): void {
       showToast(`OAuth 配对码 ${r.pin}（5分钟有效，已复制 /mcp 地址）`);
     }).catch(failMsg('开启配对失败'));
   });
-  on('btn-goto-activity', 'click', () => selectView('activity'));
   on('btn-tunnel-toggle', 'click', () => {
     if (!btnTunnelToggle) return;
     btnTunnelToggle.disabled = true;
@@ -760,47 +938,36 @@ function initPanelUi(): void {
   const presetsGrid = $('ignore-presets-grid');
   if (presetsGrid) {
     for (const pat of ['node_modules/', 'target/', 'dist/', '.git/', '.venv/', '*.log', '*.sqlite', 'secrets/']) {
-      const lbl = mk('label', 'preset-chip');
-      const cb = mk('input', 'ignore-preset-cb');
-      cb.type = 'checkbox';
-      cb.value = pat;
-      cb.addEventListener('change', () => {
-        if (rulesIgnoreInput) rulesIgnoreInput.value = toggleIgnorePresetText(rulesIgnoreInput.value, cb.value, cb.checked);
-        rulesDirty = true;
-        syncRulesSaveBtn();
-      });
+      const lbl = mk('label', 'preset-chip'), cb = mk('input', 'ignore-preset-cb');
+      cb.type = 'checkbox'; cb.value = pat;
+      cb.addEventListener('change', () => { if (rulesIgnoreInput) rulesIgnoreInput.value = toggleIgnorePresetText(rulesIgnoreInput.value, cb.value, cb.checked); rulesDirty = true; syncRulesSaveBtn(); });
       lbl.append(cb, mk('span', undefined, pat));
       presetsGrid.appendChild(lbl);
     }
   }
   rulesIgnoreInput?.addEventListener('input', () => { rulesDirty = true; syncRulePresetCheckboxes(); syncRulesSaveBtn(); });
   rulesMdInput?.addEventListener('input', () => { rulesDirty = true; syncRulesSaveBtn(); });
-
   on('btn-save-rules', 'click', () => {
     if (!btnSaveRules || btnSaveRules.disabled) return;
     btnSaveRules.disabled = true;
-    void rulesLoader
-      .save(rulesIgnoreInput?.value ?? '', rulesMdInput?.value ?? '')
-      .then((p) => { if (p) showToast('已保存项目规矩'); })
-      .catch(failMsg('保存失败'))
-      .finally(syncRulesSaveBtn);
+    void rulesLoader.save(rulesIgnoreInput?.value ?? '', rulesMdInput?.value ?? '').then((p) => { if (p) showToast('已保存项目规矩'); }).catch(failMsg('保存失败')).finally(syncRulesSaveBtn);
   });
 
   const saveCfg = (p: Parameters<typeof ipc.saveSettings>[0], msg?: string) =>
     void ipc.saveSettings(p).then((s) => { commitSnapshot(s); if (msg) showToast(msg); }).catch(fail);
-  const setThemeSetting = (theme: ThemeMode) => { applyTheme(theme); saveCfg({ theme }); };
-  on('theme-toggle-dark', 'click', () => setThemeSetting('dark'));
-  on('theme-toggle-light', 'click', () => setThemeSetting('light'));
+  $$<HTMLButtonElement>('[data-theme-choice]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const t = (b.dataset.themeChoice || 'dark') as ThemeMode;
+      applyTheme(t);
+      saveCfg({ theme: t });
+    });
+  });
 
   const skinGrid = $('skin-grid');
   if (skinGrid) {
     for (const [id, name] of [
-      ['bridge', '彗星极光环'],
-      ['plasma', '特斯拉离子球'],
-      ['galaxy', '球内微缩星河'],
-      ['glass', '琉璃液珠球'],
-      ['caustic', '水波光学焦散'],
-      ['light', '量子钛金虹彩'],
+      ['bridge', '彗星极光环'], ['plasma', '特斯拉离子球'], ['galaxy', '球内微缩星河'],
+      ['glass', '琉璃液珠球'], ['caustic', '水波光学焦散'], ['light', '量子钛金虹彩'],
     ] as const) {
       const card = mk('button', 'skin-card');
       card.dataset.skin = id;
@@ -822,24 +989,13 @@ function initPanelUi(): void {
     updateTunnelSubBoxes(kind);
     const lbl = CH_META.find((m) => m[0] === kind)?.[1] ?? kind;
     if (needsCreds(kind)) {
-      void ipc.saveSettings({ tunnel_kind: kind }).then((s) => {
-        commitSnapshot(s);
-        if (settingsDrawer) settingsDrawer.hidden = false;
-        $('tunnel-config-sec')?.scrollIntoView({ behavior: 'smooth' });
-        showToast(`请先填写 ${lbl} 凭证`);
-      }).catch(fail);
+      void ipc.saveSettings({ tunnel_kind: kind }).then((s) => { commitSnapshot(s); if (settingsDrawer) settingsDrawer.hidden = false; $('tunnel-config-sec')?.scrollIntoView({ behavior: 'smooth' }); showToast(`请先填写 ${lbl} 凭证`); }).catch(fail);
       return;
     }
     if (autoReconnect && btnTunnelToggle?.dataset.busy === '1' && currentSnap?.active_tunnel_kind !== kind) {
       btnTunnelToggle.disabled = true;
       showToast(`正在热切至 ${lbl}…`);
-      void ipc.startTunnel(kind)
-        .then(async (ts) => {
-          await refreshState();
-          if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已切至 ${lbl} 并复制地址`, false);
-        })
-        .catch(failMsg('切换失败'))
-        .finally(() => { btnTunnelToggle.disabled = false; });
+      void ipc.startTunnel(kind).then(async (ts) => { await refreshState(); if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已切至 ${lbl} 并复制地址`, false); }).catch(failMsg('切换失败')).finally(() => { btnTunnelToggle.disabled = false; });
       return;
     }
     saveCfg({ tunnel_kind: kind }, `已选 ${lbl}，点「启动」即连`);
@@ -847,36 +1003,17 @@ function initPanelUi(): void {
   $$<HTMLInputElement>('input[name="tunnel"]').forEach((r) => r.addEventListener('change', () => { if (r.checked) selectTunnelKind(r.value as TunnelKind, false); }));
   const chPills = $('ch-pills');
   for (const [k, label, desc] of CH_META) {
-    if (chPills) {
-      const b = mk('button', 'ch-pill', label); b.dataset.ch = k;
-      b.addEventListener('click', () => selectTunnelKind(k, true));
-      chPills.appendChild(b);
-    }
-    if (chQuickMenu) {
-      const m = mk('button', 'ch-menu-item'); m.dataset.ch = k;
-      m.append(mk('span', undefined, label), mk('small', undefined, desc));
-      m.addEventListener('click', () => selectTunnelKind(k, true));
-      chQuickMenu.appendChild(m);
-    }
+    if (chPills) { const b = mk('button', 'ch-pill', label); b.dataset.ch = k; b.addEventListener('click', () => selectTunnelKind(k, true)); chPills.appendChild(b); }
+    if (chQuickMenu) { const m = mk('button', 'ch-menu-item'); m.dataset.ch = k; m.append(mk('span', undefined, label), mk('small', undefined, desc)); m.addEventListener('click', () => selectTunnelKind(k, true)); chQuickMenu.appendChild(m); }
   }
 
   on('btn-save-ngrok', 'click', () => {
-    saveCfg({
-      tunnel_kind: 'ngrok', ngrok_authtoken: inputNgrokToken?.value.trim() || null,
-      ngrok_domain: inputNgrokDomain?.value.trim() ?? '', proxy_mode: (selProxyMode?.value ?? 'auto') as 'auto' | 'direct' | 'system',
-    }, 'ngrok 已保存');
-    if (inputNgrokToken) inputNgrokToken.value = '';
-    domainDirty = false;
+    saveCfg({ tunnel_kind: 'ngrok', ngrok_authtoken: inputNgrokToken?.value.trim() || null, ngrok_domain: inputNgrokDomain?.value.trim() ?? '', proxy_mode: (selProxyMode?.value ?? 'auto') as 'auto' | 'direct' | 'system' }, 'ngrok 已保存');
+    if (inputNgrokToken) inputNgrokToken.value = ''; domainDirty = false;
   });
   chkCfNamed?.addEventListener('change', () => { setHid('cf-token-row', !chkCfNamed.checked); saveCfg({ cf_named_tunnel: chkCfNamed.checked }); });
-  on('btn-save-cf', 'click', () => {
-    saveCfg({ tunnel_kind: 'cloudflare', cf_named_tunnel: chkCfNamed?.checked ?? true, cloudflare_token: inputCfToken?.value.trim() || null }, 'Cloudflare 已保存');
-    if (inputCfToken) inputCfToken.value = '';
-  });
-  on('btn-save-custom', 'click', () => {
-    saveCfg({ tunnel_kind: 'custom', custom_tunnel_url: inputCustomUrl?.value.trim() ?? '', custom_tunnel_config: inputCustomCfg?.value.trim() ?? '' }, '自建中转已保存');
-    customUrlDirty = customCfgDirty = false;
-  });
+  on('btn-save-cf', 'click', () => { saveCfg({ tunnel_kind: 'cloudflare', cf_named_tunnel: chkCfNamed?.checked ?? true, cloudflare_token: inputCfToken?.value.trim() || null }, 'Cloudflare 已保存'); if (inputCfToken) inputCfToken.value = ''; });
+  on('btn-save-custom', 'click', () => { saveCfg({ tunnel_kind: 'custom', custom_tunnel_url: inputCustomUrl?.value.trim() ?? '', custom_tunnel_config: inputCustomCfg?.value.trim() ?? '' }, '自建中转已保存'); customUrlDirty = customCfgDirty = false; });
 
   on('btn-import-legacy', 'click', () => void ipc.applyLegacyImport().then((o) => {
     domainDirty = false; commitSnapshot(o.snapshot);
@@ -926,6 +1063,7 @@ function initPanelUi(): void {
   void listenEvent<ActivityEvent>(TAURI_EVENTS.ACTIVITY_EVENT, () => q(refreshState()));
   void listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => q(refreshState()));
 
+  syncViewIcon('overview');
   renderTokenStats();
   void Promise.allSettled([
     refreshState(),

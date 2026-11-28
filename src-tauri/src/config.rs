@@ -241,10 +241,10 @@ impl AppConfig {
     }
 
     pub fn normalized_theme(&self) -> String {
-        if self.theme == "light" {
-            "light".to_string()
-        } else {
-            "dark".to_string()
+        match self.theme.as_str() {
+            "light" => "light".to_string(),
+            "obsidian" => "obsidian".to_string(),
+            _ => "dark".to_string(),
         }
     }
 

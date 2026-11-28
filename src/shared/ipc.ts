@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 export type TunnelKind = 'ngrok' | 'cloudflare' | 'tailscale' | 'custom' | 'none';
 export type ProxyMode = 'auto' | 'direct' | 'system' | { custom: string };
 export type RiskLevel = 'Green' | 'Yellow' | 'Red';
-export type ThemeMode = 'dark' | 'light';
+export type ThemeMode = 'dark' | 'obsidian' | 'light';
 
 export interface StealthConfig {
   edge_peek: boolean;
@@ -108,6 +108,17 @@ export interface TokenToolEntry {
   tokens: number;
   saved_tokens: number;
   share: number;
+  read_context?: number;
+  cmd_output?: number;
+  tool_args?: number;
+}
+
+export interface TokenHeatmapDay {
+  date: string;
+  tokens: number;
+  saved_tokens: number;
+  calls: number;
+  weekday: number;
 }
 
 export interface TokenTrendPoint {
@@ -131,6 +142,7 @@ export interface TokenStatsSnapshot {
   session: TokenScopeStats;
   today: TokenScopeStats;
   total: TokenScopeStats;
+  heatmap?: TokenHeatmapDay[];
   rate_tok_per_min: number;
   updated_at_ms: number;
 }

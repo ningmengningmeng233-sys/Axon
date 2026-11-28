@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildHeatmapModel,
   buildMcpConfigSnippet,
   buildTrendPaths,
   buildUniversalCopyPayload,
@@ -21,9 +22,17 @@ import { resolveCommandEdit, shouldAllowSessionCheckbox } from '../approve/main.
 import { formatIpcError, ipc, TAURI_EVENTS } from '../shared/ipc.ts';
 import type { SwitchWorkspaceOutcome, WorkspaceRulesPayload } from '../shared/ipc.ts';
 
-test('panel defines 3 period scopes, 4 views, and parses unified diff lines', () => {
+test('panel defines 3 period scopes, 5 views (incl. tokens breakdown), heatmap levels, and unified diff lines', () => {
   assert.deepEqual([...PERIOD_SCOPES], ['session', 'today', 'total']);
-  assert.deepEqual([...PANEL_VIEWS], ['overview', 'activity', 'channel', 'rules']);
+  assert.deepEqual([...PANEL_VIEWS], ['overview', 'tokens', 'activity', 'channel', 'rules']);
+  const hm = buildHeatmapModel([
+    { date: '2026-11-25', tokens: 0, saved_tokens: 0, calls: 0, weekday: 3 },
+    { date: '2026-11-26', tokens: 200, saved_tokens: 50, calls: 2, weekday: 4 },
+    { date: '2026-11-27', tokens: 1000, saved_tokens: 300, calls: 8, weekday: 5 },
+  ], 22);
+  assert.equal(hm.activeDays, 2);
+  assert.equal(hm.cells[hm.cells.length - 1].level, 4);
+  assert.equal(hm.cells[hm.cells.length - 3].level, 0);
   const parsed = parseUnifiedDiffLines('@@ -1,2 +1,2 @@\n-old\n+new\n ctx');
   assert.deepEqual(
     parsed.map((l) => l.kind),

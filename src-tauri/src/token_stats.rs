@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
-const MAX_DAILY_BUCKETS: usize = 30;
+const MAX_DAILY_BUCKETS: usize = 154;
+const MAX_TOTAL_TREND_DAYS: usize = 30;
 const MAX_SESSION_TREND_POINTS: usize = 24;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,6 +35,21 @@ pub struct TokenToolEntry {
     pub tokens: u64,
     pub saved_tokens: u64,
     pub share: f64,
+    #[serde(default)]
+    pub read_context: u64,
+    #[serde(default)]
+    pub cmd_output: u64,
+    #[serde(default)]
+    pub tool_args: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenHeatmapDay {
+    pub date: String,
+    pub tokens: u64,
+    pub saved_tokens: u64,
+    pub calls: u64,
+    pub weekday: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +76,8 @@ pub struct TokenStatsSnapshot {
     pub session: TokenScopeStats,
     pub today: TokenScopeStats,
     pub total: TokenScopeStats,
+    #[serde(default)]
+    pub heatmap: Vec<TokenHeatmapDay>,
     pub rate_tok_per_min: f64,
     pub updated_at_ms: u64,
 }
@@ -70,6 +88,9 @@ struct ToolCounters {
     calls: u64,
     tokens: u64,
     saved_tokens: u64,
+    read_context: u64,
+    cmd_output: u64,
+    tool_args: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -101,6 +122,9 @@ impl ScopeAccumulator {
         entry.calls = entry.calls.saturating_add(1);
         entry.tokens = entry.tokens.saturating_add(delta.total_tokens());
         entry.saved_tokens = entry.saved_tokens.saturating_add(delta.saved_tokens);
+        entry.read_context = entry.read_context.saturating_add(delta.read_context);
+        entry.cmd_output = entry.cmd_output.saturating_add(delta.cmd_output);
+        entry.tool_args = entry.tool_args.saturating_add(delta.tool_args);
     }
 
     fn to_scope_stats(&self, trend: Vec<TokenTrendPoint>) -> TokenScopeStats {
@@ -118,6 +142,9 @@ impl ScopeAccumulator {
                 } else {
                     0.0
                 },
+                read_context: c.read_context,
+                cmd_output: c.cmd_output,
+                tool_args: c.tool_args,
             })
             .collect();
         tools.sort_by(|a, b| {
@@ -498,10 +525,12 @@ fn build_snapshot(inner: &TokenStatsInner, stamp: &LocalStamp) -> TokenStatsSnap
         ScopeAccumulator::default().to_scope_stats(trend)
     };
 
+    let trend_skip = inner.disk.daily.len().saturating_sub(MAX_TOTAL_TREND_DAYS);
     let total_trend: Vec<TokenTrendPoint> = inner
         .disk
         .daily
         .iter()
+        .skip(trend_skip)
         .map(|b| {
             let label = if b.date.len() >= 10 && b.date.is_char_boundary(5) && b.date.is_char_boundary(10) {
                 b.date[5..10].to_string()
@@ -517,6 +546,38 @@ fn build_snapshot(inner: &TokenStatsInner, stamp: &LocalStamp) -> TokenStatsSnap
         .collect();
     let total = inner.disk.total.to_scope_stats(total_trend);
 
+    let daily_by_epoch: HashMap<i64, &DailyBucket> = inner
+        .disk
+        .daily
+        .iter()
+        .map(|b| (b.epoch_days, b))
+        .collect();
+    let start_day = stamp.epoch_days - (MAX_DAILY_BUCKETS as i64 - 1);
+    let heatmap: Vec<TokenHeatmapDay> = (0..MAX_DAILY_BUCKETS as i64)
+        .map(|offset| {
+            let day = start_day + offset;
+            let (y, m, d) = civil_from_days(day);
+            let weekday = (day + 4).rem_euclid(7) as u8;
+            if let Some(b) = daily_by_epoch.get(&day) {
+                TokenHeatmapDay {
+                    date: b.date.clone(),
+                    tokens: b.scope.total_tokens(),
+                    saved_tokens: b.scope.saved_tokens,
+                    calls: b.scope.call_count,
+                    weekday,
+                }
+            } else {
+                TokenHeatmapDay {
+                    date: format!("{:04}-{:02}-{:02}", y, m, d),
+                    tokens: 0,
+                    saved_tokens: 0,
+                    calls: 0,
+                    weekday,
+                }
+            }
+        })
+        .collect();
+
     let recent_sum: u64 = inner
         .recent_events
         .iter()
@@ -525,6 +586,7 @@ fn build_snapshot(inner: &TokenStatsInner, stamp: &LocalStamp) -> TokenStatsSnap
         session,
         today,
         total,
+        heatmap,
         rate_tok_per_min: recent_sum as f64,
         updated_at_ms: inner.updated_at_ms,
     }
@@ -770,7 +832,14 @@ mod tests {
             assert_eq!(snap.session.tools[0].calls, 2);
             assert_eq!(snap.session.tools[0].tokens, 450);
             assert_eq!(snap.session.tools[0].saved_tokens, 400);
+            assert_eq!(snap.session.tools[0].read_context, 415);
+            assert_eq!(snap.session.tools[0].tool_args, 35);
             assert_eq!(snap.session.tools[1].name, "run_command");
+            assert_eq!(snap.session.tools[1].cmd_output, 150);
+            assert_eq!(snap.heatmap.len(), MAX_DAILY_BUCKETS);
+            assert_eq!(snap.heatmap.last().unwrap().date, "2026-11-26");
+            assert_eq!(snap.heatmap.last().unwrap().tokens, 650);
+            assert_eq!(snap.heatmap.last().unwrap().calls, 3);
             let share_sum: f64 = snap.session.tools.iter().map(|t| t.share).sum();
             assert!((share_sum - 1.0).abs() < 1e-6);
             assert_eq!(snap.session.trend.len(), 2);

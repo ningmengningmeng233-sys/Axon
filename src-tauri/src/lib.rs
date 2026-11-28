@@ -1172,7 +1172,7 @@ fn show_or_create_window_bg(
                             .read()
                             .unwrap_or_else(|p| p.into_inner())
                             .normalized_theme()
-                            == "dark";
+                            != "light";
                         crate::platform::set_window_dark_mode(&built, is_dark);
                     }
                     if let Some(ball_win) = app.get_webview_window("ball") {
@@ -1188,7 +1188,7 @@ fn show_or_create_window_bg(
                             .read()
                             .unwrap_or_else(|p| p.into_inner())
                             .normalized_theme()
-                            == "dark";
+                            != "light";
                         crate::platform::set_window_dark_mode(&built, is_dark);
                     }
                     let _ = built.center();
@@ -1454,8 +1454,8 @@ mod commands {
             }
             if let Some(t) = payload.theme {
                 let norm = t.trim().to_ascii_lowercase();
-                if norm == "light" || norm == "dark" {
-                    theme_dark_opt = Some(norm == "dark");
+                if norm == "light" || norm == "dark" || norm == "obsidian" {
+                    theme_dark_opt = Some(norm != "light");
                     cfg.theme = norm;
                 }
             }
@@ -2322,7 +2322,7 @@ pub fn run() {
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
                     .normalized_theme()
-                    == "dark";
+                    != "light";
                 crate::platform::set_window_dark_mode(&main_win, is_dark);
             }
 
