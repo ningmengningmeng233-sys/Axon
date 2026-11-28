@@ -1,0 +1,694 @@
+//! Shared AI consumption analytics, period-over-period comparisons, and SVG trend models.
+//! Directly absorbs MIT-licensed spline/sparkline/cache-split algorithms from Token-Monitor
+//! (`usageCharts.js`, `homeOverview.js`, `toolDetails.js`).
+
+import type { ClientUsageItem, DailyUsageBucket, UsagePeriodKey } from './ipc.ts';
+import { getVendorLabel } from './format.ts';
+
+export type TrendMetric = 'tokens' | 'cost';
+
+export interface CalendarDayPoint {
+  date: string;
+  tokens: number;
+  costUsd: number;
+  messageCount: number;
+  topClientId: string | null;
+  topClientShare: number;
+  byClient: Record<string, number>;
+  byClientCost: Record<string, number>;
+}
+
+export interface PeriodComparison {
+  period: UsagePeriodKey;
+  currentLabel: string;
+  previousLabel: string;
+  currentTokens: number;
+  previousTokens: number;
+  currentCostUsd: number;
+  previousCostUsd: number;
+  deltaTokens: number;
+  deltaCostUsd: number;
+  /** Percentage change vs previous window; null when previous == 0 or period === 'all'. */
+  deltaPercent: number | null;
+  costDeltaPercent: number | null;
+  dailyAvgTokens: number;
+  dailyAvgCostUsd: number;
+  activeDays: number;
+  windowDays: number;
+  /** Linearly projected end-of-month cost (populated for 'month'). */
+  projectedMonthCostUsd: number | null;
+  projectedMonthTokens: number | null;
+}
+
+export interface PeakDaySummary {
+  date: string;
+  tokens: number;
+  costUsd: number;
+  topClientId: string | null;
+  topClientLabel: string;
+  topClientShare: number;
+}
+
+export interface ComparisonMatrix {
+  todayVsYesterday: PeriodComparison;
+  last7VsPrev7: PeriodComparison;
+  monthVsLastMonth: PeriodComparison;
+  topPeakDays: PeakDaySummary[];
+}
+
+export interface AreaSplinePoint {
+  index: number;
+  date: string;
+  tokens: number;
+  costUsd: number;
+  value: number;
+  x: number;
+  y: number;
+  topClientId: string | null;
+  topClientShare: number;
+}
+
+export interface AreaSplineModel {
+  width: number;
+  height: number;
+  baselineY: number;
+  maxValue: number;
+  peakTokens: number;
+  peakCostUsd: number;
+  peakDate: string | null;
+  points: AreaSplinePoint[];
+  linePath: string;
+  areaPath: string;
+  axisDates: [string, string, string] | [];
+}
+
+export interface SparkBarItem {
+  index: number;
+  date: string;
+  shortLabel: string;
+  tokens: number;
+  costUsd: number;
+  value: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isLast: boolean;
+  topClientId: string | null;
+  topClientShare: number;
+}
+
+export interface SparkBarsModel {
+  width: number;
+  height: number;
+  maxValue: number;
+  bars: SparkBarItem[];
+  axisStart: string;
+  axisMid: string;
+  axisEnd: string;
+}
+
+export interface ToolTokenSplit {
+  cacheReadTokens: number;
+  cacheMissTokens: number;
+  cacheHitPct: number;
+  cacheMissPct: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalInputTokens: number;
+}
+
+function safeNum(v: number | undefined | null): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+export function localTodayKey(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function parseDateKeyUtcMs(dateKey: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateKey.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!Number.isInteger(y) || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return Date.UTC(y, mo - 1, d);
+}
+
+export function shiftDateKey(dateKey: string, deltaDays: number): string {
+  const ms = parseDateKeyUtcMs(dateKey);
+  if (ms === null) return dateKey;
+  const d = new Date(ms + deltaDays * 86_400_000);
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${day}`;
+}
+
+export function shortDateMd(dateKey: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateKey);
+  if (!m) return dateKey;
+  return `${Number(m[2])}/${Number(m[3])}`;
+}
+
+function resolveTopClient(byClient: Record<string, number>, totalTokens: number): { id: string | null; share: number } {
+  let topId: string | null = null;
+  let topVal = 0;
+  for (const [k, raw] of Object.entries(byClient)) {
+    const v = safeNum(raw);
+    if (v > topVal) {
+      topVal = v;
+      topId = k;
+    }
+  }
+  const share = totalTokens > 0 && topVal > 0 ? Math.min(1, topVal / totalTokens) : 0;
+  return { id: topId, share };
+}
+
+/**
+ * Builds a Map<YYYY-MM-DD, CalendarDayPoint> with today's live headline numbers patched in
+ * (mirroring Token-Monitor's `patchDailyToday` so heatmap, spline and comparison never lag).
+ */
+export function buildPatchedDailyMap(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  liveTodayTokens = 0,
+  liveTodayCostUsd = 0,
+  todayKey: string = localTodayKey(),
+): Map<string, CalendarDayPoint> {
+  const map = new Map<string, CalendarDayPoint>();
+  for (const row of dailyHistory) {
+    const key = String(row.date || '').slice(0, 10);
+    if (parseDateKeyUtcMs(key) === null) continue;
+    const tokens = safeNum(row.total_tokens);
+    const costUsd = safeNum(row.cost_usd);
+    const byClient = { ...(row.by_client ?? {}) };
+    const byClientCost = { ...(row.by_client_cost ?? {}) };
+    const top = resolveTopClient(byClient, tokens);
+    map.set(key, {
+      date: key,
+      tokens,
+      costUsd,
+      messageCount: safeNum(row.message_count),
+      topClientId: top.id,
+      topClientShare: top.share,
+      byClient,
+      byClientCost,
+    });
+  }
+
+  const cleanToday = todayKey.slice(0, 10);
+  if (parseDateKeyUtcMs(cleanToday) !== null) {
+    const existing = map.get(cleanToday);
+    const patchedTokens = Math.max(existing?.tokens ?? 0, safeNum(liveTodayTokens));
+    const patchedCost = Math.max(existing?.costUsd ?? 0, safeNum(liveTodayCostUsd));
+    if (existing || patchedTokens > 0 || patchedCost > 0) {
+      const byClient = existing?.byClient ?? {};
+      const top = resolveTopClient(byClient, patchedTokens);
+      map.set(cleanToday, {
+        date: cleanToday,
+        tokens: patchedTokens,
+        costUsd: patchedCost,
+        messageCount: existing?.messageCount ?? 0,
+        topClientId: top.id,
+        topClientShare: top.share,
+        byClient,
+        byClientCost: existing?.byClientCost ?? {},
+      });
+    }
+  }
+  return map;
+}
+
+/** Returns a dense ascending calendar series covering the last `days` calendar days ending at `todayKey`. */
+export function buildDenseCalendarSeries(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  days: number,
+  liveTodayTokens = 0,
+  liveTodayCostUsd = 0,
+  todayKey: string = localTodayKey(),
+): CalendarDayPoint[] {
+  const count = Math.max(1, Math.min(370, Math.round(days)));
+  const map = buildPatchedDailyMap(dailyHistory, liveTodayTokens, liveTodayCostUsd, todayKey);
+  const out: CalendarDayPoint[] = [];
+  for (let offset = -(count - 1); offset <= 0; offset += 1) {
+    const key = shiftDateKey(todayKey, offset);
+    const hit = map.get(key);
+    out.push(
+      hit ?? {
+        date: key,
+        tokens: 0,
+        costUsd: 0,
+        messageCount: 0,
+        topClientId: null,
+        topClientShare: 0,
+        byClient: {},
+        byClientCost: {},
+      },
+    );
+  }
+  return out;
+}
+
+function sumDateRange(
+  map: Map<string, CalendarDayPoint>,
+  startKey: string,
+  endKey: string,
+): { tokens: number; costUsd: number; activeDays: number; windowDays: number } {
+  const startMs = parseDateKeyUtcMs(startKey);
+  const endMs = parseDateKeyUtcMs(endKey);
+  if (startMs === null || endMs === null || endMs < startMs) {
+    return { tokens: 0, costUsd: 0, activeDays: 0, windowDays: 1 };
+  }
+  const windowDays = Math.floor((endMs - startMs) / 86_400_000) + 1;
+  let tokens = 0;
+  let costUsd = 0;
+  let activeDays = 0;
+  for (let i = 0; i < windowDays; i += 1) {
+    const key = shiftDateKey(startKey, i);
+    const p = map.get(key);
+    if (p && (p.tokens > 0 || p.costUsd > 0)) {
+      tokens += p.tokens;
+      costUsd += p.costUsd;
+      activeDays += 1;
+    }
+  }
+  return { tokens, costUsd, activeDays, windowDays };
+}
+
+function pctChange(current: number, previous: number): number | null {
+  if (!Number.isFinite(previous) || previous <= 0) return null;
+  return Math.round(((current - previous) / previous) * 1000) / 10;
+}
+
+function daysInUtcMonth(year: number, month1Based: number): number {
+  return new Date(Date.UTC(year, month1Based, 0)).getUTCDate();
+}
+
+export function computeRangeWindowComparison(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  rangeDays: number,
+  liveTodayTokens = 0,
+  liveTodayCostUsd = 0,
+  todayKey: string = localTodayKey(),
+): PeriodComparison {
+  const n = Math.max(1, Math.round(rangeDays));
+  const map = buildPatchedDailyMap(dailyHistory, liveTodayTokens, liveTodayCostUsd, todayKey);
+  const curStart = shiftDateKey(todayKey, -(n - 1));
+  const prevEnd = shiftDateKey(curStart, -1);
+  const prevStart = shiftDateKey(prevEnd, -(n - 1));
+
+  const cur = sumDateRange(map, curStart, todayKey);
+  const prev = sumDateRange(map, prevStart, prevEnd);
+  const periodKey: UsagePeriodKey = n === 1 ? 'today' : n === 7 ? 'last7d' : n === 30 ? 'last30d' : 'all';
+
+  return {
+    period: periodKey,
+    currentLabel: n === 1 ? '今日' : `近 ${n} 天`,
+    previousLabel: n === 1 ? '昨日' : `前 ${n} 天`,
+    currentTokens: cur.tokens,
+    previousTokens: prev.tokens,
+    currentCostUsd: cur.costUsd,
+    previousCostUsd: prev.costUsd,
+    deltaTokens: cur.tokens - prev.tokens,
+    deltaCostUsd: cur.costUsd - prev.costUsd,
+    deltaPercent: pctChange(cur.tokens, prev.tokens),
+    costDeltaPercent: pctChange(cur.costUsd, prev.costUsd),
+    dailyAvgTokens: cur.tokens / cur.windowDays,
+    dailyAvgCostUsd: cur.costUsd / cur.windowDays,
+    activeDays: cur.activeDays,
+    windowDays: cur.windowDays,
+    projectedMonthCostUsd: null,
+    projectedMonthTokens: null,
+  };
+}
+
+export function computePeriodComparison(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  period: UsagePeriodKey,
+  liveTodayTokens = 0,
+  liveTodayCostUsd = 0,
+  todayKey: string = localTodayKey(),
+): PeriodComparison {
+  const map = buildPatchedDailyMap(dailyHistory, liveTodayTokens, liveTodayCostUsd, todayKey);
+  const todayMs = parseDateKeyUtcMs(todayKey) ?? Date.now();
+  const dObj = new Date(todayMs);
+  const year = dObj.getUTCFullYear();
+  const month = dObj.getUTCMonth() + 1;
+  const dayOfMonth = dObj.getUTCDate();
+
+  if (period === 'today') {
+    return computeRangeWindowComparison(dailyHistory, 1, liveTodayTokens, liveTodayCostUsd, todayKey);
+  }
+  if (period === 'last7d') {
+    return computeRangeWindowComparison(dailyHistory, 7, liveTodayTokens, liveTodayCostUsd, todayKey);
+  }
+  if (period === 'last30d') {
+    return computeRangeWindowComparison(dailyHistory, 30, liveTodayTokens, liveTodayCostUsd, todayKey);
+  }
+  if (period === 'week') {
+    // ISO week starts Monday
+    const jsDow = dObj.getUTCDay(); // 0=Sun..6=Sat
+    const daysSinceMon = (jsDow + 6) % 7;
+    const curStart = shiftDateKey(todayKey, -daysSinceMon);
+    const prevEnd = shiftDateKey(curStart, -1);
+    const prevStart = shiftDateKey(prevEnd, -6);
+    const cur = sumDateRange(map, curStart, todayKey);
+    const prev = sumDateRange(map, prevStart, prevEnd);
+    return {
+      period: 'week',
+      currentLabel: '本周',
+      previousLabel: '上周',
+      currentTokens: cur.tokens,
+      previousTokens: prev.tokens,
+      currentCostUsd: cur.costUsd,
+      previousCostUsd: prev.costUsd,
+      deltaTokens: cur.tokens - prev.tokens,
+      deltaCostUsd: cur.costUsd - prev.costUsd,
+      deltaPercent: pctChange(cur.tokens, prev.tokens),
+      costDeltaPercent: pctChange(cur.costUsd, prev.costUsd),
+      dailyAvgTokens: cur.tokens / cur.windowDays,
+      dailyAvgCostUsd: cur.costUsd / cur.windowDays,
+      activeDays: cur.activeDays,
+      windowDays: cur.windowDays,
+      projectedMonthCostUsd: null,
+      projectedMonthTokens: null,
+    };
+  }
+  if (period === 'month') {
+    const curStart = `${year}-${String(month).padStart(2, '0')}-01`;
+    const prevYear = month === 1 ? year - 1 : year;
+    const prevMonth = month === 1 ? 12 : month - 1;
+    const prevStart = `${prevYear}-${String(prevMonth).padStart(2, '0')}-01`;
+    const prevDays = daysInUtcMonth(prevYear, prevMonth);
+    const prevEnd = `${prevYear}-${String(prevMonth).padStart(2, '0')}-${String(prevDays).padStart(2, '0')}`;
+    const cur = sumDateRange(map, curStart, todayKey);
+    const prev = sumDateRange(map, prevStart, prevEnd);
+    const totalMonthDays = daysInUtcMonth(year, month);
+    const elapsedDays = Math.max(1, dayOfMonth);
+    return {
+      period: 'month',
+      currentLabel: '本月',
+      previousLabel: '上月',
+      currentTokens: cur.tokens,
+      previousTokens: prev.tokens,
+      currentCostUsd: cur.costUsd,
+      previousCostUsd: prev.costUsd,
+      deltaTokens: cur.tokens - prev.tokens,
+      deltaCostUsd: cur.costUsd - prev.costUsd,
+      deltaPercent: pctChange(cur.tokens, prev.tokens),
+      costDeltaPercent: pctChange(cur.costUsd, prev.costUsd),
+      dailyAvgTokens: cur.tokens / elapsedDays,
+      dailyAvgCostUsd: cur.costUsd / elapsedDays,
+      activeDays: cur.activeDays,
+      windowDays: elapsedDays,
+      projectedMonthCostUsd: (cur.costUsd / elapsedDays) * totalMonthDays,
+      projectedMonthTokens: (cur.tokens / elapsedDays) * totalMonthDays,
+    };
+  }
+
+  // 'all'
+  let totalTokens = 0;
+  let totalCostUsd = 0;
+  let activeDays = 0;
+  for (const p of map.values()) {
+    if (p.tokens > 0 || p.costUsd > 0) {
+      totalTokens += p.tokens;
+      totalCostUsd += p.costUsd;
+      activeDays += 1;
+    }
+  }
+  const denom = Math.max(1, activeDays);
+  return {
+    period: 'all',
+    currentLabel: '全部',
+    previousLabel: '',
+    currentTokens: totalTokens,
+    previousTokens: 0,
+    currentCostUsd: totalCostUsd,
+    previousCostUsd: 0,
+    deltaTokens: 0,
+    deltaCostUsd: 0,
+    deltaPercent: null,
+    costDeltaPercent: null,
+    dailyAvgTokens: totalTokens / denom,
+    dailyAvgCostUsd: totalCostUsd / denom,
+    activeDays,
+    windowDays: denom,
+    projectedMonthCostUsd: null,
+    projectedMonthTokens: null,
+  };
+}
+
+export function computeComparisonMatrix(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  liveTodayTokens = 0,
+  liveTodayCostUsd = 0,
+  todayKey: string = localTodayKey(),
+): ComparisonMatrix {
+  const todayVsYesterday = computePeriodComparison(dailyHistory, 'today', liveTodayTokens, liveTodayCostUsd, todayKey);
+  const last7VsPrev7 = computePeriodComparison(dailyHistory, 'last7d', liveTodayTokens, liveTodayCostUsd, todayKey);
+  const monthVsLastMonth = computePeriodComparison(dailyHistory, 'month', liveTodayTokens, liveTodayCostUsd, todayKey);
+
+  const recent30 = buildDenseCalendarSeries(dailyHistory, 30, liveTodayTokens, liveTodayCostUsd, todayKey);
+  const topPeakDays: PeakDaySummary[] = recent30
+    .filter((d) => d.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens || b.costUsd - a.costUsd)
+    .slice(0, 5)
+    .map((d) => ({
+      date: d.date,
+      tokens: d.tokens,
+      costUsd: d.costUsd,
+      topClientId: d.topClientId,
+      topClientLabel: d.topClientId ? getVendorLabel(d.topClientId) : '未知',
+      topClientShare: d.topClientShare,
+    }));
+
+  return { todayVsYesterday, last7VsPrev7, monthVsLastMonth, topPeakDays };
+}
+
+export function formatDeltaBadgeText(deltaPercent: number | null, previousLabel: string): {
+  text: string;
+  direction: 'up' | 'down' | 'flat' | 'neutral';
+} {
+  if (!previousLabel) return { text: '', direction: 'neutral' };
+  if (deltaPercent === null) return { text: `${previousLabel}无记录`, direction: 'neutral' };
+  if (Math.abs(deltaPercent) < 0.5) return { text: `较${previousLabel} 持平`, direction: 'flat' };
+  const sign = deltaPercent > 0 ? '+' : '';
+  const rounded = Math.abs(deltaPercent) >= 100 ? Math.round(deltaPercent) : Math.round(deltaPercent * 10) / 10;
+  return {
+    text: `较${previousLabel} ${sign}${rounded}%`,
+    direction: deltaPercent > 0 ? 'up' : 'down',
+  };
+}
+
+/**
+ * Catmull-Rom smooth Bezier curve path ported directly from Token-Monitor `usageCharts.js`.
+ */
+function buildSmoothLinePath(points: ReadonlyArray<{ x: number; y: number }>, minY: number, maxY: number): string {
+  if (points.length === 0) return '';
+  if (points.length < 3) {
+    return points.map((p, i) => `${i === 0 ? 'M' : 'L'}${round2(p.x)},${round2(p.y)}`).join(' ');
+  }
+  const clampY = (y: number) => Math.max(minY, Math.min(maxY, y));
+  let path = `M${round2(points[0].x)},${round2(points[0].y)}`;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
+    path += ` C${round2(c1x)},${round2(c1y)} ${round2(c2x)},${round2(c2y)} ${round2(p2.x)},${round2(p2.y)}`;
+  }
+  return path;
+}
+
+export function buildAreaSplineModel(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  options: {
+    days?: number;
+    width?: number;
+    height?: number;
+    metric?: TrendMetric;
+    liveTodayTokens?: number;
+    liveTodayCostUsd?: number;
+    todayKey?: string;
+  } = {},
+): AreaSplineModel {
+  const days = options.days ?? 45;
+  const width = options.width ?? 316;
+  const height = options.height ?? 74;
+  const metric: TrendMetric = options.metric ?? 'tokens';
+  const padTop = 6;
+  const padBottom = 4;
+  const padX = 4;
+  const innerW = Math.max(10, width - padX * 2);
+  const innerH = Math.max(10, height - padTop - padBottom);
+  const baselineY = padTop + innerH;
+
+  const series = buildDenseCalendarSeries(
+    dailyHistory,
+    days,
+    options.liveTodayTokens ?? 0,
+    options.liveTodayCostUsd ?? 0,
+    options.todayKey ?? localTodayKey(),
+  );
+
+  let peakTokens = 0;
+  let peakCostUsd = 0;
+  let peakDate: string | null = null;
+  let maxValue = 0;
+  for (const row of series) {
+    const val = metric === 'cost' ? row.costUsd : row.tokens;
+    if (val > maxValue) {
+      maxValue = val;
+      peakDate = row.date;
+    }
+    if (row.tokens > peakTokens) peakTokens = row.tokens;
+    if (row.costUsd > peakCostUsd) peakCostUsd = row.costUsd;
+  }
+
+  const denom = maxValue > 0 ? maxValue : 1;
+  const stepX = series.length > 1 ? innerW / (series.length - 1) : 0;
+  const points: AreaSplinePoint[] = series.map((row, idx) => {
+    const value = metric === 'cost' ? row.costUsd : row.tokens;
+    const x = series.length > 1 ? padX + idx * stepX : padX + innerW / 2;
+    const y = maxValue > 0 ? baselineY - (value / denom) * innerH : baselineY;
+    return {
+      index: idx,
+      date: row.date,
+      tokens: row.tokens,
+      costUsd: row.costUsd,
+      value,
+      x: round2(x),
+      y: round2(y),
+      topClientId: row.topClientId,
+      topClientShare: row.topClientShare,
+    };
+  });
+
+  const linePath = maxValue > 0 ? buildSmoothLinePath(points, padTop, baselineY) : '';
+  const areaPath =
+    linePath && points.length > 0
+      ? `${linePath} L${round2(points[points.length - 1].x)},${round2(baselineY)} L${round2(points[0].x)},${round2(baselineY)} Z`
+      : '';
+
+  const axisDates: [string, string, string] | [] =
+    points.length > 0
+      ? [
+          shortDateMd(points[0].date),
+          shortDateMd(points[Math.floor((points.length - 1) / 2)].date),
+          shortDateMd(points[points.length - 1].date),
+        ]
+      : [];
+
+  return {
+    width,
+    height,
+    baselineY,
+    maxValue,
+    peakTokens,
+    peakCostUsd,
+    peakDate,
+    points,
+    linePath,
+    areaPath,
+    axisDates,
+  };
+}
+
+export function buildSparkBarsModel(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  options: {
+    days?: number;
+    width?: number;
+    height?: number;
+    metric?: TrendMetric;
+    liveTodayTokens?: number;
+    liveTodayCostUsd?: number;
+    todayKey?: string;
+  } = {},
+): SparkBarsModel {
+  const days = options.days ?? 14;
+  const width = options.width ?? 316;
+  const height = options.height ?? 116;
+  const metric: TrendMetric = options.metric ?? 'tokens';
+  const padTop = 8;
+  const padBottom = 4;
+  const padX = 2;
+  const innerW = Math.max(10, width - padX * 2);
+  const innerH = Math.max(10, height - padTop - padBottom);
+
+  const series = buildDenseCalendarSeries(
+    dailyHistory,
+    days,
+    options.liveTodayTokens ?? 0,
+    options.liveTodayCostUsd ?? 0,
+    options.todayKey ?? localTodayKey(),
+  );
+
+  const maxValue = series.reduce((m, row) => Math.max(m, metric === 'cost' ? row.costUsd : row.tokens), 0);
+  const slotW = series.length > 0 ? innerW / series.length : innerW;
+  const gapRatio = series.length > 40 ? 0.2 : 0.28;
+  const barW = Math.max(2, slotW * (1 - gapRatio));
+  const offsetX = (slotW - barW) / 2;
+
+  const bars: SparkBarItem[] = series.map((row, idx) => {
+    const value = metric === 'cost' ? row.costUsd : row.tokens;
+    const barH = maxValue > 0 && value > 0 ? Math.max(3, (value / maxValue) * innerH) : 0;
+    const x = padX + idx * slotW + offsetX;
+    const y = padTop + innerH - barH;
+    return {
+      index: idx,
+      date: row.date,
+      shortLabel: shortDateMd(row.date),
+      tokens: row.tokens,
+      costUsd: row.costUsd,
+      value,
+      x: round2(x),
+      y: round2(y),
+      width: round2(barW),
+      height: round2(barH),
+      isLast: idx === series.length - 1,
+      topClientId: row.topClientId,
+      topClientShare: row.topClientShare,
+    };
+  });
+
+  const axisStart = bars.length > 0 ? bars[0].shortLabel : '';
+  const axisMid = bars.length > 2 ? bars[Math.floor((bars.length - 1) / 2)].shortLabel : '';
+  const axisEnd = bars.length > 0 ? bars[bars.length - 1].shortLabel : '';
+
+  return { width, height, maxValue, bars, axisStart, axisMid, axisEnd };
+}
+
+/**
+ * Ported directly from Token-Monitor `toolDetails.js` (`tokenInputPercentages`).
+ * Computes cache-hit vs cache-miss input breakdown for vertical-rail tool expansion.
+ */
+export function computeToolTokenSplit(client: Pick<ClientUsageItem, 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'cache_write_tokens' | 'reasoning_tokens'>): ToolTokenSplit {
+  const cacheReadTokens = safeNum(client.cache_read_tokens);
+  const cacheMissTokens = safeNum(client.input_tokens) + safeNum(client.cache_write_tokens);
+  const totalInputTokens = cacheReadTokens + cacheMissTokens;
+  const cacheHitPct = totalInputTokens > 0 ? Math.round((cacheReadTokens / totalInputTokens) * 100) : 0;
+  const cacheMissPct = totalInputTokens > 0 ? Math.max(0, 100 - cacheHitPct) : 0;
+  return {
+    cacheReadTokens,
+    cacheMissTokens,
+    cacheHitPct,
+    cacheMissPct,
+    outputTokens: safeNum(client.output_tokens),
+    reasoningTokens: safeNum(client.reasoning_tokens),
+    totalInputTokens,
+  };
+}

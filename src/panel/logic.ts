@@ -121,29 +121,45 @@ export function buildHeatmapModel(
   cols = 22,
 ): HeatmapModel {
   const totalSlots = cols * 7;
-  const normalizedDays: Array<{ date: string; tokens: number; costUsd: number; saved: number; calls: number }> = [];
+  const byDate = new Map<string, { tokens: number; costUsd: number; saved: number; calls: number }>();
+  let latestDateKey = '';
 
-  if (days.length > 0) {
-    for (const raw of days.slice(-totalSlots)) {
-      const tokens = 'total_tokens' in raw ? raw.total_tokens : raw.tokens;
-      const costUsd = 'cost_usd' in raw ? raw.cost_usd : 0;
-      const saved = 'saved_tokens' in raw ? raw.saved_tokens : 0;
-      const calls = 'message_count' in raw ? raw.message_count : raw.calls;
-      normalizedDays.push({
-        date: raw.date,
-        tokens: finiteNumber(tokens, 0),
-        costUsd: finiteNumber(costUsd, 0),
-        saved: finiteNumber(saved, 0),
-        calls: finiteNumber(calls, 0),
-      });
+  for (const raw of days) {
+    if (!raw?.date || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)) continue;
+    const tokens = finiteNumber('total_tokens' in raw ? raw.total_tokens : raw.tokens, 0);
+    const costUsd = finiteNumber('cost_usd' in raw ? raw.cost_usd : 0, 0);
+    const saved = finiteNumber('saved_tokens' in raw ? raw.saved_tokens : 0, 0);
+    const calls = finiteNumber('message_count' in raw ? raw.message_count : raw.calls, 0);
+    const prev = byDate.get(raw.date);
+    if (prev) {
+      prev.tokens += tokens;
+      prev.costUsd += costUsd;
+      prev.saved += saved;
+      prev.calls += calls;
+    } else {
+      byDate.set(raw.date, { tokens, costUsd, saved, calls });
     }
-  } else {
-    const today = new Date();
-    for (let i = totalSlots - 1; i >= 0; i -= 1) {
-      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
-      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      normalizedDays.push({ date: iso, tokens: 0, costUsd: 0, saved: 0, calls: 0 });
-    }
+    if (!latestDateKey || raw.date > latestDateKey) latestDateKey = raw.date;
+  }
+
+  let anchor = new Date();
+  if (latestDateKey) {
+    const [yy, mm, dd] = latestDateKey.split('-').map(Number);
+    if (yy && mm && dd) anchor = new Date(yy, mm - 1, dd);
+  }
+
+  const normalizedDays: Array<{ date: string; tokens: number; costUsd: number; saved: number; calls: number }> = [];
+  for (let i = totalSlots - 1; i >= 0; i -= 1) {
+    const d = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() - i);
+    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const hit = byDate.get(iso);
+    normalizedDays.push({
+      date: iso,
+      tokens: hit?.tokens ?? 0,
+      costUsd: hit?.costUsd ?? 0,
+      saved: hit?.saved ?? 0,
+      calls: hit?.calls ?? 0,
+    });
   }
 
   let maxTok = 0;
@@ -157,12 +173,10 @@ export function buildHeatmapModel(
   const cells: HeatmapCell[] = [];
   const months: Array<{ col: number; label: string }> = [];
   let lastMonth = -1;
-  const pad = Math.max(0, totalSlots - normalizedDays.length);
 
   for (let idx = 0; idx < normalizedDays.length; idx += 1) {
-    const slot = pad + idx;
-    const col = Math.floor(slot / 7);
-    const row = slot % 7;
+    const col = Math.floor(idx / 7);
+    const row = idx % 7;
     const d = normalizedDays[idx];
     const tok = d.tokens > 0 ? d.tokens : 0;
     const ratio = maxTok > 0 ? tok / maxTok : 0;

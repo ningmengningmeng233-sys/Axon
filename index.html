@@ -109,6 +109,7 @@
               </div>
               <div class="overview-cost-row">
                 <span id="hero-cost" class="hero-cost">¥0.00</span>
+                <button id="hero-delta-badge" class="delta-badge is-neutral" type="button" hidden title="点击查看近期消耗对比"></button>
                 <span id="hero-rate-badge" class="rate-meta">汇率 7.20</span>
               </div>
             </div>
@@ -151,16 +152,27 @@
         <div id="clients-list" class="clients-list"></div>
       </section>
 
-      <!-- 卡 4: 22 周发光热力图点击直达大盘 -->
+      <!-- 卡 4: 22 周发光热力图 + 近 45 天平滑走势曲线 -->
       <section class="home-card module-activity" data-module-id="heatmap">
         <div class="module-head">
           <div class="module-title-left">
-            <span class="micro-label">22 周活跃热力图</span>
+            <span class="micro-label">活跃热力与近期走势</span>
             <span id="heatmap-meta" class="module-meta">近 22 周</span>
           </div>
-          <button id="btn-heatmap-dashboard" class="mini-link" type="button">宽屏大盘 ›</button>
+          <div class="module-head-actions">
+            <button id="btn-heatmap-compare" class="mini-link" type="button">对比 ›</button>
+            <button id="btn-heatmap-dashboard" class="mini-link" type="button">大盘 ↗</button>
+          </div>
         </div>
         <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开宽屏大盘查看全年 370 天聚光灯热力图"></div>
+        <div class="home-trend-block">
+          <div class="home-trend-head">
+            <span class="micro-label">TREND · 近 45 天走势</span>
+            <span id="home-trend-meta" class="module-meta">峰值 0</span>
+          </div>
+          <div id="home-trend-plot" class="home-trend-plot" role="button" tabindex="0" title="悬停查看每日消耗 · 点击进入趋势对比视图"></div>
+          <div id="home-trend-dates" class="home-trend-dates"></div>
+        </div>
       </section>
 
       <!-- 卡 5: 按任务分组的最近桥接会话展开看每步 Diff 与一键单步/整段撤回 -->
@@ -179,6 +191,27 @@
         <div id="sessions-list" class="sessions-list"></div>
       </section>
     </div>
+
+    <!-- 4b. 主面板内嵌深度子视图（近期趋势对比 / 工具与模型钻取 / 完整桥接会话） -->
+    <div id="panel-trends-view" class="view-stage subview-stage" hidden aria-label="近期消耗与周期对比"></div>
+    <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具与模型细拆"></div>
+    <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="桥接会话记录"></div>
+
+    <!-- 4c. 底部常驻主视图导航栏（借鉴 Token-Monitor Footer，零寻找成本直达趋势对比与宽屏大盘） -->
+    <footer id="panel-footer" class="panel-footer" aria-label="主视图切换">
+      <nav class="footer-nav" role="tablist" aria-label="视图切换">
+        <button class="footer-tab active" type="button" role="tab" aria-selected="true" data-panel-view="home">首页</button>
+        <button class="footer-tab" type="button" role="tab" aria-selected="false" data-panel-view="trends">对比</button>
+        <button class="footer-tab" type="button" role="tab" aria-selected="false" data-panel-view="tools">工具</button>
+        <button class="footer-tab" type="button" role="tab" aria-selected="false" data-panel-view="sessions">会话</button>
+      </nav>
+      <div class="footer-actions">
+        <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开宽屏统计大盘（全年热力图 / K 线 / 账单导出）">大盘 ↗</button>
+        <button id="btn-footer-settings" class="icon-btn footer-gear-btn" type="button" title="打开设置" aria-label="打开设置">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </footer>
 
     <!-- 5. 带搜索框的折叠手风琴设置页（6 大分组） -->
     <aside id="settings-drawer" class="settings-drawer" hidden aria-label="设置面板">

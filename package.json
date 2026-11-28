@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/ball/ball_state.test.ts src/panel/ui_contract.test.ts"
+    "test": "node --test src/ball/ball_state.test.ts src/panel/ui_contract.test.ts src/shared/analytics.test.ts src/dashboard/charts.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0"

@@ -1,4 +1,17 @@
 import {
+  computePeriodComparison,
+  computeToolTokenSplit,
+  formatDeltaBadgeText,
+  localTodayKey,
+} from '../shared/analytics.ts';
+import {
+  renderHomeTrendSpline,
+  renderToolsDeepView,
+  renderTrendsCompareView,
+  type ToolsViewState,
+  type TrendsViewState,
+} from './analytics_views.ts';
+import {
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_HOME_MODULE_PREFS,
@@ -284,6 +297,10 @@ function initPanelUi(): void {
   let currentAppearance: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
   let currentModulePrefs: HomeModulePref[] = DEFAULT_HOME_MODULE_PREFS.map((m) => ({ ...m }));
   let currentWindowBehavior: WindowBehavior = 'normal';
+  type ActivePanelView = 'home' | 'trends' | 'tools' | 'sessions';
+  let activePanelView: ActivePanelView = 'home';
+  let trendsViewState: TrendsViewState = { days: 14, metric: 'tokens' };
+  let toolsViewState: ToolsViewState = { mode: 'tools', sortBy: 'tokens', expandedToolId: null };
 
   let expandedClientId: string | null = null;
   let expandedSessionId: string | null = null;
@@ -662,7 +679,32 @@ function initPanelUi(): void {
     heroTokens.classList.toggle('is-long', heroText.length >= 10 && heroText.length < 13);
     heroTokens.classList.toggle('is-xl', heroText.length >= 13);
     setTxt('hero-tokens-compact', formatCompactTokens(totalTokens));
-    setTxt('hero-cost', formatMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny));
+    const heroCost = formatMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny);
+    setTxt('hero-cost', heroCost);
+
+    const deltaBtn = buttonById('hero-delta-badge');
+    if (deltaBtn) {
+      const todayStats = currentMonitor.periods.today;
+      const cmp = computePeriodComparison(
+        currentMonitor.daily_history,
+        currentPeriod,
+        todayStats?.total_tokens ?? 0,
+        todayStats?.cost_usd ?? 0,
+        localTodayKey(),
+      );
+      if (currentPeriod === 'all') {
+        deltaBtn.hidden = cmp.activeDays <= 0;
+        deltaBtn.className = 'delta-badge is-neutral';
+        deltaBtn.textContent = `日均 ${formatCompactTokens(cmp.dailyAvgTokens)}`;
+        deltaBtn.title = `全量日均 ${formatMoneyFromUsd(cmp.dailyAvgCostUsd, currentCurrency, currentMonitor.usd_to_cny)} · 点击进入趋势对比`;
+      } else {
+        const badge = formatDeltaBadgeText(cmp.deltaPercent, cmp.previousLabel);
+        deltaBtn.hidden = !badge.text;
+        deltaBtn.className = `delta-badge is-${badge.direction}`;
+        deltaBtn.textContent = badge.text;
+        deltaBtn.title = `${cmp.previousLabel}：${formatCompactTokens(cmp.previousTokens)} (${formatMoneyFromUsd(cmp.previousCostUsd, currentCurrency, currentMonitor.usd_to_cny)}) · 点击查看详细对比`;
+      }
+    }
     const rateSourceText = currentMonitor.rate_source === 'live' ? '实时汇率' : currentMonitor.rate_source === 'cached' ? '缓存汇率' : '参考汇率';
     setTxt('hero-rate-badge', currentCurrency === 'CNY' ? `${rateSourceText} 1$=${currentMonitor.usd_to_cny.toFixed(2)}¥` : 'USD 计价');
     setTxt('hero-rate', `${formatCompactTokens(rate)} tok/m`);
@@ -698,17 +740,19 @@ function initPanelUi(): void {
       return;
     }
 
+    const cardEl = byId('card-limits');
     const activeLimits = currentMonitor.limits.filter((p) => p.status !== 'unconfigured' || p.windows.length > 0);
     setTxt('limits-meta', activeLimits.length > 0 ? `${activeLimits.length} 家已接入` : '未配置');
+    if (cardEl) cardEl.classList.toggle('is-compact-empty', activeLimits.length === 0);
 
     if (activeLimits.length === 0) {
-      const empty = mk('div', 'empty-card');
-      empty.append(mk('span', undefined, '暂未检测到本机套餐额度凭据'));
-      const goBtn = mk('button', 'ctrl-btn ctrl-accent', '配置 / 探测');
+      const strip = mk('div', 'limits-empty-strip');
+      strip.append(mk('span', 'limits-empty-txt', '暂未接入套餐额度 · 点击配置或自动探测'));
+      const goBtn = mk('button', 'mini-link', '探测 / 配置 ›');
       goBtn.type = 'button';
       goBtn.addEventListener('click', () => openSettingsGroup('monitor'));
-      empty.appendChild(goBtn);
-      list.appendChild(empty);
+      strip.appendChild(goBtn);
+      list.appendChild(strip);
       return;
     }
 
@@ -832,9 +876,25 @@ function initPanelUi(): void {
       const inner = mk('div', 'row-accordion-inner');
       const content = mk('div', 'acc-content');
 
-      if (client.models.length === 0) {
-        content.appendChild(mk('div', 'small', `输入 ${formatCompactTokens(client.input_tokens)} · 输出 ${formatCompactTokens(client.output_tokens)} · 缓存 ${formatCompactTokens(client.cache_read_tokens)}`));
-      } else {
+      const split = computeToolTokenSplit(client);
+      const rail = mk('div', 'token-split-rail');
+      rail.style.setProperty('--rail-color', color);
+      const addSplitLine = (lbl: string, pctHint: string, val: number) => {
+        const line = mk('div', 'token-split-row');
+        const lWrap = mk('span', 'token-split-lbl');
+        lWrap.append(mk('span', undefined, lbl));
+        if (pctHint) lWrap.append(mk('span', 'token-split-pct', pctHint));
+        line.append(lWrap, mk('span', 'token-split-val', formatHeroTokens(val)));
+        rail.appendChild(line);
+      };
+      addSplitLine('Input (缓存命中)', `${split.cacheHitPct}%`, split.cacheReadTokens);
+      addSplitLine('Input (缓存未命中)', `${split.cacheMissPct}%`, split.cacheMissTokens);
+      addSplitLine('Output', '', split.outputTokens);
+      if (split.reasoningTokens > 0) addSplitLine('Reasoning', '', split.reasoningTokens);
+      content.appendChild(rail);
+
+      if (client.models.length > 0) {
+        const mWrap = mk('div', 'tool-models-sublist');
         for (const model of client.models.slice(0, 8)) {
           const mRow = mk('div', 'model-sub-row');
           const mName = mk('span', 'model-sub-name', model.model);
@@ -845,8 +905,9 @@ function initPanelUi(): void {
             mk('span', 'model-sub-meta', `${formatCompactTokens(model.total_tokens)}${speedText}`),
             mk('span', 'model-sub-meta', formatMoneyFromUsd(model.cost_usd, currentCurrency, currentMonitor.usd_to_cny)),
           );
-          content.appendChild(mRow);
+          mWrap.appendChild(mRow);
         }
+        content.appendChild(mWrap);
       }
 
       inner.appendChild(content);
@@ -861,10 +922,6 @@ function initPanelUi(): void {
   };
 
   const renderSessionsCard = () => {
-    const list = byId('sessions-list');
-    if (!list) return;
-    list.replaceChildren();
-
     const rawEvents = currentSnap?.recent_activities ?? [];
     const groups = currentSessions.length > 0
       ? currentSessions
@@ -875,98 +932,201 @@ function initPanelUi(): void {
     setTxt('btn-undo-5m', undo.m5 ? `撤回 5m (${undo.m5})` : '撤回 5m');
     setTxt('btn-undo-15m', undo.m15 ? `15m (${undo.m15})` : '15m');
 
-    if (groups.length === 0) {
-      list.appendChild(mk('div', 'empty-quiet', '暂无桥接会话 · AI 连接后自动按任务归组'));
-      return;
-    }
-
-    for (const group of groups.slice(0, 6)) {
-      const isExp = expandedSessionId === group.session_id;
-      const card = mk('div', `session-card${isExp ? ' expanded' : ''}`);
-      const head = mk('div', 'session-head');
-
-      const main = mk('div', 'session-main');
-      const wsLabel = resolveWorkspaceLabel(group.workspace_id, currentSnap);
-      const titleText = `${wsLabel} · ${group.total_steps} 步${group.mutating_steps > 0 ? ` (${group.mutating_steps} 处改动)` : ''}`;
-      const titleEl = mk('span', 'session-title', titleText);
-      titleEl.title = [wsLabel, ...group.files_touched].join('\n');
-
-      const timeRange = `${formatActivityTime(group.started_at_ms, true)}–${formatActivityTime(group.ended_at_ms, true)}`;
-      const filesSummary = group.files_touched.length > 0 ? ` · ${group.files_touched.slice(0, 2).map(basenameOf).join(', ')}` : '';
-      const subEl = mk('span', 'session-sub', `${timeRange}${filesSummary}${group.failed_steps > 0 ? ` · ${group.failed_steps} 失败` : ''}`);
-      subEl.title = group.files_touched.join(', ');
-      main.append(titleEl, subEl);
-
-      const actions = mk('div', 'session-actions');
-      if (group.checkpoint_ids.length > 0) {
-        const rbBtn = mk('button', 'micro-btn', `整段撤回 (${group.checkpoint_ids.length})`);
-        rbBtn.type = 'button';
-        rbBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          void ipc
-            .rollbackSession(group.checkpoint_ids)
-            .then((res) => {
-              showToast(
-                res.errors.length > 0
-                  ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败`
-                  : `已整段撤回 ${res.restored} 处改动`,
-              );
-              return Promise.allSettled([refreshState(), refreshSessions()]);
-            })
-            .catch(failMsg('整段撤回失败'));
-        });
-        actions.appendChild(rbBtn);
+    const populateSessionsList = (list: HTMLElement | null, maxGroups: number) => {
+      if (!list) return;
+      list.replaceChildren();
+      if (groups.length === 0) {
+        list.appendChild(mk('div', 'empty-quiet', '暂无桥接会话 · AI 连接后自动按任务归组'));
+        return;
       }
-      head.append(main, actions);
-      head.addEventListener('click', () => {
-        expandedSessionId = expandedSessionId === group.session_id ? null : group.session_id;
-        renderSessionsCard();
-      });
 
-      const acc = mk('div', 'row-accordion');
-      const inner = mk('div', 'row-accordion-inner');
-      const content = mk('div', 'acc-content');
+      for (const group of groups.slice(0, maxGroups)) {
+        const isExp = expandedSessionId === group.session_id;
+        const card = mk('div', `session-card${isExp ? ' expanded' : ''}`);
+        const head = mk('div', 'session-head');
 
-      for (const step of group.events) {
-        const stepEl = mk('div', 'session-step');
-        const stepHead = mk('div', 'session-step-head');
-        const left = mk('span', undefined, `${TOOL_LABELS[step.tool] ?? step.tool} · ${STATUS_LABELS[step.status] ?? step.status} · ${formatActivityTime(step.ts_unix_ms)}`);
-        stepHead.appendChild(left);
-        if (step.checkpoint_id) {
-          const cid = step.checkpoint_id;
-          const undoStep = mk('button', 'micro-btn', '撤销');
-          undoStep.type = 'button';
-          undoStep.addEventListener('click', (ev) => {
+        const main = mk('div', 'session-main');
+        const wsLabel = resolveWorkspaceLabel(group.workspace_id, currentSnap);
+        const titleText = `${wsLabel} · ${group.total_steps} 步${group.mutating_steps > 0 ? ` (${group.mutating_steps} 处改动)` : ''}`;
+        const titleEl = mk('span', 'session-title', titleText);
+        titleEl.title = [wsLabel, ...group.files_touched].join('\n');
+
+        const timeRange = `${formatActivityTime(group.started_at_ms, true)}–${formatActivityTime(group.ended_at_ms, true)}`;
+        const filesSummary = group.files_touched.length > 0 ? ` · ${group.files_touched.slice(0, 2).map(basenameOf).join(', ')}` : '';
+        const subEl = mk('span', 'session-sub', `${timeRange}${filesSummary}${group.failed_steps > 0 ? ` · ${group.failed_steps} 失败` : ''}`);
+        subEl.title = group.files_touched.join(', ');
+        main.append(titleEl, subEl);
+
+        const actions = mk('div', 'session-actions');
+        if (group.checkpoint_ids.length > 0) {
+          const rbBtn = mk('button', 'micro-btn', `整段撤回 (${group.checkpoint_ids.length})`);
+          rbBtn.type = 'button';
+          rbBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             void ipc
-              .undoCheckpoint(cid)
-              .then((restored) => {
-                showToast(`已撤销 ${restored.length} 个文件改动`);
+              .rollbackSession(group.checkpoint_ids)
+              .then((res) => {
+                showToast(
+                  res.errors.length > 0
+                    ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败`
+                    : `已整段撤回 ${res.restored} 处改动`,
+                );
                 return Promise.allSettled([refreshState(), refreshSessions()]);
               })
-              .catch(failMsg('撤销失败'));
+              .catch(failMsg('整段撤回失败'));
           });
-          stepHead.appendChild(undoStep);
+          actions.appendChild(rbBtn);
         }
-        const sumEl = mk('div', 'small', step.summary);
-        sumEl.title = step.summary;
-        stepEl.append(stepHead, sumEl);
+        head.append(main, actions);
+        head.addEventListener('click', () => {
+          expandedSessionId = expandedSessionId === group.session_id ? null : group.session_id;
+          renderSessionsCard();
+        });
 
-        if (step.diff_preview) {
-          const diffBox = mk('div', 'diff-box');
-          for (const dl of parseUnifiedDiffLines(step.diff_preview).slice(0, 12)) {
-            diffBox.appendChild(mk('div', `diff-line diff-${dl.kind}`, dl.text));
+        const acc = mk('div', 'row-accordion');
+        const inner = mk('div', 'row-accordion-inner');
+        const content = mk('div', 'acc-content');
+
+        for (const step of group.events) {
+          const stepEl = mk('div', 'session-step');
+          const stepHead = mk('div', 'session-step-head');
+          const left = mk('span', undefined, `${TOOL_LABELS[step.tool] ?? step.tool} · ${STATUS_LABELS[step.status] ?? step.status} · ${formatActivityTime(step.ts_unix_ms)}`);
+          stepHead.appendChild(left);
+          if (step.checkpoint_id) {
+            const cid = step.checkpoint_id;
+            const undoStep = mk('button', 'micro-btn', '撤销');
+            undoStep.type = 'button';
+            undoStep.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              void ipc
+                .undoCheckpoint(cid)
+                .then((restored) => {
+                  showToast(`已撤销 ${restored.length} 个文件改动`);
+                  return Promise.allSettled([refreshState(), refreshSessions()]);
+                })
+                .catch(failMsg('撤销失败'));
+            });
+            stepHead.appendChild(undoStep);
           }
-          stepEl.appendChild(diffBox);
-        }
-        content.appendChild(stepEl);
-      }
+          const sumEl = mk('div', 'small', step.summary);
+          sumEl.title = step.summary;
+          stepEl.append(stepHead, sumEl);
 
-      inner.appendChild(content);
-      acc.appendChild(inner);
-      card.append(head, acc);
-      list.appendChild(card);
+          if (step.diff_preview) {
+            const diffBox = mk('div', 'diff-box');
+            for (const dl of parseUnifiedDiffLines(step.diff_preview).slice(0, 12)) {
+              diffBox.appendChild(mk('div', `diff-line diff-${dl.kind}`, dl.text));
+            }
+            stepEl.appendChild(diffBox);
+          }
+          content.appendChild(stepEl);
+        }
+
+        inner.appendChild(content);
+        acc.appendChild(inner);
+        card.append(head, acc);
+        list.appendChild(card);
+      }
+    };
+
+    populateSessionsList(byId('sessions-list'), 6);
+
+    const sessionsStage = byId('panel-sessions-view');
+    if (sessionsStage && activePanelView === 'sessions') {
+      sessionsStage.replaceChildren();
+      const tb = mk('div', 'subview-toolbar');
+      const leftMeta = mk('span', 'micro-label', `桥接任务会话 · ${groups.length} 组`);
+      const acts = mk('div', 'card-toolbar-actions');
+      for (const mins of [5, 15] as const) {
+        const count = mins === 5 ? undo.m5 : undo.m15;
+        const b = mk('button', 'micro-btn', count ? `撤回 ${mins}m (${count})` : `撤回 ${mins}m`);
+        b.type = 'button';
+        b.addEventListener('click', () => {
+          void ipc
+            .undoCheckpoint(undefined, mins)
+            .then((restored) => {
+              showToast(`已撤回 ${restored.length} 项改动`);
+              return Promise.allSettled([refreshState(), refreshSessions()]);
+            })
+            .catch(fail);
+        });
+        acts.appendChild(b);
+      }
+      const wide = mk('button', 'ctrl-btn ctrl-accent', '大盘查看 ↗');
+      wide.type = 'button';
+      wide.addEventListener('click', () => openDashboard('sessions'));
+      acts.appendChild(wide);
+      tb.append(leftMeta, acts);
+      const fullList = mk('div', 'sessions-list');
+      populateSessionsList(fullList, 24);
+      sessionsStage.append(tb, fullList);
     }
+  };
+
+  const renderActiveSubview = () => {
+    const trendsStage = byId('panel-trends-view');
+    const toolsStage = byId('panel-tools-view');
+    const sessionsStage = byId('panel-sessions-view');
+
+    modulesFlow.hidden = activePanelView !== 'home';
+    if (trendsStage) trendsStage.hidden = activePanelView !== 'trends';
+    if (toolsStage) toolsStage.hidden = activePanelView !== 'tools';
+    if (sessionsStage) sessionsStage.hidden = activePanelView !== 'sessions';
+
+    document.querySelectorAll<HTMLButtonElement>('.footer-tab[data-panel-view]').forEach((btn) => {
+      const active = btn.dataset.panelView === activePanelView;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+
+    if (activePanelView === 'trends') {
+      renderTrendsCompareView(trendsStage, currentMonitor, currentCurrency, trendsViewState, {
+        onChangeDays: (days) => {
+          trendsViewState = { ...trendsViewState, days };
+          renderActiveSubview();
+        },
+        onChangeMetric: (metric) => {
+          trendsViewState = { ...trendsViewState, metric };
+          renderActiveSubview();
+        },
+        onOpenWideDashboard: () => openDashboard('trends'),
+        onForceScan: () => triggerForceScan(),
+      });
+    } else if (activePanelView === 'tools') {
+      renderToolsDeepView(toolsStage, currentMonitor, currentPeriod, currentCurrency, toolsViewState, {
+        onChangePeriod: (period) => {
+          userSelectedPeriod = true;
+          currentPeriod = period;
+          renderOverviewCard();
+          renderClientsCard();
+          renderActiveSubview();
+        },
+        onChangeMode: (mode) => {
+          toolsViewState = { ...toolsViewState, mode };
+          renderActiveSubview();
+        },
+        onChangeSort: (sortBy) => {
+          toolsViewState = { ...toolsViewState, sortBy };
+          renderActiveSubview();
+        },
+        onToggleExpand: (clientId) => {
+          toolsViewState = {
+            ...toolsViewState,
+            expandedToolId: toolsViewState.expandedToolId === clientId ? null : clientId,
+          };
+          renderActiveSubview();
+        },
+        onOpenWideDashboard: () => openDashboard('clients'),
+      });
+    } else if (activePanelView === 'sessions') {
+      renderSessionsCard();
+    }
+  };
+
+  const switchPanelView = (view: ActivePanelView) => {
+    activePanelView = view;
+    if (settingsDrawer && !settingsDrawer.hidden) settingsDrawer.hidden = true;
+    renderActiveSubview();
   };
 
   // 设置页：额度凭据列表
@@ -1061,7 +1221,16 @@ function initPanelUi(): void {
     renderLimitsCard();
     renderClientsCard();
     renderHeatmap();
+    renderHomeTrendSpline(
+      byId('home-trend-plot'),
+      byId('home-trend-meta'),
+      byId('home-trend-dates'),
+      currentMonitor,
+      currentCurrency,
+      () => switchPanelView('trends'),
+    );
     renderLimitCredsList();
+    renderActiveSubview();
 
     const tokText = snap.tokscale_available
       ? `独立扫描引擎 tokscale ${snap.tokscale_version ?? '已就绪'}`
@@ -1566,9 +1735,34 @@ function initPanelUi(): void {
   };
 
   byId('btn-open-dashboard')?.addEventListener('click', () => openDashboard('overview'));
-  byId('btn-clients-dashboard')?.addEventListener('click', () => openDashboard('clients'));
+  byId('btn-clients-dashboard')?.addEventListener('click', () => switchPanelView('tools'));
+  byId('btn-heatmap-compare')?.addEventListener('click', () => switchPanelView('trends'));
   byId('btn-heatmap-dashboard')?.addEventListener('click', () => openDashboard('overview'));
-  byId('btn-sessions-dashboard')?.addEventListener('click', () => openDashboard('sessions'));
+  byId('btn-sessions-dashboard')?.addEventListener('click', () => switchPanelView('sessions'));
+  byId('hero-delta-badge')?.addEventListener('click', () => switchPanelView('trends'));
+  byId('btn-footer-dashboard')?.addEventListener('click', () => {
+    const tab =
+      activePanelView === 'trends'
+        ? 'trends'
+        : activePanelView === 'tools'
+          ? 'clients'
+          : activePanelView === 'sessions'
+            ? 'sessions'
+            : 'overview';
+    openDashboard(tab);
+  });
+  byId('btn-footer-settings')?.addEventListener('click', () => {
+    closeMenus();
+    if (settingsDrawer) settingsDrawer.hidden = !settingsDrawer.hidden;
+  });
+  document.querySelectorAll<HTMLButtonElement>('.footer-tab[data-panel-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = btn.dataset.panelView;
+      if (v === 'home' || v === 'trends' || v === 'tools' || v === 'sessions') {
+        switchPanelView(v);
+      }
+    });
+  });
   heatmapWrap?.addEventListener('click', () => openDashboard('overview'));
   heatmapWrap?.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1728,6 +1922,7 @@ function initPanelUi(): void {
       currentPeriod = p;
       renderOverviewCard();
       renderClientsCard();
+      renderActiveSubview();
     });
   });
 
@@ -1737,6 +1932,15 @@ function initPanelUi(): void {
     renderOverviewCard();
     renderClientsCard();
     renderHeatmap();
+    renderHomeTrendSpline(
+      byId('home-trend-plot'),
+      byId('home-trend-meta'),
+      byId('home-trend-dates'),
+      currentMonitor,
+      currentCurrency,
+      () => switchPanelView('trends'),
+    );
+    renderActiveSubview();
     if (isTauriRuntime()) {
       void ipc.updateMonitorConfig({ currency: currentCurrency }).then(commitSnapshot).catch(fail);
     }

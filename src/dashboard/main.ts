@@ -1,4 +1,9 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  computeRangeWindowComparison,
+  formatDeltaBadgeText,
+  localTodayKey,
+} from '../shared/analytics.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 import {
   filterListItems,
@@ -643,6 +648,64 @@ function renderTrends(): void {
 
   const allDaily = buildDailyEntries();
   const daily = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range));
+
+  const cmpStrip = byId('dashTrendsCompare');
+  if (cmpStrip) {
+    const snap = state.snapshot;
+    const todayTok = snap.periods.today?.total_tokens ?? 0;
+    const todayCost = snap.periods.today?.cost_usd ?? 0;
+    const rangeDays = state.range === 'all' ? Math.max(1, daily.length) : Number(state.range);
+    const cmp = computeRangeWindowComparison(
+      snap.daily_history,
+      rangeDays,
+      todayTok,
+      todayCost,
+      localTodayKey(),
+    );
+    const tokDelta = formatDeltaBadgeText(cmp.deltaPercent, state.range === 'all' ? '' : cmp.previousLabel);
+    const costDelta = formatDeltaBadgeText(cmp.costDeltaPercent, state.range === 'all' ? '' : cmp.previousLabel);
+    const peakDay = daily.reduce(
+      (best, row) => (row.tokens > best.tokens ? row : best),
+      { date: '', tokens: 0, cost: 0 },
+    );
+    const tiles = [
+      {
+        label: state.range === 'all' ? '累计总消耗' : `近 ${rangeDays} 天消耗`,
+        value: formatCompactTokens(cmp.currentTokens),
+        sub: state.range === 'all' ? `${cmp.activeDays} 个活跃日` : tokDelta.text || `上周期 ${formatCompactTokens(cmp.previousTokens)}`,
+        dir: tokDelta.direction,
+      },
+      {
+        label: state.range === 'all' ? '累计总费用' : `近 ${rangeDays} 天费用`,
+        value: formatCost(cmp.currentCostUsd),
+        sub: state.range === 'all' ? `实时汇率 1$=${snap.usd_to_cny.toFixed(2)}¥` : costDelta.text || `上周期 ${formatCost(cmp.previousCostUsd)}`,
+        dir: costDelta.direction,
+      },
+      {
+        label: '区间日均',
+        value: formatCompactTokens(cmp.dailyAvgTokens),
+        sub: `${formatCost(cmp.dailyAvgCostUsd)} / 天`,
+        dir: 'neutral',
+      },
+      {
+        label: '区间单日峰值',
+        value: formatCompactTokens(peakDay.tokens),
+        sub: peakDay.date ? `${peakDay.date} · ${formatCost(peakDay.cost)}` : '暂无峰值',
+        dir: 'neutral',
+      },
+    ];
+    cmpStrip.innerHTML = tiles
+      .map(
+        (t) =>
+          `<div class="dash-cmp-tile">`
+          + `<span class="dash-cmp-k">${escapeXml(t.label)}</span>`
+          + `<span class="dash-cmp-v">${escapeXml(t.value)}</span>`
+          + `<span class="dash-cmp-sub is-${t.dir}">${escapeXml(t.sub)}</span>`
+          + `</div>`,
+      )
+      .join('');
+  }
+
   const w = Math.max(420, chartEl.clientWidth - 16 || 820);
   const h = Math.max(240, chartEl.clientHeight - 16 || 360);
   const pad = { padTop: 14, padRight: 16, padBottom: 26, padLeft: 62 };

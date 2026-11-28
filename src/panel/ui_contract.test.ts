@@ -54,6 +54,7 @@ test('panel defines 6 period scopes, 5 home modules, heatmap levels, and unified
     { date: '2026-11-27', tokens: 1000, saved_tokens: 300, calls: 8, weekday: 5 },
   ], 22);
   assert.equal(hm.activeDays, 2);
+  assert.equal(hm.cells.length, 22 * 7);
   assert.equal(hm.cells[hm.cells.length - 1].level, 4);
   assert.equal(hm.cells[hm.cells.length - 3].level, 0);
   const parsed = parseUnifiedDiffLines('@@ -1,2 +1,2 @@\n-old\n+new\n ctx');
