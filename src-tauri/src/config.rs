@@ -97,10 +97,6 @@ impl AppDataPaths {
     pub fn monitor_cache_file(&self) -> PathBuf {
         self.root.join("monitor_cache.json")
     }
-
-    pub fn imported_history_file(&self) -> PathBuf {
-        self.root.join("tm_imported_history.json")
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -310,10 +306,6 @@ pub struct MonitorConfig {
     pub enabled_limit_providers: Vec<String>,
     #[serde(default = "default_home_modules")]
     pub home_modules: Vec<HomeModulePref>,
-    #[serde(default)]
-    pub dismissed_tm_import: bool,
-    #[serde(default)]
-    pub imported_tm_at_unix: Option<u64>,
 }
 
 impl Default for MonitorConfig {
@@ -325,8 +317,6 @@ impl Default for MonitorConfig {
             enabled_clients: Vec::new(),
             enabled_limit_providers: Vec::new(),
             home_modules: default_home_modules(),
-            dismissed_tm_import: false,
-            imported_tm_at_unix: None,
         }
     }
 }
@@ -340,8 +330,6 @@ pub struct MonitorConfigPatch {
     pub enabled_clients: Option<Vec<String>>,
     pub enabled_limit_providers: Option<Vec<String>>,
     pub home_modules: Option<Vec<HomeModulePref>>,
-    pub dismissed_tm_import: Option<bool>,
-    pub imported_tm_at_unix: Option<Option<u64>>,
 }
 
 impl MonitorConfig {
@@ -374,12 +362,6 @@ impl MonitorConfig {
             if !valid.is_empty() {
                 self.home_modules = valid;
             }
-        }
-        if let Some(d) = patch.dismissed_tm_import {
-            self.dismissed_tm_import = d;
-        }
-        if let Some(ts) = patch.imported_tm_at_unix {
-            self.imported_tm_at_unix = ts;
         }
     }
 }
@@ -1156,8 +1138,6 @@ mod merge_config_tests {
         assert_eq!(cfg.monitor.default_period, UsagePeriodKey::Today);
         assert_eq!(cfg.monitor.refresh_interval_sec, 60);
         assert_eq!(cfg.monitor.home_modules.len(), 5);
-        assert!(!cfg.monitor.dismissed_tm_import);
-        assert_eq!(cfg.monitor.imported_tm_at_unix, None);
     }
 
     #[test]

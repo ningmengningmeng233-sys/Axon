@@ -23,7 +23,6 @@ import {
   type MonitorConfig,
   type MonitorSnapshot,
   type SwitchWorkspaceOutcome,
-  type TokenMonitorImportInfo,
   type TokenStatsSnapshot,
   type TunnelKind,
   type TunnelState,
@@ -279,7 +278,6 @@ function initPanelUi(): void {
   let currentSnap: AppStateSnapshot | null = null;
   let currentMonitor: MonitorSnapshot = createEmptyMonitorSnapshot('CNY');
   let currentSessions: ActivitySessionGroup[] = [];
-  let currentImportInfo: TokenMonitorImportInfo | null = null;
   let currentTokenStats: TokenStatsSnapshot | null = null;
   let currentPeriod: UsagePeriodKey = 'today';
   let currentCurrency: CurrencyCode = 'CNY';
@@ -627,7 +625,12 @@ function initPanelUi(): void {
     if (currentMonitor.loading) {
       bar.hidden = false;
       bar.className = 'monitor-status-bar';
-      setTxt('monitor-status-text', '正在后台扫描本机 AI 工具与套餐额度…');
+      setTxt(
+        'monitor-status-text',
+        currentMonitor.tokscale_available
+          ? '正在后台扫描本机 AI 工具与套餐额度…'
+          : '正在自动下载并校验全机 AI 扫描引擎，完成后立即开扫…',
+      );
       if (retryBtn) retryBtn.hidden = true;
       return;
     }
@@ -788,12 +791,6 @@ function initPanelUi(): void {
       scanBtn.type = 'button';
       scanBtn.addEventListener('click', () => triggerForceScan());
       actions.appendChild(scanBtn);
-      if (currentImportInfo?.detected && !currentImportInfo.already_imported) {
-        const impBtn = mk('button', 'micro-btn', '导入原版');
-        impBtn.type = 'button';
-        impBtn.addEventListener('click', () => triggerTokenMonitorImport());
-        actions.appendChild(impBtn);
-      }
       empty.appendChild(actions);
       list.appendChild(empty);
       return;
@@ -1067,34 +1064,10 @@ function initPanelUi(): void {
     renderLimitCredsList();
 
     const tokText = snap.tokscale_available
-      ? `tokscale ${snap.tokscale_version ?? '已就绪'}`
-      : '内置扫描器模式';
+      ? `独立扫描引擎 tokscale ${snap.tokscale_version ?? '已就绪'}`
+      : '首次扫描将自动下载校验 tokscale 引擎';
     const rtNames = snap.local_runtimes.filter((r) => r.running).map((r) => r.label);
     setTxt('scan-engine-status', `${tokText}${rtNames.length ? ` · 运行中: ${rtNames.join(' / ')}` : ''}`);
-  };
-
-  const renderImportBanner = (info: TokenMonitorImportInfo | null) => {
-    currentImportInfo = info;
-    const banner = byId('tm-import-banner');
-    if (info && info.detected && !info.already_imported && !info.dismissed) {
-      setTxt(
-        'tm-import-desc',
-        `发现 ${info.history_days} 天历史用量 · ${info.credentials_count} 个凭据${info.has_settings ? ' · 含外观设置' : ''}`,
-      );
-      if (banner) banner.hidden = false;
-    } else if (banner) {
-      banner.hidden = true;
-    }
-
-    if (!info) {
-      setTxt('tm-import-settings-desc', '自动检测本机 %APPDATA%\\Token Monitor');
-    } else if (!info.detected) {
-      setTxt('tm-import-settings-desc', '未检测到本机原版 Token Monitor 数据目录');
-    } else if (info.already_imported) {
-      setTxt('tm-import-settings-desc', '已成功导入原版历史数据，可点击再次增量同步');
-    } else {
-      setTxt('tm-import-settings-desc', `可导入 ${info.history_days} 天历史、${info.credentials_count} 项凭据`);
-    }
   };
 
   // 隧道与桥接条渲染
@@ -1482,26 +1455,6 @@ function initPanelUi(): void {
       .catch(failMsg('额度刷新失败'));
   };
 
-  const triggerTokenMonitorImport = () => {
-    if (!isTauriRuntime()) return;
-    void ipc
-      .importTokenMonitorData(true, true)
-      .then((res) => {
-        showToast(res.message || `已导入 ${res.imported_days} 天历史与 ${res.imported_credentials} 个凭据`);
-        renderImportBanner({
-          detected: true,
-          source_dir: currentImportInfo?.source_dir ?? null,
-          history_days: res.imported_days,
-          credentials_count: res.imported_credentials,
-          has_settings: res.imported_settings,
-          already_imported: true,
-          dismissed: false,
-        });
-        return Promise.allSettled([refreshState(), refreshMonitor(true)]);
-      })
-      .catch(failMsg('导入失败'));
-  };
-
   const refreshLogs = async () => {
     if (!rawLogBox) return;
     if (!isTauriRuntime()) {
@@ -1749,12 +1702,6 @@ function initPanelUi(): void {
   });
 
   // 引导条与卡片交互
-  byId('btn-tm-import-now')?.addEventListener('click', triggerTokenMonitorImport);
-  byId('btn-tm-import-settings')?.addEventListener('click', triggerTokenMonitorImport);
-  byId('btn-tm-dismiss')?.addEventListener('click', () => {
-    setHid('tm-import-banner', true);
-    if (isTauriRuntime()) void ipc.dismissTokenMonitorImport().catch(() => {});
-  });
   byId('btn-monitor-retry')?.addEventListener('click', triggerForceScan);
   byId('btn-refresh-monitor')?.addEventListener('click', triggerForceScan);
   byId('btn-force-scan')?.addEventListener('click', triggerForceScan);
@@ -2265,7 +2212,6 @@ function initPanelUi(): void {
         renderOverviewCard();
         renderHeatmap();
       }),
-      ipc.detectTokenMonitorImport().then(renderImportBanner),
       ipc.getAutostart().then((en) => {
         if (optAutostart) optAutostart.checked = en;
       }),

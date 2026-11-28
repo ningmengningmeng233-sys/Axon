@@ -56,8 +56,6 @@ export interface MonitorConfig {
   enabled_clients: string[];
   enabled_limit_providers: string[];
   home_modules: HomeModulePref[];
-  dismissed_tm_import: boolean;
-  imported_tm_at_unix: number | null;
 }
 
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
@@ -86,8 +84,6 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   enabled_clients: [],
   enabled_limit_providers: [],
   home_modules: DEFAULT_HOME_MODULE_PREFS.map((item) => ({ ...item })),
-  dismissed_tm_import: false,
-  imported_tm_at_unix: null,
 };
 
 export interface AppConfig {
@@ -334,23 +330,6 @@ export interface MonitorSnapshot {
   local_runtimes: LocalRuntimeInfo[];
   last_scan_ms: number;
   last_error: string | null;
-}
-
-export interface TokenMonitorImportInfo {
-  detected: boolean;
-  source_dir: string | null;
-  history_days: number;
-  credentials_count: number;
-  has_settings: boolean;
-  already_imported: boolean;
-  dismissed: boolean;
-}
-
-export interface TokenMonitorImportResult {
-  imported_days: number;
-  imported_credentials: number;
-  imported_settings: boolean;
-  message: string;
 }
 
 export interface ActivitySessionGroup {
@@ -632,10 +611,6 @@ export const ipc = {
   refreshLimits: (providerId?: string | null) => c<LimitProviderStatus[]>('refresh_limits', { providerId: providerId ?? null }),
   setLimitCredential: (providerId: string, secret: string, baseUrl?: string | null) =>
     c<LimitProviderStatus[]>('set_limit_credential', { providerId, secret, baseUrl: baseUrl ?? null }),
-  detectTokenMonitorImport: z<TokenMonitorImportInfo>('detect_token_monitor_import'),
-  importTokenMonitorData: (includeSettings = true, includeCredentials = true) =>
-    c<TokenMonitorImportResult>('import_token_monitor_data', { includeSettings, includeCredentials }),
-  dismissTokenMonitorImport: z<void>('dismiss_token_monitor_import'),
   setWindowBehavior: (behavior: WindowBehavior) => c<AppStateSnapshot>('set_window_behavior', { behavior }),
   updateAppearance: (appearance: Partial<AppearanceConfig>) => c<AppStateSnapshot>('update_appearance', { appearance }),
   updateMonitorConfig: (patch: Partial<MonitorConfig>) => c<AppStateSnapshot>('update_monitor_config', { patch }),

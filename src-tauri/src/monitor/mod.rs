@@ -1,14 +1,14 @@
 pub mod export;
 pub mod limits;
-pub mod tm_import;
 pub mod tokscale;
+pub mod zcode_discovery;
 
 use crate::config::{AppConfig, CurrencyCode, UsagePeriodKey};
 use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms};
 use crate::monitor::tokscale::{
-    client_display_label, locate_tokscale_binary, parse_tokscale_graph_json,
-    parse_tokscale_models_json, query_tokscale_version, run_hidden_command_stdout,
-    DailyClientModelRecord, ModelThroughputSample,
+    client_display_label, ensure_tokscale_binary, parse_tokscale_graph_json,
+    parse_tokscale_models_json, query_tokscale_version, run_hidden_command_stdout_with_proxy,
+    run_pre_scan_self_syncs, DailyClientModelRecord, ModelThroughputSample,
 };
 use crate::token_stats::{civil_from_days, current_local_stamp, days_from_civil, TokenStatsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
+
+const SELF_SYNC_THROTTLE_MS: u64 = 120_000;
 
 const DEFAULT_USD_TO_CNY: f64 = 7.20;
 const RATE_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -199,25 +201,6 @@ impl MonitorSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenMonitorImportInfo {
-    pub detected: bool,
-    pub source_dir: Option<String>,
-    pub history_days: usize,
-    pub credentials_count: usize,
-    pub has_settings: bool,
-    pub already_imported: bool,
-    pub dismissed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenMonitorImportResult {
-    pub imported_days: usize,
-    pub imported_credentials: usize,
-    pub imported_settings: bool,
-    pub message: String,
-}
-
 #[derive(Debug, Clone)]
 struct RateState {
     usd_to_cny: f64,
@@ -227,14 +210,13 @@ struct RateState {
 
 pub struct MonitorEngine {
     snapshot: RwLock<MonitorSnapshot>,
-    imported_history: RwLock<Vec<DailyClientModelRecord>>,
     last_live_records: RwLock<Vec<DailyClientModelRecord>>,
     last_today_samples: RwLock<Vec<ModelThroughputSample>>,
     exe_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     cache_path: Option<PathBuf>,
-    imported_history_path: Option<PathBuf>,
     refreshing: AtomicBool,
+    last_self_sync_ms: AtomicU64,
     rate_state: RwLock<RateState>,
 }
 
@@ -243,7 +225,6 @@ impl MonitorEngine {
         exe_dir: Option<PathBuf>,
         data_dir: Option<PathBuf>,
         cache_path: Option<PathBuf>,
-        imported_history_path: Option<PathBuf>,
         currency: CurrencyCode,
     ) -> Self {
         let mut initial_snap = cache_path
@@ -277,29 +258,21 @@ impl MonitorEngine {
             fetched_at_ms: 0,
         };
 
-        let imported = imported_history_path
-            .as_ref()
-            .filter(|p| p.is_file())
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<Vec<DailyClientModelRecord>>(&raw).ok())
-            .unwrap_or_default();
-
         Self {
             snapshot: RwLock::new(initial_snap),
-            imported_history: RwLock::new(imported),
             last_live_records: RwLock::new(Vec::new()),
             last_today_samples: RwLock::new(Vec::new()),
             exe_dir,
             data_dir,
             cache_path,
-            imported_history_path,
             refreshing: AtomicBool::new(false),
+            last_self_sync_ms: AtomicU64::new(0),
             rate_state: RwLock::new(initial_rate),
         }
     }
 
     pub fn new_in_memory(currency: CurrencyCode) -> Self {
-        Self::new(None, None, None, None, currency)
+        Self::new(None, None, None, currency)
     }
 
     pub fn get_snapshot(&self) -> MonitorSnapshot {
@@ -329,25 +302,6 @@ impl MonitorEngine {
         snap
     }
 
-    pub fn merge_imported_history(&self, records: Vec<DailyClientModelRecord>) {
-        if records.is_empty() {
-            return;
-        }
-        let merged = {
-            let mut g = self
-                .imported_history
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            *g = merge_daily_records(g.as_slice(), &records);
-            g.clone()
-        };
-        if let Some(ref p) = self.imported_history_path {
-            if let Ok(bytes) = serde_json::to_vec(&merged) {
-                let _ = crate::config::atomic_write_bytes(p, &bytes);
-            }
-        }
-    }
-
     pub fn rebuild_from_cached_sources(
         &self,
         cfg: &AppConfig,
@@ -355,11 +309,6 @@ impl MonitorEngine {
     ) -> MonitorSnapshot {
         let live = self
             .last_live_records
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let imported = self
-            .imported_history
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
@@ -372,7 +321,7 @@ impl MonitorEngine {
 
         let (periods, daily_history, kpis) = aggregate_monitor_data(
             &live,
-            &imported,
+            &[],
             &today_samples,
             lingoball_stats,
             &cfg.monitor.enabled_clients,
@@ -423,17 +372,53 @@ impl MonitorEngine {
             g.currency = cfg.monitor.currency;
         }
 
-        let bin_opt = locate_tokscale_binary(self.exe_dir.as_deref(), self.data_dir.as_deref());
+        let proxy_mode = cfg.proxy_mode.clone();
+        let proxy_url = tokio::task::spawn_blocking(move || {
+            crate::tunnel::net_diag::resolve_proxy_url(&proxy_mode)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let bin_res = ensure_tokscale_binary(
+            self.exe_dir.as_deref(),
+            self.data_dir.as_deref(),
+            proxy_url.as_deref(),
+        )
+        .await;
+        let (bin_opt, bootstrap_err) = match bin_res {
+            Ok(p) => (Some(p), None),
+            Err(e) => (None, Some(e)),
+        };
         let tokscale_available = bin_opt.is_some();
+
+        let now_before_sync = now_unix_ms();
+        let last_sync = self.last_self_sync_ms.load(Ordering::Relaxed);
+        let should_self_sync = force
+            || last_sync == 0
+            || now_before_sync.saturating_sub(last_sync) >= SELF_SYNC_THROTTLE_MS;
 
         let (tokscale_res, runtimes, rate_res) = tokio::join!(
             async {
                 let Some(ref bin) = bin_opt else {
-                    return (None, Vec::new(), Vec::new(), None);
+                    return (None, Vec::new(), Vec::new(), bootstrap_err.clone());
                 };
+                if should_self_sync {
+                    self.last_self_sync_ms
+                        .store(now_before_sync, Ordering::Relaxed);
+                    run_pre_scan_self_syncs(bin, proxy_url.as_deref()).await;
+                }
                 let ver = query_tokscale_version(bin).await;
-                let graph_args = ["graph", "--offline", "--no-spinner"];
-                let models_args = [
+                let graph_online = ["graph", "--no-spinner"];
+                let graph_offline = ["graph", "--offline", "--no-spinner"];
+                let models_online = [
+                    "--json",
+                    "--today",
+                    "--group-by",
+                    "client,provider,model",
+                    "--no-spinner",
+                ];
+                let models_offline = [
                     "--json",
                     "--offline",
                     "--today",
@@ -442,8 +427,48 @@ impl MonitorEngine {
                     "--no-spinner",
                 ];
                 let (graph_out, models_out) = tokio::join!(
-                    run_hidden_command_stdout(bin, &graph_args, Duration::from_secs(45)),
-                    run_hidden_command_stdout(bin, &models_args, Duration::from_secs(20)),
+                    async {
+                        match run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &graph_online,
+                            Duration::from_secs(55),
+                            proxy_url.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(s) => Ok(s),
+                            Err(_) => {
+                                run_hidden_command_stdout_with_proxy(
+                                    bin,
+                                    &graph_offline,
+                                    Duration::from_secs(45),
+                                    None,
+                                )
+                                .await
+                            }
+                        }
+                    },
+                    async {
+                        match run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &models_online,
+                            Duration::from_secs(25),
+                            proxy_url.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(s) => Ok(s),
+                            Err(_) => {
+                                run_hidden_command_stdout_with_proxy(
+                                    bin,
+                                    &models_offline,
+                                    Duration::from_secs(20),
+                                    None,
+                                )
+                                .await
+                            }
+                        }
+                    },
                 );
                 let mut err_msg: Option<String> = None;
                 let records = match graph_out {
@@ -466,7 +491,7 @@ impl MonitorEngine {
                 (ver, records, samples, err_msg)
             },
             scan_local_runtimes(),
-            self.fetch_exchange_rate_if_stale(),
+            self.fetch_exchange_rate_if_stale(proxy_url.as_deref()),
         );
 
         let (tokscale_version, live_records, today_samples, scan_err) = tokscale_res;
@@ -499,16 +524,11 @@ impl MonitorEngine {
         } else {
             today_samples
         };
-        let imported = self
-            .imported_history
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
 
         let stamp = current_local_stamp();
         let (periods, daily_history, kpis) = aggregate_monitor_data(
             &effective_live,
-            &imported,
+            &[],
             &effective_samples,
             lingoball_stats,
             &cfg.monitor.enabled_clients,
@@ -541,7 +561,7 @@ impl MonitorEngine {
         snap
     }
 
-    async fn fetch_exchange_rate_if_stale(&self) -> (f64, String) {
+    async fn fetch_exchange_rate_if_stale(&self, proxy_url: Option<&str>) -> (f64, String) {
         let now = now_unix_ms();
         {
             let cur = self.rate_state.read().unwrap_or_else(|p| p.into_inner());
@@ -550,27 +570,46 @@ impl MonitorEngine {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut clients: Vec<reqwest::Client> = Vec::new();
+        if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+            if let Ok(px) = reqwest::Proxy::all(p) {
+                if let Ok(c) = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(5))
+                    .proxy(px)
+                    .build()
+                {
+                    clients.push(c);
+                }
+            }
+        }
+        clients.push(
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        );
 
-        for url in EXCHANGE_RATE_SOURCES {
-            if let Ok(resp) = client.get(*url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(json) = resp.json::<Value>().await {
-                        if let Some(cny) = json
-                            .pointer("/usd/cny")
-                            .and_then(|v| v.as_f64())
-                            .filter(|v| v.is_finite() && *v > 1.0 && *v < 30.0)
-                        {
-                            let rounded = (cny * 10000.0).round() / 10000.0;
-                            let mut w = self.rate_state.write().unwrap_or_else(|p| p.into_inner());
-                            w.usd_to_cny = rounded;
-                            w.source = "live".to_string();
-                            w.fetched_at_ms = now;
-                            return (rounded, "live".to_string());
+        for client in &clients {
+            for url in EXCHANGE_RATE_SOURCES {
+                if let Ok(resp) = client.get(*url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(json) = resp.json::<Value>().await {
+                            if let Some(cny) = json
+                                .pointer("/usd/cny")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite() && *v > 1.0 && *v < 30.0)
+                            {
+                                let rounded = (cny * 10000.0).round() / 10000.0;
+                                let mut w =
+                                    self.rate_state.write().unwrap_or_else(|p| p.into_inner());
+                                w.usd_to_cny = rounded;
+                                w.source = "live".to_string();
+                                w.fetched_at_ms = now;
+                                return (rounded, "live".to_string());
+                            }
                         }
                     }
                 }

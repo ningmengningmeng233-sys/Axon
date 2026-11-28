@@ -76,18 +76,6 @@
     <!-- 隧道断线重连 / 错误横幅 -->
     <div id="err-banner" class="err-banner" hidden></div>
 
-    <!-- 3. 非阻塞「发现原版 Token Monitor 数据」一键导入引导条 -->
-    <section id="tm-import-banner" class="tm-import-banner" hidden aria-label="原版 Token Monitor 导入引导">
-      <div class="tm-import-copy">
-        <strong class="tm-import-title">发现本机原版 Token Monitor 数据</strong>
-        <span id="tm-import-desc" class="tm-import-desc">可无损导入历史用量、外观设置与套餐凭据</span>
-      </div>
-      <div class="tm-import-actions">
-        <button id="btn-tm-import-now" class="ctrl-btn ctrl-accent" type="button">一键导入</button>
-        <button id="btn-tm-dismiss" class="micro-btn" type="button">忽略</button>
-      </div>
-    </section>
-
     <!-- 离线缓存 / 静态预览 / 刷新状态提示条 -->
     <div id="monitor-status-bar" class="monitor-status-bar" hidden>
       <span id="monitor-status-text" class="monitor-status-text"></span>
@@ -423,15 +411,6 @@
                     <div id="scan-engine-status" class="muted small">检测中…</div>
                   </div>
                   <button id="btn-force-scan" class="ctrl-btn ctrl-accent" type="button">立即全机扫描</button>
-                </div>
-              </div>
-              <div class="settings-item" data-search-item="monitor" data-search-keywords="Token Monitor 导入 原版 迁移">
-                <div class="row-between">
-                  <div>
-                    <div class="small bold">原版 Token Monitor 导入</div>
-                    <div id="tm-import-settings-desc" class="muted small">导入历史用量、设置与加密凭据</div>
-                  </div>
-                  <button id="btn-tm-import-settings" class="micro-btn" type="button">检测并导入</button>
                 </div>
               </div>
               <div id="legacy-banner" class="settings-item" data-search-item="monitor" data-search-keywords="1.0 旧版 灵桥 导入">

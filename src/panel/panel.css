@@ -303,22 +303,6 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 }
 .err-banner.warn { background: rgba(241, 217, 115, 0.13); border-color: rgba(241, 217, 115, 0.34); color: var(--yellow); }
 
-.tm-import-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 9px;
-  border-radius: 9px;
-  background: rgba(var(--accent-rgb), 0.1);
-  border: 1px solid rgba(var(--accent-rgb), 0.35);
-  flex-shrink: 0;
-}
-.tm-import-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.tm-import-title { font-size: 11px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tm-import-desc { font-size: 9.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tm-import-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-
 .monitor-status-bar {
   display: flex;
   align-items: center;
@@ -907,7 +891,6 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
 .shell.is-mini-card #btn-min-panel,
 .shell.is-mini-card .title-rate,
 .shell.is-mini-card .bridge-ws-row,
-.shell.is-mini-card .tm-import-banner,
 .shell.is-mini-card .monitor-status-bar,
 .shell.is-mini-card .home-card:not([data-module-id="overview"]),
 .shell.is-mini-card #hero-rate-badge,
@@ -930,7 +913,6 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   #btn-min-panel,
   .title-rate,
   .bridge-ws-row,
-  .tm-import-banner,
   .monitor-status-bar,
   .home-card:not([data-module-id="overview"]),
   #hero-rate-badge,

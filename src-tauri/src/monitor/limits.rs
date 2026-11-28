@@ -171,10 +171,16 @@ fn num_f64(val: Option<&Value>) -> Option<f64> {
     None
 }
 
-fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(LIMIT_TIMEOUT)
+fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(LIMIT_TIMEOUT);
+    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        if let Ok(px) = reqwest::Proxy::all(p) {
+            builder = builder.proxy(px);
+        }
+    }
+    builder
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -258,8 +264,16 @@ pub async fn refresh_all_limits(
     previous: &[LimitProviderStatus],
     target_provider: Option<&str>,
     enabled_providers: &[String],
+    proxy_mode: &crate::config::ProxyMode,
 ) -> Vec<LimitProviderStatus> {
-    let client = build_http_client();
+    let pm = proxy_mode.clone();
+    let proxy_url = tokio::task::spawn_blocking(move || {
+        crate::tunnel::net_diag::resolve_proxy_url(&pm)
+    })
+    .await
+    .ok()
+    .flatten();
+    let client = build_http_client(proxy_url.as_deref());
     let prev_map: HashMap<&str, &LimitProviderStatus> =
         previous.iter().map(|p| (p.id.as_str(), p)).collect();
     let enabled_set: std::collections::HashSet<String> = enabled_providers
@@ -632,68 +646,68 @@ async fn probe_antigravity() -> LimitProviderStatus {
     {
         use std::path::Path;
         let ps = Path::new("powershell.exe");
-        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }"#;
+        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }"#;
         let Ok(stdout) = crate::monitor::tokscale::run_hidden_command_stdout(
             ps,
             &["-NoProfile", "-NonInteractive", "-Command", script],
-            Duration::from_secs(6),
+            Duration::from_secs(8),
         )
         .await
         else {
             return unconfigured("antigravity", "Antigravity");
         };
 
-        let mut found: Option<(u32, String)> = None;
+        struct AgProc {
+            pid: u32,
+            rank: u8,
+            csrf: String,
+            hub_port: Option<u16>,
+            ext_port: Option<u16>,
+            ext_csrf: Option<String>,
+        }
+
+        let mut procs: Vec<AgProc> = Vec::new();
         for line in stdout.lines() {
             let trimmed = line.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            if !lower.contains("antigravity") && !lower.contains("agy") {
-                continue;
-            }
             let Some((pid_str, cmd)) = trimmed.split_once(' ') else {
                 continue;
             };
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
-            let csrf = extract_cli_flag(cmd, "--csrf_token").unwrap_or_default();
-            if !csrf.is_empty() {
-                found = Some((pid, csrf));
-                break;
+            let lower = cmd.to_ascii_lowercase();
+            let is_ls = lower.contains("language_server") || lower.contains("language-server");
+            let is_ag = lower.contains("antigravity") || lower.contains("\\agy") || lower.contains("/agy");
+            if !is_ls || !is_ag {
+                continue;
             }
+            let csrf = extract_cli_flag(cmd, "--csrf_token").unwrap_or_default();
+            let hub_port = extract_cli_flag(cmd, "--hub-port").and_then(|s| s.parse::<u16>().ok());
+            let ext_port =
+                extract_cli_flag(cmd, "--extension_server_port").and_then(|s| s.parse::<u16>().ok());
+            let ext_csrf = extract_cli_flag(cmd, "--extension_server_csrf_token");
+            let rank = if !csrf.is_empty() {
+                0
+            } else if lower.contains("--standalone") || lower.contains("agy") {
+                1
+            } else {
+                2
+            };
+            procs.push(AgProc {
+                pid,
+                rank,
+                csrf,
+                hub_port,
+                ext_port,
+                ext_csrf,
+            });
         }
 
-        let Some((pid, csrf)) = found else {
+        if procs.is_empty() {
             return unconfigured("antigravity", "Antigravity");
-        };
+        }
+        procs.sort_by_key(|p| (p.rank, p.pid));
 
-        let port_script = format!(
-            "Get-NetTCPConnection -OwningProcess {} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort",
-            pid
-        );
-        let Ok(ports_raw) = crate::monitor::tokscale::run_hidden_command_stdout(
-            ps,
-            &["-NoProfile", "-NonInteractive", "-Command", &port_script],
-            Duration::from_secs(4),
-        )
-        .await
-        else {
-            return error_status(
-                "antigravity",
-                "Antigravity",
-                "local_auto".into(),
-                "未发现监听端口".into(),
-            );
-        };
-
-        let mut ports: Vec<u16> = ports_raw
-            .lines()
-            .filter_map(|l| l.trim().parse::<u16>().ok())
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
-
-        // Dedicated localhost-only client allowing Antigravity's self-signed loopback cert
         let local_cli = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .connect_timeout(Duration::from_secs(2))
@@ -702,55 +716,241 @@ async fn probe_antigravity() -> LimitProviderStatus {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        for port in ports.into_iter().take(6) {
-            for scheme in ["https", "http"] {
-                let url = format!(
-                    "{}://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-                    scheme, port
-                );
-                let resp = local_cli
-                    .post(&url)
-                    .header("content-type", "application/json")
-                    .header("connect-protocol-version", "1")
-                    .header("x-codeium-csrf-token", &csrf)
-                    .body(r#"{"forceRefresh":false}"#)
-                    .send()
-                    .await;
-                if let Ok(r) = resp {
-                    if r.status().is_success() {
-                        if let Ok(body) = r.json::<Value>().await {
-                            let windows = parse_antigravity_quota_windows(&body);
-                            if !windows.is_empty() {
-                                return LimitProviderStatus {
-                                    id: "antigravity".into(),
-                                    label: "Antigravity".into(),
-                                    status: "ok".into(),
-                                    plan_label: Some("Local RPC".into()),
-                                    windows,
-                                    error_message: None,
-                                    updated_at_ms: now_unix_ms(),
-                                    has_credential: true,
-                                    credential_source: "local_auto".into(),
-                                };
-                            }
-                        }
+        const PROBE_META_BODY: &str = r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
+
+        for proc_info in procs.into_iter().take(4) {
+            let port_script = format!(
+                "Get-NetTCPConnection -OwningProcess {} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort",
+                proc_info.pid
+            );
+            let mut ports: Vec<u16> = crate::monitor::tokscale::run_hidden_command_stdout(
+                ps,
+                &["-NoProfile", "-NonInteractive", "-Command", &port_script],
+                Duration::from_secs(4),
+            )
+            .await
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse::<u16>().ok())
+            .collect();
+            ports.sort_unstable();
+            ports.dedup();
+
+            let mut candidates: Vec<(&'static str, u16, String)> = Vec::new();
+            if let Some(hp) = proc_info.hub_port {
+                candidates.push(("https", hp, proc_info.csrf.clone()));
+                candidates.push(("http", hp, proc_info.csrf.clone()));
+            }
+            for p in ports.into_iter().take(6) {
+                candidates.push(("https", p, proc_info.csrf.clone()));
+                candidates.push(("http", p, proc_info.csrf.clone()));
+            }
+            if let Some(ep) = proc_info.ext_port {
+                let tok = proc_info
+                    .ext_csrf
+                    .clone()
+                    .unwrap_or_else(|| proc_info.csrf.clone());
+                candidates.push(("http", ep, tok));
+            }
+
+            // Tier 1: Grouped RetrieveUserQuotaSummary
+            for (scheme, port, token) in &candidates {
+                if let Some(body) = call_antigravity_rpc(
+                    &local_cli,
+                    scheme,
+                    *port,
+                    token,
+                    "RetrieveUserQuotaSummary",
+                    r#"{"forceRefresh":true}"#,
+                )
+                .await
+                {
+                    let windows = parse_antigravity_quota_windows(&body);
+                    if !windows.is_empty() {
+                        let plan = call_antigravity_rpc(
+                            &local_cli,
+                            scheme,
+                            *port,
+                            token,
+                            "GetUserStatus",
+                            PROBE_META_BODY,
+                        )
+                        .await
+                        .and_then(|st| extract_antigravity_plan(&st))
+                        .or_else(|| Some("Local RPC".into()));
+                        return LimitProviderStatus {
+                            id: "antigravity".into(),
+                            label: "Antigravity".into(),
+                            status: "ok".into(),
+                            plan_label: plan,
+                            windows,
+                            error_message: None,
+                            updated_at_ms: now_unix_ms(),
+                            has_credential: true,
+                            credential_source: "local_auto".into(),
+                        };
+                    }
+                }
+            }
+
+            // Tier 2: Legacy GetUserStatus -> cascadeModelConfigData.clientModelConfigs
+            for (scheme, port, token) in &candidates {
+                if let Some(body) = call_antigravity_rpc(
+                    &local_cli,
+                    scheme,
+                    *port,
+                    token,
+                    "GetUserStatus",
+                    PROBE_META_BODY,
+                )
+                .await
+                {
+                    let windows = parse_antigravity_model_config_pools(
+                        body.pointer("/userStatus/cascadeModelConfigData/clientModelConfigs"),
+                    );
+                    if !windows.is_empty() {
+                        let plan = extract_antigravity_plan(&body).or_else(|| Some("Local RPC".into()));
+                        return LimitProviderStatus {
+                            id: "antigravity".into(),
+                            label: "Antigravity".into(),
+                            status: "ok".into(),
+                            plan_label: plan,
+                            windows,
+                            error_message: None,
+                            updated_at_ms: now_unix_ms(),
+                            has_credential: true,
+                            credential_source: "local_auto".into(),
+                        };
+                    }
+                }
+            }
+
+            // Tier 3: Fallback GetCommandModelConfigs
+            for (scheme, port, token) in &candidates {
+                if let Some(body) = call_antigravity_rpc(
+                    &local_cli,
+                    scheme,
+                    *port,
+                    token,
+                    "GetCommandModelConfigs",
+                    PROBE_META_BODY,
+                )
+                .await
+                {
+                    let windows =
+                        parse_antigravity_model_config_pools(body.get("clientModelConfigs"));
+                    if !windows.is_empty() {
+                        return LimitProviderStatus {
+                            id: "antigravity".into(),
+                            label: "Antigravity".into(),
+                            status: "ok".into(),
+                            plan_label: Some("Local RPC".into()),
+                            windows,
+                            error_message: None,
+                            updated_at_ms: now_unix_ms(),
+                            has_credential: true,
+                            credential_source: "local_auto".into(),
+                        };
                     }
                 }
             }
         }
 
-        return error_status(
-            "antigravity",
-            "Antigravity",
-            "local_auto".into(),
-            "本地语言服务未返回额度摘要".into(),
-        );
+        return unconfigured("antigravity", "Antigravity");
     }
 
     #[cfg(not(windows))]
     {
         unconfigured("antigravity", "Antigravity")
     }
+}
+
+#[cfg(windows)]
+async fn call_antigravity_rpc(
+    client: &reqwest::Client,
+    scheme: &str,
+    port: u16,
+    csrf: &str,
+    method: &str,
+    body_json: &str,
+) -> Option<Value> {
+    let url = format!(
+        "{}://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{}",
+        scheme, port, method
+    );
+    let mut req = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("connect-protocol-version", "1")
+        .body(body_json.to_string());
+    if !csrf.is_empty() {
+        req = req.header("x-codeium-csrf-token", csrf);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+#[cfg(windows)]
+fn extract_antigravity_plan(body: &Value) -> Option<String> {
+    let candidates = [
+        body.pointer("/userStatus/userTier/name"),
+        body.pointer("/userStatus/planStatus/planInfo/planDisplayName"),
+        body.pointer("/userStatus/planStatus/planInfo/displayName"),
+        body.pointer("/userStatus/planStatus/planInfo/planName"),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+}
+
+#[cfg(windows)]
+fn parse_antigravity_model_config_pools(configs: Option<&Value>) -> Vec<LimitWindowItem> {
+    let Some(arr) = configs.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut pools: HashMap<&'static str, (f64, Option<i64>)> = HashMap::new();
+    for cfg in arr {
+        let model_id = cfg
+            .pointer("/modelOrAlias/model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if model_id.is_empty() || model_id.starts_with("MODEL_PLACEHOLDER_") {
+            continue;
+        }
+        let Some(rem) = num_f64(cfg.pointer("/quotaInfo/remainingFraction")) else {
+            continue;
+        };
+        let label = cfg
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or(model_id);
+        let lc = format!("{} {}", label, model_id).to_ascii_lowercase();
+        let pool_name = if lc.contains("gemini") && lc.contains("pro") {
+            "Gemini Pro"
+        } else if lc.contains("gemini") && lc.contains("flash") {
+            "Gemini Flash"
+        } else {
+            "Claude"
+        };
+        let reset = parse_timestamp_to_unix_secs(cfg.pointer("/quotaInfo/resetTime"));
+        let entry = pools.entry(pool_name).or_insert((rem, reset));
+        if rem < entry.0 {
+            *entry = (rem, reset);
+        }
+    }
+    let mut out = Vec::new();
+    for name in ["Gemini Pro", "Gemini Flash", "Claude"] {
+        if let Some((rem, reset)) = pools.get(name) {
+            let used = ((1.0 - *rem) * 100.0).clamp(0.0, 100.0);
+            out.push(make_window(name, used, *reset, None, None));
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -1229,38 +1429,173 @@ async fn probe_kimi(
     }
 }
 
-async fn probe_zai(
+fn zai_window_minutes(unit: Option<i64>, number: Option<i64>) -> Option<i64> {
+    let (u, n) = (unit?, number?);
+    if n <= 0 {
+        return None;
+    }
+    match u {
+        5 => Some(n),
+        3 => Some(n * 60),
+        1 => Some(n * 24 * 60),
+        6 => Some(n * 7 * 24 * 60),
+        _ => None,
+    }
+}
+
+fn parse_zai_quota_windows(quota_body: &Value) -> (Option<String>, Vec<LimitWindowItem>) {
+    let plan = quota_body
+        .pointer("/data/planName")
+        .or_else(|| quota_body.pointer("/data/plan_name"))
+        .or_else(|| quota_body.pointer("/data/packageName"))
+        .or_else(|| quota_body.pointer("/data/level"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let Some(limits) = quota_body.pointer("/data/limits").and_then(|v| v.as_array()) else {
+        return (plan, Vec::new());
+    };
+
+    let mut token_limits: Vec<(&Value, i64, f64)> = Vec::new();
+    let mut time_limit: Option<(&Value, f64)> = None;
+
+    for lim in limits {
+        let total = num_f64(lim.get("usage"));
+        let rem = num_f64(lim.get("remaining"));
+        let pct = num_f64(lim.get("percentage")).or_else(|| {
+            total
+                .zip(rem)
+                .and_then(|(t, r)| (t > 0.0).then(|| ((t - r).max(0.0) / t) * 100.0))
+        });
+        let Some(used_pct) = pct else {
+            continue;
+        };
+        let ltype = lim
+            .get("type")
+            .or_else(|| lim.get("limit_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("TOKENS_LIMIT")
+            .trim()
+            .to_ascii_uppercase();
+        if ltype == "TIME_LIMIT" {
+            time_limit = Some((lim, used_pct));
+        } else if ltype == "TOKENS_LIMIT" || ltype == "CREDIT_LIMIT" {
+            let mins = zai_window_minutes(
+                lim.get("unit").and_then(|v| v.as_i64()),
+                lim.get("number").and_then(|v| v.as_i64()),
+            )
+            .unwrap_or(i64::MAX);
+            token_limits.push((lim, mins, used_pct));
+        }
+    }
+
+    token_limits.sort_by_key(|(_, mins, _)| *mins);
+    let mut windows = Vec::new();
+    for (idx, (lim, mins, pct)) in token_limits.iter().enumerate() {
+        let reset = parse_timestamp_to_unix_secs(
+            lim.get("nextResetTime").or_else(|| lim.get("next_reset_time")),
+        );
+        let is_session = if token_limits.len() >= 2 {
+            idx == 0
+        } else {
+            *mins <= 6 * 60
+        };
+        let (lbl, span) = if is_session {
+            ("5h 窗口", Some(5 * 3600))
+        } else {
+            ("周额度", Some(7 * 86400))
+        };
+        windows.push(make_window(lbl, *pct, reset, span, None));
+    }
+
+    if let Some((lim, pct)) = time_limit {
+        let reset = parse_timestamp_to_unix_secs(
+            lim.get("nextResetTime").or_else(|| lim.get("next_reset_time")),
+        );
+        let rem_text = num_f64(lim.get("remaining")).map(|r| format!("余 {} 次", r.round() as u64));
+        windows.push(make_window("MCP 月度", pct, reset, None, rem_text));
+    }
+
+    (plan, windows)
+}
+
+fn parse_zcode_billing_windows(payload: &Value) -> (Option<String>, Vec<LimitWindowItem>) {
+    let data = payload.get("data").unwrap_or(payload);
+    let plan = data
+        .get("active_plan")
+        .or_else(|| data.get("plan"))
+        .and_then(|p| {
+            p.get("show_name")
+                .or_else(|| p.get("plan_name"))
+                .or_else(|| p.get("name"))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let Some(balances) = data.get("balances").and_then(|v| v.as_array()) else {
+        return (plan, Vec::new());
+    };
+    let mut windows = Vec::new();
+    for b in balances {
+        let total = num_f64(b.get("total_units"));
+        let mut used = num_f64(b.get("used_units"));
+        let mut rem = num_f64(b.get("remaining_units"));
+        if used.is_none() {
+            if let (Some(t), Some(r)) = (total, rem) {
+                used = Some((t - r).max(0.0));
+            }
+        }
+        if rem.is_none() {
+            if let (Some(t), Some(u)) = (total, used) {
+                rem = Some((t - u).max(0.0));
+            }
+        }
+        let used_pct = total
+            .filter(|t| *t > 0.0)
+            .and_then(|t| {
+                rem.map(|r| (100.0 - (r / t) * 100.0).clamp(0.0, 100.0))
+                    .or_else(|| used.map(|u| ((u / t) * 100.0).clamp(0.0, 100.0)))
+            })
+            .or_else(|| num_f64(b.get("percentage")));
+        let Some(pct) = used_pct else {
+            continue;
+        };
+        let lbl = b
+            .get("show_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Start Plan");
+        let reset = parse_timestamp_to_unix_secs(b.get("expires_at").or_else(|| b.get("period_end")));
+        let bal_text = rem.map(|r| format!("余 {:.0}", r));
+        windows.push(make_window(lbl, pct, reset, None, bal_text));
+    }
+    (plan, windows)
+}
+
+async fn fetch_zai_quota_lane(
     client: &reqwest::Client,
-    stored: &HashMap<String, StoredLimitCredential>,
-) -> LimitProviderStatus {
-    let Some((key, base_opt, source)) = resolve_stored_or_env(
-        "zai",
-        &["ZAI_API_KEY", "Z_AI_API_KEY", "GLM_API_KEY", "ZHIPU_API_KEY"],
-        stored,
-    ) else {
-        return unconfigured("zai", "Z.ai / GLM");
-    };
-
-    let hosts: Vec<&str> = match base_opt.as_deref().map(str::trim) {
-        Some(h) if h.contains("bigmodel") || h.eq_ignore_ascii_case("cn") => {
-            vec!["https://open.bigmodel.cn"]
-        }
-        Some(h) if h.contains("z.ai") || h.eq_ignore_ascii_case("global") => {
-            vec!["https://api.z.ai"]
-        }
-        _ => vec!["https://open.bigmodel.cn", "https://api.z.ai"],
-    };
-
+    hosts: &[&str],
+    key: &str,
+) -> Result<(Option<String>, Vec<LimitWindowItem>), String> {
     let mut last_err = "Z.ai/GLM 接口无响应".to_string();
     for host in hosts {
-        let Ok(resp) = client
+        let resp = match client
             .get(format!("{}/api/monitor/usage/quota/limit", host))
             .header("Authorization", format!("Bearer {}", key))
             .header("Accept", "application/json")
             .send()
             .await
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("连接失败: {}", e);
+                continue;
+            }
         };
         if !resp.status().is_success() {
             last_err = format!("HTTP {}", resp.status().as_u16());
@@ -1269,56 +1604,231 @@ async fn probe_zai(
         let Ok(body) = resp.json::<Value>().await else {
             continue;
         };
-        let mut windows = Vec::new();
-        if let Some(limits) = body.pointer("/data/limits").and_then(|v| v.as_array()) {
-            for lim in limits {
-                let total = num_f64(lim.get("usage"));
-                let rem = num_f64(lim.get("remaining"));
-                let used_pct = total
-                    .zip(rem)
-                    .and_then(|(t, r)| (t > 0.0).then(|| ((t - r).max(0.0) / t) * 100.0))
-                    .or_else(|| num_f64(lim.get("percentage")));
-                let Some(pct) = used_pct else {
-                    continue;
-                };
-                let reset = parse_timestamp_to_unix_secs(
-                    lim.get("nextResetTime").or_else(|| lim.get("next_reset_time")),
-                );
-                let ltype = lim
-                    .get("type")
+        if let Some(code) = body.get("code").and_then(|v| v.as_i64()) {
+            if code == 401 || code == 403 {
+                last_err = format!("认证已过期 (code {})", code);
+                continue;
+            }
+            if code != 0 && code != 200 {
+                if let Some(msg) = body
+                    .get("msg")
+                    .or_else(|| body.get("message"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("TOKENS_LIMIT");
-                let lbl = if ltype.eq_ignore_ascii_case("TIME_LIMIT") {
-                    "MCP 月度"
-                } else if windows.is_empty() {
-                    "5h 窗口"
-                } else {
-                    "周额度"
-                };
-                windows.push(make_window(lbl, pct, reset, None, None));
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    last_err = msg.to_string();
+                }
+                continue;
             }
         }
+        let (mut plan, windows) = parse_zai_quota_windows(&body);
         if !windows.is_empty() {
-            let plan = body
-                .pointer("/data/planName")
-                .or_else(|| body.pointer("/data/level"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            return LimitProviderStatus {
-                id: "zai".into(),
-                label: "Z.ai / GLM".into(),
-                status: "ok".into(),
-                plan_label: plan,
-                windows,
-                error_message: None,
-                updated_at_ms: now_unix_ms(),
-                has_credential: true,
-                credential_source: source,
-            };
+            if plan.is_none() {
+                if let Ok(sub_resp) = client
+                    .get(format!("{}/api/biz/subscription/list", host))
+                    .header("Authorization", format!("Bearer {}", key))
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                {
+                    if sub_resp.status().is_success() {
+                        if let Ok(sub_json) = sub_resp.json::<Value>().await {
+                            if let Some(rows) = sub_json.get("data").and_then(|v| v.as_array()) {
+                                plan = rows
+                                    .iter()
+                                    .find(|r| {
+                                        r.get("inCurrentPeriod").and_then(|v| v.as_bool()) == Some(true)
+                                    })
+                                    .or_else(|| rows.first())
+                                    .and_then(|r| {
+                                        r.get("product_name")
+                                            .or_else(|| r.get("productName"))
+                                            .or_else(|| r.get("plan_name"))
+                                            .or_else(|| r.get("planName"))
+                                    })
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok((plan, windows));
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_zcode_billing_lane(
+    client: &reqwest::Client,
+    jwt: &str,
+    device_mid: Option<&str>,
+) -> Result<(Option<String>, Vec<LimitWindowItem>), String> {
+    let mut req = client
+        .get("https://zcode.z.ai/api/v1/zcode-plan/billing/balance")
+        .header("Authorization", format!("Bearer {}", jwt))
+        .header("Accept", "application/json");
+    if let Some(mid) = device_mid.filter(|s| !s.trim().is_empty()) {
+        req = req.header("X-Device-Mid", mid);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("ZCode 账单连接失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("ZCode 账单返回 HTTP {}", resp.status().as_u16()));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("ZCode 账单解析失败: {}", e))?;
+    Ok(parse_zcode_billing_windows(&body))
+}
+
+async fn probe_zai(
+    client: &reqwest::Client,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> LimitProviderStatus {
+    let manual = resolve_stored_or_env(
+        "zai",
+        &["ZAI_API_KEY", "Z_AI_API_KEY", "GLM_API_KEY", "ZHIPU_API_KEY"],
+        stored,
+    );
+    let zcode = tokio::task::spawn_blocking(crate::monitor::zcode_discovery::discover_zcode_connection)
+        .await
+        .ok();
+
+    let mut all_windows: Vec<LimitWindowItem> = Vec::new();
+    let mut plan_label: Option<String> = None;
+    let mut last_err: Option<String> = None;
+    let mut source = "none".to_string();
+    let mut attempted = false;
+
+    if let Some((ref key, ref base_opt, ref src)) = manual {
+        attempted = true;
+        source = src.clone();
+        let hosts: Vec<&str> = match base_opt.as_deref().map(str::trim) {
+            Some(h) if h.contains("bigmodel") || h.eq_ignore_ascii_case("cn") => {
+                vec!["https://open.bigmodel.cn"]
+            }
+            Some(h) if h.contains("z.ai") || h.eq_ignore_ascii_case("global") => {
+                vec!["https://api.z.ai"]
+            }
+            _ => vec!["https://open.bigmodel.cn", "https://api.z.ai"],
+        };
+        match fetch_zai_quota_lane(client, &hosts, key).await {
+            Ok((p, ws)) => {
+                if plan_label.is_none() {
+                    plan_label = p;
+                }
+                all_windows.extend(ws);
+            }
+            Err(e) => last_err = Some(e),
         }
     }
 
-    error_status("zai", "Z.ai / GLM", source, last_err)
+    if let Some(disc) = zcode {
+        use crate::monitor::zcode_discovery::ZcodeConnectionKind;
+        match disc.kind {
+            ZcodeConnectionKind::CodingQuota if disc.entitled => {
+                if let Some(ref token) = disc.credential_token {
+                    let same_as_manual = manual
+                        .as_ref()
+                        .map(|(mk, _, _)| mk == token)
+                        .unwrap_or(false);
+                    if !same_as_manual {
+                        attempted = true;
+                        if source == "none" {
+                            source = "local_auto".into();
+                        }
+                        let hosts: Vec<&str> = if disc.family == "bigmodel" {
+                            vec!["https://open.bigmodel.cn", "https://api.z.ai"]
+                        } else {
+                            vec!["https://api.z.ai", "https://open.bigmodel.cn"]
+                        };
+                        match fetch_zai_quota_lane(client, &hosts, token).await {
+                            Ok((p, ws)) => {
+                                if plan_label.is_none() {
+                                    plan_label = p.or_else(|| Some("ZCode Coding Plan".into()));
+                                }
+                                all_windows.extend(ws);
+                            }
+                            Err(e) => {
+                                if last_err.is_none() {
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref jwt) = disc.billing_jwt {
+                    attempted = true;
+                    if source == "none" {
+                        source = "local_auto".into();
+                    }
+                    if let Ok((p, ws)) =
+                        fetch_zcode_billing_lane(client, jwt, disc.device_mid.as_deref()).await
+                    {
+                        if plan_label.is_none() {
+                            plan_label = p;
+                        }
+                        all_windows.extend(ws);
+                    }
+                }
+            }
+            ZcodeConnectionKind::StartBilling if disc.entitled => {
+                if let Some(ref jwt) = disc.credential_token {
+                    attempted = true;
+                    if source == "none" {
+                        source = "local_auto".into();
+                    }
+                    match fetch_zcode_billing_lane(client, jwt, disc.device_mid.as_deref()).await {
+                        Ok((p, ws)) => {
+                            if plan_label.is_none() {
+                                plan_label = p.or_else(|| Some("ZCode Start Plan".into()));
+                            }
+                            all_windows.extend(ws);
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !all_windows.is_empty() {
+        return LimitProviderStatus {
+            id: "zai".into(),
+            label: "Z.ai / GLM".into(),
+            status: "ok".into(),
+            plan_label,
+            windows: all_windows,
+            error_message: None,
+            updated_at_ms: now_unix_ms(),
+            has_credential: true,
+            credential_source: source,
+        };
+    }
+
+    if attempted {
+        let err_text = last_err.unwrap_or_else(|| "Z.ai/GLM 接口无响应".into());
+        // Local auto-discovered ZCode accounts without a paid coding plan return code 500
+        // ("当前用户不存在coding plan"); treat as unconfigured instead of flashing a false error banner.
+        if manual.is_none() && (err_text.contains("不存在") || err_text.contains("no active")) {
+            return unconfigured("zai", "Z.ai / GLM");
+        }
+        return error_status("zai", "Z.ai / GLM", source, err_text);
+    }
+
+    unconfigured("zai", "Z.ai / GLM")
 }
 
 async fn probe_openrouter(

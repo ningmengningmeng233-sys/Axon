@@ -23,10 +23,7 @@ use crate::mcp::{
     tools::{LingoMcpService, McpToolsPolicy},
 };
 pub use crate::mcp::tools::BallProgressPayload;
-use crate::monitor::{
-    LimitProviderStatus, MonitorEngine, MonitorSnapshot, TokenMonitorImportInfo,
-    TokenMonitorImportResult,
-};
+use crate::monitor::{LimitProviderStatus, MonitorEngine, MonitorSnapshot};
 use crate::platform::{default_driver, PlatformDriver};
 use crate::security::{
     approval::{ApprovalGate, ApprovalKind, ApprovalRequest},
@@ -380,7 +377,6 @@ impl AppRuntimeState {
             exe_dir,
             Some(paths.root.clone()),
             Some(paths.monitor_cache_file()),
-            Some(paths.imported_history_file()),
             cfg.monitor.currency,
         ));
         let tunnel_manager = TunnelManager::new();
@@ -2365,19 +2361,20 @@ mod commands {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let enabled_providers = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .monitor
-            .enabled_limit_providers
-            .clone();
+        let (enabled_providers, proxy_mode) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            (
+                cfg.monitor.enabled_limit_providers.clone(),
+                cfg.proxy_mode.clone(),
+            )
+        };
         let prev = state.monitor.get_snapshot().limits;
         let updated = crate::monitor::limits::refresh_all_limits(
             &stored,
             &prev,
             provider_id.as_deref(),
             &enabled_providers,
+            &proxy_mode,
         )
         .await;
         let snap = state.monitor.update_limits(updated.clone());
@@ -2423,111 +2420,24 @@ mod commands {
         };
         state.persist_limit_credentials()?;
 
+        let proxy_mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
         let prev = state.monitor.get_snapshot().limits;
         let updated = crate::monitor::limits::refresh_all_limits(
             &stored_snapshot,
             &prev,
             Some(pid.as_str()),
             &[],
+            &proxy_mode,
         )
         .await;
         let snap = state.monitor.update_limits(updated.clone());
         let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
         Ok(updated)
-    }
-
-    #[tauri::command]
-    pub fn detect_token_monitor_import(
-        state: State<'_, Arc<AppRuntimeState>>,
-    ) -> TokenMonitorImportInfo {
-        let cfg = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        match crate::monitor::tm_import::default_token_monitor_dir() {
-            Some(dir) => crate::monitor::tm_import::detect_import_in_dir(&dir, &cfg),
-            None => TokenMonitorImportInfo {
-                detected: false,
-                source_dir: None,
-                history_days: 0,
-                credentials_count: 0,
-                has_settings: false,
-                already_imported: cfg.monitor.imported_tm_at_unix.is_some(),
-                dismissed: cfg.monitor.dismissed_tm_import,
-            },
-        }
-    }
-
-    #[tauri::command]
-    pub async fn import_token_monitor_data(
-        app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
-        include_settings: Option<bool>,
-        include_credentials: Option<bool>,
-    ) -> Result<TokenMonitorImportResult, AppError> {
-        let dir = crate::monitor::tm_import::default_token_monitor_dir()
-            .ok_or_else(|| AppError::Io("未检测到本机 Token Monitor 数据目录".into()))?;
-        let inc_set = include_settings.unwrap_or(true);
-        let inc_cred = include_credentials.unwrap_or(true);
-
-        let (result, records, creds, cfg_snapshot) = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            let (res, recs, cs) = crate::monitor::tm_import::perform_import_from_dir(
-                &dir, inc_set, inc_cred, &mut cfg,
-            )?;
-            cfg.monitor.imported_tm_at_unix = Some(now_unix_secs());
-            cfg.monitor.dismissed_tm_import = false;
-            (res, recs, cs, cfg.clone())
-        };
-
-        state.persist_config();
-        state.monitor.merge_imported_history(records);
-
-        if !creds.is_empty() {
-            {
-                let mut cur = state
-                    .limit_credentials
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                for (k, v) in creds {
-                    cur.entry(k).or_insert(v);
-                }
-            }
-            state.persist_limit_credentials()?;
-        }
-
-        let lb_stats = state.token_stats.snapshot();
-        let snap = state
-            .monitor
-            .rebuild_from_cached_sources(&cfg_snapshot, &lb_stats);
-        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
-
-        if result.imported_settings {
-            for label in ["main", "dashboard"] {
-                if let Some(win) = app.get_webview_window(label) {
-                    apply_surface_appearance(&win, state.inner());
-                }
-            }
-            let _ = app.emit(
-                EVENT_APPEARANCE_UPDATED,
-                AppearanceUpdatedPayload {
-                    theme: cfg_snapshot.normalized_theme(),
-                    appearance: cfg_snapshot.appearance.clone(),
-                },
-            );
-        }
-
-        Ok(result)
-    }
-
-    #[tauri::command]
-    pub fn dismiss_token_monitor_import(state: State<'_, Arc<AppRuntimeState>>) {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            cfg.monitor.dismissed_tm_import = true;
-        }
-        state.persist_config();
     }
 
     #[tauri::command]
@@ -2934,9 +2844,6 @@ pub fn run() {
             commands::refresh_monitor_usage,
             commands::refresh_limits,
             commands::set_limit_credential,
-            commands::detect_token_monitor_import,
-            commands::import_token_monitor_data,
-            commands::dismiss_token_monitor_import,
             commands::set_window_behavior,
             commands::update_appearance,
             commands::update_monitor_config,
@@ -3260,7 +3167,7 @@ pub fn run() {
                 let app_mon = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
-                    let mut first_run = true;
+                    let mut last_limits_refresh_ms: u64 = 0;
                     loop {
                         let cfg_snap = st_mon
                             .config
@@ -3274,8 +3181,11 @@ pub fn run() {
                             .await;
                         let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap);
 
-                        if first_run {
-                            first_run = false;
+                        let now_ms = crate::monitor::limits::now_unix_ms();
+                        if last_limits_refresh_ms == 0
+                            || now_ms.saturating_sub(last_limits_refresh_ms) >= 300_000
+                        {
+                            last_limits_refresh_ms = now_ms;
                             let stored = st_mon
                                 .limit_credentials
                                 .lock()
@@ -3287,6 +3197,7 @@ pub fn run() {
                                 &prev,
                                 None,
                                 &cfg_snap.monitor.enabled_limit_providers,
+                                &cfg_snap.proxy_mode,
                             )
                             .await;
                             let snap2 = st_mon.monitor.update_limits(lims);

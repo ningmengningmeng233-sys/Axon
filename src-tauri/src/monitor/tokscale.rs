@@ -40,11 +40,10 @@ pub struct ModelThroughputSample {
     pub ms_per_1k_tokens: Option<f64>,
 }
 
-/// Locates `tokscale` executable in strict priority order:
-/// 1. `<exe_dir>/bin/tokscale.exe`
-/// 2. `<data_dir>/bin/tokscale.exe`
-/// 3. Token Monitor unpacked native CLI binary on Windows
-/// 4. `PATH`
+/// Locates `tokscale` executable strictly in portable/standard locations (zero host-specific paths):
+/// 1. `<exe_dir>/bin/tokscale(.exe)` or `<exe_dir>/tokscale(.exe)`
+/// 2. `<data_dir>/bin/tokscale(.exe)`
+/// 3. `PATH`
 pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
         "tokscale.exe"
@@ -53,9 +52,13 @@ pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -
     };
 
     if let Some(dir) = exe_dir {
-        let p = dir.join("bin").join(bin_name);
-        if p.is_file() {
-            return Some(p);
+        let in_bin = dir.join("bin").join(bin_name);
+        if in_bin.is_file() {
+            return Some(in_bin);
+        }
+        let beside = dir.join(bin_name);
+        if beside.is_file() {
+            return Some(beside);
         }
     }
 
@@ -63,16 +66,6 @@ pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -
         let p = dir.join("bin").join(bin_name);
         if p.is_file() {
             return Some(p);
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let tm_unpacked = PathBuf::from(
-            r"F:\AI\Token-Monitor\Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe",
-        );
-        if tm_unpacked.is_file() {
-            return Some(tm_unpacked);
         }
     }
 
@@ -88,10 +81,188 @@ pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -
     None
 }
 
+/// Pinned MIT release assets from Token-Monitor's `scripts/vendor/tokscale.json` (`Javis603/tokscale`).
+pub fn tokscale_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
+    const TAG: &str = "token-monitor-8f99629a";
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    return Some((
+        TAG,
+        "tokscale-win32-x64.exe",
+        "10c53b05057afcf9164e6c3ff0c4fd3f2146fd311488c3b6a58fa1feed4660c8",
+    ));
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    return Some((
+        TAG,
+        "tokscale-win32-arm64.exe",
+        "72ff2537ef16e01883429f703f759550048d310901fdf479743216471ac23af8",
+    ));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return Some((
+        TAG,
+        "tokscale-darwin-arm64",
+        "29ccdbcd1035ce1ad51b777582c33101909dffa89c8f51b7c721911041e99243",
+    ));
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    return Some((
+        TAG,
+        "tokscale-darwin-x64",
+        "3602403e87216cccc2dd5c9a0c5d78902670a38eb4a12d4b576caa6bf0552331",
+    ));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return Some((
+        TAG,
+        "tokscale-linux-x64",
+        "252974e9e0e5fa5f0ef379e2267602a9a0c3d8a65741da1f9793b2a60b69e907",
+    ));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return Some((
+        TAG,
+        "tokscale-linux-arm64",
+        "098d92b4f9580eb70bf05f4e23efa06f266f45c2744639608b6931696334e54b",
+    ));
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Ensures `tokscale` exists on a brand-new machine: returns an existing binary or
+/// downloads & SHA-256 verifies the pinned MIT fork release into `<data_dir>/bin/`.
+pub async fn ensure_tokscale_binary(
+    exe_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(found) = locate_tokscale_binary(exe_dir, data_dir) {
+        return Ok(found);
+    }
+    let Some(data_root) = data_dir else {
+        return Err("缺少数据目录，无法自动下载全机扫描引擎".into());
+    };
+    let Some((tag, asset, expected_sha256)) = tokscale_release_asset() else {
+        return Err("当前平台暂无预编译扫描引擎".into());
+    };
+
+    let bin_dir = data_root.join("bin");
+    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建扫描引擎目录失败: {}", e))?;
+    let bin_name = if cfg!(windows) {
+        "tokscale.exe"
+    } else {
+        "tokscale"
+    };
+    let dest = bin_dir.join(bin_name);
+    if dest.is_file() {
+        return Ok(dest);
+    }
+
+    let url = format!(
+        "https://github.com/Javis603/tokscale/releases/download/{}/{}",
+        tag, asset
+    );
+    let mut clients: Vec<reqwest::Client> = Vec::new();
+    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        if let Ok(px) = reqwest::Proxy::all(p) {
+            if let Ok(c) = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .user_agent("LingoBall-v2/2.0")
+                .proxy(px)
+                .build()
+            {
+                clients.push(c);
+            }
+        }
+    }
+    clients.push(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .user_agent("LingoBall-v2/2.0")
+            .no_proxy()
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {}", e))?,
+    );
+
+    let mut resp_opt = None;
+    let mut last_dl_err = String::new();
+    for client in &clients {
+        match client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) => {
+                last_dl_err = format!("HTTP {}", r.status().as_u16());
+            }
+            Err(e) => {
+                last_dl_err = e.to_string();
+            }
+        }
+    }
+    let resp = resp_opt.ok_or_else(|| {
+        format!("自动下载扫描引擎失败（请检查网络/代理）: {}", last_dl_err)
+    })?;
+
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let tmp_path = bin_dir.join(format!("{}.part", bin_name));
+    let mut file =
+        std::fs::File::create(&tmp_path).map_err(|e| format!("写入临时扫描引擎失败: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("下载扫描引擎中断: {}", e)
+        })?;
+        hasher.update(&chunk);
+        file.write_all(&chunk).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("写入扫描引擎失败: {}", e)
+        })?;
+    }
+    file.flush().ok();
+    drop(file);
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "扫描引擎 SHA-256 校验不匹配（期望 {}，实际 {}）",
+            &expected_sha256[..12],
+            &actual_sha256[..12]
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&tmp_path, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("安装扫描引擎失败: {}", e)
+    })?;
+    Ok(dest)
+}
+
 pub async fn run_hidden_command_stdout(
     program: &Path,
     args: &[&str],
     timeout: Duration,
+) -> Result<String, String> {
+    run_hidden_command_stdout_with_proxy(program, args, timeout, None).await
+}
+
+pub async fn run_hidden_command_stdout_with_proxy(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    proxy_url: Option<&str>,
 ) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -106,6 +277,16 @@ pub async fn run_hidden_command_stdout(
             if v.trim().is_empty() {
                 cmd.env_remove(key);
             }
+        }
+    }
+
+    // Forward resolved Windows/system proxy so tokscale can fetch LiteLLM pricing on a fresh PC.
+    if let Some(px) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        if std::env::var("HTTPS_PROXY").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            cmd.env("HTTPS_PROXY", px);
+        }
+        if std::env::var("HTTP_PROXY").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            cmd.env("HTTP_PROXY", px);
         }
     }
 
@@ -134,6 +315,42 @@ pub async fn run_hidden_command_stdout(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs Token-Monitor's pre-scan self-sync hooks (`tokscale antigravity sync`, `tokscale cursor sync`)
+/// whenever local client stores exist, so fresh usage is captured without relying on any external app.
+pub async fn run_pre_scan_self_syncs(bin: &Path, proxy_url: Option<&str>) {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+
+    let has_antigravity = ["antigravity", "antigravity-ide", "antigravity-backup"]
+        .iter()
+        .any(|name| home.join(".gemini").join(name).is_dir());
+    if has_antigravity {
+        let _ = run_hidden_command_stdout_with_proxy(
+            bin,
+            &["antigravity", "sync", "--no-spinner"],
+            Duration::from_secs(18),
+            proxy_url,
+        )
+        .await;
+    }
+
+    let has_cursor_cred = home
+        .join(".config")
+        .join("tokscale")
+        .join("cursor-credentials.json")
+        .is_file();
+    if has_cursor_cred {
+        let _ = run_hidden_command_stdout_with_proxy(
+            bin,
+            &["cursor", "sync", "--no-spinner"],
+            Duration::from_secs(15),
+            proxy_url,
+        )
+        .await;
+    }
 }
 
 pub async fn query_tokscale_version(bin: &Path) -> Option<String> {
