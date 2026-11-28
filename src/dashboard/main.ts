@@ -10,7 +10,7 @@ import {
   formatActivityTime,
   formatCompactTokens,
   formatExactTokens,
-  formatMoneyFromUsd,
+  formatReadableMoneyFromUsd,
   formatRelativeTime,
   formatResetCountdown,
   getUsagePeriodLabel,
@@ -37,10 +37,13 @@ import type {
   LimitProviderStatus,
   ModelUsageItem,
   MonitorSnapshot,
+  ProjectUsageItem,
   UsagePeriodKey,
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 import {
+  areaTrendChart,
+  areaTrendChartSvg,
   barsChartSvg,
   candleChart,
   candleChartSvg,
@@ -57,6 +60,8 @@ import {
   statCardColumnWidths,
 } from './charts.ts';
 import type {
+  AreaPoint,
+  AreaTrendChartModel,
   CandleChartModel,
   ChartMetric,
   DailyBarsChartModel,
@@ -66,8 +71,9 @@ import type {
 } from './charts.ts';
 
 type TrendRange = '7' | '30' | '90' | '365' | 'all';
-type TrendMode = 'bars' | 'kline';
+type TrendMode = 'bars' | 'kline' | 'area';
 type ClientSortKey = 'tokens' | 'cost' | 'speed' | 'calls';
+type ProjectSortKey = 'tokens' | 'cost' | 'sessions';
 
 interface DashboardState {
   tab: DashboardTab;
@@ -79,14 +85,19 @@ interface DashboardState {
   clientsPeriod: UsagePeriodKey;
   clientsQuery: string;
   clientsSort: ClientSortKey;
+  projectsPeriod: UsagePeriodKey;
+  projectsQuery: string;
+  projectsSort: ProjectSortKey;
+  expandedProjects: Set<string>;
   selectedSessionId: string | null;
   snapshot: MonitorSnapshot;
   sessions: ActivitySessionGroup[];
   workspaceMap: Map<string, { name: string; path: string }>;
   refreshing: boolean;
   exportMenuOpen: boolean;
-  chartModel: DailyBarsChartModel | CandleChartModel | null;
-  chartKind: 'bars' | 'candle';
+  chartModel: DailyBarsChartModel | CandleChartModel | AreaTrendChartModel | null;
+  chartKind: 'bars' | 'candle' | 'area';
+  trendEntries: DailyChartEntry[];
   dayMap: Map<string, { tokens: number; cost: number }>;
 }
 
@@ -123,6 +134,10 @@ const state: DashboardState = {
   clientsPeriod: 'last30d',
   clientsQuery: '',
   clientsSort: 'tokens',
+  projectsPeriod: 'last30d',
+  projectsQuery: '',
+  projectsSort: 'tokens',
+  expandedProjects: new Set<string>(),
   selectedSessionId: null,
   snapshot: createEmptyMonitorSnapshot('CNY'),
   sessions: [],
@@ -131,6 +146,7 @@ const state: DashboardState = {
   exportMenuOpen: false,
   chartModel: null,
   chartKind: 'bars',
+  trendEntries: [],
   dayMap: new Map(),
 };
 
@@ -139,7 +155,13 @@ function byId(id: string): HTMLElement | null {
 }
 
 function isDashboardTab(value: string | undefined): value is DashboardTab {
-  return value === 'overview' || value === 'trends' || value === 'clients' || value === 'sessions';
+  return (
+    value === 'overview'
+    || value === 'trends'
+    || value === 'clients'
+    || value === 'projects'
+    || value === 'sessions'
+  );
 }
 
 function isTrendRange(value: string | undefined): value is TrendRange {
@@ -161,6 +183,10 @@ function isClientSort(value: string | undefined): value is ClientSortKey {
   return value === 'tokens' || value === 'cost' || value === 'speed' || value === 'calls';
 }
 
+function isProjectSort(value: string | undefined): value is ProjectSortKey {
+  return value === 'tokens' || value === 'cost' || value === 'sessions';
+}
+
 function isExportFormat(value: string | undefined): value is ExportFormat {
   return value === 'csv' || value === 'json' || value === 'html';
 }
@@ -177,12 +203,12 @@ function showToast(message: string): void {
   }, 2800);
 }
 
-function formatCost(usd: number, compact = false): string {
-  return formatMoneyFromUsd(usd, state.snapshot.currency, state.snapshot.usd_to_cny, { compact });
+function formatCost(usd: number): string {
+  return formatReadableMoneyFromUsd(usd, state.snapshot.currency, state.snapshot.usd_to_cny);
 }
 
 function formatMetricVal(value: number, metric: ChartMetric): string {
-  if (metric === 'cost') return formatCost(value, false);
+  if (metric === 'cost') return formatCost(value);
   return formatCompactTokens(value);
 }
 
@@ -333,8 +359,8 @@ function renderOverview(): void {
     },
     {
       label: `总费用 (${state.snapshot.currency})`,
-      value: formatCost(all.cost_usd, true),
-      tip: `精确费用：${formatCost(all.cost_usd, false)}`,
+      value: formatCost(all.cost_usd),
+      tip: `精确费用：${formatCost(all.cost_usd)}`,
     },
     {
       label: '活跃天数',
@@ -643,11 +669,12 @@ function renderTrends(): void {
 
   const stackGroup = document.querySelector('[data-control="stack"]');
   if (stackGroup instanceof HTMLElement) {
-    stackGroup.hidden = state.trendMode === 'kline';
+    stackGroup.hidden = state.trendMode !== 'bars';
   }
 
   const allDaily = buildDailyEntries();
   const daily = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range));
+  state.trendEntries = daily;
 
   const cmpStrip = byId('dashTrendsCompare');
   if (cmpStrip) {
@@ -732,6 +759,42 @@ function renderTrends(): void {
       axisLabel: (c, i) => (i % every === 0 ? shortDate(c.key) : ''),
     });
     bindChartCrosshair(chartEl);
+    return;
+  }
+
+  if (state.trendMode === 'area') {
+    const model = areaTrendChart(daily, {
+      width: w,
+      height: h,
+      metric: state.trendMetric,
+      ...pad,
+    });
+    state.chartModel = model;
+    state.chartKind = 'area';
+    const every = Math.max(1, Math.ceil(model.points.length / 9));
+    chartEl.innerHTML = areaTrendChartSvg(model, {
+      yTicks: 4,
+      formatTick: (v) => formatMetricVal(v, state.trendMetric),
+      formatValue: (v) => formatMetricVal(v, state.trendMetric),
+      axisLabel: (point, i) => (i % every === 0 ? shortDate(point.label) : ''),
+    });
+    bindChartCrosshair(chartEl);
+
+    const total = daily.reduce(
+      (sum, entry) => sum + (state.trendMetric === 'cost' ? entry.cost : entry.tokens),
+      0,
+    );
+    const latestMa = model.maPoints.length ? model.maPoints[model.maPoints.length - 1].value : 0;
+    const legendRow = (label: string, color: string, value: string, hint: string): string =>
+      `<div class="dash-legend-row" title="${escapeXml(label)}">`
+      + `<span class="dash-legend-name"><span class="dash-legend-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(label)}</span></span>`
+      + `<span class="dash-legend-val">${escapeXml(value)}</span>`
+      + `<span class="dash-legend-pct">${escapeXml(hint)}</span>`
+      + `</div>`;
+    legendEl.innerHTML =
+      legendRow('每日走势', '#7EE8C2', formatMetricVal(total, state.trendMetric), '累计')
+      + legendRow('7 日均线', '#63B3F6', formatMetricVal(latestMa, state.trendMetric), '最新');
+    applyBarScales(legendEl);
     return;
   }
 
@@ -824,6 +887,10 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
     if (state.chartKind === 'candle' && 'candles' in state.chartModel) {
       const candle = state.chartModel.candles[idx];
       if (candle) showCandleTooltip(candle, ev);
+      else hideTooltip();
+    } else if ('maPoints' in state.chartModel) {
+      const point = state.chartModel.points[idx];
+      if (point) showAreaTooltip(point, idx, ev);
       else hideTooltip();
     } else if ('bars' in state.chartModel) {
       const bar = state.chartModel.bars[idx];
@@ -941,6 +1008,193 @@ function renderClients(): void {
 
   tbody.innerHTML = rowsHtml.join('');
   applyBarScales(tbody);
+}
+
+function projectCacheHitRate(project: ProjectUsageItem): number {
+  const prompt = project.input_tokens + project.cache_read_tokens;
+  return prompt > 0 ? (project.cache_read_tokens / prompt) * 100 : 0;
+}
+
+function projectGradientSegments(project: ProjectUsageItem): Array<{ color: string; pct: number }> {
+  const source = project.clients.filter((c) => c.total_tokens > 0);
+  const total = source.reduce((sum, c) => sum + c.total_tokens, 0);
+  if (total <= 0 || !source.length) {
+    const fallbackId = project.clients[0]?.id ?? project.key;
+    return [{ color: displayColor(getVendorColor(fallbackId)), pct: 100 }];
+  }
+  return source.map((c) => ({
+    color: displayColor(getVendorColor(c.id)),
+    pct: (c.total_tokens / total) * 100,
+  }));
+}
+
+function renderProjectDetail(project: ProjectUsageItem): string {
+  const total = Math.max(1, project.total_tokens);
+  const clientRows = [...project.clients]
+    .sort((a, b) => b.total_tokens - a.total_tokens)
+    .map((c) => {
+      const color = displayColor(getVendorColor(c.id));
+      const share = ((c.total_tokens / total) * 100).toFixed(1);
+      return (
+        `<div class="dash-proj-detail-row" title="${escapeXml(`${c.label} · ${formatExactTokens(c.total_tokens)} tokens · ${formatCost(c.cost_usd)}`)}">`
+        + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(getVendorLabel(c.id, c.label))}</span></span>`
+        + `<span class="dash-proj-detail-share">${share}%</span>`
+        + `<span class="dash-proj-detail-val">${escapeXml(formatCompactTokens(c.total_tokens))}</span>`
+        + `<span class="dash-proj-detail-cost">${escapeXml(formatCost(c.cost_usd))}</span>`
+        + `</div>`
+      );
+    })
+    .join('');
+
+  const models = [...project.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 10);
+  const maxModel = models.length ? models[0].total_tokens : 1;
+  const modelRows = models
+    .map((m) => {
+      const color = displayColor(modelColor(m.model));
+      const ratio = maxModel > 0 ? (m.total_tokens / maxModel).toFixed(4) : '0';
+      return (
+        `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} tokens · ${formatCost(m.cost_usd)}`)}">`
+        + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(m.model)}</span></span>`
+        + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
+        + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(m.total_tokens))}</span>`
+        + `<span class="dash-bd-pct">${escapeXml(formatCost(m.cost_usd))}</span>`
+        + `</div>`
+      );
+    })
+    .join('');
+
+  return (
+    `<div class="dash-proj-detail">`
+    + `<div class="dash-proj-detail-col">`
+    + `<div class="dash-breakdown-title">AI 软件明细</div>`
+    + (clientRows || '<div class="dash-sub-meta">暂无软件归属</div>')
+    + `</div>`
+    + `<div class="dash-proj-detail-col">`
+    + `<div class="dash-breakdown-title">Top 10 模型</div>`
+    + (modelRows || '<div class="dash-sub-meta">暂无模型明细</div>')
+    + `</div>`
+    + `</div>`
+  );
+}
+
+function renderProjects(): void {
+  const listEl = byId('projectsList');
+  const summaryEl = byId('projectsSummaryBar');
+  if (!listEl) return;
+
+  const periodStats = state.snapshot.periods[state.projectsPeriod];
+  const allProjects = periodStats.projects ?? [];
+
+  const filtered = filterListItems(allProjects, state.projectsQuery, (p) => {
+    const clientText = p.clients.map((c) => `${c.id} ${c.label}`).join(' ');
+    const modelText = p.models.map((m) => `${m.model} ${m.provider}`).join(' ');
+    return `${p.key} ${p.label} ${p.path ?? ''} ${clientText} ${modelText}`;
+  });
+
+  const sorted = [...filtered].sort((a, b) => {
+    if (state.projectsSort === 'cost') return b.cost_usd - a.cost_usd;
+    if (state.projectsSort === 'sessions') return b.session_count - a.session_count;
+    return b.total_tokens - a.total_tokens;
+  });
+
+  const totalTokens = allProjects.reduce((sum, p) => sum + p.total_tokens, 0);
+  const totalCost = allProjects.reduce((sum, p) => sum + p.cost_usd, 0);
+  const totalSessions = allProjects.reduce((sum, p) => sum + p.session_count, 0);
+  const distinctClients = new Set<string>();
+  for (const p of allProjects) {
+    for (const c of p.clients) distinctClients.add(c.id);
+  }
+  const topProject = allProjects.length
+    ? [...allProjects].sort((a, b) => b.total_tokens - a.total_tokens)[0]
+    : null;
+
+  if (summaryEl) {
+    const tiles = [
+      {
+        label: '项目总数',
+        value: `${allProjects.length} 个`,
+        sub: `${getUsagePeriodLabel(state.projectsPeriod)}有用量记录`,
+      },
+      {
+        label: '项目总 Tokens',
+        value: formatCompactTokens(totalTokens),
+        sub: `${formatCost(totalCost)} 累计`,
+      },
+      {
+        label: '总会话数',
+        value: formatExactTokens(totalSessions),
+        sub: `覆盖 ${distinctClients.size} 个 AI 工具`,
+      },
+      {
+        label: '最重项目',
+        value: topProject ? topProject.label : '—',
+        sub: topProject ? `${formatCompactTokens(topProject.total_tokens)} · ${((topProject.total_tokens / Math.max(1, totalTokens)) * 100).toFixed(1)}%` : '暂无项目记录',
+      },
+    ];
+    summaryEl.innerHTML = tiles
+      .map(
+        (t) =>
+          `<div class="dash-cmp-tile">`
+          + `<span class="dash-cmp-k">${escapeXml(t.label)}</span>`
+          + `<span class="dash-cmp-v">${escapeXml(t.value)}</span>`
+          + `<span class="dash-cmp-sub">${escapeXml(t.sub)}</span>`
+          + `</div>`,
+      )
+      .join('');
+  }
+
+  if (!allProjects.length) {
+    listEl.innerHTML =
+      `<div class="dash-project-empty">`
+      + `<div class="dash-project-empty-title">${escapeXml(getUsagePeriodLabel(state.projectsPeriod))}暂无项目用量记录</div>`
+      + `<p class="dash-project-empty-desc">扫描本机 AI 客户端后，将按工作目录聚合每个项目的 Token、费用与所使用软件 / 模型明细。</p>`
+      + `<div class="dash-empty-actions"><button class="dash-btn-primary" type="button" data-projects-scan>立即扫描</button></div>`
+      + `</div>`;
+    return;
+  }
+
+  if (!sorted.length) {
+    listEl.innerHTML =
+      `<div class="dash-project-empty">`
+      + `<div class="dash-project-empty-title">未找到匹配的项目</div>`
+      + `<p class="dash-project-empty-desc">尝试调整搜索关键词或切换统计周期。</p>`
+      + `</div>`;
+    return;
+  }
+
+  listEl.innerHTML = sorted
+    .map((p) => {
+      const pathText = p.path ?? p.key;
+      const expanded = state.expandedProjects.has(p.key);
+      const segments = projectGradientSegments(p)
+        .map(
+          (seg) =>
+            `<span class="dash-proj-bar-seg" style="width:${seg.pct.toFixed(4)}%;background:${escapeXml(seg.color)}"></span>`,
+        )
+        .join('');
+      const cachePct = projectCacheHitRate(p).toFixed(1);
+      return (
+        `<article class="dash-proj-card${expanded ? ' is-open' : ''}" data-project-key="${escapeXml(p.key)}">`
+        + `<button class="dash-proj-head" type="button" data-project-toggle aria-expanded="${expanded}">`
+        + `<div class="dash-proj-top">`
+        + `<span class="dash-proj-name">${escapeXml(p.label)}</span>`
+        + `<span class="dash-proj-badges"><span>${escapeXml(formatExactTokens(p.session_count))} 会话</span><span>${escapeXml(formatExactTokens(p.message_count))} 调用</span></span>`
+        + `</div>`
+        + `<div class="dash-proj-path" title="${escapeXml(pathText)}">${escapeXml(pathText)}</div>`
+        + `<div class="dash-proj-bar">${segments}</div>`
+        + `<div class="dash-proj-metrics">`
+        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">缓存命中</span><strong>${cachePct}%</strong></span>`
+        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总费用</span><strong>${escapeXml(formatCost(p.cost_usd))}</strong></span>`
+        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总 Tokens</span><strong title="${escapeXml(formatExactTokens(p.total_tokens))}">${escapeXml(formatCompactTokens(p.total_tokens))}</strong></span>`
+        + `<span class="dash-proj-caret">${expanded ? '▴' : '▾'}</span>`
+        + `</div>`
+        + `</button>`
+        + (expanded ? renderProjectDetail(p) : '')
+        + `</article>`
+      );
+    })
+    .join('');
+  applyBarScales(listEl);
 }
 
 function extractBasename(path: string | null | undefined): string {
@@ -1150,6 +1404,41 @@ function showCandleTooltip(c: CandleChartModel['candles'][number], ev: MouseEven
   positionTooltip(ev);
 }
 
+function showAreaTooltip(point: AreaPoint, index: number, ev: MouseEvent): void {
+  const tt = byId('dashTooltip');
+  if (!tt) return;
+  const model = state.chartModel;
+  const maPoint = model && 'maPoints' in model ? model.maPoints[index] : undefined;
+  const entry = state.trendEntries[index];
+  const tokens = entry?.tokens ?? (state.trendMetric === 'tokens' ? point.value : 0);
+  const cost = entry?.cost ?? (state.trendMetric === 'cost' ? point.value : 0);
+
+  let topClientLabel = '—';
+  if (entry?.perClient && Object.keys(entry.perClient).length > 0) {
+    const ranked = Object.entries(entry.perClient).sort(
+      (a, b) => (b[1][state.trendMetric] || 0) - (a[1][state.trendMetric] || 0),
+    );
+    const [clientId] = ranked[0];
+    topClientLabel = getVendorLabel(clientId, clientId);
+  }
+
+  const maText = maPoint ? formatMetricVal(maPoint.value, state.trendMetric) : '—';
+  const diffPct = maPoint && maPoint.value > 0 ? ((point.value - maPoint.value) / maPoint.value) * 100 : 0;
+  const diffText = `${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(1)}%`;
+  const diffClass = diffPct >= 0 ? 'is-up' : 'is-down';
+  const maRow = maPoint
+    ? `<div class="tt-row"><span class="tt-name">7 日均值</span><span class="tt-val">${escapeXml(maText)}</span><span class="tt-badge ${diffClass}">${escapeXml(diffText)}</span></div>`
+    : '';
+
+  tt.innerHTML =
+    `<div class="tt-head">${escapeXml(longDate(point.label))}</div>`
+    + `<div class="tt-row"><span class="tt-name">Tokens</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
+    + `<div class="tt-row"><span class="tt-name">费用</span><span class="tt-val">${escapeXml(formatCost(cost))}</span></div>`
+    + maRow
+    + `<div class="tt-row"><span class="tt-name">主力工具</span><span class="tt-val">${escapeXml(topClientLabel)}</span></div>`;
+  positionTooltip(ev);
+}
+
 function renderAll(): void {
   hideTooltip();
   updateHeaderStatus();
@@ -1163,6 +1452,7 @@ function renderAll(): void {
   byId('overviewPane')?.classList.toggle('hidden', state.tab !== 'overview');
   byId('trendsPane')?.classList.toggle('hidden', state.tab !== 'trends');
   byId('clientsPane')?.classList.toggle('hidden', state.tab !== 'clients');
+  byId('projectsPane')?.classList.toggle('hidden', state.tab !== 'projects');
   byId('sessionsPane')?.classList.toggle('hidden', state.tab !== 'sessions');
 
   const emptyEl = byId('dashEmpty');
@@ -1174,6 +1464,7 @@ function renderAll(): void {
   if (state.tab === 'overview') renderOverview();
   else if (state.tab === 'trends') renderTrends();
   else if (state.tab === 'clients') renderClients();
+  else if (state.tab === 'projects') renderProjects();
   else renderSessions();
 }
 
@@ -1236,6 +1527,7 @@ function resolveExportPeriod(): UsagePeriodKey {
     if (state.range === '30') return 'last30d';
     return 'all';
   }
+  if (state.tab === 'projects') return state.projectsPeriod;
   return state.clientsPeriod;
 }
 
@@ -1354,7 +1646,8 @@ function bindEvents(): void {
   document.querySelector('[data-control="mode"]')?.addEventListener('click', (ev) => {
     const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
     if (!(btn instanceof HTMLElement)) return;
-    const mode: TrendMode = btn.dataset.mode === 'kline' ? 'kline' : 'bars';
+    const rawMode = btn.dataset.mode;
+    const mode: TrendMode = rawMode === 'kline' ? 'kline' : rawMode === 'area' ? 'area' : 'bars';
     if (state.trendMode === mode) return;
     state.trendMode = mode;
     for (const item of document.querySelectorAll('[data-control="mode"] .seg-btn')) {
@@ -1428,6 +1721,55 @@ function bindEvents(): void {
     renderClients();
   });
 
+  // Projects controls
+  byId('projectsSearchInput')?.addEventListener('input', (ev) => {
+    if (ev.target instanceof HTMLInputElement) {
+      state.projectsQuery = ev.target.value;
+      renderProjects();
+    }
+  });
+
+  document.querySelector('[data-control="projectsPeriod"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const period = btn.dataset.period;
+    if (!isUsagePeriod(period) || state.projectsPeriod === period) return;
+    state.projectsPeriod = period;
+    for (const item of document.querySelectorAll('[data-control="projectsPeriod"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.period === period);
+    }
+    renderProjects();
+  });
+
+  document.querySelector('[data-control="projectsSort"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const sort = btn.dataset.sort;
+    if (!isProjectSort(sort) || state.projectsSort === sort) return;
+    state.projectsSort = sort;
+    for (const item of document.querySelectorAll('[data-control="projectsSort"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.sort === sort);
+    }
+    renderProjects();
+  });
+
+  byId('projectsList')?.addEventListener('click', (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+    if (target.closest('[data-projects-scan]')) {
+      void triggerRefresh(true);
+      return;
+    }
+    const toggle = target.closest('[data-project-toggle]');
+    const card = target.closest('[data-project-key]');
+    if (!toggle || !card) return;
+    const key = card.getAttribute('data-project-key');
+    if (!key) return;
+    if (state.expandedProjects.has(key)) state.expandedProjects.delete(key);
+    else state.expandedProjects.add(key);
+    renderProjects();
+  });
+
   // Sessions controls
   byId('refreshSessionsBtn')?.addEventListener('click', () => {
     void loadSessions();
@@ -1469,7 +1811,7 @@ async function boot(): Promise<void> {
     state.snapshot = snapshot;
     state.sessions = sessions;
   } catch (err) {
-    showToast(`初始化大盘失败：${formatIpcError(err)}`);
+    showToast(`初始化仪表板失败：${formatIpcError(err)}`);
   }
 
   renderAll();

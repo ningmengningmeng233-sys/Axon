@@ -8,18 +8,34 @@
 </head>
 <body>
   <main id="app-shell" class="shell">
-    <!-- 1. 标题栏：灵桥标识 + 三态窗口按钮 ⇧ + 宽屏大盘入口 + 设置 + 最小化/关闭 -->
+    <!-- 1. 标题栏：灵桥标识 + 桥接状态胶囊 + 三态窗口按钮 ⇧ + 仪表板入口 + 设置 + 最小化/关闭 -->
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
-        <span class="brand-glyph" aria-hidden="true">Σ</span>
+        <svg class="brand-mark-svg" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+          <defs>
+            <radialGradient id="lb-brand-orb-sphere" cx="38%" cy="30%" r="74%">
+              <stop offset="0" stop-color="#2b3546"/>
+              <stop offset="0.55" stop-color="#121822"/>
+              <stop offset="1" stop-color="#06090e"/>
+            </radialGradient>
+            <linearGradient id="lb-brand-orb-arch" x1="3" y1="14" x2="15" y2="4" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stop-color="#7EE8C2"/>
+              <stop offset="1" stop-color="#63B3F6"/>
+            </linearGradient>
+          </defs>
+          <rect x="0.5" y="0.5" width="17" height="17" rx="5" fill="#0C1018" stroke="rgba(255,255,255,0.16)" stroke-width="0.8"/>
+          <circle cx="9" cy="9.4" r="5.1" fill="url(#lb-brand-orb-sphere)" stroke="rgba(255,255,255,0.12)" stroke-width="0.6"/>
+          <path d="M3.4 12.4 Q9 4.2 14.6 12.4" fill="none" stroke="url(#lb-brand-orb-arch)" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="7.1" cy="7.5" r="0.9" fill="rgba(255,255,255,0.55)"/>
+        </svg>
         <span class="brand-mark">灵桥</span>
-        <span id="live-dot" class="live-dot" title="通道状态"></span>
         <span id="title-rate" class="title-rate" hidden></span>
         <span id="mini-status-chip" class="mini-status-chip" hidden>未启动</span>
       </div>
+      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="false" title="点击展开或收起远程桥接与工作区控制栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">未启动</span><span class="bridge-chip-caret">▾</span></button>
       <div class="title-controls">
         <button id="btn-window-behavior" class="icon-btn" type="button" title="切换窗口形态（悬浮置顶 / 普通 / 贴桌面）" aria-label="切换窗口形态">▫</button>
-        <button id="btn-open-dashboard" class="icon-btn" type="button" title="打开宽屏统计大盘" aria-label="打开宽屏统计大盘">
+        <button id="btn-open-dashboard" class="icon-btn" type="button" title="打开使用仪表板" aria-label="打开使用仪表板">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
         </button>
         <button id="btn-settings-drawer" class="icon-btn" type="button" title="打开设置" aria-label="打开设置">
@@ -31,7 +47,7 @@
     </header>
 
     <!-- 2. 常驻精简「桥接条」 -->
-    <section id="bridge-bar" class="bridge-bar" aria-label="远程桥接控制条">
+    <section id="bridge-bar" class="bridge-bar" aria-label="远程桥接控制条" hidden>
       <div class="bridge-top-row">
         <div class="status-split">
           <button id="status-latency-pill" class="ctrl-status" type="button" aria-expanded="false" title="点击切换传输通道">未启动 ▾</button>
@@ -161,10 +177,10 @@
           </div>
           <div class="module-head-actions">
             <button id="btn-heatmap-compare" class="mini-link" type="button">对比 ›</button>
-            <button id="btn-heatmap-dashboard" class="mini-link" type="button">大盘 ↗</button>
+            <button id="btn-heatmap-dashboard" class="mini-link" type="button">仪表板 ↗</button>
           </div>
         </div>
-        <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开宽屏大盘查看全年 370 天聚光灯热力图"></div>
+        <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开仪表板查看全年 370 天聚光灯热力图"></div>
         <div class="home-trend-block">
           <div class="home-trend-head">
             <span class="micro-label">TREND · 近 45 天走势</span>
@@ -185,28 +201,46 @@
           <div class="module-head-actions">
             <button id="btn-undo-5m" class="micro-btn" type="button">撤回 5m</button>
             <button id="btn-undo-15m" class="micro-btn" type="button">15m</button>
-            <button id="btn-sessions-dashboard" class="mini-link" type="button">大盘 ›</button>
+            <button id="btn-sessions-dashboard" class="mini-link" type="button">仪表板 ›</button>
           </div>
         </div>
         <div id="sessions-list" class="sessions-list"></div>
       </section>
     </div>
 
-    <!-- 4b. 主面板内嵌深度子视图（近期趋势对比 / 工具与模型钻取 / 完整桥接会话） -->
+    <!-- 4b. 主面板内嵌深度子视图（近期趋势对比 / 工具 / 项目 / 模型 / 完整桥接会话） -->
     <div id="panel-trends-view" class="view-stage subview-stage" hidden aria-label="近期消耗与周期对比"></div>
-    <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具与模型细拆"></div>
+    <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具细拆"></div>
+    <div id="panel-projects-view" class="view-stage subview-stage" hidden aria-label="项目用量细拆"></div>
+    <div id="panel-models-view" class="view-stage subview-stage" hidden aria-label="模型排行细拆"></div>
     <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="桥接会话记录"></div>
 
-    <!-- 4c. 底部常驻主视图导航栏（借鉴 Token-Monitor Footer，零寻找成本直达趋势对比与宽屏大盘） -->
+    <!-- 4c. 底部常驻栏：6 模式切换器 + 高频快捷入口 + 仪表板与设置 -->
     <footer id="panel-footer" class="panel-footer" aria-label="主视图切换">
-      <nav class="footer-nav" role="tablist" aria-label="视图切换">
-        <button class="footer-tab active" type="button" role="tab" aria-selected="true" data-panel-view="home">首页</button>
-        <button class="footer-tab" type="button" role="tab" aria-selected="false" data-panel-view="trends">对比</button>
-        <button class="footer-tab" type="button" role="tab" aria-selected="false" data-panel-view="tools">工具</button>
-        <button class="footer-tab" type="button" role="tab" aria-selected="false" data-panel-view="sessions">会话</button>
-      </nav>
+      <div class="view-switcher-wrap">
+        <div class="view-switcher-pill">
+          <button id="btn-view-cycle" class="view-cycle-btn" type="button" title="循环切换下一个视图">
+            <span id="view-cycle-icon" class="view-cycle-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg></span>
+            <span id="view-cycle-label">主页</span>
+          </button>
+          <button id="btn-view-menu" class="view-menu-btn" type="button" aria-expanded="false" aria-label="展开视图菜单">▾</button>
+        </div>
+        <div id="view-switcher-menu" class="view-switcher-menu" role="menu" hidden>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="home"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg><span>主页</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="tools"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg><span>软件</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="projects"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>项目</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>桥接</span></button>
+        </div>
+      </div>
+      <div class="footer-quick-pills">
+        <button class="quick-pill" type="button" data-panel-view="tools">软件</button>
+        <button class="quick-pill" type="button" data-panel-view="projects">项目</button>
+        <button class="quick-pill" type="button" data-panel-view="trends">趋势</button>
+      </div>
       <div class="footer-actions">
-        <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开宽屏统计大盘（全年热力图 / K 线 / 账单导出）">大盘 ↗</button>
+        <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开仪表板（全年热力图 / K 线 / 账单导出）">仪表板 ↗</button>
         <button id="btn-footer-settings" class="icon-btn footer-gear-btn" type="button" title="打开设置" aria-label="打开设置">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  areaTrendChart,
+  areaTrendChartSvg,
   barsChartSvg,
   candleChart,
   candleChartSvg,
@@ -11,6 +13,7 @@ import {
   displayColor,
   heatmapSvg,
   modelColor,
+  movingAverageSeries,
   rollingYearHeatmap,
   statCardColumnWidths,
 } from './charts.ts';
@@ -121,6 +124,60 @@ test('candleChart & candleChartSvg aggregate OHLC buckets and render wicks and b
   assert.match(svg, /class="candle-wick candle-wick-high candle-up"/);
   assert.match(svg, /class="candle-body candle-up"/);
   assert.match(svg, /class="chart-crosshair"/);
+});
+
+test('areaTrendChart computes MA7 trailing average and areaTrendChartSvg renders curve, gradient and peak', () => {
+  const model = areaTrendChart(SAMPLE_SERIES, {
+    width: 900,
+    height: 320,
+    metric: 'tokens',
+    maWindow: 7,
+  });
+
+  assert.equal(model.points.length, 4);
+  assert.equal(model.maPoints.length, 4);
+  assert.deepEqual(
+    movingAverageSeries([12000, 24000, 6000, 32000], 7),
+    [12000, 18000, 14000, 18500],
+  );
+  assert.deepEqual(
+    model.maPoints.map((p) => p.value),
+    [12000, 18000, 14000, 18500],
+  );
+  assert.equal(model.peakIndex, 3);
+  assert.equal(model.peak?.value, 32000);
+  assert.match(model.linePath, /^M/);
+  assert.match(model.linePath, /C/);
+  assert.match(model.maPath, /^M/);
+  assert.match(model.areaPath, /Z$/);
+
+  const svg = areaTrendChartSvg(model, {
+    yTicks: 4,
+    formatTick: (v) => String(Math.round(v)),
+  });
+  assert.match(svg, /class="dash-chart dash-area-chart"/);
+  assert.match(svg, /class="area-fill"/);
+  assert.match(svg, /class="area-line"/);
+  assert.match(svg, /class="area-ma-line"/);
+  assert.match(svg, /class="area-peak"/);
+  assert.match(svg, /每日走势/);
+  assert.match(svg, /7 日均线/);
+  assert.match(svg, /class="chart-crosshair"/);
+});
+
+test('areaTrendChart handles single-day and empty data without NaN', () => {
+  const single = areaTrendChart([{ date: '2026-11-23', tokens: 5000, cost: 0.2 }], { metric: 'tokens' });
+  assert.equal(single.points.length, 1);
+  assert.equal(single.maPoints.length, 1);
+  assert.equal(single.peak?.value, 5000);
+  assert.ok(!Number.isNaN(single.points[0].x));
+  assert.match(areaTrendChartSvg(single), /class="area-line"/);
+
+  const empty = areaTrendChart([]);
+  assert.equal(empty.points.length, 0);
+  assert.equal(empty.linePath, '');
+  assert.equal(empty.areaPath, '');
+  assert.match(areaTrendChartSvg(empty), /dash-chart--empty/);
 });
 
 test('rollingYearHeatmap & heatmapSvg generate 370-day grid with spotlightMask and glow filter', () => {

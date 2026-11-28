@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAreaSplineModel,
+  buildRichTrendChartModel,
   buildSparkBarsModel,
   computeComparisonMatrix,
   computePeriodComparison,
@@ -95,4 +96,57 @@ test('computeToolTokenSplit mirrors Token-Monitor cache-hit and cache-miss perce
   assert.equal(split.cacheMissPct, 3);
   assert.equal(split.outputTokens, 13_286_524);
   assert.equal(split.reasoningTokens, 500_000);
+});
+
+test('buildRichTrendChartModel produces dense zero-filled points, curve, area, ma7 and peak', () => {
+  const empty = buildRichTrendChartModel([], { days: 30, todayKey: '2026-11-28' });
+  assert.equal(empty.points.length, 30);
+  assert.equal(empty.maxValue, 0);
+  assert.equal(empty.linePath, '');
+  assert.equal(empty.areaPath, '');
+  assert.equal(empty.ma7Path, '');
+  assert.equal(empty.peakPoint, null);
+  assert.deepEqual(empty.yTicks, [0, 0, 0]);
+  assert.equal(empty.points.every((p) => p.value === 0 && p.ma7 === 0), true);
+
+  const history = [
+    makeDay('2026-11-20', 400_000, 8, 'codex'),
+    makeDay('2026-11-25', 2_000_000, 40, 'antigravity'),
+    makeDay('2026-11-27', 1_000_000, 20, 'antigravity'),
+  ];
+  const tokens = buildRichTrendChartModel(history, {
+    days: 7,
+    metric: 'tokens',
+    liveTodayTokens: 3_000_000,
+    liveTodayCostUsd: 60,
+    todayKey: '2026-11-28',
+  });
+  assert.equal(tokens.points.length, 7);
+  assert.equal(tokens.metric, 'tokens');
+  assert.ok(tokens.linePath.startsWith('M'));
+  assert.ok(tokens.areaPath.endsWith('Z'));
+  assert.ok(tokens.ma7Path.startsWith('M'));
+  assert.equal(tokens.points[6].tokens, 3_000_000);
+  assert.equal(tokens.peakPoint?.date, '2026-11-28');
+  assert.equal(tokens.peakPoint?.value, 3_000_000);
+  assert.equal(tokens.yTicks[0], 3_000_000);
+  assert.equal(tokens.yTicks[2], 0);
+  assert.equal(tokens.points[5].segments[0].clientId, 'antigravity');
+  assert.equal(tokens.points[0].date, '2026-11-22');
+  assert.ok(tokens.axisStart.length > 0 && tokens.axisEnd.length > 0);
+
+  const cost = buildRichTrendChartModel(history, {
+    days: 7,
+    metric: 'cost',
+    liveTodayTokens: 3_000_000,
+    liveTodayCostUsd: 60,
+    todayKey: '2026-11-28',
+  });
+  assert.equal(cost.metric, 'cost');
+  assert.equal(cost.maxValue, 60);
+  assert.equal(cost.peakPoint?.costUsd, 60);
+  assert.ok(Number.isFinite(cost.points[3].ma7Y));
+  assert.equal(cost.linePath.includes('NaN'), false);
+  const shares = cost.points[5].segments.reduce((sum, seg) => sum + seg.share, 0);
+  assert.ok(shares <= 1.0001 && shares > 0);
 });

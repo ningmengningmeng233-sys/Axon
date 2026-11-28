@@ -1,19 +1,24 @@
 //! Deep Token-Monitor-inspired views inside the main panel:
 //! 1. Home 45-day glowing Bezier spline area chart with pointer scrubbing
-//! 2. In-panel "趋势与周期对比" view (spark bars + 4 comparison cards + Top 5 peak days)
-//! 3. In-panel "工具与模型" deep view (tools-view vertical-rail cache split + cross-tool model ranking)
+//! 2. In-panel "趋势" view (Area + MA7 + Crosshair / Stacked-Client Bars + readable comparisons + 2-row Peak Top 5)
+//! 3. In-panel "软件" (Tools), "项目" (Projects with multi-client gradient bar), and "模型" (Models) views
 
-import type { CurrencyCode, MonitorSnapshot, UsagePeriodKey } from '../shared/ipc.ts';
+import type {
+  CurrencyCode,
+  MonitorSnapshot,
+  ProjectClientShare,
+  UsagePeriodKey,
+} from '../shared/ipc.ts';
 import {
   formatCompactTokens,
-  formatMoneyFromUsd,
+  formatReadableMoneyFromUsd,
   getUsagePeriodLabel,
   getVendorColor,
   getVendorLabel,
 } from '../shared/format.ts';
 import {
   buildAreaSplineModel,
-  buildSparkBarsModel,
+  buildRichTrendChartModel,
   computeComparisonMatrix,
   computeRangeWindowComparison,
   computeToolTokenSplit,
@@ -21,6 +26,7 @@ import {
   localTodayKey,
   shortDateMd,
   type PeriodComparison,
+  type RichTrendPoint,
   type TrendMetric,
 } from '../shared/analytics.ts';
 
@@ -29,13 +35,29 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 export interface TrendsViewState {
   days: 7 | 14 | 30 | 90;
   metric: TrendMetric;
+  chartMode: 'area' | 'stacked';
 }
 
 export interface ToolsViewState {
-  mode: 'tools' | 'models';
   sortBy: 'tokens' | 'cost';
   expandedToolId: string | null;
 }
+
+export interface ProjectsViewState {
+  sortBy: 'tokens' | 'cost';
+  expandedProjectKey: string | null;
+}
+
+export interface ModelsViewState {
+  sortBy: 'tokens' | 'cost';
+}
+
+const QUICK_PERIODS: ReadonlyArray<{ key: UsagePeriodKey; label: string }> = [
+  { key: 'today', label: '今日' },
+  { key: 'last7d', label: '7天' },
+  { key: 'last30d', label: '30天' },
+  { key: 'all', label: '全部' },
+];
 
 function mk<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -66,7 +88,97 @@ function formatExactNum(n: number): string {
 function formatSignedCostDiff(deltaUsd: number, currency: CurrencyCode, usdToCny: number): string {
   if (!Number.isFinite(deltaUsd) || Math.abs(deltaUsd) < 0.005) return '持平';
   const sign = deltaUsd > 0 ? '+' : '-';
-  return `${sign}${formatMoneyFromUsd(Math.abs(deltaUsd), currency, usdToCny)}`;
+  return `${sign}${formatReadableMoneyFromUsd(Math.abs(deltaUsd), currency, usdToCny)}`;
+}
+
+/**
+ * Ported from Token-Monitor `projectRows.js` `clientGradient`:
+ * builds a seamless horizontal multi-vendor linear-gradient proportional to each AI tool's share.
+ */
+function buildClientGradient(clients: ReadonlyArray<ProjectClientShare>, fallback = 'var(--accent)'): string {
+  const active = clients
+    .filter((c) => c.total_tokens > 0)
+    .sort((a, b) => b.total_tokens - a.total_tokens || a.id.localeCompare(b.id));
+  if (active.length === 0) return fallback;
+  const colors = active.map((c) => getVendorColor(c.id) || fallback);
+  if (active.length === 1) return colors[0];
+
+  const total = active.reduce((sum, c) => sum + c.total_tokens, 0);
+  if (total <= 0) return colors[0];
+
+  const stops: string[] = [`${colors[0]} 0%`];
+  let cumulative = 0;
+  for (let i = 0; i < active.length - 1; i += 1) {
+    const curShare = (active[i].total_tokens / total) * 100;
+    const nextShare = (active[i + 1].total_tokens / total) * 100;
+    cumulative += curShare;
+    const blend = Math.min(1.8, curShare / 2, nextShare / 2);
+    stops.push(`${colors[i]} ${Math.max(0, cumulative - blend).toFixed(2)}%`);
+    stops.push(`${colors[i + 1]} ${Math.min(100, cumulative + blend).toFixed(2)}%`);
+  }
+  stops.push(`${colors[colors.length - 1]} 100%`);
+  return `linear-gradient(90deg, ${stops.join(', ')})`;
+}
+
+function appendTokenSplitRail(
+  container: HTMLElement,
+  color: string,
+  split: {
+    cacheReadTokens: number;
+    cacheMissTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    cacheHitPct: number;
+    cacheMissPct: number;
+  },
+): void {
+  const rail = mk('div', 'token-split-rail');
+  rail.style.setProperty('--rail-color', color);
+  const addSplitLine = (lbl: string, pctHint: string, val: number) => {
+    const line = mk('div', 'token-split-row');
+    const lWrap = mk('span', 'token-split-lbl');
+    lWrap.append(mk('span', undefined, lbl));
+    if (pctHint) lWrap.append(mk('span', 'token-split-pct', pctHint));
+    line.append(lWrap, mk('span', 'token-split-val', formatExactNum(val)));
+    rail.appendChild(line);
+  };
+  addSplitLine('Input（缓存命中）', `${split.cacheHitPct}%`, split.cacheReadTokens);
+  addSplitLine('Input（缓存未命中）', `${split.cacheMissPct}%`, split.cacheMissTokens);
+  addSplitLine('Output', '', split.outputTokens);
+  if (split.reasoningTokens > 0) {
+    addSplitLine('Reasoning（推理）', '', split.reasoningTokens);
+  }
+  container.appendChild(rail);
+}
+
+function buildQuickPeriodToolbar(
+  period: UsagePeriodKey,
+  sortBy: 'tokens' | 'cost',
+  onChangePeriod: (p: UsagePeriodKey) => void,
+  onChangeSort: (s: 'tokens' | 'cost') => void,
+  onOpenWideDashboard: () => void,
+): HTMLElement {
+  const bar = mk('div', 'subview-toolbar');
+  const pSeg = mk('div', 'period-pills');
+  for (const qp of QUICK_PERIODS) {
+    const b = mk('button', `period-pill${period === qp.key ? ' active' : ''}`, qp.label);
+    b.type = 'button';
+    b.addEventListener('click', () => onChangePeriod(qp.key));
+    pSeg.appendChild(b);
+  }
+
+  const right = mk('div', 'card-toolbar-actions');
+  const sortBtn = mk('button', 'micro-btn', sortBy === 'tokens' ? '按用量 ↓' : '按费用 ↓');
+  sortBtn.type = 'button';
+  sortBtn.addEventListener('click', () => onChangeSort(sortBy === 'tokens' ? 'cost' : 'tokens'));
+
+  const dashLink = mk('button', 'mini-link', '仪表板 ›');
+  dashLink.type = 'button';
+  dashLink.addEventListener('click', () => onOpenWideDashboard());
+
+  right.append(sortBtn, dashLink);
+  bar.append(pSeg, right);
+  return bar;
 }
 
 /**
@@ -146,7 +258,7 @@ export function renderHomeTrendSpline(
   });
   svg.append(hoverLine, hoverDot);
 
-  const readout = mk('div', 'spline-scrub-readout', '悬停查看每日明细 · 点击进入对比视图');
+  const readout = mk('div', 'spline-scrub-readout', '悬停查看每日明细 · 点击进入趋势视图');
   plotHost.append(svg, readout);
 
   if (datesEl && model.axisDates.length === 3) {
@@ -170,7 +282,7 @@ export function renderHomeTrendSpline(
     hoverDot.setAttribute('cy', String(pt.y));
     hoverDot.setAttribute('opacity', '1');
 
-    const money = formatMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny);
+    const money = formatReadableMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny);
     const toolHint = pt.topClientId ? ` · ${getVendorLabel(pt.topClientId)}` : '';
     readout.textContent = `${pt.date} · ${formatCompactTokens(pt.tokens)} · ${money}${toolHint}`;
     readout.classList.add('is-active');
@@ -180,7 +292,7 @@ export function renderHomeTrendSpline(
   const onLeave = () => {
     hoverLine.setAttribute('opacity', '0');
     hoverDot.setAttribute('opacity', '0');
-    readout.textContent = '悬停查看每日明细 · 点击进入对比视图';
+    readout.textContent = '悬停查看每日明细 · 点击进入趋势视图';
     readout.classList.remove('is-active');
     if (metaEl) metaEl.textContent = defaultMetaText;
   };
@@ -198,14 +310,22 @@ function buildCompareCard(
   extraFooter?: string,
 ): HTMLElement {
   const card = mk('div', 'cmp-card');
+
   const head = mk('div', 'cmp-head');
   head.appendChild(mk('span', 'cmp-title', title));
-
   const badgeInfo = formatDeltaBadgeText(cmp.deltaPercent, cmp.previousLabel);
   const badge = mk('span', `delta-badge is-${badgeInfo.direction}`, badgeInfo.text || '—');
   badge.title = `费用变化：${formatSignedCostDiff(cmp.deltaCostUsd, currency, usdToCny)}`;
   head.appendChild(badge);
   card.appendChild(head);
+
+  // Clear visual hierarchy: large primary tokens + crisp thousand-separated money
+  const hero = mk('div', 'cmp-hero-row');
+  hero.append(
+    mk('span', 'cmp-hero-val', formatCompactTokens(cmp.currentTokens)),
+    mk('span', 'cmp-hero-cost', formatReadableMoneyFromUsd(cmp.currentCostUsd, currency, usdToCny)),
+  );
+  card.appendChild(hero);
 
   const maxTok = Math.max(1, cmp.currentTokens, cmp.previousTokens);
   const rows: Array<{ label: string; tokens: number; cost: number; isCurrent: boolean }> = [
@@ -216,13 +336,12 @@ function buildCompareCard(
   for (const r of rows) {
     const row = mk('div', 'cmp-bar-row');
     const top = mk('div', 'cmp-bar-top');
+    const valStr = r.isCurrent
+      ? formatCompactTokens(r.tokens)
+      : `${formatCompactTokens(r.tokens)} · ${formatReadableMoneyFromUsd(r.cost, currency, usdToCny)}`;
     top.append(
       mk('span', r.isCurrent ? 'cmp-row-lbl is-cur' : 'cmp-row-lbl', r.label),
-      mk(
-        'span',
-        'cmp-row-val',
-        `${formatCompactTokens(r.tokens)} · ${formatMoneyFromUsd(r.cost, currency, usdToCny)}`,
-      ),
+      mk('span', 'cmp-row-val', valStr),
     );
     const track = mk('div', 'cmp-track');
     const fill = mk('div', r.isCurrent ? 'cmp-fill is-cur' : 'cmp-fill is-prev');
@@ -235,7 +354,7 @@ function buildCompareCard(
 
   const foot = mk('div', 'cmp-foot');
   const diffCostText = `费用差 ${formatSignedCostDiff(cmp.deltaCostUsd, currency, usdToCny)}`;
-  let rightFoot = `日均 ${formatCompactTokens(cmp.dailyAvgTokens)} (${formatMoneyFromUsd(cmp.dailyAvgCostUsd, currency, usdToCny)})`;
+  let rightFoot = `日均 ${formatCompactTokens(cmp.dailyAvgTokens)} (${formatReadableMoneyFromUsd(cmp.dailyAvgCostUsd, currency, usdToCny)})`;
   if (cmp.period === 'today') {
     if (cmp.previousTokens > 0) {
       const ratioPct = Math.round((cmp.currentTokens / cmp.previousTokens) * 100);
@@ -253,8 +372,10 @@ function buildCompareCard(
 }
 
 /**
- * Renders the dedicated in-panel "趋势与周期对比" view so users can immediately inspect
- * recent daily consumption and period-over-period deltas without even opening the wide window.
+ * Renders the upgraded in-panel "趋势" view:
+ * - Dual-mode interactive chart ("曲线均线" Area+MA7+Crosshair vs "软件堆叠" multi-vendor stacked bars)
+ * - Breathable high-contrast period comparison cards with thousand-separated currency
+ * - Clean 2-row Peak Top 5 leaderboard
  */
 export function renderTrendsCompareView(
   host: HTMLElement | null,
@@ -264,6 +385,7 @@ export function renderTrendsCompareView(
   callbacks: {
     onChangeDays: (days: 7 | 14 | 30 | 90) => void;
     onChangeMetric: (metric: TrendMetric) => void;
+    onChangeChartMode: (mode: 'area' | 'stacked') => void;
     onOpenWideDashboard: () => void;
     onForceScan: () => void;
   },
@@ -276,41 +398,52 @@ export function renderTrendsCompareView(
   const todayCost = todayStats?.cost_usd ?? 0;
   const todayKey = localTodayKey();
 
-  // Top action bar: range pills + metric toggle + prominent Wide Dashboard button
-  const toolbar = mk('div', 'subview-toolbar');
+  // Row 1: Range pills + prominent Dashboard button
+  const toolbar1 = mk('div', 'subview-toolbar');
   const rangeSeg = mk('div', 'period-pills');
-  const ranges: Array<{ days: 7 | 14 | 30 | 90; label: string }> = [
-    { days: 7, label: '7天' },
-    { days: 14, label: '14天' },
-    { days: 30, label: '30天' },
-    { days: 90, label: '90天' },
-  ];
-  for (const r of ranges) {
+  for (const r of [
+    { days: 7 as const, label: '7天' },
+    { days: 14 as const, label: '14天' },
+    { days: 30 as const, label: '30天' },
+    { days: 90 as const, label: '90天' },
+  ]) {
     const b = mk('button', `period-pill${viewState.days === r.days ? ' active' : ''}`, r.label);
     b.type = 'button';
     b.addEventListener('click', () => callbacks.onChangeDays(r.days));
     rangeSeg.appendChild(b);
   }
-
-  const rightBtns = mk('div', 'card-toolbar-actions');
-  const metricBtn = mk(
-    'button',
-    'micro-btn',
-    viewState.metric === 'tokens' ? 'Tokens' : currency === 'CNY' ? '费用 ¥' : '费用 $',
-  );
-  metricBtn.type = 'button';
-  metricBtn.title = '切换柱图显示 Tokens 或费用';
-  metricBtn.addEventListener('click', () => {
-    callbacks.onChangeMetric(viewState.metric === 'tokens' ? 'cost' : 'tokens');
-  });
-  const dashBtn = mk('button', 'ctrl-btn ctrl-accent', '宽屏大盘 ↗');
+  const dashBtn = mk('button', 'ctrl-btn ctrl-accent', '仪表板 ↗');
   dashBtn.type = 'button';
   dashBtn.addEventListener('click', () => callbacks.onOpenWideDashboard());
-  rightBtns.append(metricBtn, dashBtn);
-  toolbar.append(rangeSeg, rightBtns);
-  host.appendChild(toolbar);
+  toolbar1.append(rangeSeg, dashBtn);
+  host.appendChild(toolbar1);
 
-  // Interactive Spark Bar Chart card for selected range
+  // Row 2: Chart mode (Area+MA7 vs Stacked Clients) + Metric toggle (Tokens vs Cost)
+  const toolbar2 = mk('div', 'subview-toolbar');
+  const modeSeg = mk('div', 'period-pills');
+  for (const m of [
+    { id: 'area' as const, label: '曲线均线' },
+    { id: 'stacked' as const, label: '软件堆叠' },
+  ]) {
+    const b = mk('button', `period-pill${viewState.chartMode === m.id ? ' active' : ''}`, m.label);
+    b.type = 'button';
+    b.addEventListener('click', () => callbacks.onChangeChartMode(m.id));
+    modeSeg.appendChild(b);
+  }
+  const metricSeg = mk('div', 'period-pills');
+  for (const mt of [
+    { id: 'tokens' as const, label: 'Tokens' },
+    { id: 'cost' as const, label: currency === 'CNY' ? '费用 ¥' : '费用 $' },
+  ]) {
+    const b = mk('button', `period-pill${viewState.metric === mt.id ? ' active' : ''}`, mt.label);
+    b.type = 'button';
+    b.addEventListener('click', () => callbacks.onChangeMetric(mt.id));
+    metricSeg.appendChild(b);
+  }
+  toolbar2.append(modeSeg, metricSeg);
+  host.appendChild(toolbar2);
+
+  // Rich Trend Chart Card
   const rangeCmp = computeRangeWindowComparison(
     monitor.daily_history,
     viewState.days,
@@ -318,107 +451,320 @@ export function renderTrendsCompareView(
     todayCost,
     todayKey,
   );
-  const barsModel = buildSparkBarsModel(monitor.daily_history, {
+  const chartModel = buildRichTrendChartModel(monitor.daily_history, {
     days: viewState.days,
-    width: 316,
-    height: 108,
     metric: viewState.metric,
+    width: 320,
+    height: 136,
     liveTodayTokens: todayTok,
     liveTodayCostUsd: todayCost,
     todayKey,
   });
 
-  const chartCard = mk('section', 'subview-card');
-  const chartHead = mk('div', 'module-head');
-  const headLeft = mk('div', 'module-title-left');
-  headLeft.append(
-    mk('span', 'micro-label', `近 ${viewState.days} 天每日消耗`),
-    mk(
-      'span',
-      'module-meta',
-      `${formatCompactTokens(rangeCmp.currentTokens)} · ${formatMoneyFromUsd(rangeCmp.currentCostUsd, currency, monitor.usd_to_cny)}`,
-    ),
-  );
-  const rangeDelta = formatDeltaBadgeText(rangeCmp.deltaPercent, rangeCmp.previousLabel);
-  chartHead.append(headLeft, mk('span', `delta-badge is-${rangeDelta.direction}`, rangeDelta.text || '—'));
-  chartCard.appendChild(chartHead);
+  const chartCard = mk('section', 'trend-chart-card');
 
-  if (barsModel.maxValue <= 0) {
+  // Dynamic 2-column Readout Bar (default summary -> live hover scrub)
+  const readoutBar = mk('div', 'trend-readout-bar');
+  const rLeft = mk('div', 'trend-readout-left');
+  const rDate = mk('div', 'trend-readout-date');
+  const rSub = mk('div', 'trend-readout-sub');
+  rLeft.append(rDate, rSub);
+
+  const rRight = mk('div', 'trend-readout-right');
+  const rTokens = mk('div', 'trend-readout-tokens');
+  const rMeta = mk('div', 'trend-readout-cost');
+  rRight.append(rTokens, rMeta);
+  readoutBar.append(rLeft, rRight);
+
+  const rangeDelta = formatDeltaBadgeText(
+    viewState.metric === 'cost' ? rangeCmp.costDeltaPercent : rangeCmp.deltaPercent,
+    rangeCmp.previousLabel,
+  );
+
+  const setDefaultReadout = () => {
+    rDate.textContent = `近 ${viewState.days} 天累计`;
+    rSub.replaceChildren();
+    const badge = mk('span', `delta-badge is-${rangeDelta.direction}`, rangeDelta.text || '平稳');
+    rSub.appendChild(badge);
+    if (viewState.metric === 'cost') {
+      rTokens.textContent = formatReadableMoneyFromUsd(rangeCmp.currentCostUsd, currency, monitor.usd_to_cny);
+      rMeta.textContent = formatCompactTokens(rangeCmp.currentTokens);
+    } else {
+      rTokens.textContent = formatCompactTokens(rangeCmp.currentTokens);
+      rMeta.textContent = formatReadableMoneyFromUsd(rangeCmp.currentCostUsd, currency, monitor.usd_to_cny);
+    }
+  };
+
+  const setHoverReadout = (pt: RichTrendPoint) => {
+    rDate.textContent = pt.date;
+    rSub.replaceChildren();
+    if (pt.topClientId) {
+      const dot = mk('span', 'project-client-dot');
+      dot.style.background = getVendorColor(pt.topClientId);
+      rSub.append(dot, mk('span', undefined, `${getVendorLabel(pt.topClientId)} ${Math.round(pt.topClientShare * 100)}%`));
+    } else {
+      rSub.append(mk('span', undefined, pt.value > 0 ? '当日活跃' : '无消耗记录'));
+    }
+
+    const ma7Diff =
+      pt.ma7 > 0 ? Math.round(((pt.value - pt.ma7) / pt.ma7) * 100) : null;
+    const ma7Hint =
+      ma7Diff !== null ? ` · 较均线 ${ma7Diff >= 0 ? '+' : ''}${ma7Diff}%` : '';
+
+    if (viewState.metric === 'cost') {
+      rTokens.textContent = formatReadableMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny);
+      rMeta.textContent = `${formatCompactTokens(pt.tokens)}${ma7Hint}`;
+    } else {
+      rTokens.textContent = formatCompactTokens(pt.tokens);
+      rMeta.textContent = `${formatReadableMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny)}${ma7Hint}`;
+    }
+  };
+
+  setDefaultReadout();
+  chartCard.appendChild(readoutBar);
+
+  if (chartModel.maxValue <= 0) {
     const empty = mk('div', 'empty-card');
     empty.append(mk('span', undefined, `近 ${viewState.days} 天暂无消耗记录`));
     const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
     scanBtn.type = 'button';
     scanBtn.addEventListener('click', () => callbacks.onForceScan());
-    empty.append(scanBtn);
+    empty.appendChild(scanBtn);
     chartCard.appendChild(empty);
   } else {
-    const readout = mk('div', 'spark-readout', '悬停任意柱条查看当日精确消耗与主力 AI');
     const svg = mkSvg('svg', {
-      class: 'panel-spark-svg',
-      viewBox: `0 0 ${barsModel.width} ${barsModel.height}`,
+      class: 'trend-svg',
+      viewBox: `0 0 ${chartModel.width} ${chartModel.height}`,
       width: '100%',
-      height: '108',
+      height: '136',
     });
 
-    for (const bar of barsModel.bars) {
-      if (bar.height <= 0) {
-        svg.appendChild(
-          mkSvg('line', {
-            class: `spark-zero${bar.isLast ? ' is-last' : ''}`,
-            x1: bar.x,
-            y1: barsModel.height - 4,
-            x2: bar.x + bar.width,
-            y2: barsModel.height - 4,
-          }),
-        );
-      } else {
-        const rect = mkSvg('rect', {
-          class: `spark-bar${bar.isLast ? ' is-last' : ''}`,
-          x: bar.x,
-          y: bar.y,
-          width: bar.width,
-          height: bar.height,
-          rx: Math.min(2.5, bar.width / 2),
-        });
-        svg.appendChild(rect);
-      }
+    const formatTick = (v: number): string => {
+      if (v <= 0) return '0';
+      return viewState.metric === 'cost'
+        ? formatReadableMoneyFromUsd(v, currency, monitor.usd_to_cny)
+        : formatCompactTokens(v);
+    };
 
-      const hit = mkSvg('rect', {
-        class: 'spark-hit',
-        x: Math.max(0, bar.x - 1),
-        y: 0,
-        width: bar.width + 2,
-        height: barsModel.height,
-        'data-bar-idx': bar.index,
-      });
-      hit.addEventListener('mouseenter', () => {
-        const money = formatMoneyFromUsd(bar.costUsd, currency, monitor.usd_to_cny);
-        const topHint = bar.topClientId
-          ? ` · ${getVendorLabel(bar.topClientId)} ${Math.round(bar.topClientShare * 100)}%`
-          : '';
-        readout.textContent = `${bar.date} · ${formatCompactTokens(bar.tokens)} · ${money}${topHint}`;
-        readout.classList.add('is-active');
-      });
-      hit.addEventListener('click', () => callbacks.onOpenWideDashboard());
-      svg.appendChild(hit);
+    // 3 dashed horizontal reference gridlines (top, mid, baseline)
+    const padTop = 14;
+    const baselineY = chartModel.height - 4;
+    const midY = (padTop + baselineY) / 2;
+    const gridRows: Array<{ y: number; label: string }> = [
+      { y: padTop, label: formatTick(chartModel.yTicks[0]) },
+      { y: midY, label: formatTick(chartModel.yTicks[1]) },
+      { y: baselineY, label: '' },
+    ];
+    for (const gr of gridRows) {
+      svg.appendChild(
+        mkSvg('line', {
+          class: 'trend-grid-line',
+          x1: 2,
+          y1: gr.y.toFixed(1),
+          x2: chartModel.width - 2,
+          y2: gr.y.toFixed(1),
+        }),
+      );
+      if (gr.label) {
+        const tick = mkSvg('text', {
+          class: 'trend-axis-tick',
+          x: 4,
+          y: (gr.y - 3).toFixed(1),
+        });
+        tick.textContent = gr.label;
+        svg.appendChild(tick);
+      }
     }
 
-    svg.addEventListener('mouseleave', () => {
-      readout.textContent = '悬停任意柱条查看当日精确消耗与主力 AI';
-      readout.classList.remove('is-active');
-    });
+    if (viewState.chartMode === 'area') {
+      const defs = mkSvg('defs', {});
+      const grad = mkSvg('linearGradient', { id: 'lb-trend-area-grad', x1: '0', y1: '0', x2: '0', y2: '1' });
+      grad.append(
+        mkSvg('stop', { class: 'spline-grad-top', offset: '0' }),
+        mkSvg('stop', { class: 'spline-grad-bottom', offset: '1' }),
+      );
+      defs.appendChild(grad);
+      svg.appendChild(defs);
 
-    const axis = mk('div', 'home-trend-dates');
-    axis.append(
-      mk('span', 'home-trend-date', barsModel.axisStart),
-      mk('span', 'home-trend-date', barsModel.axisMid),
-      mk('span', 'home-trend-date', barsModel.axisEnd),
+      if (chartModel.areaPath) {
+        svg.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath }));
+      }
+      if (chartModel.ma7Path) {
+        svg.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path }));
+      }
+      if (chartModel.linePath) {
+        svg.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath }));
+      }
+      if (chartModel.peakPoint) {
+        svg.appendChild(
+          mkSvg('circle', {
+            class: 'trend-peak-dot',
+            cx: chartModel.peakPoint.x,
+            cy: chartModel.peakPoint.y,
+            r: 3.4,
+          }),
+        );
+      }
+
+      const crosshair = mkSvg('line', {
+        class: 'trend-crosshair',
+        x1: -20,
+        y1: padTop,
+        x2: -20,
+        y2: baselineY,
+      });
+      const hoverDot = mkSvg('circle', {
+        class: 'trend-hover-dot',
+        cx: -20,
+        cy: -20,
+        r: 4,
+      });
+      svg.append(crosshair, hoverDot);
+
+      svg.addEventListener('mousemove', (ev) => {
+        const rect = svg.getBoundingClientRect();
+        if (rect.width <= 0 || chartModel.points.length === 0) return;
+        const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+        const idx = Math.round(ratio * (chartModel.points.length - 1));
+        const pt = chartModel.points[idx];
+        if (!pt) return;
+        crosshair.setAttribute('x1', String(pt.x));
+        crosshair.setAttribute('x2', String(pt.x));
+        crosshair.classList.add('is-active');
+        hoverDot.setAttribute('cx', String(pt.x));
+        hoverDot.setAttribute('cy', String(pt.y));
+        hoverDot.classList.add('is-active');
+        setHoverReadout(pt);
+      });
+      svg.addEventListener('mouseleave', () => {
+        crosshair.classList.remove('is-active');
+        hoverDot.classList.remove('is-active');
+        setDefaultReadout();
+      });
+      svg.addEventListener('click', () => callbacks.onOpenWideDashboard());
+    } else {
+      // Multi-vendor true-color stacked bars mode
+      const count = Math.max(1, chartModel.points.length);
+      const padX = 4;
+      const innerW = chartModel.width - padX * 2;
+      const innerH = baselineY - padTop;
+      const slotW = innerW / count;
+      const barW = Math.max(2, Math.min(18, slotW * 0.72));
+      const offsetX = (slotW - barW) / 2;
+
+      for (let i = 0; i < chartModel.points.length; i += 1) {
+        const pt = chartModel.points[i];
+        const x = padX + i * slotW + offsetX;
+        const totalH = chartModel.maxValue > 0 ? (pt.value / chartModel.maxValue) * innerH : 0;
+
+        if (totalH <= 0.5) {
+          svg.appendChild(
+            mkSvg('line', {
+              class: `spark-zero${i === count - 1 ? ' is-last' : ''}`,
+              x1: x.toFixed(1),
+              y1: baselineY,
+              x2: (x + barW).toFixed(1),
+              y2: baselineY,
+            }),
+          );
+        } else if (pt.segments.length === 0) {
+          svg.appendChild(
+            mkSvg('rect', {
+              class: 'trend-stack-bar',
+              x: x.toFixed(1),
+              y: (baselineY - Math.max(2, totalH)).toFixed(1),
+              width: barW.toFixed(1),
+              height: Math.max(2, totalH).toFixed(1),
+              rx: Math.min(2.5, barW / 2).toFixed(1),
+              fill: 'var(--accent)',
+            }),
+          );
+        } else {
+          let curBottom = baselineY;
+          for (let sIdx = 0; sIdx < pt.segments.length; sIdx += 1) {
+            const seg = pt.segments[sIdx];
+            const segH = Math.max(1.2, totalH * seg.share);
+            const segY = Math.max(padTop, curBottom - segH);
+            const drawH = Math.max(1, curBottom - segY);
+            const isTopSeg = sIdx === pt.segments.length - 1;
+            svg.appendChild(
+              mkSvg('rect', {
+                class: 'trend-stack-bar',
+                x: x.toFixed(1),
+                y: segY.toFixed(1),
+                width: barW.toFixed(1),
+                height: drawH.toFixed(1),
+                rx: isTopSeg ? Math.min(2.2, barW / 2).toFixed(1) : 0,
+                fill: getVendorColor(seg.clientId),
+              }),
+            );
+            curBottom = segY;
+          }
+        }
+
+        const hit = mkSvg('rect', {
+          class: 'spark-hit',
+          x: Math.max(0, x - offsetX).toFixed(1),
+          y: padTop,
+          width: slotW.toFixed(1),
+          height: innerH,
+        });
+        hit.addEventListener('mouseenter', () => setHoverReadout(pt));
+        hit.addEventListener('click', () => callbacks.onOpenWideDashboard());
+        svg.appendChild(hit);
+      }
+      svg.addEventListener('mouseleave', () => setDefaultReadout());
+    }
+
+    const datesAxis = mk('div', 'trend-axis-dates');
+    datesAxis.append(
+      mk('span', undefined, chartModel.axisStart),
+      mk('span', undefined, chartModel.axisMid),
+      mk('span', undefined, chartModel.axisEnd),
     );
-    chartCard.append(readout, svg, axis);
+
+    const legendRow = mk('div', 'trend-legend-row');
+    if (viewState.chartMode === 'area') {
+      const lGrp = mk('div', 'trend-legend-group');
+      const it1 = mk('span', 'trend-legend-item');
+      it1.append(mk('span', 'trend-legend-line'), mk('span', undefined, '每日走势'));
+      const it2 = mk('span', 'trend-legend-item');
+      it2.append(mk('span', 'trend-legend-dash'), mk('span', undefined, '7 日均线'));
+      lGrp.append(it1, it2);
+      const peakLbl = chartModel.peakPoint
+        ? `峰值 ${formatTick(chartModel.peakPoint.value)} (${shortDateMd(chartModel.peakPoint.date)})`
+        : '';
+      legendRow.append(lGrp, mk('span', undefined, peakLbl));
+    } else {
+      const clientTotals = new Map<string, number>();
+      let rangeSum = 0;
+      for (const pt of chartModel.points) {
+        for (const seg of pt.segments) {
+          const v = viewState.metric === 'cost' ? seg.costUsd : seg.tokens;
+          clientTotals.set(seg.clientId, (clientTotals.get(seg.clientId) ?? 0) + v);
+          rangeSum += v;
+        }
+      }
+      const topClients = [...clientTotals.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4);
+      const lGrp = mk('div', 'trend-legend-group');
+      for (const [cid, val] of topClients) {
+        const item = mk('span', 'trend-legend-item');
+        const sw = mk('span', 'trend-legend-swatch');
+        sw.style.background = getVendorColor(cid);
+        const pct = rangeSum > 0 ? Math.round((val / rangeSum) * 100) : 0;
+        item.append(sw, mk('span', undefined, `${getVendorLabel(cid)} ${pct}%`));
+        lGrp.appendChild(item);
+      }
+      legendRow.appendChild(lGrp);
+    }
+
+    chartCard.append(svg, datesAxis, legendRow);
   }
   host.appendChild(chartCard);
 
-  // 3 Side-by-Side Period Comparison Cards
+  // 3 Breathable Period Comparison Cards
   const matrix = computeComparisonMatrix(monitor.daily_history, todayTok, todayCost, todayKey);
   const cmpGrid = mk('div', 'cmp-stack');
   cmpGrid.appendChild(
@@ -427,21 +773,20 @@ export function renderTrendsCompareView(
   cmpGrid.appendChild(
     buildCompareCard('近 7 天 vs 前 7 天', matrix.last7VsPrev7, currency, monitor.usd_to_cny),
   );
-
   const projText =
     matrix.monthVsLastMonth.projectedMonthCostUsd !== null
-      ? `月底预估 ${formatMoneyFromUsd(matrix.monthVsLastMonth.projectedMonthCostUsd, currency, monitor.usd_to_cny)}`
+      ? `月底预估 ${formatReadableMoneyFromUsd(matrix.monthVsLastMonth.projectedMonthCostUsd, currency, monitor.usd_to_cny)}`
       : undefined;
   cmpGrid.appendChild(
     buildCompareCard('本月 vs 上月', matrix.monthVsLastMonth, currency, monitor.usd_to_cny, projText),
   );
   host.appendChild(cmpGrid);
 
-  // Top 5 Peak Days in Last 30 Days
-  const peakCard = mk('section', 'subview-card');
-  const peakHead = mk('div', 'module-head');
+  // Breathable 2-Row Peak Days TOP 5
+  const peakCard = mk('section', 'cmp-card');
+  const peakHead = mk('div', 'cmp-head');
   peakHead.append(
-    mk('span', 'micro-label', '近 30 天单日峰值 TOP 5'),
+    mk('span', 'cmp-title', '近 30 天单日峰值 TOP 5'),
     mk('span', 'module-meta', `${matrix.topPeakDays.length} 天上榜`),
   );
   peakCard.appendChild(peakHead);
@@ -453,25 +798,29 @@ export function renderTrendsCompareView(
     const peakList = mk('div', 'peak-list');
     matrix.topPeakDays.forEach((day, idx) => {
       const row = mk('div', 'peak-row');
+      const color = day.topClientId ? getVendorColor(day.topClientId) : 'var(--accent)';
+
       const top = mk('div', 'peak-top');
       const left = mk('div', 'bd-name');
-      left.append(
-        mk('span', 'peak-rank', `#${idx + 1}`),
-        mk('span', 'peak-date', day.date),
-        mk('span', 'bd-raw', `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`),
-      );
-      const right = mk('div', 'bd-metrics');
-      right.append(
-        mk('span', 'bd-val', formatCompactTokens(day.tokens)),
-        mk('span', 'bd-sub', formatMoneyFromUsd(day.costUsd, currency, monitor.usd_to_cny)),
-      );
-      top.append(left, right);
-      const track = mk('div', 'bar');
-      const fill = mk('div', 'bar-fill');
-      fill.style.setProperty('--bar-scale', String(Math.max(0.05, day.tokens / peakMax)));
-      fill.style.background = day.topClientId ? getVendorColor(day.topClientId) : 'var(--accent)';
+      const clientTag = mk('span', 'peak-client');
+      const cDot = mk('span', 'project-client-dot');
+      cDot.style.background = color;
+      clientTag.append(cDot, mk('span', undefined, `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`));
+      left.append(mk('span', 'peak-rank', `#${idx + 1}`), mk('span', 'peak-date', day.date), clientTag);
+      top.append(left, mk('span', 'peak-val', formatCompactTokens(day.tokens)));
+
+      const bottom = mk('div', 'peak-bottom');
+      const track = mk('div', 'peak-bar');
+      const fill = mk('div', 'peak-bar-fill');
+      fill.style.width = `${Math.max(5, Math.round((day.tokens / peakMax) * 100))}%`;
+      fill.style.background = color;
       track.appendChild(fill);
-      row.append(top, track);
+      bottom.append(
+        track,
+        mk('span', 'peak-cost', formatReadableMoneyFromUsd(day.costUsd, currency, monitor.usd_to_cny)),
+      );
+
+      row.append(top, bottom);
       peakList.appendChild(row);
     });
     peakCard.appendChild(peakList);
@@ -480,8 +829,7 @@ export function renderTrendsCompareView(
 }
 
 /**
- * Renders the dedicated in-panel "工具与模型" deep breakdown view replicating Token-Monitor's
- * `tools-view.png`: vertical-rail Input(Cache Hit / Miss) + Output + Reasoning split & cross-tool Model ranking.
+ * Renders the dedicated in-panel "软件" (Tools) view with Token-Monitor vertical-rail cache breakdown.
  */
 export function renderToolsDeepView(
   host: HTMLElement | null,
@@ -491,7 +839,6 @@ export function renderToolsDeepView(
   viewState: ToolsViewState,
   callbacks: {
     onChangePeriod: (period: UsagePeriodKey) => void;
-    onChangeMode: (mode: 'tools' | 'models') => void;
     onChangeSort: (sortBy: 'tokens' | 'cost') => void;
     onToggleExpand: (clientId: string) => void;
     onOpenWideDashboard: () => void;
@@ -501,161 +848,290 @@ export function renderToolsDeepView(
   host.replaceChildren();
 
   const stats = monitor.periods[period] ?? monitor.periods.today;
-
-  const toolbar = mk('div', 'subview-toolbar');
-  const modeSeg = mk('div', 'period-pills');
-  for (const m of [
-    { id: 'tools' as const, label: '按 AI 工具' },
-    { id: 'models' as const, label: '按模型排行' },
-  ]) {
-    const b = mk('button', `period-pill${viewState.mode === m.id ? ' active' : ''}`, m.label);
-    b.type = 'button';
-    b.addEventListener('click', () => callbacks.onChangeMode(m.id));
-    modeSeg.appendChild(b);
-  }
-
-  const right = mk('div', 'card-toolbar-actions');
-  const sortBtn = mk(
-    'button',
-    'micro-btn',
-    viewState.sortBy === 'tokens' ? '按用量 ↓' : '按费用 ↓',
+  host.appendChild(
+    buildQuickPeriodToolbar(
+      period,
+      viewState.sortBy,
+      callbacks.onChangePeriod,
+      callbacks.onChangeSort,
+      callbacks.onOpenWideDashboard,
+    ),
   );
-  sortBtn.type = 'button';
-  sortBtn.addEventListener('click', () => {
-    callbacks.onChangeSort(viewState.sortBy === 'tokens' ? 'cost' : 'tokens');
-  });
-  const wideBtn = mk('button', 'mini-link', '大盘全表 ›');
-  wideBtn.type = 'button';
-  wideBtn.addEventListener('click', () => callbacks.onOpenWideDashboard());
-  right.append(sortBtn, wideBtn);
-  toolbar.append(modeSeg, right);
-  host.appendChild(toolbar);
 
-  const periodRow = mk('div', 'tools-period-row');
-  const pSeg = mk('div', 'period-pills');
-  const quickPeriods: Array<{ key: UsagePeriodKey; label: string }> = [
-    { key: 'today', label: '今日' },
-    { key: 'last7d', label: '7天' },
-    { key: 'last30d', label: '30天' },
-    { key: 'all', label: '全部' },
-  ];
-  for (const qp of quickPeriods) {
-    const pb = mk('button', `period-pill${period === qp.key ? ' active' : ''}`, qp.label);
-    pb.type = 'button';
-    pb.addEventListener('click', () => callbacks.onChangePeriod(qp.key));
-    pSeg.appendChild(pb);
-  }
-  const summaryBar = mk(
-    'span',
-    'subview-meta-strip',
-    `${stats.clients.length} 工具 · ${stats.models.length} 模型 · ${formatCompactTokens(stats.total_tokens)}`,
+  host.appendChild(
+    mk(
+      'div',
+      'subview-meta-strip',
+      `${getUsagePeriodLabel(period)} · ${stats.clients.length} 款软件 · ${stats.models.length} 个模型 · ${formatCompactTokens(stats.total_tokens)} (${formatReadableMoneyFromUsd(stats.cost_usd, currency, monitor.usd_to_cny)})`,
+    ),
   );
-  summaryBar.title = `${getUsagePeriodLabel(period)}总计 ${formatCompactTokens(stats.total_tokens)} (${formatMoneyFromUsd(stats.cost_usd, currency, monitor.usd_to_cny)})`;
-  periodRow.append(pSeg, summaryBar);
-  host.appendChild(periodRow);
 
-  if (viewState.mode === 'tools') {
-    const clients = [...stats.clients].sort((a, b) =>
-      viewState.sortBy === 'cost'
-        ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
-        : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd,
-    );
-    if (clients.length === 0) {
-      host.appendChild(mk('div', 'empty-quiet', `${getUsagePeriodLabel(period)}暂无工具记录`));
-      return;
-    }
-
-    const maxMetric = Math.max(
-      1,
-      ...clients.map((c) => (viewState.sortBy === 'cost' ? c.cost_usd : c.total_tokens)),
-    );
-    const totalMetric = Math.max(
-      1,
-      viewState.sortBy === 'cost' ? stats.cost_usd : stats.total_tokens,
-    );
-
-    const list = mk('div', 'clients-list');
-    for (const client of clients) {
-      const isExp = viewState.expandedToolId === client.id;
-      const color = getVendorColor(client.id);
-      const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
-      const head = mk('div', 'bd-head');
-
-      const left = mk('div', 'bd-name');
-      const dot = mk('span', 'dot-mark');
-      dot.style.background = color;
-      const title = mk('span', 'bd-title', client.label || getVendorLabel(client.id));
-      title.title = `${client.label} (${client.id})`;
-      left.append(dot, title);
-      if (client.models.length > 0) left.appendChild(mk('span', 'bd-raw', `${client.models.length}模型`));
-
-      const curMetric = viewState.sortBy === 'cost' ? client.cost_usd : client.total_tokens;
-      const sharePct = Math.round((curMetric / totalMetric) * 100);
-      const metrics = mk('div', 'bd-metrics');
-      metrics.append(
-        mk('span', 'bd-val', formatExactNum(client.total_tokens)),
-        mk('span', 'bd-sub', `${formatMoneyFromUsd(client.cost_usd, currency, monitor.usd_to_cny)} · ${sharePct}%`),
-      );
-      head.append(left, metrics);
-
-      const bar = mk('div', 'bar');
-      const fill = mk('div', 'bar-fill');
-      fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
-      fill.style.background = color;
-      bar.appendChild(fill);
-
-      // Token-Monitor signature vertical-rail Token Split (Cache Hit / Miss / Output / Reasoning) + Models
-      const acc = mk('div', 'row-accordion');
-      const inner = mk('div', 'row-accordion-inner');
-      const content = mk('div', 'acc-content');
-
-      const split = computeToolTokenSplit(client);
-      const rail = mk('div', 'token-split-rail');
-      rail.style.setProperty('--rail-color', color);
-      const addSplitLine = (lbl: string, pctHint: string, val: number) => {
-        const line = mk('div', 'token-split-row');
-        const lWrap = mk('span', 'token-split-lbl');
-        lWrap.append(mk('span', undefined, lbl));
-        if (pctHint) lWrap.append(mk('span', 'token-split-pct', pctHint));
-        line.append(lWrap, mk('span', 'token-split-val', formatExactNum(val)));
-        rail.appendChild(line);
-      };
-      addSplitLine('Input (缓存命中)', `${split.cacheHitPct}%`, split.cacheReadTokens);
-      addSplitLine('Input (缓存未命中)', `${split.cacheMissPct}%`, split.cacheMissTokens);
-      addSplitLine('Output', '', split.outputTokens);
-      if (split.reasoningTokens > 0) {
-        addSplitLine('Reasoning (推理)', '', split.reasoningTokens);
-      }
-      content.appendChild(rail);
-
-      if (client.models.length > 0) {
-        const mWrap = mk('div', 'tool-models-sublist');
-        for (const m of client.models.slice(0, 10)) {
-          const mRow = mk('div', 'model-sub-row');
-          const mName = mk('span', 'model-sub-name', m.model);
-          mName.title = `${m.provider} / ${m.model} (${m.message_count} 次调用)`;
-          const speed = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
-          mRow.append(
-            mName,
-            mk('span', 'model-sub-meta', `${formatCompactTokens(m.total_tokens)}${speed}`),
-            mk('span', 'model-sub-meta', formatMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)),
-          );
-          mWrap.appendChild(mRow);
-        }
-        content.appendChild(mWrap);
-      }
-
-      inner.appendChild(content);
-      acc.appendChild(inner);
-      row.append(head, bar, acc);
-      row.addEventListener('click', () => callbacks.onToggleExpand(client.id));
-      list.appendChild(row);
-    }
-    host.appendChild(list);
+  const clients = [...stats.clients].sort((a, b) =>
+    viewState.sortBy === 'cost'
+      ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
+      : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd,
+  );
+  if (clients.length === 0) {
+    host.appendChild(mk('div', 'empty-quiet', `${getUsagePeriodLabel(period)}暂无软件使用记录`));
     return;
   }
 
-  // Models ranking mode across all tools
+  const maxMetric = Math.max(
+    1,
+    ...clients.map((c) => (viewState.sortBy === 'cost' ? c.cost_usd : c.total_tokens)),
+  );
+  const totalMetric = Math.max(1, viewState.sortBy === 'cost' ? stats.cost_usd : stats.total_tokens);
+
+  const list = mk('div', 'clients-list');
+  for (const client of clients) {
+    const isExp = viewState.expandedToolId === client.id;
+    const color = getVendorColor(client.id);
+    const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
+    const head = mk('div', 'bd-head');
+
+    const left = mk('div', 'bd-name');
+    const dot = mk('span', 'dot-mark');
+    dot.style.background = color;
+    const title = mk('span', 'bd-title', client.label || getVendorLabel(client.id));
+    title.title = `${client.label} (${client.id})`;
+    left.append(dot, title);
+    if (client.models.length > 0) left.appendChild(mk('span', 'bd-raw', `${client.models.length}模型`));
+
+    const curMetric = viewState.sortBy === 'cost' ? client.cost_usd : client.total_tokens;
+    const sharePct = Math.round((curMetric / totalMetric) * 100);
+    const metrics = mk('div', 'bd-metrics');
+    metrics.append(
+      mk('span', 'bd-val', formatCompactTokens(client.total_tokens)),
+      mk('span', 'bd-sub', `${formatReadableMoneyFromUsd(client.cost_usd, currency, monitor.usd_to_cny)} · ${sharePct}%`),
+    );
+    head.append(left, metrics);
+
+    const bar = mk('div', 'bar');
+    const fill = mk('div', 'bar-fill');
+    fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
+    fill.style.background = color;
+    bar.appendChild(fill);
+
+    const acc = mk('div', 'row-accordion');
+    const inner = mk('div', 'row-accordion-inner');
+    const content = mk('div', 'acc-content');
+
+    appendTokenSplitRail(content, color, computeToolTokenSplit(client));
+
+    if (client.models.length > 0) {
+      const mWrap = mk('div', 'tool-models-sublist');
+      for (const m of client.models.slice(0, 10)) {
+        const mRow = mk('div', 'model-sub-row');
+        const mName = mk('span', 'model-sub-name', m.model);
+        mName.title = `${m.provider} / ${m.model} (${m.message_count} 次调用)`;
+        const speed = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
+        mRow.append(
+          mName,
+          mk('span', 'model-sub-meta', `${formatCompactTokens(m.total_tokens)}${speed}`),
+          mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)),
+        );
+        mWrap.appendChild(mRow);
+      }
+      content.appendChild(mWrap);
+    }
+
+    inner.appendChild(content);
+    acc.appendChild(inner);
+    row.append(head, bar, acc);
+    row.addEventListener('click', () => callbacks.onToggleExpand(client.id));
+    list.appendChild(row);
+  }
+  host.appendChild(list);
+}
+
+/**
+ * Renders the dedicated in-panel "项目" (Projects) view faithfully mirroring Token-Monitor's
+ * multi-client proportional gradient bars, session counts, and drill-down breakdown.
+ */
+export function renderProjectsDeepView(
+  host: HTMLElement | null,
+  monitor: MonitorSnapshot,
+  period: UsagePeriodKey,
+  currency: CurrencyCode,
+  viewState: ProjectsViewState,
+  callbacks: {
+    onChangePeriod: (period: UsagePeriodKey) => void;
+    onChangeSort: (sortBy: 'tokens' | 'cost') => void;
+    onToggleExpand: (projectKey: string) => void;
+    onOpenWideDashboard: () => void;
+    onForceScan: () => void;
+  },
+): void {
+  if (!host) return;
+  host.replaceChildren();
+
+  const stats = monitor.periods[period] ?? monitor.periods.today;
+  const rawProjects = stats.projects ?? [];
+
+  host.appendChild(
+    buildQuickPeriodToolbar(
+      period,
+      viewState.sortBy,
+      callbacks.onChangePeriod,
+      callbacks.onChangeSort,
+      callbacks.onOpenWideDashboard,
+    ),
+  );
+
+  const totalSessions = rawProjects.reduce((s, p) => s + p.session_count, 0);
+  const projTotalTok = rawProjects.reduce((s, p) => s + p.total_tokens, 0);
+  const projTotalCost = rawProjects.reduce((s, p) => s + p.cost_usd, 0);
+
+  host.appendChild(
+    mk(
+      'div',
+      'subview-meta-strip',
+      `${getUsagePeriodLabel(period)} · ${rawProjects.length} 个项目 · ${totalSessions} 次会话 · ${formatCompactTokens(projTotalTok)} (${formatReadableMoneyFromUsd(projTotalCost, currency, monitor.usd_to_cny)})`,
+    ),
+  );
+
+  if (rawProjects.length === 0) {
+    const empty = mk('div', 'empty-card');
+    empty.append(mk('span', undefined, `${getUsagePeriodLabel(period)}暂未归类到具体项目目录`));
+    const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
+    scanBtn.type = 'button';
+    scanBtn.addEventListener('click', () => callbacks.onForceScan());
+    empty.appendChild(scanBtn);
+    host.appendChild(empty);
+    return;
+  }
+
+  const projects = [...rawProjects].sort((a, b) =>
+    viewState.sortBy === 'cost'
+      ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
+      : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd,
+  );
+  const maxMetric = Math.max(
+    1,
+    ...projects.map((p) => (viewState.sortBy === 'cost' ? p.cost_usd : p.total_tokens)),
+  );
+  const totalMetric = Math.max(1, viewState.sortBy === 'cost' ? projTotalCost : projTotalTok);
+
+  const list = mk('div', 'clients-list');
+  for (const project of projects) {
+    const isExp = viewState.expandedProjectKey === project.key;
+    const primaryColor = project.clients[0] ? getVendorColor(project.clients[0].id) : 'var(--accent)';
+    const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
+    const head = mk('div', 'bd-head');
+
+    const left = mk('div', 'bd-name');
+    const dot = mk('span', 'dot-mark');
+    dot.style.background = primaryColor;
+    const title = mk('span', 'bd-title', project.label);
+    title.title = project.path || project.label;
+    left.append(dot, title);
+    if (project.session_count > 0) {
+      left.appendChild(mk('span', 'bd-raw', `${project.session_count}会话`));
+    }
+
+    const curMetric = viewState.sortBy === 'cost' ? project.cost_usd : project.total_tokens;
+    const sharePct = Math.round((curMetric / totalMetric) * 100);
+    const metrics = mk('div', 'bd-metrics');
+    metrics.append(
+      mk('span', 'bd-val', formatCompactTokens(project.total_tokens)),
+      mk('span', 'bd-sub', `${formatReadableMoneyFromUsd(project.cost_usd, currency, monitor.usd_to_cny)} · ${sharePct}%`),
+    );
+    head.append(left, metrics);
+
+    const bar = mk('div', 'bar');
+    const fill = mk('div', 'bar-fill');
+    fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
+    fill.style.background = buildClientGradient(project.clients);
+    bar.appendChild(fill);
+
+    // Accordion details: path + software share chips + vertical-rail cache split + top 8 models
+    const acc = mk('div', 'row-accordion');
+    const inner = mk('div', 'row-accordion-inner');
+    const content = mk('div', 'acc-content');
+
+    if (project.path) {
+      const pathEl = mk('div', 'project-path-sub', project.path);
+      pathEl.title = project.path;
+      content.appendChild(pathEl);
+    }
+
+    if (project.clients.length > 0) {
+      const cStrip = mk('div', 'project-clients-strip');
+      for (const c of project.clients) {
+        const chip = mk('span', 'project-client-chip');
+        const cDot = mk('span', 'project-client-dot');
+        cDot.style.background = getVendorColor(c.id);
+        const cPct = project.total_tokens > 0 ? Math.round((c.total_tokens / project.total_tokens) * 100) : 0;
+        chip.append(cDot, mk('span', undefined, `${c.label || getVendorLabel(c.id)} ${cPct}%`));
+        cStrip.appendChild(chip);
+      }
+      content.appendChild(cStrip);
+    }
+
+    appendTokenSplitRail(content, primaryColor, computeToolTokenSplit(project));
+
+    if (project.models.length > 0) {
+      const mWrap = mk('div', 'tool-models-sublist');
+      for (const m of project.models.slice(0, 8)) {
+        const mRow = mk('div', 'model-sub-row');
+        const mName = mk('span', 'model-sub-name', m.model);
+        mName.title = `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}`;
+        mRow.append(
+          mName,
+          mk('span', 'model-sub-meta', formatCompactTokens(m.total_tokens)),
+          mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)),
+        );
+        mWrap.appendChild(mRow);
+      }
+      content.appendChild(mWrap);
+    }
+
+    inner.appendChild(content);
+    acc.appendChild(inner);
+    row.append(head, bar, acc);
+    row.addEventListener('click', () => callbacks.onToggleExpand(project.key));
+    list.appendChild(row);
+  }
+  host.appendChild(list);
+}
+
+/**
+ * Renders the dedicated in-panel "模型" (Models) cross-tool ranking view.
+ */
+export function renderModelsDeepView(
+  host: HTMLElement | null,
+  monitor: MonitorSnapshot,
+  period: UsagePeriodKey,
+  currency: CurrencyCode,
+  viewState: ModelsViewState,
+  callbacks: {
+    onChangePeriod: (period: UsagePeriodKey) => void;
+    onChangeSort: (sortBy: 'tokens' | 'cost') => void;
+    onOpenWideDashboard: () => void;
+  },
+): void {
+  if (!host) return;
+  host.replaceChildren();
+
+  const stats = monitor.periods[period] ?? monitor.periods.today;
+  host.appendChild(
+    buildQuickPeriodToolbar(
+      period,
+      viewState.sortBy,
+      callbacks.onChangePeriod,
+      callbacks.onChangeSort,
+      callbacks.onOpenWideDashboard,
+    ),
+  );
+
+  host.appendChild(
+    mk(
+      'div',
+      'subview-meta-strip',
+      `${getUsagePeriodLabel(period)} · ${stats.models.length} 个模型 · ${formatCompactTokens(stats.total_tokens)} (${formatReadableMoneyFromUsd(stats.cost_usd, currency, monitor.usd_to_cny)})`,
+    ),
+  );
+
   const models = [...stats.models].sort((a, b) =>
     viewState.sortBy === 'cost'
       ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
@@ -673,7 +1149,7 @@ export function renderToolsDeepView(
   const totalM = Math.max(1, viewState.sortBy === 'cost' ? stats.cost_usd : stats.total_tokens);
   const list = mk('div', 'clients-list');
 
-  for (const m of models.slice(0, 24)) {
+  for (const m of models.slice(0, 28)) {
     const color = getVendorColor(m.client_id);
     const curVal = viewState.sortBy === 'cost' ? m.cost_usd : m.total_tokens;
     const pct = Math.round((curVal / totalM) * 100);
@@ -690,7 +1166,7 @@ export function renderToolsDeepView(
     const metrics = mk('div', 'bd-metrics');
     metrics.append(
       mk('span', 'bd-val', formatCompactTokens(m.total_tokens)),
-      mk('span', 'bd-sub', `${formatMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)} · ${pct}%`),
+      mk('span', 'bd-sub', `${formatReadableMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)} · ${pct}%`),
     );
     head.append(left, metrics);
 

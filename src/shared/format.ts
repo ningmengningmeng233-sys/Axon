@@ -149,6 +149,29 @@ export function formatMoneyFromUsd(
   return `${symbol}${amount.toFixed(Math.max(0, Math.min(4, digits)))}`;
 }
 
+/** High-readability currency formatting with thousand separators (e.g. ¥12,182 / ¥55.06 / ¥0.01). */
+export function formatReadableMoneyFromUsd(
+  usd: number,
+  currency: CurrencyCode,
+  usdToCny = 7.2,
+  options: { dropCentsOver?: number } = {},
+): string {
+  const code = normalizeCurrency(currency);
+  const amount = convertUsd(usd, code, usdToCny);
+  const symbol = currencySymbol(code);
+  const abs = Math.abs(amount);
+  const sign = amount < 0 ? '-' : '';
+  const dropThreshold = options.dropCentsOver ?? 100;
+  if (abs >= dropThreshold) {
+    return `${sign}${symbol}${Math.round(abs).toLocaleString('en-US')}`;
+  }
+  const digits = abs === 0 ? 0 : abs >= 0.01 ? 2 : 4;
+  return `${sign}${symbol}${abs.toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })}`;
+}
+
 export function formatResetCountdown(resetAtUnixSec: number | null | undefined, fallbackText = '—', nowMs = Date.now()): string {
   if (!resetAtUnixSec || !Number.isFinite(resetAtUnixSec)) return fallbackText;
   const diffSec = Math.max(0, Math.floor(resetAtUnixSec - nowMs / 1000));
@@ -269,7 +292,7 @@ export const HOME_MODULE_META: ReadonlyArray<{ id: HomeModuleId; label: string; 
   { id: 'overview', label: '用量总览与费用', desc: '周期切换、Token 与 ¥/$ 费用' },
   { id: 'limits', label: '套餐剩余额度', desc: '各家窗口余量进度与重置倒计时' },
   { id: 'clients', label: 'AI 工具与本地模型', desc: '全机客户端与 Ollama/LM Studio 拆解' },
-  { id: 'heatmap', label: '22 周活跃热力图', desc: '近 22 周调用强度，点击直达大盘' },
+  { id: 'heatmap', label: '22 周活跃热力图', desc: '近 22 周调用强度，点击直达仪表板' },
   { id: 'sessions', label: '桥接任务会话', desc: '按任务分组、Diff 展开与整段撤回' },
 ];
 

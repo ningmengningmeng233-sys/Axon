@@ -176,7 +176,7 @@ function renderDock(): void {
     } else if (today.clients.length > 0) {
       subEl.textContent = `活跃工具 ${today.clients.length} 个 · ${today.message_count} 次调用`;
     } else {
-      subEl.textContent = '今日尚无记录 · 点大盘可触发扫描';
+      subEl.textContent = '今日尚无记录 · 点仪表板可触发扫描';
     }
   }
 
@@ -195,7 +195,7 @@ function renderDock(): void {
   const listEl = byId('cardLimitsList');
   if (listEl) {
     if (!top3.length) {
-      listEl.innerHTML = '<div class="edge-limit-empty">暂无套餐额度记录<br/>可在主面板或大盘配置凭据</div>';
+      listEl.innerHTML = '<div class="edge-limit-empty">暂无套餐额度记录<br/>可在主面板或仪表板配置凭据</div>';
     } else {
       listEl.innerHTML = top3
         .map((provider) => {

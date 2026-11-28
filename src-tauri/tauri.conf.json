@@ -63,7 +63,7 @@
       },
       {
         "label": "dashboard",
-        "title": "灵桥 AI 统计大盘",
+        "title": "灵桥 · 使用仪表板",
         "url": "dashboard.html",
         "create": false,
         "width": 960,

@@ -82,6 +82,47 @@ export interface AreaSplineModel {
   axisDates: [string, string, string] | [];
 }
 
+export interface RichTrendSegment {
+  clientId: string;
+  tokens: number;
+  costUsd: number;
+  /** Fraction of the day's metric total (0..1). */
+  share: number;
+}
+
+export interface RichTrendPoint {
+  date: string;
+  x: number;
+  y: number;
+  value: number;
+  tokens: number;
+  costUsd: number;
+  ma7: number;
+  ma7Y: number;
+  topClientId: string | null;
+  topClientShare: number;
+  segments: RichTrendSegment[];
+}
+
+export interface RichTrendChartModel {
+  width: number;
+  height: number;
+  metric: TrendMetric;
+  plotTop: number;
+  baselineY: number;
+  maxValue: number;
+  points: RichTrendPoint[];
+  linePath: string;
+  areaPath: string;
+  ma7Path: string;
+  peakPoint: RichTrendPoint | null;
+  /** Reference tick values ordered top / middle / zero. */
+  yTicks: [number, number, number];
+  axisStart: string;
+  axisMid: string;
+  axisEnd: string;
+}
+
 export interface SparkBarItem {
   index: number;
   date: string;
@@ -670,6 +711,147 @@ export function buildSparkBarsModel(
   const axisEnd = bars.length > 0 ? bars[bars.length - 1].shortLabel : '';
 
   return { width, height, maxValue, bars, axisStart, axisMid, axisEnd };
+}
+
+function buildRichSegments(
+  byClient: Record<string, number>,
+  byClientCost: Record<string, number>,
+  metric: TrendMetric,
+): RichTrendSegment[] {
+  const ids = new Set<string>([...Object.keys(byClient), ...Object.keys(byClientCost)]);
+  const rows = [...ids]
+    .map((id) => {
+      const tokens = safeNum(byClient[id]);
+      const costUsd = safeNum(byClientCost[id]);
+      return { clientId: id, tokens, costUsd, metricVal: metric === 'cost' ? costUsd : tokens };
+    })
+    .filter((row) => row.tokens > 0 || row.costUsd > 0);
+  rows.sort((a, b) => b.metricVal - a.metricVal || b.tokens - a.tokens);
+  const total = rows.reduce((sum, row) => sum + row.metricVal, 0);
+  return rows.map((row) => ({
+    clientId: row.clientId,
+    tokens: row.tokens,
+    costUsd: row.costUsd,
+    share: total > 0 ? Math.min(1, row.metricVal / total) : 0,
+  }));
+}
+
+/**
+ * Builds the rich multi-mode trend chart model (smooth glowing curve + 7-day moving
+ * average + per-day client segments + reference ticks) absorbed from Token-Monitor's
+ * `usageCharts.js` / `trendCharts.js`.
+ */
+export function buildRichTrendChartModel(
+  dailyHistory: ReadonlyArray<DailyUsageBucket>,
+  options: {
+    days?: 7 | 14 | 30 | 90;
+    metric?: TrendMetric;
+    width?: number;
+    height?: number;
+    liveTodayTokens?: number;
+    liveTodayCostUsd?: number;
+    todayKey?: string;
+  } = {},
+): RichTrendChartModel {
+  const days = options.days ?? 14;
+  const width = options.width ?? 320;
+  const height = options.height ?? 132;
+  const metric: TrendMetric = options.metric ?? 'tokens';
+  const padTop = 14;
+  const padBottom = 4;
+  const padX = 4;
+  const innerW = Math.max(10, width - padX * 2);
+  const innerH = Math.max(10, height - padTop - padBottom);
+  const baselineY = padTop + innerH;
+
+  const series = buildDenseCalendarSeries(
+    dailyHistory,
+    days,
+    options.liveTodayTokens ?? 0,
+    options.liveTodayCostUsd ?? 0,
+    options.todayKey ?? localTodayKey(),
+  );
+
+  const values = series.map((row) => (metric === 'cost' ? row.costUsd : row.tokens));
+  const maxValue = values.reduce((max, value) => Math.max(max, value), 0);
+  const denom = maxValue > 0 ? maxValue : 1;
+  const stepX = series.length > 1 ? innerW / (series.length - 1) : 0;
+
+  const ma7Raw: number[] = values.map((_value, idx) => {
+    const start = Math.max(0, idx - 6);
+    let sum = 0;
+    let count = 0;
+    for (let i = start; i <= idx; i += 1) {
+      sum += values[i];
+      count += 1;
+    }
+    return count > 0 ? sum / count : 0;
+  });
+
+  const points: RichTrendPoint[] = series.map((row, idx) => {
+    const value = values[idx];
+    const x = series.length > 1 ? padX + idx * stepX : padX + innerW / 2;
+    const y = maxValue > 0 ? baselineY - (value / denom) * innerH : baselineY;
+    const ma7 = ma7Raw[idx];
+    const ma7Y =
+      maxValue > 0 ? Math.max(padTop, Math.min(baselineY, baselineY - (ma7 / denom) * innerH)) : baselineY;
+    return {
+      date: row.date,
+      x: round2(x),
+      y: round2(y),
+      value,
+      tokens: row.tokens,
+      costUsd: row.costUsd,
+      ma7: round2(ma7),
+      ma7Y: round2(ma7Y),
+      topClientId: row.topClientId,
+      topClientShare: row.topClientShare,
+      segments: buildRichSegments(row.byClient, row.byClientCost, metric),
+    };
+  });
+
+  const linePath = maxValue > 0 ? buildSmoothLinePath(points, padTop, baselineY) : '';
+  const areaPath =
+    linePath && points.length > 0
+      ? `${linePath} L${round2(points[points.length - 1].x)},${round2(baselineY)} L${round2(points[0].x)},${round2(baselineY)} Z`
+      : '';
+  const ma7Path =
+    maxValue > 0
+      ? buildSmoothLinePath(
+          points.map((p) => ({ x: p.x, y: p.ma7Y })),
+          padTop,
+          baselineY,
+        )
+      : '';
+
+  let peakPoint: RichTrendPoint | null = null;
+  for (const p of points) {
+    if (!peakPoint || p.value > peakPoint.value) peakPoint = p;
+  }
+  if (peakPoint && peakPoint.value <= 0) peakPoint = null;
+
+  const yTicks: [number, number, number] = [maxValue, maxValue / 2, 0];
+  const axisStart = points.length > 0 ? shortDateMd(points[0].date) : '';
+  const axisMid = points.length > 0 ? shortDateMd(points[Math.floor((points.length - 1) / 2)].date) : '';
+  const axisEnd = points.length > 0 ? shortDateMd(points[points.length - 1].date) : '';
+
+  return {
+    width,
+    height,
+    metric,
+    plotTop: padTop,
+    baselineY,
+    maxValue,
+    points,
+    linePath,
+    areaPath,
+    ma7Path,
+    peakPoint,
+    yTicks,
+    axisStart,
+    axisMid,
+    axisEnd,
+  };
 }
 
 /**

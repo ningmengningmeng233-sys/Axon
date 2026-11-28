@@ -11,7 +11,7 @@ export type WindowsBackdrop = 'acrylic' | 'blur';
 export type CurrencyCode = 'CNY' | 'USD';
 export type UsagePeriodKey = 'today' | 'week' | 'last7d' | 'month' | 'last30d' | 'all';
 export type HomeModuleId = 'overview' | 'limits' | 'clients' | 'heatmap' | 'sessions';
-export type DashboardTab = 'overview' | 'trends' | 'clients' | 'sessions';
+export type DashboardTab = 'overview' | 'trends' | 'clients' | 'projects' | 'sessions';
 export type ExportFormat = 'csv' | 'json' | 'html';
 
 export interface StealthConfig {
@@ -260,6 +260,30 @@ export interface DailyUsageBucket {
   by_client_cost: Record<string, number>;
 }
 
+export interface ProjectClientShare {
+  id: string;
+  label: string;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface ProjectUsageItem {
+  key: string;
+  label: string;
+  path: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  message_count: number;
+  session_count: number;
+  clients: ProjectClientShare[];
+  models: ModelUsageItem[];
+}
+
 export interface PeriodMonitorStats {
   period: UsagePeriodKey;
   total_tokens: number;
@@ -272,6 +296,7 @@ export interface PeriodMonitorStats {
   cache_hit_ratio: number;
   clients: ClientUsageItem[];
   models: ModelUsageItem[];
+  projects?: ProjectUsageItem[];
 }
 
 export interface LimitWindowItem {
@@ -519,6 +544,7 @@ export function createEmptyPeriodStats(period: UsagePeriodKey): PeriodMonitorSta
     cache_hit_ratio: 0,
     clients: [],
     models: [],
+    projects: [],
   };
 }
 

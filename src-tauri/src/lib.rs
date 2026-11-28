@@ -2620,7 +2620,7 @@ mod commands {
     ) -> Result<(), AppError> {
         let tab = initial_tab
             .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| matches!(t.as_str(), "overview" | "trends" | "clients" | "sessions"));
+            .filter(|t| matches!(t.as_str(), "overview" | "trends" | "clients" | "projects" | "sessions"));
         let after_ready: Option<Box<dyn FnOnce(&AppHandle) + Send>> = tab.map(|t| {
             let b: Box<dyn FnOnce(&AppHandle) + Send> = Box::new(move |app_ready| {
                 let payload = DashboardTabPayload { tab: t.clone() };
@@ -2628,6 +2628,8 @@ mod commands {
                 let app_d = app_ready.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(240)).await;
+                    let _ = app_d.emit(EVENT_DASHBOARD_TAB, payload.clone());
+                    tokio::time::sleep(Duration::from_millis(480)).await;
                     let _ = app_d.emit(EVENT_DASHBOARD_TAB, payload);
                 });
             });

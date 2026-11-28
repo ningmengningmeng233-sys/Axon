@@ -6,8 +6,12 @@ import {
 } from '../shared/analytics.ts';
 import {
   renderHomeTrendSpline,
+  renderModelsDeepView,
+  renderProjectsDeepView,
   renderToolsDeepView,
   renderTrendsCompareView,
+  type ModelsViewState,
+  type ProjectsViewState,
   type ToolsViewState,
   type TrendsViewState,
 } from './analytics_views.ts';
@@ -49,6 +53,7 @@ import {
   edgeScrollDelta,
   formatCompactTokens,
   formatMoneyFromUsd,
+  formatReadableMoneyFromUsd,
   formatRelativeTime,
   formatResetCountdown,
   getUsagePeriodLabel,
@@ -152,6 +157,46 @@ const CH_META: ReadonlyArray<readonly [TunnelKind, string, string]> = [
   ['none', '本机', '127.0.0.1 直连'],
 ];
 
+type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions';
+
+const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
+  'home',
+  'tools',
+  'projects',
+  'models',
+  'trends',
+  'sessions',
+];
+
+const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
+  home: '主页',
+  tools: '软件',
+  projects: '项目',
+  models: '模型',
+  trends: '趋势',
+  sessions: '桥接',
+};
+
+const PANEL_VIEW_ICONS: Readonly<Record<ActivePanelView, string>> = {
+  home: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>',
+  tools: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg>',
+  projects: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  models: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>',
+  trends: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M4 15l5-5 4 3 7-8"/></svg>',
+  sessions: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>',
+};
+
+function isActivePanelView(value: string | undefined): value is ActivePanelView {
+  return (
+    value === 'home' ||
+    value === 'tools' ||
+    value === 'projects' ||
+    value === 'models' ||
+    value === 'trends' ||
+    value === 'sessions'
+  );
+}
+
 function mk<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
@@ -239,6 +284,8 @@ function initPanelUi(): void {
   const btnCopyMenu = buttonById('btn-copy-menu');
   const wsSelectMenu = byId('ws-select-menu');
   const wsSelectTrigger = buttonById('ws-select-trigger');
+  const viewSwitcherMenu = byId('view-switcher-menu');
+  const btnViewMenu = buttonById('btn-view-menu');
   const settingsDrawer = byId('settings-drawer');
   const toastBar = byId('toast-bar');
   const btnTunnelToggle = buttonById('btn-tunnel-toggle');
@@ -297,10 +344,12 @@ function initPanelUi(): void {
   let currentAppearance: AppearanceConfig = { ...DEFAULT_APPEARANCE_CONFIG };
   let currentModulePrefs: HomeModulePref[] = DEFAULT_HOME_MODULE_PREFS.map((m) => ({ ...m }));
   let currentWindowBehavior: WindowBehavior = 'normal';
-  type ActivePanelView = 'home' | 'trends' | 'tools' | 'sessions';
   let activePanelView: ActivePanelView = 'home';
-  let trendsViewState: TrendsViewState = { days: 14, metric: 'tokens' };
-  let toolsViewState: ToolsViewState = { mode: 'tools', sortBy: 'tokens', expandedToolId: null };
+  let bridgeBarExpanded = false;
+  let trendsViewState: TrendsViewState = { days: 14, metric: 'tokens', chartMode: 'area' };
+  let toolsViewState: ToolsViewState = { sortBy: 'tokens', expandedToolId: null };
+  let projectsViewState: ProjectsViewState = { sortBy: 'tokens', expandedProjectKey: null };
+  let modelsViewState: ModelsViewState = { sortBy: 'tokens' };
 
   let expandedClientId: string | null = null;
   let expandedSessionId: string | null = null;
@@ -332,12 +381,13 @@ function initPanelUi(): void {
   const fail = (err: unknown) => showToast(formatIpcError(err));
 
   const closeMenus = () => {
-    for (const m of [chQuickMenu, copyPresetMenu, wsSelectMenu]) {
+    for (const m of [chQuickMenu, copyPresetMenu, wsSelectMenu, viewSwitcherMenu]) {
       if (m) m.hidden = true;
     }
-    for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger]) {
+    for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger, btnViewMenu]) {
       b?.setAttribute('aria-expanded', 'false');
     }
+    btnViewMenu?.classList.remove('is-open');
   };
 
   const syncMiniCardMode = () => {
@@ -679,7 +729,7 @@ function initPanelUi(): void {
     heroTokens.classList.toggle('is-long', heroText.length >= 10 && heroText.length < 13);
     heroTokens.classList.toggle('is-xl', heroText.length >= 13);
     setTxt('hero-tokens-compact', formatCompactTokens(totalTokens));
-    const heroCost = formatMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny);
+    const heroCost = formatReadableMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny);
     setTxt('hero-cost', heroCost);
 
     const deltaBtn = buttonById('hero-delta-badge');
@@ -862,7 +912,7 @@ function initPanelUi(): void {
       const metrics = mk('div', 'bd-metrics');
       metrics.append(
         mk('span', 'bd-val', formatCompactTokens(client.total_tokens)),
-        mk('span', 'bd-sub', `${formatMoneyFromUsd(client.cost_usd, currentCurrency, currentMonitor.usd_to_cny)} · ${pct}%`),
+        mk('span', 'bd-sub', `${formatReadableMoneyFromUsd(client.cost_usd, currentCurrency, currentMonitor.usd_to_cny)} · ${pct}%`),
       );
       head.append(left, metrics);
 
@@ -903,7 +953,7 @@ function initPanelUi(): void {
           mRow.append(
             mName,
             mk('span', 'model-sub-meta', `${formatCompactTokens(model.total_tokens)}${speedText}`),
-            mk('span', 'model-sub-meta', formatMoneyFromUsd(model.cost_usd, currentCurrency, currentMonitor.usd_to_cny)),
+            mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(model.cost_usd, currentCurrency, currentMonitor.usd_to_cny)),
           );
           mWrap.appendChild(mRow);
         }
@@ -1052,7 +1102,7 @@ function initPanelUi(): void {
         });
         acts.appendChild(b);
       }
-      const wide = mk('button', 'ctrl-btn ctrl-accent', '大盘查看 ↗');
+      const wide = mk('button', 'ctrl-btn ctrl-accent', '仪表板查看 ↗');
       wide.type = 'button';
       wide.addEventListener('click', () => openDashboard('sessions'));
       acts.appendChild(wide);
@@ -1063,24 +1113,46 @@ function initPanelUi(): void {
     }
   };
 
+  const syncBridgeBarVisibility = () => {
+    const bar = byId('bridge-bar');
+    const btn = buttonById('btn-bridge-toggle');
+    const show = activePanelView === 'sessions' || bridgeBarExpanded;
+    if (bar) bar.hidden = !show;
+    if (btn) {
+      btn.setAttribute('aria-expanded', String(show));
+      btn.classList.toggle('is-open', show);
+    }
+  };
+
   const renderActiveSubview = () => {
-    const trendsStage = byId('panel-trends-view');
-    const toolsStage = byId('panel-tools-view');
-    const sessionsStage = byId('panel-sessions-view');
+    const stages: Array<[string, ActivePanelView]> = [
+      ['panel-tools-view', 'tools'],
+      ['panel-projects-view', 'projects'],
+      ['panel-models-view', 'models'],
+      ['panel-trends-view', 'trends'],
+      ['panel-sessions-view', 'sessions'],
+    ];
 
     modulesFlow.hidden = activePanelView !== 'home';
-    if (trendsStage) trendsStage.hidden = activePanelView !== 'trends';
-    if (toolsStage) toolsStage.hidden = activePanelView !== 'tools';
-    if (sessionsStage) sessionsStage.hidden = activePanelView !== 'sessions';
+    for (const [id, view] of stages) {
+      const stage = byId(id);
+      if (stage) stage.hidden = activePanelView !== view;
+    }
 
-    document.querySelectorAll<HTMLButtonElement>('.footer-tab[data-panel-view]').forEach((btn) => {
+    setTxt('view-cycle-label', PANEL_VIEW_LABELS[activePanelView]);
+    const cycleIcon = byId('view-cycle-icon');
+    if (cycleIcon) cycleIcon.innerHTML = PANEL_VIEW_ICONS[activePanelView];
+
+    document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
       const active = btn.dataset.panelView === activePanelView;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     });
 
+    syncBridgeBarVisibility();
+
     if (activePanelView === 'trends') {
-      renderTrendsCompareView(trendsStage, currentMonitor, currentCurrency, trendsViewState, {
+      renderTrendsCompareView(byId('panel-trends-view'), currentMonitor, currentCurrency, trendsViewState, {
         onChangeDays: (days) => {
           trendsViewState = { ...trendsViewState, days };
           renderActiveSubview();
@@ -1089,20 +1161,20 @@ function initPanelUi(): void {
           trendsViewState = { ...trendsViewState, metric };
           renderActiveSubview();
         },
+        onChangeChartMode: (chartMode) => {
+          trendsViewState = { ...trendsViewState, chartMode };
+          renderActiveSubview();
+        },
         onOpenWideDashboard: () => openDashboard('trends'),
         onForceScan: () => triggerForceScan(),
       });
     } else if (activePanelView === 'tools') {
-      renderToolsDeepView(toolsStage, currentMonitor, currentPeriod, currentCurrency, toolsViewState, {
+      renderToolsDeepView(byId('panel-tools-view'), currentMonitor, currentPeriod, currentCurrency, toolsViewState, {
         onChangePeriod: (period) => {
           userSelectedPeriod = true;
           currentPeriod = period;
           renderOverviewCard();
           renderClientsCard();
-          renderActiveSubview();
-        },
-        onChangeMode: (mode) => {
-          toolsViewState = { ...toolsViewState, mode };
           renderActiveSubview();
         },
         onChangeSort: (sortBy) => {
@@ -1118,12 +1190,52 @@ function initPanelUi(): void {
         },
         onOpenWideDashboard: () => openDashboard('clients'),
       });
+    } else if (activePanelView === 'projects') {
+      renderProjectsDeepView(byId('panel-projects-view'), currentMonitor, currentPeriod, currentCurrency, projectsViewState, {
+        onChangePeriod: (period) => {
+          userSelectedPeriod = true;
+          currentPeriod = period;
+          renderOverviewCard();
+          renderClientsCard();
+          renderActiveSubview();
+        },
+        onChangeSort: (sortBy) => {
+          projectsViewState = { ...projectsViewState, sortBy };
+          renderActiveSubview();
+        },
+        onToggleExpand: (projectKey) => {
+          projectsViewState = {
+            ...projectsViewState,
+            expandedProjectKey:
+              projectsViewState.expandedProjectKey === projectKey ? null : projectKey,
+          };
+          renderActiveSubview();
+        },
+        onOpenWideDashboard: () => openDashboard('projects'),
+        onForceScan: () => triggerForceScan(),
+      });
+    } else if (activePanelView === 'models') {
+      renderModelsDeepView(byId('panel-models-view'), currentMonitor, currentPeriod, currentCurrency, modelsViewState, {
+        onChangePeriod: (period) => {
+          userSelectedPeriod = true;
+          currentPeriod = period;
+          renderOverviewCard();
+          renderClientsCard();
+          renderActiveSubview();
+        },
+        onChangeSort: (sortBy) => {
+          modelsViewState = { ...modelsViewState, sortBy };
+          renderActiveSubview();
+        },
+        onOpenWideDashboard: () => openDashboard('clients'),
+      });
     } else if (activePanelView === 'sessions') {
       renderSessionsCard();
     }
   };
 
   const switchPanelView = (view: ActivePanelView) => {
+    if (activePanelView === 'sessions' && view !== 'sessions') bridgeBarExpanded = false;
     activePanelView = view;
     if (settingsDrawer && !settingsDrawer.hidden) settingsDrawer.hidden = true;
     renderActiveSubview();
@@ -1287,6 +1399,25 @@ function initPanelUi(): void {
         statusPillBtn.textContent = `${statusText} ▾`;
       }
       setTxt('mini-status-chip', statusText.replace(/^●\s*/, ''));
+
+      const wsLabel = basenameOf(snap?.config.active_workspace);
+      const shortWs = wsLabel === '未选择工作区' ? '未启动' : wsLabel;
+      const chipText = kill
+        ? '已熔断'
+        : ph === 'Online'
+          ? `${lbl} · ${shortWs}`
+          : ph === 'Starting'
+            ? `${lbl} 启动中`
+            : ph === 'Probing'
+              ? `${lbl} 探活中`
+              : ph === 'DegradedReconnecting'
+                ? `重连 #${st.attempt}`
+                : ph === 'Error'
+                  ? `${lbl} 出错`
+                  : shortWs;
+      setTxt('bridge-chip-label', chipText);
+      const chipBtn = buttonById('btn-bridge-toggle');
+      if (chipBtn) chipBtn.title = `${chipText} · 点击展开或收起远程桥接与工作区控制栏`;
 
       const err = byId('err-banner');
       if (err) {
@@ -1726,12 +1857,14 @@ function initPanelUi(): void {
     });
   });
 
-  const openDashboard = (tab: 'overview' | 'trends' | 'clients' | 'sessions' = 'overview') => {
+  const openDashboard = (
+    tab: 'overview' | 'trends' | 'clients' | 'projects' | 'sessions' = 'overview',
+  ) => {
     if (!isTauriRuntime()) {
-      showToast('宽屏大盘需在桌面端运行');
+      showToast('使用仪表板需在桌面端运行');
       return;
     }
-    void ipc.openDashboardWindow(tab).catch(failMsg('打开大盘失败'));
+    void ipc.openDashboardWindow(tab).catch(failMsg('打开仪表板失败'));
   };
 
   byId('btn-open-dashboard')?.addEventListener('click', () => openDashboard('overview'));
@@ -1741,26 +1874,46 @@ function initPanelUi(): void {
   byId('btn-sessions-dashboard')?.addEventListener('click', () => switchPanelView('sessions'));
   byId('hero-delta-badge')?.addEventListener('click', () => switchPanelView('trends'));
   byId('btn-footer-dashboard')?.addEventListener('click', () => {
-    const tab =
-      activePanelView === 'trends'
-        ? 'trends'
-        : activePanelView === 'tools'
-          ? 'clients'
-          : activePanelView === 'sessions'
-            ? 'sessions'
-            : 'overview';
-    openDashboard(tab);
+    const tabMap: Record<ActivePanelView, 'overview' | 'trends' | 'clients' | 'projects' | 'sessions'> = {
+      home: 'overview',
+      tools: 'clients',
+      projects: 'projects',
+      models: 'clients',
+      trends: 'trends',
+      sessions: 'sessions',
+    };
+    openDashboard(tabMap[activePanelView]);
   });
   byId('btn-footer-settings')?.addEventListener('click', () => {
     closeMenus();
     if (settingsDrawer) settingsDrawer.hidden = !settingsDrawer.hidden;
   });
-  document.querySelectorAll<HTMLButtonElement>('.footer-tab[data-panel-view]').forEach((btn) => {
+
+  byId('btn-view-cycle')?.addEventListener('click', () => {
+    const idx = PANEL_VIEW_ORDER.indexOf(activePanelView);
+    const next = PANEL_VIEW_ORDER[(idx + 1) % PANEL_VIEW_ORDER.length];
+    closeMenus();
+    switchPanelView(next);
+  });
+  btnViewMenu?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const willOpen = viewSwitcherMenu?.hidden ?? false;
+    closeMenus();
+    if (viewSwitcherMenu) viewSwitcherMenu.hidden = !willOpen;
+    btnViewMenu.setAttribute('aria-expanded', String(willOpen));
+    btnViewMenu.classList.toggle('is-open', willOpen);
+  });
+  byId('btn-bridge-toggle')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    bridgeBarExpanded = !bridgeBarExpanded;
+    syncBridgeBarVisibility();
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const v = btn.dataset.panelView;
-      if (v === 'home' || v === 'trends' || v === 'tools' || v === 'sessions') {
-        switchPanelView(v);
-      }
+      if (!isActivePanelView(v)) return;
+      closeMenus();
+      switchPanelView(v);
     });
   });
   heatmapWrap?.addEventListener('click', () => openDashboard('overview'));

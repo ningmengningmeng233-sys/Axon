@@ -3,22 +3,42 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>灵桥 · 统计大盘</title>
+  <title>灵桥 · 使用仪表板</title>
   <link rel="stylesheet" href="/src/dashboard/dashboard.css" />
 </head>
 <body>
   <div id="dashShell" class="shell dash-shell">
     <header class="dash-header" data-tauri-drag-region>
       <div class="dash-brand" data-tauri-drag-region>
-        <span class="dash-brand-glyph" aria-hidden="true">Σ</span>
-        <span class="dash-title">灵桥 · AI 用量与桥接大盘</span>
+        <svg class="dash-brand-mark" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="dashBrandArch" x1="2.6" y1="14.4" x2="17.4" y2="6.2" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stop-color="#7EE8C2" />
+              <stop offset="0.55" stop-color="#9BD9DE" />
+              <stop offset="1" stop-color="#63B3F6" />
+            </linearGradient>
+            <radialGradient id="dashBrandOrb" cx="0.34" cy="0.28" r="0.86">
+              <stop offset="0" stop-color="#2C3852" />
+              <stop offset="0.58" stop-color="#131A29" />
+              <stop offset="1" stop-color="#070A10" />
+            </radialGradient>
+          </defs>
+          <rect x="0" y="0" width="20" height="20" rx="5.4" fill="#0B0E14" />
+          <rect x="0.5" y="0.5" width="19" height="19" rx="4.9" fill="none" stroke="rgba(232,238,244,0.16)" />
+          <circle cx="10" cy="10" r="6.5" fill="url(#dashBrandOrb)" />
+          <ellipse cx="7.7" cy="7.4" rx="2.4" ry="1.7" fill="rgba(238,245,251,0.16)" transform="rotate(-24 7.7 7.4)" />
+          <path d="M2.9 13.5C4.4 9.3 7.2 7 10 7s5.6 2.3 7.1 6.5" fill="none" stroke="url(#dashBrandArch)" stroke-width="1.7" stroke-linecap="round" />
+          <path d="M5.5 14.7C6.8 11.4 8.3 9.9 10 9.9s3.2 1.5 4.5 4.8" fill="none" stroke="url(#dashBrandArch)" stroke-width="0.95" stroke-linecap="round" opacity="0.62" />
+        </svg>
+        <span class="dash-title">灵桥 · 使用仪表板</span>
         <span id="dashStatusPill" class="dash-status-pill" data-state="idle">就绪</span>
       </div>
 
-      <nav class="dash-tabs" aria-label="大盘视图">
+      <nav class="dash-tabs" aria-label="仪表板视图">
         <button class="dash-tab active" data-tab="overview" type="button">总览</button>
         <button class="dash-tab" data-tab="trends" type="button">趋势</button>
-        <button class="dash-tab" data-tab="clients" type="button">工具与模型</button>
+        <button class="dash-tab" data-tab="clients" type="button">软件与模型</button>
+        <button class="dash-tab" data-tab="projects" type="button">项目</button>
         <button class="dash-tab" data-tab="sessions" type="button">桥接会话</button>
       </nav>
 
@@ -34,7 +54,7 @@
         </div>
         <button id="refreshBtn" class="icon-button" type="button" title="立即扫描并刷新额度">↻</button>
         <button id="minBtn" class="icon-button" type="button" title="最小化">−</button>
-        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭大盘">×</button>
+        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭仪表板">×</button>
       </div>
     </header>
 
@@ -89,6 +109,7 @@
             <div class="seg" data-control="mode">
               <button class="seg-btn active" data-mode="bars" type="button">堆叠柱状图</button>
               <button class="seg-btn" data-mode="kline" type="button">K 线波动图</button>
+              <button class="seg-btn" data-mode="area" type="button">曲线均线</button>
             </div>
             <div class="seg" data-control="metric">
               <button class="seg-btn active" data-metric="tokens" type="button">Tokens</button>
@@ -148,7 +169,31 @@
         </div>
       </section>
 
-      <!-- 4. 桥接会话 -->
+      <!-- 4. 项目 -->
+      <section id="projectsPane" class="dash-pane hidden">
+        <div class="dash-toolbar">
+          <input id="projectsSearchInput" class="dash-search-input" type="search" placeholder="搜索项目名称、路径或工具（如 lingoball、desktop、claude）..." />
+          <div class="seg" data-control="projectsPeriod">
+            <button class="seg-btn" data-period="today" type="button">今日</button>
+            <button class="seg-btn" data-period="week" type="button">本周</button>
+            <button class="seg-btn" data-period="last7d" type="button">近7天</button>
+            <button class="seg-btn" data-period="month" type="button">本月</button>
+            <button class="seg-btn active" data-period="last30d" type="button">近30天</button>
+            <button class="seg-btn" data-period="all" type="button">全部</button>
+          </div>
+          <div class="seg" data-control="projectsSort">
+            <button class="seg-btn active" data-sort="tokens" type="button">按 Token</button>
+            <button class="seg-btn" data-sort="cost" type="button">按费用</button>
+            <button class="seg-btn" data-sort="sessions" type="button">按会话数</button>
+          </div>
+        </div>
+
+        <div id="projectsSummaryBar" class="dash-compare-strip"></div>
+
+        <div id="projectsList" class="dash-project-list"></div>
+      </section>
+
+      <!-- 5. 桥接会话 -->
       <section id="sessionsPane" class="dash-pane hidden">
         <div class="dash-sessions-layout">
           <aside class="dash-sessions-list-pane">

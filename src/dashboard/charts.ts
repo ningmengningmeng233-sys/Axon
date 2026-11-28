@@ -196,6 +196,31 @@ export interface AreaLineModel {
   areaPath: string;
 }
 
+export interface AreaTrendChartOptions {
+  width?: number;
+  height?: number;
+  padTop?: number;
+  padRight?: number;
+  padBottom?: number;
+  padLeft?: number;
+  metric?: ChartMetric;
+  maWindow?: number;
+}
+
+export interface AreaTrendChartModel {
+  width: number;
+  height: number;
+  plot: ChartPlotRect;
+  maxVal: number;
+  points: AreaPoint[];
+  maPoints: AreaPoint[];
+  linePath: string;
+  areaPath: string;
+  maPath: string;
+  peak: AreaPoint | null;
+  peakIndex: number;
+}
+
 function n(value: unknown): number {
   const x = Number(value);
   return Number.isFinite(x) ? x : 0;
@@ -623,7 +648,7 @@ export function areaLineChart(
     y: yOf(p.value),
   }));
   const baseline = padTop + innerH;
-  const linePath = curve ? smoothLinePath(points) : straightLinePath(points);
+  const linePath = curve ? smoothLinePath(points, { minY: padTop, maxY: baseline }) : straightLinePath(points);
   const areaPath = points.length
     ? `${linePath} L${svgRound(points[points.length - 1].x)},${svgRound(baseline)} L${svgRound(points[0].x)},${svgRound(baseline)} Z`
     : '';
@@ -645,9 +670,14 @@ export function straightLinePath(points: readonly AreaPoint[]): string {
     : '';
 }
 
-export function smoothLinePath(points: readonly AreaPoint[]): string {
+export function smoothLinePath(
+  points: readonly AreaPoint[],
+  bounds?: { minY: number; maxY: number },
+): string {
   if (!points.length) return '';
   if (points.length < 3) return straightLinePath(points);
+  const clampY = (val: number) =>
+    bounds ? Math.max(bounds.minY, Math.min(bounds.maxY, val)) : val;
   let path = `M${svgRound(points[0].x)},${svgRound(points[0].y)}`;
   for (let i = 0; i < points.length - 1; i += 1) {
     const p0 = points[Math.max(0, i - 1)];
@@ -655,12 +685,98 @@ export function smoothLinePath(points: readonly AreaPoint[]): string {
     const p2 = points[i + 1];
     const p3 = points[Math.min(points.length - 1, i + 2)];
     const c1x = p1.x + (p2.x - p0.x) / 6;
-    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
     const c2x = p2.x - (p3.x - p1.x) / 6;
-    const c2y = p2.y - (p3.y - p1.y) / 6;
+    const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
     path += ` C${svgRound(c1x)},${svgRound(c1y)} ${svgRound(c2x)},${svgRound(c2y)} ${svgRound(p2.x)},${svgRound(p2.y)}`;
   }
   return path;
+}
+
+/** Trailing moving average; early points average the days available so far. */
+export function movingAverageSeries(values: readonly number[], window = 7): number[] {
+  const w = Math.max(1, Math.round(finiteNumber(window, 7)));
+  const out: number[] = [];
+  let sum = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    sum += n(values[i]);
+    if (i >= w) sum -= n(values[i - w]);
+    out.push(sum / Math.min(i + 1, w));
+  }
+  return out;
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  const x = Number(value);
+  return Number.isFinite(x) ? x : fallback;
+}
+
+export function areaTrendChart(
+  daily: readonly DailyChartEntry[],
+  options: AreaTrendChartOptions = {},
+): AreaTrendChartModel {
+  const width = options.width ?? 900;
+  const height = options.height ?? 320;
+  const padTop = options.padTop ?? 16;
+  const padRight = options.padRight ?? 18;
+  const padBottom = options.padBottom ?? 30;
+  const padLeft = options.padLeft ?? 64;
+  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
+
+  const arr = (Array.isArray(daily) ? daily : []).map((d) => ({
+    label: String(d.date),
+    value: n(d[metric]),
+  }));
+  const values = arr.map((p) => p.value);
+  const maxVal = Math.max(metric === 'cost' ? 0.01 : 1, ...values);
+  const innerW = Math.max(0, width - padLeft - padRight);
+  const innerH = Math.max(0, height - padTop - padBottom);
+  const xOf = (i: number): number => padLeft + (arr.length <= 1 ? innerW / 2 : (innerW * i) / (arr.length - 1));
+  const yOf = (value: number): number => padTop + innerH - (innerH * value) / maxVal;
+
+  const points: AreaPoint[] = arr.map((p, i) => ({
+    label: p.label,
+    value: p.value,
+    x: xOf(i),
+    y: yOf(p.value),
+  }));
+  const maValues = movingAverageSeries(values, options.maWindow ?? 7);
+  const maPoints: AreaPoint[] = maValues.map((value, i) => ({
+    label: arr[i].label,
+    value,
+    x: xOf(i),
+    y: yOf(value),
+  }));
+
+  const baseline = padTop + innerH;
+  const yBounds = { minY: padTop, maxY: baseline };
+  const linePath = smoothLinePath(points, yBounds);
+  const areaPath = points.length
+    ? `${linePath} L${svgRound(points[points.length - 1].x)},${svgRound(baseline)} L${svgRound(points[0].x)},${svgRound(baseline)} Z`
+    : '';
+
+  let peak: AreaPoint | null = null;
+  let peakIndex = -1;
+  points.forEach((point, i) => {
+    if (!peak || point.value > peak.value) {
+      peak = point;
+      peakIndex = i;
+    }
+  });
+
+  return {
+    width,
+    height,
+    plot: { x: padLeft, y: padTop, w: innerW, h: innerH },
+    maxVal,
+    points,
+    maPoints,
+    linePath,
+    areaPath,
+    maPath: smoothLinePath(maPoints, yBounds),
+    peak,
+    peakIndex,
+  };
 }
 
 export const VENDOR_COLORS: Readonly<Record<string, string>> = Object.freeze({
@@ -935,6 +1051,109 @@ export function candleChartSvg(
     : '';
 
   return `<svg class="dash-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${grid}${baseline}${parts}${crosshair}</svg>`;
+}
+
+export interface AreaTrendChartSvgOptions {
+  yTicks?: number;
+  formatTick?: (v: number) => string;
+  formatValue?: (v: number) => string;
+  axisLabel?: (point: AreaPoint, index: number, points: readonly AreaPoint[]) => string;
+  withCrosshair?: boolean;
+  gradientId?: string;
+  seriesLabel?: string;
+  maLabel?: string;
+}
+
+export function areaTrendChartSvg(
+  model: AreaTrendChartModel,
+  options: AreaTrendChartSvgOptions = {},
+): string {
+  const yTicks = options.yTicks ?? 4;
+  const formatTick = options.formatTick ?? ((v: number) => String(Math.round(v)));
+  const formatValue = options.formatValue ?? formatTick;
+  const axisLabel = options.axisLabel ?? (() => '');
+  const withCrosshair = options.withCrosshair ?? true;
+  const gid = String(options.gradientId ?? 'dashAreaTrend');
+  const seriesLabel = options.seriesLabel ?? '每日走势';
+  const maLabel = options.maLabel ?? '7 日均线';
+
+  if (!model.points.length) {
+    return renderEmptyChartSvg(model.width, model.height, '暂无该周期的用量趋势数据');
+  }
+
+  const p = model.plot;
+  const defs =
+    `<defs>`
+    + `<linearGradient id="${escapeXml(gid)}Fill" x1="0" y1="0" x2="0" y2="1">`
+    + `<stop offset="0" stop-color="#63B3F6" stop-opacity="0.44"></stop>`
+    + `<stop offset="0.55" stop-color="#63B3F6" stop-opacity="0.13"></stop>`
+    + `<stop offset="1" stop-color="#63B3F6" stop-opacity="0"></stop>`
+    + `</linearGradient>`
+    + `<linearGradient id="${escapeXml(gid)}Line" x1="0" y1="0" x2="1" y2="0">`
+    + `<stop offset="0" stop-color="#7EE8C2"></stop>`
+    + `<stop offset="1" stop-color="#63B3F6"></stop>`
+    + `</linearGradient>`
+    + `<filter id="${escapeXml(gid)}Glow" x="-120%" y="-120%" width="340%" height="340%" color-interpolation-filters="sRGB">`
+    + `<feDropShadow dx="0" dy="0" stdDeviation="3.2" flood-color="#7EE8C2" flood-opacity="0.9"></feDropShadow>`
+    + `</filter>`
+    + `</defs>`;
+
+  const grid = yAxisSvg(p, model.maxVal, yTicks, formatTick);
+  const baseline = `<line class="axis-base" x1="${svgRound(p.x)}" y1="${svgRound(p.y + p.h)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(p.y + p.h)}"></line>`;
+
+  const fill = model.areaPath
+    ? `<path class="area-fill" d="${model.areaPath}" fill="url(#${escapeXml(gid)}Fill)"></path>`
+    : '';
+  const line = model.linePath
+    ? `<path class="area-line" d="${model.linePath}" fill="none" stroke="url(#${escapeXml(gid)}Line)"></path>`
+    : '';
+  const maLine = model.maPath
+    ? `<path class="area-ma-line" d="${model.maPath}" fill="none"></path>`
+    : '';
+
+  const slot = model.points.length > 1 ? p.w / (model.points.length - 1) : p.w;
+  const hovers = model.points
+    .map((point, i) => {
+      const w = Math.max(4, Math.min(slot, p.w));
+      const x = Math.max(p.x, Math.min(p.x + p.w - w, point.x - w / 2));
+      const label = axisLabel(point, i, model.points);
+      const labelSvg = label
+        ? `<text class="axis-label" x="${svgRound(point.x)}" y="${svgRound(model.height - 4)}" text-anchor="middle">${escapeXml(label)}</text>`
+        : '';
+      return (
+        `<rect data-i="${i}" data-cx="${svgRound(point.x)}" x="${svgRound(x)}" y="${svgRound(p.y)}" width="${svgRound(w)}" height="${svgRound(p.h)}" class="bar-hover area-hover"></rect>`
+        + labelSvg
+      );
+    })
+    .join('');
+
+  const peakLabelY = model.peak
+    ? model.peak.y <= p.y + 14
+      ? model.peak.y + 17
+      : model.peak.y - 10
+    : p.y + 12;
+  const peakSvg = model.peak
+    ? `<g class="area-peak"><circle cx="${svgRound(model.peak.x)}" cy="${svgRound(model.peak.y)}" r="4.4" filter="url(#${escapeXml(gid)}Glow)"></circle>`
+      + `<text x="${svgRound(model.peak.x)}" y="${svgRound(peakLabelY)}" text-anchor="middle">${escapeXml(formatValue(model.peak.value))}</text></g>`
+    : '';
+
+  const peakOnRight = Boolean(model.peak && model.peak.x > p.x + p.w * 0.55);
+  const legendX = peakOnRight ? p.x + 12 : Math.max(p.x + 8, p.x + p.w - 150);
+  const legendY = p.y + 8;
+  const legend =
+    `<g class="area-legend" transform="translate(${svgRound(legendX)},${svgRound(legendY)})">`
+    + `<rect class="area-legend-bg" x="0" y="0" width="142" height="38" rx="7"></rect>`
+    + `<line class="area-legend-line" x1="9" y1="12" x2="23" y2="12" stroke="url(#${escapeXml(gid)}Line)"></line>`
+    + `<text class="area-legend-text" x="28" y="15.5">${escapeXml(seriesLabel)}</text>`
+    + `<line class="area-legend-ma" x1="9" y1="27" x2="23" y2="27"></line>`
+    + `<text class="area-legend-text" x="28" y="30.5">${escapeXml(maLabel)}</text>`
+    + `</g>`;
+
+  const crosshair = withCrosshair
+    ? `<g class="chart-crosshair" hidden><line class="crosshair-line crosshair-v" x1="0" y1="${svgRound(p.y)}" x2="0" y2="${svgRound(p.y + p.h)}"></line><line class="crosshair-line crosshair-h" x1="${svgRound(p.x)}" y1="0" x2="${svgRound(p.x + p.w)}" y2="0"></line></g>`
+    : '';
+
+  return `<svg class="dash-chart dash-area-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${defs}${grid}${baseline}${fill}${line}${maLine}${peakSvg}${hovers}${legend}${crosshair}</svg>`;
 }
 
 export interface HeatmapSvgOptions {

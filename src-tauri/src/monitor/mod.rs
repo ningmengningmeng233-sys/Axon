@@ -6,9 +6,10 @@ pub mod zcode_discovery;
 use crate::config::{AppConfig, CurrencyCode, UsagePeriodKey};
 use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms};
 use crate::monitor::tokscale::{
-    client_display_label, ensure_tokscale_binary, parse_tokscale_graph_json,
-    parse_tokscale_models_json, query_tokscale_version, run_hidden_command_stdout_with_proxy,
-    run_pre_scan_self_syncs, DailyClientModelRecord, ModelThroughputSample,
+    client_display_label, ensure_tokscale_binary, normalize_project_identity,
+    parse_tokscale_graph_json, parse_tokscale_windowed_models_json, query_tokscale_version,
+    run_hidden_command_stdout_with_proxy, run_pre_scan_self_syncs, DailyClientModelRecord,
+    ModelThroughputSample, WindowedModelEntry,
 };
 use crate::token_stats::{civil_from_days, current_local_stamp, days_from_civil, TokenStatsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,32 @@ pub struct DailyUsageBucket {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectClientShare {
+    pub id: String,
+    pub label: String,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectUsageItem {
+    pub key: String,
+    pub label: String,
+    pub path: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+    pub session_count: u64,
+    pub clients: Vec<ProjectClientShare>,
+    pub models: Vec<ModelUsageItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeriodMonitorStats {
     pub period: UsagePeriodKey,
     pub total_tokens: u64,
@@ -90,6 +117,8 @@ pub struct PeriodMonitorStats {
     pub cache_hit_ratio: f64,
     pub clients: Vec<ClientUsageItem>,
     pub models: Vec<ModelUsageItem>,
+    #[serde(default)]
+    pub projects: Vec<ProjectUsageItem>,
 }
 
 impl PeriodMonitorStats {
@@ -106,6 +135,7 @@ impl PeriodMonitorStats {
             cache_hit_ratio: 0.0,
             clients: Vec::new(),
             models: Vec::new(),
+            projects: Vec::new(),
         }
     }
 }
@@ -212,6 +242,7 @@ pub struct MonitorEngine {
     snapshot: RwLock<MonitorSnapshot>,
     last_live_records: RwLock<Vec<DailyClientModelRecord>>,
     last_today_samples: RwLock<Vec<ModelThroughputSample>>,
+    last_window_entries: RwLock<HashMap<String, Vec<WindowedModelEntry>>>,
     exe_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     cache_path: Option<PathBuf>,
@@ -262,6 +293,7 @@ impl MonitorEngine {
             snapshot: RwLock::new(initial_snap),
             last_live_records: RwLock::new(Vec::new()),
             last_today_samples: RwLock::new(Vec::new()),
+            last_window_entries: RwLock::new(HashMap::new()),
             exe_dir,
             data_dir,
             cache_path,
@@ -398,10 +430,11 @@ impl MonitorEngine {
             || last_sync == 0
             || now_before_sync.saturating_sub(last_sync) >= SELF_SYNC_THROTTLE_MS;
 
+        let stamp_for_cmd = current_local_stamp();
         let (tokscale_res, runtimes, rate_res) = tokio::join!(
             async {
                 let Some(ref bin) = bin_opt else {
-                    return (None, Vec::new(), Vec::new(), bootstrap_err.clone());
+                    return (None, Vec::new(), Vec::new(), HashMap::new(), bootstrap_err.clone());
                 };
                 if should_self_sync {
                     self.last_self_sync_ms
@@ -411,22 +444,32 @@ impl MonitorEngine {
                 let ver = query_tokscale_version(bin).await;
                 let graph_online = ["graph", "--no-spinner"];
                 let graph_offline = ["graph", "--offline", "--no-spinner"];
-                let models_online = [
-                    "--json",
-                    "--today",
+
+                let mut win_online_owned: Vec<String> = vec!["--json".into()];
+                let mut win_offline_owned: Vec<String> = vec!["--json".into(), "--offline".into()];
+                for pkey in UsagePeriodKey::ALL_KEYS {
+                    let spec = match period_start_epoch_day(pkey, stamp_for_cmd.epoch_days) {
+                        Some(start) => format!("{}:{}:", pkey.as_str(), epoch_days_to_iso(start)),
+                        None => format!("{}::", pkey.as_str()),
+                    };
+                    win_online_owned.push("--window".into());
+                    win_online_owned.push(spec.clone());
+                    win_offline_owned.push("--window".into());
+                    win_offline_owned.push(spec);
+                }
+                for tail in [
                     "--group-by",
-                    "client,provider,model",
+                    "client,workspace,session,model",
+                    "--merge-worktrees",
                     "--no-spinner",
-                ];
-                let models_offline = [
-                    "--json",
-                    "--offline",
-                    "--today",
-                    "--group-by",
-                    "client,provider,model",
-                    "--no-spinner",
-                ];
-                let (graph_out, models_out) = tokio::join!(
+                ] {
+                    win_online_owned.push(tail.into());
+                    win_offline_owned.push(tail.into());
+                }
+                let win_online_refs: Vec<&str> = win_online_owned.iter().map(String::as_str).collect();
+                let win_offline_refs: Vec<&str> = win_offline_owned.iter().map(String::as_str).collect();
+
+                let (graph_out, windows_out) = tokio::join!(
                     async {
                         match run_hidden_command_stdout_with_proxy(
                             bin,
@@ -451,8 +494,8 @@ impl MonitorEngine {
                     async {
                         match run_hidden_command_stdout_with_proxy(
                             bin,
-                            &models_online,
-                            Duration::from_secs(25),
+                            &win_online_refs,
+                            Duration::from_secs(40),
                             proxy_url.as_deref(),
                         )
                         .await
@@ -461,8 +504,8 @@ impl MonitorEngine {
                             Err(_) => {
                                 run_hidden_command_stdout_with_proxy(
                                     bin,
-                                    &models_offline,
-                                    Duration::from_secs(20),
+                                    &win_offline_refs,
+                                    Duration::from_secs(35),
                                     None,
                                 )
                                 .await
@@ -484,17 +527,23 @@ impl MonitorEngine {
                         Vec::new()
                     }
                 };
-                let samples = models_out
+                let window_map = windows_out
                     .ok()
-                    .and_then(|s| parse_tokscale_models_json(&s).ok())
+                    .and_then(|s| parse_tokscale_windowed_models_json(&s).ok())
                     .unwrap_or_default();
-                (ver, records, samples, err_msg)
+                let samples: Vec<ModelThroughputSample> = window_map
+                    .get("today")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| window_map.get("last7d"))
+                    .map(|entries| entries.iter().map(WindowedModelEntry::to_throughput_sample).collect())
+                    .unwrap_or_default();
+                (ver, records, samples, window_map, err_msg)
             },
             scan_local_runtimes(),
             self.fetch_exchange_rate_if_stale(proxy_url.as_deref()),
         );
 
-        let (tokscale_version, live_records, today_samples, scan_err) = tokscale_res;
+        let (tokscale_version, live_records, today_samples, window_entries, scan_err) = tokscale_res;
         if !live_records.is_empty() {
             *self
                 .last_live_records
@@ -506,6 +555,12 @@ impl MonitorEngine {
                 .last_today_samples
                 .write()
                 .unwrap_or_else(|p| p.into_inner()) = today_samples.clone();
+        }
+        if !window_entries.is_empty() {
+            *self
+                .last_window_entries
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = window_entries.clone();
         }
 
         let effective_live = if live_records.is_empty() {
@@ -524,9 +579,17 @@ impl MonitorEngine {
         } else {
             today_samples
         };
+        let effective_windows = if window_entries.is_empty() {
+            self.last_window_entries
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        } else {
+            window_entries
+        };
 
         let stamp = current_local_stamp();
-        let (periods, daily_history, kpis) = aggregate_monitor_data(
+        let (mut periods, daily_history, kpis) = aggregate_monitor_data(
             &effective_live,
             &[],
             &effective_samples,
@@ -534,6 +597,21 @@ impl MonitorEngine {
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
+        let filter_set: HashSet<String> = cfg
+            .monitor
+            .enabled_clients
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for pkey in UsagePeriodKey::ALL_KEYS {
+            if let Some(entries) = effective_windows.get(pkey.as_str()) {
+                let projects = aggregate_projects_for_entries(entries, &filter_set);
+                if let Some(stats) = periods.get_mut(pkey.as_str()) {
+                    stats.projects = projects;
+                }
+            }
+        }
 
         let (usd_to_cny, rate_source) = rate_res;
         let now_ms = now_unix_ms();
@@ -725,6 +803,163 @@ pub fn parse_date_to_epoch_days(date: &str) -> Option<i64> {
         return None;
     }
     Some(days_from_civil(y, m, d))
+}
+
+pub fn epoch_days_to_iso(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+pub fn aggregate_projects_for_entries(
+    entries: &[WindowedModelEntry],
+    filter_set: &HashSet<String>,
+) -> Vec<ProjectUsageItem> {
+    struct ProjAcc {
+        label: String,
+        path: Option<String>,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
+        total: u64,
+        cost: f64,
+        messages: u64,
+        sessions: HashSet<String>,
+        clients: HashMap<String, (u64, f64)>,
+        models: HashMap<(String, String), ModelUsageItem>,
+    }
+
+    let mut by_project: HashMap<String, ProjAcc> = HashMap::new();
+    for entry in entries {
+        if !filter_set.is_empty() && !filter_set.contains(&entry.client_id) {
+            continue;
+        }
+        let Some((key, label, path)) = normalize_project_identity(
+            entry.workspace_key.as_deref(),
+            entry.workspace_label.as_deref(),
+        ) else {
+            continue;
+        };
+
+        let acc = by_project.entry(key).or_insert_with(|| ProjAcc {
+            label: label.clone(),
+            path: path.clone(),
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+            total: 0,
+            cost: 0.0,
+            messages: 0,
+            sessions: HashSet::new(),
+            clients: HashMap::new(),
+            models: HashMap::new(),
+        });
+        if acc.path.is_none() && path.is_some() {
+            acc.path = path;
+        }
+        if label.len() < acc.label.len() && !label.is_empty() {
+            acc.label = label;
+        }
+        acc.input = acc.input.saturating_add(entry.input_tokens);
+        acc.output = acc.output.saturating_add(entry.output_tokens);
+        acc.cache_read = acc.cache_read.saturating_add(entry.cache_read_tokens);
+        acc.cache_write = acc.cache_write.saturating_add(entry.cache_write_tokens);
+        acc.reasoning = acc.reasoning.saturating_add(entry.reasoning_tokens);
+        acc.total = acc.total.saturating_add(entry.total_tokens);
+        acc.cost += entry.cost_usd;
+        acc.messages = acc.messages.saturating_add(entry.message_count);
+        if let Some(ref sid) = entry.session_id {
+            acc.sessions.insert(sid.clone());
+        }
+
+        let c_slot = acc
+            .clients
+            .entry(entry.client_id.clone())
+            .or_insert((0, 0.0));
+        c_slot.0 = c_slot.0.saturating_add(entry.total_tokens);
+        c_slot.1 += entry.cost_usd;
+
+        let m_slot = acc
+            .models
+            .entry((entry.client_id.clone(), entry.model.clone()))
+            .or_insert_with(|| ModelUsageItem {
+                model: entry.model.clone(),
+                provider: entry.provider.clone(),
+                client_id: entry.client_id.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                message_count: 0,
+                ms_per_1k_tokens: entry.ms_per_1k_tokens,
+            });
+        m_slot.input_tokens = m_slot.input_tokens.saturating_add(entry.input_tokens);
+        m_slot.output_tokens = m_slot.output_tokens.saturating_add(entry.output_tokens);
+        m_slot.cache_read_tokens = m_slot.cache_read_tokens.saturating_add(entry.cache_read_tokens);
+        m_slot.reasoning_tokens = m_slot.reasoning_tokens.saturating_add(entry.reasoning_tokens);
+        m_slot.total_tokens = m_slot.total_tokens.saturating_add(entry.total_tokens);
+        m_slot.cost_usd += entry.cost_usd;
+        m_slot.message_count = m_slot.message_count.saturating_add(entry.message_count);
+        if m_slot.ms_per_1k_tokens.is_none() {
+            m_slot.ms_per_1k_tokens = entry.ms_per_1k_tokens;
+        }
+    }
+
+    let mut projects: Vec<ProjectUsageItem> = by_project
+        .into_iter()
+        .map(|(key, acc)| {
+            let mut clients: Vec<ProjectClientShare> = acc
+                .clients
+                .into_iter()
+                .map(|(id, (tok, cost))| ProjectClientShare {
+                    label: client_display_label(&id),
+                    id,
+                    total_tokens: tok,
+                    cost_usd: cost,
+                })
+                .collect();
+            clients.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            let mut models: Vec<ModelUsageItem> = acc.models.into_values().collect();
+            models.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.model.cmp(&b.model))
+            });
+
+            ProjectUsageItem {
+                key,
+                label: acc.label,
+                path: acc.path,
+                input_tokens: acc.input,
+                output_tokens: acc.output,
+                cache_read_tokens: acc.cache_read,
+                cache_write_tokens: acc.cache_write,
+                reasoning_tokens: acc.reasoning,
+                total_tokens: acc.total,
+                cost_usd: acc.cost,
+                message_count: acc.messages,
+                session_count: acc.sessions.len() as u64,
+                clients,
+                models,
+            }
+        })
+        .collect();
+    projects.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    projects
 }
 
 /// Merges live scanned records with imported historical records without double-counting:
@@ -1091,6 +1326,7 @@ fn build_period_stats(
         cache_hit_ratio,
         clients,
         models,
+        projects: Vec::new(),
     }
 }
 
@@ -1172,6 +1408,7 @@ fn compute_kpis(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::tokscale::parse_tokscale_models_json;
     use crate::token_stats::{local_stamp_from_parts, TokenDelta, TokenStatsEngine};
 
     #[test]
@@ -1325,5 +1562,57 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].total_tokens, 170); // codex has disjoint reasoning
         assert_eq!(samples[0].ms_per_1k_tokens, Some(75.5));
+    }
+
+    #[test]
+    fn aggregates_windowed_project_usage_cleanly() {
+        let windowed_json = r#"{
+            "schemaVersion": 1,
+            "windows": {
+                "today": {
+                    "entries": [
+                        {
+                            "client": "antigravity-extension",
+                            "workspaceKey": "c:/Users/Janson/Desktop/codex项目",
+                            "workspaceLabel": "c:/Users/Janson/Desktop/codex项目",
+                            "sessionId": "sess-1",
+                            "model": "gemini-4-neon",
+                            "provider": "google",
+                            "input": 1000,
+                            "output": 200,
+                            "cacheRead": 8000,
+                            "cacheWrite": 0,
+                            "reasoning": 50,
+                            "messageCount": 4,
+                            "cost": 1.25
+                        },
+                        {
+                            "client": "zcode",
+                            "workspaceKey": "c:/Users/Janson/Desktop/codex项目",
+                            "workspaceLabel": "codex项目",
+                            "sessionId": "sess-2",
+                            "model": "glm-5",
+                            "provider": "zhipu",
+                            "input": 500,
+                            "output": 300,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "reasoning": 100,
+                            "messageCount": 2,
+                            "cost": 0.25
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let map = parse_tokscale_windowed_models_json(windowed_json).unwrap();
+        let entries = map.get("today").unwrap();
+        let projects = aggregate_projects_for_entries(entries, &HashSet::new());
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].label, "codex项目");
+        assert_eq!(projects[0].session_count, 2);
+        assert_eq!(projects[0].clients.len(), 2);
+        assert_eq!(projects[0].clients[0].id, "antigravity");
+        assert_eq!(projects[0].total_tokens, 9200 + 900);
     }
 }

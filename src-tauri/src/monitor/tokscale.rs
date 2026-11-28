@@ -40,6 +40,81 @@ pub struct ModelThroughputSample {
     pub ms_per_1k_tokens: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowedModelEntry {
+    pub client_id: String,
+    pub workspace_key: Option<String>,
+    pub workspace_label: Option<String>,
+    pub session_id: Option<String>,
+    pub model: String,
+    pub provider: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+    pub ms_per_1k_tokens: Option<f64>,
+}
+
+impl WindowedModelEntry {
+    pub fn to_throughput_sample(&self) -> ModelThroughputSample {
+        ModelThroughputSample {
+            client_id: self.client_id.clone(),
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            total_tokens: self.total_tokens,
+            cost_usd: self.cost_usd,
+            message_count: self.message_count,
+            ms_per_1k_tokens: self.ms_per_1k_tokens,
+        }
+    }
+}
+
+/// Normalizes a raw `workspaceKey` / `workspaceLabel` pair into `(canonical_key, display_label, optional_full_path)`.
+pub fn normalize_project_identity(
+    raw_key: Option<&str>,
+    raw_label: Option<&str>,
+) -> Option<(String, String, Option<String>)> {
+    let key_clean = raw_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let label_clean = raw_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+
+    let source = label_clean.or(key_clean)?;
+    let normalized_slashes = source.replace('\\', "/");
+    let trimmed_path = normalized_slashes.trim_end_matches('/');
+    let display_label = trimmed_path
+        .rsplit('/')
+        .find(|seg| !seg.is_empty() && !seg.ends_with(':'))
+        .unwrap_or(trimmed_path)
+        .trim()
+        .to_string();
+    if display_label.is_empty() {
+        return None;
+    }
+
+    let full_path = key_clean
+        .map(|s| s.replace('\\', "/").trim_end_matches('/').to_string())
+        .filter(|s| s.contains('/'));
+
+    let canonical_key = full_path
+        .as_deref()
+        .unwrap_or(&display_label)
+        .to_ascii_lowercase();
+
+    Some((canonical_key, display_label, full_path))
+}
+
 /// Locates `tokscale` executable strictly in portable/standard locations (zero host-specific paths):
 /// 1. `<exe_dir>/bin/tokscale(.exe)` or `<exe_dir>/tokscale(.exe)`
 /// 2. `<data_dir>/bin/tokscale(.exe)`
@@ -728,4 +803,111 @@ pub fn parse_tokscale_models_json(stdout: &str) -> Result<Vec<ModelThroughputSam
         });
     }
     Ok(out)
+}
+
+fn parse_window_entries_array(entries: &[Value]) -> Vec<WindowedModelEntry> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let client_id = normalize_client_id(
+            entry
+                .get("client")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown"),
+        );
+        let model = entry
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let provider = entry
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| infer_provider_from_model(&model, &client_id));
+
+        let workspace_key = entry
+            .get("workspaceKey")
+            .or_else(|| entry.get("workspace"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let workspace_label = entry
+            .get("workspaceLabel")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let session_id = entry
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let input = as_u64(entry.get("input"));
+        let output = as_u64(entry.get("output"));
+        let cache_read = as_u64(entry.get("cacheRead"));
+        let cache_write = as_u64(entry.get("cacheWrite"));
+        let reasoning = as_u64(entry.get("reasoning"));
+        let disjoint = has_disjoint_reasoning(&client_id);
+        let total = input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+            .saturating_add(if disjoint { reasoning } else { 0 });
+        let cost = as_f64(entry.get("cost")).max(0.0);
+        let messages = as_u64(entry.get("messageCount"));
+        if total == 0 && cost == 0.0 && messages == 0 {
+            continue;
+        }
+        let ms_per_1k = entry
+            .get("performance")
+            .and_then(|p| p.get("msPer1KTokens"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        out.push(WindowedModelEntry {
+            client_id,
+            workspace_key,
+            workspace_label,
+            session_id,
+            model,
+            provider,
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            reasoning_tokens: reasoning,
+            total_tokens: total,
+            cost_usd: cost,
+            message_count: messages,
+            ms_per_1k_tokens: ms_per_1k,
+        });
+    }
+    out
+}
+
+/// Parses `tokscale --json --window <k:since:until> ... --group-by client,workspace,session,model`.
+pub fn parse_tokscale_windowed_models_json(
+    stdout: &str,
+) -> Result<std::collections::HashMap<String, Vec<WindowedModelEntry>>, String> {
+    let root = extract_json_payload(stdout)?;
+    let mut map = std::collections::HashMap::new();
+    if let Some(windows) = root.get("windows").and_then(|v| v.as_object()) {
+        for (name, body) in windows {
+            if let Some(entries) = body.get("entries").and_then(|v| v.as_array()) {
+                map.insert(name.clone(), parse_window_entries_array(entries));
+            }
+        }
+        return Ok(map);
+    }
+    if let Some(entries) = root.get("entries").and_then(|v| v.as_array()) {
+        map.insert("today".to_string(), parse_window_entries_array(entries));
+    }
+    Ok(map)
 }

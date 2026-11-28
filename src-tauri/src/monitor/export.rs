@@ -336,6 +336,7 @@ mod tests {
             cache_hit_ratio: 0.85,
             clients: vec![client],
             models: vec![model],
+            projects: Vec::new(),
         };
         snap.periods.insert("today".into(), stats);
 
