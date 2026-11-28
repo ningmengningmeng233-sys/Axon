@@ -2,6 +2,7 @@ pub mod config;
 pub mod fs_ops;
 pub mod log_vault;
 pub mod mcp;
+pub mod monitor;
 pub mod platform;
 pub mod security;
 pub mod token_stats;
@@ -9,18 +10,23 @@ pub mod tunnel;
 
 use crate::config::{
     compute_workspace_id, default_secrets_store, generate_mcp_token_192bit,
-    load_or_rotate_secrets, AppConfig, AppDataPaths, LegacyImportPreview, ProxyMode,
-    SecretsBundle, SecretsStore, StealthConfig, TunnelKind, WorkspaceBookmark,
-    WorkspaceSafetyPolicy,
+    load_or_rotate_secrets, AppConfig, AppDataPaths, AppearanceConfig, AppearancePatch,
+    CurrencyCode, LegacyImportPreview, MonitorConfigPatch, ProxyMode, SecretsBundle, SecretsStore,
+    StealthConfig, StoredLimitCredential, TunnelKind, UsagePeriodKey, WindowBehavior,
+    WorkspaceBookmark, WorkspaceSafetyPolicy,
 };
 use crate::fs_ops::jobs::JobManager;
-use crate::log_vault::{ActivityEvent, LogVault};
+use crate::log_vault::{ActivityEvent, ActivitySessionGroup, LogVault};
 use crate::mcp::{
     auth::AuthContext,
     server::{start_mcp_http_server, McpServerHandle},
     tools::{LingoMcpService, McpToolsPolicy},
 };
 pub use crate::mcp::tools::BallProgressPayload;
+use crate::monitor::{
+    LimitProviderStatus, MonitorEngine, MonitorSnapshot, TokenMonitorImportInfo,
+    TokenMonitorImportResult,
+};
 use crate::platform::{default_driver, PlatformDriver};
 use crate::security::{
     approval::{ApprovalGate, ApprovalKind, ApprovalRequest},
@@ -41,7 +47,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -61,6 +67,9 @@ pub const EVENT_BALL_DROP_HOVER: &str = "ball://drop-hover";
 pub const EVENT_BALL_CUSTOM_SKIN: &str = "ball://custom-skin";
 pub const EVENT_BALL_DRAG_ENDED: &str = "ball://drag-ended";
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
+pub const EVENT_MONITOR_UPDATED: &str = "lingoball://monitor-updated";
+pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
+pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
 
 const SKIN_GLASS_PNG: &[u8] = include_bytes!("../assets/skin-glass.png");
 const SKIN_LIGHT_PNG: &[u8] = include_bytes!("../assets/skin-light.png");
@@ -222,11 +231,35 @@ pub struct OAuthPairingStartResponse {
     pub expires_in_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppearanceUpdatedPayload {
+    pub theme: String,
+    pub appearance: AppearanceConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardTabPayload {
+    pub tab: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackSessionResult {
+    pub restored: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportUsageReportResult {
+    pub saved_path: Option<String>,
+    pub bytes: usize,
+}
+
 pub struct AppRuntimeState {
     paths: Option<AppDataPaths>,
     config: RwLock<AppConfig>,
     secrets_store: Option<Arc<dyn SecretsStore>>,
     secrets: Arc<Mutex<SecretsBundle>>,
+    limit_credentials: Arc<Mutex<HashMap<String, StoredLimitCredential>>>,
     needs_reauth_notice: bool,
     mcp_token_cached: String,
     active_workspace_id: RwLock<String>,
@@ -242,6 +275,7 @@ pub struct AppRuntimeState {
     mcp_server: AsyncMutex<Option<McpServerHandle>>,
     tunnel_manager: TunnelManager,
     token_stats: Arc<TokenStatsEngine>,
+    monitor: Arc<MonitorEngine>,
     driver: Arc<dyn PlatformDriver>,
 }
 
@@ -302,6 +336,7 @@ impl AppRuntimeState {
             config: RwLock::new(cfg),
             secrets_store: None,
             secrets,
+            limit_credentials: Arc::new(Mutex::new(HashMap::new())),
             needs_reauth_notice: false,
             mcp_token_cached: token,
             active_workspace_id: RwLock::new(ws_id),
@@ -317,6 +352,7 @@ impl AppRuntimeState {
             mcp_server: AsyncMutex::new(None),
             tunnel_manager: TunnelManager::new(),
             token_stats,
+            monitor: Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY)),
             driver,
         }
     }
@@ -329,9 +365,26 @@ impl AppRuntimeState {
         )));
         let secrets_store = default_secrets_store(&paths);
         let (bundle, needs_reauth) = load_or_rotate_secrets(secrets_store.as_ref())?;
+        let loaded_limit_creds = secrets_store
+            .load_limit_credentials()
+            .unwrap_or_default();
         let token = bundle.mcp_token.clone();
         let oauth_clients = bundle.oauth_clients.clone();
         let secrets = Arc::new(Mutex::new(bundle));
+        let limit_credentials = Arc::new(Mutex::new(loaded_limit_creds));
+
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let monitor = Arc::new(MonitorEngine::new(
+            exe_dir,
+            Some(paths.root.clone()),
+            Some(paths.monitor_cache_file()),
+            Some(paths.imported_history_file()),
+            cfg.monitor.currency,
+        ));
+        let tunnel_manager = TunnelManager::new();
+        tunnel_manager.set_auto_reconnect(cfg.auto_reconnect_tunnel);
 
         let driver = default_driver();
         let log_vault = LogVault::new(&paths.logs_dir, 500)?;
@@ -398,6 +451,7 @@ impl AppRuntimeState {
             config: RwLock::new(cfg.clone()),
             secrets_store: Some(secrets_store),
             secrets,
+            limit_credentials,
             needs_reauth_notice: needs_reauth,
             mcp_token_cached: token,
             active_workspace_id: RwLock::new(ws_id),
@@ -411,8 +465,9 @@ impl AppRuntimeState {
             mcp_service,
             mcp_port: RwLock::new(cfg.port),
             mcp_server: AsyncMutex::new(None),
-            tunnel_manager: TunnelManager::new(),
+            tunnel_manager,
             token_stats,
+            monitor,
             driver,
         })
     }
@@ -653,6 +708,18 @@ impl AppRuntimeState {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             store.save(&bundle)?;
+        }
+        Ok(())
+    }
+
+    fn persist_limit_credentials(&self) -> Result<(), AppError> {
+        if let Some(ref store) = self.secrets_store {
+            let creds = self
+                .limit_credentials
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            store.save_limit_credentials(&creds)?;
         }
         Ok(())
     }
@@ -1012,6 +1079,9 @@ fn emit_ball_state(app: &AppHandle, state: &AppRuntimeState, label: &str) {
 
 static MAIN_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static APPROVE_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static EDGE_DOCK_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static PANEL_BOUNDS_LAST_SAVED_MS: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -1107,6 +1177,19 @@ fn request_graceful_exit(app: &AppHandle) {
     });
 }
 
+fn apply_surface_appearance(win: &tauri::WebviewWindow, state: &AppRuntimeState) {
+    let (backdrop, opacity, is_dark) = {
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        (
+            cfg.appearance.windows_backdrop,
+            cfg.appearance.glass_opacity,
+            cfg.normalized_theme() != "light",
+        )
+    };
+    let _ = state.driver.apply_window_vibrancy(win);
+    crate::platform::apply_window_backdrop(win, backdrop, opacity, is_dark);
+}
+
 fn show_or_create_window_bg(
     app: AppHandle,
     label: &'static str,
@@ -1124,28 +1207,68 @@ fn show_or_create_window_bg(
             false
         };
         if should_hide {
+            if label == "main" {
+                if let (Some(st), Some(bounds)) = (
+                    app.try_state::<Arc<AppRuntimeState>>(),
+                    crate::platform::capture_window_bounds(&existing),
+                ) {
+                    {
+                        let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                        cfg.panel_bounds = Some(bounds);
+                    }
+                    st.persist_config();
+                }
+            }
             let _ = existing.hide();
             crate::platform::trim_working_set();
             return;
         }
         if label == "main" {
+            let (behavior, saved_bounds) = app
+                .try_state::<Arc<AppRuntimeState>>()
+                .map(|st| {
+                    let cfg = st.config.read().unwrap_or_else(|p| p.into_inner());
+                    (cfg.window_behavior, cfg.panel_bounds)
+                })
+                .unwrap_or((WindowBehavior::Normal, None));
             let ball_win = app.get_webview_window("ball");
-            crate::platform::present_panel_window(&existing, ball_win.as_ref());
+            crate::platform::present_panel_window_with_behavior(
+                &existing,
+                ball_win.as_ref(),
+                behavior,
+                saved_bounds,
+            );
+        } else if label == "edge-dock" {
+            let side = app
+                .try_state::<Arc<AppRuntimeState>>()
+                .map(|st| {
+                    st.config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .edge_dock_side
+                        .clone()
+                })
+                .unwrap_or_else(|| "right".to_string());
+            crate::platform::position_edge_dock_window(&existing, &side);
+            let _ = existing.show();
         } else {
             let _ = existing.unminimize();
             let _ = existing.show();
         }
-        let _ = existing.set_focus();
+        if label != "edge-dock" {
+            let _ = existing.set_focus();
+        }
         if let Some(cb) = after_ready {
             cb(&app);
         }
         return;
     }
 
-    let flag = if label == "approve" {
-        &APPROVE_WINDOW_CREATING
-    } else {
-        &MAIN_WINDOW_CREATING
+    let flag = match label {
+        "approve" => &APPROVE_WINDOW_CREATING,
+        "dashboard" => &DASHBOARD_WINDOW_CREATING,
+        "edge-dock" => &EDGE_DOCK_WINDOW_CREATING,
+        _ => &MAIN_WINDOW_CREATING,
     };
     if flag
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1171,34 +1294,44 @@ fn show_or_create_window_bg(
                     .ok()?
                     .build()
                     .ok()?;
-                if label == "main" {
-                    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                        let _ = st.driver.apply_window_vibrancy(&built);
-                        let is_dark = st
-                            .config
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .normalized_theme()
-                            != "light";
-                        crate::platform::set_window_dark_mode(&built, is_dark);
+                if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                    if label != "edge-dock" {
+                        apply_surface_appearance(&built, st.inner());
                     }
-                    let ball_win = app.get_webview_window("ball");
-                    crate::platform::present_panel_window(&built, ball_win.as_ref());
-                } else if label == "approve" {
-                    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                        let _ = st.driver.apply_window_vibrancy(&built);
-                        let is_dark = st
-                            .config
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .normalized_theme()
-                            != "light";
-                        crate::platform::set_window_dark_mode(&built, is_dark);
+                    match label {
+                        "main" => {
+                            let (behavior, saved_bounds) = {
+                                let c = st.config.read().unwrap_or_else(|p| p.into_inner());
+                                (c.window_behavior, c.panel_bounds)
+                            };
+                            let ball_win = app.get_webview_window("ball");
+                            crate::platform::present_panel_window_with_behavior(
+                                &built,
+                                ball_win.as_ref(),
+                                behavior,
+                                saved_bounds,
+                            );
+                        }
+                        "approve" | "dashboard" => {
+                            let _ = built.center();
+                        }
+                        "edge-dock" => {
+                            let _ = st.driver.set_no_activate(&built, true);
+                            let side = st
+                                .config
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .edge_dock_side
+                                .clone();
+                            crate::platform::position_edge_dock_window(&built, &side);
+                        }
+                        _ => {}
                     }
-                    let _ = built.center();
                 }
                 let _ = built.show();
-                let _ = built.set_focus();
+                if label != "edge-dock" {
+                    let _ = built.set_focus();
+                }
                 Some(built)
             })();
 
@@ -1231,9 +1364,16 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
         });
         if phase == "Off" || phase == "Error" {
             let (chosen, proxy_mode) = {
-                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-                (cfg.tunnel_kind, cfg.proxy_mode.clone())
+                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                let kind = cfg.tunnel_kind;
+                cfg.last_active_tunnel_kind = if kind == TunnelKind::None {
+                    None
+                } else {
+                    Some(kind)
+                };
+                (kind, cfg.proxy_mode.clone())
             };
+            state.persist_config();
             let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
             let provider = state.build_tunnel_provider(chosen);
             let _ = state
@@ -1241,8 +1381,36 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
                 .start_with_provider(chosen, port, proxy_mode, provider, Some(cb))
                 .await;
         } else {
+            {
+                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.last_active_tunnel_kind = None;
+            }
+            state.persist_config();
             let _ = state.tunnel_manager.stop(Some(cb)).await;
         }
+    });
+}
+
+fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: TunnelKind) {
+    tauri::async_runtime::spawn(async move {
+        let proxy_mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let provider = state.build_tunnel_provider(chosen);
+        let app_cb = app.clone();
+        let state_cb = Arc::clone(&state);
+        let cb = Arc::new(move |ts: &TunnelState| {
+            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+            emit_ball_state(&app_cb, &state_cb, "");
+        });
+        let _ = state
+            .tunnel_manager
+            .start_with_provider(chosen, port, proxy_mode, provider, Some(cb))
+            .await;
     });
 }
 
@@ -1376,17 +1544,14 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         kind: Option<TunnelKind>,
     ) -> Result<TunnelState, AppError> {
-        let chosen = if let Some(k) = kind {
-            state
-                .config
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .tunnel_kind = k;
-            state.persist_config();
+        let chosen = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let k = kind.unwrap_or(cfg.tunnel_kind);
+            cfg.tunnel_kind = k;
+            cfg.last_active_tunnel_kind = if k == TunnelKind::None { None } else { Some(k) };
             k
-        } else {
-            state.tunnel_kind()
         };
+        state.persist_config();
 
         let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
         let proxy_mode = state
@@ -1414,6 +1579,11 @@ mod commands {
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
     ) -> Result<TunnelState, AppError> {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.last_active_tunnel_kind = None;
+        }
+        state.persist_config();
         let app_cb = app.clone();
         let state_cb = Arc::clone(state.inner());
         let cb = Arc::new(move |ts: &TunnelState| {
@@ -1545,13 +1715,20 @@ mod commands {
         if skin_changed {
             let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
         }
-        if let Some(is_dark) = theme_dark_opt {
-            if let Some(main_win) = app.get_webview_window("main") {
-                crate::platform::set_window_dark_mode(&main_win, is_dark);
+        if let Some(_is_dark) = theme_dark_opt {
+            for label in ["main", "approve", "dashboard"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    apply_surface_appearance(&win, state.inner());
+                }
             }
-            if let Some(ap_win) = app.get_webview_window("approve") {
-                crate::platform::set_window_dark_mode(&ap_win, is_dark);
-            }
+            let (theme, appearance) = {
+                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+                (cfg.normalized_theme(), cfg.appearance.clone())
+            };
+            let _ = app.emit(
+                EVENT_APPEARANCE_UPDATED,
+                AppearanceUpdatedPayload { theme, appearance },
+            );
         }
 
         state.persist_config();
@@ -2149,6 +2326,505 @@ mod commands {
     pub fn quit_app(app: AppHandle) {
         request_graceful_exit(&app);
     }
+
+    // === LingoBall × Token-Monitor 二合一新增命令 ===
+
+    #[tauri::command]
+    pub fn get_monitor_snapshot(state: State<'_, Arc<AppRuntimeState>>) -> MonitorSnapshot {
+        state.monitor.get_snapshot()
+    }
+
+    #[tauri::command]
+    pub async fn refresh_monitor_usage(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        force: Option<bool>,
+    ) -> Result<MonitorSnapshot, AppError> {
+        let cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let lb_stats = state.token_stats.snapshot();
+        let snap = state
+            .monitor
+            .refresh_usage(force.unwrap_or(false), &cfg, &lb_stats)
+            .await;
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(snap)
+    }
+
+    #[tauri::command]
+    pub async fn refresh_limits(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        provider_id: Option<String>,
+    ) -> Result<Vec<LimitProviderStatus>, AppError> {
+        let stored = state
+            .limit_credentials
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let enabled_providers = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .monitor
+            .enabled_limit_providers
+            .clone();
+        let prev = state.monitor.get_snapshot().limits;
+        let updated = crate::monitor::limits::refresh_all_limits(
+            &stored,
+            &prev,
+            provider_id.as_deref(),
+            &enabled_providers,
+        )
+        .await;
+        let snap = state.monitor.update_limits(updated.clone());
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(updated)
+    }
+
+    #[tauri::command]
+    pub async fn set_limit_credential(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        provider_id: String,
+        secret: String,
+        base_url: Option<String>,
+    ) -> Result<Vec<LimitProviderStatus>, AppError> {
+        let pid = provider_id.trim().to_ascii_lowercase();
+        if pid.is_empty() {
+            return Err(AppError::Config("providerId 不能为空".into()));
+        }
+        let cleaned_secret = secret.trim().to_string();
+        let cleaned_url = base_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+
+        let stored_snapshot = {
+            let mut creds = state
+                .limit_credentials
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if cleaned_secret.is_empty() {
+                creds.remove(&pid);
+            } else {
+                creds.insert(
+                    pid.clone(),
+                    StoredLimitCredential {
+                        secret: cleaned_secret,
+                        base_url: cleaned_url,
+                        source: "manual".to_string(),
+                    },
+                );
+            }
+            creds.clone()
+        };
+        state.persist_limit_credentials()?;
+
+        let prev = state.monitor.get_snapshot().limits;
+        let updated = crate::monitor::limits::refresh_all_limits(
+            &stored_snapshot,
+            &prev,
+            Some(pid.as_str()),
+            &[],
+        )
+        .await;
+        let snap = state.monitor.update_limits(updated.clone());
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(updated)
+    }
+
+    #[tauri::command]
+    pub fn detect_token_monitor_import(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> TokenMonitorImportInfo {
+        let cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match crate::monitor::tm_import::default_token_monitor_dir() {
+            Some(dir) => crate::monitor::tm_import::detect_import_in_dir(&dir, &cfg),
+            None => TokenMonitorImportInfo {
+                detected: false,
+                source_dir: None,
+                history_days: 0,
+                credentials_count: 0,
+                has_settings: false,
+                already_imported: cfg.monitor.imported_tm_at_unix.is_some(),
+                dismissed: cfg.monitor.dismissed_tm_import,
+            },
+        }
+    }
+
+    #[tauri::command]
+    pub async fn import_token_monitor_data(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        include_settings: Option<bool>,
+        include_credentials: Option<bool>,
+    ) -> Result<TokenMonitorImportResult, AppError> {
+        let dir = crate::monitor::tm_import::default_token_monitor_dir()
+            .ok_or_else(|| AppError::Io("未检测到本机 Token Monitor 数据目录".into()))?;
+        let inc_set = include_settings.unwrap_or(true);
+        let inc_cred = include_credentials.unwrap_or(true);
+
+        let (result, records, creds, cfg_snapshot) = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let (res, recs, cs) = crate::monitor::tm_import::perform_import_from_dir(
+                &dir, inc_set, inc_cred, &mut cfg,
+            )?;
+            cfg.monitor.imported_tm_at_unix = Some(now_unix_secs());
+            cfg.monitor.dismissed_tm_import = false;
+            (res, recs, cs, cfg.clone())
+        };
+
+        state.persist_config();
+        state.monitor.merge_imported_history(records);
+
+        if !creds.is_empty() {
+            {
+                let mut cur = state
+                    .limit_credentials
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for (k, v) in creds {
+                    cur.entry(k).or_insert(v);
+                }
+            }
+            state.persist_limit_credentials()?;
+        }
+
+        let lb_stats = state.token_stats.snapshot();
+        let snap = state
+            .monitor
+            .rebuild_from_cached_sources(&cfg_snapshot, &lb_stats);
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+
+        if result.imported_settings {
+            for label in ["main", "dashboard"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    apply_surface_appearance(&win, state.inner());
+                }
+            }
+            let _ = app.emit(
+                EVENT_APPEARANCE_UPDATED,
+                AppearanceUpdatedPayload {
+                    theme: cfg_snapshot.normalized_theme(),
+                    appearance: cfg_snapshot.appearance.clone(),
+                },
+            );
+        }
+
+        Ok(result)
+    }
+
+    #[tauri::command]
+    pub fn dismiss_token_monitor_import(state: State<'_, Arc<AppRuntimeState>>) {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.monitor.dismissed_tm_import = true;
+        }
+        state.persist_config();
+    }
+
+    #[tauri::command]
+    pub fn set_window_behavior(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        behavior: WindowBehavior,
+    ) -> Result<AppStateSnapshot, AppError> {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.window_behavior = behavior;
+        }
+        state.persist_config();
+        if let Some(main_win) = app.get_webview_window("main") {
+            crate::platform::apply_window_behavior(&main_win, behavior)?;
+        }
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn update_appearance(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        appearance: AppearancePatch,
+    ) -> Result<AppStateSnapshot, AppError> {
+        let (theme, updated_appearance) = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.appearance.apply_patch(appearance);
+            (cfg.normalized_theme(), cfg.appearance.clone())
+        };
+        state.persist_config();
+
+        for label in ["main", "dashboard", "approve"] {
+            if let Some(win) = app.get_webview_window(label) {
+                apply_surface_appearance(&win, state.inner());
+            }
+        }
+        let _ = app.emit(
+            EVENT_APPEARANCE_UPDATED,
+            AppearanceUpdatedPayload {
+                theme,
+                appearance: updated_appearance,
+            },
+        );
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn update_monitor_config(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        patch: MonitorConfigPatch,
+    ) -> Result<AppStateSnapshot, AppError> {
+        let cfg_snapshot = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.monitor.apply_patch(patch);
+            cfg.clone()
+        };
+        state.persist_config();
+        let lb_stats = state.token_stats.snapshot();
+        let snap = state
+            .monitor
+            .rebuild_from_cached_sources(&cfg_snapshot, &lb_stats);
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn set_toggle_shortcut(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        shortcut: String,
+    ) -> Result<AppStateSnapshot, AppError> {
+        use std::str::FromStr;
+        use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+
+        let trimmed = shortcut.trim().to_string();
+        let (prev_shortcut, kill_shortcut) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            (
+                cfg.toggle_panel_shortcut.clone(),
+                cfg.kill_switch_shortcut.clone(),
+            )
+        };
+
+        if !trimmed.is_empty() {
+            let parsed = Shortcut::from_str(&trimmed).map_err(|_| {
+                AppError::Config(format!(
+                    "快捷键「{}」格式无效，请使用类似 Alt+Space 或 Ctrl+Shift+L 的组合",
+                    trimmed
+                ))
+            })?;
+            if let Ok(kill_parsed) = Shortcut::from_str(&kill_shortcut) {
+                if parsed == kill_parsed {
+                    return Err(AppError::Config(
+                        "呼出面板快捷键不能与一键熔断快捷键相同".into(),
+                    ));
+                }
+            }
+        }
+
+        let gs = app.global_shortcut();
+        if !prev_shortcut.trim().is_empty() && prev_shortcut != kill_shortcut {
+            let _ = gs.unregister(prev_shortcut.as_str());
+        }
+
+        if !trimmed.is_empty() {
+            if let Err(e) = gs.register(trimmed.as_str()) {
+                // Roll back previous shortcut on conflict
+                if !prev_shortcut.trim().is_empty() && prev_shortcut != kill_shortcut {
+                    let _ = gs.register(prev_shortcut.as_str());
+                }
+                return Err(AppError::Platform(format!(
+                    "快捷键「{}」可能已被其他程序占用，注册失败：{}",
+                    trimmed, e
+                )));
+            }
+        }
+
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.toggle_panel_shortcut = trimmed;
+        }
+        state.persist_config();
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn set_edge_dock(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+        side: Option<String>,
+    ) -> Result<AppStateSnapshot, AppError> {
+        let final_side = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.edge_dock_enabled = enabled;
+            if let Some(s) = side {
+                if s.eq_ignore_ascii_case("left") {
+                    cfg.edge_dock_side = "left".to_string();
+                } else if s.eq_ignore_ascii_case("right") {
+                    cfg.edge_dock_side = "right".to_string();
+                }
+            }
+            cfg.edge_dock_side.clone()
+        };
+        state.persist_config();
+
+        if enabled {
+            show_or_create_window_bg(app.clone(), "edge-dock", false, None);
+            if let Some(win) = app.get_webview_window("edge-dock") {
+                crate::platform::position_edge_dock_window(&win, &final_side);
+                let _ = win.show();
+            }
+        } else if let Some(win) = app.get_webview_window("edge-dock") {
+            let _ = win.hide();
+        }
+        let _ = app.emit(EVENT_WORKSPACE_CHANGED, state.active_workspace_id());
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn set_auto_reconnect_tunnel(
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+    ) -> Result<AppStateSnapshot, AppError> {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.auto_reconnect_tunnel = enabled;
+        }
+        state.tunnel_manager.set_auto_reconnect(enabled);
+        state.persist_config();
+        Ok(state.snapshot())
+    }
+
+    #[tauri::command]
+    pub fn open_dashboard_window(
+        app: AppHandle,
+        initial_tab: Option<String>,
+    ) -> Result<(), AppError> {
+        let tab = initial_tab
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| matches!(t.as_str(), "overview" | "trends" | "clients" | "sessions"));
+        let after_ready: Option<Box<dyn FnOnce(&AppHandle) + Send>> = tab.map(|t| {
+            let b: Box<dyn FnOnce(&AppHandle) + Send> = Box::new(move |app_ready| {
+                let payload = DashboardTabPayload { tab: t.clone() };
+                let _ = app_ready.emit(EVENT_DASHBOARD_TAB, payload.clone());
+                let app_d = app_ready.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let _ = app_d.emit(EVENT_DASHBOARD_TAB, payload);
+                });
+            });
+            b
+        });
+        show_or_create_window_bg(app, "dashboard", false, after_ready);
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn close_dashboard_window(app: AppHandle) -> Result<(), AppError> {
+        if let Some(win) = app.get_webview_window("dashboard") {
+            let _ = win.hide();
+            crate::platform::trim_working_set();
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn get_activity_sessions(
+        state: State<'_, Arc<AppRuntimeState>>,
+        limit: Option<usize>,
+    ) -> Vec<ActivitySessionGroup> {
+        let ws_id = state.active_workspace_id();
+        let cap = limit.unwrap_or(50).clamp(1, 200);
+        state.log_vault.list_activity_sessions(&ws_id, cap)
+    }
+
+    #[tauri::command]
+    pub fn rollback_session(
+        state: State<'_, Arc<AppRuntimeState>>,
+        checkpoint_ids: Vec<String>,
+    ) -> RollbackSessionResult {
+        let ws_id = state.active_workspace_id();
+        let (restored, errors) = state.checkpoints.undo_batch(&ws_id, &checkpoint_ids);
+        RollbackSessionResult { restored, errors }
+    }
+
+    #[tauri::command]
+    pub async fn export_usage_report(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        format: String,
+        period: UsagePeriodKey,
+    ) -> Result<ExportUsageReportResult, AppError> {
+        use tauri_plugin_dialog::DialogExt;
+
+        let fmt = format.trim().to_ascii_lowercase();
+        let snap = state.monitor.get_snapshot();
+        let (ext, filter_name, content) = match fmt.as_str() {
+            "csv" => (
+                "csv",
+                "CSV 表格",
+                crate::monitor::export::format_usage_csv(&snap, period),
+            ),
+            "json" => (
+                "json",
+                "JSON 数据",
+                crate::monitor::export::format_usage_json(&snap, period),
+            ),
+            "html" => (
+                "html",
+                "HTML 账单报告",
+                crate::monitor::export::format_usage_html(&snap, period),
+            ),
+            other => {
+                return Err(AppError::Config(format!(
+                    "不支持的导出格式「{}」，仅支持 csv / json / html",
+                    other
+                )))
+            }
+        };
+
+        let stamp = crate::token_stats::current_local_stamp();
+        let default_name = format!("lingoball-usage-{}-{}.{}", period.as_str(), stamp.date, ext);
+        let app_for_dialog = app.clone();
+        let ext_owned = ext.to_string();
+        let filter_owned = filter_name.to_string();
+
+        let picked = tokio::task::spawn_blocking(move || {
+            app_for_dialog
+                .dialog()
+                .file()
+                .set_title("导出灵桥 AI 用量账单")
+                .set_file_name(&default_name)
+                .add_filter(&filter_owned, &[ext_owned.as_str()])
+                .blocking_save_file()
+        })
+        .await
+        .map_err(|e| AppError::Platform(e.to_string()))?;
+
+        let Some(file_path) = picked else {
+            return Ok(ExportUsageReportResult {
+                saved_path: None,
+                bytes: 0,
+            });
+        };
+        let path_buf = file_path
+            .into_path()
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let bytes = content.as_bytes();
+        crate::config::atomic_write_bytes(&path_buf, bytes)?;
+        Ok(ExportUsageReportResult {
+            saved_path: Some(path_buf.display().to_string()),
+            bytes: bytes.len(),
+        })
+    }
 }
 
 pub fn run() {
@@ -2187,10 +2863,31 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        use std::str::FromStr;
+                        use tauri_plugin_global_shortcut::Shortcut;
                         if let Some(state) = app.try_state::<Arc<AppRuntimeState>>() {
-                            trigger_kill_switch_ui(app, state.inner());
+                            let (kill_str, toggle_str) = {
+                                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+                                (
+                                    cfg.kill_switch_shortcut.clone(),
+                                    cfg.toggle_panel_shortcut.clone(),
+                                )
+                            };
+                            let is_kill = Shortcut::from_str(&kill_str)
+                                .map(|s| s == *shortcut)
+                                .unwrap_or(false);
+                            if is_kill {
+                                trigger_kill_switch_ui(app, state.inner());
+                                return;
+                            }
+                            let is_toggle = Shortcut::from_str(&toggle_str)
+                                .map(|s| s == *shortcut)
+                                .unwrap_or(false);
+                            if is_toggle {
+                                toggle_main_panel(app);
+                            }
                         }
                     }
                 })
@@ -2233,20 +2930,89 @@ pub fn run() {
             commands::get_workspace_rules,
             commands::save_workspace_rules,
             commands::quit_app,
+            commands::get_monitor_snapshot,
+            commands::refresh_monitor_usage,
+            commands::refresh_limits,
+            commands::set_limit_credential,
+            commands::detect_token_monitor_import,
+            commands::import_token_monitor_data,
+            commands::dismiss_token_monitor_import,
+            commands::set_window_behavior,
+            commands::update_appearance,
+            commands::update_monitor_config,
+            commands::set_toggle_shortcut,
+            commands::set_edge_dock,
+            commands::set_auto_reconnect_tunnel,
+            commands::open_dashboard_window,
+            commands::close_dashboard_window,
+            commands::get_activity_sessions,
+            commands::rollback_session,
+            commands::export_usage_report,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) if window.label() == "main" => {
+                let app = window.app_handle();
+                if let (Some(st), Some(main_win)) = (
+                    app.try_state::<Arc<AppRuntimeState>>(),
+                    app.get_webview_window("main"),
+                ) {
+                    if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
+                        let changed = {
+                            let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                            if cfg.panel_bounds != Some(bounds) {
+                                cfg.panel_bounds = Some(bounds);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            let now_ms = crate::monitor::limits::now_unix_ms();
+                            let prev = PANEL_BOUNDS_LAST_SAVED_MS.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(prev) >= 500
+                                && PANEL_BOUNDS_LAST_SAVED_MS
+                                    .compare_exchange(
+                                        prev,
+                                        now_ms,
+                                        Ordering::SeqCst,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                st.persist_config();
+                            }
+                        }
+                    }
+                }
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 let label = window.label();
-                if label == "main" {
-                    // Hide main panel for instant 0ms reopen without recreating WebView2
+                if label == "main" || label == "dashboard" {
+                    if label == "main" {
+                        let app = window.app_handle();
+                        if let (Some(st), Some(main_win)) = (
+                            app.try_state::<Arc<AppRuntimeState>>(),
+                            app.get_webview_window("main"),
+                        ) {
+                            if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
+                                {
+                                    let mut cfg =
+                                        st.config.write().unwrap_or_else(|p| p.into_inner());
+                                    cfg.panel_bounds = Some(bounds);
+                                }
+                                st.persist_config();
+                            }
+                        }
+                    }
+                    // Hide panel/dashboard for instant 0ms reopen without recreating WebView2
                     api.prevent_close();
                     let _ = window.hide();
                     crate::platform::trim_working_set();
-                } else if label == "ball" {
-                    // Never allow OS/Alt+F4 to permanently destroy the floating ball
+                } else if label == "ball" || label == "edge-dock" {
+                    // Never allow OS/Alt+F4 to permanently destroy floating ball or edge dock
                     api.prevent_close();
                     let _ = window.hide();
                 } else if label == "approve" {
@@ -2288,14 +3054,18 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // Register global Kill Switch shortcut (Ctrl+Shift+Alt+X)
-            {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                let _ = handle.global_shortcut().register("Ctrl+Shift+Alt+X");
-            }
-
-            // Configure stealth, non-activating floating ball, saved position & vibrancy
-            let (stealth, saved_ball_pos, show_ball, auto_connect) = {
+            // Register global shortcuts: Kill Switch + Toggle Panel
+            let (
+                stealth,
+                saved_ball_pos,
+                show_ball,
+                auto_connect,
+                auto_reconnect_tunnel,
+                last_active_tunnel_kind,
+                edge_dock_enabled,
+                kill_shortcut,
+                toggle_shortcut,
+            ) = {
                 let cfg = state_for_setup
                     .config
                     .read()
@@ -2305,8 +3075,22 @@ pub fn run() {
                     cfg.ball_position,
                     cfg.show_ball,
                     cfg.auto_connect,
+                    cfg.auto_reconnect_tunnel,
+                    cfg.last_active_tunnel_kind,
+                    cfg.edge_dock_enabled,
+                    cfg.kill_switch_shortcut.clone(),
+                    cfg.toggle_panel_shortcut.clone(),
                 )
             };
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                if !kill_shortcut.trim().is_empty() {
+                    let _ = handle.global_shortcut().register(kill_shortcut.as_str());
+                }
+                if !toggle_shortcut.trim().is_empty() && toggle_shortcut != kill_shortcut {
+                    let _ = handle.global_shortcut().register(toggle_shortcut.as_str());
+                }
+            }
             if let Some(ball_win) = handle.get_webview_window("ball") {
                 let _ = state_for_setup.driver.set_no_activate(&ball_win, true);
                 let _ = state_for_setup
@@ -2320,14 +3104,16 @@ pub fn run() {
                 }
             }
             if let Some(main_win) = handle.get_webview_window("main") {
-                let _ = state_for_setup.driver.apply_window_vibrancy(&main_win);
-                let is_dark = state_for_setup
+                apply_surface_appearance(&main_win, &state_for_setup);
+                let behavior = state_for_setup
                     .config
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
-                    .normalized_theme()
-                    != "light";
-                crate::platform::set_window_dark_mode(&main_win, is_dark);
+                    .window_behavior;
+                let _ = crate::platform::apply_window_behavior(&main_win, behavior);
+            }
+            if edge_dock_enabled {
+                show_or_create_window_bg(handle.clone(), "edge-dock", false, None);
             }
 
             // Wire token stats live events & debounced background persistence (500ms coalesced)
@@ -2443,21 +3229,75 @@ pub fn run() {
                 }
             }
 
-            // Start local MCP server asynchronously (cold start keeps public tunnel Off unless auto_connect enabled)
+            // Start local MCP server asynchronously & auto-recover last active tunnel when enabled
             let st_srv = Arc::clone(&state_for_setup);
             let app_auto = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let bound_ok = st_srv.start_local_mcp_server().await.is_ok();
-                if bound_ok && auto_connect {
-                    trigger_tunnel_toggle_async(app_auto.clone(), Arc::clone(&st_srv));
+                let auto_kind = if auto_reconnect_tunnel {
+                    last_active_tunnel_kind.filter(|k| *k != TunnelKind::None)
                 } else {
-                    // On normal interactive launch, open main control panel beside the floating ball
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    open_or_focus_main_panel(&app_auto);
+                    None
+                };
+                if bound_ok {
+                    if let Some(kind) = auto_kind {
+                        start_tunnel_kind_async(app_auto.clone(), Arc::clone(&st_srv), kind);
+                    } else if auto_connect {
+                        trigger_tunnel_toggle_async(app_auto.clone(), Arc::clone(&st_srv));
+                    } else {
+                        // On normal interactive launch, open main control panel beside the floating ball
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        open_or_focus_main_panel(&app_auto);
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 crate::platform::trim_working_set();
             });
+
+            // Background full-machine AI usage & limits refresh loop (non-blocking startup)
+            {
+                let st_mon = Arc::clone(&state_for_setup);
+                let app_mon = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let mut first_run = true;
+                    loop {
+                        let cfg_snap = st_mon
+                            .config
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let lb_stats = st_mon.token_stats.snapshot();
+                        let snap = st_mon
+                            .monitor
+                            .refresh_usage(false, &cfg_snap, &lb_stats)
+                            .await;
+                        let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap);
+
+                        if first_run {
+                            first_run = false;
+                            let stored = st_mon
+                                .limit_credentials
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            let prev = snap.limits;
+                            let lims = crate::monitor::limits::refresh_all_limits(
+                                &stored,
+                                &prev,
+                                None,
+                                &cfg_snap.monitor.enabled_limit_providers,
+                            )
+                            .await;
+                            let snap2 = st_mon.monitor.update_limits(lims);
+                            let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
+                        }
+
+                        let interval = cfg_snap.monitor.refresh_interval_sec.clamp(30, 3600) as u64;
+                        tokio::time::sleep(Duration::from_secs(interval)).await;
+                    }
+                });
+            }
 
             // Register OS sleep/resume tunnel health check hook
             let st_pow = Arc::clone(&state_for_setup);

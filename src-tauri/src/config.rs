@@ -93,6 +93,295 @@ impl AppDataPaths {
         fs::create_dir_all(&self.webview_dir)?;
         Ok(())
     }
+
+    pub fn monitor_cache_file(&self) -> PathBuf {
+        self.root.join("monitor_cache.json")
+    }
+
+    pub fn imported_history_file(&self) -> PathBuf {
+        self.root.join("tm_imported_history.json")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowBehavior {
+    Topmost,
+    #[default]
+    Normal,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsBackdrop {
+    #[default]
+    Acrylic,
+    Blur,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CurrencyCode {
+    #[default]
+    CNY,
+    USD,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UsagePeriodKey {
+    #[default]
+    Today,
+    Week,
+    Last7d,
+    Month,
+    Last30d,
+    All,
+}
+
+impl UsagePeriodKey {
+    pub const ALL_KEYS: [UsagePeriodKey; 6] = [
+        UsagePeriodKey::Today,
+        UsagePeriodKey::Week,
+        UsagePeriodKey::Last7d,
+        UsagePeriodKey::Month,
+        UsagePeriodKey::Last30d,
+        UsagePeriodKey::All,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Week => "week",
+            Self::Last7d => "last7d",
+            Self::Month => "month",
+            Self::Last30d => "last30d",
+            Self::All => "all",
+        }
+    }
+}
+
+fn default_theme_preset() -> String {
+    "smoked-glass".to_string()
+}
+
+fn default_glass_opacity() -> u8 {
+    68
+}
+
+fn default_glass_blur() -> u8 {
+    32
+}
+
+fn default_ui_zoom() -> u16 {
+    100
+}
+
+fn default_background_opacity() -> u8 {
+    28
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
+    #[serde(default = "default_glass_opacity")]
+    pub glass_opacity: u8,
+    #[serde(default = "default_glass_blur")]
+    pub glass_blur: u8,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: u16,
+    #[serde(default)]
+    pub windows_backdrop: WindowsBackdrop,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub background_image: Option<String>,
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: u8,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme_preset: default_theme_preset(),
+            glass_opacity: default_glass_opacity(),
+            glass_blur: default_glass_blur(),
+            ui_zoom: default_ui_zoom(),
+            windows_backdrop: WindowsBackdrop::Acrylic,
+            accent_color: None,
+            background_image: None,
+            background_opacity: default_background_opacity(),
+        }
+    }
+}
+
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AppearancePatch {
+    pub theme_preset: Option<String>,
+    pub glass_opacity: Option<u8>,
+    pub glass_blur: Option<u8>,
+    pub ui_zoom: Option<u16>,
+    pub windows_backdrop: Option<WindowsBackdrop>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    pub accent_color: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    pub background_image: Option<Option<String>>,
+    pub background_opacity: Option<u8>,
+}
+
+impl AppearanceConfig {
+    pub fn apply_patch(&mut self, patch: AppearancePatch) {
+        if let Some(preset) = patch.theme_preset {
+            let trimmed = preset.trim();
+            if !trimmed.is_empty() {
+                self.theme_preset = trimmed.to_string();
+            }
+        }
+        if let Some(op) = patch.glass_opacity {
+            self.glass_opacity = op.min(100);
+        }
+        if let Some(blur) = patch.glass_blur {
+            self.glass_blur = blur.min(64);
+        }
+        if let Some(zoom) = patch.ui_zoom {
+            self.ui_zoom = zoom.clamp(70, 160);
+        }
+        if let Some(backdrop) = patch.windows_backdrop {
+            self.windows_backdrop = backdrop;
+        }
+        if let Some(accent_opt) = patch.accent_color {
+            self.accent_color = accent_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(bg_opt) = patch.background_image {
+            self.background_image = bg_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(bg_op) = patch.background_opacity {
+            self.background_opacity = bg_op.min(100);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeModulePref {
+    pub id: String,
+    pub visible: bool,
+}
+
+pub fn default_home_modules() -> Vec<HomeModulePref> {
+    vec![
+        HomeModulePref { id: "overview".into(), visible: true },
+        HomeModulePref { id: "limits".into(), visible: true },
+        HomeModulePref { id: "clients".into(), visible: true },
+        HomeModulePref { id: "heatmap".into(), visible: true },
+        HomeModulePref { id: "sessions".into(), visible: true },
+    ]
+}
+
+fn default_refresh_interval_sec() -> u32 {
+    60
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    #[serde(default)]
+    pub currency: CurrencyCode,
+    #[serde(default)]
+    pub default_period: UsagePeriodKey,
+    #[serde(default = "default_refresh_interval_sec")]
+    pub refresh_interval_sec: u32,
+    #[serde(default)]
+    pub enabled_clients: Vec<String>,
+    #[serde(default)]
+    pub enabled_limit_providers: Vec<String>,
+    #[serde(default = "default_home_modules")]
+    pub home_modules: Vec<HomeModulePref>,
+    #[serde(default)]
+    pub dismissed_tm_import: bool,
+    #[serde(default)]
+    pub imported_tm_at_unix: Option<u64>,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            currency: CurrencyCode::CNY,
+            default_period: UsagePeriodKey::Today,
+            refresh_interval_sec: default_refresh_interval_sec(),
+            enabled_clients: Vec::new(),
+            enabled_limit_providers: Vec::new(),
+            home_modules: default_home_modules(),
+            dismissed_tm_import: false,
+            imported_tm_at_unix: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfigPatch {
+    pub currency: Option<CurrencyCode>,
+    pub default_period: Option<UsagePeriodKey>,
+    pub refresh_interval_sec: Option<u32>,
+    pub enabled_clients: Option<Vec<String>>,
+    pub enabled_limit_providers: Option<Vec<String>>,
+    pub home_modules: Option<Vec<HomeModulePref>>,
+    pub dismissed_tm_import: Option<bool>,
+    pub imported_tm_at_unix: Option<Option<u64>>,
+}
+
+impl MonitorConfig {
+    pub fn apply_patch(&mut self, patch: MonitorConfigPatch) {
+        if let Some(c) = patch.currency {
+            self.currency = c;
+        }
+        if let Some(p) = patch.default_period {
+            self.default_period = p;
+        }
+        if let Some(sec) = patch.refresh_interval_sec {
+            self.refresh_interval_sec = sec.clamp(15, 3600);
+        }
+        if let Some(clients) = patch.enabled_clients {
+            self.enabled_clients = clients;
+        }
+        if let Some(providers) = patch.enabled_limit_providers {
+            self.enabled_limit_providers = providers;
+        }
+        if let Some(modules) = patch.home_modules {
+            let valid: Vec<HomeModulePref> = modules
+                .into_iter()
+                .filter(|m| {
+                    matches!(
+                        m.id.as_str(),
+                        "overview" | "limits" | "clients" | "heatmap" | "sessions"
+                    )
+                })
+                .collect();
+            if !valid.is_empty() {
+                self.home_modules = valid;
+            }
+        }
+        if let Some(d) = patch.dismissed_tm_import {
+            self.dismissed_tm_import = d;
+        }
+        if let Some(ts) = patch.imported_tm_at_unix {
+            self.imported_tm_at_unix = ts;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -167,6 +456,18 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_toggle_panel_shortcut() -> String {
+    "Alt+Space".to_string()
+}
+
+fn default_edge_dock_side() -> String {
+    "right".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -194,6 +495,24 @@ pub struct AppConfig {
     pub auto_connect: bool,
     pub show_ball: bool,
     pub ball_position: Option<(i32, i32)>,
+    #[serde(default)]
+    pub window_behavior: WindowBehavior,
+    #[serde(default = "default_toggle_panel_shortcut")]
+    pub toggle_panel_shortcut: String,
+    #[serde(default)]
+    pub edge_dock_enabled: bool,
+    #[serde(default = "default_edge_dock_side")]
+    pub edge_dock_side: String,
+    #[serde(default = "default_true")]
+    pub auto_reconnect_tunnel: bool,
+    #[serde(default)]
+    pub last_active_tunnel_kind: Option<TunnelKind>,
+    #[serde(default)]
+    pub panel_bounds: Option<[i32; 4]>,
+    #[serde(default)]
+    pub appearance: AppearanceConfig,
+    #[serde(default)]
+    pub monitor: MonitorConfig,
 }
 
 impl Default for AppConfig {
@@ -221,6 +540,15 @@ impl Default for AppConfig {
             auto_connect: false,
             show_ball: true,
             ball_position: None,
+            window_behavior: WindowBehavior::Normal,
+            toggle_panel_shortcut: default_toggle_panel_shortcut(),
+            edge_dock_enabled: false,
+            edge_dock_side: default_edge_dock_side(),
+            auto_reconnect_tunnel: true,
+            last_active_tunnel_kind: None,
+            panel_bounds: None,
+            appearance: AppearanceConfig::default(),
+            monitor: MonitorConfig::default(),
         }
     }
 }
@@ -331,6 +659,37 @@ impl fmt::Debug for SecretsBundle {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredLimitCredential {
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default = "default_cred_source")]
+    pub source: String,
+}
+
+fn default_cred_source() -> String {
+    "manual".to_string()
+}
+
+impl fmt::Debug for StoredLimitCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredLimitCredential")
+            .field("secret", &"[REDACTED]")
+            .field("base_url", &self.base_url)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct SecretsEnvelope {
+    #[serde(flatten)]
+    bundle: SecretsBundle,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    limit_credentials: HashMap<String, StoredLimitCredential>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SecretsLoadError {
     #[error("secrets store not found")]
@@ -344,6 +703,17 @@ pub enum SecretsLoadError {
 pub trait SecretsStore: Send + Sync {
     fn load(&self) -> Result<SecretsBundle, SecretsLoadError>;
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError>;
+
+    fn load_limit_credentials(&self) -> Result<HashMap<String, StoredLimitCredential>, AppError> {
+        Ok(HashMap::new())
+    }
+
+    fn save_limit_credentials(
+        &self,
+        _creds: &HashMap<String, StoredLimitCredential>,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 pub fn default_secrets_store(paths: &AppDataPaths) -> Arc<dyn SecretsStore> {
@@ -395,8 +765,8 @@ struct WindowsDpapiSecretsStore {
 }
 
 #[cfg(windows)]
-impl SecretsStore for WindowsDpapiSecretsStore {
-    fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+impl WindowsDpapiSecretsStore {
+    fn load_envelope(&self) -> Result<SecretsEnvelope, SecretsLoadError> {
         use windows::Win32::Foundation::{LocalFree, HLOCAL};
         use windows::Win32::Security::Cryptography::{
             CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -444,19 +814,19 @@ impl SecretsStore for WindowsDpapiSecretsStore {
             slice
         };
 
-        serde_json::from_slice::<SecretsBundle>(&plaintext).map_err(|_| {
+        serde_json::from_slice::<SecretsEnvelope>(&plaintext).map_err(|_| {
             SecretsLoadError::DecryptFailedReauthRequired("invalid decrypted secrets payload".into())
         })
     }
 
-    fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
+    fn save_envelope(&self, env: &SecretsEnvelope) -> Result<(), AppError> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{LocalFree, HLOCAL};
         use windows::Win32::Security::Cryptography::{
             CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         };
 
-        let plaintext = serde_json::to_vec(bundle)?;
+        let plaintext = serde_json::to_vec(env)?;
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(plaintext.len())
                 .map_err(|_| AppError::Config("secrets payload too large".into()))?,
@@ -487,6 +857,50 @@ impl SecretsStore for WindowsDpapiSecretsStore {
     }
 }
 
+#[cfg(windows)]
+impl SecretsStore for WindowsDpapiSecretsStore {
+    fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+        Ok(self.load_envelope()?.bundle)
+    }
+
+    fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
+        let existing_limits = self
+            .load_envelope()
+            .map(|e| e.limit_credentials)
+            .unwrap_or_default();
+        self.save_envelope(&SecretsEnvelope {
+            bundle: bundle.clone(),
+            limit_credentials: existing_limits,
+        })
+    }
+
+    fn load_limit_credentials(&self) -> Result<HashMap<String, StoredLimitCredential>, AppError> {
+        match self.load_envelope() {
+            Ok(env) => Ok(env.limit_credentials),
+            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
+                Ok(HashMap::new())
+            }
+            Err(SecretsLoadError::Io(e)) => Err(AppError::Io(e)),
+        }
+    }
+
+    fn save_limit_credentials(
+        &self,
+        creds: &HashMap<String, StoredLimitCredential>,
+    ) -> Result<(), AppError> {
+        let bundle = self.load_envelope().map(|e| e.bundle).unwrap_or_else(|_| {
+            SecretsBundle {
+                mcp_token: generate_mcp_token_192bit(),
+                ..Default::default()
+            }
+        });
+        self.save_envelope(&SecretsEnvelope {
+            bundle,
+            limit_credentials: creds.clone(),
+        })
+    }
+}
+
 #[cfg(not(windows))]
 struct KeyringSecretsStore {
     service: &'static str,
@@ -498,15 +912,12 @@ impl KeyringSecretsStore {
     fn new(service: &'static str, user: &'static str) -> Self {
         Self { service, user }
     }
-}
 
-#[cfg(not(windows))]
-impl SecretsStore for KeyringSecretsStore {
-    fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+    fn load_envelope(&self) -> Result<SecretsEnvelope, SecretsLoadError> {
         let entry = keyring::Entry::new(self.service, self.user)
             .map_err(|e| SecretsLoadError::Io(e.to_string()))?;
         match entry.get_password() {
-            Ok(raw) => serde_json::from_str::<SecretsBundle>(&raw).map_err(|_| {
+            Ok(raw) => serde_json::from_str::<SecretsEnvelope>(&raw).map_err(|_| {
                 SecretsLoadError::DecryptFailedReauthRequired("corrupted keyring payload".into())
             }),
             Err(keyring::Error::NoEntry) => Err(SecretsLoadError::NotFound),
@@ -514,13 +925,57 @@ impl SecretsStore for KeyringSecretsStore {
         }
     }
 
-    fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
+    fn save_envelope(&self, env: &SecretsEnvelope) -> Result<(), AppError> {
         let entry = keyring::Entry::new(self.service, self.user)
             .map_err(|e| AppError::Config(format!("keyring entry error: {}", e)))?;
-        let raw = serde_json::to_string(bundle)?;
+        let raw = serde_json::to_string(env)?;
         entry
             .set_password(&raw)
             .map_err(|e| AppError::Config(format!("keyring save error: {}", e)))
+    }
+}
+
+#[cfg(not(windows))]
+impl SecretsStore for KeyringSecretsStore {
+    fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+        Ok(self.load_envelope()?.bundle)
+    }
+
+    fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
+        let existing_limits = self
+            .load_envelope()
+            .map(|e| e.limit_credentials)
+            .unwrap_or_default();
+        self.save_envelope(&SecretsEnvelope {
+            bundle: bundle.clone(),
+            limit_credentials: existing_limits,
+        })
+    }
+
+    fn load_limit_credentials(&self) -> Result<HashMap<String, StoredLimitCredential>, AppError> {
+        match self.load_envelope() {
+            Ok(env) => Ok(env.limit_credentials),
+            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
+                Ok(HashMap::new())
+            }
+            Err(SecretsLoadError::Io(e)) => Err(AppError::Io(e)),
+        }
+    }
+
+    fn save_limit_credentials(
+        &self,
+        creds: &HashMap<String, StoredLimitCredential>,
+    ) -> Result<(), AppError> {
+        let bundle = self.load_envelope().map(|e| e.bundle).unwrap_or_else(|_| {
+            SecretsBundle {
+                mcp_token: generate_mcp_token_192bit(),
+                ..Default::default()
+            }
+        });
+        self.save_envelope(&SecretsEnvelope {
+            bundle,
+            limit_credentials: creds.clone(),
+        })
     }
 }
 
@@ -666,4 +1121,111 @@ pub(crate) fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<(), AppErro
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+#[cfg(test)]
+mod merge_config_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_json_deserializes_with_all_new_merge_defaults() {
+        let legacy_json = r#"{
+            "port": 3999,
+            "tunnel_kind": "ngrok",
+            "skin": "plasma",
+            "theme": "obsidian",
+            "auto_connect": true
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy AppConfig");
+        assert_eq!(cfg.port, 3999);
+        assert_eq!(cfg.tunnel_kind, TunnelKind::Ngrok);
+        assert_eq!(cfg.window_behavior, WindowBehavior::Normal);
+        assert_eq!(cfg.toggle_panel_shortcut, "Alt+Space");
+        assert!(!cfg.edge_dock_enabled);
+        assert_eq!(cfg.edge_dock_side, "right");
+        assert!(cfg.auto_reconnect_tunnel);
+        assert_eq!(cfg.last_active_tunnel_kind, None);
+        assert_eq!(cfg.panel_bounds, None);
+        assert_eq!(cfg.appearance.theme_preset, "smoked-glass");
+        assert_eq!(cfg.appearance.glass_opacity, 68);
+        assert_eq!(cfg.appearance.glass_blur, 32);
+        assert_eq!(cfg.appearance.ui_zoom, 100);
+        assert_eq!(cfg.appearance.windows_backdrop, WindowsBackdrop::Acrylic);
+        assert_eq!(cfg.appearance.background_opacity, 28);
+        assert_eq!(cfg.monitor.currency, CurrencyCode::CNY);
+        assert_eq!(cfg.monitor.default_period, UsagePeriodKey::Today);
+        assert_eq!(cfg.monitor.refresh_interval_sec, 60);
+        assert_eq!(cfg.monitor.home_modules.len(), 5);
+        assert!(!cfg.monitor.dismissed_tm_import);
+        assert_eq!(cfg.monitor.imported_tm_at_unix, None);
+    }
+
+    #[test]
+    fn appearance_and_monitor_patches_clamp_and_clear_nullable_fields() {
+        let mut app = AppearanceConfig::default();
+        let patch: AppearancePatch = serde_json::from_str(
+            r#"{"glass_opacity": 200, "glass_blur": 99, "ui_zoom": 50, "accent_color": " #ff8800 ", "background_image": "data:image/png;base64,AAA"}"#,
+        )
+        .unwrap();
+        app.apply_patch(patch);
+        assert_eq!(app.glass_opacity, 100);
+        assert_eq!(app.glass_blur, 64);
+        assert_eq!(app.ui_zoom, 70);
+        assert_eq!(app.accent_color.as_deref(), Some("#ff8800"));
+        assert_eq!(
+            app.background_image.as_deref(),
+            Some("data:image/png;base64,AAA")
+        );
+
+        let clear_patch: AppearancePatch =
+            serde_json::from_str(r#"{"accent_color": null, "background_image": null}"#).unwrap();
+        app.apply_patch(clear_patch);
+        assert_eq!(app.accent_color, None);
+        assert_eq!(app.background_image, None);
+
+        let mut mon = MonitorConfig::default();
+        let mon_patch: MonitorConfigPatch = serde_json::from_str(
+            r#"{"currency": "USD", "refresh_interval_sec": 5, "default_period": "last30d"}"#,
+        )
+        .unwrap();
+        mon.apply_patch(mon_patch);
+        assert_eq!(mon.currency, CurrencyCode::USD);
+        assert_eq!(mon.refresh_interval_sec, 15);
+        assert_eq!(mon.default_period, UsagePeriodKey::Last30d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn limit_credentials_roundtrip_encrypted_in_secrets_enc_preserving_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(dir.path()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let store = default_secrets_store(&paths);
+
+        let (bundle, _) = load_or_rotate_secrets(store.as_ref()).unwrap();
+        let mut creds = HashMap::new();
+        creds.insert(
+            "deepseek".to_string(),
+            StoredLimitCredential {
+                secret: "sk-test-deepseek-secret-value".into(),
+                base_url: None,
+                source: "manual".into(),
+            },
+        );
+        store.save_limit_credentials(&creds).unwrap();
+
+        let raw = std::fs::read(&paths.secrets_file).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("sk-test-deepseek-secret-value"));
+        assert_eq!(store.load().unwrap().mcp_token, bundle.mcp_token);
+        let loaded = store.load_limit_credentials().unwrap();
+        assert_eq!(
+            loaded.get("deepseek").map(|c| c.secret.as_str()),
+            Some("sk-test-deepseek-secret-value")
+        );
+        // Saving SecretsBundle again must NOT wipe limit credentials
+        store.save(&bundle).unwrap();
+        let loaded_after = store.load_limit_credentials().unwrap();
+        assert!(loaded_after.contains_key("deepseek"));
+    }
 }

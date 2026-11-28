@@ -1,0 +1,321 @@
+{
+  "generatedAt": "2026-11-28T11:58:03.478Z",
+  "parser": "typescript-5.9.3",
+  "totalFiles": 13,
+  "importedBy": {
+    "src/shared/ipc.ts": [
+      "src/approve/main.ts",
+      "src/ball/main.ts",
+      "src/dashboard/main.ts",
+      "src/edge-dock/main.ts",
+      "src/panel/logic.ts",
+      "src/panel/main.ts",
+      "src/shared/format.ts",
+      "src/shared/themes.ts"
+    ],
+    "src/shared/diff.ts": [
+      "src/approve/main.ts",
+      "src/dashboard/main.ts",
+      "src/panel/logic.ts"
+    ],
+    "src/ball/orb_canvas.ts": [
+      "src/ball/main.ts"
+    ],
+    "src/ball/main.ts": [
+      "src/ball/orb_canvas.ts"
+    ],
+    "src/shared/format.ts": [
+      "src/dashboard/main.ts",
+      "src/edge-dock/main.ts",
+      "src/panel/logic.ts",
+      "src/panel/main.ts"
+    ],
+    "src/shared/themes.ts": [
+      "src/dashboard/main.ts",
+      "src/edge-dock/main.ts",
+      "src/panel/main.ts"
+    ],
+    "src/dashboard/charts.ts": [
+      "src/dashboard/main.ts"
+    ],
+    "src/panel/logic.ts": [
+      "src/panel/main.ts"
+    ]
+  },
+  "files": {
+    "src/approve/main.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/diff.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "shouldAllowSessionCheckbox",
+        "resolveCommandEdit"
+      ]
+    },
+    "src/ball/main.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/ball/orb_canvas.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "classifyLatencyTier",
+        "computeOrbTelemetry",
+        "mapStateToMotionMode",
+        "normalizeOrbSkin",
+        "OrbNetTier",
+        "OrbSkinId",
+        "OrbTelemetry",
+        "mapTunnelToBallState",
+        "computeEdgePeekPosition",
+        "isRightDocked",
+        "createBallCapsuleController"
+      ]
+    },
+    "src/ball/orb_canvas.ts": {
+      "deps": [
+        "src/ball/main.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "ORB_SKINS",
+        "normalizeOrbSkin",
+        "mapStateToMotionMode",
+        "classifyLatencyTier",
+        "computeOrbTelemetry",
+        "createOrbCanvasController"
+      ]
+    },
+    "src/dashboard/charts.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "canonicalClientKey",
+        "foldClientMap",
+        "localDayKey",
+        "addDaysUTC",
+        "daysBetweenKeys",
+        "dayOfWeekMon",
+        "dayOfWeekSun",
+        "weekStartKey",
+        "heatmapIntensity",
+        "computeHeatmapIntensities",
+        "dailyBarsChart",
+        "candleChart",
+        "contribHeatmap",
+        "rollingYearHeatmap",
+        "sparklinePreview",
+        "areaLineChart",
+        "straightLinePath",
+        "smoothLinePath",
+        "VENDOR_COLORS",
+        "modelVendorFor",
+        "modelColor",
+        "clientColor",
+        "displayColor",
+        "clampDaily",
+        "svgRound",
+        "escapeXml",
+        "barsChartSvg",
+        "candleChartSvg",
+        "heatmapSvg",
+        "renderEmptyChartSvg",
+        "statCardColumnWidths"
+      ]
+    },
+    "src/dashboard/main.ts": {
+      "deps": [
+        "src/shared/diff.ts",
+        "src/shared/format.ts",
+        "src/shared/ipc.ts",
+        "src/shared/themes.ts",
+        "src/dashboard/charts.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": []
+    },
+    "src/edge-dock/main.ts": {
+      "deps": [
+        "src/shared/format.ts",
+        "src/shared/ipc.ts",
+        "src/shared/themes.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": []
+    },
+    "src/panel/logic.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/shared/diff.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "parseUnifiedDiffLines",
+        "formatCompactTokens",
+        "formatActivityTime",
+        "DiffLine",
+        "PERIOD_SCOPES",
+        "PANEL_VIEWS",
+        "maskMcpUrl",
+        "formatHeroTokens",
+        "splitMcpEndpointAndToken",
+        "buildMcpConfigSnippet",
+        "isLocalFallbackState",
+        "buildUniversalCopyPayload",
+        "countUndoableCheckpoints",
+        "buildHeatmapModel",
+        "buildTrendPaths",
+        "parseIgnorePatternSet",
+        "toggleIgnorePresetText",
+        "completeWorkspaceSwitch",
+        "createWorkspaceRulesLoader",
+        "WINDOW_BEHAVIOR_CYCLE",
+        "nextWindowBehavior",
+        "getWindowBehaviorMeta",
+        "isMiniCardViewport",
+        "formatTunnelRetryStatus",
+        "groupActivitiesFallback",
+        "computeSettingsSearchVisibility",
+        "resolveHomeModuleOrderFromPrefs",
+        "buildMiniCardViewModel",
+        "moduleLabelById",
+        "LIMIT_PROVIDER_CATALOG"
+      ]
+    },
+    "src/panel/main.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/shared/themes.ts",
+        "src/panel/logic.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "buildHeatmapModel",
+        "buildMcpConfigSnippet",
+        "buildMiniCardViewModel",
+        "buildTrendPaths",
+        "buildUniversalCopyPayload",
+        "completeWorkspaceSwitch",
+        "computeSettingsSearchVisibility",
+        "countUndoableCheckpoints",
+        "createWorkspaceRulesLoader",
+        "formatActivityTime",
+        "formatCompactTokens",
+        "formatHeroTokens",
+        "formatTunnelRetryStatus",
+        "getWindowBehaviorMeta",
+        "groupActivitiesFallback",
+        "isLocalFallbackState",
+        "isMiniCardViewport",
+        "maskMcpUrl",
+        "nextWindowBehavior",
+        "PANEL_VIEWS",
+        "parseIgnorePatternSet",
+        "parseUnifiedDiffLines",
+        "PERIOD_SCOPES",
+        "splitMcpEndpointAndToken",
+        "toggleIgnorePresetText",
+        "DiffLine"
+      ]
+    },
+    "src/shared/diff.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "parseUnifiedDiffLines"
+      ]
+    },
+    "src/shared/format.ts": {
+      "deps": [
+        "src/shared/ipc.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "USAGE_PERIOD_OPTIONS",
+        "getUsagePeriodLabel",
+        "finiteNumber",
+        "formatCompactValue",
+        "formatCompactTokens",
+        "formatExactTokens",
+        "normalizeCurrency",
+        "convertUsd",
+        "currencySymbol",
+        "formatMoneyFromUsd",
+        "formatResetCountdown",
+        "formatActivityTime",
+        "formatRelativeTime",
+        "VENDOR_COLORS",
+        "VENDOR_LABELS",
+        "getVendorColor",
+        "getVendorLabel",
+        "HOME_MODULE_META",
+        "normalizeHomeModules",
+        "reorderHomeModules",
+        "createVerticalDragSnapshot",
+        "resolveVerticalDrag",
+        "edgeScrollDelta",
+        "normalizeListQuery",
+        "listTextMatches",
+        "filterListItems",
+        "basenameOfPath",
+        "resolveWorkspaceLabel"
+      ]
+    },
+    "src/shared/ipc.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "DEFAULT_APPEARANCE_CONFIG",
+        "DEFAULT_HOME_MODULE_PREFS",
+        "DEFAULT_MONITOR_CONFIG",
+        "TAURI_EVENTS",
+        "isTauriRuntime",
+        "formatIpcError",
+        "warmIpc",
+        "listenEvent",
+        "createEmptyPeriodStats",
+        "createEmptyMonitorSnapshot",
+        "ipc"
+      ]
+    },
+    "src/shared/themes.ts": {
+      "deps": [
+        "src/shared/ipc.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "THEME_PRESETS",
+        "isValidHex",
+        "normalizeHex",
+        "hexToRgbTriplet",
+        "isLightHex",
+        "resolveThemePreset",
+        "clampNumber",
+        "normalizeAppearance",
+        "applyAppearanceToDocument"
+      ]
+    },
+    "vite.config.ts": {
+      "deps": [],
+      "components": [],
+      "hooks": [],
+      "exports": []
+    }
+  }
+}

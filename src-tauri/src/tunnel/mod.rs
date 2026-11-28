@@ -10,7 +10,7 @@ use crate::config::{ProxyMode, TunnelKind};
 use crate::AppError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -325,6 +325,7 @@ pub struct TunnelManager {
     state: Arc<RwLock<TunnelState>>,
     active_kind: Arc<RwLock<Option<TunnelKind>>>,
     generation: Arc<AtomicU64>,
+    auto_reconnect: Arc<AtomicBool>,
     in_flight_ct: Arc<AsyncMutex<Option<CancellationToken>>>,
     active_loop: Arc<AsyncMutex<Option<ActiveLoop>>>,
     provider: Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>>,
@@ -342,10 +343,19 @@ impl TunnelManager {
             state: Arc::new(RwLock::new(TunnelState::Off)),
             active_kind: Arc::new(RwLock::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            auto_reconnect: Arc::new(AtomicBool::new(true)),
             in_flight_ct: Arc::new(AsyncMutex::new(None)),
             active_loop: Arc::new(AsyncMutex::new(None)),
             provider: Arc::new(AsyncMutex::new(None)),
         }
+    }
+
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        self.auto_reconnect.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn auto_reconnect_enabled(&self) -> bool {
+        self.auto_reconnect.load(Ordering::SeqCst)
     }
 
     pub fn state(&self) -> TunnelState {
@@ -490,7 +500,7 @@ impl TunnelManager {
                 }
                 let raw = err.to_string();
                 let (message, suggestion) = classify_tunnel_error(&raw);
-                if is_fatal_tunnel_error(&raw) {
+                if is_fatal_tunnel_error(&raw) || !self.auto_reconnect_enabled() {
                     *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
                     self.set_state_if_gen(
                         gen,
@@ -586,7 +596,26 @@ impl TunnelManager {
                             warm_client = None;
                             fallback_url = Some(url.clone());
                             current_url = None;
-                            let (short_reason, _) = classify_tunnel_error(&err.to_string());
+                            let (short_reason, suggestion) = classify_tunnel_error(&err.to_string());
+                            if !mgr.auto_reconnect_enabled() {
+                                *mgr.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                                mgr.set_state_if_gen(
+                                    gen,
+                                    TunnelState::Error {
+                                        message: short_reason,
+                                        suggestion,
+                                    },
+                                    &cb_loop,
+                                );
+                                if let Some(mut p) = mgr.provider.lock().await.take() {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        p.disconnect(),
+                                    )
+                                    .await;
+                                }
+                                break;
+                            }
                             if !mgr.set_state_if_gen(
                                 gen,
                                 TunnelState::DegradedReconnecting {

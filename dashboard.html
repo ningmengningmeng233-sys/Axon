@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>灵桥 · 统计大盘</title>
+  <link rel="stylesheet" href="/src/dashboard/dashboard.css" />
+</head>
+<body>
+  <div id="dashShell" class="shell dash-shell">
+    <header class="dash-header" data-tauri-drag-region>
+      <div class="dash-brand" data-tauri-drag-region>
+        <span class="dash-brand-glyph" aria-hidden="true">Σ</span>
+        <span class="dash-title">灵桥 · AI 用量与桥接大盘</span>
+        <span id="dashStatusPill" class="dash-status-pill" data-state="idle">就绪</span>
+      </div>
+
+      <nav class="dash-tabs" aria-label="大盘视图">
+        <button class="dash-tab active" data-tab="overview" type="button">总览</button>
+        <button class="dash-tab" data-tab="trends" type="button">趋势</button>
+        <button class="dash-tab" data-tab="clients" type="button">工具与模型</button>
+        <button class="dash-tab" data-tab="sessions" type="button">桥接会话</button>
+      </nav>
+
+      <div class="dash-header-actions">
+        <button id="currencyToggle" class="dash-pill-btn" type="button" title="一键切换人民币 / 美元">¥ CNY</button>
+        <div class="dash-export-wrap">
+          <button id="exportMenuBtn" class="dash-pill-btn" type="button" aria-expanded="false" title="导出用量账单报告">导出 ▾</button>
+          <div id="exportMenu" class="dash-menu" hidden>
+            <button type="button" data-export-format="csv">导出 CSV 表格</button>
+            <button type="button" data-export-format="json">导出 JSON 明细</button>
+            <button type="button" data-export-format="html">导出 HTML 账单报告</button>
+          </div>
+        </div>
+        <button id="refreshBtn" class="icon-button" type="button" title="立即扫描并刷新额度">↻</button>
+        <button id="minBtn" class="icon-button" type="button" title="最小化">−</button>
+        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭大盘">×</button>
+      </div>
+    </header>
+
+    <div id="dashLoadingBar" class="dash-loading-bar" hidden></div>
+    <div id="dashWarningBanner" class="dash-warning-banner" hidden></div>
+
+    <main class="dash-body">
+      <div id="dashEmpty" class="dash-empty" hidden>
+        <div class="dash-empty-card">
+          <div class="dash-empty-title">尚未扫到本机 AI 使用记录</div>
+          <p class="dash-empty-desc">暂未发现 Claude Code、Codex、Antigravity、Cursor、Ollama 或灵桥 MCP 的历史记录。点击下方按钮立即触发全机扫描。</p>
+          <div class="dash-empty-actions">
+            <button id="emptyScanBtn" class="dash-btn-primary" type="button">立即扫描</button>
+            <button id="emptyLimitsBtn" class="dash-btn-ghost" type="button">刷新套餐额度</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 1. 总览 -->
+      <section id="overviewPane" class="dash-pane">
+        <div id="dashCards" class="dash-cards" aria-label="核心指标"></div>
+
+        <div class="dash-panel-card dash-heatmap-block">
+          <div class="dash-heatmap-title-row">
+            <div class="dash-heatmap-head-left">
+              <span class="dash-section-title">370 天活跃热力图</span>
+              <span id="heatmapSubMeta" class="dash-sub-meta">近一年每日强度 · 移动鼠标开启聚光灯</span>
+            </div>
+            <div class="seg seg--sm" data-control="heatmapMetric">
+              <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">Tokens</button>
+              <button class="seg-btn active" data-val="cost" type="button" aria-pressed="true">费用</button>
+            </div>
+          </div>
+          <div id="dashHeatmap" class="dash-heatmap-wrap"></div>
+        </div>
+
+        <div id="dashBreakdown" class="dash-breakdown"></div>
+
+        <div class="dash-panel-card">
+          <div class="dash-section-head">
+            <span class="dash-section-title">套餐额度全景</span>
+            <span id="limitsMetaText" class="dash-sub-meta">—</span>
+          </div>
+          <div id="dashLimitsGrid" class="dash-limits-grid"></div>
+        </div>
+      </section>
+
+      <!-- 2. 趋势 -->
+      <section id="trendsPane" class="dash-pane hidden">
+        <div class="dash-controls">
+          <div class="dash-control-row">
+            <div class="seg" data-control="mode">
+              <button class="seg-btn active" data-mode="bars" type="button">堆叠柱状图</button>
+              <button class="seg-btn" data-mode="kline" type="button">K 线波动图</button>
+            </div>
+            <div class="seg" data-control="metric">
+              <button class="seg-btn active" data-metric="tokens" type="button">Tokens</button>
+              <button class="seg-btn" data-metric="cost" type="button">费用</button>
+            </div>
+            <div class="seg" data-control="stack">
+              <button class="seg-btn active" data-stack="client" type="button">按工具</button>
+              <button class="seg-btn" data-stack="model" type="button">按模型</button>
+            </div>
+            <div id="rangeSelect" class="dash-range-group"></div>
+          </div>
+        </div>
+        <div id="dashChart" class="dash-chart-wrap"></div>
+        <div id="dashLegend" class="dash-legend"></div>
+      </section>
+
+      <!-- 3. 工具与模型 -->
+      <section id="clientsPane" class="dash-pane hidden">
+        <div class="dash-toolbar">
+          <input id="clientsSearchInput" class="dash-search-input" type="search" placeholder="搜索工具、模型或来源（如 claude、qwen、ollama）..." />
+          <div class="seg" data-control="clientsPeriod">
+            <button class="seg-btn" data-period="today" type="button">今日</button>
+            <button class="seg-btn" data-period="week" type="button">本周</button>
+            <button class="seg-btn" data-period="last7d" type="button">近7天</button>
+            <button class="seg-btn" data-period="month" type="button">本月</button>
+            <button class="seg-btn active" data-period="last30d" type="button">近30天</button>
+            <button class="seg-btn" data-period="all" type="button">全部</button>
+          </div>
+          <div class="seg" data-control="clientsSort">
+            <button class="seg-btn active" data-sort="tokens" type="button">按 Token</button>
+            <button class="seg-btn" data-sort="cost" type="button">按费用</button>
+            <button class="seg-btn" data-sort="speed" type="button">按速度</button>
+            <button class="seg-btn" data-sort="calls" type="button">按调用</button>
+          </div>
+        </div>
+
+        <div id="localRuntimesBar" class="dash-runtimes-bar"></div>
+
+        <div class="dash-table-wrap">
+          <table class="dash-table">
+            <thead>
+              <tr>
+                <th>工具 / 模型</th>
+                <th>来源</th>
+                <th class="num">输入</th>
+                <th class="num">输出</th>
+                <th class="num">缓存读取</th>
+                <th class="num">总 Tokens</th>
+                <th class="num">调用数</th>
+                <th class="num">速率</th>
+                <th class="num">费用</th>
+              </tr>
+            </thead>
+            <tbody id="clientsTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 4. 桥接会话 -->
+      <section id="sessionsPane" class="dash-pane hidden">
+        <div class="dash-sessions-layout">
+          <aside class="dash-sessions-list-pane">
+            <div class="dash-section-head">
+              <span class="dash-section-title">远程桥接会话</span>
+              <button id="refreshSessionsBtn" class="dash-mini-btn" type="button">刷新</button>
+            </div>
+            <div id="sessionsList" class="dash-sessions-list"></div>
+          </aside>
+          <div id="sessionDetailPane" class="dash-session-detail-pane"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="dashTooltip" class="dash-tooltip hidden"></div>
+  <div id="dashToast" class="dash-toast" hidden></div>
+  <script type="module" src="/src/dashboard/main.ts"></script>
+</body>
+</html>

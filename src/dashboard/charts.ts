@@ -1,0 +1,1085 @@
+/**
+ * MIT-derived chart geometry & SVG renderers ported from Token-Monitor `usageCharts.js`
+ * and `vendorPresentation.js`. Pure functions (no DOM dependency) so they can be
+ * unit-tested directly under `node --test`.
+ */
+
+export type ChartMetric = 'tokens' | 'cost';
+export type StackByMode = 'client' | 'model';
+
+export interface UsageMetricValue {
+  tokens: number;
+  cost: number;
+}
+
+export interface DailyChartEntry {
+  date: string;
+  tokens: number;
+  cost: number;
+  perClient?: Record<string, UsageMetricValue>;
+  perModel?: Record<string, UsageMetricValue>;
+  intensity?: number;
+  costIntensity?: number;
+  tokenIntensity?: number;
+}
+
+export interface HeatmapIntensityEntry extends DailyChartEntry {
+  intensity: number;
+  costIntensity: number;
+  tokenIntensity: number;
+}
+
+export interface ChartPlotRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface BarSegment {
+  key: string;
+  value: number;
+  x: number;
+  width: number;
+  y: number;
+  height: number;
+}
+
+export interface StackedBarItem {
+  label: string;
+  index: number;
+  x: number;
+  width: number;
+  total: number;
+  segments: BarSegment[];
+}
+
+export interface DailyBarsChartModel {
+  width: number;
+  height: number;
+  plot: ChartPlotRect;
+  maxTotal: number;
+  keys: string[];
+  bars: StackedBarItem[];
+}
+
+export interface DailyBarsChartOptions {
+  width?: number;
+  height?: number;
+  padTop?: number;
+  padRight?: number;
+  padBottom?: number;
+  padLeft?: number;
+  gap?: number;
+  stackBy?: StackByMode;
+  metric?: ChartMetric;
+}
+
+export interface CandleItem {
+  key: string;
+  endKey: string;
+  days: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  up: boolean;
+  x: number;
+  width: number;
+  wickX: number;
+  yHigh: number;
+  yLow: number;
+  bodyY: number;
+  bodyHeight: number;
+}
+
+export interface CandleChartModel {
+  width: number;
+  height: number;
+  bucketDays: number;
+  plot: ChartPlotRect;
+  maxVal: number;
+  candles: CandleItem[];
+}
+
+export interface CandleChartOptions {
+  width?: number;
+  height?: number;
+  padTop?: number;
+  padRight?: number;
+  padBottom?: number;
+  padLeft?: number;
+  gap?: number;
+  metric?: ChartMetric;
+  bucketDays?: number;
+}
+
+export interface HeatmapCell {
+  date: string;
+  intensity: number;
+  tokens: number;
+  cost: number;
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  size: number;
+}
+
+export interface HeatmapMonthLabel {
+  col: number;
+  label: string;
+}
+
+export interface HeatmapModel {
+  cells: HeatmapCell[];
+  weeks: number;
+  monthLabels: HeatmapMonthLabel[];
+  cell: number;
+  gap: number;
+  width: number;
+  height: number;
+}
+
+export interface HeatmapOptions {
+  cell?: number;
+  gap?: number;
+  startDate?: string | null;
+  endDate?: string | null;
+  intensityKey?: 'intensity' | 'costIntensity' | 'tokenIntensity';
+}
+
+export interface RollingYearHeatmapOptions {
+  endDate?: string;
+  cell?: number;
+  gap?: number;
+  daysWindow?: number;
+  intensityKey?: 'intensity' | 'costIntensity' | 'tokenIntensity';
+}
+
+export interface StatCardItem {
+  key: string;
+  kind: 'tokens' | 'cost' | 'days' | 'duration' | 'model' | 'count';
+  value: number | string;
+}
+
+export interface SparklineBar {
+  value: number;
+  x: number;
+  width: number;
+  y: number;
+  height: number;
+  last: boolean;
+}
+
+export interface SparklineModel {
+  width: number;
+  height: number;
+  maxVal: number;
+  bars: SparklineBar[];
+}
+
+export interface AreaPoint {
+  label: string;
+  value: number;
+  x: number;
+  y: number;
+}
+
+export interface AreaLineModel {
+  width: number;
+  height: number;
+  plot: ChartPlotRect;
+  maxVal: number;
+  points: AreaPoint[];
+  linePath: string;
+  areaPath: string;
+}
+
+function n(value: unknown): number {
+  const x = Number(value);
+  return Number.isFinite(x) ? x : 0;
+}
+
+function sumMetric(map: Record<string, UsageMetricValue> | undefined, metric: ChartMetric): number {
+  if (!map) return 0;
+  let total = 0;
+  for (const v of Object.values(map)) {
+    total += n(v?.[metric]);
+  }
+  return total;
+}
+
+const CLIENT_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  'antigravity-cli': 'antigravity',
+});
+
+export function canonicalClientKey(key: string | null | undefined): string {
+  const raw = String(key ?? '');
+  return CLIENT_ALIASES[raw] ?? raw;
+}
+
+export function foldClientMap(
+  map: Record<string, UsageMetricValue> | undefined,
+): Record<string, UsageMetricValue> | undefined {
+  if (!map || typeof map !== 'object') return undefined;
+  const folded: Record<string, UsageMetricValue> = {};
+  for (const [key, value] of Object.entries(map)) {
+    const client = canonicalClientKey(key);
+    if (!Object.prototype.hasOwnProperty.call(folded, client)) {
+      folded[client] = {
+        tokens: n(value?.tokens),
+        cost: n(value?.cost),
+      };
+    } else {
+      folded[client].tokens += n(value?.tokens);
+      folded[client].cost += n(value?.cost);
+    }
+  }
+  return folded;
+}
+
+export function localDayKey(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function addDaysUTC(key: string, delta: number): string {
+  return new Date(Date.parse(`${key}T00:00:00Z`) + delta * 86_400_000).toISOString().slice(0, 10);
+}
+
+export function daysBetweenKeys(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+}
+
+export function dayOfWeekMon(key: string): number {
+  const sun0 = new Date(Date.parse(`${key}T00:00:00Z`)).getUTCDay();
+  return (sun0 + 6) % 7;
+}
+
+export function dayOfWeekSun(key: string): number {
+  return new Date(Date.parse(`${key}T00:00:00Z`)).getUTCDay();
+}
+
+export function weekStartKey(key: string): string {
+  const k = String(key).slice(0, 10);
+  return addDaysUTC(k, -dayOfWeekMon(k));
+}
+
+export function heatmapIntensity(value: number, max: number): number {
+  if (max <= 0) return 0;
+  const ratio = n(value) / max;
+  return ratio >= 0.75 ? 4 : ratio >= 0.5 ? 3 : ratio >= 0.25 ? 2 : ratio > 0 ? 1 : 0;
+}
+
+export function computeHeatmapIntensities(daily: readonly DailyChartEntry[]): HeatmapIntensityEntry[] {
+  const rows = Array.isArray(daily) ? daily : [];
+  const maxTokens = Math.max(0, ...rows.map((row) => n(row?.tokens)));
+  const maxCost = Math.max(0, ...rows.map((row) => n(row?.cost)));
+  return rows.map((row) => {
+    const tokenIntensity = heatmapIntensity(n(row?.tokens), maxTokens);
+    const costIntensity = heatmapIntensity(n(row?.cost), maxCost);
+    return {
+      ...row,
+      intensity: costIntensity,
+      costIntensity,
+      tokenIntensity,
+    };
+  });
+}
+
+export function dailyBarsChart(
+  series: readonly DailyChartEntry[],
+  options: DailyBarsChartOptions = {},
+): DailyBarsChartModel {
+  const width = options.width ?? 600;
+  const height = options.height ?? 180;
+  const padTop = options.padTop ?? 8;
+  const padRight = options.padRight ?? 8;
+  const padBottom = options.padBottom ?? 20;
+  const padLeft = options.padLeft ?? 40;
+  const gap = options.gap ?? 0.2;
+  const stackBy: StackByMode = options.stackBy === 'model' ? 'model' : 'client';
+  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
+
+  const entries = Array.isArray(series) ? series : [];
+  const stackedMaps = entries.map((entry) =>
+    stackBy === 'model' ? entry.perModel : foldClientMap(entry.perClient),
+  );
+
+  const keyTotals: Record<string, number> = {};
+  for (const map of stackedMaps) {
+    if (!map) continue;
+    for (const [k, v] of Object.entries<UsageMetricValue>(map)) {
+      keyTotals[k] = (keyTotals[k] || 0) + n(v?.[metric]);
+    }
+  }
+  const keys = Object.keys(keyTotals).sort((a, b) => keyTotals[b] - keyTotals[a] || a.localeCompare(b));
+
+  const totals = stackedMaps.map((m) => sumMetric(m, metric));
+  const maxTotal = Math.max(1e-9, ...totals, metric === 'cost' ? 0.01 : 1);
+  const innerW = Math.max(1, width - padLeft - padRight);
+  const innerH = Math.max(1, height - padTop - padBottom);
+  const slot = entries.length ? innerW / entries.length : innerW;
+  const barWidth = Math.max(1, slot * (1 - gap));
+
+  const bars: StackedBarItem[] = entries.map((e, i) => {
+    const x = padLeft + i * slot + (slot - barWidth) / 2;
+    const source: Record<string, UsageMetricValue> = stackedMaps[i] ?? {};
+    let cum = 0;
+    const segments: BarSegment[] = [];
+    for (const k of keys) {
+      const entryVal = source[k];
+      if (entryVal === undefined) continue;
+      const value = n(entryVal[metric]);
+      const segHeight = (innerH * value) / maxTotal;
+      cum += segHeight;
+      segments.push({
+        key: k,
+        value,
+        x,
+        width: barWidth,
+        y: padTop + innerH - cum,
+        height: segHeight,
+      });
+    }
+    return {
+      label: e.date,
+      index: i,
+      x,
+      width: barWidth,
+      total: totals[i],
+      segments,
+    };
+  });
+
+  return {
+    width,
+    height,
+    plot: { x: padLeft, y: padTop, w: innerW, h: innerH },
+    maxTotal,
+    keys,
+    bars,
+  };
+}
+
+export function candleChart(
+  daily: readonly DailyChartEntry[],
+  options: CandleChartOptions = {},
+): CandleChartModel {
+  const width = options.width ?? 600;
+  const height = options.height ?? 180;
+  const padTop = options.padTop ?? 8;
+  const padRight = options.padRight ?? 8;
+  const padBottom = options.padBottom ?? 20;
+  const padLeft = options.padLeft ?? 40;
+  const gap = options.gap ?? 0.3;
+  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
+  const bucketDays = Math.max(1, Math.round(options.bucketDays ?? 7));
+
+  const days = (Array.isArray(daily) ? daily : [])
+    .map((d) => ({ date: String(d.date).slice(0, 10), value: n(d[metric]) }))
+    .filter((d) => d.date.length === 10)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  interface CandleBase {
+    key: string;
+    endKey: string;
+    days: number;
+    open: number;
+    close: number;
+    high: number;
+    low: number;
+    up: boolean;
+  }
+
+  let base: CandleBase[] = [];
+  if (days.length > 0) {
+    const lastDate = days[days.length - 1].date;
+    const groups = new Map<number, Array<{ date: string; value: number }>>();
+    for (const d of days) {
+      const idx = Math.floor(daysBetweenKeys(d.date, lastDate) / bucketDays);
+      const arr = groups.get(idx) ?? [];
+      arr.push(d);
+      groups.set(idx, arr);
+    }
+    base = [...groups.keys()]
+      .sort((a, b) => b - a)
+      .map((idx) => {
+        const ds = groups.get(idx) ?? [];
+        const values = ds.map((d) => d.value);
+        const open = ds[0].value;
+        const close = ds[ds.length - 1].value;
+        return {
+          key: ds[0].date,
+          endKey: ds[ds.length - 1].date,
+          days: ds.length,
+          open,
+          close,
+          high: Math.max(...values),
+          low: Math.min(...values),
+          up: close >= open,
+        };
+      });
+  }
+
+  const maxVal = Math.max(metric === 'cost' ? 0.01 : 1, ...base.map((c) => c.high));
+  const innerW = Math.max(1, width - padLeft - padRight);
+  const innerH = Math.max(1, height - padTop - padBottom);
+  const slot = base.length ? innerW / base.length : innerW;
+  const bodyW = Math.max(2, slot * (1 - gap));
+  const yOf = (v: number): number => padTop + innerH - (innerH * v) / maxVal;
+
+  const candles: CandleItem[] = base.map((c, i) => {
+    const x = padLeft + i * slot + (slot - bodyW) / 2;
+    const top = Math.max(c.open, c.close);
+    const bottom = Math.min(c.open, c.close);
+    const bodyY = yOf(top);
+    return {
+      key: c.key,
+      endKey: c.endKey,
+      days: c.days,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      up: c.up,
+      x,
+      width: bodyW,
+      wickX: x + bodyW / 2,
+      yHigh: yOf(c.high),
+      yLow: yOf(c.low),
+      bodyY,
+      bodyHeight: Math.max(1.5, yOf(bottom) - bodyY),
+    };
+  });
+
+  return {
+    width,
+    height,
+    bucketDays,
+    plot: { x: padLeft, y: padTop, w: innerW, h: innerH },
+    maxVal,
+    candles,
+  };
+}
+
+export function contribHeatmap(
+  daily: readonly HeatmapIntensityEntry[],
+  options: HeatmapOptions = {},
+): HeatmapModel {
+  const cell = options.cell ?? 11;
+  const gap = options.gap ?? 2;
+  const intensityKey = options.intensityKey ?? 'intensity';
+
+  const intensities = new Map<string, number>();
+  const values = new Map<string, UsageMetricValue>();
+  let minDate = options.startDate ? String(options.startDate).slice(0, 10) : null;
+  let maxDate = options.endDate ? String(options.endDate).slice(0, 10) : null;
+
+  for (const d of Array.isArray(daily) ? daily : []) {
+    const key = String(d.date).slice(0, 10);
+    if (!key) continue;
+    const rawIntensity =
+      intensityKey === 'costIntensity'
+        ? d.costIntensity
+        : intensityKey === 'tokenIntensity'
+          ? d.tokenIntensity
+          : d.intensity;
+    intensities.set(key, n(rawIntensity));
+    values.set(key, { tokens: n(d.tokens), cost: n(d.cost) });
+    if (!options.startDate && (!minDate || key < minDate)) minDate = key;
+    if (!options.endDate && (!maxDate || key > maxDate)) maxDate = key;
+  }
+
+  if (!minDate || !maxDate) {
+    return { cells: [], width: 0, height: 0, weeks: 0, monthLabels: [], cell, gap };
+  }
+
+  const start = addDaysUTC(minDate, -dayOfWeekSun(minDate));
+  const startMs = Date.parse(`${start}T00:00:00Z`);
+  const cells: HeatmapCell[] = [];
+  const monthLabels: HeatmapMonthLabel[] = [];
+
+  for (let key = start; key <= maxDate; key = addDaysUTC(key, 1)) {
+    const days = Math.round((Date.parse(`${key}T00:00:00Z`) - startMs) / 86_400_000);
+    const col = Math.floor(days / 7);
+    const row = dayOfWeekSun(key);
+    if (key.slice(8, 10) === '01') {
+      monthLabels.push({ col, label: key.slice(0, 7) });
+    }
+    const value = values.get(key) ?? { tokens: 0, cost: 0 };
+    cells.push({
+      date: key,
+      intensity: intensities.get(key) ?? 0,
+      tokens: value.tokens,
+      cost: value.cost,
+      col,
+      row,
+      x: col * (cell + gap),
+      y: row * (cell + gap),
+      size: cell,
+    });
+  }
+
+  const weeks = cells.length ? cells[cells.length - 1].col + 1 : 0;
+  return {
+    cells,
+    weeks,
+    monthLabels,
+    cell,
+    gap,
+    width: weeks ? weeks * (cell + gap) - gap : 0,
+    height: 7 * (cell + gap) - gap,
+  };
+}
+
+/**
+ * Generates a rolling 370-day (default) or 12-month calendar heatmap grid.
+ */
+export function rollingYearHeatmap(
+  daily: readonly DailyChartEntry[],
+  options: RollingYearHeatmapOptions = {},
+): HeatmapModel {
+  const endDate = String(options.endDate ?? localDayKey()).slice(0, 10);
+  const cell = options.cell ?? 11;
+  const gap = options.gap ?? 3;
+  const daysWindow = Math.max(7, Math.round(options.daysWindow ?? 370));
+  const startDate = addDaysUTC(endDate, -(daysWindow - 1));
+  const enriched = computeHeatmapIntensities(daily);
+  return contribHeatmap(enriched, {
+    cell,
+    gap,
+    startDate,
+    endDate,
+    intensityKey: options.intensityKey ?? 'costIntensity',
+  });
+}
+
+export function sparklinePreview(
+  points: readonly DailyChartEntry[],
+  options: { width?: number; height?: number; gap?: number; metric?: ChartMetric } = {},
+): SparklineModel {
+  const width = options.width ?? 120;
+  const height = options.height ?? 28;
+  const gap = options.gap ?? 0.25;
+  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
+  const arr = Array.isArray(points) ? points : [];
+  const values = arr.map((p) => n(p?.[metric]));
+  const maxVal = Math.max(1, ...values);
+  const slot = arr.length ? width / arr.length : width;
+  const barWidth = slot * (1 - gap);
+  const bars: SparklineBar[] = values.map((value, i) => {
+    const barH = (height * value) / maxVal;
+    return {
+      value,
+      x: i * slot + (slot - barWidth) / 2,
+      width: barWidth,
+      y: height - barH,
+      height: barH,
+      last: i === values.length - 1,
+    };
+  });
+  return { width, height, maxVal, bars };
+}
+
+export function areaLineChart(
+  daily: readonly DailyChartEntry[],
+  options: {
+    width?: number;
+    height?: number;
+    padTop?: number;
+    padRight?: number;
+    padBottom?: number;
+    padLeft?: number;
+    metric?: ChartMetric;
+    curve?: boolean;
+  } = {},
+): AreaLineModel {
+  const width = options.width ?? 300;
+  const height = options.height ?? 120;
+  const padTop = options.padTop ?? 6;
+  const padRight = options.padRight ?? 6;
+  const padBottom = options.padBottom ?? 8;
+  const padLeft = options.padLeft ?? 6;
+  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
+  const curve = options.curve ?? false;
+
+  const arr = (Array.isArray(daily) ? daily : []).map((d) => ({
+    label: d.date,
+    value: n(d[metric]),
+  }));
+  const maxVal = Math.max(1, ...arr.map((p) => p.value));
+  const innerW = Math.max(0, width - padLeft - padRight);
+  const innerH = Math.max(0, height - padTop - padBottom);
+  const xOf = (i: number): number => padLeft + (arr.length <= 1 ? innerW / 2 : (innerW * i) / (arr.length - 1));
+  const yOf = (value: number): number => padTop + innerH - (innerH * value) / maxVal;
+  const points: AreaPoint[] = arr.map((p, i) => ({
+    label: p.label,
+    value: p.value,
+    x: xOf(i),
+    y: yOf(p.value),
+  }));
+  const baseline = padTop + innerH;
+  const linePath = curve ? smoothLinePath(points) : straightLinePath(points);
+  const areaPath = points.length
+    ? `${linePath} L${svgRound(points[points.length - 1].x)},${svgRound(baseline)} L${svgRound(points[0].x)},${svgRound(baseline)} Z`
+    : '';
+
+  return {
+    width,
+    height,
+    plot: { x: padLeft, y: padTop, w: innerW, h: innerH },
+    maxVal,
+    points,
+    linePath,
+    areaPath,
+  };
+}
+
+export function straightLinePath(points: readonly AreaPoint[]): string {
+  return points.length
+    ? points.map((p, i) => `${i === 0 ? 'M' : 'L'}${svgRound(p.x)},${svgRound(p.y)}`).join(' ')
+    : '';
+}
+
+export function smoothLinePath(points: readonly AreaPoint[]): string {
+  if (!points.length) return '';
+  if (points.length < 3) return straightLinePath(points);
+  let path = `M${svgRound(points[0].x)},${svgRound(points[0].y)}`;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    path += ` C${svgRound(c1x)},${svgRound(c1y)} ${svgRound(c2x)},${svgRound(c2y)} ${svgRound(p2.x)},${svgRound(p2.y)}`;
+  }
+  return path;
+}
+
+export const VENDOR_COLORS: Readonly<Record<string, string>> = Object.freeze({
+  claude: '#cc7c5e',
+  codex: '#49a3b0',
+  opencode: '#8e98a6',
+  hermes: '#d4af37',
+  openclaw: '#ff4d4d',
+  cursor: '#93a2b8',
+  antigravity: '#4285f4',
+  cline: '#9d4edd',
+  amp: '#f34e3f',
+  droid: '#8c96a4',
+  kimi: '#6e7e99',
+  qwen: '#615ced',
+  grok: '#a6b1c2',
+  copilot: '#7f92ad',
+  omp: '#ed4abf',
+  zed: '#4173e7',
+  kilo: '#f8f676',
+  commandcode: '#8c4edd',
+  mimo: '#ff6900',
+  muse: '#0866ff',
+  zcode: '#7b8fa8',
+  kiro: '#9046ff',
+  codebuddy: '#6c4dff',
+  workbuddy: '#0dc8a5',
+  qodercn: '#2adb5c',
+  qoder: '#2adb5c',
+  reasonix: '#4d6bfe',
+  dsh: '#4d6bfe',
+  cherrystudio: '#ea5e5d',
+  lmstudio: '#6c5ce7',
+  unsloth: '#40b85a',
+  openrouter: '#6566f1',
+  gemini: '#4285f4',
+  deepseek: '#4d6bfe',
+  xai: '#9ba6b8',
+  meta: '#1d65c1',
+  mistral: '#fa520f',
+  moonshot: '#6e7e99',
+  zai: '#6b85a8',
+  cohere: '#39594d',
+  xiaomi: '#ff6900',
+  minimax: '#f23f5d',
+  doubao: '#5064ff',
+  hunyuan: '#277de3',
+  volcengine: '#006eff',
+  ollama: '#5fbf8a',
+  trae: '#32f08c',
+  alibaba: '#615ced',
+  stepfun: '#58b8d6',
+  nvidia: '#74b71b',
+  thirdparty: '#8090a6',
+  lingoball: '#b7ead4',
+  default: '#6ab4f0',
+});
+
+const FALLBACK_MODEL_COLORS = ['#6ab4f0', '#5fbf8a', '#a57df0', '#d97bc4', '#f0d66a', '#f06a7b'];
+
+export function modelVendorFor(model: string): string | null {
+  const name = String(model || '').toLowerCase();
+  if (/^(cursor-)?auto$/.test(name)) return 'cursor';
+  if (/claude|anthropic|sonnet|opus|haiku/.test(name)) return 'claude';
+  if (/gpt|openai|codex|^o[134](?:-|$)|o[134]-(mini|pro|preview)|chatgpt/.test(name)) return 'codex';
+  if (/gemini|gemma|google/.test(name)) return 'gemini';
+  if (/grok|xai/.test(name)) return 'xai';
+  if (/deepseek/.test(name)) return 'deepseek';
+  if (/nemotron|nvidia/.test(name)) return 'nvidia';
+  if (/llama|meta|muse-spark(?:-|$)/.test(name)) return 'meta';
+  if (/mistral|mixtral|codestral/.test(name)) return 'mistral';
+  if (/qwen|qwq|qvq|qmodel/.test(name)) return 'qwen';
+  if (/kimi|moonshot|k2d6-agent|k3-agent|(?:^|[^a-z0-9])k[23](?:[^a-z0-9]|$)/.test(name)) return 'kimi';
+  if (/chatglm|\bglm-|\bzai\b|z\.ai|zhipu/.test(name)) return 'zai';
+  if (/cohere|command-r/.test(name)) return 'cohere';
+  if (/mimo|xiaomi/.test(name)) return 'xiaomi';
+  if (/minimax|\babab/.test(name)) return 'minimax';
+  if (/doubao|\bseed(?:-|$)/.test(name)) return 'doubao';
+  if (/stepfun|step-/.test(name)) return 'stepfun';
+  if (/hy\d|hunyuan/.test(name)) return 'hunyuan';
+  if (/^swe[-_]|devin|cognition/.test(name)) return 'devin';
+  if (/^big-pickle$/.test(name)) return 'opencode';
+  return null;
+}
+
+export function modelColor(model: string): string {
+  const vendor = modelVendorFor(model);
+  if (vendor && VENDOR_COLORS[vendor]) return VENDOR_COLORS[vendor];
+  const name = String(model || '').toLowerCase();
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  return FALLBACK_MODEL_COLORS[Math.abs(hash) % FALLBACK_MODEL_COLORS.length];
+}
+
+export function clientColor(clientId: string): string {
+  const key = canonicalClientKey(clientId).toLowerCase();
+  return VENDOR_COLORS[key] ?? modelColor(key);
+}
+
+export function displayColor(hex: string): string {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(String(hex || ''));
+  if (!m) return hex || '#6ab4f0';
+  const r = parseInt(m[1].slice(0, 2), 16);
+  const g = parseInt(m[1].slice(2, 4), 16);
+  const b = parseInt(m[1].slice(4, 6), 16);
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (lum >= 42) return hex;
+  const lift = (c: number): number => Math.round(c + (205 - c) * 0.62);
+  return `rgb(${lift(r)}, ${lift(g)}, ${lift(b)})`;
+}
+
+export function clampDaily<T>(daily: readonly T[], rangeDays: number | 'all'): T[] {
+  const arr = Array.isArray(daily) ? [...daily] : [];
+  if (rangeDays === 'all') return arr;
+  const num = Number(rangeDays);
+  return Number.isFinite(num) && num > 0 ? arr.slice(-num) : arr;
+}
+
+export function svgRound(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+export function escapeXml(value: unknown): string {
+  return String(value ?? '').replace(/[<>&"']/g, (c) => {
+    if (c === '<') return '&lt;';
+    if (c === '>') return '&gt;';
+    if (c === '&') return '&amp;';
+    if (c === '"') return '&quot;';
+    return '&#39;';
+  });
+}
+
+function axisText(label: string, x: number, y: number): string {
+  return label
+    ? `<text class="axis-label" x="${svgRound(x)}" y="${svgRound(y)}" text-anchor="middle">${escapeXml(label)}</text>`
+    : '';
+}
+
+function yAxisSvg(
+  p: ChartPlotRect,
+  maxVal: number,
+  ticks: number,
+  formatTick: (v: number) => string,
+): string {
+  if (!(ticks > 0)) return '';
+  let out = '';
+  for (let i = 0; i <= ticks; i += 1) {
+    const value = (maxVal * i) / ticks;
+    const y = p.y + p.h - (p.h * i) / ticks;
+    out += `<line class="grid-line" x1="${svgRound(p.x)}" y1="${svgRound(y)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(y)}"></line>`;
+    out += `<text class="axis-label y-axis" x="${svgRound(p.x - 8)}" y="${svgRound(y + 3)}" text-anchor="end">${escapeXml(formatTick(value))}</text>`;
+  }
+  return out;
+}
+
+function topRoundedPath(x: number, y: number, w: number, h: number, r: number): string {
+  const rr = Math.max(0, Math.min(r, w / 2, h));
+  return (
+    `M${svgRound(x)},${svgRound(y + h)} L${svgRound(x)},${svgRound(y + rr)} `
+    + `Q${svgRound(x)},${svgRound(y)} ${svgRound(x + rr)},${svgRound(y)} `
+    + `L${svgRound(x + w - rr)},${svgRound(y)} `
+    + `Q${svgRound(x + w)},${svgRound(y)} ${svgRound(x + w)},${svgRound(y + rr)} `
+    + `L${svgRound(x + w)},${svgRound(y + h)} Z`
+  );
+}
+
+export interface BarsChartSvgOptions {
+  colorFor?: (key: string) => string;
+  titleOf?: (bar: StackedBarItem) => string;
+  axisLabel?: (bar: StackedBarItem, index: number, bars: readonly StackedBarItem[]) => string;
+  yTicks?: number;
+  formatTick?: (v: number) => string;
+  radius?: number;
+  withCrosshair?: boolean;
+}
+
+export function barsChartSvg(
+  model: DailyBarsChartModel,
+  options: BarsChartSvgOptions = {},
+): string {
+  const colorFor = options.colorFor ?? ((key: string) => displayColor(clientColor(key)));
+  const titleOf = options.titleOf ?? (() => '');
+  const axisLabel = options.axisLabel ?? (() => '');
+  const yTicks = options.yTicks ?? 4;
+  const formatTick = options.formatTick ?? ((v: number) => String(Math.round(v)));
+  const radius = options.radius ?? 3;
+  const withCrosshair = options.withCrosshair ?? true;
+
+  if (!model.bars.length) {
+    return renderEmptyChartSvg(model.width, model.height, '暂无该周期的用量趋势数据');
+  }
+
+  const p = model.plot;
+  const grid = yAxisSvg(p, model.maxTotal, yTicks, formatTick);
+  const parts = model.bars
+    .map((bar) => {
+      const segs = bar.segments;
+      const top = segs.length - 1;
+      const drawn = segs
+        .map((s, i) => {
+          const h = Math.max(0, s.height);
+          const fill = escapeXml(colorFor(s.key));
+          if (i === top && h > 0) {
+            return `<path d="${topRoundedPath(s.x, s.y, s.width, h, radius)}" fill="${fill}" class="bar-seg"></path>`;
+          }
+          return `<rect x="${svgRound(s.x)}" y="${svgRound(s.y)}" width="${svgRound(s.width)}" height="${svgRound(h)}" fill="${fill}" class="bar-seg"></rect>`;
+        })
+        .join('');
+      const tip = titleOf(bar);
+      const title = tip ? `<title>${escapeXml(tip)}</title>` : '';
+      const hover = `<rect data-i="${bar.index}" data-cx="${svgRound(bar.x + bar.width / 2)}" x="${svgRound(bar.x)}" y="${svgRound(p.y)}" width="${svgRound(bar.width)}" height="${svgRound(p.h)}" class="bar-hover">${title}</rect>`;
+      const label = axisText(axisLabel(bar, bar.index, model.bars), bar.x + bar.width / 2, model.height - 4);
+      const stack = `<g class="bar-stack" data-motion-key="${encodeURIComponent(String(bar.label))}">${drawn}</g>`;
+      return stack + hover + label;
+    })
+    .join('');
+  const baseline = `<line class="axis-base" x1="${svgRound(p.x)}" y1="${svgRound(p.y + p.h)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(p.y + p.h)}"></line>`;
+  const crosshair = withCrosshair
+    ? `<g class="chart-crosshair" hidden><line class="crosshair-line crosshair-v" x1="0" y1="${svgRound(p.y)}" x2="0" y2="${svgRound(p.y + p.h)}"></line><line class="crosshair-line crosshair-h" x1="${svgRound(p.x)}" y1="0" x2="${svgRound(p.x + p.w)}" y2="0"></line></g>`
+    : '';
+
+  return `<svg class="dash-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${grid}${baseline}${parts}${crosshair}</svg>`;
+}
+
+export interface CandleChartSvgOptions {
+  titleOf?: (candle: CandleItem) => string;
+  axisLabel?: (candle: CandleItem, index: number, candles: readonly CandleItem[]) => string;
+  yTicks?: number;
+  formatTick?: (v: number) => string;
+  withCrosshair?: boolean;
+}
+
+export function candleChartSvg(
+  model: CandleChartModel,
+  options: CandleChartSvgOptions = {},
+): string {
+  const titleOf = options.titleOf ?? (() => '');
+  const axisLabel = options.axisLabel ?? (() => '');
+  const yTicks = options.yTicks ?? 4;
+  const formatTick = options.formatTick ?? ((v: number) => String(Math.round(v)));
+  const withCrosshair = options.withCrosshair ?? true;
+
+  if (!model.candles.length) {
+    return renderEmptyChartSvg(model.width, model.height, '暂无可用于 K 线聚合的日度数据');
+  }
+
+  const p = model.plot;
+  const grid = yAxisSvg(p, model.maxVal, yTicks, formatTick);
+  const parts = model.candles
+    .map((c, i) => {
+      const cls = c.up ? 'candle-up' : 'candle-down';
+      const bodyHeight = Math.max(1.5, c.bodyHeight);
+      const bodyMid = c.bodyY + bodyHeight / 2;
+      const wick =
+        `<line class="candle-wick candle-wick-high ${cls}" x1="${svgRound(c.wickX)}" y1="${svgRound(bodyMid)}" x2="${svgRound(c.wickX)}" y2="${svgRound(c.yHigh)}"></line>`
+        + `<line class="candle-wick candle-wick-low ${cls}" x1="${svgRound(c.wickX)}" y1="${svgRound(bodyMid)}" x2="${svgRound(c.wickX)}" y2="${svgRound(c.yLow)}"></line>`;
+      const body = `<rect class="candle-body ${cls}" x="${svgRound(c.x)}" y="${svgRound(c.bodyY)}" width="${svgRound(c.width)}" height="${svgRound(bodyHeight)}" rx="1"></rect>`;
+      const tip = titleOf(c);
+      const title = tip ? `<title>${escapeXml(tip)}</title>` : '';
+      const hover = `<rect data-i="${i}" data-cx="${svgRound(c.wickX)}" x="${svgRound(c.x)}" y="${svgRound(p.y)}" width="${svgRound(c.width)}" height="${svgRound(p.h)}" class="bar-hover">${title}</rect>`;
+      const label = axisText(axisLabel(c, i, model.candles), c.wickX, model.height - 4);
+      const candle = `<g class="candle-stack" data-motion-key="${encodeURIComponent(String(c.key))}">${wick}${body}</g>`;
+      return candle + hover + label;
+    })
+    .join('');
+
+  const baseline = `<line class="axis-base" x1="${svgRound(p.x)}" y1="${svgRound(p.y + p.h)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(p.y + p.h)}"></line>`;
+  const crosshair = withCrosshair
+    ? `<g class="chart-crosshair" hidden><line class="crosshair-line crosshair-v" x1="0" y1="${svgRound(p.y)}" x2="0" y2="${svgRound(p.y + p.h)}"></line><line class="crosshair-line crosshair-h" x1="${svgRound(p.x)}" y1="0" x2="${svgRound(p.x + p.w)}" y2="0"></line></g>`
+    : '';
+
+  return `<svg class="dash-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${grid}${baseline}${parts}${crosshair}</svg>`;
+}
+
+export interface HeatmapSvgOptions {
+  titleOf?: (cell: HeatmapCell) => string;
+  monthLabel?: (m: HeatmapMonthLabel) => string;
+  radius?: number;
+  glowFilterId?: string;
+  spotlightId?: string;
+  spotlightRadius?: number;
+  initialHidden?: boolean;
+}
+
+export function heatmapSvg(model: HeatmapModel, options: HeatmapSvgOptions = {}): string {
+  const titleOf = options.titleOf ?? (() => '');
+  const monthLabel = options.monthLabel ?? ((m: HeatmapMonthLabel) => m.label);
+  const radius = options.radius ?? 3;
+  const glowFilterId = String(options.glowFilterId ?? 'dashHeatGlow');
+  const spotlightId = String(options.spotlightId ?? 'dashHeatmapSpotlight');
+  const spotlightRadius = svgRound(Math.max(1, options.spotlightRadius ?? 86));
+  const initialHidden = options.initialHidden === true;
+
+  if (!model.cells.length) {
+    return renderEmptyChartSvg(600, 112, '暂无 370 天活跃热力数据');
+  }
+
+  const botPad = 16;
+  const modelWidth = Math.max(0, Number(model.width) || 0);
+  const modelHeight = Math.max(0, Number(model.height) || 0);
+  const pitch = (model.cell || 11) + (model.gap || 2);
+  const spotlightGradientId = spotlightId ? `${spotlightId}Gradient` : '';
+  const spotlightMaskId = spotlightId ? `${spotlightId}Mask` : '';
+
+  const defsParts: string[] = [];
+  if (glowFilterId) {
+    defsParts.push(
+      `<filter id="${escapeXml(glowFilterId)}" x="-80%" y="-80%" width="260%" height="260%" color-interpolation-filters="sRGB">`
+      + `<feDropShadow dx="0" dy="0" stdDeviation="2.1" flood-color="rgb(120, 190, 255)" flood-opacity="0.95"></feDropShadow>`
+      + `<feDropShadow dx="0" dy="0" stdDeviation="4.2" flood-color="rgb(120, 190, 255)" flood-opacity="0.42"></feDropShadow>`
+      + `</filter>`,
+    );
+  }
+  if (spotlightId) {
+    defsParts.push(
+      `<radialGradient id="${escapeXml(spotlightGradientId)}" gradientUnits="userSpaceOnUse" cx="-200" cy="-200" r="${spotlightRadius}">`
+      + `<stop offset="0" stop-color="white" stop-opacity="1"></stop>`
+      + `<stop offset="0.35" stop-color="white" stop-opacity="0.62"></stop>`
+      + `<stop offset="0.75" stop-color="white" stop-opacity="0"></stop>`
+      + `</radialGradient>`
+      + `<mask id="${escapeXml(spotlightMaskId)}">`
+      + `<rect x="0" y="0" width="${svgRound(modelWidth)}" height="${svgRound(modelHeight)}" fill="url(#${escapeXml(spotlightGradientId)})"></rect>`
+      + `</mask>`,
+    );
+  }
+
+  const defs = defsParts.length ? `<defs>${defsParts.join('')}</defs>` : '';
+  const initialVisibility = initialHidden ? ' data-motion-hidden="true" opacity="0"' : '';
+  const rx = svgRound(Math.max(0, radius));
+
+  const cells = model.cells
+    .map((c) => {
+      const tip = titleOf(c);
+      return (
+        `<rect class="heat lvl-${c.intensity}" data-d="${escapeXml(c.date)}" `
+        + `data-t="${svgRound(c.tokens || 0)}" data-cost="${svgRound(c.cost || 0)}" `
+        + `x="${svgRound(c.x)}" y="${svgRound(c.y)}" width="${svgRound(c.size)}" height="${svgRound(c.size)}" rx="${rx}"${initialVisibility}>`
+        + (tip ? `<title>${escapeXml(tip)}</title>` : '')
+        + `</rect>`
+      );
+    })
+    .join('');
+
+  const brightLayer = spotlightId
+    ? `<g class="heat-bright-layer" mask="url(#${escapeXml(spotlightMaskId)})" aria-hidden="true">`
+      + model.cells
+        .map(
+          (c) =>
+            `<rect class="heat heat-bright lvl-${c.intensity}" x="${svgRound(c.x)}" y="${svgRound(c.y)}" width="${svgRound(c.size)}" height="${svgRound(c.size)}" rx="${rx}"></rect>`,
+        )
+        .join('')
+      + `</g>`
+    : '';
+
+  const labelY = modelHeight + 12;
+  const months = model.monthLabels
+    .map(
+      (m) =>
+        `<text class="heat-month" x="${svgRound(m.col * pitch)}" y="${svgRound(labelY)}" text-anchor="start">${escapeXml(monthLabel(m))}</text>`,
+    )
+    .join('');
+
+  return (
+    `<svg class="dash-heatmap" viewBox="0 0 ${svgRound(modelWidth)} ${svgRound(modelHeight + botPad)}" width="${svgRound(modelWidth)}" height="${svgRound(modelHeight + botPad)}">`
+    + `${defs}<g class="heat-base-layer">${cells}</g>${brightLayer}${months}</svg>`
+  );
+}
+
+export function renderEmptyChartSvg(width: number, height: number, message: string): string {
+  const w = Math.max(240, Math.round(width));
+  const h = Math.max(96, Math.round(height));
+  return (
+    `<svg class="dash-chart dash-chart--empty" viewBox="0 0 ${w} ${h}" width="100%" height="100%" role="img" aria-label="${escapeXml(message)}">`
+    + `<rect x="1" y="1" width="${w - 2}" height="${h - 2}" rx="10" class="chart-empty-frame"></rect>`
+    + `<text x="${w / 2}" y="${h / 2}" text-anchor="middle" dominant-baseline="middle" class="chart-empty-label">${escapeXml(message)}</text>`
+    + `</svg>`
+  );
+}
+
+export function statCardColumnWidths(
+  contentWidths: readonly number[],
+  options: { totalWidth?: number; minWidth?: number; safety?: number } = {},
+): number[] {
+  const widths = (Array.isArray(contentWidths) ? contentWidths : []).map((w) => Math.max(0, n(w)));
+  if (!widths.length) return [];
+  const totalWidth = Math.max(0, n(options.totalWidth));
+  if (totalWidth <= 0) return widths.map(() => 0);
+
+  const equalWidth = totalWidth / widths.length;
+  const minWidth = Math.max(0, n(options.minWidth) || equalWidth * 0.72);
+  const safety = Math.max(0, n(options.safety));
+  const required = widths.map((w) => w + safety);
+  const columns = widths.map(() => equalWidth);
+
+  for (let i = 0; i < required.length; i += 1) {
+    if (required[i] > equalWidth) columns[i] = required[i];
+  }
+
+  const overflow = columns.reduce((sum, w) => sum + w, 0) - totalWidth;
+  if (overflow > 0) {
+    const capacities = required.map((w, idx) => Math.max(0, columns[idx] - Math.max(w, minWidth)));
+    const totalCapacity = capacities.reduce((sum, w) => sum + w, 0);
+    if (totalCapacity > 0) {
+      for (let i = 0; i < columns.length; i += 1) {
+        columns[i] -= Math.min(capacities[i], overflow * (capacities[i] / totalCapacity));
+      }
+    }
+  }
+
+  const sum = columns.reduce((total, w) => total + w, 0);
+  if (sum > totalWidth && sum > 0) {
+    const scale = totalWidth / sum;
+    for (let i = 0; i < columns.length; i += 1) columns[i] *= scale;
+  }
+
+  const rounded = columns.map((w) => Math.round(w * 10) / 10);
+  const delta = Math.round((totalWidth - rounded.reduce((s, w) => s + w, 0)) * 10) / 10;
+  rounded[rounded.length - 1] = Math.max(0, Math.round((rounded[rounded.length - 1] + delta) * 10) / 10);
+  return rounded;
+}

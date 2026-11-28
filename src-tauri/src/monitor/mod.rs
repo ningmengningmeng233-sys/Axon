@@ -1,0 +1,1290 @@
+pub mod export;
+pub mod limits;
+pub mod tm_import;
+pub mod tokscale;
+
+use crate::config::{AppConfig, CurrencyCode, UsagePeriodKey};
+use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms};
+use crate::monitor::tokscale::{
+    client_display_label, locate_tokscale_binary, parse_tokscale_graph_json,
+    parse_tokscale_models_json, query_tokscale_version, run_hidden_command_stdout,
+    DailyClientModelRecord, ModelThroughputSample,
+};
+use crate::token_stats::{civil_from_days, current_local_stamp, days_from_civil, TokenStatsSnapshot};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
+use std::time::Duration;
+
+const DEFAULT_USD_TO_CNY: f64 = 7.20;
+const RATE_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_DAILY_HISTORY_DAYS: usize = 370;
+
+const EXCHANGE_RATE_SOURCES: &[&str] = &[
+    "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",
+    "https://latest.currency-api.pages.dev/v1/currencies/usd.json",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageItem {
+    pub model: String,
+    pub provider: String,
+    pub client_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+    pub ms_per_1k_tokens: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientUsageItem {
+    pub id: String,
+    pub label: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+    pub ms_per_1k_tokens: Option<f64>,
+    pub source: String,
+    pub models: Vec<ModelUsageItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyUsageBucket {
+    pub date: String,
+    pub weekday: u8,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+    pub by_client: HashMap<String, u64>,
+    pub by_client_cost: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodMonitorStats {
+    pub period: UsagePeriodKey,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cost_usd: f64,
+    pub message_count: u64,
+    pub cache_hit_ratio: f64,
+    pub clients: Vec<ClientUsageItem>,
+    pub models: Vec<ModelUsageItem>,
+}
+
+impl PeriodMonitorStats {
+    pub fn empty(period: UsagePeriodKey) -> Self {
+        Self {
+            period,
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            reasoning_tokens: 0,
+            cost_usd: 0.0,
+            message_count: 0,
+            cache_hit_ratio: 0.0,
+            clients: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitWindowItem {
+    pub label: String,
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    pub reset_at_unix: Option<i64>,
+    pub reset_text: String,
+    pub balance_text: Option<String>,
+    pub burn_rate_per_hour: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitProviderStatus {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub plan_label: Option<String>,
+    pub windows: Vec<LimitWindowItem>,
+    pub error_message: Option<String>,
+    pub updated_at_ms: u64,
+    pub has_credential: bool,
+    pub credential_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MonitorSummaryKpis {
+    pub active_days: usize,
+    pub current_streak: usize,
+    pub longest_streak: usize,
+    pub peak_day_date: Option<String>,
+    pub peak_day_tokens: u64,
+    pub top_client_id: Option<String>,
+    pub top_client_label: Option<String>,
+    pub top_model: Option<String>,
+    pub lingoball_saved_tokens: u64,
+    pub lingoball_calls: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalRuntimeInfo {
+    pub id: String,
+    pub label: String,
+    pub running: boolean_alias::Bool,
+    pub loaded_models: Vec<String>,
+}
+
+mod boolean_alias {
+    pub type Bool = bool;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorSnapshot {
+    pub loading: bool,
+    pub tokscale_available: bool,
+    pub tokscale_version: Option<String>,
+    pub currency: CurrencyCode,
+    pub usd_to_cny: f64,
+    pub rate_source: String,
+    pub periods: HashMap<String, PeriodMonitorStats>,
+    pub daily_history: Vec<DailyUsageBucket>,
+    pub limits: Vec<LimitProviderStatus>,
+    pub kpis: MonitorSummaryKpis,
+    pub local_runtimes: Vec<LocalRuntimeInfo>,
+    pub last_scan_ms: u64,
+    pub last_error: Option<String>,
+}
+
+impl MonitorSnapshot {
+    pub fn empty(currency: CurrencyCode) -> Self {
+        let mut periods = HashMap::new();
+        for p in UsagePeriodKey::ALL_KEYS {
+            periods.insert(p.as_str().to_string(), PeriodMonitorStats::empty(p));
+        }
+        Self {
+            loading: false,
+            tokscale_available: false,
+            tokscale_version: None,
+            currency,
+            usd_to_cny: DEFAULT_USD_TO_CNY,
+            rate_source: "fallback".to_string(),
+            periods,
+            daily_history: Vec::new(),
+            limits: default_unconfigured_limits(),
+            kpis: MonitorSummaryKpis::default(),
+            local_runtimes: Vec::new(),
+            last_scan_ms: 0,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenMonitorImportInfo {
+    pub detected: bool,
+    pub source_dir: Option<String>,
+    pub history_days: usize,
+    pub credentials_count: usize,
+    pub has_settings: bool,
+    pub already_imported: bool,
+    pub dismissed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenMonitorImportResult {
+    pub imported_days: usize,
+    pub imported_credentials: usize,
+    pub imported_settings: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+struct RateState {
+    usd_to_cny: f64,
+    source: String,
+    fetched_at_ms: u64,
+}
+
+pub struct MonitorEngine {
+    snapshot: RwLock<MonitorSnapshot>,
+    imported_history: RwLock<Vec<DailyClientModelRecord>>,
+    last_live_records: RwLock<Vec<DailyClientModelRecord>>,
+    last_today_samples: RwLock<Vec<ModelThroughputSample>>,
+    exe_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+    imported_history_path: Option<PathBuf>,
+    refreshing: AtomicBool,
+    rate_state: RwLock<RateState>,
+}
+
+impl MonitorEngine {
+    pub fn new(
+        exe_dir: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        cache_path: Option<PathBuf>,
+        imported_history_path: Option<PathBuf>,
+        currency: CurrencyCode,
+    ) -> Self {
+        let mut initial_snap = cache_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<MonitorSnapshot>(&raw).ok())
+            .unwrap_or_else(|| MonitorSnapshot::empty(currency));
+        initial_snap.loading = false;
+        initial_snap.currency = currency;
+        for p in UsagePeriodKey::ALL_KEYS {
+            initial_snap
+                .periods
+                .entry(p.as_str().to_string())
+                .or_insert_with(|| PeriodMonitorStats::empty(p));
+        }
+        if initial_snap.limits.is_empty() {
+            initial_snap.limits = default_unconfigured_limits();
+        }
+        let initial_rate = RateState {
+            usd_to_cny: if initial_snap.usd_to_cny.is_finite() && initial_snap.usd_to_cny > 0.1 {
+                initial_snap.usd_to_cny
+            } else {
+                DEFAULT_USD_TO_CNY
+            },
+            source: if initial_snap.rate_source == "live" {
+                "cached".to_string()
+            } else {
+                initial_snap.rate_source.clone()
+            },
+            fetched_at_ms: 0,
+        };
+
+        let imported = imported_history_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<Vec<DailyClientModelRecord>>(&raw).ok())
+            .unwrap_or_default();
+
+        Self {
+            snapshot: RwLock::new(initial_snap),
+            imported_history: RwLock::new(imported),
+            last_live_records: RwLock::new(Vec::new()),
+            last_today_samples: RwLock::new(Vec::new()),
+            exe_dir,
+            data_dir,
+            cache_path,
+            imported_history_path,
+            refreshing: AtomicBool::new(false),
+            rate_state: RwLock::new(initial_rate),
+        }
+    }
+
+    pub fn new_in_memory(currency: CurrencyCode) -> Self {
+        Self::new(None, None, None, None, currency)
+    }
+
+    pub fn get_snapshot(&self) -> MonitorSnapshot {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_currency(&self, currency: CurrencyCode) -> MonitorSnapshot {
+        let snap = {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            g.currency = currency;
+            g.clone()
+        };
+        self.persist_cache(&snap);
+        snap
+    }
+
+    pub fn update_limits(&self, limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
+        let snap = {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            g.limits = limits;
+            g.clone()
+        };
+        self.persist_cache(&snap);
+        snap
+    }
+
+    pub fn merge_imported_history(&self, records: Vec<DailyClientModelRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let merged = {
+            let mut g = self
+                .imported_history
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *g = merge_daily_records(g.as_slice(), &records);
+            g.clone()
+        };
+        if let Some(ref p) = self.imported_history_path {
+            if let Ok(bytes) = serde_json::to_vec(&merged) {
+                let _ = crate::config::atomic_write_bytes(p, &bytes);
+            }
+        }
+    }
+
+    pub fn rebuild_from_cached_sources(
+        &self,
+        cfg: &AppConfig,
+        lingoball_stats: &TokenStatsSnapshot,
+    ) -> MonitorSnapshot {
+        let live = self
+            .last_live_records
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let imported = self
+            .imported_history
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let today_samples = self
+            .last_today_samples
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let stamp = current_local_stamp();
+
+        let (periods, daily_history, kpis) = aggregate_monitor_data(
+            &live,
+            &imported,
+            &today_samples,
+            lingoball_stats,
+            &cfg.monitor.enabled_clients,
+            stamp.epoch_days,
+        );
+
+        let snap = {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            g.currency = cfg.monitor.currency;
+            g.periods = periods;
+            g.daily_history = daily_history;
+            g.kpis = kpis;
+            g.clone()
+        };
+        self.persist_cache(&snap);
+        snap
+    }
+
+    pub async fn refresh_usage(
+        &self,
+        force: bool,
+        cfg: &AppConfig,
+        lingoball_stats: &TokenStatsSnapshot,
+    ) -> MonitorSnapshot {
+        if !force
+            && self
+                .refreshing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return self.get_snapshot();
+        }
+        if force {
+            self.refreshing.store(true, Ordering::SeqCst);
+        }
+
+        struct Guard<'a>(&'a AtomicBool);
+        impl<'a> Drop for Guard<'a> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = Guard(&self.refreshing);
+
+        {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            g.loading = true;
+            g.currency = cfg.monitor.currency;
+        }
+
+        let bin_opt = locate_tokscale_binary(self.exe_dir.as_deref(), self.data_dir.as_deref());
+        let tokscale_available = bin_opt.is_some();
+
+        let (tokscale_res, runtimes, rate_res) = tokio::join!(
+            async {
+                let Some(ref bin) = bin_opt else {
+                    return (None, Vec::new(), Vec::new(), None);
+                };
+                let ver = query_tokscale_version(bin).await;
+                let graph_args = ["graph", "--offline", "--no-spinner"];
+                let models_args = [
+                    "--json",
+                    "--offline",
+                    "--today",
+                    "--group-by",
+                    "client,provider,model",
+                    "--no-spinner",
+                ];
+                let (graph_out, models_out) = tokio::join!(
+                    run_hidden_command_stdout(bin, &graph_args, Duration::from_secs(45)),
+                    run_hidden_command_stdout(bin, &models_args, Duration::from_secs(20)),
+                );
+                let mut err_msg: Option<String> = None;
+                let records = match graph_out {
+                    Ok(s) => match parse_tokscale_graph_json(&s) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            err_msg = Some(e);
+                            Vec::new()
+                        }
+                    },
+                    Err(e) => {
+                        err_msg = Some(e);
+                        Vec::new()
+                    }
+                };
+                let samples = models_out
+                    .ok()
+                    .and_then(|s| parse_tokscale_models_json(&s).ok())
+                    .unwrap_or_default();
+                (ver, records, samples, err_msg)
+            },
+            scan_local_runtimes(),
+            self.fetch_exchange_rate_if_stale(),
+        );
+
+        let (tokscale_version, live_records, today_samples, scan_err) = tokscale_res;
+        if !live_records.is_empty() {
+            *self
+                .last_live_records
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = live_records.clone();
+        }
+        if !today_samples.is_empty() {
+            *self
+                .last_today_samples
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = today_samples.clone();
+        }
+
+        let effective_live = if live_records.is_empty() {
+            self.last_live_records
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        } else {
+            live_records
+        };
+        let effective_samples = if today_samples.is_empty() {
+            self.last_today_samples
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        } else {
+            today_samples
+        };
+        let imported = self
+            .imported_history
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let stamp = current_local_stamp();
+        let (periods, daily_history, kpis) = aggregate_monitor_data(
+            &effective_live,
+            &imported,
+            &effective_samples,
+            lingoball_stats,
+            &cfg.monitor.enabled_clients,
+            stamp.epoch_days,
+        );
+
+        let (usd_to_cny, rate_source) = rate_res;
+        let now_ms = now_unix_ms();
+
+        let snap = {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            g.loading = false;
+            g.tokscale_available = tokscale_available;
+            if tokscale_version.is_some() {
+                g.tokscale_version = tokscale_version;
+            }
+            g.currency = cfg.monitor.currency;
+            g.usd_to_cny = usd_to_cny;
+            g.rate_source = rate_source;
+            g.periods = periods;
+            g.daily_history = daily_history;
+            g.kpis = kpis;
+            g.local_runtimes = runtimes;
+            g.last_scan_ms = now_ms;
+            g.last_error = scan_err;
+            g.clone()
+        };
+
+        self.persist_cache(&snap);
+        snap
+    }
+
+    async fn fetch_exchange_rate_if_stale(&self) -> (f64, String) {
+        let now = now_unix_ms();
+        {
+            let cur = self.rate_state.read().unwrap_or_else(|p| p.into_inner());
+            if cur.fetched_at_ms > 0 && now.saturating_sub(cur.fetched_at_ms) < RATE_CACHE_TTL_MS {
+                return (cur.usd_to_cny, cur.source.clone());
+            }
+        }
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        for url in EXCHANGE_RATE_SOURCES {
+            if let Ok(resp) = client.get(*url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<Value>().await {
+                        if let Some(cny) = json
+                            .pointer("/usd/cny")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 1.0 && *v < 30.0)
+                        {
+                            let rounded = (cny * 10000.0).round() / 10000.0;
+                            let mut w = self.rate_state.write().unwrap_or_else(|p| p.into_inner());
+                            w.usd_to_cny = rounded;
+                            w.source = "live".to_string();
+                            w.fetched_at_ms = now;
+                            return (rounded, "live".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let cur = self.rate_state.read().unwrap_or_else(|p| p.into_inner());
+        let fallback_src = if cur.fetched_at_ms > 0 || cur.source == "cached" {
+            "cached".to_string()
+        } else {
+            "fallback".to_string()
+        };
+        (cur.usd_to_cny, fallback_src)
+    }
+
+    fn persist_cache(&self, snap: &MonitorSnapshot) {
+        if let Some(ref p) = self.cache_path {
+            if let Ok(bytes) = serde_json::to_vec(snap) {
+                let _ = crate::config::atomic_write_bytes(p, &bytes);
+            }
+        }
+    }
+}
+
+pub async fn scan_local_runtimes() -> Vec<LocalRuntimeInfo> {
+    let cli = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(600))
+        .timeout(Duration::from_millis(1200))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let ollama_fut = async {
+        let mut running = false;
+        let mut models: Vec<String> = Vec::new();
+        if let Ok(resp) = cli.get("http://127.0.0.1:11434/api/ps").send().await {
+            if resp.status().is_success() {
+                running = true;
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                        for m in arr {
+                            if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
+                                if !models.contains(&name.to_string()) {
+                                    models.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(resp) = cli.get("http://127.0.0.1:11434/api/tags").send().await {
+            if resp.status().is_success() {
+                running = true;
+                if models.is_empty() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                            for m in arr.iter().take(12) {
+                                if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
+                                    models.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        LocalRuntimeInfo {
+            id: "ollama".to_string(),
+            label: "Ollama".to_string(),
+            running,
+            loaded_models: models,
+        }
+    };
+
+    let lmstudio_fut = async {
+        let mut running = false;
+        let mut models: Vec<String> = Vec::new();
+        if let Ok(resp) = cli.get("http://127.0.0.1:1234/v1/models").send().await {
+            if resp.status().is_success() {
+                running = true;
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+                        for m in arr.iter().take(12) {
+                            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                                models.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        LocalRuntimeInfo {
+            id: "lmstudio".to_string(),
+            label: "LM Studio".to_string(),
+            running,
+            loaded_models: models,
+        }
+    };
+
+    let (ollama, lmstudio) = tokio::join!(ollama_fut, lmstudio_fut);
+    vec![ollama, lmstudio]
+}
+
+pub fn parse_date_to_epoch_days(date: &str) -> Option<i64> {
+    if date.len() < 10 {
+        return None;
+    }
+    let y: i64 = date.get(0..4)?.parse().ok()?;
+    let m: u32 = date.get(5..7)?.parse().ok()?;
+    let d: u32 = date.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// Merges live scanned records with imported historical records without double-counting:
+/// for identical `(date, client_id, model)` tuples, keeps the record with higher total_tokens
+/// (preferring live `tokscale` records when equal).
+pub fn merge_daily_records(
+    live: &[DailyClientModelRecord],
+    imported: &[DailyClientModelRecord],
+) -> Vec<DailyClientModelRecord> {
+    let mut map: HashMap<(String, String, String), DailyClientModelRecord> = HashMap::new();
+    for rec in imported {
+        let key = (rec.date.clone(), rec.client_id.clone(), rec.model.clone());
+        map.entry(key)
+            .and_modify(|cur| {
+                if rec.total_tokens > cur.total_tokens {
+                    *cur = rec.clone();
+                }
+            })
+            .or_insert_with(|| rec.clone());
+    }
+    for rec in live {
+        let key = (rec.date.clone(), rec.client_id.clone(), rec.model.clone());
+        map.entry(key)
+            .and_modify(|cur| {
+                if rec.total_tokens >= cur.total_tokens || cur.source == "imported" {
+                    *cur = rec.clone();
+                }
+            })
+            .or_insert_with(|| rec.clone());
+    }
+    let mut out: Vec<DailyClientModelRecord> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| a.client_id.cmp(&b.client_id))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    out
+}
+
+pub fn period_start_epoch_day(period: UsagePeriodKey, today_epoch: i64) -> Option<i64> {
+    match period {
+        UsagePeriodKey::Today => Some(today_epoch),
+        UsagePeriodKey::Week => {
+            // ISO week starts on Monday. weekday: 0=Sun..6=Sat -> days since Mon: (w + 6) % 7
+            let weekday = (today_epoch + 4).rem_euclid(7);
+            let days_since_mon = (weekday + 6) % 7;
+            Some(today_epoch - days_since_mon)
+        }
+        UsagePeriodKey::Last7d => Some(today_epoch - 6),
+        UsagePeriodKey::Month => {
+            let (y, m, _d) = civil_from_days(today_epoch);
+            Some(days_from_civil(y, m, 1))
+        }
+        UsagePeriodKey::Last30d => Some(today_epoch - 29),
+        UsagePeriodKey::All => None,
+    }
+}
+
+pub fn aggregate_monitor_data(
+    live: &[DailyClientModelRecord],
+    imported: &[DailyClientModelRecord],
+    today_samples: &[ModelThroughputSample],
+    lingoball_stats: &TokenStatsSnapshot,
+    enabled_clients: &[String],
+    today_epoch: i64,
+) -> (
+    HashMap<String, PeriodMonitorStats>,
+    Vec<DailyUsageBucket>,
+    MonitorSummaryKpis,
+) {
+    let mut merged = merge_daily_records(live, imported);
+
+    // Overlay LingoBall's own MCP bridge daily heatmap into merged records
+    for day in &lingoball_stats.heatmap {
+        if day.tokens == 0 && day.calls == 0 {
+            continue;
+        }
+        merged.push(DailyClientModelRecord {
+            date: day.date.clone(),
+            client_id: "lingoball".to_string(),
+            model: "mcp-bridge".to_string(),
+            provider: "lingoball".to_string(),
+            input_tokens: day.tokens,
+            output_tokens: 0,
+            cache_read_tokens: day.saved_tokens,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: day.tokens,
+            cost_usd: 0.0,
+            message_count: day.calls,
+            source: "lingoball".to_string(),
+        });
+    }
+
+    let filter_set: HashSet<String> = enabled_clients
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let filtered: Vec<&DailyClientModelRecord> = merged
+        .iter()
+        .filter(|r| filter_set.is_empty() || filter_set.contains(&r.client_id))
+        .collect();
+
+    // Throughput lookup from today's `models --json` scan
+    let mut speed_by_client_model: HashMap<(String, String), f64> = HashMap::new();
+    let mut speed_by_client: HashMap<String, Vec<f64>> = HashMap::new();
+    for s in today_samples {
+        if let Some(ms) = s.ms_per_1k_tokens {
+            speed_by_client_model.insert((s.client_id.clone(), s.model.clone()), ms);
+            speed_by_client
+                .entry(s.client_id.clone())
+                .or_default()
+                .push(ms);
+        }
+    }
+
+    // Build daily history (up to 370 days ascending)
+    let min_hist_day = today_epoch - (MAX_DAILY_HISTORY_DAYS as i64 - 1);
+    let mut daily_map: BTreeMap<i64, DailyUsageBucket> = BTreeMap::new();
+    for rec in &filtered {
+        let Some(day_num) = parse_date_to_epoch_days(&rec.date) else {
+            continue;
+        };
+        if day_num < min_hist_day || day_num > today_epoch + 1 {
+            continue;
+        }
+        let weekday = (day_num + 4).rem_euclid(7) as u8;
+        let bucket = daily_map.entry(day_num).or_insert_with(|| DailyUsageBucket {
+            date: rec.date.clone(),
+            weekday,
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cost_usd: 0.0,
+            message_count: 0,
+            by_client: HashMap::new(),
+            by_client_cost: HashMap::new(),
+        });
+        bucket.total_tokens = bucket.total_tokens.saturating_add(rec.total_tokens);
+        bucket.input_tokens = bucket.input_tokens.saturating_add(rec.input_tokens);
+        bucket.output_tokens = bucket.output_tokens.saturating_add(rec.output_tokens);
+        bucket.cache_read_tokens = bucket.cache_read_tokens.saturating_add(rec.cache_read_tokens);
+        bucket.cost_usd += rec.cost_usd;
+        bucket.message_count = bucket.message_count.saturating_add(rec.message_count);
+        *bucket.by_client.entry(rec.client_id.clone()).or_insert(0) += rec.total_tokens;
+        *bucket
+            .by_client_cost
+            .entry(rec.client_id.clone())
+            .or_insert(0.0) += rec.cost_usd;
+    }
+    let daily_history: Vec<DailyUsageBucket> = daily_map.values().cloned().collect();
+
+    // Build all 6 period aggregations
+    let mut periods: HashMap<String, PeriodMonitorStats> = HashMap::new();
+    for pkey in UsagePeriodKey::ALL_KEYS {
+        let min_day = period_start_epoch_day(pkey, today_epoch);
+        let stats = build_period_stats(
+            pkey,
+            &filtered,
+            min_day,
+            today_epoch,
+            &speed_by_client_model,
+            &speed_by_client,
+        );
+        periods.insert(pkey.as_str().to_string(), stats);
+    }
+
+    // Build KPIs from daily_history + all-time stats + lingoball_stats
+    let kpis = compute_kpis(&daily_history, periods.get("all"), lingoball_stats, today_epoch);
+
+    (periods, daily_history, kpis)
+}
+
+fn build_period_stats(
+    period: UsagePeriodKey,
+    records: &[&DailyClientModelRecord],
+    min_day: Option<i64>,
+    max_day: i64,
+    speed_by_client_model: &HashMap<(String, String), f64>,
+    speed_by_client: &HashMap<String, Vec<f64>>,
+) -> PeriodMonitorStats {
+    let mut total_tokens = 0u64;
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut reasoning_tokens = 0u64;
+    let mut cost_usd = 0.0f64;
+    let mut message_count = 0u64;
+
+    struct ClientAcc {
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        reasoning: u64,
+        total: u64,
+        cost: f64,
+        messages: u64,
+        source: String,
+        models: HashMap<String, ModelUsageItem>,
+    }
+
+    let mut by_client: HashMap<String, ClientAcc> = HashMap::new();
+    let mut by_model_global: HashMap<(String, String), ModelUsageItem> = HashMap::new();
+
+    for rec in records {
+        if let Some(min_d) = min_day {
+            let Some(day_num) = parse_date_to_epoch_days(&rec.date) else {
+                continue;
+            };
+            if day_num < min_d || day_num > max_day + 1 {
+                continue;
+            }
+        }
+
+        total_tokens = total_tokens.saturating_add(rec.total_tokens);
+        input_tokens = input_tokens.saturating_add(rec.input_tokens);
+        output_tokens = output_tokens.saturating_add(rec.output_tokens);
+        cache_read_tokens = cache_read_tokens.saturating_add(rec.cache_read_tokens);
+        reasoning_tokens = reasoning_tokens.saturating_add(rec.reasoning_tokens);
+        cost_usd += rec.cost_usd;
+        message_count = message_count.saturating_add(rec.message_count);
+
+        let c_acc = by_client
+            .entry(rec.client_id.clone())
+            .or_insert_with(|| ClientAcc {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                total: 0,
+                cost: 0.0,
+                messages: 0,
+                source: rec.source.clone(),
+                models: HashMap::new(),
+            });
+        c_acc.input = c_acc.input.saturating_add(rec.input_tokens);
+        c_acc.output = c_acc.output.saturating_add(rec.output_tokens);
+        c_acc.cache_read = c_acc.cache_read.saturating_add(rec.cache_read_tokens);
+        c_acc.cache_write = c_acc.cache_write.saturating_add(rec.cache_write_tokens);
+        c_acc.reasoning = c_acc.reasoning.saturating_add(rec.reasoning_tokens);
+        c_acc.total = c_acc.total.saturating_add(rec.total_tokens);
+        c_acc.cost += rec.cost_usd;
+        c_acc.messages = c_acc.messages.saturating_add(rec.message_count);
+        if rec.source == "tokscale" {
+            c_acc.source = "tokscale".to_string();
+        }
+
+        let speed_cm = speed_by_client_model
+            .get(&(rec.client_id.clone(), rec.model.clone()))
+            .copied();
+
+        let cm = c_acc
+            .models
+            .entry(rec.model.clone())
+            .or_insert_with(|| ModelUsageItem {
+                model: rec.model.clone(),
+                provider: rec.provider.clone(),
+                client_id: rec.client_id.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                message_count: 0,
+                ms_per_1k_tokens: speed_cm,
+            });
+        cm.input_tokens = cm.input_tokens.saturating_add(rec.input_tokens);
+        cm.output_tokens = cm.output_tokens.saturating_add(rec.output_tokens);
+        cm.cache_read_tokens = cm.cache_read_tokens.saturating_add(rec.cache_read_tokens);
+        cm.reasoning_tokens = cm.reasoning_tokens.saturating_add(rec.reasoning_tokens);
+        cm.total_tokens = cm.total_tokens.saturating_add(rec.total_tokens);
+        cm.cost_usd += rec.cost_usd;
+        cm.message_count = cm.message_count.saturating_add(rec.message_count);
+
+        let gm = by_model_global
+            .entry((rec.client_id.clone(), rec.model.clone()))
+            .or_insert_with(|| ModelUsageItem {
+                model: rec.model.clone(),
+                provider: rec.provider.clone(),
+                client_id: rec.client_id.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+                message_count: 0,
+                ms_per_1k_tokens: speed_cm,
+            });
+        gm.input_tokens = gm.input_tokens.saturating_add(rec.input_tokens);
+        gm.output_tokens = gm.output_tokens.saturating_add(rec.output_tokens);
+        gm.cache_read_tokens = gm.cache_read_tokens.saturating_add(rec.cache_read_tokens);
+        gm.reasoning_tokens = gm.reasoning_tokens.saturating_add(rec.reasoning_tokens);
+        gm.total_tokens = gm.total_tokens.saturating_add(rec.total_tokens);
+        gm.cost_usd += rec.cost_usd;
+        gm.message_count = gm.message_count.saturating_add(rec.message_count);
+    }
+
+    let mut clients: Vec<ClientUsageItem> = by_client
+        .into_iter()
+        .map(|(id, acc)| {
+            let mut models: Vec<ModelUsageItem> = acc.models.into_values().collect();
+            models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+            let avg_speed = speed_by_client.get(&id).and_then(|vals| {
+                if vals.is_empty() {
+                    None
+                } else {
+                    Some(vals.iter().sum::<f64>() / vals.len() as f64)
+                }
+            });
+            ClientUsageItem {
+                label: client_display_label(&id),
+                id,
+                input_tokens: acc.input,
+                output_tokens: acc.output,
+                cache_read_tokens: acc.cache_read,
+                cache_write_tokens: acc.cache_write,
+                reasoning_tokens: acc.reasoning,
+                total_tokens: acc.total,
+                cost_usd: acc.cost,
+                message_count: acc.messages,
+                ms_per_1k_tokens: avg_speed,
+                source: acc.source,
+                models,
+            }
+        })
+        .collect();
+    clients.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut models: Vec<ModelUsageItem> = by_model_global.into_values().collect();
+    models.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let cache_denom = input_tokens.saturating_add(cache_read_tokens);
+    let cache_hit_ratio = if cache_denom > 0 {
+        (cache_read_tokens as f64 / cache_denom as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    PeriodMonitorStats {
+        period,
+        total_tokens,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        reasoning_tokens,
+        cost_usd,
+        message_count,
+        cache_hit_ratio,
+        clients,
+        models,
+    }
+}
+
+fn compute_kpis(
+    daily: &[DailyUsageBucket],
+    all_stats: Option<&PeriodMonitorStats>,
+    lingoball_stats: &TokenStatsSnapshot,
+    today_epoch: i64,
+) -> MonitorSummaryKpis {
+    let mut active_epoch_days: Vec<i64> = Vec::new();
+    let mut peak_day_date: Option<String> = None;
+    let mut peak_day_tokens = 0u64;
+
+    for bucket in daily {
+        if bucket.total_tokens == 0 && bucket.message_count == 0 {
+            continue;
+        }
+        if let Some(d) = parse_date_to_epoch_days(&bucket.date) {
+            active_epoch_days.push(d);
+        }
+        if bucket.total_tokens > peak_day_tokens {
+            peak_day_tokens = bucket.total_tokens;
+            peak_day_date = Some(bucket.date.clone());
+        }
+    }
+
+    active_epoch_days.sort_unstable();
+    active_epoch_days.dedup();
+    let active_days = active_epoch_days.len();
+
+    let mut longest_streak = 0usize;
+    let mut run = 0usize;
+    let mut prev: Option<i64> = None;
+    for &d in &active_epoch_days {
+        if prev.is_some_and(|p| d == p + 1) {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        if run > longest_streak {
+            longest_streak = run;
+        }
+        prev = Some(d);
+    }
+
+    let active_set: HashSet<i64> = active_epoch_days.iter().copied().collect();
+    let mut current_streak = 0usize;
+    let mut cursor = if active_set.contains(&today_epoch) {
+        today_epoch
+    } else if active_set.contains(&(today_epoch - 1)) {
+        today_epoch - 1
+    } else {
+        i64::MIN
+    };
+    if cursor != i64::MIN {
+        while active_set.contains(&cursor) {
+            current_streak += 1;
+            cursor -= 1;
+        }
+    }
+
+    let top_client = all_stats.and_then(|s| s.clients.first());
+    let top_model = all_stats.and_then(|s| s.models.first()).map(|m| m.model.clone());
+
+    MonitorSummaryKpis {
+        active_days,
+        current_streak,
+        longest_streak,
+        peak_day_date,
+        peak_day_tokens,
+        top_client_id: top_client.map(|c| c.id.clone()),
+        top_client_label: top_client.map(|c| c.label.clone()),
+        top_model,
+        lingoball_saved_tokens: lingoball_stats.total.saved_tokens,
+        lingoball_calls: lingoball_stats.total.call_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token_stats::{local_stamp_from_parts, TokenDelta, TokenStatsEngine};
+
+    #[test]
+    fn aggregates_periods_merges_imported_history_and_computes_streaks() {
+        let today = days_from_civil(2026, 11, 28); // Saturday
+        let live = vec![
+            DailyClientModelRecord {
+                date: "2026-11-28".into(),
+                client_id: "claude".into(),
+                model: "claude-opus-5-5".into(),
+                provider: "anthropic".into(),
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_tokens: 3000,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 4500,
+                cost_usd: 0.35,
+                message_count: 3,
+                source: "tokscale".into(),
+            },
+            DailyClientModelRecord {
+                date: "2026-11-27".into(),
+                client_id: "codex".into(),
+                model: "gpt-5".into(),
+                provider: "openai".into(),
+                input_tokens: 2000,
+                output_tokens: 1000,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 400,
+                total_tokens: 3400,
+                cost_usd: 0.25,
+                message_count: 5,
+                source: "tokscale".into(),
+            },
+        ];
+        let imported = vec![
+            // Duplicate date/client/model with lower tokens should NOT double-count
+            DailyClientModelRecord {
+                date: "2026-11-28".into(),
+                client_id: "claude".into(),
+                model: "claude-opus-5-5".into(),
+                provider: "anthropic".into(),
+                input_tokens: 500,
+                output_tokens: 200,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 700,
+                cost_usd: 0.05,
+                message_count: 1,
+                source: "imported".into(),
+            },
+            // Older historical day beyond 30d window
+            DailyClientModelRecord {
+                date: "2026-10-10".into(),
+                client_id: "antigravity".into(),
+                model: "gemini-4-neon".into(),
+                provider: "google".into(),
+                input_tokens: 5000,
+                output_tokens: 1000,
+                cache_read_tokens: 4000,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 10000,
+                cost_usd: 1.50,
+                message_count: 10,
+                source: "imported".into(),
+            },
+        ];
+
+        let ts_engine = TokenStatsEngine::new_in_memory();
+        let stamp = local_stamp_from_parts(2026, 11, 28, 12, 0, 1_795_000_000_000);
+        ts_engine.record_tool_call_at(
+            "read_file",
+            TokenDelta {
+                read_context: 500,
+                cmd_output: 0,
+                tool_args: 50,
+                saved_tokens: 200,
+            },
+            stamp.clone(),
+        );
+        let lb_snap = ts_engine.snapshot_at(&stamp);
+
+        let (periods, daily, kpis) =
+            aggregate_monitor_data(&live, &imported, &[], &lb_snap, &[], today);
+
+        let p_today = periods.get("today").unwrap();
+        assert_eq!(p_today.total_tokens, 4500 + 550);
+        assert_eq!(p_today.clients.len(), 2); // claude + lingoball
+
+        let p_last7 = periods.get("last7d").unwrap();
+        assert_eq!(p_last7.total_tokens, 4500 + 3400 + 550);
+
+        let p_all = periods.get("all").unwrap();
+        assert_eq!(p_all.total_tokens, 4500 + 3400 + 10000 + 550);
+        assert_eq!(daily.len(), 3);
+        assert_eq!(kpis.active_days, 3);
+        assert_eq!(kpis.current_streak, 2);
+        assert_eq!(kpis.longest_streak, 2);
+        assert_eq!(kpis.peak_day_date.as_deref(), Some("2026-10-10"));
+        assert_eq!(kpis.peak_day_tokens, 10000);
+        assert_eq!(kpis.lingoball_saved_tokens, 200);
+        assert_eq!(kpis.lingoball_calls, 1);
+    }
+
+    #[test]
+    fn parses_tokscale_graph_and_models_json() {
+        let graph_json = r#"{
+            "contributions": [
+                {
+                    "date": "2026-11-28",
+                    "clients": [
+                        {
+                            "client": "antigravity-extension",
+                            "modelId": "gemini-4-neon",
+                            "tokens": { "input": 100, "output": 50, "cacheRead": 200, "cacheWrite": 0, "reasoning": 10 },
+                            "cost": 0.12,
+                            "messages": 2
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let rows = parse_tokscale_graph_json(graph_json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].client_id, "antigravity");
+        assert_eq!(rows[0].total_tokens, 350);
+        assert_eq!(rows[0].provider, "google");
+
+        let models_json = r#"{
+            "entries": [
+                {
+                    "client": "codex",
+                    "model": "gpt-5",
+                    "provider": "openai",
+                    "input": 100,
+                    "output": 40,
+                    "cacheRead": 20,
+                    "cacheWrite": 0,
+                    "reasoning": 10,
+                    "messageCount": 1,
+                    "cost": 0.05,
+                    "performance": { "msPer1KTokens": 75.5 }
+                }
+            ]
+        }"#;
+        let samples = parse_tokscale_models_json(models_json).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].total_tokens, 170); // codex has disjoint reasoning
+        assert_eq!(samples[0].ms_per_1k_tokens, Some(75.5));
+    }
+}

@@ -31,6 +31,147 @@ pub struct ActivityEvent {
     pub diff_preview: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySessionGroup {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub started_at_ms: u64,
+    pub ended_at_ms: u64,
+    pub total_steps: usize,
+    pub mutating_steps: usize,
+    pub failed_steps: usize,
+    pub checkpoint_ids: Vec<String>,
+    pub files_touched: Vec<String>,
+    pub events: Vec<ActivityEvent>,
+}
+
+pub const DEFAULT_SESSION_GAP_MS: u64 = 10 * 60 * 1000;
+
+fn is_mutating_event(ev: &ActivityEvent) -> bool {
+    ev.checkpoint_id.is_some()
+        || matches!(
+            ev.tool.as_str(),
+            "write_file"
+                | "edit_file"
+                | "delete_path"
+                | "move_path"
+                | "create_dir"
+                | "run_command"
+        )
+}
+
+fn extract_touched_file(ev: &ActivityEvent) -> Option<String> {
+    if let Some(ref diff) = ev.diff_preview {
+        for line in diff.lines() {
+            if let Some(rest) = line.strip_prefix("+++ b/").or_else(|| line.strip_prefix("+++ ")) {
+                let p = rest.trim();
+                if !p.is_empty() && p != "/dev/null" {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    let trimmed = ev.summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for token in trimmed.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '`'));
+        if (cleaned.contains('/') || cleaned.contains('\\') || cleaned.contains('.'))
+            && !cleaned.starts_with("http://")
+            && !cleaned.starts_with("https://")
+            && cleaned.len() >= 3
+            && cleaned.len() <= 200
+        {
+            return Some(cleaned.replace('\\', "/"));
+        }
+    }
+    None
+}
+
+/// Groups a workspace's activity events into task sessions whenever adjacent events
+/// are separated by more than `gap_ms`. Returns sessions ordered newest-first.
+pub fn group_activities_into_sessions(
+    events: &[ActivityEvent],
+    gap_ms: u64,
+    limit: usize,
+) -> Vec<ActivitySessionGroup> {
+    if events.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut sorted = events.to_vec();
+    sorted.sort_by_key(|e| e.ts_unix_ms);
+
+    let mut groups: Vec<Vec<ActivityEvent>> = Vec::new();
+    for ev in sorted {
+        let start_new = match groups.last().and_then(|g| g.last()) {
+            None => true,
+            Some(prev) => {
+                prev.workspace_id != ev.workspace_id
+                    || ev.ts_unix_ms.saturating_sub(prev.ts_unix_ms) > gap_ms
+            }
+        };
+        if start_new {
+            groups.push(vec![ev]);
+        } else if let Some(last) = groups.last_mut() {
+            last.push(ev);
+        }
+    }
+
+    let mut out: Vec<ActivitySessionGroup> = groups
+        .into_iter()
+        .map(|ev_list| {
+            let started_at_ms = ev_list.first().map(|e| e.ts_unix_ms).unwrap_or(0);
+            let ended_at_ms = ev_list.last().map(|e| e.ts_unix_ms).unwrap_or(started_at_ms);
+            let workspace_id = ev_list
+                .first()
+                .map(|e| e.workspace_id.clone())
+                .unwrap_or_default();
+            let total_steps = ev_list.len();
+            let mut mutating_steps = 0usize;
+            let mut failed_steps = 0usize;
+            let mut checkpoint_ids: Vec<String> = Vec::new();
+            let mut files_touched: Vec<String> = Vec::new();
+
+            for ev in &ev_list {
+                if is_mutating_event(ev) {
+                    mutating_steps += 1;
+                }
+                if matches!(ev.status, ActivityStatus::Failed | ActivityStatus::Denied) {
+                    failed_steps += 1;
+                }
+                if let Some(ref cp) = ev.checkpoint_id {
+                    if !cp.is_empty() && !checkpoint_ids.contains(cp) {
+                        checkpoint_ids.push(cp.clone());
+                    }
+                }
+                if let Some(path) = extract_touched_file(ev) {
+                    if !files_touched.contains(&path) {
+                        files_touched.push(path);
+                    }
+                }
+            }
+
+            ActivitySessionGroup {
+                session_id: format!("sess_{}_{}", workspace_id, started_at_ms),
+                workspace_id,
+                started_at_ms,
+                ended_at_ms,
+                total_steps,
+                mutating_steps,
+                failed_steps,
+                checkpoint_ids,
+                files_touched,
+                events: ev_list,
+            }
+        })
+        .collect();
+
+    out.reverse();
+    out.truncate(limit);
+    out
+}
+
 struct LogVaultInner {
     log_path: PathBuf,
     max_log_bytes: u64,
@@ -218,6 +359,15 @@ impl LogVault {
             .unwrap_or_default()
     }
 
+    pub fn list_activity_sessions(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+    ) -> Vec<ActivitySessionGroup> {
+        let events = self.list_activities(workspace_id);
+        group_activities_into_sessions(&events, DEFAULT_SESSION_GAP_MS, limit)
+    }
+
     pub fn recent_logs(&self) -> Vec<String> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.logs.iter().cloned().collect()
@@ -361,5 +511,56 @@ mod tests {
                 assert!(out.contains(key), "corrupted key {} in {}", key, out);
             }
         }
+    }
+
+    #[test]
+    fn activity_sessions_group_by_time_gap_and_extract_checkpoints_and_files() {
+        let events = vec![
+            ActivityEvent {
+                id: "e1".into(),
+                ts_unix_ms: 1_000,
+                workspace_id: "ws1".into(),
+                tool: "read_file".into(),
+                summary: "read src/main.rs".into(),
+                status: ActivityStatus::Success,
+                checkpoint_id: None,
+                diff_preview: None,
+            },
+            ActivityEvent {
+                id: "e2".into(),
+                ts_unix_ms: 61_000,
+                workspace_id: "ws1".into(),
+                tool: "edit_file".into(),
+                summary: "edit src/main.rs".into(),
+                status: ActivityStatus::Success,
+                checkpoint_id: Some("cp_1".into()),
+                diff_preview: Some("--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@".into()),
+            },
+            ActivityEvent {
+                id: "e3".into(),
+                ts_unix_ms: 1_000_000,
+                workspace_id: "ws1".into(),
+                tool: "write_file".into(),
+                summary: "write src/lib.rs".into(),
+                status: ActivityStatus::Failed,
+                checkpoint_id: Some("cp_2".into()),
+                diff_preview: None,
+            },
+        ];
+
+        let sessions = group_activities_into_sessions(&events, 600_000, 10);
+        assert_eq!(sessions.len(), 2);
+        // Newest session first
+        assert_eq!(sessions[0].total_steps, 1);
+        assert_eq!(sessions[0].mutating_steps, 1);
+        assert_eq!(sessions[0].failed_steps, 1);
+        assert_eq!(sessions[0].checkpoint_ids, vec!["cp_2".to_string()]);
+        assert_eq!(sessions[0].files_touched, vec!["src/lib.rs".to_string()]);
+
+        assert_eq!(sessions[1].total_steps, 2);
+        assert_eq!(sessions[1].mutating_steps, 1);
+        assert_eq!(sessions[1].failed_steps, 0);
+        assert_eq!(sessions[1].checkpoint_ids, vec!["cp_1".to_string()]);
+        assert_eq!(sessions[1].files_touched, vec!["src/main.rs".to_string()]);
     }
 }

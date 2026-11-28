@@ -3,14 +3,20 @@ import assert from 'node:assert/strict';
 import {
   buildHeatmapModel,
   buildMcpConfigSnippet,
+  buildMiniCardViewModel,
   buildTrendPaths,
   buildUniversalCopyPayload,
   completeWorkspaceSwitch,
+  computeSettingsSearchVisibility,
   countUndoableCheckpoints,
   createWorkspaceRulesLoader,
   formatActivityTime,
   formatCompactTokens,
+  formatTunnelRetryStatus,
+  groupActivitiesFallback,
   isLocalFallbackState,
+  isMiniCardViewport,
+  nextWindowBehavior,
   PANEL_VIEWS,
   parseIgnorePatternSet,
   parseUnifiedDiffLines,
@@ -19,12 +25,29 @@ import {
   toggleIgnorePresetText,
 } from './main.ts';
 import { resolveCommandEdit, shouldAllowSessionCheckbox } from '../approve/main.ts';
-import { formatIpcError, ipc, TAURI_EVENTS } from '../shared/ipc.ts';
-import type { SwitchWorkspaceOutcome, WorkspaceRulesPayload } from '../shared/ipc.ts';
+import {
+  createEmptyMonitorSnapshot,
+  formatIpcError,
+  ipc,
+  isTauriRuntime,
+  TAURI_EVENTS,
+  type SwitchWorkspaceOutcome,
+  type WorkspaceRulesPayload,
+} from '../shared/ipc.ts';
+import {
+  createVerticalDragSnapshot,
+  formatMoneyFromUsd,
+  formatResetCountdown,
+  normalizeHomeModules,
+  reorderHomeModules,
+  resolveVerticalDrag,
+  resolveWorkspaceLabel,
+} from '../shared/format.ts';
+import { hexToRgbTriplet, isLightHex, normalizeAppearance, THEME_PRESETS } from '../shared/themes.ts';
 
-test('panel defines 3 period scopes, 5 views (incl. tokens breakdown), heatmap levels, and unified diff lines', () => {
-  assert.deepEqual([...PERIOD_SCOPES], ['session', 'today', 'total']);
-  assert.deepEqual([...PANEL_VIEWS], ['overview', 'tokens', 'activity', 'channel', 'rules']);
+test('panel defines 6 period scopes, 5 home modules, heatmap levels, and unified diff lines', () => {
+  assert.deepEqual([...PERIOD_SCOPES], ['today', 'week', 'last7d', 'month', 'last30d', 'all']);
+  assert.deepEqual([...PANEL_VIEWS], ['overview', 'limits', 'clients', 'heatmap', 'sessions']);
   const hm = buildHeatmapModel([
     { date: '2026-11-25', tokens: 0, saved_tokens: 0, calls: 0, weekday: 3 },
     { date: '2026-11-26', tokens: 200, saved_tokens: 50, calls: 2, weekday: 4 },
@@ -133,11 +156,9 @@ test('ignore preset normalization matches trailing-slash variants and preserves 
   assert.equal(set.has('!dist/'), true);
   assert.equal(set.has('/'), true);
 
-  // Enabling 'node_modules/' when 'node_modules' exists must not append a duplicate
   const deduped = toggleIgnorePresetText(noSlash, 'node_modules/', true);
   assert.equal(deduped.split(/\r?\n/).filter((l) => l.includes('node_modules')).length, 1);
 
-  // Disabling 'node_modules/' removes existing 'node_modules' without touching '!dist/' or '/'
   const cleared = toggleIgnorePresetText(deduped, 'node_modules/', false);
   assert.equal(parseIgnorePatternSet(cleared).has('node_modules/'), false);
   assert.equal(parseIgnorePatternSet(cleared).has('!dist/'), true);
@@ -160,10 +181,13 @@ test('buildTrendPaths sanitizes NaN, Infinity, and negative values without produ
   }
 });
 
-test('TAURI_EVENTS exposes workspace://changed for panel/backend sync', () => {
+test('TAURI_EVENTS exposes workspace://changed and merge events for panel/backend sync', () => {
   assert.equal(TAURI_EVENTS.WORKSPACE_CHANGED, 'workspace://changed');
   assert.equal(TAURI_EVENTS.TOKEN_STATS, 'token://stats');
   assert.equal(TAURI_EVENTS.BALL_PROGRESS, 'ball://progress');
+  assert.equal(TAURI_EVENTS.MONITOR_UPDATED, 'lingoball://monitor-updated');
+  assert.equal(TAURI_EVENTS.APPEARANCE_UPDATED, 'lingoball://appearance-updated');
+  assert.equal(TAURI_EVENTS.DASHBOARD_TAB, 'lingoball://dashboard-tab');
 });
 
 test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects cancel, and rejects missing target', async () => {
@@ -180,7 +204,6 @@ test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects
     };
   };
 
-  // Pick folder with active jobs: uses target_path (never old active_workspace) when confirmed
   const confirmed = await completeWorkspaceSwitch(
     {
       switched: false,
@@ -200,7 +223,6 @@ test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects
   assert.equal(confirmed?.workspace_id, 'wsB');
   assert.deepEqual(calls, [{ newRoot: 'C:\\wsB', terminateOldJobs: true }]);
 
-  // Cancel skips switchWorkspace and returns null
   const cancelled = await completeWorkspaceSwitch(
     {
       switched: false,
@@ -217,7 +239,6 @@ test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects
   assert.equal(cancelled, null);
   assert.equal(calls.length, 1);
 
-  // Missing target_path and fallbackPath throws instead of switching to old workspace
   await assert.rejects(
     () =>
       completeWorkspaceSwitch(
@@ -235,7 +256,6 @@ test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects
     /缺少目标工作区路径/,
   );
 
-  // Menu switch uses fallbackPath when target_path is absent
   const viaFallback = await completeWorkspaceSwitch(
     {
       switched: false,
@@ -263,7 +283,6 @@ test('createWorkspaceRulesLoader prevents out-of-order A->B->A race, coalesces l
     active_rules_source: '.lingo/rules.md',
   });
 
-  // 1. Out-of-order A -> B -> A race
   let activeWs = 'wsA';
   let resolvers: Array<(p: WorkspaceRulesPayload) => void> = [];
   const rendered: WorkspaceRulesPayload[] = [];
@@ -282,24 +301,20 @@ test('createWorkspaceRulesLoader prevents out-of-order A->B->A race, coalesces l
   });
 
   const pA1 = loader.load(false);
-  // Concurrent load for same workspace coalesces into single IPC
   const pA1Dup = loader.load(false);
   assert.equal(fetchCount, 1);
   assert.equal(pA1, pA1Dup);
 
-  // Rapid switch to wsB before wsA resolves
   activeWs = 'wsB';
   loader.invalidateForWorkspace('wsB');
   const pB = loader.load(false);
   assert.equal(fetchCount, 2);
 
-  // Rapid switch back to wsA before wsB resolves
   activeWs = 'wsA';
   loader.invalidateForWorkspace('wsA');
   const pA2 = loader.load(false);
   assert.equal(fetchCount, 3);
 
-  // Newest wsA resolves first, then stale wsB and stale wsA1 resolve late
   resolvers[2](makePayload('wsA', 'RULES_A_FRESH'));
   await pA2;
   resolvers[1](makePayload('wsB', 'RULES_B_STALE'));
@@ -311,11 +326,9 @@ test('createWorkspaceRulesLoader prevents out-of-order A->B->A race, coalesces l
   assert.equal(rendered[0].rules_text, 'RULES_A_FRESH');
   assert.equal(loader.getLoadedWsId(), 'wsA');
 
-  // Subsequent non-forced load for same wsA issues 0 extra IPCs
   await loader.load(false);
   assert.equal(fetchCount, 3);
 
-  // 2. In-flight load cannot overwrite a completed save()
   resolvers = [];
   const pStaleLoad = loader.load(true);
   assert.equal(fetchCount, 4);
@@ -334,20 +347,163 @@ test('formatIpcError unwraps Rust AppError enum objects without [object Object] 
   assert.equal(TAURI_EVENTS.BALL_DRAG_ENDED, 'ball://drag-ended');
 
   assert.equal(
-    isLocalFallbackState({ config: { tunnel_kind: 'ngrok' } as never, tunnel_state: { phase: 'Off' } }),
+    isLocalFallbackState({ config: { tunnel_kind: 'ngrok' }, tunnel_state: { phase: 'Off' } }),
     true,
   );
   assert.equal(
     isLocalFallbackState({
-      config: { tunnel_kind: 'ngrok' } as never,
-      tunnel_state: { phase: 'Online', public_url: 'https://a.ngrok-free.dev', latency_ms: 42 },
+      config: { tunnel_kind: 'ngrok' },
+      tunnel_state: { phase: 'Online' },
     }),
     false,
   );
   assert.equal(
-    isLocalFallbackState({ config: { tunnel_kind: 'none' } as never, tunnel_state: { phase: 'Off' } }),
+    isLocalFallbackState({ config: { tunnel_kind: 'none' }, tunnel_state: { phase: 'Off' } }),
     false,
   );
   assert.equal(typeof ipc.setWorkspaceTrust, 'function');
   assert.equal(typeof ipc.resolveApproval, 'function');
+  assert.equal(isTauriRuntime(), false);
+});
+
+test('Token-Monitor money formatting, reset countdown, themes, and vertical drag sort work accurately', () => {
+  assert.equal(formatMoneyFromUsd(2.5, 'CNY', 7.2), '¥18.00');
+  assert.equal(formatMoneyFromUsd(2.5, 'USD', 7.2), '$2.50');
+  assert.equal(formatMoneyFromUsd(0.0025, 'USD', 7.2), '$0.0025');
+  assert.equal(formatResetCountdown(1_700_007_800, '—', 1_700_000_000_000), '2h 10m 后重置');
+  assert.equal(formatResetCountdown(1_699_999_000, '—', 1_700_000_000_000), '即将重置');
+
+  assert.equal(THEME_PRESETS.length >= 4, true);
+  assert.equal(isLightHex('#f2f5fa'), true);
+  assert.equal(isLightHex('#303438'), false);
+  assert.equal(hexToRgbTriplet('#b7ead4'), '183, 234, 212');
+  const norm = normalizeAppearance({ glass_opacity: 200, glass_blur: -5, ui_zoom: 999 });
+  assert.equal(norm.glass_opacity, 100);
+  assert.equal(norm.glass_blur, 0);
+  assert.equal(norm.ui_zoom, 150);
+
+  const normalized = normalizeHomeModules([{ id: 'sessions', visible: false }, { id: 'overview', visible: true }]);
+  assert.equal(normalized.length, 5);
+  assert.equal(normalized[0].id, 'sessions');
+  const reordered = reorderHomeModules(normalized, ['heatmap', 'overview', 'limits']);
+  assert.equal(reordered[0].id, 'heatmap');
+  assert.equal(reordered[1].id, 'overview');
+
+  const snap = createVerticalDragSnapshot(
+    [
+      { id: 'overview', top: 0, height: 30 },
+      { id: 'limits', top: 36, height: 30 },
+      { id: 'clients', top: 72, height: 30 },
+    ],
+    'overview',
+  );
+  const res = resolveVerticalDrag(snap, 76);
+  assert.equal(res.targetIndex, 2);
+  assert.deepEqual(res.order, ['limits', 'clients', 'overview']);
+  assert.deepEqual(res.shifts, [0, -36, -36]);
+});
+
+test('panel window behavior cycle, mini-card breakpoint, search filter, and session grouping behave cleanly', () => {
+  assert.equal(nextWindowBehavior('topmost'), 'normal');
+  assert.equal(nextWindowBehavior('normal'), 'desktop');
+  assert.equal(nextWindowBehavior('desktop'), 'topmost');
+
+  assert.equal(isMiniCardViewport(240, 480), true);
+  assert.equal(isMiniCardViewport(360, 220), true);
+  assert.equal(isMiniCardViewport(360, 616), false);
+
+  assert.equal(
+    formatTunnelRetryStatus({ phase: 'DegradedReconnecting', attempt: 2, reason: 'EOF' }, 4),
+    '断线重连 #2 · 4s 后重试：EOF',
+  );
+
+  const search = computeSettingsSearchVisibility('edge dock', [
+    { groupId: 'general', keywords: '快捷键 开机自启' },
+    { groupId: 'window', keywords: '窗口 灵珠 Edge Dock 侧边停靠' },
+  ]);
+  assert.equal(search.hasQuery, true);
+  assert.deepEqual([...search.matchedGroups], ['window']);
+  assert.deepEqual(search.itemMatches, [false, true]);
+
+  const groups = groupActivitiesFallback(
+    [
+      {
+        id: '1',
+        ts_unix_ms: 1_700_000_060_000,
+        workspace_id: 'ws1',
+        tool: 'edit_file',
+        summary: '修改 a.ts',
+        status: 'Success',
+        checkpoint_id: 'cp-1',
+        diff_preview: null,
+      },
+      {
+        id: '2',
+        ts_unix_ms: 1_700_000_000_000,
+        workspace_id: 'ws1',
+        tool: 'read_file',
+        summary: '读取 a.ts',
+        status: 'Success',
+        checkpoint_id: null,
+        diff_preview: null,
+      },
+    ],
+    'ws1',
+  );
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].total_steps, 2);
+  assert.equal(groups[0].mutating_steps, 1);
+  assert.deepEqual(groups[0].checkpoint_ids, ['cp-1']);
+
+  const emptyMonitor = createEmptyMonitorSnapshot('CNY');
+  emptyMonitor.periods.today.total_tokens = 25_000;
+  emptyMonitor.periods.today.cost_usd = 1.5;
+  const mini = buildMiniCardViewModel(emptyMonitor, 'today', 'CNY');
+  assert.equal(mini.tokens, '25K');
+  assert.equal(mini.cost, '¥10.80');
+
+  assert.equal(
+    resolveWorkspaceLabel('9f86d081884c7d65', {
+      active_workspace_id: '9f86d081884c7d65',
+      config: {
+        active_workspace: 'C:\\Users\\Janson\\Desktop\\LingoBall-v2',
+        recent_workspaces: [],
+      },
+    }),
+    'LingoBall-v2',
+  );
+  assert.equal(
+    resolveWorkspaceLabel('abcd1234ef567890', {
+      active_workspace_id: '9f86d081884c7d65',
+      config: {
+        active_workspace: 'C:\\Users\\Janson\\Desktop\\LingoBall-v2',
+        recent_workspaces: [{ workspace_id: 'abcd1234ef567890', path: 'D:\\Projects\\DemoApp' }],
+      },
+    }),
+    'DemoApp',
+  );
+  assert.equal(resolveWorkspaceLabel('deadbeef12345678', null), '工作区 #deadbe');
+
+  for (const method of [
+    ipc.getMonitorSnapshot,
+    ipc.refreshMonitorUsage,
+    ipc.refreshLimits,
+    ipc.setLimitCredential,
+    ipc.detectTokenMonitorImport,
+    ipc.importTokenMonitorData,
+    ipc.dismissTokenMonitorImport,
+    ipc.setWindowBehavior,
+    ipc.updateAppearance,
+    ipc.updateMonitorConfig,
+    ipc.setToggleShortcut,
+    ipc.setEdgeDock,
+    ipc.setAutoReconnectTunnel,
+    ipc.openDashboardWindow,
+    ipc.closeDashboardWindow,
+    ipc.getActivitySessions,
+    ipc.rollbackSession,
+    ipc.exportUsageReport,
+  ]) {
+    assert.equal(typeof method, 'function');
+  }
 });

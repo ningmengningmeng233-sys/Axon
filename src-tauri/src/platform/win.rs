@@ -14,20 +14,21 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW,
-    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+    DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::JobObjects::TerminateJobObject;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, CREATE_NO_WINDOW,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -41,9 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     IsIconic, IsWindowVisible, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_SWAPBUTTON, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_SWAPBUTTON,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_OVERLAPPED,
 };
@@ -593,6 +594,260 @@ pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
     }
 }
 
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: i32,
+    accent_flags: i32,
+    gradient_color: u32,
+    animation_id: i32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *const WindowCompositionAttribData) -> i32;
+
+const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
+
+fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
+    use windows::core::s;
+    unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetWindowCompositionAttributeFn,
+        >(proc))
+    }
+}
+
+/// Applies Windows Acrylic / Blur behind using SetWindowCompositionAttribute
+/// (ported from Token-Monitor's windowsBackdrop.js) so the window retains frosted
+/// translucency even when unfocused, falling back to DWM system backdrop if unavailable.
+pub fn apply_window_backdrop(
+    window: &tauri::WebviewWindow,
+    backdrop: crate::config::WindowsBackdrop,
+    glass_opacity: u8,
+    dark: bool,
+) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    set_window_dark_mode(window, dark);
+
+    unsafe {
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        let rgn = CreateRectRgn(0, 0, -1, -1);
+        if !rgn.is_invalid() {
+            let bb = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION | DWM_BB_TRANSITIONONMAXIMIZED,
+                fEnable: true.into(),
+                hRgnBlur: rgn,
+                fTransitionOnMaximized: true.into(),
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+            let _ = DeleteObject(rgn.into());
+        }
+
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        // Build ABGR tint matching Token-Monitor's smoked/light glass aesthetic.
+        // Scale alpha softly so Acrylic never turns fully opaque or zero-alpha.
+        let alpha = ((glass_opacity as u32 * 140) / 100).clamp(24, 180);
+        let (r, g, b): (u32, u32, u32) = if dark { (22, 24, 30) } else { (242, 244, 248) };
+        let abgr = (alpha << 24) | (b << 16) | (g << 8) | r;
+
+        let accent_state = match backdrop {
+            crate::config::WindowsBackdrop::Acrylic => ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            crate::config::WindowsBackdrop::Blur => ACCENT_ENABLE_BLURBEHIND,
+        };
+
+        let applied_wca = if let Some(set_wca) = resolve_set_window_composition_attribute() {
+            let mut policy = AccentPolicy {
+                accent_state,
+                accent_flags: 2,
+                gradient_color: abgr,
+                animation_id: 0,
+            };
+            let data = WindowCompositionAttribData {
+                attrib: WCA_ACCENT_POLICY,
+                pv_data: (&mut policy as *mut AccentPolicy).cast(),
+                cb_data: size_of::<AccentPolicy>(),
+            };
+            set_wca(hwnd, &data) != 0
+        } else {
+            false
+        };
+
+        if !applied_wca {
+            let preferred = match backdrop {
+                crate::config::WindowsBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+                crate::config::WindowsBackdrop::Blur => DWMSBT_MAINWINDOW,
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&preferred as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+        }
+    }
+}
+
+/// Applies 3-state window behavior (`topmost` / `normal` / `desktop` pinned to bottom Z-order).
+pub fn apply_window_behavior(
+    window: &tauri::WebviewWindow,
+    behavior: crate::config::WindowBehavior,
+) -> Result<(), AppError> {
+    let hwnd = window
+        .hwnd()
+        .map_err(|e| AppError::Platform(format!("window.hwnd failed: {}", e)))?;
+    match behavior {
+        crate::config::WindowBehavior::Topmost => {
+            let _ = window.set_always_on_top(true);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        crate::config::WindowBehavior::Normal => {
+            let _ = window.set_always_on_top(false);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        crate::config::WindowBehavior::Desktop => {
+            let _ = window.set_always_on_top(false);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Positions the optional Edge Dock window flush against the left or right screen edge,
+/// preserving its current physical size (compact 32x224 dormant rail or expanded panel).
+pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        let mut wr = RECT::default();
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let (w, h) = if GetWindowRect(hwnd, &mut wr).is_ok() {
+            let cur_w = wr.right - wr.left;
+            let cur_h = wr.bottom - wr.top;
+            if cur_w >= 20 && cur_h >= 80 {
+                (cur_w, cur_h)
+            } else {
+                ((32.0 * scale).round() as i32, (224.0 * scale).round() as i32)
+            }
+        } else {
+            ((32.0 * scale).round() as i32, (224.0 * scale).round() as i32)
+        };
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hmon.0.is_null() || !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let x = if side.eq_ignore_ascii_case("left") {
+            work.left
+        } else {
+            (work.right - w).max(work.left)
+        };
+        let y = work.top + ((work.bottom - work.top - h).max(0) / 2);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Captures a window's current physical `[x, y, w, h]` if visible and not minimized.
+pub fn capture_window_bounds(window: &tauri::WebviewWindow) -> Option<[i32; 4]> {
+    let hwnd = window.hwnd().ok()?;
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let min_w = (240.0 * scale).round() as i32;
+        let min_h = (140.0 * scale).round() as i32;
+        if w < min_w || h < min_h {
+            return None;
+        }
+        Some([wr.left, wr.top, w, h])
+    }
+}
+
 pub fn is_panel_foreground_and_healthy(panel: &tauri::WebviewWindow) -> bool {
     let Ok(hwnd) = panel.hwnd() else {
         return false;
@@ -607,7 +862,7 @@ pub fn is_panel_foreground_and_healthy(panel: &tauri::WebviewWindow) -> bool {
         }
         let w = pr.right - pr.left;
         let h = pr.bottom - pr.top;
-        if w < 260 || h < 300 {
+        if w < 200 || h < 120 {
             return false;
         }
         GetForegroundWindow() == hwnd
@@ -625,8 +880,8 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
             return;
         }
         let scale = panel.scale_factor().unwrap_or(1.0);
-        let min_w = (336.0 * scale).round() as i32;
-        let min_h = (480.0 * scale).round() as i32;
+        let min_w = (240.0 * scale).round() as i32;
+        let min_h = (140.0 * scale).round() as i32;
         let def_w = (360.0 * scale).round() as i32;
         let def_h = (616.0 * scale).round() as i32;
         let cur_w = pr.right - pr.left;
@@ -661,53 +916,112 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
 }
 
 pub fn present_panel_window(panel: &tauri::WebviewWindow, ball: Option<&tauri::WebviewWindow>) {
+    present_panel_window_with_behavior(panel, ball, crate::config::WindowBehavior::Normal, None);
+}
+
+pub fn present_panel_window_with_behavior(
+    panel: &tauri::WebviewWindow,
+    ball: Option<&tauri::WebviewWindow>,
+    behavior: crate::config::WindowBehavior,
+    saved_bounds: Option<[i32; 4]>,
+) {
     let Ok(hwnd) = panel.hwnd() else {
         return;
     };
+    let mut restored_saved = false;
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let mut pr = RECT::default();
-        if GetWindowRect(hwnd, &mut pr).is_ok() {
-            let scale = panel.scale_factor().unwrap_or(1.0);
-            let min_w = (336.0 * scale).round() as i32;
-            let min_h = (480.0 * scale).round() as i32;
-            if (pr.right - pr.left) < min_w || (pr.bottom - pr.top) < min_h {
+        let scale = panel.scale_factor().unwrap_or(1.0);
+        let min_w = (240.0 * scale).round() as i32;
+        let min_h = (140.0 * scale).round() as i32;
+
+        if let Some([sx, sy, sw, sh]) = saved_bounds {
+            if sw >= min_w && sh >= min_h {
+                let work = monitor_work_area_for_point(POINT {
+                    x: sx + sw / 2,
+                    y: sy + sh / 2,
+                });
+                let max_w = (work.right - work.left).max(min_w);
+                let max_h = (work.bottom - work.top).max(min_h);
+                let cw = sw.clamp(min_w, max_w);
+                let ch = sh.clamp(min_h, max_h);
+                let cx = sx.clamp(work.left, (work.right - cw).max(work.left));
+                let cy = sy.clamp(work.top, (work.bottom - ch).max(work.top));
+                let _ = SetWindowPos(hwnd, None, cx, cy, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+                restored_saved = true;
+            }
+        }
+
+        if !restored_saved {
+            let mut pr = RECT::default();
+            if GetWindowRect(hwnd, &mut pr).is_ok()
+                && ((pr.right - pr.left) < min_w || (pr.bottom - pr.top) < min_h)
+            {
                 let def_w = (360.0 * scale).round() as i32;
                 let def_h = (616.0 * scale).round() as i32;
                 let _ = SetWindowPos(hwnd, None, 0, 0, def_w, def_h, SWP_NOMOVE | SWP_NOZORDER);
             }
         }
     }
-    if let Some(b) = ball {
-        if b.is_visible().unwrap_or(false) {
-            position_panel_near_ball(b, panel);
+    if !restored_saved {
+        if let Some(b) = ball {
+            if b.is_visible().unwrap_or(false) {
+                position_panel_near_ball(b, panel);
+            }
         }
     }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        // Pulse Z-order so a WS_EX_NOACTIVATE floating ball click ALWAYS brings the panel
-        // cleanly above Chrome / WeChat / IDEs without leaving it permanently always-on-top.
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetForegroundWindow(hwnd);
+        match behavior {
+            crate::config::WindowBehavior::Topmost => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+            crate::config::WindowBehavior::Desktop => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
+            crate::config::WindowBehavior::Normal => {
+                // Pulse Z-order so a WS_EX_NOACTIVATE floating ball click ALWAYS brings the panel
+                // cleanly above Chrome / WeChat / IDEs without leaving it permanently always-on-top.
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
 }
 

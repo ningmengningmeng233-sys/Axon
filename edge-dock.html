@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>灵桥 · Edge Dock</title>
+  <link rel="stylesheet" href="/src/edge-dock/dock.css" />
+</head>
+<body class="edge-dock-body">
+  <main id="edgeDockRoot" class="edge-dock-root" data-side="right">
+    <div id="edgeDockShell" class="shell edge-dock-shell" tabindex="0" aria-label="灵桥侧边停靠条">
+      <!-- 极窄休眠轨道：仅露出边缘胶囊 + 桥接状态点 + 3 项微型指示 -->
+      <div class="edge-rail" aria-hidden="true">
+        <span id="railBridgeDot" class="edge-bridge-dot" data-phase="off"></span>
+        <span class="edge-grip"></span>
+        <div id="railMiniMeters" class="edge-rail-mini-meters"></div>
+      </div>
+
+      <!-- 悬停展开磨砂卡片 -->
+      <div class="edge-card">
+        <header class="edge-card-head">
+          <div class="edge-status-wrap">
+            <span id="cardBridgeDot" class="edge-bridge-dot" data-phase="off"></span>
+            <span id="cardBridgeLabel" class="edge-bridge-label">桥接未启动</span>
+          </div>
+          <span id="cardWorkspaceLabel" class="edge-ws-pill" title="当前工作区">未选工作区</span>
+        </header>
+
+        <section class="edge-today-card">
+          <div class="edge-today-label">今日 AI 消耗</div>
+          <div class="edge-today-row">
+            <strong id="cardTodayTokens" class="edge-today-tokens">0</strong>
+            <span id="cardTodayCost" class="edge-today-cost">¥0.00</span>
+          </div>
+          <div id="cardTodayStatus" class="edge-today-sub">点击下方按钮查看完整明细</div>
+        </section>
+
+        <section class="edge-limits-sec">
+          <div class="edge-sec-title">套餐剩余额度 (Top 3)</div>
+          <div id="cardLimitsList" class="edge-limits-list"></div>
+        </section>
+
+        <footer class="edge-card-actions">
+          <button id="dockOpenPanelBtn" class="edge-action-btn" type="button">主面板</button>
+          <button id="dockOpenDashBtn" class="edge-action-btn primary" type="button">统计大盘</button>
+        </footer>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="/src/edge-dock/main.ts"></script>
+</body>
+</html>

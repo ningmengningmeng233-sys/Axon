@@ -1,0 +1,1441 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { parseUnifiedDiffLines } from '../shared/diff.ts';
+import {
+  filterListItems,
+  formatActivityTime,
+  formatCompactTokens,
+  formatExactTokens,
+  formatMoneyFromUsd,
+  formatRelativeTime,
+  formatResetCountdown,
+  getUsagePeriodLabel,
+  getVendorColor,
+  getVendorLabel,
+} from '../shared/format.ts';
+import {
+  createEmptyMonitorSnapshot,
+  formatIpcError,
+  ipc,
+  isTauriRuntime,
+  listenEvent,
+  TAURI_EVENTS,
+} from '../shared/ipc.ts';
+import type {
+  ActivitySessionGroup,
+  AppearanceUpdatedPayload,
+  AppStateSnapshot,
+  ClientUsageItem,
+  CurrencyCode,
+  DashboardTab,
+  DashboardTabPayload,
+  ExportFormat,
+  LimitProviderStatus,
+  ModelUsageItem,
+  MonitorSnapshot,
+  UsagePeriodKey,
+} from '../shared/ipc.ts';
+import { applyAppearanceToDocument } from '../shared/themes.ts';
+import {
+  barsChartSvg,
+  candleChart,
+  candleChartSvg,
+  clampDaily,
+  clientColor,
+  computeHeatmapIntensities,
+  dailyBarsChart,
+  displayColor,
+  escapeXml,
+  heatmapSvg,
+  localDayKey,
+  modelColor,
+  rollingYearHeatmap,
+  statCardColumnWidths,
+} from './charts.ts';
+import type {
+  CandleChartModel,
+  ChartMetric,
+  DailyBarsChartModel,
+  DailyChartEntry,
+  StackByMode,
+  UsageMetricValue,
+} from './charts.ts';
+
+type TrendRange = '7' | '30' | '90' | '365' | 'all';
+type TrendMode = 'bars' | 'kline';
+type ClientSortKey = 'tokens' | 'cost' | 'speed' | 'calls';
+
+interface DashboardState {
+  tab: DashboardTab;
+  range: TrendRange;
+  trendMode: TrendMode;
+  trendMetric: ChartMetric;
+  stackBy: StackByMode;
+  heatmapMetric: ChartMetric;
+  clientsPeriod: UsagePeriodKey;
+  clientsQuery: string;
+  clientsSort: ClientSortKey;
+  selectedSessionId: string | null;
+  snapshot: MonitorSnapshot;
+  sessions: ActivitySessionGroup[];
+  workspaceMap: Map<string, { name: string; path: string }>;
+  refreshing: boolean;
+  exportMenuOpen: boolean;
+  chartModel: DailyBarsChartModel | CandleChartModel | null;
+  chartKind: 'bars' | 'candle';
+  dayMap: Map<string, { tokens: number; cost: number }>;
+}
+
+const RANGE_OPTIONS: ReadonlyArray<{ key: TrendRange; label: string }> = [
+  { key: '7', label: '7天' },
+  { key: '30', label: '30天' },
+  { key: '90', label: '90天' },
+  { key: '365', label: '1年' },
+  { key: 'all', label: '全部' },
+];
+
+const STATUS_TEXT: Readonly<Record<string, string>> = {
+  Running: '执行中',
+  Success: '成功',
+  Denied: '已拒绝',
+  Unchanged: '未变更',
+  Failed: '失败',
+};
+
+const SOURCE_TEXT: Readonly<Record<string, string>> = {
+  tokscale: 'Tokscale',
+  local_runtime: '本地模型',
+  lingoball: '灵桥 MCP',
+  imported: '导入历史',
+};
+
+const state: DashboardState = {
+  tab: 'overview',
+  range: '30',
+  trendMode: 'bars',
+  trendMetric: 'tokens',
+  stackBy: 'client',
+  heatmapMetric: 'cost',
+  clientsPeriod: 'last30d',
+  clientsQuery: '',
+  clientsSort: 'tokens',
+  selectedSessionId: null,
+  snapshot: createEmptyMonitorSnapshot('CNY'),
+  sessions: [],
+  workspaceMap: new Map(),
+  refreshing: false,
+  exportMenuOpen: false,
+  chartModel: null,
+  chartKind: 'bars',
+  dayMap: new Map(),
+};
+
+function byId(id: string): HTMLElement | null {
+  return document.getElementById(id);
+}
+
+function isDashboardTab(value: string | undefined): value is DashboardTab {
+  return value === 'overview' || value === 'trends' || value === 'clients' || value === 'sessions';
+}
+
+function isTrendRange(value: string | undefined): value is TrendRange {
+  return value === '7' || value === '30' || value === '90' || value === '365' || value === 'all';
+}
+
+function isUsagePeriod(value: string | undefined): value is UsagePeriodKey {
+  return (
+    value === 'today'
+    || value === 'week'
+    || value === 'last7d'
+    || value === 'month'
+    || value === 'last30d'
+    || value === 'all'
+  );
+}
+
+function isClientSort(value: string | undefined): value is ClientSortKey {
+  return value === 'tokens' || value === 'cost' || value === 'speed' || value === 'calls';
+}
+
+function isExportFormat(value: string | undefined): value is ExportFormat {
+  return value === 'csv' || value === 'json' || value === 'html';
+}
+
+let toastTimer = 0;
+function showToast(message: string): void {
+  const el = byId('dashToast');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    el.hidden = true;
+  }, 2800);
+}
+
+function formatCost(usd: number, compact = false): string {
+  return formatMoneyFromUsd(usd, state.snapshot.currency, state.snapshot.usd_to_cny, { compact });
+}
+
+function formatMetricVal(value: number, metric: ChartMetric): string {
+  if (metric === 'cost') return formatCost(value, false);
+  return formatCompactTokens(value);
+}
+
+function shortDate(key: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(key);
+  return m ? `${Number(m[2])}/${Number(m[3])}` : key;
+}
+
+function longDate(key: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(key);
+  return m ? `${m[1]}年${Number(m[2])}月${Number(m[3])}日` : key;
+}
+
+function buildDailyEntries(): DailyChartEntry[] {
+  const allClients = state.snapshot.periods.all.clients;
+  const clientModelShares = new Map<string, Array<{ model: string; share: number }>>();
+  for (const client of allClients) {
+    const total = client.total_tokens || 0;
+    if (total <= 0 || !client.models.length) continue;
+    clientModelShares.set(
+      client.id.toLowerCase(),
+      client.models.map((m) => ({ model: m.model, share: m.total_tokens / total })),
+    );
+  }
+
+  return state.snapshot.daily_history.map((bucket) => {
+    const perClient: Record<string, UsageMetricValue> = {};
+    const perModel: Record<string, UsageMetricValue> = {};
+
+    for (const [cid, toks] of Object.entries(bucket.by_client || {})) {
+      const cost = bucket.by_client_cost?.[cid] ?? 0;
+      perClient[cid] = { tokens: toks, cost };
+      const shares = clientModelShares.get(cid.toLowerCase());
+      if (shares && shares.length > 0) {
+        for (const s of shares) {
+          const prev = perModel[s.model] ?? { tokens: 0, cost: 0 };
+          perModel[s.model] = {
+            tokens: prev.tokens + toks * s.share,
+            cost: prev.cost + cost * s.share,
+          };
+        }
+      } else {
+        const prev = perModel[cid] ?? { tokens: 0, cost: 0 };
+        perModel[cid] = { tokens: prev.tokens + toks, cost: prev.cost + cost };
+      }
+    }
+
+    return {
+      date: bucket.date,
+      tokens: bucket.total_tokens,
+      cost: bucket.cost_usd,
+      perClient,
+      perModel,
+    };
+  });
+}
+
+function hasAnyUsageData(): boolean {
+  const snap = state.snapshot;
+  return (
+    snap.daily_history.length > 0
+    || snap.periods.all.total_tokens > 0
+    || snap.periods.all.clients.length > 0
+  );
+}
+
+function updateHeaderStatus(): void {
+  const pill = byId('dashStatusPill');
+  const loadingBar = byId('dashLoadingBar');
+  const warningBanner = byId('dashWarningBanner');
+  const currencyBtn = byId('currencyToggle');
+
+  if (currencyBtn) {
+    currencyBtn.textContent = state.snapshot.currency === 'CNY' ? '¥ CNY' : '$ USD';
+  }
+
+  const isBusy = state.refreshing || state.snapshot.loading;
+  if (loadingBar) loadingBar.hidden = !isBusy;
+
+  const hasCachedLimit = state.snapshot.limits.some((l) => l.status === 'cached' || l.status === 'error');
+  const isOfflineRate = state.snapshot.rate_source !== 'live' && state.snapshot.currency === 'CNY';
+
+  if (pill) {
+    if (isBusy) {
+      pill.dataset.state = 'loading';
+      pill.textContent = '扫描中…';
+    } else if (state.snapshot.last_error || hasCachedLimit) {
+      pill.dataset.state = 'cached';
+      pill.textContent = '离线缓存';
+    } else if (state.snapshot.last_scan_ms > 0) {
+      pill.dataset.state = 'live';
+      pill.textContent = `已同步 · ${formatRelativeTime(state.snapshot.last_scan_ms)}`;
+    } else {
+      pill.dataset.state = 'idle';
+      pill.textContent = '待扫描';
+    }
+  }
+
+  if (warningBanner) {
+    const warnings: string[] = [];
+    if (state.snapshot.last_error) warnings.push(`扫描提示：${state.snapshot.last_error}`);
+    if (hasCachedLimit) warnings.push('部分套餐额度当前使用离线缓存（网络或鉴权暂不可用）');
+    if (isOfflineRate && state.snapshot.last_scan_ms > 0) {
+      warnings.push(`汇率使用本地缓存 (1 USD ≈ ¥${state.snapshot.usd_to_cny.toFixed(2)})`);
+    }
+    if (warnings.length > 0) {
+      warningBanner.innerHTML = `<span>${escapeXml(warnings.join(' · '))}</span><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
+      warningBanner.hidden = false;
+      byId('warningRetryBtn')?.addEventListener('click', () => {
+        void triggerRefresh(true);
+      });
+    } else {
+      warningBanner.hidden = true;
+    }
+  }
+}
+
+function applyBarScales(root: HTMLElement): void {
+  for (const el of root.querySelectorAll('[data-bar-w]')) {
+    if (el instanceof HTMLElement) {
+      el.style.setProperty('--bar-scale', el.dataset.barW ?? '0');
+    }
+  }
+  for (const el of root.querySelectorAll('[data-color]')) {
+    if (el instanceof HTMLElement) {
+      el.style.background = el.dataset.color ?? '#6ab4f0';
+    }
+  }
+}
+
+function renderOverview(): void {
+  const cardsEl = byId('dashCards');
+  const heatmapEl = byId('dashHeatmap');
+  const breakdownEl = byId('dashBreakdown');
+  const limitsEl = byId('dashLimitsGrid');
+  const limitsMeta = byId('limitsMetaText');
+  const heatmapSubMeta = byId('heatmapSubMeta');
+  if (!cardsEl || !heatmapEl || !breakdownEl || !limitsEl) return;
+
+  const { periods, kpis, limits } = state.snapshot;
+  const all = periods.all;
+
+  const kpiList: Array<{ label: string; value: string; tip: string }> = [
+    {
+      label: '总消耗 Tokens',
+      value: formatCompactTokens(all.total_tokens),
+      tip: `精确值：${formatExactTokens(all.total_tokens)} tokens`,
+    },
+    {
+      label: `总费用 (${state.snapshot.currency})`,
+      value: formatCost(all.cost_usd, true),
+      tip: `精确费用：${formatCost(all.cost_usd, false)}`,
+    },
+    {
+      label: '活跃天数',
+      value: `${kpis.active_days} 天`,
+      tip: `累计消息/调用 ${formatExactTokens(all.message_count)} 次`,
+    },
+    {
+      label: '当前连续',
+      value: `${kpis.current_streak} 天`,
+      tip: `最长连续 ${kpis.longest_streak} 天`,
+    },
+    {
+      label: '单日峰值',
+      value: formatCompactTokens(kpis.peak_day_tokens),
+      tip: kpis.peak_day_date ? `峰值日期：${kpis.peak_day_date}` : '暂无峰值记录',
+    },
+    {
+      label: '主力工具',
+      value: kpis.top_client_label || getVendorLabel(kpis.top_client_id, '—'),
+      tip: kpis.top_client_label || '暂无主力工具',
+    },
+    {
+      label: '主力模型',
+      value: kpis.top_model || '—',
+      tip: kpis.top_model || '暂无模型记录',
+    },
+    {
+      label: '灵桥 MCP 省流',
+      value: formatCompactTokens(kpis.lingoball_saved_tokens),
+      tip: `灵桥调用 ${kpis.lingoball_calls} 次，ETag 节省 ${formatExactTokens(kpis.lingoball_saved_tokens)} tokens`,
+    },
+  ];
+
+  cardsEl.innerHTML = kpiList
+    .map(
+      (item) =>
+        `<div class="dash-card" title="${escapeXml(item.tip)}">`
+        + `<span class="dash-card-v">${escapeXml(item.value)}</span>`
+        + `<span class="dash-card-k">${escapeXml(item.label)}</span>`
+        + `</div>`,
+    )
+    .join('');
+
+  const cardNodes = Array.from(cardsEl.querySelectorAll('.dash-card'));
+  const totalWidth = cardsEl.clientWidth;
+  if (cardNodes.length > 0 && totalWidth >= 680) {
+    const widths = statCardColumnWidths(
+      cardNodes.map((node) => Math.max(84, node.scrollWidth)),
+      { totalWidth, minWidth: 86, safety: 8 },
+    );
+    if (widths.length === cardNodes.length) {
+      cardsEl.style.gridTemplateColumns = widths.map((w) => `${w}px`).join(' ');
+    }
+  } else {
+    cardsEl.style.gridTemplateColumns = '';
+  }
+
+  // 370-day interactive spotlight heatmap
+  const dailyEntries = buildDailyEntries();
+  state.dayMap = new Map(dailyEntries.map((d) => [d.date, { tokens: d.tokens, cost: d.cost }]));
+
+  const availW = Math.max(540, heatmapEl.clientWidth || 900);
+  const gap = 3;
+  const approxWeeks = 54;
+  const cellSize = Math.max(9, Math.min(18, (availW - approxWeeks * gap) / approxWeeks));
+  const heat = rollingYearHeatmap(dailyEntries, {
+    endDate: localDayKey(),
+    daysWindow: 370,
+    cell: cellSize,
+    gap,
+    intensityKey: state.heatmapMetric === 'cost' ? 'costIntensity' : 'tokenIntensity',
+  });
+
+  if (heatmapSubMeta) {
+    heatmapSubMeta.textContent = `370 天 · 活跃 ${kpis.active_days} 天 · 最长连续 ${kpis.longest_streak} 天 · 鼠标悬停开启聚光灯`;
+  }
+
+  heatmapEl.innerHTML = dailyEntries.length
+    ? heatmapSvg(heat, {
+        glowFilterId: 'dashHeatGlow',
+        spotlightId: 'dashHeatmapSpotlight',
+        spotlightRadius: 88,
+        monthLabel: (m) => {
+          const mo = Number(m.label.slice(5));
+          return `${mo}月`;
+        },
+      })
+    : heatmapSvg(
+        { cells: [], weeks: 0, monthLabels: [], cell: cellSize, gap, width: 0, height: 0 },
+        {},
+      );
+  bindHeatmapSpotlight(heatmapEl);
+
+  // Top Models & Top Tools breakdown
+  const topTools = [...all.clients].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
+  const topModels = [...all.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
+  const grandTokens = Math.max(1, all.total_tokens);
+
+  const renderClientRow = (item: ClientUsageItem, maxVal: number): string => {
+    const color = displayColor(clientColor(item.id));
+    const share = ((item.total_tokens / grandTokens) * 100).toFixed(1);
+    const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
+    return (
+      `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
+      + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.label)}</span></span>`
+      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
+      + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
+      + `<span class="dash-bd-pct">${share}%</span>`
+      + `</div>`
+    );
+  };
+
+  const renderModelRow = (item: ModelUsageItem, maxVal: number): string => {
+    const color = displayColor(modelColor(item.model));
+    const share = ((item.total_tokens / grandTokens) * 100).toFixed(1);
+    const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
+    return (
+      `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
+      + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.model)}</span></span>`
+      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
+      + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
+      + `<span class="dash-bd-pct">${share}%</span>`
+      + `</div>`
+    );
+  };
+
+  const maxTool = topTools.length ? topTools[0].total_tokens : 1;
+  const maxModel = topModels.length ? topModels[0].total_tokens : 1;
+
+  breakdownEl.innerHTML =
+    `<div class="dash-breakdown-col"><div class="dash-breakdown-title">TOP 模型分布</div>`
+    + (topModels.length ? topModels.map((m) => renderModelRow(m, maxModel)).join('') : '<div class="dash-sub-meta">暂无模型用量数据</div>')
+    + `</div>`
+    + `<div class="dash-breakdown-col"><div class="dash-breakdown-title">TOP AI 客户端分布</div>`
+    + (topTools.length ? topTools.map((c) => renderClientRow(c, maxTool)).join('') : '<div class="dash-sub-meta">暂无工具用量数据</div>')
+    + `</div>`;
+  applyBarScales(breakdownEl);
+
+  // Plan quotas panorama
+  if (limitsMeta) {
+    const configuredCount = limits.filter((l) => l.has_credential).length;
+    limitsMeta.textContent = `已配置 ${configuredCount} / ${limits.length} 家`;
+  }
+  if (!limits.length) {
+    limitsEl.innerHTML = '<div class="dash-sub-meta">暂无套餐额度数据，请点击右上角刷新或在主面板设置中配置凭据。</div>';
+    return;
+  }
+
+  limitsEl.innerHTML = limits.map((provider) => renderLimitCard(provider)).join('');
+  applyBarScales(limitsEl);
+}
+
+function renderLimitCard(provider: LimitProviderStatus): string {
+  const color = displayColor(getVendorColor(provider.id));
+  const badgeText =
+    provider.status === 'ok'
+      ? '实时'
+      : provider.status === 'cached'
+        ? '缓存'
+        : provider.status === 'error'
+          ? '异常'
+          : '未配置';
+  const badgeClass = provider.status === 'unconfigured' ? '' : provider.status;
+
+  const windowsHtml = provider.windows.length
+    ? provider.windows
+        .map((win) => {
+          const pct = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
+          const resetLabel = formatResetCountdown(win.reset_at_unix, win.reset_text || '—');
+          const barColor = pct <= 10 ? 'var(--red)' : pct <= 25 ? 'var(--orange)' : color;
+          const extraParts: string[] = [];
+          if (win.balance_text) extraParts.push(win.balance_text);
+          if (win.burn_rate_per_hour != null && win.burn_rate_per_hour > 0) {
+            extraParts.push(`燃烧 ${win.burn_rate_per_hour.toFixed(1)}%/h`);
+          }
+          const subRight = extraParts.length ? `${extraParts.join(' · ')} · ${resetLabel}` : resetLabel;
+          return (
+            `<div class="dash-limit-window">`
+            + `<div class="dash-limit-win-row"><span>${escapeXml(win.label)}</span><strong>余 ${pct}%</strong></div>`
+            + `<div class="dash-limit-bar"><div class="dash-limit-bar-fill" style="width:${pct}%;background:${escapeXml(barColor)}"></div></div>`
+            + `<div class="dash-limit-win-row"><span>${escapeXml(subRight)}</span></div>`
+            + `</div>`
+          );
+        })
+        .join('')
+    : `<div class="dash-sub-meta" title="${escapeXml(provider.error_message || '')}">${escapeXml(
+        provider.error_message || (provider.has_credential ? '等待首次额度拉取' : '未检测到本地登录或手动凭据'),
+      )}</div>`;
+
+  return (
+    `<div class="dash-limit-card">`
+    + `<div class="dash-limit-head">`
+    + `<span class="dash-limit-title" title="${escapeXml(provider.label)}"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(provider.label)}</span>${provider.plan_label ? `<small class="dash-sub-meta">${escapeXml(provider.plan_label)}</small>` : ''}</span>`
+    + `<span class="dash-limit-badge ${badgeClass}">${badgeText}</span>`
+    + `</div>`
+    + windowsHtml
+    + `</div>`
+  );
+}
+
+let spotlightCleanup: (() => void) | null = null;
+function bindHeatmapSpotlight(wrap: HTMLElement): void {
+  if (spotlightCleanup) {
+    spotlightCleanup();
+    spotlightCleanup = null;
+  }
+  const svg = wrap.querySelector('.dash-heatmap');
+  if (!(svg instanceof SVGSVGElement)) return;
+  const gradient = svg.querySelector('#dashHeatmapSpotlightGradient');
+
+  let frame = 0;
+  let visible = false;
+  let activeCell: Element | null = null;
+  const target = { x: -200, y: -200 };
+  const current = { x: -200, y: -200 };
+
+  const setSpotlight = (x: number, y: number): void => {
+    gradient?.setAttribute('cx', String(Math.round(x * 10) / 10));
+    gradient?.setAttribute('cy', String(Math.round(y * 10) / 10));
+  };
+
+  const schedule = (): void => {
+    if (frame || !gradient) return;
+    frame = window.requestAnimationFrame(() => {
+      frame = 0;
+      const dx = target.x - current.x;
+      const dy = target.y - current.y;
+      if (Math.abs(dx) < 0.12 && Math.abs(dy) < 0.12) {
+        current.x = target.x;
+        current.y = target.y;
+      } else {
+        current.x += dx * 0.32;
+        current.y += dy * 0.32;
+        schedule();
+      }
+      setSpotlight(current.x, current.y);
+    });
+  };
+
+  const onMove = (ev: MouseEvent): void => {
+    const rect = svg.getBoundingClientRect();
+    const view = svg.viewBox.baseVal;
+    const x = view.x + ((ev.clientX - rect.left) * view.width) / Math.max(1, rect.width);
+    const y = view.y + ((ev.clientY - rect.top) * view.height) / Math.max(1, rect.height);
+    target.x = x;
+    target.y = y;
+    if (!visible) {
+      visible = true;
+      current.x = x;
+      current.y = y;
+      setSpotlight(x, y);
+    } else {
+      schedule();
+    }
+
+    const hit = ev.target instanceof Element ? ev.target.closest('.heat[data-d]') : null;
+    if (!hit) {
+      activeCell?.removeAttribute('data-active');
+      activeCell = null;
+      hideTooltip();
+      return;
+    }
+    if (activeCell !== hit) {
+      activeCell?.removeAttribute('data-active');
+      activeCell = hit;
+      activeCell.setAttribute('data-active', 'true');
+    }
+    const date = hit.getAttribute('data-d') ?? '';
+    const day = state.dayMap.get(date);
+    showHeatTooltip(date, day, ev);
+  };
+
+  const onLeave = (): void => {
+    if (frame) window.cancelAnimationFrame(frame);
+    frame = 0;
+    visible = false;
+    target.x = -200;
+    target.y = -200;
+    current.x = -200;
+    current.y = -200;
+    setSpotlight(-200, -200);
+    activeCell?.removeAttribute('data-active');
+    activeCell = null;
+    hideTooltip();
+  };
+
+  svg.addEventListener('mousemove', onMove);
+  svg.addEventListener('mouseleave', onLeave);
+  spotlightCleanup = () => {
+    if (frame) window.cancelAnimationFrame(frame);
+    svg.removeEventListener('mousemove', onMove);
+    svg.removeEventListener('mouseleave', onLeave);
+  };
+}
+
+function renderTrends(): void {
+  const chartEl = byId('dashChart');
+  const legendEl = byId('dashLegend');
+  const rangeEl = byId('rangeSelect');
+  if (!chartEl || !legendEl || !rangeEl) return;
+
+  rangeEl.innerHTML = RANGE_OPTIONS.map(
+    (r) =>
+      `<button class="range-btn${r.key === state.range ? ' active' : ''}" data-range="${r.key}" type="button">${r.label}</button>`,
+  ).join('');
+
+  const stackGroup = document.querySelector('[data-control="stack"]');
+  if (stackGroup instanceof HTMLElement) {
+    stackGroup.hidden = state.trendMode === 'kline';
+  }
+
+  const allDaily = buildDailyEntries();
+  const daily = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range));
+  const w = Math.max(420, chartEl.clientWidth - 16 || 820);
+  const h = Math.max(240, chartEl.clientHeight - 16 || 360);
+  const pad = { padTop: 14, padRight: 16, padBottom: 26, padLeft: 62 };
+
+  if (state.trendMode === 'kline') {
+    legendEl.innerHTML = '';
+    const span = daily.length;
+    const target = Math.max(8, Math.round((w - pad.padLeft - pad.padRight) / 26));
+    const bucketDays = span <= 10 ? 1 : span <= 24 ? 2 : Math.max(3, Math.round(span / target));
+    const model = candleChart(daily, {
+      width: w,
+      height: h,
+      gap: 0.36,
+      metric: state.trendMetric,
+      bucketDays,
+      ...pad,
+    });
+    state.chartModel = model;
+    state.chartKind = 'candle';
+    const every = Math.max(1, Math.ceil(model.candles.length / 9));
+    chartEl.innerHTML = candleChartSvg(model, {
+      yTicks: 4,
+      formatTick: (v) => formatMetricVal(v, state.trendMetric),
+      axisLabel: (c, i) => (i % every === 0 ? shortDate(c.key) : ''),
+    });
+    bindChartCrosshair(chartEl);
+    return;
+  }
+
+  const model = dailyBarsChart(daily, {
+    width: w,
+    height: h,
+    gap: 0.28,
+    stackBy: state.stackBy,
+    metric: state.trendMetric,
+    ...pad,
+  });
+  state.chartModel = model;
+  state.chartKind = 'bars';
+
+  const colorFor = (key: string): string =>
+    displayColor(state.stackBy === 'model' ? modelColor(key) : clientColor(key));
+
+  const every = Math.max(1, Math.ceil(model.bars.length / 9));
+  chartEl.innerHTML = barsChartSvg(model, {
+    colorFor,
+    yTicks: 4,
+    formatTick: (v) => formatMetricVal(v, state.trendMetric),
+    axisLabel: (bar, i) => (i % every === 0 ? shortDate(bar.label) : ''),
+  });
+  bindChartCrosshair(chartEl);
+
+  const totals: Record<string, number> = {};
+  for (const bar of model.bars) {
+    for (const seg of bar.segments) {
+      totals[seg.key] = (totals[seg.key] ?? 0) + seg.value;
+    }
+  }
+  const grand = Object.values(totals).reduce((a, b) => a + b, 0) || 1;
+  const rows = model.keys
+    .map((k) => ({ key: k, value: totals[k] ?? 0 }))
+    .filter((r) => r.value > 0)
+    .sort((a, b) => b.value - a.value);
+
+  legendEl.innerHTML = rows
+    .map(
+      (r) =>
+        `<div class="dash-legend-row" title="${escapeXml(r.key)}">`
+        + `<span class="dash-legend-name"><span class="dash-legend-swatch" data-color="${escapeXml(colorFor(r.key))}"></span><span>${escapeXml(state.stackBy === 'client' ? getVendorLabel(r.key, r.key) : r.key)}</span></span>`
+        + `<span class="dash-legend-val">${escapeXml(formatMetricVal(r.value, state.trendMetric))}</span>`
+        + `<span class="dash-legend-pct">${((r.value / grand) * 100).toFixed(1)}%</span>`
+        + `</div>`,
+    )
+    .join('');
+  applyBarScales(legendEl);
+}
+
+let chartHoverCleanup: (() => void) | null = null;
+function bindChartCrosshair(chartEl: HTMLElement): void {
+  if (chartHoverCleanup) {
+    chartHoverCleanup();
+    chartHoverCleanup = null;
+  }
+  const svg = chartEl.querySelector('.dash-chart');
+  if (!(svg instanceof SVGSVGElement)) return;
+  const crosshair = svg.querySelector('.chart-crosshair');
+  const vLine = svg.querySelector('.crosshair-v');
+  const hLine = svg.querySelector('.crosshair-h');
+
+  const onMove = (ev: MouseEvent): void => {
+    const hit = ev.target instanceof Element ? ev.target.closest('.bar-hover') : null;
+    if (!hit || !state.chartModel) {
+      if (crosshair instanceof SVGElement) crosshair.setAttribute('hidden', '');
+      hideTooltip();
+      return;
+    }
+    const rect = svg.getBoundingClientRect();
+    const view = svg.viewBox.baseVal;
+    const svgY = Math.max(
+      state.chartModel.plot.y,
+      Math.min(
+        state.chartModel.plot.y + state.chartModel.plot.h,
+        view.y + ((ev.clientY - rect.top) * view.height) / Math.max(1, rect.height),
+      ),
+    );
+    const cx = hit.getAttribute('data-cx') ?? '0';
+    if (crosshair instanceof SVGElement && vLine && hLine) {
+      crosshair.removeAttribute('hidden');
+      vLine.setAttribute('x1', cx);
+      vLine.setAttribute('x2', cx);
+      hLine.setAttribute('y1', String(Math.round(svgY * 10) / 10));
+      hLine.setAttribute('y2', String(Math.round(svgY * 10) / 10));
+    }
+
+    const idx = Number(hit.getAttribute('data-i'));
+    if (state.chartKind === 'candle' && 'candles' in state.chartModel) {
+      const candle = state.chartModel.candles[idx];
+      if (candle) showCandleTooltip(candle, ev);
+      else hideTooltip();
+    } else if ('bars' in state.chartModel) {
+      const bar = state.chartModel.bars[idx];
+      if (bar) showBarTooltip(bar, ev);
+      else hideTooltip();
+    }
+  };
+
+  const onLeave = (): void => {
+    if (crosshair instanceof SVGElement) crosshair.setAttribute('hidden', '');
+    hideTooltip();
+  };
+
+  svg.addEventListener('mousemove', onMove);
+  svg.addEventListener('mouseleave', onLeave);
+  chartHoverCleanup = () => {
+    svg.removeEventListener('mousemove', onMove);
+    svg.removeEventListener('mouseleave', onLeave);
+  };
+}
+
+function renderClients(): void {
+  const runtimesBar = byId('localRuntimesBar');
+  const tbody = byId('clientsTableBody');
+  if (!runtimesBar || !tbody) return;
+
+  const { local_runtimes, periods } = state.snapshot;
+  runtimesBar.innerHTML = local_runtimes.length
+    ? local_runtimes
+        .map((rt) => {
+          const models = rt.loaded_models.length ? ` · 已加载：${rt.loaded_models.join(', ')}` : '';
+          return (
+            `<span class="runtime-chip" title="${escapeXml(`${rt.label}${models}`)}">`
+            + `<span class="runtime-dot${rt.running ? ' running' : ''}"></span>`
+            + `<span>${escapeXml(rt.label)} (${rt.running ? '运行中' : '未运行'}${rt.loaded_models.length ? ` · ${rt.loaded_models.length} 模型` : ''})</span>`
+            + `</span>`
+          );
+        })
+        .join('')
+    : '<span class="dash-sub-meta">未检测到本地推理服务 (Ollama / LM Studio)</span>';
+
+  const periodStats = periods[state.clientsPeriod];
+  const filteredClients = filterListItems(periodStats.clients, state.clientsQuery, (c) => {
+    const modelText = c.models.map((m) => `${m.model} ${m.provider}`).join(' ');
+    return `${c.id} ${c.label} ${c.source} ${modelText}`;
+  });
+
+  const sortedClients = [...filteredClients].sort((a, b) => {
+    if (state.clientsSort === 'cost') return b.cost_usd - a.cost_usd;
+    if (state.clientsSort === 'calls') return b.message_count - a.message_count;
+    if (state.clientsSort === 'speed') {
+      const sa = a.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
+      const sb = b.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
+      return sa - sb;
+    }
+    return b.total_tokens - a.total_tokens;
+  });
+
+  if (!sortedClients.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="dash-sub-meta" style="text-align:center;padding:22px;">${
+      state.clientsQuery ? '未找到匹配的工具或模型' : `${getUsagePeriodLabel(state.clientsPeriod)}暂无记录`
+    }</td></tr>`;
+    return;
+  }
+
+  const rowsHtml: string[] = [];
+  for (const client of sortedClients) {
+    const cColor = displayColor(clientColor(client.id));
+    const speedText = client.ms_per_1k_tokens != null ? `${Math.round(client.ms_per_1k_tokens)} ms/1k` : '—';
+    rowsHtml.push(
+      `<tr class="client-group-row">`
+      + `<td title="${escapeXml(`${client.label} (${client.id})`)}"><span class="ellipsis-cell"><span class="dash-bd-swatch" data-color="${escapeXml(cColor)}"></span><span>${escapeXml(client.label)}</span></span></td>`
+      + `<td>${escapeXml(SOURCE_TEXT[client.source] ?? client.source)}</td>`
+      + `<td class="num">${escapeXml(formatCompactTokens(client.input_tokens))}</td>`
+      + `<td class="num">${escapeXml(formatCompactTokens(client.output_tokens))}</td>`
+      + `<td class="num">${escapeXml(formatCompactTokens(client.cache_read_tokens))}</td>`
+      + `<td class="num" title="${escapeXml(formatExactTokens(client.total_tokens))}">${escapeXml(formatCompactTokens(client.total_tokens))}</td>`
+      + `<td class="num">${escapeXml(formatExactTokens(client.message_count))}</td>`
+      + `<td class="num">${escapeXml(speedText)}</td>`
+      + `<td class="num">${escapeXml(formatCost(client.cost_usd))}</td>`
+      + `</tr>`,
+    );
+
+    const matchingModels = filterListItems(client.models, state.clientsQuery, (m) => `${m.model} ${m.provider} ${client.label}`);
+    const modelsToShow = matchingModels.length > 0 ? matchingModels : client.models;
+    const sortedModels = [...modelsToShow].sort((a, b) => {
+      if (state.clientsSort === 'cost') return b.cost_usd - a.cost_usd;
+      if (state.clientsSort === 'calls') return b.message_count - a.message_count;
+      if (state.clientsSort === 'speed') {
+        const sa = a.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
+        const sb = b.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
+        return sa - sb;
+      }
+      return b.total_tokens - a.total_tokens;
+    });
+
+    for (const m of sortedModels) {
+      const mColor = displayColor(modelColor(m.model));
+      const mSpeed = m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)} ms/1k` : '—';
+      rowsHtml.push(
+        `<tr class="model-sub-row">`
+        + `<td title="${escapeXml(`${m.model} · ${m.provider}`)}"><span class="ellipsis-cell"><span class="dash-bd-swatch" data-color="${escapeXml(mColor)}"></span><span>${escapeXml(m.model)}</span></span></td>`
+        + `<td>${escapeXml(m.provider)}</td>`
+        + `<td class="num">${escapeXml(formatCompactTokens(m.input_tokens))}</td>`
+        + `<td class="num">${escapeXml(formatCompactTokens(m.output_tokens))}</td>`
+        + `<td class="num">${escapeXml(formatCompactTokens(m.cache_read_tokens))}</td>`
+        + `<td class="num" title="${escapeXml(formatExactTokens(m.total_tokens))}">${escapeXml(formatCompactTokens(m.total_tokens))}</td>`
+        + `<td class="num">${escapeXml(formatExactTokens(m.message_count))}</td>`
+        + `<td class="num">${escapeXml(mSpeed)}</td>`
+        + `<td class="num">${escapeXml(formatCost(m.cost_usd))}</td>`
+        + `</tr>`,
+      );
+    }
+  }
+
+  tbody.innerHTML = rowsHtml.join('');
+  applyBarScales(tbody);
+}
+
+function extractBasename(path: string | null | undefined): string {
+  const trimmed = String(path ?? '').trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '';
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+function syncWorkspaceMap(appState: AppStateSnapshot): void {
+  const map = new Map<string, { name: string; path: string }>();
+  if (appState.active_workspace_id && appState.config.active_workspace) {
+    const path = appState.config.active_workspace;
+    map.set(appState.active_workspace_id, { name: extractBasename(path) || path, path });
+  }
+  for (const ws of appState.config.recent_workspaces) {
+    if (!ws.workspace_id || !ws.path || map.has(ws.workspace_id)) continue;
+    map.set(ws.workspace_id, { name: extractBasename(ws.path) || ws.path, path: ws.path });
+  }
+  state.workspaceMap = map;
+}
+
+function resolveWorkspaceDisplay(workspaceId: string): { name: string; fullPath: string } {
+  const hit = state.workspaceMap.get(workspaceId);
+  if (hit) return { name: hit.name, fullPath: hit.path };
+  const shortId = workspaceId.slice(0, 6);
+  return { name: shortId ? `工作区 #${shortId}` : '未知工作区', fullPath: workspaceId };
+}
+
+function renderSessions(): void {
+  const listEl = byId('sessionsList');
+  const detailEl = byId('sessionDetailPane');
+  if (!listEl || !detailEl) return;
+
+  if (!state.sessions.length) {
+    listEl.innerHTML = '<div class="dash-sub-meta">暂无远程桥接会话记录。连接 AI 客户端执行操作后会自动按任务分组。</div>';
+    detailEl.innerHTML = '<div class="dash-sub-meta">选择左侧会话以查看每步调用详情、文件 Diff 与一键撤回。</div>';
+    return;
+  }
+
+  if (!state.selectedSessionId || !state.sessions.some((s) => s.session_id === state.selectedSessionId)) {
+    state.selectedSessionId = state.sessions[0].session_id;
+  }
+
+  listEl.innerHTML = state.sessions
+    .map((s) => {
+      const active = s.session_id === state.selectedSessionId ? ' active' : '';
+      const timeRange = `${formatActivityTime(s.started_at_ms, true)} - ${formatActivityTime(s.ended_at_ms, true)}`;
+      const wsDisplay = resolveWorkspaceDisplay(s.workspace_id);
+      return (
+        `<button class="dash-session-item${active}" type="button" data-session-id="${escapeXml(s.session_id)}">`
+        + `<div class="dash-session-top"><span class="ellipsis-cell" title="${escapeXml(wsDisplay.fullPath)}">${escapeXml(wsDisplay.name)}</span><span>${s.total_steps} 步</span></div>`
+        + `<div class="dash-session-meta"><span>${escapeXml(timeRange)}</span><span>变更 ${s.mutating_steps} · 可撤回 ${s.checkpoint_ids.length}</span></div>`
+        + `</button>`
+      );
+    })
+    .join('');
+
+  const selected = state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? state.sessions[0];
+  const selectedWs = resolveWorkspaceDisplay(selected.workspace_id);
+  const filesChips = selected.files_touched.length
+    ? selected.files_touched
+        .map((f) => `<span class="runtime-chip ellipsis-cell" style="max-width:220px" title="${escapeXml(f)}">${escapeXml(f)}</span>`)
+        .join('')
+    : '<span class="dash-sub-meta">无文件写入变更</span>';
+
+  const stepsHtml = selected.events
+    .map((ev) => {
+      const diffHtml = ev.diff_preview
+        ? `<div class="diff-box">${parseUnifiedDiffLines(ev.diff_preview)
+            .map((line) => `<div class="diff-line diff-${line.kind}">${escapeXml(line.text)}</div>`)
+            .join('')}</div>`
+        : '';
+      const undoBtn = ev.checkpoint_id
+        ? `<button class="dash-mini-btn" type="button" data-undo-cp="${escapeXml(ev.checkpoint_id)}">撤回此步</button>`
+        : '';
+      return (
+        `<div class="dash-step-card">`
+        + `<div class="dash-step-head">`
+        + `<div><strong>${escapeXml(ev.tool)}</strong> <span class="dash-sub-meta">${escapeXml(STATUS_TEXT[ev.status] ?? ev.status)} · ${escapeXml(formatActivityTime(ev.ts_unix_ms))}</span></div>`
+        + undoBtn
+        + `</div>`
+        + `<div class="dash-sub-meta" title="${escapeXml(ev.summary)}">${escapeXml(ev.summary)}</div>`
+        + diffHtml
+        + `</div>`
+      );
+    })
+    .join('');
+
+  const rollbackAllBtn = selected.checkpoint_ids.length
+    ? `<button id="rollbackSessionBtn" class="dash-btn-danger" type="button">整段撤回 (${selected.checkpoint_ids.length} 个检查点)</button>`
+    : '<span class="dash-sub-meta">无可撤回检查点</span>';
+
+  detailEl.innerHTML =
+    `<div class="dash-section-head">`
+    + `<div><div class="dash-section-title" title="${escapeXml(selected.session_id)}">会话 ${escapeXml(selected.session_id)}</div><div class="dash-sub-meta" title="${escapeXml(selectedWs.fullPath)}">${escapeXml(selectedWs.name)} · ${selected.total_steps} 步 (${selected.failed_steps} 失败)</div></div>`
+    + rollbackAllBtn
+    + `</div>`
+    + `<div class="dash-runtimes-bar">${filesChips}</div>`
+    + stepsHtml;
+
+  byId('rollbackSessionBtn')?.addEventListener('click', () => {
+    void handleRollbackSession(selected.checkpoint_ids);
+  });
+  for (const btn of detailEl.querySelectorAll('[data-undo-cp]')) {
+    btn.addEventListener('click', () => {
+      if (btn instanceof HTMLElement && btn.dataset.undoCp) {
+        void handleUndoCheckpoint(btn.dataset.undoCp);
+      }
+    });
+  }
+}
+
+async function handleRollbackSession(checkpointIds: string[]): Promise<void> {
+  if (!checkpointIds.length || !isTauriRuntime()) return;
+  try {
+    const res = await ipc.rollbackSession(checkpointIds);
+    const errText = res.errors.length ? `（${res.errors.length} 个失败）` : '';
+    showToast(`整段撤回完成：已恢复 ${res.restored} 个检查点${errText}`);
+    await loadSessions();
+  } catch (err) {
+    showToast(`整段撤回失败：${formatIpcError(err)}`);
+  }
+}
+
+async function handleUndoCheckpoint(checkpointId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const restored = await ipc.undoCheckpoint(checkpointId);
+    showToast(`已撤回此步，恢复 ${restored.length} 个文件`);
+    await loadSessions();
+  } catch (err) {
+    showToast(`撤回失败：${formatIpcError(err)}`);
+  }
+}
+
+function hideTooltip(): void {
+  byId('dashTooltip')?.classList.add('hidden');
+}
+
+function positionTooltip(ev: MouseEvent): void {
+  const tt = byId('dashTooltip');
+  if (!tt) return;
+  tt.classList.remove('hidden');
+  const rect = tt.getBoundingClientRect();
+  const pad = 14;
+  let x = ev.clientX + pad;
+  let y = ev.clientY + pad;
+  if (x + rect.width > window.innerWidth - 8) x = ev.clientX - rect.width - pad;
+  if (y + rect.height > window.innerHeight - 8) y = ev.clientY - rect.height - pad;
+  tt.style.left = `${Math.max(8, x)}px`;
+  tt.style.top = `${Math.max(8, y)}px`;
+}
+
+function showHeatTooltip(date: string, day: { tokens: number; cost: number } | undefined, ev: MouseEvent): void {
+  const tt = byId('dashTooltip');
+  if (!tt) return;
+  const tokens = day?.tokens ?? 0;
+  const cost = day?.cost ?? 0;
+  tt.innerHTML =
+    `<div class="tt-head">${escapeXml(longDate(date))}</div>`
+    + `<div class="tt-row"><span class="tt-name">Tokens</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
+    + `<div class="tt-row"><span class="tt-name">费用</span><span class="tt-val">${escapeXml(formatCost(cost))}</span></div>`;
+  positionTooltip(ev);
+}
+
+function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: MouseEvent): void {
+  const tt = byId('dashTooltip');
+  if (!tt) return;
+  const segs = bar.segments.filter((s) => s.value > 0).sort((a, b) => b.value - a.value);
+  const rows = segs
+    .map((s) => {
+      const color = displayColor(state.stackBy === 'model' ? modelColor(s.key) : clientColor(s.key));
+      const label = state.stackBy === 'client' ? getVendorLabel(s.key, s.key) : s.key;
+      return (
+        `<div class="tt-row">`
+        + `<span class="tt-dot" data-color="${escapeXml(color)}"></span>`
+        + `<span class="tt-name">${escapeXml(label)}</span>`
+        + `<span class="tt-val">${escapeXml(formatMetricVal(s.value, state.trendMetric))}</span>`
+        + `</div>`
+      );
+    })
+    .join('');
+  tt.innerHTML = `<div class="tt-head">${escapeXml(longDate(bar.label))} · ${escapeXml(formatMetricVal(bar.total, state.trendMetric))}</div>${rows}`;
+  applyBarScales(tt);
+  positionTooltip(ev);
+}
+
+function showCandleTooltip(c: CandleChartModel['candles'][number], ev: MouseEvent): void {
+  const tt = byId('dashTooltip');
+  if (!tt) return;
+  const head = c.endKey && c.endKey !== c.key ? `${shortDate(c.key)} – ${shortDate(c.endKey)}` : shortDate(c.key);
+  const ohlc: Array<[string, number]> = [
+    ['开盘 O', c.open],
+    ['最高 H', c.high],
+    ['最低 L', c.low],
+    ['收盘 C', c.close],
+  ];
+  tt.innerHTML =
+    `<div class="tt-head">${escapeXml(head)}</div>`
+    + ohlc
+      .map(
+        ([k, v]) =>
+          `<div class="tt-row"><span class="tt-name">${k}</span><span class="tt-val">${escapeXml(formatMetricVal(v, state.trendMetric))}</span></div>`,
+      )
+      .join('');
+  positionTooltip(ev);
+}
+
+function renderAll(): void {
+  hideTooltip();
+  updateHeaderStatus();
+
+  for (const tabBtn of document.querySelectorAll('.dash-tab')) {
+    if (tabBtn instanceof HTMLElement) {
+      tabBtn.classList.toggle('active', tabBtn.dataset.tab === state.tab);
+    }
+  }
+
+  byId('overviewPane')?.classList.toggle('hidden', state.tab !== 'overview');
+  byId('trendsPane')?.classList.toggle('hidden', state.tab !== 'trends');
+  byId('clientsPane')?.classList.toggle('hidden', state.tab !== 'clients');
+  byId('sessionsPane')?.classList.toggle('hidden', state.tab !== 'sessions');
+
+  const emptyEl = byId('dashEmpty');
+  if (emptyEl) {
+    const showEmpty = !hasAnyUsageData() && state.tab !== 'sessions' && !state.refreshing && !state.snapshot.loading;
+    emptyEl.hidden = !showEmpty;
+  }
+
+  if (state.tab === 'overview') renderOverview();
+  else if (state.tab === 'trends') renderTrends();
+  else if (state.tab === 'clients') renderClients();
+  else renderSessions();
+}
+
+async function loadSessions(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    state.sessions = await ipc.getActivitySessions(50);
+    if (state.tab === 'sessions') renderSessions();
+  } catch (err) {
+    showToast(`读取桥接会话失败：${formatIpcError(err)}`);
+  }
+}
+
+async function triggerRefresh(force = true): Promise<void> {
+  if (!isTauriRuntime()) {
+    showToast('当前为静态预览模式，桌面运行时可触发全机扫描');
+    return;
+  }
+  if (state.refreshing) return;
+  state.refreshing = true;
+  updateHeaderStatus();
+  try {
+    const [usageRes, limitsRes] = await Promise.allSettled([
+      ipc.refreshMonitorUsage(force),
+      ipc.refreshLimits(null),
+    ]);
+    if (usageRes.status === 'fulfilled') {
+      state.snapshot = usageRes.value;
+    }
+    if (limitsRes.status === 'fulfilled') {
+      state.snapshot = { ...state.snapshot, limits: limitsRes.value };
+    }
+    if (usageRes.status === 'rejected' && limitsRes.status === 'rejected') {
+      showToast(`刷新失败：${formatIpcError(usageRes.reason)}`);
+    } else {
+      showToast('已更新本机 AI 用量与套餐额度');
+    }
+  } finally {
+    state.refreshing = false;
+    renderAll();
+  }
+}
+
+async function toggleCurrency(): Promise<void> {
+  const nextCurrency: CurrencyCode = state.snapshot.currency === 'CNY' ? 'USD' : 'CNY';
+  state.snapshot = { ...state.snapshot, currency: nextCurrency };
+  renderAll();
+  if (!isTauriRuntime()) return;
+  try {
+    await ipc.updateMonitorConfig({ currency: nextCurrency });
+  } catch (err) {
+    showToast(`切换币种失败：${formatIpcError(err)}`);
+  }
+}
+
+function resolveExportPeriod(): UsagePeriodKey {
+  if (state.tab === 'overview') return 'all';
+  if (state.tab === 'trends') {
+    if (state.range === '7') return 'last7d';
+    if (state.range === '30') return 'last30d';
+    return 'all';
+  }
+  return state.clientsPeriod;
+}
+
+async function handleExport(format: ExportFormat): Promise<void> {
+  state.exportMenuOpen = false;
+  const menu = byId('exportMenu');
+  if (menu) menu.hidden = true;
+  byId('exportMenuBtn')?.setAttribute('aria-expanded', 'false');
+
+  if (!isTauriRuntime()) {
+    showToast('导出账单需在桌面运行时调用系统保存对话框');
+    return;
+  }
+  try {
+    const period = resolveExportPeriod();
+    const res = await ipc.exportUsageReport(format, period);
+    if (res.saved_path) {
+      showToast(`已导出 ${getUsagePeriodLabel(period)} ${format.toUpperCase()}（${res.bytes} 字节）：${res.saved_path}`);
+    }
+  } catch (err) {
+    showToast(`导出失败：${formatIpcError(err)}`);
+  }
+}
+
+function bindEvents(): void {
+  for (const btn of document.querySelectorAll('.dash-tab')) {
+    btn.addEventListener('click', () => {
+      if (!(btn instanceof HTMLElement)) return;
+      const tab = btn.dataset.tab;
+      if (!isDashboardTab(tab) || state.tab === tab) return;
+      state.tab = tab;
+      renderAll();
+      if (tab === 'sessions') void loadSessions();
+    });
+  }
+
+  byId('currencyToggle')?.addEventListener('click', () => {
+    void toggleCurrency();
+  });
+
+  const exportBtn = byId('exportMenuBtn');
+  const exportMenu = byId('exportMenu');
+  exportBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    state.exportMenuOpen = !state.exportMenuOpen;
+    if (exportMenu) exportMenu.hidden = !state.exportMenuOpen;
+    exportBtn.setAttribute('aria-expanded', String(state.exportMenuOpen));
+  });
+
+  exportMenu?.addEventListener('click', (ev) => {
+    const target = ev.target instanceof Element ? ev.target.closest('[data-export-format]') : null;
+    if (!(target instanceof HTMLElement)) return;
+    const fmt = target.dataset.exportFormat;
+    if (isExportFormat(fmt)) void handleExport(fmt);
+  });
+
+  document.addEventListener('click', () => {
+    if (!state.exportMenuOpen) return;
+    state.exportMenuOpen = false;
+    if (exportMenu) exportMenu.hidden = true;
+    exportBtn?.setAttribute('aria-expanded', 'false');
+  });
+
+  byId('refreshBtn')?.addEventListener('click', () => {
+    void triggerRefresh(true);
+  });
+  byId('emptyScanBtn')?.addEventListener('click', () => {
+    void triggerRefresh(true);
+  });
+  byId('emptyLimitsBtn')?.addEventListener('click', async () => {
+    if (!isTauriRuntime()) return;
+    state.refreshing = true;
+    updateHeaderStatus();
+    try {
+      const limits = await ipc.refreshLimits(null);
+      state.snapshot = { ...state.snapshot, limits };
+      showToast('已刷新套餐额度');
+    } catch (err) {
+      showToast(`刷新额度失败：${formatIpcError(err)}`);
+    } finally {
+      state.refreshing = false;
+      renderAll();
+    }
+  });
+
+  byId('minBtn')?.addEventListener('click', async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().minimize();
+    } catch {
+      await ipc.closeDashboardWindow();
+    }
+  });
+  byId('closeBtn')?.addEventListener('click', () => {
+    if (isTauriRuntime()) void ipc.closeDashboardWindow();
+  });
+
+  // Overview heatmap metric toggle
+  document.querySelector('[data-control="heatmapMetric"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const val = btn.dataset.val === 'tokens' ? 'tokens' : 'cost';
+    if (state.heatmapMetric === val) return;
+    state.heatmapMetric = val;
+    for (const item of document.querySelectorAll('[data-control="heatmapMetric"] .seg-btn')) {
+      if (item instanceof HTMLElement) {
+        const active = item.dataset.val === val;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-pressed', String(active));
+      }
+    }
+    renderOverview();
+  });
+
+  // Trends controls
+  document.querySelector('[data-control="mode"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const mode: TrendMode = btn.dataset.mode === 'kline' ? 'kline' : 'bars';
+    if (state.trendMode === mode) return;
+    state.trendMode = mode;
+    for (const item of document.querySelectorAll('[data-control="mode"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.mode === mode);
+    }
+    renderTrends();
+  });
+
+  document.querySelector('[data-control="metric"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const metric: ChartMetric = btn.dataset.metric === 'cost' ? 'cost' : 'tokens';
+    if (state.trendMetric === metric) return;
+    state.trendMetric = metric;
+    for (const item of document.querySelectorAll('[data-control="metric"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.metric === metric);
+    }
+    renderTrends();
+  });
+
+  document.querySelector('[data-control="stack"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const stackBy: StackByMode = btn.dataset.stack === 'model' ? 'model' : 'client';
+    if (state.stackBy === stackBy) return;
+    state.stackBy = stackBy;
+    for (const item of document.querySelectorAll('[data-control="stack"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.stack === stackBy);
+    }
+    renderTrends();
+  });
+
+  byId('rangeSelect')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.range-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const range = btn.dataset.range;
+    if (!isTrendRange(range) || state.range === range) return;
+    state.range = range;
+    renderTrends();
+  });
+
+  // Clients & Models controls
+  byId('clientsSearchInput')?.addEventListener('input', (ev) => {
+    if (ev.target instanceof HTMLInputElement) {
+      state.clientsQuery = ev.target.value;
+      renderClients();
+    }
+  });
+
+  document.querySelector('[data-control="clientsPeriod"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const period = btn.dataset.period;
+    if (!isUsagePeriod(period) || state.clientsPeriod === period) return;
+    state.clientsPeriod = period;
+    for (const item of document.querySelectorAll('[data-control="clientsPeriod"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.period === period);
+    }
+    renderClients();
+  });
+
+  document.querySelector('[data-control="clientsSort"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const sort = btn.dataset.sort;
+    if (!isClientSort(sort) || state.clientsSort === sort) return;
+    state.clientsSort = sort;
+    for (const item of document.querySelectorAll('[data-control="clientsSort"] .seg-btn')) {
+      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.sort === sort);
+    }
+    renderClients();
+  });
+
+  // Sessions controls
+  byId('refreshSessionsBtn')?.addEventListener('click', () => {
+    void loadSessions();
+  });
+  byId('sessionsList')?.addEventListener('click', (ev) => {
+    const item = ev.target instanceof Element ? ev.target.closest('[data-session-id]') : null;
+    if (!(item instanceof HTMLElement)) return;
+    state.selectedSessionId = item.dataset.sessionId ?? null;
+    renderSessions();
+  });
+
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      if (state.tab === 'overview') renderOverview();
+      else if (state.tab === 'trends') renderTrends();
+    }, 120);
+  });
+}
+
+async function boot(): Promise<void> {
+  bindEvents();
+  applyAppearanceToDocument(null, 'dark', document);
+
+  if (!isTauriRuntime()) {
+    renderAll();
+    return;
+  }
+
+  try {
+    const [appState, snapshot, sessions] = await Promise.all([
+      ipc.getAppState(),
+      ipc.getMonitorSnapshot(),
+      ipc.getActivitySessions(50),
+    ]);
+    applyAppearanceToDocument(appState.config.appearance, appState.theme, document);
+    syncWorkspaceMap(appState);
+    state.snapshot = snapshot;
+    state.sessions = sessions;
+  } catch (err) {
+    showToast(`初始化大盘失败：${formatIpcError(err)}`);
+  }
+
+  renderAll();
+
+  await Promise.all([
+    listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
+      state.snapshot = snapshot;
+      renderAll();
+    }),
+    listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
+      applyAppearanceToDocument(payload.appearance, payload.theme, document);
+    }),
+    listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
+      if (isDashboardTab(payload.tab)) {
+        state.tab = payload.tab;
+        renderAll();
+        if (payload.tab === 'sessions') void loadSessions();
+      }
+    }),
+    listenEvent(TAURI_EVENTS.ACTIVITY_EVENT, () => {
+      if (state.tab === 'sessions') void loadSessions();
+    }),
+    listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
+      void ipc.getAppState().then((appState) => {
+        syncWorkspaceMap(appState);
+        if (state.tab === 'sessions') renderSessions();
+      }).catch(() => {});
+    }),
+  ]);
+}
+
+void boot();

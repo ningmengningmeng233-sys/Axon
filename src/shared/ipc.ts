@@ -6,6 +6,14 @@ export type ProxyMode = 'auto' | 'direct' | 'system' | { custom: string };
 export type RiskLevel = 'Green' | 'Yellow' | 'Red';
 export type ThemeMode = 'dark' | 'obsidian' | 'light';
 
+export type WindowBehavior = 'topmost' | 'normal' | 'desktop';
+export type WindowsBackdrop = 'acrylic' | 'blur';
+export type CurrencyCode = 'CNY' | 'USD';
+export type UsagePeriodKey = 'today' | 'week' | 'last7d' | 'month' | 'last30d' | 'all';
+export type HomeModuleId = 'overview' | 'limits' | 'clients' | 'heatmap' | 'sessions';
+export type DashboardTab = 'overview' | 'trends' | 'clients' | 'sessions';
+export type ExportFormat = 'csv' | 'json' | 'html';
+
 export interface StealthConfig {
   edge_peek: boolean;
   hide_fullscreen: boolean;
@@ -24,6 +32,63 @@ export interface WorkspaceSafetyPolicy {
   auto_approve_readonly_cmds: boolean;
   auto_approve_normal_writes: boolean;
 }
+
+export interface AppearanceConfig {
+  theme_preset: string;
+  glass_opacity: number;
+  glass_blur: number;
+  ui_zoom: number;
+  windows_backdrop: WindowsBackdrop;
+  accent_color: string | null;
+  background_image: string | null;
+  background_opacity: number;
+}
+
+export interface HomeModulePref {
+  id: HomeModuleId;
+  visible: boolean;
+}
+
+export interface MonitorConfig {
+  currency: CurrencyCode;
+  default_period: UsagePeriodKey;
+  refresh_interval_sec: number;
+  enabled_clients: string[];
+  enabled_limit_providers: string[];
+  home_modules: HomeModulePref[];
+  dismissed_tm_import: boolean;
+  imported_tm_at_unix: number | null;
+}
+
+export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
+  theme_preset: 'smoked-glass',
+  glass_opacity: 68,
+  glass_blur: 32,
+  ui_zoom: 100,
+  windows_backdrop: 'acrylic',
+  accent_color: null,
+  background_image: null,
+  background_opacity: 28,
+};
+
+export const DEFAULT_HOME_MODULE_PREFS: HomeModulePref[] = [
+  { id: 'overview', visible: true },
+  { id: 'limits', visible: true },
+  { id: 'clients', visible: true },
+  { id: 'heatmap', visible: true },
+  { id: 'sessions', visible: true },
+];
+
+export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
+  currency: 'CNY',
+  default_period: 'today',
+  refresh_interval_sec: 60,
+  enabled_clients: [],
+  enabled_limit_providers: [],
+  home_modules: DEFAULT_HOME_MODULE_PREFS.map((item) => ({ ...item })),
+  dismissed_tm_import: false,
+  imported_tm_at_unix: null,
+};
 
 export interface AppConfig {
   active_workspace: string | null;
@@ -48,6 +113,15 @@ export interface AppConfig {
   auto_connect: boolean;
   show_ball: boolean;
   ball_position: [number, number] | null;
+  window_behavior: WindowBehavior;
+  toggle_panel_shortcut: string;
+  edge_dock_enabled: boolean;
+  edge_dock_side: 'left' | 'right';
+  auto_reconnect_tunnel: boolean;
+  last_active_tunnel_kind: TunnelKind | null;
+  panel_bounds: [number, number, number, number] | null;
+  appearance: AppearanceConfig;
+  monitor: MonitorConfig;
 }
 
 export type TunnelState =
@@ -145,6 +219,151 @@ export interface TokenStatsSnapshot {
   heatmap?: TokenHeatmapDay[];
   rate_tok_per_min: number;
   updated_at_ms: number;
+}
+
+export interface ModelUsageItem {
+  model: string;
+  provider: string;
+  client_id: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  message_count: number;
+  ms_per_1k_tokens: number | null;
+}
+
+export interface ClientUsageItem {
+  id: string;
+  label: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  message_count: number;
+  ms_per_1k_tokens: number | null;
+  source: 'tokscale' | 'local_runtime' | 'lingoball' | 'imported';
+  models: ModelUsageItem[];
+}
+
+export interface DailyUsageBucket {
+  date: string;
+  weekday: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+  message_count: number;
+  by_client: Record<string, number>;
+  by_client_cost: Record<string, number>;
+}
+
+export interface PeriodMonitorStats {
+  period: UsagePeriodKey;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  reasoning_tokens: number;
+  cost_usd: number;
+  message_count: number;
+  cache_hit_ratio: number;
+  clients: ClientUsageItem[];
+  models: ModelUsageItem[];
+}
+
+export interface LimitWindowItem {
+  label: string;
+  used_percent: number;
+  remaining_percent: number;
+  reset_at_unix: number | null;
+  reset_text: string;
+  balance_text: string | null;
+  burn_rate_per_hour: number | null;
+}
+
+export interface LimitProviderStatus {
+  id: string;
+  label: string;
+  status: 'ok' | 'cached' | 'unconfigured' | 'error';
+  plan_label: string | null;
+  windows: LimitWindowItem[];
+  error_message: string | null;
+  updated_at_ms: number;
+  has_credential: boolean;
+  credential_source: 'local_auto' | 'imported' | 'manual' | 'none';
+}
+
+export interface MonitorSummaryKpis {
+  active_days: number;
+  current_streak: number;
+  longest_streak: number;
+  peak_day_date: string | null;
+  peak_day_tokens: number;
+  top_client_id: string | null;
+  top_client_label: string | null;
+  top_model: string | null;
+  lingoball_saved_tokens: number;
+  lingoball_calls: number;
+}
+
+export interface LocalRuntimeInfo {
+  id: string;
+  label: string;
+  running: boolean;
+  loaded_models: string[];
+}
+
+export interface MonitorSnapshot {
+  loading: boolean;
+  tokscale_available: boolean;
+  tokscale_version: string | null;
+  currency: CurrencyCode;
+  usd_to_cny: number;
+  rate_source: 'live' | 'cached' | 'fallback';
+  periods: Record<UsagePeriodKey, PeriodMonitorStats>;
+  daily_history: DailyUsageBucket[];
+  limits: LimitProviderStatus[];
+  kpis: MonitorSummaryKpis;
+  local_runtimes: LocalRuntimeInfo[];
+  last_scan_ms: number;
+  last_error: string | null;
+}
+
+export interface TokenMonitorImportInfo {
+  detected: boolean;
+  source_dir: string | null;
+  history_days: number;
+  credentials_count: number;
+  has_settings: boolean;
+  already_imported: boolean;
+  dismissed: boolean;
+}
+
+export interface TokenMonitorImportResult {
+  imported_days: number;
+  imported_credentials: number;
+  imported_settings: boolean;
+  message: string;
+}
+
+export interface ActivitySessionGroup {
+  session_id: string;
+  workspace_id: string;
+  started_at_ms: number;
+  ended_at_ms: number;
+  total_steps: number;
+  mutating_steps: number;
+  failed_steps: number;
+  checkpoint_ids: string[];
+  files_touched: string[];
+  events: ActivityEvent[];
 }
 
 export interface WorkspaceRulesPayload {
@@ -250,6 +469,15 @@ export interface SaveSettingsPayload {
   custom_token?: string | null;
 }
 
+export interface AppearanceUpdatedPayload {
+  theme: ThemeMode;
+  appearance: AppearanceConfig;
+}
+
+export interface DashboardTabPayload {
+  tab: DashboardTab;
+}
+
 export const TAURI_EVENTS = {
   BALL_STATE: 'ball://state',
   ACTIVITY_EVENT: 'activity://event',
@@ -261,13 +489,20 @@ export const TAURI_EVENTS = {
   BALL_CUSTOM_SKIN: 'ball://custom-skin',
   BALL_DRAG_ENDED: 'ball://drag-ended',
   WORKSPACE_CHANGED: 'workspace://changed',
+  MONITOR_UPDATED: 'lingoball://monitor-updated',
+  APPEARANCE_UPDATED: 'lingoball://appearance-updated',
+  DASHBOARD_TAB: 'lingoball://dashboard-tab',
 } as const;
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
 
 export function formatIpcError(e: unknown): string {
   if (typeof e === 'string') return e;
   if (e instanceof Error) return e.message;
   if (e && typeof e === 'object') {
-    const vals = Object.values(e as Record<string, unknown>).filter(
+    const vals = Object.values(e).filter(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
     if (vals.length > 0) return vals.join('：');
@@ -276,19 +511,73 @@ export function formatIpcError(e: unknown): string {
 }
 
 async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (typeof window === 'undefined') throw new Error(`IPC ${cmd} outside browser`);
+  if (!isTauriRuntime()) {
+    throw new Error(`IPC ${cmd} 仅在桌面运行时可用`);
+  }
   return invoke<T>(cmd, args);
 }
 
 export function warmIpc(): void {}
 
 export async function listenEvent<T>(eventName: string, handler: (payload: T) => void): Promise<() => void> {
-  if (typeof window === 'undefined') return () => {};
+  if (!isTauriRuntime()) return () => {};
   return listen<T>(eventName, (ev) => handler(ev.payload));
 }
 
 const z = <T>(cmd: string) => () => invokeCmd<T>(cmd);
 const c = invokeCmd;
+
+export function createEmptyPeriodStats(period: UsagePeriodKey): PeriodMonitorStats {
+  return {
+    period,
+    total_tokens: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    reasoning_tokens: 0,
+    cost_usd: 0,
+    message_count: 0,
+    cache_hit_ratio: 0,
+    clients: [],
+    models: [],
+  };
+}
+
+export function createEmptyMonitorSnapshot(currency: CurrencyCode = 'CNY'): MonitorSnapshot {
+  return {
+    loading: false,
+    tokscale_available: false,
+    tokscale_version: null,
+    currency,
+    usd_to_cny: 7.2,
+    rate_source: 'fallback',
+    periods: {
+      today: createEmptyPeriodStats('today'),
+      week: createEmptyPeriodStats('week'),
+      last7d: createEmptyPeriodStats('last7d'),
+      month: createEmptyPeriodStats('month'),
+      last30d: createEmptyPeriodStats('last30d'),
+      all: createEmptyPeriodStats('all'),
+    },
+    daily_history: [],
+    limits: [],
+    kpis: {
+      active_days: 0,
+      current_streak: 0,
+      longest_streak: 0,
+      peak_day_date: null,
+      peak_day_tokens: 0,
+      top_client_id: null,
+      top_client_label: null,
+      top_model: null,
+      lingoball_saved_tokens: 0,
+      lingoball_calls: 0,
+    },
+    local_runtimes: [],
+    last_scan_ms: 0,
+    last_error: null,
+  };
+}
 
 export const ipc = {
   getAppState: z<AppStateSnapshot>('get_app_state'),
@@ -333,6 +622,30 @@ export const ipc = {
   saveWorkspaceRules: (ignoreText: string, rulesText: string) =>
     c<WorkspaceRulesPayload>('save_workspace_rules', { ignore_text: ignoreText, rules_text: rulesText }),
   hideMainWindow: () => c<void>('plugin:window|hide', { label: 'main' }),
+  minimizeMainWindow: () => c<void>('plugin:window|minimize', { label: 'main' }),
   hideApproveWindow: () => c<void>('plugin:window|hide', { label: 'approve' }),
   quitApp: z<void>('quit_app'),
+
+  // 二合一新增命令
+  getMonitorSnapshot: z<MonitorSnapshot>('get_monitor_snapshot'),
+  refreshMonitorUsage: (force = false) => c<MonitorSnapshot>('refresh_monitor_usage', { force }),
+  refreshLimits: (providerId?: string | null) => c<LimitProviderStatus[]>('refresh_limits', { providerId: providerId ?? null }),
+  setLimitCredential: (providerId: string, secret: string, baseUrl?: string | null) =>
+    c<LimitProviderStatus[]>('set_limit_credential', { providerId, secret, baseUrl: baseUrl ?? null }),
+  detectTokenMonitorImport: z<TokenMonitorImportInfo>('detect_token_monitor_import'),
+  importTokenMonitorData: (includeSettings = true, includeCredentials = true) =>
+    c<TokenMonitorImportResult>('import_token_monitor_data', { includeSettings, includeCredentials }),
+  dismissTokenMonitorImport: z<void>('dismiss_token_monitor_import'),
+  setWindowBehavior: (behavior: WindowBehavior) => c<AppStateSnapshot>('set_window_behavior', { behavior }),
+  updateAppearance: (appearance: Partial<AppearanceConfig>) => c<AppStateSnapshot>('update_appearance', { appearance }),
+  updateMonitorConfig: (patch: Partial<MonitorConfig>) => c<AppStateSnapshot>('update_monitor_config', { patch }),
+  setToggleShortcut: (shortcut: string) => c<AppStateSnapshot>('set_toggle_shortcut', { shortcut }),
+  setEdgeDock: (enabled: boolean, side?: 'left' | 'right') => c<AppStateSnapshot>('set_edge_dock', { enabled, side: side ?? null }),
+  setAutoReconnectTunnel: (enabled: boolean) => c<AppStateSnapshot>('set_auto_reconnect_tunnel', { enabled }),
+  openDashboardWindow: (initialTab?: DashboardTab) => c<void>('open_dashboard_window', { initialTab: initialTab ?? null }),
+  closeDashboardWindow: z<void>('close_dashboard_window'),
+  getActivitySessions: (limit = 50) => c<ActivitySessionGroup[]>('get_activity_sessions', { limit }),
+  rollbackSession: (checkpointIds: string[]) => c<{ restored: number; errors: string[] }>('rollback_session', { checkpointIds }),
+  exportUsageReport: (format: ExportFormat, period: UsagePeriodKey) =>
+    c<{ saved_path: string | null; bytes: number }>('export_usage_report', { format, period }),
 };

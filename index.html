@@ -1,218 +1,577 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>灵桥小球 v2</title>
-<link rel="stylesheet" href="/src/panel/panel.css" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>灵桥小球 v2 · AI 全机监控与工作区桥接</title>
+  <link rel="stylesheet" href="/src/panel/panel.css" />
 </head>
 <body>
-<main id="app-shell" class="shell">
-<header class="titlebar" data-tauri-drag-region>
-<div class="brand"><span class="brand-glyph" aria-hidden="true">Σ</span><span class="brand-mark">灵桥</span><span id="live-dot" class="live-dot"></span><span id="title-rate" class="title-rate" hidden></span></div>
-<div class="title-controls">
-<nav class="tabs" style="--period-index:0" aria-label="统计周期">
-<span class="tab-indicator" aria-hidden="true"></span>
-<button class="tab active" data-period="session">本次</button>
-<button class="tab" data-period="today">今日</button>
-<button class="tab" data-period="total">累计</button>
-</nav>
-<button id="btn-close-panel" class="icon-btn close-btn" title="隐藏面板" aria-label="隐藏面板">×</button>
-</div>
-</header>
-<div id="err-banner" class="err-banner" hidden></div>
-<div class="view-stage">
-<section class="view-panel active" data-view-panel="overview">
-<div id="hero-open-tokens" class="hero-block" role="button" tabindex="0" title="点击查看完整 Token 用量明细">
-<div class="label-row"><span class="micro-label">MCP CONTEXT TOKENS</span><span id="etag-saved-badge" class="etag-inline">ETag 已省 0</span></div>
-<div class="hero-number-row"><div id="hero-tokens" class="total-number">0</div><span id="hero-rate" class="rate-chip">0 tok/m</span></div>
-<div class="label-row"><div id="hero-breakdown" class="hero-sub">读取 0 · 命令 0 · 入参 0</div><span class="hero-cue">明细 ›</span></div>
-</div>
-<div class="ctrl-strip">
-<div class="ctrl-row">
-<div class="status-split">
-<button id="status-latency-pill" class="ctrl-status" aria-expanded="false" title="点击一键切换通道">未启动</button>
-<div id="ch-quick-menu" class="glass-menu ch-menu" hidden></div>
-</div>
-<div class="ctrl-actions">
-<div class="copy-split">
-<button id="btn-copy-mcp" class="ctrl-btn ctrl-accent" title="复制 MCP 地址">复制</button>
-<button id="btn-copy-menu" class="ctrl-btn ctrl-caret" aria-expanded="false" title="更多格式">▾</button>
-<div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
-<button class="copy-preset-btn" data-copy-mode="json"><span>Cursor / 通用 JSON</span><small>URL</small></button>
-<button class="copy-preset-btn" data-copy-mode="cherry"><span>Cherry / VS Code</span><small>HTTP</small></button>
-<button class="copy-preset-btn" data-copy-mode="header"><span>Bearer 鉴权头 JSON</span><small>Header</small></button>
-<button class="copy-preset-btn" data-copy-mode="endpoint"><span>仅接口地址 (/mcp)</span><small>网页AI</small></button>
-<button class="copy-preset-btn" data-copy-mode="token"><span>仅访问令牌 (Token)</span></button>
-<button id="btn-quick-oauth" class="copy-oauth-btn" type="button"><span>OAuth 5m 配对码</span><small>PIN</small></button>
-</div>
-</div>
-<button id="btn-tunnel-toggle" class="ctrl-btn">启动</button>
-<button id="btn-kill-switch" class="ctrl-btn ctrl-danger" title="熔断 Ctrl+Shift+Alt+X">熔断</button>
-</div>
-</div>
-<div class="ws-row">
-<div class="ws-main">
-<button id="ws-select-trigger" class="ws-name-btn" type="button" title="点击切换最近工作区"><span id="ws-name" class="ws-name">未选择工作区</span><span class="ws-caret">▾</span></button>
-<div id="ws-path" class="ws-path">—</div>
-</div>
-<div class="ws-actions">
-<button id="btn-pick-ws" class="micro-btn">目录</button>
-<button id="btn-open-ws" class="micro-btn" title="打开目录">打开</button>
-<button id="btn-ws-trust" class="micro-btn tr-pill" aria-pressed="false" title="本目录免审开关">护航</button>
-<button id="btn-ws-readonly" class="micro-btn ro-pill" aria-pressed="false">读写</button>
-</div>
-<div id="ws-select-menu" class="glass-menu ws-menu" hidden></div>
-</div>
-</div>
-<div class="module-block">
-<div class="module-head"><button id="btn-goto-tokens" class="module-jump-btn" type="button"><span class="micro-label">TOP TOOLS</span><span id="tools-meta" class="module-meta">0 calls ›</span></button></div>
-<div id="top-tools-list" class="home-tools-list"></div>
-</div>
-<div class="module-block module-activity">
-<div class="module-head"><span class="micro-label">ACTIVITY</span><span id="heatmap-meta" class="module-meta">近 22 周</span></div>
-<div id="heatmap-wrap" class="heatmap-wrap"></div>
-</div>
-<div class="module-block module-trend">
-<div class="module-head"><span class="micro-label">TREND</span><span id="trend-peak" class="module-meta">Peak 0</span></div>
-<div class="home-area-chart">
-<svg id="trend-chart-svg" class="area-line" viewBox="0 0 324 60" preserveAspectRatio="none" aria-hidden="true">
-<defs><linearGradient id="area-line-grad" x1="0" y1="0" x2="0" y2="1"><stop class="area-line-grad-top" offset="0"></stop><stop class="area-line-grad-bottom" offset="1"></stop></linearGradient></defs>
-<path id="trend-area-path" class="area-line-fill" d=""></path>
-<path id="trend-line-path" class="area-line-stroke" d=""></path>
-</svg>
-</div>
-<div id="trend-labels" class="home-trend-dates"><span>—</span><span>—</span><span>—</span></div>
-</div>
-<div class="module-block module-recent">
-<div class="module-head"><span class="micro-label">RECENT ACTIVITY</span><button id="btn-goto-activity" class="mini-link" type="button">全部 ›</button></div>
-<ul id="recent-mini-list" class="recent-mini-list"></ul>
-</div>
-</section>
-<section class="view-panel" data-view-panel="tokens" hidden>
-<div class="back-row"><button class="back-home-btn" data-back-home type="button">← 返回概览</button><span id="tokens-period-tag" class="module-meta">本次会话</span></div>
-<div class="tokens-hero">
-<div class="label-row"><span class="micro-label">TOKEN BREAKDOWN</span><span id="tokens-save-rate" class="etag-inline">省流 0%</span></div>
-<div class="hero-number-row"><div id="tokens-hero-total" class="total-number total-number-sm">0</div><span id="tokens-hero-calls" class="module-meta">0 calls</span></div>
-<div id="tokens-split-bar" class="split-bar" aria-hidden="true"></div>
-<div id="tokens-split-legend" class="split-legend"></div>
-</div>
-<div id="tokens-breakdown-list" class="breakdown-list"></div>
-</section>
-<section class="view-panel" data-view-panel="activity" hidden>
-<div class="back-row"><button class="back-home-btn" data-back-home type="button">← 返回概览</button><div class="row-actions"><button id="btn-undo-5m" class="micro-btn">撤回 5m</button><button id="btn-undo-15m" class="micro-btn">15m</button></div></div>
-<div id="undo-hint" class="muted small">改错文件可随时一键撤回</div>
-<ul id="activity-list" class="activity-list"></ul>
-<details id="log-details" class="section-flat">
-<summary class="details-summary">运行日志（已脱敏）</summary>
-<div class="log-actions"><button id="btn-refresh-logs" class="micro-btn">刷新日志</button></div>
-<pre id="raw-log-box" class="code-box log-box">暂无日志</pre>
-</details>
-</section>
-<section class="view-panel" data-view-panel="channel" hidden>
-<div class="back-row"><button class="back-home-btn" data-back-home type="button">← 返回概览</button><span id="channel-latency-label" class="module-meta">—</span></div>
-<div class="section-flat">
-<div class="card-head"><span class="micro-label">ACTIVE CHANNEL</span></div>
-<div id="ch-pills" class="ch-pills"></div>
-<div id="channel-guide" class="muted small"></div>
-<div id="channel-mode-label" class="channel-title">未启动</div>
-<div id="channel-endpoint-preview" class="code-box mono-line">—</div>
-<div class="row-actions"><button id="btn-open-tunnel-settings" class="ctrl-btn">编辑隧道凭证</button></div>
-</div>
-<div class="section-flat">
-<div class="card-head"><span class="micro-label">NETWORK DIAGNOSTICS</span></div>
-<div class="row-actions wrap"><button id="btn-run-diag" class="ctrl-btn ctrl-accent">网络自诊（Clash / 代理）</button><button id="btn-copy-clash" class="ctrl-btn" hidden>复制 Clash DIRECT</button></div>
-<pre id="diag-output" class="code-box" hidden></pre>
-</div>
-</section>
-<section class="view-panel" data-view-panel="rules" hidden>
-<div class="back-row"><button class="back-home-btn" data-back-home type="button">← 返回概览</button><span id="rules-active-source" class="etag-inline">未配置</span></div>
-<div class="section-flat">
-<div class="muted small">常见禁读目录（写入 .lingo/ignore）</div>
-<div id="ignore-presets-grid" class="ignore-presets-grid"></div>
-<label class="field-label" for="rules-ignore-input">.lingo/ignore</label>
-<textarea id="rules-ignore-input" rows="4" spellcheck="false" placeholder="每行一条，如 *.key"></textarea>
-<label class="field-label" for="rules-md-input">.lingo/rules.md</label>
-<textarea id="rules-md-input" rows="5" spellcheck="false" placeholder="项目红线规矩..."></textarea>
-<button id="btn-save-rules" class="btn-pri">保存项目规矩</button>
-</div>
-</section>
-</div>
-<aside id="settings-drawer" class="settings-drawer" hidden>
-<div class="drawer-head"><span class="drawer-title">设置</span><button id="btn-close-drawer" class="icon-btn drawer-close" title="关闭设置">×</button></div>
-<div class="drawer-body">
-<div class="drawer-sec">
-<div class="card-head"><span class="micro-label">GLASS THEME &amp; ORB SKIN</span><button id="btn-clear-custom-skin" class="micro-btn" hidden>恢复内置</button></div>
-<div class="theme-seg">
-<button id="theme-toggle-dark" class="theme-btn active" data-theme-choice="dark">烟熏灰</button>
-<button id="theme-toggle-obsidian" class="theme-btn" data-theme-choice="obsidian">曜石黑</button>
-<button id="theme-toggle-light" class="theme-btn" data-theme-choice="light">冰雾浅</button>
-</div>
-<div id="skin-grid" class="skin-grid"></div>
-<div class="muted small">拖文件夹切目录 · 拖图换肤 · 拖文件复制路径</div>
-</div>
-<div class="drawer-sec" id="tunnel-config-sec">
-<span class="micro-label">TUNNEL CREDENTIALS</span>
-<label class="opt"><input type="radio" name="tunnel" value="ngrok" /><span><strong>ngrok 固定链接</strong><small>内置 Rust 直连</small></span></label>
-<div id="box-ngrok" class="sub-box">
-<input id="input-ngrok-token" type="password" placeholder="粘贴 ngrok Authtoken" />
-<input id="input-ngrok-domain" type="text" placeholder="固定域名（可选）" />
-<div class="row-actions"><select id="sel-proxy-mode"><option value="auto">自动探测</option><option value="direct">强制直连</option><option value="system">跟随系统代理</option></select><button id="btn-save-ngrok" class="btn-pri nowrap">保存</button></div>
-</div>
-<label class="opt"><input type="radio" name="tunnel" value="cloudflare" /><span><strong>Cloudflare 隧道</strong><small>免注册或固定域名</small></span></label>
-<div id="box-cloudflare" class="sub-box" hidden>
-<label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用 Named Tunnel</span></label>
-<div id="cf-token-row" class="row-actions" hidden><input id="input-cf-token" type="password" placeholder="Cloudflare Tunnel Token" /><button id="btn-save-cf" class="btn-pri nowrap">保存</button></div>
-</div>
-<label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale Funnel</strong><small>本机零配置固定 HTTPS</small></span></label>
-<label class="opt"><input type="radio" name="tunnel" value="custom" /><span><strong>自建中转（frpc / bore）</strong></span></label>
-<div id="box-custom" class="sub-box" hidden>
-<input id="input-custom-url" type="text" placeholder="公网地址 https://..." />
-<input id="input-custom-cfg" type="text" placeholder="frpc.toml（可选）" />
-<button id="btn-save-custom" class="btn-pri">保存自建</button>
-</div>
-<label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机 (127.0.0.1)</strong></span></label>
-</div>
-<div id="legacy-banner" class="drawer-sec">
-<div class="row-between">
-<div><div class="small bold">1.0 旧版导入</div><div id="legacy-preview" class="muted small">只读导入，不改旧版</div></div>
-<button id="btn-import-legacy" class="micro-btn nowrap">导入</button>
-</div>
-</div>
-<div class="drawer-sec" id="perm-switches"><span class="micro-label">AI PERMISSIONS (PER WORKSPACE)</span></div>
-<div class="drawer-sec" id="gen-switches"><span class="micro-label">GENERAL &amp; STEALTH</span></div>
-<details class="drawer-sec">
-<summary class="details-summary">高级：OAuth 2.1 临时配对</summary>
-<div class="row-actions" style="margin-top:6px"><button id="btn-start-oauth" class="micro-btn">开启 5m 配对窗</button><span id="oauth-pin-badge" class="pin-badge" hidden></span></div>
-<ul id="oauth-client-list" class="mini-list"></ul>
-</details>
-<div class="drawer-foot">
-<span id="ver-label">灵桥小球 v2.0.0</span>
-<span class="foot-links"><a id="link-open-log" href="#">日志</a> · <a id="link-reset-token" href="#">重置令牌</a> · <a id="link-quit" href="#">退出</a></span>
-</div>
-</div>
-</aside>
-<footer class="footer">
-<div id="view-switcher" class="view-switcher">
-<button id="btn-view-switcher" class="view-switcher-btn" aria-expanded="false">
-<span id="view-switcher-icon" class="vs-svg" aria-hidden="true"></span>
-<span id="view-switcher-label" class="vs-label">概览</span>
-<span class="vs-div" aria-hidden="true"></span>
-<span class="vs-chev" aria-hidden="true"></span>
-</button>
-<div id="view-switcher-menu" class="glass-menu view-switcher-menu" hidden>
-<button class="view-menu-item active" data-view="overview"><span class="vs-svg" data-icon="overview"></span><span>概览</span></button>
-<button class="view-menu-item" data-view="tokens"><span class="vs-svg" data-icon="tokens"></span><span>用量明细</span></button>
-<button class="view-menu-item" data-view="activity"><span class="vs-svg" data-icon="activity"></span><span>活动与撤回</span><span id="activity-badge" class="tab-badge" hidden>0</span></button>
-<button class="view-menu-item" data-view="channel"><span class="vs-svg" data-icon="channel"></span><span>通道与自诊</span></button>
-<button class="view-menu-item" data-view="rules"><span class="vs-svg" data-icon="rules"></span><span>项目规矩</span></button>
-</div>
-</div>
-<button id="btn-settings-drawer" class="icon-btn gear-btn" title="设置" aria-label="设置"><span class="vs-svg" data-icon="settings"></span></button>
-</footer>
-<div id="heatmap-tip" class="heatmap-tip" hidden></div>
-<div id="toast-bar" class="toast" hidden></div>
-</main>
-<script type="module" src="/src/panel/main.ts"></script>
+  <main id="app-shell" class="shell">
+    <!-- 1. 标题栏：灵桥标识 + 三态窗口按钮 ⇧ + 宽屏大盘入口 + 设置 + 最小化/关闭 -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <span class="brand-glyph" aria-hidden="true">Σ</span>
+        <span class="brand-mark">灵桥</span>
+        <span id="live-dot" class="live-dot" title="通道状态"></span>
+        <span id="title-rate" class="title-rate" hidden></span>
+        <span id="mini-status-chip" class="mini-status-chip" hidden>未启动</span>
+      </div>
+      <div class="title-controls">
+        <button id="btn-window-behavior" class="icon-btn" type="button" title="切换窗口形态（悬浮置顶 / 普通 / 贴桌面）" aria-label="切换窗口形态">▫</button>
+        <button id="btn-open-dashboard" class="icon-btn" type="button" title="打开宽屏统计大盘" aria-label="打开宽屏统计大盘">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        </button>
+        <button id="btn-settings-drawer" class="icon-btn" type="button" title="打开设置" aria-label="打开设置">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <button id="btn-min-panel" class="icon-btn" type="button" title="最小化" aria-label="最小化">−</button>
+        <button id="btn-close-panel" class="icon-btn close-btn" type="button" title="隐藏面板" aria-label="隐藏面板">×</button>
+      </div>
+    </header>
+
+    <!-- 2. 常驻精简「桥接条」 -->
+    <section id="bridge-bar" class="bridge-bar" aria-label="远程桥接控制条">
+      <div class="bridge-top-row">
+        <div class="status-split">
+          <button id="status-latency-pill" class="ctrl-status" type="button" aria-expanded="false" title="点击切换传输通道">未启动 ▾</button>
+          <div id="ch-quick-menu" class="glass-menu ch-menu" hidden></div>
+        </div>
+        <button id="pending-approvals-badge" class="pending-badge" type="button" hidden title="点击立即处理待审批请求">待批 0</button>
+        <div class="ctrl-actions">
+          <button id="btn-tunnel-toggle" class="ctrl-btn ctrl-accent" type="button">启动</button>
+          <div class="copy-split">
+            <button id="btn-copy-mcp" class="ctrl-btn" type="button" title="一键复制 MCP 地址">复制</button>
+            <button id="btn-copy-menu" class="ctrl-btn ctrl-caret" type="button" aria-expanded="false" title="更多连接格式">▾</button>
+            <div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
+              <button class="copy-preset-btn" type="button" data-copy-mode="json"><span>Cursor / 通用 JSON</span><small>URL</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="cherry"><span>Cherry / VS Code</span><small>HTTP</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="header"><span>Bearer 鉴权头 JSON</span><small>Header</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="endpoint"><span>仅接口地址 (/mcp)</span><small>网页AI</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="token"><span>仅访问令牌 (Token)</span></button>
+              <button id="btn-quick-oauth" class="copy-oauth-btn" type="button"><span>OAuth 5m 配对码</span><small>PIN</small></button>
+            </div>
+          </div>
+          <button id="btn-kill-switch" class="ctrl-btn ctrl-danger" type="button" title="紧急熔断 Ctrl+Shift+Alt+X">熔断</button>
+        </div>
+      </div>
+      <div class="bridge-ws-row">
+        <div class="ws-selector">
+          <button id="ws-select-trigger" class="ws-name-btn" type="button" aria-expanded="false" title="点击切换工作区">
+            <span id="ws-name" class="ws-name">未选择工作区</span>
+            <span class="ws-caret">▾</span>
+          </button>
+          <span id="ws-path" class="ws-path" title="">—</span>
+          <div id="ws-select-menu" class="glass-menu ws-menu" hidden></div>
+        </div>
+        <div class="ws-actions">
+          <button id="btn-pick-ws" class="micro-btn" type="button" title="选择工作文件夹">目录</button>
+          <button id="btn-open-ws" class="micro-btn" type="button" title="在资源管理器打开">打开</button>
+          <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换免审 / 护航审批模式">护航</button>
+          <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换只读 / 读写">读写</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 隧道断线重连 / 错误横幅 -->
+    <div id="err-banner" class="err-banner" hidden></div>
+
+    <!-- 3. 非阻塞「发现原版 Token Monitor 数据」一键导入引导条 -->
+    <section id="tm-import-banner" class="tm-import-banner" hidden aria-label="原版 Token Monitor 导入引导">
+      <div class="tm-import-copy">
+        <strong class="tm-import-title">发现本机原版 Token Monitor 数据</strong>
+        <span id="tm-import-desc" class="tm-import-desc">可无损导入历史用量、外观设置与套餐凭据</span>
+      </div>
+      <div class="tm-import-actions">
+        <button id="btn-tm-import-now" class="ctrl-btn ctrl-accent" type="button">一键导入</button>
+        <button id="btn-tm-dismiss" class="micro-btn" type="button">忽略</button>
+      </div>
+    </section>
+
+    <!-- 离线缓存 / 静态预览 / 刷新状态提示条 -->
+    <div id="monitor-status-bar" class="monitor-status-bar" hidden>
+      <span id="monitor-status-text" class="monitor-status-text"></span>
+      <button id="btn-monitor-retry" class="mini-link" type="button" hidden>立即刷新</button>
+    </div>
+
+    <!-- 4. 主流模块卡容器（支持勾选显隐 + 垂直拖拽排序 + 小窗自动变极简卡） -->
+    <div id="home-modules-flow" class="view-stage">
+      <!-- 卡 1: 总览与 ¥/$ 费用含周期秒切 -->
+      <section class="home-card" data-module-id="overview">
+        <div class="card-toolbar">
+          <nav id="period-tabs" class="period-pills" aria-label="统计周期">
+            <button class="period-pill active" type="button" data-period="today">今日</button>
+            <button class="period-pill" type="button" data-period="week">本周</button>
+            <button class="period-pill" type="button" data-period="last7d">7天</button>
+            <button class="period-pill" type="button" data-period="month">本月</button>
+            <button class="period-pill" type="button" data-period="last30d">30天</button>
+            <button class="period-pill" type="button" data-period="all">全部</button>
+          </nav>
+          <div class="card-toolbar-actions">
+            <button id="btn-toggle-currency" class="micro-btn currency-pill" type="button" title="切换人民币 / 美元显示">¥ CNY</button>
+            <button id="btn-refresh-monitor" class="micro-btn refresh-mini-btn" type="button" title="刷新全机 AI 用量">↻</button>
+          </div>
+        </div>
+        <div id="overview-body" class="overview-body">
+          <div class="overview-main-row">
+            <div class="overview-numbers">
+              <div class="total-number-row">
+                <div id="hero-tokens" class="total-number">0</div>
+                <span id="hero-tokens-compact" class="total-compact">0</span>
+              </div>
+              <div class="overview-cost-row">
+                <span id="hero-cost" class="hero-cost">¥0.00</span>
+                <span id="hero-rate-badge" class="rate-meta">汇率 7.20</span>
+              </div>
+            </div>
+            <div class="overview-side-col">
+              <span id="hero-rate" class="rate-chip">0 tok/m</span>
+              <span id="etag-saved-badge" class="etag-inline">MCP 省 0</span>
+            </div>
+          </div>
+          <div id="hero-sub-meta" class="hero-sub">全机 AI 0 次调用 · 缓存命中 0%</div>
+        </div>
+      </section>
+
+      <!-- 卡 2: 套餐剩余额度进度条与倒计时 -->
+      <section class="home-card" data-module-id="limits">
+        <div class="module-head">
+          <div class="module-title-left">
+            <span class="micro-label">套餐额度与余量</span>
+            <span id="limits-meta" class="module-meta">—</span>
+          </div>
+          <div class="module-head-actions">
+            <button id="btn-refresh-limits" class="micro-btn" type="button" title="刷新套餐额度">刷新额度</button>
+            <button id="btn-config-limits" class="mini-link" type="button">配置 ›</button>
+          </div>
+        </div>
+        <div id="limits-list" class="limits-list"></div>
+      </section>
+
+      <!-- 卡 3: 各 AI 工具与本地模型可展开拆解 -->
+      <section class="home-card" data-module-id="clients">
+        <div class="module-head">
+          <div class="module-title-left">
+            <span class="micro-label">AI 工具与本地模型</span>
+            <span id="clients-meta" class="module-meta">0 个工具</span>
+          </div>
+          <div class="module-head-actions">
+            <div id="local-runtimes-chips" class="runtime-chips"></div>
+            <button id="btn-clients-dashboard" class="mini-link" type="button">明细 ›</button>
+          </div>
+        </div>
+        <div id="clients-list" class="clients-list"></div>
+      </section>
+
+      <!-- 卡 4: 22 周发光热力图点击直达大盘 -->
+      <section class="home-card module-activity" data-module-id="heatmap">
+        <div class="module-head">
+          <div class="module-title-left">
+            <span class="micro-label">22 周活跃热力图</span>
+            <span id="heatmap-meta" class="module-meta">近 22 周</span>
+          </div>
+          <button id="btn-heatmap-dashboard" class="mini-link" type="button">宽屏大盘 ›</button>
+        </div>
+        <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开宽屏大盘查看全年 370 天聚光灯热力图"></div>
+      </section>
+
+      <!-- 卡 5: 按任务分组的最近桥接会话展开看每步 Diff 与一键单步/整段撤回 -->
+      <section class="home-card module-recent" data-module-id="sessions">
+        <div class="module-head">
+          <div class="module-title-left">
+            <span class="micro-label">桥接任务会话</span>
+            <span id="sessions-meta" class="module-meta">0 组</span>
+          </div>
+          <div class="module-head-actions">
+            <button id="btn-undo-5m" class="micro-btn" type="button">撤回 5m</button>
+            <button id="btn-undo-15m" class="micro-btn" type="button">15m</button>
+            <button id="btn-sessions-dashboard" class="mini-link" type="button">大盘 ›</button>
+          </div>
+        </div>
+        <div id="sessions-list" class="sessions-list"></div>
+      </section>
+    </div>
+
+    <!-- 5. 带搜索框的折叠手风琴设置页（6 大分组） -->
+    <aside id="settings-drawer" class="settings-drawer" hidden aria-label="设置面板">
+      <div class="drawer-head">
+        <span class="drawer-title">设置与高级管理</span>
+        <button id="btn-close-drawer" class="icon-btn drawer-close" type="button" title="关闭设置">×</button>
+      </div>
+      <div class="settings-search-bar">
+        <input id="settings-search-input" type="text" placeholder="搜索设置：快捷键、透明度、额度、Edge Dock、导出…" autocomplete="off" />
+        <button id="btn-clear-search" class="micro-btn" type="button" hidden>清空</button>
+      </div>
+      <div id="settings-drawer-body" class="drawer-body">
+        <div id="settings-search-empty" class="empty-quiet" hidden>未找到匹配的设置项，换个关键词试试</div>
+
+        <!-- 分组 1: 常规与快捷键 -->
+        <section class="settings-collapsible-group expanded" data-settings-group="general">
+          <button class="settings-section-toggle" type="button" aria-expanded="true">
+            <span class="settings-section-title">常规与快捷键</span>
+            <span class="settings-section-meta"><span id="summary-general" class="settings-section-summary">Alt+Space</span><span class="settings-section-chevron">▾</span></span>
+          </button>
+          <div class="accordion-animated-container">
+            <div class="accordion-animation-inner settings-group-body">
+              <div class="settings-item" data-search-item="general" data-search-keywords="呼出 快捷键 shortcut 热键 Alt+Space">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">全局呼出快捷键</span>
+                  <div class="inline-field">
+                    <input id="input-toggle-shortcut" type="text" value="Alt+Space" placeholder="如 Alt+Space 或 Ctrl+Shift+L" />
+                    <button id="btn-save-shortcut" class="micro-btn" type="button">应用</button>
+                  </div>
+                </div>
+              </div>
+              <label class="ios-row settings-item" data-search-item="general" data-search-keywords="开机 自启 启动 autostart">
+                <span>开机自动运行</span>
+                <input id="opt-autostart" class="ios-switch" type="checkbox" />
+              </label>
+              <div class="settings-item" data-search-item="general" data-search-keywords="默认 周期 统计 今日 本周 本月">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">默认统计周期</span>
+                  <select id="sel-default-period">
+                    <option value="today">今日</option>
+                    <option value="week">本周</option>
+                    <option value="last7d">近 7 天</option>
+                    <option value="month">本月</option>
+                    <option value="last30d">近 30 天</option>
+                    <option value="all">全部</option>
+                  </select>
+                </div>
+              </div>
+              <div class="settings-item" data-search-item="general" data-search-keywords="货币 人民币 美元 CNY USD">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">计价币种</span>
+                  <select id="sel-currency">
+                    <option value="CNY">¥ CNY（人民币）</option>
+                    <option value="USD">$ USD（美元）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="settings-item" data-search-item="general" data-search-keywords="刷新 间隔 频率 监控">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">监控刷新间隔</span>
+                  <select id="sel-refresh-interval">
+                    <option value="30">30 秒</option>
+                    <option value="60">60 秒（默认）</option>
+                    <option value="120">2 分钟</option>
+                    <option value="300">5 分钟</option>
+                  </select>
+                </div>
+              </div>
+              <details id="log-details" class="settings-item sub-details" data-search-item="general" data-search-keywords="运行 日志 脱敏 debug">
+                <summary class="details-summary">运行日志（已脱敏）</summary>
+                <div class="row-actions" style="margin-top:6px">
+                  <button id="btn-refresh-logs" class="micro-btn" type="button">刷新日志</button>
+                  <button id="btn-open-log-dir" class="micro-btn" type="button">打开日志目录</button>
+                </div>
+                <pre id="raw-log-box" class="code-box log-box">点击「刷新日志」查看最新记录</pre>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分组 2: 窗口与灵珠（含 Edge Dock 可选开关） -->
+        <section class="settings-collapsible-group" data-settings-group="window">
+          <button class="settings-section-toggle" type="button" aria-expanded="false">
+            <span class="settings-section-title">窗口形态与灵珠</span>
+            <span class="settings-section-meta"><span id="summary-window" class="settings-section-summary">普通窗口</span><span class="settings-section-chevron">▾</span></span>
+          </button>
+          <div class="accordion-animated-container hidden">
+            <div class="accordion-animation-inner settings-group-body">
+              <div class="settings-item" data-search-item="window" data-search-keywords="窗口 置顶 普通 贴桌面 三态 topmost desktop">
+                <span class="settings-item-label">主面板窗口层级</span>
+                <div class="seg-3" id="window-behavior-seg">
+                  <button class="seg-btn" type="button" data-win-behavior="topmost">⇧ 悬浮置顶</button>
+                  <button class="seg-btn active" type="button" data-win-behavior="normal">▫ 普通窗口</button>
+                  <button class="seg-btn" type="button" data-win-behavior="desktop">⇩ 贴桌面</button>
+                </div>
+              </div>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="侧边 停靠 Edge Dock 边缘 条">
+                <span>启用屏幕侧边停靠条（Edge Dock）</span>
+                <input id="opt-edge-dock" class="ios-switch" type="checkbox" />
+              </label>
+              <div id="edge-dock-side-row" class="settings-item" data-search-item="window" data-search-keywords="Edge Dock 左 右 侧边">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">Edge Dock 停靠侧</span>
+                  <select id="sel-edge-dock-side">
+                    <option value="right">屏幕右侧（默认）</option>
+                    <option value="left">屏幕左侧</option>
+                  </select>
+                </div>
+              </div>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="悬浮球 灵珠 桌面 显示">
+                <span>桌面显示 WebGL 悬浮灵珠</span>
+                <input id="opt-show-ball" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="贴边 半隐 灵珠">
+                <span>灵珠贴边闲置 3 秒半隐</span>
+                <input id="opt-edge-peek" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="全屏 躲避 隐藏">
+                <span>全屏应用时自动躲避</span>
+                <input id="opt-hide-fs" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="录屏 会议 防窥 隐身">
+                <span>录屏 / 会议防窥隐身</span>
+                <input id="opt-stealth" class="ios-switch" type="checkbox" />
+              </label>
+              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 极光 星河 琉璃">
+                <div class="row-between">
+                  <span class="settings-item-label">灵珠皮肤（6 款内置）</span>
+                  <button id="btn-clear-custom-skin" class="micro-btn" type="button" hidden>恢复内置</button>
+                </div>
+                <div id="skin-grid" class="skin-grid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分组 3: 外观与玻璃实时滑块 -->
+        <section class="settings-collapsible-group" data-settings-group="appearance">
+          <button class="settings-section-toggle" type="button" aria-expanded="false">
+            <span class="settings-section-title">外观与磨砂玻璃</span>
+            <span class="settings-section-meta"><span id="summary-appearance" class="settings-section-summary">烟熏玻璃</span><span class="settings-section-chevron">▾</span></span>
+          </button>
+          <div class="accordion-animated-container hidden">
+            <div class="accordion-animation-inner settings-group-body">
+              <div class="settings-item" data-search-item="appearance" data-search-keywords="主题 预设 烟熏 曜石 瓷白 极光 琥珀 星云">
+                <span class="settings-item-label">精选玻璃主题预设</span>
+                <div id="theme-preset-chips" class="theme-preset-chips"></div>
+              </div>
+              <div class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="透明 透明度 glass opacity">
+                <span class="slider-title">玻璃透明度</span>
+                <input id="slider-glass-opacity" type="range" min="15" max="100" step="1" value="68" />
+                <span id="val-glass-opacity" class="slider-value">68%</span>
+              </div>
+              <div class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="模糊 磨砂 blur">
+                <span class="slider-title">玻璃模糊度</span>
+                <input id="slider-glass-blur" type="range" min="0" max="64" step="1" value="32" />
+                <span id="val-glass-blur" class="slider-value">32px</span>
+              </div>
+              <div class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="缩放 比例 zoom">
+                <span class="slider-title">界面缩放</span>
+                <input id="slider-ui-zoom" type="range" min="75" max="150" step="5" value="100" />
+                <span id="val-ui-zoom" class="slider-value">100%</span>
+              </div>
+              <div class="settings-item" data-search-item="appearance" data-search-keywords="Windows 材质 失焦 通透 acrylic blur">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">Windows 失焦通透材质</span>
+                  <select id="sel-windows-backdrop">
+                    <option value="acrylic">Acrylic 亚克力磨砂</option>
+                    <option value="blur">Blur 高斯通透</option>
+                  </select>
+                </div>
+              </div>
+              <div class="settings-item" data-search-item="appearance" data-search-keywords="强调色 颜色 accent">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">自定义强调色</span>
+                  <div class="inline-field">
+                    <input id="input-accent-color" type="color" value="#b7ead4" />
+                    <button id="btn-reset-accent" class="micro-btn" type="button">重置</button>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-item" data-search-item="appearance" data-search-keywords="背景图 壁纸 图片">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">自定义玻璃背景图</span>
+                  <div class="inline-field">
+                    <label class="micro-btn upload-label" for="input-bg-image">选图</label>
+                    <input id="input-bg-image" type="file" accept="image/*" hidden />
+                    <button id="btn-clear-bg-image" class="micro-btn" type="button" hidden>清除</button>
+                  </div>
+                </div>
+              </div>
+              <div id="bg-opacity-row" class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="背景图 透明度" hidden>
+                <span class="slider-title">背景图透明度</span>
+                <input id="slider-bg-opacity" type="range" min="0" max="100" step="1" value="28" />
+                <span id="val-bg-opacity" class="slider-value">28%</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分组 4: 首页模块勾选与拖拽排序 -->
+        <section class="settings-collapsible-group" data-settings-group="modules">
+          <button class="settings-section-toggle" type="button" aria-expanded="false">
+            <span class="settings-section-title">首页模块与排序</span>
+            <span class="settings-section-meta"><span id="summary-modules" class="settings-section-summary">5/5 显示</span><span class="settings-section-chevron">▾</span></span>
+          </button>
+          <div class="accordion-animated-container hidden">
+            <div class="accordion-animation-inner settings-group-body">
+              <div class="row-between settings-item" data-search-item="modules" data-search-keywords="模块 排序 拖拽 显隐 首页">
+                <span class="muted small">勾选控制显隐，按住手柄上下拖拽重排</span>
+                <button id="btn-reset-modules" class="micro-btn" type="button">恢复默认</button>
+              </div>
+              <div id="module-pref-list" class="module-pref-list" data-search-item="modules" data-search-keywords="总览 额度 工具 热力图 会话"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分组 5: AI 监控与额度账号配置 + 原版导入 -->
+        <section class="settings-collapsible-group" data-settings-group="monitor">
+          <button class="settings-section-toggle" type="button" aria-expanded="false">
+            <span class="settings-section-title">AI 监控与额度账号</span>
+            <span class="settings-section-meta"><span id="summary-monitor" class="settings-section-summary">全机扫描</span><span class="settings-section-chevron">▾</span></span>
+          </button>
+          <div class="accordion-animated-container hidden">
+            <div class="accordion-animation-inner settings-group-body">
+              <div class="settings-item" data-search-item="monitor" data-search-keywords="tokscale 扫描 Ollama LM Studio 全机">
+                <div class="row-between">
+                  <div>
+                    <div class="small bold">全机 AI 扫描引擎</div>
+                    <div id="scan-engine-status" class="muted small">检测中…</div>
+                  </div>
+                  <button id="btn-force-scan" class="ctrl-btn ctrl-accent" type="button">立即全机扫描</button>
+                </div>
+              </div>
+              <div class="settings-item" data-search-item="monitor" data-search-keywords="Token Monitor 导入 原版 迁移">
+                <div class="row-between">
+                  <div>
+                    <div class="small bold">原版 Token Monitor 导入</div>
+                    <div id="tm-import-settings-desc" class="muted small">导入历史用量、设置与加密凭据</div>
+                  </div>
+                  <button id="btn-tm-import-settings" class="micro-btn" type="button">检测并导入</button>
+                </div>
+              </div>
+              <div id="legacy-banner" class="settings-item" data-search-item="monitor" data-search-keywords="1.0 旧版 灵桥 导入">
+                <div class="row-between">
+                  <div>
+                    <div class="small bold">灵桥 1.0 旧版导入</div>
+                    <div id="legacy-preview" class="muted small">只读导入工作区与隧道设置</div>
+                  </div>
+                  <button id="btn-import-legacy" class="micro-btn" type="button">导入</button>
+                </div>
+              </div>
+              <div class="settings-item" data-search-item="monitor" data-search-keywords="额度 凭据 Claude Codex Antigravity Cursor DeepSeek MiniMax Kimi GLM OpenRouter Copilot">
+                <span class="settings-item-label">套餐额度凭据配置（加密存入本地保险库）</span>
+                <div id="limit-creds-list" class="limit-creds-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分组 6: 通道工作区与安全规则 + 账单导出 -->
+        <section class="settings-collapsible-group" data-settings-group="bridge">
+          <button class="settings-section-toggle" type="button" aria-expanded="false">
+            <span class="settings-section-title">通道安全规则与导出</span>
+            <span class="settings-section-meta"><span id="summary-bridge" class="settings-section-summary">通道 · 导出</span><span class="settings-section-chevron">▾</span></span>
+          </button>
+          <div class="accordion-animated-container hidden">
+            <div class="accordion-animation-inner settings-group-body">
+              <div id="tunnel-config-sec" class="settings-item" data-search-item="bridge" data-search-keywords="隧道 通道 ngrok cloudflare tailscale frpc bore 代理">
+                <span class="settings-item-label">远程通道设置</span>
+                <label class="opt"><input type="radio" name="tunnel" value="ngrok" /><span><strong>ngrok 固定链接</strong><small>内置 Rust 直连</small></span></label>
+                <div id="box-ngrok" class="sub-box">
+                  <input id="input-ngrok-token" type="password" placeholder="粘贴 ngrok Authtoken" />
+                  <input id="input-ngrok-domain" type="text" placeholder="固定域名（可选）" />
+                  <div class="row-actions">
+                    <select id="sel-proxy-mode">
+                      <option value="auto">自动探测代理</option>
+                      <option value="direct">强制直连</option>
+                      <option value="system">跟随系统代理</option>
+                    </select>
+                    <button id="btn-save-ngrok" class="btn-pri nowrap" type="button">保存</button>
+                  </div>
+                </div>
+                <label class="opt"><input type="radio" name="tunnel" value="cloudflare" /><span><strong>Cloudflare 隧道</strong><small>免注册或 Named Tunnel</small></span></label>
+                <div id="box-cloudflare" class="sub-box" hidden>
+                  <label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用 Named Tunnel</span></label>
+                  <div id="cf-token-row" class="row-actions" hidden>
+                    <input id="input-cf-token" type="password" placeholder="Cloudflare Tunnel Token" />
+                    <button id="btn-save-cf" class="btn-pri nowrap" type="button">保存</button>
+                  </div>
+                </div>
+                <label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale Funnel</strong><small>本机零配置固定 HTTPS</small></span></label>
+                <label class="opt"><input type="radio" name="tunnel" value="custom" /><span><strong>自建中转（frpc / bore）</strong></span></label>
+                <div id="box-custom" class="sub-box" hidden>
+                  <input id="input-custom-url" type="text" placeholder="公网地址 https://..." />
+                  <input id="input-custom-cfg" type="text" placeholder="frpc.toml（可选）" />
+                  <button id="btn-save-custom" class="btn-pri" type="button">保存自建</button>
+                </div>
+                <label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机 (127.0.0.1)</strong></span></label>
+              </div>
+
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="启动 自动 连接 通道">
+                <span>启动时自动开启上次通道</span>
+                <input id="opt-auto-connect" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="断线 自动 重连 退避">
+                <span>通道异常掉线自动指数重连</span>
+                <input id="opt-auto-reconnect" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="只读 命令 自动 放行 权限">
+                <span>低危只读命令自动放行</span>
+                <input id="opt-auto-ro" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="普通 文件 修改 自动 放行 权限">
+                <span>普通文件修改自动放行</span>
+                <input id="opt-auto-write" class="ios-switch" type="checkbox" />
+              </label>
+
+              <div class="settings-item" data-search-item="bridge" data-search-keywords="网络 自诊 Clash 代理 443">
+                <div class="row-actions wrap">
+                  <button id="btn-run-diag" class="ctrl-btn ctrl-accent" type="button">网络自诊（Clash / 443）</button>
+                  <button id="btn-copy-clash" class="ctrl-btn" type="button" hidden>复制 Clash DIRECT</button>
+                </div>
+                <pre id="diag-output" class="code-box" hidden></pre>
+              </div>
+
+              <details id="rules-accordion" class="settings-item sub-details" data-search-item="bridge" data-search-keywords="工作区 规矩 ignore rules.md 禁读">
+                <summary class="details-summary">工作区安全规矩 (.lingo/ignore &amp; rules.md) <span id="rules-active-source" class="etag-inline">未配置</span></summary>
+                <div class="rules-editor-box">
+                  <div id="ignore-presets-grid" class="ignore-presets-grid"></div>
+                  <label class="field-label" for="rules-ignore-input">.lingo/ignore</label>
+                  <textarea id="rules-ignore-input" rows="3" spellcheck="false" placeholder="每行一条，如 *.key"></textarea>
+                  <label class="field-label" for="rules-md-input">.lingo/rules.md</label>
+                  <textarea id="rules-md-input" rows="4" spellcheck="false" placeholder="项目红线规矩..."></textarea>
+                  <button id="btn-save-rules" class="btn-pri" type="button">保存项目规矩</button>
+                </div>
+              </details>
+
+              <details class="settings-item sub-details" data-search-item="bridge" data-search-keywords="OAuth 配对 客户端">
+                <summary class="details-summary">OAuth 2.1 临时配对</summary>
+                <div class="row-actions" style="margin-top:6px">
+                  <button id="btn-start-oauth" class="micro-btn" type="button">开启 5m 配对窗</button>
+                  <span id="oauth-pin-badge" class="pin-badge" hidden></span>
+                </div>
+                <ul id="oauth-client-list" class="mini-list"></ul>
+              </details>
+
+              <div class="settings-item" data-search-item="bridge" data-search-keywords="账单 导出 CSV JSON HTML 报表">
+                <span class="settings-item-label">导出全机 AI 用量账单</span>
+                <div class="export-row">
+                  <select id="sel-export-period">
+                    <option value="month">本月</option>
+                    <option value="today">今日</option>
+                    <option value="week">本周</option>
+                    <option value="last7d">近 7 天</option>
+                    <option value="last30d">近 30 天</option>
+                    <option value="all">全部历史</option>
+                  </select>
+                  <button class="ctrl-btn export-btn" type="button" data-export-format="csv">CSV</button>
+                  <button class="ctrl-btn export-btn" type="button" data-export-format="json">JSON</button>
+                  <button class="ctrl-btn ctrl-accent export-btn" type="button" data-export-format="html">HTML 账单</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="drawer-foot">
+          <span id="ver-label">灵桥小球 v2.0.0</span>
+          <span class="foot-links">
+            <a id="link-open-log" href="#">日志</a> ·
+            <a id="link-reset-token" href="#">重置令牌</a> ·
+            <a id="link-quit" href="#">退出</a>
+          </span>
+        </div>
+      </div>
+    </aside>
+
+    <div id="heatmap-tip" class="heatmap-tip" hidden></div>
+    <div id="toast-bar" class="toast" hidden></div>
+  </main>
+  <script type="module" src="/src/panel/main.ts"></script>
 </body>
 </html>

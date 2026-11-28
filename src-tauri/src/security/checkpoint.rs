@@ -113,6 +113,61 @@ impl CheckpointStore {
         Ok(restored)
     }
 
+    /// Rolls back a batch of checkpoint IDs strictly from newest to oldest
+    /// in the workspace index so multi-step edits to the same file restore cleanly.
+    pub fn undo_batch(&self, workspace_id: &str, checkpoint_ids: &[String]) -> (usize, Vec<String>) {
+        if checkpoint_ids.is_empty() {
+            return (0, Vec::new());
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut index = match self.load_index(workspace_id) {
+            Ok(i) => i,
+            Err(e) => return (0, vec![e.to_string()]),
+        };
+
+        let wanted: HashSet<&str> = checkpoint_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut matched: HashSet<String> = HashSet::new();
+        let mut restored = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+
+        for entry in index.entries.iter_mut().rev() {
+            if entry.workspace_id != workspace_id || !wanted.contains(entry.id.as_str()) {
+                continue;
+            }
+            matched.insert(entry.id.clone());
+            if entry.undone {
+                continue;
+            }
+            match self.restore_entry(entry) {
+                Ok(_) => {
+                    entry.undone = true;
+                    restored += 1;
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {}", entry.id, e));
+                }
+            }
+        }
+
+        for id in &wanted {
+            if !matched.contains(*id) {
+                errors.push(format!("未找到检查点 {}", id));
+            }
+        }
+
+        if restored > 0 {
+            if let Err(e) = self.save_index(workspace_id, &index) {
+                errors.push(format!("保存检查点索引失败: {}", e));
+            }
+        }
+
+        (restored, errors)
+    }
+
     pub fn undo_recent_minutes(
         &self,
         workspace_id: &str,
@@ -304,4 +359,38 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod batch_undo_tests {
+    use super::*;
+    use crate::security::path_guard::PathGuard;
+
+    #[test]
+    fn undo_batch_restores_multi_step_edits_newest_to_oldest() {
+        let ws = tempfile::tempdir().unwrap();
+        let cp_dir = tempfile::tempdir().unwrap();
+        let file = ws.path().join("demo.txt");
+        fs::write(&file, "v0").unwrap();
+
+        let guard = PathGuard::new(ws.path()).unwrap();
+        let store = CheckpointStore::new(cp_dir.path(), 4 * 1024 * 1024).unwrap();
+        let canon = guard.validate_write("demo.txt").unwrap();
+
+        let cp1 = store
+            .snapshot_before_mutation("ws_batch", &canon, "edit", None)
+            .unwrap();
+        fs::write(&file, "v1").unwrap();
+        let cp2 = store
+            .snapshot_before_mutation("ws_batch", &canon, "edit", None)
+            .unwrap();
+        fs::write(&file, "v2").unwrap();
+
+        // Pass in chronological order [cp1, cp2]: undo_batch must restore cp2 -> cp1 -> "v0"
+        let (restored, errors) =
+            store.undo_batch("ws_batch", &[cp1, cp2, "cp_nonexistent".to_string()]);
+        assert_eq!(restored, 2);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v0");
+    }
 }

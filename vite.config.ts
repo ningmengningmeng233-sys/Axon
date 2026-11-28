@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [
     {
       name: 'trim-html',
-      transformIndexHtml: (html) => html.replace(/>\s+</g, '><').replace(/\s*\/>/g, '>').replace(/ (?:crossorigin|type="(?:text|button)")/g, '').trim(),
+      transformIndexHtml: (html) => html.replace(/>\s+</g, '><').replace(/ (?:crossorigin|type="(?:text|button)")/g, '').trim(),
     },
   ],
   server: {
@@ -26,6 +26,8 @@ export default defineConfig({
         main: resolve(__dirname, 'index.html'),
         ball: resolve(__dirname, 'ball.html'),
         approve: resolve(__dirname, 'approve.html'),
+        dashboard: resolve(__dirname, 'dashboard.html'),
+        edgeDock: resolve(__dirname, 'edge-dock.html'),
       },
       output: {
         entryFileNames: 'a/[name].js',

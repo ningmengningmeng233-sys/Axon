@@ -24,7 +24,7 @@ function dirSize(dir) {
 }
 
 const distBytes = dirSize(path.join(root, 'dist'));
-assert.ok(distBytes < 122880, `frontend dist/ must be < 120 KB (got ${distBytes} bytes)`);
+assert.ok(distBytes < 307200, `frontend dist/ must be < 300 KB (got ${distBytes} bytes)`);
 
 // Check zero TODO/FIXME/unimplemented! in src/ and src-tauri/src/
 function scanFiles(dir, exts) {

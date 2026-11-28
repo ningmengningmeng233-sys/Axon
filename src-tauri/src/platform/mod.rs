@@ -249,6 +249,94 @@ pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
     }
 }
 
+pub fn apply_window_backdrop(
+    window: &tauri::WebviewWindow,
+    backdrop: crate::config::WindowsBackdrop,
+    glass_opacity: u8,
+    dark: bool,
+) {
+    #[cfg(windows)]
+    {
+        win::apply_window_backdrop(window, backdrop, glass_opacity, dark);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, backdrop, glass_opacity, dark);
+    }
+}
+
+pub fn apply_window_behavior(
+    window: &tauri::WebviewWindow,
+    behavior: crate::config::WindowBehavior,
+) -> Result<(), AppError> {
+    #[cfg(windows)]
+    {
+        win::apply_window_behavior(window, behavior)
+    }
+    #[cfg(not(windows))]
+    {
+        let topmost = matches!(behavior, crate::config::WindowBehavior::Topmost);
+        window
+            .set_always_on_top(topmost)
+            .map_err(|e| AppError::Platform(e.to_string()))
+    }
+}
+
+pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
+    #[cfg(windows)]
+    {
+        win::position_edge_dock_window(window, side);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, side);
+    }
+}
+
+pub fn present_panel_window_with_behavior(
+    panel: &tauri::WebviewWindow,
+    ball: Option<&tauri::WebviewWindow>,
+    behavior: crate::config::WindowBehavior,
+    saved_bounds: Option<[i32; 4]>,
+) {
+    #[cfg(windows)]
+    {
+        win::present_panel_window_with_behavior(panel, ball, behavior, saved_bounds);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ball, behavior);
+        if let Some([x, y, w, h]) = saved_bounds {
+            if w >= 240 && h >= 140 {
+                let _ = panel.set_position(tauri::PhysicalPosition::new(x, y));
+                let _ = panel.set_size(tauri::PhysicalSize::new(w as u32, h as u32));
+            }
+        }
+        let _ = panel.unminimize();
+        let _ = panel.show();
+        let _ = panel.set_focus();
+    }
+}
+
+pub fn capture_window_bounds(window: &tauri::WebviewWindow) -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    {
+        win::capture_window_bounds(window)
+    }
+    #[cfg(not(windows))]
+    {
+        if window.is_minimized().unwrap_or(false) {
+            return None;
+        }
+        let pos = window.outer_position().ok()?;
+        let size = window.outer_size().ok()?;
+        if size.width < 240 || size.height < 140 {
+            return None;
+        }
+        Some([pos.x, pos.y, size.width as i32, size.height as i32])
+    }
+}
+
 #[cfg(all(not(windows), not(target_os = "macos")))]
 struct LinuxFallbackDriver;
 
