@@ -129,7 +129,7 @@ impl Default for StealthConfig {
         Self {
             edge_peek: false,
             hide_fullscreen: true,
-            capture_stealth: true,
+            capture_stealth: false,
         }
     }
 }

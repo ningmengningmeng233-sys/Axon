@@ -1036,7 +1036,7 @@ function initPanelUi(): void {
   for (const [el, k] of [[optAutoRo, 'auto_approve_readonly_cmds'], [optAutoWrite, 'auto_approve_normal_writes'], [optAutoConnect, 'auto_connect'], [optShowBall, 'show_ball']] as const)
     el?.addEventListener('change', () => saveCfg({ [k]: el.checked }));
   optAutostart?.addEventListener('change', () => void ipc.setAutostart(optAutostart.checked).then((en) => { optAutostart.checked = en; showToast(en ? '已开启自启' : '已关闭自启'); }).catch(fail));
-  const syncStealth = () => void ipc.setBallStealthOptions({ edge_peek: optEdgePeek?.checked ?? false, hide_fullscreen: optHideFs?.checked ?? true, capture_stealth: optStealth?.checked ?? true }).catch(fail);
+  const syncStealth = () => void ipc.setBallStealthOptions({ edge_peek: optEdgePeek?.checked ?? false, hide_fullscreen: optHideFs?.checked ?? true, capture_stealth: optStealth?.checked ?? false }).catch(fail);
   for (const el of [optEdgePeek, optHideFs, optStealth]) el?.addEventListener('change', syncStealth);
   on('btn-start-oauth', 'click', () => void ipc.startOAuthPairing(300).then((r) => { setTxt('oauth-pin-badge', `PIN: ${r.pin} (${r.expires_in_secs}s)`); setHid('oauth-pin-badge', false); }).catch(fail));
   on('link-open-log', 'click', (e) => { e.preventDefault(); void ipc.openPathInExplorer('logs').catch(fail); });
