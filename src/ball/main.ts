@@ -196,7 +196,7 @@ function initBallUi(): void {
     if (e.button !== 0) return;
     setDrop(false); clrPeek(); unpeek();
     pid = e.pointerId; sx0 = e.screenX; sy0 = e.screenY; ldx = ldy = 0; drag = rafP = hw = false;
-    root.classList.add('is-dragging'); orb?.setDragging(true);
+    root.classList.add('is-dragging');
     try { root.setPointerCapture(e.pointerId); } catch {}
     begP = ipc.beginBallDrag().then((h) => ((hw = h), h)).catch(() => false);
   });
@@ -205,11 +205,11 @@ function initBallUi(): void {
     if ((e.buttons & 1) === 0) return endGest(false);
     const dpr = devicePixelRatio || 1;
     ldx = Math.round((e.screenX - sx0) * dpr); ldy = Math.round((e.screenY - sy0) * dpr);
-    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; return q(ipc.updateBallDrag(ldx, ldy)); }
+    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; orb?.setDragging(true); return q(ipc.updateBallDrag(ldx, ldy)); }
     if (!rafP) { rafP = true; requestAnimationFrame(() => { rafP = false; if (drag && !hw) q(ipc.updateBallDrag(ldx, ldy)); }); }
   });
-  addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); });
-  addEventListener('pointercancel', () => { if (pid !== null) endGest(false); });
+  addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); else if (root.classList.contains('is-dragging')) clrDrag(); });
+  addEventListener('pointercancel', () => { if (pid !== null) endGest(false); else if (root.classList.contains('is-dragging')) clrDrag(); });
   root.addEventListener('contextmenu', (e) => { e.preventDefault(); q(ipc.showBallContextMenu()); });
   root.addEventListener('dragover', (e) => e.preventDefault());
   root.addEventListener('drop', (e) => {

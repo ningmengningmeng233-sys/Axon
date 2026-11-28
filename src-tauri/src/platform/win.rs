@@ -40,9 +40,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsWindowVisible, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    TranslateMessage, GWL_EXSTYLE, HWND_TOPMOST, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    IsIconic, IsWindowVisible, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_NOTOPMOST,
+    HWND_TOPMOST, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_SWAPBUTTON, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_OVERLAPPED,
 };
@@ -420,15 +421,25 @@ pub fn begin_ball_drag(
             .is_ok()
         {
             let hwnd_raw = hwnd.0 as isize;
-            let _ = std::thread::Builder::new()
+            let spawn_res = std::thread::Builder::new()
                 .name("lingoball-hw-drag".to_string())
                 .spawn(move || {
+                    struct HardwareDragGuard;
+                    impl Drop for HardwareDragGuard {
+                        fn drop(&mut self) {
+                            *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            HARDWARE_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = HardwareDragGuard;
+
                     let hwnd = HWND(hwnd_raw as *mut c_void);
                     let mut dragged = false;
                     let mut last_x = anchor.win_x0;
                     let mut last_y = anchor.win_y0;
+                    let started = std::time::Instant::now();
 
-                    while primary_mouse_button_down() {
+                    while primary_mouse_button_down() && started.elapsed() < Duration::from_secs(30) {
                         let mut pt = POINT::default();
                         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                             let dx = pt.x - cx0;
@@ -446,8 +457,6 @@ pub fn begin_ball_drag(
                                     last_x = nx;
                                     last_y = ny;
                                     unsafe {
-                                        // SWP_NOZORDER avoids DWM global Z-order re-evaluation every tick (eliminates drag stutter);
-                                        // HWND_TOPMOST is re-asserted once on release in snap_and_apply_window_rect.
                                         let _ = SetWindowPos(
                                             hwnd,
                                             None,
@@ -469,10 +478,14 @@ pub fn begin_ball_drag(
                     } else {
                         None
                     };
-                    *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    HARDWARE_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+                    drop(_guard);
                     on_hardware_finish(dragged, final_pos);
                 });
+            if spawn_res.is_err() {
+                *drag_anchor_slot().lock().unwrap_or_else(|p| p.into_inner()) = None;
+                HARDWARE_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+                return Ok(false);
+            }
             return Ok(true);
         }
     }
@@ -580,6 +593,27 @@ pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
     }
 }
 
+pub fn is_panel_foreground_and_healthy(panel: &tauri::WebviewWindow) -> bool {
+    let Ok(hwnd) = panel.hwnd() else {
+        return false;
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut pr = RECT::default();
+        if GetWindowRect(hwnd, &mut pr).is_err() {
+            return false;
+        }
+        let w = pr.right - pr.left;
+        let h = pr.bottom - pr.top;
+        if w < 260 || h < 300 {
+            return false;
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
 pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::WebviewWindow) {
     let (Ok(ball_hwnd), Ok(panel_hwnd)) = (ball.hwnd(), panel.hwnd()) else {
         return;
@@ -591,8 +625,15 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
             return;
         }
         let scale = panel.scale_factor().unwrap_or(1.0);
-        let pw = (pr.right - pr.left).max((328.0 * scale).round() as i32);
-        let ph = (pr.bottom - pr.top).max((460.0 * scale).round() as i32);
+        let min_w = (336.0 * scale).round() as i32;
+        let min_h = (480.0 * scale).round() as i32;
+        let def_w = (360.0 * scale).round() as i32;
+        let def_h = (616.0 * scale).round() as i32;
+        let cur_w = pr.right - pr.left;
+        let cur_h = pr.bottom - pr.top;
+        let needs_heal = cur_w < min_w || cur_h < min_h;
+        let pw = if needs_heal { def_w } else { cur_w };
+        let ph = if needs_heal { def_h } else { cur_h };
         let center = POINT {
             x: (br.left + br.right) / 2,
             y: (br.top + br.bottom) / 2,
@@ -610,15 +651,63 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
         };
         let y = (br.bottom - ph).clamp(work.top + 8, (work.bottom - ph - 8).max(work.top + 8));
 
+        let flags = if needs_heal {
+            SWP_NOZORDER
+        } else {
+            SWP_NOSIZE | SWP_NOZORDER
+        };
+        let _ = SetWindowPos(panel_hwnd, None, x, y, pw, ph, flags);
+    }
+}
+
+pub fn present_panel_window(panel: &tauri::WebviewWindow, ball: Option<&tauri::WebviewWindow>) {
+    let Ok(hwnd) = panel.hwnd() else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut pr = RECT::default();
+        if GetWindowRect(hwnd, &mut pr).is_ok() {
+            let scale = panel.scale_factor().unwrap_or(1.0);
+            let min_w = (336.0 * scale).round() as i32;
+            let min_h = (480.0 * scale).round() as i32;
+            if (pr.right - pr.left) < min_w || (pr.bottom - pr.top) < min_h {
+                let def_w = (360.0 * scale).round() as i32;
+                let def_h = (616.0 * scale).round() as i32;
+                let _ = SetWindowPos(hwnd, None, 0, 0, def_w, def_h, SWP_NOMOVE | SWP_NOZORDER);
+            }
+        }
+    }
+    if let Some(b) = ball {
+        if b.is_visible().unwrap_or(false) {
+            position_panel_near_ball(b, panel);
+        }
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        // Pulse Z-order so a WS_EX_NOACTIVATE floating ball click ALWAYS brings the panel
+        // cleanly above Chrome / WeChat / IDEs without leaving it permanently always-on-top.
         let _ = SetWindowPos(
-            panel_hwnd,
-            None,
-            x,
-            y,
+            hwnd,
+            Some(HWND_TOPMOST),
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 

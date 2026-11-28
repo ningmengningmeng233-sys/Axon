@@ -109,7 +109,9 @@ pub fn default_driver() -> Arc<dyn PlatformDriver> {
 pub fn trim_working_set() {
     #[cfg(windows)]
     {
-        win::trim_working_set();
+        let _ = std::thread::Builder::new()
+            .name("lingoball-trim-ws".to_string())
+            .spawn(win::trim_working_set);
     }
 }
 
@@ -185,6 +187,31 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
     #[cfg(not(windows))]
     {
         let _ = (ball, panel);
+    }
+}
+
+pub fn is_panel_foreground_and_healthy(panel: &tauri::WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        win::is_panel_foreground_and_healthy(panel)
+    }
+    #[cfg(not(windows))]
+    {
+        panel.is_visible().unwrap_or(false) && !panel.is_minimized().unwrap_or(false)
+    }
+}
+
+pub fn present_panel_window(panel: &tauri::WebviewWindow, ball: Option<&tauri::WebviewWindow>) {
+    #[cfg(windows)]
+    {
+        win::present_panel_window(panel, ball);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ball;
+        let _ = panel.unminimize();
+        let _ = panel.show();
+        let _ = panel.set_focus();
     }
 }
 

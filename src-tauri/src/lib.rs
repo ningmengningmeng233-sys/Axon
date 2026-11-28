@@ -1114,20 +1114,27 @@ fn show_or_create_window_bg(
     after_ready: Option<Box<dyn FnOnce(&AppHandle) + Send>>,
 ) {
     if let Some(existing) = app.get_webview_window(label) {
-        if toggle_if_visible && existing.is_visible().unwrap_or(false) {
+        let should_hide = if toggle_if_visible {
+            if label == "main" {
+                crate::platform::is_panel_foreground_and_healthy(&existing)
+            } else {
+                existing.is_visible().unwrap_or(false) && !existing.is_minimized().unwrap_or(false)
+            }
+        } else {
+            false
+        };
+        if should_hide {
             let _ = existing.hide();
             crate::platform::trim_working_set();
             return;
         }
         if label == "main" {
-            if let Some(ball_win) = app.get_webview_window("ball") {
-                if ball_win.is_visible().unwrap_or(false) {
-                    crate::platform::position_panel_near_ball(&ball_win, &existing);
-                }
-            }
+            let ball_win = app.get_webview_window("ball");
+            crate::platform::present_panel_window(&existing, ball_win.as_ref());
+        } else {
+            let _ = existing.unminimize();
+            let _ = existing.show();
         }
-        let _ = existing.unminimize();
-        let _ = existing.show();
         let _ = existing.set_focus();
         if let Some(cb) = after_ready {
             cb(&app);
@@ -1175,11 +1182,8 @@ fn show_or_create_window_bg(
                             != "light";
                         crate::platform::set_window_dark_mode(&built, is_dark);
                     }
-                    if let Some(ball_win) = app.get_webview_window("ball") {
-                        if ball_win.is_visible().unwrap_or(false) {
-                            crate::platform::position_panel_near_ball(&ball_win, &built);
-                        }
-                    }
+                    let ball_win = app.get_webview_window("ball");
+                    crate::platform::present_panel_window(&built, ball_win.as_ref());
                 } else if label == "approve" {
                     if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                         let _ = st.driver.apply_window_vibrancy(&built);
