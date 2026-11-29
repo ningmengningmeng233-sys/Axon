@@ -56,6 +56,8 @@ import {
   formatReadableMoneyFromUsd,
   formatRelativeTime,
   formatResetCountdown,
+  getQuotaRemainingGradient,
+  getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
   getVendorLabel,
@@ -914,6 +916,7 @@ function initPanelUi(): void {
           const track = mk('div', 'limit-track');
           const fill = mk('div', `limit-fill ${rem <= 15 ? 'danger' : rem <= 35 ? 'warn' : 'good'}`);
           fill.style.width = `${rem}%`;
+          fill.style.background = getQuotaRemainingGradient(rem, document.documentElement.dataset.theme === 'light');
           track.appendChild(fill);
           item.append(row, track);
           card.appendChild(item);
@@ -990,7 +993,10 @@ function initPanelUi(): void {
       const bar = mk('div', 'bar');
       const fill = mk('div', 'bar-fill');
       fill.style.setProperty('--bar-scale', String(Math.max(0.03, client.total_tokens / maxClientTok)));
-      fill.style.background = color;
+      fill.style.background = getUsageIntensityGradient(
+        client.total_tokens / totalTok,
+        document.documentElement.dataset.theme === 'light',
+      );
       bar.appendChild(fill);
 
       const acc = mk('div', 'row-accordion');

@@ -40,6 +40,8 @@ import {
   createVerticalDragSnapshot,
   formatMoneyFromUsd,
   formatResetCountdown,
+  getQuotaRemainingGradient,
+  getUsageIntensityGradient,
   normalizeHomeModules,
   reorderHomeModules,
   resolveVerticalDrag,
@@ -647,4 +649,15 @@ test('optical prism rim uses 2D canvas near-field radial glow without static con
   assert.match(prismFx, /prism-rim-cv/);
   assert.doesNotMatch(panelCss, /html\[data-surface-style="optical"\][^{]*\.shell::after\s*\{[^}]*conic-gradient/);
   assert.doesNotMatch(dashCss, /html\[data-surface-style="optical"\][^{]*\.dash-shell::after\s*\{[^}]*conic-gradient/);
+});
+
+test('usage and quota progress bar gradients shift cleanly across intensity tiers', () => {
+  const tiers = [0.02, 0.18, 0.42, 0.65, 0.85].map((r) => getUsageIntensityGradient(r, false));
+  assert.equal(new Set(tiers).size, 5);
+  assert.ok(tiers.every((g) => g.startsWith('linear-gradient(90deg,')));
+  assert.notEqual(getUsageIntensityGradient(0.85, false), getUsageIntensityGradient(0.85, true));
+
+  const quotaTiers = [90, 50, 25, 8].map((pct) => getQuotaRemainingGradient(pct, false));
+  assert.equal(new Set(quotaTiers).size, 4);
+  assert.ok(quotaTiers.every((g) => g.startsWith('linear-gradient(90deg,')));
 });

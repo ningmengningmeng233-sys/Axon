@@ -13,6 +13,8 @@ import {
   formatReadableMoneyFromUsd,
   formatRelativeTime,
   formatResetCountdown,
+  getQuotaRemainingGradient,
+  getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
   getVendorLabel,
@@ -540,14 +542,17 @@ function renderOverview(): void {
   const topModels = [...all.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
   const grandTokens = Math.max(1, all.total_tokens);
 
+  const isLight = document.documentElement.dataset.theme === 'light';
   const renderClientRow = (item: ClientUsageItem, maxVal: number): string => {
     const color = displayColor(clientColor(item.id));
-    const share = ((item.total_tokens / grandTokens) * 100).toFixed(1);
+    const shareRatio = item.total_tokens / grandTokens;
+    const share = (shareRatio * 100).toFixed(1);
     const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
+    const barBg = getUsageIntensityGradient(shareRatio, isLight);
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
       + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.label)}</span></span>`
-      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
+      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
       + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
       + `<span class="dash-bd-pct">${share}%</span>`
@@ -557,12 +562,14 @@ function renderOverview(): void {
 
   const renderModelRow = (item: ModelUsageItem, maxVal: number): string => {
     const color = displayColor(modelColor(item.model));
-    const share = ((item.total_tokens / grandTokens) * 100).toFixed(1);
+    const shareRatio = item.total_tokens / grandTokens;
+    const share = (shareRatio * 100).toFixed(1);
     const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
+    const barBg = getUsageIntensityGradient(shareRatio, isLight);
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
       + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.model)}</span></span>`
-      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
+      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
       + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
       + `<span class="dash-bd-pct">${share}%</span>`
@@ -613,7 +620,7 @@ function renderLimitCard(provider: LimitProviderStatus): string {
         .map((win) => {
           const pct = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
           const resetLabel = formatResetCountdown(win.reset_at_unix, win.reset_text || '—');
-          const barColor = pct <= 10 ? 'var(--red)' : pct <= 25 ? 'var(--orange)' : color;
+          const barColor = getQuotaRemainingGradient(pct, document.documentElement.dataset.theme === 'light');
           const extraParts: string[] = [];
           if (win.balance_text) extraParts.push(win.balance_text);
           if (win.burn_rate_per_hour != null && win.burn_rate_per_hour > 0) {
@@ -1133,14 +1140,16 @@ function renderProjectDetail(project: ProjectUsageItem): string {
 
   const models = [...project.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 10);
   const maxModel = models.length ? models[0].total_tokens : 1;
+  const isLight = document.documentElement.dataset.theme === 'light';
   const modelRows = models
     .map((m) => {
       const color = displayColor(modelColor(m.model));
       const ratio = maxModel > 0 ? (m.total_tokens / maxModel).toFixed(4) : '0';
+      const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight);
       return (
         `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} tokens · ${formatCost(m.cost_usd)}`)}">`
         + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(m.model)}</span></span>`
-        + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
+        + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
         + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(m.total_tokens))}</span>`
         + `<span class="dash-bd-pct">${escapeXml(formatCost(m.cost_usd))}</span>`
         + `</div>`

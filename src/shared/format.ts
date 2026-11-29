@@ -287,6 +287,45 @@ export function getVendorLabel(id: string | null | undefined, fallback?: string)
   return id ? id.charAt(0).toUpperCase() + id.slice(1) : 'Unknown';
 }
 
+/**
+ * Maps a normalized consumption share/intensity ratio (`0..1`) to a smooth 5-tier
+ * luminous gradient so heavier AI consumers stand out immediately without muddying dark/light contrast:
+ * <12% emerald-teal -> <30% sky-blue -> <55% amber-gold -> <75% coral-orange -> >=75% flame-crimson.
+ */
+export function getUsageIntensityGradient(ratio: number, isLight = false): string {
+  const r = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+  if (isLight) {
+    if (r >= 0.75) return 'linear-gradient(90deg, #ea580c, #e11d48)';
+    if (r >= 0.55) return 'linear-gradient(90deg, #f59e0b, #ea580c)';
+    if (r >= 0.30) return 'linear-gradient(90deg, #ca8a04, #d97706)';
+    if (r >= 0.12) return 'linear-gradient(90deg, #0284c7, #2563eb)';
+    return 'linear-gradient(90deg, #0d9488, #10b981)';
+  }
+  if (r >= 0.75) return 'linear-gradient(90deg, #f97316, #fb7185)';
+  if (r >= 0.55) return 'linear-gradient(90deg, #fb923c, #f97316)';
+  if (r >= 0.30) return 'linear-gradient(90deg, #facc15, #f59e0b)';
+  if (r >= 0.12) return 'linear-gradient(90deg, #38bdf8, #60a5fa)';
+  return 'linear-gradient(90deg, #2dd4bf, #34d399)';
+}
+
+/**
+ * Maps remaining plan quota percentage (`0..100`) to a 4-tier intuitive health gradient:
+ * >65% healthy emerald -> >35% calm sky-blue -> >15% warm amber-orange -> <=15% alert crimson.
+ */
+export function getQuotaRemainingGradient(remainingPct: number, isLight = false): string {
+  const pct = Number.isFinite(remainingPct) ? Math.max(0, Math.min(100, remainingPct)) : 0;
+  if (isLight) {
+    if (pct <= 15) return 'linear-gradient(90deg, #dc2626, #e11d48)';
+    if (pct <= 35) return 'linear-gradient(90deg, #d97706, #ea580c)';
+    if (pct <= 65) return 'linear-gradient(90deg, #0284c7, #2563eb)';
+    return 'linear-gradient(90deg, #0d9488, #10b981)';
+  }
+  if (pct <= 15) return 'linear-gradient(90deg, #f97316, #f43f5e)';
+  if (pct <= 35) return 'linear-gradient(90deg, #fbbf24, #f97316)';
+  if (pct <= 65) return 'linear-gradient(90deg, #38bdf8, #60a5fa)';
+  return 'linear-gradient(90deg, #2dd4bf, #34d399)';
+}
+
 // 吸收自 Token-Monitor homeModulePreferences.js
 export const HOME_MODULE_META: ReadonlyArray<{ id: HomeModuleId; label: string; desc: string }> = [
   { id: 'overview', label: '用量总览与费用', desc: '周期切换、Token 与 ¥/$ 费用' },

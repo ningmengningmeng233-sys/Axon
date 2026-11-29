@@ -559,7 +559,7 @@ input { user-select: text; }
   border-radius: 3px;
   transform: scaleX(var(--bar-scale, 0));
   transform-origin: left center;
-  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), background 0.28s ease;
 }
 
 .dash-bd-val,

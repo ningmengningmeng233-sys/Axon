@@ -6,12 +6,12 @@
 import type {
   CurrencyCode,
   MonitorSnapshot,
-  ProjectClientShare,
   UsagePeriodKey,
 } from '../shared/ipc.ts';
 import {
   formatCompactTokens,
   formatReadableMoneyFromUsd,
+  getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
   getVendorLabel,
@@ -91,33 +91,8 @@ function formatSignedCostDiff(deltaUsd: number, currency: CurrencyCode, usdToCny
   return `${sign}${formatReadableMoneyFromUsd(Math.abs(deltaUsd), currency, usdToCny)}`;
 }
 
-/**
- * Ported from Token-Monitor `projectRows.js` `clientGradient`:
- * builds a seamless horizontal multi-vendor linear-gradient proportional to each AI tool's share.
- */
-function buildClientGradient(clients: ReadonlyArray<ProjectClientShare>, fallback = 'var(--accent)'): string {
-  const active = clients
-    .filter((c) => c.total_tokens > 0)
-    .sort((a, b) => b.total_tokens - a.total_tokens || a.id.localeCompare(b.id));
-  if (active.length === 0) return fallback;
-  const colors = active.map((c) => getVendorColor(c.id) || fallback);
-  if (active.length === 1) return colors[0];
-
-  const total = active.reduce((sum, c) => sum + c.total_tokens, 0);
-  if (total <= 0) return colors[0];
-
-  const stops: string[] = [`${colors[0]} 0%`];
-  let cumulative = 0;
-  for (let i = 0; i < active.length - 1; i += 1) {
-    const curShare = (active[i].total_tokens / total) * 100;
-    const nextShare = (active[i + 1].total_tokens / total) * 100;
-    cumulative += curShare;
-    const blend = Math.min(1.8, curShare / 2, nextShare / 2);
-    stops.push(`${colors[i]} ${Math.max(0, cumulative - blend).toFixed(2)}%`);
-    stops.push(`${colors[i + 1]} ${Math.min(100, cumulative + blend).toFixed(2)}%`);
-  }
-  stops.push(`${colors[colors.length - 1]} 100%`);
-  return `linear-gradient(90deg, ${stops.join(', ')})`;
+function isLightSurface(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
 }
 
 function appendTokenSplitRail(
@@ -812,8 +787,9 @@ export function renderTrendsCompareView(
       const bottom = mk('div', 'peak-bottom');
       const track = mk('div', 'peak-bar');
       const fill = mk('div', 'peak-bar-fill');
-      fill.style.width = `${Math.max(5, Math.round((day.tokens / peakMax) * 100))}%`;
-      fill.style.background = color;
+      const peakRatio = day.tokens / peakMax;
+      fill.style.width = `${Math.max(5, Math.round(peakRatio * 100))}%`;
+      fill.style.background = getUsageIntensityGradient(peakRatio, isLightSurface());
       track.appendChild(fill);
       bottom.append(
         track,
@@ -909,7 +885,7 @@ export function renderToolsDeepView(
     const bar = mk('div', 'bar');
     const fill = mk('div', 'bar-fill');
     fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
-    fill.style.background = color;
+    fill.style.background = getUsageIntensityGradient(curMetric / totalMetric, isLightSurface());
     bar.appendChild(fill);
 
     const acc = mk('div', 'row-accordion');
@@ -1041,7 +1017,7 @@ export function renderProjectsDeepView(
     const bar = mk('div', 'bar');
     const fill = mk('div', 'bar-fill');
     fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
-    fill.style.background = buildClientGradient(project.clients);
+    fill.style.background = getUsageIntensityGradient(curMetric / totalMetric, isLightSurface());
     bar.appendChild(fill);
 
     // Accordion details: path + software share chips + vertical-rail cache split + top 8 models
@@ -1173,7 +1149,7 @@ export function renderModelsDeepView(
     const bar = mk('div', 'bar');
     const fill = mk('div', 'bar-fill');
     fill.style.setProperty('--bar-scale', String(Math.max(0.03, curVal / maxM)));
-    fill.style.background = color;
+    fill.style.background = getUsageIntensityGradient(curVal / totalM, isLightSurface());
     bar.appendChild(fill);
 
     const cacheDenom = m.input_tokens + m.cache_read_tokens;
