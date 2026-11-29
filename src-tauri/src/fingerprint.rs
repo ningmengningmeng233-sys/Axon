@@ -24,10 +24,32 @@ pub struct DiscoveredEndpoint {
     pub has_key: bool,
     pub key_masked: String,
     pub source_label: String,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub auth_header_mode: String, // "bearer" | "x-api-key" | "x-goog-api-key" | "auto"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointModelsRequest {
+    pub protocol: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub endpoint_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointModelsResponse {
+    pub models: Vec<String>,
+    pub source: String, // "live_api" | "config_cache" | "empty"
+    pub latency_ms: u64,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedEndpointSecret {
+pub(crate) struct ResolvedEndpointSecret {
     info: DiscoveredEndpoint,
     raw_key: String,
 }
@@ -64,6 +86,10 @@ pub struct MetadataForensics {
     pub has_cache_usage: bool,
     pub has_reasoning_usage: bool,
     pub headers_observed: Vec<HeaderClue>,
+    #[serde(default)]
+    pub prompt_injection_suspected: bool,
+    #[serde(default)]
+    pub auto_resolved_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +100,7 @@ pub struct TokenizerFingerprint {
     pub family_hint: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapabilityCheck {
     pub status: String, // "pass" | "verified_signed" | "present_unsigned" | "degraded_text" | "stripped" | "not_applicable" | "error"
     pub detail: String,
@@ -84,6 +110,8 @@ pub struct CapabilityCheck {
 pub struct CapabilityForensics {
     pub tool_use: CapabilityCheck,
     pub thinking: CapabilityCheck,
+    #[serde(default)]
+    pub prompt_cache: CapabilityCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,12 +217,157 @@ pub fn extract_host_hint(base_url: &str) -> String {
         .to_string()
 }
 
+/// Returns the host portion of a URL with any `:port` suffix removed (lowercased).
+pub(crate) fn host_without_port(base_url: &str) -> String {
+    let host = extract_host_hint(base_url).to_ascii_lowercase();
+    let bare = if let Some(stripped) = host.strip_prefix('[') {
+        // IPv6 literal like [::1]:1234
+        stripped.split(']').next().unwrap_or(stripped).to_string()
+    } else {
+        host.rsplit_once(':')
+            .map(|(h, _)| h.to_string())
+            .unwrap_or_else(|| host.clone())
+    };
+    bare
+}
+
+pub(crate) fn is_local_host(base_url: &str) -> bool {
+    let host = host_without_port(base_url);
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
+}
+
+fn normalize_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Parses a `/models` style response body from OpenAI / Gemini / Anthropic.
+pub(crate) fn parse_models_response(raw: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut models: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let cleaned = trimmed.strip_prefix("models/").unwrap_or(trimmed).to_string();
+        models.push(cleaned);
+    };
+
+    if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                push(id.to_string());
+            }
+        }
+    }
+    if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
+        for item in arr {
+            if let Some(name) = item.as_str() {
+                push(name.to_string());
+            } else if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(|s| s.as_str())
+            {
+                push(name.to_string());
+            }
+        }
+    }
+
+    let non_chat = [
+        "embedding",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "rerank",
+        "bge-",
+        "speech",
+        "transcribe",
+        "imagen",
+        "veo",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    models
+        .into_iter()
+        .filter(|m| {
+            let lower = m.to_ascii_lowercase();
+            !non_chat.iter().any(|kw| lower.contains(kw))
+        })
+        .filter(|m| seen.insert(m.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Ranks flagship / mainline chat models first while keeping the rest stable.
+pub(crate) fn sort_models_priority(models: &mut [String]) {
+    const PRIORITY: &[&str] = &[
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-opus-4",
+        "claude-sonnet-4",
+        "gpt-6",
+        "gpt-5",
+        "gemini-4",
+        "gemini-3",
+        "gemini-2.5",
+        "glm-5",
+        "deepseek-v4",
+        "deepseek-r1",
+        "minimax-m3",
+        "minimax-m2.7",
+        "qwen3",
+    ];
+    models.sort_by(|a, b| {
+        let ra = model_priority_rank(a, PRIORITY);
+        let rb = model_priority_rank(b, PRIORITY);
+        ra.cmp(&rb).then_with(|| a.cmp(b))
+    });
+}
+
+fn model_priority_rank(model: &str, priority: &[&str]) -> usize {
+    let lower = model.to_ascii_lowercase();
+    priority
+        .iter()
+        .position(|kw| lower.contains(kw))
+        .unwrap_or(priority.len())
+}
+
+/// A `sk-` style relay key is orphaned for Gemini when no custom base URL is set
+/// (only genuine Google `AIza...` keys can talk to the official endpoint).
+pub(crate) fn is_orphan_gemini_sk_key(key: &str, custom_base: Option<&str>) -> bool {
+    if custom_base.map(|b| !b.trim().is_empty()).unwrap_or(false) {
+        return false;
+    }
+    let k = key.trim();
+    !k.is_empty() && !k.starts_with("AIza")
+}
+
+/// `"Hi"` should cost a handful of tokens; a wildly inflated count indicates the
+/// relay silently injected hidden system prompts.
+pub(crate) fn is_prompt_injection_suspected(hi_prompt_tokens: Option<u64>) -> bool {
+    hi_prompt_tokens.unwrap_or(0) > 85
+}
+
+fn protocol_for_url(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("/anthropic") {
+        "anthropic"
+    } else if lower.contains("generativelanguage") || lower.contains("/v1beta") {
+        "gemini"
+    } else {
+        "openai"
+    }
+}
+
 fn push_unique_endpoint(list: &mut Vec<ResolvedEndpointSecret>, item: ResolvedEndpointSecret) {
-    let norm_url = item.info.base_url.trim_end_matches('/').to_ascii_lowercase();
+    let norm_url = normalize_url_key(&item.info.base_url);
     if list.iter().any(|e| {
         e.info.id == item.info.id
             || (e.info.protocol == item.info.protocol
-                && e.info.base_url.trim_end_matches('/').to_ascii_lowercase() == norm_url
+                && normalize_url_key(&e.info.base_url) == norm_url
+                && e.info.key_masked == item.info.key_masked
                 && e.info.model_hint.eq_ignore_ascii_case(&item.info.model_hint))
     }) {
         return;
@@ -202,9 +375,110 @@ fn push_unique_endpoint(list: &mut Vec<ResolvedEndpointSecret>, item: ResolvedEn
     list.push(item);
 }
 
+/// Parses ZCode's real provider registry (`~/.zcode/v2/config.json` -> `provider` map)
+/// into resolved endpoints. Enabled providers only; secrets stay in memory.
+pub(crate) fn parse_zcode_config_providers(raw_json: &str) -> Vec<ResolvedEndpointSecret> {
+    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(providers) = v.get("provider").and_then(|p| p.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<ResolvedEndpointSecret> = Vec::new();
+    for (pid, pv) in providers {
+        if pv.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+            continue;
+        }
+        let options = pv.get("options");
+        let pick = |key: &str| {
+            options
+                .and_then(|o| o.get(key))
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let base_url = pick("baseURL")
+            .or_else(|| pick("baseUrl"))
+            .or_else(|| pick("api"));
+        let Some(base_url) = base_url else {
+            continue;
+        };
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            continue;
+        }
+
+        let api_key = pick("apiKey").unwrap_or_default();
+        let is_local = is_local_host(&base_url);
+        if !is_local && api_key.is_empty() {
+            continue;
+        }
+
+        let mut available_models: Vec<String> = pv
+            .get("models")
+            .and_then(|m| m.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        available_models.retain(|m| seen.insert(m.to_ascii_lowercase()));
+        sort_models_priority(&mut available_models);
+        let model_hint = available_models.first().cloned().unwrap_or_default();
+        let protocol = protocol_for_url(&base_url);
+        let auth_header_mode = match protocol {
+            "anthropic" => "x-api-key",
+            "gemini" => "x-goog-api-key",
+            _ => "bearer",
+        };
+
+        let display_name = pv
+            .get("name")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| pid.clone());
+
+        out.push(ResolvedEndpointSecret {
+            info: DiscoveredEndpoint {
+                id: format!("zcode-prov-{}", pid),
+                label: format!(
+                    "ZCode · {} ({})",
+                    display_name,
+                    extract_host_hint(&base_url)
+                ),
+                protocol: protocol.to_string(),
+                base_url,
+                model_hint,
+                has_key: !api_key.is_empty(),
+                key_masked: mask_secret(&api_key),
+                source_label: "ZCode 配置渠道".to_string(),
+                available_models,
+                is_local,
+                auth_header_mode: auth_header_mode.to_string(),
+            },
+            raw_key: api_key,
+        });
+    }
+    out
+}
+
+fn read_zcode_registry_json(home: Option<&PathBuf>) -> Option<Value> {
+    let path = home?.join(".zcode").join("v2").join("config.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
 fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     let mut out = Vec::new();
     let home = dirs::home_dir();
+
+    // 0. ZCode real provider registry (~/.zcode/v2/config.json)
+    if let Some(ref h) = home {
+        if let Ok(raw) = std::fs::read_to_string(h.join(".zcode").join("v2").join("config.json")) {
+            for ep in parse_zcode_config_providers(&raw) {
+                push_unique_endpoint(&mut out, ep);
+            }
+        }
+    }
 
     // 1. Claude Code (~/.claude/settings.json)
     if let Some(ref h) = home {
@@ -218,14 +492,17 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "https://api.anthropic.com".to_string());
-                let key = env_obj
-                    .and_then(|e| {
-                        e.get("ANTHROPIC_AUTH_TOKEN")
-                            .or_else(|| e.get("ANTHROPIC_API_KEY"))
-                    })
+                let auth_token = env_obj
+                    .and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN"))
                     .and_then(|s| s.as_str())
                     .map(|s| s.trim().to_string())
-                    .unwrap_or_default();
+                    .filter(|s| !s.is_empty());
+                let api_key_env = env_obj
+                    .and_then(|e| e.get("ANTHROPIC_API_KEY"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let key = auth_token.clone().or(api_key_env).unwrap_or_default();
                 let model = v
                     .get("model")
                     .and_then(|s| s.as_str())
@@ -234,9 +511,13 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                             .and_then(|e| e.get("ANTHROPIC_MODEL"))
                             .and_then(|s| s.as_str())
                     })
-                    .unwrap_or("claude-sonnet-4-5")
-                    .trim()
-                    .to_string();
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let auth_header_mode = if auth_token.is_some() {
+                    "bearer"
+                } else {
+                    "x-api-key"
+                };
                 if !key.is_empty() || base_url != "https://api.anthropic.com" {
                     push_unique_endpoint(
                         &mut out,
@@ -245,11 +526,14 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                                 id: "local-claude-code".into(),
                                 label: format!("Claude Code ({})", extract_host_hint(&base_url)),
                                 protocol: "anthropic".into(),
-                                base_url,
+                                base_url: base_url.clone(),
                                 model_hint: model,
                                 has_key: !key.is_empty(),
                                 key_masked: mask_secret(&key),
                                 source_label: "Claude Code 本机配置".into(),
+                                available_models: Vec::new(),
+                                is_local: is_local_host(&base_url),
+                                auth_header_mode: auth_header_mode.into(),
                             },
                             raw_key: key,
                         },
@@ -266,7 +550,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
         if codex_cfg.is_some() || codex_auth.is_some() {
             let mut base_url = "https://api.openai.com/v1".to_string();
-            let mut model = "gpt-5.4".to_string();
+            let mut model = String::new();
             if let Some(ref cfg) = codex_cfg {
                 for line in cfg.lines() {
                     let l = line.trim();
@@ -277,7 +561,8 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                                 base_url = clean.to_string();
                             }
                         }
-                    } else if let Some(rest) = l.strip_prefix("model ")
+                    } else if let Some(rest) = l
+                        .strip_prefix("model ")
                         .or_else(|| l.strip_prefix("model="))
                     {
                         if let Some(val) = rest.split('=').last() {
@@ -307,11 +592,14 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                             id: "local-codex".into(),
                             label: format!("Codex ({})", extract_host_hint(&base_url)),
                             protocol: "openai".into(),
-                            base_url,
+                            base_url: base_url.clone(),
                             model_hint: model,
                             has_key: !key.is_empty(),
                             key_masked: mask_secret(&key),
                             source_label: "Codex 本机配置".into(),
+                            available_models: Vec::new(),
+                            is_local: is_local_host(&base_url),
+                            auth_header_mode: "bearer".into(),
                         },
                         raw_key: key,
                     },
@@ -320,30 +608,69 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
         }
     }
 
-    // 3. ZCode local connection discovery (reusing existing zcode_discovery)
+    // 3. ZCode built-in connection credentials (reusing existing zcode_discovery)
     let zc = discover_zcode_connection();
     if let Some(token) = zc.credential_token.filter(|s| !s.trim().is_empty()) {
-        let z_url = if zc.family.eq_ignore_ascii_case("bigmodel") {
-            "https://open.bigmodel.cn/api/paas/v4".to_string()
-        } else {
-            "https://api.z.ai/api/paas/v4".to_string()
-        };
-        push_unique_endpoint(
-            &mut out,
-            ResolvedEndpointSecret {
-                info: DiscoveredEndpoint {
-                    id: "local-zcode".into(),
-                    label: format!("ZCode 智谱通道 ({})", extract_host_hint(&z_url)),
-                    protocol: "openai".into(),
-                    base_url: z_url,
-                    model_hint: "glm-5".into(),
-                    has_key: true,
-                    key_masked: mask_secret(&token),
-                    source_label: "ZCode 本地凭据".into(),
+        let registry = read_zcode_registry_json(home.as_ref());
+        let matched = registry.as_ref().and_then(|v| {
+            v.get("provider")
+                .and_then(|p| p.get(&zc.provider_id))
+                .and_then(|pv| {
+                    let options = pv.get("options");
+                    let pick = |key: &str| {
+                        options
+                            .and_then(|o| o.get(key))
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    };
+                    let base = pick("baseURL")
+                        .or_else(|| pick("baseUrl"))
+                        .or_else(|| pick("api"))?;
+                    let mut models: Vec<String> = pv
+                        .get("models")
+                        .and_then(|m| m.as_object())
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    sort_models_priority(&mut models);
+                    Some((base, models))
+                })
+        });
+        let (z_url, z_models) = matched.unwrap_or_else(|| {
+            let fallback = if zc.family.eq_ignore_ascii_case("bigmodel") {
+                "https://open.bigmodel.cn/api/anthropic"
+            } else {
+                "https://api.z.ai/api/anthropic"
+            };
+            (fallback.to_string(), Vec::new())
+        });
+        let key_masked = mask_secret(&token);
+        let already = out.iter().any(|e| {
+            e.info.protocol == "anthropic"
+                && normalize_url_key(&e.info.base_url) == normalize_url_key(&z_url)
+                && e.info.key_masked == key_masked
+        });
+        if !already {
+            push_unique_endpoint(
+                &mut out,
+                ResolvedEndpointSecret {
+                    info: DiscoveredEndpoint {
+                        id: "local-zcode".into(),
+                        label: format!("ZCode 智谱通道 ({})", extract_host_hint(&z_url)),
+                        protocol: "anthropic".into(),
+                        base_url: z_url.clone(),
+                        model_hint: z_models.first().cloned().unwrap_or_default(),
+                        has_key: true,
+                        key_masked,
+                        source_label: "ZCode 本地凭据".into(),
+                        available_models: z_models,
+                        is_local: is_local_host(&z_url),
+                        auth_header_mode: "bearer".into(),
+                    },
+                    raw_key: token,
                 },
-                raw_key: token,
-            },
-        );
+            );
+        }
     }
 
     // 4. Environment variables (OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY)
@@ -360,11 +687,14 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         id: "env-openai".into(),
                         label: format!("环境变量 OpenAI ({})", extract_host_hint(&base)),
                         protocol: "openai".into(),
-                        base_url: base,
-                        model_hint: "gpt-4o".into(),
+                        base_url: base.clone(),
+                        model_hint: String::new(),
                         has_key: true,
                         key_masked: mask_secret(&key),
                         source_label: "系统环境变量".into(),
+                        available_models: Vec::new(),
+                        is_local: is_local_host(&base),
+                        auth_header_mode: "bearer".into(),
                     },
                     raw_key: key.trim().to_string(),
                 },
@@ -384,11 +714,14 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         id: "env-anthropic".into(),
                         label: format!("环境变量 Claude ({})", extract_host_hint(&base)),
                         protocol: "anthropic".into(),
-                        base_url: base,
-                        model_hint: "claude-sonnet-4-5".into(),
+                        base_url: base.clone(),
+                        model_hint: String::new(),
                         has_key: true,
                         key_masked: mask_secret(&key),
                         source_label: "系统环境变量".into(),
+                        available_models: Vec::new(),
+                        is_local: is_local_host(&base),
+                        auth_header_mode: "x-api-key".into(),
                     },
                     raw_key: key.trim().to_string(),
                 },
@@ -397,63 +730,100 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY") {
         if !key.trim().is_empty() {
-            let base = std::env::var("GEMINI_BASE_URL")
+            let custom_base = std::env::var("GEMINI_BASE_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into());
-            push_unique_endpoint(
-                &mut out,
-                ResolvedEndpointSecret {
-                    info: DiscoveredEndpoint {
-                        id: "env-gemini".into(),
-                        label: format!("环境变量 Gemini ({})", extract_host_hint(&base)),
-                        protocol: "gemini".into(),
-                        base_url: base,
-                        model_hint: "gemini-2.5-pro".into(),
-                        has_key: true,
-                        key_masked: mask_secret(&key),
-                        source_label: "系统环境变量".into(),
+                .or_else(|| {
+                    std::env::var("GOOGLE_GEMINI_BASE_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if !is_orphan_gemini_sk_key(&key, custom_base.as_deref()) {
+                let base = custom_base
+                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into());
+                push_unique_endpoint(
+                    &mut out,
+                    ResolvedEndpointSecret {
+                        info: DiscoveredEndpoint {
+                            id: "env-gemini".into(),
+                            label: format!("环境变量 Gemini ({})", extract_host_hint(&base)),
+                            protocol: "gemini".into(),
+                            base_url: base.clone(),
+                            model_hint: "gemini-2.5-pro".into(),
+                            has_key: true,
+                            key_masked: mask_secret(&key),
+                            source_label: "系统环境变量".into(),
+                            available_models: Vec::new(),
+                            is_local: is_local_host(&base),
+                            auth_header_mode: "x-goog-api-key".into(),
+                        },
+                        raw_key: key.trim().to_string(),
                     },
-                    raw_key: key.trim().to_string(),
-                },
-            );
+                );
+            }
         }
     }
 
-    // 5. Built-in local engine presets (Ollama & LM Studio)
-    push_unique_endpoint(
-        &mut out,
-        ResolvedEndpointSecret {
-            info: DiscoveredEndpoint {
-                id: "local-ollama".into(),
-                label: "Ollama 本地引擎 (127.0.0.1:11434)".into(),
-                protocol: "openai".into(),
-                base_url: "http://127.0.0.1:11434/v1".into(),
-                model_hint: "qwen2.5:7b".into(),
-                has_key: false,
-                key_masked: "本地免 Key".into(),
-                source_label: "本地推理引擎".into(),
+    // 5. Built-in local engine presets (Ollama & LM Studio) — only when host:port absent
+    let has_host = |list: &[ResolvedEndpointSecret], needle: &str| {
+        list.iter()
+            .any(|e| extract_host_hint(&e.info.base_url).to_ascii_lowercase() == needle)
+    };
+    if !has_host(&out, "127.0.0.1:11434") && !has_host(&out, "localhost:11434") {
+        push_unique_endpoint(
+            &mut out,
+            ResolvedEndpointSecret {
+                info: DiscoveredEndpoint {
+                    id: "local-ollama".into(),
+                    label: "Ollama 本地引擎 (127.0.0.1:11434)".into(),
+                    protocol: "openai".into(),
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    model_hint: "qwen2.5:7b".into(),
+                    has_key: false,
+                    key_masked: "本地免 Key".into(),
+                    source_label: "本地推理引擎".into(),
+                    available_models: Vec::new(),
+                    is_local: true,
+                    auth_header_mode: "bearer".into(),
+                },
+                raw_key: "ollama".into(),
             },
-            raw_key: "ollama".into(),
-        },
-    );
-    push_unique_endpoint(
-        &mut out,
-        ResolvedEndpointSecret {
-            info: DiscoveredEndpoint {
-                id: "local-lmstudio".into(),
-                label: "LM Studio 本地引擎 (127.0.0.1:1234)".into(),
-                protocol: "openai".into(),
-                base_url: "http://127.0.0.1:1234/v1".into(),
-                model_hint: "local-model".into(),
-                has_key: false,
-                key_masked: "本地免 Key".into(),
-                source_label: "本地推理引擎".into(),
+        );
+    }
+    if !has_host(&out, "127.0.0.1:1234") && !has_host(&out, "localhost:1234") {
+        push_unique_endpoint(
+            &mut out,
+            ResolvedEndpointSecret {
+                info: DiscoveredEndpoint {
+                    id: "local-lmstudio".into(),
+                    label: "LM Studio 本地引擎 (127.0.0.1:1234)".into(),
+                    protocol: "openai".into(),
+                    base_url: "http://127.0.0.1:1234/v1".into(),
+                    model_hint: "local-model".into(),
+                    has_key: false,
+                    key_masked: "本地免 Key".into(),
+                    source_label: "本地推理引擎".into(),
+                    available_models: Vec::new(),
+                    is_local: true,
+                    auth_header_mode: "bearer".into(),
+                },
+                raw_key: "lm-studio".into(),
             },
-            raw_key: "lm-studio".into(),
-        },
-    );
+        );
+    }
 
+    // Sort discovered channels: remote/online channels (Claude Code, ZCode cloud, etc.) first,
+    // localhost gateways / engines afterwards so the user sees primary online channels at the top.
+    out.sort_by_key(|e| {
+        let tier: u8 = if e.info.id == "local-claude-code" {
+            0
+        } else if !e.info.is_local {
+            1
+        } else {
+            2
+        };
+        tier
+    });
     out
 }
 
@@ -462,6 +832,190 @@ pub fn discover_local_endpoints() -> Vec<DiscoveredEndpoint> {
         .into_iter()
         .map(|e| e.info)
         .collect()
+}
+
+/// Builds the free "list models" endpoint for each protocol.
+fn models_endpoint_url(protocol: &str, base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match protocol {
+        "gemini" => {
+            if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1beta/models", base)
+            }
+        }
+        "anthropic" => {
+            if let Some(stripped) = base.strip_suffix("/v1/messages") {
+                format!("{}/models", stripped)
+            } else if base.ends_with("/v1") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1/models", base)
+            }
+        }
+        _ => {
+            if let Some(stripped) = base.strip_suffix("/chat/completions") {
+                format!("{}/models", stripped)
+            } else if base.ends_with("/v1") || base.ends_with("/v4") || base.ends_with("/v2") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1/models", base)
+            }
+        }
+    }
+}
+
+fn build_models_request(
+    client: &reqwest::Client,
+    protocol: &str,
+    url: &str,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    let mut b = client.get(url);
+    match protocol {
+        "gemini" => {
+            if !api_key.is_empty() {
+                b = b.header("x-goog-api-key", api_key);
+            }
+        }
+        "anthropic" => {
+            b = b
+                .header("anthropic-version", "2023-06-01")
+                .header("User-Agent", "claude-cli/2.1.0");
+            if !api_key.is_empty() {
+                b = b
+                    .header("authorization", format!("Bearer {}", api_key))
+                    .header("x-api-key", api_key);
+            }
+        }
+        _ => {
+            if !api_key.is_empty() {
+                b = b.header("authorization", format!("Bearer {}", api_key));
+            }
+        }
+    }
+    b
+}
+
+/// Queries the live `/models` endpoint (8s timeout), merges static config models,
+/// and degrades gracefully to `config_cache` / `empty`.
+pub async fn list_endpoint_models(
+    req: EndpointModelsRequest,
+) -> Result<EndpointModelsResponse, AppError> {
+    let protocol = match req.protocol.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => "anthropic",
+        "gemini" | "google" => "gemini",
+        _ => "openai",
+    };
+
+    let mut base_url = req.base_url.trim().to_string();
+    let mut api_key = req.api_key.clone().unwrap_or_default().trim().to_string();
+    let mut static_models: Vec<String> = Vec::new();
+
+    if let Some(ref eid) = req.endpoint_id {
+        if let Some(found) = discover_endpoints_internal()
+            .into_iter()
+            .find(|e| e.info.id == *eid)
+        {
+            if base_url.is_empty() {
+                base_url = found.info.base_url;
+            }
+            if api_key.is_empty() {
+                api_key = found.raw_key;
+            }
+            static_models = found.info.available_models;
+        }
+    }
+
+    if base_url.is_empty() {
+        base_url = match protocol {
+            "anthropic" => "https://api.anthropic.com".to_string(),
+            "gemini" => "https://generativelanguage.googleapis.com".to_string(),
+            _ => "https://api.openai.com/v1".to_string(),
+        };
+    }
+
+    let finalize = |models: Vec<String>| {
+        let mut models = models;
+        sort_models_priority(&mut models);
+        models
+    };
+
+    let url = models_endpoint_url(protocol, &base_url);
+    let client = build_probe_client(protocol, &base_url, 8)?;
+    let started = Instant::now();
+
+    let live = match build_models_request(&client, protocol, &url, &api_key).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.text().await {
+                Ok(body) if status.is_success() => Ok(parse_models_response(&body)),
+                Ok(body) => {
+                    let preview: String = body.chars().take(120).collect();
+                    Err(format!("HTTP {} — {}", status.as_u16(), preview))
+                }
+                Err(e) => Err(format!("读取响应体失败: {}", e)),
+            }
+        }
+        Err(e) => Err(format!("请求失败: {}", e)),
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    match live {
+        Ok(live_models) => {
+            for m in live_models.into_iter().chain(static_models.drain(..)) {
+                if seen.insert(m.to_ascii_lowercase()) {
+                    merged.push(m);
+                }
+            }
+            if merged.is_empty() {
+                return Ok(EndpointModelsResponse {
+                    models: Vec::new(),
+                    source: "empty".into(),
+                    latency_ms,
+                    warning: Some("在线接口可用但未返回任何对话模型".into()),
+                });
+            }
+            Ok(EndpointModelsResponse {
+                models: finalize(merged),
+                source: "live_api".into(),
+                latency_ms,
+                warning: None,
+            })
+        }
+        Err(reason) => {
+            let has_static = static_models.iter().any(|m| !m.trim().is_empty());
+            if has_static {
+                for m in static_models.drain(..) {
+                    if seen.insert(m.to_ascii_lowercase()) {
+                        merged.push(m);
+                    }
+                }
+                Ok(EndpointModelsResponse {
+                    models: finalize(merged),
+                    source: "config_cache".into(),
+                    latency_ms,
+                    warning: Some(format!(
+                        "在线模型列表获取失败，已回退本地配置（{}）",
+                        reason.chars().take(120).collect::<String>()
+                    )),
+                })
+            } else {
+                Ok(EndpointModelsResponse {
+                    models: Vec::new(),
+                    source: "empty".into(),
+                    latency_ms,
+                    warning: Some(format!(
+                        "无法获取模型列表：{}",
+                        reason.chars().take(140).collect::<String>()
+                    )),
+                })
+            }
+        }
+    }
 }
 
 pub fn baselines_file_path(data_dir: &Path) -> PathBuf {
@@ -663,6 +1217,7 @@ struct SingleCallOutcome {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
     has_native_tool_call: bool,
     tool_call_detail: String,
@@ -715,7 +1270,92 @@ fn collect_interesting_headers(map: &HeaderMap) -> Vec<HeaderClue> {
     out
 }
 
-async fn send_llm_probe(
+fn env_no_proxy_contains(host: &str) -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .ok();
+    no_proxy_matches(raw.as_deref(), host)
+}
+
+fn no_proxy_matches(raw: Option<&str>, host: &str) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    let target = host.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    raw.split(',')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty() && *p != "*")
+        .any(|entry| {
+            let e = entry.rsplit_once(':').map(|(h, _)| h).unwrap_or(&entry);
+            target == e
+                || target.ends_with(&format!(".{}", e))
+                || e.ends_with(&format!(".{}", target))
+        })
+}
+
+/// Decides whether a probe should bypass any system proxy and connect directly.
+/// Local gateways are always direct; `NO_PROXY` (env or Claude Code settings) is honored.
+fn should_bypass_proxy(base_url: &str) -> bool {
+    let host = host_without_port(base_url);
+    if is_local_host(base_url) {
+        return true;
+    }
+    if env_no_proxy_contains(&host) {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir() {
+        let claude_path = home.join(".claude").join("settings.json");
+        if let Ok(raw) = std::fs::read_to_string(&claude_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                for key in ["NO_PROXY", "no_proxy"] {
+                    if let Some(val) = v.pointer(&format!("/env/{}", key)).and_then(|s| s.as_str()) {
+                        if no_proxy_matches(Some(val), &host) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Builds a protocol-appropriate HTTP client, forcing direct connections for local
+/// gateways / `NO_PROXY` targets so they are never hijacked by a system proxy.
+fn build_probe_client(
+    protocol: &str,
+    base_url: &str,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, AppError> {
+    let ua = if protocol == "anthropic" {
+        "claude-cli/2.1.0"
+    } else {
+        "LingoHub-Fingerprint/2.1"
+    };
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(ua);
+    if should_bypass_proxy(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::Io(format!("构建 HTTP 客户端失败: {}", e)))
+}
+
+struct RawSendResult {
+    #[allow(dead_code)]
+    url: String,
+    status: reqwest::StatusCode,
+    headers: Vec<HeaderClue>,
+    body: String,
+    latency_ms: u64,
+}
+
+fn build_probe_request(
     client: &reqwest::Client,
     protocol: &str,
     base_url: &str,
@@ -726,11 +1366,10 @@ async fn send_llm_probe(
     temperature: Option<f64>,
     with_tool: bool,
     with_thinking: bool,
-) -> Result<SingleCallOutcome, String> {
+) -> (String, Value, reqwest::RequestBuilder) {
     let base = base_url.trim().trim_end_matches('/');
-    let started = Instant::now();
 
-    let (url, body, mut req_builder) = match protocol {
+    match protocol {
         "anthropic" => {
             let endpoint = if base.ends_with("/v1/messages") {
                 base.to_string()
@@ -851,10 +1490,37 @@ async fn send_llm_probe(
             }
             (endpoint, payload, b)
         }
-    };
+    }
+}
 
-    req_builder = req_builder.json(&body);
+#[allow(clippy::too_many_arguments)]
+async fn send_probe_http(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: Option<f64>,
+    with_tool: bool,
+    with_thinking: bool,
+) -> Result<RawSendResult, String> {
+    let (url, body, req_builder) = build_probe_request(
+        client,
+        protocol,
+        base_url,
+        api_key,
+        model,
+        prompt,
+        max_tokens,
+        temperature,
+        with_tool,
+        with_thinking,
+    );
+    let started = Instant::now();
     let resp = req_builder
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("请求失败 ({}): {}", extract_host_hint(&url), e))?;
@@ -865,6 +1531,69 @@ async fn send_llm_probe(
         .await
         .map_err(|e| format!("读取响应体失败: {}", e))?;
     let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(RawSendResult {
+        url,
+        status,
+        headers,
+        body: raw_body,
+        latency_ms,
+    })
+}
+
+async fn send_llm_probe(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: Option<f64>,
+    with_tool: bool,
+    with_thinking: bool,
+) -> Result<SingleCallOutcome, String> {
+    let mut raw = send_probe_http(
+        client,
+        protocol,
+        base_url,
+        api_key,
+        model,
+        prompt,
+        max_tokens,
+        temperature,
+        with_tool,
+        with_thinking,
+    )
+    .await?;
+
+    // Reasoning models often reject `temperature` with HTTP 400; retry once without it.
+    if !raw.status.is_success()
+        && raw.status.as_u16() == 400
+        && temperature.is_some()
+        && raw.body.to_ascii_lowercase().contains("temperature")
+    {
+        raw = send_probe_http(
+            client,
+            protocol,
+            base_url,
+            api_key,
+            model,
+            prompt,
+            max_tokens,
+            None,
+            with_tool,
+            with_thinking,
+        )
+        .await?;
+    }
+
+    let RawSendResult {
+        status,
+        headers,
+        body: raw_body,
+        latency_ms,
+        ..
+    } = raw;
 
     if !status.is_success() {
         let preview: String = raw_body.chars().take(180).collect();
@@ -882,6 +1611,7 @@ async fn send_llm_probe(
         prompt_tokens: None,
         completion_tokens: None,
         cache_read_tokens: None,
+        cache_creation_tokens: None,
         reasoning_tokens: None,
         has_native_tool_call: false,
         tool_call_detail: String::new(),
@@ -899,6 +1629,9 @@ async fn send_llm_probe(
             out.completion_tokens = v.pointer("/usage/output_tokens").and_then(|n| n.as_u64());
             out.cache_read_tokens = v
                 .pointer("/usage/cache_read_input_tokens")
+                .and_then(|n| n.as_u64());
+            out.cache_creation_tokens = v
+                .pointer("/usage/cache_creation_input_tokens")
                 .and_then(|n| n.as_u64());
             if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
                 for blk in arr {
@@ -1042,6 +1775,59 @@ async fn send_llm_probe(
     Ok(out)
 }
 
+/// Sends a ~1100-token repeated-prefix prompt twice with `cache_control: ephemeral`
+/// and observes whether the relay reports native prompt-cache fields.
+async fn probe_prompt_cache(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<(Option<u64>, Option<u64>), String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let endpoint = if base.ends_with("/v1/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{}/messages", base)
+    } else {
+        format!("{}/v1/messages", base)
+    };
+    let block = "The quick brown fox jumps over the lazy dog near the riverbank at dawn. "
+        .repeat(96);
+    let payload = json!({
+        "model": model,
+        "max_tokens": 16,
+        "system": [{ "type": "text", "text": block, "cache_control": { "type": "ephemeral" } }],
+        "messages": [{ "role": "user", "content": "Reply with the single word OK." }]
+    });
+    let mut b = client
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01");
+    if !api_key.is_empty() {
+        b = b
+            .header("x-api-key", api_key)
+            .header("authorization", format!("Bearer {}", api_key));
+    }
+    let resp = b
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {}", e))?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| format!("读取响应体失败: {}", e))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|e| format!("返回非 JSON ({})", e))?;
+    let read = v
+        .pointer("/usage/cache_read_input_tokens")
+        .and_then(|n| n.as_u64());
+    let creation = v
+        .pointer("/usage/cache_creation_input_tokens")
+        .and_then(|n| n.as_u64());
+    Ok((read, creation))
+}
+
 fn models_match_lenient(requested: &str, returned: Option<&str>) -> bool {
     let Some(ret) = returned else {
         return true;
@@ -1054,7 +1840,23 @@ fn models_match_lenient(requested: &str, returned: Option<&str>) -> bool {
     // Strip provider prefix (e.g. "anthropic/claude-sonnet-4-5" vs "claude-sonnet-4-5-20250929")
     let req_base = req_n.rsplit('/').next().unwrap_or(&req_n);
     let ret_base = ret_n.rsplit('/').next().unwrap_or(&ret_n);
-    req_base == ret_base || ret_base.starts_with(req_base) || req_base.starts_with(ret_base)
+    if req_base == ret_base || ret_base.starts_with(req_base) || req_base.starts_with(ret_base) {
+        return true;
+    }
+    // Version-suffix tolerant: "claude-sonnet-4-5" vs "claude-sonnet-4-5-20250929"
+    let (short, long) = if req_base.len() <= ret_base.len() {
+        (req_base, ret_base)
+    } else {
+        (ret_base, req_base)
+    };
+    if !short.is_empty()
+        && long.starts_with(short)
+        && long[short.len()..].starts_with('-')
+        && long[short.len() + 1..].chars().all(|c| c.is_ascii_digit() || c == '-')
+    {
+        return true;
+    }
+    false
 }
 
 fn compute_report_digest(
@@ -1165,6 +1967,33 @@ pub fn compare_against_baseline(
     }
 }
 
+/// Picks a replacement model from a live list, preferring one in the same family
+/// as `old_model` (shared `claude`/`sonnet`/`glm`/... token), else the first entry.
+fn pick_resolved_model(old_model: &str, candidates: &[String]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    const FAMILY_TOKENS: &[&str] = &[
+        "opus", "sonnet", "haiku", "claude", "glm", "deepseek", "gemini", "gpt", "minimax", "qwen",
+        "grok", "kimi", "moonshot", "llama", "o1", "o3", "o4",
+    ];
+    let old_lower = old_model.to_ascii_lowercase();
+    let old_tokens: Vec<&str> = FAMILY_TOKENS
+        .iter()
+        .copied()
+        .filter(|t| old_lower.contains(t))
+        .collect();
+    if !old_tokens.is_empty() {
+        if let Some(hit) = candidates.iter().find(|c| {
+            let cl = c.to_ascii_lowercase();
+            old_tokens.iter().any(|t| cl.contains(t))
+        }) {
+            return Some(hit.clone());
+        }
+    }
+    candidates.first().cloned()
+}
+
 pub async fn run_fingerprint_probe(
     data_dir: &Path,
     req: FingerprintProbeRequest,
@@ -1174,10 +2003,7 @@ pub async fn run_fingerprint_probe(
         "gemini" | "google" => "gemini",
         _ => "openai",
     };
-    let model = req.model.trim().to_string();
-    if model.is_empty() {
-        return Err(AppError::Config("请先填写要验货的模型名称".into()));
-    }
+    let requested_raw = req.model.trim().to_string();
 
     // Resolve API key: explicit user input takes priority; otherwise securely resolve from discovered local endpoint_id in memory
     let mut base_url = req.base_url.trim().to_string();
@@ -1208,11 +2034,37 @@ pub async fn run_fingerprint_probe(
     let mode_label = if deep { "deep" } else { "quick" };
     let samples_per_cell: u32 = if deep { 6 } else { 2 };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(24))
-        .user_agent("LingoHub-Fingerprint/2.0")
-        .build()
-        .map_err(|e| AppError::Io(format!("构建 HTTP 客户端失败: {}", e)))?;
+    let client = build_probe_client(protocol, &base_url, 24)?;
+
+    let mut auto_resolved_model: Option<String> = None;
+    let mut auto_resolved_note: Option<String> = None;
+    let mut model = requested_raw.clone();
+
+    // Allow blank / "auto": pick the first available model from the channel itself.
+    if model.is_empty() || model.eq_ignore_ascii_case("auto") {
+        let resp = list_endpoint_models(EndpointModelsRequest {
+            protocol: protocol.to_string(),
+            base_url: base_url.clone(),
+            api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
+            endpoint_id: req.endpoint_id.clone(),
+        })
+        .await?;
+        match resp.models.first().cloned() {
+            Some(picked) => {
+                auto_resolved_model = Some(picked.clone());
+                auto_resolved_note = Some(format!(
+                    "未指定模型，已自动选择该渠道可用模型「{}」完成验真。",
+                    picked
+                ));
+                model = picked;
+            }
+            None => {
+                return Err(AppError::Config(
+                    "无法自动选择模型：该渠道未返回任何可用对话模型，请手动填写模型名称".into(),
+                ))
+            }
+        }
+    }
 
     let mut total_requests: u32 = 0;
     let mut failed_requests: u32 = 0;
@@ -1236,7 +2088,7 @@ pub async fn run_fingerprint_probe(
         if response_id.is_none() {
             response_id = o.response_id.clone();
         }
-        if o.cache_read_tokens.is_some() {
+        if o.cache_read_tokens.is_some() || o.cache_creation_tokens.is_some() {
             has_cache_usage = true;
         }
         if o.reasoning_tokens.unwrap_or(0) > 0 || o.has_thinking_block {
@@ -1256,7 +2108,7 @@ pub async fn run_fingerprint_probe(
 
     // Layer 1 & Layer 2a: Minimal "Hi" probe (baseline prompt_tokens + TTFT + metadata/headers)
     total_requests += 1;
-    let hi_res = send_llm_probe(
+    let mut hi_attempt = send_llm_probe(
         &client,
         protocol,
         &base_url,
@@ -1268,10 +2120,61 @@ pub async fn run_fingerprint_probe(
         false,
         false,
     )
-    .await
-    .map_err(|e| AppError::Io(format!("连通性探针失败：{}", e)))?;
+    .await;
+
+    // 404 / model-not-found self-healing: re-resolve the real model and retry once.
+    if let Err(ref err) = hi_attempt {
+        let lower = err.to_ascii_lowercase();
+        let looks_missing = lower.contains("http 404")
+            || lower.contains("not_found")
+            || lower.contains("model_not_found")
+            || lower.contains("does not exist")
+            || lower.contains("invalid model");
+        if looks_missing {
+            let old_model = model.clone();
+            if let Ok(resp) = list_endpoint_models(EndpointModelsRequest {
+                protocol: protocol.to_string(),
+                base_url: base_url.clone(),
+                api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
+                endpoint_id: req.endpoint_id.clone(),
+            })
+            .await
+            {
+                if let Some(new_model) = pick_resolved_model(&old_model, &resp.models) {
+                    if !new_model.eq_ignore_ascii_case(&old_model) {
+                        total_requests += 1;
+                        if let Ok(retry) = send_llm_probe(
+                            &client,
+                            protocol,
+                            &base_url,
+                            &resolved_key,
+                            &new_model,
+                            BASELINE_HI_TEXT,
+                            16,
+                            Some(0.0),
+                            false,
+                            false,
+                        )
+                        .await
+                        {
+                            auto_resolved_model = Some(new_model.clone());
+                            auto_resolved_note = Some(format!(
+                                "原模型名「{}」不可用，已自动匹配该渠道实际可用模型「{}」完成验真。",
+                                old_model, new_model
+                            ));
+                            model = new_model;
+                            hi_attempt = Ok(retry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hi_res = hi_attempt.map_err(|e| AppError::Io(format!("连通性探针失败：{}", e)))?;
     let ttft_ms = hi_res.latency_ms;
     let hi_prompt_tokens = hi_res.prompt_tokens;
+    let prompt_injection_suspected = is_prompt_injection_suspected(hi_prompt_tokens);
     record_meta(&hi_res);
 
     // Layer 2b: Multi-script Tokenizer Calibration probe
@@ -1519,6 +2422,60 @@ pub async fn run_fingerprint_probe(
         .collect();
 
     let (channel_hint, is_relay_suspected) = classify_channel_headers(&base_url, &observed_headers);
+
+    // Prompt-cache forensics: deep anthropic channels get a real long-prefix double probe.
+    let prompt_cache = if protocol == "anthropic" {
+        if deep {
+            total_requests += 2;
+            let first = probe_prompt_cache(&client, &base_url, &resolved_key, &model).await;
+            let second = probe_prompt_cache(&client, &base_url, &resolved_key, &model).await;
+            match (first, second) {
+                (Ok((read1, create1)), Ok((read2, create2))) => {
+                    let wrote = create1.unwrap_or(0) + create2.unwrap_or(0);
+                    let read = read1.unwrap_or(0).max(read2.unwrap_or(0));
+                    if wrote > 0 || read > 0 {
+                        CapabilityCheck {
+                            status: "pass".into(),
+                            detail: format!(
+                                "原生提示词缓存生效：cache_creation={} tokens，cache_read={} tokens",
+                                wrote, read
+                            ),
+                        }
+                    } else {
+                        CapabilityCheck {
+                            status: "stripped".into(),
+                            detail: "已发送带 cache_control 的 ~1100 tokens 前缀，但接口未返回原生缓存字段（中转可能剥除了 prompt caching）".into(),
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => CapabilityCheck {
+                    status: "error".into(),
+                    detail: format!("长文缓存探针失败：{}", e.chars().take(90).collect::<String>()),
+                },
+            }
+        } else if has_cache_usage {
+            CapabilityCheck {
+                status: "pass".into(),
+                detail: "接口返回了原生提示词缓存字段".into(),
+            }
+        } else {
+            CapabilityCheck {
+                status: "not_applicable".into(),
+                detail: "快速模式未测长文缓存（点「深度复检」可测中转站是否扣减缓存）".into(),
+            }
+        }
+    } else if has_cache_usage {
+        CapabilityCheck {
+            status: "pass".into(),
+            detail: "接口返回了原生提示词缓存字段".into(),
+        }
+    } else {
+        CapabilityCheck {
+            status: "not_applicable".into(),
+            detail: "快速模式未测长文缓存（点「深度复检」可测中转站是否扣减缓存）".into(),
+        }
+    };
+
     let model_echo_match = models_match_lenient(&model, returned_model.as_deref());
     let avg_latency_ms = if latencies.is_empty() {
         ttft_ms
@@ -1551,6 +2508,15 @@ pub async fn run_fingerprint_probe(
         .map(|b| compare_against_baseline(b, returned_model.as_deref(), pure_delta_tokens, &mut behavioral));
 
     let mut findings: Vec<String> = Vec::new();
+    if let Some(ref note) = auto_resolved_note {
+        findings.push(note.clone());
+    }
+    if prompt_injection_suspected {
+        findings.push(format!(
+            "疑似隐藏提示词注入：仅发一个 \"Hi\" 却计费 {} tokens（正常应低于 35），中转站可能在后台偷偷注入了大段系统提示词。",
+            hi_prompt_tokens.unwrap_or(0)
+        ));
+    }
     if !model_echo_match {
         findings.push(format!(
             "模型名回显不一致：请求 `{}`，但接口实际返回 `{}`，极可能存在中转偷换模型。",
@@ -1569,6 +2535,9 @@ pub async fn run_fingerprint_probe(
     if thinking_check.status != "not_applicable" {
         findings.push(format!("思维链签名探针：{}", thinking_check.detail));
     }
+    if prompt_cache.status == "stripped" || prompt_cache.status == "pass" {
+        findings.push(format!("提示词缓存探针：{}", prompt_cache.detail));
+    }
     if let Some(ref cmp) = comparison {
         findings.push(cmp.summary.clone());
     } else {
@@ -1585,13 +2554,23 @@ pub async fn run_fingerprint_probe(
                 model
             ),
         )
+    } else if prompt_injection_suspected {
+        (
+            "warning".to_string(),
+            48,
+            format!(
+                "警示：仅发一个 \"Hi\" 竟计费 {} tokens，疑似中转站后台注入隐藏系统提示词（已扣分）",
+                hi_prompt_tokens.unwrap_or(0)
+            ),
+        )
     } else if let Some(ref cmp) = comparison {
         let h = match cmp.verdict.as_str() {
             "verified" => format!("验血通过：与基线「{}」高度一致（相似度 {}%）", cmp.baseline_name, cmp.similarity_pct),
             "drift" => format!("发现轻微漂移：与基线「{}」相似度 {}%，建议关注", cmp.baseline_name, cmp.similarity_pct),
             _ => format!("疑似套壳或大幅降智：与基线「{}」仅 {}% 吻合", cmp.baseline_name, cmp.similarity_pct),
         };
-        (cmp.verdict.clone(), cmp.similarity_pct, h)
+        let score = cmp.similarity_pct;
+        (cmp.verdict.clone(), score, h)
     } else if tool_check.status == "degraded_text" || tool_check.status == "stripped" || thinking_check.status == "stripped" {
         (
             "warning".to_string(),
@@ -1639,6 +2618,8 @@ pub async fn run_fingerprint_probe(
             has_cache_usage,
             has_reasoning_usage,
             headers_observed: observed_headers,
+            prompt_injection_suspected,
+            auto_resolved_model,
         },
         tokenizer: TokenizerFingerprint {
             hi_prompt_tokens,
@@ -1649,6 +2630,7 @@ pub async fn run_fingerprint_probe(
         capabilities: CapabilityForensics {
             tool_use: tool_check,
             thinking: thinking_check,
+            prompt_cache,
         },
         behavioral,
         comparison,
@@ -1791,6 +2773,8 @@ mod tests {
                 has_cache_usage: true,
                 has_reasoning_usage: false,
                 headers_observed: vec![],
+                prompt_injection_suspected: false,
+                auto_resolved_model: None,
             },
             tokenizer: TokenizerFingerprint {
                 hi_prompt_tokens: Some(9),
@@ -1801,6 +2785,7 @@ mod tests {
             capabilities: CapabilityForensics {
                 tool_use: CapabilityCheck { status: "pass".into(), detail: "ok".into() },
                 thinking: CapabilityCheck { status: "not_applicable".into(), detail: "std".into() },
+                prompt_cache: CapabilityCheck { status: "not_applicable".into(), detail: "quick".into() },
             },
             behavioral: vec![],
             comparison: None,
@@ -1810,5 +2795,109 @@ mod tests {
         let after_del = delete_baseline(&dir, &saved.id).unwrap();
         assert!(after_del.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_models_response_supports_openai_gemini_and_filters_non_chat() {
+        let openai = r#"{"data":[{"id":"gpt-5"},{"id":"text-embedding-3-large"},{"id":"whisper-1"},{"id":"gpt-4o"}]}"#;
+        let parsed = parse_models_response(openai);
+        assert!(parsed.contains(&"gpt-5".to_string()));
+        assert!(parsed.contains(&"gpt-4o".to_string()));
+        assert!(!parsed.iter().any(|m| m.contains("embedding")));
+        assert!(!parsed.iter().any(|m| m.contains("whisper")));
+
+        let gemini = r#"{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/text-embedding-004"}]}"#;
+        let parsed_g = parse_models_response(gemini);
+        assert_eq!(parsed_g, vec!["gemini-2.5-pro".to_string()]);
+
+        let simple = r#"{"models":["claude-sonnet-4-5","dall-e-3"]}"#;
+        let parsed_s = parse_models_response(simple);
+        assert_eq!(parsed_s, vec!["claude-sonnet-4-5".to_string()]);
+
+        assert!(parse_models_response("not json").is_empty());
+    }
+
+    #[test]
+    fn sort_models_priority_ranks_flagships_first() {
+        let mut models: Vec<String> = vec![
+            "qwen3-8b".into(),
+            "claude-sonnet-4-5".into(),
+            "glm-5".into(),
+            "gpt-5".into(),
+            "deepseek-r1".into(),
+        ];
+        sort_models_priority(&mut models);
+        let pos = |needle: &str| models.iter().position(|m| m.contains(needle)).unwrap();
+        assert!(pos("gpt-5") < pos("glm-5"));
+        assert!(pos("claude-sonnet-4") < pos("deepseek-r1"));
+        assert!(pos("deepseek-r1") < pos("qwen3"));
+    }
+
+    #[test]
+    fn is_orphan_gemini_sk_key_blocks_unmatched_sk_only() {
+        assert!(is_orphan_gemini_sk_key("sk-relay-123", None));
+        assert!(is_orphan_gemini_sk_key("sk-relay-123", Some("   ")));
+        assert!(!is_orphan_gemini_sk_key("sk-relay-123", Some("https://relay.example.com")));
+        assert!(!is_orphan_gemini_sk_key("AIzaSyRealGoogleKey", None));
+        assert!(!is_orphan_gemini_sk_key("", None));
+    }
+
+    #[test]
+    fn parse_zcode_config_providers_extracts_enabled_only_and_protocols() {
+        let raw = r#"{
+            "provider": {
+                "zai-api": {
+                    "enabled": true,
+                    "name": "Z.ai 直连",
+                    "options": { "baseURL": "https://api.z.ai/api/anthropic", "apiKey": "sk-zai-secret" },
+                    "models": { "GLM-5.3-Flash": {}, "GLM-5.3": {} }
+                },
+                "gone": {
+                    "enabled": false,
+                    "options": { "baseURL": "https://dead.example.com/v1", "apiKey": "sk-dead" }
+                },
+                "local-gw": {
+                    "enabled": true,
+                    "options": { "baseURL": "http://127.0.0.1:8787/v1" }
+                },
+                "gem-proxy": {
+                    "options": { "api": "https://generativelanguage.googleapis.com", "apiKey": "AIzaKey" }
+                },
+                "bad-no-scheme": {
+                    "options": { "baseURL": "ftp://nope", "apiKey": "k" }
+                }
+            }
+        }"#;
+        let eps = parse_zcode_config_providers(raw);
+        let ids: Vec<&str> = eps.iter().map(|e| e.info.id.as_str()).collect();
+        assert!(ids.contains(&"zcode-prov-zai-api"));
+        assert!(ids.contains(&"zcode-prov-local-gw"));
+        assert!(ids.contains(&"zcode-prov-gem-proxy"));
+        assert!(!ids.contains(&"zcode-prov-gone"));
+        assert!(!ids.contains(&"zcode-prov-bad-no-scheme"));
+
+        let zai = eps.iter().find(|e| e.info.id == "zcode-prov-zai-api").unwrap();
+        assert_eq!(zai.info.protocol, "anthropic");
+        assert!(zai.info.available_models.contains(&"GLM-5.3".to_string()));
+        assert_eq!(zai.info.model_hint, zai.info.available_models[0]);
+        assert!(!zai.info.key_masked.contains("secret"));
+
+        let gw = eps.iter().find(|e| e.info.id == "zcode-prov-local-gw").unwrap();
+        assert!(gw.info.is_local);
+        assert_eq!(gw.info.protocol, "openai");
+
+        let gem = eps.iter().find(|e| e.info.id == "zcode-prov-gem-proxy").unwrap();
+        assert_eq!(gem.info.protocol, "gemini");
+        assert_eq!(gem.info.auth_header_mode, "x-goog-api-key");
+    }
+
+    #[test]
+    fn prompt_injection_detection_flags_inflated_hi_tokens() {
+        assert!(!is_prompt_injection_suspected(Some(9)));
+        assert!(!is_prompt_injection_suspected(Some(45)));
+        assert!(!is_prompt_injection_suspected(Some(85)));
+        assert!(!is_prompt_injection_suspected(None));
+        assert!(is_prompt_injection_suspected(Some(86)));
+        assert!(is_prompt_injection_suspected(Some(420)));
     }
 }

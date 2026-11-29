@@ -559,7 +559,7 @@ impl MonitorEngine {
                     match run_hidden_command_stdout_with_proxy(
                         bin,
                         &graph_online,
-                        Duration::from_secs(75),
+                        Duration::from_secs(120),
                         proxy_url.as_deref(),
                     )
                     .await
@@ -570,7 +570,7 @@ impl MonitorEngine {
                             run_hidden_command_stdout_with_proxy(
                                 bin,
                                 &graph_offline,
-                                Duration::from_secs(60),
+                                Duration::from_secs(90),
                                 None,
                             )
                             .await
@@ -582,7 +582,7 @@ impl MonitorEngine {
                 let windows_out = match run_hidden_command_stdout_with_proxy(
                     bin,
                     &win_online_refs,
-                    Duration::from_secs(75),
+                    Duration::from_secs(120),
                     proxy_url.as_deref(),
                 )
                 .await
@@ -593,7 +593,7 @@ impl MonitorEngine {
                         run_hidden_command_stdout_with_proxy(
                             bin,
                             &win_offline_refs,
-                            Duration::from_secs(60),
+                            Duration::from_secs(90),
                             None,
                         )
                         .await
@@ -736,8 +736,10 @@ impl MonitorEngine {
         let (usd_to_cny, rate_source) = rate_res;
         let now_ms = now_unix_ms();
 
-        let snap = {
+        let (snap, preserved_cache) = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            let preserve_cache =
+                should_preserve_cached_snapshot(&g, effective_live.is_empty(), scan_err.is_some());
             g.loading = false;
             g.tokscale_available = tokscale_available;
             if tokscale_version.is_some() {
@@ -746,16 +748,20 @@ impl MonitorEngine {
             g.currency = cfg.monitor.currency;
             g.usd_to_cny = usd_to_cny;
             g.rate_source = rate_source;
-            g.periods = periods;
-            g.daily_history = daily_history;
-            g.kpis = kpis;
+            if !preserve_cache {
+                g.periods = periods;
+                g.daily_history = daily_history;
+                g.kpis = kpis;
+            }
             g.local_runtimes = runtimes;
             g.last_scan_ms = now_ms;
             g.last_error = scan_err;
-            g.clone()
+            (g.clone(), preserve_cache)
         };
 
-        self.persist_cache(&snap);
+        if !preserved_cache {
+            self.persist_cache(&snap);
+        }
         snap
     }
 
@@ -1854,4 +1860,47 @@ mod tests {
         assert_eq!(projects[0].clients[0].id, "antigravity");
         assert_eq!(projects[0].total_tokens, 9200 + 900);
     }
+
+    #[test]
+    fn preserves_cached_snapshot_on_timeout_when_live_records_empty() {
+        let mut snap = MonitorSnapshot::empty(CurrencyCode::USD);
+        assert!(!should_preserve_cached_snapshot(&snap, true, true));
+
+        snap.daily_history.push(DailyUsageBucket {
+            date: "2026-11-29".into(),
+            weekday: 6,
+            total_tokens: 1_500_000,
+            input_tokens: 1_000_000,
+            output_tokens: 500_000,
+            cache_read_tokens: 0,
+            cost_usd: 1.25,
+            message_count: 10,
+            by_client: HashMap::new(),
+            by_client_cost: HashMap::new(),
+        });
+        assert!(should_preserve_cached_snapshot(&snap, true, true));
+        assert!(!should_preserve_cached_snapshot(&snap, false, true));
+        assert!(!should_preserve_cached_snapshot(&snap, true, false));
+    }
+}
+
+pub(crate) fn should_preserve_cached_snapshot(
+    existing: &MonitorSnapshot,
+    effective_live_empty: bool,
+    has_scan_error: bool,
+) -> bool {
+    if !effective_live_empty || !has_scan_error {
+        return false;
+    }
+    let has_daily = existing.daily_history.iter().any(|d| d.total_tokens > 0);
+    let has_external_models = existing
+        .periods
+        .get("all")
+        .map(|p| {
+            p.models
+                .iter()
+                .any(|m| m.client_id != "lingohub" && m.total_tokens > 0)
+        })
+        .unwrap_or(false);
+    has_daily || has_external_models
 }

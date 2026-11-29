@@ -492,6 +492,23 @@ export interface DiscoveredEndpoint {
   has_key: boolean;
   key_masked: string;
   source_label: string;
+  available_models?: string[];
+  is_local?: boolean;
+  auth_header_mode?: string;
+}
+
+export interface EndpointModelsRequest {
+  protocol: 'openai' | 'anthropic' | 'gemini';
+  base_url: string;
+  api_key?: string | null;
+  endpoint_id?: string | null;
+}
+
+export interface EndpointModelsResponse {
+  models: string[];
+  source: string;
+  latency_ms: number;
+  warning: string | null;
 }
 
 export interface FingerprintProbeRequest {
@@ -541,6 +558,8 @@ export interface FingerprintReport {
     has_cache_usage: boolean;
     has_reasoning_usage: boolean;
     headers_observed: Array<{ name: string; value: string }>;
+    prompt_injection_suspected?: boolean;
+    auto_resolved_model?: string | null;
   };
   tokenizer: {
     hi_prompt_tokens: number | null;
@@ -551,6 +570,7 @@ export interface FingerprintReport {
   capabilities: {
     tool_use: { status: string; detail: string };
     thinking: { status: string; detail: string };
+    prompt_cache?: { status: string; detail: string };
   };
   behavioral: FingerprintBehavioralCell[];
   comparison: {
@@ -747,6 +767,8 @@ export const ipc = {
     c<void>('open_dashboard_window', { initialTab: initialTab ?? null, modelHint: modelHint ?? null }),
   closeDashboardWindow: z<void>('close_dashboard_window'),
   discoverFingerprintEndpoints: z<DiscoveredEndpoint[]>('discover_fingerprint_endpoints'),
+  listFingerprintModels: (request: EndpointModelsRequest) =>
+    c<EndpointModelsResponse>('list_fingerprint_models', { request }),
   listFingerprintBaselines: z<FingerprintBaseline[]>('list_fingerprint_baselines'),
   runModelFingerprint: (request: FingerprintProbeRequest) => c<FingerprintReport>('run_model_fingerprint', { request }),
   saveFingerprintBaseline: (name: string, report: FingerprintReport) =>

@@ -2759,6 +2759,13 @@ mod commands {
     }
 
     #[tauri::command]
+    pub async fn list_fingerprint_models(
+        request: crate::fingerprint::EndpointModelsRequest,
+    ) -> Result<crate::fingerprint::EndpointModelsResponse, AppError> {
+        crate::fingerprint::list_endpoint_models(request).await
+    }
+
+    #[tauri::command]
     pub fn list_fingerprint_baselines(
         state: State<'_, Arc<AppRuntimeState>>,
     ) -> Vec<crate::fingerprint::FingerprintBaseline> {
@@ -3046,6 +3053,7 @@ pub fn run() {
             commands::open_dashboard_window,
             commands::close_dashboard_window,
             commands::discover_fingerprint_endpoints,
+            commands::list_fingerprint_models,
             commands::list_fingerprint_baselines,
             commands::run_model_fingerprint,
             commands::save_fingerprint_baseline,

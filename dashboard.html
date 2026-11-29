@@ -225,10 +225,12 @@
                 <option value="gemini">Gemini 接口</option>
               </select>
               <input id="fpBaseUrl" class="fp-in" type="url" placeholder="中转站网址（如 https://api.xxx.com/v1）" />
-              <input id="fpModel" class="fp-in" type="text" placeholder="要测的模型名（如 claude-sonnet-4-5）" />
+              <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="点左侧拉取模型，或手填模型名（留空自动识别）" />
+              <datalist id="fpModelList"></datalist>
             </div>
             <div class="fp-fr">
               <input id="fpApiKey" class="fp-in" type="password" autocomplete="off" placeholder="粘贴 API 密钥（仅内存检测，绝不保存）" />
+              <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型列表</button>
               <button id="fpRunBtn" class="fp-rb" type="button">开始检测</button>
             </div>
           </div>
