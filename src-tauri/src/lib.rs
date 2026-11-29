@@ -1186,6 +1186,17 @@ fn apply_surface_appearance(win: &tauri::WebviewWindow, state: &AppRuntimeState)
     crate::platform::apply_window_backdrop(win, backdrop, opacity, is_dark);
 }
 
+fn embedded_app_icon() -> Option<tauri::image::Image<'static>> {
+    tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")).ok()
+}
+
+fn apply_window_app_icon(app: &AppHandle, win: &tauri::WebviewWindow) {
+    if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
+        let _ = win.set_icon(icon);
+    }
+    crate::platform::apply_window_taskbar_icon(win);
+}
+
 fn show_or_create_window_bg(
     app: AppHandle,
     label: &'static str,
@@ -1290,6 +1301,7 @@ fn show_or_create_window_bg(
                     .ok()?
                     .build()
                     .ok()?;
+                apply_window_app_icon(&app, &built);
                 if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                     if label != "edge-dock" {
                         apply_surface_appearance(&built, st.inner());
@@ -3024,6 +3036,7 @@ pub fn run() {
                 }
             }
             if let Some(ball_win) = handle.get_webview_window("ball") {
+                apply_window_app_icon(&handle, &ball_win);
                 let _ = state_for_setup.driver.set_no_activate(&ball_win, true);
                 let _ = state_for_setup
                     .driver
@@ -3036,9 +3049,7 @@ pub fn run() {
                 }
             }
             if let Some(main_win) = handle.get_webview_window("main") {
-                if let Some(icon) = app.default_window_icon() {
-                    let _ = main_win.set_icon(icon.clone());
-                }
+                apply_window_app_icon(&handle, &main_win);
                 apply_surface_appearance(&main_win, &state_for_setup);
                 let behavior = state_for_setup
                     .config
@@ -3143,8 +3154,8 @@ pub fn run() {
                                     .menu(&menu)
                                     .show_menu_on_left_click(false)
                                     .tooltip("灵桥小球 v2");
-                                if let Some(icon) = app.default_window_icon() {
-                                    tray = tray.icon(icon.clone());
+                                if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
+                                    tray = tray.icon(icon);
                                 }
                                 let _ = tray
                                     .on_tray_icon_event(|tray, event| {

@@ -115,6 +115,13 @@ pub fn trim_working_set() {
     }
 }
 
+pub fn apply_window_taskbar_icon(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    win::apply_window_taskbar_icon(window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 pub fn begin_ball_drag(
     window: &tauri::WebviewWindow,
     on_hardware_finish: Box<dyn FnOnce(bool, Option<(i32, i32)>) + Send>,

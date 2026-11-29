@@ -122,7 +122,8 @@ input, textarea, .code-box, .ws-path { user-select: text; }
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex: 1;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .brand-glyph { font-size: 13px; font-weight: 700; color: var(--accent); flex-shrink: 0; }
@@ -1284,7 +1285,7 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 118px;
+  max-width: 142px;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--ln);
@@ -1293,7 +1294,7 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   font-size: 9.5px;
   font-weight: 600;
   cursor: pointer;
-  flex-shrink: 1;
+  flex: 0 1 auto;
   transition: background 0.16s, border-color 0.16s, color 0.16s;
 }
 .bridge-status-chip:hover { background: var(--ch); color: var(--text); border-color: var(--ls); }
@@ -1463,6 +1464,12 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   justify-content: center;
 }
 .shell.is-mini-card .total-number { font-size: clamp(20px, 11vw, 30px); }
+
+@media (max-width: 440px) {
+  .title-rate {
+    display: none !important;
+  }
+}
 
 @media (max-width: 300px), (max-height: 250px) {
   .shell { gap: 6px; padding: 8px 10px; }

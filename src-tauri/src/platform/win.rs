@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use win32job::{ExtendedLimitInfo, Job};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -41,15 +41,71 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOPMOST, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_SWAPBUTTON,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_OVERLAPPED,
+    IsIconic, IsWindowVisible, LoadImageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPED,
 };
 
 pub struct WindowsPlatformDriver;
+
+/// Force-bind the embedded multi-resolution Win32 `.ico` resource (#32512) onto the HWND's
+/// `ICON_BIG` and `ICON_SMALL` slots so the Windows 11 taskbar & Alt-Tab always display the
+/// current sharp icon instead of falling back to stale `explorer.exe` `iconcache_*.db` entries.
+pub fn apply_window_taskbar_icon(window: &tauri::WebviewWindow) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hinst = HINSTANCE(hmod.0);
+        // tauri-build embeds icons/icon.ico under Win32 RT_GROUP_ICON resource ID 32512.
+        let res_id = PCWSTR(32512usize as *const u16);
+        let big_w = GetSystemMetrics(SM_CXICON).max(32);
+        let big_h = GetSystemMetrics(SM_CYICON).max(32);
+        let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+        if let Ok(h_big) = LoadImageW(
+            Some(hinst),
+            res_id,
+            IMAGE_ICON,
+            big_w,
+            big_h,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            if !h_big.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(h_big.0 as isize)),
+                );
+            }
+        }
+        if let Ok(h_small) = LoadImageW(
+            Some(hinst),
+            res_id,
+            IMAGE_ICON,
+            small_w,
+            small_h,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            if !h_small.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(h_small.0 as isize)),
+                );
+            }
+        }
+    }
+}
 
 pub fn trim_working_set() {
     unsafe {
