@@ -848,6 +848,8 @@ fn compute_local_sources_fingerprint() -> u64 {
         roots.push(home.join(".claude").join("projects"));
         roots.push(home.join(".codex").join("sessions"));
         roots.push(home.join(".zcode"));
+        roots.push(home.join(".dsh").join("sessions"));
+        roots.push(home.join(".dsh").join("storages").join("session_projcache"));
         roots.push(home.join(".commandcode"));
         roots.push(home.join(".muse"));
         roots.push(home.join(".qoder"));

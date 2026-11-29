@@ -1,7 +1,7 @@
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { formatCompactTokens, formatReadableMoneyFromUsd, getVendorLabel } from '../shared/format.ts';
 import { formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
-import type { DiscoveredEndpoint, FingerprintBaseline, FingerprintReport, ModelUsageItem, MonitorSnapshot } from '../shared/ipc.ts';
+import type { DiscoveredEndpoint, EndpointHealthResult, FingerprintBaseline, FingerprintReport, ModelUsageItem, MonitorSnapshot } from '../shared/ipc.ts';
 import { escapeXml as x } from './charts.ts';
 
 export interface FingerprintController {
@@ -55,6 +55,24 @@ function prettyModelName(raw: string): { display: string; originTag: string | nu
   return { display: s, originTag: null };
 }
 
+const HIDDEN_STORE_KEY = 'lingohub.fp.hiddenEndpoints';
+const DEAD_STATUSES = ['auth_failed', 'quota_exhausted', 'unreachable', 'offline_local'];
+const AUTH_FAIL_RE = /401|403|invalid_api_key|invalid api key|authentication|unauthorized|expired|revoked|密钥无效/i;
+const QUOTA_FAIL_RE = /402|insufficient_quota|insufficient_balance|quota|余额不足|欠费/i;
+
+function loadHiddenIds(): Set<string> {
+  const ids = new Set<string>();
+  try {
+    const raw = localStorage.getItem(HIDDEN_STORE_KEY);
+    if (!raw) return ids;
+    const list: unknown = JSON.parse(raw);
+    if (Array.isArray(list)) for (const id of list) if (typeof id === 'string') ids.add(id);
+  } catch {
+    return ids;
+  }
+  return ids;
+}
+
 export function createFingerprintController(showToast: (msg: string) => void): FingerprintController {
   let loaded = false, probing = false, manual = false, bound = false;
   let title = '', baseId = '', mode: 'quick' | 'deep' = 'quick', activeIdx = 0;
@@ -64,16 +82,42 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const resMap = new Map<string, FingerprintReport>();
   const epModelsMap = new Map<string, string[]>();
   const epSelectedModel = new Map<string, string>();
+  const healthMap = new Map<string, EndpointHealthResult>();
+  const hiddenIds = loadHiddenIds();
+  let checkingHealth = false;
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
 
+  const saveHiddenIds = () => {
+    try { localStorage.setItem(HIDDEN_STORE_KEY, JSON.stringify([...hiddenIds])); } catch { /* 存储不可用时仅内存生效 */ }
+  };
   const localRunning = (e: DiscoveredEndpoint) => !!snap?.local_runtimes?.some((r) => r.running && e.id === `local-${r.id}`);
   const localReachable = (e: DiscoveredEndpoint): boolean => {
     if (e.local_reachable != null) return e.local_reachable;
     if (isLocalEngine(e)) return localRunning(e);
     return !!e.has_key;
   };
-  const liveEps = () => eps.filter((e) => (e.is_local ? localReachable(e) === true : e.has_key));
-  const offlineLocalEps = () => eps.filter((e) => !!e.is_local && localReachable(e) === false && e.source_label !== '本地推理引擎');
+  const healthOf = (e: DiscoveredEndpoint): { status: string; reason: string | null; latencyMs: number } => {
+    const hit = healthMap.get(e.id);
+    if (hit) return { status: hit.health_status, reason: hit.health_reason, latencyMs: hit.latency_ms };
+    if (e.is_local && localReachable(e) === false) return { status: 'offline_local', reason: null, latencyMs: 0 };
+    if (e.health_status) return { status: e.health_status, reason: e.health_reason ?? null, latencyMs: 0 };
+    return { status: 'unknown', reason: null, latencyMs: 0 };
+  };
+  const isDeadStatus = (status: string): boolean => DEAD_STATUSES.includes(status);
+  const isOauthManaged = (e: DiscoveredEndpoint): boolean => healthOf(e).status === 'oauth_managed';
+  const liveApiEps = () => eps.filter((e) => !hiddenIds.has(e.id) && !isOauthManaged(e) && !isDeadStatus(healthOf(e).status) && (e.is_local ? localReachable(e) === true : e.has_key));
+  const visibleActiveEps = () => [
+    ...liveApiEps(),
+    ...eps.filter((e) => !hiddenIds.has(e.id) && isOauthManaged(e)),
+  ];
+  const foldedEps = () => eps.filter((e) => {
+    if (hiddenIds.has(e.id)) return true;
+    if (!isDeadStatus(healthOf(e).status)) return false;
+    return e.source_label !== '本地推理引擎';
+  });
+  const isDshChannel = (e: DiscoveredEndpoint) => /dsh|agy-?link/i.test(`${e.app_name ?? ''} ${e.app_id ?? ''} ${e.agent_display_name ?? ''} ${e.source_label ?? ''}`);
+  const groupName = (e: DiscoveredEndpoint) => (isDshChannel(e) ? 'DSH' : e.app_name?.trim() || '其他渠道');
+  const iconIdFor = (e: DiscoveredEndpoint | undefined) => (e && isDshChannel(e) ? 'dsh' : e?.app_id || e?.app_name || '');
   const modelPool = (e: DiscoveredEndpoint) => epModelsMap.get(e.id) ?? e.available_models ?? [];
   const softwareName = (e: DiscoveredEndpoint) => e.app_name?.trim() || (e.app_id ? vlabel(e.app_id) : '') || e.label.split(' ')[0];
   const epTitle = (e: DiscoveredEndpoint, m: string) => `${softwareName(e)} · ${e.agent_display_name || e.label} · ${m || '自动识别模型'}`;
@@ -108,12 +152,28 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
   const bestModel = (e: DiscoveredEndpoint) => epSelectedModel.get(e.id) ?? defaultModelFor(e);
 
+  const latencyBadge = (e: DiscoveredEndpoint): string => {
+    const health = healthOf(e);
+    if (health.status === 'alive') return `<span class="fp-lat">● 可用 ${Math.max(0, Math.round(health.latencyMs))}ms</span>`;
+    if (checkingHealth && health.status === 'unknown') return `<span class="fp-lat">测活中…</span>`;
+    return '';
+  };
   const statusOf = (e: DiscoveredEndpoint): [string, string] => {
     if (e.bound_agents?.length) return ['★ 正在使用', 'live'];
     if (e.is_local && localReachable(e) === true) return ['● 运行中', 'ok'];
     const route = e.route_summary ?? '';
     if (route.includes('官网直连') || route.includes('官方套餐')) return ['官网直连', 'info'];
     return ['在线中转', 'info'];
+  };
+  const failBadge = (e: DiscoveredEndpoint): [string, string] => {
+    if (hiddenIds.has(e.id)) return ['已隐藏', 'muted'];
+    switch (healthOf(e).status) {
+      case 'auth_failed': return ['密钥已失效', 'err'];
+      case 'quota_exhausted': return ['余额不足', 'warn'];
+      case 'unreachable': return ['无法连接', 'err'];
+      case 'offline_local': return ['本地未启动', 'muted'];
+      default: return ['已失效', 'muted'];
+    }
   };
 
   const epFor = (cid: string, model: string) => {
@@ -128,7 +188,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       if (pool.length) return pool.some((m) => m.trim().toLowerCase() === mRaw || baseModelName(m) === mBase);
       return [e.model_hint, e.active_model_hint ?? ''].some((m) => !!(m && m.trim()) && (m.trim().toLowerCase() === mRaw || baseModelName(m) === mBase));
     };
-    return liveEps().find(matchModel) ?? offlineLocalEps().find(matchModel);
+    return visibleActiveEps().find(matchModel) ?? foldedEps().find(matchModel);
   };
 
   const remember = (key: string, r: FingerprintReport) => {
@@ -162,14 +222,6 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     }
   };
 
-  const refreshMissingModels = async () => {
-    const targets = eps.filter((e) => !(e.is_local || isLocalEngine(e)) && e.has_key && !(epModelsMap.get(e.id)?.length));
-    if (!targets.length) return;
-    let any = false;
-    await Promise.all(targets.map(async (e) => { if ((await fetchModelsFor(e, true)).length) any = true; }));
-    if (any) paintAll();
-  };
-
   const selHtml = (e: DiscoveredEndpoint) => {
     const pool = modelPool(e);
     if (!pool.length) return `<select class="fp-csel" data-fp-sel="${x(e.id)}"><option value="">自动查询可用模型</option></select>`;
@@ -187,32 +239,52 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     return `<select class="fp-csel" data-fp-sel="${x(e.id)}">${opts.join('')}</select>`;
   };
 
-  const channelCard = (e: DiscoveredEndpoint, offline: boolean) => {
-    const [sl, sc] = offline ? ['未启动', 'muted'] : statusOf(e);
+  const hideBtn = (e: DiscoveredEndpoint) =>
+    `<button class="fp-hide-btn" type="button" data-fp-hide="${x(e.id)}" title="隐藏此配置">×</button>`;
+
+  const channelCard = (e: DiscoveredEndpoint, mode: 'live' | 'oauth' | 'folded') => {
+    const disp = e.agent_display_name || e.label;
     const route = `走向：${e.route_summary || e.base_url}${!e.is_local && e.key_masked ? ` · ${e.key_masked}` : ''}`;
     const binds = e.bound_agents?.length
       ? `<div class="fp-binds">${e.bound_agents.map((a, i) => T('live', i === 0 ? `绑定角色：${a}` : a)).join('')}</div>`
       : '';
-    const lm = offline ? '' : B(`data-fp-lm="${x(e.id)}"${probing ? ' disabled' : ''} title="免费拉取最新模型列表"`, '↻');
-    return `<div class="fp-cp"><div class="fp-cph"><span class="fp-cnm">${x(e.agent_display_name || e.label)}</span>${T(sc, sl)}<span class="fp-cact">${lm}${B(`data-fp-ep="${x(e.id)}"${probing ? ' disabled' : ''}`, '验真')}</span></div><span class="fp-crt">${x(route)}</span>${binds}${selHtml(e)}</div>`;
+    if (mode === 'folded') {
+      const [fl, fc] = failBadge(e);
+      const reason = healthOf(e).reason;
+      const reasonHtml = reason ? `<span class="fp-fail-reason">${x(reason)}</span>` : '';
+      const acts = hiddenIds.has(e.id)
+        ? B(`data-fp-unhide="${x(e.id)}"`, '恢复')
+        : `${B(`data-fp-ep="${x(e.id)}"${probing ? ' disabled' : ''}`, '重试')}${B(`data-fp-hide="${x(e.id)}"`, '隐藏')}`;
+      return `<div class="fp-cp is-folded"><div class="fp-cph"><span class="fp-cnm">${x(disp)}</span>${T(fc, fl)}<span class="fp-cact">${acts}</span></div><span class="fp-crt">${x(route)}</span>${reasonHtml}${binds}${selHtml(e)}</div>`;
+    }
+    if (mode === 'oauth') {
+      const role = e.bound_agents?.includes('dsh-agy-link') ? 'dsh-agy-link 插件' : e.bound_agents?.[0];
+      const roleHtml = role ? `<div class="fp-binds">${T('info', role)}</div>` : '';
+      return `<div class="fp-cp"><div class="fp-cph"><span class="fp-cnm">${x(disp)}</span>${T('info', '内置订阅')}<span class="fp-cact">${B(`data-fp-oauth-test="${x(e.id)}"`, '测同款中转')}${hideBtn(e)}</span></div><span class="fp-crt">${x(route)}</span>${roleHtml}${selHtml(e)}</div>`;
+    }
+    const [sl, sc] = statusOf(e);
+    return `<div class="fp-cp"><div class="fp-cph"><span class="fp-cnm">${x(disp)}</span>${T(sc, sl)}${latencyBadge(e)}<span class="fp-cact">${B(`data-fp-lm="${x(e.id)}"${probing ? ' disabled' : ''} title="免费拉取最新模型列表"`, '↻')}${B(`data-fp-ep="${x(e.id)}"${probing ? ' disabled' : ''}`, '验真')}${hideBtn(e)}</span></div><span class="fp-crt">${x(route)}</span>${binds}${selHtml(e)}</div>`;
   };
 
   const paintChannels = (bar: HTMLElement) => {
-    const live = liveEps(), off = offlineLocalEps();
-    bar.classList.toggle('hidden', !live.length && !off.length);
-    if (!live.length && !off.length) { bar.innerHTML = ''; return; }
+    const active = visibleActiveEps(), folded = foldedEps();
+    bar.classList.toggle('hidden', !active.length && !folded.length);
+    if (!active.length && !folded.length) { bar.innerHTML = ''; return; }
     const groups = new Map<string, DiscoveredEndpoint[]>();
-    for (const e of live) {
-      const key = e.app_name?.trim() || '其他渠道';
+    for (const e of active) {
+      const key = groupName(e);
       const arr = groups.get(key) ?? [];
       arr.push(e);
       groups.set(key, arr);
     }
-    const liveHtml = [...groups.entries()].map(([name, list]) => `<div class="fp-grp"><div class="fp-gh">${renderBrandIconHtml(list[0]?.app_id || list[0]?.app_name || name, { size: 15 })}<strong>${x(name)}</strong><span class="fp-gn">${list.length} 个在线/运行中配置</span></div><div class="fp-gg">${list.map((e) => channelCard(e, false)).join('')}</div></div>`).join('');
-    const offHtml = off.length
-      ? `<details class="fp-det fp-offline-det"><summary>未启动的本地配置（${off.length} 个：${x(off.map((e) => e.agent_display_name || e.label).join('、'))}）</summary><div class="fp-gg">${off.map((e) => channelCard(e, true)).join('')}</div></details>`
+    const liveHtml = [...groups.entries()].map(([name, list]) =>
+      `<div class="fp-grp"><div class="fp-gh">${renderBrandIconHtml(iconIdFor(list[0]) || name, { size: 15 })}<strong>${x(name)}</strong><span class="fp-gn">${list.length} 个可用配置</span></div><div class="fp-gg">${list.map((e) => channelCard(e, isOauthManaged(e) ? 'oauth' : 'live')).join('')}</div></div>`,
+    ).join('');
+    const names = folded.map((e) => e.agent_display_name || e.label).join('、');
+    const foldedHtml = folded.length
+      ? `<details class="fp-det fp-offline-det"><summary>已失效、未启动或已隐藏的配置（${folded.length} 个：${x(names)}）</summary><div class="fp-gg">${folded.map((e) => channelCard(e, 'folded')).join('')}</div></details>`
       : '';
-    bar.innerHTML = liveHtml + offHtml;
+    bar.innerHTML = liveHtml + foldedHtml;
   };
 
   const paintFilter = () => {
@@ -226,27 +298,33 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const archiveCard = (m: ModelUsageItem) => {
     const p = m.input_tokens + m.cache_read_tokens, hit = p > 0 ? Math.round((m.cache_read_tokens / p) * 100) : 0;
     const ep = epFor(m.client_id, m.model);
+    const epHealth = ep ? healthOf(ep).status : 'unknown';
+    const dead = !!ep && isDeadStatus(epHealth);
     const offline = !!ep && !!ep.is_local && localReachable(ep) === false;
     const r = reportFor(m.model);
     const [rl, rc] = r ? (VM[r.verdict] ?? VM.collected) : ep ? ['可自动测', 'ok'] : ['客户端托管', 'muted'];
     const pretty = prettyModelName(m.model);
     const appName = ep ? ep.app_name || vlabel(m.client_id) : vlabel(m.client_id);
+    const deadLabel = epHealth === 'auth_failed' ? '密钥已失效' : epHealth === 'quota_exhausted' ? '余额不足' : '不可用';
     const attr = !ep
       ? `${x(appName)} 客户端内置通道（非外置 Key）`
-      : offline
-        ? `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（本地未启动）`
-        : `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（${x(ep.route_summary || ep.base_url)}）`;
-    const btn = !ep ? '测同款中转' : offline ? '测中转' : '一键验真';
+      : dead
+        ? `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（${deadLabel}）`
+        : offline
+          ? `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（本地未启动）`
+          : `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（${x(ep.route_summary || ep.base_url)}）`;
+    const btn = !ep ? '测同款中转' : dead ? '测中转' : offline ? '测中转' : '一键验真';
     const tag = pretty.originTag ? ` <i class="fp-ot">${x(pretty.originTag)}</i>` : '';
-    return `<div class="fp-ac"><div class="fp-ah"><span class="fp-an" title="${x(`${m.model} (${m.provider})`)}">${renderBrandIconHtml(m.model, { provider: m.provider, size: 18 })}<span class="fp-om">${x(pretty.display)}</span></span>${B(`data-fp-m="${x(m.model)}" data-fp-p="${x(m.provider)}" data-fp-c="${x(m.client_id)}"${probing ? ' disabled' : ''}`, btn)}</div><div class="fp-ar${ep && !offline ? ' is-live' : ''}">${attr}</div><div class="fp-am">${x(vlabel(m.client_id))} · ${x(formatCompactTokens(m.total_tokens))} · ${x(formatReadableMoneyFromUsd(m.cost_usd, snap!.currency, snap!.usd_to_cny))}${tag}</div><div class="fp-as"><span>速度 ${m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)}ms/1k` : '—'}</span><span>缓存 ${hit}%</span>${T(rc, r ? `${rl} ${r.confidence_score}分` : rl)}</div></div>`;
+    return `<div class="fp-ac"><div class="fp-ah"><span class="fp-an" title="${x(`${m.model} (${m.provider})`)}">${renderBrandIconHtml(m.model, { provider: m.provider, size: 18 })}<span class="fp-om">${x(pretty.display)}</span></span>${B(`data-fp-m="${x(m.model)}" data-fp-p="${x(m.provider)}" data-fp-c="${x(m.client_id)}"${probing ? ' disabled' : ''}`, btn)}</div><div class="fp-ar${ep && !dead && !offline ? ' is-live' : ''}">${attr}</div><div class="fp-am">${x(vlabel(m.client_id))} · ${x(formatCompactTokens(m.total_tokens))} · ${x(formatReadableMoneyFromUsd(m.cost_usd, snap!.currency, snap!.usd_to_cny))}${tag}</div><div class="fp-as"><span>速度 ${m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)}ms/1k` : '—'}</span><span>缓存 ${hit}%</span>${T(rc, r ? `${rl} ${r.confidence_score}分` : rl)}</div></div>`;
   };
 
   const paintAll = () => {
-    const live = liveEps(), off = offlineLocalEps(), sum = $('fpAutoSummary'), ab = $<HTMLButtonElement>('fpAutoAllBtn'), bar = $('fpChannelsBar');
+    const live = liveApiEps(), folded = foldedEps(), sum = $('fpAutoSummary'), ab = $<HTMLButtonElement>('fpAutoAllBtn'), bar = $('fpChannelsBar');
+    const oauthCount = eps.filter((e) => !hiddenIds.has(e.id) && isOauthManaged(e)).length;
     if (sum) {
-      sum.textContent = live.length
-        ? `已按 AI 软件分组 · 当前 ${live.length} 个在线/运行中配置可一键验真${off.length ? `（另有 ${off.length} 个本地配置未启动，已折叠）` : ''}`
-        : `本机多为客户端账号托管${off.length ? `（另有 ${off.length} 个本地配置未启动，已折叠）` : ''}；如需测中转站，点「手动测中转站」`;
+      sum.textContent = checkingHealth
+        ? '正在免费测活并同步真实模型（不消耗额度）…'
+        : `已按 AI 软件分组 · ${live.length} 个可用配置可一键验真${oauthCount ? ` · ${oauthCount} 个内置订阅` : ''}${folded.length ? `（${folded.length} 个失效/未启动/隐藏已折叠）` : ''}`;
     }
     if (ab) { ab.disabled = probing; ab.textContent = probing ? '体检中…' : live.length ? `⚡ 一键体检(${live.length})` : '⚡ 测中转站'; }
     if (bar) paintChannels(bar);
@@ -329,6 +407,55 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     try { const s = await ipc.saveFingerprintBaseline(`${r.metadata.requested_model} (${r.host_hint})`, r); bases = [s, ...bases.filter((b) => b.id !== s.id)]; } catch {}
   };
 
+  const demoteOnProbeFailure = (epId: string, errMsg: string): boolean => {
+    if (!epId) return false;
+    const prev = healthMap.get(epId);
+    const make = (health_status: string, health_reason: string): EndpointHealthResult => ({
+      endpoint_id: epId,
+      health_status,
+      health_reason,
+      latency_ms: prev?.latency_ms ?? 0,
+      live_models: prev?.live_models ?? [],
+    });
+    if (AUTH_FAIL_RE.test(errMsg)) {
+      healthMap.set(epId, make('auth_failed', '实测认证失败：密钥已失效或无权限'));
+      return true;
+    }
+    if (QUOTA_FAIL_RE.test(errMsg)) {
+      healthMap.set(epId, make('quota_exhausted', '实测提示余额不足或额度已耗尽'));
+      return true;
+    }
+    return false;
+  };
+
+  const syncHealthToEndpoint = (ep: DiscoveredEndpoint, hit: EndpointHealthResult) => {
+    ep.health_status = hit.health_status;
+    ep.health_reason = hit.health_reason;
+    if (hit.live_models?.length) {
+      epModelsMap.set(ep.id, hit.live_models);
+      ep.available_models = hit.live_models;
+      if (!epSelectedModel.get(ep.id)) epSelectedModel.set(ep.id, defaultModelFor(ep));
+    }
+  };
+
+  const runHealthCheck = async (notify = false) => {
+    if (!isTauriRuntime()) return;
+    checkingHealth = true; paintAll();
+    try {
+      const list = await ipc.checkFingerprintEndpointsHealth();
+      for (const item of list ?? []) {
+        healthMap.set(item.endpoint_id, item);
+        const ep = eps.find((k) => k.id === item.endpoint_id);
+        if (ep) syncHealthToEndpoint(ep, item);
+      }
+    } catch { /* 免费测活失败时保持原有展示，不打扰用户 */ }
+    checkingHealth = false; paintAll();
+    if (notify) {
+      const deadCount = eps.filter((e) => !hiddenIds.has(e.id) && isDeadStatus(healthOf(e).status) && e.source_label !== '本地推理引擎').length;
+      showToast(`测活完成：${liveApiEps().length} 个可用，${deadCount} 个失效/未启动已自动折叠`);
+    }
+  };
+
   const runOne = async (o: RunReq & { mode: 'quick' | 'deep'; title: string }) => {
     if (probing) return;
     if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
@@ -338,7 +465,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       report = r; batch = [{ label: o.title, report: r, req: { epId: o.epId, protocol: o.protocol, base_url: o.base_url, api_key: o.api_key, model: o.model } }];
       remember(r.metadata.returned_model || o.model || o.epId, r); await autoSave(r);
       showToast(`体检完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)`);
-    } catch (e) { batch = [{ label: o.title, error: formatIpcError(e) }]; report = null; showToast(`体检失败：${formatIpcError(e)}`); }
+    } catch (e) {
+      const msg = formatIpcError(e);
+      batch = [{ label: o.title, error: msg }]; report = null;
+      const demoted = demoteOnProbeFailure(o.epId, msg);
+      showToast(demoted ? '该配置密钥/额度已失效，已自动移入「已失效配置」折叠区' : `体检失败：${msg}`);
+    }
     finally { probing = false; paintAll(); }
   };
 
@@ -351,9 +483,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const runAll = async () => {
     if (probing) return;
     if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
-    const live = liveEps();
+    const live = liveApiEps();
     if (!live.length) { toggleManual(true); return showToast('暂无在线/运行中的渠道，已展开手动测中转站'); }
     probing = true; batch = []; activeIdx = 0; report = null;
+    let demotedCount = 0;
     for (const ep of live) {
       const m = bestModel(ep) || '', lbl = epTitle(ep, m);
       title = lbl; paintAll();
@@ -361,12 +494,18 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       try {
         const r = await ipc.runModelFingerprint({ protocol: ep.protocol, base_url: ep.base_url, api_key: null, endpoint_id: ep.id, model: m, mode: 'quick', baseline_id: null });
         batch.push({ label: lbl, report: r, req }); remember(r.metadata.returned_model || m || ep.id, r); await autoSave(r);
-      } catch (e) { batch.push({ label: lbl, error: friendlyError(ep, e), req }); }
+      } catch (e) {
+        const msg = friendlyError(ep, e);
+        batch.push({ label: lbl, error: msg, req });
+        if (demoteOnProbeFailure(ep.id, formatIpcError(e))) demotedCount += 1;
+      }
     }
     const firstOk = batch.findIndex((b) => b.report);
     activeIdx = firstOk >= 0 ? firstOk : 0; report = batch[activeIdx]?.report ?? null;
     const okCount = batch.filter((b) => b.report).length;
-    probing = false; paintAll(); showToast(`一键体检完成：${okCount}/${batch.length} 渠道通过`);
+    probing = false; paintAll();
+    const demotedHint = demotedCount ? `，${demotedCount} 个失效配置已自动折叠` : '';
+    showToast(`一键体检完成：${okCount}/${batch.length} 渠道通过${demotedHint}`);
   };
 
   const fetchManualModels = async () => {
@@ -386,9 +525,23 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     } catch (e) { showToast(`拉取失败：${formatIpcError(e)}`); }
   };
 
+  const openOauthRelay = (e: DiscoveredEndpoint) => {
+    const m = bestModel(e) || e.model_hint || '';
+    const pr = $<HTMLSelectElement>('fpProtocol'); if (pr) pr.value = e.protocol;
+    const mod = $<HTMLInputElement>('fpModel'); if (mod) mod.value = m;
+    toggleManual(true); $('fpWorkbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    showToast(`已展开手动测中转站，填入同款中转网址即可验真（预填模型：${m || '自动识别'}）`);
+  };
+
   const pickModel = (model: string, provider?: string, cid?: string) => {
     bind(); const clean = model.trim(); if (!clean) return;
     const ep = cid ? epFor(cid, clean) : undefined;
+    if (ep && isDeadStatus(healthOf(ep).status)) {
+      toggleManual(true);
+      const mod = $<HTMLInputElement>('fpModel'); if (mod) mod.value = clean;
+      $('fpWorkbench')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return showToast(`「${clean}」原渠道已失效，已展开手动测中转站，填入同款中转网址即可验真`);
+    }
     if (ep) return void runOne({ epId: ep.id, protocol: ep.protocol, base_url: ep.base_url, api_key: null, model: clean, mode: 'quick', title: epTitle(ep, clean) });
     const p = protoOf(clean, provider), pr = $<HTMLSelectElement>('fpProtocol'), u = $<HTMLInputElement>('fpBaseUrl'), mod = $<HTMLInputElement>('fpModel');
     if (pr) pr.value = p; if (u) u.value = urlOf(p); if (mod) mod.value = clean;
@@ -412,7 +565,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const m = $<HTMLInputElement>('fpModel')?.value.trim() ?? '';
       void runOne({ epId: '', protocol: p, base_url: $<HTMLInputElement>('fpBaseUrl')?.value.trim() || urlOf(p), api_key: $<HTMLInputElement>('fpApiKey')?.value.trim() || null, model: m, mode, title: m || '手动体检（自动识别模型）' });
     });
-    $('fpRediscoverBtn')?.addEventListener('click', () => { loaded = false; void ensureLoaded().then(() => showToast(`已重扫（在线/运行中 ${liveEps().length} 渠道）`)); });
+    $('fpRediscoverBtn')?.addEventListener('click', () => { loaded = false; void ensureLoaded(true); });
     $('fpChannelsBar')?.addEventListener('change', (e) => {
       const sel = e.target instanceof Element ? e.target.closest<HTMLSelectElement>('[data-fp-sel]') : null; if (!sel) return;
       const id = sel.dataset.fpSel ?? ''; if (id) epSelectedModel.set(id, sel.value);
@@ -421,6 +574,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const el = e.target instanceof Element ? e.target : null;
       const lm = el?.closest<HTMLElement>('[data-fp-lm]');
       if (lm) { const ep = eps.find((k) => k.id === lm.dataset.fpLm); if (ep) void fetchModelsFor(ep, false).then(() => paintAll()); return; }
+      const hb = el?.closest<HTMLElement>('[data-fp-hide]');
+      if (hb) { const id = hb.dataset.fpHide ?? ''; if (id) { hiddenIds.add(id); saveHiddenIds(); paintAll(); } return; }
+      const ub = el?.closest<HTMLElement>('[data-fp-unhide]');
+      if (ub) { const id = ub.dataset.fpUnhide ?? ''; if (id) { hiddenIds.delete(id); saveHiddenIds(); paintAll(); } return; }
+      const ot = el?.closest<HTMLElement>('[data-fp-oauth-test]');
+      if (ot) { const ep = eps.find((k) => k.id === ot.dataset.fpOauthTest); if (ep) openOauthRelay(ep); return; }
       const b = el?.closest<HTMLElement>('[data-fp-ep]'); if (!b) return;
       const ep = eps.find((k) => k.id === b.dataset.fpEp); if (!ep) return;
       const m = epSelectedModel.get(ep.id) ?? bestModel(ep);
@@ -448,7 +607,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     });
   };
 
-  const ensureLoaded = async () => {
+  const ensureLoaded = async (notifyHealth = false) => {
     bind();
     if (!loaded && isTauriRuntime()) {
       loaded = true;
@@ -456,7 +615,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       for (const e of eps) {
         if (e.available_models?.length) epModelsMap.set(e.id, e.available_models);
       }
-      void refreshMissingModels();
+      paintAll();
+      void runHealthCheck(notifyHealth);
+      return;
     }
     paintAll();
   };

@@ -2816,6 +2816,12 @@ mod commands {
     }
 
     #[tauri::command]
+    pub async fn check_fingerprint_endpoints_health() -> Vec<crate::fingerprint::EndpointHealthResult>
+    {
+        crate::fingerprint::check_endpoints_health().await
+    }
+
+    #[tauri::command]
     pub fn close_dashboard_window(app: AppHandle) -> Result<(), AppError> {
         if let Some(win) = app.get_webview_window("dashboard") {
             hide_and_schedule_dashboard_reclaim(&app, &win);
@@ -3058,6 +3064,7 @@ pub fn run() {
             commands::run_model_fingerprint,
             commands::save_fingerprint_baseline,
             commands::delete_fingerprint_baseline,
+            commands::check_fingerprint_endpoints_health,
             commands::get_activity_sessions,
             commands::rollback_session,
             commands::export_usage_report,

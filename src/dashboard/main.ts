@@ -1735,6 +1735,35 @@ function bindEvents(): void {
     }
   });
 
+  const syncMaxUi = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const maxed = await getCurrentWindow().isMaximized();
+      byId('dashShell')?.classList.toggle('is-maximized', maxed);
+      const mb = byId('maxBtn');
+      if (mb) {
+        mb.textContent = maxed ? '❐' : '□';
+        mb.title = maxed ? '还原窗口大小' : '最大化窗口';
+      }
+    } catch {}
+  };
+  const toggleDashboardMaximize = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const win = getCurrentWindow();
+      if (await win.isMaximized()) await win.unmaximize();
+      else await win.maximize();
+      await syncMaxUi();
+    } catch {}
+  };
+  byId('maxBtn')?.addEventListener('click', () => void toggleDashboardMaximize());
+  document.querySelector('.dash-header')?.addEventListener('dblclick', (ev) => {
+    if (ev.target instanceof Element && ev.target.closest('button, input, select, .dash-tabs, .dash-header-actions')) return;
+    void toggleDashboardMaximize();
+  });
+  window.addEventListener('resize', () => void syncMaxUi());
+  void syncMaxUi();
+
   byId('minBtn')?.addEventListener('click', async () => {
     if (!isTauriRuntime()) return;
     try {

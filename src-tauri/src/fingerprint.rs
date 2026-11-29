@@ -44,6 +44,23 @@ pub struct DiscoveredEndpoint {
     pub active_model_hint: Option<String>, // 实际正在使用/绑定的默认模型名
     #[serde(default)]
     pub local_reachable: Option<bool>, // 本地端口 TCP 探测结果
+    #[serde(default = "default_health_status")]
+    pub health_status: String, // "unknown" | "alive" | "reachable" | "oauth_managed" | "auth_failed" | "quota_exhausted" | "unreachable" | "offline_local"
+    #[serde(default)]
+    pub health_reason: Option<String>, // 简明大白话原因
+}
+
+fn default_health_status() -> String {
+    "unknown".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointHealthResult {
+    pub endpoint_id: String,
+    pub health_status: String,
+    pub health_reason: Option<String>,
+    pub latency_ms: u64,
+    pub live_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -516,6 +533,128 @@ fn model_priority_rank(model: &str, priority: &[&str]) -> usize {
         .unwrap_or(priority.len())
 }
 
+/// Classifies the health of a free `/models` probe from its HTTP status and body.
+/// Distinguishes a genuinely dead key/quota from a vendor that simply does not
+/// expose a free model-list endpoint.
+pub(crate) fn classify_models_probe_health(
+    status_code: u16,
+    body: &str,
+) -> (String, Option<String>) {
+    match status_code {
+        401 | 403 => (
+            "auth_failed".to_string(),
+            Some(format!("密钥已失效或无权限 (HTTP {})", status_code)),
+        ),
+        402 => (
+            "quota_exhausted".to_string(),
+            Some("账户余额不足或额度已耗尽 (HTTP 402)".to_string()),
+        ),
+        404 | 405 | 400 | 422 => {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("invalid_api_key")
+                || lower.contains("invalid api key")
+                || lower.contains("authentication")
+                || lower.contains("unauthorized")
+                || lower.contains("expired")
+                || lower.contains("revoked")
+            {
+                (
+                    "auth_failed".to_string(),
+                    Some("密钥认证失败或已过期".to_string()),
+                )
+            } else if lower.contains("insufficient_quota")
+                || lower.contains("insufficient balance")
+                || (lower.contains("balance") && lower.contains("not enough"))
+                || lower.contains("余额不足")
+                || lower.contains("欠费")
+            {
+                (
+                    "quota_exhausted".to_string(),
+                    Some("账户余额不足或套餐已到期".to_string()),
+                )
+            } else {
+                (
+                    "reachable".to_string(),
+                    Some("服务已连通（未开放模型清单，可直接点验真）".to_string()),
+                )
+            }
+        }
+        code if code >= 500 => (
+            "unreachable".to_string(),
+            Some(format!("服务端异常 (HTTP {})", code)),
+        ),
+        code if (200..=299).contains(&code) => classify_wrapped_probe_success(body),
+        other => (
+            "unreachable".to_string(),
+            Some(format!("服务端返回异常状态 (HTTP {})", other)),
+        ),
+    }
+}
+
+/// Many relays return HTTP 200 while wrapping a business error in the JSON body.
+fn classify_wrapped_probe_success(body: &str) -> (String, Option<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return ("alive".to_string(), None);
+    };
+
+    let success_false = v.get("success").and_then(|s| s.as_bool()) == Some(false);
+    let has_error_obj = v
+        .get("error")
+        .map(|e| {
+            !e.is_null()
+                && !(e.as_object().map(|o| o.is_empty()).unwrap_or(false))
+                && !(e.as_str().map(|s| s.trim().is_empty()).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    let code_num = v
+        .get("code")
+        .and_then(|c| c.as_i64())
+        .or_else(|| v.get("status").and_then(|c| c.as_i64()));
+    let code_bad = code_num
+        .map(|n| n != 0 && n != 200)
+        .unwrap_or(false);
+
+    if !(success_false || has_error_obj || code_bad) {
+        return ("alive".to_string(), None);
+    }
+
+    let lower = body.to_ascii_lowercase();
+    let code = code_num.unwrap_or(0);
+
+    if code == 401
+        || code == 403
+        || lower.contains("auth")
+        || lower.contains("invalid_api_key")
+        || lower.contains("token")
+        || lower.contains("expired")
+        || lower.contains("密钥")
+    {
+        return (
+            "auth_failed".to_string(),
+            Some("密钥认证失败或已失效".to_string()),
+        );
+    }
+    if code == 402
+        || lower.contains("quota")
+        || lower.contains("balance")
+        || lower.contains("余额不足")
+        || lower.contains("欠费")
+    {
+        return (
+            "quota_exhausted".to_string(),
+            Some("账户余额不足或额度耗尽".to_string()),
+        );
+    }
+    if code == 500 && (lower.contains("404") || lower.contains("not_found")) {
+        return (
+            "reachable".to_string(),
+            Some("服务已连通（未开放模型清单，可直接点验真）".to_string()),
+        );
+    }
+
+    ("alive".to_string(), None)
+}
+
 /// A `sk-` style relay key is orphaned for Gemini when no custom base URL is set
 /// (only genuine Google `AIza...` keys can talk to the official endpoint).
 pub(crate) fn is_orphan_gemini_sk_key(key: &str, custom_base: Option<&str>) -> bool {
@@ -647,7 +786,7 @@ pub(crate) fn parse_zcode_config_providers(raw_json: &str) -> Vec<ResolvedEndpoi
                 route_summary: summarize_route(&base_url, is_local),
                 bound_agents: Vec::new(),
                 active_model_hint: None,
-                local_reachable: None,
+                local_reachable: None, health_status: "unknown".into(), health_reason: None,
             },
             raw_key: api_key,
         });
@@ -659,6 +798,542 @@ fn read_zcode_registry_json(home: Option<&PathBuf>) -> Option<Value> {
     let path = home?.join(".zcode").join("v2").join("config.json");
     let raw = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str::<Value>(&raw).ok()
+}
+
+fn unquote_dsh(raw: &str) -> String {
+    let t = raw.trim();
+    let t = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(t);
+    let t = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(t);
+    t.trim().to_string()
+}
+
+fn is_dsh_browser_session(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.starts_with("client-connection") || k.contains("browser-session") || k == "browser-session"
+}
+
+/// Resolves the DSH home directory from env, DSH NEXT marker, or `~/.dsh`.
+fn resolve_dsh_home_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("DSH_HOME") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let marker = PathBuf::from(appdata)
+            .join("DSH NEXT")
+            .join("home")
+            .join("desktop-next-last-home.json");
+        if let Ok(raw) = std::fs::read_to_string(&marker) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(home) = v.get("home").and_then(|s| s.as_str()) {
+                    let p = PathBuf::from(home.trim());
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let fallback = dirs::home_dir()?.join(".dsh");
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+/// Lightweight indentation-based parser for `$DSH_HOME/.credentials.yaml`.
+/// Extracts `records.<key>.{apiKey,key,token,secret}` values, ignoring browser
+/// session grants that must never be treated as an LLM API key.
+pub(crate) fn parse_dsh_credentials_yaml(raw: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut in_records = false;
+    let mut records_indent: Option<usize> = None;
+    let mut record_indent: Option<usize> = None;
+    let mut current_key: Option<String> = None;
+
+    for line in raw.lines() {
+        let no_tab = line.replace('\t', "  ");
+        let trimmed = no_tab.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = no_tab.len() - no_tab.trim_start().len();
+
+        if !in_records {
+            if trimmed == "records:" || trimmed.starts_with("records:") {
+                in_records = true;
+                records_indent = Some(indent);
+            }
+            continue;
+        }
+
+        if let Some(ri) = records_indent {
+            if indent <= ri {
+                break;
+            }
+        }
+
+        let rec_indent = match record_indent {
+            Some(r) => r,
+            None => {
+                record_indent = Some(indent);
+                indent
+            }
+        };
+
+        if indent == rec_indent {
+            let (left, right) = match trimmed.split_once(':') {
+                Some((a, b)) => (a.trim(), b.trim()),
+                None => (trimmed, ""),
+            };
+            let key = unquote_dsh(left);
+            if is_dsh_browser_session(&key) {
+                current_key = None;
+            } else {
+                current_key = Some(key.clone());
+                let value = unquote_dsh(right);
+                if !value.is_empty() {
+                    out.entry(key).or_insert(value);
+                }
+            }
+            continue;
+        }
+
+        if indent > rec_indent {
+            let Some(ref ck) = current_key else {
+                continue;
+            };
+            if let Some((field, value)) = trimmed.split_once(':') {
+                let field = field.trim();
+                let value = unquote_dsh(value);
+                if !value.is_empty() && matches!(field, "apiKey" | "key" | "token" | "secret") {
+                    out.entry(ck.clone()).or_insert(value);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn map_dsh_protocol(api: Option<&str>) -> &'static str {
+    match api.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "anthropic",
+        "gemini" | "google" => "gemini",
+        _ => "openai",
+    }
+}
+
+fn resolve_dsh_secret(
+    creds: &HashMap<String, String>,
+    pid: &str,
+    credential_key: Option<&str>,
+    api_key_env: Option<&str>,
+    inline_api_key: Option<&str>,
+) -> String {
+    let candidates = [
+        credential_key.map(|s| s.to_string()),
+        Some(format!("providers/{}", pid)),
+        Some(format!("llm/{}", pid)),
+        Some(pid.to_string()),
+    ];
+    for key in candidates.into_iter().flatten() {
+        if let Some(v) = creds.get(&key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    if let Some(env) = api_key_env {
+        if let Ok(v) = std::env::var(env) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    if let Some(v) = inline_api_key {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    String::new()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dsh_provider_endpoint(
+    pid: &str,
+    display: Option<String>,
+    base_url: String,
+    api: Option<&str>,
+    api_key_env: Option<&str>,
+    credential_key: Option<&str>,
+    inline_api_key: Option<&str>,
+    mut models: Vec<String>,
+    creds: &HashMap<String, String>,
+) -> ResolvedEndpointSecret {
+    let protocol = map_dsh_protocol(api);
+    let secret = resolve_dsh_secret(creds, pid, credential_key, api_key_env, inline_api_key);
+    let is_local = is_local_host(&base_url);
+    let key_masked = if is_local && is_placeholder_local_key(&secret) {
+        String::new()
+    } else {
+        mask_secret(&secret)
+    };
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|m| seen.insert(m.to_ascii_lowercase()));
+    sort_models_priority(&mut models);
+    let model_hint = models.first().cloned().unwrap_or_default();
+    let auth_header_mode = match protocol {
+        "anthropic" => "x-api-key",
+        "gemini" => "x-goog-api-key",
+        _ => "bearer",
+    };
+    let display_name = display
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| pid.to_string());
+
+    ResolvedEndpointSecret {
+        info: DiscoveredEndpoint {
+            id: format!("dsh-prov-{}", pid),
+            label: format!("DSH · {} ({})", display_name, extract_host_hint(&base_url)),
+            protocol: protocol.to_string(),
+            base_url: base_url.clone(),
+            model_hint,
+            has_key: !secret.is_empty(),
+            key_masked,
+            source_label: "DSH 配置渠道".into(),
+            available_models: models,
+            is_local,
+            auth_header_mode: auth_header_mode.into(),
+            app_id: "dsh".into(),
+            app_name: "DSH".into(),
+            agent_display_name: display_name,
+            route_summary: summarize_route(&base_url, is_local),
+            bound_agents: vec!["DSH 模型配置".into()],
+            active_model_hint: None,
+            local_reachable: None,
+            health_status: "unknown".into(),
+            health_reason: None,
+        },
+        raw_key: secret,
+    }
+}
+
+/// Parses DSH custom provider configuration (JSON or YAML) into resolved endpoints.
+pub(crate) fn parse_dsh_providers_config(
+    raw: &str,
+    creds: &HashMap<String, String>,
+) -> Vec<ResolvedEndpointSecret> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        parse_dsh_providers_json(trimmed, creds)
+    } else {
+        parse_dsh_providers_yaml(raw, creds)
+    }
+}
+
+fn parse_dsh_providers_json(
+    raw: &str,
+    creds: &HashMap<String, String>,
+) -> Vec<ResolvedEndpointSecret> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ResolvedEndpointSecret> = Vec::new();
+    let mut roots: Vec<&serde_json::Map<String, Value>> = Vec::new();
+    if let Some(m) = v.get("providers").and_then(|x| x.as_object()) {
+        roots.push(m);
+    }
+    if let Some(m) = v
+        .pointer("/llm-pi-ai/providers")
+        .and_then(|x| x.as_object())
+    {
+        roots.push(m);
+    }
+
+    for providers in roots {
+        for (pid, pv) in providers {
+            let Some(obj) = pv.as_object() else {
+                continue;
+            };
+            let pick = |keys: &[&str]| -> Option<String> {
+                keys.iter().find_map(|k| {
+                    obj.get(*k)
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            };
+            let Some(base_url) = pick(&["baseURL", "baseUrl", "url"]) else {
+                continue;
+            };
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                continue;
+            }
+            let display = pick(&["displayName", "name"]);
+            let api = pick(&["api", "protocol"]);
+            let api_key_env = pick(&["apiKeyEnv"]);
+            let credential_key = pick(&["credentialKey"]);
+            let inline_key = pick(&["apiKey"]);
+
+            let mut models: Vec<String> = Vec::new();
+            if let Some(arr) = obj.get("models").and_then(|m| m.as_array()) {
+                for item in arr {
+                    if let Some(id) = item.as_str() {
+                        models.push(id.to_string());
+                    } else if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                        models.push(id.to_string());
+                    }
+                }
+            } else if let Some(m) = obj.get("models").and_then(|m| m.as_object()) {
+                models.extend(m.keys().cloned());
+            }
+
+            out.push(build_dsh_provider_endpoint(
+                pid,
+                display,
+                base_url,
+                api.as_deref(),
+                api_key_env.as_deref(),
+                credential_key.as_deref(),
+                inline_key.as_deref(),
+                models,
+                creds,
+            ));
+        }
+    }
+    out
+}
+
+struct DshProviderDraft {
+    pid: String,
+    display: Option<String>,
+    base_url: Option<String>,
+    api: Option<String>,
+    api_key_env: Option<String>,
+    credential_key: Option<String>,
+    inline_key: Option<String>,
+    models: Vec<String>,
+}
+
+fn parse_dsh_providers_yaml(
+    raw: &str,
+    creds: &HashMap<String, String>,
+) -> Vec<ResolvedEndpointSecret> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut providers_indent: Option<usize> = None;
+    let mut start_idx: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t == "providers:" {
+            let no_tab = line.replace('\t', "  ");
+            providers_indent = Some(no_tab.len() - no_tab.trim_start().len());
+            start_idx = Some(i + 1);
+            break;
+        }
+    }
+    let (Some(pind), Some(start)) = (providers_indent, start_idx) else {
+        return Vec::new();
+    };
+
+    let mut drafts: Vec<DshProviderDraft> = Vec::new();
+    let mut prov_indent: Option<usize> = None;
+    let mut in_models = false;
+    let mut models_indent = 0usize;
+
+    for line in lines.iter().skip(start) {
+        let no_tab = line.replace('\t', "  ");
+        let t = no_tab.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = no_tab.len() - no_tab.trim_start().len();
+        if indent <= pind {
+            break;
+        }
+
+        let pi = match prov_indent {
+            Some(p) => p,
+            None => {
+                prov_indent = Some(indent);
+                indent
+            }
+        };
+
+        if indent == pi {
+            let (left, right) = match t.split_once(':') {
+                Some((a, b)) => (a.trim(), b.trim()),
+                None => (t, ""),
+            };
+            let pid = unquote_dsh(left);
+            in_models = false;
+            drafts.push(DshProviderDraft {
+                pid,
+                display: None,
+                base_url: None,
+                api: None,
+                api_key_env: None,
+                credential_key: None,
+                inline_key: if right.is_empty() {
+                    None
+                } else {
+                    Some(unquote_dsh(right))
+                },
+                models: Vec::new(),
+            });
+            continue;
+        }
+
+        if indent > pi {
+            if in_models {
+                if t.starts_with('-') && indent > models_indent {
+                    let item = t.trim_start_matches('-').trim();
+                    if !item.is_empty() {
+                        let model_id = match item.split_once(':') {
+                            Some((k, v)) => {
+                                let key = k.trim();
+                                if key == "id" || key == "name" {
+                                    unquote_dsh(v)
+                                } else {
+                                    unquote_dsh(item)
+                                }
+                            }
+                            None => unquote_dsh(item),
+                        };
+                        if !model_id.is_empty() {
+                            if let Some(d) = drafts.last_mut() {
+                                d.models.push(model_id);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Some((field, value)) = t.split_once(':') {
+                let field = field.trim();
+                let value = unquote_dsh(value);
+                let Some(d) = drafts.last_mut() else {
+                    continue;
+                };
+                match field {
+                    "displayName" | "name" => d.display = Some(value),
+                    "baseURL" | "baseUrl" | "url" => d.base_url = Some(value),
+                    "api" | "protocol" => d.api = Some(value),
+                    "apiKeyEnv" => d.api_key_env = Some(value),
+                    "credentialKey" => d.credential_key = Some(value),
+                    "apiKey" => d.inline_key = Some(value),
+                    "models" => {
+                        in_models = true;
+                        models_indent = indent;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<ResolvedEndpointSecret> = Vec::new();
+    for d in drafts {
+        let Some(base_url) = d.base_url.clone() else {
+            continue;
+        };
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            continue;
+        }
+        out.push(build_dsh_provider_endpoint(
+            &d.pid,
+            d.display,
+            base_url,
+            d.api.as_deref(),
+            d.api_key_env.as_deref(),
+            d.credential_key.as_deref(),
+            d.inline_key.as_deref(),
+            d.models,
+            creds,
+        ));
+    }
+    out
+}
+
+/// Reads DSH's `agy-link` subscription bridge model catalog and account count.
+fn parse_dsh_agy_link(dsh_home: &Path) -> Option<ResolvedEndpointSecret> {
+    let catalog =
+        std::fs::read_to_string(dsh_home.join("agy-link").join("model-catalog.json")).ok()?;
+    let v = serde_json::from_str::<Value>(&catalog).ok()?;
+
+    let mut models: Vec<String> = Vec::new();
+    if let Some(arr) = v
+        .pointer("/current/models")
+        .and_then(|m| m.as_array())
+    {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                let id = id.trim();
+                if !id.is_empty() {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|m| seen.insert(m.to_ascii_lowercase()));
+    sort_models_priority(&mut models);
+    let model_hint = models.first().cloned().unwrap_or_default();
+
+    let acc_count = std::fs::read_to_string(dsh_home.join("agy-accounts").join("pool.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("accounts")
+                .and_then(|a| a.as_array())
+                .map(|a| a.len())
+        })
+        .unwrap_or(0);
+
+    let route_summary = if acc_count > 0 {
+        format!("DSH 内置 agy OAuth 订阅池（{} 个账号）", acc_count)
+    } else {
+        "DSH 内置 agy OAuth 订阅通道".to_string()
+    };
+
+    Some(ResolvedEndpointSecret {
+        info: DiscoveredEndpoint {
+            id: "dsh-agy-link".into(),
+            label: "DSH · Agy-Link 订阅桥接".into(),
+            protocol: "gemini".into(),
+            base_url: "agy-cli://dsh-agy-link".into(),
+            model_hint,
+            has_key: false,
+            key_masked: String::new(),
+            source_label: "DSH 插件订阅".into(),
+            available_models: models,
+            is_local: false,
+            auth_header_mode: "x-goog-api-key".into(),
+            app_id: "dsh".into(),
+            app_name: "DSH".into(),
+            agent_display_name: "Agy-Link 订阅桥接".into(),
+            route_summary,
+            bound_agents: vec!["dsh-agy-link 插件".into()],
+            active_model_hint: None,
+            local_reachable: None,
+            health_status: "oauth_managed".into(),
+            health_reason: Some("官方 agy 订阅登录（非外部 API Key，无需测活）".into()),
+        },
+        raw_key: String::new(),
+    })
 }
 
 fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
@@ -762,7 +1437,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                                 } else {
                                     Some(model.clone())
                                 },
-                                local_reachable: None,
+                                local_reachable: None, health_status: "unknown".into(), health_reason: None,
                             },
                             raw_key: key,
                         },
@@ -845,7 +1520,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                             } else {
                                 Some(model.clone())
                             },
-                            local_reachable: None,
+                            local_reachable: None, health_status: "unknown".into(), health_reason: None,
                         },
                         raw_key: key,
                     },
@@ -951,7 +1626,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         route_summary: summarize_route(&z_url, is_local),
                         bound_agents,
                         active_model_hint: None,
-                        local_reachable: None,
+                        local_reachable: None, health_status: "unknown".into(), health_reason: None,
                     },
                     raw_key: token,
                 },
@@ -993,7 +1668,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         route_summary: summarize_route(&base, is_local),
                         bound_agents: vec!["环境变量注入通道".into()],
                         active_model_hint: None,
-                        local_reachable: None,
+                        local_reachable: None, health_status: "unknown".into(), health_reason: None,
                     },
                     raw_key: key.trim().to_string(),
                 },
@@ -1033,7 +1708,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         route_summary: summarize_route(&base, is_local),
                         bound_agents: vec!["环境变量注入通道".into()],
                         active_model_hint: None,
-                        local_reachable: None,
+                        local_reachable: None, health_status: "unknown".into(), health_reason: None,
                     },
                     raw_key: key.trim().to_string(),
                 },
@@ -1080,7 +1755,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                             route_summary: summarize_route(&base, is_local),
                             bound_agents: vec!["环境变量注入通道".into()],
                             active_model_hint: None,
-                            local_reachable: None,
+                            local_reachable: None, health_status: "unknown".into(), health_reason: None,
                         },
                         raw_key: key.trim().to_string(),
                     },
@@ -1116,7 +1791,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     route_summary: summarize_route("http://127.0.0.1:11434/v1", true),
                     bound_agents: vec!["本机 Ollama 引擎".into()],
                     active_model_hint: Some("qwen2.5:7b".into()),
-                    local_reachable: None,
+                    local_reachable: None, health_status: "unknown".into(), health_reason: None,
                 },
                 raw_key: "ollama".into(),
             },
@@ -1144,11 +1819,91 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     route_summary: summarize_route("http://127.0.0.1:1234/v1", true),
                     bound_agents: vec!["本机 LM Studio 引擎".into()],
                     active_model_hint: Some("local-model".into()),
-                    local_reachable: None,
+                    local_reachable: None, health_status: "unknown".into(), health_reason: None,
                 },
                 raw_key: "lm-studio".into(),
             },
         );
+    }
+
+    // 6. DSH (DeepSeek Harness / DSH Desktop / DSH NEXT) native discovery.
+    if let Some(dsh_home) = resolve_dsh_home_dir() {
+        let creds = std::fs::read_to_string(dsh_home.join(".credentials.yaml"))
+            .ok()
+            .map(|raw| parse_dsh_credentials_yaml(&raw))
+            .unwrap_or_default();
+
+        let provider_files = [
+            dsh_home.join("settings.yaml"),
+            dsh_home
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.patch.yml"),
+            dsh_home.join("settings.json"),
+            dsh_home.join("providers.json"),
+        ];
+        for path in provider_files {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                for ep in parse_dsh_providers_config(&raw, &creds) {
+                    push_unique_endpoint(&mut out, ep);
+                }
+            }
+        }
+
+        if let Some(ep) = parse_dsh_agy_link(&dsh_home) {
+            push_unique_endpoint(&mut out, ep);
+        }
+
+        // DSH official DeepSeek credential fallback.
+        let has_dsh_deepseek = out.iter().any(|e| {
+            e.info.app_id == "dsh"
+                && extract_host_hint(&e.info.base_url).to_ascii_lowercase() == "api.deepseek.com"
+        });
+        if !has_dsh_deepseek {
+            let cred_key = creds.iter().find_map(|(k, v)| {
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("deepseek") && !v.trim().is_empty() {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            });
+            let env_key = std::env::var("DEEPSEEK_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            if let Some(raw_key) = cred_key.or(env_key) {
+                let key_masked = mask_secret(&raw_key);
+                out.push(ResolvedEndpointSecret {
+                    info: DiscoveredEndpoint {
+                        id: "dsh-deepseek-official".into(),
+                        label: "DSH · DeepSeek 官方接口 (api.deepseek.com)".into(),
+                        protocol: "openai".into(),
+                        base_url: "https://api.deepseek.com/v1".into(),
+                        model_hint: "deepseek-chat".into(),
+                        has_key: true,
+                        key_masked,
+                        source_label: "DSH 官方凭据".into(),
+                        available_models: vec![
+                            "deepseek-v4.1-flash".into(),
+                            "deepseek-chat".into(),
+                            "deepseek-reasoner".into(),
+                        ],
+                        is_local: false,
+                        auth_header_mode: "bearer".into(),
+                        app_id: "dsh".into(),
+                        app_name: "DSH".into(),
+                        agent_display_name: "DeepSeek 官方接口".into(),
+                        route_summary: summarize_route("https://api.deepseek.com/v1", false),
+                        bound_agents: vec!["DSH 官方 DeepSeek".into()],
+                        active_model_hint: None,
+                        local_reachable: None,
+                        health_status: "unknown".into(),
+                        health_reason: None,
+                    },
+                    raw_key,
+                });
+            }
+        }
     }
 
     // Probe every distinct local host:port once, in milliseconds, without blocking the UI.
@@ -1179,6 +1934,10 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
         let host = extract_host_hint(&ep.info.base_url).to_ascii_lowercase();
         if let Some((_, ok)) = local_probes.iter().find(|(h, _)| h == &host) {
             ep.info.local_reachable = Some(*ok);
+            if !*ok {
+                ep.info.health_status = "offline_local".into();
+                ep.info.health_reason = Some("本地端口未启动".into());
+            }
         }
     }
 
@@ -1186,11 +1945,10 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     let tier = |e: &ResolvedEndpointSecret| -> u8 {
         if e.info.id == "local-claude-code" {
             0
-        } else if !e.info.is_local && !e.info.bound_agents.is_empty() {
-            1
-        } else if e.info.is_local
-            && e.info.local_reachable == Some(true)
-            && !e.info.bound_agents.is_empty()
+        } else if e.info.health_status == "oauth_managed" {
+            3
+        } else if !e.info.bound_agents.is_empty()
+            && (!e.info.is_local || e.info.local_reachable == Some(true))
         {
             1
         } else if !e.info.is_local {
@@ -1210,6 +1968,151 @@ pub fn discover_local_endpoints() -> Vec<DiscoveredEndpoint> {
         .into_iter()
         .map(|e| e.info)
         .collect()
+}
+
+fn merge_live_models(
+    live: Vec<String>,
+    static_models: &[String],
+    active_hint: Option<&str>,
+) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in live.into_iter().chain(static_models.iter().cloned()) {
+        if seen.insert(m.to_ascii_lowercase()) {
+            merged.push(m);
+        }
+    }
+    sort_models_priority(&mut merged);
+    if let Some(hint) = active_hint {
+        if let Some(pos) = merged.iter().position(|m| m.eq_ignore_ascii_case(hint)) {
+            let item = merged.remove(pos);
+            merged.insert(0, item);
+        }
+    }
+    merged
+}
+
+/// Concurrent, token-free health check across every discovered endpoint by
+/// probing the free `/models` endpoint (bounded concurrency of 8).
+pub async fn check_endpoints_health() -> Vec<EndpointHealthResult> {
+    let endpoints = discover_endpoints_internal();
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, ep) in endpoints.into_iter().enumerate() {
+        let sem_c = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let _permit = sem_c.acquire_owned().await;
+            let ResolvedEndpointSecret { info, raw_key } = ep;
+
+            if info.health_status == "oauth_managed" {
+                return (
+                    idx,
+                    EndpointHealthResult {
+                        endpoint_id: info.id,
+                        health_status: "oauth_managed".into(),
+                        health_reason: info.health_reason,
+                        latency_ms: 0,
+                        live_models: info.available_models,
+                    },
+                );
+            }
+            if info.is_local && info.local_reachable == Some(false) {
+                return (
+                    idx,
+                    EndpointHealthResult {
+                        endpoint_id: info.id,
+                        health_status: "offline_local".into(),
+                        health_reason: Some("本地端口未启动".into()),
+                        latency_ms: 0,
+                        live_models: info.available_models,
+                    },
+                );
+            }
+
+            let timeout = if info.is_local {
+                Duration::from_millis(2500)
+            } else {
+                Duration::from_millis(4500)
+            };
+            let client =
+                match build_probe_client_with_timeout(&info.protocol, &info.base_url, timeout) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return (
+                            idx,
+                            EndpointHealthResult {
+                                endpoint_id: info.id,
+                                health_status: "unreachable".into(),
+                                health_reason: Some("无法初始化网络客户端".into()),
+                                latency_ms: 0,
+                                live_models: info.available_models,
+                            },
+                        )
+                    }
+                };
+            let url = models_endpoint_url(&info.protocol, &info.base_url);
+            let started = Instant::now();
+            match build_models_request(&client, &info.protocol, &url, &raw_key)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let (health_status, health_reason) =
+                        classify_models_probe_health(status, &body);
+                    let live_models = if health_status == "alive" {
+                        merge_live_models(
+                            parse_models_response(&body),
+                            &info.available_models,
+                            info.active_model_hint.as_deref(),
+                        )
+                    } else {
+                        info.available_models
+                    };
+                    (
+                        idx,
+                        EndpointHealthResult {
+                            endpoint_id: info.id,
+                            health_status,
+                            health_reason,
+                            latency_ms,
+                            live_models,
+                        },
+                    )
+                }
+                Err(e) => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let reason = if e.is_timeout() {
+                        "连接超时，服务可能已失效"
+                    } else {
+                        "无法连接或服务已停用"
+                    };
+                    (
+                        idx,
+                        EndpointHealthResult {
+                            endpoint_id: info.id,
+                            health_status: "unreachable".into(),
+                            health_reason: Some(reason.to_string()),
+                            latency_ms,
+                            live_models: info.available_models,
+                        },
+                    )
+                }
+            }
+        });
+    }
+
+    let mut results: Vec<(usize, EndpointHealthResult)> = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Builds the free "list models" endpoint for each protocol.
@@ -1708,13 +2611,21 @@ fn build_probe_client(
     base_url: &str,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, AppError> {
+    build_probe_client_with_timeout(protocol, base_url, Duration::from_secs(timeout_secs))
+}
+
+fn build_probe_client_with_timeout(
+    protocol: &str,
+    base_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, AppError> {
     let ua = if protocol == "anthropic" {
         "claude-cli/2.1.0"
     } else {
         "LingoHub-Fingerprint/2.1"
     };
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout(timeout)
         .user_agent(ua);
     if should_bypass_proxy(base_url) {
         builder = builder.no_proxy();
@@ -3394,5 +4305,143 @@ mod tests {
         assert!(!is_prompt_injection_suspected(None));
         assert!(is_prompt_injection_suspected(Some(86)));
         assert!(is_prompt_injection_suspected(Some(420)));
+    }
+
+    #[test]
+    fn classify_models_probe_health_distinguishes_alive_auth_quota_and_404() {
+        let (status, reason) =
+            classify_models_probe_health(200, r#"{"data":[{"id":"gpt-5"},{"id":"gpt-4o"}]}"#);
+        assert_eq!(status, "alive");
+        assert!(reason.is_none());
+
+        let (status, reason) = classify_models_probe_health(401, "Unauthorized");
+        assert_eq!(status, "auth_failed");
+        assert!(reason.unwrap().contains("401"));
+
+        let (status, _) = classify_models_probe_health(402, "payment required");
+        assert_eq!(status, "quota_exhausted");
+
+        let (status, _) =
+            classify_models_probe_health(404, r#"{"error":{"message":"Not Found"}}"#);
+        assert_eq!(status, "reachable");
+
+        let (status, _) =
+            classify_models_probe_health(200, r#"{"code":401,"msg":"invalid token"}"#);
+        assert_eq!(status, "auth_failed");
+
+        let (status, _) =
+            classify_models_probe_health(200, r#"{"code":500,"msg":"404 NOT_FOUND"}"#);
+        assert_eq!(status, "reachable");
+
+        let (status, _) = classify_models_probe_health(
+            200,
+            r#"{"success":false,"error":{"message":"余额不足"}}"#,
+        );
+        assert_eq!(status, "quota_exhausted");
+    }
+
+    #[test]
+    fn parse_dsh_credentials_yaml_extracts_provider_keys_and_ignores_browser_session() {
+        let raw = r#"
+records:
+  llm/deepseek:
+    apiKey: "sk-deepseek-secret"
+  providers/my-relay:
+    key: sk-relay-123
+  deepseek:
+    token: sk-direct
+  client-connection/browser-session:
+    token: browser-only-grant
+"#;
+        let creds = parse_dsh_credentials_yaml(raw);
+        assert_eq!(
+            creds.get("llm/deepseek").map(|s| s.as_str()),
+            Some("sk-deepseek-secret")
+        );
+        assert_eq!(
+            creds.get("providers/my-relay").map(|s| s.as_str()),
+            Some("sk-relay-123")
+        );
+        assert_eq!(creds.get("deepseek").map(|s| s.as_str()), Some("sk-direct"));
+        assert!(!creds.contains_key("client-connection/browser-session"));
+        assert!(!creds.values().any(|v| v.contains("browser-only-grant")));
+    }
+
+    #[test]
+    fn parse_dsh_providers_config_parses_yaml_and_resolves_credentials() {
+        let mut creds = HashMap::new();
+        creds.insert(
+            "providers/my-relay".to_string(),
+            "sk-resolved-from-creds".to_string(),
+        );
+        let raw = r#"
+providers:
+  my-relay:
+    displayName: My Relay
+    baseURL: https://relay.example.com/v1
+    api: openai
+    credentialKey: providers/my-relay
+    models:
+      - id: gpt-5
+      - claude-sonnet-4-5
+  gem-pro:
+    displayName: Gemini Pro
+    baseURL: https://generativelanguage.googleapis.com
+    api: gemini
+    apiKey: AIzaInlineKey
+"#;
+        let eps = parse_dsh_providers_config(raw, &creds);
+
+        let relay = eps
+            .iter()
+            .find(|e| e.info.id == "dsh-prov-my-relay")
+            .expect("relay endpoint");
+        assert_eq!(relay.info.protocol, "openai");
+        assert_eq!(relay.info.base_url, "https://relay.example.com/v1");
+        assert_eq!(relay.info.app_id, "dsh");
+        assert!(relay.info.has_key);
+        assert!(!relay.info.key_masked.contains("sk-resolved-from-creds"));
+        assert!(relay.info.available_models.iter().any(|m| m == "gpt-5"));
+
+        let gem = eps
+            .iter()
+            .find(|e| e.info.id == "dsh-prov-gem-pro")
+            .expect("gemini endpoint");
+        assert_eq!(gem.info.protocol, "gemini");
+        assert_eq!(gem.info.auth_header_mode, "x-goog-api-key");
+        assert!(gem.info.has_key);
+    }
+
+    #[test]
+    fn parse_dsh_agy_link_catalog_extracts_models_and_oauth_managed_status() {
+        let dir = std::env::temp_dir().join(format!("dsh-agy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("agy-link")).unwrap();
+        std::fs::create_dir_all(dir.join("agy-accounts")).unwrap();
+        std::fs::write(
+            dir.join("agy-link").join("model-catalog.json"),
+            r#"{"current":{"models":[{"id":"gemini-4-neon"},{"id":"gemini-4-carbon"},{"id":"gemini-4-neon"}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agy-accounts").join("pool.json"),
+            r#"{"accounts":[{"email":"a@b.c"},{"email":"d@e.f"}]}"#,
+        )
+        .unwrap();
+
+        let ep = parse_dsh_agy_link(&dir).expect("agy link endpoint");
+        assert_eq!(ep.info.id, "dsh-agy-link");
+        assert_eq!(ep.info.app_id, "dsh");
+        assert_eq!(ep.info.protocol, "gemini");
+        assert_eq!(ep.info.health_status, "oauth_managed");
+        assert!(!ep.info.has_key);
+        assert_eq!(ep.info.available_models.len(), 2);
+        assert!(ep
+            .info
+            .available_models
+            .iter()
+            .any(|m| m == "gemini-4-neon"));
+        assert!(ep.info.route_summary.contains("2 个账号"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

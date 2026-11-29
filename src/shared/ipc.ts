@@ -502,6 +502,16 @@ export interface DiscoveredEndpoint {
   bound_agents?: string[];
   active_model_hint?: string | null;
   local_reachable?: boolean | null;
+  health_status?: string;
+  health_reason?: string | null;
+}
+
+export interface EndpointHealthResult {
+  endpoint_id: string;
+  health_status: string;
+  health_reason: string | null;
+  latency_ms: number;
+  live_models: string[];
 }
 
 export interface EndpointModelsRequest {
@@ -774,6 +784,7 @@ export const ipc = {
     c<void>('open_dashboard_window', { initialTab: initialTab ?? null, modelHint: modelHint ?? null }),
   closeDashboardWindow: z<void>('close_dashboard_window'),
   discoverFingerprintEndpoints: z<DiscoveredEndpoint[]>('discover_fingerprint_endpoints'),
+  checkFingerprintEndpointsHealth: z<EndpointHealthResult[]>('check_fingerprint_endpoints_health'),
   listFingerprintModels: (request: EndpointModelsRequest) =>
     c<EndpointModelsResponse>('list_fingerprint_models', { request }),
   listFingerprintBaselines: z<FingerprintBaseline[]>('list_fingerprint_baselines'),
