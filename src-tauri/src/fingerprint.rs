@@ -5,7 +5,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,20 @@ pub struct DiscoveredEndpoint {
     pub is_local: bool,
     #[serde(default)]
     pub auth_header_mode: String, // "bearer" | "x-api-key" | "x-goog-api-key" | "auto"
+    #[serde(default)]
+    pub app_id: String, // "claude" | "zcode" | "codex" | "env" | "local"
+    #[serde(default)]
+    pub app_name: String, // "Claude Code" | "ZCode" | "Codex" | "系统环境变量" | "本机本地推理"
+    #[serde(default)]
+    pub agent_display_name: String, // 对应软件中用户看到的真实配置/供应商名
+    #[serde(default)]
+    pub route_summary: String, // 大白话线路走向说明
+    #[serde(default)]
+    pub bound_agents: Vec<String>, // 当前软件中绑定该通道的角色/用途标签
+    #[serde(default)]
+    pub active_model_hint: Option<String>, // 实际正在使用/绑定的默认模型名
+    #[serde(default)]
+    pub local_reachable: Option<bool>, // 本地端口 TCP 探测结果
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +250,174 @@ pub(crate) fn is_local_host(base_url: &str) -> bool {
     matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
 }
 
+/// Returns the explicit `:port` from a URL, if any.
+fn url_port(base_url: &str) -> Option<u16> {
+    let host = extract_host_hint(base_url);
+    let port_str: Option<&str> = if let Some(stripped) = host.strip_prefix('[') {
+        stripped
+            .split_once("]:")
+            .map(|(_, p)| p)
+            .or_else(|| {
+                stripped
+                    .split_once(']')
+                    .and_then(|(_, rest)| rest.strip_prefix(':'))
+            })
+    } else {
+        host.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_str
+        .and_then(|p| p.split('/').next())
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+}
+
+/// Plain-language description of where an endpoint actually routes to.
+pub(crate) fn summarize_route(base_url: &str, is_local: bool) -> String {
+    let host = extract_host_hint(base_url).to_ascii_lowercase();
+    let bare = host_without_port(base_url);
+    if host.starts_with("open.bigmodel.cn") {
+        return "智谱官网直连 · open.bigmodel.cn".to_string();
+    }
+    if bare == "api.z.ai" || bare == "zcode.z.ai" {
+        return format!("Z.ai 官方套餐 · {}", host);
+    }
+    if bare == "api.minimaxi.com" || bare == "api.minimax.chat" {
+        return format!("MiniMax 官网直连 · {}", host);
+    }
+    if bare == "api.anthropic.com" {
+        return "Anthropic 官网直连".to_string();
+    }
+    if bare == "api.openai.com" {
+        return "OpenAI 官网直连".to_string();
+    }
+    if bare == "api.deepseek.com" {
+        return "DeepSeek 官网直连".to_string();
+    }
+    if bare == "generativelanguage.googleapis.com" {
+        return "Google 官方直连".to_string();
+    }
+    if matches!(bare.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") {
+        match url_port(base_url) {
+            Some(11434) => "本机 Ollama (:11434)".to_string(),
+            Some(1234) => "本机 LM Studio (:1234)".to_string(),
+            Some(port) => format!("本机中转服务 (:{})", port),
+            None => "本机中转服务".to_string(),
+        }
+    } else if is_local {
+        match url_port(base_url) {
+            Some(port) => format!("本机中转服务 (:{})", port),
+            None => "本机中转服务".to_string(),
+        }
+    } else {
+        format!("第三方中转 · {}", host)
+    }
+}
+
+const ZCODE_ROLE_NAMES: &[(&str, &str)] = &[
+    ("Explore", "探索助手"),
+    ("general-purpose", "通用助手"),
+    ("Plan", "规划助手"),
+    ("Code", "编码助手"),
+    ("Coder", "编码助手"),
+];
+
+fn zcode_role_label(agent_id: &str) -> String {
+    ZCODE_ROLE_NAMES
+        .iter()
+        .find(|(en, _)| en.eq_ignore_ascii_case(agent_id))
+        .map(|(_, zh)| (*zh).to_string())
+        .unwrap_or_else(|| agent_id.to_string())
+}
+
+/// Parses ZCode `agents-state.json` role bindings, aggregating by `providerId`.
+/// Returns `providerId -> (bound_labels, first_model_id)`.
+pub(crate) fn parse_zcode_agent_bindings(
+    raw_json: &str,
+) -> HashMap<String, (Vec<String>, Option<String>)> {
+    let mut out: HashMap<String, (Vec<String>, Option<String>)> = HashMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+        return out;
+    };
+    let sections = ["builtInModelSelectionOverrides", "pluginAgentModelSelectionOverrides"];
+    for section in sections {
+        let Some(map) = v.get(section).and_then(|m| m.as_object()) else {
+            continue;
+        };
+        for (agent_id, sel) in map {
+            let Some(provider_id) = sel
+                .get("providerId")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let model_id = sel
+                .get("modelId")
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let role = zcode_role_label(agent_id);
+            let label = match &model_id {
+                Some(m) => format!("{} → {}", role, m),
+                None => role,
+            };
+            let entry = out.entry(provider_id).or_insert_with(|| (Vec::new(), None));
+            if !entry.0.contains(&label) {
+                entry.0.push(label);
+            }
+            if entry.1.is_none() {
+                entry.1 = model_id;
+            }
+        }
+    }
+    out
+}
+
+/// Placeholder keys that local gateways ship with; they carry no secret value.
+pub(crate) fn is_placeholder_local_key(raw: &str) -> bool {
+    let k = raw.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return true;
+    }
+    matches!(
+        k.as_str(),
+        "local-proxy"
+            | "ollama"
+            | "lm-studio"
+            | "none"
+            | "dummy"
+            | "placeholder"
+            | "no-key"
+            | "empty"
+    )
+}
+
+/// Milliseconds-scale TCP reachability probe for a local endpoint's host:port.
+fn probe_local_tcp_reachable(base_url: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let host = host_without_port(base_url);
+    let host = match host.as_str() {
+        "localhost" | "::1" | "0.0.0.0" => "127.0.0.1".to_string(),
+        _ => host,
+    };
+    let port = url_port(base_url).unwrap_or_else(|| {
+        if base_url.trim().to_ascii_lowercase().starts_with("https://") {
+            443
+        } else {
+            80
+        }
+    });
+    let addr_str = format!("{}:{}", host, port);
+    let Ok(mut addrs) = addr_str.to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
 fn normalize_url_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
@@ -437,6 +619,11 @@ pub(crate) fn parse_zcode_config_providers(raw_json: &str) -> Vec<ResolvedEndpoi
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| pid.clone());
 
+        let key_masked = if is_local && is_placeholder_local_key(&api_key) {
+            String::new()
+        } else {
+            mask_secret(&api_key)
+        };
         out.push(ResolvedEndpointSecret {
             info: DiscoveredEndpoint {
                 id: format!("zcode-prov-{}", pid),
@@ -446,14 +633,21 @@ pub(crate) fn parse_zcode_config_providers(raw_json: &str) -> Vec<ResolvedEndpoi
                     extract_host_hint(&base_url)
                 ),
                 protocol: protocol.to_string(),
-                base_url,
+                base_url: base_url.clone(),
                 model_hint,
                 has_key: !api_key.is_empty(),
-                key_masked: mask_secret(&api_key),
+                key_masked,
                 source_label: "ZCode 配置渠道".to_string(),
                 available_models,
                 is_local,
                 auth_header_mode: auth_header_mode.to_string(),
+                app_id: "zcode".into(),
+                app_name: "ZCode".into(),
+                agent_display_name: display_name,
+                route_summary: summarize_route(&base_url, is_local),
+                bound_agents: Vec::new(),
+                active_model_hint: None,
+                local_reachable: None,
             },
             raw_key: api_key,
         });
@@ -471,10 +665,28 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     let mut out = Vec::new();
     let home = dirs::home_dir();
 
+    // ZCode role/model bindings (~/.zcode/v2/agents-state.json)
+    let zcode_bindings = home
+        .as_ref()
+        .and_then(|h| {
+            std::fs::read_to_string(h.join(".zcode").join("v2").join("agents-state.json")).ok()
+        })
+        .map(|raw| parse_zcode_agent_bindings(&raw))
+        .unwrap_or_default();
+
     // 0. ZCode real provider registry (~/.zcode/v2/config.json)
     if let Some(ref h) = home {
         if let Ok(raw) = std::fs::read_to_string(h.join(".zcode").join("v2").join("config.json")) {
-            for ep in parse_zcode_config_providers(&raw) {
+            for mut ep in parse_zcode_config_providers(&raw) {
+                if let Some(binding) = zcode_bindings.get(&ep.info.id["zcode-prov-".len()..]) {
+                    ep.info.bound_agents = binding.0.clone();
+                    if let Some(model) = binding.1.clone() {
+                        ep.info.active_model_hint = Some(model.clone());
+                        ep.info.available_models.retain(|m| !m.eq_ignore_ascii_case(&model));
+                        ep.info.available_models.insert(0, model.clone());
+                        ep.info.model_hint = model;
+                    }
+                }
                 push_unique_endpoint(&mut out, ep);
             }
         }
@@ -519,6 +731,12 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     "x-api-key"
                 };
                 if !key.is_empty() || base_url != "https://api.anthropic.com" {
+                    let is_local = is_local_host(&base_url);
+                    let key_masked = if is_local && is_placeholder_local_key(&key) {
+                        String::new()
+                    } else {
+                        mask_secret(&key)
+                    };
                     push_unique_endpoint(
                         &mut out,
                         ResolvedEndpointSecret {
@@ -527,13 +745,24 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                                 label: format!("Claude Code ({})", extract_host_hint(&base_url)),
                                 protocol: "anthropic".into(),
                                 base_url: base_url.clone(),
-                                model_hint: model,
+                                model_hint: model.clone(),
                                 has_key: !key.is_empty(),
-                                key_masked: mask_secret(&key),
+                                key_masked,
                                 source_label: "Claude Code 本机配置".into(),
                                 available_models: Vec::new(),
-                                is_local: is_local_host(&base_url),
+                                is_local,
                                 auth_header_mode: auth_header_mode.into(),
+                                app_id: "claude".into(),
+                                app_name: "Claude Code".into(),
+                                agent_display_name: "Claude Code 主配置".into(),
+                                route_summary: summarize_route(&base_url, is_local),
+                                bound_agents: vec!["Claude Code 终端与插件主通道".into()],
+                                active_model_hint: if model.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(model.clone())
+                                },
+                                local_reachable: None,
                             },
                             raw_key: key,
                         },
@@ -585,6 +814,12 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                 .trim()
                 .to_string();
             if !key.is_empty() || base_url != "https://api.openai.com/v1" {
+                let is_local = is_local_host(&base_url);
+                let key_masked = if is_local && is_placeholder_local_key(&key) {
+                    String::new()
+                } else {
+                    mask_secret(&key)
+                };
                 push_unique_endpoint(
                     &mut out,
                     ResolvedEndpointSecret {
@@ -593,13 +828,24 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                             label: format!("Codex ({})", extract_host_hint(&base_url)),
                             protocol: "openai".into(),
                             base_url: base_url.clone(),
-                            model_hint: model,
+                            model_hint: model.clone(),
                             has_key: !key.is_empty(),
-                            key_masked: mask_secret(&key),
+                            key_masked,
                             source_label: "Codex 本机配置".into(),
                             available_models: Vec::new(),
-                            is_local: is_local_host(&base_url),
+                            is_local,
                             auth_header_mode: "bearer".into(),
+                            app_id: "codex".into(),
+                            app_name: "Codex".into(),
+                            agent_display_name: "Codex 主配置".into(),
+                            route_summary: summarize_route(&base_url, is_local),
+                            bound_agents: vec!["Codex CLI 主通道".into()],
+                            active_model_hint: if model.trim().is_empty() {
+                                None
+                            } else {
+                                Some(model.clone())
+                            },
+                            local_reachable: None,
                         },
                         raw_key: key,
                     },
@@ -644,13 +890,46 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
             };
             (fallback.to_string(), Vec::new())
         });
-        let key_masked = mask_secret(&token);
+        let is_local = is_local_host(&z_url);
+        let key_masked = if is_local && is_placeholder_local_key(&token) {
+            String::new()
+        } else {
+            mask_secret(&token)
+        };
         let already = out.iter().any(|e| {
             e.info.protocol == "anthropic"
                 && normalize_url_key(&e.info.base_url) == normalize_url_key(&z_url)
                 && e.info.key_masked == key_masked
         });
         if !already {
+            let is_bigmodel = zc.family.eq_ignore_ascii_case("bigmodel");
+            let agent_display_name = if is_bigmodel {
+                "智谱编程套餐".to_string()
+            } else {
+                "Z.ai 编程套餐".to_string()
+            };
+            let plan_selected = home
+                .as_ref()
+                .and_then(|h| {
+                    std::fs::read_to_string(h.join(".zcode").join("v2").join("setting.json")).ok()
+                })
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| {
+                    v.get("modelProviderFamilySelectedKeys")
+                        .and_then(|k| k.as_array())
+                        .map(|arr| {
+                            arr.iter().filter_map(|x| x.as_str()).any(|k| {
+                                k.eq_ignore_ascii_case("coding-plan")
+                                    || k.eq_ignore_ascii_case("start-plan")
+                            })
+                        })
+                })
+                .unwrap_or(false);
+            let bound_agents = if plan_selected {
+                vec!["ZCode 默认套餐通道".to_string()]
+            } else {
+                Vec::new()
+            };
             push_unique_endpoint(
                 &mut out,
                 ResolvedEndpointSecret {
@@ -664,8 +943,15 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         key_masked,
                         source_label: "ZCode 本地凭据".into(),
                         available_models: z_models,
-                        is_local: is_local_host(&z_url),
+                        is_local,
                         auth_header_mode: "bearer".into(),
+                        app_id: "zcode".into(),
+                        app_name: "ZCode".into(),
+                        agent_display_name,
+                        route_summary: summarize_route(&z_url, is_local),
+                        bound_agents,
+                        active_model_hint: None,
+                        local_reachable: None,
                     },
                     raw_key: token,
                 },
@@ -680,6 +966,12 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            let is_local = is_local_host(&base);
+            let key_masked = if is_local && is_placeholder_local_key(&key) {
+                String::new()
+            } else {
+                mask_secret(&key)
+            };
             push_unique_endpoint(
                 &mut out,
                 ResolvedEndpointSecret {
@@ -690,11 +982,18 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         base_url: base.clone(),
                         model_hint: String::new(),
                         has_key: true,
-                        key_masked: mask_secret(&key),
+                        key_masked,
                         source_label: "系统环境变量".into(),
                         available_models: Vec::new(),
-                        is_local: is_local_host(&base),
+                        is_local,
                         auth_header_mode: "bearer".into(),
+                        app_id: "env".into(),
+                        app_name: "系统环境变量".into(),
+                        agent_display_name: "OPENAI_API_KEY".into(),
+                        route_summary: summarize_route(&base, is_local),
+                        bound_agents: vec!["环境变量注入通道".into()],
+                        active_model_hint: None,
+                        local_reachable: None,
                     },
                     raw_key: key.trim().to_string(),
                 },
@@ -707,6 +1006,12 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "https://api.anthropic.com".into());
+            let is_local = is_local_host(&base);
+            let key_masked = if is_local && is_placeholder_local_key(&key) {
+                String::new()
+            } else {
+                mask_secret(&key)
+            };
             push_unique_endpoint(
                 &mut out,
                 ResolvedEndpointSecret {
@@ -717,11 +1022,18 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         base_url: base.clone(),
                         model_hint: String::new(),
                         has_key: true,
-                        key_masked: mask_secret(&key),
+                        key_masked,
                         source_label: "系统环境变量".into(),
                         available_models: Vec::new(),
-                        is_local: is_local_host(&base),
+                        is_local,
                         auth_header_mode: "x-api-key".into(),
+                        app_id: "env".into(),
+                        app_name: "系统环境变量".into(),
+                        agent_display_name: "ANTHROPIC_API_KEY".into(),
+                        route_summary: summarize_route(&base, is_local),
+                        bound_agents: vec!["环境变量注入通道".into()],
+                        active_model_hint: None,
+                        local_reachable: None,
                     },
                     raw_key: key.trim().to_string(),
                 },
@@ -741,6 +1053,12 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
             if !is_orphan_gemini_sk_key(&key, custom_base.as_deref()) {
                 let base = custom_base
                     .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into());
+                let is_local = is_local_host(&base);
+                let key_masked = if is_local && is_placeholder_local_key(&key) {
+                    String::new()
+                } else {
+                    mask_secret(&key)
+                };
                 push_unique_endpoint(
                     &mut out,
                     ResolvedEndpointSecret {
@@ -751,11 +1069,18 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                             base_url: base.clone(),
                             model_hint: "gemini-2.5-pro".into(),
                             has_key: true,
-                            key_masked: mask_secret(&key),
+                            key_masked,
                             source_label: "系统环境变量".into(),
                             available_models: Vec::new(),
-                            is_local: is_local_host(&base),
+                            is_local,
                             auth_header_mode: "x-goog-api-key".into(),
+                            app_id: "env".into(),
+                            app_name: "系统环境变量".into(),
+                            agent_display_name: "GEMINI_API_KEY".into(),
+                            route_summary: summarize_route(&base, is_local),
+                            bound_agents: vec!["环境变量注入通道".into()],
+                            active_model_hint: None,
+                            local_reachable: None,
                         },
                         raw_key: key.trim().to_string(),
                     },
@@ -785,6 +1110,13 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     available_models: Vec::new(),
                     is_local: true,
                     auth_header_mode: "bearer".into(),
+                    app_id: "local".into(),
+                    app_name: "本机本地推理".into(),
+                    agent_display_name: "Ollama".into(),
+                    route_summary: summarize_route("http://127.0.0.1:11434/v1", true),
+                    bound_agents: vec!["本机 Ollama 引擎".into()],
+                    active_model_hint: Some("qwen2.5:7b".into()),
+                    local_reachable: None,
                 },
                 raw_key: "ollama".into(),
             },
@@ -806,24 +1138,70 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     available_models: Vec::new(),
                     is_local: true,
                     auth_header_mode: "bearer".into(),
+                    app_id: "local".into(),
+                    app_name: "本机本地推理".into(),
+                    agent_display_name: "LM Studio".into(),
+                    route_summary: summarize_route("http://127.0.0.1:1234/v1", true),
+                    bound_agents: vec!["本机 LM Studio 引擎".into()],
+                    active_model_hint: Some("local-model".into()),
+                    local_reachable: None,
                 },
                 raw_key: "lm-studio".into(),
             },
         );
     }
 
-    // Sort discovered channels: remote/online channels (Claude Code, ZCode cloud, etc.) first,
-    // localhost gateways / engines afterwards so the user sees primary online channels at the top.
-    out.sort_by_key(|e| {
-        let tier: u8 = if e.info.id == "local-claude-code" {
+    // Probe every distinct local host:port once, in milliseconds, without blocking the UI.
+    let mut local_probes: Vec<(String, bool)> = Vec::new();
+    for ep in out.iter().filter(|e| e.info.is_local) {
+        let host = extract_host_hint(&ep.info.base_url).to_ascii_lowercase();
+        if !local_probes.iter().any(|(h, _)| h == &host) {
+            local_probes.push((host, false));
+        }
+    }
+    if !local_probes.is_empty() {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = local_probes
+                .iter()
+                .map(|(host, _)| {
+                    let url = format!("http://{}", host);
+                    scope.spawn(move || probe_local_tcp_reachable(&url))
+                })
+                .collect();
+            for (idx, handle) in handles.into_iter().enumerate() {
+                if let Ok(ok) = handle.join() {
+                    local_probes[idx].1 = ok;
+                }
+            }
+        });
+    }
+    for ep in out.iter_mut().filter(|e| e.info.is_local) {
+        let host = extract_host_hint(&ep.info.base_url).to_ascii_lowercase();
+        if let Some((_, ok)) = local_probes.iter().find(|(h, _)| h == &host) {
+            ep.info.local_reachable = Some(*ok);
+        }
+    }
+
+    // Scientific stable ordering for a human-friendly overview.
+    let tier = |e: &ResolvedEndpointSecret| -> u8 {
+        if e.info.id == "local-claude-code" {
             0
-        } else if !e.info.is_local {
+        } else if !e.info.is_local && !e.info.bound_agents.is_empty() {
             1
-        } else {
+        } else if e.info.is_local
+            && e.info.local_reachable == Some(true)
+            && !e.info.bound_agents.is_empty()
+        {
+            1
+        } else if !e.info.is_local {
             2
-        };
-        tier
-    });
+        } else if e.info.local_reachable == Some(true) {
+            3
+        } else {
+            4
+        }
+    };
+    out.sort_by_key(tier);
     out
 }
 
@@ -1998,7 +2376,7 @@ pub async fn run_fingerprint_probe(
     data_dir: &Path,
     req: FingerprintProbeRequest,
 ) -> Result<FingerprintReport, AppError> {
-    let protocol = match req.protocol.trim().to_ascii_lowercase().as_str() {
+    let mut protocol = match req.protocol.trim().to_ascii_lowercase().as_str() {
         "anthropic" | "claude" => "anthropic",
         "gemini" | "google" => "gemini",
         _ => "openai",
@@ -2034,7 +2412,7 @@ pub async fn run_fingerprint_probe(
     let mode_label = if deep { "deep" } else { "quick" };
     let samples_per_cell: u32 = if deep { 6 } else { 2 };
 
-    let client = build_probe_client(protocol, &base_url, 24)?;
+    let mut client = build_probe_client(protocol, &base_url, 24)?;
 
     let mut auto_resolved_model: Option<String> = None;
     let mut auto_resolved_note: Option<String> = None;
@@ -2121,6 +2499,53 @@ pub async fn run_fingerprint_probe(
         false,
     )
     .await;
+
+    // Protocol mismatch self-healing: e.g. local proxy says model uses Anthropic /v1/messages instead of /v1/chat/completions.
+    if let Err(ref err) = hi_attempt {
+        let lower = err.to_ascii_lowercase();
+        let alt_proto = if protocol == "openai"
+            && (lower.contains("/v1/messages") || lower.contains("anthropic"))
+        {
+            Some("anthropic")
+        } else if protocol == "anthropic"
+            && (lower.contains("/chat/completions") || lower.contains("openai"))
+        {
+            Some("openai")
+        } else {
+            None
+        };
+        if let Some(next_proto) = alt_proto {
+            if let Ok(next_client) = build_probe_client(next_proto, &base_url, 24) {
+                total_requests += 1;
+                if let Ok(retry) = send_llm_probe(
+                    &next_client,
+                    next_proto,
+                    &base_url,
+                    &resolved_key,
+                    &model,
+                    BASELINE_HI_TEXT,
+                    16,
+                    Some(0.0),
+                    false,
+                    false,
+                )
+                .await
+                {
+                    protocol = next_proto;
+                    client = next_client;
+                    auto_resolved_note = Some(format!(
+                        "该渠道此模型走 {} 协议，已自动切换接口格式完成验真。",
+                        if next_proto == "anthropic" {
+                            "Anthropic (/v1/messages)"
+                        } else {
+                            "OpenAI (/chat/completions)"
+                        }
+                    ));
+                    hi_attempt = Ok(retry);
+                }
+            }
+        }
+    }
 
     // 404 / model-not-found self-healing: re-resolve the real model and retry once.
     if let Err(ref err) = hi_attempt {
@@ -2889,6 +3314,76 @@ mod tests {
         let gem = eps.iter().find(|e| e.info.id == "zcode-prov-gem-proxy").unwrap();
         assert_eq!(gem.info.protocol, "gemini");
         assert_eq!(gem.info.auth_header_mode, "x-goog-api-key");
+    }
+
+    #[test]
+    fn summarize_route_produces_plain_chinese_labels() {
+        assert_eq!(
+            summarize_route("https://open.bigmodel.cn/api/anthropic", false),
+            "智谱官网直连 · open.bigmodel.cn"
+        );
+        assert_eq!(
+            summarize_route("https://api.z.ai/api/anthropic", false),
+            "Z.ai 官方套餐 · api.z.ai"
+        );
+        assert_eq!(
+            summarize_route("https://corecode.live/v1", false),
+            "第三方中转 · corecode.live"
+        );
+        assert_eq!(
+            summarize_route("http://127.0.0.1:8787/v1", true),
+            "本机中转服务 (:8787)"
+        );
+        assert_eq!(
+            summarize_route("http://127.0.0.1:11434/v1", true),
+            "本机 Ollama (:11434)"
+        );
+        assert_eq!(
+            summarize_route("https://api.anthropic.com", false),
+            "Anthropic 官网直连"
+        );
+    }
+
+    #[test]
+    fn parse_zcode_agent_bindings_maps_roles_and_active_model() {
+        let raw = r#"{
+            "builtInModelSelectionOverrides": {
+                "Explore": { "providerId": "new-provider-2", "modelId": "gemini-3.8-flash-high" },
+                "general-purpose": { "providerId": "new-provider-2", "modelId": "gemini-3.8-flash-high" },
+                "Plan": { "providerId": "other-provider", "modelId": "glm-5" }
+            },
+            "pluginAgentModelSelectionOverrides": {
+                "Coder": { "providerId": "new-provider-2", "modelId": "gemini-3.8-flash-high" }
+            }
+        }"#;
+        let bindings = parse_zcode_agent_bindings(raw);
+        let (labels, active) = bindings.get("new-provider-2").expect("provider binding");
+        assert_eq!(active.as_deref(), Some("gemini-3.8-flash-high"));
+        assert!(labels.contains(&"探索助手 → gemini-3.8-flash-high".to_string()));
+        assert!(labels.contains(&"通用助手 → gemini-3.8-flash-high".to_string()));
+        assert!(labels.contains(&"编码助手 → gemini-3.8-flash-high".to_string()));
+        assert!(!labels.iter().any(|l| l.contains("Explore")));
+
+        let (plan_labels, plan_active) = bindings.get("other-provider").expect("plan binding");
+        assert_eq!(plan_active.as_deref(), Some("glm-5"));
+        assert_eq!(plan_labels, &vec!["规划助手 → glm-5".to_string()]);
+    }
+
+    #[test]
+    fn is_placeholder_local_key_detects_local_proxy_and_keeps_real_keys() {
+        assert!(is_placeholder_local_key(""));
+        assert!(is_placeholder_local_key("   "));
+        assert!(is_placeholder_local_key("local-proxy"));
+        assert!(is_placeholder_local_key("LOCAL-PROXY"));
+        assert!(is_placeholder_local_key("ollama"));
+        assert!(is_placeholder_local_key("lm-studio"));
+        assert!(is_placeholder_local_key("none"));
+        assert!(is_placeholder_local_key("dummy"));
+        assert!(is_placeholder_local_key("placeholder"));
+        assert!(is_placeholder_local_key("no-key"));
+        assert!(is_placeholder_local_key("empty"));
+        assert!(!is_placeholder_local_key("sk-real-secret-key-123"));
+        assert!(!is_placeholder_local_key("AIzaSyRealGoogleKey"));
     }
 
     #[test]

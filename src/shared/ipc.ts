@@ -495,6 +495,13 @@ export interface DiscoveredEndpoint {
   available_models?: string[];
   is_local?: boolean;
   auth_header_mode?: string;
+  app_id?: string;
+  app_name?: string;
+  agent_display_name?: string;
+  route_summary?: string;
+  bound_agents?: string[];
+  active_model_hint?: string | null;
+  local_reachable?: boolean | null;
 }
 
 export interface EndpointModelsRequest {
