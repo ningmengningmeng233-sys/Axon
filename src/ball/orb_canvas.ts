@@ -193,7 +193,8 @@ export function createOrbCanvasController(
 
   let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
   let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
-  let raf: number | null = null, last = 0, lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3, idleLeft = 3.2;
+  let raf: number | null = null, last = 0, lastRafRaw = 0, skipHalf = false, lastPulseAt = 0;
+  let lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3, idleLeft = 2.8;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_OFF[0]], [...P_OFF[1]], [...P_OFF[2]]];
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
   const isActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval' || state === 'working';
@@ -238,18 +239,30 @@ export function createOrbCanvasController(
     } else if (c2) { c2.fillStyle = rgbHex(cur[0]); c2.fillRect(0, 0, sz, sz); }
   };
 
-  const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } };
-  // Native VSync cadence while active (zero 36/48/55fps judder), smoothly coasting to 0-RAF sleep at idle.
+  const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } skipHalf = false; lastRafRaw = 0; };
+  // Native VSync cadence on 60Hz, clean exact 1:2 integer divider on 120/144/240Hz displays (zero judder, 50% less GPU),
+  // smoothly coasting to 0-RAF sleep at idle.
   const tick = (now: number) => {
     raf = null;
     if (custom || document.hidden || dragging) return;
+    if (lastRafRaw && now - lastRafRaw < 10.5) {
+      skipHalf = !skipHalf;
+      lastRafRaw = now;
+      if (skipHalf) {
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+    } else {
+      skipHalf = false;
+      lastRafRaw = now;
+    }
     const dt = last ? min(0.05, max(0.001, (now - last) / 1000)) : 0.016;
     last = now;
     const diff = step(dt, now);
     const keepAlive = hover || burst > 0.005 || isActiveState();
-    if (keepAlive) idleLeft = max(idleLeft, 2.0);
+    if (keepAlive) idleLeft = max(idleLeft, 1.8);
     else if (idleLeft > 0) idleLeft = max(0, idleLeft - dt);
-    const tCoast = keepAlive ? 1 : min(1, idleLeft / 1.6);
+    const tCoast = keepAlive ? 1 : min(1, idleLeft / 1.5);
     const coast = tCoast * tCoast * (3 - 2 * tCoast);
     flow += dt * cSpd * (hover ? 1.15 : 1) * coast;
     draw();
@@ -258,38 +271,44 @@ export function createOrbCanvasController(
     }
   };
   const snap = () => { step(0.016, performance.now(), true); draw(); };
-  const start = () => { if (custom || document.hidden || dragging) return stop(); if (reduced) return snap(); if (raf === null) { last = 0; raf = requestAnimationFrame(tick); } };
-  const wake = (sec = 2.8) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
+  const start = () => { if (custom || document.hidden || dragging) return stop(); if (reduced) return snap(); if (raf === null) { last = 0; lastRafRaw = 0; skipHalf = false; raf = requestAnimationFrame(tick); } };
+  const wake = (sec = 2.4) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
   const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
   const EV_V = 'visibilitychange', EV_R = 'webglcontextrestored';
   document.addEventListener(EV_V, onVis); canvas.addEventListener(EV_R, draw);
-  snap(); wake(3.2);
+  snap(); wake(2.8);
 
   return {
     update: (s, sk, c) => {
       if (s === state && sk === skin && c === custom) return;
       state = s; skin = sk; custom = c;
-      if (custom) { stop(); draw(); } else if (reduced) { snap(); } else { wake(2.8); }
+      if (custom) { stop(); draw(); } else if (reduced) { snap(); } else { wake(2.4); }
     },
     setTelemetry: (l, rt, pl) => {
       let changed = false;
       if (l !== undefined && l !== lat) {
-        if (lat === null || l === null || abs(l - lat) >= 40) changed = true;
+        if (lat === null || l === null || abs(l - lat) >= 80) changed = true;
         lat = l;
       }
       if (rt !== undefined && Number.isFinite(rt)) {
         const nextR = max(0, rt);
-        if (abs(nextR - rate) >= 25 || (nextR === 0) !== (rate === 0)) changed = true;
+        if (abs(nextR - rate) >= 60 || (nextR === 0) !== (rate === 0)) changed = true;
         rate = nextR;
       }
+      const now = performance.now();
+      let pulsed = false;
       if (pl !== undefined && pl < 0) {
         if (burst > 0) changed = true;
         burst = 0;
       } else if (pl && pl > 0) {
-        burst = min(1, max(burst, pl));
-        changed = true;
+        if (hover || now - lastPulseAt >= 8000) {
+          lastPulseAt = now;
+          burst = min(1, max(burst, pl));
+          changed = true;
+          pulsed = true;
+        }
       }
-      if (changed && !custom) wake(pl && pl > 0 ? 3.2 : 1.6);
+      if (changed && !custom) wake(pulsed ? 1.8 : 1.2);
     },
     setPointer: (nx, ny, h) => {
       const clx = max(-1, min(1, nx)), cly = max(-1, min(1, ny));

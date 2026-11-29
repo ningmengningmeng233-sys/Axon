@@ -123,7 +123,7 @@ const STATUS_TEXT: Readonly<Record<string, string>> = {
 const SOURCE_TEXT: Readonly<Record<string, string>> = {
   tokscale: 'Tokscale',
   local_runtime: '本地模型',
-  lingoball: '灵桥 MCP',
+  lingoball: '智枢 MCP',
   imported: '导入历史',
 };
 
@@ -469,9 +469,9 @@ function renderOverview(): void {
       tip: kpis.top_model || '暂无模型记录',
     },
     {
-      label: '灵桥 MCP 省流',
+      label: '智枢 MCP 省流',
       value: formatCompactTokens(kpis.lingoball_saved_tokens),
-      tip: `灵桥调用 ${kpis.lingoball_calls} 次，ETag 节省 ${formatExactTokens(kpis.lingoball_saved_tokens)} tokens`,
+      tip: `智枢调用 ${kpis.lingoball_calls} 次，ETag 节省 ${formatExactTokens(kpis.lingoball_saved_tokens)} tokens`,
     },
   ];
 
@@ -1926,27 +1926,49 @@ async function boot(): Promise<void> {
 
   renderAll();
 
+  let dirtyDash = false;
+  let dirtyDashSessions = false;
+  let lastDashVisibleMs = Date.now();
+
   await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
       state.snapshot = snapshot;
+      if (document.hidden) {
+        dirtyDash = true;
+        return;
+      }
       renderAll();
     }),
     listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
       currentAppearance = payload.appearance;
       applyAppearanceToDocument(payload.appearance, payload.theme, document);
-      renderDashSkinMenu();
+      if (!document.hidden) renderDashSkinMenu();
+      else dirtyDash = true;
     }),
     listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
       if (isDashboardTab(payload.tab)) {
         state.tab = payload.tab;
+        if (document.hidden) {
+          dirtyDash = true;
+          if (payload.tab === 'sessions') dirtyDashSessions = true;
+          return;
+        }
         renderAll();
         if (payload.tab === 'sessions') void loadSessions();
       }
     }),
     listenEvent(TAURI_EVENTS.ACTIVITY_EVENT, () => {
-      if (state.tab === 'sessions') void loadSessions();
+      if (state.tab === 'sessions') {
+        if (document.hidden) dirtyDashSessions = true;
+        else void loadSessions();
+      }
     }),
     listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
+      if (document.hidden) {
+        dirtyDash = true;
+        dirtyDashSessions = true;
+        return;
+      }
       void ipc.getAppState().then((appState) => {
         syncWorkspaceMap(appState);
         if (state.tab === 'sessions') renderSessions();
@@ -1956,6 +1978,7 @@ async function boot(): Promise<void> {
 
   let lastDashDay = localTodayKey();
   window.setInterval(() => {
+    if (document.hidden) return;
     const nowKey = localTodayKey();
     if (nowKey !== lastDashDay) {
       lastDashDay = nowKey;
@@ -1964,18 +1987,29 @@ async function boot(): Promise<void> {
   }, 60_000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      if (dirtyDash) {
+        dirtyDash = false;
+        renderDashSkinMenu();
+        renderAll();
+      }
+      if (dirtyDashSessions) {
+        dirtyDashSessions = false;
+        if (state.tab === 'sessions') void loadSessions();
+      }
       const nowKey = localTodayKey();
-      if (nowKey !== lastDashDay) {
+      const nowMs = Date.now();
+      if (nowKey !== lastDashDay || nowMs - lastDashVisibleMs >= 45_000) {
         lastDashDay = nowKey;
+        lastDashVisibleMs = nowMs;
         void triggerRefresh(false);
       }
     }
   });
   window.addEventListener('error', (ev) => {
-    console.error('[LingoBall dashboard error]', ev.message);
+    console.error('[LingoHub dashboard error]', ev.message);
   });
   window.addEventListener('unhandledrejection', (ev) => {
-    console.error('[LingoBall dashboard rejection]', ev.reason);
+    console.error('[LingoHub dashboard rejection]', ev.reason);
   });
 }
 

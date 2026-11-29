@@ -1076,10 +1076,64 @@ fn emit_ball_state(app: &AppHandle, state: &AppRuntimeState, label: &str) {
 static MAIN_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static APPROVE_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static DASHBOARD_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static EDGE_DOCK_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static PANEL_BOUNDS_LAST_SAVED_MS: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+fn hide_and_schedule_dashboard_reclaim(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let _ = win.hide();
+    crate::platform::suspend_hidden_webview(win);
+    crate::platform::trim_working_set();
+    let gen = DASHBOARD_CLOSE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_reclaim = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        if DASHBOARD_CLOSE_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if let Some(dwin) = app_reclaim.get_webview_window("dashboard") {
+            if !dwin.is_visible().unwrap_or(false) {
+                let _ = dwin.destroy();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                crate::platform::trim_working_set();
+            }
+        }
+    });
+}
+
+fn monitor_snapshot_fingerprint(snap: &crate::monitor::MonitorSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let today_tok = snap.periods.get("today").map(|p| p.total_tokens).unwrap_or(0);
+    let all_tok = snap.periods.get("all").map(|p| p.total_tokens).unwrap_or(0);
+    let all_cost_bits = snap
+        .periods
+        .get("all")
+        .map(|p| p.cost_usd.to_bits())
+        .unwrap_or(0);
+    today_tok.hash(&mut h);
+    all_tok.hash(&mut h);
+    all_cost_bits.hash(&mut h);
+    snap.kpis.lingoball_calls.hash(&mut h);
+    snap.kpis.lingoball_saved_tokens.hash(&mut h);
+    (snap.currency as u8).hash(&mut h);
+    snap.last_error.hash(&mut h);
+    snap.local_runtimes.len().hash(&mut h);
+    for rt in &snap.local_runtimes {
+        rt.id.hash(&mut h);
+        rt.running.hash(&mut h);
+        rt.loaded_models.len().hash(&mut h);
+    }
+    snap.limits.len().hash(&mut h);
+    for lim in &snap.limits {
+        lim.id.hash(&mut h);
+        lim.status.hash(&mut h);
+        lim.windows.len().hash(&mut h);
+    }
+    h.finish()
+}
 
 fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventPayload {
     let risk = match req.kind {
@@ -1244,9 +1298,18 @@ fn show_or_create_window_bg(
                 }
             }
             let _ = existing.hide();
-            crate::platform::trim_working_set();
+            if label == "dashboard" {
+                hide_and_schedule_dashboard_reclaim(&app, &existing);
+            } else {
+                crate::platform::suspend_hidden_webview(&existing);
+                crate::platform::trim_working_set();
+            }
             return;
         }
+        if label == "dashboard" {
+            DASHBOARD_CLOSE_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+        crate::platform::resume_webview(&existing, label == "edge-dock");
         if label == "main" {
             let (behavior, saved_bounds) = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -2087,9 +2150,9 @@ mod commands {
         let phase = state.tunnel_manager.state().phase_name();
         let is_running = phase != "Off" && phase != "Error";
         let start_label = if is_running {
-            "停止灵桥隧道"
+            "停止智枢隧道"
         } else {
-            "启动灵桥隧道"
+            "启动智枢隧道"
         };
         let kill_label = if state.approval_gate.is_kill_switched() {
             "解除熔断保护"
@@ -2127,7 +2190,7 @@ mod commands {
             .map_err(|e| AppError::Platform(e.to_string()))?;
         let i_kill = MenuItem::with_id(&app, "kill", kill_label, true, None::<&str>)
             .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_quit = MenuItem::with_id(&app, "quit", "退出灵桥小球 v2", true, None::<&str>)
+        let i_quit = MenuItem::with_id(&app, "quit", "退出智枢", true, None::<&str>)
             .map_err(|e| AppError::Platform(e.to_string()))?;
 
         let menu = Menu::with_items(
@@ -2157,7 +2220,7 @@ mod commands {
             .clone();
         let app_for_dialog = app.clone();
         let picked = tokio::task::spawn_blocking(move || {
-            let mut builder = app_for_dialog.dialog().file().set_title("选择灵桥工作文件夹");
+            let mut builder = app_for_dialog.dialog().file().set_title("选择智枢工作文件夹");
             if let Some(dir) = current_dir.filter(|p| p.is_dir()) {
                 builder = builder.set_directory(dir);
             }
@@ -2672,8 +2735,7 @@ mod commands {
     #[tauri::command]
     pub fn close_dashboard_window(app: AppHandle) -> Result<(), AppError> {
         if let Some(win) = app.get_webview_window("dashboard") {
-            let _ = win.hide();
-            crate::platform::trim_working_set();
+            hide_and_schedule_dashboard_reclaim(&app, &win);
         }
         Ok(())
     }
@@ -2743,7 +2805,7 @@ mod commands {
             app_for_dialog
                 .dialog()
                 .file()
-                .set_title("导出灵桥 AI 用量账单")
+                .set_title("导出智枢 AI 用量账单")
                 .set_file_name(&default_name)
                 .add_filter(&filter_owned, &[ext_owned.as_str()])
                 .blocking_save_file()
@@ -2952,27 +3014,38 @@ pub fn run() {
             }
             WindowEvent::CloseRequested { api, .. } => {
                 let label = window.label();
-                if label == "main" || label == "dashboard" {
-                    if label == "main" {
-                        let app = window.app_handle();
-                        if let (Some(st), Some(main_win)) = (
-                            app.try_state::<Arc<AppRuntimeState>>(),
-                            app.get_webview_window("main"),
-                        ) {
-                            if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
-                                {
-                                    let mut cfg =
-                                        st.config.write().unwrap_or_else(|p| p.into_inner());
-                                    cfg.panel_bounds = Some(bounds);
-                                }
-                                st.persist_config();
+                if label == "main" {
+                    let app = window.app_handle();
+                    if let (Some(st), Some(main_win)) = (
+                        app.try_state::<Arc<AppRuntimeState>>(),
+                        app.get_webview_window("main"),
+                    ) {
+                        if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
+                            {
+                                let mut cfg =
+                                    st.config.write().unwrap_or_else(|p| p.into_inner());
+                                cfg.panel_bounds = Some(bounds);
                             }
+                            st.persist_config();
                         }
+                        // Hide & natively suspend main panel for <10ms instant reopen at 0% idle cost
+                        api.prevent_close();
+                        let _ = main_win.hide();
+                        crate::platform::suspend_hidden_webview(&main_win);
+                        crate::platform::trim_working_set();
+                    } else {
+                        api.prevent_close();
+                        let _ = window.hide();
                     }
-                    // Hide panel/dashboard for instant 0ms reopen without recreating WebView2
+                } else if label == "dashboard" {
+                    // Hide & suspend immediately; auto-destroy after 15s idle to reclaim ~150MB RAM
                     api.prevent_close();
-                    let _ = window.hide();
-                    crate::platform::trim_working_set();
+                    let app = window.app_handle();
+                    if let Some(dwin) = app.get_webview_window("dashboard") {
+                        hide_and_schedule_dashboard_reclaim(app, &dwin);
+                    } else {
+                        let _ = window.hide();
+                    }
                 } else if label == "ball" || label == "edge-dock" {
                     // Never allow OS/Alt+F4 to permanently destroy floating ball or edge dock
                     api.prevent_close();
@@ -3055,6 +3128,7 @@ pub fn run() {
             }
             if let Some(ball_win) = handle.get_webview_window("ball") {
                 apply_window_app_icon(&handle, &ball_win);
+                crate::platform::set_webview_low_memory(&ball_win, true);
                 let _ = state_for_setup.driver.set_no_activate(&ball_win, true);
                 let _ = state_for_setup
                     .driver
@@ -3164,14 +3238,14 @@ pub fn run() {
 
             // Build system tray (menu events are handled once globally on Builder::on_menu_event)
             if let Ok(item_toggle) = MenuItem::with_id(&handle, "toggle", "显示/隐藏面板", true, None::<&str>) {
-                if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止灵桥", true, None::<&str>) {
+                if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止智枢", true, None::<&str>) {
                     if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
-                        if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出灵桥小球 v2", true, None::<&str>) {
+                        if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
                             if let Ok(menu) = Menu::with_items(&handle, &[&item_toggle, &item_start, &item_kill, &item_quit]) {
                                 let mut tray = TrayIconBuilder::new()
                                     .menu(&menu)
                                     .show_menu_on_left_click(false)
-                                    .tooltip("灵桥小球 v2");
+                                    .tooltip("智枢 · LingoHub");
                                 if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
                                     tray = tray.icon(icon);
                                 }
@@ -3238,14 +3312,14 @@ pub fn run() {
                 crate::platform::trim_working_set();
             });
 
-            // Background full-machine AI usage & limits refresh loop (midnight-aware + adaptive idle cadence)
+            // Background full-machine AI usage & limits refresh loop (foreground-aware + deduped emit)
             {
                 let st_mon = Arc::clone(&state_for_setup);
                 let app_mon = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let mut last_limits_refresh_ms: u64 = 0;
-                    let mut last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
+                    let mut last_emit_fp: Option<u64> = None;
                     loop {
                         let cfg_snap = st_mon
                             .config
@@ -3257,8 +3331,18 @@ pub fn run() {
                             .monitor
                             .refresh_usage(false, &cfg_snap, &lb_stats)
                             .await;
-                        let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap);
-                        last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
+                        let any_ui_visible = ["main", "dashboard", "edge-dock"].iter().any(|lbl| {
+                            app_mon
+                                .get_webview_window(lbl)
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false)
+                        });
+                        let fp = monitor_snapshot_fingerprint(&snap);
+                        if any_ui_visible && last_emit_fp != Some(fp) {
+                            last_emit_fp = Some(fp);
+                            let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap);
+                        }
+                        let last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
 
                         let now_ms = crate::monitor::limits::now_unix_ms();
                         if last_limits_refresh_ms == 0
@@ -3280,22 +3364,34 @@ pub fn run() {
                             )
                             .await;
                             let snap2 = st_mon.monitor.update_limits(lims);
-                            let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
+                            let fp2 = monitor_snapshot_fingerprint(&snap2);
+                            if any_ui_visible && last_emit_fp != Some(fp2) {
+                                last_emit_fp = Some(fp2);
+                                let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
+                            }
                         }
 
-                        let ui_visible = app_mon
-                            .get_webview_window("main")
-                            .and_then(|w| w.is_visible().ok())
-                            .unwrap_or(false)
-                            || app_mon
-                                .get_webview_window("dashboard")
+                        let ui_foreground = ["main", "dashboard"].iter().any(|lbl| {
+                            app_mon
+                                .get_webview_window(lbl)
+                                .map(|w| crate::platform::is_window_foreground(&w))
+                                .unwrap_or(false)
+                        });
+                        let ui_visible = ["main", "dashboard"].iter().any(|lbl| {
+                            app_mon
+                                .get_webview_window(lbl)
                                 .and_then(|w| w.is_visible().ok())
-                                .unwrap_or(false);
+                                .unwrap_or(false)
+                        });
                         let base_interval = cfg_snap.monitor.refresh_interval_sec.clamp(30, 3600) as u64;
-                        let target_secs = if ui_visible {
-                            base_interval
+                        let target_secs = if ui_foreground {
+                            base_interval.max(60)
+                        } else if ui_visible {
+                            base_interval.max(180)
                         } else {
-                            base_interval.max(120)
+                            // Hidden / ball-only: stretch background disk scan to 10 min;
+                            // reopening main/dashboard renders cache in 0ms and refreshes delta lazily.
+                            base_interval.max(600)
                         };
 
                         let mut waited = 0u64;
@@ -3304,6 +3400,17 @@ pub fn run() {
                             tokio::time::sleep(Duration::from_secs(step)).await;
                             waited += step;
                             if crate::token_stats::current_local_stamp().epoch_days != last_seen_day {
+                                break;
+                            }
+                            // If user just focused main/dashboard after being idle for >= 60s, wake promptly
+                            if waited >= 60
+                                && ["main", "dashboard"].iter().any(|lbl| {
+                                    app_mon
+                                        .get_webview_window(lbl)
+                                        .map(|w| crate::platform::is_window_foreground(&w))
+                                        .unwrap_or(false)
+                                })
+                            {
                                 break;
                             }
                         }

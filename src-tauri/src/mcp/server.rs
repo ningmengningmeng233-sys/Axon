@@ -347,7 +347,7 @@ async fn oauth_metadata_handler(State(state): State<ServerState>) -> Response {
     if !state.auth.oauth().is_window_open() {
         return (
             StatusCode::FORBIDDEN,
-            "OAuth pairing window is closed; open it from LingoBall desktop panel",
+            "OAuth pairing window is closed; open it from LingoHub desktop panel",
         )
             .into_response();
     }

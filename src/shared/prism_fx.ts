@@ -286,8 +286,8 @@ export function installPrismPointerFx(doc: Document = document): () => void {
       entry.cv.width === w &&
       entry.cv.height === h &&
       entry.lastSig === sig &&
-      Math.abs(localX - entry.lastX) < 1.2 &&
-      Math.abs(localY - entry.lastY) < 1.2
+      Math.abs(localX - entry.lastX) < 1.8 &&
+      Math.abs(localY - entry.lastY) < 1.8
     ) {
       return;
     }
@@ -394,7 +394,8 @@ export function installPrismPointerFx(doc: Document = document): () => void {
       }
     }
     const tone = resolveTone();
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    // 1.0 DPR cuts full-window rim Canvas VRAM & GPU upload bandwidth by 56% with identical soft-edge quality
+    const dpr = 1;
     for (const entry of entries) {
       paintEntry(entry, tone, dpr);
     }
@@ -425,6 +426,11 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     armIdleShrink();
   };
 
+  const onBlurOrHidden = (): void => {
+    onReset();
+    shrinkCleared(true);
+  };
+
   const onScrollOrResize = (): void => {
     cacheDirty = true;
     if (pointerX >= -1000 && isOptical()) schedule();
@@ -432,8 +438,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
 
   const onVisibility = (): void => {
     if (doc.visibilityState === 'hidden') {
-      onReset();
-      shrinkCleared(true);
+      onBlurOrHidden();
     }
   };
 
@@ -457,7 +462,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   doc.addEventListener('pointerleave', onReset);
   doc.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
   window.addEventListener('resize', onScrollOrResize, { passive: true });
-  window.addEventListener('blur', onReset);
+  window.addEventListener('blur', onBlurOrHidden);
   doc.addEventListener('visibilitychange', onVisibility);
 
   return () => {
@@ -468,7 +473,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     doc.removeEventListener('pointerleave', onReset);
     doc.removeEventListener('scroll', onScrollOrResize, true);
     window.removeEventListener('resize', onScrollOrResize);
-    window.removeEventListener('blur', onReset);
+    window.removeEventListener('blur', onBlurOrHidden);
     doc.removeEventListener('visibilitychange', onVisibility);
     removeAllCanvases();
   };

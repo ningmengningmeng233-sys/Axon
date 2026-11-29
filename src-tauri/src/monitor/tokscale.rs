@@ -247,7 +247,7 @@ pub async fn ensure_tokscale_binary(
             if let Ok(c) = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(120))
-                .user_agent("LingoBall-v2/2.0")
+                .user_agent("LingoHub/2.0")
                 .proxy(px)
                 .build()
             {
@@ -259,7 +259,7 @@ pub async fn ensure_tokscale_binary(
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
-            .user_agent("LingoBall-v2/2.0")
+            .user_agent("LingoHub/2.0")
             .no_proxy()
             .build()
             .map_err(|e| format!("初始化下载客户端失败: {}", e))?,
@@ -554,7 +554,7 @@ pub fn client_display_label(id: &str) -> String {
         "fx" => "fx",
         "gemini" => "Gemini",
         "ollama" => "Ollama",
-        "lingoball" => "灵桥 MCP",
+        "lingoball" => "智枢 MCP",
         "trae" => "Trae",
         "roocode" => "Roo Code",
         "windsurf" => "Windsurf",

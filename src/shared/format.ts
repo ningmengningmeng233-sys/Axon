@@ -260,7 +260,7 @@ export const VENDOR_LABELS: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
   ollama: 'Ollama (本地)',
   lmstudio: 'LM Studio (本地)',
-  lingoball: '灵桥 MCP',
+  lingoball: '智枢 MCP',
   deepseek: 'DeepSeek',
   minimax: 'MiniMax',
   kimi: 'Kimi',

@@ -150,7 +150,7 @@ struct ExportJsonEnvelope<'a> {
 
 pub fn format_usage_json(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> String {
     let payload = ExportJsonEnvelope {
-        app: "LingoBall-v2",
+        app: "LingoHub",
         period,
         currency: snapshot.currency,
         usd_to_cny: snapshot.usd_to_cny,
@@ -212,7 +212,7 @@ pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>灵桥小球 AI 消耗账单 · {period_zh}</title>
+<title>智枢 AI 消耗账单 · {period_zh}</title>
 <style>
   :root {{ --bg:#0d1017; --card:#161b26; --border:rgba(255,255,255,.09); --text:#eef2ff; --muted:#8e9ab5; --accent:#58a6ff; --green:#3fb950; }}
   * {{ box-sizing:border-box; }}
@@ -242,7 +242,7 @@ pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
 <div class="wrap">
   <header>
     <div>
-      <h1>灵桥小球 v2 · AI 消耗账单报告</h1>
+      <h1>智枢 · AI 消耗账单报告</h1>
       <div class="sub">统计周期：{period_zh} · 汇率 1 USD = {rate:.2} CNY</div>
     </div>
     <div class="sub">活跃天数 {active_days} 天 · 连续打卡 {streak} 天</div>
@@ -267,7 +267,7 @@ pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
       <tbody>{model_rows}</tbody>
     </table>
   </section>
-  <footer>由 LingoBall-v2 本地生成 · 仅包含用量统计，不含任何密钥或对话内容</footer>
+  <footer>由 智枢 (LingoHub) 本地生成 · 仅包含用量统计，不含任何密钥或对话内容</footer>
 </div>
 </body>
 </html>
@@ -347,7 +347,7 @@ mod tests {
 
         let json_str = format_usage_json(&snap, UsagePeriodKey::Today);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["app"], "LingoBall-v2");
+        assert_eq!(parsed["app"], "LingoHub");
         assert_eq!(parsed["summary"]["total_tokens"], 10000);
 
         let html = format_usage_html(&snap, UsagePeriodKey::Today);

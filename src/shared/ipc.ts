@@ -626,7 +626,7 @@ export const ipc = {
   getWorkspaceRules: z<WorkspaceRulesPayload>('get_workspace_rules'),
   saveWorkspaceRules: (ignoreText: string, rulesText: string) =>
     c<WorkspaceRulesPayload>('save_workspace_rules', { ignore_text: ignoreText, rules_text: rulesText }),
-  hideMainWindow: () => c<void>('plugin:window|hide', { label: 'main' }),
+  hideMainWindow: () => c<void>('plugin:window|close', { label: 'main' }),
   minimizeMainWindow: () => c<void>('plugin:window|minimize', { label: 'main' }),
   hideApproveWindow: () => c<void>('plugin:window|hide', { label: 'approve' }),
   quitApp: z<void>('quit_app'),

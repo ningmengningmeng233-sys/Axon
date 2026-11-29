@@ -87,7 +87,7 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
         "  - DOMAIN-SUFFIX,ngrok-free.dev,DIRECT",
         "  - DOMAIN-SUFFIX,argotunnel.com,DIRECT",
         "  - DOMAIN-SUFFIX,trycloudflare.com,DIRECT",
-        "  - PROCESS-NAME,LingoBall-v2.exe,DIRECT",
+        "  - PROCESS-NAME,LingoHub.exe,DIRECT",
         "  - PROCESS-NAME,cloudflared.exe,DIRECT",
     ]
     .join("\n");

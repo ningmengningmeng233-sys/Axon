@@ -9,7 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use win32job::{ExtendedLimitInfo, Job};
-use windows::core::{w, PCWSTR};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+};
+use webview2_com::TrySuspendCompletedHandler;
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -683,6 +688,73 @@ fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttr
             SetWindowCompositionAttributeFn,
         >(proc))
     }
+}
+
+/// Returns true when the given window is currently visible, not minimized, and the active foreground window.
+pub fn is_window_foreground(window: &tauri::WebviewWindow) -> bool {
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetForegroundWindow() == hwnd
+    }
+}
+
+/// Hints WebView2's Chromium allocator to target low memory usage without disabling V8 JIT.
+pub fn set_webview_low_memory(window: &tauri::WebviewWindow, low: bool) {
+    let _ = window.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let lvl = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = wv19.SetMemoryUsageTargetLevel(lvl);
+            }
+        }
+    });
+}
+
+/// Freezes a hidden WebView2 document via native `TrySuspend` + `LOW` memory target so it consumes
+/// 0% CPU and releases idle V8/Skia/GPU caches while keeping instant (<10ms) resume.
+pub fn suspend_hidden_webview(window: &tauri::WebviewWindow) {
+    let _ = window.with_webview(|wv| unsafe {
+        let ctrl = wv.controller();
+        let _ = ctrl.SetIsVisible(false);
+        if let Ok(core) = ctrl.CoreWebView2() {
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                let _ = wv3.TrySuspend(&handler);
+            }
+        }
+    });
+}
+
+/// Instantly resumes a previously suspended WebView2 document (<10ms) before showing its window.
+pub fn resume_webview(window: &tauri::WebviewWindow, low_memory: bool) {
+    let _ = window.with_webview(move |wv| unsafe {
+        let ctrl = wv.controller();
+        let _ = ctrl.SetIsVisible(true);
+        if let Ok(core) = ctrl.CoreWebView2() {
+            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                let _ = wv3.Resume();
+            }
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let lvl = if low_memory {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = wv19.SetMemoryUsageTargetLevel(lvl);
+            }
+        }
+    });
 }
 
 /// Disables Windows Acrylic / DWM blur behind opaque optical skins so DWM does not waste GPU

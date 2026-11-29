@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases">
-  <img src="./docs/assets/hero.png" alt="灵桥小球 v2（LingoBall-v2）桌面发光灵珠 MCP 桥接工具" width="100%" />
+  <img src="./docs/assets/hero.png" alt="智枢（LingoHub）全机 AI 算力监控、安全 MCP 桥接与桌面审批中枢" width="100%" />
 </a>
 
 <br />
@@ -11,11 +11,11 @@
   <a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases"><img src="https://img.shields.io/badge/Version-v2.0.0-10b981?style=for-the-badge" alt="Version" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Stack-Tauri%20v2%20%2B%20Rust-6366f1?style=for-the-badge&logo=rust&logoColor=white" alt="Tauri v2 + Rust" />
-  <img src="https://img.shields.io/badge/Idle%20CPU-0.04%25-14b8a6?style=for-the-badge" alt="Idle CPU 0.04%" />
+  <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25-14b8a6?style=for-the-badge" alt="Idle CPU 0.0%" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
-<h3>把你的本地项目安全桥接给网页端与桌面端 AI，轻盈、丝滑、零隐私上传</h3>
+<h3>智枢（LingoHub）— 全机 AI 算力监控、安全 MCP 工作区桥接与桌面审批中枢</h3>
 
 <p>
   <a href="#-快速下载与-3-步上手"><strong>立即下载</strong></a>
@@ -35,19 +35,19 @@
 
 ---
 
-## ✨ 为什么做灵桥小球 v2？
+## ✨ 为什么做智枢（LingoHub）？
 
-想让 **Muse、Claude、ChatGPT、Cherry Studio、Cursor** 等 AI 直接读写本地项目、查代码、跑测试，但又不想配一堆黑框命令行、忍受动不动断线和反复弹窗？**灵桥小球 v2** 把标准 **MCP Streamable HTTP** 本地工作区桥接、多通道公网穿透和安全审批护栏，全部装进了一个 **9.85 MB** 的绿色单文件里。
+想在一个极轻的桌面中枢里，同时搞定 **全机 AI 消耗账单监控（Antigravity / Claude Code / Codex / Cursor / Ollama / LM Studio）** 和 **远程 AI 安全桥接本地项目**，又不忍受黑框命令行、卡顿和高内存占用？**智枢（LingoHub）** 把黑曜光学桌面仪表板、标准 **MCP Streamable HTTP** 本地工作区桥接、多通道穿透和桌面高危审批护盾，全部装进了一个 **~10 MB** 的绿色单文件里。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>⚡ 极致轻量 · 待机几乎零耗电</h4>
-      <p>Windows 单文件仅 <strong>9.85 MB</strong>，无需安装即可运行；小球内置事件驱动休眠，静置待机实测 <strong>0.04% CPU</strong>，来流量或悬停时毫秒级唤醒。</p>
+      <h4>⚡ 极致轻量 · 静止 0% CPU + 原生冻结省内存</h4>
+      <p>Windows 单文件仅约 <strong>10 MB</strong>，无需安装即可运行；小球与边框内置事件驱动休眠，隐藏面板自动调用 WebView2 原生 <code>TrySuspend</code> 冻结、大仪表板自动回收内存，日常静置 <strong>0.0% CPU</strong>。</p>
     </td>
     <td width="50%" valign="top">
-      <h4>🔮 6 款开源发光灵珠 · 网速流量一眼看清</h4>
-      <p>内置 <strong>6 套 MIT 协议顶级开源 WebGL 着色器</strong>（彗星极光环 / 特斯拉离子球 / 球内微缩星河 / 琉璃液珠球 / 水波光学焦散 / 量子钛金虹彩），随延迟平滑变色，外圈顺时针悬浮流量环直观反馈 Token 吞吐量。</p>
+      <h4>🔮 7 款光球与 4 套精选黑曜光学皮肤</h4>
+      <p>默认搭载 <strong>黑曜光学（Obsidian Prism）近场棱镜色散边框</strong> 与 <strong>黑曜光棱晶球</strong>，并内置 6 款开源 WebGL 光球（彗星极光环 / 特斯拉离子球 / 球内微缩星河 / 琉璃液珠球 / 水波光学焦散 / 量子钛金虹彩）与自定义头像皮肤。</p>
     </td>
   </tr>
   <tr>
@@ -117,7 +117,7 @@
 
 ### 三步连上你的 AI
 
-1. **解压双击**：解压到任意目录，双击运行 `LingoBall-v2.exe`。
+1. **解压双击**：解压到任意目录，双击运行 `LingoHub.exe`。
 2. **选目录并启动**：点桌面悬浮球打开主面板 → 点「选目录」开放指定文件夹 → 点 **「启动」**（默认免注册 Cloudflare，几秒变绿）。
 3. **复制贴给 AI**：点面板 **「复制」**（下拉可切换通用 JSON / 接口地址 / Token 格式），贴进你的 AI 客户端 MCP 配置即可开始干活。
 
@@ -141,7 +141,7 @@
 ## 🔐 安全与架构
 
 <div align="center">
-  <img src="./docs/assets/architecture.png" alt="灵桥小球 v2 端到端安全桥接架构图" width="100%" />
+  <img src="./docs/assets/architecture.png" alt="智枢（LingoHub）端到端安全桥接架构图" width="100%" />
 </div>
 
 - **纯本地、零隐私上传**：项目代码、日志与统计均保存在本地，凭证通过 **Windows DPAPI** 本机加密存储。
@@ -168,7 +168,7 @@ node scripts/check_release_bundle.mjs
 # 2. 运行 Rust 单元测试与集成测试并编译 Release
 cd src-tauri
 cargo test
-cargo build --release --bin LingoBall-v2 --features custom-protocol
+cargo build --release --bin LingoHub --features custom-protocol
 
 # 3. 返回根目录一键生成零隐私双版压缩包与 SHA256SUMS.txt
 cd ..
@@ -181,7 +181,7 @@ node scripts/package_release.mjs
 
 <div align="center">
 
-如果灵桥小球帮到了你，欢迎点一颗 ⭐ **Star** 支持！
+如果智枢（LingoHub）帮到了你，欢迎点一颗 ⭐ **Star** 支持！
 
 Made with ❤️ by [ningmengningmeng233-sys](https://github.com/ningmengningmeng233-sys) · Released under the [MIT License](./LICENSE)
 

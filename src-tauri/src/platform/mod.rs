@@ -256,6 +256,50 @@ pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
     }
 }
 
+pub fn is_window_foreground(window: &tauri::WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        win::is_window_foreground(window)
+    }
+    #[cfg(not(windows))]
+    {
+        window.is_focused().unwrap_or(false)
+    }
+}
+
+pub fn set_webview_low_memory(window: &tauri::WebviewWindow, low: bool) {
+    #[cfg(windows)]
+    {
+        win::set_webview_low_memory(window, low);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, low);
+    }
+}
+
+pub fn suspend_hidden_webview(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        win::suspend_hidden_webview(window);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+pub fn resume_webview(window: &tauri::WebviewWindow, low_memory: bool) {
+    #[cfg(windows)]
+    {
+        win::resume_webview(window, low_memory);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, low_memory);
+    }
+}
+
 pub fn clear_window_backdrop(window: &tauri::WebviewWindow, dark: bool) {
     #[cfg(windows)]
     {

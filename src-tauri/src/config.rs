@@ -68,6 +68,7 @@ impl AppDataPaths {
         let defaults = [
             "--renderer-process-limit=1",
             "--process-per-site",
+            "--disk-cache-size=16777216",
             "--disable-background-networking",
             "--disable-extensions",
             "--disable-sync",

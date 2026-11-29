@@ -840,7 +840,7 @@ function initPanelUi(): void {
     const hitPct = Math.round(Math.max(0, Math.min(1, stats.cache_hit_ratio)) * 100);
     setTxt(
       'hero-sub-meta',
-      `${getUsagePeriodLabel(currentPeriod)} · ${stats.message_count} 次调用 · 缓存命中 ${hitPct}% · 灵桥 ${mcpCalls} 次`,
+      `${getUsagePeriodLabel(currentPeriod)} · ${stats.message_count} 次调用 · 缓存命中 ${hitPct}% · 智枢 ${mcpCalls} 次`,
     );
 
     syncCurrencyToggle();
@@ -1756,7 +1756,7 @@ function initPanelUi(): void {
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
 
-    setTxt('ver-label', snap.is_portable ? '灵桥小球 v2.0.0（便携版）' : '灵桥小球 v2.0.0');
+    setTxt('ver-label', snap.is_portable ? '智枢 v2.0.0（便携版）' : '智枢 v2.0.0');
 
     const oauthList = byId('oauth-client-list');
     if (oauthList) {
@@ -2593,8 +2593,39 @@ function initPanelUi(): void {
     if (e.key === CUSTOM_SKIN_KEY) syncCustomSkinButton();
   });
 
-  // 实时事件监听
+  // 实时事件监听（窗口隐藏时零 DOM/SVG 重绘，切回可见瞬间同步刷新）
   const quiet = (p: Promise<unknown>) => { void p.catch(() => {}); };
+  let dirtyMonitor = false;
+  let dirtyToken = false;
+  let dirtyState = false;
+  let dirtySessions = false;
+  let pendingAppearance: AppearanceUpdatedPayload | null = null;
+
+  const flushDeferredPanelUpdates = () => {
+    if (pendingAppearance) {
+      const p = pendingAppearance;
+      pendingAppearance = null;
+      applyAndSyncAppearance(p.appearance, p.theme);
+    }
+    if (dirtyMonitor) {
+      dirtyMonitor = false;
+      renderMonitorSnapshot(currentMonitor);
+    }
+    if (dirtyToken) {
+      dirtyToken = false;
+      renderOverviewCard();
+      renderHeatmap();
+    }
+    if (dirtyState) {
+      dirtyState = false;
+      quiet(refreshState());
+    }
+    if (dirtySessions) {
+      dirtySessions = false;
+      quiet(refreshSessions());
+    }
+  };
+
   void listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => syncCustomSkinButton());
   void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, (ev) => {
     if (
@@ -2606,29 +2637,65 @@ function initPanelUi(): void {
       currentSnap.kill_switched = ev.kill_switched;
       currentSnap.config.skin = ev.skin;
       if (ev.workspace_trusted !== undefined) currentSnap.workspace_trusted = ev.workspace_trusted;
+      if (document.hidden) {
+        dirtyState = true;
+        return;
+      }
       renderTunnelStatus(currentSnap.tunnel_state, ev.kill_switched, currentSnap);
       quiet(refreshState());
     }
   });
   void listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (stats) => {
     currentTokenStats = stats;
+    if (document.hidden) {
+      dirtyToken = true;
+      return;
+    }
     renderOverviewCard();
     renderHeatmap();
   });
   void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (st) => {
     if (currentSnap) {
       currentSnap.tunnel_state = st;
-      renderTunnelStatus(st, currentSnap.kill_switched, currentSnap);
+      if (!document.hidden) {
+        renderTunnelStatus(st, currentSnap.kill_switched, currentSnap);
+      }
+    }
+    if (document.hidden) {
+      dirtyState = true;
+      return;
     }
     quiet(refreshState());
   });
   void listenEvent<ActivityEvent>(TAURI_EVENTS.ACTIVITY_EVENT, () => {
+    if (document.hidden) {
+      dirtyState = true;
+      dirtySessions = true;
+      return;
+    }
     quiet(refreshState());
     quiet(refreshSessions());
   });
-  void listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => quiet(refreshState()));
-  void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => renderMonitorSnapshot(snap));
+  void listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
+    if (document.hidden) {
+      dirtyState = true;
+      return;
+    }
+    quiet(refreshState());
+  });
+  void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
+    if (document.hidden) {
+      currentMonitor = snap;
+      dirtyMonitor = true;
+      return;
+    }
+    renderMonitorSnapshot(snap);
+  });
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
+    if (document.hidden) {
+      pendingAppearance = payload;
+      return;
+    }
     applyAndSyncAppearance(payload.appearance, payload.theme);
   });
 
@@ -2657,6 +2724,7 @@ function initPanelUi(): void {
     let lastRenderedDayKey = localTodayKey();
     let lastVisibleRefreshMs = Date.now();
     window.setInterval(() => {
+      if (document.hidden) return;
       const nowKey = localTodayKey();
       if (nowKey !== lastRenderedDayKey) {
         lastRenderedDayKey = nowKey;
@@ -2665,9 +2733,10 @@ function initPanelUi(): void {
     }, 60_000);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
+      flushDeferredPanelUpdates();
       const nowMs = Date.now();
       const nowKey = localTodayKey();
-      if (nowKey !== lastRenderedDayKey || nowMs - lastVisibleRefreshMs >= 30_000) {
+      if (nowKey !== lastRenderedDayKey || nowMs - lastVisibleRefreshMs >= 45_000) {
         lastRenderedDayKey = nowKey;
         lastVisibleRefreshMs = nowMs;
         quiet(refreshMonitor(false));
@@ -2677,10 +2746,10 @@ function initPanelUi(): void {
   }
 
   window.addEventListener('error', (ev) => {
-    console.error('[LingoBall panel error]', ev.message);
+    console.error('[LingoHub panel error]', ev.message);
   });
   window.addEventListener('unhandledrejection', (ev) => {
-    console.error('[LingoBall panel rejection]', ev.reason);
+    console.error('[LingoHub panel rejection]', ev.reason);
   });
 }
 

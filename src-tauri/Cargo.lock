@@ -2726,6 +2726,7 @@ dependencies = [
  "tower",
  "trash",
  "uuid",
+ "webview2-com",
  "win32job",
  "windows",
 ]

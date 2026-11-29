@@ -474,7 +474,7 @@ impl LingoMcpService {
         let ws = self.current_workspace();
         let rules_text = self.load_cached_rules(&ws);
         let mut out = format!(
-            "LingoBall v2 Secure Local Workspace Bridge.\n\
+            "LingoHub (智枢) Secure Local Workspace Bridge.\n\
              Workspace Root: {}\n\
              Preferred Shell: {} ({})\n\
              Guidelines: Respect .lingoignore boundaries, prefer edit_file with expected_etag over full rewrites, and use manage_job for long-running commands (>25s auto-background).",
@@ -845,7 +845,7 @@ impl LingoMcpService {
 
         if is_script || is_lingo_cfg {
             let title = if is_lingo_cfg {
-                format!("修改灵桥规则/配置: {}", args.path)
+                format!("修改智枢规则/配置: {}", args.path)
             } else {
                 format!("写入可执行脚本: {}", args.path)
             };
@@ -1537,7 +1537,7 @@ impl LingoMcpService {
 
         if is_script || is_lingo_cfg {
             let title = if is_lingo_cfg {
-                format!("修改灵桥规则/配置: {}", args.path)
+                format!("修改智枢规则/配置: {}", args.path)
             } else {
                 format!("修改可执行脚本: {}", args.path)
             };

@@ -7,20 +7,26 @@ import { execFileSync } from 'node:child_process';
 const root = process.cwd();
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const version = pkg.version || '2.0.0';
-const exePath = path.join(root, 'release-portable', 'LingoBall-v2.exe');
+const exePath = path.join(root, 'release-portable', 'LingoHub.exe');
 assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
 
 const outDir = path.join(root, 'release-dist');
 const stageRoot = path.join(outDir, '_stage');
 fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
+// Clean legacy LingoBall-v2 zip artifacts if present
+for (const entry of fs.readdirSync(outDir)) {
+  if (/^LingoBall-v2-.*\.zip$/i.test(entry)) {
+    fs.rmSync(path.join(outDir, entry), { force: true });
+  }
+}
 
 const quickStartTxt = [
-  `灵桥小球 v${version}（Windows 64 位绿色便携版）`,
+  `智枢 LingoHub v${version}（Windows 64 位绿色便携版）`,
   '========================================',
   '',
   '【3 步上手】',
-  '1. 将本压缩包完整解压到任意目录，双击 LingoBall-v2.exe 启动。',
+  '1. 将本压缩包完整解压到任意目录，双击 LingoHub.exe 启动。',
   '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为开源软件未购买商业签名，',
   '     请点击左下角「更多信息」->「仍要运行」即可。',
   '2. 点击桌面悬浮球打开主面板 -> 点击「选目录」指定要开放给 AI 的项目文件夹 -> 点击「启动」。',
@@ -71,7 +77,7 @@ function sha256File(filePath) {
 
 function assertCleanZip(zipPath) {
   const entries = listZipEntries(zipPath);
-  assert.ok(entries.some((e) => e.endsWith('LingoBall-v2.exe')), `${zipPath} missing LingoBall-v2.exe`);
+  assert.ok(entries.some((e) => e.endsWith('LingoHub.exe')), `${zipPath} missing LingoHub.exe`);
   assert.ok(entries.some((e) => e.endsWith('portable.flag')), `${zipPath} missing portable.flag`);
   for (const entry of entries) {
     for (const bad of FORBIDDEN_PATTERNS) {
@@ -84,10 +90,10 @@ function assertCleanZip(zipPath) {
 // 1. Build LITE clean portable zip
 const liteStage = path.join(stageRoot, 'lite');
 fs.mkdirSync(liteStage, { recursive: true });
-fs.copyFileSync(exePath, path.join(liteStage, 'LingoBall-v2.exe'));
+fs.copyFileSync(exePath, path.join(liteStage, 'LingoHub.exe'));
 fs.writeFileSync(path.join(liteStage, 'portable.flag'), '');
 fs.writeFileSync(path.join(liteStage, '使用说明.txt'), quickStartTxt, 'utf8');
-const liteZipName = `LingoBall-v2-v${version}-win-x64-portable-lite.zip`;
+const liteZipName = `LingoHub-v${version}-win-x64-portable-lite.zip`;
 const liteZip = path.join(outDir, liteZipName);
 zipDir(liteStage, liteZip);
 const liteEntries = assertCleanZip(liteZip);
@@ -105,11 +111,11 @@ if (cfBin) {
   const fullStage = path.join(stageRoot, 'full');
   const fullBinDir = path.join(fullStage, 'data', 'bin');
   fs.mkdirSync(fullBinDir, { recursive: true });
-  fs.copyFileSync(exePath, path.join(fullStage, 'LingoBall-v2.exe'));
+  fs.copyFileSync(exePath, path.join(fullStage, 'LingoHub.exe'));
   fs.writeFileSync(path.join(fullStage, 'portable.flag'), '');
   fs.writeFileSync(path.join(fullStage, '使用说明.txt'), quickStartTxt, 'utf8');
   fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
-  const fullZipName = `LingoBall-v2-v${version}-win-x64-portable-full.zip`;
+  const fullZipName = `LingoHub-v${version}-win-x64-portable-full.zip`;
   const fullZip = path.join(outDir, fullZipName);
   zipDir(fullStage, fullZip);
   const fullEntries = assertCleanZip(fullZip);
