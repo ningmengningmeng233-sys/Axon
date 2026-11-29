@@ -41,6 +41,7 @@ import {
   formatMoneyFromUsd,
   formatResetCountdown,
   getQuotaRemainingGradient,
+  getRateHeatColor,
   getUsageIntensityGradient,
   normalizeHomeModules,
   reorderHomeModules,
@@ -656,6 +657,20 @@ test('usage and quota progress bar gradients shift cleanly across intensity tier
   assert.equal(new Set(tiers).size, 5);
   assert.ok(tiers.every((g) => g.startsWith('linear-gradient(90deg,')));
   assert.notEqual(getUsageIntensityGradient(0.85, false), getUsageIntensityGradient(0.85, true));
+  // Heavy absolute token burn escalates color even when relative share is modest
+  assert.equal(
+    getUsageIntensityGradient(0.14, false, 350_000_000, 'today'),
+    getUsageIntensityGradient(0.65, false),
+  );
+  assert.equal(
+    getUsageIntensityGradient(0.48, false, 7_500_000_000, 'all'),
+    getUsageIntensityGradient(0.85, false),
+  );
+  assert.equal(
+    getUsageIntensityGradient(0.01, false, 28_000, 'today'),
+    getUsageIntensityGradient(0.02, false),
+  );
+  assert.notEqual(getRateHeatColor(500, false), getRateHeatColor(52_000, false));
 
   const quotaTiers = [90, 50, 25, 8].map((pct) => getQuotaRemainingGradient(pct, false));
   assert.equal(new Set(quotaTiers).size, 4);

@@ -57,6 +57,7 @@ import {
   formatRelativeTime,
   formatResetCountdown,
   getQuotaRemainingGradient,
+  getRateHeatColor,
   getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
@@ -831,11 +832,17 @@ function initPanelUi(): void {
     }
     const rateSourceText = currentMonitor.rate_source === 'live' ? '实时汇率' : currentMonitor.rate_source === 'cached' ? '缓存汇率' : '参考汇率';
     setTxt('hero-rate-badge', currentCurrency === 'CNY' ? `${rateSourceText} 1$=${currentMonitor.usd_to_cny.toFixed(2)}¥` : 'USD 计价');
-    setTxt('hero-rate', `${formatCompactTokens(rate)} tok/m`);
+    const rateColor = getRateHeatColor(rate, document.documentElement.dataset.theme === 'light');
+    const heroRateEl = byId('hero-rate');
+    if (heroRateEl) {
+      heroRateEl.textContent = `${formatCompactTokens(rate)} tok/m`;
+      heroRateEl.style.color = rate > 0 ? rateColor : '';
+    }
     const tr = byId('title-rate');
     if (tr) {
       tr.hidden = rate <= 0;
       tr.textContent = `${formatCompactTokens(rate)}/m`;
+      tr.style.color = rate > 0 ? rateColor : '';
     }
     setTxt('etag-saved-badge', savedTokens > 0 ? `MCP 省 ${formatCompactTokens(savedTokens)}` : `MCP ${mcpCalls}次`);
 
@@ -996,6 +1003,8 @@ function initPanelUi(): void {
       fill.style.background = getUsageIntensityGradient(
         client.total_tokens / totalTok,
         document.documentElement.dataset.theme === 'light',
+        client.total_tokens,
+        currentPeriod,
       );
       bar.appendChild(fill);
 

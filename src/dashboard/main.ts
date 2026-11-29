@@ -548,7 +548,7 @@ function renderOverview(): void {
     const shareRatio = item.total_tokens / grandTokens;
     const share = (shareRatio * 100).toFixed(1);
     const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
-    const barBg = getUsageIntensityGradient(shareRatio, isLight);
+    const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
       + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.label)}</span></span>`
@@ -565,7 +565,7 @@ function renderOverview(): void {
     const shareRatio = item.total_tokens / grandTokens;
     const share = (shareRatio * 100).toFixed(1);
     const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
-    const barBg = getUsageIntensityGradient(shareRatio, isLight);
+    const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
       + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.model)}</span></span>`
@@ -1145,7 +1145,7 @@ function renderProjectDetail(project: ProjectUsageItem): string {
     .map((m) => {
       const color = displayColor(modelColor(m.model));
       const ratio = maxModel > 0 ? (m.total_tokens / maxModel).toFixed(4) : '0';
-      const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight);
+      const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight, m.total_tokens, 'all');
       return (
         `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} tokens · ${formatCost(m.cost_usd)}`)}">`
         + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(m.model)}</span></span>`

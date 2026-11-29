@@ -287,13 +287,34 @@ export function getVendorLabel(id: string | null | undefined, fallback?: string)
   return id ? id.charAt(0).toUpperCase() + id.slice(1) : 'Unknown';
 }
 
+const PERIOD_TOKEN_CEILINGS: Readonly<Record<UsagePeriodKey, number>> = {
+  today: 1_000_000_000,
+  week: 3_500_000_000,
+  last7d: 3_500_000_000,
+  month: 8_000_000_000,
+  last30d: 8_000_000_000,
+  all: 6_000_000_000,
+};
+
 /**
- * Maps a normalized consumption share/intensity ratio (`0..1`) to a smooth 5-tier
- * luminous gradient so heavier AI consumers stand out immediately without muddying dark/light contrast:
+ * Maps consumption intensity (combining relative share `0..1` AND absolute token volume scaled to period)
+ * to a smooth 5-tier luminous gradient so heavy real-world burn stands out even when spread across tools:
  * <12% emerald-teal -> <30% sky-blue -> <55% amber-gold -> <75% coral-orange -> >=75% flame-crimson.
  */
-export function getUsageIntensityGradient(ratio: number, isLight = false): string {
-  const r = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+export function getUsageIntensityGradient(
+  ratio: number,
+  isLight = false,
+  tokens?: number,
+  period: UsagePeriodKey = 'today',
+): string {
+  const share = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+  let volumeHeat = 0;
+  if (tokens != null && Number.isFinite(tokens) && tokens > 0) {
+    const ceiling = PERIOD_TOKEN_CEILINGS[period] ?? PERIOD_TOKEN_CEILINGS.today;
+    const baseUnit = ceiling * 0.01;
+    volumeHeat = Math.max(0, Math.min(1, Math.log10(1 + tokens / baseUnit) / Math.log10(101))) * 0.92;
+  }
+  const r = Math.max(share, volumeHeat);
   if (isLight) {
     if (r >= 0.75) return 'linear-gradient(90deg, #ea580c, #e11d48)';
     if (r >= 0.55) return 'linear-gradient(90deg, #f59e0b, #ea580c)';
@@ -306,6 +327,25 @@ export function getUsageIntensityGradient(ratio: number, isLight = false): strin
   if (r >= 0.30) return 'linear-gradient(90deg, #facc15, #f59e0b)';
   if (r >= 0.12) return 'linear-gradient(90deg, #38bdf8, #60a5fa)';
   return 'linear-gradient(90deg, #2dd4bf, #34d399)';
+}
+
+/**
+ * Maps real-time throughput (`tok/m`) to an accent text color matching the 5-tier heat scale.
+ */
+export function getRateHeatColor(rateTokPerMin: number, isLight = false): string {
+  const r = Number.isFinite(rateTokPerMin) ? Math.max(0, rateTokPerMin) : 0;
+  if (isLight) {
+    if (r >= 45_000) return '#e11d48';
+    if (r >= 20_000) return '#ea580c';
+    if (r >= 8_000) return '#d97706';
+    if (r >= 2_000) return '#0284c7';
+    return '#0d9488';
+  }
+  if (r >= 45_000) return '#fb7185';
+  if (r >= 20_000) return '#fb923c';
+  if (r >= 8_000) return '#fbbf24';
+  if (r >= 2_000) return '#38bdf8';
+  return '#34d399';
 }
 
 /**

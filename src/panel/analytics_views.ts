@@ -789,7 +789,7 @@ export function renderTrendsCompareView(
       const fill = mk('div', 'peak-bar-fill');
       const peakRatio = day.tokens / peakMax;
       fill.style.width = `${Math.max(5, Math.round(peakRatio * 100))}%`;
-      fill.style.background = getUsageIntensityGradient(peakRatio, isLightSurface());
+      fill.style.background = getUsageIntensityGradient(peakRatio, isLightSurface(), day.tokens, 'today');
       track.appendChild(fill);
       bottom.append(
         track,
@@ -885,7 +885,7 @@ export function renderToolsDeepView(
     const bar = mk('div', 'bar');
     const fill = mk('div', 'bar-fill');
     fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
-    fill.style.background = getUsageIntensityGradient(curMetric / totalMetric, isLightSurface());
+    fill.style.background = getUsageIntensityGradient(curMetric / totalMetric, isLightSurface(), client.total_tokens, period);
     bar.appendChild(fill);
 
     const acc = mk('div', 'row-accordion');
@@ -1017,7 +1017,7 @@ export function renderProjectsDeepView(
     const bar = mk('div', 'bar');
     const fill = mk('div', 'bar-fill');
     fill.style.setProperty('--bar-scale', String(Math.max(0.03, curMetric / maxMetric)));
-    fill.style.background = getUsageIntensityGradient(curMetric / totalMetric, isLightSurface());
+    fill.style.background = getUsageIntensityGradient(curMetric / totalMetric, isLightSurface(), project.total_tokens, period);
     bar.appendChild(fill);
 
     // Accordion details: path + software share chips + vertical-rail cache split + top 8 models
@@ -1149,7 +1149,7 @@ export function renderModelsDeepView(
     const bar = mk('div', 'bar');
     const fill = mk('div', 'bar-fill');
     fill.style.setProperty('--bar-scale', String(Math.max(0.03, curVal / maxM)));
-    fill.style.background = getUsageIntensityGradient(curVal / totalM, isLightSurface());
+    fill.style.background = getUsageIntensityGradient(curVal / totalM, isLightSurface(), m.total_tokens, period);
     bar.appendChild(fill);
 
     const cacheDenom = m.input_tokens + m.cache_read_tokens;

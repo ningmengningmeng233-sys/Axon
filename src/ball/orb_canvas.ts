@@ -67,8 +67,8 @@ const P_ALERT = p3(0xe11d48, 0xfb7185, 0xfecdd3);
 const P_FAST = p3(0x10b981, 0x0ea5e9, 0x99f6e4);
 const P_MID = p3(0x2dd4bf, 0xd4a054, 0xfef3c7);
 const P_SLOW = p3(0xd97742, 0xe15b64, 0xfed7aa);
-const P_FLOW1 = p3(0x6366f1, 0x38bdf8, 0xe0e7ff);
-const P_FLOW2 = p3(0x9333ea, 0xec4899, 0xfde68a);
+const P_FLOW1 = p3(0x38bdf8, 0x818cf8, 0xe0e7ff);
+const P_FLOW2 = p3(0xf97316, 0xfb7185, 0xfde68a);
 const mixPal = (a: Pal3, b: Pal3, t: number): Pal3 => [mixRgb(a[0], b[0], t), mixRgb(a[1], b[1], t), mixRgb(a[2], b[2], t)];
 
 export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0): OrbTelemetry {
@@ -128,23 +128,25 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'else if(M==4){V nm=V(sp0,bg);Z cr=cos(F*.16+G.x*K*.3),s2=sin(F*.16+G.x*K*.3),t=F*.72;V sp=V(nm.x*cr-nm.z*s2,nm.y,nm.x*s2+nm.z*cr);cW=.82+.32*O;'
   + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=X(A,B,.35)*.30+V(.02,.02,.04),sn=X(B,C,.65);'
   + 'col=t3(pow(max(dp*(.35+.6*lm)+(sn*cL+(c-cL)*(.65+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.1)));oa=sAl;}'
-  + 'else if(M==6){vec2 q=(sp0-G*K*.055)*(.91+.14*(1.-bg));V nm=normalize(V(sp0,bg));'
+  + 'else if(M==6){vec2 q=(sp0-G*K*.055)*(.91+.14*(1.-bg));V nm=normalize(V(sp0,bg));Z tO=S(.12,.68,O);'
   + 'V base=X(V(.020,.024,.038),V(.052,.064,.102),clamp(.48+.46*nm.y,0.,1.));'
-  + 'Z neb=fb2(sp0*2.1+vec2(F*.16,-F*.11));base+=X(V(.12,.22,.46),V(.30,.17,.46),neb)*pow(clamp(.52-.48*nm.y,0.,1.),2.2)*(.26+.18*O);'
+  + 'Z neb=fb2(sp0*2.1+vec2(F*.16,-F*.11));V nebC=X(X(V(.12,.22,.46),V(.30,.17,.46),neb),X(A,B,neb),tO*.90);'
+  + 'base+=nebC*pow(clamp(.56-.44*nm.y,0.,1.),1.9)*(.28+.46*O);'
   + 'Z dl=sdSeg(q,vec2(0.,.36),vec2(-.33,-.18)),dr=sdSeg(q,vec2(0.,.36),vec2(.33,-.18));'
-  + 'Z wl=1.-S(.050,.078,dl),wr=1.-S(.050,.078,dr),wm=max(wl,wr),wg=exp(-min(dl,dr)*14.)*.18;'
+  + 'Z wl=1.-S(.050,.078,dl),wr=1.-S(.050,.078,dr),wm=max(wl,wr),wg=exp(-min(dl,dr)*14.)*.20;'
   + 'Z fy=S(-.28,.30,q.y);V wc=(V(.90,.94,1.)*wl+V(.54,.62,.76)*wr)/max(wl+wr,1e-3);'
-  + 'base+=V(.42,.62,.96)*wg*(.75+.35*O);base=X(base,wc*(.66+.32*fy),wm*.86);'
-  + 'Z dd=abs(q.x)+abs(q.y+.20),dm=1.-S(.090,.128,dd),dCore=exp(-dd*24.);'
-  + 'V dia=X(V(.36,.92,.78),X(A,B,.5),.34);base+=dia*exp(-dd*8.2)*(.42+.38*O)+V(.92,1.,.97)*dCore*.56;base=X(base,X(dia,V(1.),.30),dm*.88);'
+  + 'base+=X(V(.42,.62,.96),X(A,C,.35),tO*.82)*wg*(.75+.45*O);base=X(base,wc*(.66+.32*fy),wm*.86);'
+  + 'Z dd=abs(q.x)+abs(q.y+.20),dm=1.-S(.090,.128,dd),dCore=exp(-dd*22.);'
+  + 'V dia=X(V(.36,.92,.78),X(A,B,.45),S(.08,.52,O)*.94);base+=dia*exp(-dd*7.2)*(.48+.66*O)+X(V(.92,1.,.97),C,tO*.55)*dCore*.62;base=X(base,X(dia,V(1.),.32),dm*.90);'
   + 'Z ang=atan(sp0.y,sp0.x);vec2 ld=normalize(X(vec2(cos(F*.44+.6),sin(F*.44+.6)),normalize(G+vec2(1e-4)),K*.88));'
   + 'Z da=atan(sp0.y*ld.x-sp0.x*ld.y,dot(sp0,ld)),da2=atan(sin(da-2.1),cos(da-2.1));'
-  + 'Z arc=exp(-da*da*1.55),arc2=exp(-da2*da2*2.9)*.34;'
-  + 'V p1=X(V(1.,1.,1.),V(.26,.52,.96),S(0.,.90,abs(da))),p2=X(p1,V(.61,.45,.80),S(.65,1.55,abs(da)));'
-  + 'V pc=X(p2,V(.96,.68,.16),S(1.30,2.20,abs(da)))*(.82+.32*O)*(.82+.18*S(-.2,.8,sin(ang-F*.35)));'
-  + 'Z frRim=pow(clamp(1.-bg,0.,1.),2.9)*S(.54,.988,sr),glRim=pow(clamp(1.-bg,0.,1.),1.7)*S(.42,.95,sr)*.24;'
-  + 'base+=V(.26,.32,.44)*frRim*.34+pc*(frRim*1.12*(arc+arc2)+glRim*(arc+arc2));'
-  + 'Z cres=S(.46,.88,nm.y*.85-nm.x*.55)*pow(clamp(1.-bg,0.,1.),2.1)*S(.58,.93,sr);base+=V(.88,.94,1.)*cres*.26;'
+  + 'Z arc=exp(-da*da*1.45),arc2=exp(-da2*da2*2.6)*.42;'
+  + 'V c1=X(V(.26,.52,.96),A,tO*.92),c2=X(V(.61,.45,.80),B,tO*.92),c3=X(V(.96,.68,.16),C,tO*.88);'
+  + 'V p1=X(V(1.,1.,1.),c1,S(0.,.85,abs(da))),p2=X(p1,c2,S(.60,1.50,abs(da)));'
+  + 'V pc=X(p2,c3,S(1.25,2.15,abs(da)))*(.86+.44*O)*(.84+.16*S(-.2,.8,sin(ang-F*.35)));'
+  + 'Z frRim=pow(clamp(1.-bg,0.,1.),2.7)*S(.52,.988,sr),glRim=pow(clamp(1.-bg,0.,1.),1.6)*S(.40,.95,sr)*.30;'
+  + 'base+=X(V(.26,.32,.44),A,.48*tO)*frRim*.36+pc*(frRim*1.18*(arc+arc2)+glRim*(arc+arc2));'
+  + 'Z cres=S(.46,.88,nm.y*.85-nm.x*.55)*pow(clamp(1.-bg,0.,1.),2.1)*S(.58,.93,sr);base+=X(V(.88,.94,1.),C,tO*.35)*cres*.26;'
   + 'col=clamp(base,0.,1.);oa=sAl;}'
   + 'else{Z at=F*.72,ct=cos(at*.5+G.x*K*.3),st=sin(at*.5+G.x*K*.3),tl=sin(at*.21+1.7)*.35,cx=cos(tl),sx=sin(tl),ft=F*.32,ps=.55*(.85+.42*O),rp=.5*(.7+.8*O),rdc=1.2*(1.25-.48*O);'
   + 'V sp=V(sp0,bg)*ps,pos=V(sp.x*ct-sp.z*st,sp.y,sp.x*st+sp.z*ct);pos=V(pos.x,pos.y*cx-pos.z*sx,pos.y*sx+pos.z*cx);'
