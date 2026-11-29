@@ -102,7 +102,7 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z stf(vec2 p,Z d,Z tw){vec2 id=floor(p),f=fract(p);Z a=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 o=vec2(Z(i),Z(j)),c=id+o;Z h=h2(c);if(h>d)continue;Z dd=length(f-o-vec2(h2(c+1.3),h2(c+2.7))),s=.14*(.5+1.2*h2(c+8.9)*h2(c+8.9));a+=(.55+.45*sin(tw*(1.5+5.*h2(c+5.1))+h*40.))*exp(-dd*dd/(s*s))*(.4+.6*h/max(d,.001));}return a;}'
   + 'Z cNet(vec2 p,Z t){p+=cW*sin(p.yx*1.31+vec2(t*.9,-t*.7));p+=cW*.6*sin(p.yx*2.17+vec2(-t*1.3,t*1.1));p+=cW*.35*sin(p.yx*3.73+vec2(t*1.9,t*1.6));vec2 l=pow(1.-abs(sin(p)),vec2(2.4));return (l.x+l.y+2.*l.x*l.y)*.25;}'
   + 'Z cTri(V sp,Z t){V w=sp*sp;w*=w;w/=(w.x+w.y+w.z);return w.x*cNet(sp.yz*8.2,t)+w.y*cNet(sp.zx*8.2,t)+w.z*cNet(sp.xy*8.2,t);}'
-  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.82;Z r=length(p),sr=length(sp0),sAl=1.-S(.955,1.,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
+  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/(M==6?.92:.82);Z r=length(p),sr=length(sp0),sAl=1.-S(.955,1.,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
   + 'if(sAl>.001){if(M==0){vec2 q=sp0*1.06+G*K*.05;Z len=length(q);vec2 dir=len>1e-4?q/len:vec2(1.,0.);Z ang=atan(dir.y,dir.x),n0=sn3(V(q*.65,F*.45))*.5+.5,r0=X(.76,.84,n0),d0=abs(len-r0);'
   + 'Z v0=1./(1.+d0*10./(1.+.45*O))*S(r0*1.06,r0,len)*S(r0*.78,r0*.95,len),bd=S(.58,.80,len),cl=cos(ang+F*1.2)*.5+.5,orb=-F*.95;'
   + 'vec2 hd=vec2(cos(orb),sin(orb));Z lag=atan(hd.x*dir.y-hd.y*dir.x,dot(dir,hd)),tr=S(0.,.35,lag)*exp(-max(lag,0.)*2.4),d=distance(q,hd*r0);'
@@ -128,18 +128,24 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'else if(M==4){V nm=V(sp0,bg);Z cr=cos(F*.16+G.x*K*.3),s2=sin(F*.16+G.x*K*.3),t=F*.72;V sp=V(nm.x*cr-nm.z*s2,nm.y,nm.x*s2+nm.z*cr);cW=.82+.32*O;'
   + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=X(A,B,.35)*.30+V(.02,.02,.04),sn=X(B,C,.65);'
   + 'col=t3(pow(max(dp*(.35+.6*lm)+(sn*cL+(c-cL)*(.65+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.1)));oa=sAl;}'
-  + 'else if(M==6){vec2 q=sp0-G*K*.07+vec2(sin(F*.8),cos(F*.79))*.012;V nm=normalize(V(sp0,bg));'
-  + 'V base=X(V(.035,.043,.071),V(.086,.106,.161),clamp(.5+.5*nm.y,0.,1.));base+=V(.09,.13,.22)*pow(clamp(.5-.5*nm.y,0.,1.),3.)*.5;'
-  + 'base+=V(.92,.96,1.)*pow(max(dot(nm,normalize(V(-.42,.62,.66))),0.),42.)*.5;'
-  + 'Z dl=sdSeg(q,vec2(0.,.44),vec2(-.44,-.24)),dr=sdSeg(q,vec2(0.,.44),vec2(.44,-.24)),wl=1.-S(.085,.115,dl),wr=1.-S(.085,.115,dr),wm=max(wl,wr);'
-  + 'V wc=(V(.95,.97,1.)*wl+V(.64,.70,.80)*wr)/max(wl+wr,1e-3);base=X(base,wc,wm*.95);'
-  + 'Z dd=abs(q.x)+abs(q.y+.23),dm=1.-S(.145,.185,dd);V dia=X(V(.52,.92,.79),X(A,B,.5),.45);base=X(base,dia,dm);'
-  + 'base+=dia*exp(-abs(dd-.165)*24.)*(.35+.45*O)*(1.-dm*.4);'
-  + 'Z ang=atan(sp0.y,sp0.x)-F*.65,ci=fract(ang/6.2831853)*4.,idx=floor(ci),fr=fract(ci);V pc;'
-  + 'if(idx<.5)pc=X(V(.973,.980,.988),V(.4,.616,.965),fr);else if(idx<1.5)pc=X(V(.4,.616,.965),V(.608,.447,.796),fr);'
-  + 'else if(idx<2.5)pc=X(V(.608,.447,.796),V(.984,.737,.016),fr);else pc=X(V(.984,.737,.016),V(.973,.980,.988),fr);'
-  + 'Z ring=S(.84,.862,sr)*(1.-S(.972,.99,sr)),gd=clamp(.5+.5*dot(normalize(sp0+vec2(1e-4)),normalize(G+vec2(1e-4))),0.,1.);'
-  + 'base=X(base,pc,ring*(.62+.38*gd));base+=pc*ring*gd*.25;col=base;oa=sAl;}'
+  + 'else if(M==6){vec2 q=(sp0-G*K*.055)*(.91+.14*(1.-bg));V nm=normalize(V(sp0,bg));'
+  + 'V base=X(V(.020,.024,.038),V(.052,.064,.102),clamp(.48+.46*nm.y,0.,1.));'
+  + 'Z neb=fb2(sp0*2.1+vec2(F*.16,-F*.11));base+=X(V(.12,.22,.46),V(.30,.17,.46),neb)*pow(clamp(.52-.48*nm.y,0.,1.),2.2)*(.26+.18*O);'
+  + 'Z dl=sdSeg(q,vec2(0.,.36),vec2(-.33,-.18)),dr=sdSeg(q,vec2(0.,.36),vec2(.33,-.18));'
+  + 'Z wl=1.-S(.050,.078,dl),wr=1.-S(.050,.078,dr),wm=max(wl,wr),wg=exp(-min(dl,dr)*14.)*.18;'
+  + 'Z fy=S(-.28,.30,q.y);V wc=(V(.90,.94,1.)*wl+V(.54,.62,.76)*wr)/max(wl+wr,1e-3);'
+  + 'base+=V(.42,.62,.96)*wg*(.75+.35*O);base=X(base,wc*(.66+.32*fy),wm*.86);'
+  + 'Z dd=abs(q.x)+abs(q.y+.20),dm=1.-S(.090,.128,dd),dCore=exp(-dd*24.);'
+  + 'V dia=X(V(.36,.92,.78),X(A,B,.5),.34);base+=dia*exp(-dd*8.2)*(.42+.38*O)+V(.92,1.,.97)*dCore*.56;base=X(base,X(dia,V(1.),.30),dm*.88);'
+  + 'Z ang=atan(sp0.y,sp0.x);vec2 ld=normalize(X(vec2(cos(F*.44+.6),sin(F*.44+.6)),normalize(G+vec2(1e-4)),K*.88));'
+  + 'Z da=atan(sp0.y*ld.x-sp0.x*ld.y,dot(sp0,ld)),da2=atan(sin(da-2.1),cos(da-2.1));'
+  + 'Z arc=exp(-da*da*1.55),arc2=exp(-da2*da2*2.9)*.34;'
+  + 'V p1=X(V(1.,1.,1.),V(.26,.52,.96),S(0.,.90,abs(da))),p2=X(p1,V(.61,.45,.80),S(.65,1.55,abs(da)));'
+  + 'V pc=X(p2,V(.96,.68,.16),S(1.30,2.20,abs(da)))*(.82+.32*O)*(.82+.18*S(-.2,.8,sin(ang-F*.35)));'
+  + 'Z frRim=pow(clamp(1.-bg,0.,1.),2.9)*S(.54,.988,sr),glRim=pow(clamp(1.-bg,0.,1.),1.7)*S(.42,.95,sr)*.24;'
+  + 'base+=V(.26,.32,.44)*frRim*.34+pc*(frRim*1.12*(arc+arc2)+glRim*(arc+arc2));'
+  + 'Z cres=S(.46,.88,nm.y*.85-nm.x*.55)*pow(clamp(1.-bg,0.,1.),2.1)*S(.58,.93,sr);base+=V(.88,.94,1.)*cres*.26;'
+  + 'col=clamp(base,0.,1.);oa=sAl;}'
   + 'else{Z at=F*.72,ct=cos(at*.5+G.x*K*.3),st=sin(at*.5+G.x*K*.3),tl=sin(at*.21+1.7)*.35,cx=cos(tl),sx=sin(tl),ft=F*.32,ps=.55*(.85+.42*O),rp=.5*(.7+.8*O),rdc=1.2*(1.25-.48*O);'
   + 'V sp=V(sp0,bg)*ps,pos=V(sp.x*ct-sp.z*st,sp.y,sp.x*st+sp.z*ct);pos=V(pos.x,pos.y*cx-pos.z*sx,pos.y*sx+pos.z*cx);'
   + 'pos+=(V(fb2(pos.yz*.35+vec2(ft*.7,-ft*.4)),fb2(pos.zx*.35+vec2(-ft*.55,ft*.62)+3.7),fb2(pos.xy*.35+vec2(ft*.5,ft*.85)+7.1))-.5)*(.55*(.7+.6*O));'
@@ -148,7 +154,7 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z fr=pow(1.-bg,1.5),co=ph*2.+th*1.5+at*.3+pr*3.,cs=.22*(.65+.95*O);V rb=V(sin(co)*.5+.5,sin(co+cs)*.5+.5,sin(co+cs*2.)*.5+.5);rb=normalize(rb+.01)*length(rb);'
   + 'Z bf=co*3.+fr*2.4;V cb=V(sin(bf)*.5+.5,sin(bf+2.094)*.5+.5,sin(bf+4.189)*.5+.5),gc=X(pow(X(rb,cb,.14),V(.8)),X(A,B,.5),.18+.22*O);'
   + 'V mc=X(V(.04,.06,.12),X(V(.9,.92,.95),gc,.72),S(0.,1.,pr*.7+fr*.3));col=X(mc,gc,clamp(pow((.28+fr*.6+pr*.8)*(.95+.5*O),.7),0.,1.))+X(V(1.),gc,.55)*pow(max(dot(V(sp0,bg),normalize(V(1.,1.,2.))),0.),32.)*.48+A*fr*.22;oa=sAl;}}'
-  + 'Z rd=abs(r-.935),trk=1.-S(.026,.05,rd),cw=fract(atan(p.x,p.y)/6.2831853),av=S(.02,.1,O),sw=clamp(O,0.,1.);'
+  + 'Z rd=abs(r-.935),trk=1.-S(.020,.044,rd),cw=fract(atan(p.x,p.y)/6.2831853),av=(M==6?0.:S(.02,.1,O)),sw=clamp(O,0.,1.);'
   + 'Z am=sw>.97?1.:S(0.,.022,cw)*(1.-S(sw-.022,sw+.01,cw)),td=abs(cw-sw),tip=exp(-min(td,1.-td)*26.)*exp(-rd*rd*520.)*S(.99,.9,sw);'
   + 'V rc=X(A,B,cw),rRGB=X(X(V(.4,.48,.6),rc,.4),X(X(rc,V(1.),.16),V(1.),tip*.78),clamp(am+tip,0.,1.));'
   + 'Z rA=clamp(max(trk*(am*.98+.26),tip*.95)*av,0.,1.);gl_FragColor=vec4(clamp(col*oa+rRGB*rA*(1.-oa),0.,1.),max(oa,rA));}';
@@ -162,7 +168,7 @@ export interface OrbCanvasController {
 }
 
 function initWebGl(canvas: HTMLCanvasElement) {
-  const gl = canvas.getContext('webgl', { alpha: true, antialias: true, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false });
+  const gl = canvas.getContext('webgl', { alpha: true, antialias: true, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
   if (!gl) return null;
   const mk = (t: number, s: string) => { const x = gl.createShader(t); if (!x) return null; gl.shaderSource(x, s); gl.compileShader(x); return gl.getShaderParameter(x, gl.COMPILE_STATUS) ? x : (gl.deleteShader(x), null); };
   const vs = mk(gl.VERTEX_SHADER, VS), fs = mk(gl.FRAGMENT_SHADER, FS), prog = vs && fs ? gl.createProgram() : null;
@@ -186,27 +192,40 @@ export function createOrbCanvasController(
   if (!g && !c2) return { update: () => {}, setTelemetry: () => {}, setPointer: () => {}, setDragging: () => {}, dispose: () => {} };
 
   let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
-  let px = 0, py = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
-  let raf: number | null = null, last = 0, lastCss = 0, flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3;
+  let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
+  let raf: number | null = null, last = 0, lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3, idleLeft = 3.2;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_OFF[0]], [...P_OFF[1]], [...P_OFF[2]]];
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const isActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval' || state === 'working';
 
-  const step = (dt: number, now: number, force = false) => {
+  const step = (dt: number, now: number, force = false): number => {
     if (burst > 0) burst = max(0, burst - dt * 0.36);
-    const tgt = computeOrbTelemetry(state, lat, rate, burst), k = reduced || force ? 1 : min(1, dt * 5.2);
+    const tgt = computeOrbTelemetry(state, lat, rate, burst), k = reduced || force ? 1 : min(1, dt * 6.5);
     const pt = hover && !dragging ? 1 : 0, ot = clamp01(tgt.traffic);
-    let diff = abs(ot - cOut) * 100 + abs(pt - ptr) * 100;
     const tcs = [tgt.c1, tgt.c2, tgt.c3];
-    tcs.forEach((tc, i) => { for (let j = 0; j < 3; j += 1) { const d = tc[j] - cur[i][j]; diff += abs(d); cur[i][j] += d * k; } });
-    cOut += (ot - cOut) * k; cSpd += (tgt.speed - cSpd) * k; cAura += (tgt.auraAlpha - cAura) * k; ptr += (pt - ptr) * min(1, dt * 6);
-    const ok = diff < 0.8;
-    if (ok) { tcs.forEach((tc, i) => cur[i].splice(0, 3, tc[0], tc[1], tc[2])); cOut = ot; ptr = pt; }
-    if (onPaletteCss && !dragging && (force || ok || now - lastCss >= 160)) { lastCss = now; onPaletteCss(rgbHex(cur[0]), rgbHex(cur[1]), rgbHex(cur[2]), tgt.spinSec, cAura); }
-    return ok;
+    let diff = 0;
+    tcs.forEach((tc, i) => {
+      for (let j = 0; j < 3; j += 1) {
+        const d = tc[j] - cur[i][j];
+        cur[i][j] += d * k;
+        diff = max(diff, abs(tc[j] - cur[i][j]));
+      }
+    });
+    cOut += (ot - cOut) * k; cSpd += (tgt.speed - cSpd) * k; cAura += (tgt.auraAlpha - cAura) * k;
+    ptr += (pt - ptr) * (force ? 1 : min(1, dt * 8));
+    cpx += (px - cpx) * (force ? 1 : min(1, dt * 10)); cpy += (py - cpy) * (force ? 1 : min(1, dt * 10));
+    diff = max(diff, abs(ot - cOut) * 100, abs(pt - ptr) * 100, (abs(px - cpx) + abs(py - cpy)) * (hover ? 40 : 0));
+    if (onPaletteCss && !dragging && (force || now - lastCss >= 220)) {
+      lastCss = now;
+      const c1 = rgbHex(cur[0]), c2h = rgbHex(cur[1]), c3 = rgbHex(cur[2]);
+      const sig = `${c1}|${c2h}|${c3}|${round(cAura * 50)}`;
+      if (sig !== lastCssSig) { lastCssSig = sig; onPaletteCss(c1, c2h, c3, tgt.spinSec, cAura); }
+    }
+    return diff;
   };
 
   const draw = () => {
-    const dpr = min(max(devicePixelRatio || 1, 1.5), 2), sz = round(54 * dpr);
+    const dpr = min(max(devicePixelRatio || 1, 1), 1.5), sz = round(54 * dpr);
     if (canvas.width !== sz) canvas.width = canvas.height = sz;
     if (custom) { g ? (g.gl.clearColor(0, 0, 0, 0), g.gl.clear(g.gl.COLOR_BUFFER_BIT)) : c2?.clearRect(0, 0, sz, sz); return; }
     if (g) {
@@ -215,35 +234,71 @@ export function createOrbCanvasController(
       gl.uniform1f(u.F, flow); gl.uniform1f(u.O, cOut); gl.uniform1f(u.K, ptr);
       gl.uniform1i(u.M, SKIN_INDEX[skin] ?? 6);
       [...'ABC'].forEach((k, i) => gl.uniform3f(u[k], cur[i][0] / 255, cur[i][1] / 255, cur[i][2] / 255));
-      gl.uniform2f(u.G, px, -py); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.uniform2f(u.G, cpx, -cpy); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     } else if (c2) { c2.fillStyle = rgbHex(cur[0]); c2.fillRect(0, 0, sz, sz); }
   };
 
-  const active = () => !dragging && (hover || rate > 0 || burst > 0.005 || (state !== 'off' && state !== 'ready'));
   const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } };
+  // Native VSync cadence while active (zero 36/48/55fps judder), smoothly coasting to 0-RAF sleep at idle.
   const tick = (now: number) => {
     raf = null;
     if (custom || document.hidden || dragging) return;
-    const tgt = computeOrbTelemetry(state, lat, rate, burst), fps = hover ? max(tgt.fps, 48) : tgt.fps;
-    let ok = false;
-    if (!last || now - last >= 1000 / fps) {
-      const dt = last ? min(0.1, (now - last) / 1000) : 0.016;
-      ok = step(dt, now); flow += dt * cSpd * (hover ? 1.2 : 1); last = now; draw();
+    const dt = last ? min(0.05, max(0.001, (now - last) / 1000)) : 0.016;
+    last = now;
+    const diff = step(dt, now);
+    const keepAlive = hover || burst > 0.005 || isActiveState();
+    if (keepAlive) idleLeft = max(idleLeft, 2.0);
+    else if (idleLeft > 0) idleLeft = max(0, idleLeft - dt);
+    const tCoast = keepAlive ? 1 : min(1, idleLeft / 1.6);
+    const coast = tCoast * tCoast * (3 - 2 * tCoast);
+    flow += dt * cSpd * (hover ? 1.15 : 1) * coast;
+    draw();
+    if (!reduced && (keepAlive || idleLeft > 0 || diff > 0.4)) {
+      raf = requestAnimationFrame(tick);
     }
-    if (!reduced && (active() || !ok)) raf = requestAnimationFrame(tick);
   };
   const snap = () => { step(0.016, performance.now(), true); draw(); };
   const start = () => { if (custom || document.hidden || dragging) return stop(); if (reduced) return snap(); if (raf === null) { last = 0; raf = requestAnimationFrame(tick); } };
-  const onVis = () => (document.hidden ? stop() : (draw(), start()));
+  const wake = (sec = 2.8) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
+  const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
   const EV_V = 'visibilitychange', EV_R = 'webglcontextrestored';
   document.addEventListener(EV_V, onVis); canvas.addEventListener(EV_R, draw);
-  snap(); start();
+  snap(); wake(3.2);
 
   return {
-    update: (s, sk, c) => { state = s; skin = sk; custom = c; if (custom) { stop(); draw(); } else { step(0.016, performance.now(), reduced); draw(); start(); } },
-    setTelemetry: (l, rt, pl) => { if (l !== undefined) lat = l; if (rt !== undefined && Number.isFinite(rt)) rate = max(0, rt); if (pl !== undefined && pl < 0) burst = 0; else if (pl && pl > 0) burst = min(1, max(burst, pl)); if (!custom) reduced ? snap() : start(); },
-    setPointer: (nx, ny, h) => { px = max(-1, min(1, nx)); py = max(-1, min(1, ny)); hover = h; if (!custom && !reduced) start(); },
-    setDragging: (d) => { dragging = d; d ? stop() : start(); },
+    update: (s, sk, c) => {
+      if (s === state && sk === skin && c === custom) return;
+      state = s; skin = sk; custom = c;
+      if (custom) { stop(); draw(); } else if (reduced) { snap(); } else { wake(2.8); }
+    },
+    setTelemetry: (l, rt, pl) => {
+      let changed = false;
+      if (l !== undefined && l !== lat) {
+        if (lat === null || l === null || abs(l - lat) >= 40) changed = true;
+        lat = l;
+      }
+      if (rt !== undefined && Number.isFinite(rt)) {
+        const nextR = max(0, rt);
+        if (abs(nextR - rate) >= 25 || (nextR === 0) !== (rate === 0)) changed = true;
+        rate = nextR;
+      }
+      if (pl !== undefined && pl < 0) {
+        if (burst > 0) changed = true;
+        burst = 0;
+      } else if (pl && pl > 0) {
+        burst = min(1, max(burst, pl));
+        changed = true;
+      }
+      if (changed && !custom) wake(pl && pl > 0 ? 3.2 : 1.6);
+    },
+    setPointer: (nx, ny, h) => {
+      const clx = max(-1, min(1, nx)), cly = max(-1, min(1, ny));
+      if (!h && !hover) return;
+      if (h && hover && abs(clx - px) < 0.015 && abs(cly - py) < 0.015) return;
+      px = clx; py = cly; hover = h;
+      if (!custom && !reduced) wake(h ? 2.2 : 1.8);
+    },
+    setDragging: (d) => { dragging = d; d ? stop() : wake(1.4); },
     dispose: () => { stop(); document.removeEventListener(EV_V, onVis); canvas.removeEventListener(EV_R, draw); if (g) { g.gl.deleteBuffer(g.buf); g.gl.deleteProgram(g.prog); } },
   };
 }

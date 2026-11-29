@@ -504,6 +504,7 @@ input, textarea, .code-box, .ws-path { user-select: text; }
   background: rgba(var(--success-rgb), 0.1);
   color: var(--success);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .runtime-chip.off { border-color: var(--ln); background: var(--cb); color: var(--muted); }
 
@@ -1629,21 +1630,19 @@ html[data-surface-style="optical"] .shell {
 }
 
 html[data-surface-style="optical"] .shell::after {
-  background: conic-gradient(from -42deg, var(--prism-rim-grad));
-  opacity: 0.28;
-  transition: opacity 0.24s ease;
+  display: none;
 }
 
-html[data-surface-style="optical"][data-prism-hover="1"] .shell::after {
-  opacity: 1;
-  background:
-    radial-gradient(
-      240px 240px at var(--prism-mx, 50%) var(--prism-my, 0%),
-      rgba(255, 255, 255, 0.5) 0%,
-      rgba(255, 255, 255, 0) 62%
-    ),
-    conic-gradient(from -42deg, var(--prism-rim-grad));
+.prism-rim-cv {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  pointer-events: none;
 }
+.prism-rim-shell { z-index: 60; }
+.prism-rim-card { z-index: 8; }
 
 html[data-surface-style="optical"] .home-card,
 html[data-surface-style="optical"] .bridge-bar,
@@ -1653,6 +1652,7 @@ html[data-surface-style="optical"] .bd-row,
 html[data-surface-style="optical"] .subview-card,
 html[data-surface-style="optical"] .cmp-card,
 html[data-surface-style="optical"] .trend-chart-card {
+  position: relative;
   background-color: var(--surface-card);
   border: 1px solid var(--card-border);
   box-shadow: inset 0 1px 0 var(--specular-top);
@@ -1664,16 +1664,6 @@ html[data-surface-style="optical"] .home-card {
   transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 html[data-surface-style="optical"] .home-card:last-child { border-bottom: 1px solid var(--card-border); }
-html[data-surface-style="optical"] .home-card:hover,
-html[data-surface-style="optical"] .session-card:hover,
-html[data-surface-style="optical"] .limit-provider-card:hover {
-  border-color: var(--card-border);
-  background-image: radial-gradient(
-    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(255, 255, 255, 0) 62%
-  );
-}
 
 html[data-surface-style="optical"] .glass-menu,
 html[data-surface-style="optical"] .settings-drawer,
@@ -1737,13 +1727,4 @@ html[data-theme="light"] .toast {
   color: var(--text);
   border-color: var(--card-border);
   box-shadow: 0 10px 24px var(--shadow);
-}
-html[data-theme="light"] .home-card:hover,
-html[data-theme="light"] .session-card:hover,
-html[data-theme="light"] .limit-provider-card:hover {
-  background-image: radial-gradient(
-    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
-    rgba(37, 99, 235, 0.06) 0%,
-    rgba(37, 99, 235, 0) 62%
-  );
 }

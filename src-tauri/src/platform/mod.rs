@@ -256,6 +256,17 @@ pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
     }
 }
 
+pub fn clear_window_backdrop(window: &tauri::WebviewWindow, dark: bool) {
+    #[cfg(windows)]
+    {
+        win::clear_window_backdrop(window, dark);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, dark);
+    }
+}
+
 pub fn apply_window_backdrop(
     window: &tauri::WebviewWindow,
     backdrop: crate::config::WindowsBackdrop,

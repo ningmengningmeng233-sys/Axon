@@ -6,6 +6,8 @@ use std::time::Duration;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyClientModelRecord {
@@ -374,7 +376,7 @@ pub async fn run_hidden_command_stdout_with_proxy(
 
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        cmd.creation_flags(CREATE_NO_WINDOW_FLAG | BELOW_NORMAL_PRIORITY_CLASS);
     }
 
     let child = cmd

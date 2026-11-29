@@ -636,3 +636,15 @@ test('default appearance is obsidian-prism and both windows expose two-segment c
   const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
   assert.match(orbSrc, /M==6/);
 });
+
+test('optical prism rim uses 2D canvas near-field radial glow without static conic borders', () => {
+  const root = new URL('../../', import.meta.url);
+  const prismFx = readFileSync(new URL('src/shared/prism_fx.ts', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
+
+  assert.match(prismFx, /createRadialGradient/);
+  assert.match(prismFx, /prism-rim-cv/);
+  assert.doesNotMatch(panelCss, /html\[data-surface-style="optical"\][^{]*\.shell::after\s*\{[^}]*conic-gradient/);
+  assert.doesNotMatch(dashCss, /html\[data-surface-style="optical"\][^{]*\.dash-shell::after\s*\{[^}]*conic-gradient/);
+});

@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
-    DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION,
+    DWM_BB_ENABLE, DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -669,6 +669,7 @@ type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *const WindowCompositionAttribData) -> i32;
 
 const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_DISABLED: i32 = 0;
 const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
 
@@ -681,6 +682,65 @@ fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttr
             unsafe extern "system" fn() -> isize,
             SetWindowCompositionAttributeFn,
         >(proc))
+    }
+}
+
+/// Disables Windows Acrylic / DWM blur behind opaque optical skins so DWM does not waste GPU
+/// continuously blurring the desktop behind an opaque obsidian/crystal surface, while keeping
+/// rounded corners and alpha-blended WebView2 transparency intact.
+pub fn clear_window_backdrop(window: &tauri::WebviewWindow, dark: bool) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    set_window_dark_mode(window, dark);
+
+    unsafe {
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: false.into(),
+            hRgnBlur: windows::Win32::Graphics::Gdi::HRGN::default(),
+            fTransitionOnMaximized: false.into(),
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+
+        if let Some(set_wca) = resolve_set_window_composition_attribute() {
+            let mut policy = AccentPolicy {
+                accent_state: ACCENT_DISABLED,
+                accent_flags: 0,
+                gradient_color: 0,
+                animation_id: 0,
+            };
+            let data = WindowCompositionAttribData {
+                attrib: WCA_ACCENT_POLICY,
+                pv_data: (&mut policy as *mut AccentPolicy).cast(),
+                cb_data: size_of::<AccentPolicy>(),
+            };
+            let _ = set_wca(hwnd, &data);
+        }
+
+        let none = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&none as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
     }
 }
 

@@ -1210,33 +1210,16 @@ html[data-surface-style="optical"] .dash-shell {
   box-shadow: 0 24px 64px var(--shadow), inset 0 1px 0 var(--specular-top);
 }
 
-html[data-surface-style="optical"] .dash-shell::after {
-  content: "";
+.prism-rim-cv {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
   border-radius: inherit;
-  padding: 1px;
   pointer-events: none;
-  z-index: 60;
-  background: conic-gradient(from -42deg, var(--prism-rim-grad));
-  opacity: 0.26;
-  transition: opacity 0.24s ease;
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  mask-composite: exclude;
 }
-
-html[data-surface-style="optical"][data-prism-hover="1"] .dash-shell::after {
-  opacity: 0.9;
-  background:
-    radial-gradient(
-      300px 300px at var(--prism-mx, 50%) var(--prism-my, 0%),
-      rgba(255, 255, 255, 0.45) 0%,
-      rgba(255, 255, 255, 0) 62%
-    ),
-    conic-gradient(from -42deg, var(--prism-rim-grad));
-}
+.prism-rim-shell { z-index: 60; }
+.prism-rim-card { z-index: 8; }
 
 html[data-surface-style="optical"] .dash-panel-card,
 html[data-surface-style="optical"] .dash-breakdown-col,
@@ -1249,29 +1232,20 @@ html[data-surface-style="optical"] .dash-sessions-list-pane,
 html[data-surface-style="optical"] .dash-session-detail-pane,
 html[data-surface-style="optical"] .dash-chart-wrap,
 html[data-surface-style="optical"] .dash-table-wrap {
+  position: relative;
   background-color: var(--surface-card);
   border: 1px solid var(--card-border);
   box-shadow: inset 0 1px 0 var(--specular-top);
 }
 
 html[data-surface-style="optical"] .dash-cards {
+  position: relative;
   background-color: var(--surface-card);
   border-color: var(--card-border);
   box-shadow: inset 0 1px 0 var(--specular-top);
 }
 
 html[data-surface-style="optical"] .dash-card { border-right-color: var(--hairline); }
-
-html[data-surface-style="optical"] .dash-card:hover,
-html[data-surface-style="optical"] .dash-panel-card:hover,
-html[data-surface-style="optical"] .dash-proj-card:hover,
-html[data-surface-style="optical"] .dash-limit-card:hover {
-  background-image: radial-gradient(
-    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
-    rgba(255, 255, 255, 0.055) 0%,
-    rgba(255, 255, 255, 0) 62%
-  );
-}
 
 html[data-surface-style="optical"] .dash-menu {
   background: var(--surface-popover);
@@ -1317,13 +1291,3 @@ html[data-theme="light"] .diff-hunk { color: #1d4ed8; }
 html[data-theme="light"] .heat[data-active="true"],
 html[data-theme="light"] .heat:hover { stroke: rgba(15, 23, 42, 0.55); }
 html[data-theme="light"] .chart-empty-frame { stroke: rgba(15, 23, 42, 0.22); }
-html[data-theme="light"] .dash-card:hover,
-html[data-theme="light"] .dash-panel-card:hover,
-html[data-theme="light"] .dash-proj-card:hover,
-html[data-theme="light"] .dash-limit-card:hover {
-  background-image: radial-gradient(
-    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
-    rgba(37, 99, 235, 0.06) 0%,
-    rgba(37, 99, 235, 0) 62%
-  );
-}

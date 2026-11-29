@@ -1173,17 +1173,34 @@ fn request_graceful_exit(app: &AppHandle) {
     });
 }
 
+fn is_glass_surface_preset(preset: &str, theme: &str) -> bool {
+    let p = preset.trim().to_ascii_lowercase();
+    if p == "smoked-glass" || p == "emerald-aurora" {
+        return true;
+    }
+    if p.is_empty() && theme.eq_ignore_ascii_case("dark") {
+        return true;
+    }
+    false
+}
+
 fn apply_surface_appearance(win: &tauri::WebviewWindow, state: &AppRuntimeState) {
-    let (backdrop, opacity, is_dark) = {
+    let (backdrop, opacity, is_dark, use_glass) = {
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        let theme = cfg.normalized_theme();
         (
             cfg.appearance.windows_backdrop,
             cfg.appearance.glass_opacity,
-            cfg.normalized_theme() != "light",
+            theme != "light" && !cfg.appearance.theme_preset.eq_ignore_ascii_case("daylight-crystal"),
+            is_glass_surface_preset(&cfg.appearance.theme_preset, &theme),
         )
     };
-    let _ = state.driver.apply_window_vibrancy(win);
-    crate::platform::apply_window_backdrop(win, backdrop, opacity, is_dark);
+    if use_glass {
+        let _ = state.driver.apply_window_vibrancy(win);
+        crate::platform::apply_window_backdrop(win, backdrop, opacity, is_dark);
+    } else {
+        crate::platform::clear_window_backdrop(win, is_dark);
+    }
 }
 
 fn embedded_app_icon() -> Option<tauri::image::Image<'static>> {

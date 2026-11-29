@@ -68,13 +68,12 @@ impl AppDataPaths {
         let defaults = [
             "--renderer-process-limit=1",
             "--process-per-site",
-            "--js-flags=--lite-mode",
             "--disable-background-networking",
             "--disable-extensions",
             "--disable-sync",
             "--disable-default-apps",
             "--disable-component-update",
-            "--disable-features=msEdgeAccountConsistency,msEdgeSmartScreen,Translate,OptimizationHints,CalculateNativeWinOcclusion",
+            "--disable-features=msEdgeAccountConsistency,msEdgeSmartScreen,Translate,OptimizationHints",
         ];
         for flag in defaults {
             let key = flag.split('=').next().unwrap_or(flag);

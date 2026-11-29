@@ -467,50 +467,46 @@ impl MonitorEngine {
                 let win_online_refs: Vec<&str> = win_online_owned.iter().map(String::as_str).collect();
                 let win_offline_refs: Vec<&str> = win_offline_owned.iter().map(String::as_str).collect();
 
-                let (graph_out, windows_out) = tokio::join!(
-                    async {
-                        match run_hidden_command_stdout_with_proxy(
+                // Run graph & windowed scans sequentially at BELOW_NORMAL priority so background
+                // refreshes never launch two multi-core tokscale processes simultaneously.
+                let graph_out = match run_hidden_command_stdout_with_proxy(
+                    bin,
+                    &graph_online,
+                    Duration::from_secs(55),
+                    proxy_url.as_deref(),
+                )
+                .await
+                {
+                    Ok(s) => Ok(s),
+                    Err(_) => {
+                        run_hidden_command_stdout_with_proxy(
                             bin,
-                            &graph_online,
-                            Duration::from_secs(55),
-                            proxy_url.as_deref(),
+                            &graph_offline,
+                            Duration::from_secs(45),
+                            None,
                         )
                         .await
-                        {
-                            Ok(s) => Ok(s),
-                            Err(_) => {
-                                run_hidden_command_stdout_with_proxy(
-                                    bin,
-                                    &graph_offline,
-                                    Duration::from_secs(45),
-                                    None,
-                                )
-                                .await
-                            }
-                        }
-                    },
-                    async {
-                        match run_hidden_command_stdout_with_proxy(
+                    }
+                };
+                let windows_out = match run_hidden_command_stdout_with_proxy(
+                    bin,
+                    &win_online_refs,
+                    Duration::from_secs(40),
+                    proxy_url.as_deref(),
+                )
+                .await
+                {
+                    Ok(s) => Ok(s),
+                    Err(_) => {
+                        run_hidden_command_stdout_with_proxy(
                             bin,
-                            &win_online_refs,
-                            Duration::from_secs(40),
-                            proxy_url.as_deref(),
+                            &win_offline_refs,
+                            Duration::from_secs(35),
+                            None,
                         )
                         .await
-                        {
-                            Ok(s) => Ok(s),
-                            Err(_) => {
-                                run_hidden_command_stdout_with_proxy(
-                                    bin,
-                                    &win_offline_refs,
-                                    Duration::from_secs(35),
-                                    None,
-                                )
-                                .await
-                            }
-                        }
-                    },
-                );
+                    }
+                };
                 let mut err_msg: Option<String> = None;
                 let records = match graph_out {
                     Ok(s) => match parse_tokscale_graph_json(&s) {
