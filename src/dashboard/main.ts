@@ -45,6 +45,7 @@ import type {
   UsagePeriodKey,
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument, resolveThemePreset, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
+import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   areaTrendChart,
@@ -544,14 +545,14 @@ function renderOverview(): void {
 
   const isLight = document.documentElement.dataset.theme === 'light';
   const renderClientRow = (item: ClientUsageItem, maxVal: number): string => {
-    const color = displayColor(clientColor(item.id));
     const shareRatio = item.total_tokens / grandTokens;
     const share = (shareRatio * 100).toFixed(1);
     const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
     const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
+    const iconHtml = renderBrandIconHtml(item.id, { label: item.label, size: 15 });
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
-      + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.label)}</span></span>`
+      + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(item.label)}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
       + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
@@ -561,14 +562,14 @@ function renderOverview(): void {
   };
 
   const renderModelRow = (item: ModelUsageItem, maxVal: number): string => {
-    const color = displayColor(modelColor(item.model));
     const shareRatio = item.total_tokens / grandTokens;
     const share = (shareRatio * 100).toFixed(1);
     const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
     const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
+    const iconHtml = renderBrandIconHtml(item.model, { provider: item.provider, label: item.model, size: 15 });
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
-      + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.model)}</span></span>`
+      + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(item.model)}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
       + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
@@ -643,7 +644,7 @@ function renderLimitCard(provider: LimitProviderStatus): string {
   return (
     `<div class="dash-limit-card">`
     + `<div class="dash-limit-head">`
-    + `<span class="dash-limit-title" title="${escapeXml(provider.label)}"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(provider.label)}</span>${provider.plan_label ? `<small class="dash-sub-meta">${escapeXml(provider.plan_label)}</small>` : ''}</span>`
+    + `<span class="dash-limit-title" title="${escapeXml(provider.label)}">${renderBrandIconHtml(provider.id, { label: provider.label, size: 15 })}<span>${escapeXml(provider.label)}</span>${provider.plan_label ? `<small class="dash-sub-meta">${escapeXml(provider.plan_label)}</small>` : ''}</span>`
     + `<span class="dash-limit-badge ${badgeClass}">${badgeText}</span>`
     + `</div>`
     + windowsHtml
@@ -1050,11 +1051,10 @@ function renderClients(): void {
 
   const rowsHtml: string[] = [];
   for (const client of sortedClients) {
-    const cColor = displayColor(clientColor(client.id));
     const speedText = client.ms_per_1k_tokens != null ? `${Math.round(client.ms_per_1k_tokens)} ms/1k` : '—';
     rowsHtml.push(
       `<tr class="client-group-row">`
-      + `<td title="${escapeXml(`${client.label} (${client.id})`)}"><span class="ellipsis-cell"><span class="dash-bd-swatch" data-color="${escapeXml(cColor)}"></span><span>${escapeXml(client.label)}</span></span></td>`
+      + `<td title="${escapeXml(`${client.label} (${client.id})`)}"><span class="ellipsis-cell">${renderBrandIconHtml(client.id, { label: client.label, size: 15 })}<span>${escapeXml(client.label)}</span></span></td>`
       + `<td>${escapeXml(SOURCE_TEXT[client.source] ?? client.source)}</td>`
       + `<td class="num">${escapeXml(formatCompactTokens(client.input_tokens))}</td>`
       + `<td class="num">${escapeXml(formatCompactTokens(client.output_tokens))}</td>`
@@ -1080,11 +1080,10 @@ function renderClients(): void {
     });
 
     for (const m of sortedModels) {
-      const mColor = displayColor(modelColor(m.model));
       const mSpeed = m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)} ms/1k` : '—';
       rowsHtml.push(
         `<tr class="model-sub-row">`
-        + `<td title="${escapeXml(`${m.model} · ${m.provider}`)}"><span class="ellipsis-cell"><span class="dash-bd-swatch" data-color="${escapeXml(mColor)}"></span><span>${escapeXml(m.model)}</span></span></td>`
+        + `<td title="${escapeXml(`${m.model} · ${m.provider}`)}"><span class="ellipsis-cell">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 14 })}<span>${escapeXml(m.model)}</span></span></td>`
         + `<td>${escapeXml(m.provider)}</td>`
         + `<td class="num">${escapeXml(formatCompactTokens(m.input_tokens))}</td>`
         + `<td class="num">${escapeXml(formatCompactTokens(m.output_tokens))}</td>`
@@ -1125,11 +1124,10 @@ function renderProjectDetail(project: ProjectUsageItem): string {
   const clientRows = [...project.clients]
     .sort((a, b) => b.total_tokens - a.total_tokens)
     .map((c) => {
-      const color = displayColor(getVendorColor(c.id));
       const share = ((c.total_tokens / total) * 100).toFixed(1);
       return (
         `<div class="dash-proj-detail-row" title="${escapeXml(`${c.label} · ${formatExactTokens(c.total_tokens)} tokens · ${formatCost(c.cost_usd)}`)}">`
-        + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(getVendorLabel(c.id, c.label))}</span></span>`
+        + `<span class="dash-bd-name">${renderBrandIconHtml(c.id, { label: c.label, size: 15 })}<span>${escapeXml(getVendorLabel(c.id, c.label))}</span></span>`
         + `<span class="dash-proj-detail-share">${share}%</span>`
         + `<span class="dash-proj-detail-val">${escapeXml(formatCompactTokens(c.total_tokens))}</span>`
         + `<span class="dash-proj-detail-cost">${escapeXml(formatCost(c.cost_usd))}</span>`
@@ -1143,12 +1141,11 @@ function renderProjectDetail(project: ProjectUsageItem): string {
   const isLight = document.documentElement.dataset.theme === 'light';
   const modelRows = models
     .map((m) => {
-      const color = displayColor(modelColor(m.model));
       const ratio = maxModel > 0 ? (m.total_tokens / maxModel).toFixed(4) : '0';
       const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight, m.total_tokens, 'all');
       return (
         `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} tokens · ${formatCost(m.cost_usd)}`)}">`
-        + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(m.model)}</span></span>`
+        + `<span class="dash-bd-name">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 15 })}<span>${escapeXml(m.model)}</span></span>`
         + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
         + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(m.total_tokens))}</span>`
         + `<span class="dash-bd-pct">${escapeXml(formatCost(m.cost_usd))}</span>`

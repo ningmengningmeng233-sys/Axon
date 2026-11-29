@@ -69,6 +69,7 @@ import {
   resolveWorkspaceLabel,
 } from '../shared/format.ts';
 import { applyAppearanceToDocument, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
+import { createBrandIconElement } from '../shared/brand_icons.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   buildHeatmapModel,
@@ -890,11 +891,10 @@ function initPanelUi(): void {
       const card = mk('div', 'limit-provider-card');
       const head = mk('div', 'limit-provider-head');
       const left = mk('div', 'limit-provider-left');
-      const dot = mk('span', 'dot-mark');
-      dot.style.background = getVendorColor(provider.id);
+      const icon = createBrandIconElement(provider.id, { label: provider.label, size: 15 });
       const name = mk('span', 'limit-provider-name', provider.label || getVendorLabel(provider.id));
       name.title = provider.label || provider.id;
-      left.append(dot, name);
+      left.append(icon, name);
       if (provider.plan_label) left.appendChild(mk('span', 'limit-plan-tag', provider.plan_label));
 
       const statusLabel =
@@ -980,11 +980,10 @@ function initPanelUi(): void {
       const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
       const head = mk('div', 'bd-head');
       const left = mk('div', 'bd-name');
-      const dot = mk('span', 'dot-mark');
-      dot.style.background = color;
+      const icon = createBrandIconElement(client.id, { label: client.label, size: 16 });
       const labelEl = mk('span', 'bd-title', client.label || getVendorLabel(client.id));
       labelEl.title = `${client.label} (${client.id}) · 来源: ${client.source}`;
-      left.append(dot, labelEl);
+      left.append(icon, labelEl);
       if (client.models.length > 0) {
         left.appendChild(mk('span', 'bd-raw', `${client.models.length}模型`));
       }
@@ -1341,9 +1340,8 @@ function initPanelUi(): void {
 
       const head = mk('div', 'limit-cred-head');
       const left = mk('div', 'bd-name');
-      const dot = mk('span', 'dot-mark');
-      dot.style.background = getVendorColor(item.id);
-      left.append(dot, mk('span', 'small bold', item.label));
+      const icon = createBrandIconElement(item.id, { label: item.label, size: 15 });
+      left.append(icon, mk('span', 'small bold', item.label));
 
       const sourceLabel =
         live?.credential_source === 'local_auto'

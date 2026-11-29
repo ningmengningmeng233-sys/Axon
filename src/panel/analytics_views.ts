@@ -16,6 +16,7 @@ import {
   getVendorColor,
   getVendorLabel,
 } from '../shared/format.ts';
+import { createBrandIconElement } from '../shared/brand_icons.ts';
 import {
   buildAreaSplineModel,
   buildRichTrendChartModel,
@@ -474,9 +475,8 @@ export function renderTrendsCompareView(
     rDate.textContent = pt.date;
     rSub.replaceChildren();
     if (pt.topClientId) {
-      const dot = mk('span', 'project-client-dot');
-      dot.style.background = getVendorColor(pt.topClientId);
-      rSub.append(dot, mk('span', undefined, `${getVendorLabel(pt.topClientId)} ${Math.round(pt.topClientShare * 100)}%`));
+      const icon = createBrandIconElement(pt.topClientId, { size: 12 });
+      rSub.append(icon, mk('span', undefined, `${getVendorLabel(pt.topClientId)} ${Math.round(pt.topClientShare * 100)}%`));
     } else {
       rSub.append(mk('span', undefined, pt.value > 0 ? '当日活跃' : '无消耗记录'));
     }
@@ -778,9 +778,8 @@ export function renderTrendsCompareView(
       const top = mk('div', 'peak-top');
       const left = mk('div', 'bd-name');
       const clientTag = mk('span', 'peak-client');
-      const cDot = mk('span', 'project-client-dot');
-      cDot.style.background = color;
-      clientTag.append(cDot, mk('span', undefined, `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`));
+      const cIcon = createBrandIconElement(day.topClientId, { label: day.topClientLabel, size: 12 });
+      clientTag.append(cIcon, mk('span', undefined, `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`));
       left.append(mk('span', 'peak-rank', `#${idx + 1}`), mk('span', 'peak-date', day.date), clientTag);
       top.append(left, mk('span', 'peak-val', formatCompactTokens(day.tokens)));
 
@@ -866,11 +865,10 @@ export function renderToolsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const dot = mk('span', 'dot-mark');
-    dot.style.background = color;
+    const icon = createBrandIconElement(client.id, { label: client.label, size: 16 });
     const title = mk('span', 'bd-title', client.label || getVendorLabel(client.id));
     title.title = `${client.label} (${client.id})`;
-    left.append(dot, title);
+    left.append(icon, title);
     if (client.models.length > 0) left.appendChild(mk('span', 'bd-raw', `${client.models.length}模型`));
 
     const curMetric = viewState.sortBy === 'cost' ? client.cost_usd : client.total_tokens;
@@ -996,11 +994,10 @@ export function renderProjectsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const dot = mk('span', 'dot-mark');
-    dot.style.background = primaryColor;
+    const icon = createBrandIconElement(project.clients[0]?.id, { label: project.label, size: 15 });
     const title = mk('span', 'bd-title', project.label);
     title.title = project.path || project.label;
-    left.append(dot, title);
+    left.append(icon, title);
     if (project.session_count > 0) {
       left.appendChild(mk('span', 'bd-raw', `${project.session_count}会话`));
     }
@@ -1035,10 +1032,9 @@ export function renderProjectsDeepView(
       const cStrip = mk('div', 'project-clients-strip');
       for (const c of project.clients) {
         const chip = mk('span', 'project-client-chip');
-        const cDot = mk('span', 'project-client-dot');
-        cDot.style.background = getVendorColor(c.id);
+        const cIcon = createBrandIconElement(c.id, { label: c.label, size: 12 });
         const cPct = project.total_tokens > 0 ? Math.round((c.total_tokens / project.total_tokens) * 100) : 0;
-        chip.append(cDot, mk('span', undefined, `${c.label || getVendorLabel(c.id)} ${cPct}%`));
+        chip.append(cIcon, mk('span', undefined, `${c.label || getVendorLabel(c.id)} ${cPct}%`));
         cStrip.appendChild(chip);
       }
       content.appendChild(cStrip);
@@ -1133,11 +1129,10 @@ export function renderModelsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const dot = mk('span', 'dot-mark');
-    dot.style.background = color;
+    const icon = createBrandIconElement(m.model, { provider: m.provider, label: m.model, size: 15 });
     const title = mk('span', 'bd-title', m.model);
     title.title = `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}\n输入 ${formatExactNum(m.input_tokens)} · 缓存 ${formatExactNum(m.cache_read_tokens)} · 输出 ${formatExactNum(m.output_tokens)}`;
-    left.append(dot, title, mk('span', 'bd-raw', getVendorLabel(m.client_id)));
+    left.append(icon, title, mk('span', 'bd-raw', getVendorLabel(m.client_id)));
 
     const metrics = mk('div', 'bd-metrics');
     metrics.append(

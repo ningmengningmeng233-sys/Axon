@@ -56,6 +56,7 @@ import {
   resolveThemePreset,
   THEME_PRESETS,
 } from '../shared/themes.ts';
+import { renderBrandIconHtml, resolveBrandIconKey } from '../shared/brand_icons.ts';
 
 test('panel defines 6 period scopes, 5 home modules, heatmap levels, and unified diff lines', () => {
   assert.deepEqual([...PERIOD_SCOPES], ['today', 'week', 'last7d', 'month', 'last30d', 'all']);
@@ -675,4 +676,23 @@ test('usage and quota progress bar gradients shift cleanly across intensity tier
   const quotaTiers = [90, 50, 25, 8].map((pct) => getQuotaRemainingGradient(pct, false));
   assert.equal(new Set(quotaTiers).size, 4);
   assert.ok(quotaTiers.every((g) => g.startsWith('linear-gradient(90deg,')));
+});
+
+test('brand icons resolve authentic vector marks for all primary AI tools and models', () => {
+  assert.equal(resolveBrandIconKey('antigravity'), 'antigravity');
+  assert.equal(resolveBrandIconKey('commandcode'), 'commandcode');
+  assert.equal(resolveBrandIconKey('lingoball'), 'lingoball');
+  assert.equal(resolveBrandIconKey('zcode'), 'zcode');
+  assert.equal(resolveBrandIconKey('claude'), 'claude');
+  assert.equal(resolveBrandIconKey('cherrystudio'), 'cherrystudio');
+  assert.equal(resolveBrandIconKey('muse'), 'muse');
+  assert.equal(resolveBrandIconKey('gemini-4-hydrogen-t', 'google'), 'gemini');
+  assert.equal(resolveBrandIconKey('gpt-5.4', 'openai'), 'codex');
+  assert.equal(resolveBrandIconKey('glm-5.3-flash', 'zhipu'), 'zhipu');
+  assert.equal(resolveBrandIconKey('deepseek-v4-flash', 'deepseek'), 'deepseek');
+
+  const g1 = renderBrandIconHtml('antigravity');
+  const g2 = renderBrandIconHtml('antigravity');
+  assert.match(g1, /<svg viewBox="0 0 24 24"/);
+  assert.notEqual(g1, g2, 'unique gradient IDs prevent multi-instance SVG defs collision');
 });
