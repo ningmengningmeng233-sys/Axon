@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   buildHeatmapModel,
   buildMcpConfigSnippet,
@@ -43,7 +44,14 @@ import {
   resolveVerticalDrag,
   resolveWorkspaceLabel,
 } from '../shared/format.ts';
-import { hexToRgbTriplet, isLightHex, normalizeAppearance, THEME_PRESETS } from '../shared/themes.ts';
+import {
+  applyAppearanceToDocument,
+  hexToRgbTriplet,
+  isLightHex,
+  normalizeAppearance,
+  resolveThemePreset,
+  THEME_PRESETS,
+} from '../shared/themes.ts';
 
 test('panel defines 6 period scopes, 5 home modules, heatmap levels, and unified diff lines', () => {
   assert.deepEqual([...PERIOD_SCOPES], ['today', 'week', 'last7d', 'month', 'last30d', 'all']);
@@ -504,4 +512,108 @@ test('panel window behavior cycle, mini-card breakpoint, search filter, and sess
   ]) {
     assert.equal(typeof method, 'function');
   }
+});
+
+test('THEME_PRESETS is exactly the four curated skins with optical/glass surface tokens', () => {
+  assert.deepEqual(
+    THEME_PRESETS.map((preset) => preset.id),
+    ['obsidian-prism', 'warm-carbon', 'daylight-crystal', 'smoked-glass'],
+  );
+  assert.deepEqual(
+    THEME_PRESETS.map((preset) => preset.surfaceStyle),
+    ['optical', 'optical', 'optical', 'glass'],
+  );
+
+  for (const preset of THEME_PRESETS) {
+    assert.equal(preset.surface.heatmap.length, 5);
+    assert.match(preset.surface.floor, /^(#[0-9a-f]{6}|rgba?\(.+\))$/i);
+    assert.match(preset.surface.rimStops, /transparent 100%$/);
+    assert.equal(preset.tagline.length > 0, true);
+  }
+
+  const daylight = resolveThemePreset('daylight-crystal');
+  assert.equal(daylight.baseTheme, 'light');
+  assert.equal(daylight.defaultOpacity, 96);
+  assert.equal(daylight.defaultBlur, 16);
+});
+
+test('resolveThemePreset migrates every legacy preset id to a valid curated skin', () => {
+  const cases: Array<[string, string]> = [
+    ['obsidian', 'obsidian-prism'],
+    ['violet-nebula', 'obsidian-prism'],
+    ['porcelain', 'daylight-crystal'],
+    ['amber-dusk', 'warm-carbon'],
+    ['emerald-aurora', 'smoked-glass'],
+    ['OBSIDIAN', 'obsidian-prism'],
+    ['  porcelain  ', 'daylight-crystal'],
+  ];
+  for (const [legacy, expected] of cases) {
+    const preset = resolveThemePreset(legacy);
+    assert.equal(preset.id, expected, `${legacy} -> ${expected}`);
+    assert.ok(THEME_PRESETS.some((item) => item.id === preset.id));
+  }
+
+  assert.equal(resolveThemePreset('default').id, 'obsidian-prism');
+  assert.equal(resolveThemePreset(null, 'obsidian').id, 'obsidian-prism');
+  assert.equal(resolveThemePreset(undefined, 'light').id, 'daylight-crystal');
+  assert.equal(resolveThemePreset(undefined, 'dark').id, 'smoked-glass');
+  assert.equal(normalizeAppearance({ theme_preset: 'violet-nebula' }).theme_preset, 'obsidian-prism');
+});
+
+test('applyAppearanceToDocument writes surface-style, theme, and full optical CSS tokens', () => {
+  const props = new Map<string, string>();
+  const doc = {
+    documentElement: {
+      dataset: {} as Record<string, string>,
+      style: {
+        setProperty: (key: string, value: string) => {
+          props.set(key, value);
+        },
+        removeProperty: (key: string) => {
+          props.delete(key);
+        },
+      },
+    },
+    querySelector: () => null,
+    body: null,
+  } as unknown as Document;
+
+  applyAppearanceToDocument({ theme_preset: 'daylight-crystal' }, 'light', doc);
+
+  assert.equal(doc.documentElement.dataset.theme, 'light');
+  assert.equal(doc.documentElement.dataset.themePreset, 'daylight-crystal');
+  assert.equal(doc.documentElement.dataset.surfaceStyle, 'optical');
+  assert.equal(props.get('--surface-floor'), '#e9eff7');
+  assert.equal(props.get('--surface-card'), '#ffffff');
+  assert.equal(props.get('--specular-top'), 'rgba(255, 255, 255, 0.96)');
+  assert.equal(props.get('--card-border'), 'rgba(15, 23, 42, 0.11)');
+  assert.equal(props.get('--h1'), 'rgba(37, 99, 235, 0.22)');
+  assert.equal(props.get('--h4'), '#1d4ed8');
+  assert.equal(props.get('--ln'), 'rgba(15, 23, 42, 0.09)');
+  assert.equal(props.get('--glass-alpha'), '0.68');
+
+  applyAppearanceToDocument({ theme_preset: 'obsidian-prism' }, 'obsidian', doc);
+  assert.equal(doc.documentElement.dataset.surfaceStyle, 'optical');
+  assert.equal(doc.documentElement.dataset.theme, 'obsidian');
+  assert.equal(props.get('--surface-floor'), '#09090b');
+  assert.equal(props.get('--surface-card'), '#141418');
+  assert.equal(props.get('--prism-rim-grad'), THEME_PRESETS[0].surface.rimStops);
+
+  applyAppearanceToDocument({ theme_preset: 'smoked-glass' }, 'dark', doc);
+  assert.equal(doc.documentElement.dataset.surfaceStyle, 'glass');
+  assert.equal(props.get('--h0'), 'rgba(255, 255, 255, 0.045)');
+  assert.equal(props.get('--h2'), 'rgba(115, 189, 245, 0.48)');
+});
+
+test('panel and dashboard markup expose the one-click skin switchers', () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const dashboardHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+
+  assert.match(indexHtml, /id="btn-skin-picker"/);
+  assert.match(indexHtml, /id="skin-picker-popover"/);
+  assert.match(indexHtml, /id="theme-preset-chips"/);
+
+  assert.match(dashboardHtml, /id="dashSkinBtn"/);
+  assert.match(dashboardHtml, /id="dashSkinMenu"/);
 });

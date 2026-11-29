@@ -156,12 +156,12 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 .live-dot.error { background: var(--red); }
 @keyframes pulse-dot { 50% { opacity: 0.3; } }
 
-.title-controls { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.title-controls { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 
 .icon-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
@@ -174,7 +174,7 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 }
 .icon-btn:hover { background: var(--ch); color: var(--text); border-color: var(--ln); }
 .icon-btn.is-active { background: var(--as); color: var(--accent); border-color: rgba(var(--accent-rgb), 0.38); }
-.icon-btn svg { width: 13px; height: 13px; display: block; flex-shrink: 0; }
+.icon-btn svg { width: 12px; height: 12px; display: block; flex-shrink: 0; }
 
 /* 常驻精简桥接条 */
 .bridge-bar {
@@ -756,6 +756,112 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 .theme-preset-chip.active { border-color: rgba(var(--accent-rgb), 0.58); color: var(--accent); background: var(--as); }
 .theme-preset-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 
+/* 4 套精品皮肤：2×2 双色大卡片 */
+.theme-preset-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.theme-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 7px;
+  border: 1px solid var(--ln);
+  border-radius: 9px;
+  background: var(--cb);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s, background 0.16s, box-shadow 0.16s;
+}
+.theme-preset-card:hover { border-color: var(--ls); background: var(--ch); }
+.theme-preset-card.active {
+  border-color: rgba(var(--accent-rgb), 0.7);
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.32), inset 0 1px 0 var(--specular-top);
+}
+.theme-card-preview {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 28px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--ln);
+  overflow: hidden;
+}
+.theme-card-horizon { flex: 1; height: 3px; border-radius: 2px; }
+.theme-card-dot { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; }
+.theme-card-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.theme-card-name { font-size: 10.5px; font-weight: 700; color: var(--text); }
+.theme-card-material {
+  font-size: 8.5px;
+  color: var(--muted);
+  border: 1px solid var(--ln);
+  border-radius: 999px;
+  padding: 0 5px;
+}
+.theme-card-tagline {
+  font-size: 9px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 标题栏皮肤快切浮层 */
+.skin-picker-wrap { position: relative; display: inline-flex; }
+.skin-menu { top: calc(100% + 6px); right: 0; min-width: 220px; padding: 5px; gap: 2px; }
+.glass-menu button.skin-option {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+.glass-menu button.skin-option:hover { background: var(--ch); border-color: var(--ln); color: var(--text); }
+.glass-menu button.skin-option.active {
+  background: var(--as);
+  border-color: rgba(var(--accent-rgb), 0.45);
+  color: var(--text);
+}
+.skin-option-swatch {
+  position: relative;
+  width: 28px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--skin-bg);
+  border: 1px solid var(--ln);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.skin-option-swatch::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--skin-accent);
+  box-shadow: 0 0 6px var(--skin-accent);
+}
+.skin-option-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.skin-option-name { font-size: 10.5px; font-weight: 600; color: var(--text); }
+.skin-option-tagline {
+  font-size: 9px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.skin-option-check { font-size: 10px; color: var(--accent); opacity: 0; flex-shrink: 0; }
+.skin-option.active .skin-option-check { opacity: 1; }
+
 .settings-slider-item { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
 .slider-title { font-size: 10.5px; color: var(--text); flex: 1; }
 .slider-value { min-width: 34px; text-align: right; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
@@ -1285,7 +1391,7 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 142px;
+  max-width: 126px;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--ln);
@@ -1501,4 +1607,138 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   .card-toolbar {
     display: none !important;
   }
+}
+
+/* =========================================================
+   光学材质皮肤（黑曜光学 / 暖炭玄岩 / 白昼冷晶）
+   ========================================================= */
+html[data-surface-style="optical"] .shell {
+  background:
+    radial-gradient(120% 62% at 50% -8%, var(--horizon-a) 0%, rgba(0, 0, 0, 0) 60%),
+    radial-gradient(120% 70% at 50% 108%, var(--horizon-b) 0%, rgba(0, 0, 0, 0) 64%),
+    var(--surface-floor);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--hairline);
+  box-shadow: 0 22px 54px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+
+html[data-surface-style="optical"] .shell::after {
+  background: conic-gradient(from -42deg, var(--prism-rim-grad));
+  opacity: 0.28;
+  transition: opacity 0.24s ease;
+}
+
+html[data-surface-style="optical"][data-prism-hover="1"] .shell::after {
+  opacity: 1;
+  background:
+    radial-gradient(
+      240px 240px at var(--prism-mx, 50%) var(--prism-my, 0%),
+      rgba(255, 255, 255, 0.5) 0%,
+      rgba(255, 255, 255, 0) 62%
+    ),
+    conic-gradient(from -42deg, var(--prism-rim-grad));
+}
+
+html[data-surface-style="optical"] .home-card,
+html[data-surface-style="optical"] .bridge-bar,
+html[data-surface-style="optical"] .session-card,
+html[data-surface-style="optical"] .limit-provider-card,
+html[data-surface-style="optical"] .bd-row,
+html[data-surface-style="optical"] .subview-card,
+html[data-surface-style="optical"] .cmp-card,
+html[data-surface-style="optical"] .trend-chart-card {
+  background-color: var(--surface-card);
+  border: 1px solid var(--card-border);
+  box-shadow: inset 0 1px 0 var(--specular-top);
+}
+
+html[data-surface-style="optical"] .home-card {
+  border-radius: 12px;
+  padding: 9px 11px 11px;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+html[data-surface-style="optical"] .home-card:last-child { border-bottom: 1px solid var(--card-border); }
+html[data-surface-style="optical"] .home-card:hover,
+html[data-surface-style="optical"] .session-card:hover,
+html[data-surface-style="optical"] .limit-provider-card:hover {
+  border-color: var(--card-border);
+  background-image: radial-gradient(
+    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0) 62%
+  );
+}
+
+html[data-surface-style="optical"] .glass-menu,
+html[data-surface-style="optical"] .settings-drawer,
+html[data-surface-style="optical"] .view-switcher-menu {
+  background: var(--surface-popover);
+  border: 1px solid var(--card-border);
+  box-shadow: 0 18px 44px var(--shadow), inset 0 1px 0 var(--specular-top);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-surface-style="optical"] .settings-collapsible-group,
+html[data-surface-style="optical"] .sub-box,
+html[data-surface-style="optical"] .limit-cred-item,
+html[data-surface-style="optical"] .module-pref-row {
+  background-color: var(--surface-elevated);
+  border-color: var(--card-border);
+}
+
+html[data-surface-style="optical"] .period-pills,
+html[data-surface-style="optical"] .view-switcher-pill,
+html[data-surface-style="optical"] .seg-3,
+html[data-surface-style="optical"] .skin-card {
+  background-color: var(--surface-elevated);
+  border-color: var(--card-border);
+}
+
+html[data-surface-style="optical"] input[type="text"],
+html[data-surface-style="optical"] input[type="password"],
+html[data-surface-style="optical"] select,
+html[data-surface-style="optical"] textarea,
+html[data-surface-style="optical"] .code-box {
+  background-color: var(--surface-elevated);
+  border-color: var(--card-border);
+}
+
+html[data-surface-style="optical"] .toast {
+  background: var(--surface-popover);
+  border-color: var(--card-border);
+  box-shadow: 0 12px 30px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+
+/* 白昼冷晶 / 浅色可读性专项修正：零暗色残影 */
+html[data-theme="light"] .diff-box {
+  background: rgba(15, 23, 42, 0.045);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: var(--text);
+}
+html[data-theme="light"] .diff-add { color: #15803d; background: rgba(21, 128, 61, 0.12); }
+html[data-theme="light"] .diff-del { color: #b91c1c; background: rgba(185, 28, 28, 0.10); }
+html[data-theme="light"] .diff-hunk { color: #1d4ed8; }
+html[data-theme="light"] .home-spline-dot { stroke: #ffffff; }
+html[data-theme="light"] .heat:hover { stroke: rgba(15, 23, 42, 0.55); }
+html[data-theme="light"] .view-switcher-menu {
+  background: var(--surface-popover);
+  border-color: var(--card-border);
+  box-shadow: 0 16px 38px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+html[data-theme="light"] .toast {
+  background: var(--surface-popover);
+  color: var(--text);
+  border-color: var(--card-border);
+  box-shadow: 0 10px 24px var(--shadow);
+}
+html[data-theme="light"] .home-card:hover,
+html[data-theme="light"] .session-card:hover,
+html[data-theme="light"] .limit-provider-card:hover {
+  background-image: radial-gradient(
+    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
+    rgba(37, 99, 235, 0.06) 0%,
+    rgba(37, 99, 235, 0) 62%
+  );
 }

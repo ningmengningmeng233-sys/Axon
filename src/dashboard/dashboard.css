@@ -189,6 +189,56 @@ input { user-select: text; }
 }
 
 .dash-export-wrap { position: relative; }
+.dash-skin-wrap { position: relative; }
+
+.dash-skin-menu { min-width: 240px; }
+
+.dash-skin-option {
+  display: flex !important;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px !important;
+  border: 1px solid transparent !important;
+  border-radius: 7px;
+}
+
+.dash-skin-option:hover { background: rgba(var(--accent-rgb), 0.14) !important; }
+.dash-skin-option.active {
+  background: rgba(var(--accent-rgb), 0.16) !important;
+  border-color: rgba(var(--accent-rgb), 0.42) !important;
+  color: var(--text) !important;
+}
+
+.dash-skin-swatch {
+  position: relative;
+  width: 28px;
+  height: 21px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.dash-skin-dot {
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 7px currentColor;
+}
+
+.dash-skin-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; text-align: left; }
+.dash-skin-name { font-size: 11px; font-weight: 700; color: var(--text); }
+.dash-skin-tagline {
+  font-size: 9.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dash-skin-check { color: var(--accent); font-size: 11px; opacity: 0; margin-left: auto; }
+.dash-skin-option.active .dash-skin-check { opacity: 1; }
 
 .dash-menu {
   position: absolute;
@@ -399,11 +449,11 @@ input { user-select: text; }
   transition: fill 140ms ease, stroke 140ms ease;
 }
 
-.heat.lvl-0 { fill: rgba(var(--overlay-rgb), 0.04); }
-.heat.lvl-1 { fill: rgba(90, 170, 255, 0.2); }
-.heat.lvl-2 { fill: rgba(120, 190, 255, 0.46); }
-.heat.lvl-3 { fill: rgba(150, 210, 255, 0.8); }
-.heat.lvl-4 { fill: rgba(180, 230, 255, 1); }
+.heat.lvl-0 { fill: var(--h0, rgba(var(--overlay-rgb), 0.04)); }
+.heat.lvl-1 { fill: var(--h1, rgba(90, 170, 255, 0.2)); }
+.heat.lvl-2 { fill: var(--h2, rgba(120, 190, 255, 0.46)); }
+.heat.lvl-3 { fill: var(--h3, rgba(150, 210, 255, 0.8)); }
+.heat.lvl-4 { fill: var(--h4, rgba(180, 230, 255, 1)); }
 
 .heat[data-active="true"],
 .heat:hover {
@@ -422,11 +472,11 @@ input { user-select: text; }
   opacity: 1;
 }
 
-.heat-bright.lvl-0 { fill: rgba(var(--overlay-rgb), 0.14); }
-.heat-bright.lvl-1 { fill: rgba(99, 183, 255, 0.42); }
-.heat-bright.lvl-2 { fill: rgba(112, 196, 255, 0.68); }
-.heat-bright.lvl-3 { fill: rgba(146, 216, 255, 0.92); }
-.heat-bright.lvl-4 { fill: rgb(210, 242, 255); }
+.heat-bright.lvl-0 { fill: var(--h0, rgba(var(--overlay-rgb), 0.14)); }
+.heat-bright.lvl-1 { fill: var(--h1, rgba(99, 183, 255, 0.42)); }
+.heat-bright.lvl-2 { fill: var(--h2, rgba(112, 196, 255, 0.68)); }
+.heat-bright.lvl-3 { fill: var(--h3, rgba(146, 216, 255, 0.92)); }
+.heat-bright.lvl-4 { fill: var(--h4, rgb(210, 242, 255)); }
 
 .heat-month,
 .axis-label {
@@ -1140,4 +1190,136 @@ input { user-select: text; }
 
 @media (max-width: 900px) {
   .dash-proj-detail { grid-template-columns: 1fr; }
+}
+
+/* =========================================================
+   光学材质皮肤（黑曜光学 / 暖炭玄岩 / 白昼冷晶）
+   ========================================================= */
+html[data-surface-style="optical"] .dash-shell {
+  background:
+    radial-gradient(120% 56% at 50% -8%, var(--horizon-a) 0%, rgba(0, 0, 0, 0) 60%),
+    radial-gradient(120% 66% at 50% 108%, var(--horizon-b) 0%, rgba(0, 0, 0, 0) 64%),
+    var(--surface-floor);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--hairline);
+  box-shadow: 0 24px 64px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+
+html[data-surface-style="optical"] .dash-shell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  z-index: 60;
+  background: conic-gradient(from -42deg, var(--prism-rim-grad));
+  opacity: 0.26;
+  transition: opacity 0.24s ease;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+html[data-surface-style="optical"][data-prism-hover="1"] .dash-shell::after {
+  opacity: 0.9;
+  background:
+    radial-gradient(
+      300px 300px at var(--prism-mx, 50%) var(--prism-my, 0%),
+      rgba(255, 255, 255, 0.45) 0%,
+      rgba(255, 255, 255, 0) 62%
+    ),
+    conic-gradient(from -42deg, var(--prism-rim-grad));
+}
+
+html[data-surface-style="optical"] .dash-panel-card,
+html[data-surface-style="optical"] .dash-breakdown-col,
+html[data-surface-style="optical"] .dash-limit-card,
+html[data-surface-style="optical"] .dash-cmp-tile,
+html[data-surface-style="optical"] .dash-session-item,
+html[data-surface-style="optical"] .dash-step-card,
+html[data-surface-style="optical"] .dash-proj-card,
+html[data-surface-style="optical"] .dash-sessions-list-pane,
+html[data-surface-style="optical"] .dash-session-detail-pane,
+html[data-surface-style="optical"] .dash-chart-wrap,
+html[data-surface-style="optical"] .dash-table-wrap {
+  background-color: var(--surface-card);
+  border: 1px solid var(--card-border);
+  box-shadow: inset 0 1px 0 var(--specular-top);
+}
+
+html[data-surface-style="optical"] .dash-cards {
+  background-color: var(--surface-card);
+  border-color: var(--card-border);
+  box-shadow: inset 0 1px 0 var(--specular-top);
+}
+
+html[data-surface-style="optical"] .dash-card { border-right-color: var(--hairline); }
+
+html[data-surface-style="optical"] .dash-card:hover,
+html[data-surface-style="optical"] .dash-panel-card:hover,
+html[data-surface-style="optical"] .dash-proj-card:hover,
+html[data-surface-style="optical"] .dash-limit-card:hover {
+  background-image: radial-gradient(
+    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0) 62%
+  );
+}
+
+html[data-surface-style="optical"] .dash-menu {
+  background: var(--surface-popover);
+  border-color: var(--card-border);
+  box-shadow: 0 16px 40px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+
+html[data-surface-style="optical"] .dash-table th {
+  background: var(--surface-elevated);
+  border-bottom-color: var(--card-border);
+}
+
+html[data-surface-style="optical"] .dash-search-input,
+html[data-surface-style="optical"] .seg,
+html[data-surface-style="optical"] .dash-tabs,
+html[data-surface-style="optical"] .dash-pill-btn,
+html[data-surface-style="optical"] .icon-button {
+  background-color: var(--surface-elevated);
+  border-color: var(--card-border);
+}
+
+html[data-surface-style="optical"] .dash-tooltip,
+html[data-surface-style="optical"] .dash-toast {
+  background: var(--surface-popover);
+  border-color: var(--card-border);
+  box-shadow: 0 12px 30px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+
+/* 白昼冷晶 / 浅色可读性专项修正 */
+html[data-theme="light"] .area-peak text {
+  fill: var(--text);
+  stroke: rgba(255, 255, 255, 0.85);
+}
+html[data-theme="light"] .area-peak circle { stroke: rgba(15, 23, 42, 0.35); }
+html[data-theme="light"] .diff-box {
+  background: rgba(15, 23, 42, 0.045);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: var(--text);
+}
+html[data-theme="light"] .diff-add { color: #15803d; background: rgba(21, 128, 61, 0.12); }
+html[data-theme="light"] .diff-del { color: #b91c1c; background: rgba(185, 28, 28, 0.10); }
+html[data-theme="light"] .diff-hunk { color: #1d4ed8; }
+html[data-theme="light"] .heat[data-active="true"],
+html[data-theme="light"] .heat:hover { stroke: rgba(15, 23, 42, 0.55); }
+html[data-theme="light"] .chart-empty-frame { stroke: rgba(15, 23, 42, 0.22); }
+html[data-theme="light"] .dash-card:hover,
+html[data-theme="light"] .dash-panel-card:hover,
+html[data-theme="light"] .dash-proj-card:hover,
+html[data-theme="light"] .dash-limit-card:hover {
+  background-image: radial-gradient(
+    220px circle at var(--card-mx, 50%) var(--card-my, 0%),
+    rgba(37, 99, 235, 0.06) 0%,
+    rgba(37, 99, 235, 0) 62%
+  );
 }

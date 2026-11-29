@@ -8,65 +8,164 @@ export interface ThemePalette {
   muted: string;
 }
 
+export type SurfaceStyle = 'optical' | 'glass';
+
+export interface ThemeSurfaceTokens {
+  floor: string;
+  card: string;
+  elevated: string;
+  popover: string;
+  specularTop: string;
+  hairline: string;
+  cardBorder: string;
+  horizonA: string;
+  horizonB: string;
+  rimStops: string;
+  heatmap: readonly [string, string, string, string, string];
+}
+
 export interface ThemePreset {
   id: string;
   label: string;
+  surfaceStyle: SurfaceStyle;
+  tagline: string;
   baseTheme: ThemeMode;
   colors: ThemePalette;
+  surface: ThemeSurfaceTokens;
   defaultOpacity: number;
   defaultBlur: number;
 }
 
 export const THEME_PRESETS: ReadonlyArray<ThemePreset> = [
   {
+    id: 'obsidian-prism',
+    label: '黑曜光学',
+    surfaceStyle: 'optical',
+    tagline: '深空黑曜 · 棱镜追光',
+    baseTheme: 'obsidian',
+    colors: { accent: '#669df6', bg: '#0e0e11', text: '#f2f2f5', muted: '#8a8a98' },
+    surface: {
+      floor: '#09090b',
+      card: '#141418',
+      elevated: '#1c1c22',
+      popover: '#16161c',
+      specularTop: 'rgba(255, 255, 255, 0.115)',
+      hairline: 'rgba(218, 228, 255, 0.085)',
+      cardBorder: 'rgba(218, 228, 255, 0.115)',
+      horizonA: 'rgba(102, 157, 246, 0.15)',
+      horizonB: 'rgba(155, 114, 203, 0.10)',
+      rimStops: 'rgba(255,255,255,0.78) 0%, #669df6 28%, #9b72cb 58%, #fbbc04 86%, transparent 100%',
+      heatmap: [
+        'rgba(255, 255, 255, 0.045)',
+        'rgba(66, 133, 244, 0.24)',
+        'rgba(102, 157, 246, 0.50)',
+        'rgba(138, 180, 248, 0.78)',
+        '#dbeafe',
+      ],
+    },
+    defaultOpacity: 95,
+    defaultBlur: 18,
+  },
+  {
+    id: 'warm-carbon',
+    label: '暖炭玄岩',
+    surfaceStyle: 'optical',
+    tagline: '暖陶玄岩 · 柔和护眼',
+    baseTheme: 'obsidian',
+    colors: { accent: '#d97757', bg: '#141413', text: '#f2efe9', muted: '#a39e93' },
+    surface: {
+      floor: '#10100f',
+      card: '#1b1a18',
+      elevated: '#24221f',
+      popover: '#181715',
+      specularTop: 'rgba(255, 248, 236, 0.095)',
+      hairline: 'rgba(245, 235, 220, 0.085)',
+      cardBorder: 'rgba(245, 235, 220, 0.12)',
+      horizonA: 'rgba(217, 119, 87, 0.14)',
+      horizonB: 'rgba(246, 189, 96, 0.09)',
+      rimStops: 'rgba(255,246,238,0.76) 0%, #f6bd60 28%, #f0a37e 58%, #d97757 86%, transparent 100%',
+      heatmap: [
+        'rgba(255, 248, 236, 0.045)',
+        'rgba(217, 119, 87, 0.24)',
+        'rgba(232, 144, 104, 0.50)',
+        'rgba(246, 189, 96, 0.78)',
+        '#fde68a',
+      ],
+    },
+    defaultOpacity: 95,
+    defaultBlur: 18,
+  },
+  {
+    id: 'daylight-crystal',
+    label: '白昼冷晶',
+    surfaceStyle: 'optical',
+    tagline: '冷白瓷感 · 白昼通透',
+    baseTheme: 'light',
+    colors: { accent: '#2563eb', bg: '#f4f7fb', text: '#0f172a', muted: '#5b6b82' },
+    surface: {
+      floor: '#e9eff7',
+      card: '#ffffff',
+      elevated: '#edf3fb',
+      popover: '#fcfdff',
+      specularTop: 'rgba(255, 255, 255, 0.96)',
+      hairline: 'rgba(15, 23, 42, 0.09)',
+      cardBorder: 'rgba(15, 23, 42, 0.11)',
+      horizonA: 'rgba(37, 99, 235, 0.10)',
+      horizonB: 'rgba(124, 58, 237, 0.06)',
+      rimStops: '#2563eb 0%, #7c3aed 40%, #0284c7 75%, transparent 100%',
+      heatmap: [
+        'rgba(15, 23, 42, 0.06)',
+        'rgba(37, 99, 235, 0.22)',
+        'rgba(37, 99, 235, 0.46)',
+        'rgba(29, 78, 216, 0.74)',
+        '#1d4ed8',
+      ],
+    },
+    defaultOpacity: 96,
+    defaultBlur: 16,
+  },
+  {
     id: 'smoked-glass',
     label: '烟熏玻璃',
+    surfaceStyle: 'glass',
+    tagline: '通透磨砂 · 适配壁纸',
     baseTheme: 'dark',
     colors: { accent: '#b7ead4', bg: '#303438', text: '#eef5fb', muted: '#a3adbb' },
+    surface: {
+      floor: 'rgba(48, 52, 56, 0.68)',
+      card: 'rgba(255, 255, 255, 0.048)',
+      elevated: 'rgba(255, 255, 255, 0.095)',
+      popover: 'rgba(16, 21, 30, 0.94)',
+      specularTop: 'rgba(255, 255, 255, 0.12)',
+      hairline: 'rgba(232, 238, 244, 0.13)',
+      cardBorder: 'rgba(232, 238, 244, 0.16)',
+      horizonA: 'rgba(183, 234, 212, 0.08)',
+      horizonB: 'rgba(115, 189, 245, 0.06)',
+      rimStops: 'rgba(255,255,255,0.45) 0%, #b7ead4 45%, #73bdf5 80%, transparent 100%',
+      heatmap: [
+        'rgba(255, 255, 255, 0.045)',
+        'rgba(90, 170, 255, 0.24)',
+        'rgba(115, 189, 245, 0.48)',
+        'rgba(148, 212, 255, 0.78)',
+        '#b8e6ff',
+      ],
+    },
     defaultOpacity: 68,
     defaultBlur: 32,
   },
-  {
-    id: 'obsidian',
-    label: '曜石深空',
-    baseTheme: 'obsidian',
-    colors: { accent: '#cde4ff', bg: '#0b0c0e', text: '#eceef2', muted: '#8f949c' },
-    defaultOpacity: 82,
-    defaultBlur: 36,
-  },
-  {
-    id: 'porcelain',
-    label: '冰雾瓷白',
-    baseTheme: 'light',
-    colors: { accent: '#2563eb', bg: '#f2f5fa', text: '#1c1f26', muted: '#5b626d' },
-    defaultOpacity: 74,
-    defaultBlur: 28,
-  },
-  {
-    id: 'emerald-aurora',
-    label: '极光苍翠',
-    baseTheme: 'dark',
-    colors: { accent: '#5eead4', bg: '#152326', text: '#ecfdf5', muted: '#94a3b8' },
-    defaultOpacity: 70,
-    defaultBlur: 34,
-  },
-  {
-    id: 'amber-dusk',
-    label: '琥珀暮霭',
-    baseTheme: 'dark',
-    colors: { accent: '#f4a073', bg: '#261e1c', text: '#fef3e8', muted: '#b3a49d' },
-    defaultOpacity: 72,
-    defaultBlur: 30,
-  },
-  {
-    id: 'violet-nebula',
-    label: '星云紫雾',
-    baseTheme: 'obsidian',
-    colors: { accent: '#b394f4', bg: '#1b182a', text: '#f4f1ff', muted: '#a49ec2' },
-    defaultOpacity: 72,
-    defaultBlur: 34,
-  },
 ];
+
+const LEGACY_PRESET_MAP: Readonly<Record<string, string>> = {
+  obsidian: 'obsidian-prism',
+  'violet-nebula': 'obsidian-prism',
+  porcelain: 'daylight-crystal',
+  'amber-dusk': 'warm-carbon',
+  'emerald-aurora': 'smoked-glass',
+};
+
+function findPreset(id: string): ThemePreset | undefined {
+  return THEME_PRESETS.find((preset) => preset.id === id);
+}
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -97,11 +196,13 @@ export function isLightHex(hex: string | null | undefined): boolean {
 
 export function resolveThemePreset(presetId: string | null | undefined, fallbackTheme?: ThemeMode): ThemePreset {
   const id = String(presetId || '').trim().toLowerCase();
-  const byId = THEME_PRESETS.find((preset) => preset.id === id);
+  const mapped = LEGACY_PRESET_MAP[id] ?? id;
+  const byId = findPreset(mapped);
   if (byId) return byId;
-  if (id === 'default' || fallbackTheme === 'dark') return THEME_PRESETS[0];
-  if (fallbackTheme === 'obsidian') return THEME_PRESETS[1];
-  if (fallbackTheme === 'light') return THEME_PRESETS[2];
+  if (id === 'default') return THEME_PRESETS[0];
+  if (fallbackTheme === 'dark') return findPreset('smoked-glass') ?? THEME_PRESETS[0];
+  if (fallbackTheme === 'obsidian') return findPreset('obsidian-prism') ?? THEME_PRESETS[0];
+  if (fallbackTheme === 'light') return findPreset('daylight-crystal') ?? THEME_PRESETS[0];
   return THEME_PRESETS[0];
 }
 
@@ -148,10 +249,12 @@ export function applyAppearanceToDocument(
   const alpha = (resolved.glass_opacity / 100).toFixed(2);
   const bgImgAlpha = (resolved.background_opacity / 100).toFixed(2);
   const blurFilter = `blur(${resolved.glass_blur}px) saturate(125%)`;
+  const surface = preset.surface;
 
   const rootStyle = doc.documentElement.style;
   doc.documentElement.dataset.theme = dataTheme;
   doc.documentElement.dataset.themePreset = preset.id;
+  doc.documentElement.dataset.surfaceStyle = preset.surfaceStyle;
 
   const vars: Record<string, string> = {
     'color-scheme': light ? 'light' : 'dark',
@@ -186,6 +289,27 @@ export function applyAppearanceToDocument(
     '--or': light ? '21, 122, 79' : '183, 234, 212',
     '--ui-zoom': String(resolved.ui_zoom / 100),
     '--background-image-alpha': bgImgAlpha,
+    '--surface-floor': surface.floor,
+    '--surface-card': surface.card,
+    '--surface-elevated': surface.elevated,
+    '--surface-popover': surface.popover,
+    '--specular-top': surface.specularTop,
+    '--hairline': surface.hairline,
+    '--card-border': surface.cardBorder,
+    '--horizon-a': surface.horizonA,
+    '--horizon-b': surface.horizonB,
+    '--prism-rim-grad': surface.rimStops,
+    '--h0': surface.heatmap[0],
+    '--h1': surface.heatmap[1],
+    '--h2': surface.heatmap[2],
+    '--h3': surface.heatmap[3],
+    '--h4': surface.heatmap[4],
+    '--shadow': light ? 'rgba(15, 23, 42, 0.14)' : 'rgba(0, 0, 0, 0.50)',
+    '--ln': surface.hairline,
+    '--ls': surface.cardBorder,
+    '--cb': surface.card,
+    '--ch': surface.elevated,
+    '--sn': light ? 'rgba(15, 23, 42, 0.06)' : 'rgba(4, 8, 13, 0.42)',
   };
 
   for (const [k, v] of Object.entries(vars)) {

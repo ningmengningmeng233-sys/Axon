@@ -27,6 +27,7 @@ import {
 } from '../shared/ipc.ts';
 import type {
   ActivitySessionGroup,
+  AppearanceConfig,
   AppearanceUpdatedPayload,
   AppStateSnapshot,
   ClientUsageItem,
@@ -40,7 +41,8 @@ import type {
   ProjectUsageItem,
   UsagePeriodKey,
 } from '../shared/ipc.ts';
-import { applyAppearanceToDocument } from '../shared/themes.ts';
+import { applyAppearanceToDocument, resolveThemePreset, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
+import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   areaTrendChart,
   areaTrendChartSvg,
@@ -150,8 +152,82 @@ const state: DashboardState = {
   dayMap: new Map(),
 };
 
+let currentAppearance: Partial<AppearanceConfig> = {};
+
 function byId(id: string): HTMLElement | null {
   return document.getElementById(id);
+}
+
+function renderDashSkinMenu(): void {
+  const menu = byId('dashSkinMenu');
+  if (!menu) return;
+  const activeId = resolveThemePreset(currentAppearance.theme_preset, 'dark').id;
+  menu.replaceChildren();
+
+  for (const preset of THEME_PRESETS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `dash-skin-option${preset.id === activeId ? ' active' : ''}`;
+    btn.dataset.presetId = preset.id;
+
+    const swatch = document.createElement('span');
+    swatch.className = 'dash-skin-swatch';
+    swatch.style.background = preset.surface.floor;
+    const dot = document.createElement('span');
+    dot.className = 'dash-skin-dot';
+    dot.style.background = preset.colors.accent;
+    dot.style.boxShadow = `0 0 7px ${preset.colors.accent}`;
+    swatch.append(dot);
+
+    const text = document.createElement('span');
+    text.className = 'dash-skin-text';
+    const name = document.createElement('span');
+    name.className = 'dash-skin-name';
+    name.textContent = preset.label;
+    const tagline = document.createElement('span');
+    tagline.className = 'dash-skin-tagline';
+    tagline.textContent = `${preset.tagline} · ${preset.surfaceStyle === 'optical' ? '光学' : '玻璃'}`;
+    text.append(name, tagline);
+
+    const check = document.createElement('span');
+    check.className = 'dash-skin-check';
+    check.textContent = '✓';
+
+    btn.append(swatch, text, check);
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void applySkinPreset(preset);
+    });
+    menu.appendChild(btn);
+  }
+}
+
+async function applySkinPreset(preset: ThemePreset): Promise<void> {
+  currentAppearance = {
+    ...currentAppearance,
+    theme_preset: preset.id,
+    glass_opacity: preset.defaultOpacity,
+    glass_blur: preset.defaultBlur,
+    accent_color: null,
+  };
+  applyAppearanceToDocument(currentAppearance, preset.baseTheme, document);
+  renderDashSkinMenu();
+
+  const menu = byId('dashSkinMenu');
+  const btn = byId('dashSkinBtn');
+  if (menu) menu.hidden = true;
+  btn?.setAttribute('aria-expanded', 'false');
+
+  if (!isTauriRuntime()) return;
+  try {
+    const snap = await ipc.updateAppearance(currentAppearance);
+    currentAppearance = snap.config.appearance ?? currentAppearance;
+    applyAppearanceToDocument(currentAppearance, snap.theme, document);
+    renderDashSkinMenu();
+    showToast(`已切换到「${preset.label}」皮肤`);
+  } catch (err) {
+    showToast(`切换皮肤失败：${formatIpcError(err)}`);
+  }
 }
 
 function isDashboardTab(value: string | undefined): value is DashboardTab {
@@ -1577,6 +1653,19 @@ function bindEvents(): void {
     exportBtn.setAttribute('aria-expanded', String(state.exportMenuOpen));
   });
 
+  const skinBtn = byId('dashSkinBtn');
+  const skinMenu = byId('dashSkinMenu');
+  skinBtn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (!skinMenu) return;
+    const willOpen = skinMenu.hidden;
+    if (exportMenu) exportMenu.hidden = true;
+    exportBtn?.setAttribute('aria-expanded', 'false');
+    state.exportMenuOpen = false;
+    skinMenu.hidden = !willOpen;
+    skinBtn.setAttribute('aria-expanded', String(willOpen));
+  });
+
   exportMenu?.addEventListener('click', (ev) => {
     const target = ev.target instanceof Element ? ev.target.closest('[data-export-format]') : null;
     if (!(target instanceof HTMLElement)) return;
@@ -1585,10 +1674,15 @@ function bindEvents(): void {
   });
 
   document.addEventListener('click', () => {
-    if (!state.exportMenuOpen) return;
-    state.exportMenuOpen = false;
-    if (exportMenu) exportMenu.hidden = true;
-    exportBtn?.setAttribute('aria-expanded', 'false');
+    if (state.exportMenuOpen) {
+      state.exportMenuOpen = false;
+      if (exportMenu) exportMenu.hidden = true;
+      exportBtn?.setAttribute('aria-expanded', 'false');
+    }
+    if (skinMenu && !skinMenu.hidden) {
+      skinMenu.hidden = true;
+      skinBtn?.setAttribute('aria-expanded', 'false');
+    }
   });
 
   byId('refreshBtn')?.addEventListener('click', () => {
@@ -1793,7 +1887,10 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
+  currentAppearance = {};
   applyAppearanceToDocument(null, 'dark', document);
+  renderDashSkinMenu();
+  installPrismPointerFx(document);
 
   if (!isTauriRuntime()) {
     renderAll();
@@ -1806,7 +1903,9 @@ async function boot(): Promise<void> {
       ipc.getMonitorSnapshot(),
       ipc.getActivitySessions(50),
     ]);
-    applyAppearanceToDocument(appState.config.appearance, appState.theme, document);
+    currentAppearance = appState.config.appearance ?? {};
+    applyAppearanceToDocument(currentAppearance, appState.theme, document);
+    renderDashSkinMenu();
     syncWorkspaceMap(appState);
     state.snapshot = snapshot;
     state.sessions = sessions;
@@ -1822,7 +1921,9 @@ async function boot(): Promise<void> {
       renderAll();
     }),
     listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
+      currentAppearance = payload.appearance;
       applyAppearanceToDocument(payload.appearance, payload.theme, document);
+      renderDashSkinMenu();
     }),
     listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
       if (isDashboardTab(payload.tab)) {

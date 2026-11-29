@@ -65,7 +65,8 @@ import {
   resolveVerticalDrag,
   resolveWorkspaceLabel,
 } from '../shared/format.ts';
-import { applyAppearanceToDocument, THEME_PRESETS } from '../shared/themes.ts';
+import { applyAppearanceToDocument, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
+import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   buildHeatmapModel,
   buildMcpConfigSnippet,
@@ -286,6 +287,8 @@ function initPanelUi(): void {
   const wsSelectTrigger = buttonById('ws-select-trigger');
   const viewSwitcherMenu = byId('view-switcher-menu');
   const btnViewMenu = buttonById('btn-view-menu');
+  const skinPickerPopover = byId('skin-picker-popover');
+  const btnSkinPicker = buttonById('btn-skin-picker');
   const settingsDrawer = byId('settings-drawer');
   const toastBar = byId('toast-bar');
   const btnTunnelToggle = buttonById('btn-tunnel-toggle');
@@ -381,10 +384,10 @@ function initPanelUi(): void {
   const fail = (err: unknown) => showToast(formatIpcError(err));
 
   const closeMenus = () => {
-    for (const m of [chQuickMenu, copyPresetMenu, wsSelectMenu, viewSwitcherMenu]) {
+    for (const m of [chQuickMenu, copyPresetMenu, wsSelectMenu, viewSwitcherMenu, skinPickerPopover]) {
       if (m) m.hidden = true;
     }
-    for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger, btnViewMenu]) {
+    for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger, btnViewMenu, btnSkinPicker]) {
       b?.setAttribute('aria-expanded', 'false');
     }
     btnViewMenu?.classList.remove('is-open');
@@ -397,30 +400,83 @@ function initPanelUi(): void {
   syncMiniCardMode();
   window.addEventListener('resize', syncMiniCardMode);
 
-  // 初始化 6 套主题预设芯片
+  // 初始化 4 套精品皮肤：设置页 2×2 大卡片 + 标题栏快捷浮层
+  const applyPreset = (preset: ThemePreset) => {
+    const next: AppearanceConfig = {
+      ...currentAppearance,
+      theme_preset: preset.id,
+      glass_opacity: preset.defaultOpacity,
+      glass_blur: preset.defaultBlur,
+      accent_color: null,
+    };
+    previewAndSaveAppearance(next, preset.baseTheme);
+    closeMenus();
+  };
+
   const presetChipsWrap = byId('theme-preset-chips');
   if (presetChipsWrap) {
     for (const preset of THEME_PRESETS) {
-      const chip = mk('button', 'theme-preset-chip');
-      chip.type = 'button';
-      chip.dataset.presetId = preset.id;
-      const dot = mk('span', 'theme-preset-dot');
+      const card = mk('button', 'theme-preset-card');
+      card.type = 'button';
+      card.dataset.presetId = preset.id;
+
+      const preview = mk('span', 'theme-card-preview');
+      preview.style.background = preset.surface.card;
+      preview.style.borderColor = preset.surface.cardBorder;
+      const horizonA = mk('span', 'theme-card-horizon');
+      horizonA.style.background = preset.surface.horizonA;
+      const horizonB = mk('span', 'theme-card-horizon');
+      horizonB.style.background = preset.surface.horizonB;
+      const dot = mk('span', 'theme-card-dot');
       dot.style.background = preset.colors.accent;
-      dot.style.boxShadow = `inset 0 0 0 2px ${preset.colors.bg}`;
-      chip.append(dot, mk('span', undefined, preset.label));
-      chip.addEventListener('click', () => {
-        const next: AppearanceConfig = {
-          ...currentAppearance,
-          theme_preset: preset.id,
-          glass_opacity: preset.defaultOpacity,
-          glass_blur: preset.defaultBlur,
-          accent_color: null,
-        };
-        previewAndSaveAppearance(next, preset.baseTheme);
-      });
-      presetChipsWrap.appendChild(chip);
+      dot.style.boxShadow = `0 0 8px ${preset.colors.accent}`;
+      preview.append(horizonA, horizonB, dot);
+
+      const head = mk('span', 'theme-card-head');
+      head.append(
+        mk('span', 'theme-card-name', preset.label),
+        mk('span', 'theme-card-material', preset.surfaceStyle === 'optical' ? '光学' : '玻璃'),
+      );
+
+      card.append(preview, head, mk('span', 'theme-card-tagline', preset.tagline));
+      card.addEventListener('click', () => applyPreset(preset));
+      presetChipsWrap.appendChild(card);
     }
   }
+
+  if (skinPickerPopover) {
+    for (const preset of THEME_PRESETS) {
+      const item = mk('button', 'skin-option');
+      item.type = 'button';
+      item.dataset.presetId = preset.id;
+
+      const swatch = mk('span', 'skin-option-swatch');
+      swatch.style.setProperty('--skin-bg', preset.surface.floor);
+      swatch.style.setProperty('--skin-accent', preset.colors.accent);
+
+      const text = mk('span', 'skin-option-text');
+      text.append(
+        mk('span', 'skin-option-name', preset.label),
+        mk('span', 'skin-option-tagline', preset.tagline),
+      );
+
+      item.append(swatch, text, mk('span', 'skin-option-check', '✓'));
+      item.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        applyPreset(preset);
+      });
+      skinPickerPopover.appendChild(item);
+    }
+  }
+
+  btnSkinPicker?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (!skinPickerPopover) return;
+    const willOpen = skinPickerPopover.hidden;
+    closeMenus();
+    skinPickerPopover.hidden = !willOpen;
+    btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
+  });
 
   // 初始化 6 款灵珠皮肤
   const skinGrid = byId('skin-grid');
@@ -451,9 +507,11 @@ function initPanelUi(): void {
     currentAppearance = appearance;
     const presetMeta = THEME_PRESETS.find((p) => p.id === appearance.theme_preset) ?? THEME_PRESETS[0];
     setTxt('summary-appearance', presetMeta.label);
-    document.querySelectorAll<HTMLButtonElement>('.theme-preset-chip').forEach((chip) => {
-      chip.classList.toggle('active', chip.dataset.presetId === appearance.theme_preset);
-    });
+    document
+      .querySelectorAll<HTMLButtonElement>('.theme-preset-card, .theme-preset-chip, .skin-option')
+      .forEach((chip) => {
+        chip.classList.toggle('active', chip.dataset.presetId === appearance.theme_preset);
+      });
     if (sliderGlassOpacity) sliderGlassOpacity.value = String(appearance.glass_opacity);
     setTxt('val-glass-opacity', `${appearance.glass_opacity}%`);
     if (sliderGlassBlur) sliderGlassBlur.value = String(appearance.glass_blur);
@@ -484,6 +542,7 @@ function initPanelUi(): void {
   };
 
   applyAndSyncAppearance(currentAppearance, 'dark');
+  installPrismPointerFx(document);
 
   // 模块显隐与顺序渲染
   const applyHomeModulesLayout = (prefs: ReadonlyArray<HomeModulePref>) => {
@@ -2502,7 +2561,10 @@ function initPanelUi(): void {
 
   document.addEventListener('click', closeMenus);
   window.addEventListener('blur', closeMenus);
-  document.querySelector('.titlebar')?.addEventListener('pointerdown', closeMenus);
+  document.querySelector('.titlebar')?.addEventListener('pointerdown', (ev) => {
+    if (ev.target instanceof Element && ev.target.closest('.skin-picker-wrap')) return;
+    closeMenus();
+  });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeMenus();
