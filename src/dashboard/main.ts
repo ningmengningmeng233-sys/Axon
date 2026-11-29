@@ -47,6 +47,7 @@ import type {
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument, resolveThemePreset, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
+import { createFingerprintController } from './fingerprint_view.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   areaTrendChart,
@@ -158,6 +159,7 @@ const state: DashboardState = {
 };
 
 let currentAppearance: Partial<AppearanceConfig> = {};
+const fpCtrl = createFingerprintController((msg) => showToast(msg));
 
 function byId(id: string): HTMLElement | null {
   return document.getElementById(id);
@@ -242,6 +244,7 @@ function isDashboardTab(value: string | undefined): value is DashboardTab {
     || value === 'trends'
     || value === 'clients'
     || value === 'projects'
+    || value === 'fingerprint'
     || value === 'sessions'
   );
 }
@@ -1550,11 +1553,12 @@ function renderAll(): void {
   byId('trendsPane')?.classList.toggle('hidden', state.tab !== 'trends');
   byId('clientsPane')?.classList.toggle('hidden', state.tab !== 'clients');
   byId('projectsPane')?.classList.toggle('hidden', state.tab !== 'projects');
+  byId('fingerprintPane')?.classList.toggle('hidden', state.tab !== 'fingerprint');
   byId('sessionsPane')?.classList.toggle('hidden', state.tab !== 'sessions');
 
   const emptyEl = byId('dashEmpty');
   if (emptyEl) {
-    const showEmpty = !hasAnyUsageData() && state.tab !== 'sessions' && !state.refreshing && !state.snapshot.loading;
+    const showEmpty = !hasAnyUsageData() && state.tab !== 'sessions' && state.tab !== 'fingerprint' && !state.refreshing && !state.snapshot.loading;
     emptyEl.hidden = !showEmpty;
   }
 
@@ -1562,6 +1566,7 @@ function renderAll(): void {
   else if (state.tab === 'trends') renderTrends();
   else if (state.tab === 'clients') renderClients();
   else if (state.tab === 'projects') renderProjects();
+  else if (state.tab === 'fingerprint') fpCtrl.render(state.snapshot);
   else renderSessions();
 }
 
@@ -1967,10 +1972,16 @@ async function boot(): Promise<void> {
         if (document.hidden) {
           dirtyDash = true;
           if (payload.tab === 'sessions') dirtyDashSessions = true;
+          if (payload.tab === 'fingerprint' && payload.model_hint) {
+            void fpCtrl.ensureLoaded().then(() => fpCtrl.prefillModel(payload.model_hint ?? ''));
+          }
           return;
         }
         renderAll();
         if (payload.tab === 'sessions') void loadSessions();
+        if (payload.tab === 'fingerprint' && payload.model_hint) {
+          void fpCtrl.ensureLoaded().then(() => fpCtrl.prefillModel(payload.model_hint ?? ''));
+        }
       }
     }),
     listenEvent(TAURI_EVENTS.ACTIVITY_EVENT, () => {

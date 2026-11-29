@@ -696,3 +696,12 @@ test('brand icons resolve authentic vector marks for all primary AI tools and mo
   assert.match(g1, /<svg viewBox="0 0 20 20"/);
   assert.notEqual(g1, g2, 'unique gradient IDs prevent multi-instance SVG defs collision');
 });
+
+test('dashboard exposes model fingerprint tab with passive archive, verifier workbench and baselines', () => {
+  const dashHtml = readFileSync(new URL('../../dashboard.html', import.meta.url), 'utf8');
+  assert.match(dashHtml, /data-tab="fingerprint"/);
+  assert.match(dashHtml, /id="fingerprintPane"/);
+  assert.match(dashHtml, /id="fpArchiveGrid"/);
+  assert.match(dashHtml, /id="fpRunBtn"/);
+  assert.match(dashHtml, /id="fpBaselinesList"/);
+});

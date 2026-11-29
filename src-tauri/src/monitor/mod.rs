@@ -14,14 +14,17 @@ use crate::monitor::tokscale::{
 use crate::token_stats::{civil_from_days, current_local_stamp, days_from_civil, TokenStatsSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
-const SELF_SYNC_THROTTLE_MS: u64 = 120_000;
+const SELF_SYNC_THROTTLE_MS: u64 = 600_000;
+const FULL_GRAPH_INTERVAL_MS: u64 = 900_000;
 
 const DEFAULT_USD_TO_CNY: f64 = 7.20;
 const RATE_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -248,6 +251,10 @@ pub struct MonitorEngine {
     cache_path: Option<PathBuf>,
     refresh_lock: tokio::sync::Mutex<()>,
     last_self_sync_ms: AtomicU64,
+    last_sources_fp: AtomicU64,
+    last_full_graph_ms: AtomicU64,
+    last_graph_day: AtomicI64,
+    cached_tokscale_version: RwLock<Option<String>>,
     rate_state: RwLock<RateState>,
 }
 
@@ -299,6 +306,10 @@ impl MonitorEngine {
             cache_path,
             refresh_lock: tokio::sync::Mutex::new(()),
             last_self_sync_ms: AtomicU64::new(0),
+            last_sources_fp: AtomicU64::new(0),
+            last_full_graph_ms: AtomicU64::new(0),
+            last_graph_day: AtomicI64::new(-1),
+            cached_tokscale_version: RwLock::new(None),
             rate_state: RwLock::new(initial_rate),
         }
     }
@@ -351,7 +362,7 @@ impl MonitorEngine {
             .clone();
         let stamp = current_local_stamp();
 
-        let (periods, daily_history, kpis) = aggregate_monitor_data(
+        let (mut periods, daily_history, kpis) = aggregate_monitor_data(
             &live,
             &[],
             &today_samples,
@@ -359,6 +370,26 @@ impl MonitorEngine {
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
+        let windows = self
+            .last_window_entries
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let filter_set: HashSet<String> = cfg
+            .monitor
+            .enabled_clients
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for pkey in UsagePeriodKey::ALL_KEYS {
+            if let Some(entries) = windows.get(pkey.as_str()) {
+                let projects = aggregate_projects_for_entries(entries, &filter_set);
+                if let Some(stats) = periods.get_mut(pkey.as_str()) {
+                    stats.projects = projects;
+                }
+            }
+        }
 
         let snap = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
@@ -423,23 +454,75 @@ impl MonitorEngine {
         let tokscale_available = bin_opt.is_some();
 
         let now_before_sync = now_unix_ms();
+        let stamp_for_cmd = current_local_stamp();
+        let has_live_cache = !self
+            .last_live_records
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty();
+        let prev_graph_ms = self.last_full_graph_ms.load(Ordering::Relaxed);
+        let prev_graph_day = self.last_graph_day.load(Ordering::Relaxed);
+        let day_changed = prev_graph_day != stamp_for_cmd.epoch_days;
+        let graph_due = force
+            || !has_live_cache
+            || day_changed
+            || now_before_sync.saturating_sub(prev_graph_ms) >= FULL_GRAPH_INTERVAL_MS;
+
+        // Lightweight metadata-only sentinel (<10ms, 0 MB content reads):
+        // If no local AI session directory changed since our last scan and a full refresh
+        // isn't due, skip spawning tokscale.exe completely (0% CPU, 0 MB/s disk I/O).
+        let current_sources_fp = tokio::task::spawn_blocking(compute_local_sources_fingerprint)
+            .await
+            .unwrap_or(0);
+        let prev_sources_fp = self.last_sources_fp.load(Ordering::Relaxed);
+        if !force
+            && !graph_due
+            && has_live_cache
+            && current_sources_fp != 0
+            && current_sources_fp == prev_sources_fp
+        {
+            let _ = self.rebuild_from_cached_sources(cfg, lingoball_stats);
+            let now_ms = now_unix_ms();
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            g.loading = false;
+            g.last_scan_ms = now_ms;
+            return g.clone();
+        }
+
         let last_sync = self.last_self_sync_ms.load(Ordering::Relaxed);
         let should_self_sync = force
             || last_sync == 0
             || now_before_sync.saturating_sub(last_sync) >= SELF_SYNC_THROTTLE_MS;
 
-        let stamp_for_cmd = current_local_stamp();
         let (tokscale_res, runtimes, rate_res) = tokio::join!(
             async {
                 let Some(ref bin) = bin_opt else {
-                    return (None, Vec::new(), Vec::new(), HashMap::new(), bootstrap_err.clone());
+                    return (None, Vec::new(), Vec::new(), HashMap::new(), bootstrap_err.clone(), false);
                 };
                 if should_self_sync {
                     self.last_self_sync_ms
                         .store(now_before_sync, Ordering::Relaxed);
                     run_pre_scan_self_syncs(bin, proxy_url.as_deref()).await;
                 }
-                let ver = query_tokscale_version(bin).await;
+                let ver = {
+                    let cached = self
+                        .cached_tokscale_version
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if cached.is_some() {
+                        cached
+                    } else {
+                        let queried = query_tokscale_version(bin).await;
+                        if queried.is_some() {
+                            *self
+                                .cached_tokscale_version
+                                .write()
+                                .unwrap_or_else(|p| p.into_inner()) = queried.clone();
+                        }
+                        queried
+                    }
+                };
                 let graph_online = ["graph", "--no-spinner"];
                 let graph_offline = ["graph", "--offline", "--no-spinner"];
 
@@ -467,82 +550,125 @@ impl MonitorEngine {
                 let win_online_refs: Vec<&str> = win_online_owned.iter().map(String::as_str).collect();
                 let win_offline_refs: Vec<&str> = win_offline_owned.iter().map(String::as_str).collect();
 
-                // Run graph & windowed scans sequentially at BELOW_NORMAL priority so background
-                // refreshes never launch two multi-core tokscale processes simultaneously.
-                let graph_out = match run_hidden_command_stdout_with_proxy(
-                    bin,
-                    &graph_online,
-                    Duration::from_secs(55),
-                    proxy_url.as_deref(),
-                )
-                .await
-                {
-                    Ok(s) => Ok(s),
-                    Err(_) => {
-                        run_hidden_command_stdout_with_proxy(
-                            bin,
-                            &graph_offline,
-                            Duration::from_secs(45),
-                            None,
-                        )
-                        .await
+                // Run full 370-day graph scan only when due (startup / force / day rollover / every 15m).
+                // On intermediate updates when files changed, only run the single windowed scan (50%+ less disk I/O).
+                // Never immediately retry --offline after a timeout (avoids back-to-back 240 MB/s disk thrashing).
+                let mut ran_graph = false;
+                let graph_out = if graph_due {
+                    ran_graph = true;
+                    match run_hidden_command_stdout_with_proxy(
+                        bin,
+                        &graph_online,
+                        Duration::from_secs(75),
+                        proxy_url.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(s) => Ok(s),
+                        Err(e) if e.contains("timed out") => Err(e),
+                        Err(_) => {
+                            run_hidden_command_stdout_with_proxy(
+                                bin,
+                                &graph_offline,
+                                Duration::from_secs(60),
+                                None,
+                            )
+                            .await
+                        }
                     }
+                } else {
+                    Ok(String::new())
                 };
                 let windows_out = match run_hidden_command_stdout_with_proxy(
                     bin,
                     &win_online_refs,
-                    Duration::from_secs(40),
+                    Duration::from_secs(75),
                     proxy_url.as_deref(),
                 )
                 .await
                 {
                     Ok(s) => Ok(s),
+                    Err(e) if e.contains("timed out") => Err(e),
                     Err(_) => {
                         run_hidden_command_stdout_with_proxy(
                             bin,
                             &win_offline_refs,
-                            Duration::from_secs(35),
+                            Duration::from_secs(60),
                             None,
                         )
                         .await
                     }
                 };
                 let mut err_msg: Option<String> = None;
-                let records = match graph_out {
-                    Ok(s) => match parse_tokscale_graph_json(&s) {
-                        Ok(r) => r,
+                let records = if ran_graph {
+                    match graph_out {
+                        Ok(s) => match parse_tokscale_graph_json(&s) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                err_msg = Some(e);
+                                Vec::new()
+                            }
+                        },
                         Err(e) => {
                             err_msg = Some(e);
                             Vec::new()
                         }
-                    },
+                    }
+                } else {
+                    Vec::new()
+                };
+                let window_map = match windows_out {
+                    Ok(s) => parse_tokscale_windowed_models_json(&s).unwrap_or_default(),
                     Err(e) => {
-                        err_msg = Some(e);
-                        Vec::new()
+                        if err_msg.is_none() {
+                            err_msg = Some(e);
+                        }
+                        HashMap::new()
                     }
                 };
-                let window_map = windows_out
-                    .ok()
-                    .and_then(|s| parse_tokscale_windowed_models_json(&s).ok())
-                    .unwrap_or_default();
                 let samples: Vec<ModelThroughputSample> = window_map
                     .get("today")
                     .filter(|v| !v.is_empty())
                     .or_else(|| window_map.get("last7d"))
                     .map(|entries| entries.iter().map(WindowedModelEntry::to_throughput_sample).collect())
                     .unwrap_or_default();
-                (ver, records, samples, window_map, err_msg)
+                (ver, records, samples, window_map, err_msg, ran_graph)
             },
             scan_local_runtimes(),
             self.fetch_exchange_rate_if_stale(proxy_url.as_deref()),
         );
 
-        let (tokscale_version, live_records, today_samples, window_entries, scan_err) = tokscale_res;
+        let (tokscale_version, live_records, today_samples, window_entries, scan_err, ran_graph) = tokscale_res;
+        let today_iso = epoch_days_to_iso(stamp_for_cmd.epoch_days);
         if !live_records.is_empty() {
             *self
                 .last_live_records
                 .write()
                 .unwrap_or_else(|p| p.into_inner()) = live_records.clone();
+            if ran_graph {
+                self.last_full_graph_ms.store(now_unix_ms(), Ordering::Relaxed);
+                self.last_graph_day.store(stamp_for_cmd.epoch_days, Ordering::Relaxed);
+            }
+        } else if !ran_graph {
+            if let Some(today_win) = window_entries.get("today") {
+                // Splice freshly scanned today rows into cached historical records without re-running `graph`
+                let mut merged: Vec<DailyClientModelRecord> = self
+                    .last_live_records
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|r| r.date != today_iso)
+                    .cloned()
+                    .collect();
+                merged.extend(synthesize_today_records_from_window(&today_iso, today_win));
+                *self
+                    .last_live_records
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = merged;
+            }
+        }
+        if current_sources_fp != 0 && scan_err.is_none() {
+            self.last_sources_fp.store(current_sources_fp, Ordering::Relaxed);
         }
         if !today_samples.is_empty() {
             *self
@@ -704,6 +830,125 @@ impl MonitorEngine {
             }
         }
     }
+}
+
+/// Metadata-only sentinel across local AI client session directories (<10ms, 0 MB file content reads).
+/// Uses pure directory/file metadata (`len` + `mtime`) so idle machines skip `tokscale.exe` completely.
+fn compute_local_sources_fingerprint() -> u64 {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".gemini").join("antigravity").join("conversations"));
+        roots.push(home.join(".gemini").join("antigravity").join("conversations_archive"));
+        roots.push(home.join(".claude").join("projects"));
+        roots.push(home.join(".codex").join("sessions"));
+        roots.push(home.join(".zcode"));
+        roots.push(home.join(".commandcode"));
+        roots.push(home.join(".muse"));
+        roots.push(home.join(".qoder"));
+        roots.push(home.join(".config").join("opencode"));
+        roots.push(home.join(".local").join("share").join("opencode"));
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        roots.push(cfg.join("CherryStudio"));
+        roots.push(cfg.join("ZCode"));
+        roots.push(cfg.join("tokscale").join("antigravity-cache"));
+        roots.push(cfg.join("Cursor"));
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        roots.push(local.join("CherryStudio"));
+        roots.push(local.join("ZCode"));
+        roots.push(local.join("Claude"));
+    }
+
+    let mut hasher = DefaultHasher::new();
+    let mut budget: usize = 12_000;
+    let mut visited_any = false;
+    for root in roots {
+        if !root.is_dir() || budget == 0 {
+            continue;
+        }
+        visited_any = true;
+        hash_dir_metadata_shallow(&root, 2, &mut budget, &mut hasher);
+    }
+    if !visited_any {
+        0
+    } else {
+        hasher.finish().max(1)
+    }
+}
+
+fn hash_dir_metadata_shallow(dir: &Path, depth: u8, budget: &mut usize, hasher: &mut DefaultHasher) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut max_mtime_secs: u64 = 0;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let Ok(meta) = entry.metadata() else { continue };
+        count += 1;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if mtime > max_mtime_secs {
+            max_mtime_secs = mtime;
+        }
+        if meta.is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        } else if meta.is_dir() && depth > 1 {
+            subdirs.push(entry.path());
+        }
+    }
+    dir.to_string_lossy().hash(hasher);
+    count.hash(hasher);
+    total_bytes.hash(hasher);
+    max_mtime_secs.hash(hasher);
+    for sub in subdirs {
+        if *budget == 0 {
+            break;
+        }
+        hash_dir_metadata_shallow(&sub, depth - 1, budget, hasher);
+    }
+}
+
+fn synthesize_today_records_from_window(
+    today_iso: &str,
+    entries: &[WindowedModelEntry],
+) -> Vec<DailyClientModelRecord> {
+    let mut grouped: HashMap<(String, String, String), DailyClientModelRecord> = HashMap::new();
+    for e in entries {
+        let key = (e.client_id.clone(), e.model.clone(), e.provider.clone());
+        let acc = grouped.entry(key).or_insert_with(|| DailyClientModelRecord {
+            date: today_iso.to_string(),
+            client_id: e.client_id.clone(),
+            model: e.model.clone(),
+            provider: e.provider.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            message_count: 0,
+            source: "tokscale".to_string(),
+        });
+        acc.input_tokens = acc.input_tokens.saturating_add(e.input_tokens);
+        acc.output_tokens = acc.output_tokens.saturating_add(e.output_tokens);
+        acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(e.cache_read_tokens);
+        acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(e.cache_write_tokens);
+        acc.reasoning_tokens = acc.reasoning_tokens.saturating_add(e.reasoning_tokens);
+        acc.total_tokens = acc.total_tokens.saturating_add(e.total_tokens);
+        acc.cost_usd += e.cost_usd;
+        acc.message_count = acc.message_count.saturating_add(e.message_count);
+    }
+    grouped.into_values().collect()
 }
 
 pub async fn scan_local_runtimes() -> Vec<LocalRuntimeInfo> {

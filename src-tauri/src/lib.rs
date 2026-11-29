@@ -1,4 +1,5 @@
 pub mod config;
+pub mod fingerprint;
 pub mod fs_ops;
 pub mod log_vault;
 pub mod mcp;
@@ -237,6 +238,8 @@ pub struct AppearanceUpdatedPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardTabPayload {
     pub tab: String,
+    #[serde(default)]
+    pub model_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1138,7 +1141,13 @@ fn monitor_snapshot_fingerprint(snap: &crate::monitor::MonitorSnapshot) -> u64 {
 fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventPayload {
     let risk = match req.kind {
         ApprovalKind::Command(lvl) => lvl,
-        ApprovalKind::ScriptWrite => RiskLevel::Red,
+        ApprovalKind::ScriptWrite => {
+            if req.allow_session_grant {
+                RiskLevel::Yellow
+            } else {
+                RiskLevel::Red
+            }
+        }
         _ => RiskLevel::Yellow,
     };
     ApprovalRequestEventPayload {
@@ -2710,13 +2719,25 @@ mod commands {
     pub fn open_dashboard_window(
         app: AppHandle,
         initial_tab: Option<String>,
+        model_hint: Option<String>,
     ) -> Result<(), AppError> {
         let tab = initial_tab
             .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| matches!(t.as_str(), "overview" | "trends" | "clients" | "projects" | "sessions"));
+            .filter(|t| {
+                matches!(
+                    t.as_str(),
+                    "overview" | "trends" | "clients" | "projects" | "fingerprint" | "sessions"
+                )
+            });
+        let clean_model = model_hint
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
         let after_ready: Option<Box<dyn FnOnce(&AppHandle) + Send>> = tab.map(|t| {
             let b: Box<dyn FnOnce(&AppHandle) + Send> = Box::new(move |app_ready| {
-                let payload = DashboardTabPayload { tab: t.clone() };
+                let payload = DashboardTabPayload {
+                    tab: t.clone(),
+                    model_hint: clean_model.clone(),
+                };
                 let _ = app_ready.emit(EVENT_DASHBOARD_TAB, payload.clone());
                 let app_d = app_ready.clone();
                 tauri::async_runtime::spawn(async move {
@@ -2730,6 +2751,61 @@ mod commands {
         });
         show_or_create_window_bg(app, "dashboard", false, after_ready);
         Ok(())
+    }
+
+    #[tauri::command]
+    pub fn discover_fingerprint_endpoints() -> Vec<crate::fingerprint::DiscoveredEndpoint> {
+        crate::fingerprint::discover_local_endpoints()
+    }
+
+    #[tauri::command]
+    pub fn list_fingerprint_baselines(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Vec<crate::fingerprint::FingerprintBaseline> {
+        match state.paths.as_ref() {
+            Some(paths) => crate::fingerprint::load_baselines(&paths.root),
+            None => Vec::new(),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn run_model_fingerprint(
+        state: State<'_, Arc<AppRuntimeState>>,
+        request: crate::fingerprint::FingerprintProbeRequest,
+    ) -> Result<crate::fingerprint::FingerprintReport, AppError> {
+        let data_dir = state
+            .paths
+            .as_ref()
+            .map(|p| p.root.clone())
+            .unwrap_or_else(std::env::temp_dir);
+        crate::fingerprint::run_fingerprint_probe(&data_dir, request).await
+    }
+
+    #[tauri::command]
+    pub fn save_fingerprint_baseline(
+        state: State<'_, Arc<AppRuntimeState>>,
+        name: String,
+        report: crate::fingerprint::FingerprintReport,
+    ) -> Result<crate::fingerprint::FingerprintBaseline, AppError> {
+        let data_dir = state
+            .paths
+            .as_ref()
+            .map(|p| p.root.clone())
+            .ok_or_else(|| AppError::Config("便携数据目录未就绪".into()))?;
+        crate::fingerprint::save_baseline(&data_dir, name, &report)
+    }
+
+    #[tauri::command]
+    pub fn delete_fingerprint_baseline(
+        state: State<'_, Arc<AppRuntimeState>>,
+        baseline_id: String,
+    ) -> Result<Vec<crate::fingerprint::FingerprintBaseline>, AppError> {
+        let data_dir = state
+            .paths
+            .as_ref()
+            .map(|p| p.root.clone())
+            .ok_or_else(|| AppError::Config("便携数据目录未就绪".into()))?;
+        crate::fingerprint::delete_baseline(&data_dir, &baseline_id)
     }
 
     #[tauri::command]
@@ -2969,6 +3045,11 @@ pub fn run() {
             commands::set_auto_reconnect_tunnel,
             commands::open_dashboard_window,
             commands::close_dashboard_window,
+            commands::discover_fingerprint_endpoints,
+            commands::list_fingerprint_baselines,
+            commands::run_model_fingerprint,
+            commands::save_fingerprint_baseline,
+            commands::delete_fingerprint_baseline,
             commands::get_activity_sessions,
             commands::rollback_session,
             commands::export_usage_report,
@@ -3385,13 +3466,13 @@ pub fn run() {
                         });
                         let base_interval = cfg_snap.monitor.refresh_interval_sec.clamp(30, 3600) as u64;
                         let target_secs = if ui_foreground {
-                            base_interval.max(60)
-                        } else if ui_visible {
                             base_interval.max(180)
-                        } else {
-                            // Hidden / ball-only: stretch background disk scan to 10 min;
-                            // reopening main/dashboard renders cache in 0ms and refreshes delta lazily.
+                        } else if ui_visible {
                             base_interval.max(600)
+                        } else {
+                            // Hidden / ball-only: stretch background check to 30 min (metadata sentinel skips
+                            // tokscale completely when nothing changed; manual Refresh always works instantly).
+                            base_interval.max(1800)
                         };
 
                         let mut waited = 0u64;
@@ -3402,8 +3483,8 @@ pub fn run() {
                             if crate::token_stats::current_local_stamp().epoch_days != last_seen_day {
                                 break;
                             }
-                            // If user just focused main/dashboard after being idle for >= 60s, wake promptly
-                            if waited >= 60
+                            // If user focuses main/dashboard after >= 3 min since last scan, wake promptly
+                            if waited >= 180
                                 && ["main", "dashboard"].iter().any(|lbl| {
                                     app_mon
                                         .get_webview_window(lbl)

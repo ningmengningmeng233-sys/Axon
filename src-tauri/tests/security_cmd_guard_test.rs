@@ -42,7 +42,6 @@ fn cmd_guard_prevents_green_bypass_and_disables_whitelist_on_red() {
     // Safe development commands must NOT false-positive as Red
     for safe_format_cmd in [
         r#"for ($i=1; $i -le 10; $i++) { $t = Get-Date -Format "HH:mm:ss.fff"; Write-Output "burst $i $t" }"#,
-        "Get-Date -Format yyyy-MM-dd",
         "npm run format",
         "Get-Process | Format-Table",
         r#"powershell -c "Get-ChildItem LingoBall\src""#,
@@ -51,6 +50,12 @@ fn cmd_guard_prevents_green_bypass_and_disables_whitelist_on_red() {
         "powershell -EncodedCommand ZQBjAGgAbwAgAG8AawA=",
         "rm -rf dist/tmp",
         "Remove-Item -Recurse -Force .tmp/cache",
+        "rm -rf dist/tmp && npm run build",
+        "Remove-Item -Recurse -Force .tmp/cache; echo ok",
+        "cargo test secrets.rs",
+        "rg foo src/security/secrets.rs",
+        r#"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -c "echo hi""#,
+        r"%APPDATA%\npm\npm.cmd -v",
     ] {
         let res = CmdGuard::classify(safe_format_cmd, &guard);
         assert_eq!(res.level, RiskLevel::Yellow, "expected Yellow for {}", safe_format_cmd);
@@ -67,6 +72,7 @@ fn cmd_guard_prevents_green_bypass_and_disables_whitelist_on_red() {
         "dir *.rs",
         "git diff HEAD~1..HEAD",
         "git show HEAD:src/main.rs",
+        "Get-Date -Format yyyy-MM-dd",
     ] {
         assert_eq!(
             CmdGuard::classify(green_cmd, &guard).level,

@@ -836,6 +836,7 @@ impl LingoMcpService {
         let rel = target.rel_to(ws.path_guard.canonical_root());
         let is_script = PathGuard::is_executable_script_or_hook(&rel);
         let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
+        let is_hard_script = is_lingo_cfg || PathGuard::is_git_hook(&rel);
         let auto_write = self
             .inner
             .policy
@@ -855,7 +856,7 @@ impl LingoMcpService {
                 title,
                 target.as_path().display().to_string(),
                 None,
-                false,
+                !is_hard_script,
                 Some(target.as_path().to_path_buf()),
             )
             .await?;
@@ -1528,6 +1529,7 @@ impl LingoMcpService {
         let rel = target.rel_to(ws.path_guard.canonical_root());
         let is_script = PathGuard::is_executable_script_or_hook(&rel);
         let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
+        let is_hard_script = is_lingo_cfg || PathGuard::is_git_hook(&rel);
         let auto_write = self
             .inner
             .policy
@@ -1548,7 +1550,7 @@ impl LingoMcpService {
                     title,
                     target.as_path().display().to_string(),
                     Some(preview.diff.clone()),
-                    false,
+                    !is_hard_script,
                     Some(target.as_path().to_path_buf()),
                 )
                 .await
@@ -1704,6 +1706,8 @@ impl LingoMcpService {
         let del_rel = target.rel_to(ws.path_guard.canonical_root());
         let is_protected = PathGuard::is_lingo_config(&del_rel)
             || PathGuard::is_executable_script_or_hook(&del_rel);
+        let is_hard_protected =
+            PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_hook(&del_rel);
         if let Err(e) = self
             .request_approval(
                 &ws,
@@ -1715,7 +1719,7 @@ impl LingoMcpService {
                 format!("删除路径（移入回收站）: {}", args.path),
                 target.as_path().display().to_string(),
                 None,
-                !is_protected,
+                !is_hard_protected,
                 Some(target.as_path().to_path_buf()),
             )
             .await
@@ -1817,6 +1821,9 @@ impl LingoMcpService {
         let is_script_or_lingo = PathGuard::is_executable_script_or_hook(&dst_rel)
             || PathGuard::is_lingo_config(&src_rel)
             || PathGuard::is_lingo_config(&dst_rel);
+        let is_hard_move = PathGuard::is_git_hook(&dst_rel)
+            || PathGuard::is_lingo_config(&src_rel)
+            || PathGuard::is_lingo_config(&dst_rel);
         if let Err(e) = self
             .request_approval(
                 &ws,
@@ -1832,7 +1839,7 @@ impl LingoMcpService {
                     dst.as_path().display()
                 ),
                 None,
-                !is_script_or_lingo,
+                !is_hard_move,
                 Some(dst.as_path().to_path_buf()),
             )
             .await

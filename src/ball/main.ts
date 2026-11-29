@@ -134,10 +134,10 @@ function initBallUi(): void {
     const now = Date.now();
     if (lastMonToday >= 0 && todayTok > lastMonToday && lastMonAt > 0) {
       const delta = todayTok - lastMonToday;
-      const elapsedMin = Math.max(0.2, (now - lastMonAt) / 60_000);
+      const elapsedMin = Math.max(0.5, (now - lastMonAt) / 60_000);
       monitorRate = Math.round(delta / elapsedMin);
       lastTrafficAt = now;
-      const pulse = Math.min(0.85, 0.25 + Math.log10(1 + delta / 5000) * 0.28);
+      const pulse = Math.min(0.5, 0.12 + Math.log10(1 + delta / 10000) * 0.16);
       pushLiveRate(pulse);
     }
     lastMonToday = todayTok;
@@ -272,11 +272,11 @@ function initBallUi(): void {
   addEventListener('beforeunload', () => { clrDecay(); cap.dispose(); orb?.dispose(); });
   void listenEvent<BallProgressEvent>(TAURI_EVENTS.BALL_PROGRESS, (ev) => {
     cap.handleProgress(ev);
-    if (ev.kind === 'read' || ev.kind === 'write' || ev.kind === 'done') orb?.setTelemetry(undefined, undefined, ev.kind === 'write' ? 0.9 : 0.65);
+    if (ev.kind === 'read' || ev.kind === 'write' || ev.kind === 'done') orb?.setTelemetry(undefined, undefined, ev.kind === 'write' ? 0.45 : 0.3);
   });
   void listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (st) => {
     const t = st.session?.total_tokens ?? 0;
-    const pulse = t > lastTok ? Math.min(0.85, 0.3 + Math.log10(1 + (t - lastTok) / 400) * 0.28) : 0;
+    const pulse = t > lastTok ? Math.min(0.6, 0.15 + Math.log10(1 + (t - lastTok) / 800) * 0.2) : 0;
     lastTok = t;
     mcpRate = Math.max(0, Math.round(st.rate_tok_per_min || 0));
     if (mcpRate > 0) lastTrafficAt = Date.now();

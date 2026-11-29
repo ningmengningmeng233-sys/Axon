@@ -310,7 +310,7 @@ impl PathGuard {
         matches!(segments.next(), Some(".lingo"))
     }
 
-    pub fn is_executable_script_or_hook(rel: &Path) -> bool {
+    pub fn is_git_hook(rel: &Path) -> bool {
         let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         let segments: Vec<&str> = norm_raw
             .split('/')
@@ -321,13 +321,26 @@ impl PathGuard {
             return false;
         }
         let clean_norm = segments.join("/");
-        if clean_norm == ".git/hooks"
+        clean_norm == ".git/hooks"
             || clean_norm.ends_with("/.git/hooks")
             || clean_norm.starts_with(".git/hooks/")
             || clean_norm.contains("/.git/hooks/")
-        {
+    }
+
+    pub fn is_executable_script_or_hook(rel: &Path) -> bool {
+        if Self::is_git_hook(rel) {
             return true;
         }
+        let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let segments: Vec<&str> = norm_raw
+            .split('/')
+            .map(normalize_win_segment)
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segments.is_empty() {
+            return false;
+        }
+        let clean_norm = segments.join("/");
         matches!(
             Path::new(&clean_norm).extension().and_then(|e| e.to_str()),
             Some("ps1" | "psm1" | "psd1" | "bat" | "cmd" | "sh" | "bash" | "zsh" | "vbs")

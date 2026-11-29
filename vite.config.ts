@@ -7,7 +7,13 @@ export default defineConfig({
   plugins: [
     {
       name: 'trim-html',
-      transformIndexHtml: (html) => html.replace(/>\s+</g, '><').replace(/ (?:crossorigin|type="(?:text|button)")/g, '').trim(),
+      transformIndexHtml: (html) =>
+        html
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(/>\s+</g, '><')
+          .replace(/\s{2,}/g, ' ')
+          .replace(/ (?:crossorigin|type="(?:text|button)")/g, '')
+          .trim(),
     },
   ],
   server: {

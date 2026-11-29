@@ -112,7 +112,7 @@ impl ApprovalGate {
         // Normal workspace scripts (.ps1/.sh/.bat) still prompt in untrusted workspaces, but respect
         // explicit workspace trust once the user has approved the workspace!
         let hard_redline = Self::is_hard_redline(&req.kind, target_path.as_deref());
-        let never_session_grant = Self::is_never_auto_trusted(&req.kind);
+        let never_session_grant = hard_redline;
         if never_session_grant {
             req.allow_session_grant = false;
         }
@@ -220,7 +220,7 @@ impl ApprovalGate {
                 edited_command: cmd,
             }
         } else {
-            let never_auto = Self::is_never_auto_trusted(&entry.kind);
+            let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref());
             let can_remember = remember_session && entry.allow_session_grant && !never_auto;
             // True approve-once: clicking Allow with the default-checked remember box OR clicking
             // Trust Workspace grants full workspace trust for all routine ops so user never gets nagged again.

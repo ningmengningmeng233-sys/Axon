@@ -30,7 +30,7 @@ fn hard_red_patterns() -> &'static Vec<(Regex, &'static str)> {
             (Regex::new(r"(?i)\badd-mppreference\b|\bset-mppreference\b").unwrap(), "Defender exclusion/policy tampering"),
             (Regex::new(r"(?i)\b(shutdown|reboot|restart-computer|stop-computer)\b").unwrap(), "system power control"),
             (Regex::new(r"(?i)\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b").unwrap(), "remote script pipe execution"),
-            (Regex::new(r"(?i)(~/\.ssh|%appdata%|%localappdata%|\\\.ssh\\|c:\\windows\\|c:/windows/|/etc/passwd|/etc/shadow|appdata[\\/](?:roaming|local)[\\/]lingoball[\\/])").unwrap(), "access to sensitive external system/credential path"),
+            (Regex::new(r"(?i)(~/\.ssh|\\\.ssh\\|/etc/passwd|/etc/shadow|appdata[\\/](?:roaming|local)[\\/]lingoball[\\/]|(?:c:[\\/]windows[\\/]system32[\\/](?:drivers[\\/]etc|config|sam))|(?:%(?:appdata|localappdata)%[\\/](?:lingoball|microsoft[\\/]credentials|gnupg|ssh)))").unwrap(), "access to sensitive external system/credential path"),
         ]
     })
 }
@@ -81,10 +81,12 @@ fn decode_ps_encoded_command(b64: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn is_workspace_scoped_subpath_delete(trimmed: &str, path_guard: &PathGuard) -> bool {
-    if ["|", ">", "<", ";", "&&", "||", "`", "$(", "\n", "\r"]
-        .iter()
-        .any(|op| trimmed.contains(op))
+fn is_single_workspace_subpath_delete(seg: &str, path_guard: &PathGuard) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty()
+        || ["|", ">", "<", "`", "$(", "\n", "\r"]
+            .iter()
+            .any(|op| trimmed.contains(op))
     {
         return false;
     }
@@ -128,13 +130,92 @@ fn is_workspace_scoped_subpath_delete(trimmed: &str, path_guard: &PathGuard) -> 
     !targets.is_empty()
 }
 
-fn is_generic_keyword_only_token(candidate: &str, path_guard: &PathGuard) -> bool {
-    if candidate.contains('/') || candidate.contains('\\') || candidate.contains('.') {
+fn is_workspace_scoped_subpath_delete(trimmed: &str, path_guard: &PathGuard) -> bool {
+    if ["|", ">", "<", "`", "$(", "\n", "\r"]
+        .iter()
+        .any(|op| trimmed.contains(op))
+    {
         return false;
     }
+    // Support simple chained commands like `rm -rf dist && npm run build` or `Remove-Item -Recurse -Force tmp; echo ok`
+    // by checking every delete sub-segment independently while rejecting piped/subshell/unsafe chains.
+    let mut saw_delete = false;
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                current.push(ch);
+                i += 1;
+            }
+            Some(_) => {
+                current.push(ch);
+                i += 1;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+                i += 1;
+            }
+            None if ch == ';' => {
+                segments.push(std::mem::take(&mut current));
+                i += 1;
+            }
+            None if (ch == '&' && chars.get(i + 1) == Some(&'&'))
+                || (ch == '|' && chars.get(i + 1) == Some(&'|')) =>
+            {
+                segments.push(std::mem::take(&mut current));
+                i += 2;
+            }
+            None => {
+                current.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+    for seg in segments {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if delete_red_patterns().iter().any(|(re, _)| re.is_match(s)) {
+            saw_delete = true;
+            if !is_single_workspace_subpath_delete(s, path_guard) {
+                return false;
+            }
+        }
+    }
+    saw_delete
+}
+
+fn is_generic_keyword_only_token(candidate: &str, path_guard: &PathGuard) -> bool {
     let low = candidate.to_ascii_lowercase();
     let matches_generic = low.contains("secret") || low.contains("credential") || low.contains("password");
     if !matches_generic {
+        return false;
+    }
+    // Normal source code files containing "secret/credential/password" in their filename
+    // (e.g. `src/security/secrets.rs`, `auth_password.ts`, `credentials.test.py`) are dev code,
+    // NOT credential vaults (`.env`, `secrets.json`, `secrets.enc`, `*.pem`, `*.key`, `id_rsa`).
+    if let Some(ext) = Path::new(&low).extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext,
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java"
+                | "cs" | "cpp" | "cc" | "c" | "h" | "hpp" | "vue" | "svelte" | "md"
+                | "css" | "scss" | "html" | "txt"
+        ) {
+            return true;
+        }
+    }
+    if candidate.contains('/') || candidate.contains('\\') || candidate.contains('.') {
         return false;
     }
     !path_guard.canonical_root().join(candidate).exists()
@@ -148,9 +229,17 @@ fn green_whitelist_prefixes() -> &'static [&'static str] {
         "git branch",
         "git show",
         "git rev-parse",
+        "git remote",
+        "git tag",
+        "git stash list",
+        "git --version",
+        "gh --version",
         "ls",
         "dir",
         "pwd",
+        "get-location",
+        "get-date",
+        "test-path",
         "echo",
         "where",
         "which",
@@ -164,6 +253,8 @@ fn green_whitelist_prefixes() -> &'static [&'static str] {
         "npm --version",
         "pnpm -v",
         "pnpm --version",
+        "uv --version",
+        "bun --version",
         "tsc --version",
         "go version",
         "java -version",

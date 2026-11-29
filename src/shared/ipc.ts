@@ -11,7 +11,7 @@ export type WindowsBackdrop = 'acrylic' | 'blur';
 export type CurrencyCode = 'CNY' | 'USD';
 export type UsagePeriodKey = 'today' | 'week' | 'last7d' | 'month' | 'last30d' | 'all';
 export type HomeModuleId = 'overview' | 'limits' | 'clients' | 'heatmap' | 'sessions';
-export type DashboardTab = 'overview' | 'trends' | 'clients' | 'projects' | 'sessions';
+export type DashboardTab = 'overview' | 'trends' | 'clients' | 'projects' | 'fingerprint' | 'sessions';
 export type ExportFormat = 'csv' | 'json' | 'html';
 
 export interface StealthConfig {
@@ -480,6 +480,106 @@ export interface AppearanceUpdatedPayload {
 
 export interface DashboardTabPayload {
   tab: DashboardTab;
+  model_hint?: string | null;
+}
+
+export interface DiscoveredEndpoint {
+  id: string;
+  label: string;
+  protocol: 'openai' | 'anthropic' | 'gemini';
+  base_url: string;
+  model_hint: string;
+  has_key: boolean;
+  key_masked: string;
+  source_label: string;
+}
+
+export interface FingerprintProbeRequest {
+  protocol: 'openai' | 'anthropic' | 'gemini';
+  base_url: string;
+  api_key?: string | null;
+  endpoint_id?: string | null;
+  model: string;
+  mode: 'quick' | 'deep';
+  baseline_id?: string | null;
+}
+
+export interface FingerprintBehavioralCell {
+  cell_id: string;
+  title: string;
+  samples: number;
+  counts: Record<string, number>;
+  top_token: string;
+  top_ratio: number;
+  entropy_bits: number;
+  jsd_vs_baseline: number | null;
+}
+
+export interface FingerprintReport {
+  digest: string;
+  probed_at_ms: number;
+  protocol: string;
+  host_hint: string;
+  mode: string;
+  total_requests: number;
+  failed_requests: number;
+  verdict: 'verified' | 'drift' | 'mismatch' | 'collected' | 'warning';
+  confidence_score: number;
+  headline: string;
+  findings: string[];
+  metadata: {
+    requested_model: string;
+    returned_model: string | null;
+    model_echo_match: boolean;
+    system_fingerprint: string | null;
+    response_id: string | null;
+    channel_hint: string;
+    is_relay_suspected: boolean;
+    ttft_ms: number;
+    avg_latency_ms: number;
+    tok_per_sec: number | null;
+    has_cache_usage: boolean;
+    has_reasoning_usage: boolean;
+    headers_observed: Array<{ name: string; value: string }>;
+  };
+  tokenizer: {
+    hi_prompt_tokens: number | null;
+    calibration_prompt_tokens: number | null;
+    pure_delta_tokens: number | null;
+    family_hint: string;
+  };
+  capabilities: {
+    tool_use: { status: string; detail: string };
+    thinking: { status: string; detail: string };
+  };
+  behavioral: FingerprintBehavioralCell[];
+  comparison: {
+    baseline_id: string;
+    baseline_name: string;
+    mean_jsd: number;
+    similarity_pct: number;
+    tokenizer_delta_diff: number | null;
+    model_echo_changed: boolean;
+    verdict: string;
+    summary: string;
+  } | null;
+}
+
+export interface FingerprintBaseline {
+  id: string;
+  name: string;
+  created_at_ms: number;
+  protocol: string;
+  host_hint: string;
+  claimed_model: string;
+  returned_model: string | null;
+  system_fingerprint: string | null;
+  tokenizer_delta: number | null;
+  tool_use_status: string;
+  thinking_status: string;
+  ttft_ms: number;
+  digest: string;
+  behavioral: FingerprintBehavioralCell[];
 }
 
 export const TAURI_EVENTS = {
@@ -643,8 +743,16 @@ export const ipc = {
   setToggleShortcut: (shortcut: string) => c<AppStateSnapshot>('set_toggle_shortcut', { shortcut }),
   setEdgeDock: (enabled: boolean, side?: 'left' | 'right') => c<AppStateSnapshot>('set_edge_dock', { enabled, side: side ?? null }),
   setAutoReconnectTunnel: (enabled: boolean) => c<AppStateSnapshot>('set_auto_reconnect_tunnel', { enabled }),
-  openDashboardWindow: (initialTab?: DashboardTab) => c<void>('open_dashboard_window', { initialTab: initialTab ?? null }),
+  openDashboardWindow: (initialTab?: DashboardTab, modelHint?: string | null) =>
+    c<void>('open_dashboard_window', { initialTab: initialTab ?? null, modelHint: modelHint ?? null }),
   closeDashboardWindow: z<void>('close_dashboard_window'),
+  discoverFingerprintEndpoints: z<DiscoveredEndpoint[]>('discover_fingerprint_endpoints'),
+  listFingerprintBaselines: z<FingerprintBaseline[]>('list_fingerprint_baselines'),
+  runModelFingerprint: (request: FingerprintProbeRequest) => c<FingerprintReport>('run_model_fingerprint', { request }),
+  saveFingerprintBaseline: (name: string, report: FingerprintReport) =>
+    c<FingerprintBaseline>('save_fingerprint_baseline', { name, report }),
+  deleteFingerprintBaseline: (baselineId: string) =>
+    c<FingerprintBaseline[]>('delete_fingerprint_baseline', { baselineId }),
   getActivitySessions: (limit = 50) => c<ActivitySessionGroup[]>('get_activity_sessions', { limit }),
   rollbackSession: (checkpointIds: string[]) => c<{ restored: number; errors: string[] }>('rollback_session', { checkpointIds }),
   exportUsageReport: (format: ExportFormat, period: UsagePeriodKey) =>

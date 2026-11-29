@@ -1315,6 +1315,7 @@ function initPanelUi(): void {
           renderActiveSubview();
         },
         onOpenWideDashboard: () => openDashboard('clients'),
+        onOpenFingerprint: (model) => openDashboard('fingerprint', model),
       });
     } else if (activePanelView === 'sessions') {
       renderSessionsCard();
@@ -1971,13 +1972,14 @@ function initPanelUi(): void {
   });
 
   const openDashboard = (
-    tab: 'overview' | 'trends' | 'clients' | 'projects' | 'sessions' = 'overview',
+    tab: 'overview' | 'trends' | 'clients' | 'projects' | 'fingerprint' | 'sessions' = 'overview',
+    modelHint?: string,
   ) => {
     if (!isTauriRuntime()) {
       showToast('使用仪表板需在桌面端运行');
       return;
     }
-    void ipc.openDashboardWindow(tab).catch(failMsg('打开仪表板失败'));
+    void ipc.openDashboardWindow(tab, modelHint ?? null).catch(failMsg('打开仪表板失败'));
   };
 
   byId('btn-open-dashboard')?.addEventListener('click', () => openDashboard('overview'));

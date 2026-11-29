@@ -1106,6 +1106,7 @@ export function renderModelsDeepView(
     onChangePeriod: (period: UsagePeriodKey) => void;
     onChangeSort: (sortBy: 'tokens' | 'cost') => void;
     onOpenWideDashboard: () => void;
+    onOpenFingerprint?: (model: string, provider: string) => void;
   },
 ): void {
   if (!host) return;
@@ -1176,11 +1177,18 @@ export function renderModelsDeepView(
     const cacheDenom = m.input_tokens + m.cache_read_tokens;
     const hitPct = cacheDenom > 0 ? Math.round((m.cache_read_tokens / cacheDenom) * 100) : 0;
     const speedPart = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
-    const subMeta = mk(
-      'div',
-      'model-rank-sub',
-      `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`,
-    );
+    const subMeta = mk('div', 'model-rank-sub');
+    subMeta.appendChild(mk('span', undefined, `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`));
+    if (callbacks.onOpenFingerprint) {
+      const fpBtn = mk('button', 'model-fp-btn', '验指纹 ↗');
+      fpBtn.type = 'button';
+      fpBtn.title = `前往仪表板校验「${m.model}」真实模型指纹`;
+      fpBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        callbacks.onOpenFingerprint?.(m.model, m.provider);
+      });
+      subMeta.appendChild(fpBtn);
+    }
 
     row.append(head, bar, subMeta);
     list.appendChild(row);

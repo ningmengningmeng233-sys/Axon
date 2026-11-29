@@ -276,30 +276,35 @@ test('warn progress pill is non-persistent and auto-collapses after ttl_ms', () 
   assert.equal(ctrl.isVisible(), false);
 });
 
-test('orb telemetry adapts color & energy smoothly to network latency tiers and live traffic', () => {
+test('orb telemetry adapts color & energy smoothly across 5 real traffic speed tiers without false red', () => {
   assert.equal(classifyLatencyTier(null), 'fast');
   assert.equal(classifyLatencyTier(180), 'fast');
   assert.equal(classifyLatencyTier(680), 'moderate');
   assert.equal(classifyLatencyTier(2014), 'slow');
 
-  const fastIdle = computeOrbTelemetry('ready', 40, 0, 0);
-  const midIdle = computeOrbTelemetry('ready', 680, 0, 0);
-  const slowIdle = computeOrbTelemetry('ready', 2014, 0, 0);
-  // Fast online: emerald-cyan (green >> red); slow online: amber-coral (red >> green)
-  assert.ok(fastIdle.c1[1] > fastIdle.c1[0] + 100);
-  assert.ok(slowIdle.c1[0] > slowIdle.c1[1] + 50);
-  assert.notDeepEqual(fastIdle.c2, midIdle.c2);
-  assert.notDeepEqual(midIdle.c1, slowIdle.c1);
+  const idle = computeOrbTelemetry('ready', 40, 0, 0);
+  const slowNetIdle = computeOrbTelemetry('ready', 2014, 0, 0);
+  const lightWorking = computeOrbTelemetry('working', 680, 1200, 0.45);
+  const midFlow = computeOrbTelemetry('working', 40, 80_000, 0.2);
+  const heavyFlow = computeOrbTelemetry('working', 40, 500_000, 0.3);
+  const extremeFlow = computeOrbTelemetry('working', 40, 2_800_000, 0.5);
 
-  // Heavy traffic burst shifts hues toward violet/magenta-gold and raises speed, wave amp, aura
-  const heavyFlow = computeOrbTelemetry('ready', 40, 9000, 1);
-  assert.ok(heavyFlow.traffic > 0.85);
-  assert.ok(heavyFlow.speed > fastIdle.speed + 1.2);
-  assert.ok(heavyFlow.amp > fastIdle.amp + 0.5);
-  assert.ok(heavyFlow.spinSec < fastIdle.spinSec - 3);
-  assert.ok(heavyFlow.c1[0] > fastIdle.c1[0] + 100);
+  // Idle and light working stay cool emerald-cyan / lake-blue (NEVER false red even on high latency!)
+  assert.ok(idle.c1[1] > idle.c1[0] + 100);
+  assert.ok(slowNetIdle.c1[1] > slowNetIdle.c1[0] + 100);
+  assert.ok(lightWorking.c1[1] > lightWorking.c1[0] + 80);
+  assert.ok(lightWorking.speed > idle.speed + 0.5);
+  // Medium shifts indigo-violet, heavy shifts amber-gold, extreme shifts coral-red
+  assert.ok(midFlow.traffic > 0.45 && midFlow.traffic < 0.65);
+  assert.ok(midFlow.c1[2] > midFlow.c1[0] + 80);
+  assert.ok(heavyFlow.traffic > 0.70 && heavyFlow.traffic < 0.88);
+  assert.ok(heavyFlow.c1[0] > 210 && heavyFlow.c1[1] > 130);
+  assert.ok(extremeFlow.traffic > 0.95);
+  assert.ok(extremeFlow.c1[0] > 235 && extremeFlow.c2[0] > 220 && extremeFlow.c2[1] < 100);
+  assert.ok(extremeFlow.speed > idle.speed + 1.8);
+  assert.ok(extremeFlow.spinSec < idle.spinSec - 4);
 
-  // Approval and off preserve distinct palettes regardless of latency
+  // Approval and off preserve distinct palettes
   const alert = computeOrbTelemetry('approval', 40, 0, 0);
   assert.ok(alert.c1[0] > 220 && alert.c1[1] < 90);
   const off = computeOrbTelemetry('off', 2014, 9000, 1);

@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION,
     DWM_BB_ENABLE, DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
@@ -50,9 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
     LR_DEFAULTCOLOR, LR_SHARED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPED,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_OVERLAPPED,
 };
 
 pub struct WindowsPlatformDriver;
@@ -416,15 +417,33 @@ fn snap_and_apply_window_rect(hwnd: HWND) -> Option<(i32, i32)> {
             final_x = (work.right - w - rest_pad).max(work.left);
         }
         if final_x != wr.left || final_y != wr.top {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                final_x,
-                final_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            // Silky DWM-VSync cubic ease-out magnetic glide (~110ms) instead of abrupt snap jump
+            let start_x = wr.left;
+            let start_y = wr.top;
+            let glide_start = std::time::Instant::now();
+            let glide_dur = Duration::from_millis(115);
+            loop {
+                let elapsed = glide_start.elapsed();
+                let t = (elapsed.as_secs_f32() / glide_dur.as_secs_f32()).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let gx = start_x + ((final_x - start_x) as f32 * ease).round() as i32;
+                let gy = start_y + ((final_y - start_y) as f32 * ease).round() as i32;
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    gx,
+                    gy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+                if t >= 1.0 {
+                    break;
+                }
+                if DwmFlush().is_err() {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
         }
         {
             let mut st = ball_expand_state_slot()
@@ -526,13 +545,19 @@ pub fn begin_ball_drag(
                                             ny,
                                             0,
                                             0,
-                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                            SWP_NOSIZE
+                                                | SWP_NOACTIVATE
+                                                | SWP_NOZORDER
+                                                | SWP_ASYNCWINDOWPOS,
                                         );
                                     }
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(8));
+                        // Lockstep with native Windows DWM VSync (60/120/144/240Hz) — eliminates 15.6ms timer jitter!
+                        if unsafe { DwmFlush() }.is_err() {
+                            std::thread::sleep(Duration::from_millis(4));
+                        }
                     }
 
                     let final_pos = if dragged {

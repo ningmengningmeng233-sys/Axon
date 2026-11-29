@@ -64,11 +64,11 @@ const P_OFF = p3(0x7c8ea8, 0x6366f1, 0xcbd5e1);
 const P_START = p3(0xd4a359, 0x38bdf8, 0xfef3c7);
 const P_RECON = p3(0xe08a4b, 0xeab308, 0xfef08a);
 const P_ALERT = p3(0xe11d48, 0xfb7185, 0xfecdd3);
-const P_FAST = p3(0x10b981, 0x0ea5e9, 0x99f6e4);
-const P_MID = p3(0x2dd4bf, 0xd4a054, 0xfef3c7);
-const P_SLOW = p3(0xd97742, 0xe15b64, 0xfed7aa);
-const P_FLOW1 = p3(0x669df6, 0x9b72cb, 0xdbeafe);
-const P_FLOW2 = p3(0xd97c6c, 0xd28489, 0xf6d5b8);
+const P_T0 = p3(0x10b981, 0x38bdf8, 0xa5f3fc);
+const P_T1 = p3(0x22d3ee, 0x3b82f6, 0xbae6fd);
+const P_T2 = p3(0x6366f1, 0xa855f7, 0xe9d5ff);
+const P_T3 = p3(0xf59e0b, 0xfb923c, 0xfde68a);
+const P_T4 = p3(0xf97316, 0xf43f5e, 0xfecdd3);
 const mixPal = (a: Pal3, b: Pal3, t: number): Pal3 => [mixRgb(a[0], b[0], t), mixRgb(a[1], b[1], t), mixRgb(a[2], b[2], t)];
 
 export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0): OrbTelemetry {
@@ -80,18 +80,29 @@ export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | 
   if (state === 'reconnecting') return fix(P_RECON, 1.6, 1.1, 45, 3, 0.42, 0.2);
   if (state === 'approval') return fix(P_ALERT, 2.2, 1.25, 50, 1.8, 0.5, 0.8);
 
-  const ms = latencyMs != null && Number.isFinite(latencyMs) ? max(0, latencyMs) : 40;
-  const base = ms <= 220 ? P_FAST : ms < 800 ? mixPal(P_FAST, P_MID, (ms - 220) / 580) : ms < 1500 ? mixPal(P_MID, P_SLOW, (ms - 800) / 700) : P_SLOW;
-  // Calibrated for modern LLM burn (0 -> 3K -> 15K -> 50K -> 180K tok/m) so heavy usage doesn't peg at 100% forever
+  // Calibrated 5-tier live traffic spectrum (0 -> 15K -> 80K -> 450K -> 2.5M+ tok/m):
+  // Idle/light work stays cool emerald-cyan -> lake-blue -> indigo-violet -> amber-gold -> coral-red.
+  // Running state increases motion speed/amp rather than forcing a fake red hue.
   const safeRate = Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0;
-  const rateNorm = log10(1 + safeRate / 1000) / log10(181);
-  const traffic = clamp01(rateNorm * 0.88 + clamp01(burst) * 0.50 + (state === 'working' ? 0.24 : 0));
-  const pal = traffic <= 0.02
-    ? base
+  const rateNorm = log10(1 + safeRate / 1200) / log10(2501);
+  const traffic = clamp01(rateNorm * 0.96 + clamp01(burst) * 0.08 + (state === 'working' ? 0.03 : 0));
+  const pal = traffic <= 0.28
+    ? mixPal(P_T0, P_T1, traffic / 0.28)
     : traffic <= 0.55
-      ? mixPal(base, P_FLOW1, traffic / 0.55)
-      : mixPal(P_FLOW1, P_FLOW2, (traffic - 0.55) / 0.45);
-  return fix(pal, 0.95 + traffic * 1.75, 0.95 + traffic * 0.8, traffic > 0.15 ? 55 : 36, +(6.8 - traffic * 5.2).toFixed(2), 0.34 + traffic * 0.26, traffic);
+      ? mixPal(P_T1, P_T2, (traffic - 0.28) / 0.27)
+      : traffic <= 0.78
+        ? mixPal(P_T2, P_T3, (traffic - 0.55) / 0.23)
+        : mixPal(P_T3, P_T4, (traffic - 0.78) / 0.22);
+  const workBoost = state === 'working' ? 0.55 : 0;
+  return fix(
+    pal,
+    0.92 + traffic * 1.75 + workBoost,
+    0.94 + traffic * 0.78 + (state === 'working' ? 0.12 : 0),
+    traffic > 0.12 || state === 'working' ? 55 : 36,
+    +(6.8 - traffic * 5.0 - (state === 'working' ? 0.6 : 0)).toFixed(2),
+    0.32 + traffic * 0.28,
+    traffic,
+  );
 }
 
 const VS = 'attribute vec2 P;varying vec2 U;void main(){U=P*.5+.5;gl_Position=vec4(P,0.,1.);}';
@@ -148,7 +159,7 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z ang=atan(sp0.y,sp0.x);vec2 ld=normalize(X(vec2(cos(F*.44+.6),sin(F*.44+.6)),normalize(G+vec2(1e-4)),K*.88));'
   + 'Z da=atan(sp0.y*ld.x-sp0.x*ld.y,dot(sp0,ld)),da2=atan(sin(da-2.1),cos(da-2.1));'
   + 'Z arc=exp(-da*da*1.45),arc2=exp(-da2*da2*2.6)*.42;'
-  + 'V c1=X(V(.26,.52,.96),A,tO*.92),c2=X(V(.61,.45,.80),B,tO*.92),c3=X(V(.96,.68,.16),C,tO*.88);'
+  + 'V c1=X(V(.12,.76,.82),A,S(.03,.24,O)),c2=X(V(.28,.56,.96),B,S(.03,.24,O)),c3=X(V(.46,.48,.90),C,S(.03,.24,O));'
   + 'V p1=X(V(1.,1.,1.),c1,S(0.,.85,abs(da))),p2=X(p1,c2,S(.60,1.50,abs(da)));'
   + 'V pc=X(p2,c3,S(1.25,2.15,abs(da)))*(.86+.44*O)*(.84+.16*S(-.2,.8,sin(ang-F*.35)));'
   + 'Z frRim=pow(clamp(1.-bg,0.,1.),2.7)*S(.52,.988,sr),glRim=pow(clamp(1.-bg,0.,1.),1.6)*S(.40,.95,sr)*.30;'
@@ -202,8 +213,8 @@ export function createOrbCanvasController(
 
   let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
   let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
-  let raf: number | null = null, last = 0, lastRafRaw = 0, skipHalf = false, lastPulseAt = 0;
-  let lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3, idleLeft = 2.8;
+  let raf: number | null = null, last = 0, lastPulseAt = 0;
+  let lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3, cCoast = 1, idleLeft = 3.2;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_OFF[0]], [...P_OFF[1]], [...P_OFF[2]]];
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
   const isActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval' || state === 'working';
@@ -225,10 +236,10 @@ export function createOrbCanvasController(
     ptr += (pt - ptr) * (force ? 1 : min(1, dt * 8));
     cpx += (px - cpx) * (force ? 1 : min(1, dt * 10)); cpy += (py - cpy) * (force ? 1 : min(1, dt * 10));
     diff = max(diff, abs(ot - cOut) * 100, abs(pt - ptr) * 100, (abs(px - cpx) + abs(py - cpy)) * (hover ? 40 : 0));
-    if (onPaletteCss && !dragging && (force || now - lastCss >= 220)) {
+    if (onPaletteCss && !dragging && (force || now - lastCss >= 420)) {
       lastCss = now;
       const c1 = rgbHex(cur[0]), c2h = rgbHex(cur[1]), c3 = rgbHex(cur[2]);
-      const sig = `${c1}|${c2h}|${c3}|${round(cAura * 50)}`;
+      const sig = `${c1}|${c2h}|${c3}|${round(cAura * 32)}`;
       if (sig !== lastCssSig) { lastCssSig = sig; onPaletteCss(c1, c2h, c3, tgt.spinSec, cAura); }
     }
     return diff;
@@ -248,40 +259,28 @@ export function createOrbCanvasController(
     } else if (c2) { c2.fillStyle = rgbHex(cur[0]); c2.fillRect(0, 0, sz, sz); }
   };
 
-  const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } skipHalf = false; lastRafRaw = 0; };
-  // Native VSync cadence on 60Hz, clean exact 1:2 integer divider on 120/144/240Hz displays (zero judder, 50% less GPU),
-  // smoothly coasting to 0-RAF sleep at idle.
+  const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } };
+  // Pure native display VSync (60/120/144/165/240Hz — zero frame-skipping judder!) with silky 3.2s glide-to-sleep at idle.
   const tick = (now: number) => {
     raf = null;
     if (custom || document.hidden || dragging) return;
-    if (lastRafRaw && now - lastRafRaw < 10.5) {
-      skipHalf = !skipHalf;
-      lastRafRaw = now;
-      if (skipHalf) {
-        raf = requestAnimationFrame(tick);
-        return;
-      }
-    } else {
-      skipHalf = false;
-      lastRafRaw = now;
-    }
-    const dt = last ? min(0.05, max(0.001, (now - last) / 1000)) : 0.016;
+    const dt = last ? min(0.033, max(0.002, (now - last) / 1000)) : 0.016;
     last = now;
     const diff = step(dt, now);
     const keepAlive = hover || burst > 0.005 || isActiveState();
-    if (keepAlive) idleLeft = max(idleLeft, 1.8);
+    if (keepAlive) idleLeft = max(idleLeft, 3.2);
     else if (idleLeft > 0) idleLeft = max(0, idleLeft - dt);
-    const tCoast = keepAlive ? 1 : min(1, idleLeft / 1.5);
-    const coast = tCoast * tCoast * (3 - 2 * tCoast);
-    flow += dt * cSpd * (hover ? 1.15 : 1) * coast;
+    const tgtCoast = keepAlive ? 1 : min(1, idleLeft / 2.8);
+    cCoast += (tgtCoast * tgtCoast * (3 - 2 * tgtCoast) - cCoast) * min(1, dt * 7);
+    flow += dt * cSpd * (hover ? 1.15 : 1) * cCoast;
     draw();
-    if (!reduced && (keepAlive || idleLeft > 0 || diff > 0.4)) {
+    if (!reduced && (keepAlive || idleLeft > 0 || diff > 0.35 || cCoast > 0.008)) {
       raf = requestAnimationFrame(tick);
     }
   };
   const snap = () => { step(0.016, performance.now(), true); draw(); };
-  const start = () => { if (custom || document.hidden || dragging) return stop(); if (reduced) return snap(); if (raf === null) { last = 0; lastRafRaw = 0; skipHalf = false; raf = requestAnimationFrame(tick); } };
-  const wake = (sec = 2.4) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
+  const start = () => { if (custom || document.hidden || dragging) return stop(); if (reduced) return snap(); if (raf === null) { last = 0; raf = requestAnimationFrame(tick); } };
+  const wake = (sec = 3.2) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
   const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
   const EV_V = 'visibilitychange', EV_R = 'webglcontextrestored';
   document.addEventListener(EV_V, onVis); canvas.addEventListener(EV_R, draw);

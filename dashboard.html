@@ -31,6 +31,7 @@
         <button class="dash-tab" data-tab="trends" type="button">趋势</button>
         <button class="dash-tab" data-tab="clients" type="button">软件与模型</button>
         <button class="dash-tab" data-tab="projects" type="button">项目</button>
+        <button class="dash-tab" data-tab="fingerprint" type="button">模型指纹</button>
         <button class="dash-tab" data-tab="sessions" type="button">桥接会话</button>
       </nav>
 
@@ -192,7 +193,56 @@
         <div id="projectsList" class="dash-project-list"></div>
       </section>
 
-      <!-- 5. 桥接会话 -->
+      <!-- 5. 模型指纹 -->
+      <section id="fingerprintPane" class="dash-pane hidden">
+        <div class="fp-s">
+          <div class="dash-section-head">
+            <span class="dash-section-title">本机已用模型档案（零消耗 · 点右侧直达验血）</span>
+            <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫渠道</button>
+          </div>
+          <div id="fpArchiveGrid" class="fp-ag"></div>
+        </div>
+
+        <div id="fpWorkbench" class="fp-wb">
+          <div class="fp-mc">
+            <div class="dash-section-head">
+              <span class="dash-section-title">API 四维模型验血台（防套壳 · 防降智 · 协议与分词器取证）</span>
+              <div class="seg seg--sm" data-control="fpMode">
+                <button class="seg-btn active" data-mode="quick" type="button">快速 (~1s)</button>
+                <button class="seg-btn" data-mode="deep" type="button">深度 (~5s)</button>
+              </div>
+            </div>
+            <div class="fp-fm">
+              <div class="fp-fr">
+                <select id="fpEndpointSelect" class="fp-in"></select>
+                <select id="fpProtocol" class="fp-in">
+                  <option value="openai">OpenAI 兼容</option>
+                  <option value="anthropic">Anthropic Claude</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+                <input id="fpModel" class="fp-in" type="text" placeholder="模型名（如 claude-sonnet-4-5 / gpt-5.4）" />
+              </div>
+              <div class="fp-fr">
+                <input id="fpBaseUrl" class="fp-in" type="url" placeholder="Base URL（如 https://api.openai.com/v1）" />
+                <input id="fpApiKey" class="fp-in" type="password" autocomplete="off" placeholder="API Key（仅内存验血，不落盘）" />
+                <select id="fpBaselineSelect" class="fp-in"></select>
+                <button id="fpRunBtn" class="fp-rb" type="button">开始验血</button>
+              </div>
+              <div id="fpKeyHint" class="fp-kh">支持 OpenAI 兼容 / Claude / Gemini 中转站或直连 · 仅内存发探针不存明文</div>
+            </div>
+            <div id="fpReportHost" class="fp-rh"></div>
+          </div>
+
+          <aside class="fp-sc">
+            <div class="dash-section-head">
+              <span class="dash-section-title">本机标准基线 (Pin)</span>
+            </div>
+            <div id="fpBaselinesList" class="fp-bl"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 6. 桥接会话 -->
       <section id="sessionsPane" class="dash-pane hidden">
         <div class="dash-sessions-layout">
           <aside class="dash-sessions-list-pane">

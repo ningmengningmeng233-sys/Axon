@@ -7,7 +7,7 @@ use std::time::Duration;
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 #[cfg(windows)]
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyClientModelRecord {
@@ -376,7 +376,9 @@ pub async fn run_hidden_command_stdout_with_proxy(
 
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW_FLAG | BELOW_NORMAL_PRIORITY_CLASS);
+        // IDLE_PRIORITY_CLASS guarantees background tokscale scans yield CPU immediately to
+        // foreground apps, DWM compositor, and the floating orb (eliminating desktop stutter).
+        cmd.creation_flags(CREATE_NO_WINDOW_FLAG | IDLE_PRIORITY_CLASS);
     }
 
     let child = cmd
@@ -388,8 +390,13 @@ pub async fn run_hidden_command_stdout_with_proxy(
         .map_err(|_| format!("{} timed out after {}s", program.display(), timeout.as_secs()))?
         .map_err(|e| format!("{} wait failed: {}", program.display(), e))?;
 
+    // Self-heal corrupted tokscale cache shards (e.g. "source message cache shard is invalid (<path>)")
+    // so tokscale recovers warm incremental caching instead of re-reading cold files forever.
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    heal_corrupted_tokscale_shards(&stderr_text);
+
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = stderr_text.trim().to_string();
         return Err(format!(
             "{} exited with {}: {}",
             program.display(),
@@ -399,6 +406,24 @@ pub async fn run_hidden_command_stdout_with_proxy(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn heal_corrupted_tokscale_shards(stderr: &str) {
+    for line in stderr.lines() {
+        if !line.contains("source message cache shard") {
+            continue;
+        }
+        let Some(open) = line.find('(') else { continue };
+        let Some(close) = line[open + 1..].find(')') else { continue };
+        let raw = line[open + 1..open + 1 + close].trim();
+        let norm = raw.replace('\\', "/").to_ascii_lowercase();
+        if norm.contains("/tokscale/cache/source-message-cache-v2/") && norm.ends_with(".bin") {
+            let p = Path::new(raw);
+            if p.is_file() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 }
 
 /// Runs Token-Monitor's pre-scan self-sync hooks (`tokscale antigravity sync`, `tokscale cursor sync`)

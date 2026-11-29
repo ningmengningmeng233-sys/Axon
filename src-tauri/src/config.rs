@@ -288,7 +288,7 @@ pub fn default_home_modules() -> Vec<HomeModulePref> {
 }
 
 fn default_refresh_interval_sec() -> u32 {
-    60
+    300
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1153,7 +1153,7 @@ mod merge_config_tests {
         assert_eq!(cfg.appearance.background_opacity, 28);
         assert_eq!(cfg.monitor.currency, CurrencyCode::CNY);
         assert_eq!(cfg.monitor.default_period, UsagePeriodKey::Today);
-        assert_eq!(cfg.monitor.refresh_interval_sec, 60);
+        assert_eq!(cfg.monitor.refresh_interval_sec, 300);
         assert_eq!(cfg.monitor.home_modules.len(), 5);
     }
 

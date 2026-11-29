@@ -1543,6 +1543,9 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   white-space: nowrap;
 }
 .project-client-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.model-rank-sub { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.model-fp-btn { border: 1px solid var(--ln); background: transparent; color: var(--accent); border-radius: 5px; padding: 1px 6px; font-size: 9px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+.model-fp-btn:hover { background: var(--as); }
 .project-path-sub {
   font-size: 9px;
   color: var(--muted);
