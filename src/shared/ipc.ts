@@ -784,7 +784,8 @@ export const ipc = {
     c<void>('open_dashboard_window', { initialTab: initialTab ?? null, modelHint: modelHint ?? null }),
   closeDashboardWindow: z<void>('close_dashboard_window'),
   discoverFingerprintEndpoints: z<DiscoveredEndpoint[]>('discover_fingerprint_endpoints'),
-  checkFingerprintEndpointsHealth: z<EndpointHealthResult[]>('check_fingerprint_endpoints_health'),
+  checkFingerprintEndpointsHealth: (force = false): Promise<EndpointHealthResult[]> =>
+    c<EndpointHealthResult[]>('check_fingerprint_endpoints_health', { force }),
   listFingerprintModels: (request: EndpointModelsRequest) =>
     c<EndpointModelsResponse>('list_fingerprint_models', { request }),
   listFingerprintBaselines: z<FingerprintBaseline[]>('list_fingerprint_baselines'),

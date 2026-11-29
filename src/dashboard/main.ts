@@ -285,7 +285,7 @@ function showToast(message: string): void {
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     el.hidden = true;
-  }, 2800);
+  }, 3600);
 }
 
 function formatCost(usd: number): string {

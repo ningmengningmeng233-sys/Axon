@@ -2816,9 +2816,15 @@ mod commands {
     }
 
     #[tauri::command]
-    pub async fn check_fingerprint_endpoints_health() -> Vec<crate::fingerprint::EndpointHealthResult>
-    {
-        crate::fingerprint::check_endpoints_health().await
+    pub async fn check_fingerprint_endpoints_health(
+        state: State<'_, Arc<AppRuntimeState>>,
+        force: Option<bool>,
+    ) -> Result<Vec<crate::fingerprint::EndpointHealthResult>, String> {
+        let data_dir = state.paths.as_ref().map(|p| p.root.clone());
+        Ok(
+            crate::fingerprint::check_endpoints_health(data_dir.as_deref(), force.unwrap_or(false))
+                .await,
+        )
     }
 
     #[tauri::command]

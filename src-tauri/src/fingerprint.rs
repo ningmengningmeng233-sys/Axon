@@ -63,6 +63,21 @@ pub struct EndpointHealthResult {
     pub live_models: Vec<String>,
 }
 
+const HEALTH_CACHE_FILE: &str = "fingerprint_health_cache.json";
+const HEALTH_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct HealthCacheFile {
+    version: u32,
+    entries: HashMap<String, HealthCacheEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HealthCacheEntry {
+    checked_at_ms: u64,
+    result: EndpointHealthResult,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointModelsRequest {
     pub protocol: String,
@@ -437,6 +452,21 @@ fn probe_local_tcp_reachable(base_url: &str) -> bool {
 
 fn normalize_url_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Detects an already-versioned API path suffix such as `/v1`, `/v4` or `/v2`
+/// so callers never double-append a version segment (e.g. `/v4/v1/...`).
+pub(crate) fn has_api_version_suffix(base: &str) -> bool {
+    let trimmed = base.trim().trim_end_matches('/');
+    let Some(last) = trimmed.rsplit('/').next() else {
+        return false;
+    };
+    let lower = last.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('v') {
+        !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit())
+    } else {
+        false
+    }
 }
 
 /// Parses a `/models` style response body from OpenAI / Gemini / Anthropic.
@@ -1533,6 +1563,37 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     let zc = discover_zcode_connection();
     if let Some(token) = zc.credential_token.filter(|s| !s.trim().is_empty()) {
         let registry = read_zcode_registry_json(home.as_ref());
+        let zcode_provider = registry
+            .as_ref()
+            .and_then(|v| v.get("provider"))
+            .and_then(|p| p.get(&zc.provider_id));
+        let provider_enabled = zcode_provider
+            .and_then(|pv| pv.get("enabled"))
+            .and_then(|v| v.as_bool());
+        let provider_sys_disabled = zcode_provider
+            .and_then(|pv| pv.get("systemDisabledReason"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let zcode_disabled_reason: Option<String> = if !zc.entitled
+            || provider_enabled == Some(false)
+            || provider_sys_disabled.is_some()
+        {
+            let code = provider_sys_disabled
+                .as_deref()
+                .or(zc.reason.as_deref())
+                .unwrap_or("");
+            let friendly = if code.contains("not_entitled") {
+                "ZCode 已标记无套餐权限或套餐已到期".to_string()
+            } else if code.contains("oauth_provider_inactive") {
+                "ZCode 内置登录通道未启用".to_string()
+            } else {
+                "软件内已停用此配置".to_string()
+            };
+            Some(friendly)
+        } else {
+            None
+        };
         let matched = registry.as_ref().and_then(|v| {
             v.get("provider")
                 .and_then(|p| p.get(&zc.provider_id))
@@ -1600,10 +1661,16 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         })
                 })
                 .unwrap_or(false);
-            let bound_agents = if plan_selected {
+            let bound_agents = if zcode_disabled_reason.is_some() {
+                Vec::new()
+            } else if plan_selected {
                 vec!["ZCode 默认套餐通道".to_string()]
             } else {
                 Vec::new()
+            };
+            let (health_status, health_reason) = match zcode_disabled_reason {
+                Some(reason) => ("disabled_in_app".to_string(), Some(reason)),
+                None => ("unknown".to_string(), None),
             };
             push_unique_endpoint(
                 &mut out,
@@ -1626,7 +1693,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                         route_summary: summarize_route(&z_url, is_local),
                         bound_agents,
                         active_model_hint: None,
-                        local_reachable: None, health_status: "unknown".into(), health_reason: None,
+                        local_reachable: None, health_status, health_reason,
                     },
                     raw_key: token,
                 },
@@ -1992,127 +2059,699 @@ fn merge_live_models(
     merged
 }
 
-/// Concurrent, token-free health check across every discovered endpoint by
-/// probing the free `/models` endpoint (bounded concurrency of 8).
-pub async fn check_endpoints_health() -> Vec<EndpointHealthResult> {
+fn health_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(HEALTH_CACHE_FILE)
+}
+
+fn load_health_cache(data_dir: Option<&Path>) -> HealthCacheFile {
+    let Some(dir) = data_dir else {
+        return HealthCacheFile {
+            version: 1,
+            entries: HashMap::new(),
+        };
+    };
+    std::fs::read(health_cache_path(dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HealthCacheFile>(&bytes).ok())
+        .unwrap_or_else(|| HealthCacheFile {
+            version: 1,
+            entries: HashMap::new(),
+        })
+}
+
+fn persist_health_cache(data_dir: Option<&Path>, cache: &HealthCacheFile) {
+    let Some(dir) = data_dir else {
+        return;
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(cache) {
+        let _ = atomic_write_bytes(&health_cache_path(dir), &bytes);
+    }
+}
+
+/// Cache key that never contains a plaintext secret (uses the masked key only).
+fn health_cache_key(info: &DiscoveredEndpoint, probe_model: &str) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        info.id,
+        normalize_url_key(&info.base_url),
+        info.key_masked,
+        probe_model.to_ascii_lowercase()
+    )
+}
+
+fn html_response_body(body: &str) -> bool {
+    let head: String = body
+        .trim_start()
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn short_error_summary(body: &str) -> Option<String> {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return None;
+    };
+    let pick = |val: Option<&Value>| -> Option<String> {
+        val.and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect())
+    };
+    let error = v.get("error");
+    pick(error.and_then(|e| e.get("message")))
+        .or_else(|| pick(error.and_then(|e| e.get("msg"))))
+        .or_else(|| pick(v.get("msg")))
+        .or_else(|| pick(v.get("message")))
+        .or_else(|| pick(error.filter(|e| e.is_string())))
+}
+
+fn extract_business_code(v: &Value) -> Option<String> {
+    let as_code = |val: Option<&Value>| -> Option<String> {
+        match val {
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            _ => None,
+        }
+    };
+    let error = v.get("error");
+    as_code(v.get("code"))
+        .or_else(|| error.and_then(|e| as_code(e.get("code"))))
+        .or_else(|| error.and_then(|e| as_code(e.get("type"))))
+}
+
+fn code_is_bad(code: &str) -> bool {
+    match code.parse::<i64>() {
+        Ok(n) => n != 0 && n != 200,
+        Err(_) => {
+            let l = code.to_ascii_lowercase();
+            !l.is_empty() && l != "success" && l != "ok"
+        }
+    }
+}
+
+fn format_quota_reason(code: Option<&str>, summary: Option<&str>) -> String {
+    let mut reason = String::from("余额不足或套餐额度已耗尽");
+    match (code, summary) {
+        (Some(c), Some(s)) => reason.push_str(&format!("（{}：{}）", c, s)),
+        (Some(c), None) => reason.push_str(&format!("（{}）", c)),
+        (None, Some(s)) => reason.push_str(&format!("：{}", s)),
+        (None, None) => {}
+    }
+    reason
+}
+
+/// Classifies a real 1-token liveness `POST` by HTTP status and body, telling a
+/// genuinely dead key/quota apart from a transient rate-limit or a non-API page.
+pub(crate) fn classify_liveness_post_result(
+    status_code: u16,
+    body: &str,
+) -> (String, Option<String>) {
+    if html_response_body(body) {
+        return (
+            "unreachable".to_string(),
+            Some("目标地址返回网页而非 API 接口，可能已失效".to_string()),
+        );
+    }
+    let lower = body.to_ascii_lowercase();
+    let summary = short_error_summary(body);
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let code = parsed.as_ref().and_then(extract_business_code);
+
+    let quota_kw = lower.contains("insufficient_balance")
+        || lower.contains("insufficient balance")
+        || lower.contains("insufficient_quota")
+        || lower.contains("exceed quota")
+        || lower.contains("no resource package")
+        || lower.contains("余额不足")
+        || lower.contains("欠费")
+        || lower.contains("无可用资源包")
+        || lower.contains("额度已耗尽")
+        || lower.contains("额度不足");
+    let auth_kw = lower.contains("invalid_api_key")
+        || lower.contains("invalid api key")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication")
+        || lower.contains("未授权")
+        || lower.contains("授权 token")
+        || lower.contains("授权token")
+        || lower.contains("revoked")
+        || lower.contains("expired");
+
+    match status_code {
+        200..=299 => {
+            let has_err = parsed
+                .as_ref()
+                .map(|v| {
+                    let success_false =
+                        v.get("success").and_then(|s| s.as_bool()) == Some(false);
+                    let has_error_obj = v
+                        .get("error")
+                        .map(|e| {
+                            !e.is_null()
+                                && !(e.as_object().map(|o| o.is_empty()).unwrap_or(false))
+                                && !(e.as_str().map(|s| s.trim().is_empty()).unwrap_or(false))
+                        })
+                        .unwrap_or(false);
+                    let code_bad = code.as_deref().map(code_is_bad).unwrap_or(false);
+                    success_false || has_error_obj || code_bad
+                })
+                .unwrap_or(false);
+            if !has_err {
+                return ("alive".to_string(), None);
+            }
+            let code_str = code.as_deref().unwrap_or("");
+            if matches!(code_str, "1113" | "1008" | "1005" | "402") || quota_kw {
+                return (
+                    "quota_exhausted".to_string(),
+                    Some(format_quota_reason(code.as_deref(), summary.as_deref())),
+                );
+            }
+            if matches!(code_str, "401" | "403") || auth_kw {
+                let reason = summary
+                    .clone()
+                    .filter(|s| has_cjk(s))
+                    .unwrap_or_else(|| "密钥已失效或未授权".to_string());
+                return ("auth_failed".to_string(), Some(reason));
+            }
+            let reason = summary.unwrap_or_else(|| "服务返回业务错误".to_string());
+            ("unreachable".to_string(), Some(reason))
+        }
+        401 | 403 => {
+            let reason = summary
+                .clone()
+                .filter(|s| has_cjk(s))
+                .unwrap_or_else(|| "密钥已失效或未授权 (HTTP 401/403)".to_string());
+            ("auth_failed".to_string(), Some(reason))
+        }
+        402 => {
+            let reason = summary
+                .map(|s| {
+                    if has_cjk(&s) {
+                        s
+                    } else {
+                        format!("账户余额不足（{}）", s)
+                    }
+                })
+                .unwrap_or_else(|| "账户余额不足或额度已耗尽 (HTTP 402)".to_string());
+            ("quota_exhausted".to_string(), Some(reason))
+        }
+        429 => {
+            let rate_hit = lower.contains("1113")
+                || lower.contains("1008")
+                || lower.contains("1005")
+                || lower.contains("insufficient")
+                || lower.contains("quota")
+                || lower.contains("balance")
+                || lower.contains("resource package")
+                || lower.contains("余额不足")
+                || lower.contains("无可用资源包")
+                || lower.contains("充值")
+                || lower.contains("欠费")
+                || lower.contains("credit")
+                || lower.contains("billing")
+                || lower.contains("plan")
+                || lower.contains("expired");
+            if rate_hit {
+                (
+                    "quota_exhausted".to_string(),
+                    Some(format_quota_reason(code.as_deref(), summary.as_deref())),
+                )
+            } else {
+                (
+                    "rate_limited".to_string(),
+                    Some("触发临时限流，渠道本身可用".to_string()),
+                )
+            }
+        }
+        400 | 404 | 422 => {
+            if quota_kw {
+                return (
+                    "quota_exhausted".to_string(),
+                    Some(format_quota_reason(code.as_deref(), summary.as_deref())),
+                );
+            }
+            if auth_kw {
+                let reason = summary
+                    .clone()
+                    .filter(|s| has_cjk(s))
+                    .unwrap_or_else(|| "密钥已失效或未授权".to_string());
+                return ("auth_failed".to_string(), Some(reason));
+            }
+            let short_msg = summary.unwrap_or_else(|| {
+                let t: String = body.trim().chars().take(60).collect();
+                if t.is_empty() {
+                    "无响应内容".to_string()
+                } else {
+                    t
+                }
+            });
+            (
+                "unreachable".to_string(),
+                Some(format!("接口返回 HTTP {}：{}", status_code, short_msg)),
+            )
+        }
+        code => (
+            "unreachable".to_string(),
+            Some(format!("服务端异常 (HTTP {})", code)),
+        ),
+    }
+}
+
+fn normalize_protocol(protocol: &str) -> &'static str {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => "anthropic",
+        "gemini" | "google" => "gemini",
+        _ => "openai",
+    }
+}
+
+/// Sends the minimal 1-token inference request (no `temperature`, no `tools`,
+/// no `thinking`) so reasoning models and relays all accept it.
+async fn send_liveness_post(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<(u16, String, u64), String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let started = Instant::now();
+    let (url, payload, builder) = match protocol {
+        "anthropic" => {
+            let endpoint = if base.ends_with("/v1/messages") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{}/messages", base)
+            } else {
+                format!("{}/v1/messages", base)
+            };
+            let payload = json!({
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{ "role": "user", "content": "1" }]
+            });
+            let mut b = client
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .header("anthropic-version", "2023-06-01")
+                .header("User-Agent", "claude-cli/2.1.0");
+            if !api_key.is_empty() {
+                b = b
+                    .header("x-api-key", api_key)
+                    .header("authorization", format!("Bearer {}", api_key));
+            }
+            (endpoint, payload, b)
+        }
+        "gemini" => {
+            let endpoint = if base.contains(":generateContent") {
+                base.to_string()
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{}/models/{}:generateContent", base, model)
+            } else {
+                format!("{}/v1beta/models/{}:generateContent", base, model)
+            };
+            let payload = json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "1" }] }],
+                "generationConfig": { "maxOutputTokens": 1 }
+            });
+            let mut b = client
+                .post(&endpoint)
+                .header("content-type", "application/json");
+            if !api_key.is_empty() {
+                b = b.header("x-goog-api-key", api_key);
+            }
+            (endpoint, payload, b)
+        }
+        _ => {
+            let endpoint = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else if has_api_version_suffix(base) {
+                format!("{}/chat/completions", base)
+            } else {
+                format!("{}/v1/chat/completions", base)
+            };
+            let payload = json!({
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{ "role": "user", "content": "1" }]
+            });
+            let mut b = client
+                .post(&endpoint)
+                .header("content-type", "application/json");
+            if !api_key.is_empty() {
+                b = b.header("authorization", format!("Bearer {}", api_key));
+            }
+            (endpoint, payload, b)
+        }
+    };
+    let resp = builder
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败 ({}): {}", extract_host_hint(&url), e))?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    Ok((status, body, started.elapsed().as_millis() as u64))
+}
+
+async fn fetch_models_via_get(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+) -> (u16, Vec<String>) {
+    let url = models_endpoint_url(protocol, base_url);
+    match build_models_request(client, protocol, &url, api_key).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            let mut models = parse_models_response(&body);
+            sort_models_priority(&mut models);
+            (status, models)
+        }
+        Err(_) => (0, Vec::new()),
+    }
+}
+
+/// Real 1-token liveness check with a 30-minute local disk cache (mask-only,
+/// never stores a plaintext secret) so re-opening the panel is instant.
+pub async fn check_endpoints_health(
+    data_dir: Option<&Path>,
+    force: bool,
+) -> Vec<EndpointHealthResult> {
     let endpoints = discover_endpoints_internal();
-    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let cache = load_health_cache(data_dir);
+    let known_entries = Arc::new(cache.entries.clone());
+    let checked_at = now_unix_ms();
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let mut join_set = tokio::task::JoinSet::new();
 
     for (idx, ep) in endpoints.into_iter().enumerate() {
         let sem_c = Arc::clone(&sem);
+        let known = Arc::clone(&known_entries);
         join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await;
             let ResolvedEndpointSecret { info, raw_key } = ep;
+            let eid = info.id.clone();
+            let make = |status: &str,
+                        reason: Option<String>,
+                        latency: u64,
+                        models: Vec<String>|
+                EndpointHealthResult {
+                    endpoint_id: eid.clone(),
+                    health_status: status.to_string(),
+                    health_reason: reason,
+                    latency_ms: latency,
+                    live_models: models,
+                };
 
             if info.health_status == "oauth_managed" {
-                return (
-                    idx,
-                    EndpointHealthResult {
-                        endpoint_id: info.id,
-                        health_status: "oauth_managed".into(),
-                        health_reason: info.health_reason,
-                        latency_ms: 0,
-                        live_models: info.available_models,
-                    },
+                let result = make(
+                    "oauth_managed",
+                    info.health_reason.clone(),
+                    0,
+                    info.available_models.clone(),
                 );
+                return (idx, result, None);
+            }
+            if info.health_status == "disabled_in_app" {
+                let result = make(
+                    "disabled_in_app",
+                    info.health_reason.clone(),
+                    0,
+                    info.available_models.clone(),
+                );
+                return (idx, result, None);
             }
             if info.is_local && info.local_reachable == Some(false) {
-                return (
-                    idx,
-                    EndpointHealthResult {
-                        endpoint_id: info.id,
-                        health_status: "offline_local".into(),
-                        health_reason: Some("本地端口未启动".into()),
-                        latency_ms: 0,
-                        live_models: info.available_models,
-                    },
+                let result = make(
+                    "offline_local",
+                    Some("本地端口未启动".into()),
+                    0,
+                    info.available_models.clone(),
                 );
+                return (idx, result, None);
+            }
+
+            let is_local_configured = info.is_local && !info.available_models.is_empty();
+
+            let mut probe_model = info
+                .active_model_hint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| info.available_models.first().cloned())
+                .or_else(|| {
+                    let m = info.model_hint.trim();
+                    if m.is_empty() {
+                        None
+                    } else {
+                        Some(info.model_hint.clone())
+                    }
+                })
+                .unwrap_or_default();
+
+            let cache_key = health_cache_key(&info, &probe_model);
+            if !force {
+                if let Some(entry) = known.get(&cache_key) {
+                    if checked_at.saturating_sub(entry.checked_at_ms) <= HEALTH_CACHE_TTL_MS
+                        && entry.result.health_status != "offline_local"
+                    {
+                        return (idx, entry.result.clone(), None);
+                    }
+                }
             }
 
             let timeout = if info.is_local {
-                Duration::from_millis(2500)
+                Duration::from_millis(3500)
             } else {
-                Duration::from_millis(4500)
+                Duration::from_millis(6000)
             };
-            let client =
-                match build_probe_client_with_timeout(&info.protocol, &info.base_url, timeout) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        return (
-                            idx,
-                            EndpointHealthResult {
-                                endpoint_id: info.id,
-                                health_status: "unreachable".into(),
-                                health_reason: Some("无法初始化网络客户端".into()),
-                                latency_ms: 0,
-                                live_models: info.available_models,
-                            },
-                        )
-                    }
-                };
-            let url = models_endpoint_url(&info.protocol, &info.base_url);
-            let started = Instant::now();
-            match build_models_request(&client, &info.protocol, &url, &raw_key)
-                .send()
-                .await
+            let mut active_proto = normalize_protocol(&info.protocol);
+            let mut client = match build_probe_client_with_timeout(active_proto, &info.base_url, timeout)
             {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    let (health_status, health_reason) =
-                        classify_models_probe_health(status, &body);
-                    let live_models = if health_status == "alive" {
-                        merge_live_models(
-                            parse_models_response(&body),
-                            &info.available_models,
-                            info.active_model_hint.as_deref(),
-                        )
-                    } else {
-                        info.available_models
-                    };
-                    (
-                        idx,
-                        EndpointHealthResult {
-                            endpoint_id: info.id,
-                            health_status,
-                            health_reason,
-                            latency_ms,
-                            live_models,
-                        },
-                    )
+                Ok(c) => c,
+                Err(_) => {
+                    let result = make(
+                        "unreachable",
+                        Some("无法初始化网络客户端".into()),
+                        0,
+                        info.available_models.clone(),
+                    );
+                    return (idx, result, None);
                 }
-                Err(e) => {
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    let reason = if e.is_timeout() {
-                        "连接超时，服务可能已失效"
-                    } else {
-                        "无法连接或服务已停用"
-                    };
-                    (
+            };
+
+            let mut fetched_models = false;
+            let mut live_from_models: Vec<String> = Vec::new();
+
+            if probe_model.trim().is_empty() {
+                let (ms, models) =
+                    fetch_models_via_get(&client, active_proto, &info.base_url, &raw_key).await;
+                fetched_models = true;
+                if ms == 401 || ms == 403 || ms == 402 {
+                    let (hs, hr) = classify_liveness_post_result(ms, "");
+                    let result = make(&hs, hr, 0, info.available_models.clone());
+                    return (
                         idx,
-                        EndpointHealthResult {
-                            endpoint_id: info.id,
-                            health_status: "unreachable".into(),
-                            health_reason: Some(reason.to_string()),
-                            latency_ms,
-                            live_models: info.available_models,
-                        },
+                        result.clone(),
+                        Some((cache_key, HealthCacheEntry {
+                            checked_at_ms: checked_at,
+                            result,
+                        })),
+                    );
+                }
+                live_from_models = models;
+                probe_model = live_from_models.first().cloned().unwrap_or_default();
+            }
+            if probe_model.trim().is_empty() {
+                probe_model = match active_proto {
+                    "anthropic" => "claude-sonnet-4-5".to_string(),
+                    "gemini" => "gemini-2.5-flash".to_string(),
+                    _ => "gpt-4o-mini".to_string(),
+                };
+            }
+
+            let mut attempt = send_liveness_post(
+                &client,
+                active_proto,
+                &info.base_url,
+                &raw_key,
+                &probe_model,
+            )
+            .await;
+
+            // Protocol mismatch self-healing (mirrors run_fingerprint_probe).
+            let proto_switch = match &attempt {
+                Ok((status, body, _)) => {
+                    let lower = body.to_ascii_lowercase();
+                    if *status == 400
+                        && active_proto == "openai"
+                        && (lower.contains("/v1/messages") || lower.contains("anthropic"))
+                    {
+                        Some("anthropic")
+                    } else if *status == 400
+                        && active_proto == "anthropic"
+                        && (lower.contains("/chat/completions") || lower.contains("openai"))
+                    {
+                        Some("openai")
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            if let Some(next_proto) = proto_switch {
+                if let Ok(next_client) =
+                    build_probe_client_with_timeout(next_proto, &info.base_url, timeout)
+                {
+                    if let Ok(retry) = send_liveness_post(
+                        &next_client,
+                        next_proto,
+                        &info.base_url,
+                        &raw_key,
+                        &probe_model,
                     )
+                    .await
+                    {
+                        active_proto = next_proto;
+                        client = next_client;
+                        attempt = Ok(retry);
+                    }
                 }
             }
+
+            // 404 / model-not-found self-healing: re-resolve the model once.
+            let looks_missing = match &attempt {
+                Ok((status, body, _)) => {
+                    let lower = body.to_ascii_lowercase();
+                    *status == 404
+                        || (*status == 400
+                            && (lower.contains("model_not_found")
+                                || lower.contains("does not exist")
+                                || lower.contains("not found")
+                                || lower.contains("invalid model")))
+                }
+                Err(_) => false,
+            };
+            if looks_missing && !is_local_configured && !fetched_models {
+                let (_, models) =
+                    fetch_models_via_get(&client, active_proto, &info.base_url, &raw_key).await;
+                fetched_models = true;
+                live_from_models = models;
+                if let Some(alt) = live_from_models
+                    .iter()
+                    .find(|m| !m.eq_ignore_ascii_case(&probe_model))
+                    .cloned()
+                {
+                    if let Ok(retry) = send_liveness_post(
+                        &client,
+                        active_proto,
+                        &info.base_url,
+                        &raw_key,
+                        &alt,
+                    )
+                    .await
+                    {
+                        attempt = Ok(retry);
+                    }
+                }
+            }
+
+            let (health_status, health_reason, latency_ms) = match attempt {
+                Ok((status, body, latency)) => {
+                    let (hs, hr) = classify_liveness_post_result(status, &body);
+                    (hs, hr, latency)
+                }
+                Err(e) => ("unreachable".to_string(), Some(e), 0),
+            };
+
+            let live_models = if is_local_configured {
+                // Never let a shared `:8787` model list overwrite a local config's own models.
+                info.available_models.clone()
+            } else if health_status == "alive" || health_status == "rate_limited" {
+                if fetched_models {
+                    merge_live_models(
+                        live_from_models.clone(),
+                        &info.available_models,
+                        info.active_model_hint.as_deref(),
+                    )
+                } else {
+                    match build_probe_client_with_timeout(
+                        active_proto,
+                        &info.base_url,
+                        Duration::from_millis(2500),
+                    ) {
+                        Ok(short_client) => {
+                            let (_, models) = fetch_models_via_get(
+                                &short_client,
+                                active_proto,
+                                &info.base_url,
+                                &raw_key,
+                            )
+                            .await;
+                            merge_live_models(
+                                models,
+                                &info.available_models,
+                                info.active_model_hint.as_deref(),
+                            )
+                        }
+                        Err(_) => info.available_models.clone(),
+                    }
+                }
+            } else {
+                info.available_models.clone()
+            };
+
+            let result = make(&health_status, health_reason, latency_ms, live_models);
+            (
+                idx,
+                result.clone(),
+                Some((cache_key, HealthCacheEntry {
+                    checked_at_ms: checked_at,
+                    result,
+                })),
+            )
         });
     }
 
     let mut results: Vec<(usize, EndpointHealthResult)> = Vec::new();
+    let mut fresh: HashMap<String, HealthCacheEntry> = HashMap::new();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
+        if let Ok((i, r, entry)) = joined {
+            results.push((i, r));
+            if let Some((key, item)) = entry {
+                fresh.insert(key, item);
+            }
         }
     }
     results.sort_by_key(|(i, _)| *i);
-    results.into_iter().map(|(_, r)| r).collect()
+    let out = results.into_iter().map(|(_, r)| r).collect();
+
+    if data_dir.is_some() && !fresh.is_empty() {
+        let mut store = cache;
+        if store.version == 0 {
+            store.version = 1;
+        }
+        for (key, item) in fresh {
+            store.entries.insert(key, item);
+        }
+        persist_health_cache(data_dir, &store);
+    }
+
+    out
 }
 
 /// Builds the free "list models" endpoint for each protocol.
@@ -2138,7 +2777,7 @@ fn models_endpoint_url(protocol: &str, base_url: &str) -> String {
         _ => {
             if let Some(stripped) = base.strip_suffix("/chat/completions") {
                 format!("{}/models", stripped)
-            } else if base.ends_with("/v1") || base.ends_with("/v4") || base.ends_with("/v2") {
+            } else if has_api_version_suffix(base) {
                 format!("{}/models", base)
             } else {
                 format!("{}/v1/models", base)
@@ -2743,7 +3382,7 @@ fn build_probe_request(
         _ => {
             let endpoint = if base.ends_with("/chat/completions") {
                 base.to_string()
-            } else if base.ends_with("/v1") {
+            } else if has_api_version_suffix(base) {
                 format!("{}/chat/completions", base)
             } else {
                 format!("{}/v1/chat/completions", base)
@@ -4443,5 +5082,76 @@ providers:
         assert!(ep.info.route_summary.contains("2 个账号"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_has_api_version_suffix_bigmodel_v4() {
+        assert!(has_api_version_suffix("https://open.bigmodel.cn/api/paas/v4"));
+        assert!(has_api_version_suffix("https://open.bigmodel.cn/api/paas/v1"));
+        assert!(has_api_version_suffix("https://api.example.com/v2"));
+        assert!(has_api_version_suffix("https://api.example.com/v4/"));
+        assert!(!has_api_version_suffix("https://api.example.com"));
+        assert!(!has_api_version_suffix("https://api.openai.com/v1/chat/completions"));
+
+        let base = "https://open.bigmodel.cn/api/paas/v4";
+        let endpoint = if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else if has_api_version_suffix(base) {
+            format!("{}/chat/completions", base)
+        } else {
+            format!("{}/v1/chat/completions", base)
+        };
+        assert_eq!(
+            endpoint,
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert!(!endpoint.contains("/v4/v1/"));
+    }
+
+    #[test]
+    fn test_classify_liveness_post_result_real_vendor_errors() {
+        let (s, _) = classify_liveness_post_result(
+            429,
+            r#"{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}"#,
+        );
+        assert_eq!(s, "quota_exhausted");
+
+        let (s, _) = classify_liveness_post_result(
+            429,
+            r#"{"type":"error","error":{"code":"1113","message":"[1113][Insufficient balance or no resource package]"}}"#,
+        );
+        assert_eq!(s, "quota_exhausted");
+
+        let (s, _) = classify_liveness_post_result(
+            402,
+            r#"{"error":{"type":"insufficient_balance_error","message":"insufficient balance (1008)"}}"#,
+        );
+        assert_eq!(s, "quota_exhausted");
+
+        let (s, _) = classify_liveness_post_result(200, r#"{"code":1005,"msg":"exceed quota limit"}"#);
+        assert_eq!(s, "quota_exhausted");
+
+        let (s, r) = classify_liveness_post_result(
+            403,
+            r#"{"error":{"code":403,"message":"Command Code Go 未授权：请在控制面板填入授权 Token"}}"#,
+        );
+        assert_eq!(s, "auth_failed");
+        assert!(r.unwrap_or_default().contains("未授权"));
+
+        let (s, _) = classify_liveness_post_result(
+            429,
+            r#"{"error":{"message":"rate limit exceeded, retry after 2s"}}"#,
+        );
+        assert_eq!(s, "rate_limited");
+
+        let (s, r) = classify_liveness_post_result(
+            200,
+            r#"{"id":"msg_123","content":[{"type":"text","text":"1"}]}"#,
+        );
+        assert_eq!(s, "alive");
+        assert!(r.is_none());
+
+        let (s, _) = classify_liveness_post_result(200, "<!DOCTYPE html><html><body>hi</body></html>");
+        assert_eq!(s, "unreachable");
     }
 }
