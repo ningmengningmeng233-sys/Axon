@@ -891,7 +891,7 @@ function initPanelUi(): void {
       const card = mk('div', 'limit-provider-card');
       const head = mk('div', 'limit-provider-head');
       const left = mk('div', 'limit-provider-left');
-      const icon = createBrandIconElement(provider.id, { label: provider.label, size: 15 });
+      const icon = createBrandIconElement(provider.id, { label: provider.label, size: 18 });
       const name = mk('span', 'limit-provider-name', provider.label || getVendorLabel(provider.id));
       name.title = provider.label || provider.id;
       left.append(icon, name);
@@ -980,7 +980,7 @@ function initPanelUi(): void {
       const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
       const head = mk('div', 'bd-head');
       const left = mk('div', 'bd-name');
-      const icon = createBrandIconElement(client.id, { label: client.label, size: 16 });
+      const icon = createBrandIconElement(client.id, { label: client.label, size: 20 });
       const labelEl = mk('span', 'bd-title', client.label || getVendorLabel(client.id));
       labelEl.title = `${client.label} (${client.id}) · 来源: ${client.source}`;
       left.append(icon, labelEl);
@@ -1340,7 +1340,7 @@ function initPanelUi(): void {
 
       const head = mk('div', 'limit-cred-head');
       const left = mk('div', 'bd-name');
-      const icon = createBrandIconElement(item.id, { label: item.label, size: 15 });
+      const icon = createBrandIconElement(item.id, { label: item.label, size: 18 });
       left.append(icon, mk('span', 'small bold', item.label));
 
       const sourceLabel =

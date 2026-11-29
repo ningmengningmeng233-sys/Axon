@@ -475,7 +475,7 @@ export function renderTrendsCompareView(
     rDate.textContent = pt.date;
     rSub.replaceChildren();
     if (pt.topClientId) {
-      const icon = createBrandIconElement(pt.topClientId, { size: 12 });
+      const icon = createBrandIconElement(pt.topClientId, { size: 14 });
       rSub.append(icon, mk('span', undefined, `${getVendorLabel(pt.topClientId)} ${Math.round(pt.topClientShare * 100)}%`));
     } else {
       rSub.append(mk('span', undefined, pt.value > 0 ? '当日活跃' : '无消耗记录'));
@@ -778,7 +778,7 @@ export function renderTrendsCompareView(
       const top = mk('div', 'peak-top');
       const left = mk('div', 'bd-name');
       const clientTag = mk('span', 'peak-client');
-      const cIcon = createBrandIconElement(day.topClientId, { label: day.topClientLabel, size: 12 });
+      const cIcon = createBrandIconElement(day.topClientId, { label: day.topClientLabel, size: 14 });
       clientTag.append(cIcon, mk('span', undefined, `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`));
       left.append(mk('span', 'peak-rank', `#${idx + 1}`), mk('span', 'peak-date', day.date), clientTag);
       top.append(left, mk('span', 'peak-val', formatCompactTokens(day.tokens)));
@@ -865,7 +865,7 @@ export function renderToolsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const icon = createBrandIconElement(client.id, { label: client.label, size: 16 });
+    const icon = createBrandIconElement(client.id, { label: client.label, size: 20 });
     const title = mk('span', 'bd-title', client.label || getVendorLabel(client.id));
     title.title = `${client.label} (${client.id})`;
     left.append(icon, title);
@@ -994,7 +994,7 @@ export function renderProjectsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const icon = createBrandIconElement(project.clients[0]?.id, { label: project.label, size: 15 });
+    const icon = createBrandIconElement(project.clients[0]?.id, { label: project.label, size: 18 });
     const title = mk('span', 'bd-title', project.label);
     title.title = project.path || project.label;
     left.append(icon, title);
@@ -1032,7 +1032,7 @@ export function renderProjectsDeepView(
       const cStrip = mk('div', 'project-clients-strip');
       for (const c of project.clients) {
         const chip = mk('span', 'project-client-chip');
-        const cIcon = createBrandIconElement(c.id, { label: c.label, size: 12 });
+        const cIcon = createBrandIconElement(c.id, { label: c.label, size: 14 });
         const cPct = project.total_tokens > 0 ? Math.round((c.total_tokens / project.total_tokens) * 100) : 0;
         chip.append(cIcon, mk('span', undefined, `${c.label || getVendorLabel(c.id)} ${cPct}%`));
         cStrip.appendChild(chip);
@@ -1129,7 +1129,7 @@ export function renderModelsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const icon = createBrandIconElement(m.model, { provider: m.provider, label: m.model, size: 15 });
+    const icon = createBrandIconElement(m.model, { provider: m.provider, label: m.model, size: 18 });
     const title = mk('span', 'bd-title', m.model);
     title.title = `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}\n输入 ${formatExactNum(m.input_tokens)} · 缓存 ${formatExactNum(m.cache_read_tokens)} · 输出 ${formatExactNum(m.output_tokens)}`;
     left.append(icon, title, mk('span', 'bd-raw', getVendorLabel(m.client_id)));

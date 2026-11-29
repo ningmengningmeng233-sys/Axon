@@ -511,11 +511,11 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 .clients-list { display: flex; flex-direction: column; gap: 6px; }
 .bd-row { display: flex; flex-direction: column; gap: 5px; padding: 5px 6px; border-radius: 7px; background: var(--cb); border: 1px solid transparent; cursor: pointer; transition: border-color 0.14s, background 0.14s; }
 .bd-row:hover { border-color: var(--ln); background: var(--ch); }
-.bd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-.bd-name { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.bd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; min-height: 20px; }
+.bd-name { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; line-height: 20px; }
 .dot-mark { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-.brand-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 4px; overflow: hidden; color: var(--text); }
-.brand-icon svg { width: 100%; height: 100%; display: block; }
+.brand-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--text); }
+.brand-icon svg { width: 100%; height: 100%; display: block; shape-rendering: geometricPrecision; }
 .bd-title { font-size: 11px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bd-raw { font-size: 9.5px; color: var(--muted); white-space: nowrap; }
 .bd-metrics { display: flex; align-items: baseline; gap: 6px; flex-shrink: 0; font-variant-numeric: tabular-nums; }

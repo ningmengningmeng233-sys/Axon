@@ -693,6 +693,6 @@ test('brand icons resolve authentic vector marks for all primary AI tools and mo
 
   const g1 = renderBrandIconHtml('antigravity');
   const g2 = renderBrandIconHtml('antigravity');
-  assert.match(g1, /<svg viewBox="0 0 24 24"/);
+  assert.match(g1, /<svg viewBox="0 0 20 20"/);
   assert.notEqual(g1, g2, 'unique gradient IDs prevent multi-instance SVG defs collision');
 });
