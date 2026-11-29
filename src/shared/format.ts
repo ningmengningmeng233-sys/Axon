@@ -419,6 +419,55 @@ export function getRateHeatColor(rateTokPerMin: number, isLight = false, themePr
   return sampleSpectrumHex(0.25 + norm * 0.75, stops);
 }
 
+export interface ThemeChartPalette {
+  low: string;
+  midLow: string;
+  midHigh: string;
+  peak: string;
+  ma: string;
+}
+
+const THEME_CHART_PALETTES: Readonly<Record<string, ThemeChartPalette>> = {
+  'obsidian-prism': {
+    low: '#57a69c',
+    midLow: '#669df6',
+    midHigh: '#9b72cb',
+    peak: '#e08286',
+    ma: '#94b8e8',
+  },
+  'warm-carbon': {
+    low: '#7e967d',
+    midLow: '#bfa77a',
+    midHigh: '#dd9e69',
+    peak: '#df795b',
+    ma: '#c7b99e',
+  },
+  'daylight-crystal': {
+    low: '#4d93b0',
+    midLow: '#4a78d6',
+    midHigh: '#7c6dd8',
+    peak: '#cc6979',
+    ma: '#64748b',
+  },
+  'smoked-glass': {
+    low: '#79bca8',
+    midLow: '#7cb5d9',
+    midHigh: '#9caae0',
+    peak: '#d6938f',
+    ma: '#b8cde6',
+  },
+};
+
+export function getThemeChartPalette(isLight = false, themePreset?: string | null): ThemeChartPalette {
+  const explicit = String(themePreset || '').trim().toLowerCase();
+  if (explicit && THEME_CHART_PALETTES[explicit]) return THEME_CHART_PALETTES[explicit];
+  if (typeof document !== 'undefined') {
+    const domPreset = String(document.documentElement?.dataset?.themePreset || '').trim().toLowerCase();
+    if (domPreset && THEME_CHART_PALETTES[domPreset]) return THEME_CHART_PALETTES[domPreset];
+  }
+  return isLight ? THEME_CHART_PALETTES['daylight-crystal'] : THEME_CHART_PALETTES['obsidian-prism'];
+}
+
 /**
  * Maps remaining plan quota percentage (`0..100`) to a calm, theme-harmonized health gradient:
  * high remaining -> gentle cool base; low remaining -> soft warm warning end of active palette.

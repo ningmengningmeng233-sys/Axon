@@ -1481,9 +1481,9 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
 .trend-grid-line { stroke: rgba(var(--overlay-rgb), 0.1); stroke-width: 1; stroke-dasharray: 3 4; }
 .trend-axis-tick { fill: var(--muted); font-size: 8px; opacity: 0.72; font-variant-numeric: tabular-nums; }
 .trend-area-fill { fill: url(#lb-trend-area-grad); }
-.trend-stroke { fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.trend-ma7-line { fill: none; stroke: #73bdf5; stroke-width: 1.2; stroke-dasharray: 4 3; opacity: 0.85; }
-.trend-peak-dot { fill: var(--accent); stroke: rgba(10, 14, 20, 0.85); stroke-width: 1.2; }
+.trend-stroke { fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.trend-ma7-line { fill: none; stroke-width: 1.2; stroke-dasharray: 4 3; opacity: 0.82; }
+.trend-peak-dot { stroke: rgba(10, 14, 20, 0.85); stroke-width: 1.2; }
 .trend-crosshair { stroke: rgba(var(--accent-rgb), 0.5); stroke-width: 1; stroke-dasharray: 2 2; opacity: 0; pointer-events: none; }
 .trend-crosshair.is-active { opacity: 1; }
 .trend-hover-dot {

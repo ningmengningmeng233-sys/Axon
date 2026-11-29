@@ -1086,11 +1086,11 @@ input { user-select: text; }
   stroke-dasharray: 4 5;
   stroke: rgba(var(--line-rgb), 0.1);
 }
-.area-line { stroke-width: 2.1; stroke-linejoin: round; stroke-linecap: round; }
-.area-ma-line { stroke: #63B3F6; stroke-width: 1.5; stroke-dasharray: 5 4; opacity: 0.9; }
-.area-peak circle { fill: #7EE8C2; stroke: rgba(255, 255, 255, 0.7); stroke-width: 1; }
+.area-line { stroke-width: 2.2; stroke-linejoin: round; stroke-linecap: round; }
+.area-ma-line { stroke-width: 1.5; stroke-dasharray: 5 4; opacity: 0.78; }
+.area-peak circle { stroke: rgba(255, 255, 255, 0.75); stroke-width: 1.1; }
 .area-peak text {
-  fill: #dff7ee;
+  fill: var(--text);
   font-size: 10.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -1101,7 +1101,7 @@ input { user-select: text; }
 .area-legend-bg { fill: rgba(var(--panel-rgb), 0.72); stroke: var(--line); }
 .area-legend-text { fill: var(--muted); font-size: 10px; font-weight: 600; }
 .area-legend-line { stroke-width: 2.2; stroke-linecap: round; }
-.area-legend-ma { stroke: #63B3F6; stroke-width: 1.5; stroke-dasharray: 4 3; }
+.area-legend-ma { stroke-width: 1.5; stroke-dasharray: 4 3; opacity: 0.85; }
 .area-hover:hover { fill: rgba(var(--overlay-rgb), 0.06); }
 
 .tt-badge {

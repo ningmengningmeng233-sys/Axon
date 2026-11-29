@@ -1,5 +1,5 @@
 import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
-import type { BallProgressEvent, BallStateEvent, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
+import type { BallProgressEvent, BallStateEvent, MonitorSnapshot, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
 import { classifyLatencyTier, computeOrbTelemetry, createOrbCanvasController, mapStateToMotionMode, normalizeOrbSkin } from './orb_canvas.ts';
 import type { OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
@@ -107,7 +107,42 @@ function initBallUi(): void {
     s.setProperty('--aura', c1 + Math.round(Math.max(0.2, Math.min(0.9, aa)) * 255).toString(16).padStart(2, '0'));
   }) : null;
   let lastTok = 0, peekOn = false, peekT: number | null = null, dropT: number | null = null;
+  let mcpRate = 0, monitorRate = 0, lastMonToday = -1, lastMonAt = 0, lastTrafficAt = 0, decayT: number | null = null;
   let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
+
+  const clrDecay = () => { if (decayT !== null) { clearTimeout(decayT); decayT = null; } };
+  const pushLiveRate = (pulse = 0) => {
+    const combined = Math.max(mcpRate, monitorRate);
+    orb?.setTelemetry(undefined, combined, pulse);
+    clrDecay();
+    // Self-stopping idle cooldown timer: smoothly cools orb back to calm resting color when traffic pauses, then stops (0% idle CPU)
+    if (combined > 0) {
+      decayT = setTimeout(() => {
+        decayT = null;
+        if (Date.now() - lastTrafficAt < 10_000) {
+          pushLiveRate(0);
+          return;
+        }
+        mcpRate = mcpRate < 120 ? 0 : Math.round(mcpRate * 0.52);
+        monitorRate = monitorRate < 120 ? 0 : Math.round(monitorRate * 0.52);
+        pushLiveRate(0);
+      }, 8_000);
+    }
+  };
+  const ingestMonitorRate = (snap: MonitorSnapshot) => {
+    const todayTok = snap.periods?.today?.total_tokens ?? 0;
+    const now = Date.now();
+    if (lastMonToday >= 0 && todayTok > lastMonToday && lastMonAt > 0) {
+      const delta = todayTok - lastMonToday;
+      const elapsedMin = Math.max(0.2, (now - lastMonAt) / 60_000);
+      monitorRate = Math.round(delta / elapsedMin);
+      lastTrafficAt = now;
+      const pulse = Math.min(0.85, 0.25 + Math.log10(1 + delta / 5000) * 0.28);
+      pushLiveRate(pulse);
+    }
+    lastMonToday = todayTok;
+    lastMonAt = now;
+  };
 
   const q = (p: Promise<unknown>) => { void p.catch(() => {}); };
   const unpeek = () => root.classList.remove('is-peeking-left', 'is-peeking-right');
@@ -158,7 +193,12 @@ function initBallUi(): void {
     vis = ev.kill_switched ? 'approval' : mapTunnelToBallState(ev.tunnel_kind, ev.tunnel_phase, ev.has_working_job, ev.has_pending_approval);
     skin = normalizeOrbSkin(ev.skin);
     root.className = `${root.className.replace(/\b(?:state|skin)-\S+/g, '').trim()} state-${vis} skin-${skin}`;
-    if (ev.latency_ms !== undefined || ev.rate_tok_per_min !== undefined) orb?.setTelemetry(ev.latency_ms, ev.rate_tok_per_min);
+    if (ev.latency_ms !== undefined) orb?.setTelemetry(ev.latency_ms);
+    if (ev.rate_tok_per_min !== undefined) {
+      mcpRate = Math.max(0, Math.round(ev.rate_tok_per_min));
+      if (mcpRate > 0) lastTrafficAt = Date.now();
+      pushLiveRate(0);
+    }
     paintSkin();
     cap.handleState(ev, vis);
     schedPeek();
@@ -229,17 +269,20 @@ function initBallUi(): void {
     else return;
     paintSkin();
   });
-  addEventListener('beforeunload', () => { cap.dispose(); orb?.dispose(); });
+  addEventListener('beforeunload', () => { clrDecay(); cap.dispose(); orb?.dispose(); });
   void listenEvent<BallProgressEvent>(TAURI_EVENTS.BALL_PROGRESS, (ev) => {
     cap.handleProgress(ev);
     if (ev.kind === 'read' || ev.kind === 'write' || ev.kind === 'done') orb?.setTelemetry(undefined, undefined, ev.kind === 'write' ? 0.9 : 0.65);
   });
   void listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (st) => {
     const t = st.session?.total_tokens ?? 0;
-    const pulse = t > lastTok ? Math.min(1, 0.45 + Math.log10(1 + (t - lastTok) / 120) * 0.4) : 0;
+    const pulse = t > lastTok ? Math.min(0.85, 0.3 + Math.log10(1 + (t - lastTok) / 400) * 0.28) : 0;
     lastTok = t;
-    orb?.setTelemetry(undefined, st.rate_tok_per_min || 0, pulse);
+    mcpRate = Math.max(0, Math.round(st.rate_tok_per_min || 0));
+    if (mcpRate > 0) lastTrafficAt = Date.now();
+    pushLiveRate(pulse);
   });
+  void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, ingestMonitorRate);
   void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (ts) => orb?.setTelemetry(ts.phase === 'Online' ? ts.latency_ms : null));
   void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, applyState);
   void ipc.getAppState().then((s) => applyState({
@@ -247,7 +290,13 @@ function initBallUi(): void {
     has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已熔断' : '',
     skin: s.config.skin, edge_peek: s.config.stealth.edge_peek, latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
   })).catch(() => {});
-  void ipc.getTokenStats().then((s) => { lastTok = s.session?.total_tokens ?? 0; orb?.setTelemetry(undefined, s.rate_tok_per_min || 0); }).catch(() => {});
+  void ipc.getTokenStats().then((s) => {
+    lastTok = s.session?.total_tokens ?? 0;
+    mcpRate = Math.max(0, Math.round(s.rate_tok_per_min || 0));
+    if (mcpRate > 0) lastTrafficAt = Date.now();
+    pushLiveRate(0);
+  }).catch(() => {});
+  void ipc.getMonitorSnapshot().then(ingestMonitorRate).catch(() => {});
 }
 
 if (typeof document !== 'undefined') {

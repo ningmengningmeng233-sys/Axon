@@ -14,6 +14,7 @@ import {
   formatRelativeTime,
   formatResetCountdown,
   getQuotaRemainingGradient,
+  getThemeChartPalette,
   getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
@@ -865,12 +866,15 @@ function renderTrends(): void {
     });
     state.chartModel = model;
     state.chartKind = 'area';
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const chartPal = getThemeChartPalette(isLight);
     const every = Math.max(1, Math.ceil(model.points.length / 9));
     chartEl.innerHTML = areaTrendChartSvg(model, {
       yTicks: 4,
       formatTick: (v) => formatMetricVal(v, state.trendMetric),
       formatValue: (v) => formatMetricVal(v, state.trendMetric),
       axisLabel: (point, i) => (i % every === 0 ? shortDate(point.label) : ''),
+      palette: chartPal,
     });
     bindChartCrosshair(chartEl);
 
@@ -885,9 +889,10 @@ function renderTrends(): void {
       + `<span class="dash-legend-val">${escapeXml(value)}</span>`
       + `<span class="dash-legend-pct">${escapeXml(hint)}</span>`
       + `</div>`;
+    const curveSwatch = `linear-gradient(90deg, ${chartPal.low}, ${chartPal.midLow}, ${chartPal.midHigh}, ${chartPal.peak})`;
     legendEl.innerHTML =
-      legendRow('每日走势', '#7EE8C2', formatMetricVal(total, state.trendMetric), '累计')
-      + legendRow('7 日均线', '#63B3F6', formatMetricVal(latestMa, state.trendMetric), '最新');
+      legendRow('每日走势（低→高）', curveSwatch, formatMetricVal(total, state.trendMetric), '累计')
+      + legendRow('7 日均线', chartPal.ma, formatMetricVal(latestMa, state.trendMetric), '最新');
     applyBarScales(legendEl);
     return;
   }

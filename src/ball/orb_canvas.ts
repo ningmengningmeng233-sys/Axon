@@ -67,8 +67,8 @@ const P_ALERT = p3(0xe11d48, 0xfb7185, 0xfecdd3);
 const P_FAST = p3(0x10b981, 0x0ea5e9, 0x99f6e4);
 const P_MID = p3(0x2dd4bf, 0xd4a054, 0xfef3c7);
 const P_SLOW = p3(0xd97742, 0xe15b64, 0xfed7aa);
-const P_FLOW1 = p3(0x38bdf8, 0x818cf8, 0xe0e7ff);
-const P_FLOW2 = p3(0xf97316, 0xfb7185, 0xfde68a);
+const P_FLOW1 = p3(0x669df6, 0x9b72cb, 0xdbeafe);
+const P_FLOW2 = p3(0xd97c6c, 0xd28489, 0xf6d5b8);
 const mixPal = (a: Pal3, b: Pal3, t: number): Pal3 => [mixRgb(a[0], b[0], t), mixRgb(a[1], b[1], t), mixRgb(a[2], b[2], t)];
 
 export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0): OrbTelemetry {
@@ -82,8 +82,15 @@ export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | 
 
   const ms = latencyMs != null && Number.isFinite(latencyMs) ? max(0, latencyMs) : 40;
   const base = ms <= 220 ? P_FAST : ms < 800 ? mixPal(P_FAST, P_MID, (ms - 220) / 580) : ms < 1500 ? mixPal(P_MID, P_SLOW, (ms - 800) / 700) : P_SLOW;
-  const traffic = clamp01(log10(1 + (Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0) / 180) / 2.1 + clamp01(burst) * 0.55 + (state === 'working' ? 0.32 : 0));
-  const pal = traffic <= 0.02 ? base : traffic <= 0.55 ? mixPal(base, P_FLOW1, traffic * 1.15) : mixPal(mixPal(base, P_FLOW1, 0.63), P_FLOW2, (traffic - 0.55) / 0.45);
+  // Calibrated for modern LLM burn (0 -> 3K -> 15K -> 50K -> 180K tok/m) so heavy usage doesn't peg at 100% forever
+  const safeRate = Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0;
+  const rateNorm = log10(1 + safeRate / 1000) / log10(181);
+  const traffic = clamp01(rateNorm * 0.88 + clamp01(burst) * 0.50 + (state === 'working' ? 0.24 : 0));
+  const pal = traffic <= 0.02
+    ? base
+    : traffic <= 0.55
+      ? mixPal(base, P_FLOW1, traffic / 0.55)
+      : mixPal(P_FLOW1, P_FLOW2, (traffic - 0.55) / 0.45);
   return fix(pal, 0.95 + traffic * 1.75, 0.95 + traffic * 0.8, traffic > 0.15 ? 55 : 36, +(6.8 - traffic * 5.2).toFixed(2), 0.34 + traffic * 0.26, traffic);
 }
 

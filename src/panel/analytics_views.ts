@@ -11,6 +11,7 @@ import type {
 import {
   formatCompactTokens,
   formatReadableMoneyFromUsd,
+  getThemeChartPalette,
   getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
@@ -552,23 +553,47 @@ export function renderTrendsCompareView(
     }
 
     if (viewState.chartMode === 'area') {
+      const cPal = getThemeChartPalette(isLightSurface());
       const defs = mkSvg('defs', {});
-      const grad = mkSvg('linearGradient', { id: 'lb-trend-area-grad', x1: '0', y1: '0', x2: '0', y2: '1' });
-      grad.append(
-        mkSvg('stop', { class: 'spline-grad-top', offset: '0' }),
-        mkSvg('stop', { class: 'spline-grad-bottom', offset: '1' }),
+      const fillGrad = mkSvg('linearGradient', {
+        id: 'lb-trend-area-grad',
+        gradientUnits: 'userSpaceOnUse',
+        x1: '0',
+        y1: String(padTop),
+        x2: '0',
+        y2: String(baselineY),
+      });
+      fillGrad.append(
+        mkSvg('stop', { offset: '0%', 'stop-color': cPal.peak, 'stop-opacity': '0.38' }),
+        mkSvg('stop', { offset: '36%', 'stop-color': cPal.midHigh, 'stop-opacity': '0.24' }),
+        mkSvg('stop', { offset: '72%', 'stop-color': cPal.midLow, 'stop-opacity': '0.11' }),
+        mkSvg('stop', { offset: '100%', 'stop-color': cPal.low, 'stop-opacity': '0.01' }),
       );
-      defs.appendChild(grad);
+      const lineGrad = mkSvg('linearGradient', {
+        id: 'lb-trend-stroke-grad',
+        gradientUnits: 'userSpaceOnUse',
+        x1: '0',
+        y1: String(padTop),
+        x2: '0',
+        y2: String(baselineY),
+      });
+      lineGrad.append(
+        mkSvg('stop', { offset: '0%', 'stop-color': cPal.peak }),
+        mkSvg('stop', { offset: '36%', 'stop-color': cPal.midHigh }),
+        mkSvg('stop', { offset: '70%', 'stop-color': cPal.midLow }),
+        mkSvg('stop', { offset: '100%', 'stop-color': cPal.low }),
+      );
+      defs.append(fillGrad, lineGrad);
       svg.appendChild(defs);
 
       if (chartModel.areaPath) {
-        svg.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath }));
+        svg.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath, fill: 'url(#lb-trend-area-grad)' }));
       }
       if (chartModel.ma7Path) {
-        svg.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path }));
+        svg.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
       }
       if (chartModel.linePath) {
-        svg.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath }));
+        svg.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath, stroke: 'url(#lb-trend-stroke-grad)' }));
       }
       if (chartModel.peakPoint) {
         svg.appendChild(
@@ -576,7 +601,8 @@ export function renderTrendsCompareView(
             class: 'trend-peak-dot',
             cx: chartModel.peakPoint.x,
             cy: chartModel.peakPoint.y,
-            r: 3.4,
+            r: 3.6,
+            fill: cPal.peak,
           }),
         );
       }

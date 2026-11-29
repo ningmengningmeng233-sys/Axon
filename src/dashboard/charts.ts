@@ -1062,6 +1062,7 @@ export interface AreaTrendChartSvgOptions {
   gradientId?: string;
   seriesLabel?: string;
   maLabel?: string;
+  palette?: { low: string; midLow: string; midHigh: string; peak: string; ma: string };
 }
 
 export function areaTrendChartSvg(
@@ -1076,25 +1077,43 @@ export function areaTrendChartSvg(
   const gid = String(options.gradientId ?? 'dashAreaTrend');
   const seriesLabel = options.seriesLabel ?? '每日走势';
   const maLabel = options.maLabel ?? '7 日均线';
+  const pal = options.palette ?? {
+    low: '#57a69c',
+    midLow: '#669df6',
+    midHigh: '#9b72cb',
+    peak: '#e08286',
+    ma: '#94b8e8',
+  };
 
   if (!model.points.length) {
     return renderEmptyChartSvg(model.width, model.height, '暂无该周期的用量趋势数据');
   }
 
   const p = model.plot;
+  const yTop = svgRound(p.y);
+  const yBot = svgRound(p.y + p.h);
   const defs =
     `<defs>`
-    + `<linearGradient id="${escapeXml(gid)}Fill" x1="0" y1="0" x2="0" y2="1">`
-    + `<stop offset="0" stop-color="#63B3F6" stop-opacity="0.44"></stop>`
-    + `<stop offset="0.55" stop-color="#63B3F6" stop-opacity="0.13"></stop>`
-    + `<stop offset="1" stop-color="#63B3F6" stop-opacity="0"></stop>`
+    + `<linearGradient id="${escapeXml(gid)}Fill" gradientUnits="userSpaceOnUse" x1="0" y1="${yTop}" x2="0" y2="${yBot}">`
+    + `<stop offset="0%" stop-color="${escapeXml(pal.peak)}" stop-opacity="0.38"></stop>`
+    + `<stop offset="35%" stop-color="${escapeXml(pal.midHigh)}" stop-opacity="0.24"></stop>`
+    + `<stop offset="70%" stop-color="${escapeXml(pal.midLow)}" stop-opacity="0.11"></stop>`
+    + `<stop offset="100%" stop-color="${escapeXml(pal.low)}" stop-opacity="0.01"></stop>`
     + `</linearGradient>`
-    + `<linearGradient id="${escapeXml(gid)}Line" x1="0" y1="0" x2="1" y2="0">`
-    + `<stop offset="0" stop-color="#7EE8C2"></stop>`
-    + `<stop offset="1" stop-color="#63B3F6"></stop>`
+    + `<linearGradient id="${escapeXml(gid)}Line" gradientUnits="userSpaceOnUse" x1="0" y1="${yTop}" x2="0" y2="${yBot}">`
+    + `<stop offset="0%" stop-color="${escapeXml(pal.peak)}"></stop>`
+    + `<stop offset="34%" stop-color="${escapeXml(pal.midHigh)}"></stop>`
+    + `<stop offset="68%" stop-color="${escapeXml(pal.midLow)}"></stop>`
+    + `<stop offset="100%" stop-color="${escapeXml(pal.low)}"></stop>`
+    + `</linearGradient>`
+    + `<linearGradient id="${escapeXml(gid)}LegendLine" x1="0" y1="0" x2="1" y2="0">`
+    + `<stop offset="0%" stop-color="${escapeXml(pal.low)}"></stop>`
+    + `<stop offset="45%" stop-color="${escapeXml(pal.midLow)}"></stop>`
+    + `<stop offset="78%" stop-color="${escapeXml(pal.midHigh)}"></stop>`
+    + `<stop offset="100%" stop-color="${escapeXml(pal.peak)}"></stop>`
     + `</linearGradient>`
     + `<filter id="${escapeXml(gid)}Glow" x="-120%" y="-120%" width="340%" height="340%" color-interpolation-filters="sRGB">`
-    + `<feDropShadow dx="0" dy="0" stdDeviation="3.2" flood-color="#7EE8C2" flood-opacity="0.9"></feDropShadow>`
+    + `<feDropShadow dx="0" dy="0" stdDeviation="3.4" flood-color="${escapeXml(pal.peak)}" flood-opacity="0.88"></feDropShadow>`
     + `</filter>`
     + `</defs>`;
 
@@ -1108,7 +1127,7 @@ export function areaTrendChartSvg(
     ? `<path class="area-line" d="${model.linePath}" fill="none" stroke="url(#${escapeXml(gid)}Line)"></path>`
     : '';
   const maLine = model.maPath
-    ? `<path class="area-ma-line" d="${model.maPath}" fill="none"></path>`
+    ? `<path class="area-ma-line" d="${model.maPath}" fill="none" stroke="${escapeXml(pal.ma)}"></path>`
     : '';
 
   const slot = model.points.length > 1 ? p.w / (model.points.length - 1) : p.w;
@@ -1133,7 +1152,7 @@ export function areaTrendChartSvg(
       : model.peak.y - 10
     : p.y + 12;
   const peakSvg = model.peak
-    ? `<g class="area-peak"><circle cx="${svgRound(model.peak.x)}" cy="${svgRound(model.peak.y)}" r="4.4" filter="url(#${escapeXml(gid)}Glow)"></circle>`
+    ? `<g class="area-peak"><circle cx="${svgRound(model.peak.x)}" cy="${svgRound(model.peak.y)}" r="4.5" fill="${escapeXml(pal.peak)}" filter="url(#${escapeXml(gid)}Glow)"></circle>`
       + `<text x="${svgRound(model.peak.x)}" y="${svgRound(peakLabelY)}" text-anchor="middle">${escapeXml(formatValue(model.peak.value))}</text></g>`
     : '';
 
@@ -1143,9 +1162,9 @@ export function areaTrendChartSvg(
   const legend =
     `<g class="area-legend" transform="translate(${svgRound(legendX)},${svgRound(legendY)})">`
     + `<rect class="area-legend-bg" x="0" y="0" width="142" height="38" rx="7"></rect>`
-    + `<line class="area-legend-line" x1="9" y1="12" x2="23" y2="12" stroke="url(#${escapeXml(gid)}Line)"></line>`
+    + `<rect x="9" y="11" width="14" height="2.2" rx="1.1" fill="url(#${escapeXml(gid)}LegendLine)"></rect>`
     + `<text class="area-legend-text" x="28" y="15.5">${escapeXml(seriesLabel)}</text>`
-    + `<line class="area-legend-ma" x1="9" y1="27" x2="23" y2="27"></line>`
+    + `<line class="area-legend-ma" x1="9" y1="27" x2="23" y2="27" stroke="${escapeXml(pal.ma)}"></line>`
     + `<text class="area-legend-text" x="28" y="30.5">${escapeXml(maLabel)}</text>`
     + `</g>`;
 

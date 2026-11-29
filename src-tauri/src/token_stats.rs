@@ -478,13 +478,45 @@ impl TokenStatsEngine {
         Ok(())
     }
 
+    pub fn has_recent_events(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recent_events
+            .is_empty()
+    }
+
     pub fn spawn_flush_loop(self: Arc<Self>) {
         tauri::async_runtime::spawn(async move {
             loop {
-                self.wait_dirty().await;
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let engine = Arc::clone(&self);
-                let _ = tokio::task::spawn_blocking(move || engine.flush_if_dirty()).await;
+                if self.has_recent_events() {
+                    tokio::select! {
+                        _ = self.wait_dirty() => {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let engine = Arc::clone(&self);
+                            let _ = tokio::task::spawn_blocking(move || engine.flush_if_dirty()).await;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                            // Prune expired >60s sliding-window events and notify UI so live tok/m & orb smoothly cool down when idle
+                            let snap = self.snapshot();
+                            let cb_opt = self
+                                .on_update
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            if let Some(cb) = cb_opt {
+                                cb(snap);
+                            }
+                        }
+                    }
+                } else {
+                    // Zero active recent events: block indefinitely with 0% idle CPU
+                    self.wait_dirty().await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let engine = Arc::clone(&self);
+                    let _ = tokio::task::spawn_blocking(move || engine.flush_if_dirty()).await;
+                }
             }
         });
     }
