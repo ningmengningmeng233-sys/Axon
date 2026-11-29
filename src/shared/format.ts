@@ -296,74 +296,141 @@ const PERIOD_TOKEN_CEILINGS: Readonly<Record<UsagePeriodKey, number>> = {
   all: 6_000_000_000,
 };
 
+interface HeatColorStop {
+  pos: number;
+  rgb: readonly [number, number, number];
+}
+
+// Curated low-glare, eye-friendly continuous palettes harmonized with each of the 4 built-in themes.
+// Avoids harsh RGB neon bands while preserving smooth cool -> warm usage progression.
+const THEME_HEAT_PALETTES: Readonly<Record<string, ReadonlyArray<HeatColorStop>>> = {
+  // 黑曜光学: mist slate-blue -> prism sapphire -> soft amethyst -> muted coral-rose
+  'obsidian-prism': [
+    { pos: 0.0, rgb: [75, 109, 156] },  // #4b6d9c
+    { pos: 0.36, rgb: [102, 157, 246] }, // #669df6
+    { pos: 0.70, rgb: [155, 114, 203] }, // #9b72cb
+    { pos: 1.0, rgb: [210, 132, 137] },  // #d28489
+  ],
+  // 暖炭玄岩: muted sage -> warm champagne -> toasted caramel -> warm terracotta
+  'warm-carbon': [
+    { pos: 0.0, rgb: [120, 138, 120] }, // #788a78
+    { pos: 0.36, rgb: [184, 164, 123] }, // #b8a47b
+    { pos: 0.70, rgb: [217, 157, 106] }, // #d99d6a
+    { pos: 1.0, rgb: [212, 122, 94] },   // #d47a5e
+  ],
+  // 白昼冷晶: soft porcelain sky -> calm cobalt -> soft iris -> muted rosewood
+  'daylight-crystal': [
+    { pos: 0.0, rgb: [107, 151, 201] }, // #6b97c9
+    { pos: 0.36, rgb: [74, 120, 214] },  // #4a78d6
+    { pos: 0.70, rgb: [124, 109, 216] }, // #7c6dd8
+    { pos: 1.0, rgb: [196, 109, 123] },  // #c46d7b
+  ],
+  // 烟熏玻璃: muted seafoam -> frosted sky -> mist periwinkle -> soft dusty peach-rose
+  'smoked-glass': [
+    { pos: 0.0, rgb: [121, 176, 161] }, // #79b0a1
+    { pos: 0.36, rgb: [124, 181, 217] }, // #7cb5d9
+    { pos: 0.70, rgb: [152, 169, 220] }, // #98a9dc
+    { pos: 1.0, rgb: [204, 144, 141] },  // #cc908d
+  ],
+};
+
+function resolveActiveHeatStops(isLight: boolean, themePreset?: string | null): ReadonlyArray<HeatColorStop> {
+  const explicit = String(themePreset || '').trim().toLowerCase();
+  if (explicit && THEME_HEAT_PALETTES[explicit]) {
+    return THEME_HEAT_PALETTES[explicit];
+  }
+  if (typeof document !== 'undefined') {
+    const domPreset = String(document.documentElement?.dataset?.themePreset || '').trim().toLowerCase();
+    if (domPreset && THEME_HEAT_PALETTES[domPreset]) {
+      return THEME_HEAT_PALETTES[domPreset];
+    }
+  }
+  return isLight ? THEME_HEAT_PALETTES['daylight-crystal'] : THEME_HEAT_PALETTES['obsidian-prism'];
+}
+
+function rgbHex(rgb: readonly [number, number, number]): string {
+  const [r, g, b] = rgb.map((v) => Math.max(0, Math.min(255, Math.round(v))));
+  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
+}
+
+function sampleSpectrumHex(t: number, stops: ReadonlyArray<HeatColorStop>): string {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  for (let i = 1; i < stops.length; i += 1) {
+    const prev = stops[i - 1];
+    const curr = stops[i];
+    if (clamped <= curr.pos) {
+      const span = Math.max(1e-6, curr.pos - prev.pos);
+      const local = (clamped - prev.pos) / span;
+      return rgbHex([
+        prev.rgb[0] + (curr.rgb[0] - prev.rgb[0]) * local,
+        prev.rgb[1] + (curr.rgb[1] - prev.rgb[1]) * local,
+        prev.rgb[2] + (curr.rgb[2] - prev.rgb[2]) * local,
+      ]);
+    }
+  }
+  return rgbHex(stops[stops.length - 1].rgb);
+}
+
+function buildContinuousSpectrumGradient(heat: number, isLight: boolean, themePreset?: string | null): string {
+  const stops = resolveActiveHeatStops(isLight, themePreset);
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(heat) ? heat : 0));
+  // Strictly monotonic sweep [0.16 .. 1.00] along the theme's calm analogous ramp
+  const endPos = 0.16 + clamped * 0.84;
+  const parts: string[] = [`${rgbHex(stops[0].rgb)} 0%`];
+  for (let i = 1; i < stops.length; i += 1) {
+    if (stops[i].pos < endPos - 0.05) {
+      const pct = Math.round((stops[i].pos / endPos) * 100);
+      parts.push(`${rgbHex(stops[i].rgb)} ${pct}%`);
+    }
+  }
+  parts.push(`${sampleSpectrumHex(endPos, stops)} 100%`);
+  return `linear-gradient(90deg, ${parts.join(', ')})`;
+}
+
 /**
  * Maps consumption intensity (combining relative share `0..1` AND absolute token volume scaled to period)
- * to a smooth 5-tier luminous gradient so heavy real-world burn stands out even when spread across tools:
- * <12% emerald-teal -> <30% sky-blue -> <55% amber-gold -> <75% coral-orange -> >=75% flame-crimson.
+ * to a calm, eye-friendly continuous multi-stop gradient harmonized with the active theme skin.
  */
 export function getUsageIntensityGradient(
   ratio: number,
   isLight = false,
   tokens?: number,
   period: UsagePeriodKey = 'today',
+  themePreset?: string | null,
 ): string {
   const share = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
   let volumeHeat = 0;
   if (tokens != null && Number.isFinite(tokens) && tokens > 0) {
     const ceiling = PERIOD_TOKEN_CEILINGS[period] ?? PERIOD_TOKEN_CEILINGS.today;
     const baseUnit = ceiling * 0.01;
-    volumeHeat = Math.max(0, Math.min(1, Math.log10(1 + tokens / baseUnit) / Math.log10(101))) * 0.92;
+    volumeHeat = Math.max(0, Math.min(1, Math.log10(1 + tokens / baseUnit) / Math.log10(101))) * 0.94;
   }
-  const r = Math.max(share, volumeHeat);
-  if (isLight) {
-    if (r >= 0.75) return 'linear-gradient(90deg, #ea580c, #e11d48)';
-    if (r >= 0.55) return 'linear-gradient(90deg, #f59e0b, #ea580c)';
-    if (r >= 0.30) return 'linear-gradient(90deg, #ca8a04, #d97706)';
-    if (r >= 0.12) return 'linear-gradient(90deg, #0284c7, #2563eb)';
-    return 'linear-gradient(90deg, #0d9488, #10b981)';
-  }
-  if (r >= 0.75) return 'linear-gradient(90deg, #f97316, #fb7185)';
-  if (r >= 0.55) return 'linear-gradient(90deg, #fb923c, #f97316)';
-  if (r >= 0.30) return 'linear-gradient(90deg, #facc15, #f59e0b)';
-  if (r >= 0.12) return 'linear-gradient(90deg, #38bdf8, #60a5fa)';
-  return 'linear-gradient(90deg, #2dd4bf, #34d399)';
+  const heat = Math.max(share, volumeHeat);
+  return buildContinuousSpectrumGradient(heat, isLight, themePreset);
 }
 
 /**
- * Maps real-time throughput (`tok/m`) to an accent text color matching the 5-tier heat scale.
+ * Maps real-time throughput (`tok/m`) to a calm, eye-friendly accent color matching the active theme.
  */
-export function getRateHeatColor(rateTokPerMin: number, isLight = false): string {
+export function getRateHeatColor(rateTokPerMin: number, isLight = false, themePreset?: string | null): string {
   const r = Number.isFinite(rateTokPerMin) ? Math.max(0, rateTokPerMin) : 0;
-  if (isLight) {
-    if (r >= 45_000) return '#e11d48';
-    if (r >= 20_000) return '#ea580c';
-    if (r >= 8_000) return '#d97706';
-    if (r >= 2_000) return '#0284c7';
-    return '#0d9488';
-  }
-  if (r >= 45_000) return '#fb7185';
-  if (r >= 20_000) return '#fb923c';
-  if (r >= 8_000) return '#fbbf24';
-  if (r >= 2_000) return '#38bdf8';
-  return '#34d399';
+  const stops = resolveActiveHeatStops(isLight, themePreset);
+  const norm = Math.min(1, Math.log10(1 + r / 1500) / Math.log10(1 + 60_000 / 1500));
+  return sampleSpectrumHex(0.25 + norm * 0.75, stops);
 }
 
 /**
- * Maps remaining plan quota percentage (`0..100`) to a 4-tier intuitive health gradient:
- * >65% healthy emerald -> >35% calm sky-blue -> >15% warm amber-orange -> <=15% alert crimson.
+ * Maps remaining plan quota percentage (`0..100`) to a calm, theme-harmonized health gradient:
+ * high remaining -> gentle cool base; low remaining -> soft warm warning end of active palette.
  */
-export function getQuotaRemainingGradient(remainingPct: number, isLight = false): string {
+export function getQuotaRemainingGradient(
+  remainingPct: number,
+  isLight = false,
+  themePreset?: string | null,
+): string {
   const pct = Number.isFinite(remainingPct) ? Math.max(0, Math.min(100, remainingPct)) : 0;
-  if (isLight) {
-    if (pct <= 15) return 'linear-gradient(90deg, #dc2626, #e11d48)';
-    if (pct <= 35) return 'linear-gradient(90deg, #d97706, #ea580c)';
-    if (pct <= 65) return 'linear-gradient(90deg, #0284c7, #2563eb)';
-    return 'linear-gradient(90deg, #0d9488, #10b981)';
-  }
-  if (pct <= 15) return 'linear-gradient(90deg, #f97316, #f43f5e)';
-  if (pct <= 35) return 'linear-gradient(90deg, #fbbf24, #f97316)';
-  if (pct <= 65) return 'linear-gradient(90deg, #38bdf8, #60a5fa)';
-  return 'linear-gradient(90deg, #2dd4bf, #34d399)';
+  const usedHeat = 1 - pct / 100;
+  return buildContinuousSpectrumGradient(usedHeat, isLight, themePreset);
 }
 
 // 吸收自 Token-Monitor homeModulePreferences.js

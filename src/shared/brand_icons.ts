@@ -103,9 +103,9 @@ export function resolveBrandIconKey(idOrModel: string | null | undefined, provid
 function buildBrandSvg(key: BrandIconKey, label?: string, fallbackId?: string): string {
   const n = ++gradSeq;
   switch (key) {
-    // Antigravity: full-bleed bold rainbow curved gravity-arch A (no cramped white box!)
+    // Antigravity: smooth Google-spectrum multi-directional radial aura on gravity-arch A (matches Antigravity.exe)
     case 'antigravity':
-      return `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><defs><linearGradient id="ag-${n}" x1="10" y1="2" x2="10" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FF4D4F"/><stop offset="28%" stop-color="#FACC15"/><stop offset="56%" stop-color="#22C55E"/><stop offset="80%" stop-color="#06B6D4"/><stop offset="100%" stop-color="#3B82F6"/></linearGradient></defs><path d="M2.5 17.5C5.6 12.2 7.5 2.5 10 2.5s4.4 9.7 7.5 15c-2.2-1.1-4.1-4.6-7.5-4.6s-5.3 3.5-7.5 4.6Z" fill="url(#ag-${n})"/></svg>`;
+      return `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><defs><linearGradient id="ag-${n}" x1="3" y1="17" x2="15" y2="3" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3B82F6"/><stop offset="46%" stop-color="#22C55E"/><stop offset="76%" stop-color="#FACC15"/><stop offset="100%" stop-color="#EF4444"/></linearGradient><radialGradient id="agb-${n}" cx="15.5" cy="16.5" r="10.5" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8"/><stop offset="55%" stop-color="#3B82F6" stop-opacity=".85"/><stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/></radialGradient></defs><path d="M2.5 17.5C5.6 12.2 7.5 2.5 10 2.5s4.4 9.7 7.5 15c-2.2-1.1-4.1-4.6-7.5-4.6s-5.3 3.5-7.5 4.6Z" fill="url(#ag-${n})"/><path d="M2.5 17.5C5.6 12.2 7.5 2.5 10 2.5s4.4 9.7 7.5 15c-2.2-1.1-4.1-4.6-7.5-4.6s-5.3 3.5-7.5 4.6Z" fill="url(#agb-${n})"/></svg>`;
 
     // Command Code: pixel-snapped full-bleed ⌘ Command symbol (2px integer bars on 20x20 grid!)
     case 'commandcode':
@@ -115,9 +115,10 @@ function buildBrandSvg(key: BrandIconKey, label?: string, fallbackId?: string): 
     case 'lingoball':
       return `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><polygon points="10,2 2.5,15.5 6.2,15.5 10,8.2" fill="currentColor"/><polygon points="10,2 17.5,15.5 13.8,15.5 10,8.2" fill="currentColor" fill-opacity=".48"/><polygon points="10,12 13,15.5 10,18.5 7,15.5" fill="#10B981"/></svg>`;
 
-    // ZCode: pixel-snapped bold split geometric Z (integer top y=3..6, bottom y=14..17!)
+    // ZCode: exact 180-degree symmetrical 3-piece split Z matching F:\AI\ZCode\resources\icon_windows.png
+    // Top bar y=3..6, bottom bar y=14..17, uniform 2px crisp diagonal cuts on both top & bottom!
     case 'zcode':
-      return `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M2 3h9l-1.8 3H2V3Zm11.2 0H18L9.6 17H4.8L13.2 3Zm-2.4 11H18v3H9l1.8-3Z" fill="currentColor"/></svg>`;
+      return `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M2.5 3h7.6L8 6H2.5V3ZM12.1 3h5.4L7.9 17H2.5L12.1 3ZM12 14h5.5v3H9.9L12 14Z" fill="currentColor"/></svg>`;
 
     // Cherry Studio: crisp twin vibrant coral-red cherries + clean bright emerald stem & leaf (100% legible at 20px!)
     case 'cherrystudio':

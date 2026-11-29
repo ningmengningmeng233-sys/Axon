@@ -531,9 +531,11 @@ function initPanelUi(): void {
     setTxt('val-bg-opacity', `${appearance.background_opacity}%`);
   };
 
+  let onThemePaletteChanged: (() => void) | null = null;
   const applyAndSyncAppearance = (partial: Partial<AppearanceConfig>, themeHint?: AppStateSnapshot['theme']) => {
     const resolved = applyAppearanceToDocument(partial, themeHint, document);
     syncAppearanceControls(resolved);
+    onThemePaletteChanged?.();
     return resolved;
   };
 
@@ -1434,6 +1436,12 @@ function initPanelUi(): void {
       : '首次扫描将自动下载校验 tokscale 引擎';
     const rtNames = snap.local_runtimes.filter((r) => r.running).map((r) => r.label);
     setTxt('scan-engine-status', `${tokText}${rtNames.length ? ` · 运行中: ${rtNames.join(' / ')}` : ''}`);
+  };
+  onThemePaletteChanged = () => {
+    renderOverviewCard();
+    renderLimitsCard();
+    renderClientsCard();
+    renderActiveSubview();
   };
 
   const applyCurrency = (next: CurrencyCode) => {

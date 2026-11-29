@@ -654,26 +654,26 @@ test('optical prism rim uses 2D canvas near-field radial glow without static con
 });
 
 test('usage and quota progress bar gradients shift cleanly across intensity tiers', () => {
-  const tiers = [0.02, 0.18, 0.42, 0.65, 0.85].map((r) => getUsageIntensityGradient(r, false));
+  const tiers = [0.02, 0.18, 0.42, 0.65, 0.85].map((r) => getUsageIntensityGradient(r, false, undefined, 'today', 'obsidian-prism'));
   assert.equal(new Set(tiers).size, 5);
   assert.ok(tiers.every((g) => g.startsWith('linear-gradient(90deg,')));
-  assert.notEqual(getUsageIntensityGradient(0.85, false), getUsageIntensityGradient(0.85, true));
-  // Heavy absolute token burn escalates color even when relative share is modest
-  assert.equal(
-    getUsageIntensityGradient(0.14, false, 350_000_000, 'today'),
-    getUsageIntensityGradient(0.65, false),
+  // Heavy bars include calm multi-stop transitions along the theme's analogous ramp
+  assert.ok((tiers[4].match(/#/g) ?? []).length >= 3);
+  // Each of the 4 themes produces its own harmonized eye-friendly gradient palette
+  const themeGrads = ['obsidian-prism', 'warm-carbon', 'daylight-crystal', 'smoked-glass'].map((id) =>
+    getUsageIntensityGradient(0.85, id === 'daylight-crystal', undefined, 'today', id),
   );
-  assert.equal(
-    getUsageIntensityGradient(0.48, false, 7_500_000_000, 'all'),
-    getUsageIntensityGradient(0.85, false),
-  );
-  assert.equal(
-    getUsageIntensityGradient(0.01, false, 28_000, 'today'),
-    getUsageIntensityGradient(0.02, false),
-  );
-  assert.notEqual(getRateHeatColor(500, false), getRateHeatColor(52_000, false));
+  assert.equal(new Set(themeGrads).size, 4);
+  // Heavy absolute token burn escalates color stops even when relative share is modest
+  const lowShareOnly = getUsageIntensityGradient(0.14, false, undefined, 'today', 'obsidian-prism');
+  const heavyTodayBurn = getUsageIntensityGradient(0.14, false, 350_000_000, 'today', 'obsidian-prism');
+  assert.notEqual(heavyTodayBurn, lowShareOnly);
+  assert.ok((heavyTodayBurn.match(/#/g) ?? []).length >= (lowShareOnly.match(/#/g) ?? []).length);
+  const heavyAllBurn = getUsageIntensityGradient(0.48, false, 7_500_000_000, 'all', 'obsidian-prism');
+  assert.ok((heavyAllBurn.match(/#/g) ?? []).length >= 3);
+  assert.notEqual(getRateHeatColor(500, false, 'obsidian-prism'), getRateHeatColor(52_000, false, 'obsidian-prism'));
 
-  const quotaTiers = [90, 50, 25, 8].map((pct) => getQuotaRemainingGradient(pct, false));
+  const quotaTiers = [90, 50, 25, 8].map((pct) => getQuotaRemainingGradient(pct, false, 'obsidian-prism'));
   assert.equal(new Set(quotaTiers).size, 4);
   assert.ok(quotaTiers.every((g) => g.startsWith('linear-gradient(90deg,')));
 });

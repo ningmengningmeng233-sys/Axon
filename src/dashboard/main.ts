@@ -216,6 +216,7 @@ async function applySkinPreset(preset: ThemePreset): Promise<void> {
   };
   applyAppearanceToDocument(currentAppearance, preset.baseTheme, document);
   renderDashSkinMenu();
+  renderAll();
 
   const menu = byId('dashSkinMenu');
   const btn = byId('dashSkinBtn');
@@ -1948,8 +1949,12 @@ async function boot(): Promise<void> {
     listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
       currentAppearance = payload.appearance;
       applyAppearanceToDocument(payload.appearance, payload.theme, document);
-      if (!document.hidden) renderDashSkinMenu();
-      else dirtyDash = true;
+      if (!document.hidden) {
+        renderDashSkinMenu();
+        renderAll();
+      } else {
+        dirtyDash = true;
+      }
     }),
     listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
       if (isDashboardTab(payload.tab)) {
