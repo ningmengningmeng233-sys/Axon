@@ -107,7 +107,7 @@ function initBallUi(): void {
     s.setProperty('--aura', c1 + Math.round(Math.max(0.2, Math.min(0.9, aa)) * 255).toString(16).padStart(2, '0'));
   }) : null;
   let lastTok = 0, peekOn = false, peekT: number | null = null, dropT: number | null = null;
-  let vis: BallVisualState = 'off', skin: OrbSkinId = 'glass';
+  let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
 
   const q = (p: Promise<unknown>) => { void p.catch(() => {}); };
   const unpeek = () => root.classList.remove('is-peeking-left', 'is-peeking-right');

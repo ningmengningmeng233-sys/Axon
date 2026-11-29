@@ -391,7 +391,10 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 .period-pill:hover { color: var(--text); }
 .period-pill.active { background: var(--as); color: var(--accent); }
 
-.currency-pill { color: var(--accent); border-color: rgba(var(--accent-rgb), 0.3); }
+.currency-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--sn); border: 1px solid var(--ln); }
+.currency-seg-btn { border: 0; border-radius: 5px; padding: 2px 8px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 700; line-height: 1.3; cursor: pointer; }
+.currency-seg-btn:hover { color: var(--text); }
+.currency-seg-btn.active { background: var(--as); color: var(--accent); }
 .refresh-mini-btn.is-refreshing { animation: spin-icon 0.9s linear infinite; color: var(--accent); }
 @keyframes spin-icon { to { transform: rotate(360deg); } }
 
@@ -946,6 +949,8 @@ input[type="color"] { width: 28px; height: 22px; padding: 0; border: 1px solid v
 .orb-p-glass { background: radial-gradient(circle at 34% 40%, #3ba0ffdd, #0000 52%), radial-gradient(circle at 66% 58%, #a077ffdd, #0000 54%), radial-gradient(circle at 50% 62%, #34d399cc, #070910 78%); }
 .orb-p-caustic { background: radial-gradient(circle at 30% 34%, #a5f3fc 0%, #22d3ee99 24%, #0000 54%), radial-gradient(circle at 52% 48%, #0ea5e9 10%, #0c4a6e 56%, #061830 92%); }
 .orb-p-light { background: conic-gradient(from 210deg, #e2e8f0, #93c5fd, #f9a8d4, #fde68a, #6ee7b7, #cbd5e1, #e2e8f0); }
+.orb-p-prism { background: radial-gradient(circle at 50% 46%, #86eaca 0%, #86eaca 13%, #0000 20%), radial-gradient(circle, #090b12 58%, #161b29 90%); }
+.orb-p-prism::after { content: ""; position: absolute; inset: 0; border-radius: 50%; padding: 2px; background: conic-gradient(from 210deg, #f8fafc, #669df6, #9b72cb, #fbbc04, #f8fafc); -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px)); mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px)); }
 
 .ios-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; cursor: pointer; }
 .ios-switch {

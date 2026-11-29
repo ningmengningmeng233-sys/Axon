@@ -39,7 +39,10 @@
           <button id="dashSkinBtn" class="dash-pill-btn" type="button" aria-expanded="false" title="切换皮肤">皮肤 ▾</button>
           <div id="dashSkinMenu" class="dash-menu dash-skin-menu" hidden></div>
         </div>
-        <button id="currencyToggle" class="dash-pill-btn" type="button" title="一键切换人民币 / 美元">¥ CNY</button>
+        <div id="currencyToggle" class="seg seg--sm dash-currency-toggle" role="group" aria-label="切换计价币种" title="切换人民币 / 美元计价">
+          <button class="seg-btn" data-currency="CNY" type="button" aria-pressed="true">¥ CNY</button>
+          <button class="seg-btn" data-currency="USD" type="button" aria-pressed="false">$ USD</button>
+        </div>
         <div class="dash-export-wrap">
           <button id="exportMenuBtn" class="dash-pill-btn" type="button" aria-expanded="false" title="导出用量账单报告">导出 ▾</button>
           <div id="exportMenu" class="dash-menu" hidden>

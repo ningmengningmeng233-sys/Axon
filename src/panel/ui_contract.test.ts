@@ -28,6 +28,7 @@ import {
 import { resolveCommandEdit, shouldAllowSessionCheckbox } from '../approve/main.ts';
 import {
   createEmptyMonitorSnapshot,
+  DEFAULT_APPEARANCE_CONFIG,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -590,7 +591,7 @@ test('applyAppearanceToDocument writes surface-style, theme, and full optical CS
   assert.equal(props.get('--h1'), 'rgba(37, 99, 235, 0.22)');
   assert.equal(props.get('--h4'), '#1d4ed8');
   assert.equal(props.get('--ln'), 'rgba(15, 23, 42, 0.09)');
-  assert.equal(props.get('--glass-alpha'), '0.68');
+  assert.equal(props.get('--glass-alpha'), '0.95');
 
   applyAppearanceToDocument({ theme_preset: 'obsidian-prism' }, 'obsidian', doc);
   assert.equal(doc.documentElement.dataset.surfaceStyle, 'optical');
@@ -616,4 +617,22 @@ test('panel and dashboard markup expose the one-click skin switchers', () => {
 
   assert.match(dashboardHtml, /id="dashSkinBtn"/);
   assert.match(dashboardHtml, /id="dashSkinMenu"/);
+});
+
+test('default appearance is obsidian-prism and both windows expose two-segment currency switches', () => {
+  assert.equal(DEFAULT_APPEARANCE_CONFIG.theme_preset, 'obsidian-prism');
+  assert.equal(DEFAULT_APPEARANCE_CONFIG.glass_opacity, 95);
+  assert.equal(DEFAULT_APPEARANCE_CONFIG.glass_blur, 18);
+
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const dashboardHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+
+  for (const html of [indexHtml, dashboardHtml]) {
+    assert.match(html, /data-currency="CNY"/);
+    assert.match(html, /data-currency="USD"/);
+  }
+
+  const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
+  assert.match(orbSrc, /M==6/);
 });

@@ -478,10 +478,11 @@ function initPanelUi(): void {
     btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
   });
 
-  // 初始化 6 款灵珠皮肤
+  // 初始化 7 款灵珠皮肤
   const skinGrid = byId('skin-grid');
   if (skinGrid) {
     const skins: ReadonlyArray<readonly [string, string]> = [
+      ['prism', '黑曜光棱'],
       ['bridge', '彗星极光'],
       ['plasma', '特斯拉离子'],
       ['galaxy', '微缩星河'],
@@ -541,7 +542,7 @@ function initPanelUi(): void {
     }, 120);
   };
 
-  applyAndSyncAppearance(currentAppearance, 'dark');
+  applyAndSyncAppearance(DEFAULT_APPEARANCE_CONFIG, 'obsidian');
   installPrismPointerFx(document);
 
   // 模块显隐与顺序渲染
@@ -774,6 +775,18 @@ function initPanelUi(): void {
     bar.hidden = true;
   };
 
+  const syncCurrencyToggle = () => {
+    const wrap = byId('btn-toggle-currency');
+    if (wrap) {
+      wrap.querySelectorAll<HTMLButtonElement>('[data-currency]').forEach((btn) => {
+        const on = btn.dataset.currency === currentCurrency;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', String(on));
+      });
+    }
+    if (selCurrency) selCurrency.value = currentCurrency;
+  };
+
   const renderOverviewCard = () => {
     const stats = currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today;
     const mcpScope = currentTokenStats?.today;
@@ -830,8 +843,7 @@ function initPanelUi(): void {
       `${getUsagePeriodLabel(currentPeriod)} · ${stats.message_count} 次调用 · 缓存命中 ${hitPct}% · 灵桥 ${mcpCalls} 次`,
     );
 
-    const curBtn = buttonById('btn-toggle-currency');
-    if (curBtn) curBtn.textContent = currentCurrency === 'CNY' ? '¥ CNY' : '$ USD';
+    syncCurrencyToggle();
 
     document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.period === currentPeriod);
@@ -1387,6 +1399,7 @@ function initPanelUi(): void {
   const renderMonitorSnapshot = (snap: MonitorSnapshot) => {
     currentMonitor = snap;
     if (snap.currency) currentCurrency = snap.currency;
+    syncCurrencyToggle();
     renderMonitorStatusBar();
     renderOverviewCard();
     renderLimitsCard();
@@ -1408,6 +1421,26 @@ function initPanelUi(): void {
       : '首次扫描将自动下载校验 tokscale 引擎';
     const rtNames = snap.local_runtimes.filter((r) => r.running).map((r) => r.label);
     setTxt('scan-engine-status', `${tokText}${rtNames.length ? ` · 运行中: ${rtNames.join(' / ')}` : ''}`);
+  };
+
+  const applyCurrency = (next: CurrencyCode) => {
+    currentCurrency = next;
+    syncCurrencyToggle();
+    renderOverviewCard();
+    renderClientsCard();
+    renderHeatmap();
+    renderHomeTrendSpline(
+      byId('home-trend-plot'),
+      byId('home-trend-meta'),
+      byId('home-trend-dates'),
+      currentMonitor,
+      currentCurrency,
+      () => switchPanelView('trends'),
+    );
+    renderActiveSubview();
+    if (isTauriRuntime()) {
+      void ipc.updateMonitorConfig({ currency: currentCurrency }).then(commitSnapshot).catch(fail);
+    }
   };
 
   // 隧道与桥接条渲染
@@ -1622,7 +1655,7 @@ function initPanelUi(): void {
     if (!userSelectedPeriod && monitorCfg.default_period) {
       currentPeriod = monitorCfg.default_period;
     }
-    if (selCurrency) selCurrency.value = currentCurrency;
+    syncCurrencyToggle();
     if (selDefaultPeriod) selDefaultPeriod.value = monitorCfg.default_period ?? 'today';
     if (selRefreshInterval) selRefreshInterval.value = String(monitorCfg.refresh_interval_sec ?? 60);
     if (selExportPeriod) selExportPeriod.value = monitorCfg.default_period ?? 'month';
@@ -2138,24 +2171,12 @@ function initPanelUi(): void {
     });
   });
 
-  byId('btn-toggle-currency')?.addEventListener('click', () => {
-    currentCurrency = currentCurrency === 'CNY' ? 'USD' : 'CNY';
-    if (selCurrency) selCurrency.value = currentCurrency;
-    renderOverviewCard();
-    renderClientsCard();
-    renderHeatmap();
-    renderHomeTrendSpline(
-      byId('home-trend-plot'),
-      byId('home-trend-meta'),
-      byId('home-trend-dates'),
-      currentMonitor,
-      currentCurrency,
-      () => switchPanelView('trends'),
-    );
-    renderActiveSubview();
-    if (isTauriRuntime()) {
-      void ipc.updateMonitorConfig({ currency: currentCurrency }).then(commitSnapshot).catch(fail);
-    }
+  byId('btn-toggle-currency')?.addEventListener('click', (ev) => {
+    const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-currency]');
+    const next = target?.dataset.currency;
+    if (next !== 'CNY' && next !== 'USD') return;
+    if (next === currentCurrency) return;
+    applyCurrency(next);
   });
 
   for (const mins of [5, 15] as const) {
@@ -2193,10 +2214,7 @@ function initPanelUi(): void {
 
   selCurrency?.addEventListener('change', () => {
     const val: CurrencyCode = selCurrency.value === 'USD' ? 'USD' : 'CNY';
-    currentCurrency = val;
-    renderOverviewCard();
-    renderClientsCard();
-    if (isTauriRuntime()) void ipc.updateMonitorConfig({ currency: val }).then(commitSnapshot).catch(fail);
+    applyCurrency(val);
   });
 
   selRefreshInterval?.addEventListener('change', () => {

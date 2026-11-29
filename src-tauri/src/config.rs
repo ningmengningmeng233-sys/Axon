@@ -158,15 +158,15 @@ impl UsagePeriodKey {
 }
 
 fn default_theme_preset() -> String {
-    "smoked-glass".to_string()
+    "obsidian-prism".to_string()
 }
 
 fn default_glass_opacity() -> u8 {
-    68
+    95
 }
 
 fn default_glass_blur() -> u8 {
-    32
+    18
 }
 
 fn default_ui_zoom() -> u16 {
@@ -435,7 +435,7 @@ impl Default for WorkspaceSafetyPolicy {
 }
 
 fn default_theme() -> String {
-    "dark".to_string()
+    "obsidian".to_string()
 }
 
 fn default_toggle_panel_shortcut() -> String {
@@ -509,7 +509,7 @@ impl Default for AppConfig {
             auto_approve_normal_writes: true,
             kill_switch_shortcut: "Ctrl+Shift+Alt+X".to_string(),
             stealth: StealthConfig::default(),
-            skin: "glass".to_string(),
+            skin: "prism".to_string(),
             theme: default_theme(),
             workspace_policies: HashMap::new(),
             ngrok_domain: None,
@@ -1145,9 +1145,9 @@ mod merge_config_tests {
         assert!(cfg.auto_reconnect_tunnel);
         assert_eq!(cfg.last_active_tunnel_kind, None);
         assert_eq!(cfg.panel_bounds, None);
-        assert_eq!(cfg.appearance.theme_preset, "smoked-glass");
-        assert_eq!(cfg.appearance.glass_opacity, 68);
-        assert_eq!(cfg.appearance.glass_blur, 32);
+        assert_eq!(cfg.appearance.theme_preset, "obsidian-prism");
+        assert_eq!(cfg.appearance.glass_opacity, 95);
+        assert_eq!(cfg.appearance.glass_blur, 18);
         assert_eq!(cfg.appearance.ui_zoom, 100);
         assert_eq!(cfg.appearance.windows_backdrop, WindowsBackdrop::Acrylic);
         assert_eq!(cfg.appearance.background_opacity, 28);

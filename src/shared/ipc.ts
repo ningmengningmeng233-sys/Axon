@@ -59,9 +59,9 @@ export interface MonitorConfig {
 }
 
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
-  theme_preset: 'smoked-glass',
-  glass_opacity: 68,
-  glass_blur: 32,
+  theme_preset: 'obsidian-prism',
+  glass_opacity: 95,
+  glass_blur: 18,
   ui_zoom: 100,
   windows_backdrop: 'acrylic',
   accent_color: null,

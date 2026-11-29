@@ -5,10 +5,12 @@
 // M=3 glass   : weeeha/AI-Orb Vessel (MIT)     — liquid metaballs inside obsidian glass shell
 // M=4 caustic : zzzzshawn/orbkit SHDR-16 (MIT) — triplanar sunlit water caustics with RGB dispersion
 // M=5 light   : zzzzshawn/orbkit SHDR-11 (MIT) — hydrogen |psi|^2 quantum holographic titanium pearl
+// M=6 prism   : LingoBall original — smoked obsidian orb with faceted chevron & emerald prism core + iridescent optics ring
 import type { BallVisualState } from './main.ts';
 
-export type OrbSkinId = 'bridge' | 'plasma' | 'galaxy' | 'glass' | 'caustic' | 'light';
+export type OrbSkinId = 'prism' | 'bridge' | 'plasma' | 'galaxy' | 'glass' | 'caustic' | 'light';
 export const ORB_SKINS: ReadonlyArray<readonly [OrbSkinId, string, string]> = [
+  ['prism', '黑曜光棱', 'Obsidian'],
   ['bridge', '彗星极光环', 'react-bits'],
   ['plasma', '特斯拉离子球', 'SHDR-13'],
   ['galaxy', '球内微缩星河', 'SHDR-32'],
@@ -33,12 +35,13 @@ export interface OrbTelemetry {
   traffic: number;
 }
 
-const SKIN_INDEX: Record<OrbSkinId, number> = { bridge: 0, plasma: 1, galaxy: 2, glass: 3, caustic: 4, light: 5 };
+const SKIN_INDEX: Record<OrbSkinId, number> = { bridge: 0, plasma: 1, galaxy: 2, glass: 3, caustic: 4, light: 5, prism: 6 };
 
 export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
+  if (raw === 'prism') return 'prism';
   if (raw === 'bridge' || raw === 'particles') return 'bridge';
   if (raw === 'plasma' || raw === 'galaxy' || raw === 'glass' || raw === 'caustic' || raw === 'light') return raw;
-  return 'glass';
+  return 'prism';
 }
 
 const MODES: Record<BallVisualState, OrbMotionMode> = {
@@ -93,6 +96,7 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z sn3(V p){V i=floor(p+(p.x+p.y+p.z)*.333333),d0=p-(i-(i.x+i.y+i.z)*.166667),e=step(V(0.),d0-d0.yzx),i1=e*(1.-e.zxy),i2=1.-e.zxy*(1.-e),d1=d0-(i1-.166667),d2=d0-(i2-.333333),d3=d0-.5;vec4 h=max(.6-vec4(dot(d0,d0),dot(d1,d1),dot(d2,d2),dot(d3,d3)),0.);return dot(vec4(31.316),h*h*h*h*vec4(dot(d0,h3(i)),dot(d1,h3(i+i1)),dot(d2,h3(i+i2)),dot(d3,h3(i+1.))));}'
   + 'V t3(V x){x=clamp(x,-9.,9.);V e=exp(2.*x);return (e-1.)/(e+1.);}'
   + 'mat2 r2(Z a){Z c=cos(a),s=sin(a);return mat2(c,-s,s,c);}'
+  + 'Z sdSeg(vec2 p,vec2 a,vec2 b){vec2 pa=p-a,ba=b-a;Z h=clamp(dot(pa,ba)/max(dot(ba,ba),1e-5),0.,1.);return length(pa-ba*h);}'
   + 'Z gD,gC,gF,cW;'
   + 'Z gal(V p,Z t,out Z arm,out Z rh){rh=length(p.xz);Z h=p.y,ph=rh>1e-4?atan(p.z,p.x):0.,lr=log(max(rh,.02));V q=p*9.;Z f=1.;for(int k=0;k<4;k++){q+=cos(q.yzx*f+t)/f;f*=1.9;}Z n=(sin(q.x)+sin(q.y)+sin(q.z))/6.+.5;arm=pow(.5+.5*cos(ph*2.-3.4*lr+(n-.5)*3.),2.2);return (exp(-rh*gF)*exp(-abs(h)/(.04*(.12+rh)))*(.08+1.6*arm)*(.25+.75*S(.35,1.,n))+exp(-dot(p,p)*40.)*gC)*gD;}'
   + 'Z stf(vec2 p,Z d,Z tw){vec2 id=floor(p),f=fract(p);Z a=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 o=vec2(Z(i),Z(j)),c=id+o;Z h=h2(c);if(h>d)continue;Z dd=length(f-o-vec2(h2(c+1.3),h2(c+2.7))),s=.14*(.5+1.2*h2(c+8.9)*h2(c+8.9));a+=(.55+.45*sin(tw*(1.5+5.*h2(c+5.1))+h*40.))*exp(-dd*dd/(s*s))*(.4+.6*h/max(d,.001));}return a;}'
@@ -124,6 +128,18 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'else if(M==4){V nm=V(sp0,bg);Z cr=cos(F*.16+G.x*K*.3),s2=sin(F*.16+G.x*K*.3),t=F*.72;V sp=V(nm.x*cr-nm.z*s2,nm.y,nm.x*s2+nm.z*cr);cW=.82+.32*O;'
   + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=X(A,B,.35)*.30+V(.02,.02,.04),sn=X(B,C,.65);'
   + 'col=t3(pow(max(dp*(.35+.6*lm)+(sn*cL+(c-cL)*(.65+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.1)));oa=sAl;}'
+  + 'else if(M==6){vec2 q=sp0-G*K*.07+vec2(sin(F*.8),cos(F*.79))*.012;V nm=normalize(V(sp0,bg));'
+  + 'V base=X(V(.035,.043,.071),V(.086,.106,.161),clamp(.5+.5*nm.y,0.,1.));base+=V(.09,.13,.22)*pow(clamp(.5-.5*nm.y,0.,1.),3.)*.5;'
+  + 'base+=V(.92,.96,1.)*pow(max(dot(nm,normalize(V(-.42,.62,.66))),0.),42.)*.5;'
+  + 'Z dl=sdSeg(q,vec2(0.,.44),vec2(-.44,-.24)),dr=sdSeg(q,vec2(0.,.44),vec2(.44,-.24)),wl=1.-S(.085,.115,dl),wr=1.-S(.085,.115,dr),wm=max(wl,wr);'
+  + 'V wc=(V(.95,.97,1.)*wl+V(.64,.70,.80)*wr)/max(wl+wr,1e-3);base=X(base,wc,wm*.95);'
+  + 'Z dd=abs(q.x)+abs(q.y+.23),dm=1.-S(.145,.185,dd);V dia=X(V(.52,.92,.79),X(A,B,.5),.45);base=X(base,dia,dm);'
+  + 'base+=dia*exp(-abs(dd-.165)*24.)*(.35+.45*O)*(1.-dm*.4);'
+  + 'Z ang=atan(sp0.y,sp0.x)-F*.65,ci=fract(ang/6.2831853)*4.,idx=floor(ci),fr=fract(ci);V pc;'
+  + 'if(idx<.5)pc=X(V(.973,.980,.988),V(.4,.616,.965),fr);else if(idx<1.5)pc=X(V(.4,.616,.965),V(.608,.447,.796),fr);'
+  + 'else if(idx<2.5)pc=X(V(.608,.447,.796),V(.984,.737,.016),fr);else pc=X(V(.984,.737,.016),V(.973,.980,.988),fr);'
+  + 'Z ring=S(.84,.862,sr)*(1.-S(.972,.99,sr)),gd=clamp(.5+.5*dot(normalize(sp0+vec2(1e-4)),normalize(G+vec2(1e-4))),0.,1.);'
+  + 'base=X(base,pc,ring*(.62+.38*gd));base+=pc*ring*gd*.25;col=base;oa=sAl;}'
   + 'else{Z at=F*.72,ct=cos(at*.5+G.x*K*.3),st=sin(at*.5+G.x*K*.3),tl=sin(at*.21+1.7)*.35,cx=cos(tl),sx=sin(tl),ft=F*.32,ps=.55*(.85+.42*O),rp=.5*(.7+.8*O),rdc=1.2*(1.25-.48*O);'
   + 'V sp=V(sp0,bg)*ps,pos=V(sp.x*ct-sp.z*st,sp.y,sp.x*st+sp.z*ct);pos=V(pos.x,pos.y*cx-pos.z*sx,pos.y*sx+pos.z*cx);'
   + 'pos+=(V(fb2(pos.yz*.35+vec2(ft*.7,-ft*.4)),fb2(pos.zx*.35+vec2(-ft*.55,ft*.62)+3.7),fb2(pos.xy*.35+vec2(ft*.5,ft*.85)+7.1))-.5)*(.55*(.7+.6*O));'
@@ -169,7 +185,7 @@ export function createOrbCanvasController(
   const c2 = g ? null : canvas.getContext('2d');
   if (!g && !c2) return { update: () => {}, setTelemetry: () => {}, setPointer: () => {}, setDragging: () => {}, dispose: () => {} };
 
-  let state: BallVisualState = 'off', skin: OrbSkinId = 'glass', custom = false, hover = false, dragging = false;
+  let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
   let px = 0, py = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
   let raf: number | null = null, last = 0, lastCss = 0, flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_OFF[0]], [...P_OFF[1]], [...P_OFF[2]]];
@@ -197,7 +213,7 @@ export function createOrbCanvasController(
       const { gl, u } = g;
       gl.viewport(0, 0, sz, sz); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform1f(u.F, flow); gl.uniform1f(u.O, cOut); gl.uniform1f(u.K, ptr);
-      gl.uniform1i(u.M, SKIN_INDEX[skin] ?? 3);
+      gl.uniform1i(u.M, SKIN_INDEX[skin] ?? 6);
       [...'ABC'].forEach((k, i) => gl.uniform3f(u[k], cur[i][0] / 255, cur[i][1] / 255, cur[i][2] / 255));
       gl.uniform2f(u.G, px, -py); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     } else if (c2) { c2.fillStyle = rgbHex(cur[0]); c2.fillRect(0, 0, sz, sz); }

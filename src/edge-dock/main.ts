@@ -9,6 +9,7 @@ import {
 } from '../shared/format.ts';
 import {
   createEmptyMonitorSnapshot,
+  DEFAULT_APPEARANCE_CONFIG,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -348,7 +349,7 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
-  applyAppearanceToDocument(null, 'dark', document);
+  applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
 
   if (!isTauriRuntime()) {
     renderDock();

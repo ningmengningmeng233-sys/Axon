@@ -113,7 +113,10 @@
             <button class="period-pill" type="button" data-period="all">全部</button>
           </nav>
           <div class="card-toolbar-actions">
-            <button id="btn-toggle-currency" class="micro-btn currency-pill" type="button" title="切换人民币 / 美元显示">¥ CNY</button>
+            <div id="btn-toggle-currency" class="currency-seg" role="group" aria-label="切换计价币种" title="切换人民币 / 美元显示">
+              <button class="currency-seg-btn" data-currency="CNY" type="button" aria-pressed="true">¥</button>
+              <button class="currency-seg-btn" data-currency="USD" type="button" aria-pressed="false">$</button>
+            </div>
             <button id="btn-refresh-monitor" class="micro-btn refresh-mini-btn" type="button" title="刷新全机 AI 用量">↻</button>
           </div>
         </div>
@@ -372,9 +375,9 @@
                 <span>录屏 / 会议防窥隐身</span>
                 <input id="opt-stealth" class="ios-switch" type="checkbox" />
               </label>
-              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 极光 星河 琉璃">
+              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 黑曜 光棱 prism 极光 星河 琉璃">
                 <div class="row-between">
-                  <span class="settings-item-label">灵珠皮肤（6 款内置）</span>
+                  <span class="settings-item-label">灵珠皮肤（7 款内置）</span>
                   <button id="btn-clear-custom-skin" class="micro-btn" type="button" hidden>恢复内置</button>
                 </div>
                 <div id="skin-grid" class="skin-grid"></div>

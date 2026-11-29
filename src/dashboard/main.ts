@@ -19,6 +19,7 @@ import {
 } from '../shared/format.ts';
 import {
   createEmptyMonitorSnapshot,
+  DEFAULT_APPEARANCE_CONFIG,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -358,7 +359,11 @@ function updateHeaderStatus(): void {
   const currencyBtn = byId('currencyToggle');
 
   if (currencyBtn) {
-    currencyBtn.textContent = state.snapshot.currency === 'CNY' ? '¥ CNY' : '$ USD';
+    for (const btn of currencyBtn.querySelectorAll<HTMLButtonElement>('[data-currency]')) {
+      const on = btn.dataset.currency === state.snapshot.currency;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
   }
 
   const isBusy = state.refreshing || state.snapshot.loading;
@@ -544,6 +549,7 @@ function renderOverview(): void {
       + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.label)}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
+      + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
       + `<span class="dash-bd-pct">${share}%</span>`
       + `</div>`
     );
@@ -558,6 +564,7 @@ function renderOverview(): void {
       + `<span class="dash-bd-name"><span class="dash-bd-swatch" data-color="${escapeXml(color)}"></span><span>${escapeXml(item.model)}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(color)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
+      + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
       + `<span class="dash-bd-pct">${share}%</span>`
       + `</div>`
     );
@@ -781,7 +788,9 @@ function renderTrends(): void {
       {
         label: state.range === 'all' ? '累计总费用' : `近 ${rangeDays} 天费用`,
         value: formatCost(cmp.currentCostUsd),
-        sub: state.range === 'all' ? `实时汇率 1$=${snap.usd_to_cny.toFixed(2)}¥` : costDelta.text || `上周期 ${formatCost(cmp.previousCostUsd)}`,
+        sub: state.range === 'all'
+          ? (snap.currency === 'USD' ? 'USD 原生计价' : `实时汇率 1$=${snap.usd_to_cny.toFixed(2)}¥`)
+          : costDelta.text || `上周期 ${formatCost(cmp.previousCostUsd)}`,
         dir: costDelta.direction,
       },
       {
@@ -1584,8 +1593,8 @@ async function triggerRefresh(force = true): Promise<void> {
   }
 }
 
-async function toggleCurrency(): Promise<void> {
-  const nextCurrency: CurrencyCode = state.snapshot.currency === 'CNY' ? 'USD' : 'CNY';
+async function applyCurrency(nextCurrency: CurrencyCode): Promise<void> {
+  if (state.snapshot.currency === nextCurrency) return;
   state.snapshot = { ...state.snapshot, currency: nextCurrency };
   renderAll();
   if (!isTauriRuntime()) return;
@@ -1640,8 +1649,10 @@ function bindEvents(): void {
     });
   }
 
-  byId('currencyToggle')?.addEventListener('click', () => {
-    void toggleCurrency();
+  byId('currencyToggle')?.addEventListener('click', (ev) => {
+    const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-currency]');
+    const next = target?.dataset.currency;
+    if (next === 'CNY' || next === 'USD') void applyCurrency(next);
   });
 
   const exportBtn = byId('exportMenuBtn');
@@ -1888,7 +1899,7 @@ function bindEvents(): void {
 async function boot(): Promise<void> {
   bindEvents();
   currentAppearance = {};
-  applyAppearanceToDocument(null, 'dark', document);
+  applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
   renderDashSkinMenu();
   installPrismPointerFx(document);
 

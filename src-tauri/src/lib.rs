@@ -1430,9 +1430,9 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
                 trigger_tunnel_toggle_async(app.clone(), Arc::clone(st.inner()));
             }
         }
-        "skin_bridge" | "skin_plasma" | "skin_galaxy" | "skin_glass" | "skin_caustic" | "skin_light" => {
+        "skin_prism" | "skin_bridge" | "skin_plasma" | "skin_galaxy" | "skin_glass" | "skin_caustic" | "skin_light" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                let skin = id.strip_prefix("skin_").unwrap_or("glass");
+                let skin = id.strip_prefix("skin_").unwrap_or("prism");
                 {
                     let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
                     cfg.skin = skin.to_string();
@@ -2092,6 +2092,7 @@ mod commands {
             let lbl = if cur_skin == key { format!("✓ {}", name) } else { name.to_string() };
             MenuItem::with_id(&app, id, lbl, true, None::<&str>).map_err(|e| AppError::Platform(e.to_string()))
         };
+        let s_prism = mk_skin("skin_prism", "黑曜光棱")?;
         let s_bridge = mk_skin("skin_bridge", "彗星极光环")?;
         let s_plasma = mk_skin("skin_plasma", "特斯拉离子球")?;
         let s_galaxy = mk_skin("skin_galaxy", "球内微缩星河")?;
@@ -2102,7 +2103,7 @@ mod commands {
             &app,
             "切换光球外观",
             true,
-            &[&s_bridge, &s_plasma, &s_galaxy, &s_glass, &s_caustic, &s_light],
+            &[&s_prism, &s_bridge, &s_plasma, &s_galaxy, &s_glass, &s_caustic, &s_light],
         )
         .map_err(|e| AppError::Platform(e.to_string()))?;
         let sep2 = PredefinedMenuItem::separator(&app)
@@ -2227,7 +2228,7 @@ mod commands {
                 tunnel_applied = true;
             }
             if let Some(ref skin) = loaded.preview.skin {
-                if matches!(skin.as_str(), "bridge" | "plasma" | "galaxy" | "glass" | "caustic" | "light") {
+                if matches!(skin.as_str(), "prism" | "bridge" | "plasma" | "galaxy" | "glass" | "caustic" | "light") {
                     cfg.skin = skin.clone();
                 }
             }
