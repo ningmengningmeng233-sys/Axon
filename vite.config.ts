@@ -12,8 +12,18 @@ export default defineConfig({
           .replace(/<!--[\s\S]*?-->/g, '')
           .replace(/>\s+</g, '><')
           .replace(/\s{2,}/g, ' ')
-          .replace(/ (?:crossorigin|type="(?:text|button)")/g, '')
+          .replace(/\s*\/>/g, '>')
+          .replace(/ (?:crossorigin|type="(?:text|button)"|title="")/g, '')
           .trim(),
+      generateBundle(_, bundle) {
+        for (const item of Object.values(bundle)) {
+          if (item.type === 'asset' && item.fileName.endsWith('.css') && typeof item.source === 'string') {
+            item.source = item.source
+              .replace(/-webkit-backdrop-filter:[^;}]+;?/g, '')
+              .replace(/;}/g, '}');
+          }
+        }
+      },
     },
   ],
   server: {

@@ -296,101 +296,45 @@ const PERIOD_TOKEN_CEILINGS: Readonly<Record<UsagePeriodKey, number>> = {
   all: 6_000_000_000,
 };
 
-interface HeatColorStop {
-  pos: number;
-  rgb: readonly [number, number, number];
-}
-
-// Curated low-glare, eye-friendly continuous palettes harmonized with each of the 4 built-in themes.
-// Avoids harsh RGB neon bands while preserving smooth cool -> warm usage progression.
-const THEME_HEAT_PALETTES: Readonly<Record<string, ReadonlyArray<HeatColorStop>>> = {
-  // 黑曜光学: mist slate-blue -> prism sapphire -> soft amethyst -> muted coral-rose
-  'obsidian-prism': [
-    { pos: 0.0, rgb: [75, 109, 156] },  // #4b6d9c
-    { pos: 0.36, rgb: [102, 157, 246] }, // #669df6
-    { pos: 0.70, rgb: [155, 114, 203] }, // #9b72cb
-    { pos: 1.0, rgb: [210, 132, 137] },  // #d28489
-  ],
-  // 暖炭玄岩: muted sage -> warm champagne -> toasted caramel -> warm terracotta
-  'warm-carbon': [
-    { pos: 0.0, rgb: [120, 138, 120] }, // #788a78
-    { pos: 0.36, rgb: [184, 164, 123] }, // #b8a47b
-    { pos: 0.70, rgb: [217, 157, 106] }, // #d99d6a
-    { pos: 1.0, rgb: [212, 122, 94] },   // #d47a5e
-  ],
-  // 白昼冷晶: soft porcelain sky -> calm cobalt -> soft iris -> muted rosewood
-  'daylight-crystal': [
-    { pos: 0.0, rgb: [107, 151, 201] }, // #6b97c9
-    { pos: 0.36, rgb: [74, 120, 214] },  // #4a78d6
-    { pos: 0.70, rgb: [124, 109, 216] }, // #7c6dd8
-    { pos: 1.0, rgb: [196, 109, 123] },  // #c46d7b
-  ],
-  // 烟熏玻璃: muted seafoam -> frosted sky -> mist periwinkle -> soft dusty peach-rose
-  'smoked-glass': [
-    { pos: 0.0, rgb: [121, 176, 161] }, // #79b0a1
-    { pos: 0.36, rgb: [124, 181, 217] }, // #7cb5d9
-    { pos: 0.70, rgb: [152, 169, 220] }, // #98a9dc
-    { pos: 1.0, rgb: [204, 144, 141] },  // #cc908d
-  ],
+const HEAT_POS = [0, 0.36, 0.7, 1] as const;
+const THEME_HEAT_HEX: Readonly<Record<string, readonly [number, number, number, number]>> = {
+  'obsidian-prism': [0x4b6d9c, 0x669df6, 0x9b72cb, 0xd28489],
+  'warm-carbon': [0x788a78, 0xb8a47b, 0xd99d6a, 0xd47a5e],
+  'daylight-crystal': [0x6b97c9, 0x4a78d6, 0x7c6dd8, 0xc46d7b],
+  'smoked-glass': [0x79b0a1, 0x7cb5d9, 0x98a9dc, 0xcc908d],
 };
 
-function resolveActiveHeatStops(isLight: boolean, themePreset?: string | null): ReadonlyArray<HeatColorStop> {
-  const explicit = String(themePreset || '').trim().toLowerCase();
-  if (explicit && THEME_HEAT_PALETTES[explicit]) {
-    return THEME_HEAT_PALETTES[explicit];
-  }
-  if (typeof document !== 'undefined') {
-    const domPreset = String(document.documentElement?.dataset?.themePreset || '').trim().toLowerCase();
-    if (domPreset && THEME_HEAT_PALETTES[domPreset]) {
-      return THEME_HEAT_PALETTES[domPreset];
-    }
-  }
-  return isLight ? THEME_HEAT_PALETTES['daylight-crystal'] : THEME_HEAT_PALETTES['obsidian-prism'];
+function resolvePresetKey(isLight: boolean, themePreset?: string | null): string {
+  const k = String(themePreset || (typeof document !== 'undefined' ? document.documentElement?.dataset?.themePreset : '') || '').trim().toLowerCase();
+  return k in THEME_HEAT_HEX ? k : isLight ? 'daylight-crystal' : 'obsidian-prism';
 }
 
-function rgbHex(rgb: readonly [number, number, number]): string {
-  const [r, g, b] = rgb.map((v) => Math.max(0, Math.min(255, Math.round(v))));
-  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
-}
+const u24 = (h: number): readonly [number, number, number] => [(h >> 16) & 255, (h >> 8) & 255, h & 255];
+const rgbHex = (rgb: readonly [number, number, number]) =>
+  `#${((1 << 24) | (Math.max(0, Math.min(255, Math.round(rgb[0]))) << 16) | (Math.max(0, Math.min(255, Math.round(rgb[1]))) << 8) | Math.max(0, Math.min(255, Math.round(rgb[2])))).toString(16).slice(1)}`;
 
-function sampleSpectrumHex(t: number, stops: ReadonlyArray<HeatColorStop>): string {
+function sampleSpectrumHex(t: number, hexes: readonly [number, number, number, number]): string {
   const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
-  for (let i = 1; i < stops.length; i += 1) {
-    const prev = stops[i - 1];
-    const curr = stops[i];
-    if (clamped <= curr.pos) {
-      const span = Math.max(1e-6, curr.pos - prev.pos);
-      const local = (clamped - prev.pos) / span;
-      return rgbHex([
-        prev.rgb[0] + (curr.rgb[0] - prev.rgb[0]) * local,
-        prev.rgb[1] + (curr.rgb[1] - prev.rgb[1]) * local,
-        prev.rgb[2] + (curr.rgb[2] - prev.rgb[2]) * local,
-      ]);
+  for (let i = 1; i < 4; i += 1) {
+    if (clamped <= HEAT_POS[i]) {
+      const a = u24(hexes[i - 1]), b = u24(hexes[i]), f = (clamped - HEAT_POS[i - 1]) / (HEAT_POS[i] - HEAT_POS[i - 1]);
+      return rgbHex([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
     }
   }
-  return rgbHex(stops[stops.length - 1].rgb);
+  return rgbHex(u24(hexes[3]));
 }
 
 function buildContinuousSpectrumGradient(heat: number, isLight: boolean, themePreset?: string | null): string {
-  const stops = resolveActiveHeatStops(isLight, themePreset);
-  const clamped = Math.max(0, Math.min(1, Number.isFinite(heat) ? heat : 0));
-  // Strictly monotonic sweep [0.16 .. 1.00] along the theme's calm analogous ramp
-  const endPos = 0.16 + clamped * 0.84;
-  const parts: string[] = [`${rgbHex(stops[0].rgb)} 0%`];
-  for (let i = 1; i < stops.length; i += 1) {
-    if (stops[i].pos < endPos - 0.05) {
-      const pct = Math.round((stops[i].pos / endPos) * 100);
-      parts.push(`${rgbHex(stops[i].rgb)} ${pct}%`);
-    }
+  const hexes = THEME_HEAT_HEX[resolvePresetKey(isLight, themePreset)];
+  const endPos = 0.16 + Math.max(0, Math.min(1, Number.isFinite(heat) ? heat : 0)) * 0.84;
+  const parts: string[] = [`${rgbHex(u24(hexes[0]))} 0%`];
+  for (let i = 1; i < 4; i += 1) {
+    if (HEAT_POS[i] < endPos - 0.05) parts.push(`${rgbHex(u24(hexes[i]))} ${Math.round((HEAT_POS[i] / endPos) * 100)}%`);
   }
-  parts.push(`${sampleSpectrumHex(endPos, stops)} 100%`);
+  parts.push(`${sampleSpectrumHex(endPos, hexes)} 100%`);
   return `linear-gradient(90deg, ${parts.join(', ')})`;
 }
 
-/**
- * Maps consumption intensity (combining relative share `0..1` AND absolute token volume scaled to period)
- * to a calm, eye-friendly continuous multi-stop gradient harmonized with the active theme skin.
- */
 export function getUsageIntensityGradient(
   ratio: number,
   isLight = false,
@@ -399,73 +343,32 @@ export function getUsageIntensityGradient(
   themePreset?: string | null,
 ): string {
   const share = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
-  let volumeHeat = 0;
+  let vol = 0;
   if (tokens != null && Number.isFinite(tokens) && tokens > 0) {
-    const ceiling = PERIOD_TOKEN_CEILINGS[period] ?? PERIOD_TOKEN_CEILINGS.today;
-    const baseUnit = ceiling * 0.01;
-    volumeHeat = Math.max(0, Math.min(1, Math.log10(1 + tokens / baseUnit) / Math.log10(101))) * 0.94;
+    const base = (PERIOD_TOKEN_CEILINGS[period] ?? PERIOD_TOKEN_CEILINGS.today) * 0.01;
+    vol = Math.max(0, Math.min(1, Math.log10(1 + tokens / base) / Math.log10(101))) * 0.94;
   }
-  const heat = Math.max(share, volumeHeat);
-  return buildContinuousSpectrumGradient(heat, isLight, themePreset);
+  return buildContinuousSpectrumGradient(Math.max(share, vol), isLight, themePreset);
 }
 
-/**
- * Maps real-time throughput (`tok/m`) to a calm, eye-friendly accent color matching the active theme.
- */
 export function getRateHeatColor(rateTokPerMin: number, isLight = false, themePreset?: string | null): string {
   const r = Number.isFinite(rateTokPerMin) ? Math.max(0, rateTokPerMin) : 0;
-  const stops = resolveActiveHeatStops(isLight, themePreset);
-  const norm = Math.min(1, Math.log10(1 + r / 1500) / Math.log10(1 + 60_000 / 1500));
-  return sampleSpectrumHex(0.25 + norm * 0.75, stops);
+  const norm = Math.min(1, Math.log10(1 + r / 1500) / Math.log10(41));
+  return sampleSpectrumHex(0.25 + norm * 0.75, THEME_HEAT_HEX[resolvePresetKey(isLight, themePreset)]);
 }
 
-export interface ThemeChartPalette {
-  low: string;
-  midLow: string;
-  midHigh: string;
-  peak: string;
-  ma: string;
-}
+export interface ThemeChartPalette { low: string; midLow: string; midHigh: string; peak: string; ma: string }
 
-const THEME_CHART_PALETTES: Readonly<Record<string, ThemeChartPalette>> = {
-  'obsidian-prism': {
-    low: '#57a69c',
-    midLow: '#669df6',
-    midHigh: '#9b72cb',
-    peak: '#e08286',
-    ma: '#94b8e8',
-  },
-  'warm-carbon': {
-    low: '#7e967d',
-    midLow: '#bfa77a',
-    midHigh: '#dd9e69',
-    peak: '#df795b',
-    ma: '#c7b99e',
-  },
-  'daylight-crystal': {
-    low: '#4d93b0',
-    midLow: '#4a78d6',
-    midHigh: '#7c6dd8',
-    peak: '#cc6979',
-    ma: '#64748b',
-  },
-  'smoked-glass': {
-    low: '#79bca8',
-    midLow: '#7cb5d9',
-    midHigh: '#9caae0',
-    peak: '#d6938f',
-    ma: '#b8cde6',
-  },
+const CHART_PAL: Readonly<Record<string, readonly [string, string, string, string, string]>> = {
+  'obsidian-prism': ['#57a69c', '#669df6', '#9b72cb', '#e08286', '#94b8e8'],
+  'warm-carbon': ['#7e967d', '#bfa77a', '#dd9e69', '#df795b', '#c7b99e'],
+  'daylight-crystal': ['#4d93b0', '#4a78d6', '#7c6dd8', '#cc6979', '#64748b'],
+  'smoked-glass': ['#79bca8', '#7cb5d9', '#9caae0', '#d6938f', '#b8cde6'],
 };
 
 export function getThemeChartPalette(isLight = false, themePreset?: string | null): ThemeChartPalette {
-  const explicit = String(themePreset || '').trim().toLowerCase();
-  if (explicit && THEME_CHART_PALETTES[explicit]) return THEME_CHART_PALETTES[explicit];
-  if (typeof document !== 'undefined') {
-    const domPreset = String(document.documentElement?.dataset?.themePreset || '').trim().toLowerCase();
-    if (domPreset && THEME_CHART_PALETTES[domPreset]) return THEME_CHART_PALETTES[domPreset];
-  }
-  return isLight ? THEME_CHART_PALETTES['daylight-crystal'] : THEME_CHART_PALETTES['obsidian-prism'];
+  const [low, midLow, midHigh, peak, ma] = CHART_PAL[resolvePresetKey(isLight, themePreset)];
+  return { low, midLow, midHigh, peak, ma };
 }
 
 /**
