@@ -1136,6 +1136,7 @@ static DASHBOARD_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static EDGE_DOCK_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static BALL_MENU_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static BALL_MENU_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
 static BALL_PASSTHROUGH_GEN: AtomicU64 = AtomicU64::new(0);
 static PANEL_BOUNDS_LAST_SAVED_MS: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
@@ -1391,8 +1392,9 @@ fn show_or_create_window_bg(
                 saved_bounds,
             );
         } else if label == "ball-menu" {
+            BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 236.0, 420.0);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 224.0, 388.0);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1452,7 +1454,7 @@ fn show_or_create_window_bg(
                     .ok()?;
                 apply_window_app_icon(&app, &built);
                 if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                    if label != "edge-dock" {
+                    if label != "edge-dock" && label != "ball-menu" {
                         apply_surface_appearance(&built, st.inner());
                     }
                     match label {
@@ -1473,12 +1475,16 @@ fn show_or_create_window_bg(
                             let _ = built.center();
                         }
                         "ball-menu" => {
+                            BALL_MENU_SHOWN_AT_MS.store(
+                                crate::monitor::limits::now_unix_ms(),
+                                Ordering::SeqCst,
+                            );
                             let ball_win = app.get_webview_window("ball");
                             crate::platform::position_popup_near_ball(
                                 &built,
                                 ball_win.as_ref(),
-                                236.0,
-                                420.0,
+                                224.0,
+                                388.0,
                             );
                         }
                         "edge-dock" => {
@@ -2324,7 +2330,7 @@ mod commands {
         show_or_create_window_bg(
             app,
             "ball-menu",
-            false,
+            true,
             Some(Box::new(move |app_ready| {
                 let _ = app_ready.emit(EVENT_BALL_MENU_OPEN, p_emit.clone());
                 let app_d = app_ready.clone();
@@ -2865,7 +2871,7 @@ mod commands {
         let st = Arc::clone(state.inner());
         let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
 
-        for label in ["main", "dashboard", "approve", "ball-menu"] {
+        for label in ["main", "dashboard", "approve"] {
             if let Some(win) = app.get_webview_window(label) {
                 apply_surface_appearance(&win, state.inner());
             }
@@ -3530,7 +3536,11 @@ pub fn run() {
                 }
             }
             WindowEvent::Focused(false) if window.label() == "ball-menu" => {
-                let _ = window.hide();
+                let elapsed = crate::monitor::limits::now_unix_ms()
+                    .saturating_sub(BALL_MENU_SHOWN_AT_MS.load(Ordering::SeqCst));
+                if elapsed > 400 {
+                    let _ = window.hide();
+                }
             }
             WindowEvent::DragDrop(drop_ev) if window.label() == "ball" => match drop_ev {
                 tauri::DragDropEvent::Enter { .. } => {

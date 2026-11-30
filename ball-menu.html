@@ -10,16 +10,23 @@
   <div id="menuRoot" class="bm-shell" role="menu" aria-label="智枢悬浮球快捷菜单">
     <div class="bm-group">
       <button class="bm-item" data-action="open_dashboard" type="button">
-        <span class="bm-ic">📊</span><span class="bm-lb">打开使用仪表板</span><span class="bm-hint">中键</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="5" height="5" rx="1.2"/><rect x="9" y="2.5" width="5" height="3.5" rx="1.2"/><rect x="9" y="8" width="5" height="5.5" rx="1.2"/><rect x="2" y="9.5" width="5" height="4" rx="1.2"/></svg>
+        <span class="bm-lb">打开使用仪表板</span>
+        <span class="bm-hint">中键</span>
       </button>
       <button class="bm-item" data-action="toggle_panel" type="button">
-        <span class="bm-ic">🧭</span><span class="bm-lb">打开 / 收起面板</span><span class="bm-hint">左键</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2"/><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"/></svg>
+        <span class="bm-lb">打开 / 收起面板</span>
+        <span class="bm-hint">左键</span>
       </button>
       <button class="bm-item" data-action="copy_bridge" type="button">
-        <span class="bm-ic">🔗</span><span class="bm-lb">一键复制桥接地址</span><span id="bmBridgePill" class="bm-pill">未启</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 9.3a3 3 0 0 0 4.2 0l1.7-1.7a3 3 0 0 0-4.2-4.2l-.9.9"/><path d="M9.3 6.7a3 3 0 0 0-4.2 0L3.4 8.4a3 3 0 0 0 4.2 4.2l.9-.9"/></svg>
+        <span class="bm-lb">复制桥接地址</span>
+        <span id="bmBridgePill" class="bm-pill">未启</span>
       </button>
       <button class="bm-item" data-action="copy_quiz" type="button">
-        <span class="bm-ic">🧪</span><span class="bm-lb">复制云电脑盲测题</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5h4"/><path d="M7 2.5v3.2L3.5 12a1.2 1.2 0 0 0 1 1.8h7a1.2 1.2 0 0 0 1-1.8L9 5.7V2.5"/></svg>
+        <span class="bm-lb">复制云电脑盲测题</span>
       </button>
     </div>
 
@@ -27,34 +34,43 @@
 
     <div class="bm-group">
       <button class="bm-item" data-action="toggle_tunnel" type="button">
-        <span class="bm-ic">⚡</span><span id="bmTunnelLabel" class="bm-lb">启动智枢隧道</span><span id="bmTunnelDot" class="bm-dot"></span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8.8 1.8L3.4 9h4.1l-.7 5.2L12.6 7H8.5l.3-5.2z"/></svg>
+        <span id="bmTunnelLabel" class="bm-lb">启动智枢隧道</span>
+        <span id="bmTunnelDot" class="bm-dot"></span>
       </button>
       <button class="bm-item" data-action="toggle_watchdog" type="button">
-        <span class="bm-ic">🔔</span><span class="bm-lb">任务完成轻提醒</span><span id="bmWatchdogPill" class="bm-pill is-on">已开</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.8a3.8 3.8 0 0 1 7.6 0c0 3.2 1.2 4.2 1.7 4.7H2.5c.5-.5 1.7-1.5 1.7-4.7Z"/><path d="M6.6 13.4a1.6 1.6 0 0 0 2.8 0"/></svg>
+        <span class="bm-lb">任务完成轻提醒</span>
+        <span id="bmWatchdogPill" class="bm-pill is-on">已开</span>
       </button>
       <button class="bm-item" data-action="passthrough_5s" type="button">
-        <span class="bm-ic">👻</span><span class="bm-lb">穿透 5 秒防挡字</span><span class="bm-hint">滚轮透明</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5" stroke-dasharray="2.4 2.2"/><circle cx="8" cy="8" r="1.6"/></svg>
+        <span class="bm-lb">穿透 5 秒防挡字</span>
+        <span class="bm-hint">Shift+滚轮</span>
       </button>
     </div>
 
     <div class="bm-sep"></div>
 
     <div class="bm-skins-block">
-      <div class="bm-skins-head"><span>切换球形</span><span id="bmSkinName" class="bm-skin-cur">星河</span></div>
-      <div id="bmSkinRow" class="bm-skin-row"></div>
+      <div class="bm-skins-head"><span>球体样式</span><span id="bmSkinName" class="bm-skin-cur">星河</span></div>
+      <div id="bmSkinRow" class="bm-skin-chips"></div>
     </div>
 
     <div class="bm-sep"></div>
 
     <div class="bm-group">
       <button class="bm-item" data-action="hide_ball" type="button">
-        <span class="bm-ic">🙈</span><span class="bm-lb">隐藏悬浮球</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 8s2.2-3.8 5.8-3.8S13.8 8 13.8 8s-2.2 3.8-5.8 3.8S2.2 8 2.2 8Z"/><line x1="3" y1="13" x2="13" y2="3"/></svg>
+        <span class="bm-lb">隐藏悬浮球</span>
       </button>
       <button class="bm-item is-danger" data-action="kill_switch" type="button">
-        <span class="bm-ic">🛑</span><span id="bmKillLabel" class="bm-lb">一键熔断 (Kill Switch)</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><rect x="5.8" y="5.8" width="4.4" height="4.4" rx=".8" fill="currentColor" stroke="none"/></svg>
+        <span id="bmKillLabel" class="bm-lb">一键熔断 (Kill Switch)</span>
       </button>
       <button class="bm-item is-muted" data-action="quit" type="button">
-        <span class="bm-ic">⏻</span><span class="bm-lb">退出智枢</span>
+        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2v4.6"/><path d="M4.8 4.2a5.2 5.2 0 1 0 6.4 0"/></svg>
+        <span class="bm-lb">退出智枢</span>
       </button>
     </div>
   </div>

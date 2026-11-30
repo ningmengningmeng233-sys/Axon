@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use win32job::{ExtendedLimitInfo, Job};
@@ -39,7 +39,7 @@ use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -280,6 +280,8 @@ pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
     }
 }
 
+static POPUP_DISMISS_GEN: AtomicU64 = AtomicU64::new(0);
+
 pub fn position_popup_near_ball(
     popup: &tauri::WebviewWindow,
     ball: Option<&tauri::WebviewWindow>,
@@ -328,6 +330,13 @@ pub fn position_popup_near_ball(
         if y < work.top + margin {
             y = work.top + margin;
         }
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            phwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
         let _ = SetWindowPos(
             phwnd,
             Some(HWND_TOPMOST),
@@ -339,6 +348,57 @@ pub fn position_popup_near_ball(
         );
         let _ = SetForegroundWindow(phwnd);
     }
+
+    // Bulletproof click-outside & Esc dismiss watcher (exits cleanly when hidden: 0% idle CPU)
+    let gen = POPUP_DISMISS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let popup_watch = popup.clone();
+    let _ = std::thread::Builder::new()
+        .name("lingo-popup-dismiss".to_string())
+        .spawn(move || {
+            let Ok(phwnd) = popup_watch.hwnd() else { return };
+            // Wait for opening right-click release (up to 450ms)
+            for _ in 0..18 {
+                let down = unsafe {
+                    (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                };
+                if !down {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let mut prev_down = false;
+            while POPUP_DISMISS_GEN.load(Ordering::SeqCst) == gen {
+                std::thread::sleep(Duration::from_millis(25));
+                let visible = unsafe { IsWindowVisible(phwnd).as_bool() };
+                if !visible {
+                    break;
+                }
+                let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+                if esc {
+                    let _ = popup_watch.hide();
+                    break;
+                }
+                let btn_down = unsafe {
+                    (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                };
+                if btn_down && !prev_down {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    let outside = unsafe {
+                        GetCursorPos(&mut pt).is_ok()
+                            && GetWindowRect(phwnd, &mut rc).is_ok()
+                            && (pt.x < rc.left || pt.x > rc.right || pt.y < rc.top || pt.y > rc.bottom)
+                    };
+                    if outside {
+                        let _ = popup_watch.hide();
+                        break;
+                    }
+                }
+                prev_down = btn_down;
+            }
+        });
 }
 
 pub fn foreground_window_info() -> Option<(String, String)> {

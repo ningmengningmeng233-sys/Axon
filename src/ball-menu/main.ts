@@ -2,14 +2,14 @@ import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallMenuState } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 
-const SKINS: ReadonlyArray<{ id: string; label: string; bg: string }> = [
-  { id: 'prism', label: '黑曜光棱', bg: 'radial-gradient(circle at 35% 30%, #dbeafe, #669df6 52%, #11131a 100%)' },
-  { id: 'galaxy', label: '微缩星河', bg: 'radial-gradient(circle at 35% 30%, #fde68a, #d97757 55%, #191310 100%)' },
-  { id: 'bridge', label: '彗星极光', bg: 'radial-gradient(circle at 35% 30%, #a5f3fc, #38bdf8 55%, #0f172a 100%)' },
-  { id: 'plasma', label: '离子脉冲', bg: 'radial-gradient(circle at 35% 30%, #e9d5ff, #8b5cf6 55%, #141026 100%)' },
-  { id: 'glass', label: '琉璃液珠', bg: 'radial-gradient(circle at 35% 30%, #eef5fb, #6ee7b7 55%, #132226 100%)' },
-  { id: 'caustic', label: '水波焦散', bg: 'radial-gradient(circle at 35% 30%, #bae6fd, #0ea5e9 55%, #0c1b2a 100%)' },
-  { id: 'light', label: '钛金虹彩', bg: 'radial-gradient(circle at 35% 30%, #ffffff, #93c5fd 55%, #cbd5e1 100%)' },
+const SKINS: ReadonlyArray<{ id: string; short: string; label: string }> = [
+  { id: 'prism', short: '光棱', label: '黑曜光棱' },
+  { id: 'galaxy', short: '星河', label: '微缩星河' },
+  { id: 'bridge', short: '极光', label: '彗星极光' },
+  { id: 'plasma', short: '离子', label: '离子脉冲' },
+  { id: 'glass', short: '琉璃', label: '琉璃液珠' },
+  { id: 'caustic', short: '焦散', label: '水波焦散' },
+  { id: 'light', short: '虹彩', label: '钛金虹彩' },
 ];
 
 const $ = (id: string) => document.getElementById(id);
@@ -35,7 +35,7 @@ function renderState(st: BallMenuState): void {
   }
 
   const killLabel = $('bmKillLabel');
-  if (killLabel) killLabel.textContent = st.kill_switched ? '解除熔断保护' : '一键熔断 (Kill Switch)';
+  if (killLabel) killLabel.textContent = st.kill_switched ? '解除熔断保护' : '一键熔断';
 
   const curSkin = SKINS.find((s) => s.id === st.skin) ?? SKINS[0];
   const skinName = $('bmSkinName');
@@ -47,9 +47,9 @@ function renderState(st: BallMenuState): void {
     for (const s of SKINS) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `bm-skin-dot${s.id === st.skin ? ' active' : ''}`;
+      btn.className = `bm-skin-chip${s.id === st.skin ? ' active' : ''}`;
       btn.title = s.label;
-      btn.style.background = s.bg;
+      btn.textContent = s.short;
       btn.addEventListener('click', () => {
         void ipc.runBallMenuAction(`skin:${s.id}`);
       });
@@ -69,7 +69,9 @@ function init(): void {
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') void ipc.runBallMenuAction('__close__');
   });
-
+  window.addEventListener('blur', () => {
+    void ipc.runBallMenuAction('__close__');
+  });
   window.addEventListener('contextmenu', (e) => e.preventDefault());
 
   void listenEvent<BallMenuState>(TAURI_EVENTS.BALL_MENU_OPEN, renderState);
