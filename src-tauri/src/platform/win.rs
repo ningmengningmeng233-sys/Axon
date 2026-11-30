@@ -14,7 +14,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::TrySuspendCompletedHandler;
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -35,8 +35,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::JobObjects::TerminateJobObject;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, CREATE_NO_WINDOW,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
+    CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
@@ -46,14 +46,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindowVisible, LoadImageW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_SHARED, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadImageW,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_BOTTOM,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_OVERLAPPED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
 
 pub struct WindowsPlatformDriver;
@@ -252,6 +253,133 @@ pub fn compute_ball_expand_geometry(
             next_expanded: expanded,
             next_shifted_left: if expanded { prev_shifted_left } else { 0 },
         }
+    }
+}
+
+pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
+    let Ok(hwnd) = window.hwnd() else { return };
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if enabled {
+            ex | WS_EX_TRANSPARENT.0
+        } else {
+            ex & !WS_EX_TRANSPARENT.0
+        };
+        if next != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+pub fn position_popup_near_ball(
+    popup: &tauri::WebviewWindow,
+    ball: Option<&tauri::WebviewWindow>,
+    width_logical: f64,
+    height_logical: f64,
+) {
+    let Ok(phwnd) = popup.hwnd() else { return };
+    let scale = popup.scale_factor().unwrap_or(1.0);
+    let pw = (width_logical * scale).round() as i32;
+    let ph = (height_logical * scale).round() as i32;
+    let gap = (8.0 * scale).round() as i32;
+    unsafe {
+        let mut br = RECT::default();
+        let has_ball = ball
+            .and_then(|b| b.hwnd().ok())
+            .map(|h| GetWindowRect(h, &mut br).is_ok())
+            .unwrap_or(false);
+        let anchor = if has_ball {
+            POINT {
+                x: (br.left + br.right) / 2,
+                y: (br.top + br.bottom) / 2,
+            }
+        } else {
+            let mut cur = POINT::default();
+            let _ = GetCursorPos(&mut cur);
+            cur
+        };
+        let work = monitor_work_area_for_point(anchor);
+        let ball_right = if has_ball { br.left + (72.0 * scale).round() as i32 } else { anchor.x };
+        let mut x = if anchor.x > (work.left + work.right) / 2 {
+            (if has_ball { br.left } else { anchor.x }) - pw - gap
+        } else {
+            ball_right + gap
+        };
+        let mut y = if has_ball { br.top } else { anchor.y };
+        let margin = (8.0 * scale).round() as i32;
+        if x + pw > work.right - margin {
+            x = work.right - pw - margin;
+        }
+        if x < work.left + margin {
+            x = work.left + margin;
+        }
+        if y + ph > work.bottom - margin {
+            y = work.bottom - ph - margin;
+        }
+        if y < work.top + margin {
+            y = work.top + margin;
+        }
+        let _ = SetWindowPos(
+            phwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            pw,
+            ph,
+            SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(phwnd);
+    }
+}
+
+pub fn foreground_window_info() -> Option<(String, String)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize]).to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let mut exe = String::new();
+        if pid > 0 {
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 512];
+                let mut len = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR::from_raw(path_buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                {
+                    let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                    exe = full
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                }
+                let _ = CloseHandle(proc_h);
+            }
+        }
+        Some((exe, title))
     }
 }
 

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智枢快捷菜单</title>
+  <link rel="stylesheet" href="/src/ball-menu/menu.css" />
+</head>
+<body>
+  <div id="menuRoot" class="bm-shell" role="menu" aria-label="智枢悬浮球快捷菜单">
+    <div class="bm-group">
+      <button class="bm-item" data-action="open_dashboard" type="button">
+        <span class="bm-ic">📊</span><span class="bm-lb">打开使用仪表板</span><span class="bm-hint">中键</span>
+      </button>
+      <button class="bm-item" data-action="toggle_panel" type="button">
+        <span class="bm-ic">🧭</span><span class="bm-lb">打开 / 收起面板</span><span class="bm-hint">左键</span>
+      </button>
+      <button class="bm-item" data-action="copy_bridge" type="button">
+        <span class="bm-ic">🔗</span><span class="bm-lb">一键复制桥接地址</span><span id="bmBridgePill" class="bm-pill">未启</span>
+      </button>
+      <button class="bm-item" data-action="copy_quiz" type="button">
+        <span class="bm-ic">🧪</span><span class="bm-lb">复制云电脑盲测题</span>
+      </button>
+    </div>
+
+    <div class="bm-sep"></div>
+
+    <div class="bm-group">
+      <button class="bm-item" data-action="toggle_tunnel" type="button">
+        <span class="bm-ic">⚡</span><span id="bmTunnelLabel" class="bm-lb">启动智枢隧道</span><span id="bmTunnelDot" class="bm-dot"></span>
+      </button>
+      <button class="bm-item" data-action="toggle_watchdog" type="button">
+        <span class="bm-ic">🔔</span><span class="bm-lb">任务完成轻提醒</span><span id="bmWatchdogPill" class="bm-pill is-on">已开</span>
+      </button>
+      <button class="bm-item" data-action="passthrough_5s" type="button">
+        <span class="bm-ic">👻</span><span class="bm-lb">穿透 5 秒防挡字</span><span class="bm-hint">滚轮透明</span>
+      </button>
+    </div>
+
+    <div class="bm-sep"></div>
+
+    <div class="bm-skins-block">
+      <div class="bm-skins-head"><span>切换球形</span><span id="bmSkinName" class="bm-skin-cur">星河</span></div>
+      <div id="bmSkinRow" class="bm-skin-row"></div>
+    </div>
+
+    <div class="bm-sep"></div>
+
+    <div class="bm-group">
+      <button class="bm-item" data-action="hide_ball" type="button">
+        <span class="bm-ic">🙈</span><span class="bm-lb">隐藏悬浮球</span>
+      </button>
+      <button class="bm-item is-danger" data-action="kill_switch" type="button">
+        <span class="bm-ic">🛑</span><span id="bmKillLabel" class="bm-lb">一键熔断 (Kill Switch)</span>
+      </button>
+      <button class="bm-item is-muted" data-action="quit" type="button">
+        <span class="bm-ic">⏻</span><span class="bm-lb">退出智枢</span>
+      </button>
+    </div>
+  </div>
+  <script type="module" src="/src/ball-menu/main.ts"></script>
+</body>
+</html>

@@ -44,6 +44,7 @@ export default defineConfig({
         approve: resolve(__dirname, 'approve.html'),
         dashboard: resolve(__dirname, 'dashboard.html'),
         edgeDock: resolve(__dirname, 'edge-dock.html'),
+        ballMenu: resolve(__dirname, 'ball-menu.html'),
       },
       output: {
         entryFileNames: 'a/[name].js',

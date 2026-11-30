@@ -1,5 +1,5 @@
 import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
-import type { AppearanceUpdatedPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
+import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
 import { classifyLatencyTier, computeOrbTelemetry, createOrbCanvasController, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
 import type { OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
@@ -129,7 +129,56 @@ function initBallUi(): void {
       }, 8_000);
     }
   };
+  let todayCostUsd = 0, usdToCny = 7.2;
+  let budgetAmount = 0, budgetCurrency = 'CNY', budgetNotifiedDay = '';
+  let ballOpacity = 100, opacitySaveT: number | null = null, taskDoneT: number | null = null;
+  const applyOpacity = (pct: number) => {
+    ballOpacity = Math.max(25, Math.min(100, Math.round(pct)));
+    root.style.opacity = String(ballOpacity / 100);
+  };
+  const evalBudgetAlert = () => {
+    if (budgetAmount <= 0 || !Number.isFinite(todayCostUsd)) {
+      root.classList.remove('budget-warn', 'budget-over');
+      return;
+    }
+    const spent = budgetCurrency === 'CNY' ? todayCostUsd * Math.max(1, usdToCny) : todayCostUsd;
+    const ratio = spent / budgetAmount;
+    const over = ratio >= 1;
+    const warn = !over && ratio >= 0.85;
+    root.classList.toggle('budget-over', over);
+    root.classList.toggle('budget-warn', warn);
+    if (over) {
+      const dayKey = new Date().toISOString().slice(0, 10);
+      if (budgetNotifiedDay !== dayKey) {
+        budgetNotifiedDay = dayKey;
+        const sym = budgetCurrency === 'CNY' ? '¥' : '$';
+        cap.handleProgress({ label: `今日花费超 ${sym}${Math.round(budgetAmount)}`, kind: 'warn', ttl_ms: 4200 });
+      }
+    }
+  };
+  const playSoftChime = () => {
+    try {
+      const AC = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const now = ctx.currentTime;
+      [587.33, 880].forEach((freq, idx) => {
+        const osc = ctx.createOscillator(), gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+        gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.055, now + idx * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.28);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(now + idx * 0.11); osc.stop(now + idx * 0.11 + 0.3);
+      });
+      setTimeout(() => { void ctx.close().catch(() => {}); }, 700);
+    } catch {}
+  };
   const ingestMonitorRate = (snap: MonitorSnapshot) => {
+    todayCostUsd = snap.periods?.today?.cost_usd ?? 0;
+    usdToCny = snap.usd_to_cny || 7.2;
+    evalBudgetAlert();
     const todayTok = snap.periods?.today?.total_tokens ?? 0;
     const now = Date.now();
     if (lastMonToday >= 0 && todayTok > lastMonToday && lastMonAt > 0) {
@@ -251,6 +300,25 @@ function initBallUi(): void {
   addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); else if (root.classList.contains('is-dragging')) clrDrag(); });
   addEventListener('pointercancel', () => { if (pid !== null) endGest(false); else if (root.classList.contains('is-dragging')) clrDrag(); });
   root.addEventListener('contextmenu', (e) => { e.preventDefault(); q(ipc.showBallContextMenu()); });
+  root.addEventListener('auxclick', (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      q(ipc.openDashboardWindow());
+    }
+  });
+  root.addEventListener('wheel', (e) => {
+    if (!e.shiftKey) return;
+    e.preventDefault();
+    const next = Math.max(25, Math.min(100, ballOpacity + (e.deltaY < 0 ? 10 : -10)));
+    if (next === ballOpacity) return;
+    applyOpacity(next);
+    cap.handleProgress({ label: `透明度 ${next}%`, kind: 'read', ttl_ms: 1100 });
+    if (opacitySaveT !== null) clearTimeout(opacitySaveT);
+    opacitySaveT = setTimeout(() => {
+      opacitySaveT = null;
+      q(ipc.saveSettings({ ball_opacity: ballOpacity }));
+    }, 320);
+  }, { passive: false });
   root.addEventListener('dragover', (e) => e.preventDefault());
   root.addEventListener('drop', (e) => {
     e.preventDefault(); setDrop(false);
@@ -284,12 +352,34 @@ function initBallUi(): void {
   });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, ingestMonitorRate);
   void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (ts) => orb?.setTelemetry(ts.phase === 'Online' ? ts.latency_ms : null));
+  void listenEvent<boolean>(TAURI_EVENTS.BALL_PASSTHROUGH, (on) => {
+    root.classList.toggle('is-passthrough', Boolean(on));
+  });
+  void listenEvent<BallPrefsPayload>(TAURI_EVENTS.BALL_PREFS_UPDATED, (p) => {
+    budgetAmount = p.daily_budget_amount || 0;
+    budgetCurrency = p.daily_budget_currency || 'CNY';
+    applyOpacity(p.ball_opacity ?? 100);
+    evalBudgetAlert();
+  });
+  void listenEvent<TaskCompletedEvent>(TAURI_EVENTS.TASK_COMPLETED, (ev) => {
+    root.classList.remove('is-task-done');
+    void root.offsetWidth;
+    root.classList.add('is-task-done');
+    if (taskDoneT !== null) clearTimeout(taskDoneT);
+    taskDoneT = setTimeout(() => { taskDoneT = null; root.classList.remove('is-task-done'); }, 2400);
+    orb?.setTelemetry(undefined, undefined, 0.55);
+    if (ev.play_sound) playSoftChime();
+  });
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (ev) => {
     orb?.setThemePreset(ev.appearance?.theme_preset);
   });
   void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, applyState);
   void ipc.getAppState().then((s) => {
     orb?.setThemePreset(s.config.appearance?.theme_preset);
+    budgetAmount = s.config.daily_budget_amount ?? 0;
+    budgetCurrency = s.config.daily_budget_currency ?? 'CNY';
+    applyOpacity(s.config.ball_opacity ?? 100);
+    evalBudgetAlert();
     applyState({
       tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,
       has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已熔断' : '',

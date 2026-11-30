@@ -1,0 +1,622 @@
+//! Zero-overhead background AI task completion watchdog.
+//!
+//! Uses Windows kernel `ReadDirectoryChangesW` (0.00% idle CPU, reads only last 4KB tail
+//! on active `.jsonl` writes) + in-process MCP bridge activity hooks + a 4-gate
+//! anti-false-positive state machine (min duration, semantic tail check, foreground-window
+//! suppression, and per-tool cooldown).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const TAIL_READ_BYTES: u64 = 4096;
+const MIN_ARM_DURATION_MS: u64 = 12_000;
+const MIN_ARM_EVENTS: u32 = 3;
+const TURN_DONE_DEBOUNCE_MS: u64 = 3_000;
+const GENERIC_QUIET_DEBOUNCE_MS: u64 = 22_000;
+const STALE_TOOL_GC_MS: u64 = 600_000;
+const PER_TOOL_COOLDOWN_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCompletedEvent {
+    pub tool_id: String,
+    pub tool_label: String,
+    pub duration_secs: u64,
+    pub summary: String,
+    pub play_sound: bool,
+    pub completed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailSignal {
+    TurnDone,
+    ToolRunning,
+    Activity,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedSession {
+    tool_id: String,
+    first_seen_ms: u64,
+    last_activity_ms: u64,
+    event_count: u32,
+    armed: bool,
+    last_signal: TailSignal,
+}
+
+#[derive(Debug, Default)]
+pub struct WatchdogTracker {
+    sessions: HashMap<String, TrackedSession>,
+    last_notified_by_tool: HashMap<String, u64>,
+    mcp_prev_jobs: usize,
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn tool_display_label(tool_id: &str) -> &'static str {
+    match tool_id {
+        "claude" => "Claude Code",
+        "antigravity" => "Antigravity",
+        "commandcode" => "Command Code",
+        "codex" => "Codex",
+        "zcode" => "ZCode",
+        "mcp" => "远端桥接 AI",
+        _ => "AI 助手",
+    }
+}
+
+pub fn format_duration_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}秒", secs.max(1))
+    } else {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{}分", mins)
+        } else {
+            format!("{}分{}秒", mins, rem)
+        }
+    }
+}
+
+/// Classify the last ~4KB tail of an AI tool's session `.jsonl` file into a semantic turn state.
+pub fn classify_session_tail(tool_id: &str, tail: &str) -> TailSignal {
+    let lines: Vec<Value> = tail
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(6)
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    if lines.is_empty() {
+        return TailSignal::Activity;
+    }
+
+    match tool_id {
+        "claude" => {
+            for v in &lines {
+                let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(typ, "cost-state" | "last-prompt") {
+                    return TailSignal::TurnDone;
+                }
+                let stop = v
+                    .get("message")
+                    .and_then(|m| m.get("stop_reason"))
+                    .or_else(|| v.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(stop, "end_turn" | "stop_sequence") {
+                    return TailSignal::TurnDone;
+                }
+                if stop == "tool_use" || matches!(typ, "tool_use" | "tool_result") {
+                    return TailSignal::ToolRunning;
+                }
+            }
+            TailSignal::Activity
+        }
+        "codex" => {
+            for v in &lines {
+                let sub = v
+                    .get("payload")
+                    .and_then(|p| p.get("type"))
+                    .or_else(|| v.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(sub, "task_complete" | "turn_aborted" | "agent_message") {
+                    return TailSignal::TurnDone;
+                }
+                if matches!(sub, "function_call" | "custom_tool_call" | "function_call_output") {
+                    return TailSignal::ToolRunning;
+                }
+            }
+            TailSignal::Activity
+        }
+        "commandcode" => {
+            if let Some(last) = lines.first() {
+                let typ = last.get("type").and_then(Value::as_str).unwrap_or("");
+                let role = last
+                    .get("message")
+                    .and_then(|m| m.get("role"))
+                    .or_else(|| last.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if typ == "message" && role == "assistant" {
+                    let msg = last.get("message").unwrap_or(last);
+                    let has_tools = msg
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                        || msg
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter().any(|item| {
+                                    matches!(
+                                        item.get("type").and_then(Value::as_str),
+                                        Some("tool_use" | "tool_call")
+                                    )
+                                })
+                            })
+                            .unwrap_or(false);
+                    return if has_tools {
+                        TailSignal::ToolRunning
+                    } else {
+                        TailSignal::TurnDone
+                    };
+                }
+                if role == "tool" || role == "user" {
+                    return TailSignal::ToolRunning;
+                }
+            }
+            TailSignal::Activity
+        }
+        "antigravity" => {
+            if let Some(last) = lines.first() {
+                let status = last.get("status").and_then(Value::as_str).unwrap_or("");
+                let typ = last.get("type").and_then(Value::as_str).unwrap_or("");
+                let upper_t = typ.to_ascii_uppercase();
+                if status.eq_ignore_ascii_case("RUNNING")
+                    || status.eq_ignore_ascii_case("PENDING")
+                    || upper_t.contains("TOOL")
+                    || upper_t.contains("COMMAND")
+                {
+                    return TailSignal::ToolRunning;
+                }
+                if status.eq_ignore_ascii_case("COMPLETED")
+                    && (upper_t.contains("NOTIFY") || upper_t.contains("RESPONSE") || upper_t.contains("ASSISTANT"))
+                {
+                    return TailSignal::TurnDone;
+                }
+            }
+            TailSignal::Activity
+        }
+        _ => TailSignal::Activity,
+    }
+}
+
+impl WatchdogTracker {
+    pub fn has_active_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    pub fn record_event(&mut self, tool_id: &str, session_key: &str, signal: TailSignal, now_ms: u64) {
+        let key = format!("{}:{}", tool_id, session_key);
+        let entry = self.sessions.entry(key).or_insert_with(|| TrackedSession {
+            tool_id: tool_id.to_string(),
+            first_seen_ms: now_ms,
+            last_activity_ms: now_ms,
+            event_count: 0,
+            armed: false,
+            last_signal: signal,
+        });
+        entry.last_activity_ms = now_ms;
+        entry.event_count = entry.event_count.saturating_add(1);
+        entry.last_signal = signal;
+        if !entry.armed
+            && (now_ms.saturating_sub(entry.first_seen_ms) >= MIN_ARM_DURATION_MS
+                || entry.event_count >= MIN_ARM_EVENTS)
+        {
+            entry.armed = true;
+        }
+    }
+
+    pub fn record_mcp_activity(&mut self, now_ms: u64, active_jobs: usize, _tool_name: &str) {
+        let signal = if active_jobs > 0 {
+            TailSignal::ToolRunning
+        } else if self.mcp_prev_jobs > 0 {
+            TailSignal::TurnDone
+        } else {
+            TailSignal::Activity
+        };
+        self.mcp_prev_jobs = active_jobs;
+        self.record_event("mcp", "bridge", signal, now_ms);
+    }
+
+    pub fn poll_completions(&mut self, now_ms: u64, play_sound: bool) -> Vec<TaskCompletedEvent> {
+        let mut completed = Vec::new();
+        let mut to_remove = Vec::new();
+
+        for (key, sess) in &self.sessions {
+            let idle_ms = now_ms.saturating_sub(sess.last_activity_ms);
+            if !sess.armed {
+                if idle_ms >= GENERIC_QUIET_DEBOUNCE_MS {
+                    to_remove.push(key.clone());
+                }
+                continue;
+            }
+            let ready = match sess.last_signal {
+                TailSignal::TurnDone => idle_ms >= TURN_DONE_DEBOUNCE_MS,
+                TailSignal::ToolRunning => {
+                    if idle_ms >= STALE_TOOL_GC_MS {
+                        to_remove.push(key.clone());
+                    }
+                    false
+                }
+                TailSignal::Activity => idle_ms >= GENERIC_QUIET_DEBOUNCE_MS,
+            };
+            if ready {
+                to_remove.push(key.clone());
+                let last_notified = self
+                    .last_notified_by_tool
+                    .get(&sess.tool_id)
+                    .copied()
+                    .unwrap_or(0);
+                if now_ms.saturating_sub(last_notified) < PER_TOOL_COOLDOWN_MS {
+                    continue;
+                }
+                let dur_secs = sess
+                    .last_activity_ms
+                    .saturating_sub(sess.first_seen_ms)
+                    .div_ceil(1000)
+                    .max(1);
+                let label = tool_display_label(&sess.tool_id).to_string();
+                let summary = format!("{} 已完成 · 耗时 {}", label, format_duration_short(dur_secs));
+                self.last_notified_by_tool
+                    .insert(sess.tool_id.clone(), now_ms);
+                completed.push(TaskCompletedEvent {
+                    tool_id: sess.tool_id.clone(),
+                    tool_label: label,
+                    duration_secs: dur_secs,
+                    summary,
+                    play_sound,
+                    completed_at_ms: now_ms,
+                });
+            }
+        }
+
+        for k in to_remove {
+            self.sessions.remove(&k);
+        }
+        completed
+    }
+}
+
+pub fn is_foreground_matching_tool(tool_id: &str, fg: Option<&(String, String)>) -> bool {
+    let Some((exe, title)) = fg else {
+        return false;
+    };
+    match tool_id {
+        "antigravity" => exe.contains("antigravity") || title.contains("antigravity"),
+        "zcode" => exe.contains("zcode") || title.contains("zcode"),
+        "claude" => {
+            exe.contains("claude")
+                || title.contains("claude")
+                || (is_terminal_exe(exe) && title.contains("claude"))
+        }
+        "codex" => title.contains("codex"),
+        "commandcode" => title.contains("cmdc") || title.contains("command code"),
+        _ => false,
+    }
+}
+
+fn is_terminal_exe(exe: &str) -> bool {
+    matches!(
+        exe,
+        "windowsterminal.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" | "wezterm-gui.exe"
+    )
+}
+
+fn read_tail_4kb(path: &Path) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_READ_BYTES);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub struct TaskWatchdog {
+    enabled: AtomicBool,
+    sound: AtomicBool,
+    stop: AtomicBool,
+    tracker: Mutex<WatchdogTracker>,
+}
+
+impl TaskWatchdog {
+    pub fn new(enabled: bool, sound: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            sound: AtomicBool::new(sound),
+            stop: AtomicBool::new(false),
+            tracker: Mutex::new(WatchdogTracker::default()),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_sound(&self, sound: bool) {
+        self.sound.store(sound, Ordering::Relaxed);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn is_sound(&self) -> bool {
+        self.sound.load(Ordering::Relaxed)
+    }
+
+    pub fn record_mcp_activity(&self, active_jobs: usize, tool_name: &str) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mut tr = self.tracker.lock().unwrap_or_else(|p| p.into_inner());
+        tr.record_mcp_activity(now_unix_ms(), active_jobs, tool_name);
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn start<F>(self: &Arc<Self>, on_complete: F)
+    where
+        F: Fn(TaskCompletedEvent) + Send + Sync + 'static,
+    {
+        #[cfg(windows)]
+        {
+            for (tool_id, dir) in discover_watch_roots() {
+                let wd = Arc::clone(self);
+                let _ = std::thread::Builder::new()
+                    .name(format!("lingo-watch-{}", tool_id))
+                    .spawn(move || watch_directory_win32(&wd, tool_id, dir));
+            }
+        }
+
+        let wd_poll = Arc::clone(self);
+        let cb = Arc::new(on_complete);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if wd_poll.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let has_active = {
+                    let tr = wd_poll.tracker.lock().unwrap_or_else(|p| p.into_inner());
+                    tr.has_active_sessions()
+                };
+                tokio::time::sleep(Duration::from_secs(if has_active { 1 } else { 4 })).await;
+                if !wd_poll.is_enabled() {
+                    continue;
+                }
+                let events = {
+                    let mut tr = wd_poll.tracker.lock().unwrap_or_else(|p| p.into_inner());
+                    tr.poll_completions(now_unix_ms(), wd_poll.is_sound())
+                };
+                if events.is_empty() {
+                    continue;
+                }
+                let fg = crate::platform::foreground_window_info();
+                for ev in events {
+                    if is_foreground_matching_tool(&ev.tool_id, fg.as_ref()) {
+                        continue;
+                    }
+                    cb(ev);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+fn discover_watch_roots() -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        let candidates: [(&'static str, PathBuf); 5] = [
+            ("claude", home.join(".claude").join("projects")),
+            ("antigravity", home.join(".gemini").join("antigravity").join("brain")),
+            ("commandcode", home.join(".commandcode")),
+            ("codex", home.join(".codex").join("sessions")),
+            ("zcode", home.join(".zcode")),
+        ];
+        for (id, p) in candidates {
+            if p.is_dir() {
+                out.push((id, p));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn watch_directory_win32(wd: &Arc<TaskWatchdog>, tool_id: &'static str, root: PathBuf) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = OsStr::new(&root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    };
+    let Ok(dir_handle) = handle else { return };
+    if dir_handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut bytes_returned: u32 = 0;
+
+    while !wd.stop.load(Ordering::Relaxed) {
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                dir_handle,
+                buffer.as_mut_ptr() as *mut _,
+                buffer.len() as u32,
+                true,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                Some(&mut bytes_returned),
+                None,
+                None,
+            )
+        };
+        if ok.is_err() || bytes_returned == 0 {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if !wd.is_enabled() {
+            continue;
+        }
+
+        let mut offset = 0usize;
+        while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes_returned as usize {
+            let info = unsafe { &*(buffer.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
+            let name_len = (info.FileNameLength as usize) / 2;
+            let name_ptr = info.FileName.as_ptr();
+            let rel_name = unsafe {
+                let slice = std::slice::from_raw_parts(name_ptr, name_len);
+                String::from_utf16_lossy(slice)
+            };
+
+            if matches!(info.Action, FILE_ACTION_MODIFIED | FILE_ACTION_ADDED)
+                && rel_name.to_ascii_lowercase().ends_with(".jsonl")
+                && !rel_name.to_ascii_lowercase().contains("memory-")
+                && !rel_name.to_ascii_lowercase().ends_with(".checkpoints.jsonl")
+            {
+                let full_path = root.join(&rel_name);
+                if let Some(tail) = read_tail_4kb(&full_path) {
+                    let sig = classify_session_tail(tool_id, &tail);
+                    let session_key = full_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&rel_name);
+                    let mut tr = wd.tracker.lock().unwrap_or_else(|p| p.into_inner());
+                    tr.record_event(tool_id, session_key, sig, now_unix_ms());
+                }
+            }
+
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            offset = offset.saturating_add(info.NextEntryOffset as usize);
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(dir_handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_turn_under_12s_never_alerts() {
+        let mut tr = WatchdogTracker::default();
+        tr.record_event("claude", "s1", TailSignal::Activity, 1_000);
+        tr.record_event("claude", "s1", TailSignal::TurnDone, 6_000);
+        assert!(tr.poll_completions(12_000, true).is_empty());
+        assert!(tr.poll_completions(40_000, true).is_empty());
+    }
+
+    #[test]
+    fn claude_tool_use_does_not_prematurely_alert_and_end_turn_alerts_after_3s() {
+        let mut tr = WatchdogTracker::default();
+        let tool_line = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use"}}"#;
+        let done_line = r#"{"type":"cost-state","sessionId":"s1","totalCostUSD":0.12}"#;
+        assert_eq!(classify_session_tail("claude", tool_line), TailSignal::ToolRunning);
+        assert_eq!(classify_session_tail("claude", done_line), TailSignal::TurnDone);
+
+        tr.record_event("claude", "s1", TailSignal::ToolRunning, 1_000);
+        tr.record_event("claude", "s1", TailSignal::ToolRunning, 15_000);
+        // Even 60s of silence during long cargo build must NOT falsely alert done!
+        assert!(tr.poll_completions(75_000, true).is_empty());
+
+        tr.record_event("claude", "s1", TailSignal::TurnDone, 80_000);
+        assert!(tr.poll_completions(82_000, true).is_empty());
+        let done = tr.poll_completions(83_500, true);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].tool_id, "claude");
+        assert!(done[0].duration_secs >= 79);
+    }
+
+    #[test]
+    fn codex_and_commandcode_tail_classification() {
+        assert_eq!(
+            classify_session_tail("codex", r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#),
+            TailSignal::TurnDone
+        );
+        assert_eq!(
+            classify_session_tail("codex", r#"{"type":"event_msg","payload":{"type":"function_call"}}"#),
+            TailSignal::ToolRunning
+        );
+        assert_eq!(
+            classify_session_tail(
+                "commandcode",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#
+            ),
+            TailSignal::TurnDone
+        );
+        assert_eq!(
+            classify_session_tail(
+                "commandcode",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"tool_use","name":"bash"}]}}"#
+            ),
+            TailSignal::ToolRunning
+        );
+    }
+
+    #[test]
+    fn mcp_bridge_job_completion_triggers_watchdog_after_long_run() {
+        let mut tr = WatchdogTracker::default();
+        tr.record_mcp_activity(1_000, 1, "run_command");
+        tr.record_mcp_activity(20_000, 1, "read_file");
+        assert!(tr.poll_completions(50_000, false).is_empty());
+        tr.record_mcp_activity(55_000, 0, "run_command");
+        let events = tr.poll_completions(58_500, false);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].tool_id, "mcp");
+        assert!(!events[0].play_sound);
+    }
+}

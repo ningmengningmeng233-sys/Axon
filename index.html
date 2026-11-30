@@ -363,6 +363,26 @@
                 <span>桌面显示 WebGL 悬浮灵珠</span>
                 <input id="opt-show-ball" class="ios-switch" type="checkbox" />
               </label>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="完成 提醒 盯梢 后台 任务">
+                <span>后台 AI 任务完成自动轻提醒</span>
+                <input id="opt-task-watchdog" class="ios-switch" type="checkbox" checked />
+              </label>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="提醒 提示音 声音 静音">
+                <span>完成提醒附带轻提示音</span>
+                <input id="opt-task-watchdog-sound" class="ios-switch" type="checkbox" checked />
+              </label>
+              <div class="settings-item" data-search-item="window" data-search-keywords="预算 警戒线 花费 限额 每日">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">每日花费警戒线（0 为关闭）</span>
+                  <div style="display:flex;gap:6px;align-items:center">
+                    <select id="sel-budget-currency" style="width:66px">
+                      <option value="CNY">¥ CNY</option>
+                      <option value="USD">$ USD</option>
+                    </select>
+                    <input id="input-daily-budget" type="number" min="0" max="1000000" step="10" placeholder="0" style="width:82px" />
+                  </div>
+                </div>
+              </div>
               <label class="ios-row settings-item" data-search-item="window" data-search-keywords="贴边 半隐 灵珠">
                 <span>灵珠贴边闲置 3 秒半隐</span>
                 <input id="opt-edge-peek" class="ios-switch" type="checkbox" />

@@ -5,6 +5,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:0;font-fami
 .is-pill-left{flex-direction:row-reverse}.is-peeking-left{transform:translateX(-22px);opacity:.78}.is-peeking-right{transform:translateX(22px);opacity:.78}
 .orb-wrap{position:relative;width:54px;height:54px;flex:0 0 54px;display:flex;align-items:center;justify-content:center;transition:transform .2s ease-out}
 .orb-shell:hover .orb-wrap{transform:scale(1.05)}.orb-shell:active .orb-wrap{transform:scale(.96)}
+.is-passthrough{opacity:.26!important;pointer-events:none}.is-passthrough .orb-ring{border:1.5px dashed #38bdf899}
+.budget-warn .orb-ring{border:1.5px solid #f59e0bcc;box-shadow:0 0 10px #f59e0b66;animation:p 2s ease-in-out infinite}
+.budget-over .orb-ring{border:1.5px solid #fb7185e6;box-shadow:0 0 12px #fb718588;animation:p 1.2s ease-in-out infinite}
+.is-task-done .orb-ring{border:2px solid #86efacdd;box-shadow:0 0 16px #4ade8099;animation:wd 1.1s ease-out 2}
 .is-dragging .orb-wrap{transition:none;transform:scale(1)}.is-drop-hover .orb-wrap{transform:scale(1.12)}
 .is-drop-hover .orb-ring{border:1.5px dashed #38bdf8;box-shadow:0 0 12px #38bdf880}
 .orb-aura,.orb-ring,.orb-skin-img,.orb-badge{position:absolute;pointer-events:none}
@@ -27,4 +31,5 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:0;font-fami
 @keyframes s{to{transform:rotate(360deg)}}
 @keyframes p{0%,100%{opacity:.9;transform:scale(1)}50%{opacity:.45;transform:scale(1.04)}}
 @keyframes k{0%,100%{transform:scale(1)}50%{transform:scale(1.2)}}
+@keyframes wd{0%{transform:scale(.95);opacity:1}60%{transform:scale(1.14);opacity:.95}100%{transform:scale(1.22);opacity:0}}
 @media(prefers-reduced-motion:reduce){.orb-aura,.orb-ring,.orb-badge{animation:none!important}}

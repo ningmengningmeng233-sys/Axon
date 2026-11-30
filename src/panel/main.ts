@@ -323,6 +323,10 @@ function initPanelUi(): void {
   const optEdgeDock = inputById('opt-edge-dock');
   const selEdgeDockSide = selectById('sel-edge-dock-side');
   const optShowBall = inputById('opt-show-ball');
+  const optTaskWatchdog = inputById('opt-task-watchdog');
+  const optTaskWatchdogSound = inputById('opt-task-watchdog-sound');
+  const inputDailyBudget = inputById('input-daily-budget');
+  const selBudgetCurrency = selectById('sel-budget-currency');
   const optEdgePeek = inputById('opt-edge-peek');
   const optHideFs = inputById('opt-hide-fs');
   const optStealth = inputById('opt-stealth');
@@ -1805,6 +1809,14 @@ function initPanelUi(): void {
     setChk(optAutoReconnect, cfg.auto_reconnect_tunnel ?? true);
     setChk(optShowBall, cfg.show_ball);
     syncSkinBallToggle(cfg.show_ball);
+    setChk(optTaskWatchdog, cfg.task_watchdog_enabled ?? true);
+    setChk(optTaskWatchdogSound, cfg.task_watchdog_sound ?? true);
+    if (inputDailyBudget && document.activeElement !== inputDailyBudget) {
+      inputDailyBudget.value = cfg.daily_budget_amount && cfg.daily_budget_amount > 0 ? String(cfg.daily_budget_amount) : '';
+    }
+    if (selBudgetCurrency) {
+      selBudgetCurrency.value = cfg.daily_budget_currency === 'USD' ? 'USD' : 'CNY';
+    }
     setChk(optEdgePeek, cfg.stealth.edge_peek);
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
@@ -2573,13 +2585,23 @@ function initPanelUi(): void {
   byId('btn-refresh-logs')?.addEventListener('click', () => void refreshLogs());
   byId('btn-open-log-dir')?.addEventListener('click', () => void ipc.openPathInExplorer('logs').catch(fail));
 
-  const bindBoolCfg = (el: HTMLInputElement | null, key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball') => {
+  const bindBoolCfg = (el: HTMLInputElement | null, key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball' | 'task_watchdog_enabled' | 'task_watchdog_sound') => {
     el?.addEventListener('change', () => saveLegacySettings({ [key]: el.checked }));
   };
   bindBoolCfg(optAutoRo, 'auto_approve_readonly_cmds');
   bindBoolCfg(optAutoWrite, 'auto_approve_normal_writes');
   bindBoolCfg(optAutoConnect, 'auto_connect');
   bindBoolCfg(optShowBall, 'show_ball');
+  bindBoolCfg(optTaskWatchdog, 'task_watchdog_enabled');
+  bindBoolCfg(optTaskWatchdogSound, 'task_watchdog_sound');
+  const commitBudget = () => {
+    const raw = Number(inputDailyBudget?.value ?? 0);
+    const amount = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+    const cur = selBudgetCurrency?.value === 'USD' ? 'USD' : 'CNY';
+    saveLegacySettings({ daily_budget_amount: amount, daily_budget_currency: cur });
+  };
+  inputDailyBudget?.addEventListener('change', commitBudget);
+  selBudgetCurrency?.addEventListener('change', commitBudget);
 
   optAutoReconnect?.addEventListener('change', () => {
     if (isTauriRuntime()) void ipc.setAutoReconnectTunnel(optAutoReconnect.checked).then(commitSnapshot).catch(fail);

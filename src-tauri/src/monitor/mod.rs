@@ -1,5 +1,6 @@
 pub mod export;
 pub mod limits;
+pub mod task_watchdog;
 pub mod tokscale;
 pub mod zcode_discovery;
 

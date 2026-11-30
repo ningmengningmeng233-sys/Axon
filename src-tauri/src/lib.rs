@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, RunEvent, WindowEvent,
 };
@@ -66,6 +66,10 @@ pub const EVENT_BALL_DROP_HOVER: &str = "ball://drop-hover";
 pub const EVENT_BALL_CUSTOM_SKIN: &str = "ball://custom-skin";
 pub const EVENT_BALL_DRAG_ENDED: &str = "ball://drag-ended";
 pub const EVENT_BALL_VISIBILITY: &str = "ball://visibility";
+pub const EVENT_TASK_COMPLETED: &str = "watchdog://task-completed";
+pub const EVENT_BALL_PASSTHROUGH: &str = "ball://passthrough";
+pub const EVENT_BALL_PREFS_UPDATED: &str = "ball://prefs-updated";
+pub const EVENT_BALL_MENU_OPEN: &str = "ball-menu://open";
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
 pub const EVENT_MONITOR_UPDATED: &str = "lingoball://monitor-updated";
 pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
@@ -212,6 +216,11 @@ pub struct SaveSettingsPayload {
     pub cf_named_tunnel: Option<bool>,
     pub auto_connect: Option<bool>,
     pub show_ball: Option<bool>,
+    pub daily_budget_amount: Option<u32>,
+    pub daily_budget_currency: Option<String>,
+    pub task_watchdog_enabled: Option<bool>,
+    pub task_watchdog_sound: Option<bool>,
+    pub ball_opacity: Option<u8>,
     pub ngrok_authtoken: Option<String>,
     pub cloudflare_token: Option<String>,
     pub custom_token: Option<String>,
@@ -257,6 +266,31 @@ pub struct ExportUsageReportResult {
     pub bytes: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallPrefsPayload {
+    pub daily_budget_amount: u32,
+    pub daily_budget_currency: String,
+    pub task_watchdog_enabled: bool,
+    pub task_watchdog_sound: bool,
+    pub ball_opacity: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallMenuState {
+    pub tunnel_running: bool,
+    pub tunnel_endpoint: Option<String>,
+    pub kill_switched: bool,
+    pub skin: String,
+    pub show_ball: bool,
+    pub task_watchdog_enabled: bool,
+    pub task_watchdog_sound: bool,
+    pub daily_budget_amount: u32,
+    pub daily_budget_currency: String,
+    pub ball_opacity: u8,
+    pub appearance: AppearanceConfig,
+    pub theme: String,
+}
+
 pub struct AppRuntimeState {
     paths: Option<AppDataPaths>,
     config: RwLock<AppConfig>,
@@ -280,6 +314,7 @@ pub struct AppRuntimeState {
     tunnel_manager: TunnelManager,
     token_stats: Arc<TokenStatsEngine>,
     monitor: Arc<MonitorEngine>,
+    task_watchdog: Arc<crate::monitor::task_watchdog::TaskWatchdog>,
     driver: Arc<dyn PlatformDriver>,
 }
 
@@ -361,6 +396,7 @@ impl AppRuntimeState {
             tunnel_manager: TunnelManager::new(),
             token_stats,
             monitor: Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY)),
+            task_watchdog: Arc::new(crate::monitor::task_watchdog::TaskWatchdog::new(false, false)),
             driver,
         }
     }
@@ -456,6 +492,11 @@ impl AppRuntimeState {
         let bridge_fp = Arc::new(BridgeFingerprintEngine::new(Some(paths.root.clone())));
         mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
 
+        let task_watchdog = Arc::new(crate::monitor::task_watchdog::TaskWatchdog::new(
+            cfg.task_watchdog_enabled,
+            cfg.task_watchdog_sound,
+        ));
+
         Ok(Self {
             paths: Some(paths),
             config: RwLock::new(cfg.clone()),
@@ -479,6 +520,7 @@ impl AppRuntimeState {
             tunnel_manager,
             token_stats,
             monitor,
+            task_watchdog,
             driver,
         })
     }
@@ -1093,6 +1135,8 @@ static APPROVE_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static DASHBOARD_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static EDGE_DOCK_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static BALL_MENU_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
+static BALL_PASSTHROUGH_GEN: AtomicU64 = AtomicU64::new(0);
 static PANEL_BOUNDS_LAST_SAVED_MS: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
@@ -1346,6 +1390,9 @@ fn show_or_create_window_bg(
                 behavior,
                 saved_bounds,
             );
+        } else if label == "ball-menu" {
+            let ball_win = app.get_webview_window("ball");
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 236.0, 420.0);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1376,6 +1423,7 @@ fn show_or_create_window_bg(
         "approve" => &APPROVE_WINDOW_CREATING,
         "dashboard" => &DASHBOARD_WINDOW_CREATING,
         "edge-dock" => &EDGE_DOCK_WINDOW_CREATING,
+        "ball-menu" => &BALL_MENU_WINDOW_CREATING,
         _ => &MAIN_WINDOW_CREATING,
     };
     if flag
@@ -1423,6 +1471,15 @@ fn show_or_create_window_bg(
                         }
                         "approve" | "dashboard" => {
                             let _ = built.center();
+                        }
+                        "ball-menu" => {
+                            let ball_win = app.get_webview_window("ball");
+                            crate::platform::position_popup_near_ball(
+                                &built,
+                                ball_win.as_ref(),
+                                236.0,
+                                420.0,
+                            );
                         }
                         "edge-dock" => {
                             let _ = st.driver.set_no_activate(&built, true);
@@ -1811,6 +1868,44 @@ mod commands {
                 }
                 let _ = app.emit(EVENT_BALL_VISIBILITY, v);
             }
+            let mut prefs_dirty = false;
+            if let Some(v) = payload.daily_budget_amount {
+                cfg.daily_budget_amount = v.min(1_000_000);
+                prefs_dirty = true;
+            }
+            if let Some(cur) = payload.daily_budget_currency {
+                let c = cur.trim().to_ascii_uppercase();
+                if c == "CNY" || c == "USD" {
+                    cfg.daily_budget_currency = c;
+                    prefs_dirty = true;
+                }
+            }
+            if let Some(v) = payload.task_watchdog_enabled {
+                cfg.task_watchdog_enabled = v;
+                state.task_watchdog.set_enabled(v);
+                prefs_dirty = true;
+            }
+            if let Some(v) = payload.task_watchdog_sound {
+                cfg.task_watchdog_sound = v;
+                state.task_watchdog.set_sound(v);
+                prefs_dirty = true;
+            }
+            if let Some(v) = payload.ball_opacity {
+                cfg.ball_opacity = v.clamp(25, 100);
+                prefs_dirty = true;
+            }
+            if prefs_dirty {
+                let _ = app.emit(
+                    EVENT_BALL_PREFS_UPDATED,
+                    BallPrefsPayload {
+                        daily_budget_amount: cfg.daily_budget_amount,
+                        daily_budget_currency: cfg.daily_budget_currency.clone(),
+                        task_watchdog_enabled: cfg.task_watchdog_enabled,
+                        task_watchdog_sound: cfg.task_watchdog_sound,
+                        ball_opacity: cfg.ball_opacity,
+                    },
+                );
+            }
             let ws_id = state.active_workspace_id();
             let ro = *state
                 .active_workspace_readonly
@@ -2190,73 +2285,209 @@ mod commands {
         Ok(final_pos)
     }
 
+    fn build_ball_menu_state(state: &AppRuntimeState) -> BallMenuState {
+        let ts = state.tunnel_manager.state();
+        let phase = ts.phase_name();
+        let tunnel_running = phase != "Off" && phase != "Error";
+        let tunnel_endpoint = ts
+            .public_url()
+            .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()));
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        BallMenuState {
+            tunnel_running,
+            tunnel_endpoint,
+            kill_switched: state.approval_gate.is_kill_switched(),
+            skin: cfg.skin.clone(),
+            show_ball: cfg.show_ball,
+            task_watchdog_enabled: cfg.task_watchdog_enabled,
+            task_watchdog_sound: cfg.task_watchdog_sound,
+            daily_budget_amount: cfg.daily_budget_amount,
+            daily_budget_currency: cfg.daily_budget_currency.clone(),
+            ball_opacity: cfg.ball_opacity,
+            appearance: cfg.appearance.clone(),
+            theme: cfg.normalized_theme(),
+        }
+    }
+
+    #[tauri::command]
+    pub fn get_ball_menu_state(state: State<'_, Arc<AppRuntimeState>>) -> BallMenuState {
+        build_ball_menu_state(state.inner())
+    }
+
     #[tauri::command]
     pub fn show_ball_context_menu(
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
     ) -> Result<(), AppError> {
-        let Some(ball_win) = app.get_webview_window("ball") else {
+        let payload = build_ball_menu_state(state.inner());
+        let p_emit = payload.clone();
+        show_or_create_window_bg(
+            app,
+            "ball-menu",
+            false,
+            Some(Box::new(move |app_ready| {
+                let _ = app_ready.emit(EVENT_BALL_MENU_OPEN, p_emit.clone());
+                let app_d = app_ready.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    let _ = app_d.emit(EVENT_BALL_MENU_OPEN, p_emit);
+                });
+            })),
+        );
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn trigger_ball_passthrough(
+        app: AppHandle,
+        seconds: Option<u64>,
+    ) -> Result<(), AppError> {
+        let secs = seconds.unwrap_or(5).clamp(2, 15);
+        let gen = BALL_PASSTHROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(ball_win) = app.get_webview_window("ball") {
+            crate::platform::set_window_click_through(&ball_win, true);
+        }
+        let _ = app.emit(EVENT_BALL_PASSTHROUGH, true);
+        let app_restore = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            if BALL_PASSTHROUGH_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if let Some(ball_win) = app_restore.get_webview_window("ball") {
+                crate::platform::set_window_click_through(&ball_win, false);
+            }
+            let _ = app_restore.emit(EVENT_BALL_PASSTHROUGH, false);
+        });
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn run_ball_menu_action(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        action: String,
+    ) -> Result<(), AppError> {
+        if let Some(menu_win) = app.get_webview_window("ball-menu") {
+            let _ = menu_win.hide();
+        }
+        let act = action.trim();
+        if let Some(skin) = act.strip_prefix("skin:") {
+            let id = format!("skin_{}", skin);
+            handle_menu_action(&app, &id);
             return Ok(());
-        };
-        let phase = state.tunnel_manager.state().phase_name();
-        let is_running = phase != "Off" && phase != "Error";
-        let start_label = if is_running {
-            "停止智枢隧道"
-        } else {
-            "启动智枢隧道"
-        };
-        let kill_label = if state.approval_gate.is_kill_switched() {
-            "解除熔断保护"
-        } else {
-            "一键熔断 (Kill Switch)"
-        };
-
-        let i_toggle = MenuItem::with_id(&app, "toggle", "打开 / 收起控制面板", true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_start = MenuItem::with_id(&app, "start_stop", start_label, true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let sep1 = PredefinedMenuItem::separator(&app)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let cur_skin = state.config.read().unwrap_or_else(|p| p.into_inner()).skin.clone();
-        let mk_skin = |id: &str, name: &str| {
-            let key = id.strip_prefix("skin_").unwrap_or("");
-            let lbl = if cur_skin == key { format!("✓ {}", name) } else { name.to_string() };
-            MenuItem::with_id(&app, id, lbl, true, None::<&str>).map_err(|e| AppError::Platform(e.to_string()))
-        };
-        let s_prism = mk_skin("skin_prism", "黑曜光棱")?;
-        let s_bridge = mk_skin("skin_bridge", "彗星极光环")?;
-        let s_plasma = mk_skin("skin_plasma", "特斯拉离子球")?;
-        let s_galaxy = mk_skin("skin_galaxy", "球内微缩星河")?;
-        let s_glass = mk_skin("skin_glass", "琉璃液珠球")?;
-        let s_caustic = mk_skin("skin_caustic", "水波光学焦散")?;
-        let s_light = mk_skin("skin_light", "量子钛金虹彩")?;
-        let skin_sub = tauri::menu::Submenu::with_items(
-            &app,
-            "切换光球外观",
-            true,
-            &[&s_prism, &s_bridge, &s_plasma, &s_galaxy, &s_glass, &s_caustic, &s_light],
-        )
-        .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_hide_ball = MenuItem::with_id(&app, "toggle_ball", "隐藏悬浮球", true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let sep2 = PredefinedMenuItem::separator(&app)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_kill = MenuItem::with_id(&app, "kill", kill_label, true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-        let i_quit = MenuItem::with_id(&app, "quit", "退出智枢", true, None::<&str>)
-            .map_err(|e| AppError::Platform(e.to_string()))?;
-
-        let menu = Menu::with_items(
-            &app,
-            &[
-                &i_toggle, &i_start, &sep1, &skin_sub, &i_hide_ball, &sep2, &i_kill, &i_quit,
-            ],
-        )
-        .map_err(|e| AppError::Platform(e.to_string()))?;
-
-        ball_win
-            .popup_menu(&menu)
-            .map_err(|e| AppError::Platform(e.to_string()))
+        }
+        match act {
+            "open_dashboard" => {
+                let _ = open_dashboard_window(app, None, None);
+            }
+            "toggle_panel" => toggle_main_panel(&app),
+            "toggle_tunnel" => {
+                trigger_tunnel_toggle_async(app.clone(), Arc::clone(state.inner()));
+            }
+            "copy_bridge" => {
+                let ts = state.tunnel_manager.state();
+                if let Some(ep) = ts
+                    .public_url()
+                    .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()))
+                {
+                    let ok = copy_text_to_clipboard_hidden(&ep);
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: if ok {
+                                "已复制桥接地址".to_string()
+                            } else {
+                                "复制桥接地址失败".to_string()
+                            },
+                            kind: if ok { "done" } else { "warn" }.to_string(),
+                            ttl_ms: 2400,
+                        },
+                    );
+                } else {
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "桥接未启动".to_string(),
+                            kind: "warn".to_string(),
+                            ttl_ms: 2400,
+                        },
+                    );
+                }
+            }
+            "copy_quiz" => {
+                let prompt =
+                    crate::mcp::bridge_fingerprint::build_bridge_blind_quiz_prompt("");
+                let ok = copy_text_to_clipboard_hidden(&prompt);
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: if ok {
+                            "已复制云电脑盲测题".to_string()
+                        } else {
+                            "复制盲测题失败".to_string()
+                        },
+                        kind: if ok { "done" } else { "warn" }.to_string(),
+                        ttl_ms: 2600,
+                    },
+                );
+            }
+            "toggle_watchdog" => {
+                let prefs = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.task_watchdog_enabled = !cfg.task_watchdog_enabled;
+                    state.task_watchdog.set_enabled(cfg.task_watchdog_enabled);
+                    BallPrefsPayload {
+                        daily_budget_amount: cfg.daily_budget_amount,
+                        daily_budget_currency: cfg.daily_budget_currency.clone(),
+                        task_watchdog_enabled: cfg.task_watchdog_enabled,
+                        task_watchdog_sound: cfg.task_watchdog_sound,
+                        ball_opacity: cfg.ball_opacity,
+                    }
+                };
+                let st_bg = Arc::clone(state.inner());
+                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                let enabled = prefs.task_watchdog_enabled;
+                let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: if enabled {
+                            "已开启完成提醒".to_string()
+                        } else {
+                            "已关闭完成提醒".to_string()
+                        },
+                        kind: "done".to_string(),
+                        ttl_ms: 2200,
+                    },
+                );
+            }
+            "toggle_watchdog_sound" => {
+                let prefs = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.task_watchdog_sound = !cfg.task_watchdog_sound;
+                    state.task_watchdog.set_sound(cfg.task_watchdog_sound);
+                    BallPrefsPayload {
+                        daily_budget_amount: cfg.daily_budget_amount,
+                        daily_budget_currency: cfg.daily_budget_currency.clone(),
+                        task_watchdog_enabled: cfg.task_watchdog_enabled,
+                        task_watchdog_sound: cfg.task_watchdog_sound,
+                        ball_opacity: cfg.ball_opacity,
+                    }
+                };
+                let st_bg = Arc::clone(state.inner());
+                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
+            }
+            "passthrough_5s" => {
+                let _ = trigger_ball_passthrough(app, Some(5));
+            }
+            "hide_ball" => handle_menu_action(&app, "toggle_ball"),
+            "kill_switch" => handle_menu_action(&app, "kill"),
+            "quit" => handle_menu_action(&app, "quit"),
+            _ => {}
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -2634,7 +2865,7 @@ mod commands {
         let st = Arc::clone(state.inner());
         let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
 
-        for label in ["main", "dashboard", "approve"] {
+        for label in ["main", "dashboard", "approve", "ball-menu"] {
             if let Some(win) = app.get_webview_window(label) {
                 apply_surface_appearance(&win, state.inner());
             }
@@ -3198,6 +3429,9 @@ pub fn run() {
             commands::get_bridge_quiz_prompt,
             commands::evaluate_bridge_quiz,
             commands::list_bridge_quiz_reports,
+            commands::get_ball_menu_state,
+            commands::run_ball_menu_action,
+            commands::trigger_ball_passthrough,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -3272,8 +3506,8 @@ pub fn run() {
                     } else {
                         let _ = window.hide();
                     }
-                } else if label == "ball" || label == "edge-dock" {
-                    // Never allow OS/Alt+F4 to permanently destroy floating ball or edge dock
+                } else if label == "ball" || label == "edge-dock" || label == "ball-menu" {
+                    // Never allow OS/Alt+F4 to permanently destroy floating ball, edge dock, or popup menu
                     api.prevent_close();
                     let _ = window.hide();
                 } else if label == "approve" {
@@ -3294,6 +3528,9 @@ pub fn run() {
                     }
                     crate::platform::trim_working_set();
                 }
+            }
+            WindowEvent::Focused(false) if window.label() == "ball-menu" => {
+                let _ = window.hide();
             }
             WindowEvent::DragDrop(drop_ev) if window.label() == "ball" => match drop_ev {
                 tauri::DragDropEvent::Enter { .. } => {
@@ -3394,11 +3631,28 @@ pub fn run() {
             // Wire live activity & floating-ball progress capsule sinks
             {
                 let app_act = handle.clone();
+                let st_act = Arc::clone(&state_for_setup);
                 state_for_setup
                     .mcp_service
                     .set_activity_sink(Arc::new(move |ev| {
                         let _ = app_act.emit(EVENT_ACTIVITY, ev.clone());
+                        let ws_id = st_act.active_workspace_id();
+                        st_act
+                            .task_watchdog
+                            .record_mcp_activity(st_act.jobs.active_job_count(&ws_id), &ev.tool);
                     }));
+                let app_wd = handle.clone();
+                state_for_setup.task_watchdog.start(move |ev| {
+                    let _ = app_wd.emit(EVENT_TASK_COMPLETED, ev.clone());
+                    let _ = app_wd.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: ev.summary.clone(),
+                            kind: "done".to_string(),
+                            ttl_ms: 4200,
+                        },
+                    );
+                });
                 let app_prog = handle.clone();
                 state_for_setup
                     .mcp_service

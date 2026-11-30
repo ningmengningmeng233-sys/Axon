@@ -222,6 +222,45 @@ pub fn present_panel_window(panel: &tauri::WebviewWindow, ball: Option<&tauri::W
     }
 }
 
+pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
+    #[cfg(windows)]
+    {
+        win::set_window_click_through(window, enabled);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, enabled);
+    }
+}
+
+pub fn position_popup_near_ball(
+    popup: &tauri::WebviewWindow,
+    ball: Option<&tauri::WebviewWindow>,
+    width_logical: f64,
+    height_logical: f64,
+) {
+    #[cfg(windows)]
+    {
+        win::position_popup_near_ball(popup, ball, width_logical, height_logical);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ball, width_logical, height_logical);
+        let _ = popup.show();
+    }
+}
+
+pub fn foreground_window_info() -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        win::foreground_window_info()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn set_ball_expanded(window: &tauri::WebviewWindow, expanded: bool) {
     #[cfg(windows)]
     {

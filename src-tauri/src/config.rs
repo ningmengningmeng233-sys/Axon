@@ -495,6 +495,24 @@ pub struct AppConfig {
     pub appearance: AppearanceConfig,
     #[serde(default)]
     pub monitor: MonitorConfig,
+    #[serde(default)]
+    pub daily_budget_amount: u32,
+    #[serde(default = "default_budget_currency")]
+    pub daily_budget_currency: String,
+    #[serde(default = "default_true")]
+    pub task_watchdog_enabled: bool,
+    #[serde(default = "default_true")]
+    pub task_watchdog_sound: bool,
+    #[serde(default = "default_ball_opacity")]
+    pub ball_opacity: u8,
+}
+
+fn default_budget_currency() -> String {
+    "CNY".to_string()
+}
+
+fn default_ball_opacity() -> u8 {
+    100
 }
 
 impl Default for AppConfig {
@@ -531,6 +549,11 @@ impl Default for AppConfig {
             panel_bounds: None,
             appearance: AppearanceConfig::default(),
             monitor: MonitorConfig::default(),
+            daily_budget_amount: 0,
+            daily_budget_currency: default_budget_currency(),
+            task_watchdog_enabled: true,
+            task_watchdog_sound: true,
+            ball_opacity: default_ball_opacity(),
         }
     }
 }

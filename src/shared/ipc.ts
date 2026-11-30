@@ -118,6 +118,11 @@ export interface AppConfig {
   panel_bounds: [number, number, number, number] | null;
   appearance: AppearanceConfig;
   monitor: MonitorConfig;
+  daily_budget_amount?: number;
+  daily_budget_currency?: string;
+  task_watchdog_enabled?: boolean;
+  task_watchdog_sound?: boolean;
+  ball_opacity?: number;
 }
 
 export type TunnelState =
@@ -468,6 +473,11 @@ export interface SaveSettingsPayload {
   cf_named_tunnel?: boolean;
   auto_connect?: boolean;
   show_ball?: boolean;
+  daily_budget_amount?: number;
+  daily_budget_currency?: string;
+  task_watchdog_enabled?: boolean;
+  task_watchdog_sound?: boolean;
+  ball_opacity?: number;
   ngrok_authtoken?: string | null;
   cloudflare_token?: string | null;
   custom_token?: string | null;
@@ -476,6 +486,38 @@ export interface SaveSettingsPayload {
 export interface AppearanceUpdatedPayload {
   theme: ThemeMode;
   appearance: AppearanceConfig;
+}
+
+export interface BallPrefsPayload {
+  daily_budget_amount: number;
+  daily_budget_currency: string;
+  task_watchdog_enabled: boolean;
+  task_watchdog_sound: boolean;
+  ball_opacity: number;
+}
+
+export interface BallMenuState {
+  tunnel_running: boolean;
+  tunnel_endpoint: string | null;
+  kill_switched: boolean;
+  skin: string;
+  show_ball: boolean;
+  task_watchdog_enabled: boolean;
+  task_watchdog_sound: boolean;
+  daily_budget_amount: number;
+  daily_budget_currency: string;
+  ball_opacity: number;
+  appearance: AppearanceConfig;
+  theme: ThemeMode;
+}
+
+export interface TaskCompletedEvent {
+  tool_id: string;
+  tool_label: string;
+  duration_secs: number;
+  summary: string;
+  play_sound: boolean;
+  completed_at_ms: number;
 }
 
 export interface DashboardTabPayload {
@@ -676,6 +718,10 @@ export const TAURI_EVENTS = {
   BALL_CUSTOM_SKIN: 'ball://custom-skin',
   BALL_DRAG_ENDED: 'ball://drag-ended',
   BALL_VISIBILITY: 'ball://visibility',
+  TASK_COMPLETED: 'watchdog://task-completed',
+  BALL_PASSTHROUGH: 'ball://passthrough',
+  BALL_PREFS_UPDATED: 'ball://prefs-updated',
+  BALL_MENU_OPEN: 'ball-menu://open',
   WORKSPACE_CHANGED: 'workspace://changed',
   MONITOR_UPDATED: 'lingoball://monitor-updated',
   APPEARANCE_UPDATED: 'lingoball://appearance-updated',
@@ -800,6 +846,9 @@ export const ipc = {
   updateBallDrag: (dx: number, dy: number) => c<void>('update_ball_drag', { dx, dy }),
   endBallDrag: z<[number, number] | null>('end_ball_drag'),
   showBallContextMenu: z<void>('show_ball_context_menu'),
+  getBallMenuState: z<BallMenuState>('get_ball_menu_state'),
+  runBallMenuAction: (action: string) => c<void>('run_ball_menu_action', { action }),
+  triggerBallPassthrough: (seconds?: number) => c<void>('trigger_ball_passthrough', { seconds: seconds ?? 5 }),
   pickWorkspaceFolder: z<SwitchWorkspaceOutcome | null>('pick_workspace_folder'),
   openPathInExplorer: (target: 'workspace' | 'logs') => c<void>('open_path_in_explorer', { target }),
   applyLegacyImport: (legacyPath?: string) => c<LegacyImportApplyOutcome>('apply_legacy_import', { legacyPath: legacyPath ?? null }),

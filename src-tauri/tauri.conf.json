@@ -90,6 +90,22 @@
         "shadow": false,
         "focus": false,
         "visible": false
+      },
+      {
+        "label": "ball-menu",
+        "title": "智枢快捷菜单",
+        "url": "ball-menu.html",
+        "create": false,
+        "width": 236,
+        "height": 420,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focus": true,
+        "visible": false
       }
     ]
   },
