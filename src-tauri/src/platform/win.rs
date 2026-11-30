@@ -39,7 +39,9 @@ use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
@@ -53,6 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON, SM_CXSMICON, SM_CYICON,
     SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
@@ -280,6 +283,49 @@ pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
     }
 }
 
+/// Zero-effort smart auto-dodge check for the floating orb:
+/// - Holding `Alt` near/over the orb -> click-through so you can click buttons underneath.
+/// - Dragging mouse from outside the orb across it (selecting text / scrolling) -> click-through.
+pub fn should_auto_avoid_ball(ball: &tauri::WebviewWindow, drag_started_outside: &mut bool) -> bool {
+    let Ok(hwnd) = ball.hwnd() else { return false };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            *drag_started_outside = false;
+            return false;
+        }
+        let mut rc = RECT::default();
+        let mut pt = POINT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() || GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let inside_ball = pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom;
+        let near_ball = |pad: i32| {
+            pt.x >= rc.left - pad
+                && pt.x <= rc.right + pad
+                && pt.y >= rc.top - pad
+                && pt.y <= rc.bottom + pad
+        };
+
+        let ldown = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        if ldown {
+            if !*drag_started_outside && !inside_ball {
+                *drag_started_outside = true;
+            }
+        } else {
+            *drag_started_outside = false;
+        }
+
+        let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+        if alt_down && near_ball(48) {
+            return true;
+        }
+        if *drag_started_outside && ldown && near_ball(24) {
+            return true;
+        }
+        false
+    }
+}
+
 static POPUP_DISMISS_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub fn hide_popup_window(popup: &tauri::WebviewWindow) {
@@ -303,7 +349,7 @@ pub fn position_popup_near_ball(
     let pw = (width_logical * scale).round() as i32;
     let ph = (height_logical * scale).round() as i32;
     let gap = (8.0 * scale).round() as i32;
-    unsafe {
+    let (x, y) = unsafe {
         let mut br = RECT::default();
         let has_ball = ball
             .and_then(|b| b.hwnd().ok())
@@ -340,6 +386,11 @@ pub fn position_popup_near_ball(
         if y < work.top + margin {
             y = work.top + margin;
         }
+        (x, y)
+    };
+    let _ = popup.show();
+    let _ = popup.set_always_on_top(true);
+    unsafe {
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             phwnd,
@@ -354,13 +405,10 @@ pub fn position_popup_near_ball(
             y,
             pw,
             ph,
-            SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let _ = ShowWindow(phwnd, SW_SHOW);
-        let _ = SetForegroundWindow(phwnd);
+        let _ = ShowWindow(phwnd, SW_SHOWNOACTIVATE);
     }
-    let _ = popup.show();
-    let _ = popup.set_focus();
 
     // Bulletproof click-outside & Esc dismiss watcher (0% idle CPU once hidden)
     let gen = POPUP_DISMISS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -370,7 +418,7 @@ pub fn position_popup_near_ball(
         .spawn(move || {
             let Ok(phwnd) = popup_watch.hwnd() else { return };
             // Wait for opening right-click release + window visible settlement
-            for _ in 0..20 {
+            for _ in 0..25 {
                 let down = unsafe {
                     (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
                         || (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
@@ -381,14 +429,15 @@ pub fn position_popup_near_ball(
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // Flush prior async key latches so opening click doesn't trigger immediately
+            // Brief settle + flush prior async key latches so opening click never self-dismisses
+            std::thread::sleep(Duration::from_millis(80));
             unsafe {
                 let _ = GetAsyncKeyState(VK_LBUTTON.0 as i32);
                 let _ = GetAsyncKeyState(VK_RBUTTON.0 as i32);
                 let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
             }
             while POPUP_DISMISS_GEN.load(Ordering::SeqCst) == gen {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15));
                 let visible = unsafe { IsWindowVisible(phwnd).as_bool() };
                 if !visible {
                     break;

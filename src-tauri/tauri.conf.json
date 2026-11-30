@@ -96,15 +96,15 @@
         "title": "智枢快捷菜单",
         "url": "ball-menu.html",
         "create": false,
-        "width": 224,
-        "height": 244,
+        "width": 216,
+        "height": 204,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "resizable": false,
         "shadow": false,
-        "focus": true,
+        "focus": false,
         "visible": false
       }
     ]

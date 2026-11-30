@@ -507,6 +507,7 @@ export interface BallMenuState {
   daily_budget_amount: number;
   daily_budget_currency: string;
   ball_opacity: number;
+  smart_avoid: boolean;
   appearance: AppearanceConfig;
   theme: ThemeMode;
 }
@@ -726,6 +727,7 @@ export const TAURI_EVENTS = {
   MONITOR_UPDATED: 'lingoball://monitor-updated',
   APPEARANCE_UPDATED: 'lingoball://appearance-updated',
   DASHBOARD_TAB: 'lingoball://dashboard-tab',
+  OPEN_SETTINGS: 'lingoball://open-settings',
   BRIDGE_FINGERPRINT_UPDATED: 'bridge://fingerprint-updated',
 } as const;
 

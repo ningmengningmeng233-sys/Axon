@@ -387,12 +387,18 @@ pub enum ProxyMode {
     Custom(String),
 }
 
+fn default_smart_avoid() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StealthConfig {
     pub edge_peek: bool,
     pub hide_fullscreen: bool,
     pub capture_stealth: bool,
+    #[serde(default = "default_smart_avoid")]
+    pub smart_avoid: bool,
 }
 
 impl Default for StealthConfig {
@@ -401,6 +407,7 @@ impl Default for StealthConfig {
             edge_peek: false,
             hide_fullscreen: true,
             capture_stealth: false,
+            smart_avoid: true,
         }
     }
 }

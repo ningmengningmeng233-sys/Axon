@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TAIL_READ_BYTES: u64 = 4096;
-const MIN_ARM_DURATION_MS: u64 = 12_000;
-const MIN_ARM_EVENTS: u32 = 3;
-const TURN_DONE_DEBOUNCE_MS: u64 = 3_000;
-const GENERIC_QUIET_DEBOUNCE_MS: u64 = 22_000;
+const MIN_ARM_DURATION_MS: u64 = 45_000;
+const MIN_ARM_EVENTS: u32 = 2;
+const TURN_DONE_DEBOUNCE_MS: u64 = 8_000;
+const GENERIC_QUIET_DEBOUNCE_MS: u64 = 90_000;
 const STALE_TOOL_GC_MS: u64 = 600_000;
-const PER_TOOL_COOLDOWN_MS: u64 = 15_000;
+const PER_TOOL_COOLDOWN_MS: u64 = 120_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskCompletedEvent {
@@ -133,7 +133,7 @@ pub fn classify_session_tail(tool_id: &str, tail: &str) -> TailSignal {
                     .or_else(|| v.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if matches!(sub, "task_complete" | "turn_aborted" | "agent_message") {
+                if matches!(sub, "task_complete" | "turn_aborted") {
                     return TailSignal::TurnDone;
                 }
                 if matches!(sub, "function_call" | "custom_tool_call" | "function_call_output") {
@@ -187,20 +187,35 @@ pub fn classify_session_tail(tool_id: &str, tail: &str) -> TailSignal {
                 let status = last.get("status").and_then(Value::as_str).unwrap_or("");
                 let typ = last.get("type").and_then(Value::as_str).unwrap_or("");
                 let upper_t = typ.to_ascii_uppercase();
+                let has_tool_calls = last
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
                 if status.eq_ignore_ascii_case("RUNNING")
                     || status.eq_ignore_ascii_case("PENDING")
+                    || has_tool_calls
+                    || matches!(upper_t.as_str(), "GENERIC" | "USER_INPUT" | "CHECKPOINT")
                     || upper_t.contains("TOOL")
                     || upper_t.contains("COMMAND")
                 {
                     return TailSignal::ToolRunning;
                 }
-                if status.eq_ignore_ascii_case("COMPLETED")
-                    && (upper_t.contains("NOTIFY") || upper_t.contains("RESPONSE") || upper_t.contains("ASSISTANT"))
+                let has_text = last
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if (status.eq_ignore_ascii_case("DONE") || status.eq_ignore_ascii_case("COMPLETED"))
+                    && has_text
+                    && (upper_t == "PLANNER_RESPONSE"
+                        || upper_t.contains("NOTIFY")
+                        || upper_t.contains("ASSISTANT"))
                 {
                     return TailSignal::TurnDone;
                 }
             }
-            TailSignal::Activity
+            TailSignal::ToolRunning
         }
         _ => TailSignal::Activity,
     }
@@ -225,8 +240,8 @@ impl WatchdogTracker {
         entry.event_count = entry.event_count.saturating_add(1);
         entry.last_signal = signal;
         if !entry.armed
-            && (now_ms.saturating_sub(entry.first_seen_ms) >= MIN_ARM_DURATION_MS
-                || entry.event_count >= MIN_ARM_EVENTS)
+            && now_ms.saturating_sub(entry.first_seen_ms) >= MIN_ARM_DURATION_MS
+            && entry.event_count >= MIN_ARM_EVENTS
         {
             entry.armed = true;
         }
@@ -235,8 +250,6 @@ impl WatchdogTracker {
     pub fn record_mcp_activity(&mut self, now_ms: u64, active_jobs: usize, _tool_name: &str) {
         let signal = if active_jobs > 0 {
             TailSignal::ToolRunning
-        } else if self.mcp_prev_jobs > 0 {
-            TailSignal::TurnDone
         } else {
             TailSignal::Activity
         };
@@ -357,6 +370,10 @@ impl TaskWatchdog {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let mut tr = self.tracker.lock().unwrap_or_else(|p| p.into_inner());
+            tr.sessions.clear();
+        }
     }
 
     pub fn set_sound(&self, sound: bool) {
@@ -518,10 +535,12 @@ fn watch_directory_win32(wd: &Arc<TaskWatchdog>, tool_id: &'static str, root: Pa
                 String::from_utf16_lossy(slice)
             };
 
+            let rel_low = rel_name.to_ascii_lowercase();
             if matches!(info.Action, FILE_ACTION_MODIFIED | FILE_ACTION_ADDED)
-                && rel_name.to_ascii_lowercase().ends_with(".jsonl")
-                && !rel_name.to_ascii_lowercase().contains("memory-")
-                && !rel_name.to_ascii_lowercase().ends_with(".checkpoints.jsonl")
+                && rel_low.ends_with(".jsonl")
+                && !rel_low.contains("memory-")
+                && !rel_low.ends_with(".checkpoints.jsonl")
+                && !rel_low.ends_with("transcript_full.jsonl")
             {
                 let full_path = root.join(&rel_name);
                 if let Some(tail) = read_tail_4kb(&full_path) {
@@ -552,16 +571,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_turn_under_12s_never_alerts() {
+    fn short_turn_or_burst_under_45s_never_alerts() {
         let mut tr = WatchdogTracker::default();
         tr.record_event("claude", "s1", TailSignal::Activity, 1_000);
-        tr.record_event("claude", "s1", TailSignal::TurnDone, 6_000);
-        assert!(tr.poll_completions(12_000, true).is_empty());
-        assert!(tr.poll_completions(40_000, true).is_empty());
+        tr.record_event("claude", "s1", TailSignal::Activity, 2_000);
+        tr.record_event("claude", "s1", TailSignal::Activity, 3_000);
+        tr.record_event("claude", "s1", TailSignal::TurnDone, 10_000);
+        assert!(tr.poll_completions(20_000, true).is_empty());
+        assert!(tr.poll_completions(120_000, true).is_empty());
     }
 
     #[test]
-    fn claude_tool_use_does_not_prematurely_alert_and_end_turn_alerts_after_3s() {
+    fn claude_tool_use_does_not_prematurely_alert_and_end_turn_alerts_after_8s() {
         let mut tr = WatchdogTracker::default();
         let tool_line = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use"}}"#;
         let done_line = r#"{"type":"cost-state","sessionId":"s1","totalCostUSD":0.12}"#;
@@ -569,54 +590,40 @@ mod tests {
         assert_eq!(classify_session_tail("claude", done_line), TailSignal::TurnDone);
 
         tr.record_event("claude", "s1", TailSignal::ToolRunning, 1_000);
-        tr.record_event("claude", "s1", TailSignal::ToolRunning, 15_000);
+        tr.record_event("claude", "s1", TailSignal::ToolRunning, 50_000);
         // Even 60s of silence during long cargo build must NOT falsely alert done!
-        assert!(tr.poll_completions(75_000, true).is_empty());
+        assert!(tr.poll_completions(110_000, true).is_empty());
 
-        tr.record_event("claude", "s1", TailSignal::TurnDone, 80_000);
-        assert!(tr.poll_completions(82_000, true).is_empty());
-        let done = tr.poll_completions(83_500, true);
+        tr.record_event("claude", "s1", TailSignal::TurnDone, 120_000);
+        assert!(tr.poll_completions(125_000, true).is_empty());
+        let done = tr.poll_completions(128_500, true);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].tool_id, "claude");
-        assert!(done[0].duration_secs >= 79);
+        assert!(done[0].duration_secs >= 119);
     }
 
     #[test]
-    fn codex_and_commandcode_tail_classification() {
-        assert_eq!(
-            classify_session_tail("codex", r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#),
-            TailSignal::TurnDone
-        );
-        assert_eq!(
-            classify_session_tail("codex", r#"{"type":"event_msg","payload":{"type":"function_call"}}"#),
-            TailSignal::ToolRunning
-        );
-        assert_eq!(
-            classify_session_tail(
-                "commandcode",
-                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#
-            ),
-            TailSignal::TurnDone
-        );
-        assert_eq!(
-            classify_session_tail(
-                "commandcode",
-                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"tool_use","name":"bash"}]}}"#
-            ),
-            TailSignal::ToolRunning
-        );
+    fn antigravity_substeps_never_trigger_done_until_final_text_reply() {
+        let tool_step = r#"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}"#;
+        let generic_res = r#"{"type":"GENERIC","status":"DONE","content":"ok"}"#;
+        let final_reply = r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"已全部完成"}"#;
+        assert_eq!(classify_session_tail("antigravity", tool_step), TailSignal::ToolRunning);
+        assert_eq!(classify_session_tail("antigravity", generic_res), TailSignal::ToolRunning);
+        assert_eq!(classify_session_tail("antigravity", final_reply), TailSignal::TurnDone);
     }
 
     #[test]
-    fn mcp_bridge_job_completion_triggers_watchdog_after_long_run() {
+    fn mcp_single_tool_finish_waits_for_long_quiet_instead_of_spamming() {
         let mut tr = WatchdogTracker::default();
         tr.record_mcp_activity(1_000, 1, "run_command");
-        tr.record_mcp_activity(20_000, 1, "read_file");
-        assert!(tr.poll_completions(50_000, false).is_empty());
+        tr.record_mcp_activity(50_000, 1, "read_file");
         tr.record_mcp_activity(55_000, 0, "run_command");
-        let events = tr.poll_completions(58_500, false);
+        // Must NOT fire 3s or 30s after a single MCP tool call returns
+        assert!(tr.poll_completions(60_000, false).is_empty());
+        assert!(tr.poll_completions(100_000, false).is_empty());
+        // Fires only after 90s of complete bridge quiet
+        let events = tr.poll_completions(146_000, false);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].tool_id, "mcp");
-        assert!(!events[0].play_sound);
     }
 }

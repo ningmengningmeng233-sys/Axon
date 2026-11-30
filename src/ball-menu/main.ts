@@ -7,18 +7,17 @@ const $ = (id: string) => document.getElementById(id);
 function renderState(st: BallMenuState): void {
   applyAppearanceToDocument(st.appearance, st.theme, document);
 
-  const tunnelLabel = $('bmTunnelLabel');
-  if (tunnelLabel) tunnelLabel.textContent = st.tunnel_running ? '停止桥接隧道' : '启动桥接隧道';
-  $('bmTunnelDot')?.classList.toggle('is-on', st.tunnel_running);
-
   const wdPill = $('bmWatchdogPill');
   if (wdPill) {
     wdPill.textContent = st.task_watchdog_enabled ? '开' : '关';
     wdPill.classList.toggle('is-on', st.task_watchdog_enabled);
   }
 
-  const killLabel = $('bmKillLabel');
-  if (killLabel) killLabel.textContent = st.kill_switched ? '解除熔断' : '熔断';
+  const avoidPill = $('bmAvoidPill');
+  if (avoidPill) {
+    avoidPill.textContent = st.smart_avoid ? '开' : '关';
+    avoidPill.classList.toggle('is-on', st.smart_avoid);
+  }
 }
 
 function init(): void {
@@ -31,9 +30,6 @@ function init(): void {
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') void ipc.runBallMenuAction('__close__');
-  });
-  window.addEventListener('blur', () => {
-    void ipc.runBallMenuAction('__close__');
   });
   window.addEventListener('contextmenu', (e) => e.preventDefault());
 

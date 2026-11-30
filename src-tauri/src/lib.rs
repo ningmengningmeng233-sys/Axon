@@ -74,6 +74,7 @@ pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
 pub const EVENT_MONITOR_UPDATED: &str = "lingoball://monitor-updated";
 pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
 pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
+pub const EVENT_OPEN_SETTINGS: &str = "lingoball://open-settings";
 pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated";
 
 const SKIN_GLASS_PNG: &[u8] = include_bytes!("../assets/skin-glass.png");
@@ -287,6 +288,7 @@ pub struct BallMenuState {
     pub daily_budget_amount: u32,
     pub daily_budget_currency: String,
     pub ball_opacity: u8,
+    pub smart_avoid: bool,
     pub appearance: AppearanceConfig,
     pub theme: String,
 }
@@ -1395,7 +1397,7 @@ fn show_or_create_window_bg(
         } else if label == "ball-menu" {
             BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 224.0, 244.0);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 216.0, 204.0);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1413,7 +1415,7 @@ fn show_or_create_window_bg(
             let _ = existing.unminimize();
             let _ = existing.show();
         }
-        if label != "edge-dock" {
+        if label != "edge-dock" && label != "ball-menu" {
             let _ = existing.set_focus();
         }
         if let Some(cb) = after_ready {
@@ -1484,8 +1486,8 @@ fn show_or_create_window_bg(
                             crate::platform::position_popup_near_ball(
                                 &built,
                                 ball_win.as_ref(),
-                                224.0,
-                                244.0,
+                                216.0,
+                                204.0,
                             );
                         }
                         "edge-dock" => {
@@ -1501,8 +1503,10 @@ fn show_or_create_window_bg(
                         _ => {}
                     }
                 }
-                let _ = built.show();
-                if label != "edge-dock" {
+                if label != "ball-menu" {
+                    let _ = built.show();
+                }
+                if label != "edge-dock" && label != "ball-menu" {
                     let _ = built.set_focus();
                 }
                 Some(built)
@@ -2311,6 +2315,7 @@ mod commands {
             daily_budget_amount: cfg.daily_budget_amount,
             daily_budget_currency: cfg.daily_budget_currency.clone(),
             ball_opacity: cfg.ball_opacity,
+            smart_avoid: cfg.stealth.smart_avoid,
             appearance: cfg.appearance.clone(),
             theme: cfg.normalized_theme(),
         }
@@ -2488,6 +2493,125 @@ mod commands {
             }
             "passthrough_5s" => {
                 let _ = trigger_ball_passthrough(app, Some(5));
+            }
+            "refresh_stats" => {
+                let app_r = app.clone();
+                let st_r = Arc::clone(state.inner());
+                let _ = app_r.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: "正在刷新用量…".to_string(),
+                        kind: "read".to_string(),
+                        ttl_ms: 1800,
+                    },
+                );
+                tauri::async_runtime::spawn(async move {
+                    let cfg = st_r
+                        .config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    let lb_stats = st_r.token_stats.snapshot();
+                    let snap = st_r.monitor.refresh_usage(true, &cfg, &lb_stats).await;
+                    let _ = app_r.emit(EVENT_MONITOR_UPDATED, &snap);
+                    let _ = app_r.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已刷新最新用量".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 2000,
+                        },
+                    );
+                });
+            }
+            "cycle_theme" => {
+                const PRESETS: [(&str, &str, &str); 4] = [
+                    ("warm-carbon", "dark", "暖碳曜石"),
+                    ("obsidian-prism", "dark", "棱镜深空"),
+                    ("daylight-crystal", "light", "日光晶透"),
+                    ("smoked-glass", "dark", "烟雾玻璃"),
+                ];
+                let (next_theme, next_appearance, label_zh) = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    let cur_idx = PRESETS
+                        .iter()
+                        .position(|(id, _, _)| id.eq_ignore_ascii_case(&cfg.appearance.theme_preset))
+                        .unwrap_or(0);
+                    let (next_id, next_mode, zh) = PRESETS[(cur_idx + 1) % PRESETS.len()];
+                    cfg.appearance.theme_preset = next_id.to_string();
+                    cfg.theme = next_mode.to_string();
+                    cfg.skin = recommended_orb_skin_for_preset(next_id).to_string();
+                    (cfg.normalized_theme(), cfg.appearance.clone(), zh)
+                };
+                let st_bg = Arc::clone(state.inner());
+                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                for label in ["main", "dashboard", "approve"] {
+                    if let Some(win) = app.get_webview_window(label) {
+                        apply_surface_appearance(&win, state.inner());
+                    }
+                }
+                let _ = app.emit(
+                    EVENT_APPEARANCE_UPDATED,
+                    AppearanceUpdatedPayload {
+                        theme: next_theme,
+                        appearance: next_appearance,
+                    },
+                );
+                emit_ball_state(&app, state.inner(), "");
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: format!("皮肤：{}", label_zh),
+                        kind: "done".to_string(),
+                        ttl_ms: 2000,
+                    },
+                );
+            }
+            "toggle_smart_avoid" => {
+                let next = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    let v = !cfg.stealth.smart_avoid;
+                    cfg.stealth.smart_avoid = v;
+                    cfg.stealth.hide_fullscreen = v;
+                    cfg.stealth.edge_peek = v;
+                    v
+                };
+                let st_bg = Arc::clone(state.inner());
+                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                if !next {
+                    if let Some(ball_win) = app.get_webview_window("ball") {
+                        crate::platform::set_window_click_through(&ball_win, false);
+                    }
+                    let _ = app.emit(EVENT_BALL_PASSTHROUGH, false);
+                }
+                emit_ball_state(&app, state.inner(), "");
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: if next {
+                            "自动避让已开启".to_string()
+                        } else {
+                            "自动避让已关闭".to_string()
+                        },
+                        kind: "done".to_string(),
+                        ttl_ms: 2200,
+                    },
+                );
+            }
+            "open_settings" => {
+                show_or_create_window_bg(
+                    app.clone(),
+                    "main",
+                    true,
+                    Some(Box::new(|app_ready| {
+                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, ());
+                        let app_d = app_ready.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, ());
+                        });
+                    })),
+                );
             }
             "hide_ball" => handle_menu_action(&app, "toggle_ball"),
             "kill_switch" => handle_menu_action(&app, "kill"),
@@ -3988,6 +4112,47 @@ pub fn run() {
                             let _ = ball.show();
                         }
                         hidden_for_fs = false;
+                    }
+                }
+            });
+
+            // Automatic smart-avoid loop: Alt-near-orb or outside-drag-across-orb -> instant click-through
+            let app_avoid = handle.clone();
+            let st_avoid = Arc::clone(&state_for_setup);
+            tauri::async_runtime::spawn(async move {
+                let mut drag_started_outside = false;
+                let mut auto_avoid_on = false;
+                loop {
+                    if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let (avoid_enabled, ball_enabled) = {
+                        let cfg = st_avoid.config.read().unwrap_or_else(|p| p.into_inner());
+                        (cfg.stealth.smart_avoid, cfg.show_ball)
+                    };
+                    if !avoid_enabled || !ball_enabled {
+                        if auto_avoid_on {
+                            if let Some(ball) = app_avoid.get_webview_window("ball") {
+                                crate::platform::set_window_click_through(&ball, false);
+                            }
+                            let _ = app_avoid.emit(EVENT_BALL_PASSTHROUGH, false);
+                            auto_avoid_on = false;
+                        }
+                        drag_started_outside = false;
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        continue;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if let Some(ball) = app_avoid.get_webview_window("ball") {
+                        let want = crate::platform::should_auto_avoid_ball(
+                            &ball,
+                            &mut drag_started_outside,
+                        );
+                        if want != auto_avoid_on {
+                            crate::platform::set_window_click_through(&ball, want);
+                            let _ = app_avoid.emit(EVENT_BALL_PASSTHROUGH, want);
+                            auto_avoid_on = want;
+                        }
                     }
                 }
             });

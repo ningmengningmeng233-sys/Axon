@@ -233,6 +233,18 @@ pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
     }
 }
 
+pub fn should_auto_avoid_ball(ball: &tauri::WebviewWindow, drag_started_outside: &mut bool) -> bool {
+    #[cfg(windows)]
+    {
+        win::should_auto_avoid_ball(ball, drag_started_outside)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ball, drag_started_outside);
+        false
+    }
+}
+
 pub fn hide_popup_window(popup: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {

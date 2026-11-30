@@ -2759,6 +2759,10 @@ function initPanelUi(): void {
     }
     quiet(refreshState());
   });
+  void listenEvent<unknown>(TAURI_EVENTS.OPEN_SETTINGS, () => {
+    closeMenus();
+    if (settingsDrawer) settingsDrawer.hidden = false;
+  });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
     if (document.hidden) {
       currentMonitor = snap;
