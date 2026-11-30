@@ -76,17 +76,39 @@
 
       <!-- 1. 总览 -->
       <section id="overviewPane" class="dash-pane">
+        <div class="dash-overview-bar">
+          <div class="dash-overview-head">
+            <span class="dash-section-title">用量总览</span>
+            <span id="overviewPeriodMeta" class="dash-sub-meta">切换周期同步联动核心指标与 TOP 排行</span>
+          </div>
+          <div class="seg" data-control="overviewPeriod">
+            <button class="seg-btn" data-period="today" type="button">今日</button>
+            <button class="seg-btn" data-period="week" type="button">本周</button>
+            <button class="seg-btn" data-period="last7d" type="button">近7天</button>
+            <button class="seg-btn active" data-period="month" type="button">本月</button>
+            <button class="seg-btn" data-period="last30d" type="button">近30天</button>
+            <button class="seg-btn" data-period="all" type="button">全部</button>
+          </div>
+        </div>
+
         <div id="dashCards" class="dash-cards" aria-label="核心指标"></div>
 
         <div class="dash-panel-card dash-heatmap-block">
           <div class="dash-heatmap-title-row">
             <div class="dash-heatmap-head-left">
-              <span class="dash-section-title">370 天活跃热力图</span>
+              <span id="heatmapTitle" class="dash-section-title">370 天活跃热力图</span>
               <span id="heatmapSubMeta" class="dash-sub-meta">近一年每日强度 · 移动鼠标开启聚光灯</span>
             </div>
-            <div class="seg seg--sm" data-control="heatmapMetric">
-              <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">Tokens</button>
-              <button class="seg-btn active" data-val="cost" type="button" aria-pressed="true">费用</button>
+            <div class="dash-heatmap-controls">
+              <div class="seg seg--sm" data-control="heatmapWindow">
+                <button class="seg-btn" data-days="30" type="button">近30天</button>
+                <button class="seg-btn" data-days="90" type="button">近90天</button>
+                <button class="seg-btn active" data-days="370" type="button">近1年</button>
+              </div>
+              <div class="seg seg--sm" data-control="heatmapMetric">
+                <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">Tokens</button>
+                <button class="seg-btn active" data-val="cost" type="button" aria-pressed="true">费用</button>
+              </div>
             </div>
           </div>
           <div id="dashHeatmap" class="dash-heatmap-wrap"></div>
@@ -119,6 +141,11 @@
             <div class="seg" data-control="stack">
               <button class="seg-btn active" data-stack="client" type="button">按工具</button>
               <button class="seg-btn" data-stack="model" type="button">按模型</button>
+            </div>
+            <div class="seg" data-control="trendBucket">
+              <button class="seg-btn active" data-bucket="day" type="button">按日</button>
+              <button class="seg-btn" data-bucket="week" type="button">按周</button>
+              <button class="seg-btn" data-bucket="month" type="button">按月</button>
             </div>
             <div id="rangeSelect" class="dash-range-group"></div>
           </div>
@@ -205,7 +232,7 @@
             <button id="fpAutoAllBtn" class="fp-rb" type="button">⚡ 一键自动体检</button>
             <button id="fpManualToggle" class="dash-mini-btn" type="button">手动测中转站 ▾</button>
             <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫实测</button>
-            <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">测桥接 Agent (Hark) ↗</button>
+            <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">测云电脑 / 远端 AI ↗</button>
           </div>
         </div>
 
@@ -267,18 +294,18 @@
             </div>
             <div class="bfp-panel bfp-quiz-card">
               <div class="dash-section-head">
-                <span class="dash-section-title">桥接 Agent 底层模型盲测（专查 Hark / Muse）</span>
+                <span class="dash-section-title">云电脑 / 远端 AI 底层模型盲测</span>
                 <span class="bfp-hint">支持 MCP 自动交卷或粘贴回复研判</span>
               </div>
               <div class="bfp-quiz-bar">
-                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="Hark" placeholder="目标名称（如 Hark、Muse）" />
+                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（任意云电脑 / 远端 AI，留空自动填）" />
                 <button id="bfpCopyPromptBtn" class="fp-rb" type="button">📋 一键复制盲测题</button>
                 <button id="bfpTogglePasteBtn" class="dash-mini-btn" type="button">粘贴答卷研判 ▾</button>
               </div>
               <div id="bfpPasteBox" class="bfp-paste hidden">
-                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把 Hark / 远端 Agent 的回复直接粘贴到这里（会自动提取里面的 JSON 并打分研判）…"></textarea>
+                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把任意云电脑、远端 Agent 或网页 AI 的回复直接粘贴到这里（自动提取 JSON 并研判）…"></textarea>
                 <div class="bfp-paste-act">
-                  <span class="bfp-hint">若对方已连接智枢 MCP，直接让它调 submit_bridge_fingerprint_quiz 工具即可自动交卷出报告</span>
+                  <span class="bfp-hint">支持任意云电脑或远端 AI：已连智枢 MCP 可让它调 submit_bridge_fingerprint_quiz 自动交卷；未连工具直接粘贴回复即可</span>
                   <button id="bfpEvalBtn" class="fp-rb" type="button">🔍 立即研判</button>
                 </div>
               </div>

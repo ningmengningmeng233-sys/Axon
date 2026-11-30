@@ -51,6 +51,7 @@ import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
+  aggregateDailyEntries,
   areaTrendChart,
   areaTrendChartSvg,
   barsChartSvg,
@@ -67,6 +68,7 @@ import {
   modelColor,
   rollingYearHeatmap,
   statCardColumnWidths,
+  weekStartKey,
 } from './charts.ts';
 import type {
   AreaPoint,
@@ -81,6 +83,23 @@ import type {
 
 type TrendRange = '7' | '30' | '90' | '365' | 'all';
 type TrendMode = 'bars' | 'kline' | 'area';
+type TrendBucket = 'day' | 'week' | 'month';
+type HeatmapDays = 30 | 90 | 370;
+
+const PERIOD_LABELS: Readonly<Record<UsagePeriodKey, string>> = {
+  today: '今日',
+  week: '本周',
+  last7d: '近7天',
+  month: '本月',
+  last30d: '近30天',
+  all: '累计',
+};
+
+const BUCKET_LEGEND_LABELS: Readonly<Record<TrendBucket, string>> = {
+  day: '每日走势',
+  week: '每周走势',
+  month: '每月走势',
+};
 type ClientSortKey = 'tokens' | 'cost' | 'speed' | 'calls';
 type ProjectSortKey = 'tokens' | 'cost' | 'sessions';
 
@@ -91,6 +110,9 @@ interface DashboardState {
   trendMetric: ChartMetric;
   stackBy: StackByMode;
   heatmapMetric: ChartMetric;
+  heatmapDays: HeatmapDays;
+  overviewPeriod: UsagePeriodKey;
+  trendBucket: TrendBucket;
   clientsPeriod: UsagePeriodKey;
   clientsQuery: string;
   clientsSort: ClientSortKey;
@@ -140,6 +162,9 @@ const state: DashboardState = {
   trendMetric: 'tokens',
   stackBy: 'client',
   heatmapMetric: 'cost',
+  heatmapDays: 370,
+  overviewPeriod: 'month',
+  trendBucket: 'day',
   clientsPeriod: 'last30d',
   clientsQuery: '',
   clientsSort: 'tokens',
@@ -316,6 +341,40 @@ function longDate(key: string): string {
   return m ? `${m[1]}年${Number(m[2])}月${Number(m[3])}日` : key;
 }
 
+function formatBucketShort(key: string): string {
+  const month = /^(\d{4})-(\d{2})$/.exec(key);
+  if (month) return `${Number(month[2])}月`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${shortDate(key)}周`;
+  return key;
+}
+
+function formatBucketLong(key: string): string {
+  const month = /^(\d{4})-(\d{2})$/.exec(key);
+  if (month) return `${month[1]}年${Number(month[2])}月`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${longDate(key)} 起当周`;
+  return key;
+}
+
+function periodStartKey(period: UsagePeriodKey, today: string): string | null {
+  if (period === 'all') return null;
+  if (period === 'month') return `${today.slice(0, 7)}-01`;
+  if (period === 'week') return weekStartKey(today);
+  const span = period === 'today' ? 0 : period === 'last7d' ? 6 : 29;
+  const ms = Date.parse(`${today}T00:00:00Z`) - span * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function filterEntriesByPeriod(
+  entries: readonly DailyChartEntry[],
+  period: UsagePeriodKey,
+  today: string = localDayKey(),
+): DailyChartEntry[] {
+  if (period === 'all') return [...entries];
+  const start = periodStartKey(period, today);
+  if (!start) return [...entries];
+  return entries.filter((entry) => entry.date >= start && entry.date <= today);
+}
+
 function buildDailyEntries(): DailyChartEntry[] {
   if (cachedDailySnap === state.snapshot) return cachedDailyEntries;
   const allClients = state.snapshot.periods.all.clients;
@@ -451,23 +510,37 @@ function renderOverview(): void {
   if (!cardsEl || !heatmapEl || !breakdownEl || !limitsEl) return;
 
   const { periods, kpis, limits } = state.snapshot;
-  const all = periods.all;
+  const bucket = periods[state.overviewPeriod] ?? periods.all;
+  const prefix = PERIOD_LABELS[state.overviewPeriod] ?? '累计';
+
+  const dailyEntries = buildDailyEntries();
+  const periodEntries = filterEntriesByPeriod(dailyEntries, state.overviewPeriod);
+  const activeDays = periodEntries.filter(
+    (entry) => entry.tokens > 0 || entry.cost > 0,
+  ).length;
+  const peakDayEntry = periodEntries.reduce<DailyChartEntry | null>(
+    (best, entry) => (!best || entry.tokens > best.tokens ? entry : best),
+    null,
+  );
+
+  const topClient = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens)[0];
+  const topModel = [...bucket.models].sort((a, b) => b.total_tokens - a.total_tokens)[0];
 
   const kpiList: Array<{ label: string; value: string; tip: string }> = [
     {
-      label: '总消耗 Tokens',
-      value: formatCompactTokens(all.total_tokens),
-      tip: `精确值：${formatExactTokens(all.total_tokens)} tokens`,
+      label: `${prefix}消耗 Tokens`,
+      value: formatCompactTokens(bucket.total_tokens),
+      tip: `精确值：${formatExactTokens(bucket.total_tokens)} tokens`,
     },
     {
-      label: `总费用 (${state.snapshot.currency})`,
-      value: formatCost(all.cost_usd),
-      tip: `精确费用：${formatCost(all.cost_usd)}`,
+      label: `${prefix}费用 (${state.snapshot.currency})`,
+      value: formatCost(bucket.cost_usd),
+      tip: `精确费用：${formatCost(bucket.cost_usd)}`,
     },
     {
-      label: '活跃天数',
-      value: `${kpis.active_days} 天`,
-      tip: `累计消息/调用 ${formatExactTokens(all.message_count)} 次`,
+      label: `${prefix}活跃天数`,
+      value: `${activeDays} 天`,
+      tip: `${prefix}消息/调用 ${formatExactTokens(bucket.message_count)} 次`,
     },
     {
       label: '当前连续',
@@ -475,19 +548,19 @@ function renderOverview(): void {
       tip: `最长连续 ${kpis.longest_streak} 天`,
     },
     {
-      label: '单日峰值',
-      value: formatCompactTokens(kpis.peak_day_tokens),
-      tip: kpis.peak_day_date ? `峰值日期：${kpis.peak_day_date}` : '暂无峰值记录',
+      label: `${prefix}单日峰值`,
+      value: formatCompactTokens(peakDayEntry?.tokens ?? 0),
+      tip: peakDayEntry ? `峰值日期：${peakDayEntry.date}` : '暂无峰值记录',
     },
     {
-      label: '主力工具',
-      value: kpis.top_client_label || getVendorLabel(kpis.top_client_id, '—'),
-      tip: kpis.top_client_label || '暂无主力工具',
+      label: `${prefix}主力工具`,
+      value: topClient ? topClient.label || getVendorLabel(topClient.id, '—') : '—',
+      tip: topClient ? `${topClient.label || topClient.id} · ${formatExactTokens(topClient.total_tokens)} tokens` : '暂无主力工具',
     },
     {
-      label: '主力模型',
-      value: kpis.top_model || '—',
-      tip: kpis.top_model || '暂无模型记录',
+      label: `${prefix}主力模型`,
+      value: topModel?.model || '—',
+      tip: topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} tokens` : '暂无模型记录',
     },
     {
       label: '智枢 MCP 省流',
@@ -520,24 +593,32 @@ function renderOverview(): void {
     cardsEl.style.gridTemplateColumns = '';
   }
 
-  // 370-day interactive spotlight heatmap
-  const dailyEntries = buildDailyEntries();
+  // Interactive spotlight heatmap (switchable 30 / 90 / 370 day window)
   state.dayMap = new Map(dailyEntries.map((d) => [d.date, { tokens: d.tokens, cost: d.cost }]));
+
+  const daysWindow = state.heatmapDays;
+  const heatmapTitle = byId('heatmapTitle');
+  if (heatmapTitle) {
+    heatmapTitle.textContent =
+      daysWindow === 370 ? '370 天活跃热力图' : `近 ${daysWindow} 天活跃热力图`;
+  }
 
   const availW = Math.max(540, heatmapEl.clientWidth || 900);
   const gap = 3;
-  const approxWeeks = 54;
-  const cellSize = Math.max(9, Math.min(18, (availW - approxWeeks * gap) / approxWeeks));
+  const approxWeeks = Math.max(6, Math.ceil(daysWindow / 7) + 1);
+  const cellCap = daysWindow >= 370 ? 18 : daysWindow >= 90 ? 22 : 26;
+  const cellSize = Math.max(9, Math.min(cellCap, (availW - approxWeeks * gap) / approxWeeks));
   const heat = rollingYearHeatmap(dailyEntries, {
     endDate: localDayKey(),
-    daysWindow: 370,
+    daysWindow,
     cell: cellSize,
     gap,
     intensityKey: state.heatmapMetric === 'cost' ? 'costIntensity' : 'tokenIntensity',
   });
 
   if (heatmapSubMeta) {
-    heatmapSubMeta.textContent = `370 天 · 活跃 ${kpis.active_days} 天 · 最长连续 ${kpis.longest_streak} 天 · 鼠标悬停开启聚光灯`;
+    const windowLabel = daysWindow === 370 ? '370 天' : `近 ${daysWindow} 天`;
+    heatmapSubMeta.textContent = `${windowLabel} · 活跃 ${activeDays} 天 · 最长连续 ${kpis.longest_streak} 天 · 鼠标悬停开启聚光灯`;
   }
 
   heatmapEl.innerHTML = dailyEntries.length
@@ -556,10 +637,10 @@ function renderOverview(): void {
       );
   bindHeatmapSpotlight(heatmapEl);
 
-  // Top Models & Top Tools breakdown
-  const topTools = [...all.clients].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
-  const topModels = [...all.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
-  const grandTokens = Math.max(1, all.total_tokens);
+  // Top Models & Top Tools breakdown (percentages relative to the selected period)
+  const topTools = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
+  const topModels = [...bucket.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
+  const grandTokens = Math.max(1, bucket.total_tokens);
 
   const isLight = document.documentElement.dataset.theme === 'light';
   const renderClientRow = (item: ClientUsageItem, maxVal: number): string => {
@@ -600,10 +681,10 @@ function renderOverview(): void {
   const maxModel = topModels.length ? topModels[0].total_tokens : 1;
 
   breakdownEl.innerHTML =
-    `<div class="dash-breakdown-col"><div class="dash-breakdown-title">TOP 模型分布</div>`
+    `<div class="dash-breakdown-col"><div class="dash-breakdown-title">${escapeXml(prefix)} TOP 模型分布</div>`
     + (topModels.length ? topModels.map((m) => renderModelRow(m, maxModel)).join('') : '<div class="dash-sub-meta">暂无模型用量数据</div>')
     + `</div>`
-    + `<div class="dash-breakdown-col"><div class="dash-breakdown-title">TOP AI 客户端分布</div>`
+    + `<div class="dash-breakdown-col"><div class="dash-breakdown-title">${escapeXml(prefix)} TOP AI 客户端分布</div>`
     + (topTools.length ? topTools.map((c) => renderClientRow(c, maxTool)).join('') : '<div class="dash-sub-meta">暂无工具用量数据</div>')
     + `</div>`;
   applyBarScales(breakdownEl);
@@ -782,8 +863,14 @@ function renderTrends(): void {
   }
 
   const allDaily = buildDailyEntries();
-  const daily = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range));
+  const clamped = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range));
+  const daily = aggregateDailyEntries(clamped, state.trendBucket);
   state.trendEntries = daily;
+
+  const axisLabelOf = (label: string): string =>
+    state.trendBucket === 'day' ? shortDate(label) : formatBucketShort(label);
+  const longLabelOf = (label: string): string =>
+    state.trendBucket === 'day' ? longDate(label) : formatBucketLong(label);
 
   const cmpStrip = byId('dashTrendsCompare');
   if (cmpStrip) {
@@ -826,9 +913,9 @@ function renderTrends(): void {
         dir: 'neutral',
       },
       {
-        label: '区间单日峰值',
+        label: state.trendBucket === 'month' ? '区间单月峰值' : state.trendBucket === 'week' ? '区间单周峰值' : '区间单日峰值',
         value: formatCompactTokens(peakDay.tokens),
-        sub: peakDay.date ? `${peakDay.date} · ${formatCost(peakDay.cost)}` : '暂无峰值',
+        sub: peakDay.date ? `${longLabelOf(peakDay.date)} · ${formatCost(peakDay.cost)}` : '暂无峰值',
         dir: 'neutral',
       },
     ];
@@ -852,7 +939,10 @@ function renderTrends(): void {
     legendEl.innerHTML = '';
     const span = daily.length;
     const target = Math.max(8, Math.round((w - pad.padLeft - pad.padRight) / 26));
-    const bucketDays = span <= 10 ? 1 : span <= 24 ? 2 : Math.max(3, Math.round(span / target));
+    const bucketDays =
+      state.trendBucket !== 'day'
+        ? 1
+        : span <= 10 ? 1 : span <= 24 ? 2 : Math.max(3, Math.round(span / target));
     const model = candleChart(daily, {
       width: w,
       height: h,
@@ -867,7 +957,7 @@ function renderTrends(): void {
     chartEl.innerHTML = candleChartSvg(model, {
       yTicks: 4,
       formatTick: (v) => formatMetricVal(v, state.trendMetric),
-      axisLabel: (c, i) => (i % every === 0 ? shortDate(c.key) : ''),
+      axisLabel: (c, i) => (i % every === 0 ? axisLabelOf(c.key) : ''),
     });
     bindChartCrosshair(chartEl);
     return;
@@ -889,7 +979,7 @@ function renderTrends(): void {
       yTicks: 4,
       formatTick: (v) => formatMetricVal(v, state.trendMetric),
       formatValue: (v) => formatMetricVal(v, state.trendMetric),
-      axisLabel: (point, i) => (i % every === 0 ? shortDate(point.label) : ''),
+      axisLabel: (point, i) => (i % every === 0 ? axisLabelOf(point.label) : ''),
       palette: chartPal,
     });
     bindChartCrosshair(chartEl);
@@ -907,7 +997,7 @@ function renderTrends(): void {
       + `</div>`;
     const curveSwatch = `linear-gradient(90deg, ${chartPal.low}, ${chartPal.midLow}, ${chartPal.midHigh}, ${chartPal.peak})`;
     legendEl.innerHTML =
-      legendRow('每日走势（低→高）', curveSwatch, formatMetricVal(total, state.trendMetric), '累计')
+      legendRow(`${BUCKET_LEGEND_LABELS[state.trendBucket]}（低→高）`, curveSwatch, formatMetricVal(total, state.trendMetric), '累计')
       + legendRow('7 日均线', chartPal.ma, formatMetricVal(latestMa, state.trendMetric), '最新');
     applyBarScales(legendEl);
     return;
@@ -932,7 +1022,7 @@ function renderTrends(): void {
     colorFor,
     yTicks: 4,
     formatTick: (v) => formatMetricVal(v, state.trendMetric),
-    axisLabel: (bar, i) => (i % every === 0 ? shortDate(bar.label) : ''),
+    axisLabel: (bar, i) => (i % every === 0 ? axisLabelOf(bar.label) : ''),
   });
   bindChartCrosshair(chartEl);
 
@@ -1545,7 +1635,8 @@ function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: MouseEvent
       );
     })
     .join('');
-  tt.innerHTML = `<div class="tt-head">${escapeXml(longDate(bar.label))} · ${escapeXml(formatMetricVal(bar.total, state.trendMetric))}</div>${rows}`;
+  const head = state.trendBucket === 'day' ? longDate(bar.label) : formatBucketLong(bar.label);
+  tt.innerHTML = `<div class="tt-head">${escapeXml(head)} · ${escapeXml(formatMetricVal(bar.total, state.trendMetric))}</div>${rows}`;
   applyBarScales(tt);
   positionTooltip(ev);
 }
@@ -1553,7 +1644,8 @@ function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: MouseEvent
 function showCandleTooltip(c: CandleChartModel['candles'][number], ev: MouseEvent): void {
   const tt = byId('dashTooltip');
   if (!tt) return;
-  const head = c.endKey && c.endKey !== c.key ? `${shortDate(c.key)} – ${shortDate(c.endKey)}` : shortDate(c.key);
+  const short = (key: string): string => (state.trendBucket === 'day' ? shortDate(key) : formatBucketShort(key));
+  const head = c.endKey && c.endKey !== c.key ? `${short(c.key)} – ${short(c.endKey)}` : short(c.key);
   const ohlc: Array<[string, number]> = [
     ['开盘 O', c.open],
     ['最高 H', c.high],
@@ -1597,8 +1689,9 @@ function showAreaTooltip(point: AreaPoint, index: number, ev: MouseEvent): void 
     ? `<div class="tt-row"><span class="tt-name">7 日均值</span><span class="tt-val">${escapeXml(maText)}</span><span class="tt-badge ${diffClass}">${escapeXml(diffText)}</span></div>`
     : '';
 
+  const pointHead = state.trendBucket === 'day' ? longDate(point.label) : formatBucketLong(point.label);
   tt.innerHTML =
-    `<div class="tt-head">${escapeXml(longDate(point.label))}</div>`
+    `<div class="tt-head">${escapeXml(pointHead)}</div>`
     + `<div class="tt-row"><span class="tt-name">Tokens</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
     + `<div class="tt-row"><span class="tt-name">费用</span><span class="tt-val">${escapeXml(formatCost(cost))}</span></div>`
     + maRow
@@ -1848,6 +1941,41 @@ function bindEvents(): void {
     if (isTauriRuntime()) void ipc.closeDashboardWindow();
   });
 
+  // Overview period switcher (drives KPI cards + TOP breakdown + heatmap meta)
+  document.querySelector('[data-control="overviewPeriod"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const period = btn.dataset.period;
+    if (!isUsagePeriod(period) || state.overviewPeriod === period) return;
+    state.overviewPeriod = period;
+    for (const item of document.querySelectorAll('[data-control="overviewPeriod"] .seg-btn')) {
+      if (item instanceof HTMLElement) {
+        const active = item.dataset.period === period;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-pressed', String(active));
+      }
+    }
+    renderOverview();
+  });
+
+  // Overview heatmap window toggle (30 / 90 / 370 days)
+  document.querySelector('[data-control="heatmapWindow"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const days = Number(btn.dataset.days);
+    const next: HeatmapDays = days === 30 ? 30 : days === 90 ? 90 : 370;
+    if (state.heatmapDays === next) return;
+    state.heatmapDays = next;
+    for (const item of document.querySelectorAll('[data-control="heatmapWindow"] .seg-btn')) {
+      if (item instanceof HTMLElement) {
+        const active = Number(item.dataset.days) === next;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-pressed', String(active));
+      }
+    }
+    renderOverview();
+  });
+
   // Overview heatmap metric toggle
   document.querySelector('[data-control="heatmapMetric"]')?.addEventListener('click', (ev) => {
     const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
@@ -1863,6 +1991,26 @@ function bindEvents(): void {
       }
     }
     renderOverview();
+  });
+
+  // Trends aggregation bucket (day / week / month)
+  document.querySelector('[data-control="trendBucket"]')?.addEventListener('click', (ev) => {
+    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
+    if (!(btn instanceof HTMLElement)) return;
+    const raw = btn.dataset.bucket;
+    const next: TrendBucket = raw === 'week' ? 'week' : raw === 'month' ? 'month' : 'day';
+    if (state.trendBucket === next) return;
+    state.trendBucket = next;
+    if (next === 'month' && (state.range === '7' || state.range === '30')) state.range = '365';
+    else if (next === 'week' && state.range === '7') state.range = '90';
+    for (const item of document.querySelectorAll('[data-control="trendBucket"] .seg-btn')) {
+      if (item instanceof HTMLElement) {
+        const active = item.dataset.bucket === next;
+        item.classList.toggle('active', active);
+        item.setAttribute('aria-pressed', String(active));
+      }
+    }
+    renderTrends();
   });
 
   // Trends controls

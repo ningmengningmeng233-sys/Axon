@@ -976,12 +976,12 @@ fn infer_suspected_family(
 pub fn build_bridge_blind_quiz_prompt(target_name: &str) -> String {
     let trimmed = target_name.trim();
     let name = if trimmed.is_empty() {
-        "桥接 Agent"
+        "远端云电脑 AI"
     } else {
         trimmed
     };
     format!(
-        r#"你好，{name}。这是智枢（LingoHub）桥接来客「底层模型盲测」考卷，共 8 题，用于客观研判你的能力梯队与代码笔迹。
+        r#"你好，{name}。这是智枢（LingoHub）云电脑 / 远端 AI「底层模型盲测」考卷，共 8 题，用于客观研判你的能力梯队与代码笔迹。
 
 作答要求：
 1. 只输出一个 JSON 对象，不要任何多余解释、不要编造；

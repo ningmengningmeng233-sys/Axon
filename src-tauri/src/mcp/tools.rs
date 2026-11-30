@@ -256,7 +256,7 @@ pub struct ManageJobArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SubmitBridgeQuizArgs {
-    /// 被测远端 Agent 名称，如 Hark / Muse（留空自动取最近连接的桥接客户端名）
+    /// 被测云电脑 / 远端 AI 名称（留空自动取最近连接的桥接客户端名）
     #[serde(default)]
     pub peer_name: Option<String>,
     /// 盲测考卷 JSON 字符串
@@ -2262,7 +2262,7 @@ impl LingoMcpService {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| engine.list_peers().first().map(|p| p.display_name.clone()))
-            .unwrap_or_else(|| "桥接 Agent".to_string());
+            .unwrap_or_else(|| "远端云电脑 AI".to_string());
         match engine.evaluate_quiz(&peer_name, &args.answers_json, "mcp_tool") {
             Ok(report) => {
                 self.notify_bridge_fp();

@@ -169,26 +169,15 @@ function initBallUi(): void {
     }, 3000);
   };
 
-  let hoverT: number | null = null, hoverShown = false;
-  const fmtCompact = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : `${Math.round(n)}`;
-  const buildHoverLabel = () => {
-    const rate = Math.max(mcpRate, monitorRate);
-    const rateTxt = rate >= 1e6 ? `${(rate / 1e6).toFixed(1)}M/分` : rate >= 1e3 ? `${Math.round(rate / 1e3)}K/分` : rate > 0 ? `${Math.round(rate)}/分` : '';
-    if (rateTxt && lastMonToday > 0) return `${rateTxt} · 今${fmtCompact(lastMonToday)}`;
-    if (rateTxt) return rateTxt;
-    return lastMonToday > 0 ? `今日 ${fmtCompact(lastMonToday)}` : '智枢待命';
-  };
-  const cancelHoverTimer = () => { if (hoverT !== null) { clearTimeout(hoverT); hoverT = null; } };
   const cap = createBallCapsuleController({
     onRender: (s) => {
-      if (s.visible) { cancelHoverTimer(); hoverShown = false; }
       pill.hidden = !s.visible; pillText.textContent = s.visible ? s.label : '';
       root.dataset.pillKind = s.visible ? s.kind : '';
       if (s.visible) { clrPeek(); unpeek(); } else schedPeek();
     },
     onExpandChange: (exp) => {
       syncExp(exp);
-      if (!exp && outerWidth > 80) setTimeout(() => { if (!cap.isVisible() && !hoverShown && outerWidth > 80) syncExp(false); }, 250);
+      if (!exp && outerWidth > 80) setTimeout(() => { if (!cap.isVisible() && outerWidth > 80) syncExp(false); }, 250);
     },
   });
   capRef = cap;
@@ -215,41 +204,20 @@ function initBallUi(): void {
     schedPeek();
   };
 
-  const clrHoverPill = () => {
-    cancelHoverTimer();
-    if (hoverShown) {
-      hoverShown = false;
-      if (!cap.isVisible()) { pill.hidden = true; pillText.textContent = ''; root.dataset.pillKind = ''; syncExp(false); }
-    }
-  };
-  const schedHoverPill = () => {
-    clrHoverPill();
-    if (cap.isVisible() || drag) return;
-    hoverT = setTimeout(() => {
-      hoverT = null;
-      if (cap.isVisible() || drag) return;
-      hoverShown = true;
-      pill.hidden = false;
-      pillText.textContent = buildHoverLabel();
-      root.dataset.pillKind = Math.max(mcpRate, monitorRate) > 0 ? 'working' : 'read';
-      syncExp(true);
-    }, 220);
-  };
-
   addEventListener('storage', (e) => { if (e.key === SKIN_KEY) paintSkin(); });
-  root.addEventListener('mouseenter', () => { clrPeek(); unpeek(); orb?.setPointer(0, 0, true); schedHoverPill(); });
+  root.addEventListener('mouseenter', () => { clrPeek(); unpeek(); orb?.setPointer(0, 0, true); });
   wrap?.addEventListener('pointermove', (e) => {
     const r = wrap.getBoundingClientRect();
     orb?.setPointer(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, true);
   });
-  root.addEventListener('mouseleave', () => { clrHoverPill(); setDrop(false); orb?.setPointer(0, 0, false); schedPeek(); });
-  addEventListener('blur', () => { clrHoverPill(); setDrop(false); });
+  root.addEventListener('mouseleave', () => { setDrop(false); orb?.setPointer(0, 0, false); schedPeek(); });
+  addEventListener('blur', () => setDrop(false));
 
   let pid: number | null = null, sx0 = 0, sy0 = 0, ldx = 0, ldy = 0, drag = false, rafP = false, hw = false;
   let begP: Promise<boolean> | null = null;
   const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); orb?.setDragging(false); };
   const resync = () => {
-    if (!cap.isVisible() && !hoverShown && outerWidth > 80) syncExp(false);
+    if (!cap.isVisible() && outerWidth > 80) syncExp(false);
     else if (cap.isVisible()) { root.classList.toggle('is-pill-left', rightDock()); if (outerWidth <= 80) syncExp(true); }
   };
   const endGest = (click: boolean) => {
@@ -266,7 +234,7 @@ function initBallUi(): void {
 
   root.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
-    clrHoverPill(); setDrop(false); clrPeek(); unpeek();
+    setDrop(false); clrPeek(); unpeek();
     pid = e.pointerId; sx0 = e.screenX; sy0 = e.screenY; ldx = ldy = 0; drag = rafP = hw = false;
     root.classList.add('is-dragging');
     try { root.setPointerCapture(e.pointerId); } catch {}
@@ -301,7 +269,7 @@ function initBallUi(): void {
     else return;
     paintSkin();
   });
-  addEventListener('beforeunload', () => { clrHoverPill(); clrDecay(); cap.dispose(); orb?.dispose(); });
+  addEventListener('beforeunload', () => { clrDecay(); cap.dispose(); orb?.dispose(); });
   void listenEvent<BallProgressEvent>(TAURI_EVENTS.BALL_PROGRESS, (ev) => {
     cap.handleProgress(ev);
     if (ev.kind === 'read' || ev.kind === 'write' || ev.kind === 'done') orb?.setTelemetry(undefined, undefined, ev.kind === 'write' ? 0.45 : 0.3);

@@ -2963,7 +2963,7 @@ mod commands {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("桥接 Agent");
+            .unwrap_or("远端云电脑 AI");
         crate::mcp::bridge_fingerprint::build_bridge_blind_quiz_prompt(name)
     }
 

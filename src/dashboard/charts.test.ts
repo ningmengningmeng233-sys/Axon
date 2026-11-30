@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  aggregateDailyEntries,
   areaTrendChart,
   areaTrendChartSvg,
   barsChartSvg,
@@ -207,6 +208,39 @@ test('rollingYearHeatmap & heatmapSvg generate 370-day grid with spotlightMask a
   assert.match(svg, /id="dashHeatmapSpotlightMask"/);
   assert.match(svg, /class="heat-bright-layer" mask="url\(#dashHeatmapSpotlightMask\)"/);
   assert.match(svg, /data-d="2026-11-23"/);
+});
+
+test('aggregateDailyEntries merges week/month buckets with summed tokens, cost, perClient and perModel', () => {
+  const day = aggregateDailyEntries(SAMPLE_SERIES, 'day');
+  assert.equal(day.length, 4);
+  assert.equal(day[0].date, '2026-11-20');
+  assert.notEqual(day, SAMPLE_SERIES);
+
+  // 2026-11-20/22 (Fri/Sun) belong to the week starting Monday 2026-11-16,
+  // 2026-11-23 (Mon) starts a fresh week 2026-11-23.
+  const week = aggregateDailyEntries(SAMPLE_SERIES, 'week');
+  assert.deepEqual(week.map((w) => w.date), ['2026-11-16', '2026-11-23']);
+  assert.equal(week[0].tokens, 12000 + 24000 + 6000);
+  assert.equal(week[1].tokens, 32000);
+  assert.ok(Math.abs(week[0].cost - (0.42 + 0.96 + 0.18)) < 1e-9);
+
+  assert.equal(week[0].perClient?.claude.tokens, 8000);
+  assert.equal(week[0].perClient?.['antigravity-cli'].tokens, 4000);
+  assert.equal(week[0].perClient?.antigravity.tokens, 16000);
+  assert.equal(week[0].perClient?.codex.tokens, 8000);
+  assert.equal(week[0].perClient?.ollama.tokens, 6000);
+  assert.equal(week[0].perModel?.['gemini-2.5-pro'].tokens, 4000 + 16000);
+  assert.equal(week[1].perClient?.lingoball.tokens, 12000);
+
+  const month = aggregateDailyEntries(SAMPLE_SERIES, 'month');
+  assert.deepEqual(month.map((m) => m.date), ['2026-11']);
+  assert.equal(month[0].tokens, 74000);
+  assert.ok(Math.abs(month[0].cost - 2.8) < 1e-9);
+  assert.equal(month[0].perModel?.['claude-sonnet-4-5'].tokens, 8000 + 20000);
+  assert.equal(month[0].perModel?.['deepseek-r1'].tokens, 12000);
+
+  const shuffled = aggregateDailyEntries([...SAMPLE_SERIES].reverse(), 'week');
+  assert.deepEqual(shuffled.map((w) => w.date), ['2026-11-16', '2026-11-23']);
 });
 
 test('empty state rendering and helpers behave safely without NaN or crashes', () => {

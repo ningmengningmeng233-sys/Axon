@@ -405,8 +405,13 @@ export function candleChart(
   const bucketDays = Math.max(1, Math.round(options.bucketDays ?? 7));
 
   const days = (Array.isArray(daily) ? daily : [])
-    .map((d) => ({ date: String(d.date).slice(0, 10), value: n(d[metric]) }))
-    .filter((d) => d.date.length === 10)
+    .map((d) => {
+      const raw = String(d.date ?? '');
+      const label = raw.length === 7 ? raw : raw.slice(0, 10);
+      const date = /^\d{4}-\d{2}$/.test(label) ? `${label}-01` : label;
+      return { label, date, value: n(d[metric]) };
+    })
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d.date))
     .sort((a, b) => a.date.localeCompare(b.date));
 
   interface CandleBase {
@@ -423,7 +428,7 @@ export function candleChart(
   let base: CandleBase[] = [];
   if (days.length > 0) {
     const lastDate = days[days.length - 1].date;
-    const groups = new Map<number, Array<{ date: string; value: number }>>();
+    const groups = new Map<number, Array<{ label: string; date: string; value: number }>>();
     for (const d of days) {
       const idx = Math.floor(daysBetweenKeys(d.date, lastDate) / bucketDays);
       const arr = groups.get(idx) ?? [];
@@ -438,8 +443,8 @@ export function candleChart(
         const open = ds[0].value;
         const close = ds[ds.length - 1].value;
         return {
-          key: ds[0].date,
-          endKey: ds[ds.length - 1].date,
+          key: ds[0].label,
+          endKey: ds[ds.length - 1].label,
           days: ds.length,
           open,
           close,
@@ -895,6 +900,63 @@ export function clampDaily<T>(daily: readonly T[], rangeDays: number | 'all'): T
   if (rangeDays === 'all') return arr;
   const num = Number(rangeDays);
   return Number.isFinite(num) && num > 0 ? arr.slice(-num) : arr;
+}
+
+export type TrendBucket = 'day' | 'week' | 'month';
+
+/**
+ * Re-buckets daily entries into day / week (Monday start) / month aggregates.
+ * Week keys are the Monday `YYYY-MM-DD`; month keys are `YYYY-MM`.
+ */
+export function aggregateDailyEntries(
+  daily: readonly DailyChartEntry[],
+  bucket: TrendBucket,
+): DailyChartEntry[] {
+  const rows = Array.isArray(daily) ? daily : [];
+  if (bucket !== 'week' && bucket !== 'month') {
+    return rows.map((row) => ({ ...row }));
+  }
+
+  const order: string[] = [];
+  const groups = new Map<string, DailyChartEntry>();
+
+  for (const row of rows) {
+    const dayKey = String(row?.date ?? '').slice(0, 10);
+    if (dayKey.length !== 10) continue;
+    const key = bucket === 'week' ? weekStartKey(dayKey) : dayKey.slice(0, 7);
+    let group = groups.get(key);
+    if (!group) {
+      group = { date: key, tokens: 0, cost: 0, perClient: {}, perModel: {} };
+      groups.set(key, group);
+      order.push(key);
+    }
+    group.tokens += n(row.tokens);
+    group.cost += n(row.cost);
+    mergeMetricMap(group.perClient!, row.perClient);
+    mergeMetricMap(group.perModel!, row.perModel);
+  }
+
+  return order
+    .sort((a, b) => a.localeCompare(b))
+    .map((key) => {
+      const group = groups.get(key)!;
+      return {
+        ...group,
+        perClient: group.perClient && Object.keys(group.perClient).length ? group.perClient : undefined,
+        perModel: group.perModel && Object.keys(group.perModel).length ? group.perModel : undefined,
+      };
+    });
+}
+
+function mergeMetricMap(
+  target: Record<string, UsageMetricValue>,
+  source: Record<string, UsageMetricValue> | undefined,
+): void {
+  if (!source) return;
+  for (const [key, value] of Object.entries(source)) {
+    const prev = target[key] ?? { tokens: 0, cost: 0 };
+    target[key] = { tokens: prev.tokens + n(value?.tokens), cost: prev.cost + n(value?.cost) };
+  }
 }
 
 export function svgRound(v: number): number {

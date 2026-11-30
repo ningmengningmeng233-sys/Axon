@@ -120,7 +120,7 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z stf(vec2 p,Z d,Z tw){vec2 id=floor(p),f=fract(p);Z a=0.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 o=vec2(Z(i),Z(j)),c=id+o;Z h=h2(c);if(h>d)continue;Z dd=length(f-o-vec2(h2(c+1.3),h2(c+2.7))),s=.14*(.5+1.2*h2(c+8.9)*h2(c+8.9));a+=(.55+.45*sin(tw*(1.5+5.*h2(c+5.1))+h*40.))*exp(-dd*dd/(s*s))*(.4+.6*h/max(d,.001));}return a;}'
   + 'Z cNet(vec2 p,Z t){p+=cW*sin(p.yx*1.31+vec2(t*.9,-t*.7));p+=cW*.6*sin(p.yx*2.17+vec2(-t*1.3,t*1.1));p+=cW*.35*sin(p.yx*3.73+vec2(t*1.9,t*1.6));vec2 l=pow(1.-abs(sin(p)),vec2(2.4));return (l.x+l.y+2.*l.x*l.y)*.25;}'
   + 'Z cTri(V sp,Z t){V w=sp*sp;w*=w;w/=(w.x+w.y+w.z);return w.x*cNet(sp.yz*8.2,t)+w.y*cNet(sp.zx*8.2,t)+w.z*cNet(sp.xy*8.2,t);}'
-  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.92;Z r=length(p),sr=length(sp0),sAl=1.-S(.955,1.,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
+  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.82;Z r=length(p),sr=length(sp0),sAl=1.-S(.955,1.,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
   + 'if(sAl>.001){if(M==0){vec2 q=sp0*1.06+G*K*.05;Z len=length(q);vec2 dir=len>1e-4?q/len:vec2(1.,0.);Z ang=atan(dir.y,dir.x),n0=sn3(V(q*.65,F*.45))*.5+.5,r0=X(.76,.84,n0),d0=abs(len-r0);'
   + 'Z v0=1./(1.+d0*10./(1.+.45*O))*S(r0*1.06,r0,len)*S(r0*.78,r0*.95,len),bd=S(.58,.80,len),cl=cos(ang+F*1.2)*.5+.5,orb=-F*.95;'
   + 'vec2 hd=vec2(cos(orb),sin(orb));Z lag=atan(hd.x*dir.y-hd.y*dir.x,dot(dir,hd)),tr=S(0.,.35,lag)*exp(-max(lag,0.)*2.4),d=distance(q,hd*r0);'
@@ -174,7 +174,13 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z fr=pow(1.-bg,1.5),co=ph*2.+th*1.5+at*.3+pr*3.,cs=.22*(.65+.95*O);V rb=V(sin(co)*.5+.5,sin(co+cs)*.5+.5,sin(co+cs*2.)*.5+.5);rb=normalize(rb+.01)*length(rb);'
   + 'Z bf=co*3.+fr*2.4;V cb=V(sin(bf)*.5+.5,sin(bf+2.094)*.5+.5,sin(bf+4.189)*.5+.5),gc=X(pow(X(rb,cb,.14),V(.8)),X(A,B,.5),.18+.22*O);'
   + 'V mc=X(V(.04,.06,.12),X(V(.9,.92,.95),gc,.72),S(0.,1.,pr*.7+fr*.3));col=X(mc,gc,clamp(pow((.28+fr*.6+pr*.8)*(.95+.5*O),.7),0.,1.))+X(V(1.),gc,.55)*pow(max(dot(V(sp0,bg),normalize(V(1.,1.,2.))),0.),32.)*.48+A*fr*.22;oa=sAl;}}'
-  + 'gl_FragColor=vec4(clamp(col*oa,0.,1.),oa);}';
+  + 'Z dR=abs(r-.925),rM=1.-S(.036,.048,dR),rHalo=exp(-dR*26.)*(.22+.20*K),pr=clamp(.10+O*.90,.10,1.),pa=mod(atan(p.x,p.y),6.2831853)/6.2831853,ha=pr*6.2831853;'
+  + 'vec2 hp=vec2(sin(ha),cos(ha))*.925;Z hd=length(p-hp),sc=1.-S(.034,.048,length(p-vec2(0.,.925))),ec=1.-S(.044,.062,hd),inArc=max(step(pa,pr)*rM,max(sc,ec));'
+  + 'Z tipGlow=(1.-S(.016,.058,hd))*.95+exp(-hd*14.)*(.42+.24*K),arcGrad=clamp(pa/max(pr,.01),0.,1.);'
+  + 'V trkCol=X(V(.36,.40,.48),A,.22)*(.88+.22*K),arcCol=X(X(A,B,arcGrad),C,pow(arcGrad,2.2))*(1.06+.24*K),rCol=X(trkCol,arcCol,inArc)+X(C,V(1.),.72)*tipGlow*.55;'
+  + 'Z ringSolid=clamp(max(rM*.36,inArc*.96),0.,1.),ringBloom=clamp(rHalo*(.16+.54*inArc)+tipGlow*.64,0.,1.),fAl=clamp(max(oa,max(ringSolid,ringBloom)),0.,1.);'
+  + 'V outC=X(col*oa,rCol*ringSolid,ringSolid)+(arcCol*rHalo*(.14+.42*inArc)+X(C,V(1.),.72)*tipGlow*.62)*(1.-oa*.65);'
+  + 'gl_FragColor=vec4(clamp(outC,0.,fAl),fAl);}';
 
 export interface OrbCanvasController {
   update: (state: BallVisualState, skin: OrbSkinId, customSkinActive: boolean) => void;

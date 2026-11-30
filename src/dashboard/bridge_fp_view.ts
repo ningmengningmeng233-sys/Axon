@@ -9,9 +9,9 @@ export interface BridgeFingerprintController {
 }
 
 const PEERS_EMPTY =
-  '暂未抓到远端来客请求；等 Hark 或其他客户端发起下一次 MCP 调用（通常 1 分钟内），会自动抓出它的身份、技术栈与并发习惯。';
+  '暂未抓到远端请求；任何云电脑、远端 Agent 或外部 MCP 客户端连上智枢发起调用后，这里会自动抓出它的身份、技术栈与并发习惯。';
 const REPORTS_EMPTY =
-  '点「一键复制盲测题」发给 Hark，它可直接调智枢工具自动交卷，或粘回回复立刻查清能力梯队、模型家族线索与防降智比对。';
+  '适用于任意云电脑或远端 AI：点「一键复制盲测题」发给对方，可让它直接调智枢工具自动交卷，或粘回回复立刻查清能力梯队、模型家族线索与防降智比对。';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
   document.getElementById(id) as T | null;
@@ -171,7 +171,8 @@ export function createBridgeFingerprintController(
   };
 
   const copyPrompt = async (): Promise<void> => {
-    const target = $<HTMLInputElement>('bfpTargetInput')?.value.trim() || 'Hark';
+    const target =
+      $<HTMLInputElement>('bfpTargetInput')?.value.trim() || peers[0]?.display_name || '远端云电脑 AI';
     if (!isTauriRuntime()) {
       showToast('需在桌面客户端运行才能生成盲测考卷');
       return;
@@ -186,7 +187,8 @@ export function createBridgeFingerprintController(
   };
 
   const evaluate = async (): Promise<void> => {
-    const peerName = $<HTMLInputElement>('bfpTargetInput')?.value.trim() || 'Hark';
+    const peerName =
+      $<HTMLInputElement>('bfpTargetInput')?.value.trim() || peers[0]?.display_name || '远端云电脑 AI';
     const raw = $<HTMLTextAreaElement>('bfpAnswerInput')?.value.trim() ?? '';
     if (!raw) {
       showToast('请先把对方的回复粘贴进来，再点「立即研判」');
