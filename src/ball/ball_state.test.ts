@@ -9,6 +9,7 @@ import {
   mapStateToMotionMode,
   mapTunnelToBallState,
   normalizeOrbSkin,
+  recommendedOrbSkinForTheme,
 } from './main.ts';
 import type { BallStateEvent } from '../shared/ipc.ts';
 
@@ -309,4 +310,21 @@ test('orb telemetry adapts color & energy smoothly across 5 real traffic speed t
   assert.ok(alert.c1[0] > 220 && alert.c1[1] < 90);
   const off = computeOrbTelemetry('off', 2014, 9000, 1);
   assert.equal(off.traffic, 0);
+});
+
+test('orb harmonizes palette and recommended skin with active UI theme preset', () => {
+  assert.equal(recommendedOrbSkinForTheme('warm-carbon'), 'galaxy');
+  assert.equal(recommendedOrbSkinForTheme('obsidian-prism'), 'prism');
+  assert.equal(recommendedOrbSkinForTheme('daylight-crystal'), 'light');
+  assert.equal(recommendedOrbSkinForTheme('smoked-glass'), 'glass');
+
+  const warmIdle = computeOrbTelemetry('ready', 50, 0, 0, 'warm-carbon');
+  assert.ok(warmIdle.c1[0] > warmIdle.c1[2] + 90);
+  assert.ok(warmIdle.c2[0] > warmIdle.c2[2] + 100);
+
+  const obsidianIdle = computeOrbTelemetry('ready', 50, 0, 0, 'obsidian-prism');
+  assert.ok(obsidianIdle.c1[2] > obsidianIdle.c1[0] + 100);
+
+  const daylightIdle = computeOrbTelemetry('ready', 50, 0, 0, 'daylight-crystal');
+  assert.ok(daylightIdle.c1[2] > daylightIdle.c1[0] + 150);
 });

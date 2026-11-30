@@ -182,6 +182,7 @@ const state: DashboardState = {
 };
 
 let currentAppearance: Partial<AppearanceConfig> = {};
+let currentShowBall = true;
 const fpCtrl = createFingerprintController((msg) => showToast(msg));
 const bridgeFpCtrl = createBridgeFingerprintController((msg) => showToast(msg));
 let bridgeFpPending = false;
@@ -231,6 +232,40 @@ function renderDashSkinMenu(): void {
       void applySkinPreset(preset);
     });
     menu.appendChild(btn);
+  }
+
+  const divider = document.createElement('div');
+  divider.className = 'dash-skin-divider';
+  menu.appendChild(divider);
+
+  const ballBtn = document.createElement('button');
+  ballBtn.type = 'button';
+  ballBtn.className = `dash-skin-ball-toggle${currentShowBall ? ' is-on' : ''}`;
+  const ballLabel = document.createElement('span');
+  ballLabel.textContent = '桌面悬浮球';
+  const ballPill = document.createElement('span');
+  ballPill.className = 'dash-skin-ball-state';
+  ballPill.textContent = currentShowBall ? '已开启' : '已隐藏';
+  ballBtn.append(ballLabel, ballPill);
+  ballBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    void toggleBallVisibilityFromDash();
+  });
+  menu.appendChild(ballBtn);
+}
+
+async function toggleBallVisibilityFromDash(): Promise<void> {
+  const next = !currentShowBall;
+  currentShowBall = next;
+  renderDashSkinMenu();
+  if (!isTauriRuntime()) return;
+  try {
+    await ipc.saveSettings({ show_ball: next });
+    showToast(next ? '已显示桌面悬浮球（自动匹配当前皮肤风格）' : '已隐藏桌面悬浮球，可随时在「皮肤 ▾」或托盘重新打开');
+  } catch (err) {
+    currentShowBall = !next;
+    renderDashSkinMenu();
+    showToast(`切换悬浮球失败：${formatIpcError(err)}`);
   }
 }
 
@@ -2204,6 +2239,7 @@ async function boot(): Promise<void> {
       ipc.getActivitySessions(50),
     ]);
     currentAppearance = appState.config.appearance ?? {};
+    currentShowBall = appState.config.show_ball ?? true;
     applyAppearanceToDocument(currentAppearance, appState.theme, document);
     renderDashSkinMenu();
     syncWorkspaceMap(appState);
@@ -2248,6 +2284,10 @@ async function boot(): Promise<void> {
       } else {
         dirtyDash = true;
       }
+    }),
+    listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
+      currentShowBall = Boolean(visible);
+      if (!document.hidden) renderDashSkinMenu();
     }),
     listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
       if (isDashboardTab(payload.tab)) {

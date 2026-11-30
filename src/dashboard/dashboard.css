@@ -252,6 +252,32 @@ input { user-select: text; }
 }
 .dash-skin-check { color: var(--accent); font-size: 11px; opacity: 0; margin-left: auto; }
 .dash-skin-option.active .dash-skin-check { opacity: 1; }
+.dash-skin-divider { height: 1px; background: var(--line); margin: 4px 4px; }
+.dash-skin-ball-toggle {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px !important;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text) !important;
+}
+.dash-skin-ball-toggle:hover { background: rgba(var(--accent-rgb), 0.14) !important; }
+.dash-skin-ball-state {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.dash-skin-ball-toggle.is-on .dash-skin-ball-state {
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.48);
+  background: rgba(var(--accent-rgb), 0.14);
+}
 
 .dash-menu {
   position: absolute;

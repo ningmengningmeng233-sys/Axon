@@ -675,6 +675,7 @@ export const TAURI_EVENTS = {
   BALL_DROP_HOVER: 'ball://drop-hover',
   BALL_CUSTOM_SKIN: 'ball://custom-skin',
   BALL_DRAG_ENDED: 'ball://drag-ended',
+  BALL_VISIBILITY: 'ball://visibility',
   WORKSPACE_CHANGED: 'workspace://changed',
   MONITOR_UPDATED: 'lingoball://monitor-updated',
   APPEARANCE_UPDATED: 'lingoball://appearance-updated',

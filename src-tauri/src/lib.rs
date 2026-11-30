@@ -65,6 +65,7 @@ pub const EVENT_BALL_PROGRESS: &str = "ball://progress";
 pub const EVENT_BALL_DROP_HOVER: &str = "ball://drop-hover";
 pub const EVENT_BALL_CUSTOM_SKIN: &str = "ball://custom-skin";
 pub const EVENT_BALL_DRAG_ENDED: &str = "ball://drag-ended";
+pub const EVENT_BALL_VISIBILITY: &str = "ball://visibility";
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
 pub const EVENT_MONITOR_UPDATED: &str = "lingoball://monitor-updated";
 pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
@@ -1522,9 +1523,38 @@ fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: 
     });
 }
 
+fn recommended_orb_skin_for_preset(preset: &str) -> &'static str {
+    match preset.trim() {
+        "warm-carbon" => "galaxy",
+        "obsidian-prism" => "prism",
+        "daylight-crystal" => "light",
+        "smoked-glass" => "glass",
+        _ => "prism",
+    }
+}
+
 fn handle_menu_action(app: &AppHandle, id: &str) {
     match id {
         "toggle" => toggle_main_panel(app),
+        "toggle_ball" => {
+            if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                let next_show = {
+                    let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.show_ball = !cfg.show_ball;
+                    cfg.show_ball
+                };
+                if let Some(ball_win) = app.get_webview_window("ball") {
+                    if next_show {
+                        let _ = ball_win.show();
+                    } else {
+                        let _ = ball_win.hide();
+                    }
+                }
+                let st_bg = Arc::clone(st.inner());
+                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                let _ = app.emit(EVENT_BALL_VISIBILITY, next_show);
+            }
+        }
         "start_stop" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                 trigger_tunnel_toggle_async(app.clone(), Arc::clone(st.inner()));
@@ -1779,6 +1809,7 @@ mod commands {
                         let _ = ball_win.hide();
                     }
                 }
+                let _ = app.emit(EVENT_BALL_VISIBILITY, v);
             }
             let ws_id = state.active_workspace_id();
             let ro = *state
@@ -2206,6 +2237,8 @@ mod commands {
             &[&s_prism, &s_bridge, &s_plasma, &s_galaxy, &s_glass, &s_caustic, &s_light],
         )
         .map_err(|e| AppError::Platform(e.to_string()))?;
+        let i_hide_ball = MenuItem::with_id(&app, "toggle_ball", "隐藏悬浮球", true, None::<&str>)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
         let sep2 = PredefinedMenuItem::separator(&app)
             .map_err(|e| AppError::Platform(e.to_string()))?;
         let i_kill = MenuItem::with_id(&app, "kill", kill_label, true, None::<&str>)
@@ -2216,7 +2249,7 @@ mod commands {
         let menu = Menu::with_items(
             &app,
             &[
-                &i_toggle, &i_start, &sep1, &skin_sub, &sep2, &i_kill, &i_quit,
+                &i_toggle, &i_start, &sep1, &skin_sub, &i_hide_ball, &sep2, &i_kill, &i_quit,
             ],
         )
         .map_err(|e| AppError::Platform(e.to_string()))?;
@@ -2576,10 +2609,27 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         appearance: AppearancePatch,
     ) -> Result<AppStateSnapshot, AppError> {
-        let (theme, updated_appearance) = {
+        let (theme, updated_appearance, orb_skin_changed) = {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let prev_preset = cfg.appearance.theme_preset.clone();
+            let patched_preset = appearance
+                .theme_preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             cfg.appearance.apply_patch(appearance);
-            (cfg.normalized_theme(), cfg.appearance.clone())
+            let skin_changed = if let Some(next_preset) = patched_preset {
+                if next_preset != prev_preset {
+                    cfg.skin = recommended_orb_skin_for_preset(&next_preset).to_string();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (cfg.normalized_theme(), cfg.appearance.clone(), skin_changed)
         };
         let st = Arc::clone(state.inner());
         let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
@@ -2596,6 +2646,9 @@ mod commands {
                 appearance: updated_appearance,
             },
         );
+        if orb_skin_changed {
+            emit_ball_state(&app, state.inner(), "");
+        }
         Ok(state.snapshot())
     }
 
@@ -3421,10 +3474,11 @@ pub fn run() {
 
             // Build system tray (menu events are handled once globally on Builder::on_menu_event)
             if let Ok(item_toggle) = MenuItem::with_id(&handle, "toggle", "显示/隐藏面板", true, None::<&str>) {
-                if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止智枢", true, None::<&str>) {
-                    if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
-                        if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
-                            if let Ok(menu) = Menu::with_items(&handle, &[&item_toggle, &item_start, &item_kill, &item_quit]) {
+                if let Ok(item_ball) = MenuItem::with_id(&handle, "toggle_ball", "显示 / 隐藏悬浮球", true, None::<&str>) {
+                    if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止智枢", true, None::<&str>) {
+                        if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
+                            if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
+                                if let Ok(menu) = Menu::with_items(&handle, &[&item_toggle, &item_ball, &item_start, &item_kill, &item_quit]) {
                                 let mut tray = TrayIconBuilder::new()
                                     .menu(&menu)
                                     .show_menu_on_left_click(false)
@@ -3444,6 +3498,7 @@ pub fn run() {
                                         }
                                     })
                                     .build(app);
+                                }
                             }
                         }
                     }

@@ -868,6 +868,32 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 }
 .skin-option-check { font-size: 10px; color: var(--accent); opacity: 0; flex-shrink: 0; }
 .skin-option.active .skin-option-check { opacity: 1; }
+.skin-menu-divider { height: 1px; background: var(--ln); margin: 3px 4px; }
+.glass-menu button.skin-ball-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.glass-menu button.skin-ball-toggle:hover { background: var(--ch); }
+.skin-ball-state {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ln);
+  color: var(--muted);
+}
+.skin-ball-toggle.is-on .skin-ball-state {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.14);
+}
 
 .settings-slider-item { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
 .slider-title { font-size: 10.5px; color: var(--text); flex: 1; }

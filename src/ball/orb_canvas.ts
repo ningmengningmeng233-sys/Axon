@@ -44,6 +44,21 @@ export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
   return 'prism';
 }
 
+export function recommendedOrbSkinForTheme(presetId?: string | null): OrbSkinId {
+  switch ((presetId ?? '').trim()) {
+    case 'warm-carbon':
+      return 'galaxy';
+    case 'obsidian-prism':
+      return 'prism';
+    case 'daylight-crystal':
+      return 'light';
+    case 'smoked-glass':
+      return 'glass';
+    default:
+      return 'prism';
+  }
+}
+
 const MODES: Record<BallVisualState, OrbMotionMode> = {
   off: 'breathing', starting: 'connecting', ready: 'listening', working: 'weaving', reconnecting: 'searching', approval: 'alert',
 };
@@ -71,28 +86,72 @@ const P_T3 = p3(0xf59e0b, 0xfb923c, 0xfde68a);
 const P_T4 = p3(0xf97316, 0xf43f5e, 0xfecdd3);
 const mixPal = (a: Pal3, b: Pal3, t: number): Pal3 => [mixRgb(a[0], b[0], t), mixRgb(a[1], b[1], t), mixRgb(a[2], b[2], t)];
 
-export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0): OrbTelemetry {
+type ThemeOrbSpec = { off: Pal3; tiers: readonly [Pal3, Pal3, Pal3, Pal3, Pal3] };
+const DEFAULT_SPEC: ThemeOrbSpec = { off: P_OFF, tiers: [P_T0, P_T1, P_T2, P_T3, P_T4] };
+const THEME_ORB_SPECS: Readonly<Record<string, ThemeOrbSpec>> = {
+  'warm-carbon': {
+    off: p3(0x8e7b6b, 0xc47a5a, 0xe8d5c4),
+    tiers: [
+      p3(0xd97757, 0xf6bd60, 0xfde68a),
+      p3(0xe08256, 0xf59e0b, 0xfef08a),
+      p3(0xea733d, 0xfb923c, 0xfed7aa),
+      p3(0xea580c, 0xf97316, 0xfde68a),
+      p3(0xdc2626, 0xfb7185, 0xfecdd3),
+    ],
+  },
+  'obsidian-prism': {
+    off: p3(0x6e7d99, 0x669df6, 0xdbeafe),
+    tiers: [
+      p3(0x669df6, 0x9b72cb, 0xdbeafe),
+      p3(0x4f8df7, 0x8b5cf6, 0xe0e7ff),
+      p3(0x7c6df2, 0xa855f7, 0xf3e8ff),
+      p3(0xd97706, 0xf59e0b, 0xfef08a),
+      p3(0xf97316, 0xf43f5e, 0xfecdd3),
+    ],
+  },
+  'daylight-crystal': {
+    off: p3(0x64748b, 0x3b82f6, 0xe2e8f0),
+    tiers: [
+      p3(0x2563eb, 0x38bdf8, 0xe0f2fe),
+      p3(0x0284c7, 0x06b6d4, 0xcffafe),
+      p3(0x4f46e5, 0x7c3aed, 0xede9fe),
+      p3(0xd97706, 0xfb923c, 0xfef3c7),
+      p3(0xe11d48, 0xf43f5e, 0xffe4e6),
+    ],
+  },
+  'smoked-glass': {
+    off: p3(0x7c8ea8, 0x73bdf5, 0xd6e4f0),
+    tiers: [
+      p3(0x6ee7b7, 0x73bdf5, 0xeef5fb),
+      p3(0x34d399, 0x38bdf8, 0xbae6fd),
+      p3(0x6366f1, 0x818cf8, 0xe0e7ff),
+      p3(0xf59e0b, 0xfb923c, 0xfde68a),
+      p3(0xf97316, 0xf43f5e, 0xfecdd3),
+    ],
+  },
+};
+
+export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0, themePreset?: string | null): OrbTelemetry {
   const netTier = classifyLatencyTier(latencyMs);
+  const spec = (themePreset && THEME_ORB_SPECS[themePreset.trim()]) || DEFAULT_SPEC;
   const fix = (p: Pal3, speed: number, amp: number, fps: number, spinSec: number, auraAlpha: number, traffic: number): OrbTelemetry =>
     ({ c1: p[0], c2: p[1], c3: p[2], speed, amp, fps, spinSec, auraAlpha, netTier, traffic });
-  if (state === 'off') return fix(P_OFF, 0.55, 0.85, 30, 10, 0.28, 0);
+  if (state === 'off') return fix(spec.off, 0.55, 0.85, 30, 10, 0.28, 0);
   if (state === 'starting') return fix(P_START, 1.9, 1.15, 50, 2.2, 0.42, 0.3);
   if (state === 'reconnecting') return fix(P_RECON, 1.6, 1.1, 45, 3, 0.42, 0.2);
   if (state === 'approval') return fix(P_ALERT, 2.2, 1.25, 50, 1.8, 0.5, 0.8);
 
-  // Calibrated 5-tier live traffic spectrum (0 -> 15K -> 80K -> 450K -> 2.5M+ tok/m):
-  // Idle/light work stays cool emerald-cyan -> lake-blue -> indigo-violet -> amber-gold -> coral-red.
-  // Running state increases motion speed/amp rather than forcing a fake red hue.
   const safeRate = Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0;
   const rateNorm = log10(1 + safeRate / 1200) / log10(2501);
   const traffic = clamp01(rateNorm * 0.96 + clamp01(burst) * 0.08 + (state === 'working' ? 0.03 : 0));
+  const [t0, t1, t2, t3, t4] = spec.tiers;
   const pal = traffic <= 0.28
-    ? mixPal(P_T0, P_T1, traffic / 0.28)
+    ? mixPal(t0, t1, traffic / 0.28)
     : traffic <= 0.55
-      ? mixPal(P_T1, P_T2, (traffic - 0.28) / 0.27)
+      ? mixPal(t1, t2, (traffic - 0.28) / 0.27)
       : traffic <= 0.78
-        ? mixPal(P_T2, P_T3, (traffic - 0.55) / 0.23)
-        : mixPal(P_T3, P_T4, (traffic - 0.78) / 0.22);
+        ? mixPal(t2, t3, (traffic - 0.55) / 0.23)
+        : mixPal(t3, t4, (traffic - 0.78) / 0.22);
   const workBoost = state === 'working' ? 0.55 : 0;
   return fix(
     pal,
@@ -146,20 +205,20 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'else if(M==4){V nm=V(sp0,bg);Z cr=cos(F*.16+G.x*K*.3),s2=sin(F*.16+G.x*K*.3),t=F*.72;V sp=V(nm.x*cr-nm.z*s2,nm.y,nm.x*s2+nm.z*cr);cW=.82+.32*O;'
   + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=X(A,B,.35)*.30+V(.02,.02,.04),sn=X(B,C,.65);'
   + 'col=t3(pow(max(dp*(.35+.6*lm)+(sn*cL+(c-cL)*(.65+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.1)));oa=sAl;}'
-  + 'else if(M==6){vec2 q=(sp0-G*K*.055)*(.91+.14*(1.-bg));V nm=normalize(V(sp0,bg));Z tO=S(.12,.68,O);'
+  + 'else if(M==6){vec2 q=(sp0-G*K*.055)*(.91+.14*(1.-bg));V nm=normalize(V(sp0,bg));Z tO=X(.68,1.,S(.06,.55,O));'
   + 'V base=X(V(.020,.024,.038),V(.052,.064,.102),clamp(.48+.46*nm.y,0.,1.));'
-  + 'Z neb=fb2(sp0*2.1+vec2(F*.16,-F*.11));V nebC=X(X(V(.12,.22,.46),V(.30,.17,.46),neb),X(A,B,neb),tO*.90);'
+  + 'Z neb=fb2(sp0*2.1+vec2(F*.16,-F*.11));V nebC=X(X(V(.12,.22,.46),V(.30,.17,.46),neb),X(A,B,neb),tO*.92);'
   + 'base+=nebC*pow(clamp(.56-.44*nm.y,0.,1.),1.9)*(.28+.46*O);'
   + 'Z dl=sdSeg(q,vec2(0.,.36),vec2(-.33,-.18)),dr=sdSeg(q,vec2(0.,.36),vec2(.33,-.18));'
   + 'Z wl=1.-S(.050,.078,dl),wr=1.-S(.050,.078,dr),wm=max(wl,wr),wg=exp(-min(dl,dr)*14.)*.20;'
   + 'Z fy=S(-.28,.30,q.y);V wc=(V(.90,.94,1.)*wl+V(.54,.62,.76)*wr)/max(wl+wr,1e-3);'
-  + 'base+=X(V(.42,.62,.96),X(A,C,.35),tO*.82)*wg*(.75+.45*O);base=X(base,wc*(.66+.32*fy),wm*.86);'
+  + 'base+=X(V(.42,.62,.96),X(A,C,.35),tO*.88)*wg*(.75+.45*O);base=X(base,wc*(.66+.32*fy),wm*.86);'
   + 'Z dd=abs(q.x)+abs(q.y+.20),dm=1.-S(.090,.128,dd),dCore=exp(-dd*22.);'
-  + 'V dia=X(V(.36,.92,.78),X(A,B,.45),S(.08,.52,O)*.94);base+=dia*exp(-dd*7.2)*(.48+.66*O)+X(V(.92,1.,.97),C,tO*.55)*dCore*.62;base=X(base,X(dia,V(1.),.32),dm*.90);'
+  + 'V dia=X(V(.36,.92,.78),X(A,B,.45),tO*.96);base+=dia*exp(-dd*7.2)*(.48+.66*O)+X(V(.92,1.,.97),C,tO*.62)*dCore*.62;base=X(base,X(dia,V(1.),.32),dm*.90);'
   + 'Z ang=atan(sp0.y,sp0.x);vec2 ld=normalize(X(vec2(cos(F*.44+.6),sin(F*.44+.6)),normalize(G+vec2(1e-4)),K*.88));'
   + 'Z da=atan(sp0.y*ld.x-sp0.x*ld.y,dot(sp0,ld)),da2=atan(sin(da-2.1),cos(da-2.1));'
   + 'Z arc=exp(-da*da*1.45),arc2=exp(-da2*da2*2.6)*.42;'
-  + 'V c1=X(V(.12,.76,.82),A,S(.03,.24,O)),c2=X(V(.28,.56,.96),B,S(.03,.24,O)),c3=X(V(.46,.48,.90),C,S(.03,.24,O));'
+  + 'Z tc=X(.78,1.,S(.03,.24,O));V c1=X(V(.12,.76,.82),A,tc),c2=X(V(.28,.56,.96),B,tc),c3=X(V(.46,.48,.90),C,tc);'
   + 'V p1=X(V(1.,1.,1.),c1,S(0.,.85,abs(da))),p2=X(p1,c2,S(.60,1.50,abs(da)));'
   + 'V pc=X(p2,c3,S(1.25,2.15,abs(da)))*(.86+.44*O)*(.84+.16*S(-.2,.8,sin(ang-F*.35)));'
   + 'Z frRim=pow(clamp(1.-bg,0.,1.),2.7)*S(.52,.988,sr),glRim=pow(clamp(1.-bg,0.,1.),1.6)*S(.40,.95,sr)*.30;'
@@ -184,6 +243,7 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
 
 export interface OrbCanvasController {
   update: (state: BallVisualState, skin: OrbSkinId, customSkinActive: boolean) => void;
+  setThemePreset: (presetId: string | null | undefined) => void;
   setTelemetry: (latencyMs: number | null | undefined, rateTokPerMin?: number, burstPulse?: number) => void;
   setPointer: (nx: number, ny: number, hovering: boolean) => void;
   setDragging: (dragging: boolean) => void;
@@ -212,9 +272,10 @@ export function createOrbCanvasController(
 ): OrbCanvasController {
   const g = initWebGl(canvas);
   const c2 = g ? null : canvas.getContext('2d');
-  if (!g && !c2) return { update: () => {}, setTelemetry: () => {}, setPointer: () => {}, setDragging: () => {}, dispose: () => {} };
+  if (!g && !c2) return { update: () => {}, setThemePreset: () => {}, setTelemetry: () => {}, setPointer: () => {}, setDragging: () => {}, dispose: () => {} };
 
   let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
+  let themePreset: string | null = null;
   let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
   let raf: number | null = null, last = 0, lastPulseAt = 0;
   let lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.6, cAura = 0.3, cCoast = 1, idleLeft = 3.2;
@@ -224,7 +285,7 @@ export function createOrbCanvasController(
 
   const step = (dt: number, now: number, force = false): number => {
     if (burst > 0) burst = max(0, burst - dt * 0.36);
-    const tgt = computeOrbTelemetry(state, lat, rate, burst), k = reduced || force ? 1 : min(1, dt * 6.5);
+    const tgt = computeOrbTelemetry(state, lat, rate, burst, themePreset), k = reduced || force ? 1 : min(1, dt * 6.5);
     const pt = hover && !dragging ? 1 : 0, ot = clamp01(tgt.traffic);
     const tcs = [tgt.c1, tgt.c2, tgt.c3];
     let diff = 0;
@@ -294,6 +355,12 @@ export function createOrbCanvasController(
       if (s === state && sk === skin && c === custom) return;
       state = s; skin = sk; custom = c;
       if (custom) { stop(); draw(); } else if (reduced) { snap(); } else { wake(2.4); }
+    },
+    setThemePreset: (presetId) => {
+      const next = presetId?.trim() || null;
+      if (next === themePreset) return;
+      themePreset = next;
+      if (!custom) reduced ? snap() : wake(2.4);
     },
     setTelemetry: (l, rt, pl) => {
       let changed = false;

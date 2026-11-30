@@ -448,6 +448,13 @@ function initPanelUi(): void {
     }
   }
 
+  let skinBallToggleBtn: HTMLButtonElement | null = null;
+  let skinBallStatePill: HTMLElement | null = null;
+  const syncSkinBallToggle = (show: boolean): void => {
+    if (skinBallToggleBtn) skinBallToggleBtn.classList.toggle('is-on', show);
+    if (skinBallStatePill) skinBallStatePill.textContent = show ? '已开启' : '已隐藏';
+  };
+
   if (skinPickerPopover) {
     for (const preset of THEME_PRESETS) {
       const item = mk('button', 'skin-option');
@@ -471,6 +478,29 @@ function initPanelUi(): void {
       });
       skinPickerPopover.appendChild(item);
     }
+
+    skinPickerPopover.appendChild(mk('div', 'skin-menu-divider'));
+    skinBallToggleBtn = mk('button', 'skin-ball-toggle is-on');
+    skinBallToggleBtn.type = 'button';
+    skinBallStatePill = mk('span', 'skin-ball-state', '已开启');
+    skinBallToggleBtn.append(mk('span', '', '桌面悬浮球'), skinBallStatePill);
+    skinBallToggleBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const cur = currentSnap?.config.show_ball ?? (optShowBall?.checked ?? true);
+      const next = !cur;
+      setChk(optShowBall, next);
+      syncSkinBallToggle(next);
+      if (currentSnap) currentSnap.config.show_ball = next;
+      void ipc.saveSettings({ show_ball: next }).then(() => {
+        showToast(next ? '已显示桌面悬浮球（自动匹配当前皮肤）' : '已隐藏桌面悬浮球，可随时在皮肤菜单或托盘打开');
+      }).catch((e: unknown) => {
+        setChk(optShowBall, cur);
+        syncSkinBallToggle(cur);
+        if (currentSnap) currentSnap.config.show_ball = cur;
+        showToast(`切换悬浮球失败：${formatIpcError(e)}`);
+      });
+    });
+    skinPickerPopover.appendChild(skinBallToggleBtn);
   }
 
   btnSkinPicker?.addEventListener('click', (ev) => {
@@ -1774,6 +1804,7 @@ function initPanelUi(): void {
     setChk(optAutoConnect, cfg.auto_connect);
     setChk(optAutoReconnect, cfg.auto_reconnect_tunnel ?? true);
     setChk(optShowBall, cfg.show_ball);
+    syncSkinBallToggle(cfg.show_ball);
     setChk(optEdgePeek, cfg.stealth.edge_peek);
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
@@ -2713,6 +2744,12 @@ function initPanelUi(): void {
       return;
     }
     renderMonitorSnapshot(snap);
+  });
+  void listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
+    const show = Boolean(visible);
+    setChk(optShowBall, show);
+    syncSkinBallToggle(show);
+    if (currentSnap) currentSnap.config.show_ball = show;
   });
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
     if (document.hidden) {

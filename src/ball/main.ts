@@ -1,9 +1,9 @@
 import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
-import type { BallProgressEvent, BallStateEvent, MonitorSnapshot, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
-import { classifyLatencyTier, computeOrbTelemetry, createOrbCanvasController, mapStateToMotionMode, normalizeOrbSkin } from './orb_canvas.ts';
+import type { AppearanceUpdatedPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
+import { classifyLatencyTier, computeOrbTelemetry, createOrbCanvasController, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
 import type { OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
-export { classifyLatencyTier, computeOrbTelemetry, mapStateToMotionMode, normalizeOrbSkin };
+export { classifyLatencyTier, computeOrbTelemetry, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme };
 export type { OrbNetTier, OrbSkinId, OrbTelemetry };
 export type BallVisualState = 'off' | 'starting' | 'ready' | 'working' | 'reconnecting' | 'approval';
 export type PillKind = 'read' | 'write' | 'done' | 'approval' | 'working' | 'warn';
@@ -284,12 +284,18 @@ function initBallUi(): void {
   });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, ingestMonitorRate);
   void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (ts) => orb?.setTelemetry(ts.phase === 'Online' ? ts.latency_ms : null));
+  void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (ev) => {
+    orb?.setThemePreset(ev.appearance?.theme_preset);
+  });
   void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, applyState);
-  void ipc.getAppState().then((s) => applyState({
-    tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,
-    has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已熔断' : '',
-    skin: s.config.skin, edge_peek: s.config.stealth.edge_peek, latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
-  })).catch(() => {});
+  void ipc.getAppState().then((s) => {
+    orb?.setThemePreset(s.config.appearance?.theme_preset);
+    applyState({
+      tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,
+      has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已熔断' : '',
+      skin: s.config.skin, edge_peek: s.config.stealth.edge_peek, latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
+    });
+  }).catch(() => {});
   void ipc.getTokenStats().then((s) => {
     lastTok = s.session?.total_tokens ?? 0;
     mcpRate = Math.max(0, Math.round(s.rate_tok_per_min || 0));
