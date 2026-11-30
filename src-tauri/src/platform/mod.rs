@@ -233,6 +233,17 @@ pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
     }
 }
 
+pub fn hide_popup_window(popup: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        win::hide_popup_window(popup);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = popup.hide();
+    }
+}
+
 pub fn position_popup_near_ball(
     popup: &tauri::WebviewWindow,
     ball: Option<&tauri::WebviewWindow>,

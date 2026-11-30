@@ -30,20 +30,49 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .bm-shell {
   width: 100%;
   height: 100%;
-  padding: 6px;
+  padding: 8px;
   border-radius: 10px;
   background: var(--surface-popover, #16161b);
   border: 1px solid var(--surface-card-border, var(--line));
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 2px;
+  gap: 6px;
+}
+
+.bm-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.bm-tile {
+  height: 36px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.03);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 11.5px;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.bm-tile:hover {
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.14);
+  border-color: rgba(var(--accent-rgb, 102, 157, 246), 0.42);
+}
+
+.bm-tile:hover .bm-svg {
+  color: var(--accent);
 }
 
 .bm-group {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 
 .bm-item {
@@ -55,15 +84,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   align-items: center;
   gap: 8px;
   text-align: left;
-  transition: background 100ms ease, color 100ms ease;
+  transition: background 100ms ease;
 }
 
 .bm-item:hover {
   background: rgba(var(--accent-rgb, 102, 157, 246), 0.13);
-}
-
-.bm-item:active {
-  background: rgba(var(--accent-rgb, 102, 157, 246), 0.2);
 }
 
 .bm-svg {
@@ -128,73 +153,40 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .bm-sep {
   height: 1px;
   background: var(--line);
-  margin: 2px 6px;
+  margin: 0 2px;
 }
 
-.bm-skins-block {
-  padding: 3px 6px 4px;
-  display: flex;
-  flex-direction: column;
+.bm-footer {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px;
 }
 
-.bm-skins-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 2px;
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.bm-skin-cur {
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.bm-skin-chips {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.bm-skin-chip {
-  height: 22px;
-  padding: 0 4px;
+.bm-foot-btn {
+  height: 26px;
   border-radius: 6px;
-  border: 1px solid var(--line);
-  background: transparent;
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--muted);
-  white-space: nowrap;
-  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
-}
-
-.bm-skin-chip:hover {
-  color: var(--text);
-  border-color: rgba(var(--accent-rgb, 102, 157, 246), 0.4);
-  background: rgba(var(--accent-rgb, 102, 157, 246), 0.09);
-}
-
-.bm-skin-chip.active {
-  color: var(--accent);
+  font-size: 11px;
   font-weight: 600;
-  border-color: rgba(var(--accent-rgb, 102, 157, 246), 0.55);
-  background: rgba(var(--accent-rgb, 102, 157, 246), 0.14);
+  color: var(--muted);
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.03);
+  border: 1px solid transparent;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
 }
 
-.bm-item.is-danger,
-.bm-item.is-danger .bm-svg {
+.bm-foot-btn:hover {
+  color: var(--text);
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.12);
+  border-color: var(--line);
+}
+
+.bm-foot-btn.is-danger {
   color: #ef4444;
 }
 
-.bm-item.is-danger:hover {
+.bm-foot-btn.is-danger:hover {
+  color: #ef4444;
   background: rgba(239, 68, 68, 0.12);
-}
-
-.bm-item.is-muted {
-  color: var(--muted);
+  border-color: rgba(239, 68, 68, 0.35);
 }
 
 html[data-theme="light"] .bm-shell {
@@ -202,6 +194,12 @@ html[data-theme="light"] .bm-shell {
   border-color: rgba(15, 23, 42, 0.12);
 }
 
-html[data-theme="light"] .bm-item:hover {
+html[data-theme="light"] .bm-tile,
+html[data-theme="light"] .bm-foot-btn {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+html[data-theme="light"] .bm-item:hover,
+html[data-theme="light"] .bm-tile:hover {
   background: rgba(var(--accent-rgb, 37, 99, 235), 0.09);
 }

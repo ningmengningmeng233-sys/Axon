@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
     MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON, SM_CXSMICON, SM_CYICON,
     SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
@@ -282,6 +282,16 @@ pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
 
 static POPUP_DISMISS_GEN: AtomicU64 = AtomicU64::new(0);
 
+pub fn hide_popup_window(popup: &tauri::WebviewWindow) {
+    POPUP_DISMISS_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Ok(hwnd) = popup.hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    let _ = popup.hide();
+}
+
 pub fn position_popup_near_ball(
     popup: &tauri::WebviewWindow,
     ball: Option<&tauri::WebviewWindow>,
@@ -346,44 +356,53 @@ pub fn position_popup_near_ball(
             ph,
             SWP_SHOWWINDOW,
         );
+        let _ = ShowWindow(phwnd, SW_SHOW);
         let _ = SetForegroundWindow(phwnd);
     }
+    let _ = popup.show();
+    let _ = popup.set_focus();
 
-    // Bulletproof click-outside & Esc dismiss watcher (exits cleanly when hidden: 0% idle CPU)
+    // Bulletproof click-outside & Esc dismiss watcher (0% idle CPU once hidden)
     let gen = POPUP_DISMISS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let popup_watch = popup.clone();
     let _ = std::thread::Builder::new()
         .name("lingo-popup-dismiss".to_string())
         .spawn(move || {
             let Ok(phwnd) = popup_watch.hwnd() else { return };
-            // Wait for opening right-click release (up to 450ms)
-            for _ in 0..18 {
+            // Wait for opening right-click release + window visible settlement
+            for _ in 0..20 {
                 let down = unsafe {
                     (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
                         || (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
                 };
-                if !down {
+                let vis = unsafe { IsWindowVisible(phwnd).as_bool() };
+                if !down && vis {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
-            let mut prev_down = false;
+            // Flush prior async key latches so opening click doesn't trigger immediately
+            unsafe {
+                let _ = GetAsyncKeyState(VK_LBUTTON.0 as i32);
+                let _ = GetAsyncKeyState(VK_RBUTTON.0 as i32);
+                let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+            }
             while POPUP_DISMISS_GEN.load(Ordering::SeqCst) == gen {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
                 let visible = unsafe { IsWindowVisible(phwnd).as_bool() };
                 if !visible {
                     break;
                 }
-                let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+                let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8001) != 0 };
                 if esc {
-                    let _ = popup_watch.hide();
+                    hide_popup_window(&popup_watch);
                     break;
                 }
-                let btn_down = unsafe {
-                    (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
-                        || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+                let btn = unsafe {
+                    ((GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8001) != 0)
+                        || ((GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8001) != 0)
                 };
-                if btn_down && !prev_down {
+                if btn {
                     let mut pt = POINT::default();
                     let mut rc = RECT::default();
                     let outside = unsafe {
@@ -392,11 +411,10 @@ pub fn position_popup_near_ball(
                             && (pt.x < rc.left || pt.x > rc.right || pt.y < rc.top || pt.y > rc.bottom)
                     };
                     if outside {
-                        let _ = popup_watch.hide();
+                        hide_popup_window(&popup_watch);
                         break;
                     }
                 }
-                prev_down = btn_down;
             }
         });
 }

@@ -1278,6 +1278,7 @@ fn request_graceful_exit(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Some(st) = state_opt {
             let _ = tokio::time::timeout(Duration::from_secs(4), async move {
+                st.task_watchdog.stop();
                 st.approval_gate.trigger_kill_switch();
                 let _ = st.jobs.kill_all_jobs();
                 let _ = st.tunnel_manager.stop(None).await;
@@ -1394,7 +1395,7 @@ fn show_or_create_window_bg(
         } else if label == "ball-menu" {
             BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 224.0, 388.0);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 224.0, 244.0);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1484,7 +1485,7 @@ fn show_or_create_window_bg(
                                 &built,
                                 ball_win.as_ref(),
                                 224.0,
-                                388.0,
+                                244.0,
                             );
                         }
                         "edge-dock" => {
@@ -2375,7 +2376,7 @@ mod commands {
         action: String,
     ) -> Result<(), AppError> {
         if let Some(menu_win) = app.get_webview_window("ball-menu") {
-            let _ = menu_win.hide();
+            crate::platform::hide_popup_window(&menu_win);
         }
         let act = action.trim();
         if let Some(skin) = act.strip_prefix("skin:") {
@@ -3539,7 +3540,11 @@ pub fn run() {
                 let elapsed = crate::monitor::limits::now_unix_ms()
                     .saturating_sub(BALL_MENU_SHOWN_AT_MS.load(Ordering::SeqCst));
                 if elapsed > 400 {
-                    let _ = window.hide();
+                    if let Some(mw) = window.app_handle().get_webview_window("ball-menu") {
+                        crate::platform::hide_popup_window(&mw);
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
             }
             WindowEvent::DragDrop(drop_ev) if window.label() == "ball" => match drop_ev {
