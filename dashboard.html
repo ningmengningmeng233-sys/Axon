@@ -99,16 +99,9 @@
               <span id="heatmapTitle" class="dash-section-title">370 天活跃热力图</span>
               <span id="heatmapSubMeta" class="dash-sub-meta">近一年每日强度 · 移动鼠标开启聚光灯</span>
             </div>
-            <div class="dash-heatmap-controls">
-              <div class="seg seg--sm" data-control="heatmapWindow">
-                <button class="seg-btn" data-days="30" type="button">近30天</button>
-                <button class="seg-btn" data-days="90" type="button">近90天</button>
-                <button class="seg-btn active" data-days="370" type="button">近1年</button>
-              </div>
-              <div class="seg seg--sm" data-control="heatmapMetric">
-                <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">Tokens</button>
-                <button class="seg-btn active" data-val="cost" type="button" aria-pressed="true">费用</button>
-              </div>
+            <div class="seg seg--sm" data-control="heatmapMetric">
+              <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">Tokens</button>
+              <button class="seg-btn active" data-val="cost" type="button" aria-pressed="true">费用</button>
             </div>
           </div>
           <div id="dashHeatmap" class="dash-heatmap-wrap"></div>

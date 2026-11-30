@@ -84,7 +84,6 @@ import type {
 type TrendRange = '7' | '30' | '90' | '365' | 'all';
 type TrendMode = 'bars' | 'kline' | 'area';
 type TrendBucket = 'day' | 'week' | 'month';
-type HeatmapDays = 30 | 90 | 370;
 
 const PERIOD_LABELS: Readonly<Record<UsagePeriodKey, string>> = {
   today: '今日',
@@ -110,7 +109,6 @@ interface DashboardState {
   trendMetric: ChartMetric;
   stackBy: StackByMode;
   heatmapMetric: ChartMetric;
-  heatmapDays: HeatmapDays;
   overviewPeriod: UsagePeriodKey;
   trendBucket: TrendBucket;
   clientsPeriod: UsagePeriodKey;
@@ -162,7 +160,6 @@ const state: DashboardState = {
   trendMetric: 'tokens',
   stackBy: 'client',
   heatmapMetric: 'cost',
-  heatmapDays: 370,
   overviewPeriod: 'month',
   trendBucket: 'day',
   clientsPeriod: 'last30d',
@@ -593,143 +590,48 @@ function renderOverview(): void {
     cardsEl.style.gridTemplateColumns = '';
   }
 
-  // Interactive heatmap (30d full-width 15x2 calendar grid / 90d 3-month calendars / 370d spotlight SVG)
+  // 370-day interactive spotlight heatmap
   state.dayMap = new Map(dailyEntries.map((d) => [d.date, { tokens: d.tokens, cost: d.cost }]));
 
-  const daysWindow = state.heatmapDays;
   const todayKey = localDayKey();
   const metric = state.heatmapMetric;
   const intensityKey = metric === 'cost' ? 'costIntensity' : 'tokenIntensity';
-  const heatmapTitle = byId('heatmapTitle');
-  if (heatmapTitle) {
-    heatmapTitle.textContent =
-      daysWindow === 370 ? '370 天活跃热力图' : daysWindow === 90 ? '近 3 个月活跃日历' : '近 30 天每日热力图';
+  const availW = Math.max(540, heatmapEl.clientWidth || 900);
+  const gap = 3;
+  const approxWeeks = 54;
+  const cellSize = Math.max(9, Math.min(18, (availW - approxWeeks * gap) / approxWeeks));
+  const heat = rollingYearHeatmap(dailyEntries, {
+    endDate: todayKey,
+    daysWindow: 370,
+    cell: cellSize,
+    gap,
+    intensityKey,
+  });
+  let heatActiveDays = 0;
+  let heatTotal = 0;
+  for (const c of heat.cells) {
+    const day = state.dayMap.get(c.date);
+    if (day && (day.tokens > 0 || day.cost > 0)) heatActiveDays += 1;
+    heatTotal += day ? (metric === 'cost' ? day.cost : day.tokens) : 0;
   }
-
-  if (daysWindow === 30) {
-    const heat = rollingYearHeatmap(dailyEntries, { endDate: todayKey, daysWindow: 30, cell: 12, gap: 2, intensityKey });
-    const cells = [...heat.cells].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
-    let heatActiveDays = 0;
-    let heatTotal = 0;
-    for (const c of cells) {
-      const day = state.dayMap.get(c.date);
-      const val = day ? (metric === 'cost' ? day.cost : day.tokens) : 0;
-      if (day && (day.tokens > 0 || day.cost > 0)) heatActiveDays += 1;
-      heatTotal += val;
-    }
-    if (heatmapSubMeta) {
-      heatmapSubMeta.textContent = `近 30 天 · 活跃 ${heatActiveDays} 天 · 合计 ${formatMetricVal(heatTotal, metric)} · 悬停查看单日明细`;
-    }
-    heatmapEl.innerHTML =
-      `<div class="dash-heat30-grid">`
-      + cells
-        .map((c) => {
-          const day = state.dayMap.get(c.date);
-          const val = day ? (metric === 'cost' ? day.cost : day.tokens) : 0;
-          const todayCls = c.date === todayKey ? ' is-today' : '';
-          return (
-            `<div class="dash-heat-tile dash-heat30-cell lvl-${c.intensity}${todayCls}" data-d="${escapeXml(c.date)}">`
-            + `<span class="dh-date">${escapeXml(shortDate(c.date))}</span>`
-            + `<span class="dh-val">${val > 0 ? escapeXml(formatMetricVal(val, metric)) : '—'}</span>`
-            + `</div>`
-          );
-        })
-        .join('')
-      + `</div>`;
-    bindTileHeatmapTooltip(heatmapEl);
-  } else if (daysWindow === 90) {
-    const heat = rollingYearHeatmap(dailyEntries, { endDate: todayKey, daysWindow: 100, cell: 12, gap: 2, intensityKey });
-    const levelMap = new Map(heat.cells.map((c) => [c.date, c.intensity]));
-    const [curY, curM] = todayKey.split('-').map(Number);
-    const months: Array<{ year: number; month: number }> = [];
-    for (let offset = 2; offset >= 0; offset -= 1) {
-      let y = curY;
-      let m = curM - offset;
-      while (m <= 0) {
-        m += 12;
-        y -= 1;
-      }
-      months.push({ year: y, month: m });
-    }
-    let heatActiveDays = 0;
-    let heatTotal = 0;
-    const monthCards = months.map(({ year, month }) => {
-      const ymPrefix = `${year}-${String(month).padStart(2, '0')}`;
-      const daysInMonth = new Date(year, month, 0).getDate();
-      const firstDow = (new Date(year, month - 1, 1).getDay() + 6) % 7; // Monday = 0
-      let monthSum = 0;
-      const dayCells: string[] = [];
-      for (let i = 0; i < firstDow; i += 1) {
-        dayCells.push('<span class="dash-heat90-pad" aria-hidden="true"></span>');
-      }
-      for (let d = 1; d <= daysInMonth; d += 1) {
-        const key = `${ymPrefix}-${String(d).padStart(2, '0')}`;
-        const isFuture = key > todayKey;
-        const day = isFuture ? undefined : state.dayMap.get(key);
-        const val = day ? (metric === 'cost' ? day.cost : day.tokens) : 0;
-        if (day && (day.tokens > 0 || day.cost > 0)) heatActiveDays += 1;
-        monthSum += val;
-        heatTotal += val;
-        const lvl = isFuture ? 0 : (levelMap.get(key) ?? 0);
-        const cls = `dash-heat-tile dash-heat90-day lvl-${lvl}${key === todayKey ? ' is-today' : ''}${isFuture ? ' is-future' : ''}`;
-        dayCells.push(
-          isFuture
-            ? `<span class="${cls}">${d}</span>`
-            : `<div class="${cls}" data-d="${escapeXml(key)}">${d}</div>`,
-        );
-      }
-      const mTitle = year === curY ? `${month}月` : `${String(year).slice(2)}年${month}月`;
-      return (
-        `<div class="dash-heat90-month">`
-        + `<div class="dash-heat90-head"><strong>${escapeXml(mTitle)}</strong><span>${escapeXml(monthSum > 0 ? formatMetricVal(monthSum, metric) : '暂无')}</span></div>`
-        + `<div class="dash-heat90-wk"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>`
-        + `<div class="dash-heat90-days">${dayCells.join('')}</div>`
-        + `</div>`
+  if (heatmapSubMeta) {
+    heatmapSubMeta.textContent = `370 天 · 活跃 ${heatActiveDays} 天 · 合计 ${formatMetricVal(heatTotal, metric)} · 最长连续 ${kpis.longest_streak} 天 · 鼠标悬停开启聚光灯`;
+  }
+  heatmapEl.innerHTML = dailyEntries.length
+    ? heatmapSvg(heat, {
+        glowFilterId: 'dashHeatGlow',
+        spotlightId: 'dashHeatmapSpotlight',
+        spotlightRadius: 88,
+        monthLabel: (m) => {
+          const mo = Number(m.label.slice(5));
+          return `${mo}月`;
+        },
+      })
+    : heatmapSvg(
+        { cells: [], weeks: 0, monthLabels: [], cell: cellSize, gap, width: 0, height: 0 },
+        {},
       );
-    });
-    if (heatmapSubMeta) {
-      heatmapSubMeta.textContent = `近 3 个月 · 活跃 ${heatActiveDays} 天 · 合计 ${formatMetricVal(heatTotal, metric)} · 悬停查看单日明细`;
-    }
-    heatmapEl.innerHTML = `<div class="dash-heat90-grid">${monthCards.join('')}</div>`;
-    bindTileHeatmapTooltip(heatmapEl);
-  } else {
-    const availW = Math.max(540, heatmapEl.clientWidth || 900);
-    const gap = 3;
-    const approxWeeks = 54;
-    const cellSize = Math.max(9, Math.min(18, (availW - approxWeeks * gap) / approxWeeks));
-    const heat = rollingYearHeatmap(dailyEntries, {
-      endDate: todayKey,
-      daysWindow: 370,
-      cell: cellSize,
-      gap,
-      intensityKey,
-    });
-    let heatActiveDays = 0;
-    let heatTotal = 0;
-    for (const c of heat.cells) {
-      const day = state.dayMap.get(c.date);
-      if (day && (day.tokens > 0 || day.cost > 0)) heatActiveDays += 1;
-      heatTotal += day ? (metric === 'cost' ? day.cost : day.tokens) : 0;
-    }
-    if (heatmapSubMeta) {
-      heatmapSubMeta.textContent = `370 天 · 活跃 ${heatActiveDays} 天 · 合计 ${formatMetricVal(heatTotal, metric)} · 最长连续 ${kpis.longest_streak} 天 · 鼠标悬停开启聚光灯`;
-    }
-    heatmapEl.innerHTML = dailyEntries.length
-      ? heatmapSvg(heat, {
-          glowFilterId: 'dashHeatGlow',
-          spotlightId: 'dashHeatmapSpotlight',
-          spotlightRadius: 88,
-          monthLabel: (m) => {
-            const mo = Number(m.label.slice(5));
-            return `${mo}月`;
-          },
-        })
-      : heatmapSvg(
-          { cells: [], weeks: 0, monthLabels: [], cell: cellSize, gap, width: 0, height: 0 },
-          {},
-        );
-    bindHeatmapSpotlight(heatmapEl);
-  }
+  bindHeatmapSpotlight(heatmapEl);
 
   // Top Models & Top Tools breakdown (percentages relative to the selected period)
   const topTools = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
@@ -937,41 +839,6 @@ function bindHeatmapSpotlight(wrap: HTMLElement): void {
     if (frame) window.cancelAnimationFrame(frame);
     svg.removeEventListener('mousemove', onMove);
     svg.removeEventListener('mouseleave', onLeave);
-  };
-}
-
-function bindTileHeatmapTooltip(wrap: HTMLElement): void {
-  if (spotlightCleanup) {
-    spotlightCleanup();
-    spotlightCleanup = null;
-  }
-  let activeTile: Element | null = null;
-  const onMove = (ev: MouseEvent): void => {
-    const hit = ev.target instanceof Element ? ev.target.closest('.dash-heat-tile[data-d]') : null;
-    if (!hit) {
-      activeTile?.removeAttribute('data-active');
-      activeTile = null;
-      hideTooltip();
-      return;
-    }
-    if (activeTile !== hit) {
-      activeTile?.removeAttribute('data-active');
-      activeTile = hit;
-      activeTile.setAttribute('data-active', 'true');
-    }
-    const date = hit.getAttribute('data-d') ?? '';
-    showHeatTooltip(date, state.dayMap.get(date), ev);
-  };
-  const onLeave = (): void => {
-    activeTile?.removeAttribute('data-active');
-    activeTile = null;
-    hideTooltip();
-  };
-  wrap.addEventListener('mousemove', onMove);
-  wrap.addEventListener('mouseleave', onLeave);
-  spotlightCleanup = () => {
-    wrap.removeEventListener('mousemove', onMove);
-    wrap.removeEventListener('mouseleave', onLeave);
   };
 }
 
@@ -2080,24 +1947,6 @@ function bindEvents(): void {
     for (const item of document.querySelectorAll('[data-control="overviewPeriod"] .seg-btn')) {
       if (item instanceof HTMLElement) {
         const active = item.dataset.period === period;
-        item.classList.toggle('active', active);
-        item.setAttribute('aria-pressed', String(active));
-      }
-    }
-    renderOverview();
-  });
-
-  // Overview heatmap window toggle (30 / 90 / 370 days)
-  document.querySelector('[data-control="heatmapWindow"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const days = Number(btn.dataset.days);
-    const next: HeatmapDays = days === 30 ? 30 : days === 90 ? 90 : 370;
-    if (state.heatmapDays === next) return;
-    state.heatmapDays = next;
-    for (const item of document.querySelectorAll('[data-control="heatmapWindow"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const active = Number(item.dataset.days) === next;
         item.classList.toggle('active', active);
         item.setAttribute('aria-pressed', String(active));
       }
