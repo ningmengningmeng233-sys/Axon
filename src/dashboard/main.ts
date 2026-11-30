@@ -1125,16 +1125,22 @@ function projectCacheHitRate(project: ProjectUsageItem): number {
   return prompt > 0 ? (project.cache_read_tokens / prompt) * 100 : 0;
 }
 
-function projectGradientSegments(project: ProjectUsageItem): Array<{ color: string; pct: number }> {
-  const source = project.clients.filter((c) => c.total_tokens > 0);
+function projectGradientSegments(project: ProjectUsageItem): Array<{ id: string; label: string; color: string; pct: number; tokens: number }> {
+  const source = [...project.clients]
+    .filter((c) => c.total_tokens > 0)
+    .sort((a, b) => b.total_tokens - a.total_tokens);
   const total = source.reduce((sum, c) => sum + c.total_tokens, 0);
   if (total <= 0 || !source.length) {
     const fallbackId = project.clients[0]?.id ?? project.key;
-    return [{ color: displayColor(getVendorColor(fallbackId)), pct: 100 }];
+    const fallbackLabel = project.clients[0]?.label ?? getVendorLabel(fallbackId, 'AI 工具');
+    return [{ id: fallbackId, label: fallbackLabel, color: displayColor(getVendorColor(fallbackId)), pct: 100, tokens: project.total_tokens }];
   }
   return source.map((c) => ({
+    id: c.id,
+    label: getVendorLabel(c.id, c.label),
     color: displayColor(getVendorColor(c.id)),
     pct: (c.total_tokens / total) * 100,
+    tokens: c.total_tokens,
   }));
 }
 
@@ -1272,16 +1278,45 @@ function renderProjects(): void {
     return;
   }
 
+  const maxSortVal = Math.max(
+    1,
+    ...sorted.map((p) => (state.projectsSort === 'cost' ? p.cost_usd : state.projectsSort === 'sessions' ? p.session_count : p.total_tokens)),
+  );
+  const totalSortVal = Math.max(
+    1,
+    state.projectsSort === 'cost' ? totalCost : state.projectsSort === 'sessions' ? totalSessions : totalTokens,
+  );
+  const shareUnitLabel = state.projectsSort === 'cost' ? '占总费用' : state.projectsSort === 'sessions' ? '占总会话' : '占总用量';
+
   listEl.innerHTML = sorted
     .map((p) => {
       const pathText = p.path ?? p.key;
       const expanded = state.expandedProjects.has(p.key);
-      const segments = projectGradientSegments(p)
+      const segList = projectGradientSegments(p);
+      const sortVal = state.projectsSort === 'cost' ? p.cost_usd : state.projectsSort === 'sessions' ? p.session_count : p.total_tokens;
+      const barFillPct = Math.max(2.5, Math.min(100, (sortVal / maxSortVal) * 100));
+      const sharePct = (sortVal / totalSortVal) * 100;
+      const shareText = sharePct >= 0.1 ? `${sharePct.toFixed(1)}%` : '<0.1%';
+      const segments = segList
         .map(
           (seg) =>
-            `<span class="dash-proj-bar-seg" style="width:${seg.pct.toFixed(4)}%;background:${escapeXml(seg.color)}"></span>`,
+            `<span class="dash-proj-bar-seg" style="width:${seg.pct.toFixed(4)}%;background:${escapeXml(seg.color)}" title="${escapeXml(`${seg.label}：${formatCompactTokens(seg.tokens)} (${seg.pct.toFixed(1)}%)`)}"></span>`,
         )
         .join('');
+      const toolChips = segList
+        .slice(0, 3)
+        .map((seg) => {
+          const pctStr = segList.length === 1 ? '' : ` ${Math.round(seg.pct)}%`;
+          return (
+            `<span class="dash-proj-tool-chip" title="${escapeXml(`${seg.label} · ${formatCompactTokens(seg.tokens)} (${seg.pct.toFixed(1)}%)`)}">`
+            + `<span class="dash-proj-tool-dot" style="background:${escapeXml(seg.color)}"></span>`
+            + `${renderBrandIconHtml(seg.id, { label: seg.label, size: 14 })}`
+            + `<span>${escapeXml(seg.label)}${pctStr}</span>`
+            + `</span>`
+          );
+        })
+        .join('')
+        + (segList.length > 3 ? `<span class="dash-proj-tool-more">+${segList.length - 3}</span>` : '');
       const cachePct = projectCacheHitRate(p).toFixed(1);
       return (
         `<article class="dash-proj-card${expanded ? ' is-open' : ''}" data-project-key="${escapeXml(p.key)}">`
@@ -1290,13 +1325,19 @@ function renderProjects(): void {
         + `<span class="dash-proj-name">${escapeXml(p.label)}</span>`
         + `<span class="dash-proj-badges"><span>${escapeXml(formatExactTokens(p.session_count))} 会话</span><span>${escapeXml(formatExactTokens(p.message_count))} 调用</span></span>`
         + `</div>`
+        + `<div class="dash-proj-subrow">`
+        + `<div class="dash-proj-tools">${toolChips}</div>`
         + `<div class="dash-proj-path" title="${escapeXml(pathText)}">${escapeXml(pathText)}</div>`
-        + `<div class="dash-proj-bar">${segments}</div>`
+        + `</div>`
+        + `<div class="dash-proj-bar-row">`
+        + `<div class="dash-proj-bar" title="${escapeXml(`${shareUnitLabel} ${shareText}（条长按最重项目比例显示，颜色代表所用 AI 工具）`)}"><div class="dash-proj-bar-fill" style="width:${barFillPct.toFixed(2)}%">${segments}</div></div>`
+        + `<span class="dash-proj-share">${shareUnitLabel} <strong>${shareText}</strong></span>`
+        + `</div>`
         + `<div class="dash-proj-metrics">`
-        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">缓存命中</span><strong>${cachePct}%</strong></span>`
-        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总费用</span><strong>${escapeXml(formatCost(p.cost_usd))}</strong></span>`
         + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总 Tokens</span><strong title="${escapeXml(formatExactTokens(p.total_tokens))}">${escapeXml(formatCompactTokens(p.total_tokens))}</strong></span>`
-        + `<span class="dash-proj-caret">${expanded ? '▴' : '▾'}</span>`
+        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总费用</span><strong>${escapeXml(formatCost(p.cost_usd))}</strong></span>`
+        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">缓存命中</span><strong>${cachePct}%</strong></span>`
+        + `<span class="dash-proj-caret">${expanded ? '收起明细 ▴' : '查看明细 ▾'}</span>`
         + `</div>`
         + `</button>`
         + (expanded ? renderProjectDetail(p) : '')
@@ -1957,7 +1998,7 @@ function bindEvents(): void {
       card.classList.toggle('is-open', nowOpen);
       toggle.setAttribute('aria-expanded', String(nowOpen));
       const caret = card.querySelector('.dash-proj-caret');
-      if (caret) caret.textContent = nowOpen ? '▴' : '▾';
+      if (caret) caret.textContent = nowOpen ? '收起明细 ▴' : '查看明细 ▾';
       const existing = card.querySelector('.dash-proj-detail');
       if (nowOpen) {
         if (!existing) {
