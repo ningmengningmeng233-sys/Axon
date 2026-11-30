@@ -566,6 +566,7 @@ fn model_priority_rank(model: &str, priority: &[&str]) -> usize {
 /// Classifies the health of a free `/models` probe from its HTTP status and body.
 /// Distinguishes a genuinely dead key/quota from a vendor that simply does not
 /// expose a free model-list endpoint.
+#[cfg(test)]
 pub(crate) fn classify_models_probe_health(
     status_code: u16,
     body: &str,
@@ -622,6 +623,7 @@ pub(crate) fn classify_models_probe_health(
 }
 
 /// Many relays return HTTP 200 while wrapping a business error in the JSON body.
+#[cfg(test)]
 fn classify_wrapped_probe_success(body: &str) -> (String, Option<String>) {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return ("alive".to_string(), None);
@@ -2446,6 +2448,28 @@ async fn fetch_models_via_get(
     }
 }
 
+/// Only definitive auth/billing/alive outcomes belong in the 30-minute disk cache;
+/// transient timeouts / unreachable blips must never trap a healthy endpoint for 30 min.
+pub(crate) fn should_cache_health_status(status: &str) -> bool {
+    matches!(
+        status,
+        "alive" | "rate_limited" | "auth_failed" | "quota_exhausted"
+    )
+}
+
+/// Only pure local inference engines (Ollama :11434 / LM Studio :1234) use a tight 5s cap;
+/// cloud APIs and local cloud-relay proxies (e.g. :8787 forwarding to thinking models) get 18s.
+pub(crate) fn liveness_probe_timeout(info: &DiscoveredEndpoint) -> Duration {
+    let is_pure_local_engine = info.id == "local-ollama"
+        || info.id == "local-lmstudio"
+        || matches!(url_port(&info.base_url), Some(11434) | Some(1234));
+    if is_pure_local_engine {
+        Duration::from_millis(5_000)
+    } else {
+        Duration::from_millis(18_000)
+    }
+}
+
 /// Real 1-token liveness check with a 30-minute local disk cache (mask-only,
 /// never stores a plaintext secret) so re-opening the panel is instant.
 pub async fn check_endpoints_health(
@@ -2527,18 +2551,16 @@ pub async fn check_endpoints_health(
             if !force {
                 if let Some(entry) = known.get(&cache_key) {
                     if checked_at.saturating_sub(entry.checked_at_ms) <= HEALTH_CACHE_TTL_MS
-                        && entry.result.health_status != "offline_local"
+                        && should_cache_health_status(&entry.result.health_status)
                     {
                         return (idx, entry.result.clone(), None);
                     }
                 }
             }
 
-            let timeout = if info.is_local {
-                Duration::from_millis(3500)
-            } else {
-                Duration::from_millis(6000)
-            };
+            // Local cloud-relay proxies (e.g. :8787 forwarding to overseas thinking models)
+            // routinely take 5~15s for the first token; only pure local engines use a short cap.
+            let timeout = liveness_probe_timeout(&info);
             let mut active_proto = normalize_protocol(&info.protocol);
             let mut client = match build_probe_client_with_timeout(active_proto, &info.base_url, timeout)
             {
@@ -2617,7 +2639,7 @@ pub async fn check_endpoints_health(
                 if let Ok(next_client) =
                     build_probe_client_with_timeout(next_proto, &info.base_url, timeout)
                 {
-                    if let Ok(retry) = send_liveness_post(
+                    match send_liveness_post(
                         &next_client,
                         next_proto,
                         &info.base_url,
@@ -2626,9 +2648,15 @@ pub async fn check_endpoints_health(
                     )
                     .await
                     {
-                        active_proto = next_proto;
-                        client = next_client;
-                        attempt = Ok(retry);
+                        Ok(retry) => {
+                            active_proto = next_proto;
+                            client = next_client;
+                            attempt = Ok(retry);
+                        }
+                        Err(retry_err) => {
+                            // Never mask a real switched-protocol timeout behind the stale HTTP 400.
+                            attempt = Err(retry_err);
+                        }
                     }
                 }
             }
@@ -2716,14 +2744,17 @@ pub async fn check_endpoints_health(
             };
 
             let result = make(&health_status, health_reason, latency_ms, live_models);
-            (
-                idx,
-                result.clone(),
-                Some((cache_key, HealthCacheEntry {
-                    checked_at_ms: checked_at,
-                    result,
-                })),
-            )
+            // Never pin transient timeouts / unreachable errors into the 30-minute disk cache.
+            let cache_entry = should_cache_health_status(&health_status).then(|| {
+                (
+                    cache_key,
+                    HealthCacheEntry {
+                        checked_at_ms: checked_at,
+                        result: result.clone(),
+                    },
+                )
+            });
+            (idx, result, cache_entry)
         });
     }
 
@@ -2745,6 +2776,9 @@ pub async fn check_endpoints_health(
         if store.version == 0 {
             store.version = 1;
         }
+        store
+            .entries
+            .retain(|_, v| should_cache_health_status(&v.result.health_status));
         for (key, item) in fresh {
             store.entries.insert(key, item);
         }
@@ -5153,5 +5187,43 @@ providers:
 
         let (s, _) = classify_liveness_post_result(200, "<!DOCTYPE html><html><body>hi</body></html>");
         assert_eq!(s, "unreachable");
+    }
+
+    #[test]
+    fn test_liveness_timeout_and_cache_policy() {
+        let mut local_proxy = DiscoveredEndpoint {
+            id: "zcode-prov-new-provider-2".into(),
+            label: "真 哈基米".into(),
+            protocol: "openai".into(),
+            base_url: "http://localhost:8787/v1".into(),
+            model_hint: "gemini-3.8-flash-high".into(),
+            has_key: true,
+            key_masked: String::new(),
+            source_label: "ZCode 配置渠道".into(),
+            available_models: vec!["gemini-3.8-flash-high".into()],
+            is_local: true,
+            auth_header_mode: "bearer".into(),
+            app_id: "zcode".into(),
+            app_name: "ZCode".into(),
+            agent_display_name: "真 哈基米".into(),
+            route_summary: "本机中转服务 (:8787)".into(),
+            bound_agents: Vec::new(),
+            active_model_hint: None,
+            local_reachable: Some(true),
+            health_status: "unknown".into(),
+            health_reason: None,
+        };
+        assert_eq!(liveness_probe_timeout(&local_proxy), Duration::from_millis(18_000));
+
+        local_proxy.id = "local-ollama".into();
+        local_proxy.base_url = "http://127.0.0.1:11434/v1".into();
+        assert_eq!(liveness_probe_timeout(&local_proxy), Duration::from_millis(5_000));
+
+        assert!(should_cache_health_status("alive"));
+        assert!(should_cache_health_status("rate_limited"));
+        assert!(should_cache_health_status("auth_failed"));
+        assert!(should_cache_health_status("quota_exhausted"));
+        assert!(!should_cache_health_status("unreachable"));
+        assert!(!should_cache_health_status("offline_local"));
     }
 }

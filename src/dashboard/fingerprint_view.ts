@@ -463,6 +463,23 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     return false;
   };
 
+  const promoteOnProbeSuccess = (epId: string, ttftMs: number): boolean => {
+    if (!epId) return false;
+    const ep = eps.find((k) => k.id === epId);
+    const wasDead = ep ? isDeadStatus(healthOf(ep).status) : false;
+    const prev = healthMap.get(epId);
+    const hit: EndpointHealthResult = {
+      endpoint_id: epId,
+      health_status: 'alive',
+      health_reason: null,
+      latency_ms: Math.max(0, Math.round(ttftMs || prev?.latency_ms || 0)),
+      live_models: prev?.live_models?.length ? prev.live_models : ep?.available_models ?? [],
+    };
+    healthMap.set(epId, hit);
+    if (ep) syncHealthToEndpoint(ep, hit);
+    return wasDead;
+  };
+
   const syncHealthToEndpoint = (ep: DiscoveredEndpoint, hit: EndpointHealthResult) => {
     ep.health_status = hit.health_status;
     ep.health_reason = hit.health_reason;
@@ -501,8 +518,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     try {
       const r = await ipc.runModelFingerprint({ protocol: o.protocol, base_url: o.base_url, api_key: o.api_key, endpoint_id: o.epId || null, model: o.model, mode: o.mode, baseline_id: baseId || null });
       report = r; batch = [{ label: o.title, report: r, req: { epId: o.epId, protocol: o.protocol, base_url: o.base_url, api_key: o.api_key, model: o.model } }];
+      const promoted = promoteOnProbeSuccess(o.epId, r.metadata.ttft_ms);
       remember(r.metadata.returned_model || o.model || o.epId, r); await autoSave(r);
-      showToast(`体检完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)`);
+      showToast(`体检完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)${promoted ? '，已自动恢复至可用区' : ''}`);
     } catch (e) {
       const msg = formatIpcError(e);
       batch = [{ label: o.title, error: msg }]; report = null;
@@ -533,6 +551,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const req: RunReq = { epId: ep.id, protocol: ep.protocol, base_url: ep.base_url, api_key: null, model: m };
       try {
         const r = await ipc.runModelFingerprint({ protocol: ep.protocol, base_url: ep.base_url, api_key: null, endpoint_id: ep.id, model: m, mode: 'quick', baseline_id: null });
+        promoteOnProbeSuccess(ep.id, r.metadata.ttft_ms);
         batch.push({ label: lbl, report: r, req }); remember(r.metadata.returned_model || m || ep.id, r); await autoSave(r);
       } catch (e) {
         const msg = friendlyError(ep, e);
