@@ -20,6 +20,7 @@ use crate::fs_ops::jobs::JobManager;
 use crate::log_vault::{ActivityEvent, ActivitySessionGroup, LogVault};
 use crate::mcp::{
     auth::AuthContext,
+    bridge_fingerprint::{BridgeFingerprintEngine, BridgePeerProfile, BridgeQuizReport},
     server::{start_mcp_http_server, McpServerHandle},
     tools::{LingoMcpService, McpToolsPolicy},
 };
@@ -68,6 +69,7 @@ pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
 pub const EVENT_MONITOR_UPDATED: &str = "lingoball://monitor-updated";
 pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
 pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
+pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated";
 
 const SKIN_GLASS_PNG: &[u8] = include_bytes!("../assets/skin-glass.png");
 const SKIN_LIGHT_PNG: &[u8] = include_bytes!("../assets/skin-light.png");
@@ -271,6 +273,7 @@ pub struct AppRuntimeState {
     log_vault: LogVault,
     auth: Arc<AuthContext>,
     mcp_service: Arc<LingoMcpService>,
+    bridge_fp: Arc<BridgeFingerprintEngine>,
     mcp_port: RwLock<u16>,
     mcp_server: AsyncMutex<Option<McpServerHandle>>,
     tunnel_manager: TunnelManager,
@@ -321,6 +324,9 @@ impl AppRuntimeState {
             .expect("LingoMcpService"),
         );
 
+        let bridge_fp = Arc::new(BridgeFingerprintEngine::new(None));
+        mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
+
         let mut cfg = AppConfig::default();
         cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
         cfg.set_workspace_policy(&ws_id, WorkspaceSafetyPolicy::default());
@@ -348,6 +354,7 @@ impl AppRuntimeState {
             log_vault,
             auth,
             mcp_service,
+            bridge_fp,
             mcp_port: RwLock::new(3927),
             mcp_server: AsyncMutex::new(None),
             tunnel_manager: TunnelManager::new(),
@@ -445,6 +452,9 @@ impl AppRuntimeState {
             Arc::clone(&token_stats),
         )?);
 
+        let bridge_fp = Arc::new(BridgeFingerprintEngine::new(Some(paths.root.clone())));
+        mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
+
         Ok(Self {
             paths: Some(paths),
             config: RwLock::new(cfg.clone()),
@@ -462,6 +472,7 @@ impl AppRuntimeState {
             log_vault,
             auth,
             mcp_service,
+            bridge_fp,
             mcp_port: RwLock::new(cfg.port),
             mcp_server: AsyncMutex::new(None),
             tunnel_manager,
@@ -2938,6 +2949,48 @@ mod commands {
             bytes: bytes.len(),
         })
     }
+
+    #[tauri::command]
+    pub async fn get_bridge_peers(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<Vec<BridgePeerProfile>, String> {
+        Ok(state.bridge_fp.list_peers())
+    }
+
+    #[tauri::command]
+    pub fn get_bridge_quiz_prompt(target_name: Option<String>) -> String {
+        let name = target_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("桥接 Agent");
+        crate::mcp::bridge_fingerprint::build_bridge_blind_quiz_prompt(name)
+    }
+
+    #[tauri::command]
+    pub async fn evaluate_bridge_quiz(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        peer_name: String,
+        raw_answer: String,
+    ) -> Result<BridgeQuizReport, String> {
+        let engine = Arc::clone(&state.bridge_fp);
+        let name = peer_name.trim().to_string();
+        let report = tokio::task::spawn_blocking(move || {
+            engine.evaluate_quiz(&name, &raw_answer, "manual_paste")
+        })
+        .await
+        .map_err(|e| format!("盲测研判任务异常: {}", e))??;
+        let _ = app.emit(EVENT_BRIDGE_FINGERPRINT_UPDATED, ());
+        Ok(report)
+    }
+
+    #[tauri::command]
+    pub async fn list_bridge_quiz_reports(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<Vec<BridgeQuizReport>, String> {
+        Ok(state.bridge_fp.list_reports())
+    }
 }
 
 pub fn run() {
@@ -3088,6 +3141,10 @@ pub fn run() {
             commands::get_activity_sessions,
             commands::rollback_session,
             commands::export_usage_report,
+            commands::get_bridge_peers,
+            commands::get_bridge_quiz_prompt,
+            commands::evaluate_bridge_quiz,
+            commands::list_bridge_quiz_reports,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -3298,6 +3355,16 @@ pub fn run() {
                         if matches!(payload.kind.as_str(), "approval" | "warn") {
                             let _ = app_prog.emit(EVENT_BALL_PROGRESS, payload.clone());
                         }
+                    }));
+            }
+
+            // Wire bridge fingerprint update sink (notifies dashboard on new peer / handshake / quiz)
+            {
+                let app_fp = handle.clone();
+                state_for_setup
+                    .mcp_service
+                    .set_bridge_fp_sink(Arc::new(move || {
+                        let _ = app_fp.emit(EVENT_BRIDGE_FINGERPRINT_UPDATED, ());
                     }));
             }
 

@@ -6,6 +6,7 @@ use crate::fs_ops::{
     search::SearchEngine,
 };
 use crate::log_vault::{ActivityEvent, ActivityStatus, LogVault};
+use crate::mcp::bridge_fingerprint::BridgeFingerprintEngine;
 use crate::platform::default_driver;
 use crate::security::{
     approval::{ApprovalDecision, ApprovalGate, ApprovalKind, ApprovalRequest},
@@ -36,7 +37,7 @@ pub fn is_current_request_read_only() -> bool {
     REQUEST_READ_ONLY_SCOPE.try_with(|v| *v).unwrap_or(false)
 }
 
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 14] = [
     "workspace_info",
     "list_directory",
     "find_files",
@@ -50,6 +51,7 @@ pub const TOOL_NAMES: [&str; 13] = [
     "move_path",
     "run_command",
     "manage_job",
+    "submit_bridge_fingerprint_quiz",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ type ApprovalSinkFn = Arc<dyn Fn(&ApprovalRequest) + Send + Sync>;
 type ApprovalSettledSinkFn = Arc<dyn Fn(&ApprovalDecision) + Send + Sync>;
 type ActivitySinkFn = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
 type ProgressSinkFn = Arc<dyn Fn(&BallProgressPayload) + Send + Sync>;
+type BridgeFpSinkFn = Arc<dyn Fn() + Send + Sync>;
 
 struct RulesCacheEntry {
     workspace_id: String,
@@ -101,6 +104,8 @@ pub struct McpToolsInner {
     pub approval_settled_sink: RwLock<Option<ApprovalSettledSinkFn>>,
     pub activity_sink: RwLock<Option<ActivitySinkFn>>,
     pub progress_sink: RwLock<Option<ProgressSinkFn>>,
+    pub bridge_fp: RwLock<Arc<BridgeFingerprintEngine>>,
+    pub bridge_fp_sink: RwLock<Option<BridgeFpSinkFn>>,
     pub token_stats: Arc<TokenStatsEngine>,
     pub checkpoints: CheckpointStore,
     pub jobs: JobManager,
@@ -249,6 +254,15 @@ pub struct ManageJobArgs {
     pub max_bytes: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SubmitBridgeQuizArgs {
+    /// 被测远端 Agent 名称，如 Hark / Muse（留空自动取最近连接的桥接客户端名）
+    #[serde(default)]
+    pub peer_name: Option<String>,
+    /// 盲测考卷 JSON 字符串
+    pub answers_json: String,
+}
+
 pub struct LingoMcpService {
     tool_router: ToolRouter<Self>,
     inner: Arc<McpToolsInner>,
@@ -313,6 +327,8 @@ impl LingoMcpService {
             approval_settled_sink: RwLock::new(None),
             activity_sink: RwLock::new(None),
             progress_sink: RwLock::new(None),
+            bridge_fp: RwLock::new(Arc::new(BridgeFingerprintEngine::new(None))),
+            bridge_fp_sink: RwLock::new(None),
             token_stats,
             checkpoints,
             jobs,
@@ -401,6 +417,44 @@ impl LingoMcpService {
             .progress_sink
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    pub fn set_bridge_fp(&self, engine: Arc<BridgeFingerprintEngine>) {
+        *self
+            .inner
+            .bridge_fp
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = engine;
+    }
+
+    pub fn set_bridge_fp_sink(&self, sink: BridgeFpSinkFn) {
+        *self
+            .inner
+            .bridge_fp_sink
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    pub fn bridge_fp(&self) -> Arc<BridgeFingerprintEngine> {
+        Arc::clone(
+            &self
+                .inner
+                .bridge_fp
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
+    pub fn notify_bridge_fp(&self) {
+        let sink = self
+            .inner
+            .bridge_fp_sink
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(cb) = sink {
+            cb();
+        }
     }
 
     pub fn token_stats(&self) -> &Arc<TokenStatsEngine> {
@@ -2189,6 +2243,40 @@ impl LingoMcpService {
                 format!("unsupported manage_job action: {}", other),
                 Some(ActivityStatus::Failed),
             ),
+        }
+    }
+
+    #[tool(
+        name = "submit_bridge_fingerprint_quiz",
+        description = "Submit a blind-model-quiz JSON answer sheet for the calling bridge agent and receive a deterministic capability fingerprint digest. Read-only, no approval required."
+    )]
+    async fn submit_bridge_fingerprint_quiz(
+        &self,
+        Parameters(args): Parameters<SubmitBridgeQuizArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let engine = self.bridge_fp();
+        let peer_name = args
+            .peer_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| engine.list_peers().first().map(|p| p.display_name.clone()))
+            .unwrap_or_else(|| "桥接 Agent".to_string());
+        match engine.evaluate_quiz(&peer_name, &args.answers_json, "mcp_tool") {
+            Ok(report) => {
+                self.notify_bridge_fp();
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "digest": report.digest,
+                    "capability_tier": report.capability_tier,
+                    "score": report.score,
+                });
+                let text = serde_json::to_string(&payload)
+                    .unwrap_or_else(|_| payload.to_string());
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+            }
+            Err(err) => tool_err(err),
         }
     }
 }

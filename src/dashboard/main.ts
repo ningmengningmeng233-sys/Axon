@@ -47,6 +47,7 @@ import type {
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument, resolveThemePreset, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
+import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
@@ -160,6 +161,8 @@ const state: DashboardState = {
 
 let currentAppearance: Partial<AppearanceConfig> = {};
 const fpCtrl = createFingerprintController((msg) => showToast(msg));
+const bridgeFpCtrl = createBridgeFingerprintController((msg) => showToast(msg));
+let bridgeFpPending = false;
 
 function byId(id: string): HTMLElement | null {
   return document.getElementById(id);
@@ -1727,7 +1730,11 @@ function bindEvents(): void {
       if (!isDashboardTab(tab) || state.tab === tab) return;
       state.tab = tab;
       renderAll();
-      if (tab === 'sessions') void loadSessions();
+      if (tab === 'sessions') {
+        void loadSessions();
+        void bridgeFpCtrl.refresh();
+        bridgeFpPending = false;
+      }
     });
   }
 
@@ -2020,8 +2027,17 @@ function bindEvents(): void {
   });
 
   // Sessions controls
+  byId('fpGotoBridgeBtn')?.addEventListener('click', () => {
+    state.tab = 'sessions';
+    renderAll();
+    void loadSessions();
+    void bridgeFpCtrl.refresh();
+    bridgeFpPending = false;
+  });
   byId('refreshSessionsBtn')?.addEventListener('click', () => {
     void loadSessions();
+    void bridgeFpCtrl.refresh();
+    bridgeFpPending = false;
   });
   byId('sessionsList')?.addEventListener('click', (ev) => {
     const item = ev.target instanceof Element ? ev.target.closest('[data-session-id]') : null;
@@ -2044,6 +2060,7 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
+  bridgeFpCtrl.bind();
   currentAppearance = {};
   applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
   renderDashSkinMenu();
@@ -2111,14 +2128,21 @@ async function boot(): Promise<void> {
         state.tab = payload.tab;
         if (document.hidden) {
           dirtyDash = true;
-          if (payload.tab === 'sessions') dirtyDashSessions = true;
+          if (payload.tab === 'sessions') {
+            dirtyDashSessions = true;
+            bridgeFpPending = true;
+          }
           if (payload.tab === 'fingerprint' && payload.model_hint) {
             void fpCtrl.ensureLoaded().then(() => fpCtrl.prefillModel(payload.model_hint ?? ''));
           }
           return;
         }
         renderAll();
-        if (payload.tab === 'sessions') void loadSessions();
+        if (payload.tab === 'sessions') {
+          void loadSessions();
+          void bridgeFpCtrl.refresh();
+          bridgeFpPending = false;
+        }
         if (payload.tab === 'fingerprint' && payload.model_hint) {
           void fpCtrl.ensureLoaded().then(() => fpCtrl.prefillModel(payload.model_hint ?? ''));
         }
@@ -2133,6 +2157,14 @@ async function boot(): Promise<void> {
             void loadSessions();
           }, 800);
         }
+      }
+    }),
+    listenEvent(TAURI_EVENTS.BRIDGE_FINGERPRINT_UPDATED, () => {
+      if (state.tab === 'sessions' && !document.hidden) {
+        void bridgeFpCtrl.refresh();
+        bridgeFpPending = false;
+      } else {
+        bridgeFpPending = true;
       }
     }),
     listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
@@ -2167,6 +2199,10 @@ async function boot(): Promise<void> {
       if (dirtyDashSessions) {
         dirtyDashSessions = false;
         if (state.tab === 'sessions') void loadSessions();
+      }
+      if (bridgeFpPending && state.tab === 'sessions') {
+        bridgeFpPending = false;
+        void bridgeFpCtrl.refresh();
       }
       const nowKey = localTodayKey();
       const nowMs = Date.now();

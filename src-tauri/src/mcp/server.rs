@@ -267,6 +267,87 @@ async fn handle_mcp_dispatch(
         return resp;
     }
 
+    // Passive bridge peer fingerprinting: observe headers + best-effort JSON-RPC body peek.
+    {
+        let ua = header_str(req.headers(), header::USER_AGENT).map(ToString::to_string);
+        let obs_origin = header_str(req.headers(), header::ORIGIN).map(ToString::to_string);
+        let remote_ip = req
+            .headers()
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string)
+            .or_else(|| {
+                req.headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                req.headers()
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string)
+            });
+        let mcp_proto_hdr = req
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let wants_sse_for_fp = accept_header_contains(req.headers(), "text/event-stream");
+        let content_length = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        let engine = state.service.bridge_fp();
+        let should_peek =
+            method == Method::POST && content_length.map_or(true, |n| n <= 512 * 1024);
+        let changed = if should_peek {
+            let (parts, body) = req.into_parts();
+            match axum::body::to_bytes(body, 512 * 1024).await {
+                Ok(bytes) => {
+                    let changed = engine.observe_mcp_http(
+                        ua.as_deref(),
+                        obs_origin.as_deref(),
+                        remote_ip.as_deref(),
+                        mcp_proto_hdr.as_deref(),
+                        wants_sse_for_fp,
+                        Some(&bytes),
+                    );
+                    req = Request::from_parts(parts, Body::from(bytes));
+                    changed
+                }
+                Err(_) => {
+                    let changed = engine.observe_mcp_http(
+                        ua.as_deref(),
+                        obs_origin.as_deref(),
+                        remote_ip.as_deref(),
+                        mcp_proto_hdr.as_deref(),
+                        wants_sse_for_fp,
+                        None,
+                    );
+                    req = Request::from_parts(parts, Body::empty());
+                    changed
+                }
+            }
+        } else {
+            engine.observe_mcp_http(
+                ua.as_deref(),
+                obs_origin.as_deref(),
+                remote_ip.as_deref(),
+                mcp_proto_hdr.as_deref(),
+                wants_sse_for_fp,
+                None,
+            )
+        };
+        if changed {
+            state.service.notify_bridge_fp();
+        }
+    }
+
     // Compatibility with web & JSON-only MCP clients (e.g. Muse / browsers):
     // rmcp requires POST Accept to include both application/json and text/event-stream;
     // normalize Accept when either is missing and reply with plain JSON unless client asked for SSE.

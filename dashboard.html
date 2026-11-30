@@ -205,6 +205,7 @@
             <button id="fpAutoAllBtn" class="fp-rb" type="button">⚡ 一键自动体检</button>
             <button id="fpManualToggle" class="dash-mini-btn" type="button">手动测中转站 ▾</button>
             <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫实测</button>
+            <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">测桥接 Agent (Hark) ↗</button>
           </div>
         </div>
 
@@ -255,6 +256,36 @@
 
       <!-- 6. 桥接会话 -->
       <section id="sessionsPane" class="dash-pane hidden">
+        <div id="bridgeFpSection" class="bfp-wrap">
+          <div class="bfp-top">
+            <div class="bfp-panel bfp-peers-card">
+              <div class="dash-section-head">
+                <span class="dash-section-title">桥接来客透视（自动抓现行 · 零消耗）</span>
+                <button id="bfpRefreshPeersBtn" class="dash-mini-btn" type="button">刷新</button>
+              </div>
+              <div id="bfpPeersList" class="bfp-peers-list"></div>
+            </div>
+            <div class="bfp-panel bfp-quiz-card">
+              <div class="dash-section-head">
+                <span class="dash-section-title">桥接 Agent 底层模型盲测（专查 Hark / Muse）</span>
+                <span class="bfp-hint">支持 MCP 自动交卷或粘贴回复研判</span>
+              </div>
+              <div class="bfp-quiz-bar">
+                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="Hark" placeholder="目标名称（如 Hark、Muse）" />
+                <button id="bfpCopyPromptBtn" class="fp-rb" type="button">📋 一键复制盲测题</button>
+                <button id="bfpTogglePasteBtn" class="dash-mini-btn" type="button">粘贴答卷研判 ▾</button>
+              </div>
+              <div id="bfpPasteBox" class="bfp-paste hidden">
+                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把 Hark / 远端 Agent 的回复直接粘贴到这里（会自动提取里面的 JSON 并打分研判）…"></textarea>
+                <div class="bfp-paste-act">
+                  <span class="bfp-hint">若对方已连接智枢 MCP，直接让它调 submit_bridge_fingerprint_quiz 工具即可自动交卷出报告</span>
+                  <button id="bfpEvalBtn" class="fp-rb" type="button">🔍 立即研判</button>
+                </div>
+              </div>
+              <div id="bfpReportsHost" class="bfp-reports"></div>
+            </div>
+          </div>
+        </div>
         <div class="dash-sessions-layout">
           <aside class="dash-sessions-list-pane">
             <div class="dash-section-head">

@@ -619,6 +619,52 @@ export interface FingerprintBaseline {
   behavioral: FingerprintBehavioralCell[];
 }
 
+export interface BridgePeerProfile {
+  peer_key: string;
+  display_name: string;
+  client_name: string | null;
+  client_version: string | null;
+  protocol_version: string | null;
+  supports_sampling: boolean | null;
+  supports_roots: boolean | null;
+  user_agent: string | null;
+  runtime_hint: string;
+  origin: string | null;
+  remote_ip: string | null;
+  network_hint: string;
+  transport_mode: string;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  request_count: number;
+  initialize_count: number;
+  recent_tools: string[];
+  max_parallel_burst: number;
+  avg_poll_interval_sec: number | null;
+  path_style: string;
+}
+
+export interface BridgeQuizReport {
+  id: string;
+  peer_name: string;
+  evaluated_at_ms: number;
+  digest: string;
+  source: string;
+  capability_tier: string;
+  suspected_family: string;
+  confidence_pct: number;
+  score: number;
+  count_passed: boolean;
+  count_detail: string;
+  constraint_passed: boolean;
+  constraint_detail: string;
+  cutoff_observed: string | null;
+  claimed_model: string | null;
+  code_style_tags: string[];
+  anchor_summary: string;
+  findings: string[];
+  drift_summary: string | null;
+}
+
 export const TAURI_EVENTS = {
   BALL_STATE: 'ball://state',
   ACTIVITY_EVENT: 'activity://event',
@@ -633,6 +679,7 @@ export const TAURI_EVENTS = {
   MONITOR_UPDATED: 'lingoball://monitor-updated',
   APPEARANCE_UPDATED: 'lingoball://appearance-updated',
   DASHBOARD_TAB: 'lingoball://dashboard-tab',
+  BRIDGE_FINGERPRINT_UPDATED: 'bridge://fingerprint-updated',
 } as const;
 
 export function isTauriRuntime(): boolean {
@@ -798,4 +845,8 @@ export const ipc = {
   rollbackSession: (checkpointIds: string[]) => c<{ restored: number; errors: string[] }>('rollback_session', { checkpointIds }),
   exportUsageReport: (format: ExportFormat, period: UsagePeriodKey) =>
     c<{ saved_path: string | null; bytes: number }>('export_usage_report', { format, period }),
+  getBridgePeers: z<BridgePeerProfile[]>('get_bridge_peers'),
+  getBridgeQuizPrompt: (targetName?: string) => c<string>('get_bridge_quiz_prompt', { targetName: targetName ?? null }),
+  evaluateBridgeQuiz: (peerName: string, rawAnswer: string) => c<BridgeQuizReport>('evaluate_bridge_quiz', { peerName, rawAnswer }),
+  listBridgeQuizReports: z<BridgeQuizReport[]>('list_bridge_quiz_reports'),
 };
