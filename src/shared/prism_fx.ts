@@ -96,7 +96,9 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   let pointerY = -9999;
   let entries: RimEntry[] = [];
   let cacheDirty = true;
-  let lastRectAt = 0;
+  let lastPaintAt = 0;
+  let throttleId = 0;
+  const MIN_FRAME_MS = 32;
   let destroyed = false;
 
   const isOptical = (): boolean => root.dataset.surfaceStyle === 'optical';
@@ -207,7 +209,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     const seen = new Set<HTMLElement>();
 
     const attach = (el: HTMLElement, mode: 'prism' | 'mirror'): void => {
-      if (seen.has(el) || el.hidden) return;
+      if (seen.has(el) || el.hidden || (el.offsetParent === null && el.getClientRects().length === 0)) return;
       seen.add(el);
       const prev = prevMap.get(el);
       if (prev && prev.cv.isConnected && prev.mode === mode) {
@@ -234,7 +236,6 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     }
     entries = next;
     cacheDirty = false;
-    lastRectAt = performance.now();
   };
 
   const paintEntry = (entry: RimEntry, tone: RimTone, dpr: number): void => {
@@ -286,8 +287,8 @@ export function installPrismPointerFx(doc: Document = document): () => void {
       entry.cv.width === w &&
       entry.cv.height === h &&
       entry.lastSig === sig &&
-      Math.abs(localX - entry.lastX) < 1.8 &&
-      Math.abs(localY - entry.lastY) < 1.8
+      Math.abs(localX - entry.lastX) < 3.2 &&
+      Math.abs(localY - entry.lastY) < 3.2
     ) {
       return;
     }
@@ -385,13 +386,18 @@ export function installPrismPointerFx(doc: Document = document): () => void {
       return;
     }
     const now = performance.now();
+    if (now - lastPaintAt < MIN_FRAME_MS) {
+      if (!throttleId && !destroyed) {
+        throttleId = window.setTimeout(() => {
+          throttleId = 0;
+          schedule();
+        }, MIN_FRAME_MS - (now - lastPaintAt));
+      }
+      return;
+    }
+    lastPaintAt = now;
     if (cacheDirty || entries.length === 0 || entries.some((e) => !e.el.isConnected || !e.cv.isConnected)) {
       rebuildEntries();
-    } else if (now - lastRectAt >= 280) {
-      lastRectAt = now;
-      for (const e of entries) {
-        e.rect = e.el.hidden ? null : e.el.getBoundingClientRect();
-      }
     }
     const tone = resolveTone();
     // 1.0 DPR cuts full-window rim Canvas VRAM & GPU upload bandwidth by 56% with identical soft-edge quality
@@ -421,6 +427,10 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     if (rafId) {
       window.cancelAnimationFrame(rafId);
       rafId = 0;
+    }
+    if (throttleId) {
+      window.clearTimeout(throttleId);
+      throttleId = 0;
     }
     for (const e of entries) clearEntry(e);
     armIdleShrink();
@@ -468,6 +478,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   return () => {
     destroyed = true;
     if (rafId) window.cancelAnimationFrame(rafId);
+    if (throttleId) window.clearTimeout(throttleId);
     attrObserver?.disconnect();
     doc.removeEventListener('pointermove', onMove);
     doc.removeEventListener('pointerleave', onReset);

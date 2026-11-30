@@ -339,6 +339,19 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     return `<div class="fp-ac"><div class="fp-ah"><span class="fp-an" title="${x(`${m.model} (${m.provider})`)}">${renderBrandIconHtml(m.model, { provider: m.provider, size: 18 })}<span class="fp-om">${x(pretty.display)}</span></span>${B(`data-fp-m="${x(m.model)}" data-fp-p="${x(m.provider)}" data-fp-c="${x(m.client_id)}"${probing ? ' disabled' : ''}`, btn)}</div><div class="fp-ar${ep && !dead && !offline ? ' is-live' : ''}">${attr}</div><div class="fp-am">${x(vlabel(m.client_id))} · ${x(formatCompactTokens(m.total_tokens))} · ${x(formatReadableMoneyFromUsd(m.cost_usd, snap!.currency, snap!.usd_to_cny))}${tag}</div><div class="fp-as"><span>速度 ${m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)}ms/1k` : '—'}</span><span>缓存 ${hit}%</span>${T(rc, r ? `${rl} ${r.confidence_score}分` : rl)}</div></div>`;
   };
 
+  const paintArchiveSection = () => {
+    paintFilter();
+    const ag = $('fpArchiveGrid');
+    if (ag && snap) {
+      const all = snap.periods.all?.models ?? [];
+      const filtered = archiveFilter === 'all' ? all : all.filter((m) => m.client_id === archiveFilter);
+      const list = [...filtered].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 12);
+      ag.innerHTML = list.length
+        ? list.map(archiveCard).join('')
+        : `<div class="fp-em">${archiveFilter === 'all' ? '暂无本机模型记录，点「手动测中转站」验货。' : '该软件下暂无模型记录。'}</div>`;
+    }
+  };
+
   const paintAll = () => {
     const live = liveApiEps(), folded = foldedEps(), sum = $('fpAutoSummary'), ab = $<HTMLButtonElement>('fpAutoAllBtn'), rb = $<HTMLButtonElement>('fpRediscoverBtn'), bar = $('fpChannelsBar');
     const oauthCount = eps.filter((e) => !hiddenIds.has(e.id) && isOauthManaged(e)).length;
@@ -356,16 +369,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         ? bases.map((b) => `<div class="fp-bi${b.id === baseId ? ' is-selected' : ''}"><div class="fp-bt"><span class="fp-bn">${renderBrandIconHtml(b.claimed_model, { size: 16 })}<strong>${x(b.name)}</strong></span><span class="fp-bm">${new Date(b.created_at_ms || Date.now()).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })}</span></div><div class="fp-ba">${B(`data-fp-u="${x(b.id)}"`, '设为基准')}${B(`data-fp-d="${x(b.id)}"`, '删除', ' fp-db')}</div></div>`).join('')
         : `<div class="fp-em">首次体检通过自动留档，下次再测自动对比防降智。</div>`;
     }
-    paintFilter();
-    const ag = $('fpArchiveGrid');
-    if (ag && snap) {
-      const all = snap.periods.all?.models ?? [];
-      const filtered = archiveFilter === 'all' ? all : all.filter((m) => m.client_id === archiveFilter);
-      const list = [...filtered].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 12);
-      ag.innerHTML = list.length
-        ? list.map(archiveCard).join('')
-        : `<div class="fp-em">${archiveFilter === 'all' ? '暂无本机模型记录，点「手动测中转站」验货。' : '该软件下暂无模型记录。'}</div>`;
-    }
+    paintArchiveSection();
     paintReport();
   };
 
@@ -668,7 +672,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     });
     $('fpArchiveFilter')?.addEventListener('click', (e) => {
       const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-fp-af]') : null; if (!b) return;
-      archiveFilter = b.dataset.fpAf ?? 'all'; paintAll();
+      archiveFilter = b.dataset.fpAf ?? 'all'; paintArchiveSection();
     });
     $('fpArchiveGrid')?.addEventListener('click', (e) => {
       const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-fp-m]') : null;
@@ -676,7 +680,14 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     });
     $('fpBaselinesList')?.addEventListener('click', (e) => {
       const el = e.target instanceof Element ? e.target : null, u = el?.closest<HTMLElement>('[data-fp-u]'), d = el?.closest<HTMLElement>('[data-fp-d]');
-      if (u) { baseId = u.dataset.fpU ?? ''; paintAll(); showToast('已设为基准'); }
+      if (u) {
+        baseId = u.dataset.fpU ?? '';
+        $('fpBaselinesList')?.querySelectorAll<HTMLElement>('.fp-bi').forEach((node) => {
+          const idBtn = node.querySelector<HTMLElement>('[data-fp-u]');
+          node.classList.toggle('is-selected', idBtn?.dataset.fpU === baseId);
+        });
+        showToast('已设为基准');
+      }
       else if (d && isTauriRuntime()) {
         const id = d.dataset.fpD ?? '';
         void ipc.deleteFingerprintBaseline(id).then((n) => { bases = n; if (baseId === id) baseId = ''; paintAll(); showToast('已删除'); }).catch((err) => showToast(`删除失败：${formatIpcError(err)}`));

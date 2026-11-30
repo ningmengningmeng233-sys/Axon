@@ -2570,7 +2570,8 @@ mod commands {
             cfg.appearance.apply_patch(appearance);
             (cfg.normalized_theme(), cfg.appearance.clone())
         };
-        state.persist_config();
+        let st = Arc::clone(state.inner());
+        let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
 
         for label in ["main", "dashboard", "approve"] {
             if let Some(win) = app.get_webview_window(label) {
@@ -2598,13 +2599,18 @@ mod commands {
             cfg.monitor.apply_patch(patch);
             cfg.clone()
         };
-        state.persist_config();
+        let app_snap = state.snapshot();
+        let st = Arc::clone(state.inner());
         let lb_stats = state.token_stats.snapshot();
-        let snap = state
-            .monitor
-            .rebuild_from_cached_sources(&cfg_snapshot, &lb_stats);
-        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
-        Ok(state.snapshot())
+        let app_bg = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            st.persist_config();
+            let snap = st
+                .monitor
+                .rebuild_from_cached_sources(&cfg_snapshot, &lb_stats);
+            let _ = app_bg.emit(EVENT_MONITOR_UPDATED, &snap);
+        });
+        Ok(app_snap)
     }
 
     #[tauri::command]
@@ -2754,8 +2760,11 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn discover_fingerprint_endpoints() -> Vec<crate::fingerprint::DiscoveredEndpoint> {
-        crate::fingerprint::discover_local_endpoints()
+    pub async fn discover_fingerprint_endpoints(
+    ) -> Result<Vec<crate::fingerprint::DiscoveredEndpoint>, String> {
+        tokio::task::spawn_blocking(crate::fingerprint::discover_local_endpoints)
+            .await
+            .map_err(|e| format!("端点扫描任务异常: {}", e))
     }
 
     #[tauri::command]
@@ -2836,13 +2845,18 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn get_activity_sessions(
+    pub async fn get_activity_sessions(
         state: State<'_, Arc<AppRuntimeState>>,
         limit: Option<usize>,
-    ) -> Vec<ActivitySessionGroup> {
-        let ws_id = state.active_workspace_id();
+    ) -> Result<Vec<ActivitySessionGroup>, String> {
+        let st = Arc::clone(state.inner());
         let cap = limit.unwrap_or(50).clamp(1, 200);
-        state.log_vault.list_activity_sessions(&ws_id, cap)
+        tokio::task::spawn_blocking(move || {
+            let ws_id = st.active_workspace_id();
+            st.log_vault.list_activity_sessions(&ws_id, cap)
+        })
+        .await
+        .map_err(|e| format!("读取会话记录异常: {}", e))
     }
 
     #[tauri::command]

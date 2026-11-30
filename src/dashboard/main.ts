@@ -277,6 +277,12 @@ function isExportFormat(value: string | undefined): value is ExportFormat {
 }
 
 let toastTimer = 0;
+let sessionStepLimit = 60;
+let sessionReloadTimer = 0;
+let cachedDailySnap: MonitorSnapshot | null = null;
+let cachedDailyEntries: DailyChartEntry[] = [];
+let lastMonitorSig = '';
+
 function showToast(message: string): void {
   const el = byId('dashToast');
   if (!el) return;
@@ -308,6 +314,7 @@ function longDate(key: string): string {
 }
 
 function buildDailyEntries(): DailyChartEntry[] {
+  if (cachedDailySnap === state.snapshot) return cachedDailyEntries;
   const allClients = state.snapshot.periods.all.clients;
   const clientModelShares = new Map<string, Array<{ model: string; share: number }>>();
   for (const client of allClients) {
@@ -319,7 +326,7 @@ function buildDailyEntries(): DailyChartEntry[] {
     );
   }
 
-  return state.snapshot.daily_history.map((bucket) => {
+  const entries = state.snapshot.daily_history.map((bucket) => {
     const perClient: Record<string, UsageMetricValue> = {};
     const perModel: Record<string, UsageMetricValue> = {};
 
@@ -349,6 +356,9 @@ function buildDailyEntries(): DailyChartEntry[] {
       perModel,
     };
   });
+  cachedDailySnap = state.snapshot;
+  cachedDailyEntries = entries;
+  return entries;
 }
 
 function hasAnyUsageData(): boolean {
@@ -1337,6 +1347,7 @@ function renderSessions(): void {
 
   if (!state.selectedSessionId || !state.sessions.some((s) => s.session_id === state.selectedSessionId)) {
     state.selectedSessionId = state.sessions[0].session_id;
+    sessionStepLimit = 60;
   }
 
   listEl.innerHTML = state.sessions
@@ -1361,7 +1372,9 @@ function renderSessions(): void {
         .join('')
     : '<span class="dash-sub-meta">无文件写入变更</span>';
 
-  const stepsHtml = selected.events
+  const totalEvents = selected.events.length;
+  const visibleEvents = selected.events.slice(0, sessionStepLimit);
+  const stepsHtml = visibleEvents
     .map((ev) => {
       const diffHtml = ev.diff_preview
         ? `<div class="diff-box">${parseUnifiedDiffLines(ev.diff_preview)
@@ -1388,14 +1401,24 @@ function renderSessions(): void {
     ? `<button id="rollbackSessionBtn" class="dash-btn-danger" type="button">整段撤回 (${selected.checkpoint_ids.length} 个检查点)</button>`
     : '<span class="dash-sub-meta">无可撤回检查点</span>';
 
+  const loadMoreBtn =
+    totalEvents > sessionStepLimit
+      ? `<button id="loadMoreStepsBtn" class="dash-mini-btn" type="button" style="align-self:center;margin:6px 0">加载更多步骤（已显示 ${visibleEvents.length} / ${totalEvents} 步）</button>`
+      : '';
+
   detailEl.innerHTML =
     `<div class="dash-section-head">`
     + `<div><div class="dash-section-title" title="${escapeXml(selected.session_id)}">会话 ${escapeXml(selected.session_id)}</div><div class="dash-sub-meta" title="${escapeXml(selectedWs.fullPath)}">${escapeXml(selectedWs.name)} · ${selected.total_steps} 步 (${selected.failed_steps} 失败)</div></div>`
     + rollbackAllBtn
     + `</div>`
     + `<div class="dash-runtimes-bar">${filesChips}</div>`
-    + stepsHtml;
+    + stepsHtml
+    + loadMoreBtn;
 
+  byId('loadMoreStepsBtn')?.addEventListener('click', () => {
+    sessionStepLimit += 80;
+    renderSessions();
+  });
   byId('rollbackSessionBtn')?.addEventListener('click', () => {
     void handleRollbackSession(selected.checkpoint_ids);
   });
@@ -1574,6 +1597,7 @@ async function loadSessions(): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
     state.sessions = await ipc.getActivitySessions(50);
+    sessionStepLimit = 60;
     if (state.tab === 'sessions') renderSessions();
   } catch (err) {
     showToast(`读取桥接会话失败：${formatIpcError(err)}`);
@@ -1841,10 +1865,15 @@ function bindEvents(): void {
   });
 
   // Clients & Models controls
+  let clientsSearchTimer = 0;
   byId('clientsSearchInput')?.addEventListener('input', (ev) => {
     if (ev.target instanceof HTMLInputElement) {
-      state.clientsQuery = ev.target.value;
-      renderClients();
+      const value = ev.target.value;
+      window.clearTimeout(clientsSearchTimer);
+      clientsSearchTimer = window.setTimeout(() => {
+        state.clientsQuery = value;
+        renderClients();
+      }, 120);
     }
   });
 
@@ -1873,10 +1902,15 @@ function bindEvents(): void {
   });
 
   // Projects controls
+  let projectsSearchTimer = 0;
   byId('projectsSearchInput')?.addEventListener('input', (ev) => {
     if (ev.target instanceof HTMLInputElement) {
-      state.projectsQuery = ev.target.value;
-      renderProjects();
+      const value = ev.target.value;
+      window.clearTimeout(projectsSearchTimer);
+      projectsSearchTimer = window.setTimeout(() => {
+        state.projectsQuery = value;
+        renderProjects();
+      }, 120);
     }
   });
 
@@ -1916,9 +1950,32 @@ function bindEvents(): void {
     if (!toggle || !card) return;
     const key = card.getAttribute('data-project-key');
     if (!key) return;
-    if (state.expandedProjects.has(key)) state.expandedProjects.delete(key);
-    else state.expandedProjects.add(key);
-    renderProjects();
+    const nowOpen = !state.expandedProjects.has(key);
+    if (nowOpen) state.expandedProjects.add(key);
+    else state.expandedProjects.delete(key);
+    if (card instanceof HTMLElement) {
+      card.classList.toggle('is-open', nowOpen);
+      toggle.setAttribute('aria-expanded', String(nowOpen));
+      const caret = card.querySelector('.dash-proj-caret');
+      if (caret) caret.textContent = nowOpen ? '▴' : '▾';
+      const existing = card.querySelector('.dash-proj-detail');
+      if (nowOpen) {
+        if (!existing) {
+          const project = (state.snapshot.periods[state.projectsPeriod].projects ?? []).find((p) => p.key === key);
+          if (project) {
+            const wrapper = document.createElement('div');
+            wrapper.innerHTML = renderProjectDetail(project);
+            const detail = wrapper.firstElementChild;
+            if (detail instanceof HTMLElement) {
+              card.appendChild(detail);
+              applyBarScales(detail);
+            }
+          }
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    }
   });
 
   // Sessions controls
@@ -1928,7 +1985,9 @@ function bindEvents(): void {
   byId('sessionsList')?.addEventListener('click', (ev) => {
     const item = ev.target instanceof Element ? ev.target.closest('[data-session-id]') : null;
     if (!(item instanceof HTMLElement)) return;
-    state.selectedSessionId = item.dataset.sessionId ?? null;
+    const nextId = item.dataset.sessionId ?? null;
+    if (nextId !== state.selectedSessionId) sessionStepLimit = 60;
+    state.selectedSessionId = nextId;
     renderSessions();
   });
 
@@ -1978,11 +2037,22 @@ async function boot(): Promise<void> {
 
   await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
+      const redundant =
+        snapshot.last_scan_ms === state.snapshot.last_scan_ms
+        && snapshot.currency === state.snapshot.currency
+        && snapshot.periods.all.total_tokens === state.snapshot.periods.all.total_tokens
+        && !snapshot.loading;
+      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.periods.all.total_tokens}|${snapshot.loading}`;
       state.snapshot = snapshot;
       if (document.hidden) {
         dirtyDash = true;
         return;
       }
+      if (redundant || sig === lastMonitorSig) {
+        lastMonitorSig = sig;
+        return;
+      }
+      lastMonitorSig = sig;
       renderAll();
     }),
     listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
@@ -2016,7 +2086,12 @@ async function boot(): Promise<void> {
     listenEvent(TAURI_EVENTS.ACTIVITY_EVENT, () => {
       if (state.tab === 'sessions') {
         if (document.hidden) dirtyDashSessions = true;
-        else void loadSessions();
+        else {
+          window.clearTimeout(sessionReloadTimer);
+          sessionReloadTimer = window.setTimeout(() => {
+            void loadSessions();
+          }, 800);
+        }
       }
     }),
     listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
@@ -2054,7 +2129,7 @@ async function boot(): Promise<void> {
       }
       const nowKey = localTodayKey();
       const nowMs = Date.now();
-      if (nowKey !== lastDashDay || nowMs - lastDashVisibleMs >= 45_000) {
+      if (nowKey !== lastDashDay || nowMs - lastDashVisibleMs >= 180_000) {
         lastDashDay = nowKey;
         lastDashVisibleMs = nowMs;
         void triggerRefresh(false);
