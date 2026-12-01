@@ -70,8 +70,6 @@ function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
       return wrap('<path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path>');
     case 'open_orb_skin':
       return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
-    case 'capture_screenshot':
-      return wrap('<path d="M2.5 5.2V3.8A1.3 1.3 0 0 1 3.8 2.5h1.4"></path><path d="M10.8 2.5h1.4a1.3 1.3 0 0 1 1.3 1.3v1.4"></path><path d="M13.5 10.8v1.4a1.3 1.3 0 0 1-1.3 1.3h-1.4"></path><path d="M5.2 13.5H3.8a1.3 1.3 0 0 1-1.3-1.3v-1.4"></path><circle cx="8" cy="8" r="1.9"></circle>');
     case 'toggle_watchdog':
       return watchdogOn
         ? wrap('<path d="M11.8 6.3a3.8 3.8 0 0 0-7.6 0c0 3.2-1.2 4.3-1.2 4.3h10s-1.2-1.1-1.2-4.3"></path><path d="M6.8 12.6a1.3 1.3 0 0 0 2.4 0"></path>')
@@ -151,7 +149,7 @@ function renderSkinGrid(): void {
   skinGrid.appendChild(imgBtn);
 }
 
-function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean): void {
+function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean, tunnelRunning: boolean): void {
   const grid = $('bmShortcutsGrid');
   if (!grid) return;
   grid.replaceChildren();
@@ -159,9 +157,14 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean): void {
   for (const item of list) {
     const btn = document.createElement('button');
     const isWatchdog = item.kind === 'builtin' && item.target === 'toggle_watchdog';
-    btn.className = `bm-tile${isWatchdog && !watchdogOn ? ' is-muted' : ''}`;
+    const isTunnel = item.kind === 'builtin' && item.target === 'toggle_tunnel';
+    btn.className = `bm-tile${isWatchdog && !watchdogOn ? ' is-muted' : ''}${isTunnel && tunnelRunning ? ' is-bridge-on' : ''}`;
     btn.type = 'button';
-    const labelText = isWatchdog ? (watchdogOn ? '完工提醒' : '提醒已静音') : item.label;
+    const labelText = isWatchdog
+      ? (watchdogOn ? '完工提醒' : '提醒已静音')
+      : isTunnel
+        ? (tunnelRunning ? '停止桥接' : '开启桥接')
+        : item.label;
     btn.title = item.kind === 'builtin' ? labelText : `${item.label}（${item.target}）`;
     btn.innerHTML = `${iconMarkupFor(item, watchdogOn)}<span class="bm-tile-lb"></span>`;
     const lb = btn.querySelector('.bm-tile-lb');
@@ -213,7 +216,7 @@ function renderState(st: BallMenuState): void {
   }
 
   setSkinPickerMode(false);
-  renderShortcuts(st.ball_menu_shortcuts ?? [], Boolean(st.task_watchdog_enabled));
+  renderShortcuts(st.ball_menu_shortcuts ?? [], Boolean(st.task_watchdog_enabled), Boolean(st.tunnel_running));
 }
 
 function init(): void {
@@ -236,7 +239,7 @@ function init(): void {
   $('bmSectionAction')?.addEventListener('click', () => {
     if (skinPickerOpen) {
       setSkinPickerMode(false);
-      if (currentState) renderShortcuts(currentState.ball_menu_shortcuts ?? [], Boolean(currentState.task_watchdog_enabled));
+      if (currentState) renderShortcuts(currentState.ball_menu_shortcuts ?? [], Boolean(currentState.task_watchdog_enabled), Boolean(currentState.tunnel_running));
     } else {
       void ipc.runBallMenuAction('open_menu_editor');
     }

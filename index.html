@@ -27,7 +27,7 @@
         <span id="title-rate" class="title-rate" hidden></span>
         <span id="mini-status-chip" class="mini-status-chip" hidden>未启动</span>
       </div>
-      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="false" title="点击展开或收起远程桥接与工作区控制栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">未启动</span><span class="bridge-chip-caret">▾</span></button>
+      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="false" title="点击展开或收起远程桥接与工作区控制栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">桥接 · 未开启</span><span class="bridge-chip-caret">▾</span></button>
       <div class="title-controls">
         <button id="btn-window-behavior" class="icon-btn" type="button" title="切换窗口形态（悬浮置顶 / 普通 / 贴桌面）" aria-label="切换窗口形态">▫</button>
         <div class="skin-picker-wrap">
@@ -141,7 +141,7 @@
       </section>
 
       <!-- 卡 2: 套餐剩余额度进度条与倒计时 -->
-      <section class="home-card" data-module-id="limits">
+      <section id="card-limits" class="home-card" data-module-id="limits">
         <div class="module-head">
           <div class="module-title-left">
             <span class="micro-label">套餐额度与余量</span>
@@ -203,7 +203,7 @@
           <div class="module-head-actions">
             <button id="btn-undo-5m" class="micro-btn" type="button">撤回 5m</button>
             <button id="btn-undo-15m" class="micro-btn" type="button">15m</button>
-            <button id="btn-sessions-dashboard" class="mini-link" type="button">仪表板 ›</button>
+            <button id="btn-sessions-dashboard" class="mini-link" type="button">展开桥接 ›</button>
           </div>
         </div>
         <div id="sessions-list" class="sessions-list"></div>
@@ -379,7 +379,7 @@
                   </div>
                 </div>
               </div>
-              <div class="settings-item" id="ball-menu-shortcuts-entry" data-search-item="window" data-search-keywords="右键 菜单 快捷 自定义 控制中心 截屏 软件 文件夹 网址">
+              <div class="settings-item" id="ball-menu-shortcuts-entry" data-search-item="window" data-search-keywords="右键 菜单 快捷 自定义 控制中心 桥接 软件 文件夹 网址">
                 <div class="settings-item-row">
                   <div class="cc-entry-meta">
                     <span class="settings-item-label">右键快捷菜单</span>
@@ -551,12 +551,12 @@
         <!-- 分组 6: 通道工作区与安全规则 + 账单导出 -->
         <section class="settings-collapsible-group" data-settings-group="bridge">
           <button class="settings-section-toggle" type="button" aria-expanded="false">
-            <span class="settings-section-title">通道安全规则与导出</span>
-            <span class="settings-section-meta"><span id="summary-bridge" class="settings-section-summary">通道 · 导出</span><span class="settings-section-chevron">▾</span></span>
+            <span class="settings-section-title">远程桥接、安全规则与导出</span>
+            <span class="settings-section-meta"><span id="summary-bridge" class="settings-section-summary">桥接 · 通道 · 导出</span><span class="settings-section-chevron">▾</span></span>
           </button>
           <div class="accordion-animated-container hidden">
             <div class="accordion-animation-inner settings-group-body">
-              <div id="tunnel-config-sec" class="settings-item" data-search-item="bridge" data-search-keywords="隧道 通道 ngrok cloudflare tailscale frpc bore 代理">
+              <div id="tunnel-config-sec" class="settings-item" data-search-item="bridge" data-search-keywords="桥接 远程 隧道 通道 ngrok cloudflare tailscale frpc bore 代理">
                 <span class="settings-item-label">远程通道设置</span>
                 <label class="opt"><input type="radio" name="tunnel" value="ngrok" /><span><strong>ngrok 固定链接</strong><small>内置 Rust 直连</small></span></label>
                 <div id="box-ngrok" class="sub-box">
@@ -589,7 +589,7 @@
                 <label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机 (127.0.0.1)</strong></span></label>
               </div>
 
-              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="启动 自动 连接 通道">
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="桥接 启动 自动 连接 通道">
                 <span>启动时自动开启上次通道</span>
                 <input id="opt-auto-connect" class="ios-switch" type="checkbox" />
               </label>

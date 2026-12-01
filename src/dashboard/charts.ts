@@ -157,43 +157,11 @@ export interface RollingYearHeatmapOptions {
   intensityKey?: 'intensity' | 'costIntensity' | 'tokenIntensity';
 }
 
-export interface StatCardItem {
-  key: string;
-  kind: 'tokens' | 'cost' | 'days' | 'duration' | 'model' | 'count';
-  value: number | string;
-}
-
-export interface SparklineBar {
-  value: number;
-  x: number;
-  width: number;
-  y: number;
-  height: number;
-  last: boolean;
-}
-
-export interface SparklineModel {
-  width: number;
-  height: number;
-  maxVal: number;
-  bars: SparklineBar[];
-}
-
 export interface AreaPoint {
   label: string;
   value: number;
   x: number;
   y: number;
-}
-
-export interface AreaLineModel {
-  width: number;
-  height: number;
-  plot: ChartPlotRect;
-  maxVal: number;
-  points: AreaPoint[];
-  linePath: string;
-  areaPath: string;
 }
 
 export interface AreaTrendChartOptions {
@@ -586,87 +554,6 @@ export function rollingYearHeatmap(
     endDate,
     intensityKey: options.intensityKey ?? 'costIntensity',
   });
-}
-
-export function sparklinePreview(
-  points: readonly DailyChartEntry[],
-  options: { width?: number; height?: number; gap?: number; metric?: ChartMetric } = {},
-): SparklineModel {
-  const width = options.width ?? 120;
-  const height = options.height ?? 28;
-  const gap = options.gap ?? 0.25;
-  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
-  const arr = Array.isArray(points) ? points : [];
-  const values = arr.map((p) => n(p?.[metric]));
-  const maxVal = Math.max(1, ...values);
-  const slot = arr.length ? width / arr.length : width;
-  const barWidth = slot * (1 - gap);
-  const bars: SparklineBar[] = values.map((value, i) => {
-    const barH = (height * value) / maxVal;
-    return {
-      value,
-      x: i * slot + (slot - barWidth) / 2,
-      width: barWidth,
-      y: height - barH,
-      height: barH,
-      last: i === values.length - 1,
-    };
-  });
-  return { width, height, maxVal, bars };
-}
-
-export function areaLineChart(
-  daily: readonly DailyChartEntry[],
-  options: {
-    width?: number;
-    height?: number;
-    padTop?: number;
-    padRight?: number;
-    padBottom?: number;
-    padLeft?: number;
-    metric?: ChartMetric;
-    curve?: boolean;
-  } = {},
-): AreaLineModel {
-  const width = options.width ?? 300;
-  const height = options.height ?? 120;
-  const padTop = options.padTop ?? 6;
-  const padRight = options.padRight ?? 6;
-  const padBottom = options.padBottom ?? 8;
-  const padLeft = options.padLeft ?? 6;
-  const metric: ChartMetric = options.metric === 'cost' ? 'cost' : 'tokens';
-  const curve = options.curve ?? false;
-
-  const arr = (Array.isArray(daily) ? daily : []).map((d) => ({
-    label: d.date,
-    value: n(d[metric]),
-  }));
-  const maxVal = Math.max(1, ...arr.map((p) => p.value));
-  const innerW = Math.max(0, width - padLeft - padRight);
-  const innerH = Math.max(0, height - padTop - padBottom);
-  const xOf = (i: number): number => padLeft + (arr.length <= 1 ? innerW / 2 : (innerW * i) / (arr.length - 1));
-  const yOf = (value: number): number => padTop + innerH - (innerH * value) / maxVal;
-  const points: AreaPoint[] = arr.map((p, i) => ({
-    label: p.label,
-    value: p.value,
-    x: xOf(i),
-    y: yOf(p.value),
-  }));
-  const baseline = padTop + innerH;
-  const linePath = curve ? smoothLinePath(points, { minY: padTop, maxY: baseline }) : straightLinePath(points);
-  const areaPath = points.length
-    ? `${linePath} L${svgRound(points[points.length - 1].x)},${svgRound(baseline)} L${svgRound(points[0].x)},${svgRound(baseline)} Z`
-    : '';
-
-  return {
-    width,
-    height,
-    plot: { x: padLeft, y: padTop, w: innerW, h: innerH },
-    maxVal,
-    points,
-    linePath,
-    areaPath,
-  };
 }
 
 export function straightLinePath(points: readonly AreaPoint[]): string {

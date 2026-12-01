@@ -112,24 +112,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "resources": [
-      "assets/*"
     ]
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "RWT7XiCpo7r53UoHA+r3BEbtDZvZQQta3Suo2Ke8DrWXg1maffKUko6K",
-      "endpoints": [
-        "https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases/latest/download/latest.json"
-      ]
-    }
   }
 }

@@ -26,10 +26,8 @@ tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-ap
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
-tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy", "zip"] }
 
 rmcp = { version = "3.11", features = ["server", "macros", "transport-streamable-http-server"] }
 axum = "0.8"
@@ -64,10 +62,7 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 dirs = "6"
 futures-util = "0.3"
-tokio-stream = "0.1"
 bytes = "1"
-http = "1"
-tower = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2.1"
@@ -81,11 +76,9 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_Security_Cryptography",
-    "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
-    "Win32_System_Power",
     "Win32_System_LibraryLoader",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

@@ -186,12 +186,8 @@ pub struct MonitorSummaryKpis {
 pub struct LocalRuntimeInfo {
     pub id: String,
     pub label: String,
-    pub running: boolean_alias::Bool,
+    pub running: bool,
     pub loaded_models: Vec<String>,
-}
-
-mod boolean_alias {
-    pub type Bool = bool;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1902,7 +1898,7 @@ pub(crate) fn should_preserve_cached_snapshot(
         .map(|p| {
             p.models
                 .iter()
-                .any(|m| m.client_id != "lingohub" && m.total_tokens > 0)
+                .any(|m| m.client_id != "lingoball" && m.total_tokens > 0)
         })
         .unwrap_or(false);
     has_daily || has_external_models

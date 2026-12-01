@@ -12,7 +12,7 @@ export default defineConfig({
           .replace(/<!--[\s\S]*?-->/g, '')
           .replace(/>\s+</g, '><')
           .replace(/\s{2,}/g, ' ')
-          .replace(/ (?:crossorigin|type="(?:text|button)"|title="")/g, '')
+          .replace(/ (?:crossorigin|type="button"|title="")/g, '')
           .trim(),
       generateBundle(_, bundle) {
         for (const item of Object.values(bundle)) {

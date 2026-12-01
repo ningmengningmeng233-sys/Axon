@@ -28,7 +28,6 @@ struct WorkspaceIndex {
 
 #[derive(Clone)]
 pub struct CheckpointStore {
-    root: PathBuf,
     blobs_dir: PathBuf,
     workspaces_dir: PathBuf,
     max_bytes: u64,
@@ -42,7 +41,6 @@ impl CheckpointStore {
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&workspaces_dir)?;
         Ok(Self {
-            root: checkpoints_root.to_path_buf(),
             blobs_dir,
             workspaces_dir,
             max_bytes: max_bytes.max(1),
@@ -202,10 +200,6 @@ impl CheckpointStore {
         Ok(cp_id)
     }
 
-    pub fn root_dir(&self) -> &Path {
-        &self.root
-    }
-
     fn restore_entry(&self, entry: &CheckpointEntry) -> Result<PathBuf, AppError> {
         if let Some(ref orig) = entry.moved_from {
             if entry.target_path.exists() {
@@ -213,6 +207,15 @@ impl CheckpointStore {
                     fs::create_dir_all(parent)?;
                 }
                 fs::rename(&entry.target_path, orig)?;
+                if entry.existed_before {
+                    if let Some(ref sha) = entry.blob_sha256 {
+                        let blob_path = self.blobs_dir.join(sha);
+                        if blob_path.exists() {
+                            let bytes = fs::read(&blob_path)?;
+                            crate::config::atomic_write_bytes(&entry.target_path, &bytes)?;
+                        }
+                    }
+                }
                 return Ok(orig.clone());
             }
         }
@@ -255,12 +258,8 @@ impl CheckpointStore {
 
     fn save_index(&self, workspace_id: &str, index: &WorkspaceIndex) -> Result<(), AppError> {
         let p = self.index_path(workspace_id);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let bytes = serde_json::to_vec_pretty(index)?;
-        fs::write(&p, bytes)?;
-        Ok(())
+        crate::config::atomic_write_bytes(&p, &bytes)
     }
 
     fn enforce_lru_cap(&self) -> Result<(), AppError> {

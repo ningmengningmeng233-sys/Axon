@@ -4,8 +4,6 @@ pub mod net_diag;
 pub mod ngrok_native;
 pub mod tailscale;
 
-pub use crate::SwitchWorkspaceOutcome;
-
 use crate::config::{ProxyMode, TunnelKind};
 use crate::AppError;
 use async_trait::async_trait;

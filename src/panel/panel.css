@@ -127,7 +127,6 @@ input, textarea, .code-box, .ws-path { user-select: text; }
   overflow: hidden;
 }
 
-.brand-glyph { font-size: 13px; font-weight: 700; color: var(--accent); flex-shrink: 0; }
 .brand-mark { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap; }
 .title-rate { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mini-status-chip {
@@ -514,7 +513,6 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 .bd-row:hover { border-color: var(--ln); background: var(--ch); }
 .bd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; min-height: 20px; }
 .bd-name { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; line-height: 20px; }
-.dot-mark { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .brand-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--text); }
 .brand-icon svg { width: 100%; height: 100%; display: block; shape-rendering: geometricPrecision; }
 .bd-title { font-size: 11px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -744,24 +742,6 @@ input, textarea, .code-box, .ws-path { user-select: text; }
 .seg-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px; border-radius: 7px; background: var(--sn); border: 1px solid var(--ln); }
 .seg-btn { border: 0; border-radius: 5px; padding: 4px 5px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; cursor: pointer; }
 .seg-btn.active { background: var(--as); color: var(--accent); }
-
-/* 主题预设 & 滑块（移植 Token-Monitor styles.css） */
-.theme-preset-chips { display: flex; flex-wrap: wrap; gap: 5px; }
-.theme-preset-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
-  border: 1px solid var(--ln);
-  border-radius: 999px;
-  background: var(--cb);
-  color: var(--muted);
-  font-size: 10px;
-  cursor: pointer;
-}
-.theme-preset-chip:hover { border-color: var(--ls); color: var(--text); }
-.theme-preset-chip.active { border-color: rgba(var(--accent-rgb), 0.58); color: var(--accent); background: var(--as); }
-.theme-preset-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 
 /* 4 套精品皮肤：2×2 双色大卡片 */
 .theme-preset-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
@@ -1418,7 +1398,7 @@ html[data-theme="light"] .orb-preview-studio {
 .ios-switch:checked { background: rgba(var(--accent-rgb), 0.5); border-color: rgba(var(--accent-rgb), 0.8); }
 .ios-switch:checked::after { transform: translateX(13px); }
 
-input[type="text"], input[type="password"], select, textarea {
+input[type="text"], input[type="password"], input[type="number"], select, textarea {
   width: 100%;
   min-width: 0;
   padding: 5px 7px;
@@ -1688,13 +1668,6 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   gap: 6px;
   flex-shrink: 0;
 }
-.tools-period-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-shrink: 0;
-}
 .subview-meta-strip {
   font-size: 10px;
   color: var(--muted);
@@ -1703,31 +1676,6 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.subview-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 9px;
-  border-radius: 9px;
-  background: rgba(var(--overlay-rgb), 0.032);
-  border: 1px solid var(--ln);
-  flex-shrink: 0;
-}
-.spark-readout {
-  font-size: 10px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.spark-readout.is-active { color: var(--text); font-weight: 600; }
-.panel-spark-svg { display: block; width: 100%; height: 108px; }
-.spark-bar { fill: rgba(var(--accent-rgb), 0.58); transition: fill 0.12s; }
-.spark-bar.is-last { fill: var(--accent); }
-.spark-zero { stroke: rgba(var(--overlay-rgb), 0.16); stroke-width: 1.5; stroke-linecap: round; }
-.spark-zero.is-last { stroke: rgba(var(--accent-rgb), 0.5); }
-.spark-hit { fill: transparent; cursor: pointer; }
 .spark-hit:hover { fill: rgba(var(--overlay-rgb), 0.06); }
 
 .cmp-stack { display: flex; flex-direction: column; gap: 9px; flex-shrink: 0; }
@@ -1978,8 +1926,6 @@ label.opt small { display: block; font-size: 9.5px; color: var(--muted); }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.project-client-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
-.model-rank-sub { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .model-fp-btn { border: 1px solid var(--ln); background: transparent; color: var(--accent); border-radius: 5px; padding: 1px 6px; font-size: 9px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
 .model-fp-btn:hover { background: var(--as); }
 .project-path-sub {
@@ -2143,6 +2089,7 @@ html[data-surface-style="optical"] .skin-card {
 
 html[data-surface-style="optical"] input[type="text"],
 html[data-surface-style="optical"] input[type="password"],
+html[data-surface-style="optical"] input[type="number"],
 html[data-surface-style="optical"] select,
 html[data-surface-style="optical"] textarea,
 html[data-surface-style="optical"] .code-box {

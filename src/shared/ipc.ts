@@ -32,6 +32,7 @@ export interface WorkspaceSafetyPolicy {
   read_only: boolean;
   auto_approve_readonly_cmds: boolean;
   auto_approve_normal_writes: boolean;
+  trusted_auto_approve?: boolean;
 }
 
 export interface AppearanceConfig {
@@ -516,17 +517,11 @@ export interface PickedShortcutTarget {
 
 export interface BallMenuState {
   tunnel_running: boolean;
-  tunnel_endpoint: string | null;
-  kill_switched: boolean;
   skin: string;
-  show_ball: boolean;
   task_watchdog_enabled: boolean;
-  task_watchdog_sound: boolean;
   daily_budget_amount: number;
   daily_budget_currency: string;
-  ball_opacity: number;
   ball_size?: 'sm' | 'md' | 'lg';
-  smart_avoid: boolean;
   today_tokens: number;
   today_cost_usd: number;
   avg_7d_tokens: number;
@@ -795,8 +790,6 @@ async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promis
   return invoke<T>(cmd, args);
 }
 
-export function warmIpc(): void {}
-
 export async function listenEvent<T>(eventName: string, handler: (payload: T) => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   return listen<T>(eventName, (ev) => handler(ev.payload));
@@ -893,7 +886,6 @@ export const ipc = {
   showBallContextMenu: z<void>('show_ball_context_menu'),
   getBallMenuState: z<BallMenuState>('get_ball_menu_state'),
   runBallMenuAction: (action: string) => c<void>('run_ball_menu_action', { action }),
-  triggerBallPassthrough: (seconds?: number) => c<void>('trigger_ball_passthrough', { seconds: seconds ?? 5 }),
   pickWorkspaceFolder: z<SwitchWorkspaceOutcome | null>('pick_workspace_folder'),
   openPathInExplorer: (target: 'workspace' | 'logs') => c<void>('open_path_in_explorer', { target }),
   applyLegacyImport: (legacyPath?: string) => c<LegacyImportApplyOutcome>('apply_legacy_import', { legacyPath: legacyPath ?? null }),

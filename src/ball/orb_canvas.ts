@@ -14,8 +14,6 @@ export const ORB_SKINS: ReadonlyArray<readonly [OrbSkinId, string, string]> = [
   ['light', '量子钛金虹彩', 'SHDR-11'],
 ];
 const SKIN_INDEX: Record<OrbSkinId, number> = { bridge: 0, plasma: 1, galaxy: 2, glass: 3, caustic: 4, light: 5, prism: 6 };
-export type OrbMotionMode = 'breathing' | 'connecting' | 'listening' | 'weaving' | 'searching' | 'alert';
-export type OrbNetTier = 'fast' | 'moderate' | 'slow';
 export type Rgb = readonly [number, number, number];
 
 export interface OrbTelemetry {
@@ -24,10 +22,6 @@ export interface OrbTelemetry {
   c3: Rgb;
   speed: number;
   amp: number;
-  fps: number;
-  spinSec: number;
-  auraAlpha: number;
-  netTier: OrbNetTier;
   traffic: number;
 }
 
@@ -66,11 +60,9 @@ export interface OrbMeterState {
   mode: OrbMeterMode;
   scaleLabel: string;
   ratio: number;
-  arcFill: number;
   percent: number;
   tier: OrbMeterTier;
   mainText: string;
-  subText: string;
 }
 
 export function formatOrbCompactTokens(n: number): string {
@@ -112,11 +104,9 @@ export function computeOrbMeter(input: OrbMeterInput): OrbMeterState {
   const tier: OrbMeterTier = mode === 'budget'
     ? (safeRatio >= 1.0 ? 'hot' : safeRatio >= 0.85 ? 'warm' : safeRatio >= 0.6 ? 'active' : 'calm')
     : (safeRatio >= 1.3 ? 'hot' : safeRatio >= 0.9 ? 'warm' : safeRatio >= 0.6 ? 'active' : 'calm');
-  const arcFill = tok <= 0 && costUsd <= 0 ? 0 : Math.max(0.05, Math.min(1, safeRatio));
   const mainText = formatOrbCompactTokens(tok);
-  const subText = mode === 'baseline' && tok <= 0 ? '待机' : `${percent}%`;
 
-  return { mode, scaleLabel, ratio: safeRatio, arcFill, percent, tier, mainText, subText };
+  return { mode, scaleLabel, ratio: safeRatio, percent, tier, mainText };
 }
 
 export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
@@ -124,29 +114,6 @@ export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
   if (raw === 'bridge' || raw === 'particles') return 'bridge';
   if (raw === 'plasma' || raw === 'galaxy' || raw === 'glass' || raw === 'caustic' || raw === 'light') return raw;
   return 'prism';
-}
-
-export function recommendedOrbSkinForTheme(presetId?: string | null): OrbSkinId {
-  switch ((presetId ?? '').trim()) {
-    case 'warm-carbon':
-      return 'galaxy';
-    case 'obsidian-prism':
-      return 'prism';
-    case 'daylight-crystal':
-      return 'light';
-    case 'smoked-glass':
-      return 'glass';
-    default:
-      return 'prism';
-  }
-}
-
-const MODES: Record<BallVisualState, OrbMotionMode> = {
-  off: 'breathing', starting: 'connecting', ready: 'listening', working: 'weaving', reconnecting: 'searching', approval: 'alert',
-};
-export function mapStateToMotionMode(state: BallVisualState): OrbMotionMode { return MODES[state]; }
-export function classifyLatencyTier(latencyMs: number | null | undefined): OrbNetTier {
-  return latencyMs == null || !Number.isFinite(latencyMs) || latencyMs < 350 ? 'fast' : latencyMs < 1200 ? 'moderate' : 'slow';
 }
 
 const { max, min, round, log10, abs } = Math;
@@ -239,18 +206,17 @@ const THEME_ORB_SPECS: Readonly<Record<string, ThemeOrbSpec>> = {
   },
 };
 
-export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0, themePreset?: string | null): OrbTelemetry {
-  const netTier = classifyLatencyTier(latencyMs);
+export function computeOrbTelemetry(state: BallVisualState, _latencyMs: number | null | undefined, rateTokPerMin = 0, burst = 0, themePreset?: string | null): OrbTelemetry {
   const spec = (themePreset && THEME_ORB_SPECS[themePreset.trim()]) || DEFAULT_SPEC;
-  const fix = (p: Pal3, speed: number, amp: number, fps: number, spinSec: number, auraAlpha: number, traffic: number): OrbTelemetry =>
-    ({ c1: p[0], c2: p[1], c3: p[2], speed, amp, fps, spinSec, auraAlpha, netTier, traffic });
+  const fix = (p: Pal3, speed: number, amp: number, traffic: number): OrbTelemetry =>
+    ({ c1: p[0], c2: p[1], c3: p[2], speed, amp, traffic });
   const safeRate = Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0;
   if (state === 'off' && safeRate <= 0 && burst <= 0.005) {
-    return fix(spec.off, 0.55, 0.85, 30, 10, 0.28, 0);
+    return fix(spec.off, 0.55, 0.85, 0);
   }
-  if (state === 'starting') return fix(P_START, 1.9, 1.15, 50, 2.2, 0.42, 0.3);
-  if (state === 'reconnecting') return fix(P_RECON, 1.6, 1.1, 45, 3, 0.42, 0.2);
-  if (state === 'approval') return fix(P_ALERT, 2.2, 1.25, 50, 1.8, 0.5, 0.8);
+  if (state === 'starting') return fix(P_START, 1.9, 1.15, 0.3);
+  if (state === 'reconnecting') return fix(P_RECON, 1.6, 1.1, 0.2);
+  if (state === 'approval') return fix(P_ALERT, 2.2, 1.25, 0.8);
 
   const rateNorm = log10(1 + safeRate / 1200) / log10(2501);
   const traffic = clamp01(rateNorm * 0.96 + clamp01(burst) * 0.14 + (state === 'working' ? 0.04 : 0));
@@ -267,9 +233,6 @@ export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | 
     pal,
     0.92 + traffic * 1.75 + workBoost,
     0.94 + traffic * 0.78 + (state === 'working' ? 0.12 : 0),
-    traffic > 0.12 || state === 'working' ? 55 : 36,
-    +(6.8 - traffic * 5.0 - (state === 'working' ? 0.6 : 0)).toFixed(2),
-    0.32 + traffic * 0.28,
     traffic,
   );
 }
@@ -381,22 +344,21 @@ function initWebGl(canvas: HTMLCanvasElement): GlCtx | null {
 
 export function createOrbCanvasController(
   canvas: HTMLCanvasElement,
-  onPaletteCss?: (c1: string, c2: string, c3: string, spinSec: number, auraAlpha: number) => void,
 ): OrbCanvasController {
-  const g = initWebGl(canvas);
+  let g = initWebGl(canvas);
   const c2 = g ? null : canvas.getContext('2d');
   if (!g && !c2) return { update: () => {}, setThemePreset: () => {}, setUsageRatio: () => {}, setTelemetry: () => {}, setPointer: () => {}, setDragging: () => {}, dispose: () => {} };
 
   let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
   let themePreset: string | null = null, usageRatio: number | null = null;
   let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
-  let raf: number | null = null, last = 0, lastPulseAt = 0;
-  let lastCss = 0, lastCssSig = '', flow = 2.4, cOut = 0, cSpd = 0.72, cAura = 0.3, cCoast = 1, idleLeft = 3.2;
+  let raf: number | null = null, idleTimer: ReturnType<typeof setTimeout> | null = null, last = 0, lastPulseAt = 0;
+  let flow = 2.4, cOut = 0, cSpd = 0.72, cCoast = 1, idleLeft = 3.2;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_T0[0]], [...P_T0[1]], [...P_T0[2]]];
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
   const isActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval' || state === 'working';
 
-  const step = (dt: number, now: number, force = false): number => {
+  const step = (dt: number, force = false): number => {
     if (burst > 0) burst = max(0, burst - dt * 0.34);
     const effState: BallVisualState = state === 'off' ? 'ready' : state;
     const baseTgt = computeOrbTelemetry(effState, lat, rate, burst, usageRatio !== null ? null : themePreset);
@@ -416,15 +378,9 @@ export function createOrbCanvasController(
         diff = max(diff, abs(tc[j] - cur[i][j]));
       }
     });
-    cOut += (ot - cOut) * k; cSpd += (targetSpd - cSpd) * k; cAura += (baseTgt.auraAlpha - cAura) * k;
+    cOut += (ot - cOut) * k; cSpd += (targetSpd - cSpd) * k;
     ptr += (pt - ptr) * (force ? 1 : min(1, dt * 8));
     cpx += (px - cpx) * (force ? 1 : min(1, dt * 10)); cpy += (py - cpy) * (force ? 1 : min(1, dt * 10));
-    if (onPaletteCss && !dragging && (force || now - lastCss >= 420)) {
-      lastCss = now;
-      const c1 = rgbHex(cur[0]), c2h = rgbHex(cur[1]), c3 = rgbHex(cur[2]);
-      const sig = `${c1}|${c2h}|${c3}|${round(cAura * 32)}`;
-      if (sig !== lastCssSig) { lastCssSig = sig; onPaletteCss(c1, c2h, c3, baseTgt.spinSec, cAura); }
-    }
     return diff;
   };
 
@@ -442,36 +398,52 @@ export function createOrbCanvasController(
     } else if (c2) { c2.fillStyle = rgbHex(cur[0]); c2.fillRect(0, 0, sz, sz); }
   };
 
-  const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } };
-  let lastDraw = 0;
+  const stop = () => {
+    if (raf !== null) { cancelAnimationFrame(raf); raf = null; }
+    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+  };
+  const scheduleNext = (keepAlive: boolean) => {
+    if (reduced || custom || document.hidden || dragging) return;
+    if (keepAlive || idleLeft > 0) {
+      raf = requestAnimationFrame(tick);
+    } else {
+      // Idle sleep at ~8fps via timer instead of busy 60Hz rAF spinning
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (!custom && !document.hidden && !dragging) tick(performance.now());
+      }, 125);
+    }
+  };
   const tick = (now: number) => {
     raf = null;
     if (custom || document.hidden || dragging) return;
     const keepAlive = hover || rate > 0 || burst > 0.005 || isActiveState();
-    if (!keepAlive && idleLeft <= 0 && now - lastDraw < 48) {
-      raf = requestAnimationFrame(tick);
-      return;
-    }
-    const dt = last ? min(0.068, max(0.004, (now - last) / 1000)) : 0.016;
+    const dt = last ? min(0.14, max(0.004, (now - last) / 1000)) : 0.016;
     last = now;
-    lastDraw = now;
-    step(dt, now);
+    step(dt);
     if (keepAlive) idleLeft = max(idleLeft, 3.6);
     else if (idleLeft > 0) idleLeft = max(0, idleLeft - dt);
     const tgtCoast = keepAlive ? 1 : max(0.45, min(1, idleLeft / 2.8));
     cCoast += (tgtCoast * tgtCoast * (3 - 2 * tgtCoast) - cCoast) * min(1, dt * 6);
     flow += dt * cSpd * (hover ? 1.25 : 1) * cCoast;
     draw();
-    if (!reduced) {
-      raf = requestAnimationFrame(tick);
-    }
+    scheduleNext(keepAlive);
   };
-  const snap = () => { step(0.016, performance.now(), true); draw(); };
-  const start = () => { if (custom || document.hidden || dragging) return stop(); if (reduced) return snap(); if (raf === null) { last = 0; raf = requestAnimationFrame(tick); } };
+  const snap = () => { step(0.016, true); draw(); };
+  const start = () => {
+    if (custom || document.hidden || dragging) return stop();
+    if (reduced) return snap();
+    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
+    if (raf === null) { last = 0; raf = requestAnimationFrame(tick); }
+  };
   const wake = (sec = 3.2) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
   const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
-  const EV_V = 'visibilitychange', EV_R = 'webglcontextrestored';
-  document.addEventListener(EV_V, onVis); canvas.addEventListener(EV_R, draw);
+  const onLost = (e: Event) => { e.preventDefault(); stop(); g = null; };
+  const onRestored = () => { g = initWebGl(canvas); snap(); wake(1.6); };
+  const EV_V = 'visibilitychange', EV_L = 'webglcontextlost', EV_R = 'webglcontextrestored';
+  document.addEventListener(EV_V, onVis);
+  canvas.addEventListener(EV_L, onLost);
+  canvas.addEventListener(EV_R, onRestored);
   snap(); wake(2.8);
 
   return {
@@ -520,6 +492,17 @@ export function createOrbCanvasController(
       if (!custom && !reduced) wake(h ? 2.4 : 1.8);
     },
     setDragging: (d) => { dragging = d; d ? stop() : wake(1.4); },
-    dispose: () => { stop(); document.removeEventListener(EV_V, onVis); canvas.removeEventListener(EV_R, draw); if (g) { g.gl.deleteBuffer(g.buf); g.gl.deleteProgram(g.prog); } },
+    dispose: () => {
+      stop();
+      document.removeEventListener(EV_V, onVis);
+      canvas.removeEventListener(EV_L, onLost);
+      canvas.removeEventListener(EV_R, onRestored);
+      if (g) {
+        g.gl.deleteBuffer(g.buf);
+        g.gl.deleteProgram(g.prog);
+        g.gl.getExtension('WEBGL_lose_context')?.loseContext();
+        g = null;
+      }
+    },
   };
 }

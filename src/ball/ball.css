@@ -11,16 +11,12 @@
 }
 
 .preset-warm-carbon {
-  --dot-col: #e08256;
-  --wave-col: #f6bd60;
   --pill-bg: rgba(19, 15, 13, 0.95);
   --pill-bd: rgba(255, 224, 194, 0.16);
   --pill-muted: rgba(235, 213, 196, 0.68);
 }
 
 .preset-daylight-crystal {
-  --dot-col: #2563eb;
-  --wave-col: #2563eb;
   --pill-bg: rgba(251, 253, 255, 0.96);
   --pill-bd: rgba(15, 23, 42, 0.13);
   --pill-fg: #0f172a;
@@ -31,15 +27,13 @@
 }
 
 .preset-smoked-glass {
-  --dot-col: #34d399;
-  --wave-col: #34d399;
   --pill-bg: rgba(11, 18, 22, 0.95);
   --pill-bd: rgba(186, 230, 253, 0.16);
 }
 
 .tier-calm { --dot-col: #10b981; --wave-col: #34d399; --tier-rgb: 16, 185, 129; }
 .tier-active { --dot-col: #6366f1; --wave-col: #818cf8; --tier-rgb: 99, 102, 241; }
-.tier-warm { --dot-col: #f59e0b; --wave-col: #fbbf24; --tier-rgb: 245, 158, 11; }
+.tier-warm, .budget-warn { --dot-col: #f59e0b; --wave-col: #fbbf24; --tier-rgb: 245, 158, 11; }
 .tier-hot, .budget-over { --dot-col: #f43f5e; --wave-col: #fb7185; --tier-rgb: 244, 63, 94; }
 
 * { box-sizing: border-box; user-select: none; }
@@ -64,7 +58,8 @@ html, body {
   --title-fs: 11px;
   --sub-fs: 9px;
   --btn-sz: 22px;
-  --wave-h: 13px;
+  --spark-w: 76px;
+  --spark-h: 22px;
   --peek-dx: 20px;
   position: relative;
   display: flex;
@@ -86,7 +81,8 @@ html, body {
   --title-fs: 10.5px;
   --sub-fs: 8.5px;
   --btn-sz: 20px;
-  --wave-h: 11px;
+  --spark-w: 62px;
+  --spark-h: 19px;
   --peek-dx: 16px;
 }
 
@@ -100,7 +96,8 @@ html, body {
   --title-fs: 11.5px;
   --sub-fs: 9.5px;
   --btn-sz: 25px;
-  --wave-h: 15px;
+  --spark-w: 88px;
+  --spark-h: 26px;
   --peek-dx: 24px;
 }
 
@@ -286,28 +283,19 @@ html, body {
 
 .island-content[hidden] { display: none !important; }
 
-/* 音频脉冲式实时算力动态波形 */
-.island-wave {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: var(--wave-h);
-  flex-shrink: 0;
-}
-.island-wave[hidden] { display: none !important; }
-.island-wave i {
+/* 实时动态 Token 消耗波形曲线 */
+.island-spark {
+  width: var(--spark-w);
+  height: var(--spark-h);
+  flex: 0 0 var(--spark-w);
   display: block;
-  width: 2.5px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--wave-col);
-  animation: islandWave 0.92s ease-in-out infinite;
+  pointer-events: none;
 }
-.island-wave i:nth-child(1) { animation-delay: 0.00s; }
-.island-wave i:nth-child(2) { animation-delay: 0.16s; }
-.island-wave i:nth-child(3) { animation-delay: 0.32s; }
-.island-wave i:nth-child(4) { animation-delay: 0.48s; }
-.island-wave i:nth-child(5) { animation-delay: 0.24s; }
+.island-spark[hidden] { display: none !important; }
+.is-hover-acts .island-spark {
+  width: calc(var(--spark-w) - 16px);
+  flex-basis: calc(var(--spark-w) - 16px);
+}
 
 .pill-dot {
   width: 7px;
@@ -354,20 +342,6 @@ html, body {
 }
 .island-sub:empty { display: none; }
 
-.island-chip {
-  flex-shrink: 0;
-  padding: 2px 6px;
-  border-radius: 999px;
-  font-size: var(--sub-fs);
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--wave-col);
-  background: rgba(var(--tier-rgb, 16, 185, 129), 0.16);
-  border: 1px solid rgba(var(--tier-rgb, 16, 185, 129), 0.38);
-  white-space: nowrap;
-}
-.island-chip[hidden] { display: none !important; }
-
 .island-acts {
   display: inline-flex;
   align-items: center;
@@ -399,11 +373,6 @@ html, body {
 @keyframes islandFadeIn {
   from { opacity: 0; transform: translateX(-4px); }
   to { opacity: 1; transform: translateX(0); }
-}
-
-@keyframes islandWave {
-  0%, 100% { height: 4px; opacity: 0.65; }
-  45% { height: var(--wave-h, 13px); opacity: 1; }
 }
 
 @keyframes busyPulse {

@@ -355,16 +355,20 @@ impl ApprovalGate {
         if self.kill_switched.load(Ordering::SeqCst) || chunk_token.is_empty() {
             return false;
         }
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let key = (workspace_id.to_string(), normalize_key_path(target));
-        match guard.binary_chunks.get(&key) {
+        let matched = match guard.binary_chunks.get(&key) {
             Some(expected) => {
                 use subtle::ConstantTimeEq;
                 expected.as_bytes().len() == chunk_token.as_bytes().len()
                     && bool::from(expected.as_bytes().ct_eq(chunk_token.as_bytes()))
             }
             None => false,
+        };
+        if matched {
+            guard.binary_chunks.remove(&key);
         }
+        matched
     }
 
     pub fn clear_session_whitelist(&self) {

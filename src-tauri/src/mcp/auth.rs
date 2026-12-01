@@ -92,11 +92,6 @@ impl OAuthPairingState {
         pin
     }
 
-    pub fn close_pairing_window(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.window = None;
-    }
-
     pub fn is_window_open(&self) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(ref win) = guard.window else {

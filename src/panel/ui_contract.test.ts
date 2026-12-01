@@ -730,7 +730,7 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
 
   const ballHtml = readFileSync(new URL('../../ball.html', import.meta.url), 'utf8');
   assert.match(ballHtml, /id="island-pill"/);
-  assert.match(ballHtml, /id="island-wave"/);
+  assert.match(ballHtml, /id="island-spark"/);
   assert.match(ballHtml, /id="btn-island-dash"/);
   assert.match(ballHtml, /id="btn-island-fp"/);
 

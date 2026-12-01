@@ -327,7 +327,7 @@ fn indentation_flexible_replacer(content: &str, find: &str) -> Vec<String> {
         lines
             .iter()
             .map(|l| {
-                if l.len() >= min_indent {
+                if l.len() >= min_indent && l.is_char_boundary(min_indent) {
                     &l[min_indent..]
                 } else {
                     l.trim_start()

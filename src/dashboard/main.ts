@@ -735,7 +735,6 @@ function renderOverview(): void {
 }
 
 function renderLimitCard(provider: LimitProviderStatus): string {
-  const color = displayColor(getVendorColor(provider.id));
   const badgeText =
     provider.status === 'ok'
       ? '实时'
@@ -2257,19 +2256,16 @@ async function boot(): Promise<void> {
 
   await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
-      const redundant =
-        snapshot.last_scan_ms === state.snapshot.last_scan_ms
-        && snapshot.currency === state.snapshot.currency
-        && snapshot.periods.all.total_tokens === state.snapshot.periods.all.total_tokens
-        && !snapshot.loading;
-      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.periods.all.total_tokens}|${snapshot.loading}`;
+      const limitsSig = snapshot.limits
+        .map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}`)
+        .join(',');
+      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.periods.all.total_tokens}|${snapshot.loading}|${snapshot.last_error ?? ''}|${limitsSig}`;
       state.snapshot = snapshot;
       if (document.hidden) {
         dirtyDash = true;
         return;
       }
-      if (redundant || sig === lastMonitorSig) {
-        lastMonitorSig = sig;
+      if (sig === lastMonitorSig) {
         return;
       }
       lastMonitorSig = sig;
@@ -2288,6 +2284,7 @@ async function boot(): Promise<void> {
     listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
       currentShowBall = Boolean(visible);
       if (!document.hidden) renderDashSkinMenu();
+      else dirtyDash = true;
     }),
     listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
       if (isDashboardTab(payload.tab)) {

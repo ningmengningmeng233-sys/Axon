@@ -536,16 +536,16 @@ pub fn default_ball_menu_shortcuts() -> Vec<BallMenuShortcut> {
             target: "open_dashboard".to_string(),
         },
         BallMenuShortcut {
+            id: "bridge".to_string(),
+            label: "启停桥接".to_string(),
+            kind: "builtin".to_string(),
+            target: "toggle_tunnel".to_string(),
+        },
+        BallMenuShortcut {
             id: "orb_skin".to_string(),
             label: "换球皮肤".to_string(),
             kind: "builtin".to_string(),
             target: "open_orb_skin".to_string(),
-        },
-        BallMenuShortcut {
-            id: "snip".to_string(),
-            label: "区域截屏".to_string(),
-            kind: "builtin".to_string(),
-            target: "capture_screenshot".to_string(),
         },
         BallMenuShortcut {
             id: "watchdog".to_string(),
@@ -554,6 +554,36 @@ pub fn default_ball_menu_shortcuts() -> Vec<BallMenuShortcut> {
             target: "toggle_watchdog".to_string(),
         },
     ]
+}
+
+/// Migrate deprecated shortcut targets (e.g. `capture_screenshot` -> `toggle_tunnel`) cleanly without duplicates.
+pub fn migrate_ball_menu_shortcuts(items: &mut Vec<BallMenuShortcut>) -> bool {
+    let mut changed = false;
+    let has_bridge = items
+        .iter()
+        .any(|it| it.kind == "builtin" && it.target == "toggle_tunnel");
+    let mut replaced_bridge = has_bridge;
+    let mut out = Vec::with_capacity(items.len());
+    for mut it in items.drain(..) {
+        if it.kind == "builtin" && it.target == "capture_screenshot" {
+            changed = true;
+            if !replaced_bridge {
+                it.id = "bridge".to_string();
+                it.label = "启停桥接".to_string();
+                it.target = "toggle_tunnel".to_string();
+                replaced_bridge = true;
+                out.push(it);
+            }
+            continue;
+        }
+        out.push(it);
+    }
+    if out.is_empty() {
+        out = default_ball_menu_shortcuts();
+        changed = true;
+    }
+    *items = out;
+    changed
 }
 
 fn default_budget_currency() -> String {
@@ -626,11 +656,14 @@ impl AppConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        match fs::read_to_string(path).and_then(|raw| {
-            serde_json::from_str::<Self>(&raw)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        }) {
-            Ok(cfg) => Ok(cfg),
+        let raw = fs::read_to_string(path)?;
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                if migrate_ball_menu_shortcuts(&mut cfg.ball_menu_shortcuts) {
+                    let _ = cfg.save(path);
+                }
+                Ok(cfg)
+            }
             Err(err) => {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1034,14 +1067,22 @@ impl WindowsDpapiSecretsStore {
     }
 }
 
+static SECRETS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 impl SecretsStore for WindowsDpapiSecretsStore {
     fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         Ok(self.load_envelope()?.bundle)
     }
 
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
-        let prev = self.load_envelope().ok();
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = match self.load_envelope() {
+            Ok(env) => Some(env),
+            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => None,
+            Err(SecretsLoadError::Io(e)) => return Err(AppError::Io(e)),
+        };
         let existing_limits = prev
             .as_ref()
             .map(|e| e.limit_credentials.clone())
@@ -1055,6 +1096,7 @@ impl SecretsStore for WindowsDpapiSecretsStore {
     }
 
     fn load_limit_credentials(&self) -> Result<HashMap<String, StoredLimitCredential>, AppError> {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         match self.load_envelope() {
             Ok(env) => Ok(env.limit_credentials),
             Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
@@ -1068,7 +1110,15 @@ impl SecretsStore for WindowsDpapiSecretsStore {
         &self,
         creds: &HashMap<String, StoredLimitCredential>,
     ) -> Result<(), AppError> {
-        let prev = self.load_envelope().ok();
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = match self.load_envelope() {
+            Ok(env) => Some(env),
+            Err(SecretsLoadError::NotFound) => None,
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => {
+                return Err(AppError::Config(format!("refusing to overwrite unreadable secrets vault: {}", msg)));
+            }
+            Err(SecretsLoadError::Io(e)) => return Err(AppError::Io(e)),
+        };
         let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
             SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
@@ -1084,6 +1134,7 @@ impl SecretsStore for WindowsDpapiSecretsStore {
     }
 
     fn load_saved_relays(&self) -> Result<Vec<SavedRelayRecord>, AppError> {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         match self.load_envelope() {
             Ok(env) => Ok(env.saved_relays),
             Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
@@ -1094,7 +1145,15 @@ impl SecretsStore for WindowsDpapiSecretsStore {
     }
 
     fn save_saved_relays(&self, relays: &[SavedRelayRecord]) -> Result<(), AppError> {
-        let prev = self.load_envelope().ok();
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = match self.load_envelope() {
+            Ok(env) => Some(env),
+            Err(SecretsLoadError::NotFound) => None,
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => {
+                return Err(AppError::Config(format!("refusing to overwrite unreadable secrets vault: {}", msg)));
+            }
+            Err(SecretsLoadError::Io(e)) => return Err(AppError::Io(e)),
+        };
         let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
             SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
@@ -1511,5 +1570,24 @@ mod merge_config_tests {
         assert_eq!(normalize_ball_size("LARGE"), "lg");
         assert_eq!(normalize_ball_size("md"), "md");
         assert_eq!(normalize_ball_size("weird"), "md");
+
+        let mut legacy = vec![
+            BallMenuShortcut {
+                id: "snip".into(),
+                label: "区域截屏".into(),
+                kind: "builtin".into(),
+                target: "capture_screenshot".into(),
+            },
+            BallMenuShortcut {
+                id: "dash".into(),
+                label: "使用仪表板".into(),
+                kind: "builtin".into(),
+                target: "open_dashboard".into(),
+            },
+        ];
+        assert!(migrate_ball_menu_shortcuts(&mut legacy));
+        assert_eq!(legacy[0].target, "toggle_tunnel");
+        assert_eq!(legacy[0].label, "启停桥接");
+        assert!(!legacy.iter().any(|x| x.target == "capture_screenshot"));
     }
 }

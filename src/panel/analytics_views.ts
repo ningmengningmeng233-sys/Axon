@@ -799,7 +799,6 @@ export function renderTrendsCompareView(
     const peakList = mk('div', 'peak-list');
     matrix.topPeakDays.forEach((day, idx) => {
       const row = mk('div', 'peak-row');
-      const color = day.topClientId ? getVendorColor(day.topClientId) : 'var(--accent)';
 
       const top = mk('div', 'peak-top');
       const left = mk('div', 'bd-name');
@@ -1149,7 +1148,6 @@ export function renderModelsDeepView(
   const list = mk('div', 'clients-list');
 
   for (const m of models.slice(0, 28)) {
-    const color = getVendorColor(m.client_id);
     const curVal = viewState.sortBy === 'cost' ? m.cost_usd : m.total_tokens;
     const pct = Math.round((curVal / totalM) * 100);
     const row = mk('div', 'bd-row model-rank-row');

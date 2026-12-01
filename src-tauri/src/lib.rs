@@ -78,10 +78,6 @@ pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
 pub const EVENT_OPEN_SETTINGS: &str = "lingoball://open-settings";
 pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated";
 
-const SKIN_GLASS_PNG: &[u8] = include_bytes!("../assets/skin-glass.png");
-const SKIN_LIGHT_PNG: &[u8] = include_bytes!("../assets/skin-light.png");
-const SKIN_BRIDGE_SVG: &[u8] = include_bytes!("../assets/skin-bridge.svg");
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum AppError {
     #[error("config error: {0}")]
@@ -283,17 +279,11 @@ pub struct BallPrefsPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BallMenuState {
     pub tunnel_running: bool,
-    pub tunnel_endpoint: Option<String>,
-    pub kill_switched: bool,
     pub skin: String,
-    pub show_ball: bool,
     pub task_watchdog_enabled: bool,
-    pub task_watchdog_sound: bool,
     pub daily_budget_amount: u32,
     pub daily_budget_currency: String,
-    pub ball_opacity: u8,
     pub ball_size: String,
-    pub smart_avoid: bool,
     pub today_tokens: u64,
     pub today_cost_usd: f64,
     pub avg_7d_tokens: u64,
@@ -312,7 +302,6 @@ pub struct AppRuntimeState {
     secrets: Arc<Mutex<SecretsBundle>>,
     limit_credentials: Arc<Mutex<HashMap<String, StoredLimitCredential>>>,
     needs_reauth_notice: bool,
-    mcp_token_cached: String,
     active_workspace_id: RwLock<String>,
     active_workspace_readonly: RwLock<bool>,
     path_guard: RwLock<Arc<PathGuard>>,
@@ -394,7 +383,6 @@ impl AppRuntimeState {
             secrets,
             limit_credentials: Arc::new(Mutex::new(HashMap::new())),
             needs_reauth_notice: false,
-            mcp_token_cached: token,
             active_workspace_id: RwLock::new(ws_id),
             active_workspace_readonly: RwLock::new(false),
             path_guard: RwLock::new(guard),
@@ -518,7 +506,6 @@ impl AppRuntimeState {
             secrets,
             limit_credentials,
             needs_reauth_notice: needs_reauth,
-            mcp_token_cached: token,
             active_workspace_id: RwLock::new(ws_id),
             active_workspace_readonly: RwLock::new(read_only),
             path_guard: RwLock::new(guard),
@@ -539,8 +526,8 @@ impl AppRuntimeState {
         })
     }
 
-    pub fn mcp_token(&self) -> &str {
-        &self.mcp_token_cached
+    pub fn mcp_token(&self) -> String {
+        self.auth.mcp_token()
     }
 
     pub fn tunnel_kind(&self) -> TunnelKind {
@@ -753,7 +740,7 @@ impl AppRuntimeState {
             kill_switched: self.approval_gate.is_kill_switched(),
             label,
             skin: cfg.skin,
-            edge_peek: cfg.stealth.edge_peek || cfg.stealth.smart_avoid,
+            edge_peek: cfg.stealth.edge_peek,
             latency_ms,
             rate_tok_per_min,
             workspace_trusted: self.approval_gate.is_workspace_trusted(&ws_id),
@@ -761,6 +748,8 @@ impl AppRuntimeState {
     }
 
     fn persist_config(&self) {
+        static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ref paths) = self.paths {
             let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
             let _ = cfg.save(&paths.config_file);
@@ -1151,7 +1140,6 @@ static DASHBOARD_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
 static EDGE_DOCK_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static BALL_MENU_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
 static BALL_MENU_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
-static BALL_PASSTHROUGH_GEN: AtomicU64 = AtomicU64::new(0);
 static PANEL_BOUNDS_LAST_SAVED_MS: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
@@ -1650,18 +1638,6 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
                 trigger_tunnel_toggle_async(app.clone(), Arc::clone(st.inner()));
             }
         }
-        "skin_prism" | "skin_bridge" | "skin_plasma" | "skin_galaxy" | "skin_glass" | "skin_caustic" | "skin_light" => {
-            if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                let skin = id.strip_prefix("skin_").unwrap_or("prism");
-                {
-                    let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
-                    cfg.skin = skin.to_string();
-                }
-                st.persist_config();
-                let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
-                emit_ball_state(app, st.inner(), "");
-            }
-        }
         "kill" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                 if st.approval_gate.is_kill_switched() {
@@ -1936,7 +1912,7 @@ mod commands {
                 prefs_dirty = true;
             }
             if let Some(items) = payload.ball_menu_shortcuts {
-                let cleaned: Vec<crate::config::BallMenuShortcut> = items
+                let mut cleaned: Vec<crate::config::BallMenuShortcut> = items
                     .into_iter()
                     .filter_map(|mut it| {
                         it.id = it.id.trim().chars().take(32).collect();
@@ -1954,6 +1930,7 @@ mod commands {
                     })
                     .take(6)
                     .collect();
+                crate::config::migrate_ball_menu_shortcuts(&mut cleaned);
                 cfg.ball_menu_shortcuts = cleaned;
             }
             if prefs_dirty {
@@ -2293,21 +2270,6 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn import_legacy_config_readonly(
-        legacy_path: Option<String>,
-    ) -> Result<LegacyImportPreview, AppError> {
-        let path = if let Some(p) = legacy_path.filter(|s| !s.trim().is_empty()) {
-            PathBuf::from(p)
-        } else {
-            dirs::config_dir()
-                .ok_or_else(|| AppError::Config("cannot locate roaming config dir".into()))?
-                .join("LingoBall")
-                .join("config.json")
-        };
-        crate::config::import_legacy_config_readonly(&path)
-    }
-
-    #[tauri::command]
     pub fn set_ball_stealth_options(
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
@@ -2346,25 +2308,6 @@ mod commands {
             crate::platform::set_ball_expanded(&ball_win, expanded);
         }
         Ok(())
-    }
-
-    #[tauri::command]
-    pub fn get_builtin_skins() -> HashMap<String, String> {
-        let mut map = HashMap::with_capacity(3);
-        let b64 = base64::engine::general_purpose::STANDARD;
-        map.insert(
-            "glass".to_string(),
-            format!("data:image/png;base64,{}", b64.encode(SKIN_GLASS_PNG)),
-        );
-        map.insert(
-            "light".to_string(),
-            format!("data:image/png;base64,{}", b64.encode(SKIN_LIGHT_PNG)),
-        );
-        map.insert(
-            "bridge".to_string(),
-            format!("data:image/svg+xml;base64,{}", b64.encode(SKIN_BRIDGE_SVG)),
-        );
-        map
     }
 
     #[tauri::command]
@@ -2431,9 +2374,6 @@ mod commands {
         let ts = state.tunnel_manager.state();
         let phase = ts.phase_name();
         let tunnel_running = phase != "Off" && phase != "Error";
-        let tunnel_endpoint = ts
-            .public_url()
-            .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()));
         let mon = state.monitor.get_snapshot();
         let lb_rate = state.token_stats.snapshot().rate_tok_per_min.round().max(0.0) as u64;
         let wd_rate = state.task_watchdog.live_rate_tok_per_min();
@@ -2449,19 +2389,15 @@ mod commands {
             .count()
             .max(1) as u64;
         let avg_7d_tokens = last7d_total / active_7d_days;
+        let mut shortcuts = cfg.ball_menu_shortcuts.clone();
+        crate::config::migrate_ball_menu_shortcuts(&mut shortcuts);
         BallMenuState {
             tunnel_running,
-            tunnel_endpoint,
-            kill_switched: state.approval_gate.is_kill_switched(),
             skin: cfg.skin.clone(),
-            show_ball: cfg.show_ball,
             task_watchdog_enabled: cfg.task_watchdog_enabled,
-            task_watchdog_sound: cfg.task_watchdog_sound,
             daily_budget_amount: cfg.daily_budget_amount,
             daily_budget_currency: cfg.daily_budget_currency.clone(),
-            ball_opacity: cfg.ball_opacity,
             ball_size: cfg.ball_size.clone(),
-            smart_avoid: cfg.stealth.smart_avoid,
             today_tokens: today.map(|p| p.total_tokens).unwrap_or(0),
             today_cost_usd: today.map(|p| p.cost_usd).unwrap_or(0.0),
             avg_7d_tokens,
@@ -2471,7 +2407,7 @@ mod commands {
                 crate::config::CurrencyCode::CNY => "CNY".to_string(),
             },
             live_rate_tok_per_min: lb_rate.max(wd_rate),
-            ball_menu_shortcuts: cfg.ball_menu_shortcuts.clone(),
+            ball_menu_shortcuts: shortcuts,
             appearance: cfg.appearance.clone(),
             theme: cfg.normalized_theme(),
         }
@@ -2505,31 +2441,6 @@ mod commands {
                 });
             })),
         );
-        Ok(())
-    }
-
-    #[tauri::command]
-    pub fn trigger_ball_passthrough(
-        app: AppHandle,
-        seconds: Option<u64>,
-    ) -> Result<(), AppError> {
-        let secs = seconds.unwrap_or(5).clamp(2, 15);
-        let gen = BALL_PASSTHROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(ball_win) = app.get_webview_window("ball") {
-            crate::platform::set_window_click_through(&ball_win, true);
-        }
-        let _ = app.emit(EVENT_BALL_PASSTHROUGH, true);
-        let app_restore = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(secs)).await;
-            if BALL_PASSTHROUGH_GEN.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            if let Some(ball_win) = app_restore.get_webview_window("ball") {
-                crate::platform::set_window_click_through(&ball_win, false);
-            }
-            let _ = app_restore.emit(EVENT_BALL_PASSTHROUGH, false);
-        });
         Ok(())
     }
 
@@ -2585,30 +2496,12 @@ mod commands {
             emit_ball_state(&app, state.inner(), "");
             return Ok(());
         }
-        if let Some(skin) = act.strip_prefix("skin:") {
-            let id = format!("skin_{}", skin);
-            handle_menu_action(&app, &id);
-            return Ok(());
-        }
         match act {
-            "capture_screenshot" => {
-                #[cfg(windows)]
-                {
-                    tauri::async_runtime::spawn(async {
-                        tokio::time::sleep(Duration::from_millis(180)).await;
-                        use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg("ms-screenclip:")
-                            .creation_flags(0x08000000)
-                            .spawn();
-                    });
-                }
-            }
             "open_custom_skin_picker" => {
                 show_or_create_window_bg(
                     app.clone(),
                     "main",
-                    true,
+                    false,
                     Some(Box::new(|app_ready| {
                         let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
                         let app_d = app_ready.clone();
@@ -2661,23 +2554,6 @@ mod commands {
                     );
                 }
             }
-            "copy_quiz" => {
-                let prompt =
-                    crate::mcp::bridge_fingerprint::build_bridge_blind_quiz_prompt("");
-                let ok = copy_text_to_clipboard_hidden(&prompt);
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: if ok {
-                            "已复制云电脑盲测题".to_string()
-                        } else {
-                            "复制盲测题失败".to_string()
-                        },
-                        kind: if ok { "done" } else { "warn" }.to_string(),
-                        ttl_ms: 2600,
-                    },
-                );
-            }
             "toggle_watchdog" => {
                 let prefs = {
                     let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
@@ -2708,27 +2584,6 @@ mod commands {
                         ttl_ms: 2200,
                     },
                 );
-            }
-            "toggle_watchdog_sound" => {
-                let prefs = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                    cfg.task_watchdog_sound = !cfg.task_watchdog_sound;
-                    state.task_watchdog.set_sound(cfg.task_watchdog_sound);
-                    BallPrefsPayload {
-                        daily_budget_amount: cfg.daily_budget_amount,
-                        daily_budget_currency: cfg.daily_budget_currency.clone(),
-                        task_watchdog_enabled: cfg.task_watchdog_enabled,
-                        task_watchdog_sound: cfg.task_watchdog_sound,
-                        ball_opacity: cfg.ball_opacity,
-                        ball_size: cfg.ball_size.clone(),
-                    }
-                };
-                let st_bg = Arc::clone(state.inner());
-                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
-                let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
-            }
-            "passthrough_5s" => {
-                let _ = trigger_ball_passthrough(app, Some(5));
             }
             "refresh_stats" => {
                 let app_r = app.clone();
@@ -2802,42 +2657,11 @@ mod commands {
                     },
                 );
             }
-            "toggle_smart_avoid" => {
-                let next = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                    let v = !cfg.stealth.smart_avoid;
-                    cfg.stealth.smart_avoid = v;
-                    cfg.stealth.hide_fullscreen = v;
-                    cfg.stealth.edge_peek = v;
-                    v
-                };
-                let st_bg = Arc::clone(state.inner());
-                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
-                if !next {
-                    if let Some(ball_win) = app.get_webview_window("ball") {
-                        crate::platform::set_window_click_through(&ball_win, false);
-                    }
-                    let _ = app.emit(EVENT_BALL_PASSTHROUGH, false);
-                }
-                emit_ball_state(&app, state.inner(), "");
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: if next {
-                            "自动避让已开启".to_string()
-                        } else {
-                            "自动避让已关闭".to_string()
-                        },
-                        kind: "done".to_string(),
-                        ttl_ms: 2200,
-                    },
-                );
-            }
             "open_settings" => {
                 show_or_create_window_bg(
                     app.clone(),
                     "main",
-                    true,
+                    false,
                     Some(Box::new(|app_ready| {
                         let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "general");
                         let app_d = app_ready.clone();
@@ -2852,7 +2676,7 @@ mod commands {
                 show_or_create_window_bg(
                     app.clone(),
                     "main",
-                    true,
+                    false,
                     Some(Box::new(|app_ready| {
                         let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
                         let app_d = app_ready.clone();
@@ -2945,16 +2769,18 @@ mod commands {
                 );
             }
             "toggle_currency" => {
-                let next_cny = {
+                let (next_cur, next_cny) = {
                     let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
                     let is_cny = matches!(cfg.monitor.currency, crate::config::CurrencyCode::CNY);
-                    cfg.monitor.currency = if is_cny {
+                    let cur = if is_cny {
                         crate::config::CurrencyCode::USD
                     } else {
                         crate::config::CurrencyCode::CNY
                     };
-                    !is_cny
+                    cfg.monitor.currency = cur;
+                    (cur, !is_cny)
                 };
+                state.monitor.set_currency(next_cur);
                 let st_bg = Arc::clone(state.inner());
                 let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
                 let snap = state.monitor.get_snapshot();
@@ -2973,7 +2799,6 @@ mod commands {
                 );
             }
             "hide_ball" => handle_menu_action(&app, "toggle_ball"),
-            "kill_switch" => handle_menu_action(&app, "kill"),
             "quit" => handle_menu_action(&app, "quit"),
             other => {
                 if let Some(sid) = other.strip_prefix("shortcut:") {
@@ -2993,14 +2818,8 @@ mod commands {
                             "url" => {
                                 let u = item.target.trim();
                                 if u.starts_with("https://") || u.starts_with("http://") {
-                                    #[cfg(windows)]
-                                    {
-                                        use std::os::windows::process::CommandExt;
-                                        let _ = std::process::Command::new("cmd")
-                                            .args(["/C", "start", "", u])
-                                            .creation_flags(0x08000000)
-                                            .spawn();
-                                    }
+                                    use tauri_plugin_opener::OpenerExt;
+                                    let _ = app.opener().open_url(u, None::<&str>);
                                     let _ = app.emit(
                                         EVENT_BALL_PROGRESS,
                                         BallProgressPayload {
@@ -3014,14 +2833,8 @@ mod commands {
                             "path" => {
                                 let p = item.target.trim();
                                 if !p.is_empty() {
-                                    #[cfg(windows)]
-                                    {
-                                        use std::os::windows::process::CommandExt;
-                                        let _ = std::process::Command::new("cmd")
-                                            .args(["/C", "start", "", p])
-                                            .creation_flags(0x08000000)
-                                            .spawn();
-                                    }
+                                    use tauri_plugin_opener::OpenerExt;
+                                    let _ = app.opener().open_path(p, None::<&str>);
                                     let _ = app.emit(
                                         EVENT_BALL_PROGRESS,
                                         BallProgressPayload {
@@ -3766,10 +3579,7 @@ mod commands {
             if incoming_key.is_empty() {
                 return Err(AppError::Config("请填写 API 密钥后再收藏".into()));
             }
-            let new_id = format!(
-                "relay_{:x}",
-                crate::monitor::limits::now_unix_ms() & 0xffff_ffff_ffff
-            );
+            let new_id = format!("relay_{}", uuid::Uuid::new_v4().simple());
             list.insert(
                 0,
                 crate::config::SavedRelayRecord {
@@ -4072,10 +3882,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -4128,10 +3936,8 @@ pub fn run() {
             commands::set_workspace_trust,
             commands::focus_approval_window,
             commands::undo_checkpoint,
-            commands::import_legacy_config_readonly,
             commands::set_ball_stealth_options,
             commands::expand_ball_window,
-            commands::get_builtin_skins,
             commands::begin_ball_drag,
             commands::update_ball_drag,
             commands::end_ball_drag,
@@ -4179,7 +3985,6 @@ pub fn run() {
             commands::list_bridge_quiz_reports,
             commands::get_ball_menu_state,
             commands::run_ball_menu_action,
-            commands::trigger_ball_passthrough,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -4825,6 +4630,7 @@ pub fn run() {
             }
             RunEvent::Exit => {
                 if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                    state_for_exit.task_watchdog.stop();
                     state_for_exit.approval_gate.trigger_kill_switch();
                     let _ = state_for_exit.token_stats.flush_if_dirty();
                     let _ = state_for_exit.jobs.kill_all_jobs();

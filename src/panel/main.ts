@@ -36,7 +36,6 @@ import {
   isTauriRuntime,
   listenEvent,
   TAURI_EVENTS,
-  warmIpc,
   type ActivityEvent,
   type ActivitySessionGroup,
   type AppearanceConfig,
@@ -101,7 +100,6 @@ import {
   isLocalFallbackState,
   isMiniCardViewport,
   LIMIT_PROVIDER_CATALOG,
-  maskMcpUrl,
   nextWindowBehavior,
   PANEL_VIEWS,
   parseIgnorePatternSet,
@@ -131,7 +129,6 @@ export {
   groupActivitiesFallback,
   isLocalFallbackState,
   isMiniCardViewport,
-  maskMcpUrl,
   nextWindowBehavior,
   PANEL_VIEWS,
   parseIgnorePatternSet,
@@ -277,7 +274,6 @@ function isCopyMode(value: string | undefined): value is McpCopyMode {
 }
 
 function initPanelUi(): void {
-  warmIpc();
   const shell = byId('app-shell');
   const modulesFlow = byId('home-modules-flow');
   const heroTokens = byId('hero-tokens');
@@ -823,7 +819,7 @@ function initPanelUi(): void {
     const presetMeta = THEME_PRESETS.find((p) => p.id === appearance.theme_preset) ?? THEME_PRESETS[0];
     setTxt('summary-appearance', presetMeta.label);
     document
-      .querySelectorAll<HTMLButtonElement>('.theme-preset-card, .theme-preset-chip, .skin-option')
+      .querySelectorAll<HTMLButtonElement>('.theme-preset-card, .skin-option')
       .forEach((chip) => {
         chip.classList.toggle('active', chip.dataset.presetId === appearance.theme_preset);
       });
@@ -1825,23 +1821,20 @@ function initPanelUi(): void {
       setTxt('mini-status-chip', statusText.replace(/^●\s*/, ''));
 
       const wsLabel = basenameOf(snap?.config.active_workspace);
-      const shortWs = wsLabel === '未选择工作区' ? '未启动' : wsLabel;
       const chipText = kill
-        ? '已熔断'
+        ? '桥接 · 已熔断'
         : ph === 'Online'
-          ? `${lbl} · ${shortWs}`
-          : ph === 'Starting'
-            ? `${lbl} 启动中`
-            : ph === 'Probing'
-              ? `${lbl} 探活中`
-              : ph === 'DegradedReconnecting'
-                ? `重连 #${st.attempt}`
-                : ph === 'Error'
-                  ? `${lbl} 出错`
-                  : shortWs;
+          ? '桥接 · 在线'
+          : ph === 'Starting' || ph === 'Probing'
+            ? '桥接 · 连接中'
+            : ph === 'DegradedReconnecting'
+              ? `桥接 · 重连#${st.attempt}`
+              : ph === 'Error'
+                ? '桥接 · 出错'
+                : '桥接 · 未开启';
       setTxt('bridge-chip-label', chipText);
       const chipBtn = buttonById('btn-bridge-toggle');
-      if (chipBtn) chipBtn.title = `${chipText} · 点击展开或收起远程桥接与工作区控制栏`;
+      if (chipBtn) chipBtn.title = `${lbl} · ${wsLabel} · 点击展开或收起远程桥接与工作区控制栏`;
 
       const err = byId('err-banner');
       if (err) {
@@ -2224,6 +2217,7 @@ function initPanelUi(): void {
 
   const openSettingsGroup = (groupId: string) => {
     closeMenus();
+    closeMenuEditorModal();
     if (settingsDrawer) settingsDrawer.hidden = false;
     document.querySelectorAll('.settings-collapsible-group').forEach((g) => {
       if (g instanceof HTMLElement) {
@@ -2308,7 +2302,11 @@ function initPanelUi(): void {
   byId('btn-clients-dashboard')?.addEventListener('click', () => switchPanelView('tools'));
   byId('btn-heatmap-compare')?.addEventListener('click', () => switchPanelView('trends'));
   byId('btn-heatmap-dashboard')?.addEventListener('click', () => openDashboard('overview'));
-  byId('btn-sessions-dashboard')?.addEventListener('click', () => switchPanelView('sessions'));
+  byId('btn-sessions-dashboard')?.addEventListener('click', () => {
+    bridgeBarExpanded = true;
+    syncBridgeBarVisibility();
+    switchPanelView('sessions');
+  });
   byId('hero-delta-badge')?.addEventListener('click', () => switchPanelView('trends'));
   byId('btn-footer-dashboard')?.addEventListener('click', () => {
     const tabMap: Record<ActivePanelView, 'overview' | 'trends' | 'clients' | 'projects' | 'sessions'> = {
@@ -2887,15 +2885,16 @@ function initPanelUi(): void {
   const MAX_MENU_SHORTCUTS = 6;
   const DEFAULT_MENU_SHORTCUTS: MenuShortcutItem[] = [
     { id: 'dash', label: '使用仪表板', kind: 'builtin', target: 'open_dashboard' },
+    { id: 'bridge', label: '启停桥接', kind: 'builtin', target: 'toggle_tunnel' },
     { id: 'orb_skin', label: '换球皮肤', kind: 'builtin', target: 'open_orb_skin' },
-    { id: 'snip', label: '区域截屏', kind: 'builtin', target: 'capture_screenshot' },
     { id: 'watchdog', label: '完工提醒', kind: 'builtin', target: 'toggle_watchdog' },
   ];
   const CONTROL_CENTER_LIBRARY: ReadonlyArray<{ target: string; label: string; desc: string }> = [
+    { target: 'toggle_tunnel', label: '启停桥接', desc: '一键开启或停止远程桥接' },
+    { target: 'copy_bridge', label: '复制桥接', desc: '一键复制 MCP 桥接地址' },
     { target: 'open_dashboard', label: '使用仪表板', desc: '看趋势与明细' },
     { target: 'open_fingerprint_tab', label: '中转站验真', desc: '贴 URL+Key 防降智' },
-    { target: 'open_orb_skin', label: '换球皮肤', desc: '右键直选 7 款球' },
-    { target: 'capture_screenshot', label: '区域截屏', desc: '系统框选截图' },
+    { target: 'open_orb_skin', label: '换球皮肤', desc: '右键直选 7 款球与大小' },
     { target: 'toggle_watchdog', label: '完工提醒', desc: '一键静音或开启' },
     { target: 'toggle_panel', label: '打开主面板', desc: '呼出智枢主窗' },
     { target: 'open_workspace', label: '工作目录', desc: '打开当前文件夹' },
@@ -2917,8 +2916,10 @@ function initPanelUi(): void {
         return wrap('<path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path>');
       case 'open_orb_skin':
         return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
-      case 'capture_screenshot':
-        return wrap('<path d="M2.5 5.2V3.8A1.3 1.3 0 0 1 3.8 2.5h1.4"></path><path d="M10.8 2.5h1.4a1.3 1.3 0 0 1 1.3 1.3v1.4"></path><path d="M13.5 10.8v1.4a1.3 1.3 0 0 1-1.3 1.3h-1.4"></path><path d="M5.2 13.5H3.8a1.3 1.3 0 0 1-1.3-1.3v-1.4"></path><circle cx="8" cy="8" r="1.9"></circle>');
+      case 'toggle_tunnel':
+        return wrap('<path d="M8.8 2L3.8 9h4l-.6 5 5-7h-4z"></path>');
+      case 'copy_bridge':
+        return wrap('<path d="M6.6 9.4l2.8-2.8"></path><path d="M5.2 10.8a2.6 2.6 0 0 1 0-3.7l1.2-1.2a2.6 2.6 0 0 1 3.7 0"></path><path d="M10.8 5.2a2.6 2.6 0 0 1 0 3.7l-1.2 1.2a2.6 2.6 0 0 1-3.7 0"></path>');
       case 'toggle_watchdog':
         return wrap('<path d="M11.8 6.3a3.8 3.8 0 0 0-7.6 0c0 3.2-1.2 4.3-1.2 4.3h10s-1.2-1.1-1.2-4.3"></path><path d="M6.8 12.6a1.3 1.3 0 0 0 2.4 0"></path>');
       case 'toggle_panel':
@@ -3108,12 +3109,6 @@ function initPanelUi(): void {
     showToast(`已加入网址「${finalLabel}」`);
   });
 
-  window.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && menuEditorModal && !menuEditorModal.hidden) {
-      closeMenuEditorModal();
-    }
-  });
-
   optAutoReconnect?.addEventListener('change', () => {
     if (isTauriRuntime()) void ipc.setAutoReconnectTunnel(optAutoReconnect.checked).then(commitSnapshot).catch(fail);
   });
@@ -3132,6 +3127,7 @@ function initPanelUi(): void {
         edge_peek: optEdgePeek?.checked ?? false,
         hide_fullscreen: optHideFs?.checked ?? true,
         capture_stealth: optStealth?.checked ?? false,
+        smart_avoid: currentSnap?.config.stealth.smart_avoid ?? true,
       })
       .catch(fail);
   };
@@ -3171,10 +3167,13 @@ function initPanelUi(): void {
     closeMenus();
   });
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeMenus();
-      if (settingsDrawer) settingsDrawer.hidden = true;
+    if (e.key !== 'Escape') return;
+    if (menuEditorModal && !menuEditorModal.hidden) {
+      closeMenuEditorModal();
+      return;
     }
+    closeMenus();
+    if (settingsDrawer) settingsDrawer.hidden = true;
   });
   window.addEventListener('storage', (e) => {
     if (e.key === CUSTOM_SKIN_KEY) syncCustomSkinButton();
@@ -3215,6 +3214,10 @@ function initPanelUi(): void {
 
   void listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => syncCustomSkinButton());
   void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, (ev) => {
+    if (ev?.skin && !document.hidden) {
+      if (currentSnap) currentSnap.config.skin = ev.skin;
+      syncActiveOrbSkinUi(ev.skin);
+    }
     if (
       currentSnap &&
       (currentSnap.kill_switched !== ev.kill_switched ||
@@ -3284,12 +3287,6 @@ function initPanelUi(): void {
     closeMenuEditorModal();
     if (settingsDrawer) settingsDrawer.hidden = false;
   });
-  void listenEvent<{ skin?: string }>(TAURI_EVENTS.BALL_STATE, (ev) => {
-    if (ev?.skin) {
-      if (currentSnap) currentSnap.config.skin = ev.skin;
-      syncActiveOrbSkinUi(ev.skin);
-    }
-  });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
     if (document.hidden) {
       currentMonitor = snap;
@@ -3352,6 +3349,7 @@ function initPanelUi(): void {
     }, 60_000);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
+      const hadDirtyState = dirtyState;
       flushDeferredPanelUpdates();
       const nowMs = Date.now();
       const nowKey = localTodayKey();
@@ -3359,7 +3357,7 @@ function initPanelUi(): void {
         lastRenderedDayKey = nowKey;
         lastVisibleRefreshMs = nowMs;
         quiet(refreshMonitor(false));
-        quiet(refreshState());
+        if (!hadDirtyState) quiet(refreshState());
       }
     });
   }

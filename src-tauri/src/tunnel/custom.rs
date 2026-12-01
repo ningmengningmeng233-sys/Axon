@@ -3,7 +3,7 @@ use crate::tunnel::TunnelProvider;
 use crate::AppError;
 use async_trait::async_trait;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -210,8 +210,4 @@ impl TunnelProvider for LocalNoneProvider {
     async fn disconnect(&mut self) -> Result<(), AppError> {
         Ok(())
     }
-}
-
-pub fn is_valid_existing_config(path: &Path) -> bool {
-    path.is_file()
 }

@@ -24,7 +24,6 @@
     "core:event:default",
     "dialog:allow-open",
     "dialog:allow-save",
-    "opener:default",
-    "notification:default"
+    "opener:default"
   ]
 }

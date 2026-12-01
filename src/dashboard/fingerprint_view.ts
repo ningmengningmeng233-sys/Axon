@@ -716,6 +716,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (!key && !activeSavedRelayId) return showToast('请先贴入 API 密钥再收藏');
     const defaultHost = base.replace(/^https?:\/\//i, '').split('/')[0] || '中转站';
     try {
+      const wasEdit = Boolean(activeSavedRelayId);
       savedRelays = await ipc.saveRelayStation({
         id: activeSavedRelayId || null,
         name: defaultHost,
@@ -724,7 +725,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         apiKey: key || null,
         defaultModel: model || null,
       });
-      if (savedRelays[0]) activeSavedRelayId = savedRelays[0].id;
+      if (!wasEdit || !savedRelays.some((r) => r.id === activeSavedRelayId)) {
+        activeSavedRelayId = savedRelays[0]?.id ?? '';
+      }
       paintSavedRelays();
       showToast(`已加密收藏「${defaultHost}」，密钥由 Windows DPAPI 本地保护`);
     } catch (e) {
@@ -950,13 +953,13 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const ensureLoaded = async (notifyHealth = false, forceHealth = false) => {
     bind();
     if (!loaded && isTauriRuntime()) {
-      loaded = true;
       try {
         [eps, bases, savedRelays] = await Promise.all([
           ipc.discoverFingerprintEndpoints(),
           ipc.listFingerprintBaselines(),
           ipc.listSavedRelays().catch(() => [] as SavedRelayInfo[]),
         ]);
+        loaded = true;
       } catch { eps = []; bases = []; savedRelays = []; }
       for (const e of eps) {
         if (e.available_models?.length) epModelsMap.set(e.id, e.available_models);

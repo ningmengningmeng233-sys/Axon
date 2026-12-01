@@ -186,17 +186,6 @@ pub fn set_window_pos_physical(window: &tauri::WebviewWindow, x: i32, y: i32) {
     }
 }
 
-pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::WebviewWindow) {
-    #[cfg(windows)]
-    {
-        win::position_panel_near_ball(ball, panel);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (ball, panel);
-    }
-}
-
 pub fn is_panel_foreground_and_healthy(panel: &tauri::WebviewWindow) -> bool {
     #[cfg(windows)]
     {
@@ -334,17 +323,6 @@ pub fn adjust_ball_pos_for_save(x: i32) -> i32 {
     #[cfg(not(windows))]
     {
         x
-    }
-}
-
-pub fn set_window_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
-    #[cfg(windows)]
-    {
-        win::set_window_dark_mode(window, dark);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (window, dark);
     }
 }
 

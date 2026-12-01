@@ -2,20 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BALL_SIZE_DIMS,
-  classifyLatencyTier,
   computeEdgePeekPosition,
   computeOrbMeter,
   computeOrbTelemetry,
+  computeTokenSparkPoints,
   computeUsageColorPalette,
   createBallCapsuleController,
   formatOrbCompactTokens,
   isRightDocked,
-  mapStateToMotionMode,
   mapTunnelToBallState,
   normalizeOrbSize,
   normalizeOrbSkin,
-  recommendedOrbSkinForTheme,
-  summarizeActiveTools,
 } from './main.ts';
 import type { BallStateEvent } from '../shared/ipc.ts';
 
@@ -257,12 +254,6 @@ test('normalizes all 7 built-in orb skins (including prism) and maps visual stat
   assert.equal(normalizeOrbSkin(undefined), 'prism');
   assert.equal(normalizeOrbSkin(null), 'prism');
   assert.equal(normalizeOrbSkin(''), 'prism');
-  assert.equal(mapStateToMotionMode('off'), 'breathing');
-  assert.equal(mapStateToMotionMode('starting'), 'connecting');
-  assert.equal(mapStateToMotionMode('ready'), 'listening');
-  assert.equal(mapStateToMotionMode('working'), 'weaving');
-  assert.equal(mapStateToMotionMode('reconnecting'), 'searching');
-  assert.equal(mapStateToMotionMode('approval'), 'alert');
 });
 
 test('warn progress pill is non-persistent and auto-collapses after ttl_ms', () => {
@@ -284,11 +275,6 @@ test('warn progress pill is non-persistent and auto-collapses after ttl_ms', () 
 });
 
 test('orb telemetry adapts color & energy smoothly across 5 real traffic speed tiers without false red', () => {
-  assert.equal(classifyLatencyTier(null), 'fast');
-  assert.equal(classifyLatencyTier(180), 'fast');
-  assert.equal(classifyLatencyTier(680), 'moderate');
-  assert.equal(classifyLatencyTier(2014), 'slow');
-
   const idle = computeOrbTelemetry('ready', 40, 0, 0);
   const slowNetIdle = computeOrbTelemetry('ready', 2014, 0, 0);
   const lightWorking = computeOrbTelemetry('working', 680, 1200, 0.45);
@@ -309,7 +295,6 @@ test('orb telemetry adapts color & energy smoothly across 5 real traffic speed t
   assert.ok(extremeFlow.traffic > 0.95);
   assert.ok(extremeFlow.c1[0] > 235 && extremeFlow.c2[0] > 220 && extremeFlow.c2[1] < 100);
   assert.ok(extremeFlow.speed > idle.speed + 1.8);
-  assert.ok(extremeFlow.spinSec < idle.spinSec - 4);
 
   // Approval and calm-off preserve distinct palettes; local AI traffic still lights up the orb even when remote bridge is off!
   const alert = computeOrbTelemetry('approval', 40, 0, 0);
@@ -321,12 +306,7 @@ test('orb telemetry adapts color & energy smoothly across 5 real traffic speed t
   assert.ok(offLocalActive.speed > offIdle.speed + 0.8);
 });
 
-test('orb harmonizes palette and recommended skin with active UI theme preset', () => {
-  assert.equal(recommendedOrbSkinForTheme('warm-carbon'), 'galaxy');
-  assert.equal(recommendedOrbSkinForTheme('obsidian-prism'), 'prism');
-  assert.equal(recommendedOrbSkinForTheme('daylight-crystal'), 'light');
-  assert.equal(recommendedOrbSkinForTheme('smoked-glass'), 'glass');
-
+test('orb harmonizes palette with active UI theme preset', () => {
   const warmIdle = computeOrbTelemetry('ready', 50, 0, 0, 'warm-carbon');
   assert.ok(warmIdle.c1[0] > warmIdle.c1[2] + 90);
   assert.ok(warmIdle.c2[0] > warmIdle.c2[2] + 100);
@@ -367,7 +347,6 @@ test('computeOrbMeter maps budget and 7-day daily average scales into determinis
     avg7dTokens: 400_000,
   });
   assert.equal(budgetHot.tier, 'hot');
-  assert.equal(budgetHot.arcFill, 1);
 
   // Without budget, falls back cleanly to 7-day daily average ruler (4-tier spectrum)
   const avgActive = computeOrbMeter({
@@ -382,7 +361,6 @@ test('computeOrbMeter maps budget and 7-day daily average scales into determinis
   assert.equal(avgActive.scaleLabel, '近7日均');
   assert.equal(avgActive.percent, 75);
   assert.equal(avgActive.tier, 'active');
-  assert.equal(avgActive.subText, '75%');
 
   const avgWarm = computeOrbMeter({
     todayTokens: 1_050_000,
@@ -405,7 +383,7 @@ test('computeOrbMeter maps budget and 7-day daily average scales into determinis
   assert.equal(avgHot.tier, 'hot');
 });
 
-test('usage color palette shifts distinctly across 4 tiers, supports 3 size gears, and summarizes concurrent AI tools', () => {
+test('usage color palette shifts distinctly across 4 tiers, supports 3 size gears, and plots smooth Token sparkline', () => {
   const calm = computeUsageColorPalette(0.2);
   const active = computeUsageColorPalette(0.75);
   const warm = computeUsageColorPalette(1.08);
@@ -424,23 +402,10 @@ test('usage color palette shifts distinctly across 4 tiers, supports 3 size gear
   assert.ok(BALL_SIZE_DIMS.sm.collapsed < BALL_SIZE_DIMS.md.collapsed);
   assert.ok(BALL_SIZE_DIMS.md.collapsed < BALL_SIZE_DIMS.lg.collapsed);
 
-  const now = 100_000;
-  const single = summarizeActiveTools([
-    { id: 'antigravity', name: 'Antigravity', delta: 42_000, rate: 18_000, lastAt: now - 1000 },
-    { id: 'old', name: 'StaleTool', delta: 99_000, rate: 50_000, lastAt: now - 20_000 },
-  ], now);
-  assert.equal(single.count, 1);
-  assert.equal(single.title, 'Antigravity 运算中');
-  assert.equal(single.totalDelta, 42_000);
-
-  const multi = summarizeActiveTools([
-    { id: 'antigravity', name: 'Antigravity', delta: 40_000, rate: 20_000, lastAt: now - 500 },
-    { id: 'codex', name: 'Codex', delta: 85_000, rate: 45_000, lastAt: now - 2000 },
-    { id: 'claude', name: 'Claude Code', delta: 15_000, rate: 10_000, lastAt: now - 3000 },
-  ], now);
-  assert.equal(multi.count, 3);
-  assert.equal(multi.title, '3 个 AI 并行');
-  assert.equal(multi.namesText, 'Antigravity · Codex 等');
-  assert.equal(multi.totalDelta, 140_000);
-  assert.equal(multi.totalRate, 75_000);
+  const pts = computeTokenSparkPoints([0, 500, 12_000, 80_000, 4_000, 180_000], 168, 44);
+  assert.equal(pts.length, 6);
+  // Zero lies on the baseline; highest sample reaches near the top padding
+  assert.ok(pts[0].y > pts[5].y);
+  assert.ok(pts[3].y < pts[4].y);
+  assert.ok(pts.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)));
 });

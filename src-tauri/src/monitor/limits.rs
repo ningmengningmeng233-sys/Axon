@@ -147,8 +147,9 @@ pub fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
     let mm: i64 = rest.get(3..5)?.parse().ok()?;
     let ss: i64 = rest.get(6..8).and_then(|x| x.parse().ok()).unwrap_or(0);
     let mut tz_offset_secs: i64 = 0;
-    if let Some(tz_pos) = rest[6..].find(['+', '-']) {
-        let tz = &rest[6 + tz_pos..];
+    let tail = rest.get(6..).unwrap_or("");
+    if let Some(tz_pos) = tail.find(['+', '-']) {
+        let tz = &tail[tz_pos..];
         let sign = if tz.starts_with('-') { -1 } else { 1 };
         let digits: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
         if digits.len() >= 2 {

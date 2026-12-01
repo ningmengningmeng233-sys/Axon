@@ -1,5 +1,5 @@
-import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
-import type { ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
+import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
+import type { AppearanceUpdatedPayload, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 
 export function shouldAllowSessionCheckbox(riskLevel: RiskLevel, allowSessionGrant: boolean): boolean {
@@ -32,7 +32,6 @@ const reasonZh = (detail: string, risk: RiskLevel) => {
 };
 
 function initApproveUi(): void {
-  warmIpc();
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
   const shell = $('approve-shell'), badge = $('risk-badge'), title = $('req-title'), meta = $('req-meta');
   const rChip = $('req-reason'), hint = $('req-hint'), detail = $('req-detail'), diffEl = $('req-diff');
@@ -67,7 +66,9 @@ function initApproveUi(): void {
     const trustWs = ok && trust && can;
     cur = null;
     stop();
-    void ipc.resolveApproval(req.id, ok, ok && can && (chkGrant.checked || trustWs), edited, trustWs).catch(() => {});
+    void ipc.resolveApproval(req.id, ok, ok && can && (chkGrant.checked || trustWs), edited, trustWs).catch(() => {
+      cur = req;
+    });
   };
 
   const render = (req: ApprovalRequestPayload) => {
@@ -125,6 +126,10 @@ function initApproveUi(): void {
     else if (k === 'n') { e.preventDefault(); submit(false); }
   });
   syncTheme();
+  addEventListener('beforeunload', stop);
+  void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
+    document.documentElement.dataset.theme = p.theme === 'light' ? 'light' : 'dark';
+  });
   void listenEvent<ApprovalRequestPayload>(TAURI_EVENTS.APPROVAL_REQUEST, render);
   void ipc.getPendingApproval().then((r) => { if (r) render(r); }).catch(() => {});
 }

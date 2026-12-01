@@ -31,14 +31,9 @@ export type { DiffLine } from '../shared/diff.ts';
 
 export const PERIOD_SCOPES: ReadonlyArray<UsagePeriodKey> = ['today', 'last7d', 'last30d', 'all'];
 export const PANEL_VIEWS = ['overview', 'limits', 'clients', 'heatmap', 'sessions'] as const;
-export type PanelModuleView = (typeof PANEL_VIEWS)[number];
 export type McpCopyMode = 'url' | 'json' | 'cherry' | 'header' | 'endpoint' | 'token';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
-
-export function maskMcpUrl(url: string): string {
-  return url.replace(/(\/mcp\/)(.{4}).*$/, '$1$2••••••••');
-}
 
 export function formatHeroTokens(n: number): string {
   return !Number.isFinite(n) || n <= 0 ? '0' : Math.round(n).toLocaleString('en-US');
@@ -465,13 +460,6 @@ export function computeSettingsSearchVisibility(
   return { hasQuery: true, matchedGroups, itemMatches };
 }
 
-export function resolveHomeModuleOrderFromPrefs(
-  prefs: ReadonlyArray<HomeModulePref> | null | undefined,
-): HomeModulePref[] {
-  if (!prefs || !prefs.length) return DEFAULT_HOME_MODULE_PREFS.map((m) => ({ ...m }));
-  return normalizeHomeModules(prefs);
-}
-
 export function buildMiniCardViewModel(
   snapshot: MonitorSnapshot,
   period: UsagePeriodKey,
@@ -484,10 +472,6 @@ export function buildMiniCardViewModel(
     calls: stats.message_count,
     clients: stats.clients.length,
   };
-}
-
-export function moduleLabelById(id: HomeModuleId): string {
-  return HOME_MODULE_META.find((item) => item.id === id)?.label ?? id;
 }
 
 export const LIMIT_PROVIDER_CATALOG: ReadonlyArray<{

@@ -3398,8 +3398,6 @@ fn build_probe_client_with_timeout(
 }
 
 struct RawSendResult {
-    #[allow(dead_code)]
-    url: String,
     status: reqwest::StatusCode,
     headers: Vec<HeaderClue>,
     body: String,
@@ -3582,8 +3580,8 @@ async fn send_probe_http(
         .await
         .map_err(|e| format!("读取响应体失败: {}", e))?;
     let latency_ms = started.elapsed().as_millis() as u64;
+    let _ = url;
     Ok(RawSendResult {
-        url,
         status,
         headers,
         body: raw_body,

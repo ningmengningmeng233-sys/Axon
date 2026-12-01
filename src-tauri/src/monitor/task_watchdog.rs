@@ -61,7 +61,6 @@ struct TrackedSession {
 pub struct WatchdogTracker {
     sessions: HashMap<String, TrackedSession>,
     last_notified_by_tool: HashMap<String, u64>,
-    mcp_prev_jobs: usize,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -260,7 +259,6 @@ impl WatchdogTracker {
         } else {
             TailSignal::Activity
         };
-        self.mcp_prev_jobs = active_jobs;
         self.record_event("mcp", "bridge", signal, now_ms);
     }
 
@@ -371,11 +369,12 @@ pub fn extract_tail_tokens(tail: &str) -> u64 {
                 .or_else(|| v.get("message").and_then(|m| m.get("usage")))
                 .or_else(|| v.get("payload").and_then(|p| p.get("info")).and_then(|i| i.get("last_token_usage")))
                 .map(|u| {
-                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
+                    let parts = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
                         + u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)
                         + u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0)
-                        + u.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0)
-                        + u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0)
+                        + u.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let total = u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    parts.max(total)
                 })
                 .unwrap_or(0);
             let best = direct.max(nested);
@@ -590,7 +589,8 @@ fn watch_directory_win32<P>(
         return;
     }
 
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = vec![0u32; 4096];
+    let buf_bytes = (buffer.len() * std::mem::size_of::<u32>()) as u32;
     let mut bytes_returned: u32 = 0;
 
     while !wd.stop.load(Ordering::Relaxed) {
@@ -598,7 +598,7 @@ fn watch_directory_win32<P>(
             ReadDirectoryChangesW(
                 dir_handle,
                 buffer.as_mut_ptr() as *mut _,
-                buffer.len() as u32,
+                buf_bytes,
                 true,
                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
                 Some(&mut bytes_returned),
@@ -611,10 +611,19 @@ fn watch_directory_win32<P>(
             continue;
         }
 
+        let valid_bytes = (bytes_returned as usize).min(buf_bytes as usize);
+        let raw_ptr = buffer.as_ptr() as *const u8;
         let mut offset = 0usize;
-        while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes_returned as usize {
-            let info = unsafe { &*(buffer.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
-            let name_len = (info.FileNameLength as usize) / 2;
+        while offset % 4 == 0
+            && offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= valid_bytes
+        {
+            let info = unsafe { &*(raw_ptr.add(offset) as *const FILE_NOTIFY_INFORMATION) };
+            let name_bytes = info.FileNameLength as usize;
+            let name_offset = offset + 12;
+            if name_offset + name_bytes > valid_bytes {
+                break;
+            }
+            let name_len = name_bytes / 2;
             let name_ptr = info.FileName.as_ptr();
             let rel_name = unsafe {
                 let slice = std::slice::from_raw_parts(name_ptr, name_len);
