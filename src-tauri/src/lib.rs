@@ -292,6 +292,7 @@ pub struct BallMenuState {
     pub smart_avoid: bool,
     pub today_tokens: u64,
     pub today_cost_usd: f64,
+    pub avg_7d_tokens: u64,
     pub usd_to_cny: f64,
     pub currency: String,
     pub live_rate_tok_per_min: u64,
@@ -2314,6 +2315,16 @@ mod commands {
         let wd_rate = state.task_watchdog.live_rate_tok_per_min();
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
         let today = mon.periods.get("today");
+        let last7d_total = mon.periods.get("last7d").map(|p| p.total_tokens).unwrap_or(0);
+        let active_7d_days = mon
+            .daily_history
+            .iter()
+            .rev()
+            .take(7)
+            .filter(|d| d.total_tokens > 0)
+            .count()
+            .max(1) as u64;
+        let avg_7d_tokens = last7d_total / active_7d_days;
         BallMenuState {
             tunnel_running,
             tunnel_endpoint,
@@ -2328,6 +2339,7 @@ mod commands {
             smart_avoid: cfg.stealth.smart_avoid,
             today_tokens: today.map(|p| p.total_tokens).unwrap_or(0),
             today_cost_usd: today.map(|p| p.cost_usd).unwrap_or(0.0),
+            avg_7d_tokens,
             usd_to_cny: mon.usd_to_cny,
             currency: match cfg.monitor.currency {
                 crate::config::CurrencyCode::USD => "USD".to_string(),
@@ -3800,6 +3812,8 @@ pub fn run() {
                     }));
                 let app_wd = handle.clone();
                 let app_pulse = handle.clone();
+                let st_pulse = Arc::clone(&state_for_setup);
+                let last_fast_refresh_ms = Arc::new(AtomicU64::new(0));
                 state_for_setup.task_watchdog.start(
                     move |ev| {
                         let _ = app_wd.emit(EVENT_TASK_COMPLETED, ev.clone());
@@ -3814,6 +3828,26 @@ pub fn run() {
                     },
                     move |pulse| {
                         let _ = app_pulse.emit(EVENT_BALL_LIVE_PULSE, pulse);
+                        let now_ms = crate::monitor::limits::now_unix_ms();
+                        let prev = last_fast_refresh_ms.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev) >= 12_000
+                            && last_fast_refresh_ms
+                                .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            let app_r = app_pulse.clone();
+                            let st_r = Arc::clone(&st_pulse);
+                            tauri::async_runtime::spawn(async move {
+                                let cfg = st_r
+                                    .config
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone();
+                                let lb_stats = st_r.token_stats.snapshot();
+                                let snap = st_r.monitor.refresh_usage(false, &cfg, &lb_stats).await;
+                                let _ = app_r.emit(EVENT_MONITOR_UPDATED, &snap);
+                            });
+                        }
                     },
                 );
                 let app_prog = handle.clone();

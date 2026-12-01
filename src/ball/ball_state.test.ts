@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   classifyLatencyTier,
   computeEdgePeekPosition,
+  computeOrbMeter,
   computeOrbTelemetry,
   createBallCapsuleController,
+  formatOrbCompactTokens,
   isRightDocked,
   mapStateToMotionMode,
   mapTunnelToBallState,
@@ -330,4 +332,51 @@ test('orb harmonizes palette and recommended skin with active UI theme preset', 
 
   const daylightIdle = computeOrbTelemetry('ready', 50, 0, 0, 'daylight-crystal');
   assert.ok(daylightIdle.c1[2] > daylightIdle.c1[0] + 150);
+});
+
+test('computeOrbMeter maps budget and 7-day daily average scales into deterministic tiers and ring fill', () => {
+  assert.equal(formatOrbCompactTokens(0), '0');
+  assert.equal(formatOrbCompactTokens(12_400), '12.4K');
+  assert.equal(formatOrbCompactTokens(673_000_000), '673M');
+  assert.equal(formatOrbCompactTokens(1_850_000_000), '1.9B');
+
+  // Budget ruler takes priority when daily budget is configured
+  const budgetCalm = computeOrbMeter({
+    todayTokens: 500_000,
+    todayCostUsd: 5,
+    usdToCny: 7.2,
+    budgetAmount: 100,
+    budgetCurrency: 'CNY',
+    avg7dTokens: 400_000,
+  });
+  assert.equal(budgetCalm.mode, 'budget');
+  assert.equal(budgetCalm.scaleLabel, '日预算');
+  assert.equal(budgetCalm.percent, 36);
+  assert.equal(budgetCalm.tier, 'calm');
+
+  const budgetHot = computeOrbMeter({
+    todayTokens: 900_000,
+    todayCostUsd: 14,
+    usdToCny: 7.2,
+    budgetAmount: 100,
+    budgetCurrency: 'CNY',
+    avg7dTokens: 400_000,
+  });
+  assert.equal(budgetHot.tier, 'hot');
+  assert.equal(budgetHot.arcFill, 1);
+
+  // Without budget, falls back cleanly to 7-day daily average ruler
+  const avgWarm = computeOrbMeter({
+    todayTokens: 750_000,
+    todayCostUsd: 1,
+    usdToCny: 7.2,
+    budgetAmount: 0,
+    budgetCurrency: 'CNY',
+    avg7dTokens: 1_000_000,
+  });
+  assert.equal(avgWarm.mode, 'avg7d');
+  assert.equal(avgWarm.scaleLabel, '近7日均');
+  assert.equal(avgWarm.percent, 75);
+  assert.equal(avgWarm.tier, 'warm');
+  assert.equal(avgWarm.subText, '75%');
 });

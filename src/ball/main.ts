@@ -1,10 +1,10 @@
 import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
-import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot, TunnelState } from '../shared/ipc.ts';
-import { classifyLatencyTier, computeOrbTelemetry, createOrbCanvasController, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
-import type { OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
+import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
+import { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
+import type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
-export { classifyLatencyTier, computeOrbTelemetry, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme };
-export type { OrbNetTier, OrbSkinId, OrbTelemetry };
+export { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme };
+export type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSkinId, OrbTelemetry };
 export type BallVisualState = 'off' | 'starting' | 'ready' | 'working' | 'reconnecting' | 'approval';
 export type PillKind = 'read' | 'write' | 'done' | 'approval' | 'working' | 'warn';
 export interface BallCapsuleState { visible: boolean; label: string; kind: PillKind; persistent: boolean; generation: number; }
@@ -97,41 +97,80 @@ const SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
 function initBallUi(): void {
   warmIpc();
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
-  const root = $('orb-root'), wrap = $('orb-wrap'), cv = $<HTMLCanvasElement>('orb-canvas');
+  const root = $('orb-root'), wrap = $('orb-wrap');
   const img = $<HTMLImageElement>('orb-skin-img'), pill = $('orb-pill'), pillText = $('pill-text');
+  const arcEl = document.getElementById('orb-arc') as SVGCircleElement | null;
+  const beadEl = document.getElementById('orb-bead') as SVGCircleElement | null;
+  const valEl = $('orb-val'), subEl = $('orb-sub');
   if (!root || !img || !pill || !pillText) return;
 
-  const orb = cv ? createOrbCanvasController(cv, (c1, c2, c3, spin, aa) => {
-    const s = root.style;
-    s.setProperty('--c1', c1); s.setProperty('--c2', c2); s.setProperty('--c3', c3);
-    s.setProperty('--aura', c1 + Math.round(Math.max(0.2, Math.min(0.9, aa)) * 255).toString(16).padStart(2, '0'));
-  }) : null;
-  let lastTok = 0, peekOn = false, peekT: number | null = null, dropT: number | null = null;
-  let mcpRate = 0, monitorRate = 0, lastMonToday = -1, lastMonAt = 0, lastTrafficAt = 0, decayT: number | null = null;
+  const ARC_CIRC = 2 * Math.PI * 53.5;
+  let peekOn = false, peekT: number | null = null, dropT: number | null = null;
   let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
-
-  const clrDecay = () => { if (decayT !== null) { clearTimeout(decayT); decayT = null; } };
-  const pushLiveRate = (pulse = 0) => {
-    const combined = Math.max(mcpRate, monitorRate);
-    orb?.setTelemetry(undefined, combined, pulse);
-    clrDecay();
-    // Self-stopping idle cooldown timer: smoothly cools orb back to calm resting color when traffic pauses
-    if (combined > 0) {
-      decayT = setTimeout(() => {
-        decayT = null;
-        if (Date.now() - lastTrafficAt < 18_000) {
-          pushLiveRate(0);
-          return;
-        }
-        mcpRate = mcpRate < 150 ? 0 : Math.round(mcpRate * 0.58);
-        monitorRate = monitorRate < 150 ? 0 : Math.round(monitorRate * 0.58);
-        pushLiveRate(0);
-      }, 6_000);
-    }
-  };
+  let activePreset = 'obsidian-prism';
+  let baseTodayTok = 0, liveAddedTok = 0, avg7dTok = 0;
   let todayCostUsd = 0, usdToCny = 7.2;
   let budgetAmount = 0, budgetCurrency = 'CNY', budgetNotifiedDay = '';
   let ballOpacity = 100, opacitySaveT: number | null = null, taskDoneT: number | null = null;
+  let flowT: number | null = null, deltaHideT: number | null = null, recentDeltaTok = 0;
+
+  const applyPresetClass = (presetId?: string | null) => {
+    const p = (presetId || '').trim() || 'obsidian-prism';
+    activePreset = p;
+    root.className = `${root.className.replace(/\bpreset-\S+/g, '').trim()} preset-${p}`;
+  };
+
+  const renderOrbMeter = () => {
+    const displayTok = baseTodayTok + liveAddedTok;
+    const m = computeOrbMeter({
+      todayTokens: displayTok,
+      todayCostUsd,
+      usdToCny,
+      budgetAmount,
+      budgetCurrency,
+      avg7dTokens: avg7dTok,
+    });
+    root.classList.remove('tier-calm', 'tier-warm', 'tier-hot');
+    root.classList.add(`tier-${m.tier}`);
+
+    if (valEl) valEl.textContent = m.mainText;
+    if (subEl) {
+      if (recentDeltaTok > 0) {
+        subEl.textContent = `+${formatOrbCompactTokens(recentDeltaTok)}`;
+        subEl.classList.add('is-delta');
+      } else {
+        subEl.textContent = m.subText;
+        subEl.classList.remove('is-delta');
+      }
+    }
+    if (arcEl) {
+      arcEl.style.strokeDashoffset = (ARC_CIRC * (1 - m.arcFill)).toFixed(2);
+    }
+    if (beadEl) {
+      const showBead = m.arcFill > 0.02;
+      beadEl.classList.toggle('is-visible', showBead);
+      if (showBead) {
+        const theta = (-Math.PI / 2) + m.arcFill * Math.PI * 2;
+        beadEl.setAttribute('cx', (60 + 53.5 * Math.cos(theta)).toFixed(2));
+        beadEl.setAttribute('cy', (60 + 53.5 * Math.sin(theta)).toFixed(2));
+      }
+    }
+  };
+
+  const triggerLiveFlow = (deltaTokens: number) => {
+    const add = Math.max(0, Math.round(deltaTokens || 0));
+    if (add > 0) {
+      liveAddedTok += add;
+      recentDeltaTok += add;
+    }
+    root.classList.add('is-flowing');
+    if (flowT !== null) clearTimeout(flowT);
+    flowT = setTimeout(() => { flowT = null; root.classList.remove('is-flowing'); }, 5500);
+    if (deltaHideT !== null) clearTimeout(deltaHideT);
+    deltaHideT = setTimeout(() => { deltaHideT = null; recentDeltaTok = 0; renderOrbMeter(); }, 4500);
+    renderOrbMeter();
+  };
+
   const applyOpacity = (pct: number) => {
     ballOpacity = Math.max(25, Math.min(100, Math.round(pct)));
     root.style.opacity = String(ballOpacity / 100);
@@ -139,6 +178,7 @@ function initBallUi(): void {
   const evalBudgetAlert = () => {
     if (budgetAmount <= 0 || !Number.isFinite(todayCostUsd)) {
       root.classList.remove('budget-warn', 'budget-over');
+      renderOrbMeter();
       return;
     }
     const spent = budgetCurrency === 'CNY' ? todayCostUsd * Math.max(1, usdToCny) : todayCostUsd;
@@ -155,6 +195,7 @@ function initBallUi(): void {
         cap.handleProgress({ label: `今日花费超 ${sym}${Math.round(budgetAmount)}`, kind: 'warn', ttl_ms: 4200 });
       }
     }
+    renderOrbMeter();
   };
   const playSoftChime = () => {
     try {
@@ -176,21 +217,21 @@ function initBallUi(): void {
     } catch {}
   };
   const ingestMonitorRate = (snap: MonitorSnapshot) => {
+    const todayTok = snap.periods?.today?.total_tokens ?? 0;
+    const last7dTotal = snap.periods?.last7d?.total_tokens ?? 0;
+    const recentActive = (snap.daily_history ?? [])
+      .slice(-7)
+      .filter((d) => (d.total_tokens ?? 0) > 0).length;
+    avg7dTok = last7dTotal > 0 ? Math.round(last7dTotal / Math.max(1, recentActive)) : 0;
+    const prevBase = baseTodayTok;
+    baseTodayTok = todayTok;
+    liveAddedTok = 0;
     todayCostUsd = snap.periods?.today?.cost_usd ?? 0;
     usdToCny = snap.usd_to_cny || 7.2;
-    evalBudgetAlert();
-    const todayTok = snap.periods?.today?.total_tokens ?? 0;
-    const now = Date.now();
-    if (lastMonToday >= 0 && todayTok > lastMonToday && lastMonAt > 0) {
-      const delta = todayTok - lastMonToday;
-      const elapsedMin = Math.max(0.5, (now - lastMonAt) / 60_000);
-      monitorRate = Math.round(delta / elapsedMin);
-      lastTrafficAt = now;
-      const pulse = Math.min(0.5, 0.12 + Math.log10(1 + delta / 10000) * 0.16);
-      pushLiveRate(pulse);
+    if (prevBase > 0 && todayTok > prevBase) {
+      triggerLiveFlow(todayTok - prevBase);
     }
-    lastMonToday = todayTok;
-    lastMonAt = now;
+    evalBudgetAlert();
   };
 
   const q = (p: Promise<unknown>) => { void p.catch(() => {}); };
@@ -235,36 +276,27 @@ function initBallUi(): void {
     const cs = localStorage.getItem(SKIN_KEY), has = Boolean(cs);
     root.classList.toggle('has-custom-skin', has);
     if (cs) img.src = cs; else img.removeAttribute('src');
-    orb?.update(vis, skin, has);
   };
   const applyState = (ev: BallStateEvent) => {
     peekOn = ev.edge_peek;
     vis = ev.kill_switched ? 'approval' : mapTunnelToBallState(ev.tunnel_kind, ev.tunnel_phase, ev.has_working_job, ev.has_pending_approval);
     skin = normalizeOrbSkin(ev.skin);
     root.className = `${root.className.replace(/\b(?:state|skin)-\S+/g, '').trim()} state-${vis} skin-${skin}`;
-    if (ev.latency_ms !== undefined) orb?.setTelemetry(ev.latency_ms);
-    if (ev.rate_tok_per_min !== undefined) {
-      mcpRate = Math.max(0, Math.round(ev.rate_tok_per_min));
-      if (mcpRate > 0) lastTrafficAt = Date.now();
-      pushLiveRate(0);
-    }
+    applyPresetClass(activePreset);
+    renderOrbMeter();
     paintSkin();
     cap.handleState(ev, vis);
     schedPeek();
   };
 
   addEventListener('storage', (e) => { if (e.key === SKIN_KEY) paintSkin(); });
-  root.addEventListener('mouseenter', () => { clrPeek(); unpeek(); orb?.setPointer(0, 0, true); });
-  wrap?.addEventListener('pointermove', (e) => {
-    const r = wrap.getBoundingClientRect();
-    orb?.setPointer(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, true);
-  });
-  root.addEventListener('mouseleave', () => { setDrop(false); orb?.setPointer(0, 0, false); schedPeek(); });
+  root.addEventListener('mouseenter', () => { clrPeek(); unpeek(); });
+  root.addEventListener('mouseleave', () => { setDrop(false); schedPeek(); });
   addEventListener('blur', () => setDrop(false));
 
   let pid: number | null = null, sx0 = 0, sy0 = 0, ldx = 0, ldy = 0, drag = false, rafP = false, hw = false;
   let begP: Promise<boolean> | null = null;
-  const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); orb?.setDragging(false); };
+  const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); };
   const resync = () => {
     if (!cap.isVisible() && outerWidth > 80) syncExp(false);
     else if (cap.isVisible()) { root.classList.toggle('is-pill-left', rightDock()); if (outerWidth <= 80) syncExp(true); }
@@ -294,7 +326,7 @@ function initBallUi(): void {
     if ((e.buttons & 1) === 0) return endGest(false);
     const dpr = devicePixelRatio || 1;
     ldx = Math.round((e.screenX - sx0) * dpr); ldy = Math.round((e.screenY - sy0) * dpr);
-    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; orb?.setDragging(true); return q(ipc.updateBallDrag(ldx, ldy)); }
+    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; return q(ipc.updateBallDrag(ldx, ldy)); }
     if (!rafP) { rafP = true; requestAnimationFrame(() => { rafP = false; if (drag && !hw) q(ipc.updateBallDrag(ldx, ldy)); }); }
   });
   addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); else if (root.classList.contains('is-dragging')) clrDrag(); });
@@ -337,32 +369,31 @@ function initBallUi(): void {
     else return;
     paintSkin();
   });
-  addEventListener('beforeunload', () => { clrDecay(); cap.dispose(); orb?.dispose(); });
+  addEventListener('beforeunload', () => {
+    if (flowT !== null) clearTimeout(flowT);
+    if (deltaHideT !== null) clearTimeout(deltaHideT);
+    cap.dispose();
+  });
   void listenEvent<BallProgressEvent>(TAURI_EVENTS.BALL_PROGRESS, (ev) => {
     cap.handleProgress(ev);
-    if (ev.kind === 'read' || ev.kind === 'write' || ev.kind === 'done') orb?.setTelemetry(undefined, undefined, ev.kind === 'write' ? 0.45 : 0.3);
   });
+  let lastMcpTok = 0;
   void listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (st) => {
     const t = st.session?.total_tokens ?? 0;
-    const pulse = t > lastTok ? Math.min(0.6, 0.15 + Math.log10(1 + (t - lastTok) / 800) * 0.2) : 0;
-    lastTok = t;
-    mcpRate = Math.max(0, Math.round(st.rate_tok_per_min || 0));
-    if (mcpRate > 0) lastTrafficAt = Date.now();
-    pushLiveRate(pulse);
+    if (lastMcpTok > 0 && t > lastMcpTok) {
+      triggerLiveFlow(t - lastMcpTok);
+    }
+    lastMcpTok = t;
   });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, ingestMonitorRate);
   void listenEvent<{ tool_id: string; delta_tokens: number; est_rate_tok_per_min: number }>(
     TAURI_EVENTS.BALL_LIVE_PULSE,
     (p) => {
-      const r = Math.max(0, Math.round(p.est_rate_tok_per_min || 0));
-      if (r <= 0) return;
-      monitorRate = Math.max(r, Math.round(monitorRate * 0.72 + r * 0.45));
-      lastTrafficAt = Date.now();
-      const pulse = Math.min(0.85, 0.24 + Math.log10(1 + Math.max(100, p.delta_tokens || 0) / 1500) * 0.22);
-      pushLiveRate(pulse);
+      if ((p.delta_tokens ?? 0) > 0) {
+        triggerLiveFlow(p.delta_tokens);
+      }
     },
   );
-  void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (ts) => orb?.setTelemetry(ts.phase === 'Online' ? ts.latency_ms : null));
   void listenEvent<boolean>(TAURI_EVENTS.BALL_PASSTHROUGH, (on) => {
     root.classList.toggle('is-passthrough', Boolean(on));
   });
@@ -378,15 +409,14 @@ function initBallUi(): void {
     root.classList.add('is-task-done');
     if (taskDoneT !== null) clearTimeout(taskDoneT);
     taskDoneT = setTimeout(() => { taskDoneT = null; root.classList.remove('is-task-done'); }, 2400);
-    orb?.setTelemetry(undefined, undefined, 0.55);
     if (ev.play_sound) playSoftChime();
   });
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (ev) => {
-    orb?.setThemePreset(ev.appearance?.theme_preset);
+    applyPresetClass(ev.appearance?.theme_preset);
   });
   void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, applyState);
   void ipc.getAppState().then((s) => {
-    orb?.setThemePreset(s.config.appearance?.theme_preset);
+    applyPresetClass(s.config.appearance?.theme_preset);
     budgetAmount = s.config.daily_budget_amount ?? 0;
     budgetCurrency = s.config.daily_budget_currency ?? 'CNY';
     applyOpacity(s.config.ball_opacity ?? 100);
@@ -394,14 +424,11 @@ function initBallUi(): void {
     applyState({
       tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,
       has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已熔断' : '',
-      skin: s.config.skin, edge_peek: s.config.stealth.edge_peek, latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
+      skin: s.config.skin, edge_peek: Boolean(s.config.stealth.edge_peek || s.config.stealth.smart_avoid), latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
     });
   }).catch(() => {});
   void ipc.getTokenStats().then((s) => {
-    lastTok = s.session?.total_tokens ?? 0;
-    mcpRate = Math.max(0, Math.round(s.rate_tok_per_min || 0));
-    if (mcpRate > 0) lastTrafficAt = Date.now();
-    pushLiveRate(0);
+    lastMcpTok = s.session?.total_tokens ?? 0;
   }).catch(() => {});
   void ipc.getMonitorSnapshot().then(ingestMonitorRate).catch(() => {});
 }

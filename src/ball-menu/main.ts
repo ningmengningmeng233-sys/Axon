@@ -31,6 +31,21 @@ function fmtRate(ratePerMin: number): string {
 function renderState(st: BallMenuState): void {
   applyAppearanceToDocument(st.appearance, st.theme, document);
 
+  const lblEl = $('bmGlanceLabel');
+  if (lblEl) {
+    if (st.daily_budget_amount > 0) {
+      const fx = Math.max(1, st.usd_to_cny || 7.2);
+      const spent = st.daily_budget_currency === 'CNY' ? st.today_cost_usd * fx : st.today_cost_usd;
+      const pct = Math.min(999, Math.round((spent / st.daily_budget_amount) * 100));
+      lblEl.textContent = `今日 · 日预算 ${pct}%`;
+    } else if (st.avg_7d_tokens > 0) {
+      const pct = Math.min(999, Math.round((st.today_tokens / st.avg_7d_tokens) * 100));
+      lblEl.textContent = `今日 · 近7日均 ${pct}%`;
+    } else {
+      lblEl.textContent = '今日消耗';
+    }
+  }
+
   const costEl = $('bmTodayCost');
   if (costEl) costEl.textContent = fmtMoney(st.today_cost_usd, st.usd_to_cny, st.currency);
 

@@ -8,9 +8,9 @@
 </head>
 <body>
   <div id="menuRoot" class="bm-shell" role="menu" aria-label="智枢悬浮球快捷菜单">
-    <button class="bm-glance" data-action="open_dashboard" type="button" title="点击打开使用仪表板查看明细">
+    <button class="bm-glance" data-action="open_dashboard" type="button" title="点击打开使用仪表板查看明细；小球外圈按日预算（未设则按近7日均）0%~100% 映射：蓝绿<60% · 琥珀60~90% · 珊瑚≥90%">
       <div class="bm-glance-top">
-        <span class="bm-glance-label">今日消耗</span>
+        <span class="bm-glance-label" id="bmGlanceLabel">今日消耗</span>
         <span class="bm-rate-badge" id="bmRateBadge">待机</span>
       </div>
       <div class="bm-glance-main">

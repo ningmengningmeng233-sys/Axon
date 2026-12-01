@@ -37,6 +37,73 @@ export interface OrbTelemetry {
 
 const SKIN_INDEX: Record<OrbSkinId, number> = { bridge: 0, plasma: 1, galaxy: 2, glass: 3, caustic: 4, light: 5, prism: 6 };
 
+export type OrbMeterMode = 'budget' | 'avg7d' | 'baseline';
+export type OrbMeterTier = 'calm' | 'warm' | 'hot';
+
+export interface OrbMeterInput {
+  todayTokens: number;
+  todayCostUsd: number;
+  usdToCny: number;
+  budgetAmount: number;
+  budgetCurrency: string;
+  avg7dTokens: number;
+}
+
+export interface OrbMeterState {
+  mode: OrbMeterMode;
+  scaleLabel: string;
+  ratio: number;
+  arcFill: number;
+  percent: number;
+  tier: OrbMeterTier;
+  mainText: string;
+  subText: string;
+}
+
+export function formatOrbCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(n >= 10_000_000_000 ? 0 : 1)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 0 : 1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`;
+  return String(Math.round(n));
+}
+
+export function computeOrbMeter(input: OrbMeterInput): OrbMeterState {
+  const tok = Number.isFinite(input.todayTokens) ? Math.max(0, input.todayTokens) : 0;
+  const costUsd = Number.isFinite(input.todayCostUsd) ? Math.max(0, input.todayCostUsd) : 0;
+  const fx = Number.isFinite(input.usdToCny) && input.usdToCny > 0 ? input.usdToCny : 7.2;
+  const budget = Number.isFinite(input.budgetAmount) ? Math.max(0, input.budgetAmount) : 0;
+  const avg7d = Number.isFinite(input.avg7dTokens) ? Math.max(0, input.avg7dTokens) : 0;
+
+  let mode: OrbMeterMode;
+  let scaleLabel: string;
+  let ratio: number;
+
+  if (budget > 0) {
+    mode = 'budget';
+    scaleLabel = '日预算';
+    const spent = input.budgetCurrency === 'CNY' ? costUsd * fx : costUsd;
+    ratio = spent / budget;
+  } else if (avg7d > 0) {
+    mode = 'avg7d';
+    scaleLabel = '近7日均';
+    ratio = tok / avg7d;
+  } else {
+    mode = 'baseline';
+    scaleLabel = '今日基准';
+    ratio = tok / 500_000;
+  }
+
+  const safeRatio = Number.isFinite(ratio) ? Math.max(0, ratio) : 0;
+  const percent = Math.min(999, Math.round(safeRatio * 100));
+  const tier: OrbMeterTier = safeRatio >= 0.9 ? 'hot' : safeRatio >= 0.6 ? 'warm' : 'calm';
+  const arcFill = tok <= 0 && costUsd <= 0 ? 0 : Math.max(0.05, Math.min(1, safeRatio));
+  const mainText = formatOrbCompactTokens(tok);
+  const subText = mode === 'baseline' && tok <= 0 ? '待机' : `${percent}%`;
+
+  return { mode, scaleLabel, ratio: safeRatio, arcFill, percent, tier, mainText, subText };
+}
+
 export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
   if (raw === 'prism') return 'prism';
   if (raw === 'bridge' || raw === 'particles') return 'bridge';

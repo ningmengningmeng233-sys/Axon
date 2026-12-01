@@ -18,6 +18,7 @@ export interface StealthConfig {
   edge_peek: boolean;
   hide_fullscreen: boolean;
   capture_stealth: boolean;
+  smart_avoid?: boolean;
 }
 
 export interface WorkspaceBookmark {
@@ -510,6 +511,7 @@ export interface BallMenuState {
   smart_avoid: boolean;
   today_tokens: number;
   today_cost_usd: number;
+  avg_7d_tokens: number;
   usd_to_cny: number;
   currency: CurrencyCode;
   live_rate_tok_per_min: number;
