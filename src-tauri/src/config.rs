@@ -534,22 +534,22 @@ pub fn default_ball_menu_shortcuts() -> Vec<BallMenuShortcut> {
             target: "open_dashboard".to_string(),
         },
         BallMenuShortcut {
-            id: "ws".to_string(),
-            label: "工作目录".to_string(),
+            id: "orb_skin".to_string(),
+            label: "换球皮肤".to_string(),
             kind: "builtin".to_string(),
-            target: "open_workspace".to_string(),
+            target: "open_orb_skin".to_string(),
         },
         BallMenuShortcut {
-            id: "report".to_string(),
-            label: "复制战报".to_string(),
+            id: "snip".to_string(),
+            label: "区域截屏".to_string(),
             kind: "builtin".to_string(),
-            target: "copy_today_report".to_string(),
+            target: "capture_screenshot".to_string(),
         },
         BallMenuShortcut {
-            id: "theme".to_string(),
-            label: "一键换肤".to_string(),
+            id: "watchdog".to_string(),
+            label: "完工提醒".to_string(),
             kind: "builtin".to_string(),
-            target: "cycle_theme".to_string(),
+            target: "toggle_watchdog".to_string(),
         },
     ]
 }

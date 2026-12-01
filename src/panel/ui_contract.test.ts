@@ -639,6 +639,17 @@ test('default appearance is obsidian-prism and both windows expose two-segment c
 
   const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
   assert.match(orbSrc, /const sz = 256/);
+  assert.match(orbSrc, /uniform int M;/);
+  assert.match(orbSrc, /sdBladeL/);
+  assert.match(orbSrc, /M==6/);
+  assert.match(orbSrc, /gl\.uniform1i\(u\.M/);
+
+  const ballMenuHtml = readFileSync(new URL('ball-menu.html', root), 'utf8');
+  assert.match(ballMenuHtml, /id="bmSkinGrid"/);
+  assert.match(indexHtml, /id="menu-editor-modal"/);
+  assert.match(indexHtml, /id="btn-cc-pick-app"/);
+  assert.match(indexHtml, /id="btn-cc-pick-folder"/);
+  assert.doesNotMatch(indexHtml, /id="ball-menu-shortcuts-card"/);
 });
 
 test('optical prism rim uses 2D canvas near-field radial glow without static conic borders', () => {

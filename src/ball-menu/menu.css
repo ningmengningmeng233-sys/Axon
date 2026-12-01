@@ -140,6 +140,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   background: rgba(var(--accent-rgb, 102, 157, 246), 0.14);
 }
 
+.bm-tiles[hidden],
+.bm-skin-grid[hidden] {
+  display: none !important;
+}
+
 .bm-tiles {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -147,6 +152,75 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   flex: 1;
   align-content: start;
 }
+
+.bm-tile.is-muted {
+  color: var(--muted);
+}
+
+.bm-skin-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  flex: 1;
+  align-content: start;
+}
+
+.bm-skin-btn {
+  height: 36px;
+  padding: 3px 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.03);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  transition: background 100ms ease, border-color 100ms ease, transform 100ms ease;
+}
+
+.bm-skin-btn:hover {
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.13);
+  border-color: rgba(var(--accent-rgb, 102, 157, 246), 0.45);
+}
+
+.bm-skin-btn.is-active {
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.18);
+  border-color: var(--accent);
+}
+
+.bm-prism-svg,
+.bm-skin-dot {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: block;
+}
+
+.bm-skin-upload-svg {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+
+.bm-skin-btn:hover .bm-skin-upload-svg {
+  color: var(--accent);
+}
+
+.bm-skin-lb {
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text);
+}
+
+.bm-orb-bridge { background: radial-gradient(circle, #08101c 54%, #10b981 68%, #38bdf8 80%, #08101c 92%); }
+.bm-orb-plasma { background: radial-gradient(circle, #ffffff 4%, #38bdf8 22%, #4f46e5 58%, #090d24 92%); }
+.bm-orb-galaxy { background: radial-gradient(circle at 52% 48%, #fff3d6 6%, #f59e0b 22%, #a855f7 50%, #090b1a 84%); }
+.bm-orb-glass { background: radial-gradient(circle at 34% 40%, #3ba0ffdd, #0000 54%), radial-gradient(circle at 66% 58%, #a077ffdd, #0000 54%), radial-gradient(circle at 50% 62%, #34d399cc, #070910 80%); }
+.bm-orb-caustic { background: radial-gradient(circle at 30% 34%, #a5f3fc 0%, #22d3ee99 24%, #0000 54%), radial-gradient(circle at 52% 48%, #0ea5e9 10%, #0c4a6e 58%, #061830 92%); }
+.bm-orb-light { background: conic-gradient(from 210deg, #e2e8f0, #93c5fd, #f9a8d4, #fde68a, #6ee7b7, #cbd5e1, #e2e8f0); }
 
 .bm-tile {
   height: 31px;

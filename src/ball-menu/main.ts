@@ -28,7 +28,23 @@ function fmtRate(ratePerMin: number): string {
   return `● ${Math.round(ratePerMin)}/分`;
 }
 
-function iconMarkupFor(item: BallMenuShortcut): string {
+const ORB_SKIN_ITEMS: ReadonlyArray<readonly [string, string, string]> = [
+  ['prism', '图标', '黑曜光棱（项目图标款）'],
+  ['bridge', '极光', '彗星极光环'],
+  ['plasma', '离子', '特斯拉离子球'],
+  ['galaxy', '星河', '球内微缩星河'],
+  ['glass', '琉璃', '琉璃液珠球'],
+  ['caustic', '焦散', '水波光学焦散'],
+  ['light', '钛金', '量子钛金虹彩'],
+];
+
+const PRISM_MINI_SVG = `<svg class="bm-prism-svg" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#0d1118" stroke="rgba(134,234,202,0.5)" stroke-width="1.4"></circle><polygon points="16,5.5 7,21 11.4,21 16,13.2" fill="#f5f9fe"></polygon><polygon points="16,5.5 25,21 20.6,21 16,13.2" fill="#9fb0c7"></polygon><polygon points="16,16.8 19.6,21.2 16,25.2 12.4,21.2" fill="#86eaca"></polygon></svg>`;
+
+let skinPickerOpen = false;
+let currentState: BallMenuState | null = null;
+let currentSkin = 'prism';
+
+function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
   const wrap = (inner: string) =>
     `<svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
   if (item.kind === 'url') {
@@ -43,6 +59,14 @@ function iconMarkupFor(item: BallMenuShortcut): string {
   switch (item.target) {
     case 'open_dashboard':
       return wrap('<rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect>');
+    case 'open_orb_skin':
+      return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
+    case 'capture_screenshot':
+      return wrap('<path d="M2.5 5.2V3.8A1.3 1.3 0 0 1 3.8 2.5h1.4"></path><path d="M10.8 2.5h1.4a1.3 1.3 0 0 1 1.3 1.3v1.4"></path><path d="M13.5 10.8v1.4a1.3 1.3 0 0 1-1.3 1.3h-1.4"></path><path d="M5.2 13.5H3.8a1.3 1.3 0 0 1-1.3-1.3v-1.4"></path><circle cx="8" cy="8" r="1.9"></circle>');
+    case 'toggle_watchdog':
+      return watchdogOn
+        ? wrap('<path d="M11.8 6.3a3.8 3.8 0 0 0-7.6 0c0 3.2-1.2 4.3-1.2 4.3h10s-1.2-1.1-1.2-4.3"></path><path d="M6.8 12.6a1.3 1.3 0 0 0 2.4 0"></path>')
+        : wrap('<path d="M11.6 6.3a3.6 3.6 0 0 0-6.2-2.5"></path><path d="M4.2 6.6c0 2.9-1.2 4-1.2 4h7.5"></path><line x1="2.3" y1="2.3" x2="13.7" y2="13.7"></line>');
     case 'toggle_panel':
       return wrap('<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.1"></rect><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"></line>');
     case 'open_workspace':
@@ -64,20 +88,75 @@ function iconMarkupFor(item: BallMenuShortcut): string {
   }
 }
 
-function renderShortcuts(items: BallMenuShortcut[]): void {
+function setSkinPickerMode(open: boolean): void {
+  skinPickerOpen = open;
+  const grid = $('bmShortcutsGrid');
+  const skinGrid = $('bmSkinGrid');
+  const titleEl = $('bmSectionTitle');
+  const actBtn = $('bmSectionAction');
+  if (grid) grid.hidden = open;
+  if (skinGrid) skinGrid.hidden = !open;
+  if (titleEl) titleEl.textContent = open ? '灵珠皮肤（实时预览）' : '快捷动作';
+  if (actBtn) {
+    actBtn.textContent = open ? '← 返回' : '自定义';
+    actBtn.title = open ? '返回快捷动作' : '打开控制中心管理右键快捷项';
+  }
+  if (open) renderSkinGrid();
+}
+
+function renderSkinGrid(): void {
+  const skinGrid = $('bmSkinGrid');
+  if (!skinGrid) return;
+  skinGrid.replaceChildren();
+  for (const [id, shortName, fullTitle] of ORB_SKIN_ITEMS) {
+    const btn = document.createElement('button');
+    btn.className = `bm-skin-btn${currentSkin === id ? ' is-active' : ''}`;
+    btn.type = 'button';
+    btn.title = fullTitle;
+    const dot = id === 'prism'
+      ? PRISM_MINI_SVG
+      : `<span class="bm-skin-dot bm-orb-${id}"></span>`;
+    btn.innerHTML = `${dot}<span class="bm-skin-lb"></span>`;
+    const lb = btn.querySelector('.bm-skin-lb');
+    if (lb) lb.textContent = shortName;
+    btn.addEventListener('click', () => {
+      currentSkin = id;
+      renderSkinGrid();
+      void ipc.runBallMenuAction(`skin_live:${id}`);
+    });
+    skinGrid.appendChild(btn);
+  }
+  const imgBtn = document.createElement('button');
+  imgBtn.className = 'bm-skin-btn is-upload';
+  imgBtn.type = 'button';
+  imgBtn.title = '选择电脑里的图片作为悬浮球皮肤';
+  imgBtn.innerHTML = `<svg class="bm-skin-upload-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg><span class="bm-skin-lb">选图</span>`;
+  imgBtn.addEventListener('click', () => {
+    void ipc.runBallMenuAction('open_custom_skin_picker');
+  });
+  skinGrid.appendChild(imgBtn);
+}
+
+function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean): void {
   const grid = $('bmShortcutsGrid');
   if (!grid) return;
   grid.replaceChildren();
-  const list = items.slice(0, 8);
+  const list = items.slice(0, 6);
   for (const item of list) {
     const btn = document.createElement('button');
-    btn.className = 'bm-tile';
+    const isWatchdog = item.kind === 'builtin' && item.target === 'toggle_watchdog';
+    btn.className = `bm-tile${isWatchdog && !watchdogOn ? ' is-muted' : ''}`;
     btn.type = 'button';
-    btn.title = item.kind === 'builtin' ? item.label : `${item.label}（${item.target}）`;
-    btn.innerHTML = `${iconMarkupFor(item)}<span class="bm-tile-lb"></span>`;
+    const labelText = isWatchdog ? (watchdogOn ? '完工提醒' : '提醒已静音') : item.label;
+    btn.title = item.kind === 'builtin' ? labelText : `${item.label}（${item.target}）`;
+    btn.innerHTML = `${iconMarkupFor(item, watchdogOn)}<span class="bm-tile-lb"></span>`;
     const lb = btn.querySelector('.bm-tile-lb');
-    if (lb) lb.textContent = item.label;
+    if (lb) lb.textContent = labelText;
     btn.addEventListener('click', () => {
+      if (item.kind === 'builtin' && item.target === 'open_orb_skin') {
+        setSkinPickerMode(true);
+        return;
+      }
       void ipc.runBallMenuAction(`shortcut:${item.id}`);
     });
     grid.appendChild(btn);
@@ -85,6 +164,8 @@ function renderShortcuts(items: BallMenuShortcut[]): void {
 }
 
 function renderState(st: BallMenuState): void {
+  currentState = st;
+  currentSkin = (st.skin || 'prism').trim() || 'prism';
   applyAppearanceToDocument(st.appearance, st.theme, document);
 
   const lblEl = $('bmGlanceLabel');
@@ -115,7 +196,8 @@ function renderState(st: BallMenuState): void {
     rateEl.classList.toggle('is-live', live);
   }
 
-  renderShortcuts(st.ball_menu_shortcuts ?? []);
+  setSkinPickerMode(false);
+  renderShortcuts(st.ball_menu_shortcuts ?? [], Boolean(st.task_watchdog_enabled));
 }
 
 function init(): void {
@@ -126,8 +208,20 @@ function init(): void {
     });
   });
 
+  $('bmSectionAction')?.addEventListener('click', () => {
+    if (skinPickerOpen) {
+      setSkinPickerMode(false);
+      if (currentState) renderShortcuts(currentState.ball_menu_shortcuts ?? [], Boolean(currentState.task_watchdog_enabled));
+    } else {
+      void ipc.runBallMenuAction('open_menu_editor');
+    }
+  });
+
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') void ipc.runBallMenuAction('__close__');
+    if (e.key === 'Escape') {
+      if (skinPickerOpen) setSkinPickerMode(false);
+      else void ipc.runBallMenuAction('__close__');
+    }
   });
   window.addEventListener('contextmenu', (e) => e.preventDefault());
 

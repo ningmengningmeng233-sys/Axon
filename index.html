@@ -379,36 +379,13 @@
                   </div>
                 </div>
               </div>
-              <div class="settings-item" id="ball-menu-shortcuts-card" data-search-item="window" data-search-keywords="右键 菜单 快捷 自定义 DIY 网址 文件夹 按钮">
-                <div class="row-between" style="margin-bottom:6px">
-                  <span class="settings-item-label">右键快捷功能（自由增删，最多 8 项）</span>
-                  <button id="btn-reset-menu-shortcuts" class="micro-btn" type="button">恢复默认</button>
-                </div>
-                <div id="ball-menu-shortcuts-list" style="display:flex;flex-direction:column;gap:4px;margin-bottom:8px"></div>
-                <div style="display:flex;gap:5px;margin-bottom:6px">
-                  <select id="sel-builtin-shortcut" style="flex:1;min-width:0">
-                    <option value="open_dashboard|使用仪表板">内置：使用仪表板</option>
-                    <option value="toggle_panel|打开主面板">内置：打开主面板</option>
-                    <option value="open_workspace|工作目录">内置：打开工作目录</option>
-                    <option value="copy_today_report|复制战报">内置：复制今日战报</option>
-                    <option value="cycle_theme|一键换肤">内置：一键切换皮肤</option>
-                    <option value="toggle_currency|切换币种">内置：切换人民币/美元</option>
-                    <option value="refresh_stats|刷新用量">内置：刷新最新用量</option>
-                    <option value="toggle_tunnel|开关桥接">内置：启动/停止桥接隧道</option>
-                    <option value="copy_bridge|复制桥接">内置：复制 MCP 桥接地址</option>
-                    <option value="toggle_watchdog|完工提醒">内置：开关任务完工提醒</option>
-                  </select>
-                  <button id="btn-add-builtin-shortcut" class="ctrl-btn" type="button">添加</button>
-                </div>
-                <div style="display:flex;gap:5px;flex-wrap:wrap">
-                  <select id="sel-custom-shortcut-kind" style="width:94px">
-                    <option value="url">打开网址</option>
-                    <option value="path">目录/软件</option>
-                    <option value="snippet">复制文本</option>
-                  </select>
-                  <input id="input-custom-shortcut-label" type="text" maxlength="16" placeholder="按钮名（如 ChatGPT）" style="flex:1;min-width:96px" />
-                  <input id="input-custom-shortcut-target" type="text" placeholder="https://... 或本地路径/常用词" style="width:100%;margin-top:2px" />
-                  <button id="btn-add-custom-shortcut" class="ctrl-btn ctrl-accent" type="button" style="width:100%">+ 添加自定义快捷项</button>
+              <div class="settings-item" id="ball-menu-shortcuts-entry" data-search-item="window" data-search-keywords="右键 菜单 快捷 自定义 控制中心 截屏 软件 文件夹 网址">
+                <div class="settings-item-row">
+                  <div class="cc-entry-meta">
+                    <span class="settings-item-label">右键快捷菜单</span>
+                    <span id="ball-menu-shortcuts-count" class="cc-entry-badge">已选 4 项</span>
+                  </div>
+                  <button id="btn-open-menu-editor" class="ctrl-btn" type="button">管理快捷项 ›</button>
                 </div>
               </div>
               <label class="ios-row settings-item" data-search-item="window" data-search-keywords="贴边 半隐 灵珠">
@@ -423,9 +400,9 @@
                 <span>录屏 / 会议防窥隐身</span>
                 <input id="opt-stealth" class="ios-switch" type="checkbox" />
               </label>
-              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 黑曜 光棱 prism 极光 星河 琉璃">
+              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 黑曜 光棱 prism 极光 星河 琉璃 图片">
                 <div class="row-between">
-                  <span class="settings-item-label">灵珠皮肤（7 款内置）</span>
+                  <span class="settings-item-label">灵珠皮肤（7 款高清 + 自定义图）</span>
                   <button id="btn-clear-custom-skin" class="micro-btn" type="button" hidden>恢复内置</button>
                 </div>
                 <div id="skin-grid" class="skin-grid"></div>
@@ -665,6 +642,72 @@
       </div>
     </aside>
 
+    <!-- 控制中心式右键菜单独立弹窗 -->
+    <aside id="menu-editor-modal" class="menu-editor-modal glass-panel" hidden aria-label="自定义右键快捷菜单">
+      <div class="drawer-head row-between">
+        <div class="cc-head-left">
+          <span class="drawer-title">自定义右键菜单</span>
+          <span id="cc-count-pill" class="cc-count-pill">4 / 6</span>
+        </div>
+        <div class="cc-head-actions">
+          <button id="btn-reset-menu-shortcuts" class="micro-btn" type="button">恢复默认</button>
+          <button id="btn-close-menu-editor" class="icon-btn" type="button" title="关闭">✕</button>
+        </div>
+      </div>
+      <div class="drawer-body cc-body">
+        <section class="cc-section">
+          <div class="cc-section-head">
+            <span class="cc-section-title">当前菜单</span>
+            <span class="cc-section-sub">悬停调序或点 × 移除</span>
+          </div>
+          <div id="cc-active-grid" class="cc-active-grid"></div>
+        </section>
+
+        <section class="cc-section">
+          <div class="cc-section-head">
+            <span class="cc-section-title">精选实用工具</span>
+            <span class="cc-section-sub">点一下即可加入或取消</span>
+          </div>
+          <div id="cc-library-grid" class="cc-library-grid"></div>
+        </section>
+
+        <section class="cc-section">
+          <div class="cc-section-head">
+            <span class="cc-section-title">添加电脑里的快捷项</span>
+            <span class="cc-section-sub">系统弹窗直选，免手打路径</span>
+          </div>
+          <div class="cc-pick-row">
+            <button id="btn-cc-pick-app" class="cc-pick-btn" type="button">
+              <svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.6" width="11.6" height="8.6" rx="1.6"></rect><path d="M5.6 13.5h4.8"></path><path d="M8 11.2v2.3"></path></svg>
+              <span>选电脑软件</span>
+            </button>
+            <button id="btn-cc-pick-folder" class="cc-pick-btn" type="button">
+              <svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path></svg>
+              <span>选文件夹</span>
+            </button>
+            <button id="btn-cc-toggle-url" class="cc-pick-btn" type="button">
+              <svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"></circle><path d="M2.8 8h10.4"></path><path d="M8 2.5a8.5 8.5 0 0 1 0 11"></path><path d="M8 2.5a8.5 8.5 0 0 0 0 11"></path></svg>
+              <span>加常用网址</span>
+            </button>
+          </div>
+          <div id="cc-url-drawer" class="cc-url-drawer" hidden>
+            <div class="cc-url-presets">
+              <button class="cc-preset-chip" type="button" data-url-label="ChatGPT" data-url-href="https://chatgpt.com">ChatGPT</button>
+              <button class="cc-preset-chip" type="button" data-url-label="Claude" data-url-href="https://claude.ai">Claude</button>
+              <button class="cc-preset-chip" type="button" data-url-label="DeepSeek" data-url-href="https://chat.deepseek.com">DeepSeek</button>
+              <button class="cc-preset-chip" type="button" data-url-label="GitHub" data-url-href="https://github.com">GitHub</button>
+            </div>
+            <div class="cc-url-inputs">
+              <input id="input-cc-url-label" type="text" maxlength="14" placeholder="简称（如 哔哩哔哩）" />
+              <input id="input-cc-url-href" type="text" placeholder="粘贴网址 https://..." />
+              <button id="btn-cc-save-url" class="ctrl-btn ctrl-accent" type="button">添加</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <input id="input-custom-orb-img" type="file" accept="image/png,image/jpeg,image/webp" hidden />
     <div id="heatmap-tip" class="heatmap-tip" hidden></div>
     <div id="toast-bar" class="toast" hidden></div>
   </main>

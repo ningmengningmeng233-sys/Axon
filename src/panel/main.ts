@@ -459,6 +459,89 @@ function initPanelUi(): void {
     if (skinBallStatePill) skinBallStatePill.textContent = show ? '已开启' : '已隐藏';
   };
 
+  const ORB_SKIN_DEFS: ReadonlyArray<readonly [string, string, string]> = [
+    ['prism', '黑曜光棱', '图标'],
+    ['bridge', '彗星极光', '极光'],
+    ['plasma', '特斯拉离子', '离子'],
+    ['galaxy', '微缩星河', '星河'],
+    ['glass', '琉璃液珠', '琉璃'],
+    ['caustic', '水波焦散', '焦散'],
+    ['light', '钛金虹彩', '钛金'],
+  ];
+  const PRISM_ORB_SVG = '<svg class="orb-prism-svg" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#0d1118" stroke="rgba(134,234,202,0.52)" stroke-width="1.3"></circle><polygon points="16,5.5 7,21 11.4,21 16,13.2" fill="#f5f9fe"></polygon><polygon points="16,5.5 25,21 20.6,21 16,13.2" fill="#9fb0c7"></polygon><polygon points="16,16.8 19.6,21.2 16,25.2 12.4,21.2" fill="#86eaca"></polygon></svg>';
+  const UPLOAD_ORB_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg>';
+  const customOrbImgInput = byId('input-custom-orb-img') as HTMLInputElement | null;
+
+  const syncActiveOrbSkinUi = (skinId: string): void => {
+    const active = (skinId || 'prism').trim() || 'prism';
+    const hasCustom = Boolean(localStorage.getItem(CUSTOM_SKIN_KEY));
+    document.querySelectorAll<HTMLButtonElement>('.skin-card[data-skin], .orb-swatch-btn[data-skin]').forEach((btn) => {
+      btn.classList.toggle('active', !hasCustom && btn.dataset.skin === active);
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-skin-upload]').forEach((btn) => {
+      btn.classList.toggle('active', hasCustom);
+    });
+  };
+
+  const selectBuiltinOrbSkin = (id: string, name: string): void => {
+    localStorage.removeItem(CUSTOM_SKIN_KEY);
+    syncCustomSkinButton();
+    syncActiveOrbSkinUi(id);
+    if (currentSnap) currentSnap.config.skin = id;
+    void ipc.clearBallCustomSkin().catch(() => {});
+    saveLegacySettings({ skin: id }, `已切换灵珠「${name}」`);
+  };
+
+  let lastOrbPickerAt = 0;
+  const triggerCustomOrbImagePicker = (): void => {
+    if (!customOrbImgInput) return;
+    const now = Date.now();
+    if (now - lastOrbPickerAt < 1500) return;
+    lastOrbPickerAt = now;
+    customOrbImgInput.value = '';
+    customOrbImgInput.click();
+  };
+
+  customOrbImgInput?.addEventListener('change', () => {
+    const file = customOrbImgInput.files?.[0];
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+      showToast('请选择 PNG / JPG / WebP 图片');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawUrl) return;
+      const imgEl = new Image();
+      imgEl.onload = () => {
+        try {
+          const size = 256;
+          const cv = document.createElement('canvas');
+          cv.width = size;
+          cv.height = size;
+          const ctx = cv.getContext('2d');
+          if (!ctx) return;
+          const side = Math.min(imgEl.naturalWidth || size, imgEl.naturalHeight || size);
+          const sx = Math.max(0, Math.round(((imgEl.naturalWidth || size) - side) / 2));
+          const sy = Math.max(0, Math.round(((imgEl.naturalHeight || size) - side) / 2));
+          ctx.drawImage(imgEl, sx, sy, side, side, 0, 0, size, size);
+          const dataUrl = cv.toDataURL('image/png');
+          localStorage.setItem(CUSTOM_SKIN_KEY, dataUrl);
+          syncCustomSkinButton();
+          syncActiveOrbSkinUi(currentSnap?.config.skin ?? 'prism');
+          void ipc.setBallCustomSkin(dataUrl).then(() => {
+            showToast('已更换自定义灵珠图片');
+          }).catch(fail);
+        } catch (e) {
+          showToast(`处理图片失败：${formatIpcError(e)}`);
+        }
+      };
+      imgEl.src = rawUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+
   if (skinPickerPopover) {
     for (const preset of THEME_PRESETS) {
       const item = mk('button', 'skin-option');
@@ -484,6 +567,41 @@ function initPanelUi(): void {
     }
 
     skinPickerPopover.appendChild(mk('div', 'skin-menu-divider'));
+    const orbHead = mk('div', 'skin-menu-subhead');
+    orbHead.append(mk('span', '', '悬浮球皮肤'), mk('span', '', '7 款高清 + 选图'));
+    skinPickerPopover.appendChild(orbHead);
+
+    const orbRow = mk('div', 'skin-orb-row');
+    for (const [id, name, shortName] of ORB_SKIN_DEFS) {
+      const btn = mk('button', 'orb-swatch-btn');
+      btn.type = 'button';
+      btn.dataset.skin = id;
+      btn.title = id === 'prism' ? `${name}（项目图标款）` : name;
+      const dot = mk('span', `orb-swatch-dot orb-p-${id}`);
+      if (id === 'prism') dot.innerHTML = PRISM_ORB_SVG;
+      btn.append(dot, mk('span', 'orb-swatch-lb', shortName));
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        selectBuiltinOrbSkin(id, name);
+      });
+      orbRow.appendChild(btn);
+    }
+    const popUploadBtn = mk('button', 'orb-swatch-btn');
+    popUploadBtn.type = 'button';
+    popUploadBtn.dataset.skinUpload = '1';
+    popUploadBtn.title = '选择电脑里的图片作为悬浮球皮肤';
+    const upDot = mk('span', 'orb-swatch-dot orb-swatch-upload');
+    upDot.innerHTML = UPLOAD_ORB_SVG;
+    popUploadBtn.append(upDot, mk('span', 'orb-swatch-lb', '选图'));
+    popUploadBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closeMenus();
+      triggerCustomOrbImagePicker();
+    });
+    orbRow.appendChild(popUploadBtn);
+    skinPickerPopover.appendChild(orbRow);
+
+    skinPickerPopover.appendChild(mk('div', 'skin-menu-divider'));
     skinBallToggleBtn = mk('button', 'skin-ball-toggle is-on');
     skinBallToggleBtn.type = 'button';
     skinBallStatePill = mk('span', 'skin-ball-state', '已开启');
@@ -496,7 +614,7 @@ function initPanelUi(): void {
       syncSkinBallToggle(next);
       if (currentSnap) currentSnap.config.show_ball = next;
       void ipc.saveSettings({ show_ball: next }).then(() => {
-        showToast(next ? '已显示桌面悬浮球（自动匹配当前皮肤）' : '已隐藏桌面悬浮球，可随时在皮肤菜单或托盘打开');
+        showToast(next ? '已显示桌面悬浮球' : '已隐藏桌面悬浮球，可随时在皮肤菜单或托盘打开');
       }).catch((e: unknown) => {
         setChk(optShowBall, cur);
         syncSkinBallToggle(cur);
@@ -516,30 +634,29 @@ function initPanelUi(): void {
     btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
   });
 
-  // 初始化 7 款灵珠皮肤
+  // 初始化 7 款灵珠皮肤 + 本地选图卡片（4×2 对齐网格）
   const skinGrid = byId('skin-grid');
   if (skinGrid) {
-    const skins: ReadonlyArray<readonly [string, string]> = [
-      ['prism', '黑曜光棱'],
-      ['bridge', '彗星极光'],
-      ['plasma', '特斯拉离子'],
-      ['galaxy', '微缩星河'],
-      ['glass', '琉璃液珠'],
-      ['caustic', '水波焦散'],
-      ['light', '钛金虹彩'],
-    ];
-    for (const [id, name] of skins) {
+    for (const [id, name] of ORB_SKIN_DEFS) {
       const card = mk('button', 'skin-card');
       card.type = 'button';
       card.dataset.skin = id;
-      card.append(mk('span', `skin-orb orb-p-${id}`), mk('span', 'skin-name', name));
-      card.addEventListener('click', () => {
-        localStorage.removeItem(CUSTOM_SKIN_KEY);
-        syncCustomSkinButton();
-        saveLegacySettings({ skin: id }, `已切换灵珠「${name}」`);
-      });
+      card.title = id === 'prism' ? '黑曜光棱（项目图标同款）' : name;
+      const orbEl = mk('span', `skin-orb orb-p-${id}`);
+      if (id === 'prism') orbEl.innerHTML = PRISM_ORB_SVG;
+      card.append(orbEl, mk('span', 'skin-name', name));
+      card.addEventListener('click', () => selectBuiltinOrbSkin(id, name));
       skinGrid.appendChild(card);
     }
+    const imgCard = mk('button', 'skin-card');
+    imgCard.type = 'button';
+    imgCard.dataset.skinUpload = '1';
+    imgCard.title = '选择电脑里的图片作为悬浮球皮肤';
+    const imgOrb = mk('span', 'skin-orb skin-orb-upload');
+    imgOrb.innerHTML = UPLOAD_ORB_SVG;
+    imgCard.append(imgOrb, mk('span', 'skin-name', '本地选图'));
+    imgCard.addEventListener('click', () => triggerCustomOrbImagePicker());
+    skinGrid.appendChild(imgCard);
   }
 
   const syncAppearanceControls = (appearance: AppearanceConfig) => {
@@ -1801,10 +1918,8 @@ function initPanelUi(): void {
     if (inputCustomUrl && !customUrlDirty) inputCustomUrl.value = cfg.custom_tunnel_url ?? '';
     if (inputCustomCfg && !customCfgDirty) inputCustomCfg.value = cfg.custom_tunnel_config ?? '';
 
-    const activeSkin = cfg.skin || 'glass';
-    document.querySelectorAll<HTMLButtonElement>('.skin-card').forEach((c) => {
-      c.classList.toggle('active', c.dataset.skin === activeSkin);
-    });
+    const activeSkin = cfg.skin || 'prism';
+    syncActiveOrbSkinUi(activeSkin);
 
     setChk(optAutoRo, snap.auto_approve_readonly_cmds);
     setChk(optAutoWrite, snap.auto_approve_normal_writes);
@@ -2538,6 +2653,7 @@ function initPanelUi(): void {
   byId('btn-clear-custom-skin')?.addEventListener('click', () => {
     localStorage.removeItem(CUSTOM_SKIN_KEY);
     syncCustomSkinButton();
+    syncActiveOrbSkinUi(currentSnap?.config.skin ?? 'prism');
     void ipc.clearBallCustomSkin().catch(() => {});
     showToast('已恢复内置皮肤');
   });
@@ -2608,85 +2724,232 @@ function initPanelUi(): void {
   selBudgetCurrency?.addEventListener('change', commitBudget);
 
   type MenuShortcutItem = { id: string; label: string; kind: 'builtin' | 'url' | 'path' | 'snippet'; target: string };
+  const MAX_MENU_SHORTCUTS = 6;
   const DEFAULT_MENU_SHORTCUTS: MenuShortcutItem[] = [
     { id: 'dash', label: '使用仪表板', kind: 'builtin', target: 'open_dashboard' },
-    { id: 'ws', label: '工作目录', kind: 'builtin', target: 'open_workspace' },
-    { id: 'report', label: '复制战报', kind: 'builtin', target: 'copy_today_report' },
-    { id: 'theme', label: '一键换肤', kind: 'builtin', target: 'cycle_theme' },
+    { id: 'orb_skin', label: '换球皮肤', kind: 'builtin', target: 'open_orb_skin' },
+    { id: 'snip', label: '区域截屏', kind: 'builtin', target: 'capture_screenshot' },
+    { id: 'watchdog', label: '完工提醒', kind: 'builtin', target: 'toggle_watchdog' },
   ];
+  const CONTROL_CENTER_LIBRARY: ReadonlyArray<{ target: string; label: string; desc: string }> = [
+    { target: 'open_dashboard', label: '使用仪表板', desc: '看趋势与明细' },
+    { target: 'open_orb_skin', label: '换球皮肤', desc: '右键直选 7 款球' },
+    { target: 'capture_screenshot', label: '区域截屏', desc: '系统框选截图' },
+    { target: 'toggle_watchdog', label: '完工提醒', desc: '一键静音或开启' },
+    { target: 'toggle_panel', label: '打开主面板', desc: '呼出智枢主窗' },
+    { target: 'open_workspace', label: '工作目录', desc: '打开当前文件夹' },
+    { target: 'refresh_stats', label: '刷新用量', desc: '同步本地记录' },
+    { target: 'cycle_theme', label: '换面板主题', desc: '切换 4 套风格' },
+  ];
+  const ccIconSvg = (item: Pick<MenuShortcutItem, 'kind' | 'target'>): string => {
+    const wrap = (inner: string) =>
+      `<svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+    if (item.kind === 'url') {
+      return wrap('<circle cx="8" cy="8" r="5.5"></circle><path d="M2.8 8h10.4"></path><path d="M8 2.5a8.5 8.5 0 0 1 0 11"></path><path d="M8 2.5a8.5 8.5 0 0 0 0 11"></path>');
+    }
+    if (item.kind === 'path') {
+      return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
+    }
+    switch (item.target) {
+      case 'open_dashboard':
+        return wrap('<rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect>');
+      case 'open_orb_skin':
+        return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
+      case 'capture_screenshot':
+        return wrap('<path d="M2.5 5.2V3.8A1.3 1.3 0 0 1 3.8 2.5h1.4"></path><path d="M10.8 2.5h1.4a1.3 1.3 0 0 1 1.3 1.3v1.4"></path><path d="M13.5 10.8v1.4a1.3 1.3 0 0 1-1.3 1.3h-1.4"></path><path d="M5.2 13.5H3.8a1.3 1.3 0 0 1-1.3-1.3v-1.4"></path><circle cx="8" cy="8" r="1.9"></circle>');
+      case 'toggle_watchdog':
+        return wrap('<path d="M11.8 6.3a3.8 3.8 0 0 0-7.6 0c0 3.2-1.2 4.3-1.2 4.3h10s-1.2-1.1-1.2-4.3"></path><path d="M6.8 12.6a1.3 1.3 0 0 0 2.4 0"></path>');
+      case 'toggle_panel':
+        return wrap('<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.1"></rect><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"></line>');
+      case 'open_workspace':
+        return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
+      case 'refresh_stats':
+        return wrap('<path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"></path><polyline points="13.5 2.5 13.5 5.6 10.4 5.6"></polyline>');
+      case 'cycle_theme':
+        return wrap('<circle cx="8" cy="8" r="5.4"></circle><path d="M8 2.6v10.8"></path><path d="M8 8l3.8-3.8"></path>');
+      default:
+        return wrap('<circle cx="8" cy="8" r="4.8"></circle><circle cx="8" cy="8" r="1.4"></circle>');
+    }
+  };
+
+  const menuEditorModal = byId('menu-editor-modal');
+  const ccUrlDrawer = byId('cc-url-drawer');
+  const btnCcToggleUrl = byId('btn-cc-toggle-url');
   let currentMenuShortcuts: MenuShortcutItem[] = [...DEFAULT_MENU_SHORTCUTS];
+
+  const openMenuEditorModal = () => {
+    closeMenus();
+    renderMenuShortcutsEditor();
+    if (menuEditorModal) menuEditorModal.hidden = false;
+  };
+  const closeMenuEditorModal = () => {
+    if (menuEditorModal) menuEditorModal.hidden = true;
+    if (ccUrlDrawer) ccUrlDrawer.hidden = true;
+    btnCcToggleUrl?.classList.remove('is-open');
+  };
+
   const saveMenuShortcuts = (next: MenuShortcutItem[]) => {
-    currentMenuShortcuts = next.slice(0, 8);
+    currentMenuShortcuts = next.slice(0, MAX_MENU_SHORTCUTS);
     renderMenuShortcutsEditor(currentMenuShortcuts);
     saveLegacySettings({ ball_menu_shortcuts: currentMenuShortcuts });
   };
+
   function renderMenuShortcutsEditor(items?: MenuShortcutItem[]) {
-    if (Array.isArray(items)) currentMenuShortcuts = items.slice(0, 8);
-    const listEl = byId('ball-menu-shortcuts-list');
-    if (!listEl) return;
-    listEl.replaceChildren();
-    if (currentMenuShortcuts.length === 0) {
-      listEl.appendChild(mk('div', 'muted', '暂无快捷项，可在下方添加'));
-      return;
-    }
-    currentMenuShortcuts.forEach((item, idx) => {
-      const row = mk('div', 'row-between');
-      row.style.cssText = 'padding:4px 7px;border-radius:6px;background:rgba(128,140,160,0.08);gap:6px;font-size:11px';
-      const tag = item.kind === 'builtin' ? '内置' : item.kind === 'url' ? '网址' : item.kind === 'path' ? '路径' : '文本';
-      const title = mk('span', '', `[${tag}] ${item.label}`);
-      title.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-      title.title = item.target;
-      const acts = mk('div', '');
-      acts.style.cssText = 'display:flex;gap:4px;flex-shrink:0';
-      if (idx > 0) {
-        const up = mk('button', 'micro-btn', '↑');
-        up.type = 'button';
-        up.title = '上移';
-        up.addEventListener('click', () => {
-          const copy = [...currentMenuShortcuts];
-          [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
-          saveMenuShortcuts(copy);
+    if (Array.isArray(items)) currentMenuShortcuts = items.slice(0, MAX_MENU_SHORTCUTS);
+    setTxt('ball-menu-shortcuts-count', `已选 ${currentMenuShortcuts.length} 项`);
+    setTxt('cc-count-pill', `${currentMenuShortcuts.length} / ${MAX_MENU_SHORTCUTS}`);
+
+    const activeGrid = byId('cc-active-grid');
+    if (activeGrid) {
+      activeGrid.replaceChildren();
+      if (currentMenuShortcuts.length === 0) {
+        activeGrid.appendChild(mk('div', 'cc-active-empty', '还没有快捷项，点击下方工具即可快速加入'));
+      } else {
+        currentMenuShortcuts.forEach((item, idx) => {
+          const tile = mk('div', 'cc-active-tile');
+          tile.title = item.kind === 'builtin' ? item.label : `${item.label}（${item.target}）`;
+          const ico = mk('span', 'cc-tile-icon');
+          ico.innerHTML = ccIconSvg(item);
+          const lb = mk('span', 'cc-tile-label', item.label);
+          const ctrls = mk('div', 'cc-tile-ctrls');
+          if (idx > 0) {
+            const left = mk('button', 'cc-mini-act', '‹');
+            left.type = 'button';
+            left.title = '前移';
+            left.addEventListener('click', () => {
+              const copy = [...currentMenuShortcuts];
+              [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+              saveMenuShortcuts(copy);
+            });
+            ctrls.appendChild(left);
+          }
+          if (idx < currentMenuShortcuts.length - 1) {
+            const right = mk('button', 'cc-mini-act', '›');
+            right.type = 'button';
+            right.title = '后移';
+            right.addEventListener('click', () => {
+              const copy = [...currentMenuShortcuts];
+              [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
+              saveMenuShortcuts(copy);
+            });
+            ctrls.appendChild(right);
+          }
+          const del = mk('button', 'cc-mini-act is-del', '×');
+          del.type = 'button';
+          del.title = '从右键菜单移除';
+          del.addEventListener('click', () => {
+            saveMenuShortcuts(currentMenuShortcuts.filter((_, i) => i !== idx));
+          });
+          ctrls.appendChild(del);
+          tile.append(ico, lb, ctrls);
+          activeGrid.appendChild(tile);
         });
-        acts.appendChild(up);
       }
-      const del = mk('button', 'micro-btn', '删除');
-      del.type = 'button';
-      del.addEventListener('click', () => {
-        saveMenuShortcuts(currentMenuShortcuts.filter((_, i) => i !== idx));
-      });
-      acts.appendChild(del);
-      row.append(title, acts);
-      listEl.appendChild(row);
-    });
-  }
-  byId('btn-add-builtin-shortcut')?.addEventListener('click', () => {
-    const raw = (byId('sel-builtin-shortcut') as HTMLSelectElement | null)?.value ?? '';
-    const [target, label] = raw.split('|');
-    if (!target || !label) return;
-    if (currentMenuShortcuts.length >= 8) return showToast('最多保留 8 项，请先删除不常用的');
-    if (currentMenuShortcuts.some((x) => x.kind === 'builtin' && x.target === target)) {
-      return showToast('这项已在右键菜单里了');
     }
-    saveMenuShortcuts([...currentMenuShortcuts, { id: `b_${Date.now().toString(36)}`, label, kind: 'builtin', target }]);
-    showToast(`已添加「${label}」到右键菜单`);
-  });
-  byId('btn-add-custom-shortcut')?.addEventListener('click', () => {
-    const kind = ((byId('sel-custom-shortcut-kind') as HTMLSelectElement | null)?.value ?? 'url') as 'url' | 'path' | 'snippet';
-    const lbIn = byId('input-custom-shortcut-label') as HTMLInputElement | null;
-    const tgIn = byId('input-custom-shortcut-target') as HTMLInputElement | null;
-    const label = (lbIn?.value ?? '').trim();
-    const target = (tgIn?.value ?? '').trim();
-    if (!label || !target) return showToast('请填写按钮名称和目标内容');
-    if (kind === 'url' && !/^https?:\/\//i.test(target)) return showToast('网址请以 https:// 或 http:// 开头');
-    if (currentMenuShortcuts.length >= 8) return showToast('最多保留 8 项，请先删除不常用的');
-    saveMenuShortcuts([...currentMenuShortcuts, { id: `c_${Date.now().toString(36)}`, label, kind, target }]);
-    if (lbIn) lbIn.value = '';
-    if (tgIn) tgIn.value = '';
-    showToast(`已添加自定义快捷项「${label}」`);
-  });
+
+    const libGrid = byId('cc-library-grid');
+    if (libGrid) {
+      libGrid.replaceChildren();
+      for (const tool of CONTROL_CENTER_LIBRARY) {
+        const selectedIdx = currentMenuShortcuts.findIndex((x) => x.kind === 'builtin' && x.target === tool.target);
+        const isSelected = selectedIdx >= 0;
+        const card = mk('button', `cc-lib-card${isSelected ? ' is-selected' : ''}`);
+        card.type = 'button';
+        const ico = mk('span', 'cc-tile-icon');
+        ico.innerHTML = ccIconSvg({ kind: 'builtin', target: tool.target });
+        const text = mk('span', 'cc-lib-text');
+        text.append(mk('span', 'cc-lib-name', tool.label), mk('span', 'cc-lib-desc', tool.desc));
+        const badge = mk('span', 'cc-lib-badge', isSelected ? '✓' : '+');
+        card.append(ico, text, badge);
+        card.addEventListener('click', () => {
+          if (isSelected) {
+            saveMenuShortcuts(currentMenuShortcuts.filter((_, i) => i !== selectedIdx));
+            return;
+          }
+          if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
+            showToast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，点上方 × 移除后再加`);
+            return;
+          }
+          saveMenuShortcuts([
+            ...currentMenuShortcuts,
+            { id: `b_${tool.target.slice(0, 12)}_${Date.now().toString(36).slice(-3)}`, label: tool.label, kind: 'builtin', target: tool.target },
+          ]);
+        });
+        libGrid.appendChild(card);
+      }
+    }
+  }
+
+  byId('btn-open-menu-editor')?.addEventListener('click', openMenuEditorModal);
+  byId('btn-close-menu-editor')?.addEventListener('click', closeMenuEditorModal);
   byId('btn-reset-menu-shortcuts')?.addEventListener('click', () => {
     saveMenuShortcuts([...DEFAULT_MENU_SHORTCUTS]);
-    showToast('已恢复默认右键快捷项');
+    showToast('已恢复默认 4 项实用快捷菜单');
+  });
+
+  const pickLocalShortcut = (mode: 'app' | 'folder') => {
+    if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
+      showToast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，请先点 × 移除一项`);
+      return;
+    }
+    void ipc.pickShortcutTarget(mode).then((picked) => {
+      if (!picked) return;
+      saveMenuShortcuts([
+        ...currentMenuShortcuts,
+        { id: `p_${Date.now().toString(36)}`, label: picked.label, kind: 'path', target: picked.path },
+      ]);
+      showToast(`已加入「${picked.label}」`);
+    }).catch(fail);
+  };
+  byId('btn-cc-pick-app')?.addEventListener('click', () => pickLocalShortcut('app'));
+  byId('btn-cc-pick-folder')?.addEventListener('click', () => pickLocalShortcut('folder'));
+
+  btnCcToggleUrl?.addEventListener('click', () => {
+    if (!ccUrlDrawer) return;
+    const willOpen = ccUrlDrawer.hidden;
+    ccUrlDrawer.hidden = !willOpen;
+    btnCcToggleUrl.classList.toggle('is-open', willOpen);
+    if (willOpen) (byId('input-cc-url-label') as HTMLInputElement | null)?.focus();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.cc-preset-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const lb = chip.dataset.urlLabel ?? '';
+      const href = chip.dataset.urlHref ?? '';
+      const lbIn = byId('input-cc-url-label') as HTMLInputElement | null;
+      const hrefIn = byId('input-cc-url-href') as HTMLInputElement | null;
+      if (lbIn) lbIn.value = lb;
+      if (hrefIn) hrefIn.value = href;
+    });
+  });
+
+  byId('btn-cc-save-url')?.addEventListener('click', () => {
+    if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
+      showToast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，请先点 × 移除一项`);
+      return;
+    }
+    const lbIn = byId('input-cc-url-label') as HTMLInputElement | null;
+    const hrefIn = byId('input-cc-url-href') as HTMLInputElement | null;
+    const label = (lbIn?.value ?? '').trim();
+    let href = (hrefIn?.value ?? '').trim();
+    if (!href) return showToast('请先粘贴或点选一个网址');
+    if (!/^https?:\/\//i.test(href)) href = `https://${href}`;
+    const finalLabel = label || href.replace(/^https?:\/\/(www\.)?/i, '').split('/')[0].slice(0, 12);
+    saveMenuShortcuts([
+      ...currentMenuShortcuts,
+      { id: `u_${Date.now().toString(36)}`, label: finalLabel, kind: 'url', target: href },
+    ]);
+    if (lbIn) lbIn.value = '';
+    if (hrefIn) hrefIn.value = '';
+    if (ccUrlDrawer) ccUrlDrawer.hidden = true;
+    btnCcToggleUrl?.classList.remove('is-open');
+    showToast(`已加入网址「${finalLabel}」`);
+  });
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && menuEditorModal && !menuEditorModal.hidden) {
+      closeMenuEditorModal();
+    }
   });
 
   optAutoReconnect?.addEventListener('change', () => {
@@ -2847,10 +3110,22 @@ function initPanelUi(): void {
   });
   void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
     closeMenus();
-    if (settingsDrawer) settingsDrawer.hidden = false;
     if (target === 'ball-menu-editor') {
-      openSettingsGroup('window');
-      setTimeout(() => byId('ball-menu-shortcuts-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+      if (settingsDrawer) settingsDrawer.hidden = true;
+      openMenuEditorModal();
+      return;
+    }
+    if (target === 'pick-orb-image') {
+      triggerCustomOrbImagePicker();
+      return;
+    }
+    closeMenuEditorModal();
+    if (settingsDrawer) settingsDrawer.hidden = false;
+  });
+  void listenEvent<{ skin?: string }>(TAURI_EVENTS.BALL_STATE, (ev) => {
+    if (ev?.skin) {
+      if (currentSnap) currentSnap.config.skin = ev.skin;
+      syncActiveOrbSkinUi(ev.skin);
     }
   });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {

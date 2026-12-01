@@ -506,6 +506,11 @@ export interface BallPrefsPayload {
   ball_opacity: number;
 }
 
+export interface PickedShortcutTarget {
+  path: string;
+  label: string;
+}
+
 export interface BallMenuState {
   tunnel_running: boolean;
   tunnel_endpoint: string | null;
@@ -849,6 +854,8 @@ export const ipc = {
   revokeOAuthClient: (clientId: string) => c<boolean>('revoke_oauth_client', { clientId }),
   getPendingApproval: z<ApprovalRequestPayload | null>('get_pending_approval'),
   clearBallCustomSkin: z<void>('clear_ball_custom_skin'),
+  setBallCustomSkin: (dataUrl: string) => c<void>('set_ball_custom_skin', { dataUrl }),
+  pickShortcutTarget: (mode: 'app' | 'folder') => c<PickedShortcutTarget | null>('pick_shortcut_target', { mode }),
   resolveApproval: (
     id: string,
     approved: boolean,

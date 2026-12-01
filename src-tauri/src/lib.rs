@@ -1415,10 +1415,10 @@ fn show_or_create_window_bg(
                         .len()
                 })
                 .unwrap_or(4);
-            let rows = (n_items.clamp(1, 8) + 1) / 2;
-            let menu_h = 152.0 + (rows as f64) * 36.0;
+            let rows = (n_items.clamp(1, 6) + 1) / 2;
+            let menu_h = 156.0 + (rows.max(2) as f64) * 38.0;
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 228.0, menu_h);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 236.0, menu_h);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1509,13 +1509,13 @@ fn show_or_create_window_bg(
                                 .unwrap_or_else(|p| p.into_inner())
                                 .ball_menu_shortcuts
                                 .len();
-                            let rows = (n_items.clamp(1, 8) + 1) / 2;
-                            let menu_h = 152.0 + (rows as f64) * 36.0;
+                            let rows = (n_items.clamp(1, 6) + 1) / 2;
+                            let menu_h = 156.0 + (rows.max(2) as f64) * 38.0;
                             let ball_win = app.get_webview_window("ball");
                             crate::platform::position_popup_near_ball(
                                 &built,
                                 ball_win.as_ref(),
-                                228.0,
+                                236.0,
                                 menu_h,
                             );
                         }
@@ -1618,16 +1618,6 @@ fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: 
             .start_with_provider(chosen, port, proxy_mode, provider, Some(cb))
             .await;
     });
-}
-
-fn recommended_orb_skin_for_preset(preset: &str) -> &'static str {
-    match preset.trim() {
-        "warm-carbon" => "galaxy",
-        "obsidian-prism" => "prism",
-        "daylight-crystal" => "light",
-        "smoked-glass" => "glass",
-        _ => "prism",
-    }
 }
 
 fn handle_menu_action(app: &AppHandle, id: &str) {
@@ -1951,7 +1941,7 @@ mod commands {
                         }
                         Some(it)
                     })
-                    .take(8)
+                    .take(6)
                     .collect();
                 cfg.ball_menu_shortcuts = cleaned;
             }
@@ -2081,6 +2071,85 @@ mod commands {
     #[tauri::command]
     pub fn clear_ball_custom_skin(app: AppHandle) {
         let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
+    }
+
+    #[tauri::command]
+    pub fn set_ball_custom_skin(app: AppHandle, data_url: String) -> Result<(), AppError> {
+        let trimmed = data_url.trim();
+        if trimmed.is_empty() {
+            let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
+            return Ok(());
+        }
+        if !trimmed.starts_with("data:image/") || trimmed.len() > 512_000 {
+            return Err(AppError::Config("自定义图片格式无效或体积超过 500KB".into()));
+        }
+        let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, trimmed);
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    pub struct PickedShortcutTarget {
+        pub path: String,
+        pub label: String,
+    }
+
+    #[tauri::command]
+    pub async fn pick_shortcut_target(
+        app: AppHandle,
+        mode: String,
+    ) -> Result<Option<PickedShortcutTarget>, AppError> {
+        use tauri_plugin_dialog::DialogExt;
+        let is_folder = mode.trim().eq_ignore_ascii_case("folder");
+        let app_for_dialog = app.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            if is_folder {
+                app_for_dialog
+                    .dialog()
+                    .file()
+                    .set_title("选择要快捷打开的文件夹")
+                    .blocking_pick_folder()
+            } else {
+                app_for_dialog
+                    .dialog()
+                    .file()
+                    .set_title("选择要快捷打开的软件或文件")
+                    .add_filter("软件与快捷方式", &["exe", "lnk", "bat", "cmd"])
+                    .add_filter("所有文件", &["*"])
+                    .blocking_pick_file()
+            }
+        })
+        .await
+        .map_err(|e| AppError::Platform(e.to_string()))?;
+
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path_buf = file_path
+            .into_path()
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        let label = if is_folder {
+            path_buf
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("文件夹")
+                .to_string()
+        } else {
+            path_buf
+                .file_stem()
+                .or_else(|| path_buf.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("应用")
+                .to_string()
+        };
+        let clean_label: String = label.trim().chars().take(14).collect();
+        Ok(Some(PickedShortcutTarget {
+            path: path_buf.to_string_lossy().to_string(),
+            label: if clean_label.is_empty() {
+                if is_folder { "文件夹".to_string() } else { "应用".to_string() }
+            } else {
+                clean_label
+            },
+        }))
     }
 
     #[tauri::command]
@@ -2454,16 +2523,66 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         action: String,
     ) -> Result<(), AppError> {
-        if let Some(menu_win) = app.get_webview_window("ball-menu") {
-            crate::platform::hide_popup_window(&menu_win);
-        }
         let act = action.trim();
+        let keep_open = act.starts_with("skin_live:");
+        if !keep_open {
+            if let Some(menu_win) = app.get_webview_window("ball-menu") {
+                crate::platform::hide_popup_window(&menu_win);
+            }
+        }
+        if let Some(skin) = act.strip_prefix("skin_live:") {
+            let clean_skin = match skin.trim() {
+                "prism" | "bridge" | "plasma" | "galaxy" | "glass" | "caustic" | "light" => {
+                    skin.trim().to_string()
+                }
+                _ => "prism".to_string(),
+            };
+            {
+                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.skin = clean_skin;
+            }
+            let st_bg = Arc::clone(state.inner());
+            let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+            let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
+            emit_ball_state(&app, state.inner(), "");
+            return Ok(());
+        }
         if let Some(skin) = act.strip_prefix("skin:") {
             let id = format!("skin_{}", skin);
             handle_menu_action(&app, &id);
             return Ok(());
         }
         match act {
+            "capture_screenshot" => {
+                #[cfg(windows)]
+                {
+                    tauri::async_runtime::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg("ms-screenclip:")
+                            .creation_flags(0x08000000)
+                            .spawn();
+                    });
+                }
+            }
+            "open_custom_skin_picker" => {
+                show_or_create_window_bg(
+                    app.clone(),
+                    "main",
+                    true,
+                    Some(Box::new(|app_ready| {
+                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
+                        let app_d = app_ready.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(260)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
+                            tokio::time::sleep(Duration::from_millis(420)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
+                        });
+                    })),
+                );
+            }
             "open_dashboard" => {
                 let _ = open_dashboard_window(app, None, None);
             }
@@ -2614,7 +2733,6 @@ mod commands {
                     let (next_id, next_mode, zh) = PRESETS[(cur_idx + 1) % PRESETS.len()];
                     cfg.appearance.theme_preset = next_id.to_string();
                     cfg.theme = next_mode.to_string();
-                    cfg.skin = recommended_orb_skin_for_preset(next_id).to_string();
                     (cfg.normalized_theme(), cfg.appearance.clone(), zh)
                 };
                 let st_bg = Arc::clone(state.inner());
@@ -2696,7 +2814,9 @@ mod commands {
                         let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
                         let app_d = app_ready.clone();
                         tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(240)).await;
+                            tokio::time::sleep(Duration::from_millis(260)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
+                            tokio::time::sleep(Duration::from_millis(420)).await;
                             let _ = app_d.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
                         });
                     })),
@@ -3243,27 +3363,10 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         appearance: AppearancePatch,
     ) -> Result<AppStateSnapshot, AppError> {
-        let (theme, updated_appearance, orb_skin_changed) = {
+        let (theme, updated_appearance) = {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            let prev_preset = cfg.appearance.theme_preset.clone();
-            let patched_preset = appearance
-                .theme_preset
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
             cfg.appearance.apply_patch(appearance);
-            let skin_changed = if let Some(next_preset) = patched_preset {
-                if next_preset != prev_preset {
-                    cfg.skin = recommended_orb_skin_for_preset(&next_preset).to_string();
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            (cfg.normalized_theme(), cfg.appearance.clone(), skin_changed)
+            (cfg.normalized_theme(), cfg.appearance.clone())
         };
         let st = Arc::clone(state.inner());
         let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
@@ -3280,9 +3383,6 @@ mod commands {
                 appearance: updated_appearance,
             },
         );
-        if orb_skin_changed {
-            emit_ball_state(&app, state.inner(), "");
-        }
         Ok(state.snapshot())
     }
 
@@ -3783,6 +3883,8 @@ pub fn run() {
             commands::revoke_oauth_client,
             commands::get_pending_approval,
             commands::clear_ball_custom_skin,
+            commands::set_ball_custom_skin,
+            commands::pick_shortcut_target,
             commands::resolve_approval,
             commands::set_workspace_trust,
             commands::focus_approval_window,
