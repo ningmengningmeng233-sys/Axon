@@ -212,42 +212,49 @@
       <section id="fingerprintPane" class="dash-pane hidden">
         <div class="fp-hd">
           <div class="fp-hdt">
-            <span class="dash-section-title">模型真伪与降智体检</span>
-            <span id="fpAutoSummary" class="fp-kh">正在自动识别本机 AI 渠道…</span>
+            <span class="dash-section-title">中转站验真 &amp; 防降智体检</span>
+            <span id="fpAutoSummary" class="fp-kh">贴入任意中转站 URL + 密钥即可一键验真（支持自动识别协议与思考签名/缓存核验）</span>
           </div>
           <div class="fp-hda">
-            <button id="fpAutoAllBtn" class="fp-rb" type="button">⚡ 一键自动体检</button>
-            <button id="fpManualToggle" class="dash-mini-btn" type="button">手动测中转站 ▾</button>
-            <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫实测</button>
+            <button id="fpAutoAllBtn" class="dash-mini-btn" type="button">⚡ 一键体检本机渠道</button>
+            <button id="fpManualToggle" class="dash-mini-btn" type="button">收起验真台 ▴</button>
+            <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫本机</button>
             <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">测云电脑 / 远端 AI ↗</button>
           </div>
         </div>
 
-        <div id="fpWorkbench" class="fp-mc hidden">
+        <div id="fpWorkbench" class="fp-mc">
           <div class="dash-section-head">
-            <span class="dash-section-title">手动测第三方中转站</span>
+            <div class="fp-hero-title">
+              <span class="dash-section-title">直接测任意中转站（贴 URL + 密钥即测）</span>
+              <span class="fp-hero-tip">支持直接粘贴整段配置自动拆分 · 默认仅内存检测，点「加密收藏」可存入本机加密保险库防降智</span>
+            </div>
             <div class="seg seg--sm" data-control="fpMode">
               <button class="seg-btn active" data-mode="quick" type="button">快速 (~1s)</button>
               <button class="seg-btn" data-mode="deep" type="button">深度 (~5s)</button>
             </div>
           </div>
           <div class="fp-fm">
-            <div class="fp-fr">
+            <div class="fp-fr fp-fr--hero">
+              <input id="fpBaseUrl" class="fp-in" type="url" placeholder="中转站网址（如 https://api.xxx.com/v1，也支持贴整段配置自动识别）" />
+              <input id="fpApiKey" class="fp-in" type="password" autocomplete="off" placeholder="粘贴 API 密钥 sk-...（即测即焚，或点下方加密收藏）" />
+            </div>
+            <div class="fp-fr fp-fr--actions">
               <select id="fpProtocol" class="fp-in">
+                <option value="auto" selected>自动识别协议</option>
                 <option value="openai">OpenAI 兼容</option>
                 <option value="anthropic">Claude 接口</option>
                 <option value="gemini">Gemini 接口</option>
               </select>
-              <input id="fpBaseUrl" class="fp-in" type="url" placeholder="中转站网址（如 https://api.xxx.com/v1）" />
-              <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="点左侧拉取模型，或手填模型名（留空自动识别）" />
+              <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="模型名（留空自动挑主力模型，或拉取后多选）" />
               <datalist id="fpModelList"></datalist>
+              <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型</button>
+              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本地保险库（Windows DPAPI），下次一键复检防降智">☆ 加密收藏</button>
+              <button id="fpRunBtn" class="fp-rb" type="button">⚡ 一键验真</button>
             </div>
-            <div class="fp-fr">
-              <input id="fpApiKey" class="fp-in" type="password" autocomplete="off" placeholder="粘贴 API 密钥（仅内存检测，绝不保存）" />
-              <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型列表</button>
-              <button id="fpRunBtn" class="fp-rb" type="button">开始检测</button>
-            </div>
+            <div id="fpModelChips" class="fp-chips-bar hidden"></div>
           </div>
+          <div id="fpSavedRelaysBar" class="fp-relays-bar hidden"></div>
         </div>
 
         <div id="fpReportHost" class="fp-rh"></div>

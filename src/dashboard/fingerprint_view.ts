@@ -1,7 +1,7 @@
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { formatCompactTokens, formatReadableMoneyFromUsd, getVendorLabel } from '../shared/format.ts';
 import { formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
-import type { DiscoveredEndpoint, EndpointHealthResult, FingerprintBaseline, FingerprintReport, ModelUsageItem, MonitorSnapshot } from '../shared/ipc.ts';
+import type { DiscoveredEndpoint, EndpointHealthResult, FingerprintBaseline, FingerprintReport, ModelUsageItem, MonitorSnapshot, SavedRelayInfo } from '../shared/ipc.ts';
 import { escapeXml as x } from './charts.ts';
 
 export interface FingerprintController {
@@ -10,9 +10,24 @@ export interface FingerprintController {
   ensureLoaded: () => Promise<void>;
 }
 
-type Proto = 'openai' | 'anthropic' | 'gemini';
-type RunReq = { epId: string; protocol: Proto; base_url: string; api_key: string | null; model: string };
+type Proto = 'auto' | 'openai' | 'anthropic' | 'gemini';
+type RunReq = { epId: string; protocol: Proto; base_url: string; api_key: string | null; model: string; savedRelayId?: string };
 type BatchItem = { label: string; report?: FingerprintReport; error?: string; req?: RunReq };
+
+export function parseSmartRelayPaste(raw: string): { baseUrl?: string; apiKey?: string; protocol?: Proto } | null {
+  const txt = raw.trim();
+  if (!txt || (!txt.includes('\n') && !/\s/.test(txt))) return null;
+  const urlMatch = txt.match(/https?:\/\/[^\s"'`，。；;,<>]+/i);
+  const keyMatch = txt.match(/\b(sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|sess-[A-Za-z0-9_-]{12,})\b/)
+    ?? txt.match(/(?:api[_-]?key|token|密钥)\s*[:=：]\s*["']?([A-Za-z0-9._-]{12,})["']?/i);
+  const baseUrl = urlMatch?.[0]?.replace(/[.,;:'")\]}]+$/, '');
+  const apiKey = keyMatch?.[1] ?? keyMatch?.[0];
+  if (!baseUrl && !apiKey) return null;
+  let protocol: Proto | undefined;
+  if (apiKey?.startsWith('sk-ant-') || /anthropic/i.test(baseUrl ?? '')) protocol = 'anthropic';
+  else if (apiKey?.startsWith('AIza') || /googleapis\.com/i.test(baseUrl ?? '')) protocol = 'gemini';
+  return { baseUrl, apiKey, protocol };
+}
 
 const VM: Record<string, [string, string]> = {
   verified: ['正品一致', 'ok'], collected: ['体检通过', 'ok'], drift: ['轻度漂移', 'warn'], warning: ['发现异常', 'warn'], mismatch: ['疑似套壳', 'err'],
@@ -74,9 +89,13 @@ function loadHiddenIds(): Set<string> {
 }
 
 export function createFingerprintController(showToast: (msg: string) => void): FingerprintController {
-  let loaded = false, probing = false, manual = false, bound = false;
+  let loaded = false, probing = false, manual = true, bound = false;
   let title = '', baseId = '', mode: 'quick' | 'deep' = 'quick', activeIdx = 0;
   let eps: DiscoveredEndpoint[] = [], bases: FingerprintBaseline[] = [], batch: BatchItem[] = [];
+  let savedRelays: SavedRelayInfo[] = [];
+  let manualModels: string[] = [];
+  const selectedManualModels = new Set<string>();
+  let activeSavedRelayId = '';
   let report: FingerprintReport | null = null, snap: MonitorSnapshot | null = null;
   let archiveFilter = 'all';
   const resMap = new Map<string, FingerprintReport>();
@@ -207,12 +226,55 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const toggleManual = (o?: boolean) => {
     manual = o ?? !manual;
     $('fpWorkbench')?.classList.toggle('hidden', !manual);
-    const b = $('fpManualToggle'); if (b) b.textContent = manual ? '收起手动 ▴' : '手动测中转站 ▾';
+    const b = $('fpManualToggle'); if (b) b.textContent = manual ? '收起验真台 ▴' : '展开验真台 ▾';
     if (manual) {
       scrollTopTo('fpWorkbench');
       const target = ($<HTMLInputElement>('fpBaseUrl')?.value.trim()) ? 'fpApiKey' : 'fpBaseUrl';
-      window.setTimeout(() => $<HTMLInputElement>(target)?.focus(), 260);
+      window.setTimeout(() => $<HTMLInputElement>(target)?.focus(), 200);
     }
+  };
+
+  const paintManualChips = () => {
+    const bar = $('fpModelChips');
+    if (!bar) return;
+    if (!manualModels.length) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    const top = manualModels.slice(0, 14);
+    const selCount = selectedManualModels.size;
+    const chips = top.map((m) => {
+      const on = selectedManualModels.has(m);
+      return `<button class="fp-mchip${on ? ' is-on' : ''}" type="button" data-fp-mchip="${x(m)}" title="点击勾选/取消，支持最多 6 个模型批量验真">${on ? '✓ ' : ''}${x(m)}</button>`;
+    }).join('');
+    const batchBtn = selCount > 1
+      ? `<button id="fpBatchManualBtn" class="fp-rb fp-rb--sm" type="button" ${probing ? 'disabled' : ''}>⚡ 批量验真已选 (${selCount})</button>`
+      : '';
+    bar.innerHTML = `<div class="fp-chips-head"><span>共拉取 ${manualModels.length} 个模型（点选单测，或勾选多个批量验真）</span>${batchBtn}</div><div class="fp-chips-list">${chips}</div>`;
+  };
+
+  const paintSavedRelays = () => {
+    const bar = $('fpSavedRelaysBar');
+    if (!bar) return;
+    if (!savedRelays.length) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    const cards = savedRelays.map((r) => {
+      const host = r.base_url.replace(/^https?:\/\//i, '').split('/')[0] || r.base_url;
+      const vMeta = r.last_verdict ? (VM[r.last_verdict] ?? ['已测', 'info']) : null;
+      const badge = vMeta && r.last_score != null
+        ? T(vMeta[1], `${vMeta[0]} ${r.last_score}分`)
+        : T('muted', '未复检');
+      const protoTxt = r.protocol === 'anthropic' ? 'Claude' : r.protocol === 'gemini' ? 'Gemini' : r.protocol === 'openai' ? 'OpenAI' : '自动协议';
+      const busy = probing && probingEpId === `saved:${r.id}`;
+      return `<div class="fp-relay-card${activeSavedRelayId === r.id ? ' is-active' : ''}"><div class="fp-relay-main"><div class="fp-relay-top"><strong>${x(r.name)}</strong>${badge}<span class="fp-ot">${x(protoTxt)}</span></div><div class="fp-relay-sub"><span>${x(host)}</span> · <span>${x(r.key_masked || '加密密钥')}</span>${r.last_model || r.default_model ? ` · <span>${x(r.last_model || r.default_model)}</span>` : ''}</div></div><div class="fp-relay-acts">${B(`data-fp-sr-run="${x(r.id)}"${probing ? ' disabled' : ''}`, busy ? '复检中…' : '⚡ 一键复检', ' fp-rb--ghost')}${B(`data-fp-sr-load="${x(r.id)}"`, '载入')}${B(`data-fp-sr-del="${x(r.id)}"`, '×', ' fp-db')}</div></div>`;
+    }).join('');
+    bar.innerHTML = `<div class="fp-relays-head"><span>我的中转站收藏夹（DPAPI 本地加密，一键复检防降智）</span><span>${savedRelays.length} 站</span></div><div class="fp-relays-grid">${cards}</div>`;
   };
 
   const fetchModelsFor = async (ep: DiscoveredEndpoint, silent = true): Promise<string[]> => {
@@ -369,6 +431,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         ? bases.map((b) => `<div class="fp-bi${b.id === baseId ? ' is-selected' : ''}"><div class="fp-bt"><span class="fp-bn">${renderBrandIconHtml(b.claimed_model, { size: 16 })}<strong>${x(b.name)}</strong></span><span class="fp-bm">${new Date(b.created_at_ms || Date.now()).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })}</span></div><div class="fp-ba">${B(`data-fp-u="${x(b.id)}"`, '设为基准')}${B(`data-fp-d="${x(b.id)}"`, '删除', ' fp-db')}</div></div>`).join('')
         : `<div class="fp-em">首次体检通过自动留档，下次再测自动对比防降智。</div>`;
     }
+    paintSavedRelays();
+    paintManualChips();
     paintArchiveSection();
     paintReport();
   };
@@ -524,6 +588,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       report = r; batch = [{ label: o.title, report: r, req: { epId: o.epId, protocol: o.protocol, base_url: o.base_url, api_key: o.api_key, model: o.model } }];
       const promoted = promoteOnProbeSuccess(o.epId, r.metadata.ttft_ms);
       remember(r.metadata.returned_model || o.model || o.epId, r); await autoSave(r);
+      const srId = o.savedRelayId || (o.epId.startsWith('saved:') ? o.epId.slice(6) : '');
+      if (srId) {
+        try {
+          savedRelays = await ipc.recordSavedRelayResult(srId, r.verdict, r.confidence_score, r.metadata.returned_model || r.metadata.requested_model || o.model);
+        } catch {}
+      }
       showToast(`体检完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)${promoted ? '，已自动恢复至可用区' : ''}`);
     } catch (e) {
       const msg = formatIpcError(e);
@@ -573,19 +643,93 @@ export function createFingerprintController(showToast: (msg: string) => void): F
 
   const fetchManualModels = async () => {
     if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
-    const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'openai';
-    const base = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || urlOf(p);
+    const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
+    const baseRaw = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
     const key = $<HTMLInputElement>('fpApiKey')?.value.trim() || null;
+    const savedEp = !key && activeSavedRelayId ? `saved:${activeSavedRelayId}` : null;
+    if (!baseRaw && !savedEp) return showToast('请先贴入中转站网址（如 https://api.xxx.com/v1）');
+    showToast('正在自动探测协议并拉取可用模型…');
     try {
-      const res = await ipc.listFingerprintModels({ protocol: p, base_url: base, api_key: key });
+      const res = await ipc.listFingerprintModels({ protocol: p, base_url: baseRaw, api_key: key, endpoint_id: savedEp });
       const models = res.models ?? [];
+      manualModels = models;
+      selectedManualModels.clear();
+      if (models.length) selectedManualModels.add(models[0]);
+      if (res.detected_protocol && p === 'auto') {
+        const pr = $<HTMLSelectElement>('fpProtocol');
+        if (pr && (res.detected_protocol === 'openai' || res.detected_protocol === 'anthropic' || res.detected_protocol === 'gemini')) {
+          pr.value = res.detected_protocol;
+        }
+      }
       const dl = $('fpModelList');
       if (dl) dl.innerHTML = models.map((m) => `<option value="${x(m)}"></option>`).join('');
       const mod = $<HTMLInputElement>('fpModel');
       if (mod && !mod.value.trim() && models.length) mod.value = models[0];
-      if (models.length) showToast(`拉取成功：共 ${models.length} 个可用模型`);
+      paintManualChips();
+      const protoLabel = res.detected_protocol === 'anthropic' ? 'Claude 接口' : res.detected_protocol === 'gemini' ? 'Gemini 接口' : 'OpenAI 兼容';
+      if (models.length) showToast(`已自动识别为 ${protoLabel} · 拉取到 ${models.length} 个模型，可勾选批量验真`);
       else showToast(res.warning || '没有拉到模型，请检查网址与密钥是否正确');
     } catch (e) { showToast(`拉取失败：${formatIpcError(e)}`); }
+  };
+
+  const runManualBatch = async (modelsToTest: string[]) => {
+    if (probing) return showToast('正在体检中，请稍候…');
+    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
+    const base = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
+    const key = $<HTMLInputElement>('fpApiKey')?.value.trim() || null;
+    const epId = !key && activeSavedRelayId ? `saved:${activeSavedRelayId}` : '';
+    if (!base && !epId) return showToast('请先贴入中转站网址');
+    const list = modelsToTest.slice(0, 6);
+    probing = true; probingEpId = epId; batch = []; activeIdx = 0; report = null; paintAll();
+    scrollTopTo('fpReportHost');
+    showToast(`开始批量验真 ${list.length} 个模型…`);
+    for (const m of list) {
+      title = m; paintAll();
+      const req: RunReq = { epId, protocol: p, base_url: base, api_key: key, model: m, savedRelayId: activeSavedRelayId || undefined };
+      try {
+        const r = await ipc.runModelFingerprint({ protocol: p, base_url: base, api_key: key, endpoint_id: epId || null, model: m, mode, baseline_id: baseId || null });
+        batch.push({ label: m, report: r, req });
+        remember(r.metadata.returned_model || m, r);
+        await autoSave(r);
+        if (activeSavedRelayId) {
+          try { savedRelays = await ipc.recordSavedRelayResult(activeSavedRelayId, r.verdict, r.confidence_score, r.metadata.returned_model || m); } catch {}
+        }
+      } catch (e) {
+        batch.push({ label: m, error: formatIpcError(e), req });
+      }
+    }
+    const firstOk = batch.findIndex((b) => b.report);
+    activeIdx = firstOk >= 0 ? firstOk : 0; report = batch[activeIdx]?.report ?? null;
+    const okCount = batch.filter((b) => b.report).length;
+    probing = false; probingEpId = ''; paintAll(); scrollTopTo('fpReportHost');
+    showToast(`批量验真完成：${okCount}/${list.length} 个模型已出报告`);
+  };
+
+  const saveCurrentRelay = async () => {
+    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    const base = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
+    const key = $<HTMLInputElement>('fpApiKey')?.value.trim() || '';
+    const proto = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
+    const model = $<HTMLInputElement>('fpModel')?.value.trim() || '';
+    if (!base) return showToast('请先贴入中转站网址');
+    if (!key && !activeSavedRelayId) return showToast('请先贴入 API 密钥再收藏');
+    const defaultHost = base.replace(/^https?:\/\//i, '').split('/')[0] || '中转站';
+    try {
+      savedRelays = await ipc.saveRelayStation({
+        id: activeSavedRelayId || null,
+        name: defaultHost,
+        protocol: proto,
+        baseUrl: base,
+        apiKey: key || null,
+        defaultModel: model || null,
+      });
+      if (savedRelays[0]) activeSavedRelayId = savedRelays[0].id;
+      paintSavedRelays();
+      showToast(`已加密收藏「${defaultHost}」，密钥由 Windows DPAPI 本地保护`);
+    } catch (e) {
+      showToast(`收藏失败：${formatIpcError(e)}`);
+    }
   };
 
   const openOauthRelay = (e: DiscoveredEndpoint) => {
@@ -625,10 +769,118 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       document.querySelectorAll('[data-control="fpMode"] .seg-btn').forEach((n) => n.classList.toggle('active', (n as HTMLElement).dataset.mode === mode));
     });
     $('fpFetchModelsBtn')?.addEventListener('click', () => void fetchManualModels());
+    $('fpSaveRelayBtn')?.addEventListener('click', () => void saveCurrentRelay());
+
+    const handleSmartPaste = (ev: ClipboardEvent) => {
+      const raw = ev.clipboardData?.getData('text') ?? '';
+      const parsed = parseSmartRelayPaste(raw);
+      if (!parsed || (!parsed.baseUrl && !parsed.apiKey)) return;
+      if (parsed.baseUrl && parsed.apiKey) {
+        ev.preventDefault();
+        const uEl = $<HTMLInputElement>('fpBaseUrl');
+        const kEl = $<HTMLInputElement>('fpApiKey');
+        const pEl = $<HTMLSelectElement>('fpProtocol');
+        if (uEl) uEl.value = parsed.baseUrl;
+        if (kEl) kEl.value = parsed.apiKey;
+        if (pEl && parsed.protocol) pEl.value = parsed.protocol;
+        activeSavedRelayId = '';
+        showToast('已自动识别并拆分中转站网址与密钥');
+      }
+    };
+    $<HTMLInputElement>('fpBaseUrl')?.addEventListener('paste', handleSmartPaste);
+    $<HTMLInputElement>('fpApiKey')?.addEventListener('paste', handleSmartPaste);
+    $<HTMLInputElement>('fpBaseUrl')?.addEventListener('input', () => { activeSavedRelayId = ''; });
+
     $('fpRunBtn')?.addEventListener('click', () => {
-      const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'openai';
-      const m = $<HTMLInputElement>('fpModel')?.value.trim() ?? '';
-      void runOne({ epId: '', protocol: p, base_url: $<HTMLInputElement>('fpBaseUrl')?.value.trim() || urlOf(p), api_key: $<HTMLInputElement>('fpApiKey')?.value.trim() || null, model: m, mode, title: m || '手动体检（自动识别模型）' });
+      if (selectedManualModels.size > 1) {
+        void runManualBatch([...selectedManualModels]);
+        return;
+      }
+      const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
+      const baseRaw = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
+      const keyRaw = $<HTMLInputElement>('fpApiKey')?.value.trim() || null;
+      const savedEp = !keyRaw && activeSavedRelayId ? `saved:${activeSavedRelayId}` : '';
+      if (!baseRaw && !savedEp) return showToast('请先粘贴中转站网址（如 https://api.xxx.com/v1）');
+      const m = $<HTMLInputElement>('fpModel')?.value.trim() || [...selectedManualModels][0] || '';
+      void runOne({
+        epId: savedEp,
+        protocol: p,
+        base_url: baseRaw,
+        api_key: keyRaw,
+        model: m,
+        mode,
+        title: m || `${baseRaw.replace(/^https?:\/\//i, '').split('/')[0] || '中转站'}（自动选模）`,
+        savedRelayId: activeSavedRelayId || undefined,
+      });
+    });
+
+    $('fpModelChips')?.addEventListener('click', (e) => {
+      const el = e.target instanceof Element ? e.target : null;
+      if (el?.closest('#fpBatchManualBtn')) {
+        void runManualBatch([...selectedManualModels]);
+        return;
+      }
+      const chip = el?.closest<HTMLElement>('[data-fp-mchip]');
+      if (!chip) return;
+      const m = chip.dataset.fpMchip ?? '';
+      if (!m) return;
+      if (selectedManualModels.has(m)) {
+        selectedManualModels.delete(m);
+      } else {
+        if (selectedManualModels.size >= 6) return showToast('单次批量验真最多勾选 6 个模型');
+        selectedManualModels.add(m);
+      }
+      const mod = $<HTMLInputElement>('fpModel');
+      if (mod) mod.value = [...selectedManualModels][0] ?? '';
+      paintManualChips();
+    });
+
+    $('fpSavedRelaysBar')?.addEventListener('click', (e) => {
+      const el = e.target instanceof Element ? e.target : null;
+      const runBtn = el?.closest<HTMLElement>('[data-fp-sr-run]');
+      if (runBtn) {
+        const sr = savedRelays.find((r) => r.id === runBtn.dataset.fpSrRun);
+        if (!sr) return;
+        activeSavedRelayId = sr.id;
+        void runOne({
+          epId: `saved:${sr.id}`,
+          protocol: (sr.protocol as Proto) || 'auto',
+          base_url: sr.base_url,
+          api_key: null,
+          model: sr.default_model || sr.last_model || '',
+          mode,
+          title: `${sr.name} · ${sr.default_model || sr.last_model || '自动选模'}`,
+          savedRelayId: sr.id,
+        });
+        return;
+      }
+      const loadBtn = el?.closest<HTMLElement>('[data-fp-sr-load]');
+      if (loadBtn) {
+        const sr = savedRelays.find((r) => r.id === loadBtn.dataset.fpSrLoad);
+        if (!sr) return;
+        activeSavedRelayId = sr.id;
+        const uEl = $<HTMLInputElement>('fpBaseUrl');
+        const kEl = $<HTMLInputElement>('fpApiKey');
+        const pEl = $<HTMLSelectElement>('fpProtocol');
+        const mEl = $<HTMLInputElement>('fpModel');
+        if (uEl) uEl.value = sr.base_url;
+        if (kEl) { kEl.value = ''; kEl.placeholder = `已加密保存（${sr.key_masked}，留空直接使用已存密钥）`; }
+        if (pEl) pEl.value = sr.protocol || 'auto';
+        if (mEl) mEl.value = sr.default_model || sr.last_model || '';
+        paintSavedRelays();
+        showToast(`已载入「${sr.name}」，直接点「拉取模型」或「一键验真」即可`);
+        return;
+      }
+      const delBtn = el?.closest<HTMLElement>('[data-fp-sr-del]');
+      if (delBtn && isTauriRuntime()) {
+        const id = delBtn.dataset.fpSrDel ?? '';
+        void ipc.deleteSavedRelay(id).then((list) => {
+          savedRelays = list;
+          if (activeSavedRelayId === id) activeSavedRelayId = '';
+          paintSavedRelays();
+          showToast('已从加密收藏夹移除');
+        }).catch((err) => showToast(`删除失败：${formatIpcError(err)}`));
+      }
     });
     $('fpRediscoverBtn')?.addEventListener('click', () => { loaded = false; void ensureLoaded(true, true); });
     $('fpChannelsBar')?.addEventListener('change', (e) => {
@@ -699,7 +951,13 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     bind();
     if (!loaded && isTauriRuntime()) {
       loaded = true;
-      try { [eps, bases] = await Promise.all([ipc.discoverFingerprintEndpoints(), ipc.listFingerprintBaselines()]); } catch { eps = []; bases = []; }
+      try {
+        [eps, bases, savedRelays] = await Promise.all([
+          ipc.discoverFingerprintEndpoints(),
+          ipc.listFingerprintBaselines(),
+          ipc.listSavedRelays().catch(() => [] as SavedRelayInfo[]),
+        ]);
+      } catch { eps = []; bases = []; savedRelays = []; }
       for (const e of eps) {
         if (e.available_models?.length) epModelsMap.set(e.id, e.available_models);
       }

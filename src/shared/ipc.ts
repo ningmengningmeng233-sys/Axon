@@ -580,7 +580,7 @@ export interface EndpointHealthResult {
 }
 
 export interface EndpointModelsRequest {
-  protocol: 'openai' | 'anthropic' | 'gemini';
+  protocol: 'auto' | 'openai' | 'anthropic' | 'gemini';
   base_url: string;
   api_key?: string | null;
   endpoint_id?: string | null;
@@ -591,10 +591,24 @@ export interface EndpointModelsResponse {
   source: string;
   latency_ms: number;
   warning: string | null;
+  detected_protocol?: string | null;
+}
+
+export interface SavedRelayInfo {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  key_masked: string;
+  default_model: string;
+  last_verdict: string | null;
+  last_score: number | null;
+  last_model: string | null;
+  last_checked_ms: number | null;
 }
 
 export interface FingerprintProbeRequest {
-  protocol: 'openai' | 'anthropic' | 'gemini';
+  protocol: 'auto' | 'openai' | 'anthropic' | 'gemini';
   base_url: string;
   api_key?: string | null;
   endpoint_id?: string | null;
@@ -918,6 +932,25 @@ export const ipc = {
     c<FingerprintBaseline>('save_fingerprint_baseline', { name, report }),
   deleteFingerprintBaseline: (baselineId: string) =>
     c<FingerprintBaseline[]>('delete_fingerprint_baseline', { baselineId }),
+  listSavedRelays: z<SavedRelayInfo[]>('list_saved_relays'),
+  saveRelayStation: (payload: {
+    id?: string | null;
+    name: string;
+    protocol?: string | null;
+    baseUrl: string;
+    apiKey?: string | null;
+    defaultModel?: string | null;
+  }) => c<SavedRelayInfo[]>('save_relay_station', {
+    id: payload.id ?? null,
+    name: payload.name,
+    protocol: payload.protocol ?? 'auto',
+    baseUrl: payload.baseUrl,
+    apiKey: payload.apiKey ?? null,
+    defaultModel: payload.defaultModel ?? null,
+  }),
+  deleteSavedRelay: (id: string) => c<SavedRelayInfo[]>('delete_saved_relay', { id }),
+  recordSavedRelayResult: (id: string, verdict: string, score: number, model: string) =>
+    c<SavedRelayInfo[]>('record_saved_relay_result', { id, verdict, score, model }),
   getActivitySessions: (limit = 50) => c<ActivitySessionGroup[]>('get_activity_sessions', { limit }),
   rollbackSession: (checkpointIds: string[]) => c<{ restored: number; errors: string[] }>('rollback_session', { checkpointIds }),
   exportUsageReport: (format: ExportFormat, period: UsagePeriodKey) =>

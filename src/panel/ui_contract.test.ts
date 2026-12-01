@@ -708,11 +708,29 @@ test('brand icons resolve authentic vector marks for all primary AI tools and mo
   assert.notEqual(g1, g2, 'unique gradient IDs prevent multi-instance SVG defs collision');
 });
 
-test('dashboard exposes model fingerprint tab with passive archive, verifier workbench and baselines', () => {
+import { parseSmartRelayPaste } from '../dashboard/fingerprint_view.ts';
+
+test('dashboard exposes model fingerprint tab with always-visible URL+Key verifier, smart paste, saved relays and Dynamic Island', () => {
   const dashHtml = readFileSync(new URL('../../dashboard.html', import.meta.url), 'utf8');
   assert.match(dashHtml, /data-tab="fingerprint"/);
   assert.match(dashHtml, /id="fingerprintPane"/);
+  assert.match(dashHtml, /id="fpWorkbench" class="fp-mc"/);
+  assert.match(dashHtml, /<option value="auto" selected>/);
+  assert.match(dashHtml, /id="fpSaveRelayBtn"/);
+  assert.match(dashHtml, /id="fpModelChips"/);
+  assert.match(dashHtml, /id="fpSavedRelaysBar"/);
   assert.match(dashHtml, /id="fpArchiveGrid"/);
   assert.match(dashHtml, /id="fpRunBtn"/);
   assert.match(dashHtml, /id="fpBaselinesList"/);
+
+  const parsed = parseSmartRelayPaste('接口地址：https://api.susu.example/v1\nAPI Key: sk-ant-api03-abcdef1234567890');
+  assert.equal(parsed?.baseUrl, 'https://api.susu.example/v1');
+  assert.equal(parsed?.apiKey, 'sk-ant-api03-abcdef1234567890');
+  assert.equal(parsed?.protocol, 'anthropic');
+
+  const ballHtml = readFileSync(new URL('../../ball.html', import.meta.url), 'utf8');
+  assert.match(ballHtml, /id="island-pill"/);
+  assert.match(ballHtml, /id="island-wave"/);
+  assert.match(ballHtml, /id="btn-island-dash"/);
+  assert.match(ballHtml, /id="btn-island-fp"/);
 });

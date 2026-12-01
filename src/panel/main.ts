@@ -2733,13 +2733,13 @@ function initPanelUi(): void {
   ];
   const CONTROL_CENTER_LIBRARY: ReadonlyArray<{ target: string; label: string; desc: string }> = [
     { target: 'open_dashboard', label: '使用仪表板', desc: '看趋势与明细' },
+    { target: 'open_fingerprint_tab', label: '中转站验真', desc: '贴 URL+Key 防降智' },
     { target: 'open_orb_skin', label: '换球皮肤', desc: '右键直选 7 款球' },
     { target: 'capture_screenshot', label: '区域截屏', desc: '系统框选截图' },
     { target: 'toggle_watchdog', label: '完工提醒', desc: '一键静音或开启' },
     { target: 'toggle_panel', label: '打开主面板', desc: '呼出智枢主窗' },
     { target: 'open_workspace', label: '工作目录', desc: '打开当前文件夹' },
     { target: 'refresh_stats', label: '刷新用量', desc: '同步本地记录' },
-    { target: 'cycle_theme', label: '换面板主题', desc: '切换 4 套风格' },
   ];
   const ccIconSvg = (item: Pick<MenuShortcutItem, 'kind' | 'target'>): string => {
     const wrap = (inner: string) =>
@@ -2753,6 +2753,8 @@ function initPanelUi(): void {
     switch (item.target) {
       case 'open_dashboard':
         return wrap('<rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect>');
+      case 'open_fingerprint_tab':
+        return wrap('<path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path>');
       case 'open_orb_skin':
         return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
       case 'capture_screenshot':

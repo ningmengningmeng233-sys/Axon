@@ -92,6 +92,8 @@ pub struct EndpointModelsResponse {
     pub source: String, // "live_api" | "config_cache" | "empty"
     pub latency_ms: u64,
     pub warning: Option<String>,
+    #[serde(default)]
+    pub detected_protocol: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2852,18 +2854,69 @@ fn build_models_request(
     b
 }
 
+pub(crate) fn clean_relay_base_url(raw: &str) -> String {
+    let mut s = raw.trim().trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return s;
+    }
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        let lower = s.to_ascii_lowercase();
+        let scheme = if lower.starts_with("localhost") || lower.starts_with("127.") || lower.starts_with("192.168.") {
+            "http://"
+        } else {
+            "https://"
+        };
+        s = format!("{}{}", scheme, s);
+    }
+    for suffix in [
+        "/chat/completions",
+        "/completions",
+        "/responses",
+        "/v1/messages",
+        "/messages",
+        "/v1beta/models",
+        "/v1/models",
+        "/models",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    s
+}
+
+fn infer_protocol_candidates(protocol: &str, base_url: &str, api_key: &str, model: &str) -> Vec<&'static str> {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => vec!["anthropic"],
+        "gemini" | "google" => vec!["gemini"],
+        "openai" => vec!["openai"],
+        _ => {
+            let u = base_url.to_ascii_lowercase();
+            let k = api_key.trim();
+            let m = model.to_ascii_lowercase();
+            if u.contains("anthropic") || k.starts_with("sk-ant-") {
+                vec!["anthropic", "openai", "gemini"]
+            } else if u.contains("googleapis.com") || u.contains("generativelanguage") || k.starts_with("AIza") || (u.contains("gemini") && !u.contains("/v1")) {
+                vec!["gemini", "openai", "anthropic"]
+            } else if m.starts_with("claude") && u.contains("claude") {
+                vec!["anthropic", "openai", "gemini"]
+            } else {
+                vec!["openai", "anthropic", "gemini"]
+            }
+        }
+    }
+}
+
 /// Queries the live `/models` endpoint (8s timeout), merges static config models,
-/// and degrades gracefully to `config_cache` / `empty`.
+/// supports `"auto"` protocol auto-detection, and degrades gracefully to `config_cache` / `empty`.
 pub async fn list_endpoint_models(
     req: EndpointModelsRequest,
 ) -> Result<EndpointModelsResponse, AppError> {
-    let protocol = match req.protocol.trim().to_ascii_lowercase().as_str() {
-        "anthropic" | "claude" => "anthropic",
-        "gemini" | "google" => "gemini",
-        _ => "openai",
-    };
+    let raw_proto = req.protocol.trim().to_ascii_lowercase();
+    let is_auto = raw_proto.is_empty() || raw_proto == "auto";
 
-    let mut base_url = req.base_url.trim().to_string();
+    let mut base_url = clean_relay_base_url(&req.base_url);
     let mut api_key = req.api_key.clone().unwrap_or_default().trim().to_string();
     let mut static_models: Vec<String> = Vec::new();
 
@@ -2873,7 +2926,7 @@ pub async fn list_endpoint_models(
             .find(|e| e.info.id == *eid)
         {
             if base_url.is_empty() {
-                base_url = found.info.base_url;
+                base_url = clean_relay_base_url(&found.info.base_url);
             }
             if api_key.is_empty() {
                 api_key = found.raw_key;
@@ -2882,8 +2935,10 @@ pub async fn list_endpoint_models(
         }
     }
 
+    let candidates = infer_protocol_candidates(&raw_proto, &base_url, &api_key, "");
+    let first_proto = candidates[0];
     if base_url.is_empty() {
-        base_url = match protocol {
+        base_url = match first_proto {
             "anthropic" => "https://api.anthropic.com".to_string(),
             "gemini" => "https://generativelanguage.googleapis.com".to_string(),
             _ => "https://api.openai.com/v1".to_string(),
@@ -2896,24 +2951,54 @@ pub async fn list_endpoint_models(
         models
     };
 
-    let url = models_endpoint_url(protocol, &base_url);
-    let client = build_probe_client(protocol, &base_url, 8)?;
     let started = Instant::now();
+    let mut winning_proto = first_proto;
+    let mut live: Result<Vec<String>, String> = Err("未尝试探测".into());
 
-    let live = match build_models_request(&client, protocol, &url, &api_key).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            match resp.text().await {
-                Ok(body) if status.is_success() => Ok(parse_models_response(&body)),
-                Ok(body) => {
-                    let preview: String = body.chars().take(120).collect();
-                    Err(format!("HTTP {} — {}", status.as_u16(), preview))
+    for &proto in &candidates {
+        let url = models_endpoint_url(proto, &base_url);
+        let client = match build_probe_client(proto, &base_url, if is_auto { 6 } else { 8 }) {
+            Ok(c) => c,
+            Err(e) => {
+                if live.is_err() {
+                    live = Err(e.to_string());
                 }
-                Err(e) => Err(format!("读取响应体失败: {}", e)),
+                continue;
+            }
+        };
+        let attempt = match build_models_request(&client, proto, &url, &api_key).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                match resp.text().await {
+                    Ok(body) if status.is_success() => Ok(parse_models_response(&body)),
+                    Ok(body) => {
+                        let preview: String = body.chars().take(120).collect();
+                        Err(format!("HTTP {} — {}", status.as_u16(), preview))
+                    }
+                    Err(e) => Err(format!("读取响应体失败: {}", e)),
+                }
+            }
+            Err(e) => Err(format!("请求失败: {}", e)),
+        };
+        match attempt {
+            Ok(models) if !models.is_empty() => {
+                winning_proto = proto;
+                live = Ok(models);
+                break;
+            }
+            Ok(empty_models) => {
+                if live.is_err() {
+                    winning_proto = proto;
+                    live = Ok(empty_models);
+                }
+            }
+            Err(reason) => {
+                if live.is_err() {
+                    live = Err(reason);
+                }
             }
         }
-        Err(e) => Err(format!("请求失败: {}", e)),
-    };
+    }
     let latency_ms = started.elapsed().as_millis() as u64;
 
     let mut merged: Vec<String> = Vec::new();
@@ -2931,6 +3016,7 @@ pub async fn list_endpoint_models(
                     source: "empty".into(),
                     latency_ms,
                     warning: Some("在线接口可用但未返回任何对话模型".into()),
+                    detected_protocol: Some(winning_proto.to_string()),
                 });
             }
             Ok(EndpointModelsResponse {
@@ -2938,6 +3024,7 @@ pub async fn list_endpoint_models(
                 source: "live_api".into(),
                 latency_ms,
                 warning: None,
+                detected_protocol: Some(winning_proto.to_string()),
             })
         }
         Err(reason) => {
@@ -2956,6 +3043,7 @@ pub async fn list_endpoint_models(
                         "在线模型列表获取失败，已回退本地配置（{}）",
                         reason.chars().take(120).collect::<String>()
                     )),
+                    detected_protocol: Some(winning_proto.to_string()),
                 })
             } else {
                 Ok(EndpointModelsResponse {
@@ -2966,6 +3054,7 @@ pub async fn list_endpoint_models(
                         "无法获取模型列表：{}",
                         reason.chars().take(140).collect::<String>()
                     )),
+                    detected_protocol: Some(winning_proto.to_string()),
                 })
             }
         }
@@ -3960,15 +4049,12 @@ pub async fn run_fingerprint_probe(
     data_dir: &Path,
     req: FingerprintProbeRequest,
 ) -> Result<FingerprintReport, AppError> {
-    let mut protocol = match req.protocol.trim().to_ascii_lowercase().as_str() {
-        "anthropic" | "claude" => "anthropic",
-        "gemini" | "google" => "gemini",
-        _ => "openai",
-    };
+    let raw_proto = req.protocol.trim().to_ascii_lowercase();
+    let want_auto_proto = raw_proto.is_empty() || raw_proto == "auto";
     let requested_raw = req.model.trim().to_string();
 
     // Resolve API key: explicit user input takes priority; otherwise securely resolve from discovered local endpoint_id in memory
-    let mut base_url = req.base_url.trim().to_string();
+    let mut base_url = clean_relay_base_url(&req.base_url);
     let mut resolved_key = req.api_key.clone().unwrap_or_default().trim().to_string();
     if let Some(ref eid) = req.endpoint_id {
         if let Some(found) = discover_endpoints_internal()
@@ -3976,13 +4062,21 @@ pub async fn run_fingerprint_probe(
             .find(|e| e.info.id == *eid)
         {
             if base_url.is_empty() {
-                base_url = found.info.base_url;
+                base_url = clean_relay_base_url(&found.info.base_url);
             }
             if resolved_key.is_empty() {
                 resolved_key = found.raw_key;
             }
         }
     }
+
+    let mut protocol: &'static str = match raw_proto.as_str() {
+        "anthropic" | "claude" => "anthropic",
+        "gemini" | "google" => "gemini",
+        "openai" => "openai",
+        _ => infer_protocol_candidates("auto", &base_url, &resolved_key, &requested_raw)[0],
+    };
+
     if base_url.is_empty() {
         base_url = match protocol {
             "anthropic" => "https://api.anthropic.com".to_string(),
@@ -3996,37 +4090,48 @@ pub async fn run_fingerprint_probe(
     let mode_label = if deep { "deep" } else { "quick" };
     let samples_per_cell: u32 = if deep { 6 } else { 2 };
 
-    let mut client = build_probe_client(protocol, &base_url, 24)?;
-
     let mut auto_resolved_model: Option<String> = None;
     let mut auto_resolved_note: Option<String> = None;
     let mut model = requested_raw.clone();
 
-    // Allow blank / "auto": pick the first available model from the channel itself.
-    if model.is_empty() || model.eq_ignore_ascii_case("auto") {
+    // Auto-detect protocol and/or auto-pick top model when protocol is "auto" or model is blank.
+    if want_auto_proto || model.is_empty() || model.eq_ignore_ascii_case("auto") {
         let resp = list_endpoint_models(EndpointModelsRequest {
-            protocol: protocol.to_string(),
+            protocol: if want_auto_proto { "auto".to_string() } else { protocol.to_string() },
             base_url: base_url.clone(),
             api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
             endpoint_id: req.endpoint_id.clone(),
         })
         .await?;
-        match resp.models.first().cloned() {
-            Some(picked) => {
-                auto_resolved_model = Some(picked.clone());
-                auto_resolved_note = Some(format!(
-                    "未指定模型，已自动选择该渠道可用模型「{}」完成验真。",
-                    picked
-                ));
-                model = picked;
+        if want_auto_proto {
+            if let Some(det) = resp.detected_protocol.as_deref() {
+                protocol = match det {
+                    "anthropic" => "anthropic",
+                    "gemini" => "gemini",
+                    _ => "openai",
+                };
             }
-            None => {
-                return Err(AppError::Config(
-                    "无法自动选择模型：该渠道未返回任何可用对话模型，请手动填写模型名称".into(),
-                ))
+        }
+        if model.is_empty() || model.eq_ignore_ascii_case("auto") {
+            match resp.models.first().cloned() {
+                Some(picked) => {
+                    auto_resolved_model = Some(picked.clone());
+                    auto_resolved_note = Some(format!(
+                        "未指定模型，已自动识别为 {} 协议并选中可用模型「{}」完成验真。",
+                        protocol, picked
+                    ));
+                    model = picked;
+                }
+                None => {
+                    return Err(AppError::Config(
+                        "无法自动选择模型：该渠道未返回任何可用对话模型，请先手动填写模型名称".into(),
+                    ))
+                }
             }
         }
     }
+
+    let mut client = build_probe_client(protocol, &base_url, 24)?;
 
     let mut total_requests: u32 = 0;
     let mut failed_requests: u32 = 0;

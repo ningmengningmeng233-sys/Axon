@@ -213,7 +213,7 @@ pub fn compute_ball_expand_geometry(
         1.0
     };
     let collapsed_w = (72.0 * eff_scale).round() as i32;
-    let expanded_w = (236.0 * eff_scale).round() as i32;
+    let expanded_w = (284.0 * eff_scale).round() as i32;
     let h = (72.0 * eff_scale).round() as i32;
     let delta = (expanded_w - collapsed_w).max(0);
     let target_w = if expanded { expanded_w } else { collapsed_w };

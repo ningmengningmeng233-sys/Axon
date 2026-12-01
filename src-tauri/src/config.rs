@@ -752,12 +752,96 @@ impl fmt::Debug for StoredLimitCredential {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRelayRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_relay_protocol")]
+    pub protocol: String,
+    pub base_url: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_score: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_ms: Option<u64>,
+}
+
+fn default_relay_protocol() -> String {
+    "auto".to_string()
+}
+
+impl fmt::Debug for SavedRelayRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedRelayRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRelayInfo {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub key_masked: String,
+    pub default_model: String,
+    pub last_verdict: Option<String>,
+    pub last_score: Option<u32>,
+    pub last_model: Option<String>,
+    pub last_checked_ms: Option<u64>,
+}
+
+pub fn mask_relay_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}••••{}", head, tail)
+}
+
+impl SavedRelayRecord {
+    pub fn to_info(&self) -> SavedRelayInfo {
+        SavedRelayInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            protocol: self.protocol.clone(),
+            base_url: self.base_url.clone(),
+            key_masked: mask_relay_key(&self.api_key),
+            default_model: self.default_model.clone(),
+            last_verdict: self.last_verdict.clone(),
+            last_score: self.last_score,
+            last_model: self.last_model.clone(),
+            last_checked_ms: self.last_checked_ms,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct SecretsEnvelope {
     #[serde(flatten)]
     bundle: SecretsBundle,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     limit_credentials: HashMap<String, StoredLimitCredential>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_relays: Vec<SavedRelayRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -782,6 +866,14 @@ pub trait SecretsStore: Send + Sync {
         &self,
         _creds: &HashMap<String, StoredLimitCredential>,
     ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn load_saved_relays(&self) -> Result<Vec<SavedRelayRecord>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn save_saved_relays(&self, _relays: &[SavedRelayRecord]) -> Result<(), AppError> {
         Ok(())
     }
 }
@@ -934,13 +1026,16 @@ impl SecretsStore for WindowsDpapiSecretsStore {
     }
 
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
-        let existing_limits = self
-            .load_envelope()
-            .map(|e| e.limit_credentials)
+        let prev = self.load_envelope().ok();
+        let existing_limits = prev
+            .as_ref()
+            .map(|e| e.limit_credentials.clone())
             .unwrap_or_default();
+        let existing_relays = prev.map(|e| e.saved_relays).unwrap_or_default();
         self.save_envelope(&SecretsEnvelope {
             bundle: bundle.clone(),
             limit_credentials: existing_limits,
+            saved_relays: existing_relays,
         })
     }
 
@@ -958,15 +1053,44 @@ impl SecretsStore for WindowsDpapiSecretsStore {
         &self,
         creds: &HashMap<String, StoredLimitCredential>,
     ) -> Result<(), AppError> {
-        let bundle = self.load_envelope().map(|e| e.bundle).unwrap_or_else(|_| {
+        let prev = self.load_envelope().ok();
+        let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
             SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
                 ..Default::default()
             }
         });
+        let existing_relays = prev.map(|e| e.saved_relays).unwrap_or_default();
         self.save_envelope(&SecretsEnvelope {
             bundle,
             limit_credentials: creds.clone(),
+            saved_relays: existing_relays,
+        })
+    }
+
+    fn load_saved_relays(&self) -> Result<Vec<SavedRelayRecord>, AppError> {
+        match self.load_envelope() {
+            Ok(env) => Ok(env.saved_relays),
+            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
+                Ok(Vec::new())
+            }
+            Err(SecretsLoadError::Io(e)) => Err(AppError::Io(e)),
+        }
+    }
+
+    fn save_saved_relays(&self, relays: &[SavedRelayRecord]) -> Result<(), AppError> {
+        let prev = self.load_envelope().ok();
+        let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
+            SecretsBundle {
+                mcp_token: generate_mcp_token_192bit(),
+                ..Default::default()
+            }
+        });
+        let existing_limits = prev.map(|e| e.limit_credentials).unwrap_or_default();
+        self.save_envelope(&SecretsEnvelope {
+            bundle,
+            limit_credentials: existing_limits,
+            saved_relays: relays.to_vec(),
         })
     }
 }
@@ -1012,13 +1136,16 @@ impl SecretsStore for KeyringSecretsStore {
     }
 
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
-        let existing_limits = self
-            .load_envelope()
-            .map(|e| e.limit_credentials)
+        let prev = self.load_envelope().ok();
+        let existing_limits = prev
+            .as_ref()
+            .map(|e| e.limit_credentials.clone())
             .unwrap_or_default();
+        let existing_relays = prev.map(|e| e.saved_relays).unwrap_or_default();
         self.save_envelope(&SecretsEnvelope {
             bundle: bundle.clone(),
             limit_credentials: existing_limits,
+            saved_relays: existing_relays,
         })
     }
 
@@ -1036,15 +1163,44 @@ impl SecretsStore for KeyringSecretsStore {
         &self,
         creds: &HashMap<String, StoredLimitCredential>,
     ) -> Result<(), AppError> {
-        let bundle = self.load_envelope().map(|e| e.bundle).unwrap_or_else(|_| {
+        let prev = self.load_envelope().ok();
+        let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
             SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
                 ..Default::default()
             }
         });
+        let existing_relays = prev.map(|e| e.saved_relays).unwrap_or_default();
         self.save_envelope(&SecretsEnvelope {
             bundle,
             limit_credentials: creds.clone(),
+            saved_relays: existing_relays,
+        })
+    }
+
+    fn load_saved_relays(&self) -> Result<Vec<SavedRelayRecord>, AppError> {
+        match self.load_envelope() {
+            Ok(env) => Ok(env.saved_relays),
+            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
+                Ok(Vec::new())
+            }
+            Err(SecretsLoadError::Io(e)) => Err(AppError::Io(e)),
+        }
+    }
+
+    fn save_saved_relays(&self, relays: &[SavedRelayRecord]) -> Result<(), AppError> {
+        let prev = self.load_envelope().ok();
+        let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
+            SecretsBundle {
+                mcp_token: generate_mcp_token_192bit(),
+                ..Default::default()
+            }
+        });
+        let existing_limits = prev.map(|e| e.limit_credentials).unwrap_or_default();
+        self.save_envelope(&SecretsEnvelope {
+            bundle,
+            limit_credentials: existing_limits,
+            saved_relays: relays.to_vec(),
         })
     }
 }
@@ -1295,6 +1451,27 @@ mod merge_config_tests {
         store.save(&bundle).unwrap();
         let loaded_after = store.load_limit_credentials().unwrap();
         assert!(loaded_after.contains_key("deepseek"));
+
+        // Saving DPAPI-encrypted relay stations preserves bundle & limit credentials and masks key
+        let relays = vec![SavedRelayRecord {
+            id: "relay_1".into(),
+            name: "测试中转站".into(),
+            protocol: "auto".into(),
+            base_url: "https://api.example.com/v1".into(),
+            api_key: "sk-relay-secret-998877".into(),
+            default_model: "claude-sonnet-4-5".into(),
+            last_verdict: Some("verified".into()),
+            last_score: Some(96),
+            last_model: Some("claude-sonnet-4-5".into()),
+            last_checked_ms: Some(1_700_000_000_000),
+        }];
+        store.save_saved_relays(&relays).unwrap();
+        let raw_after = std::fs::read(&paths.secrets_file).unwrap();
+        assert!(!String::from_utf8_lossy(&raw_after).contains("sk-relay-secret-998877"));
+        let loaded_relays = store.load_saved_relays().unwrap();
+        assert_eq!(loaded_relays.len(), 1);
+        assert_eq!(loaded_relays[0].to_info().key_masked, "sk-r••••8877");
+        assert!(store.load_limit_credentials().unwrap().contains_key("deepseek"));
     }
 
     #[test]

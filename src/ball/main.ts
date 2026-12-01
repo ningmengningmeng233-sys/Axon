@@ -42,7 +42,7 @@ export function computeEdgePeekPosition(x: number, _y: number, screenW: number, 
 
 export function isRightDocked(screenX: number, outerWidth: number, availLeft: number, availWidth: number, pillLeft = false): boolean {
   const orbX = pillLeft && outerWidth > 80 ? screenX + outerWidth - 72 : screenX;
-  return orbX + 36 >= availLeft + availWidth / 2 || orbX + 236 > availLeft + availWidth;
+  return orbX + 36 >= availLeft + availWidth / 2 || orbX + 284 > availLeft + availWidth;
 }
 
 const normKind = (k: string): PillKind => (k === 'write' || k === 'done' || k === 'approval' || k === 'working' || k === 'warn' ? k : 'read');
@@ -93,12 +93,49 @@ export function createBallCapsuleController(hooks: BallCapsuleControllerHooks): 
 }
 
 const SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
+const TOOL_DISPLAY_NAMES: Record<string, string> = {
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  codex: 'Codex',
+  commandcode: 'Command Code',
+  cursor: 'Cursor',
+  dsh: 'DSH',
+  windsurf: 'Windsurf',
+  cherrystudio: 'Cherry Studio',
+  zcode: 'ZCode',
+  lingoball: '智枢 MCP',
+};
+const formatToolDisplay = (id?: string | null): string => {
+  const clean = (id ?? '').trim().toLowerCase();
+  return TOOL_DISPLAY_NAMES[clean] ?? (clean ? clean : 'AI 工具');
+};
+const formatLiveRateChip = (ratePerMin: number): string => {
+  if (!Number.isFinite(ratePerMin) || ratePerMin <= 0) return '';
+  if (ratePerMin >= 1_000_000) return `${(ratePerMin / 1_000_000).toFixed(1)}M/分`;
+  if (ratePerMin >= 1_000) return `${(ratePerMin / 1_000).toFixed(1)}K/分`;
+  return `${Math.round(ratePerMin)}/分`;
+};
+const formatCompactSpend = (costUsd: number, fx: number, currency: string): string => {
+  const isCny = currency === 'CNY';
+  const sym = isCny ? '¥' : '$';
+  const val = Math.max(0, Number.isFinite(costUsd) ? (isCny ? costUsd * Math.max(1, fx || 7.2) : costUsd) : 0);
+  if (val >= 100) return `${sym}${Math.round(val)}`;
+  if (val >= 10) return `${sym}${val.toFixed(1)}`;
+  return `${sym}${val.toFixed(2)}`;
+};
+const formatDurationBrief = (secs: number): string => {
+  const s = Math.max(1, Math.round(secs || 0));
+  if (s >= 60) return `${Math.floor(s / 60)}分${s % 60 ? `${s % 60}秒` : ''}`;
+  return `${s}秒`;
+};
 
 function initBallUi(): void {
   warmIpc();
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
   const root = $('orb-root'), wrap = $('orb-wrap'), cv = $<HTMLCanvasElement>('orb-canvas');
   const img = $<HTMLImageElement>('orb-skin-img'), pill = $('orb-pill'), pillText = $('pill-text');
+  const pillDot = $('pill-dot'), islandWave = $('island-wave'), islandSub = $('island-sub');
+  const islandChip = $('island-chip'), islandActs = $('island-acts');
   if (!root || !img || !pill || !pillText) return;
 
   const orb = cv ? createOrbCanvasController(cv) : null;
@@ -107,10 +144,13 @@ function initBallUi(): void {
   let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
   let activePreset = 'obsidian-prism';
   let baseTodayTok = 0, liveAddedTok = 0, avg7dTok = 0;
-  let todayCostUsd = 0, usdToCny = 7.2;
+  let todayCostUsd = 0, usdToCny = 7.2, displayCurrency = 'CNY';
   let budgetAmount = 0, budgetCurrency = 'CNY', budgetNotifiedDay = '';
   let ballOpacity = 100, opacitySaveT: number | null = null, taskDoneT: number | null = null;
-  let deltaHideT: number | null = null, recentDeltaTok = 0, lastMeterText = '智枢待机';
+  let deltaHideT: number | null = null, recentDeltaTok = 0;
+  let liveFlowActive = false, liveToolName = 'AI 工具', liveRatePerMin = 0;
+  let capSubText = '', lastWindowExpanded = false;
+  let lastMeterTitle = '智枢待机', lastMeterSub = '右键切换皮肤与快捷菜单', lastMeterChip = '';
 
   const applyPresetClass = (presetId?: string | null) => {
     const p = (presetId || '').trim() || 'obsidian-prism';
@@ -133,29 +173,41 @@ function initBallUi(): void {
     root.classList.add(`tier-${m.tier}`);
 
     const mappedRate = m.ratio <= 0 ? 0 : Math.round(Math.min(1.15, m.ratio) * 420_000);
-    orb?.setTelemetry(undefined, mappedRate, recentDeltaTok > 0 ? 0.52 : 0);
+    orb?.setTelemetry(undefined, Math.max(mappedRate, liveRatePerMin), recentDeltaTok > 0 ? 0.56 : 0);
 
-    lastMeterText = recentDeltaTok > 0
-      ? `${m.mainText} · +${formatOrbCompactTokens(recentDeltaTok)}`
-      : m.mode === 'baseline' && displayTok <= 0
-        ? '智枢待机'
-        : `${m.mainText} · ${m.scaleLabel} ${m.percent}%`;
-
-    if (hoverPillOn && !capRef?.isVisible()) {
-      pillText.textContent = lastMeterText;
-      pill.hidden = false;
+    const spendStr = formatCompactSpend(todayCostUsd, usdToCny, displayCurrency);
+    if (m.mode === 'baseline' && displayTok <= 0) {
+      lastMeterTitle = '智枢待机';
+      lastMeterSub = '点击主面板 · 右键换肤';
+      lastMeterChip = '';
+    } else {
+      lastMeterTitle = `${spendStr} · ${m.mainText}`;
+      lastMeterSub = `${m.scaleLabel} ${m.percent}%`;
+      lastMeterChip = `${m.percent}%`;
     }
+    syncIsland();
   };
 
-  const triggerLiveFlow = (deltaTokens: number) => {
+  const triggerLiveFlow = (deltaTokens: number, toolId?: string, ratePerMin?: number) => {
     const add = Math.max(0, Math.round(deltaTokens || 0));
     if (add > 0) {
       liveAddedTok += add;
       recentDeltaTok += add;
     }
-    orb?.setTelemetry(undefined, undefined, 0.72);
+    if (toolId) liveToolName = formatToolDisplay(toolId);
+    if (typeof ratePerMin === 'number' && Number.isFinite(ratePerMin) && ratePerMin > 0) {
+      liveRatePerMin = ratePerMin;
+    }
+    liveFlowActive = true;
+    orb?.setTelemetry(undefined, Math.max(liveRatePerMin, 120_000), 0.78);
     if (deltaHideT !== null) clearTimeout(deltaHideT);
-    deltaHideT = setTimeout(() => { deltaHideT = null; recentDeltaTok = 0; renderOrbMeter(); }, 5500);
+    deltaHideT = setTimeout(() => {
+      deltaHideT = null;
+      recentDeltaTok = 0;
+      liveFlowActive = false;
+      liveRatePerMin = 0;
+      renderOrbMeter();
+    }, 6500);
     renderOrbMeter();
   };
 
@@ -216,8 +268,10 @@ function initBallUi(): void {
     liveAddedTok = 0;
     todayCostUsd = snap.periods?.today?.cost_usd ?? 0;
     usdToCny = snap.usd_to_cny || 7.2;
+    if (snap.currency === 'USD' || snap.currency === 'CNY') displayCurrency = snap.currency;
     if (prevBase > 0 && todayTok > prevBase) {
-      triggerLiveFlow(todayTok - prevBase);
+      const topTool = snap.periods?.today?.clients?.[0]?.id;
+      triggerLiveFlow(todayTok - prevBase, topTool);
     }
     evalBudgetAlert();
   };
@@ -232,8 +286,87 @@ function initBallUi(): void {
   };
   const rightDock = () => isRightDocked(screenX, outerWidth || 72, (screen as Screen & { availLeft?: number }).availLeft ?? 0, screen.availWidth, root.classList.contains('is-pill-left'));
   const syncExp = (exp: boolean) => {
-    if (exp) { root.classList.toggle('is-pill-left', rightDock()); q(ipc.expandBallWindow(true, false)); }
-    else { q(ipc.expandBallWindow(false, false)); root.classList.remove('is-pill-left'); }
+    if (exp) {
+      root.classList.toggle('is-pill-left', rightDock());
+      if (!lastWindowExpanded || outerWidth <= 80) {
+        lastWindowExpanded = true;
+        q(ipc.expandBallWindow(true, false));
+      }
+    } else {
+      if (lastWindowExpanded || outerWidth > 80) {
+        lastWindowExpanded = false;
+        q(ipc.expandBallWindow(false, false));
+      }
+      root.classList.remove('is-pill-left');
+    }
+  };
+
+  let capRef: BallCapsuleController | null = null;
+  const syncIsland = () => {
+    const capSt = capRef?.getState();
+    const capOn = Boolean(capSt?.visible);
+    const showLive = !capOn && (liveFlowActive || vis === 'working');
+    const wantExp = capOn || hoverPillOn || showLive;
+
+    root.classList.toggle('is-expanded', wantExp);
+    root.classList.toggle('is-live-flow', showLive);
+
+    if (!wantExp) {
+      pill.hidden = true;
+      pillText.textContent = '';
+      if (islandSub) islandSub.textContent = '';
+      if (islandWave) islandWave.hidden = true;
+      if (pillDot) pillDot.hidden = true;
+      if (islandChip) islandChip.hidden = true;
+      if (islandActs) islandActs.hidden = true;
+      root.dataset.pillKind = '';
+      syncExp(false);
+      schedPeek();
+      return;
+    }
+
+    clrPeek();
+    unpeek();
+    pill.hidden = false;
+
+    if (capOn && capSt) {
+      root.dataset.pillKind = capSt.kind;
+      pillText.textContent = capSt.label;
+      if (islandSub) islandSub.textContent = capSubText;
+      if (islandWave) islandWave.hidden = capSt.kind !== 'working';
+      if (pillDot) pillDot.hidden = capSt.kind === 'working';
+      if (islandChip) islandChip.hidden = true;
+      if (islandActs) islandActs.hidden = !hoverPillOn;
+    } else if (showLive) {
+      root.dataset.pillKind = '';
+      const displayTok = baseTodayTok + liveAddedTok;
+      pillText.textContent = `${liveToolName} 运算中`;
+      if (islandSub) {
+        islandSub.textContent = recentDeltaTok > 0
+          ? `+${formatOrbCompactTokens(recentDeltaTok)} · 今日 ${formatOrbCompactTokens(displayTok)}`
+          : lastMeterTitle;
+      }
+      if (islandWave) islandWave.hidden = false;
+      if (pillDot) pillDot.hidden = true;
+      if (hoverPillOn) {
+        if (islandChip) islandChip.hidden = true;
+        if (islandActs) islandActs.hidden = false;
+      } else {
+        const chipTxt = formatLiveRateChip(liveRatePerMin) || lastMeterChip;
+        if (islandChip) { islandChip.textContent = chipTxt; islandChip.hidden = !chipTxt; }
+        if (islandActs) islandActs.hidden = true;
+      }
+    } else {
+      root.dataset.pillKind = '';
+      pillText.textContent = lastMeterTitle;
+      if (islandSub) islandSub.textContent = lastMeterSub;
+      if (islandWave) islandWave.hidden = true;
+      if (pillDot) pillDot.hidden = false;
+      if (islandChip) islandChip.hidden = true;
+      if (islandActs) islandActs.hidden = false;
+    }
+
+    syncExp(true);
   };
 
   const hideHoverPill = () => {
@@ -241,19 +374,14 @@ function initBallUi(): void {
     if (leaveT !== null) { clearTimeout(leaveT); leaveT = null; }
     if (!hoverPillOn) return;
     hoverPillOn = false;
-    if (!capRef?.isVisible()) {
-      pill.hidden = true;
-      pillText.textContent = '';
-      syncExp(false);
-    }
+    syncIsland();
   };
 
-  let capRef: BallCapsuleController | null = null;
   const schedPeek = () => {
     clrPeek(); unpeek();
-    if (!peekOn || vis === 'approval' || vis === 'working' || hoverPillOn || capRef?.isVisible()) return;
+    if (!peekOn || vis === 'approval' || vis === 'working' || hoverPillOn || liveFlowActive || capRef?.isVisible()) return;
     peekT = setTimeout(() => {
-      if (hoverPillOn || capRef?.isVisible()) return;
+      if (hoverPillOn || liveFlowActive || capRef?.isVisible()) return;
       const pos = computeEdgePeekPosition(screenX, screenY, screen.availWidth, 72, (screen as Screen & { availLeft?: number }).availLeft ?? 0);
       if (pos.edge !== 'none') root.classList.add(`is-peeking-${pos.edge}`);
     }, 3000);
@@ -261,31 +389,27 @@ function initBallUi(): void {
 
   const cap = createBallCapsuleController({
     onRender: (s) => {
-      if (s.visible) {
-        pill.hidden = false;
-        pillText.textContent = s.label;
-        root.dataset.pillKind = s.kind;
-        clrPeek(); unpeek();
-      } else if (hoverPillOn) {
-        pill.hidden = false;
-        pillText.textContent = lastMeterText;
-        root.dataset.pillKind = '';
-      } else {
-        pill.hidden = true;
-        pillText.textContent = '';
-        root.dataset.pillKind = '';
-        schedPeek();
-      }
+      if (!s.visible) capSubText = '';
+      syncIsland();
     },
     onExpandChange: (exp) => {
-      if (exp) { syncExp(true); return; }
-      if (!hoverPillOn) {
-        syncExp(false);
-        if (outerWidth > 80) setTimeout(() => { if (!hoverPillOn && !cap.isVisible() && outerWidth > 80) syncExp(false); }, 250);
+      if (!exp && !hoverPillOn && !liveFlowActive && outerWidth > 80) {
+        setTimeout(() => { if (!hoverPillOn && !liveFlowActive && !cap.isVisible() && outerWidth > 80) syncExp(false); }, 250);
       }
     },
   });
   capRef = cap;
+
+  $('btn-island-dash')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hideHoverPill();
+    q(ipc.runBallMenuAction('open_dashboard'));
+  });
+  $('btn-island-fp')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    hideHoverPill();
+    q(ipc.runBallMenuAction('open_fingerprint_tab'));
+  });
 
   const paintSkin = () => {
     const cs = localStorage.getItem(SKIN_KEY), has = Boolean(cs);
@@ -315,13 +439,8 @@ function initBallUi(): void {
         hoverT = null;
         if (drag) return;
         hoverPillOn = true;
-        if (!cap.isVisible()) {
-          root.dataset.pillKind = '';
-          pillText.textContent = lastMeterText;
-          pill.hidden = false;
-          syncExp(true);
-        }
-      }, 150);
+        syncIsland();
+      }, 140);
     }
   });
   wrap?.addEventListener('pointermove', (e) => {
@@ -333,7 +452,7 @@ function initBallUi(): void {
     orb?.setPointer(0, 0, false);
     if (hoverT !== null) { clearTimeout(hoverT); hoverT = null; }
     if (hoverPillOn) {
-      leaveT = setTimeout(() => { leaveT = null; hideHoverPill(); schedPeek(); }, 220);
+      leaveT = setTimeout(() => { leaveT = null; hideHoverPill(); schedPeek(); }, 260);
     } else {
       schedPeek();
     }
@@ -344,8 +463,7 @@ function initBallUi(): void {
   let begP: Promise<boolean> | null = null;
   const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); orb?.setDragging(false); };
   const resync = () => {
-    if (!cap.isVisible() && outerWidth > 80) syncExp(false);
-    else if (cap.isVisible()) { root.classList.toggle('is-pill-left', rightDock()); if (outerWidth <= 80) syncExp(true); }
+    syncIsland();
   };
   const endGest = (click: boolean) => {
     if (pid !== null) try { if (root.hasPointerCapture(pid)) root.releasePointerCapture(pid); } catch {}
@@ -361,6 +479,7 @@ function initBallUi(): void {
 
   root.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
+    if ((e.target as Element | null)?.closest('.island-act-btn')) return;
     setDrop(false); clrPeek(); unpeek();
     pid = e.pointerId; sx0 = e.screenX; sy0 = e.screenY; ldx = ldy = 0; drag = rafP = hw = false;
     root.classList.add('is-dragging');
@@ -437,7 +556,7 @@ function initBallUi(): void {
     TAURI_EVENTS.BALL_LIVE_PULSE,
     (p) => {
       if ((p.delta_tokens ?? 0) > 0) {
-        triggerLiveFlow(p.delta_tokens);
+        triggerLiveFlow(p.delta_tokens, p.tool_id, p.est_rate_tok_per_min);
       }
     },
   );
@@ -454,8 +573,10 @@ function initBallUi(): void {
     root.classList.remove('is-task-done');
     void root.offsetWidth;
     root.classList.add('is-task-done');
+    capSubText = `耗时 ${formatDurationBrief(ev.duration_secs)} · 点击查看`;
+    cap.handleProgress({ label: `✓ ${ev.tool_label} 任务完成`, kind: 'done', ttl_ms: 4800 });
     if (taskDoneT !== null) clearTimeout(taskDoneT);
-    taskDoneT = setTimeout(() => { taskDoneT = null; root.classList.remove('is-task-done'); }, 2400);
+    taskDoneT = setTimeout(() => { taskDoneT = null; root.classList.remove('is-task-done'); }, 4800);
     if (ev.play_sound) playSoftChime();
   });
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (ev) => {
