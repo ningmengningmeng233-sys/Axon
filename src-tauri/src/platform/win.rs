@@ -19,10 +19,11 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION,
-    DWM_BB_ENABLE, DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute,
+    DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+    DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -35,8 +36,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::JobObjects::TerminateJobObject;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
-    CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+    SetProcessWorkingSetSize, CREATE_NO_WINDOW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -323,6 +325,135 @@ pub fn should_auto_avoid_ball(ball: &tauri::WebviewWindow, drag_started_outside:
             return true;
         }
         false
+    }
+}
+
+/// Automatically nudges the floating orb out of the active window's top-right
+/// minimize/maximize/close (`- [] X`) caption button area, and gently glides it back
+/// once the foreground window moves away or switches.
+pub fn auto_dodge_caption_buttons(
+    ball: &tauri::WebviewWindow,
+    dodged_from: &mut Option<(i32, i32)>,
+) {
+    let Ok(bhwnd) = ball.hwnd() else { return };
+    let scale = ball.scale_factor().unwrap_or(1.0);
+    unsafe {
+        if !IsWindowVisible(bhwnd).as_bool() {
+            return;
+        }
+        let mut br = RECT::default();
+        if GetWindowRect(bhwnd, &mut br).is_err() {
+            return;
+        }
+        let bw = (br.right - br.left).max(1);
+        let bh = (br.bottom - br.top).max(1);
+
+        // Never fight the user while they are holding/dragging the orb
+        let mut cur = POINT::default();
+        let ldown = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        if ldown
+            && GetCursorPos(&mut cur).is_ok()
+            && cur.x >= br.left - 12
+            && cur.x <= br.right + 12
+            && cur.y >= br.top - 12
+            && cur.y <= br.bottom + 12
+        {
+            *dodged_from = None;
+            return;
+        }
+
+        let fg = GetForegroundWindow();
+        let mut fg_danger: Option<(RECT, i32)> = None;
+        if !fg.0.is_null() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
+            let mut fg_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid != 0 && fg_pid != GetCurrentProcessId() {
+                let mut cls = [0u16; 64];
+                let clen = GetClassNameW(fg, &mut cls);
+                let cname = if clen > 0 {
+                    String::from_utf16_lossy(&cls[..clen as usize])
+                } else {
+                    String::new()
+                };
+                if !matches!(
+                    cname.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                ) {
+                    let mut fr = RECT::default();
+                    let ok_dwm = DwmGetWindowAttribute(
+                        fg,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&mut fr as *mut RECT).cast(),
+                        size_of::<RECT>() as u32,
+                    )
+                    .is_ok();
+                    if ok_dwm || GetWindowRect(fg, &mut fr).is_ok() {
+                        if fr.right - fr.left >= (240.0 * scale) as i32
+                            && fr.bottom - fr.top >= (100.0 * scale) as i32
+                        {
+                            let danger = RECT {
+                                left: fr.right - (176.0 * scale).round() as i32,
+                                top: fr.top - 4,
+                                right: fr.right + 4,
+                                bottom: fr.top + (48.0 * scale).round() as i32,
+                            };
+                            fg_danger = Some((danger, fr.top));
+                        }
+                    }
+                }
+            }
+        }
+
+        let overlaps = |a: RECT, b: RECT| {
+            a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+        };
+
+        if let Some((danger, fg_top)) = fg_danger {
+            if overlaps(br, danger) {
+                if dodged_from.is_none() {
+                    *dodged_from = Some((br.left, br.top));
+                }
+                let work = monitor_work_area_for_point(POINT {
+                    x: (br.left + br.right) / 2,
+                    y: (br.top + br.bottom) / 2,
+                });
+                let safe_y = (fg_top + (56.0 * scale).round() as i32)
+                    .min(work.bottom - bh - 8)
+                    .max(work.top + 4);
+                let _ = SetWindowPos(
+                    bhwnd,
+                    Some(HWND_TOPMOST),
+                    br.left,
+                    safe_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                return;
+            }
+        }
+
+        if let Some((hx, hy)) = *dodged_from {
+            let home_rc = RECT {
+                left: hx,
+                top: hy,
+                right: hx + bw,
+                bottom: hy + bh,
+            };
+            let still_blocked = fg_danger.map(|(d, _)| overlaps(home_rc, d)).unwrap_or(false);
+            if !still_blocked {
+                *dodged_from = None;
+                let _ = SetWindowPos(
+                    bhwnd,
+                    Some(HWND_TOPMOST),
+                    hx,
+                    hy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 }
 

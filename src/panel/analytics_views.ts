@@ -56,8 +56,8 @@ export interface ModelsViewState {
 
 const QUICK_PERIODS: ReadonlyArray<{ key: UsagePeriodKey; label: string }> = [
   { key: 'today', label: '今日' },
-  { key: 'last7d', label: '7天' },
-  { key: 'last30d', label: '30天' },
+  { key: 'last7d', label: '近7天' },
+  { key: 'last30d', label: '近30天' },
   { key: 'all', label: '全部' },
 ];
 

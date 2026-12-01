@@ -115,18 +115,18 @@ function initBallUi(): void {
     const combined = Math.max(mcpRate, monitorRate);
     orb?.setTelemetry(undefined, combined, pulse);
     clrDecay();
-    // Self-stopping idle cooldown timer: smoothly cools orb back to calm resting color when traffic pauses, then stops (0% idle CPU)
+    // Self-stopping idle cooldown timer: smoothly cools orb back to calm resting color when traffic pauses
     if (combined > 0) {
       decayT = setTimeout(() => {
         decayT = null;
-        if (Date.now() - lastTrafficAt < 10_000) {
+        if (Date.now() - lastTrafficAt < 18_000) {
           pushLiveRate(0);
           return;
         }
-        mcpRate = mcpRate < 120 ? 0 : Math.round(mcpRate * 0.52);
-        monitorRate = monitorRate < 120 ? 0 : Math.round(monitorRate * 0.52);
+        mcpRate = mcpRate < 150 ? 0 : Math.round(mcpRate * 0.58);
+        monitorRate = monitorRate < 150 ? 0 : Math.round(monitorRate * 0.58);
         pushLiveRate(0);
-      }, 8_000);
+      }, 6_000);
     }
   };
   let todayCostUsd = 0, usdToCny = 7.2;
@@ -351,6 +351,17 @@ function initBallUi(): void {
     pushLiveRate(pulse);
   });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, ingestMonitorRate);
+  void listenEvent<{ tool_id: string; delta_tokens: number; est_rate_tok_per_min: number }>(
+    TAURI_EVENTS.BALL_LIVE_PULSE,
+    (p) => {
+      const r = Math.max(0, Math.round(p.est_rate_tok_per_min || 0));
+      if (r <= 0) return;
+      monitorRate = Math.max(r, Math.round(monitorRate * 0.72 + r * 0.45));
+      lastTrafficAt = Date.now();
+      const pulse = Math.min(0.85, 0.24 + Math.log10(1 + Math.max(100, p.delta_tokens || 0) / 1500) * 0.22);
+      pushLiveRate(pulse);
+    },
+  );
   void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (ts) => orb?.setTelemetry(ts.phase === 'Online' ? ts.latency_ms : null));
   void listenEvent<boolean>(TAURI_EVENTS.BALL_PASSTHROUGH, (on) => {
     root.classList.toggle('is-passthrough', Boolean(on));

@@ -305,11 +305,14 @@ test('orb telemetry adapts color & energy smoothly across 5 real traffic speed t
   assert.ok(extremeFlow.speed > idle.speed + 1.8);
   assert.ok(extremeFlow.spinSec < idle.spinSec - 4);
 
-  // Approval and off preserve distinct palettes
+  // Approval and calm-off preserve distinct palettes; local AI traffic still lights up the orb even when remote bridge is off!
   const alert = computeOrbTelemetry('approval', 40, 0, 0);
   assert.ok(alert.c1[0] > 220 && alert.c1[1] < 90);
-  const off = computeOrbTelemetry('off', 2014, 9000, 1);
-  assert.equal(off.traffic, 0);
+  const offIdle = computeOrbTelemetry('off', 2014, 0, 0);
+  assert.equal(offIdle.traffic, 0);
+  const offLocalActive = computeOrbTelemetry('off', 40, 80_000, 0.3);
+  assert.ok(offLocalActive.traffic > 0.48);
+  assert.ok(offLocalActive.speed > offIdle.speed + 0.8);
 });
 
 test('orb harmonizes palette and recommended skin with active UI theme preset', () => {

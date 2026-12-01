@@ -58,8 +58,8 @@ import {
 } from '../shared/themes.ts';
 import { renderBrandIconHtml, resolveBrandIconKey } from '../shared/brand_icons.ts';
 
-test('panel defines 6 period scopes, 5 home modules, heatmap levels, and unified diff lines', () => {
-  assert.deepEqual([...PERIOD_SCOPES], ['today', 'week', 'last7d', 'month', 'last30d', 'all']);
+test('panel defines 4 clean period scopes, 5 home modules, heatmap levels, and unified diff lines', () => {
+  assert.deepEqual([...PERIOD_SCOPES], ['today', 'last7d', 'last30d', 'all']);
   assert.deepEqual([...PANEL_VIEWS], ['overview', 'limits', 'clients', 'heatmap', 'sessions']);
   const hm = buildHeatmapModel([
     { date: '2026-11-25', tokens: 0, saved_tokens: 0, calls: 0, weekday: 3 },

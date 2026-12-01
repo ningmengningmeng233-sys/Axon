@@ -404,7 +404,7 @@ pub struct StealthConfig {
 impl Default for StealthConfig {
     fn default() -> Self {
         Self {
-            edge_peek: false,
+            edge_peek: true,
             hide_fullscreen: true,
             capture_stealth: false,
             smart_avoid: true,

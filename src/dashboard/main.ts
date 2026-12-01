@@ -160,7 +160,7 @@ const state: DashboardState = {
   trendMetric: 'tokens',
   stackBy: 'client',
   heatmapMetric: 'cost',
-  overviewPeriod: 'month',
+  overviewPeriod: 'last30d',
   trendBucket: 'day',
   clientsPeriod: 'last30d',
   clientsQuery: '',

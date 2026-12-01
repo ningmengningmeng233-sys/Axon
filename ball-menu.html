@@ -8,46 +8,22 @@
 </head>
 <body>
   <div id="menuRoot" class="bm-shell" role="menu" aria-label="智枢悬浮球快捷菜单">
-    <div class="bm-tiles">
-      <button class="bm-tile" data-action="open_dashboard" type="button" title="打开使用仪表板（也可鼠标中键点球）">
-        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="5" height="5" rx="1.2"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.2"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.2"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.2"></rect></svg>
-        <span>仪表板</span>
-      </button>
-      <button class="bm-tile" data-action="toggle_panel" type="button" title="打开或收起快捷主面板">
-        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2"></rect><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"></line></svg>
-        <span>主面板</span>
-      </button>
-      <button class="bm-tile" data-action="refresh_stats" type="button" title="立即重新扫描最新 AI 用量与费用">
-        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"></path><polyline points="13.5 2.5 13.5 5.6 10.4 5.6"></polyline></svg>
-        <span>刷新用量</span>
-      </button>
-      <button class="bm-tile" data-action="cycle_theme" type="button" title="一键切换 4 套皮肤，悬浮球与面板同步变色">
-        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"></circle><path d="M8 2.5v11"></path><path d="M8 8l3.9-3.9"></path></svg>
-        <span id="bmThemeLabel">换皮肤</span>
-      </button>
-    </div>
-
-    <div class="bm-sep"></div>
-
-    <div class="bm-group">
-      <button class="bm-item" data-action="toggle_watchdog" type="button" title="仅在后台长任务真正完工时轻提醒，不打扰小步骤">
-        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.5a3.8 3.8 0 0 1 7.6 0c0 2.6.8 3.8 1.4 4.5H2.8c.6-.7 1.4-1.9 1.4-4.5z"></path><path d="M6.6 13a1.5 1.5 0 0 0 2.8 0"></path></svg>
-        <span class="bm-lb">完工轻提醒</span>
-        <span class="bm-pill" id="bmWatchdogPill">开</span>
-      </button>
-
-      <button class="bm-item" data-action="toggle_smart_avoid" type="button" title="全屏自动隐身 · 划选经过或按住 Alt 自动穿透点球底下 · 贴边自动缩半边">
-        <svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8s2.2-3.6 5.5-3.6S13.5 8 13.5 8s-2.2 3.6-5.5 3.6S2.5 8 2.5 8z"></path><circle cx="8" cy="8" r="1.6"></circle></svg>
-        <span class="bm-lb">自动避让</span>
-        <span class="bm-pill" id="bmAvoidPill">开</span>
-      </button>
-    </div>
+    <button class="bm-glance" data-action="open_dashboard" type="button" title="点击打开使用仪表板查看明细">
+      <div class="bm-glance-top">
+        <span class="bm-glance-label">今日消耗</span>
+        <span class="bm-rate-badge" id="bmRateBadge">待机</span>
+      </div>
+      <div class="bm-glance-main">
+        <span class="bm-cost" id="bmTodayCost">¥0.00</span>
+        <span class="bm-tokens" id="bmTodayTok">0 tok</span>
+      </div>
+    </button>
 
     <div class="bm-sep"></div>
 
     <div class="bm-footer">
       <button class="bm-foot-btn" data-action="hide_ball" type="button" title="暂时藏起悬浮球（托盘可随时恢复）">隐藏球</button>
-      <button class="bm-foot-btn" data-action="open_settings" type="button" title="打开主面板设置（预算、桥接与外观）">设置</button>
+      <button class="bm-foot-btn" data-action="open_settings" type="button" title="打开主面板设置">设置</button>
       <button class="bm-foot-btn is-danger" data-action="quit" type="button" title="退出智枢">退出</button>
     </div>
   </div>

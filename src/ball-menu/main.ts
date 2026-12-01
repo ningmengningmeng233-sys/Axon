@@ -4,19 +4,44 @@ import { applyAppearanceToDocument } from '../shared/themes.ts';
 
 const $ = (id: string) => document.getElementById(id);
 
+function fmtTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 tok';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B tok`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 0 : 1)}M tok`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K tok`;
+  return `${Math.round(n)} tok`;
+}
+
+function fmtMoney(costUsd: number, rate: number, currency: string): string {
+  const isCny = currency === 'CNY';
+  const sym = isCny ? '¥' : '$';
+  const v = Math.max(0, Number.isFinite(costUsd) ? (isCny ? costUsd * Math.max(1, rate || 7.2) : costUsd) : 0);
+  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= 100) return `${sym}${v.toFixed(1)}`;
+  return `${sym}${v.toFixed(2)}`;
+}
+
+function fmtRate(ratePerMin: number): string {
+  if (!Number.isFinite(ratePerMin) || ratePerMin <= 0) return '待机';
+  if (ratePerMin >= 1_000_000) return `● ${(ratePerMin / 1_000_000).toFixed(1)}M/分`;
+  if (ratePerMin >= 1_000) return `● ${(ratePerMin / 1_000).toFixed(1)}K/分`;
+  return `● ${Math.round(ratePerMin)}/分`;
+}
+
 function renderState(st: BallMenuState): void {
   applyAppearanceToDocument(st.appearance, st.theme, document);
 
-  const wdPill = $('bmWatchdogPill');
-  if (wdPill) {
-    wdPill.textContent = st.task_watchdog_enabled ? '开' : '关';
-    wdPill.classList.toggle('is-on', st.task_watchdog_enabled);
-  }
+  const costEl = $('bmTodayCost');
+  if (costEl) costEl.textContent = fmtMoney(st.today_cost_usd, st.usd_to_cny, st.currency);
 
-  const avoidPill = $('bmAvoidPill');
-  if (avoidPill) {
-    avoidPill.textContent = st.smart_avoid ? '开' : '关';
-    avoidPill.classList.toggle('is-on', st.smart_avoid);
+  const tokEl = $('bmTodayTok');
+  if (tokEl) tokEl.textContent = fmtTokens(st.today_tokens);
+
+  const rateEl = $('bmRateBadge');
+  if (rateEl) {
+    const live = Number.isFinite(st.live_rate_tok_per_min) && st.live_rate_tok_per_min > 0;
+    rateEl.textContent = fmtRate(st.live_rate_tok_per_min);
+    rateEl.classList.toggle('is-live', live);
   }
 }
 

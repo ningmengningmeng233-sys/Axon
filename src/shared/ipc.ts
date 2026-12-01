@@ -508,6 +508,11 @@ export interface BallMenuState {
   daily_budget_currency: string;
   ball_opacity: number;
   smart_avoid: boolean;
+  today_tokens: number;
+  today_cost_usd: number;
+  usd_to_cny: number;
+  currency: CurrencyCode;
+  live_rate_tok_per_min: number;
   appearance: AppearanceConfig;
   theme: ThemeMode;
 }
@@ -721,6 +726,7 @@ export const TAURI_EVENTS = {
   BALL_VISIBILITY: 'ball://visibility',
   TASK_COMPLETED: 'watchdog://task-completed',
   BALL_PASSTHROUGH: 'ball://passthrough',
+  BALL_LIVE_PULSE: 'ball://live-pulse',
   BALL_PREFS_UPDATED: 'ball://prefs-updated',
   BALL_MENU_OPEN: 'ball-menu://open',
   WORKSPACE_CHANGED: 'workspace://changed',

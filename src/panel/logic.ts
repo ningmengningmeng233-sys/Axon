@@ -29,7 +29,7 @@ import { parseUnifiedDiffLines } from '../shared/diff.ts';
 export { parseUnifiedDiffLines, formatCompactTokens, formatActivityTime };
 export type { DiffLine } from '../shared/diff.ts';
 
-export const PERIOD_SCOPES: ReadonlyArray<UsagePeriodKey> = ['today', 'week', 'last7d', 'month', 'last30d', 'all'];
+export const PERIOD_SCOPES: ReadonlyArray<UsagePeriodKey> = ['today', 'last7d', 'last30d', 'all'];
 export const PANEL_VIEWS = ['overview', 'limits', 'clients', 'heatmap', 'sessions'] as const;
 export type PanelModuleView = (typeof PANEL_VIEWS)[number];
 export type McpCopyMode = 'url' | 'json' | 'cherry' | 'header' | 'endpoint' | 'token';

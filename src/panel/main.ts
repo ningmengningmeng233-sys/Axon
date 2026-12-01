@@ -1707,14 +1707,17 @@ function initPanelUi(): void {
     applyAndSyncAppearance(appearance, snap.theme);
 
     const monitorCfg: MonitorConfig = cfg.monitor ?? DEFAULT_MONITOR_CONFIG;
+    const normPeriod = (p?: string): UsagePeriodKey =>
+      p === 'week' ? 'last7d' : p === 'month' ? 'last30d' : isUsagePeriodKey(p) ? p : 'today';
+    const defPeriod = normPeriod(monitorCfg.default_period);
     currentCurrency = monitorCfg.currency ?? 'CNY';
-    if (!userSelectedPeriod && monitorCfg.default_period) {
-      currentPeriod = monitorCfg.default_period;
+    if (!userSelectedPeriod) {
+      currentPeriod = defPeriod;
     }
     syncCurrencyToggle();
-    if (selDefaultPeriod) selDefaultPeriod.value = monitorCfg.default_period ?? 'today';
+    if (selDefaultPeriod) selDefaultPeriod.value = defPeriod;
     if (selRefreshInterval) selRefreshInterval.value = String(monitorCfg.refresh_interval_sec ?? 60);
-    if (selExportPeriod) selExportPeriod.value = monitorCfg.default_period ?? 'month';
+    if (selExportPeriod) selExportPeriod.value = defPeriod === 'today' ? 'last30d' : defPeriod;
 
     applyHomeModulesLayout(monitorCfg.home_modules ?? DEFAULT_HOME_MODULE_PREFS);
     renderModulePrefsList();

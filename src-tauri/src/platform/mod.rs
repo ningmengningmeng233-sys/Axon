@@ -245,6 +245,20 @@ pub fn should_auto_avoid_ball(ball: &tauri::WebviewWindow, drag_started_outside:
     }
 }
 
+pub fn auto_dodge_caption_buttons(
+    ball: &tauri::WebviewWindow,
+    dodged_from: &mut Option<(i32, i32)>,
+) {
+    #[cfg(windows)]
+    {
+        win::auto_dodge_caption_buttons(ball, dodged_from);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ball, dodged_from);
+    }
+}
+
 pub fn hide_popup_window(popup: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {

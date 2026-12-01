@@ -68,6 +68,7 @@ pub const EVENT_BALL_DRAG_ENDED: &str = "ball://drag-ended";
 pub const EVENT_BALL_VISIBILITY: &str = "ball://visibility";
 pub const EVENT_TASK_COMPLETED: &str = "watchdog://task-completed";
 pub const EVENT_BALL_PASSTHROUGH: &str = "ball://passthrough";
+pub const EVENT_BALL_LIVE_PULSE: &str = "ball://live-pulse";
 pub const EVENT_BALL_PREFS_UPDATED: &str = "ball://prefs-updated";
 pub const EVENT_BALL_MENU_OPEN: &str = "ball-menu://open";
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
@@ -289,6 +290,11 @@ pub struct BallMenuState {
     pub daily_budget_currency: String,
     pub ball_opacity: u8,
     pub smart_avoid: bool,
+    pub today_tokens: u64,
+    pub today_cost_usd: f64,
+    pub usd_to_cny: f64,
+    pub currency: String,
+    pub live_rate_tok_per_min: u64,
     pub appearance: AppearanceConfig,
     pub theme: String,
 }
@@ -741,7 +747,7 @@ impl AppRuntimeState {
             kill_switched: self.approval_gate.is_kill_switched(),
             label,
             skin: cfg.skin,
-            edge_peek: cfg.stealth.edge_peek,
+            edge_peek: cfg.stealth.edge_peek || cfg.stealth.smart_avoid,
             latency_ms,
             rate_tok_per_min,
             workspace_trusted: self.approval_gate.is_workspace_trusted(&ws_id),
@@ -1397,7 +1403,7 @@ fn show_or_create_window_bg(
         } else if label == "ball-menu" {
             BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 216.0, 204.0);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 216.0, 126.0);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1487,7 +1493,7 @@ fn show_or_create_window_bg(
                                 &built,
                                 ball_win.as_ref(),
                                 216.0,
-                                204.0,
+                                126.0,
                             );
                         }
                         "edge-dock" => {
@@ -2303,7 +2309,11 @@ mod commands {
         let tunnel_endpoint = ts
             .public_url()
             .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()));
+        let mon = state.monitor.get_snapshot();
+        let lb_rate = state.token_stats.snapshot().rate_tok_per_min.round().max(0.0) as u64;
+        let wd_rate = state.task_watchdog.live_rate_tok_per_min();
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        let today = mon.periods.get("today");
         BallMenuState {
             tunnel_running,
             tunnel_endpoint,
@@ -2316,6 +2326,14 @@ mod commands {
             daily_budget_currency: cfg.daily_budget_currency.clone(),
             ball_opacity: cfg.ball_opacity,
             smart_avoid: cfg.stealth.smart_avoid,
+            today_tokens: today.map(|p| p.total_tokens).unwrap_or(0),
+            today_cost_usd: today.map(|p| p.cost_usd).unwrap_or(0.0),
+            usd_to_cny: mon.usd_to_cny,
+            currency: match cfg.monitor.currency {
+                crate::config::CurrencyCode::USD => "USD".to_string(),
+                crate::config::CurrencyCode::CNY => "CNY".to_string(),
+            },
+            live_rate_tok_per_min: lb_rate.max(wd_rate),
             appearance: cfg.appearance.clone(),
             theme: cfg.normalized_theme(),
         }
@@ -3781,17 +3799,23 @@ pub fn run() {
                             .record_mcp_activity(st_act.jobs.active_job_count(&ws_id), &ev.tool);
                     }));
                 let app_wd = handle.clone();
-                state_for_setup.task_watchdog.start(move |ev| {
-                    let _ = app_wd.emit(EVENT_TASK_COMPLETED, ev.clone());
-                    let _ = app_wd.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: ev.summary.clone(),
-                            kind: "done".to_string(),
-                            ttl_ms: 4200,
-                        },
-                    );
-                });
+                let app_pulse = handle.clone();
+                state_for_setup.task_watchdog.start(
+                    move |ev| {
+                        let _ = app_wd.emit(EVENT_TASK_COMPLETED, ev.clone());
+                        let _ = app_wd.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: ev.summary.clone(),
+                                kind: "done".to_string(),
+                                ttl_ms: 4200,
+                            },
+                        );
+                    },
+                    move |pulse| {
+                        let _ = app_pulse.emit(EVENT_BALL_LIVE_PULSE, pulse);
+                    },
+                );
                 let app_prog = handle.clone();
                 state_for_setup
                     .mcp_service
@@ -3962,7 +3986,7 @@ pub fn run() {
                             .monitor
                             .refresh_usage(false, &cfg_snap, &lb_stats)
                             .await;
-                        let any_ui_visible = ["main", "dashboard", "edge-dock"].iter().any(|lbl| {
+                        let any_ui_visible = ["ball", "main", "dashboard", "edge-dock"].iter().any(|lbl| {
                             app_mon
                                 .get_webview_window(lbl)
                                 .and_then(|w| w.is_visible().ok())
@@ -4116,12 +4140,14 @@ pub fn run() {
                 }
             });
 
-            // Automatic smart-avoid loop: Alt-near-orb or outside-drag-across-orb -> instant click-through
+            // Automatic smart-avoid loop: caption-button dodge + Alt/outside-drag click-through
             let app_avoid = handle.clone();
             let st_avoid = Arc::clone(&state_for_setup);
             tauri::async_runtime::spawn(async move {
                 let mut drag_started_outside = false;
                 let mut auto_avoid_on = false;
+                let mut dodged_from: Option<(i32, i32)> = None;
+                let mut tick_count: u32 = 0;
                 loop {
                     if SHUTDOWN_DONE.load(Ordering::SeqCst) {
                         break;
@@ -4139,10 +4165,12 @@ pub fn run() {
                             auto_avoid_on = false;
                         }
                         drag_started_outside = false;
+                        dodged_from = None;
                         tokio::time::sleep(Duration::from_millis(800)).await;
                         continue;
                     }
                     tokio::time::sleep(Duration::from_millis(60)).await;
+                    tick_count = tick_count.wrapping_add(1);
                     if let Some(ball) = app_avoid.get_webview_window("ball") {
                         let want = crate::platform::should_auto_avoid_ball(
                             &ball,
@@ -4152,6 +4180,9 @@ pub fn run() {
                             crate::platform::set_window_click_through(&ball, want);
                             let _ = app_avoid.emit(EVENT_BALL_PASSTHROUGH, want);
                             auto_avoid_on = want;
+                        }
+                        if tick_count % 4 == 0 {
+                            crate::platform::auto_dodge_caption_buttons(&ball, &mut dodged_from);
                         }
                     }
                 }

@@ -136,14 +136,16 @@ export function computeOrbTelemetry(state: BallVisualState, latencyMs: number | 
   const spec = (themePreset && THEME_ORB_SPECS[themePreset.trim()]) || DEFAULT_SPEC;
   const fix = (p: Pal3, speed: number, amp: number, fps: number, spinSec: number, auraAlpha: number, traffic: number): OrbTelemetry =>
     ({ c1: p[0], c2: p[1], c3: p[2], speed, amp, fps, spinSec, auraAlpha, netTier, traffic });
-  if (state === 'off') return fix(spec.off, 0.55, 0.85, 30, 10, 0.28, 0);
+  const safeRate = Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0;
+  if (state === 'off' && safeRate <= 0 && burst <= 0.005) {
+    return fix(spec.off, 0.55, 0.85, 30, 10, 0.28, 0);
+  }
   if (state === 'starting') return fix(P_START, 1.9, 1.15, 50, 2.2, 0.42, 0.3);
   if (state === 'reconnecting') return fix(P_RECON, 1.6, 1.1, 45, 3, 0.42, 0.2);
   if (state === 'approval') return fix(P_ALERT, 2.2, 1.25, 50, 1.8, 0.5, 0.8);
 
-  const safeRate = Number.isFinite(rateTokPerMin) ? max(0, rateTokPerMin) : 0;
   const rateNorm = log10(1 + safeRate / 1200) / log10(2501);
-  const traffic = clamp01(rateNorm * 0.96 + clamp01(burst) * 0.08 + (state === 'working' ? 0.03 : 0));
+  const traffic = clamp01(rateNorm * 0.96 + clamp01(burst) * 0.14 + (state === 'working' ? 0.04 : 0));
   const [t0, t1, t2, t3, t4] = spec.tiers;
   const pal = traffic <= 0.28
     ? mixPal(t0, t1, traffic / 0.28)
@@ -324,21 +326,27 @@ export function createOrbCanvasController(
   };
 
   const stop = () => { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } };
-  // Pure native display VSync (60/120/144/165/240Hz — zero frame-skipping judder!) with silky 3.2s glide-to-sleep at idle.
+  // Full native VSync when traffic/hover/active; gentle ~16fps ambient breathing float at idle (never freezes dead!)
+  let lastDraw = 0;
   const tick = (now: number) => {
     raf = null;
     if (custom || document.hidden || dragging) return;
-    const dt = last ? min(0.033, max(0.002, (now - last) / 1000)) : 0.016;
+    const keepAlive = hover || rate > 0 || burst > 0.005 || isActiveState();
+    if (!keepAlive && idleLeft <= 0 && now - lastDraw < 62) {
+      raf = requestAnimationFrame(tick);
+      return;
+    }
+    const dt = last ? min(0.068, max(0.004, (now - last) / 1000)) : 0.016;
     last = now;
+    lastDraw = now;
     const diff = step(dt, now);
-    const keepAlive = hover || burst > 0.005 || isActiveState();
-    if (keepAlive) idleLeft = max(idleLeft, 3.2);
+    if (keepAlive) idleLeft = max(idleLeft, 3.6);
     else if (idleLeft > 0) idleLeft = max(0, idleLeft - dt);
-    const tgtCoast = keepAlive ? 1 : min(1, idleLeft / 2.8);
-    cCoast += (tgtCoast * tgtCoast * (3 - 2 * tgtCoast) - cCoast) * min(1, dt * 7);
-    flow += dt * cSpd * (hover ? 1.15 : 1) * cCoast;
+    const tgtCoast = keepAlive ? 1 : max(0.32, min(1, idleLeft / 2.8));
+    cCoast += (tgtCoast * tgtCoast * (3 - 2 * tgtCoast) - cCoast) * min(1, dt * 6);
+    flow += dt * cSpd * (hover ? 1.2 : 1) * cCoast;
     draw();
-    if (!reduced && (keepAlive || idleLeft > 0 || diff > 0.35 || cCoast > 0.008)) {
+    if (!reduced) {
       raf = requestAnimationFrame(tick);
     }
   };

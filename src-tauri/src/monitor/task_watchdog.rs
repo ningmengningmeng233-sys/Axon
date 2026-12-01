@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,13 @@ pub struct TaskCompletedEvent {
     pub summary: String,
     pub play_sound: bool,
     pub completed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTrafficPulse {
+    pub tool_id: String,
+    pub delta_tokens: u64,
+    pub est_rate_tok_per_min: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,10 +358,46 @@ fn read_tail_4kb(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Estimate token activity from the tail of an active AI tool `.jsonl` session log.
+pub fn extract_tail_tokens(tail: &str) -> u64 {
+    let mut found: u64 = 0;
+    for line in tail.lines().rev().filter(|l| !l.trim().is_empty()).take(3) {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            let direct = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
+                + v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)
+                + v.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let nested = v
+                .get("usage")
+                .or_else(|| v.get("message").and_then(|m| m.get("usage")))
+                .or_else(|| v.get("payload").and_then(|p| p.get("info")).and_then(|i| i.get("last_token_usage")))
+                .map(|u| {
+                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
+                        + u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)
+                        + u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0)
+                        + u.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0)
+                        + u.get("total_tokens").and_then(Value::as_u64).unwrap_or(0)
+                })
+                .unwrap_or(0);
+            let best = direct.max(nested);
+            if best > 0 {
+                found = found.max(best);
+                break;
+            }
+        }
+    }
+    if found > 0 {
+        found.clamp(1_200, 3_000_000)
+    } else {
+        ((tail.len() as u64).saturating_mul(6)).clamp(2_400, 48_000)
+    }
+}
+
 pub struct TaskWatchdog {
     enabled: AtomicBool,
     sound: AtomicBool,
     stop: AtomicBool,
+    last_pulse_ms: AtomicU64,
+    live_rate_tok_per_min: AtomicU64,
     tracker: Mutex<WatchdogTracker>,
 }
 
@@ -364,8 +407,42 @@ impl TaskWatchdog {
             enabled: AtomicBool::new(enabled),
             sound: AtomicBool::new(sound),
             stop: AtomicBool::new(false),
+            last_pulse_ms: AtomicU64::new(0),
+            live_rate_tok_per_min: AtomicU64::new(0),
             tracker: Mutex::new(WatchdogTracker::default()),
         }
+    }
+
+    pub fn live_rate_tok_per_min(&self) -> u64 {
+        let last = self.last_pulse_ms.load(Ordering::Relaxed);
+        if last == 0 || now_unix_ms().saturating_sub(last) > 25_000 {
+            0
+        } else {
+            self.live_rate_tok_per_min.load(Ordering::Relaxed)
+        }
+    }
+
+    fn note_live_pulse(&self, delta_tokens: u64) -> Option<u64> {
+        let now = now_unix_ms();
+        let prev = self.last_pulse_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 600 {
+            return None;
+        }
+        let gap_ms = if prev == 0 { 6_000 } else { now.saturating_sub(prev).clamp(800, 30_000) };
+        let inst_rate = (delta_tokens.saturating_mul(60_000) / gap_ms).clamp(3_000, 3_500_000);
+        let prev_rate = if now.saturating_sub(prev) > 25_000 {
+            0
+        } else {
+            self.live_rate_tok_per_min.load(Ordering::Relaxed)
+        };
+        let smoothed = if prev_rate == 0 {
+            inst_rate
+        } else {
+            (prev_rate.saturating_mul(45) + inst_rate.saturating_mul(55)) / 100
+        };
+        self.last_pulse_ms.store(now, Ordering::Relaxed);
+        self.live_rate_tok_per_min.store(smoothed, Ordering::Relaxed);
+        Some(smoothed)
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -400,19 +477,24 @@ impl TaskWatchdog {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    pub fn start<F>(self: &Arc<Self>, on_complete: F)
+    pub fn start<F, P>(self: &Arc<Self>, on_complete: F, on_pulse: P)
     where
         F: Fn(TaskCompletedEvent) + Send + Sync + 'static,
+        P: Fn(LiveTrafficPulse) + Send + Sync + 'static,
     {
+        let pulse_cb = Arc::new(on_pulse);
         #[cfg(windows)]
         {
             for (tool_id, dir) in discover_watch_roots() {
                 let wd = Arc::clone(self);
+                let pcb = Arc::clone(&pulse_cb);
                 let _ = std::thread::Builder::new()
                     .name(format!("lingo-watch-{}", tool_id))
-                    .spawn(move || watch_directory_win32(&wd, tool_id, dir));
+                    .spawn(move || watch_directory_win32(&wd, tool_id, dir, pcb));
             }
         }
+        #[cfg(not(windows))]
+        let _ = pulse_cb;
 
         let wd_poll = Arc::clone(self);
         let cb = Arc::new(on_complete);
@@ -469,7 +551,14 @@ fn discover_watch_roots() -> Vec<(&'static str, PathBuf)> {
 }
 
 #[cfg(windows)]
-fn watch_directory_win32(wd: &Arc<TaskWatchdog>, tool_id: &'static str, root: PathBuf) {
+fn watch_directory_win32<P>(
+    wd: &Arc<TaskWatchdog>,
+    tool_id: &'static str,
+    root: PathBuf,
+    on_pulse: Arc<P>,
+) where
+    P: Fn(LiveTrafficPulse) + Send + Sync + 'static,
+{
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -521,9 +610,6 @@ fn watch_directory_win32(wd: &Arc<TaskWatchdog>, tool_id: &'static str, root: Pa
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
-        if !wd.is_enabled() {
-            continue;
-        }
 
         let mut offset = 0usize;
         while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes_returned as usize {
@@ -544,13 +630,23 @@ fn watch_directory_win32(wd: &Arc<TaskWatchdog>, tool_id: &'static str, root: Pa
             {
                 let full_path = root.join(&rel_name);
                 if let Some(tail) = read_tail_4kb(&full_path) {
-                    let sig = classify_session_tail(tool_id, &tail);
-                    let session_key = full_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&rel_name);
-                    let mut tr = wd.tracker.lock().unwrap_or_else(|p| p.into_inner());
-                    tr.record_event(tool_id, session_key, sig, now_unix_ms());
+                    let delta_tok = extract_tail_tokens(&tail);
+                    if let Some(est_rate) = wd.note_live_pulse(delta_tok) {
+                        on_pulse(LiveTrafficPulse {
+                            tool_id: tool_id.to_string(),
+                            delta_tokens: delta_tok,
+                            est_rate_tok_per_min: est_rate,
+                        });
+                    }
+                    if wd.is_enabled() {
+                        let sig = classify_session_tail(tool_id, &tail);
+                        let session_key = full_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&rel_name);
+                        let mut tr = wd.tracker.lock().unwrap_or_else(|p| p.into_inner());
+                        tr.record_event(tool_id, session_key, sig, now_unix_ms());
+                    }
                 }
             }
 
