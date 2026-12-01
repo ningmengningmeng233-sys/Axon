@@ -124,6 +124,14 @@ export interface AppConfig {
   task_watchdog_enabled?: boolean;
   task_watchdog_sound?: boolean;
   ball_opacity?: number;
+  ball_menu_shortcuts?: BallMenuShortcut[];
+}
+
+export interface BallMenuShortcut {
+  id: string;
+  label: string;
+  kind: 'builtin' | 'url' | 'path' | 'snippet';
+  target: string;
 }
 
 export type TunnelState =
@@ -479,6 +487,7 @@ export interface SaveSettingsPayload {
   task_watchdog_enabled?: boolean;
   task_watchdog_sound?: boolean;
   ball_opacity?: number;
+  ball_menu_shortcuts?: BallMenuShortcut[];
   ngrok_authtoken?: string | null;
   cloudflare_token?: string | null;
   custom_token?: string | null;
@@ -515,6 +524,7 @@ export interface BallMenuState {
   usd_to_cny: number;
   currency: CurrencyCode;
   live_rate_tok_per_min: number;
+  ball_menu_shortcuts: BallMenuShortcut[];
   appearance: AppearanceConfig;
   theme: ThemeMode;
 }

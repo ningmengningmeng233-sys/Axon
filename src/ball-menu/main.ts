@@ -1,5 +1,5 @@
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
-import type { AppearanceUpdatedPayload, BallMenuState } from '../shared/ipc.ts';
+import type { AppearanceUpdatedPayload, BallMenuShortcut, BallMenuState } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 
 const $ = (id: string) => document.getElementById(id);
@@ -26,6 +26,62 @@ function fmtRate(ratePerMin: number): string {
   if (ratePerMin >= 1_000_000) return `● ${(ratePerMin / 1_000_000).toFixed(1)}M/分`;
   if (ratePerMin >= 1_000) return `● ${(ratePerMin / 1_000).toFixed(1)}K/分`;
   return `● ${Math.round(ratePerMin)}/分`;
+}
+
+function iconMarkupFor(item: BallMenuShortcut): string {
+  const wrap = (inner: string) =>
+    `<svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+  if (item.kind === 'url') {
+    return wrap('<circle cx="8" cy="8" r="5.5"></circle><path d="M2.8 8h10.4"></path><path d="M8 2.5a8.5 8.5 0 0 1 0 11"></path><path d="M8 2.5a8.5 8.5 0 0 0 0 11"></path>');
+  }
+  if (item.kind === 'path') {
+    return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
+  }
+  if (item.kind === 'snippet') {
+    return wrap('<rect x="4.5" y="3" width="8.5" height="10.5" rx="1.4"></rect><path d="M3 5.2v7.3A1.4 1.4 0 0 0 4.4 14h6.2"></path>');
+  }
+  switch (item.target) {
+    case 'open_dashboard':
+      return wrap('<rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect>');
+    case 'toggle_panel':
+      return wrap('<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.1"></rect><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"></line>');
+    case 'open_workspace':
+      return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
+    case 'copy_today_report':
+      return wrap('<rect x="4.5" y="2.5" width="8" height="10.5" rx="1.4"></rect><line x1="6.8" y1="6" x2="10.2" y2="6"></line><line x1="6.8" y1="8.8" x2="10.2" y2="8.8"></line>');
+    case 'cycle_theme':
+      return wrap('<circle cx="8" cy="8" r="5.4"></circle><path d="M8 2.6v10.8"></path><path d="M8 8l3.8-3.8"></path>');
+    case 'toggle_currency':
+      return wrap('<circle cx="8" cy="8" r="5.5"></circle><path d="M6 6l2 2.2L10 6"></path><path d="M8 8.2v3.3"></path><path d="M6.2 9.8h3.6"></path>');
+    case 'refresh_stats':
+      return wrap('<path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"></path><polyline points="13.5 2.5 13.5 5.6 10.4 5.6"></polyline>');
+    case 'toggle_tunnel':
+      return wrap('<path d="M8.8 2L3.8 9h4l-.6 5 5-7h-4z"></path>');
+    case 'copy_bridge':
+      return wrap('<path d="M6.6 9.4l2.8-2.8"></path><path d="M5.2 10.8a2.6 2.6 0 0 1 0-3.7l1.2-1.2a2.6 2.6 0 0 1 3.7 0"></path><path d="M10.8 5.2a2.6 2.6 0 0 1 0 3.7l-1.2 1.2a2.6 2.6 0 0 1-3.7 0"></path>');
+    default:
+      return wrap('<circle cx="8" cy="8" r="4.8"></circle><circle cx="8" cy="8" r="1.4"></circle>');
+  }
+}
+
+function renderShortcuts(items: BallMenuShortcut[]): void {
+  const grid = $('bmShortcutsGrid');
+  if (!grid) return;
+  grid.replaceChildren();
+  const list = items.slice(0, 8);
+  for (const item of list) {
+    const btn = document.createElement('button');
+    btn.className = 'bm-tile';
+    btn.type = 'button';
+    btn.title = item.kind === 'builtin' ? item.label : `${item.label}（${item.target}）`;
+    btn.innerHTML = `${iconMarkupFor(item)}<span class="bm-tile-lb"></span>`;
+    const lb = btn.querySelector('.bm-tile-lb');
+    if (lb) lb.textContent = item.label;
+    btn.addEventListener('click', () => {
+      void ipc.runBallMenuAction(`shortcut:${item.id}`);
+    });
+    grid.appendChild(btn);
+  }
 }
 
 function renderState(st: BallMenuState): void {
@@ -58,6 +114,8 @@ function renderState(st: BallMenuState): void {
     rateEl.textContent = fmtRate(st.live_rate_tok_per_min);
     rateEl.classList.toggle('is-live', live);
   }
+
+  renderShortcuts(st.ball_menu_shortcuts ?? []);
 }
 
 function init(): void {

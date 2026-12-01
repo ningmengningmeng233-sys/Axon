@@ -36,8 +36,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   border: 1px solid var(--surface-card-border, var(--line));
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 7px;
+  gap: 6px;
 }
 
 .bm-glance {
@@ -48,7 +47,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   background: rgba(var(--overlay-rgb, 255, 255, 255), 0.035);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   text-align: left;
   transition: background 110ms ease, border-color 110ms ease;
 }
@@ -69,6 +68,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   font-size: 10.5px;
   font-weight: 600;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bm-rate-badge {
@@ -80,6 +82,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   border: 1px solid var(--line);
   color: var(--muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bm-rate-badge.is-live {
@@ -96,7 +99,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 
 .bm-cost {
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
@@ -111,6 +114,78 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   white-space: nowrap;
 }
 
+.bm-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.bm-section-title {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.bm-edit-btn {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 1px 5px;
+  border-radius: 5px;
+  transition: background 100ms ease;
+}
+
+.bm-edit-btn:hover {
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.14);
+}
+
+.bm-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  flex: 1;
+  align-content: start;
+}
+
+.bm-tile {
+  height: 31px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.03);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 0;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.bm-tile:hover {
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.13);
+  border-color: rgba(var(--accent-rgb, 102, 157, 246), 0.42);
+}
+
+.bm-tile:hover .bm-svg {
+  color: var(--accent);
+}
+
+.bm-tile-lb {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bm-svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: color 100ms ease;
+}
+
 .bm-sep {
   height: 1px;
   background: var(--line);
@@ -121,10 +196,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px;
+  margin-top: auto;
 }
 
 .bm-foot-btn {
-  height: 27px;
+  height: 26px;
   border-radius: 7px;
   font-size: 11px;
   font-weight: 600;
@@ -156,10 +232,12 @@ html[data-theme="light"] .bm-shell {
 }
 
 html[data-theme="light"] .bm-glance,
+html[data-theme="light"] .bm-tile,
 html[data-theme="light"] .bm-foot-btn {
   background: rgba(15, 23, 42, 0.035);
 }
 
-html[data-theme="light"] .bm-glance:hover {
+html[data-theme="light"] .bm-glance:hover,
+html[data-theme="light"] .bm-tile:hover {
   background: rgba(var(--accent-rgb, 37, 99, 235), 0.09);
 }

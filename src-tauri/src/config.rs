@@ -512,6 +512,46 @@ pub struct AppConfig {
     pub task_watchdog_sound: bool,
     #[serde(default = "default_ball_opacity")]
     pub ball_opacity: u8,
+    #[serde(default = "default_ball_menu_shortcuts")]
+    pub ball_menu_shortcuts: Vec<BallMenuShortcut>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BallMenuShortcut {
+    pub id: String,
+    pub label: String,
+    /// "builtin" | "url" | "path" | "snippet"
+    pub kind: String,
+    pub target: String,
+}
+
+pub fn default_ball_menu_shortcuts() -> Vec<BallMenuShortcut> {
+    vec![
+        BallMenuShortcut {
+            id: "dash".to_string(),
+            label: "使用仪表板".to_string(),
+            kind: "builtin".to_string(),
+            target: "open_dashboard".to_string(),
+        },
+        BallMenuShortcut {
+            id: "ws".to_string(),
+            label: "工作目录".to_string(),
+            kind: "builtin".to_string(),
+            target: "open_workspace".to_string(),
+        },
+        BallMenuShortcut {
+            id: "report".to_string(),
+            label: "复制战报".to_string(),
+            kind: "builtin".to_string(),
+            target: "copy_today_report".to_string(),
+        },
+        BallMenuShortcut {
+            id: "theme".to_string(),
+            label: "一键换肤".to_string(),
+            kind: "builtin".to_string(),
+            target: "cycle_theme".to_string(),
+        },
+    ]
 }
 
 fn default_budget_currency() -> String {
@@ -561,6 +601,7 @@ impl Default for AppConfig {
             task_watchdog_enabled: true,
             task_watchdog_sound: true,
             ball_opacity: default_ball_opacity(),
+            ball_menu_shortcuts: default_ball_menu_shortcuts(),
         }
     }
 }

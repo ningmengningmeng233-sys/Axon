@@ -379,6 +379,38 @@
                   </div>
                 </div>
               </div>
+              <div class="settings-item" id="ball-menu-shortcuts-card" data-search-item="window" data-search-keywords="右键 菜单 快捷 自定义 DIY 网址 文件夹 按钮">
+                <div class="row-between" style="margin-bottom:6px">
+                  <span class="settings-item-label">右键快捷功能（自由增删，最多 8 项）</span>
+                  <button id="btn-reset-menu-shortcuts" class="micro-btn" type="button">恢复默认</button>
+                </div>
+                <div id="ball-menu-shortcuts-list" style="display:flex;flex-direction:column;gap:4px;margin-bottom:8px"></div>
+                <div style="display:flex;gap:5px;margin-bottom:6px">
+                  <select id="sel-builtin-shortcut" style="flex:1;min-width:0">
+                    <option value="open_dashboard|使用仪表板">内置：使用仪表板</option>
+                    <option value="toggle_panel|打开主面板">内置：打开主面板</option>
+                    <option value="open_workspace|工作目录">内置：打开工作目录</option>
+                    <option value="copy_today_report|复制战报">内置：复制今日战报</option>
+                    <option value="cycle_theme|一键换肤">内置：一键切换皮肤</option>
+                    <option value="toggle_currency|切换币种">内置：切换人民币/美元</option>
+                    <option value="refresh_stats|刷新用量">内置：刷新最新用量</option>
+                    <option value="toggle_tunnel|开关桥接">内置：启动/停止桥接隧道</option>
+                    <option value="copy_bridge|复制桥接">内置：复制 MCP 桥接地址</option>
+                    <option value="toggle_watchdog|完工提醒">内置：开关任务完工提醒</option>
+                  </select>
+                  <button id="btn-add-builtin-shortcut" class="ctrl-btn" type="button">添加</button>
+                </div>
+                <div style="display:flex;gap:5px;flex-wrap:wrap">
+                  <select id="sel-custom-shortcut-kind" style="width:94px">
+                    <option value="url">打开网址</option>
+                    <option value="path">目录/软件</option>
+                    <option value="snippet">复制文本</option>
+                  </select>
+                  <input id="input-custom-shortcut-label" type="text" maxlength="16" placeholder="按钮名（如 ChatGPT）" style="flex:1;min-width:96px" />
+                  <input id="input-custom-shortcut-target" type="text" placeholder="https://... 或本地路径/常用词" style="width:100%;margin-top:2px" />
+                  <button id="btn-add-custom-shortcut" class="ctrl-btn ctrl-accent" type="button" style="width:100%">+ 添加自定义快捷项</button>
+                </div>
+              </div>
               <label class="ios-row settings-item" data-search-item="window" data-search-keywords="贴边 半隐 灵珠">
                 <span>灵珠贴边闲置 3 秒半隐</span>
                 <input id="opt-edge-peek" class="ios-switch" type="checkbox" />

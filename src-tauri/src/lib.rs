@@ -223,6 +223,7 @@ pub struct SaveSettingsPayload {
     pub task_watchdog_enabled: Option<bool>,
     pub task_watchdog_sound: Option<bool>,
     pub ball_opacity: Option<u8>,
+    pub ball_menu_shortcuts: Option<Vec<crate::config::BallMenuShortcut>>,
     pub ngrok_authtoken: Option<String>,
     pub cloudflare_token: Option<String>,
     pub custom_token: Option<String>,
@@ -296,6 +297,7 @@ pub struct BallMenuState {
     pub usd_to_cny: f64,
     pub currency: String,
     pub live_rate_tok_per_min: u64,
+    pub ball_menu_shortcuts: Vec<crate::config::BallMenuShortcut>,
     pub appearance: AppearanceConfig,
     pub theme: String,
 }
@@ -1403,8 +1405,20 @@ fn show_or_create_window_bg(
             );
         } else if label == "ball-menu" {
             BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
+            let n_items = app
+                .try_state::<Arc<AppRuntimeState>>()
+                .map(|st| {
+                    st.config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .ball_menu_shortcuts
+                        .len()
+                })
+                .unwrap_or(4);
+            let rows = (n_items.clamp(1, 8) + 1) / 2;
+            let menu_h = 152.0 + (rows as f64) * 36.0;
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 216.0, 126.0);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 228.0, menu_h);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1489,12 +1503,20 @@ fn show_or_create_window_bg(
                                 crate::monitor::limits::now_unix_ms(),
                                 Ordering::SeqCst,
                             );
+                            let n_items = st
+                                .config
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .ball_menu_shortcuts
+                                .len();
+                            let rows = (n_items.clamp(1, 8) + 1) / 2;
+                            let menu_h = 152.0 + (rows as f64) * 36.0;
                             let ball_win = app.get_webview_window("ball");
                             crate::platform::position_popup_near_ball(
                                 &built,
                                 ball_win.as_ref(),
-                                216.0,
-                                126.0,
+                                228.0,
+                                menu_h,
                             );
                         }
                         "edge-dock" => {
@@ -1911,6 +1933,27 @@ mod commands {
             if let Some(v) = payload.ball_opacity {
                 cfg.ball_opacity = v.clamp(25, 100);
                 prefs_dirty = true;
+            }
+            if let Some(items) = payload.ball_menu_shortcuts {
+                let cleaned: Vec<crate::config::BallMenuShortcut> = items
+                    .into_iter()
+                    .filter_map(|mut it| {
+                        it.id = it.id.trim().chars().take(32).collect();
+                        it.label = it.label.trim().chars().take(18).collect();
+                        it.kind = it.kind.trim().to_ascii_lowercase();
+                        it.target = it.target.trim().chars().take(512).collect();
+                        if it.id.is_empty()
+                            || it.label.is_empty()
+                            || it.target.is_empty()
+                            || !matches!(it.kind.as_str(), "builtin" | "url" | "path" | "snippet")
+                        {
+                            return None;
+                        }
+                        Some(it)
+                    })
+                    .take(8)
+                    .collect();
+                cfg.ball_menu_shortcuts = cleaned;
             }
             if prefs_dirty {
                 let _ = app.emit(
@@ -2346,6 +2389,7 @@ mod commands {
                 crate::config::CurrencyCode::CNY => "CNY".to_string(),
             },
             live_rate_tok_per_min: lb_rate.max(wd_rate),
+            ball_menu_shortcuts: cfg.ball_menu_shortcuts.clone(),
             appearance: cfg.appearance.clone(),
             theme: cfg.normalized_theme(),
         }
@@ -2634,19 +2678,217 @@ mod commands {
                     "main",
                     true,
                     Some(Box::new(|app_ready| {
-                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, ());
+                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "general");
                         let app_d = app_ready.clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(220)).await;
-                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, ());
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "general");
                         });
                     })),
+                );
+            }
+            "open_menu_editor" => {
+                show_or_create_window_bg(
+                    app.clone(),
+                    "main",
+                    true,
+                    Some(Box::new(|app_ready| {
+                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
+                        let app_d = app_ready.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(240)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
+                        });
+                    })),
+                );
+            }
+            "open_workspace" => {
+                let ws_dir = state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .active_workspace
+                    .clone();
+                if let Some(dir) = ws_dir.filter(|p| p.exists()) {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(&dir)
+                            .creation_flags(0x08000000)
+                            .spawn();
+                    }
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已打开工作目录".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 1800,
+                        },
+                    );
+                } else {
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "请先选择工作目录".to_string(),
+                            kind: "warn".to_string(),
+                            ttl_ms: 2200,
+                        },
+                    );
+                }
+            }
+            "copy_today_report" => {
+                let mon = state.monitor.get_snapshot();
+                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+                let today = mon.periods.get("today");
+                let tok = today.map(|p| p.total_tokens).unwrap_or(0);
+                let cost_usd = today.map(|p| p.cost_usd).unwrap_or(0.0);
+                let is_cny = matches!(cfg.monitor.currency, crate::config::CurrencyCode::CNY);
+                let fx = mon.usd_to_cny.max(1.0);
+                let money_str = if is_cny {
+                    format!("¥{:.2}", cost_usd * fx)
+                } else {
+                    format!("${:.2}", cost_usd)
+                };
+                let tok_str = if tok >= 1_000_000_000 {
+                    format!("{:.2}B", tok as f64 / 1e9)
+                } else if tok >= 1_000_000 {
+                    format!("{:.1}M", tok as f64 / 1e6)
+                } else if tok >= 1_000 {
+                    format!("{:.1}K", tok as f64 / 1e3)
+                } else {
+                    format!("{}", tok)
+                };
+                let top_tool = today
+                    .and_then(|p| p.clients.first())
+                    .map(|c| c.label.as_str())
+                    .unwrap_or("无");
+                let report = format!(
+                    "智枢今日 AI 用量战报：消耗 {} Token，约 {}，主力工具 {}",
+                    tok_str, money_str, top_tool
+                );
+                let ok = copy_text_to_clipboard_hidden(&report);
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: if ok {
+                            "已复制今日战报".to_string()
+                        } else {
+                            "复制战报失败".to_string()
+                        },
+                        kind: if ok { "done" } else { "warn" }.to_string(),
+                        ttl_ms: 2200,
+                    },
+                );
+            }
+            "toggle_currency" => {
+                let next_cny = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    let is_cny = matches!(cfg.monitor.currency, crate::config::CurrencyCode::CNY);
+                    cfg.monitor.currency = if is_cny {
+                        crate::config::CurrencyCode::USD
+                    } else {
+                        crate::config::CurrencyCode::CNY
+                    };
+                    !is_cny
+                };
+                let st_bg = Arc::clone(state.inner());
+                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                let snap = state.monitor.get_snapshot();
+                let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: if next_cny {
+                            "币种：人民币 (¥)".to_string()
+                        } else {
+                            "币种：美元 ($)".to_string()
+                        },
+                        kind: "done".to_string(),
+                        ttl_ms: 1800,
+                    },
                 );
             }
             "hide_ball" => handle_menu_action(&app, "toggle_ball"),
             "kill_switch" => handle_menu_action(&app, "kill"),
             "quit" => handle_menu_action(&app, "quit"),
-            _ => {}
+            other => {
+                if let Some(sid) = other.strip_prefix("shortcut:") {
+                    let found = state
+                        .config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .ball_menu_shortcuts
+                        .iter()
+                        .find(|it| it.id == sid)
+                        .cloned();
+                    if let Some(item) = found {
+                        match item.kind.as_str() {
+                            "builtin" => {
+                                return run_ball_menu_action(app, state, item.target);
+                            }
+                            "url" => {
+                                let u = item.target.trim();
+                                if u.starts_with("https://") || u.starts_with("http://") {
+                                    #[cfg(windows)]
+                                    {
+                                        use std::os::windows::process::CommandExt;
+                                        let _ = std::process::Command::new("cmd")
+                                            .args(["/C", "start", "", u])
+                                            .creation_flags(0x08000000)
+                                            .spawn();
+                                    }
+                                    let _ = app.emit(
+                                        EVENT_BALL_PROGRESS,
+                                        BallProgressPayload {
+                                            label: format!("已打开 {}", item.label),
+                                            kind: "done".to_string(),
+                                            ttl_ms: 1800,
+                                        },
+                                    );
+                                }
+                            }
+                            "path" => {
+                                let p = item.target.trim();
+                                if !p.is_empty() {
+                                    #[cfg(windows)]
+                                    {
+                                        use std::os::windows::process::CommandExt;
+                                        let _ = std::process::Command::new("cmd")
+                                            .args(["/C", "start", "", p])
+                                            .creation_flags(0x08000000)
+                                            .spawn();
+                                    }
+                                    let _ = app.emit(
+                                        EVENT_BALL_PROGRESS,
+                                        BallProgressPayload {
+                                            label: format!("已打开 {}", item.label),
+                                            kind: "done".to_string(),
+                                            ttl_ms: 1800,
+                                        },
+                                    );
+                                }
+                            }
+                            "snippet" => {
+                                let ok = copy_text_to_clipboard_hidden(&item.target);
+                                let _ = app.emit(
+                                    EVENT_BALL_PROGRESS,
+                                    BallProgressPayload {
+                                        label: if ok {
+                                            format!("已复制 {}", item.label)
+                                        } else {
+                                            "复制失败".to_string()
+                                        },
+                                        kind: if ok { "done" } else { "warn" }.to_string(),
+                                        ttl_ms: 2000,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

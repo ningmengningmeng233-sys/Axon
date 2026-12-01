@@ -10,74 +10,7 @@
 <div id="orb-root" class="orb-shell state-off tier-calm preset-obsidian-prism" aria-label="智枢悬浮球">
   <div class="orb-wrap" id="orb-wrap">
     <div class="orb-core" id="orb-core">
-      <svg class="orb-svg" viewBox="0 0 120 120" aria-hidden="true">
-        <defs>
-          <radialGradient id="orbBodyGrad" cx="35%" cy="26%" r="74%">
-            <stop offset="0%" stop-color="var(--glass-hi)"></stop>
-            <stop offset="56%" stop-color="var(--glass-mid)"></stop>
-            <stop offset="100%" stop-color="var(--glass-lo)"></stop>
-          </radialGradient>
-          <radialGradient id="orbBlobA" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="var(--flow-a)" stop-opacity="0.72"></stop>
-            <stop offset="65%" stop-color="var(--flow-a)" stop-opacity="0.18"></stop>
-            <stop offset="100%" stop-color="var(--flow-a)" stop-opacity="0"></stop>
-          </radialGradient>
-          <radialGradient id="orbBlobB" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="var(--flow-b)" stop-opacity="0.62"></stop>
-            <stop offset="65%" stop-color="var(--flow-b)" stop-opacity="0.14"></stop>
-            <stop offset="100%" stop-color="var(--flow-b)" stop-opacity="0"></stop>
-          </radialGradient>
-          <linearGradient id="orbSpecGrad" x1="25%" y1="0%" x2="70%" y2="100%">
-            <stop offset="0%" stop-color="#ffffff" stop-opacity="var(--spec-alpha)"></stop>
-            <stop offset="62%" stop-color="#ffffff" stop-opacity="0.14"></stop>
-            <stop offset="100%" stop-color="#ffffff" stop-opacity="0"></stop>
-          </linearGradient>
-          <linearGradient id="orbRimGrad" x1="15%" y1="10%" x2="85%" y2="90%">
-            <stop offset="0%" stop-color="var(--rim-hi)"></stop>
-            <stop offset="48%" stop-color="var(--rim-mid)"></stop>
-            <stop offset="100%" stop-color="var(--rim-lo)"></stop>
-          </linearGradient>
-          <linearGradient id="orbArcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stop-color="var(--ring-a)"></stop>
-            <stop offset="100%" stop-color="var(--ring-b)"></stop>
-          </linearGradient>
-          <filter id="orbBeadGlow" x="-80%" y="-80%" width="260%" height="260%">
-            <feGaussianBlur stdDeviation="2.2" result="blur"></feGaussianBlur>
-            <feMerge>
-              <feMergeNode in="blur"></feMergeNode>
-              <feMergeNode in="SourceGraphic"></feMergeNode>
-            </feMerge>
-          </filter>
-          <clipPath id="orbClip">
-            <circle cx="60" cy="60" r="45.5"></circle>
-          </clipPath>
-        </defs>
-
-        <circle class="orb-track" cx="60" cy="60" r="53.5"></circle>
-        <circle id="orb-arc" class="orb-arc" cx="60" cy="60" r="53.5" stroke="url(#orbArcGrad)" stroke-dasharray="336.15" stroke-dashoffset="336.15"></circle>
-        <circle id="orb-bead" class="orb-bead" cx="60" cy="6.5" r="3.1" filter="url(#orbBeadGlow)"></circle>
-
-        <circle cx="60" cy="60" r="46" fill="url(#orbBodyGrad)"></circle>
-
-        <g clip-path="url(#orbClip)">
-          <g class="orb-blob-a">
-            <circle cx="44" cy="48" r="34" fill="url(#orbBlobA)"></circle>
-          </g>
-          <g class="orb-blob-b">
-            <circle cx="76" cy="74" r="32" fill="url(#orbBlobB)"></circle>
-          </g>
-          <ellipse cx="52" cy="29" rx="25" ry="12.5" transform="rotate(-14 52 29)" fill="url(#orbSpecGrad)"></ellipse>
-          <path d="M 33 88 Q 60 104 87 88" fill="none" stroke="var(--bounce-col)" stroke-width="4" stroke-linecap="round" opacity="0.5"></path>
-        </g>
-
-        <circle cx="60" cy="60" r="45.3" fill="none" stroke="url(#orbRimGrad)" stroke-width="1.5"></circle>
-      </svg>
-
-      <div class="orb-readout" id="orb-readout">
-        <span class="orb-val" id="orb-val">0</span>
-        <span class="orb-sub" id="orb-sub">今日</span>
-      </div>
-
+      <canvas id="orb-canvas" class="orb-canvas" aria-hidden="true"></canvas>
       <img id="orb-skin-img" class="orb-skin-img" alt="智枢悬浮球" draggable="false" />
     </div>
     <span class="orb-badge" id="orb-badge"></span>

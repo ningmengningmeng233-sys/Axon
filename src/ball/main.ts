@@ -1,6 +1,6 @@
 import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
-import { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
+import { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, createOrbCanvasController, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
 import type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
 export { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme };
@@ -97,27 +97,26 @@ const SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
 function initBallUi(): void {
   warmIpc();
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
-  const root = $('orb-root'), wrap = $('orb-wrap');
+  const root = $('orb-root'), wrap = $('orb-wrap'), cv = $<HTMLCanvasElement>('orb-canvas');
   const img = $<HTMLImageElement>('orb-skin-img'), pill = $('orb-pill'), pillText = $('pill-text');
-  const arcEl = document.getElementById('orb-arc') as SVGCircleElement | null;
-  const beadEl = document.getElementById('orb-bead') as SVGCircleElement | null;
-  const valEl = $('orb-val'), subEl = $('orb-sub');
   if (!root || !img || !pill || !pillText) return;
 
-  const ARC_CIRC = 2 * Math.PI * 53.5;
+  const orb = cv ? createOrbCanvasController(cv) : null;
   let peekOn = false, peekT: number | null = null, dropT: number | null = null;
+  let hoverT: number | null = null, leaveT: number | null = null, hoverPillOn = false;
   let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
   let activePreset = 'obsidian-prism';
   let baseTodayTok = 0, liveAddedTok = 0, avg7dTok = 0;
   let todayCostUsd = 0, usdToCny = 7.2;
   let budgetAmount = 0, budgetCurrency = 'CNY', budgetNotifiedDay = '';
   let ballOpacity = 100, opacitySaveT: number | null = null, taskDoneT: number | null = null;
-  let flowT: number | null = null, deltaHideT: number | null = null, recentDeltaTok = 0;
+  let deltaHideT: number | null = null, recentDeltaTok = 0, lastMeterText = '智枢待机';
 
   const applyPresetClass = (presetId?: string | null) => {
     const p = (presetId || '').trim() || 'obsidian-prism';
     activePreset = p;
     root.className = `${root.className.replace(/\bpreset-\S+/g, '').trim()} preset-${p}`;
+    orb?.setThemePreset(p);
   };
 
   const renderOrbMeter = () => {
@@ -133,27 +132,18 @@ function initBallUi(): void {
     root.classList.remove('tier-calm', 'tier-warm', 'tier-hot');
     root.classList.add(`tier-${m.tier}`);
 
-    if (valEl) valEl.textContent = m.mainText;
-    if (subEl) {
-      if (recentDeltaTok > 0) {
-        subEl.textContent = `+${formatOrbCompactTokens(recentDeltaTok)}`;
-        subEl.classList.add('is-delta');
-      } else {
-        subEl.textContent = m.subText;
-        subEl.classList.remove('is-delta');
-      }
-    }
-    if (arcEl) {
-      arcEl.style.strokeDashoffset = (ARC_CIRC * (1 - m.arcFill)).toFixed(2);
-    }
-    if (beadEl) {
-      const showBead = m.arcFill > 0.02;
-      beadEl.classList.toggle('is-visible', showBead);
-      if (showBead) {
-        const theta = (-Math.PI / 2) + m.arcFill * Math.PI * 2;
-        beadEl.setAttribute('cx', (60 + 53.5 * Math.cos(theta)).toFixed(2));
-        beadEl.setAttribute('cy', (60 + 53.5 * Math.sin(theta)).toFixed(2));
-      }
+    const mappedRate = m.ratio <= 0 ? 0 : Math.round(Math.min(1.15, m.ratio) * 420_000);
+    orb?.setTelemetry(undefined, mappedRate, recentDeltaTok > 0 ? 0.52 : 0);
+
+    lastMeterText = recentDeltaTok > 0
+      ? `${m.mainText} · +${formatOrbCompactTokens(recentDeltaTok)}`
+      : m.mode === 'baseline' && displayTok <= 0
+        ? '智枢待机'
+        : `${m.mainText} · ${m.scaleLabel} ${m.percent}%`;
+
+    if (hoverPillOn && !capRef?.isVisible()) {
+      pillText.textContent = lastMeterText;
+      pill.hidden = false;
     }
   };
 
@@ -163,11 +153,9 @@ function initBallUi(): void {
       liveAddedTok += add;
       recentDeltaTok += add;
     }
-    root.classList.add('is-flowing');
-    if (flowT !== null) clearTimeout(flowT);
-    flowT = setTimeout(() => { flowT = null; root.classList.remove('is-flowing'); }, 5500);
+    orb?.setTelemetry(undefined, undefined, 0.72);
     if (deltaHideT !== null) clearTimeout(deltaHideT);
-    deltaHideT = setTimeout(() => { deltaHideT = null; recentDeltaTok = 0; renderOrbMeter(); }, 4500);
+    deltaHideT = setTimeout(() => { deltaHideT = null; recentDeltaTok = 0; renderOrbMeter(); }, 5500);
     renderOrbMeter();
   };
 
@@ -248,12 +236,24 @@ function initBallUi(): void {
     else { q(ipc.expandBallWindow(false, false)); root.classList.remove('is-pill-left'); }
   };
 
+  const hideHoverPill = () => {
+    if (hoverT !== null) { clearTimeout(hoverT); hoverT = null; }
+    if (leaveT !== null) { clearTimeout(leaveT); leaveT = null; }
+    if (!hoverPillOn) return;
+    hoverPillOn = false;
+    if (!capRef?.isVisible()) {
+      pill.hidden = true;
+      pillText.textContent = '';
+      syncExp(false);
+    }
+  };
+
   let capRef: BallCapsuleController | null = null;
   const schedPeek = () => {
     clrPeek(); unpeek();
-    if (!peekOn || vis === 'approval' || vis === 'working' || capRef?.isVisible()) return;
+    if (!peekOn || vis === 'approval' || vis === 'working' || hoverPillOn || capRef?.isVisible()) return;
     peekT = setTimeout(() => {
-      if (capRef?.isVisible()) return;
+      if (hoverPillOn || capRef?.isVisible()) return;
       const pos = computeEdgePeekPosition(screenX, screenY, screen.availWidth, 72, (screen as Screen & { availLeft?: number }).availLeft ?? 0);
       if (pos.edge !== 'none') root.classList.add(`is-peeking-${pos.edge}`);
     }, 3000);
@@ -261,13 +261,28 @@ function initBallUi(): void {
 
   const cap = createBallCapsuleController({
     onRender: (s) => {
-      pill.hidden = !s.visible; pillText.textContent = s.visible ? s.label : '';
-      root.dataset.pillKind = s.visible ? s.kind : '';
-      if (s.visible) { clrPeek(); unpeek(); } else schedPeek();
+      if (s.visible) {
+        pill.hidden = false;
+        pillText.textContent = s.label;
+        root.dataset.pillKind = s.kind;
+        clrPeek(); unpeek();
+      } else if (hoverPillOn) {
+        pill.hidden = false;
+        pillText.textContent = lastMeterText;
+        root.dataset.pillKind = '';
+      } else {
+        pill.hidden = true;
+        pillText.textContent = '';
+        root.dataset.pillKind = '';
+        schedPeek();
+      }
     },
     onExpandChange: (exp) => {
-      syncExp(exp);
-      if (!exp && outerWidth > 80) setTimeout(() => { if (!cap.isVisible() && outerWidth > 80) syncExp(false); }, 250);
+      if (exp) { syncExp(true); return; }
+      if (!hoverPillOn) {
+        syncExp(false);
+        if (outerWidth > 80) setTimeout(() => { if (!hoverPillOn && !cap.isVisible() && outerWidth > 80) syncExp(false); }, 250);
+      }
     },
   });
   capRef = cap;
@@ -276,6 +291,7 @@ function initBallUi(): void {
     const cs = localStorage.getItem(SKIN_KEY), has = Boolean(cs);
     root.classList.toggle('has-custom-skin', has);
     if (cs) img.src = cs; else img.removeAttribute('src');
+    orb?.update(vis, skin, has);
   };
   const applyState = (ev: BallStateEvent) => {
     peekOn = ev.edge_peek;
@@ -290,13 +306,43 @@ function initBallUi(): void {
   };
 
   addEventListener('storage', (e) => { if (e.key === SKIN_KEY) paintSkin(); });
-  root.addEventListener('mouseenter', () => { clrPeek(); unpeek(); });
-  root.addEventListener('mouseleave', () => { setDrop(false); schedPeek(); });
-  addEventListener('blur', () => setDrop(false));
+  root.addEventListener('mouseenter', () => {
+    clrPeek(); unpeek();
+    orb?.setPointer(0, 0, true);
+    if (leaveT !== null) { clearTimeout(leaveT); leaveT = null; }
+    if (!hoverPillOn && !drag && hoverT === null) {
+      hoverT = setTimeout(() => {
+        hoverT = null;
+        if (drag) return;
+        hoverPillOn = true;
+        if (!cap.isVisible()) {
+          root.dataset.pillKind = '';
+          pillText.textContent = lastMeterText;
+          pill.hidden = false;
+          syncExp(true);
+        }
+      }, 150);
+    }
+  });
+  wrap?.addEventListener('pointermove', (e) => {
+    const r = wrap.getBoundingClientRect();
+    orb?.setPointer(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, true);
+  });
+  root.addEventListener('mouseleave', () => {
+    setDrop(false);
+    orb?.setPointer(0, 0, false);
+    if (hoverT !== null) { clearTimeout(hoverT); hoverT = null; }
+    if (hoverPillOn) {
+      leaveT = setTimeout(() => { leaveT = null; hideHoverPill(); schedPeek(); }, 220);
+    } else {
+      schedPeek();
+    }
+  });
+  addEventListener('blur', () => { setDrop(false); hideHoverPill(); });
 
   let pid: number | null = null, sx0 = 0, sy0 = 0, ldx = 0, ldy = 0, drag = false, rafP = false, hw = false;
   let begP: Promise<boolean> | null = null;
-  const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); };
+  const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); orb?.setDragging(false); };
   const resync = () => {
     if (!cap.isVisible() && outerWidth > 80) syncExp(false);
     else if (cap.isVisible()) { root.classList.toggle('is-pill-left', rightDock()); if (outerWidth <= 80) syncExp(true); }
@@ -326,7 +372,7 @@ function initBallUi(): void {
     if ((e.buttons & 1) === 0) return endGest(false);
     const dpr = devicePixelRatio || 1;
     ldx = Math.round((e.screenX - sx0) * dpr); ldy = Math.round((e.screenY - sy0) * dpr);
-    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; return q(ipc.updateBallDrag(ldx, ldy)); }
+    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; hideHoverPill(); orb?.setDragging(true); return q(ipc.updateBallDrag(ldx, ldy)); }
     if (!rafP) { rafP = true; requestAnimationFrame(() => { rafP = false; if (drag && !hw) q(ipc.updateBallDrag(ldx, ldy)); }); }
   });
   addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); else if (root.classList.contains('is-dragging')) clrDrag(); });
@@ -370,9 +416,10 @@ function initBallUi(): void {
     paintSkin();
   });
   addEventListener('beforeunload', () => {
-    if (flowT !== null) clearTimeout(flowT);
+    hideHoverPill();
     if (deltaHideT !== null) clearTimeout(deltaHideT);
     cap.dispose();
+    orb?.dispose();
   });
   void listenEvent<BallProgressEvent>(TAURI_EVENTS.BALL_PROGRESS, (ev) => {
     cap.handleProgress(ev);

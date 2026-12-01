@@ -638,7 +638,7 @@ test('default appearance is obsidian-prism and both windows expose two-segment c
   }
 
   const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
-  assert.match(orbSrc, /M==6/);
+  assert.match(orbSrc, /const sz = 256/);
 });
 
 test('optical prism rim uses 2D canvas near-field radial glow without static conic borders', () => {

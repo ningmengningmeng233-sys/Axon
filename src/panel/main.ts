@@ -1820,6 +1820,7 @@ function initPanelUi(): void {
     if (selBudgetCurrency) {
       selBudgetCurrency.value = cfg.daily_budget_currency === 'USD' ? 'USD' : 'CNY';
     }
+    renderMenuShortcutsEditor(cfg.ball_menu_shortcuts);
     setChk(optEdgePeek, cfg.stealth.edge_peek);
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
@@ -2606,6 +2607,88 @@ function initPanelUi(): void {
   inputDailyBudget?.addEventListener('change', commitBudget);
   selBudgetCurrency?.addEventListener('change', commitBudget);
 
+  type MenuShortcutItem = { id: string; label: string; kind: 'builtin' | 'url' | 'path' | 'snippet'; target: string };
+  const DEFAULT_MENU_SHORTCUTS: MenuShortcutItem[] = [
+    { id: 'dash', label: '使用仪表板', kind: 'builtin', target: 'open_dashboard' },
+    { id: 'ws', label: '工作目录', kind: 'builtin', target: 'open_workspace' },
+    { id: 'report', label: '复制战报', kind: 'builtin', target: 'copy_today_report' },
+    { id: 'theme', label: '一键换肤', kind: 'builtin', target: 'cycle_theme' },
+  ];
+  let currentMenuShortcuts: MenuShortcutItem[] = [...DEFAULT_MENU_SHORTCUTS];
+  const saveMenuShortcuts = (next: MenuShortcutItem[]) => {
+    currentMenuShortcuts = next.slice(0, 8);
+    renderMenuShortcutsEditor(currentMenuShortcuts);
+    saveLegacySettings({ ball_menu_shortcuts: currentMenuShortcuts });
+  };
+  function renderMenuShortcutsEditor(items?: MenuShortcutItem[]) {
+    if (Array.isArray(items)) currentMenuShortcuts = items.slice(0, 8);
+    const listEl = byId('ball-menu-shortcuts-list');
+    if (!listEl) return;
+    listEl.replaceChildren();
+    if (currentMenuShortcuts.length === 0) {
+      listEl.appendChild(mk('div', 'muted', '暂无快捷项，可在下方添加'));
+      return;
+    }
+    currentMenuShortcuts.forEach((item, idx) => {
+      const row = mk('div', 'row-between');
+      row.style.cssText = 'padding:4px 7px;border-radius:6px;background:rgba(128,140,160,0.08);gap:6px;font-size:11px';
+      const tag = item.kind === 'builtin' ? '内置' : item.kind === 'url' ? '网址' : item.kind === 'path' ? '路径' : '文本';
+      const title = mk('span', '', `[${tag}] ${item.label}`);
+      title.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      title.title = item.target;
+      const acts = mk('div', '');
+      acts.style.cssText = 'display:flex;gap:4px;flex-shrink:0';
+      if (idx > 0) {
+        const up = mk('button', 'micro-btn', '↑');
+        up.type = 'button';
+        up.title = '上移';
+        up.addEventListener('click', () => {
+          const copy = [...currentMenuShortcuts];
+          [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+          saveMenuShortcuts(copy);
+        });
+        acts.appendChild(up);
+      }
+      const del = mk('button', 'micro-btn', '删除');
+      del.type = 'button';
+      del.addEventListener('click', () => {
+        saveMenuShortcuts(currentMenuShortcuts.filter((_, i) => i !== idx));
+      });
+      acts.appendChild(del);
+      row.append(title, acts);
+      listEl.appendChild(row);
+    });
+  }
+  byId('btn-add-builtin-shortcut')?.addEventListener('click', () => {
+    const raw = (byId('sel-builtin-shortcut') as HTMLSelectElement | null)?.value ?? '';
+    const [target, label] = raw.split('|');
+    if (!target || !label) return;
+    if (currentMenuShortcuts.length >= 8) return showToast('最多保留 8 项，请先删除不常用的');
+    if (currentMenuShortcuts.some((x) => x.kind === 'builtin' && x.target === target)) {
+      return showToast('这项已在右键菜单里了');
+    }
+    saveMenuShortcuts([...currentMenuShortcuts, { id: `b_${Date.now().toString(36)}`, label, kind: 'builtin', target }]);
+    showToast(`已添加「${label}」到右键菜单`);
+  });
+  byId('btn-add-custom-shortcut')?.addEventListener('click', () => {
+    const kind = ((byId('sel-custom-shortcut-kind') as HTMLSelectElement | null)?.value ?? 'url') as 'url' | 'path' | 'snippet';
+    const lbIn = byId('input-custom-shortcut-label') as HTMLInputElement | null;
+    const tgIn = byId('input-custom-shortcut-target') as HTMLInputElement | null;
+    const label = (lbIn?.value ?? '').trim();
+    const target = (tgIn?.value ?? '').trim();
+    if (!label || !target) return showToast('请填写按钮名称和目标内容');
+    if (kind === 'url' && !/^https?:\/\//i.test(target)) return showToast('网址请以 https:// 或 http:// 开头');
+    if (currentMenuShortcuts.length >= 8) return showToast('最多保留 8 项，请先删除不常用的');
+    saveMenuShortcuts([...currentMenuShortcuts, { id: `c_${Date.now().toString(36)}`, label, kind, target }]);
+    if (lbIn) lbIn.value = '';
+    if (tgIn) tgIn.value = '';
+    showToast(`已添加自定义快捷项「${label}」`);
+  });
+  byId('btn-reset-menu-shortcuts')?.addEventListener('click', () => {
+    saveMenuShortcuts([...DEFAULT_MENU_SHORTCUTS]);
+    showToast('已恢复默认右键快捷项');
+  });
+
   optAutoReconnect?.addEventListener('change', () => {
     if (isTauriRuntime()) void ipc.setAutoReconnectTunnel(optAutoReconnect.checked).then(commitSnapshot).catch(fail);
   });
@@ -2762,9 +2845,13 @@ function initPanelUi(): void {
     }
     quiet(refreshState());
   });
-  void listenEvent<unknown>(TAURI_EVENTS.OPEN_SETTINGS, () => {
+  void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
     closeMenus();
     if (settingsDrawer) settingsDrawer.hidden = false;
+    if (target === 'ball-menu-editor') {
+      openSettingsGroup('window');
+      setTimeout(() => byId('ball-menu-shortcuts-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+    }
   });
   void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
     if (document.hidden) {
