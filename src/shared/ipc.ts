@@ -124,6 +124,7 @@ export interface AppConfig {
   task_watchdog_enabled?: boolean;
   task_watchdog_sound?: boolean;
   ball_opacity?: number;
+  ball_size?: 'sm' | 'md' | 'lg';
   ball_menu_shortcuts?: BallMenuShortcut[];
 }
 
@@ -487,6 +488,7 @@ export interface SaveSettingsPayload {
   task_watchdog_enabled?: boolean;
   task_watchdog_sound?: boolean;
   ball_opacity?: number;
+  ball_size?: 'sm' | 'md' | 'lg';
   ball_menu_shortcuts?: BallMenuShortcut[];
   ngrok_authtoken?: string | null;
   cloudflare_token?: string | null;
@@ -504,6 +506,7 @@ export interface BallPrefsPayload {
   task_watchdog_enabled: boolean;
   task_watchdog_sound: boolean;
   ball_opacity: number;
+  ball_size?: 'sm' | 'md' | 'lg';
 }
 
 export interface PickedShortcutTarget {
@@ -522,6 +525,7 @@ export interface BallMenuState {
   daily_budget_amount: number;
   daily_budget_currency: string;
   ball_opacity: number;
+  ball_size?: 'sm' | 'md' | 'lg';
   smart_avoid: boolean;
   today_tokens: number;
   today_cost_usd: number;

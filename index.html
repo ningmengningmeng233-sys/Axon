@@ -400,12 +400,34 @@
                 <span>录屏 / 会议防窥隐身</span>
                 <input id="opt-stealth" class="ios-switch" type="checkbox" />
               </label>
-              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 黑曜 光棱 prism 极光 星河 琉璃 图片">
+              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 黑曜 光棱 prism 极光 星河 琉璃 图片 预览 变色 试色">
                 <div class="row-between">
-                  <span class="settings-item-label">灵珠皮肤（7 款高清 + 自定义图）</span>
+                  <span class="settings-item-label">灵珠皮肤与用量变色预览</span>
                   <button id="btn-clear-custom-skin" class="micro-btn" type="button" hidden>恢复内置</button>
                 </div>
+                <div id="orb-preview-studio" class="orb-preview-studio">
+                  <div id="orb-preview-stage" class="orb-preview-stage" title="移动鼠标体验 3D 光学反光">
+                    <canvas id="orb-preview-canvas" class="orb-preview-canvas" width="256" height="256"></canvas>
+                    <img id="orb-preview-img" class="orb-preview-img" alt="自定义灵珠预览" hidden />
+                  </div>
+                  <div class="orb-preview-info">
+                    <div class="orb-preview-head">
+                      <span id="orb-preview-name" class="orb-preview-name">黑曜光棱</span>
+                      <span id="orb-preview-tag" class="orb-preview-tag">项目图标款</span>
+                    </div>
+                    <div id="orb-preview-desc" class="orb-preview-desc">点下方档位试看用量变色，悬停皮肤实时放大</div>
+                    <div id="orb-usage-demo" class="orb-usage-demo" role="group" aria-label="用量变色实时预览"></div>
+                  </div>
+                </div>
                 <div id="skin-grid" class="skin-grid"></div>
+                <div class="settings-item-row" style="margin-top:8px">
+                  <span class="settings-item-label">悬浮球体积</span>
+                  <div id="seg-ball-size" class="seg-group seg-ball-size" role="group" aria-label="悬浮球体积">
+                    <button type="button" class="seg-btn" data-ball-size="sm">小巧</button>
+                    <button type="button" class="seg-btn active" data-ball-size="md">标准</button>
+                    <button type="button" class="seg-btn" data-ball-size="lg">醒目</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

@@ -305,8 +305,24 @@ pub fn set_ball_expanded(window: &tauri::WebviewWindow, expanded: bool) {
     }
     #[cfg(not(windows))]
     {
-        let width = if expanded { 236.0 } else { 72.0 };
-        let _ = window.set_size(tauri::LogicalSize::new(width, 72.0));
+        let width = if expanded { 244.0 } else { 58.0 };
+        let _ = window.set_size(tauri::LogicalSize::new(width, 58.0));
+    }
+}
+
+pub fn set_ball_size_tier(window: &tauri::WebviewWindow, size: &str) {
+    #[cfg(windows)]
+    {
+        win::set_ball_size_tier(window, size);
+    }
+    #[cfg(not(windows))]
+    {
+        let dim = match size.trim() {
+            "sm" => 50.0,
+            "lg" => 72.0,
+            _ => 58.0,
+        };
+        let _ = window.set_size(tauri::LogicalSize::new(dim, dim));
     }
 }
 

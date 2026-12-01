@@ -1,10 +1,56 @@
 import { ipc, listenEvent, TAURI_EVENTS, warmIpc } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
-import { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, createOrbCanvasController, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
-import type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
+import { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, createOrbCanvasController, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSize, normalizeOrbSkin, recommendedOrbSkinForTheme } from './orb_canvas.ts';
+import type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSizeTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
-export { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSkin, recommendedOrbSkinForTheme };
-export type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSkinId, OrbTelemetry };
+export { classifyLatencyTier, computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, formatOrbCompactTokens, mapStateToMotionMode, normalizeOrbSize, normalizeOrbSkin, recommendedOrbSkinForTheme };
+export type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbNetTier, OrbSizeTier, OrbSkinId, OrbTelemetry };
+
+export const BALL_SIZE_DIMS: Record<OrbSizeTier, { collapsed: number; expanded: number }> = {
+  sm: { collapsed: 50, expanded: 216 },
+  md: { collapsed: 58, expanded: 244 },
+  lg: { collapsed: 72, expanded: 280 },
+};
+
+export interface ActiveToolPulse {
+  id: string;
+  name: string;
+  delta: number;
+  rate: number;
+  lastAt: number;
+}
+
+export function summarizeActiveTools(
+  tools: ReadonlyMap<string, ActiveToolPulse> | ReadonlyArray<ActiveToolPulse>,
+  nowMs: number,
+  staleMs = 12_000,
+): { count: number; title: string; namesText: string; totalDelta: number; totalRate: number } {
+  const arr = (Array.isArray(tools) ? tools : Array.from((tools as ReadonlyMap<string, ActiveToolPulse>).values()))
+    .filter((t) => nowMs - t.lastAt <= staleMs)
+    .sort((a, b) => b.lastAt - a.lastAt);
+  if (arr.length === 0) {
+    return { count: 0, title: '', namesText: '', totalDelta: 0, totalRate: 0 };
+  }
+  const totalDelta = arr.reduce((sum, x) => sum + Math.max(0, x.delta || 0), 0);
+  const totalRate = arr.reduce((sum, x) => sum + Math.max(0, x.rate || 0), 0);
+  if (arr.length === 1) {
+    return {
+      count: 1,
+      title: `${arr[0].name} 运算中`,
+      namesText: arr[0].name,
+      totalDelta,
+      totalRate,
+    };
+  }
+  const namesText = arr.slice(0, 2).map((x) => x.name).join(' · ') + (arr.length > 2 ? ' 等' : '');
+  return {
+    count: arr.length,
+    title: `${arr.length} 个 AI 并行`,
+    namesText,
+    totalDelta,
+    totalRate,
+  };
+}
 export type BallVisualState = 'off' | 'starting' | 'ready' | 'working' | 'reconnecting' | 'approval';
 export type PillKind = 'read' | 'write' | 'done' | 'approval' | 'working' | 'warn';
 export interface BallCapsuleState { visible: boolean; label: string; kind: PillKind; persistent: boolean; generation: number; }
@@ -40,9 +86,17 @@ export function computeEdgePeekPosition(x: number, _y: number, screenW: number, 
   return { edge: 'none', peekX: x };
 }
 
-export function isRightDocked(screenX: number, outerWidth: number, availLeft: number, availWidth: number, pillLeft = false): boolean {
-  const orbX = pillLeft && outerWidth > 80 ? screenX + outerWidth - 72 : screenX;
-  return orbX + 36 >= availLeft + availWidth / 2 || orbX + 284 > availLeft + availWidth;
+export function isRightDocked(
+  screenX: number,
+  outerWidth: number,
+  availLeft: number,
+  availWidth: number,
+  pillLeft = false,
+  collapsedW = 72,
+  expandedW = 284,
+): boolean {
+  const orbX = pillLeft && outerWidth > collapsedW + 12 ? screenX + outerWidth - collapsedW : screenX;
+  return orbX + collapsedW / 2 >= availLeft + availWidth / 2 || orbX + expandedW > availLeft + availWidth;
 }
 
 const normKind = (k: string): PillKind => (k === 'write' || k === 'done' || k === 'approval' || k === 'working' || k === 'warn' ? k : 'read');
@@ -142,15 +196,38 @@ function initBallUi(): void {
   let peekOn = false, peekT: number | null = null, dropT: number | null = null;
   let hoverT: number | null = null, leaveT: number | null = null, hoverPillOn = false;
   let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
+  let ballSize: OrbSizeTier = 'md';
   let activePreset = 'obsidian-prism';
   let baseTodayTok = 0, liveAddedTok = 0, avg7dTok = 0;
   let todayCostUsd = 0, usdToCny = 7.2, displayCurrency = 'CNY';
   let budgetAmount = 0, budgetCurrency = 'CNY', budgetNotifiedDay = '';
   let ballOpacity = 100, opacitySaveT: number | null = null, taskDoneT: number | null = null;
-  let deltaHideT: number | null = null, recentDeltaTok = 0;
-  let liveFlowActive = false, liveToolName = 'AI 工具', liveRatePerMin = 0;
+  let recentDeltaTok = 0, liveRatePerMin = 0;
+  let liveBriefUntil = 0, lastAutoExpandAt = 0, lastActiveCount = 0;
+  let liveRetractT: number | null = null, livePruneT: number | null = null;
+  const activeTools = new Map<string, ActiveToolPulse>();
+  const lastClientTok = new Map<string, number>();
+  let clientBaselineReady = false;
   let capSubText = '', lastWindowExpanded = false;
   let lastMeterTitle = '智枢待机', lastMeterSub = '右键切换皮肤与快捷菜单', lastMeterChip = '';
+
+  const getDims = () => BALL_SIZE_DIMS[ballSize];
+  const applyBallSize = (sz?: string | null) => {
+    ballSize = normalizeOrbSize(sz);
+    root.dataset.size = ballSize;
+  };
+  applyBallSize('md');
+
+  const pruneActiveTools = (now: number) => {
+    for (const [k, v] of activeTools.entries()) {
+      if (now - v.lastAt > 12_000) activeTools.delete(k);
+    }
+    if (activeTools.size === 0) {
+      lastActiveCount = 0;
+      recentDeltaTok = 0;
+      liveRatePerMin = 0;
+    }
+  };
 
   const applyPresetClass = (presetId?: string | null) => {
     const p = (presetId || '').trim() || 'obsidian-prism';
@@ -169,8 +246,9 @@ function initBallUi(): void {
       budgetCurrency,
       avg7dTokens: avg7dTok,
     });
-    root.classList.remove('tier-calm', 'tier-warm', 'tier-hot');
+    root.classList.remove('tier-calm', 'tier-active', 'tier-warm', 'tier-hot');
     root.classList.add(`tier-${m.tier}`);
+    orb?.setUsageRatio(displayTok > 0 || todayCostUsd > 0 ? m.ratio : 0);
 
     const mappedRate = m.ratio <= 0 ? 0 : Math.round(Math.min(1.15, m.ratio) * 420_000);
     orb?.setTelemetry(undefined, Math.max(mappedRate, liveRatePerMin), recentDeltaTok > 0 ? 0.56 : 0);
@@ -189,25 +267,47 @@ function initBallUi(): void {
   };
 
   const triggerLiveFlow = (deltaTokens: number, toolId?: string, ratePerMin?: number) => {
+    const now = Date.now();
+    pruneActiveTools(now);
     const add = Math.max(0, Math.round(deltaTokens || 0));
     if (add > 0) {
       liveAddedTok += add;
       recentDeltaTok += add;
     }
-    if (toolId) liveToolName = formatToolDisplay(toolId);
-    if (typeof ratePerMin === 'number' && Number.isFinite(ratePerMin) && ratePerMin > 0) {
-      liveRatePerMin = ratePerMin;
+    const cleanId = (toolId ?? 'ai').trim().toLowerCase() || 'ai';
+    const cleanName = formatToolDisplay(cleanId);
+    const safeRate = typeof ratePerMin === 'number' && Number.isFinite(ratePerMin) && ratePerMin > 0 ? ratePerMin : 0;
+    const prev = activeTools.get(cleanId);
+    activeTools.set(cleanId, {
+      id: cleanId,
+      name: cleanName,
+      delta: (prev ? prev.delta : 0) + add,
+      rate: safeRate > 0 ? safeRate : (prev?.rate ?? 0),
+      lastAt: now,
+    });
+    const summary = summarizeActiveTools(activeTools, now);
+    liveRatePerMin = Math.max(summary.totalRate, safeRate);
+
+    const countIncreased = summary.count > lastActiveCount;
+    const cooldownReady = now - lastAutoExpandAt >= 24_000;
+    if (countIncreased || cooldownReady) {
+      liveBriefUntil = now + 4500;
+      lastAutoExpandAt = now;
+      if (liveRetractT !== null) clearTimeout(liveRetractT);
+      liveRetractT = setTimeout(() => {
+        liveRetractT = null;
+        syncIsland();
+      }, 4550);
     }
-    liveFlowActive = true;
+    lastActiveCount = summary.count;
+
     orb?.setTelemetry(undefined, Math.max(liveRatePerMin, 120_000), 0.78);
-    if (deltaHideT !== null) clearTimeout(deltaHideT);
-    deltaHideT = setTimeout(() => {
-      deltaHideT = null;
-      recentDeltaTok = 0;
-      liveFlowActive = false;
-      liveRatePerMin = 0;
+    if (livePruneT !== null) clearTimeout(livePruneT);
+    livePruneT = setTimeout(() => {
+      livePruneT = null;
+      pruneActiveTools(Date.now());
       renderOrbMeter();
-    }, 6500);
+    }, 12_200);
     renderOrbMeter();
   };
 
@@ -269,9 +369,28 @@ function initBallUi(): void {
     todayCostUsd = snap.periods?.today?.cost_usd ?? 0;
     usdToCny = snap.usd_to_cny || 7.2;
     if (snap.currency === 'USD' || snap.currency === 'CNY') displayCurrency = snap.currency;
-    if (prevBase > 0 && todayTok > prevBase) {
-      const topTool = snap.periods?.today?.clients?.[0]?.id;
-      triggerLiveFlow(todayTok - prevBase, topTool);
+    const clients = snap.periods?.today?.clients ?? [];
+    if (clientBaselineReady) {
+      let matchedMulti = false;
+      for (const c of clients) {
+        const cid = (c.id || '').trim().toLowerCase();
+        if (!cid) continue;
+        const prevC = lastClientTok.get(cid) ?? 0;
+        if (c.total_tokens > prevC) {
+          matchedMulti = true;
+          triggerLiveFlow(c.total_tokens - prevC, cid);
+        }
+        lastClientTok.set(cid, c.total_tokens);
+      }
+      if (!matchedMulti && prevBase > 0 && todayTok > prevBase) {
+        triggerLiveFlow(todayTok - prevBase, clients[0]?.id);
+      }
+    } else {
+      for (const c of clients) {
+        const cid = (c.id || '').trim().toLowerCase();
+        if (cid) lastClientTok.set(cid, c.total_tokens);
+      }
+      clientBaselineReady = true;
     }
     evalBudgetAlert();
   };
@@ -284,16 +403,28 @@ function initBallUi(): void {
     root.classList.toggle('is-drop-hover', h);
     if (h) dropT = setTimeout(() => { dropT = null; root.classList.remove('is-drop-hover'); }, 4000);
   };
-  const rightDock = () => isRightDocked(screenX, outerWidth || 72, (screen as Screen & { availLeft?: number }).availLeft ?? 0, screen.availWidth, root.classList.contains('is-pill-left'));
+  const rightDock = () => {
+    const d = getDims();
+    return isRightDocked(
+      screenX,
+      outerWidth || d.collapsed,
+      (screen as Screen & { availLeft?: number }).availLeft ?? 0,
+      screen.availWidth,
+      root.classList.contains('is-pill-left'),
+      d.collapsed,
+      d.expanded,
+    );
+  };
   const syncExp = (exp: boolean) => {
+    const thresh = getDims().collapsed + 24;
     if (exp) {
       root.classList.toggle('is-pill-left', rightDock());
-      if (!lastWindowExpanded || outerWidth <= 80) {
+      if (!lastWindowExpanded || outerWidth <= thresh) {
         lastWindowExpanded = true;
         q(ipc.expandBallWindow(true, false));
       }
     } else {
-      if (lastWindowExpanded || outerWidth > 80) {
+      if (lastWindowExpanded || outerWidth > thresh) {
         lastWindowExpanded = false;
         q(ipc.expandBallWindow(false, false));
       }
@@ -303,11 +434,17 @@ function initBallUi(): void {
 
   let capRef: BallCapsuleController | null = null;
   const syncIsland = () => {
+    const now = Date.now();
+    pruneActiveTools(now);
+    const summary = summarizeActiveTools(activeTools, now);
     const capSt = capRef?.getState();
     const capOn = Boolean(capSt?.visible);
-    const showLive = !capOn && (liveFlowActive || vis === 'working');
+    const bgBusy = summary.count > 0 || vis === 'working';
+    const liveBriefActive = now < liveBriefUntil;
+    const showLive = !capOn && bgBusy && (hoverPillOn || liveBriefActive);
     const wantExp = capOn || hoverPillOn || showLive;
 
+    root.classList.toggle('is-bg-busy', bgBusy);
     root.classList.toggle('is-expanded', wantExp);
     root.classList.toggle('is-live-flow', showLive);
 
@@ -340,11 +477,23 @@ function initBallUi(): void {
     } else if (showLive) {
       root.dataset.pillKind = '';
       const displayTok = baseTodayTok + liveAddedTok;
-      pillText.textContent = `${liveToolName} 运算中`;
-      if (islandSub) {
-        islandSub.textContent = recentDeltaTok > 0
-          ? `+${formatOrbCompactTokens(recentDeltaTok)} · 今日 ${formatOrbCompactTokens(displayTok)}`
-          : lastMeterTitle;
+      if (summary.count >= 2) {
+        pillText.textContent = summary.title;
+        if (islandSub) {
+          islandSub.textContent = summary.totalDelta > 0
+            ? `${summary.namesText} +${formatOrbCompactTokens(summary.totalDelta)}`
+            : `${summary.namesText} · 今日 ${formatOrbCompactTokens(displayTok)}`;
+        }
+      } else if (summary.count === 1) {
+        pillText.textContent = summary.title;
+        if (islandSub) {
+          islandSub.textContent = summary.totalDelta > 0
+            ? `+${formatOrbCompactTokens(summary.totalDelta)} · 今日 ${formatOrbCompactTokens(displayTok)}`
+            : lastMeterTitle;
+        }
+      } else {
+        pillText.textContent = '智枢 MCP 运算中';
+        if (islandSub) islandSub.textContent = lastMeterTitle;
       }
       if (islandWave) islandWave.hidden = false;
       if (pillDot) pillDot.hidden = true;
@@ -352,7 +501,7 @@ function initBallUi(): void {
         if (islandChip) islandChip.hidden = true;
         if (islandActs) islandActs.hidden = false;
       } else {
-        const chipTxt = formatLiveRateChip(liveRatePerMin) || lastMeterChip;
+        const chipTxt = formatLiveRateChip(summary.totalRate || liveRatePerMin) || lastMeterChip;
         if (islandChip) { islandChip.textContent = chipTxt; islandChip.hidden = !chipTxt; }
         if (islandActs) islandActs.hidden = true;
       }
@@ -379,10 +528,17 @@ function initBallUi(): void {
 
   const schedPeek = () => {
     clrPeek(); unpeek();
-    if (!peekOn || vis === 'approval' || vis === 'working' || hoverPillOn || liveFlowActive || capRef?.isVisible()) return;
+    const liveShown = Date.now() < liveBriefUntil;
+    if (!peekOn || vis === 'approval' || hoverPillOn || liveShown || capRef?.isVisible()) return;
     peekT = setTimeout(() => {
-      if (hoverPillOn || liveFlowActive || capRef?.isVisible()) return;
-      const pos = computeEdgePeekPosition(screenX, screenY, screen.availWidth, 72, (screen as Screen & { availLeft?: number }).availLeft ?? 0);
+      if (hoverPillOn || Date.now() < liveBriefUntil || capRef?.isVisible()) return;
+      const pos = computeEdgePeekPosition(
+        screenX,
+        screenY,
+        screen.availWidth,
+        getDims().collapsed,
+        (screen as Screen & { availLeft?: number }).availLeft ?? 0,
+      );
       if (pos.edge !== 'none') root.classList.add(`is-peeking-${pos.edge}`);
     }, 3000);
   };
@@ -393,8 +549,13 @@ function initBallUi(): void {
       syncIsland();
     },
     onExpandChange: (exp) => {
-      if (!exp && !hoverPillOn && !liveFlowActive && outerWidth > 80) {
-        setTimeout(() => { if (!hoverPillOn && !liveFlowActive && !cap.isVisible() && outerWidth > 80) syncExp(false); }, 250);
+      const thresh = getDims().collapsed + 24;
+      if (!exp && !hoverPillOn && Date.now() >= liveBriefUntil && outerWidth > thresh) {
+        setTimeout(() => {
+          if (!hoverPillOn && Date.now() >= liveBriefUntil && !cap.isVisible() && outerWidth > getDims().collapsed + 24) {
+            syncExp(false);
+          }
+        }, 250);
       }
     },
   });
@@ -496,7 +657,13 @@ function initBallUi(): void {
   });
   addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); else if (root.classList.contains('is-dragging')) clrDrag(); });
   addEventListener('pointercancel', () => { if (pid !== null) endGest(false); else if (root.classList.contains('is-dragging')) clrDrag(); });
-  root.addEventListener('contextmenu', (e) => { e.preventDefault(); q(ipc.showBallContextMenu()); });
+  root.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    liveBriefUntil = 0;
+    hideHoverPill();
+    syncIsland();
+    q(ipc.showBallContextMenu());
+  });
   root.addEventListener('auxclick', (e) => {
     if (e.button === 1) {
       e.preventDefault();
@@ -536,7 +703,8 @@ function initBallUi(): void {
   });
   addEventListener('beforeunload', () => {
     hideHoverPill();
-    if (deltaHideT !== null) clearTimeout(deltaHideT);
+    if (liveRetractT !== null) clearTimeout(liveRetractT);
+    if (livePruneT !== null) clearTimeout(livePruneT);
     cap.dispose();
     orb?.dispose();
   });
@@ -567,6 +735,7 @@ function initBallUi(): void {
     budgetAmount = p.daily_budget_amount || 0;
     budgetCurrency = p.daily_budget_currency || 'CNY';
     applyOpacity(p.ball_opacity ?? 100);
+    if (p.ball_size) applyBallSize(p.ball_size);
     evalBudgetAlert();
   });
   void listenEvent<TaskCompletedEvent>(TAURI_EVENTS.TASK_COMPLETED, (ev) => {
@@ -588,6 +757,7 @@ function initBallUi(): void {
     budgetAmount = s.config.daily_budget_amount ?? 0;
     budgetCurrency = s.config.daily_budget_currency ?? 'CNY';
     applyOpacity(s.config.ball_opacity ?? 100);
+    applyBallSize(s.config.ball_size);
     evalBudgetAlert();
     applyState({
       tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,

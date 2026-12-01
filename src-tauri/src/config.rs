@@ -512,6 +512,8 @@ pub struct AppConfig {
     pub task_watchdog_sound: bool,
     #[serde(default = "default_ball_opacity")]
     pub ball_opacity: u8,
+    #[serde(default = "default_ball_size")]
+    pub ball_size: String,
     #[serde(default = "default_ball_menu_shortcuts")]
     pub ball_menu_shortcuts: Vec<BallMenuShortcut>,
 }
@@ -562,6 +564,18 @@ fn default_ball_opacity() -> u8 {
     100
 }
 
+pub fn normalize_ball_size(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sm" | "small" => "sm".to_string(),
+        "lg" | "large" => "lg".to_string(),
+        _ => "md".to_string(),
+    }
+}
+
+fn default_ball_size() -> String {
+    "md".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -601,6 +615,7 @@ impl Default for AppConfig {
             task_watchdog_enabled: true,
             task_watchdog_sound: true,
             ball_opacity: default_ball_opacity(),
+            ball_size: default_ball_size(),
             ball_menu_shortcuts: default_ball_menu_shortcuts(),
         }
     }
@@ -1487,5 +1502,14 @@ mod merge_config_tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
         assert!(has_backup);
+    }
+
+    #[test]
+    fn normalizes_three_gear_ball_size_with_md_default() {
+        assert_eq!(AppConfig::default().ball_size, "md");
+        assert_eq!(normalize_ball_size("sm"), "sm");
+        assert_eq!(normalize_ball_size("LARGE"), "lg");
+        assert_eq!(normalize_ball_size("md"), "md");
+        assert_eq!(normalize_ball_size("weird"), "md");
     }
 }

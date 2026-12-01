@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use win32job::{ExtendedLimitInfo, Job};
@@ -184,6 +184,23 @@ struct BallExpandState {
 }
 
 static BALL_EXPAND_STATE: OnceLock<Mutex<BallExpandState>> = OnceLock::new();
+static BALL_SIZE_TIER: AtomicU8 = AtomicU8::new(1); // 0=sm, 1=md, 2=lg
+
+pub fn ball_size_tier_from_str(size: &str) -> u8 {
+    match size.trim().to_ascii_lowercase().as_str() {
+        "sm" | "small" => 0,
+        "lg" | "large" => 2,
+        _ => 1,
+    }
+}
+
+pub fn ball_size_dims(tier: u8) -> (f64, f64, f64) {
+    match tier {
+        0 => (50.0, 216.0, 50.0),
+        2 => (72.0, 280.0, 72.0),
+        _ => (58.0, 244.0, 58.0),
+    }
+}
 
 fn ball_expand_state_slot() -> &'static Mutex<BallExpandState> {
     BALL_EXPAND_STATE.get_or_init(|| Mutex::new(BallExpandState::default()))
@@ -207,14 +224,35 @@ pub fn compute_ball_expand_geometry(
     currently_expanded: bool,
     prev_shifted_left: i32,
 ) -> BallExpandGeometry {
+    compute_ball_expand_geometry_for_tier(
+        cur_rect,
+        work,
+        scale,
+        expanded,
+        currently_expanded,
+        prev_shifted_left,
+        BALL_SIZE_TIER.load(Ordering::Relaxed),
+    )
+}
+
+pub fn compute_ball_expand_geometry_for_tier(
+    cur_rect: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    scale: f64,
+    expanded: bool,
+    currently_expanded: bool,
+    prev_shifted_left: i32,
+    tier: u8,
+) -> BallExpandGeometry {
     let eff_scale = if scale.is_finite() && scale > 0.1 {
         scale
     } else {
         1.0
     };
-    let collapsed_w = (72.0 * eff_scale).round() as i32;
-    let expanded_w = (284.0 * eff_scale).round() as i32;
-    let h = (72.0 * eff_scale).round() as i32;
+    let (base_c, base_e, base_h) = ball_size_dims(tier);
+    let collapsed_w = (base_c * eff_scale).round() as i32;
+    let expanded_w = (base_e * eff_scale).round() as i32;
+    let h = (base_h * eff_scale).round() as i32;
     let delta = (expanded_w - collapsed_w).max(0);
     let target_w = if expanded { expanded_w } else { collapsed_w };
     let target_y = cur_rect.1.clamp(work.1, (work.3 - h).max(work.1));
@@ -497,7 +535,8 @@ pub fn position_popup_near_ball(
             cur
         };
         let work = monitor_work_area_for_point(anchor);
-        let ball_right = if has_ball { br.left + (72.0 * scale).round() as i32 } else { anchor.x };
+        let (base_c, _, _) = ball_size_dims(BALL_SIZE_TIER.load(Ordering::Relaxed));
+        let ball_right = if has_ball { br.left + (base_c * scale).round() as i32 } else { anchor.x };
         let mut x = if anchor.x > (work.left + work.right) / 2 {
             (if has_ball { br.left } else { anchor.x }) - pw - gap
         } else {
@@ -681,6 +720,67 @@ pub fn set_ball_expanded(window: &tauri::WebviewWindow, expanded: bool) {
             geom.y,
             geom.width,
             geom.height,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn set_ball_size_tier(window: &tauri::WebviewWindow, size: &str) {
+    let tier = ball_size_tier_from_str(size);
+    BALL_SIZE_TIER.store(tier, Ordering::SeqCst);
+    if HARDWARE_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let eff_scale = if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    };
+    let (base_c, base_e, base_h) = ball_size_dims(tier);
+    let collapsed_w = (base_c * eff_scale).round() as i32;
+    let expanded_w = (base_e * eff_scale).round() as i32;
+    let h = (base_h * eff_scale).round() as i32;
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let cx = (wr.left + wr.right) / 2;
+        let cy = (wr.top + wr.bottom) / 2;
+        let work = monitor_work_area_for_point(POINT { x: cx, y: cy });
+        let work_cx = (work.left + work.right) / 2;
+        let right_docked = cx >= work_cx;
+        let (target_x, target_y, target_w) = {
+            let mut st = ball_expand_state_slot()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let tw = if st.expanded { expanded_w } else { collapsed_w };
+            let tx = if right_docked {
+                (wr.right - tw).clamp(work.left, (work.right - tw).max(work.left))
+            } else {
+                wr.left.clamp(work.left, (work.right - tw).max(work.left))
+            };
+            let ty = (cy - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
+            if st.expanded {
+                st.shifted_left_by = if right_docked {
+                    (expanded_w - collapsed_w).max(0)
+                } else {
+                    0
+                };
+            }
+            (tx, ty, tw)
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target_x,
+            target_y,
+            target_w,
+            h,
             SWP_NOACTIVATE,
         );
     }
@@ -1912,5 +2012,29 @@ impl PlatformDriver for WindowsPlatformDriver {
         let mut guard = callbacks_registry().lock().unwrap_or_else(|p| p.into_inner());
         guard.push(on_resume);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn ball_expand_geometry_scales_cleanly_across_three_size_tiers() {
+        let work = (0, 0, 1920, 1040);
+        let sm_c = compute_ball_expand_geometry_for_tier((1800, 900, 1850, 950), work, 1.0, false, false, 0, 0);
+        let sm_e = compute_ball_expand_geometry_for_tier((1800, 900, 1850, 950), work, 1.0, true, false, 0, 0);
+        assert_eq!((sm_c.width, sm_c.height), (50, 50));
+        assert_eq!((sm_e.width, sm_e.height), (216, 50));
+
+        let md_c = compute_ball_expand_geometry_for_tier((1800, 900, 1858, 958), work, 1.0, false, false, 0, 1);
+        let md_e = compute_ball_expand_geometry_for_tier((1800, 900, 1858, 958), work, 1.0, true, false, 0, 1);
+        assert_eq!((md_c.width, md_c.height), (58, 58));
+        assert_eq!((md_e.width, md_e.height), (244, 58));
+
+        let lg_c = compute_ball_expand_geometry_for_tier((1800, 900, 1872, 972), work, 1.0, false, false, 0, 2);
+        let lg_e = compute_ball_expand_geometry_for_tier((1800, 900, 1872, 972), work, 1.0, true, false, 0, 2);
+        assert_eq!((lg_c.width, lg_c.height), (72, 72));
+        assert_eq!((lg_e.width, lg_e.height), (280, 72));
     }
 }

@@ -141,7 +141,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 
 .bm-tiles[hidden],
-.bm-skin-grid[hidden] {
+.bm-skin-grid[hidden],
+.bm-size-bar[hidden] {
   display: none !important;
 }
 
@@ -160,14 +161,13 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .bm-skin-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
-  flex: 1;
+  gap: 4px;
   align-content: start;
 }
 
 .bm-skin-btn {
-  height: 36px;
-  padding: 3px 2px;
+  height: 33px;
+  padding: 2px 2px;
   border-radius: 7px;
   border: 1px solid var(--line);
   background: rgba(var(--overlay-rgb, 255, 255, 255), 0.03);
@@ -221,6 +221,51 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .bm-orb-glass { background: radial-gradient(circle at 34% 40%, #3ba0ffdd, #0000 54%), radial-gradient(circle at 66% 58%, #a077ffdd, #0000 54%), radial-gradient(circle at 50% 62%, #34d399cc, #070910 80%); }
 .bm-orb-caustic { background: radial-gradient(circle at 30% 34%, #a5f3fc 0%, #22d3ee99 24%, #0000 54%), radial-gradient(circle at 52% 48%, #0ea5e9 10%, #0c4a6e 58%, #061830 92%); }
 .bm-orb-light { background: conic-gradient(from 210deg, #e2e8f0, #93c5fd, #f9a8d4, #fde68a, #6ee7b7, #cbd5e1, #e2e8f0); }
+
+.bm-size-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.03);
+}
+
+.bm-size-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.bm-size-opts {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+}
+
+.bm-size-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  border: 1px solid transparent;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.bm-size-btn:hover {
+  color: var(--text);
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.12);
+}
+
+.bm-size-btn.is-active {
+  color: var(--accent);
+  background: rgba(var(--accent-rgb, 102, 157, 246), 0.18);
+  border-color: rgba(var(--accent-rgb, 102, 157, 246), 0.45);
+}
 
 .bm-tile {
   height: 31px;

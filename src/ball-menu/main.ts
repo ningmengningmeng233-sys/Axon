@@ -43,6 +43,13 @@ const PRISM_MINI_SVG = `<svg class="bm-prism-svg" viewBox="0 0 32 32" aria-hidde
 let skinPickerOpen = false;
 let currentState: BallMenuState | null = null;
 let currentSkin = 'prism';
+let currentSize: 'sm' | 'md' | 'lg' = 'md';
+
+function syncSizeButtons(): void {
+  document.querySelectorAll<HTMLButtonElement>('#bmSizeOpts .bm-size-btn').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.size === currentSize);
+  });
+}
 
 function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
   const wrap = (inner: string) =>
@@ -94,16 +101,21 @@ function setSkinPickerMode(open: boolean): void {
   skinPickerOpen = open;
   const grid = $('bmShortcutsGrid');
   const skinGrid = $('bmSkinGrid');
+  const sizeBar = $('bmSizeBar');
   const titleEl = $('bmSectionTitle');
   const actBtn = $('bmSectionAction');
   if (grid) grid.hidden = open;
   if (skinGrid) skinGrid.hidden = !open;
-  if (titleEl) titleEl.textContent = open ? '灵珠皮肤（实时预览）' : '快捷动作';
+  if (sizeBar) sizeBar.hidden = !open;
+  if (titleEl) titleEl.textContent = open ? '灵珠皮肤与大小' : '快捷动作';
   if (actBtn) {
     actBtn.textContent = open ? '← 返回' : '自定义';
     actBtn.title = open ? '返回快捷动作' : '打开控制中心管理右键快捷项';
   }
-  if (open) renderSkinGrid();
+  if (open) {
+    renderSkinGrid();
+    syncSizeButtons();
+  }
 }
 
 function renderSkinGrid(): void {
@@ -168,6 +180,8 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean): void {
 function renderState(st: BallMenuState): void {
   currentState = st;
   currentSkin = (st.skin || 'prism').trim() || 'prism';
+  currentSize = st.ball_size === 'sm' || st.ball_size === 'lg' ? st.ball_size : 'md';
+  syncSizeButtons();
   applyAppearanceToDocument(st.appearance, st.theme, document);
 
   const lblEl = $('bmGlanceLabel');
@@ -207,6 +221,15 @@ function init(): void {
     btn.addEventListener('click', () => {
       const act = btn.dataset.action;
       if (act) void ipc.runBallMenuAction(act);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('#bmSizeOpts .bm-size-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sz = btn.dataset.size === 'sm' || btn.dataset.size === 'lg' ? btn.dataset.size : 'md';
+      currentSize = sz;
+      syncSizeButtons();
+      void ipc.runBallMenuAction(`size:${sz}`);
     });
   });
 

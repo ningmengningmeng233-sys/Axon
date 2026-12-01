@@ -37,8 +37,10 @@
   --pill-bd: rgba(186, 230, 253, 0.16);
 }
 
-.tier-warm { --dot-col: #f59e0b; --wave-col: #f59e0b; }
-.tier-hot, .budget-over { --dot-col: #fb7185; --wave-col: #fb7185; }
+.tier-calm { --dot-col: #10b981; --wave-col: #34d399; --tier-rgb: 16, 185, 129; }
+.tier-active { --dot-col: #6366f1; --wave-col: #818cf8; --tier-rgb: 99, 102, 241; }
+.tier-warm { --dot-col: #f59e0b; --wave-col: #fbbf24; --tier-rgb: 245, 158, 11; }
+.tier-hot, .budget-over { --dot-col: #f43f5e; --wave-col: #fb7185; --tier-rgb: 244, 63, 94; }
 
 * { box-sizing: border-box; user-select: none; }
 
@@ -53,28 +55,67 @@ html, body {
 }
 
 .orb-shell {
+  --win-h: 58px;
+  --pad-x: 8px;
+  --orb-sz: 42px;
+  --exp-w: 226px;
+  --exp-h: 38px;
+  --exp-orb: 26px;
+  --title-fs: 11px;
+  --sub-fs: 9px;
+  --btn-sz: 22px;
+  --wave-h: 13px;
+  --peek-dx: 20px;
   position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  height: 72px;
-  padding: 0 9px;
+  height: var(--win-h);
+  padding: 0 var(--pad-x);
   cursor: pointer;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
 }
 
-.is-pill-left { justify-content: flex-end; }
-.is-peeking-left { transform: translateX(-24px); opacity: 0.78; }
-.is-peeking-right { transform: translateX(24px); opacity: 0.78; }
+.orb-shell[data-size="sm"] {
+  --win-h: 50px;
+  --pad-x: 8px;
+  --orb-sz: 34px;
+  --exp-w: 198px;
+  --exp-h: 32px;
+  --exp-orb: 22px;
+  --title-fs: 10.5px;
+  --sub-fs: 8.5px;
+  --btn-sz: 20px;
+  --wave-h: 11px;
+  --peek-dx: 16px;
+}
 
-/* 一体化桌面灵动岛胶囊：待机为 54px 纯净圆球，展开时平滑形变为 266x46 液态黑曜灵动岛 */
+.orb-shell[data-size="lg"] {
+  --win-h: 72px;
+  --pad-x: 9px;
+  --orb-sz: 52px;
+  --exp-w: 262px;
+  --exp-h: 44px;
+  --exp-orb: 30px;
+  --title-fs: 11.5px;
+  --sub-fs: 9.5px;
+  --btn-sz: 25px;
+  --wave-h: 15px;
+  --peek-dx: 24px;
+}
+
+.is-pill-left { justify-content: flex-end; }
+.is-peeking-left { transform: translateX(calc(var(--peek-dx) * -1)); opacity: 0.78; }
+.is-peeking-right { transform: translateX(var(--peek-dx)); opacity: 0.78; }
+
+/* 一体化桌面灵动岛胶囊：默认标准 42px 纤巧圆球，支持三档缩放与展开态平滑形变 */
 .island-pill {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 0;
-  width: 54px;
-  height: 54px;
+  width: var(--orb-sz);
+  height: var(--orb-sz);
   padding: 0;
   border-radius: 999px;
   background: transparent;
@@ -94,23 +135,23 @@ html, body {
 }
 
 .is-expanded .island-pill {
-  width: 266px;
-  height: 46px;
-  gap: 8px;
-  padding: 0 9px 0 7px;
+  width: var(--exp-w);
+  height: var(--exp-h);
+  gap: 7px;
+  padding: 0 8px 0 6px;
   background: var(--pill-bg);
   border-color: var(--pill-bd);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(16px);
 }
 
 .is-expanded.is-pill-left .island-pill {
-  padding: 0 7px 0 9px;
+  padding: 0 6px 0 8px;
 }
 
 .is-expanded.is-live-flow .island-pill {
-  border-color: rgba(52, 211, 153, 0.44);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36), 0 0 14px rgba(52, 211, 153, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  border-color: rgba(var(--tier-rgb, 16, 185, 129), 0.48);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36), 0 0 14px rgba(var(--tier-rgb, 16, 185, 129), 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .is-expanded[data-pill-kind="done"] .island-pill,
@@ -130,9 +171,9 @@ html, body {
 
 .orb-wrap {
   position: relative;
-  width: 54px;
-  height: 54px;
-  flex: 0 0 54px;
+  width: var(--orb-sz);
+  height: var(--orb-sz);
+  flex: 0 0 var(--orb-sz);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -140,10 +181,26 @@ html, body {
   transition: width 210ms cubic-bezier(0.22, 1, 0.36, 1), height 210ms cubic-bezier(0.22, 1, 0.36, 1), flex-basis 210ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.orb-shell.is-bg-busy:not(.is-expanded) .orb-wrap::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  z-index: 6;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--wave-col);
+  border: 1.5px solid rgba(11, 14, 21, 0.92);
+  box-shadow: 0 0 8px var(--wave-col);
+  pointer-events: none;
+  animation: busyPulse 1.4s ease-in-out infinite;
+}
+
 .is-expanded .orb-wrap {
-  width: 32px;
-  height: 32px;
-  flex: 0 0 32px;
+  width: var(--exp-orb);
+  height: var(--exp-orb);
+  flex: 0 0 var(--exp-orb);
   filter: none;
 }
 
@@ -234,7 +291,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 16px;
+  height: var(--wave-h);
   flex-shrink: 0;
 }
 .island-wave[hidden] { display: none !important; }
@@ -275,7 +332,7 @@ html, body {
 }
 
 .pill-text {
-  font-size: 11.5px;
+  font-size: var(--title-fs);
   font-weight: 700;
   line-height: 1.2;
   color: var(--pill-fg);
@@ -286,7 +343,7 @@ html, body {
 }
 
 .island-sub {
-  font-size: 9.5px;
+  font-size: var(--sub-fs);
   font-weight: 500;
   line-height: 1.15;
   color: var(--pill-muted);
@@ -299,19 +356,17 @@ html, body {
 
 .island-chip {
   flex-shrink: 0;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: var(--sub-fs);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--wave-col);
-  background: rgba(52, 211, 153, 0.14);
-  border: 1px solid rgba(52, 211, 153, 0.34);
+  background: rgba(var(--tier-rgb, 16, 185, 129), 0.16);
+  border: 1px solid rgba(var(--tier-rgb, 16, 185, 129), 0.38);
   white-space: nowrap;
 }
 .island-chip[hidden] { display: none !important; }
-.tier-warm .island-chip { background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.36); }
-.tier-hot .island-chip, .budget-over .island-chip { background: rgba(251, 113, 133, 0.16); border-color: rgba(251, 113, 133, 0.38); }
 
 .island-acts {
   display: inline-flex;
@@ -322,8 +377,8 @@ html, body {
 .island-acts[hidden] { display: none !important; }
 
 .island-act-btn {
-  width: 25px;
-  height: 25px;
+  width: var(--btn-sz);
+  height: var(--btn-sz);
   padding: 0;
   border: 1px solid var(--pill-bd);
   border-radius: 999px;
@@ -348,7 +403,12 @@ html, body {
 
 @keyframes islandWave {
   0%, 100% { height: 4px; opacity: 0.65; }
-  45% { height: 15px; opacity: 1; }
+  45% { height: var(--wave-h, 13px); opacity: 1; }
+}
+
+@keyframes busyPulse {
+  0%, 100% { transform: scale(0.92); opacity: 0.85; }
+  50% { transform: scale(1.22); opacity: 1; }
 }
 
 @keyframes badgePop {

@@ -223,6 +223,7 @@ pub struct SaveSettingsPayload {
     pub task_watchdog_enabled: Option<bool>,
     pub task_watchdog_sound: Option<bool>,
     pub ball_opacity: Option<u8>,
+    pub ball_size: Option<String>,
     pub ball_menu_shortcuts: Option<Vec<crate::config::BallMenuShortcut>>,
     pub ngrok_authtoken: Option<String>,
     pub cloudflare_token: Option<String>,
@@ -276,6 +277,7 @@ pub struct BallPrefsPayload {
     pub task_watchdog_enabled: bool,
     pub task_watchdog_sound: bool,
     pub ball_opacity: u8,
+    pub ball_size: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +292,7 @@ pub struct BallMenuState {
     pub daily_budget_amount: u32,
     pub daily_budget_currency: String,
     pub ball_opacity: u8,
+    pub ball_size: String,
     pub smart_avoid: bool,
     pub today_tokens: u64,
     pub today_cost_usd: f64,
@@ -1924,6 +1927,14 @@ mod commands {
                 cfg.ball_opacity = v.clamp(25, 100);
                 prefs_dirty = true;
             }
+            if let Some(sz) = payload.ball_size {
+                let norm = crate::config::normalize_ball_size(&sz);
+                cfg.ball_size = norm.clone();
+                if let Some(ball_win) = app.get_webview_window("ball") {
+                    crate::platform::set_ball_size_tier(&ball_win, &norm);
+                }
+                prefs_dirty = true;
+            }
             if let Some(items) = payload.ball_menu_shortcuts {
                 let cleaned: Vec<crate::config::BallMenuShortcut> = items
                     .into_iter()
@@ -1954,6 +1965,7 @@ mod commands {
                         task_watchdog_enabled: cfg.task_watchdog_enabled,
                         task_watchdog_sound: cfg.task_watchdog_sound,
                         ball_opacity: cfg.ball_opacity,
+                        ball_size: cfg.ball_size.clone(),
                     },
                 );
             }
@@ -2448,6 +2460,7 @@ mod commands {
             daily_budget_amount: cfg.daily_budget_amount,
             daily_budget_currency: cfg.daily_budget_currency.clone(),
             ball_opacity: cfg.ball_opacity,
+            ball_size: cfg.ball_size.clone(),
             smart_avoid: cfg.stealth.smart_avoid,
             today_tokens: today.map(|p| p.total_tokens).unwrap_or(0),
             today_cost_usd: today.map(|p| p.cost_usd).unwrap_or(0.0),
@@ -2474,6 +2487,9 @@ mod commands {
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
     ) -> Result<(), AppError> {
+        if let Some(ball_win) = app.get_webview_window("ball") {
+            crate::platform::set_ball_expanded(&ball_win, false);
+        }
         let payload = build_ball_menu_state(state.inner());
         let p_emit = payload.clone();
         show_or_create_window_bg(
@@ -2524,11 +2540,33 @@ mod commands {
         action: String,
     ) -> Result<(), AppError> {
         let act = action.trim();
-        let keep_open = act.starts_with("skin_live:");
+        let keep_open = act.starts_with("skin_live:") || act.starts_with("size:");
         if !keep_open {
             if let Some(menu_win) = app.get_webview_window("ball-menu") {
                 crate::platform::hide_popup_window(&menu_win);
             }
+        }
+        if let Some(sz) = act.strip_prefix("size:") {
+            let norm = crate::config::normalize_ball_size(sz);
+            let prefs = {
+                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                cfg.ball_size = norm.clone();
+                BallPrefsPayload {
+                    daily_budget_amount: cfg.daily_budget_amount,
+                    daily_budget_currency: cfg.daily_budget_currency.clone(),
+                    task_watchdog_enabled: cfg.task_watchdog_enabled,
+                    task_watchdog_sound: cfg.task_watchdog_sound,
+                    ball_opacity: cfg.ball_opacity,
+                    ball_size: cfg.ball_size.clone(),
+                }
+            };
+            if let Some(ball_win) = app.get_webview_window("ball") {
+                crate::platform::set_ball_size_tier(&ball_win, &norm);
+            }
+            let st_bg = Arc::clone(state.inner());
+            let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+            let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
+            return Ok(());
         }
         if let Some(skin) = act.strip_prefix("skin_live:") {
             let clean_skin = match skin.trim() {
@@ -2651,6 +2689,7 @@ mod commands {
                         task_watchdog_enabled: cfg.task_watchdog_enabled,
                         task_watchdog_sound: cfg.task_watchdog_sound,
                         ball_opacity: cfg.ball_opacity,
+                        ball_size: cfg.ball_size.clone(),
                     }
                 };
                 let st_bg = Arc::clone(state.inner());
@@ -2681,6 +2720,7 @@ mod commands {
                         task_watchdog_enabled: cfg.task_watchdog_enabled,
                         task_watchdog_sound: cfg.task_watchdog_sound,
                         ball_opacity: cfg.ball_opacity,
+                        ball_size: cfg.ball_size.clone(),
                     }
                 };
                 let st_bg = Arc::clone(state.inner());
@@ -4273,6 +4313,7 @@ pub fn run() {
                 stealth,
                 saved_ball_pos,
                 show_ball,
+                ball_size,
                 auto_connect,
                 auto_reconnect_tunnel,
                 last_active_tunnel_kind,
@@ -4288,6 +4329,7 @@ pub fn run() {
                     cfg.stealth.clone(),
                     cfg.ball_position,
                     cfg.show_ball,
+                    cfg.ball_size.clone(),
                     cfg.auto_connect,
                     cfg.auto_reconnect_tunnel,
                     cfg.last_active_tunnel_kind,
@@ -4312,6 +4354,7 @@ pub fn run() {
                 let _ = state_for_setup
                     .driver
                     .set_capture_stealth(&ball_win, stealth.capture_stealth);
+                crate::platform::set_ball_size_tier(&ball_win, &ball_size);
                 if let Some((bx, by)) = saved_ball_pos.or_else(|| crate::platform::default_ball_position(&ball_win)) {
                     crate::platform::set_window_pos_physical(&ball_win, bx, by);
                 }

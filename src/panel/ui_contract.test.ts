@@ -733,4 +733,16 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(ballHtml, /id="island-wave"/);
   assert.match(ballHtml, /id="btn-island-dash"/);
   assert.match(ballHtml, /id="btn-island-fp"/);
+
+  const panelHtml = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+  assert.match(panelHtml, /id="seg-ball-size"/);
+  assert.match(panelHtml, /id="orb-preview-studio"/);
+  assert.match(panelHtml, /id="orb-preview-canvas"/);
+  assert.match(panelHtml, /id="orb-usage-demo"/);
+
+  const menuHtml = readFileSync(new URL('../../ball-menu.html', import.meta.url), 'utf8');
+  assert.match(menuHtml, /id="bmSizeBar"/);
+  assert.match(menuHtml, /data-size="sm"/);
+  assert.match(menuHtml, /data-size="md"/);
+  assert.match(menuHtml, /data-size="lg"/);
 });

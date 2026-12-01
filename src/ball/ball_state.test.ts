@@ -1,17 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BALL_SIZE_DIMS,
   classifyLatencyTier,
   computeEdgePeekPosition,
   computeOrbMeter,
   computeOrbTelemetry,
+  computeUsageColorPalette,
   createBallCapsuleController,
   formatOrbCompactTokens,
   isRightDocked,
   mapStateToMotionMode,
   mapTunnelToBallState,
+  normalizeOrbSize,
   normalizeOrbSkin,
   recommendedOrbSkinForTheme,
+  summarizeActiveTools,
 } from './main.ts';
 import type { BallStateEvent } from '../shared/ipc.ts';
 
@@ -365,8 +369,8 @@ test('computeOrbMeter maps budget and 7-day daily average scales into determinis
   assert.equal(budgetHot.tier, 'hot');
   assert.equal(budgetHot.arcFill, 1);
 
-  // Without budget, falls back cleanly to 7-day daily average ruler
-  const avgWarm = computeOrbMeter({
+  // Without budget, falls back cleanly to 7-day daily average ruler (4-tier spectrum)
+  const avgActive = computeOrbMeter({
     todayTokens: 750_000,
     todayCostUsd: 1,
     usdToCny: 7.2,
@@ -374,9 +378,69 @@ test('computeOrbMeter maps budget and 7-day daily average scales into determinis
     budgetCurrency: 'CNY',
     avg7dTokens: 1_000_000,
   });
-  assert.equal(avgWarm.mode, 'avg7d');
-  assert.equal(avgWarm.scaleLabel, '近7日均');
-  assert.equal(avgWarm.percent, 75);
+  assert.equal(avgActive.mode, 'avg7d');
+  assert.equal(avgActive.scaleLabel, '近7日均');
+  assert.equal(avgActive.percent, 75);
+  assert.equal(avgActive.tier, 'active');
+  assert.equal(avgActive.subText, '75%');
+
+  const avgWarm = computeOrbMeter({
+    todayTokens: 1_050_000,
+    todayCostUsd: 1.5,
+    usdToCny: 7.2,
+    budgetAmount: 0,
+    budgetCurrency: 'CNY',
+    avg7dTokens: 1_000_000,
+  });
   assert.equal(avgWarm.tier, 'warm');
-  assert.equal(avgWarm.subText, '75%');
+
+  const avgHot = computeOrbMeter({
+    todayTokens: 1_450_000,
+    todayCostUsd: 2.2,
+    usdToCny: 7.2,
+    budgetAmount: 0,
+    budgetCurrency: 'CNY',
+    avg7dTokens: 1_000_000,
+  });
+  assert.equal(avgHot.tier, 'hot');
+});
+
+test('usage color palette shifts distinctly across 4 tiers, supports 3 size gears, and summarizes concurrent AI tools', () => {
+  const calm = computeUsageColorPalette(0.2);
+  const active = computeUsageColorPalette(0.75);
+  const warm = computeUsageColorPalette(1.08);
+  const hot = computeUsageColorPalette(1.55);
+
+  // Calm is emerald/teal (G dominant), active is blue-violet (B dominant), warm is amber (R+G), hot is crimson (R >> G)
+  assert.ok(calm.c1[1] > calm.c1[0] + 100);
+  assert.ok(active.c1[2] > active.c1[0] + 100);
+  assert.ok(warm.c1[0] > 220 && warm.c1[1] > 120 && warm.c1[2] < 80);
+  assert.ok(hot.c1[0] > 220 && hot.c1[0] > hot.c1[1] + 140);
+  assert.ok(hot.energy > warm.energy && warm.energy > active.energy && active.energy > calm.energy);
+
+  assert.equal(normalizeOrbSize('sm'), 'sm');
+  assert.equal(normalizeOrbSize('lg'), 'lg');
+  assert.equal(normalizeOrbSize('unknown'), 'md');
+  assert.ok(BALL_SIZE_DIMS.sm.collapsed < BALL_SIZE_DIMS.md.collapsed);
+  assert.ok(BALL_SIZE_DIMS.md.collapsed < BALL_SIZE_DIMS.lg.collapsed);
+
+  const now = 100_000;
+  const single = summarizeActiveTools([
+    { id: 'antigravity', name: 'Antigravity', delta: 42_000, rate: 18_000, lastAt: now - 1000 },
+    { id: 'old', name: 'StaleTool', delta: 99_000, rate: 50_000, lastAt: now - 20_000 },
+  ], now);
+  assert.equal(single.count, 1);
+  assert.equal(single.title, 'Antigravity 运算中');
+  assert.equal(single.totalDelta, 42_000);
+
+  const multi = summarizeActiveTools([
+    { id: 'antigravity', name: 'Antigravity', delta: 40_000, rate: 20_000, lastAt: now - 500 },
+    { id: 'codex', name: 'Codex', delta: 85_000, rate: 45_000, lastAt: now - 2000 },
+    { id: 'claude', name: 'Claude Code', delta: 15_000, rate: 10_000, lastAt: now - 3000 },
+  ], now);
+  assert.equal(multi.count, 3);
+  assert.equal(multi.title, '3 个 AI 并行');
+  assert.equal(multi.namesText, 'Antigravity · Codex 等');
+  assert.equal(multi.totalDelta, 140_000);
+  assert.equal(multi.totalRate, 75_000);
 });

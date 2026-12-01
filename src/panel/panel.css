@@ -878,6 +878,19 @@ input, textarea, .code-box, .ws-path { user-select: text; }
   font-weight: 600;
   color: var(--muted);
 }
+.glass-menu button.skin-menu-preview-link {
+  border: 0;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+.glass-menu button.skin-menu-preview-link:hover {
+  background: var(--as);
+}
 .skin-orb-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -1011,6 +1024,157 @@ input[type="color"] { width: 28px; height: 22px; padding: 0; border: 1px solid v
 }
 .limit-cred-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; cursor: pointer; }
 .limit-cred-form { display: flex; flex-direction: column; gap: 5px; padding-top: 4px; border-top: 1px solid var(--ln); }
+
+/* 三档悬浮球体积切换与 104×104 高清大球实时预览台 */
+.seg-ball-size {
+  display: inline-grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--sn);
+  border: 1px solid var(--ln);
+}
+.seg-ball-size .seg-btn {
+  padding: 3px 9px;
+  font-size: 10px;
+}
+
+.orb-preview-studio {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 9px;
+  margin: 4px 0 6px;
+  border-radius: 10px;
+  border: 1px solid var(--ln);
+  background: linear-gradient(145deg, rgba(10, 13, 22, 0.72), rgba(18, 22, 34, 0.56));
+}
+html[data-theme="light"] .orb-preview-studio {
+  background: linear-gradient(145deg, rgba(15, 23, 42, 0.06), rgba(37, 99, 235, 0.04));
+}
+
+.orb-preview-stage {
+  position: relative;
+  width: 104px;
+  height: 104px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #1d2538 0%, #0b0e17 72%, #06080f 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 10px rgba(255, 255, 255, 0.06), 0 8px 20px rgba(0, 0, 0, 0.36);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: crosshair;
+}
+
+.orb-preview-canvas {
+  width: 96px;
+  height: 96px;
+  display: block;
+  pointer-events: none;
+}
+
+.orb-preview-img {
+  width: 90px;
+  height: 90px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+.orb-preview-img[hidden],
+.orb-preview-canvas[hidden] {
+  display: none !important;
+}
+
+.orb-preview-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.orb-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.orb-preview-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.orb-preview-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ln);
+  background: var(--sn);
+  color: var(--muted);
+}
+
+.orb-preview-desc {
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.orb-usage-demo {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.orb-tier-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--ln);
+  background: var(--sn);
+  color: var(--text);
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 110ms ease, border-color 110ms ease, transform 110ms ease;
+}
+
+.orb-tier-btn:hover {
+  background: var(--ch);
+  border-color: var(--ls);
+}
+
+.orb-tier-btn.active {
+  background: var(--as);
+  border-color: var(--tier-dot, var(--accent));
+}
+
+.orb-tier-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--tier-dot, #10b981);
+  box-shadow: 0 0 6px var(--tier-dot, #10b981);
+}
+
+.orb-tier-range {
+  margin-left: auto;
+  font-size: 8.5px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 
 /* 皮肤与表单元素 */
 .skin-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }

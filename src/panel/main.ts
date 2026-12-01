@@ -1,4 +1,15 @@
 import {
+  createOrbCanvasController,
+  normalizeOrbSize,
+  normalizeOrbSkin,
+  ORB_SKINS,
+  ORB_USAGE_TIERS,
+  type OrbCanvasController,
+  type OrbMeterTier,
+  type OrbSizeTier,
+  type OrbSkinId,
+} from '../ball/orb_canvas.ts';
+import {
   computePeriodComparison,
   computeToolTokenSplit,
   formatDeltaBadgeText,
@@ -31,6 +42,7 @@ import {
   type AppearanceConfig,
   type AppearanceUpdatedPayload,
   type AppStateSnapshot,
+  type BallPrefsPayload,
   type BallStateEvent,
   type CurrencyCode,
   type ExportFormat,
@@ -471,9 +483,127 @@ function initPanelUi(): void {
   const PRISM_ORB_SVG = '<svg class="orb-prism-svg" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#0d1118" stroke="rgba(134,234,202,0.52)" stroke-width="1.3"></circle><polygon points="16,5.5 7,21 11.4,21 16,13.2" fill="#f5f9fe"></polygon><polygon points="16,5.5 25,21 20.6,21 16,13.2" fill="#9fb0c7"></polygon><polygon points="16,16.8 19.6,21.2 16,25.2 12.4,21.2" fill="#86eaca"></polygon></svg>';
   const UPLOAD_ORB_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg>';
   const customOrbImgInput = byId('input-custom-orb-img') as HTMLInputElement | null;
+  const orbPreviewStage = byId('orb-preview-stage');
+  const orbPreviewCanvas = byId('orb-preview-canvas') as HTMLCanvasElement | null;
+  const orbPreviewImg = byId('orb-preview-img') as HTMLImageElement | null;
+  const orbUsageDemoWrap = byId('orb-usage-demo');
+
+  const PREVIEW_TIER_DESC: Record<OrbMeterTier, string> = {
+    calm: '试色：平稳（<60%）· 翡翠青光，轻盈呼吸',
+    active: '试色：活跃（60-90%）· 电光紫蓝，流畅跃动',
+    warm: '试色：偏高（90-130%）· 琥珀金预警，光流加速',
+    hot: '试色：爆表（>130%）· 绯红警示，高能沸腾',
+  };
+  let previewOrb: OrbCanvasController | null = null;
+  let activeOrbSkinId: OrbSkinId = 'prism';
+  let hoveredOrbSkinId: OrbSkinId | null = null;
+  let previewDemoTier: OrbMeterTier = 'calm';
+  let currentBallSize: OrbSizeTier = 'md';
+
+  const disposePreviewOrb = (): void => {
+    if (previewOrb) {
+      previewOrb.dispose();
+      previewOrb = null;
+    }
+  };
+
+  const syncOrbPreviewStage = (): void => {
+    const targetSkin = hoveredOrbSkinId ?? activeOrbSkinId;
+    const customUrl = localStorage.getItem(CUSTOM_SKIN_KEY);
+    const showCustom = Boolean(customUrl) && hoveredOrbSkinId === null;
+    const meta = ORB_SKINS.find(([id]) => id === targetSkin) ?? ORB_SKINS[0];
+    const tierMeta = ORB_USAGE_TIERS.find((t) => t.id === previewDemoTier) ?? ORB_USAGE_TIERS[0];
+
+    setTxt('orb-preview-name', showCustom ? '自定义图片' : meta[1]);
+    setTxt('orb-preview-tag', showCustom ? '本地 256×256' : meta[2]);
+    setTxt('orb-preview-desc', showCustom ? '已应用自定义图片（点右侧“恢复内置”可看变色效果）' : PREVIEW_TIER_DESC[previewDemoTier]);
+
+    if (orbPreviewImg && orbPreviewCanvas) {
+      if (showCustom && customUrl) {
+        orbPreviewImg.src = customUrl;
+        orbPreviewImg.hidden = false;
+        orbPreviewCanvas.hidden = true;
+      } else {
+        orbPreviewImg.hidden = true;
+        orbPreviewImg.removeAttribute('src');
+        orbPreviewCanvas.hidden = false;
+      }
+    }
+
+    const drawerVisible = Boolean(settingsDrawer && !settingsDrawer.hidden);
+    if (!drawerVisible || showCustom || !orbPreviewCanvas) {
+      if (!drawerVisible) disposePreviewOrb();
+      return;
+    }
+    if (!previewOrb) {
+      previewOrb = createOrbCanvasController(orbPreviewCanvas);
+    }
+    previewOrb.update('working', targetSkin, false);
+    previewOrb.setUsageRatio(tierMeta.demoRatio);
+    previewOrb.setTelemetry(42, Math.round(tierMeta.demoRatio * 360_000), 0.72);
+  };
+
+  const syncOrbUsageDemoButtons = (): void => {
+    orbUsageDemoWrap?.querySelectorAll<HTMLButtonElement>('.orb-tier-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tier === previewDemoTier);
+    });
+  };
+
+  if (orbUsageDemoWrap) {
+    for (const tier of ORB_USAGE_TIERS) {
+      const btn = mk('button', `orb-tier-btn${tier.id === previewDemoTier ? ' active' : ''}`);
+      btn.type = 'button';
+      btn.dataset.tier = tier.id;
+      btn.style.setProperty('--tier-dot', tier.dotColor);
+      btn.title = `预览今日用量达到 ${tier.range} 时的灵珠变色效果`;
+      const dot = mk('span', 'orb-tier-dot');
+      btn.append(dot, mk('span', '', tier.label), mk('span', 'orb-tier-range', tier.range));
+      btn.addEventListener('click', () => {
+        previewDemoTier = tier.id;
+        syncOrbUsageDemoButtons();
+        syncOrbPreviewStage();
+      });
+      orbUsageDemoWrap.appendChild(btn);
+    }
+  }
+
+  orbPreviewStage?.addEventListener('pointermove', (e) => {
+    if (!previewOrb) return;
+    const r = orbPreviewStage.getBoundingClientRect();
+    previewOrb.setPointer(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, true);
+  });
+  orbPreviewStage?.addEventListener('pointerleave', () => {
+    previewOrb?.setPointer(0, 0, false);
+  });
+
+  if (settingsDrawer && typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      if (settingsDrawer.hidden) disposePreviewOrb();
+      else syncOrbPreviewStage();
+    });
+    obs.observe(settingsDrawer, { attributes: true, attributeFilter: ['hidden'] });
+  }
+  window.addEventListener('beforeunload', disposePreviewOrb);
+
+  const syncBallSizeUi = (raw?: string | null): void => {
+    currentBallSize = normalizeOrbSize(raw);
+    document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.ballSize === currentBallSize);
+    });
+  };
+  document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sz = normalizeOrbSize(btn.dataset.ballSize);
+      const label = sz === 'sm' ? '小巧' : sz === 'lg' ? '醒目' : '标准';
+      syncBallSizeUi(sz);
+      if (currentSnap) currentSnap.config.ball_size = sz;
+      saveLegacySettings({ ball_size: sz }, `悬浮球已切为「${label}」尺寸`);
+    });
+  });
 
   const syncActiveOrbSkinUi = (skinId: string): void => {
-    const active = (skinId || 'prism').trim() || 'prism';
+    const active = normalizeOrbSkin(skinId);
+    activeOrbSkinId = active;
     const hasCustom = Boolean(localStorage.getItem(CUSTOM_SKIN_KEY));
     document.querySelectorAll<HTMLButtonElement>('.skin-card[data-skin], .orb-swatch-btn[data-skin]').forEach((btn) => {
       btn.classList.toggle('active', !hasCustom && btn.dataset.skin === active);
@@ -481,6 +611,7 @@ function initPanelUi(): void {
     document.querySelectorAll<HTMLButtonElement>('[data-skin-upload]').forEach((btn) => {
       btn.classList.toggle('active', hasCustom);
     });
+    syncOrbPreviewStage();
   };
 
   const selectBuiltinOrbSkin = (id: string, name: string): void => {
@@ -568,7 +699,18 @@ function initPanelUi(): void {
 
     skinPickerPopover.appendChild(mk('div', 'skin-menu-divider'));
     const orbHead = mk('div', 'skin-menu-subhead');
-    orbHead.append(mk('span', '', '悬浮球皮肤'), mk('span', '', '7 款高清 + 选图'));
+    const previewJumpBtn = mk('button', 'skin-menu-preview-link', '放大预览与试色 ›');
+    previewJumpBtn.type = 'button';
+    previewJumpBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closeMenus();
+      openSettingsGroup('window');
+      window.setTimeout(() => {
+        syncOrbPreviewStage();
+        byId('orb-preview-studio')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 90);
+    });
+    orbHead.append(mk('span', '', '悬浮球皮肤'), previewJumpBtn);
     skinPickerPopover.appendChild(orbHead);
 
     const orbRow = mk('div', 'skin-orb-row');
@@ -634,20 +776,37 @@ function initPanelUi(): void {
     btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
   });
 
-  // 初始化 7 款灵珠皮肤 + 本地选图卡片（4×2 对齐网格）
+  // 初始化 7 款灵珠皮肤 + 本地选图卡片（4×2 对齐网格，悬停即联动上方 104×104 高清大球预览）
   const skinGrid = byId('skin-grid');
   if (skinGrid) {
     for (const [id, name] of ORB_SKIN_DEFS) {
       const card = mk('button', 'skin-card');
       card.type = 'button';
       card.dataset.skin = id;
-      card.title = id === 'prism' ? '黑曜光棱（项目图标同款）' : name;
+      card.title = id === 'prism' ? '黑曜光棱（项目图标同款 · 悬停放大预览）' : `${name}（悬停放大预览）`;
       const orbEl = mk('span', `skin-orb orb-p-${id}`);
       if (id === 'prism') orbEl.innerHTML = PRISM_ORB_SVG;
       card.append(orbEl, mk('span', 'skin-name', name));
-      card.addEventListener('click', () => selectBuiltinOrbSkin(id, name));
+      card.addEventListener('pointerenter', () => {
+        hoveredOrbSkinId = normalizeOrbSkin(id);
+        syncOrbPreviewStage();
+      });
+      card.addEventListener('focus', () => {
+        hoveredOrbSkinId = normalizeOrbSkin(id);
+        syncOrbPreviewStage();
+      });
+      card.addEventListener('click', () => {
+        hoveredOrbSkinId = null;
+        selectBuiltinOrbSkin(id, name);
+      });
       skinGrid.appendChild(card);
     }
+    skinGrid.addEventListener('pointerleave', () => {
+      if (hoveredOrbSkinId !== null) {
+        hoveredOrbSkinId = null;
+        syncOrbPreviewStage();
+      }
+    });
     const imgCard = mk('button', 'skin-card');
     imgCard.type = 'button';
     imgCard.dataset.skinUpload = '1';
@@ -1927,6 +2086,7 @@ function initPanelUi(): void {
     setChk(optAutoReconnect, cfg.auto_reconnect_tunnel ?? true);
     setChk(optShowBall, cfg.show_ball);
     syncSkinBallToggle(cfg.show_ball);
+    syncBallSizeUi(cfg.ball_size);
     setChk(optTaskWatchdog, cfg.task_watchdog_enabled ?? true);
     setChk(optTaskWatchdogSound, cfg.task_watchdog_sound ?? true);
     if (inputDailyBudget && document.activeElement !== inputDailyBudget) {
@@ -3137,6 +3297,12 @@ function initPanelUi(): void {
       return;
     }
     renderMonitorSnapshot(snap);
+  });
+  void listenEvent<BallPrefsPayload>(TAURI_EVENTS.BALL_PREFS_UPDATED, (p) => {
+    if (p?.ball_size) {
+      syncBallSizeUi(p.ball_size);
+      if (currentSnap) currentSnap.config.ball_size = p.ball_size;
+    }
   });
   void listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
     const show = Boolean(visible);
