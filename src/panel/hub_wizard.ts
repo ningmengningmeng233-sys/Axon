@@ -115,6 +115,9 @@ export function initHubWizard(opts: {
         is_public: isPublic,
       };
       renderBody();
+      window.setTimeout(() => {
+        body?.querySelector('.hub-qr-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 40);
     } catch (e) {
       opts.showToast(`生成二维码失败：${formatIpcError(e)}`);
     }

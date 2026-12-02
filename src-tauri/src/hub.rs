@@ -310,6 +310,15 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
                         .join("自研项目")
                         .join("新仓库")
                         .join("hark_pool")
+                        .join("release")
+                        .join("Hark账号指挥台_绿色版")
+                        .join("Hark账号指挥台.exe"),
+                );
+                candidates.push(
+                    desk.join("codex项目")
+                        .join("自研项目")
+                        .join("新仓库")
+                        .join("hark_pool")
                         .join("app")
                         .join("gateway.py"),
                 );
@@ -992,7 +1001,8 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
     let parent = path.parent().map(Path::to_path_buf);
 
     let mut cmd = if ext == "py" {
-        let py = find_in_path(&["pythonw.exe", "python.exe", "py.exe", "python3", "python"])
+        // 优先用 python.exe（配合 CREATE_NO_WINDOW + Stdio::null 同样零黑框，且避免 pythonw 下 print(flush=True) 报 NoneType 错误）
+        let py = find_in_path(&["python.exe", "py.exe", "python3", "python", "pythonw.exe"])
             .ok_or_else(|| AppError::Config("未检测到 Python，请先安装 Python 或改选 .exe 版本".into()))?;
         let mut c = hidden_command(&py);
         c.arg(&path);
@@ -1307,12 +1317,34 @@ pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, 
             })
         }
         "tailscale_launch_gui" => {
+            // 若 Windows 的 Tailscale 后台服务被停掉了，仅开托盘图标无法连上——先提权拉起服务并设为自动
+            let svc_stopped = run_cmd_timeout(
+                Path::new("sc"),
+                &["query", "Tailscale"],
+                Duration::from_secs(3),
+            )
+            .map(|out| !out.to_ascii_uppercase().contains("RUNNING"))
+            .unwrap_or(false);
+
+            if svc_stopped {
+                let start_svc_ps = "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -WindowStyle Hidden -Command \"Set-Service Tailscale -StartupType Automatic; Start-Service Tailscale\"' -Wait";
+                let _ = run_cmd_timeout(
+                    Path::new("powershell"),
+                    &["-NoProfile", "-WindowStyle", "Hidden", "-Command", start_svc_ps],
+                    Duration::from_secs(20),
+                );
+            }
+
             let ipn = PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
             if ipn.is_file() {
                 let _ = Command::new(&ipn).spawn();
                 return Ok(HubActionResult {
                     ok: true,
-                    message: "已拉起 Tailscale 客户端（看右下角托盘图标登录/连接即可）。".to_string(),
+                    message: if svc_stopped {
+                        "已拉起 Tailscale 后台服务与客户端（若弹出系统授权请点「是」），登录好回来点「刷新」即可。".to_string()
+                    } else {
+                        "已打开 Tailscale 客户端（看右下角托盘图标登录/连接即可）。".to_string()
+                    },
                     url: None,
                     detail: None,
                 });
@@ -1445,9 +1477,13 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
                 status_code: Some(code),
                 latency_ms: ms,
                 diagnosis: if reachable {
-                    format!("✅ 链路畅通（{}ms，HTTP {}），可以直接连接使用！", ms, code)
+                    if ms >= 2000 && !is_local {
+                        format!("✅ 链路已通（延迟 {}ms，当前临时线路偏慢，换 Tailscale 会快很多）", ms)
+                    } else {
+                        format!("✅ 链路畅通（延迟 {}ms），可以直接连接使用！", ms)
+                    }
                 } else {
-                    format!("⚠️ 隧道已通但后端返回 {}（{}ms），请确认本机对应软件是否已正常启动。", code, ms)
+                    format!("⚠️ 通道已通但本机软件返回异常（{}ms），请确认对应软件是否已正常启动。", ms)
                 },
             }
         }
@@ -1536,5 +1572,25 @@ mod tests {
         assert!(sanitize_host_port("192.168.1.9:5555").is_ok());
         assert!(sanitize_host_port("192.168.1.9:5555 && calc").is_err());
         assert!(sanitize_host_port("not-a-port").is_err());
+    }
+
+    #[test]
+    fn one_click_connect_reports_need_path_when_program_not_configured() {
+        let missing = HubServiceProfile {
+            id: "custom-missing-app".to_string(),
+            name: "测试未配置软件".to_string(),
+            kind: "local_http".to_string(),
+            port: 19991,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 19991,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        };
+        let res = one_click_connect_service(&missing, 19991, false);
+        assert!(!res.ok);
+        assert_eq!(res.step, "need_path");
     }
 }
