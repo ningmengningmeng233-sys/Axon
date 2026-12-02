@@ -8,7 +8,7 @@
 </head>
 <body>
   <div id="menuRoot" class="bm-shell" role="menu" aria-label="智枢悬浮球快捷菜单">
-    <button class="bm-glance" data-action="open_dashboard" type="button" title="点击打开使用仪表板查看明细">
+    <button class="bm-glance" id="bmGlance" data-action="open_dashboard" type="button" title="点击打开使用仪表板查看明细">
       <div class="bm-glance-top">
         <span class="bm-glance-label" id="bmGlanceLabel">今日消耗</span>
         <span class="bm-rate-badge" id="bmRateBadge">待机</span>
@@ -19,19 +19,35 @@
       </div>
     </button>
 
+    <div class="bm-preview-studio" id="bmPreviewStudio" hidden>
+      <div class="bm-preview-stage" id="bmPreviewStage" title="移动鼠标可 3D 交互预览">
+        <canvas id="bmPreviewCanvas" class="bm-preview-canvas" width="256" height="256" aria-hidden="true"></canvas>
+      </div>
+      <div class="bm-preview-meta">
+        <div class="bm-preview-head">
+          <span class="bm-preview-name" id="bmPreviewName">黑曜光棱</span>
+          <span class="bm-preview-tag" id="bmPreviewTag">图标款</span>
+        </div>
+        <div class="bm-tier-bar" id="bmTierBar" role="group" aria-label="用量变色试看"></div>
+        <span class="bm-preview-hint" id="bmPreviewHint">悬停换预览 · 点击生效</span>
+      </div>
+    </div>
+
     <div class="bm-section-head">
       <span class="bm-section-title" id="bmSectionTitle">快捷动作</span>
       <button class="bm-edit-btn" id="bmSectionAction" type="button" title="打开控制中心管理右键快捷项">自定义</button>
     </div>
 
-    <div class="bm-tiles" id="bmShortcutsGrid"></div>
-    <div class="bm-skin-grid" id="bmSkinGrid" hidden></div>
-    <div class="bm-size-bar" id="bmSizeBar" hidden>
-      <span class="bm-size-label">球体大小</span>
-      <div class="bm-size-opts" id="bmSizeOpts">
-        <button class="bm-size-btn" data-size="sm" type="button">小巧</button>
-        <button class="bm-size-btn is-active" data-size="md" type="button">标准</button>
-        <button class="bm-size-btn" data-size="lg" type="button">醒目</button>
+    <div class="bm-body" id="bmBody">
+      <div class="bm-tiles" id="bmShortcutsGrid"></div>
+      <div class="bm-skin-grid" id="bmSkinGrid" hidden></div>
+      <div class="bm-size-bar" id="bmSizeBar" hidden>
+        <span class="bm-size-label">球体大小</span>
+        <div class="bm-size-opts" id="bmSizeOpts">
+          <button class="bm-size-btn" data-size="sm" type="button">小巧</button>
+          <button class="bm-size-btn is-active" data-size="md" type="button">标准</button>
+          <button class="bm-size-btn" data-size="lg" type="button">醒目</button>
+        </div>
       </div>
     </div>
 

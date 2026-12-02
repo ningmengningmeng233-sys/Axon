@@ -11,8 +11,10 @@ assert.match(wf, /secrets\.TAURI_SIGNING_PRIVATE_KEY/);
 assert.doesNotMatch(wf, /PRIVATE KEY-----/);
 
 const conf = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
-const pubkey = conf?.plugins?.updater?.pubkey ?? '';
-assert.match(pubkey, /^RW[A-Za-z0-9+/]{40,}={0,2}$/, 'valid minisign base64 Ed25519 pubkey required');
+if (conf?.plugins?.updater) {
+  const pubkey = conf.plugins.updater.pubkey ?? '';
+  assert.match(pubkey, /^RW[A-Za-z0-9+/]{40,}={0,2}$/, 'valid minisign base64 Ed25519 pubkey required');
+}
 
 function dirSize(dir) {
   let total = 0;

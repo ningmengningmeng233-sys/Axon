@@ -741,8 +741,19 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(panelHtml, /id="orb-usage-demo"/);
 
   const menuHtml = readFileSync(new URL('../../ball-menu.html', import.meta.url), 'utf8');
+  assert.match(menuHtml, /id="bmPreviewStudio"/);
+  assert.match(menuHtml, /id="bmPreviewCanvas"/);
+  assert.match(menuHtml, /id="bmTierBar"/);
+  assert.match(menuHtml, /id="bmBody"/);
   assert.match(menuHtml, /id="bmSizeBar"/);
   assert.match(menuHtml, /data-size="sm"/);
   assert.match(menuHtml, /data-size="md"/);
   assert.match(menuHtml, /data-size="lg"/);
+
+  const orbCanvasSrc = readFileSync(new URL('../ball/orb_canvas.ts', import.meta.url), 'utf8');
+  assert.match(orbCanvasSrc, /export function renderOrbSkinSnapshots/);
+  const menuCss = readFileSync(new URL('../ball-menu/menu.css', import.meta.url), 'utf8');
+  const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(menuCss, /\.bm-orb-bridge/);
+  assert.doesNotMatch(panelCss, /\.orb-p-bridge/);
 });

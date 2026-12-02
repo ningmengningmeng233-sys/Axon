@@ -4,6 +4,7 @@ import {
   normalizeOrbSkin,
   ORB_SKINS,
   ORB_USAGE_TIERS,
+  renderOrbSkinSnapshots,
   type OrbCanvasController,
   type OrbMeterTier,
   type OrbSizeTier,
@@ -476,11 +477,28 @@ function initPanelUi(): void {
     ['caustic', '水波焦散', '焦散'],
     ['light', '钛金虹彩', '钛金'],
   ];
-  const PRISM_ORB_SVG = '<svg class="orb-prism-svg" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#0d1118" stroke="rgba(134,234,202,0.52)" stroke-width="1.3"></circle><polygon points="16,5.5 7,21 11.4,21 16,13.2" fill="#f5f9fe"></polygon><polygon points="16,5.5 25,21 20.6,21 16,13.2" fill="#9fb0c7"></polygon><polygon points="16,16.8 19.6,21.2 16,25.2 12.4,21.2" fill="#86eaca"></polygon></svg>';
   const UPLOAD_ORB_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg>';
+  let orbThumbsHydrated = false;
+  const hydrateOrbSkinThumbnails = (): void => {
+    if (orbThumbsHydrated) return;
+    const snapshots = renderOrbSkinSnapshots(96);
+    if (Object.keys(snapshots).length === 0) return;
+    orbThumbsHydrated = true;
+    document.querySelectorAll<HTMLElement>('[data-orb-thumb]').forEach((slot) => {
+      const id = normalizeOrbSkin(slot.dataset.orbThumb);
+      const url = snapshots[id];
+      if (!url) return;
+      const img = document.createElement('img');
+      img.className = 'orb-thumb-img';
+      img.src = url;
+      img.alt = '';
+      img.draggable = false;
+      slot.replaceChildren(img);
+    });
+  };
   const customOrbImgInput = byId('input-custom-orb-img') as HTMLInputElement | null;
   const orbPreviewStage = byId('orb-preview-stage');
-  const orbPreviewCanvas = byId('orb-preview-canvas') as HTMLCanvasElement | null;
+  let orbPreviewCanvas = byId('orb-preview-canvas') as HTMLCanvasElement | null;
   const orbPreviewImg = byId('orb-preview-img') as HTMLImageElement | null;
   const orbUsageDemoWrap = byId('orb-usage-demo');
 
@@ -497,9 +515,19 @@ function initPanelUi(): void {
   let currentBallSize: OrbSizeTier = 'md';
 
   const disposePreviewOrb = (): void => {
-    if (previewOrb) {
-      previewOrb.dispose();
-      previewOrb = null;
+    if (!previewOrb) return;
+    previewOrb.dispose();
+    previewOrb = null;
+    if (orbPreviewCanvas?.parentElement) {
+      const fresh = document.createElement('canvas');
+      fresh.id = 'orb-preview-canvas';
+      fresh.className = orbPreviewCanvas.className;
+      fresh.width = 256;
+      fresh.height = 256;
+      fresh.hidden = orbPreviewCanvas.hidden;
+      fresh.setAttribute('aria-hidden', 'true');
+      orbPreviewCanvas.replaceWith(fresh);
+      orbPreviewCanvas = fresh;
     }
   };
 
@@ -527,6 +555,7 @@ function initPanelUi(): void {
     }
 
     const drawerVisible = Boolean(settingsDrawer && !settingsDrawer.hidden);
+    if (drawerVisible) hydrateOrbSkinThumbnails();
     if (!drawerVisible || showCustom || !orbPreviewCanvas) {
       if (!drawerVisible) disposePreviewOrb();
       return;
@@ -715,8 +744,8 @@ function initPanelUi(): void {
       btn.type = 'button';
       btn.dataset.skin = id;
       btn.title = id === 'prism' ? `${name}（项目图标款）` : name;
-      const dot = mk('span', `orb-swatch-dot orb-p-${id}`);
-      if (id === 'prism') dot.innerHTML = PRISM_ORB_SVG;
+      const dot = mk('span', 'orb-swatch-dot');
+      dot.dataset.orbThumb = id;
       btn.append(dot, mk('span', 'orb-swatch-lb', shortName));
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -768,6 +797,7 @@ function initPanelUi(): void {
     if (!skinPickerPopover) return;
     const willOpen = skinPickerPopover.hidden;
     closeMenus();
+    if (willOpen) hydrateOrbSkinThumbnails();
     skinPickerPopover.hidden = !willOpen;
     btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
   });
@@ -780,8 +810,8 @@ function initPanelUi(): void {
       card.type = 'button';
       card.dataset.skin = id;
       card.title = id === 'prism' ? '黑曜光棱（项目图标同款 · 悬停放大预览）' : `${name}（悬停放大预览）`;
-      const orbEl = mk('span', `skin-orb orb-p-${id}`);
-      if (id === 'prism') orbEl.innerHTML = PRISM_ORB_SVG;
+      const orbEl = mk('span', 'skin-orb');
+      orbEl.dataset.orbThumb = id;
       card.append(orbEl, mk('span', 'skin-name', name));
       card.addEventListener('pointerenter', () => {
         hoveredOrbSkinId = normalizeOrbSkin(id);
@@ -813,6 +843,7 @@ function initPanelUi(): void {
     imgCard.addEventListener('click', () => triggerCustomOrbImagePicker());
     skinGrid.appendChild(imgCard);
   }
+  window.setTimeout(hydrateOrbSkinThumbnails, 220);
 
   const syncAppearanceControls = (appearance: AppearanceConfig) => {
     currentAppearance = appearance;

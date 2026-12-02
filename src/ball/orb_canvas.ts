@@ -326,9 +326,9 @@ export interface OrbCanvasController {
   dispose: () => void;
 }
 
-function initWebGl(canvas: HTMLCanvasElement): GlCtx | null {
-  const gl = canvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'low-power' });
-  if (!gl) return null;
+function initWebGl(canvas: HTMLCanvasElement, preserveDrawingBuffer = false): GlCtx | null {
+  const gl = canvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true, preserveDrawingBuffer, powerPreference: 'low-power' });
+  if (!gl || gl.isContextLost()) return null;
   const mk = (t: number, s: string) => { const x = gl.createShader(t); if (!x) return null; gl.shaderSource(x, s); gl.compileShader(x); return gl.getShaderParameter(x, gl.COMPILE_STATUS) ? x : (gl.deleteShader(x), null); };
   const vs = mk(gl.VERTEX_SHADER, VS), fs = mk(gl.FRAGMENT_SHADER, FS), prog = vs && fs ? gl.createProgram() : null;
   if (!prog || !vs || !fs) return null;
@@ -340,6 +340,67 @@ function initWebGl(canvas: HTMLCanvasElement): GlCtx | null {
   gl.useProgram(prog);
   const u = Object.fromEntries([...'FOKMABCG'].map((k) => [k, gl.getUniformLocation(prog, k)]));
   return { gl, prog, buf, u };
+}
+
+const SKIN_SNAPSHOT_PRESETS: Record<OrbSkinId, { flow: number; energy: number; pal: Pal3 }> = {
+  prism: { flow: 2.1, energy: 0.48, pal: P_U_CALM },
+  bridge: { flow: 2.8, energy: 0.62, pal: P_U_CALM },
+  plasma: { flow: 4.2, energy: 0.68, pal: P_U_ACTIVE },
+  galaxy: { flow: 2.6, energy: 0.6, pal: p3(0x8b5cf6, 0xf59e0b, 0xfef3c7) },
+  glass: { flow: 3.4, energy: 0.56, pal: p3(0x38bdf8, 0x8b5cf6, 0x34d399) },
+  caustic: { flow: 3.1, energy: 0.64, pal: p3(0x0284c7, 0x22d3ee, 0xe0f2fe) },
+  light: { flow: 2.9, energy: 0.66, pal: p3(0x6366f1, 0x38bdf8, 0xf472b6) },
+};
+const orbSnapshotCache = new Map<string, Partial<Record<OrbSkinId, string>>>();
+
+// 用同一套真实 WebGL 着色器一次性离屏渲染 7 款灵珠缩略图并立刻释放上下文（0 常驻显存占用）
+export function renderOrbSkinSnapshots(
+  size = 96,
+  usageRatio?: number | null,
+): Partial<Record<OrbSkinId, string>> {
+  if (typeof document === 'undefined') return {};
+  const px = Math.max(48, Math.min(256, Math.round(size)));
+  const cacheKey = `${px}|${usageRatio === undefined || usageRatio === null ? 'sig' : usageRatio.toFixed(2)}`;
+  const cached = orbSnapshotCache.get(cacheKey);
+  if (cached) return cached;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = px;
+  canvas.height = px;
+  const ctx = initWebGl(canvas, true);
+  if (!ctx) return {};
+
+  const out: Partial<Record<OrbSkinId, string>> = {};
+  const usagePal = usageRatio !== undefined && usageRatio !== null && Number.isFinite(usageRatio)
+    ? computeUsageColorPalette(usageRatio)
+    : null;
+  const { gl, u } = ctx;
+  gl.viewport(0, 0, px, px);
+  for (const [id] of ORB_SKINS) {
+    const preset = SKIN_SNAPSHOT_PRESETS[id];
+    const cols: Pal3 = usagePal ? [usagePal.c1, usagePal.c2, usagePal.c3] : preset.pal;
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform1f(u.F, preset.flow);
+    gl.uniform1f(u.O, usagePal ? max(0.38, usagePal.energy) : preset.energy);
+    gl.uniform1f(u.K, 0.25);
+    gl.uniform1i(u.M, SKIN_INDEX[id]);
+    gl.uniform3f(u.A, cols[0][0] / 255, cols[0][1] / 255, cols[0][2] / 255);
+    gl.uniform3f(u.B, cols[1][0] / 255, cols[1][1] / 255, cols[1][2] / 255);
+    gl.uniform3f(u.C, cols[2][0] / 255, cols[2][1] / 255, cols[2][2] / 255);
+    gl.uniform2f(u.G, 0.16, -0.14);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    try {
+      out[id] = canvas.toDataURL('image/png');
+    } catch {
+      // ignore readback failure in restricted contexts
+    }
+  }
+  gl.deleteBuffer(ctx.buf);
+  gl.deleteProgram(ctx.prog);
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  if (Object.keys(out).length > 0) orbSnapshotCache.set(cacheKey, out);
+  return out;
 }
 
 export function createOrbCanvasController(

@@ -1,3 +1,13 @@
+import {
+  createOrbCanvasController,
+  normalizeOrbSkin,
+  ORB_SKINS,
+  ORB_USAGE_TIERS,
+  renderOrbSkinSnapshots,
+  type OrbCanvasController,
+  type OrbMeterTier,
+  type OrbSkinId,
+} from '../ball/orb_canvas.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallMenuShortcut, BallMenuState } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
@@ -28,7 +38,7 @@ function fmtRate(ratePerMin: number): string {
   return `● ${Math.round(ratePerMin)}/分`;
 }
 
-const ORB_SKIN_ITEMS: ReadonlyArray<readonly [string, string, string]> = [
+const ORB_SKIN_ITEMS: ReadonlyArray<readonly [OrbSkinId, string, string]> = [
   ['prism', '图标', '黑曜光棱（项目图标款）'],
   ['bridge', '极光', '彗星极光环'],
   ['plasma', '离子', '特斯拉离子球'],
@@ -38,17 +48,79 @@ const ORB_SKIN_ITEMS: ReadonlyArray<readonly [string, string, string]> = [
   ['light', '钛金', '量子钛金虹彩'],
 ];
 
-const PRISM_MINI_SVG = `<svg class="bm-prism-svg" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#0d1118" stroke="rgba(134,234,202,0.5)" stroke-width="1.4"></circle><polygon points="16,5.5 7,21 11.4,21 16,13.2" fill="#f5f9fe"></polygon><polygon points="16,5.5 25,21 20.6,21 16,13.2" fill="#9fb0c7"></polygon><polygon points="16,16.8 19.6,21.2 16,25.2 12.4,21.2" fill="#86eaca"></polygon></svg>`;
-
 let skinPickerOpen = false;
+let skinGridBuilt = false;
+let lastSkinModeOpenedAt = 0;
 let currentState: BallMenuState | null = null;
-let currentSkin = 'prism';
+let currentSkin: OrbSkinId = 'prism';
+let hoveredSkin: OrbSkinId | null = null;
+let previewTier: OrbMeterTier = 'calm';
+let previewOrb: OrbCanvasController | null = null;
 let currentSize: 'sm' | 'md' | 'lg' = 'md';
+
+function disposePreviewOrb(): void {
+  if (!previewOrb) return;
+  previewOrb.dispose();
+  previewOrb = null;
+  // 释放 WebGL 上下文后替换为全新 <canvas>，避免 WebView2 复用已 loseContext 的画布出现白圆哭脸
+  const oldCanvas = $('bmPreviewCanvas') as HTMLCanvasElement | null;
+  if (oldCanvas?.parentElement) {
+    const fresh = document.createElement('canvas');
+    fresh.id = 'bmPreviewCanvas';
+    fresh.className = oldCanvas.className;
+    fresh.width = 256;
+    fresh.height = 256;
+    fresh.setAttribute('aria-hidden', 'true');
+    oldCanvas.replaceWith(fresh);
+  }
+}
 
 function syncSizeButtons(): void {
   document.querySelectorAll<HTMLButtonElement>('#bmSizeOpts .bm-size-btn').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.size === currentSize);
   });
+}
+
+function syncActiveSkinButtons(): void {
+  document.querySelectorAll<HTMLButtonElement>('#bmSkinGrid .bm-skin-btn[data-skin]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.skin === currentSkin);
+  });
+}
+
+function syncTierButtons(): void {
+  document.querySelectorAll<HTMLButtonElement>('#bmTierBar .bm-tier-btn').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.tier === previewTier);
+  });
+}
+
+function syncPreviewOrb(): void {
+  if (!skinPickerOpen) {
+    disposePreviewOrb();
+    return;
+  }
+  const targetSkin = hoveredSkin ?? currentSkin;
+  const meta = ORB_SKINS.find(([id]) => id === targetSkin) ?? ORB_SKINS[0];
+  const tierMeta = ORB_USAGE_TIERS.find((t) => t.id === previewTier) ?? ORB_USAGE_TIERS[0];
+
+  const nameEl = $('bmPreviewName');
+  const tagEl = $('bmPreviewTag');
+  const hintEl = $('bmPreviewHint');
+  if (nameEl) nameEl.textContent = meta[1];
+  if (tagEl) tagEl.textContent = targetSkin === 'prism' ? '图标款' : meta[2];
+  if (hintEl) {
+    hintEl.textContent = hoveredSkin && hoveredSkin !== currentSkin
+      ? `点击切换为「${meta[1]}」`
+      : `试色：${tierMeta.label} ${tierMeta.range} · 悬停换球`;
+  }
+
+  const canvas = $('bmPreviewCanvas') as HTMLCanvasElement | null;
+  if (!canvas) return;
+  if (!previewOrb) {
+    previewOrb = createOrbCanvasController(canvas);
+  }
+  previewOrb.update('working', targetSkin, false);
+  previewOrb.setUsageRatio(tierMeta.demoRatio);
+  previewOrb.setTelemetry(42, Math.round(tierMeta.demoRatio * 340_000), 0.72);
 }
 
 function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
@@ -95,54 +167,105 @@ function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
   }
 }
 
-function setSkinPickerMode(open: boolean): void {
+function setSkinPickerMode(open: boolean, notifyResize = true): void {
+  const wasOpen = skinPickerOpen;
   skinPickerOpen = open;
+  const glance = $('bmGlance');
+  const previewStudio = $('bmPreviewStudio');
   const grid = $('bmShortcutsGrid');
   const skinGrid = $('bmSkinGrid');
   const sizeBar = $('bmSizeBar');
   const titleEl = $('bmSectionTitle');
   const actBtn = $('bmSectionAction');
+  const body = $('bmBody');
+  if (glance) glance.hidden = open;
+  if (previewStudio) previewStudio.hidden = !open;
   if (grid) grid.hidden = open;
   if (skinGrid) skinGrid.hidden = !open;
   if (sizeBar) sizeBar.hidden = !open;
+  if (body) body.scrollTop = 0;
   if (titleEl) titleEl.textContent = open ? '灵珠皮肤与大小' : '快捷动作';
   if (actBtn) {
     actBtn.textContent = open ? '← 返回' : '自定义';
     actBtn.title = open ? '返回快捷动作' : '打开控制中心管理右键快捷项';
   }
   if (open) {
-    renderSkinGrid();
+    lastSkinModeOpenedAt = Date.now();
+    hoveredSkin = null;
+    ensureSkinGridBuilt();
+    syncActiveSkinButtons();
     syncSizeButtons();
+    syncTierButtons();
+    syncPreviewOrb();
+    if (notifyResize) void ipc.runBallMenuAction('menu_mode:skins');
+  } else {
+    hoveredSkin = null;
+    disposePreviewOrb();
+    if (notifyResize && wasOpen) void ipc.runBallMenuAction('menu_mode:home');
   }
 }
 
-function renderSkinGrid(): void {
+function ensureSkinGridBuilt(): void {
   const skinGrid = $('bmSkinGrid');
-  if (!skinGrid) return;
+  if (!skinGrid || skinGridBuilt) return;
+  skinGridBuilt = true;
   skinGrid.replaceChildren();
+  const snapshots = renderOrbSkinSnapshots(96);
+
   for (const [id, shortName, fullTitle] of ORB_SKIN_ITEMS) {
     const btn = document.createElement('button');
     btn.className = `bm-skin-btn${currentSkin === id ? ' is-active' : ''}`;
     btn.type = 'button';
-    btn.title = fullTitle;
-    const dot = id === 'prism'
-      ? PRISM_MINI_SVG
-      : `<span class="bm-skin-dot bm-orb-${id}"></span>`;
-    btn.innerHTML = `${dot}<span class="bm-skin-lb"></span>`;
-    const lb = btn.querySelector('.bm-skin-lb');
-    if (lb) lb.textContent = shortName;
+    btn.dataset.skin = id;
+    btn.title = `${fullTitle}（悬停放大预览）`;
+
+    const thumbWrap = document.createElement('span');
+    thumbWrap.className = 'bm-skin-thumb-wrap';
+    const snapUrl = snapshots[id];
+    if (snapUrl) {
+      const img = document.createElement('img');
+      img.className = 'bm-skin-thumb';
+      img.src = snapUrl;
+      img.alt = '';
+      img.draggable = false;
+      thumbWrap.appendChild(img);
+    }
+
+    const lb = document.createElement('span');
+    lb.className = 'bm-skin-lb';
+    lb.textContent = shortName;
+    btn.append(thumbWrap, lb);
+
+    btn.addEventListener('pointerenter', () => {
+      hoveredSkin = id;
+      syncPreviewOrb();
+    });
+    btn.addEventListener('focus', () => {
+      hoveredSkin = id;
+      syncPreviewOrb();
+    });
     btn.addEventListener('click', () => {
       currentSkin = id;
-      renderSkinGrid();
+      hoveredSkin = null;
+      syncActiveSkinButtons();
+      syncPreviewOrb();
       void ipc.runBallMenuAction(`skin_live:${id}`);
     });
     skinGrid.appendChild(btn);
   }
+
+  skinGrid.addEventListener('pointerleave', () => {
+    if (hoveredSkin !== null) {
+      hoveredSkin = null;
+      syncPreviewOrb();
+    }
+  });
+
   const imgBtn = document.createElement('button');
   imgBtn.className = 'bm-skin-btn is-upload';
   imgBtn.type = 'button';
   imgBtn.title = '选择电脑里的图片作为悬浮球皮肤';
-  imgBtn.innerHTML = `<svg class="bm-skin-upload-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg><span class="bm-skin-lb">选图</span>`;
+  imgBtn.innerHTML = `<span class="bm-skin-thumb-wrap is-upload"><svg class="bm-skin-upload-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg></span><span class="bm-skin-lb">选图</span>`;
   imgBtn.addEventListener('click', () => {
     void ipc.runBallMenuAction('open_custom_skin_picker');
   });
@@ -182,7 +305,7 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean, tunnelR
 
 function renderState(st: BallMenuState): void {
   currentState = st;
-  currentSkin = (st.skin || 'prism').trim() || 'prism';
+  currentSkin = normalizeOrbSkin(st.skin);
   currentSize = st.ball_size === 'sm' || st.ball_size === 'lg' ? st.ball_size : 'md';
   syncSizeButtons();
   applyAppearanceToDocument(st.appearance, st.theme, document);
@@ -215,11 +338,60 @@ function renderState(st: BallMenuState): void {
     rateEl.classList.toggle('is-live', live);
   }
 
-  setSkinPickerMode(false);
+  if (!(skinPickerOpen && Date.now() - lastSkinModeOpenedAt < 450)) {
+    setSkinPickerMode(false, false);
+  }
   renderShortcuts(st.ball_menu_shortcuts ?? [], Boolean(st.task_watchdog_enabled), Boolean(st.tunnel_running));
 }
 
 function init(): void {
+  const tierBar = $('bmTierBar');
+  if (tierBar) {
+    tierBar.replaceChildren();
+    for (const tier of ORB_USAGE_TIERS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `bm-tier-btn${tier.id === previewTier ? ' is-active' : ''}`;
+      btn.dataset.tier = tier.id;
+      btn.style.setProperty('--tier-dot', tier.dotColor);
+      btn.title = `试看用量达到 ${tier.range} 时的灵珠变色`;
+      const dot = document.createElement('span');
+      dot.className = 'bm-tier-dot';
+      const txt = document.createElement('span');
+      txt.textContent = tier.label;
+      btn.append(dot, txt);
+      btn.addEventListener('click', () => {
+        previewTier = tier.id;
+        syncTierButtons();
+        syncPreviewOrb();
+      });
+      tierBar.appendChild(btn);
+    }
+  }
+
+  const stage = $('bmPreviewStage');
+  stage?.addEventListener('pointermove', (e) => {
+    if (!previewOrb) return;
+    const r = stage.getBoundingClientRect();
+    previewOrb.setPointer(
+      ((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2,
+      ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2,
+      true,
+    );
+  });
+  stage?.addEventListener('pointerleave', () => {
+    previewOrb?.setPointer(0, 0, false);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      skinPickerOpen = false;
+      hoveredSkin = null;
+      disposePreviewOrb();
+    }
+  });
+  window.addEventListener('beforeunload', disposePreviewOrb);
+
   document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const act = btn.dataset.action;

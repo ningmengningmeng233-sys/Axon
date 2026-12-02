@@ -1396,18 +1396,10 @@ fn show_or_create_window_bg(
             );
         } else if label == "ball-menu" {
             BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
-            let n_items = app
+            let menu_h = app
                 .try_state::<Arc<AppRuntimeState>>()
-                .map(|st| {
-                    st.config
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .ball_menu_shortcuts
-                        .len()
-                })
-                .unwrap_or(4);
-            let rows = (n_items.clamp(1, 6) + 1) / 2;
-            let menu_h = 156.0 + (rows.max(2) as f64) * 38.0;
+                .map(|st| ball_menu_home_height(st.inner()))
+                .unwrap_or(232.0);
             let ball_win = app.get_webview_window("ball");
             crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 236.0, menu_h);
         } else if label == "edge-dock" {
@@ -1494,14 +1486,7 @@ fn show_or_create_window_bg(
                                 crate::monitor::limits::now_unix_ms(),
                                 Ordering::SeqCst,
                             );
-                            let n_items = st
-                                .config
-                                .read()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .ball_menu_shortcuts
-                                .len();
-                            let rows = (n_items.clamp(1, 6) + 1) / 2;
-                            let menu_h = 156.0 + (rows.max(2) as f64) * 38.0;
+                            let menu_h = ball_menu_home_height(st.inner());
                             let ball_win = app.get_webview_window("ball");
                             crate::platform::position_popup_near_ball(
                                 &built,
@@ -1540,6 +1525,17 @@ fn show_or_create_window_bg(
                 }
             }
         });
+}
+
+fn ball_menu_home_height(state: &AppRuntimeState) -> f64 {
+    let n_items = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .ball_menu_shortcuts
+        .len();
+    let rows = (n_items.clamp(1, 6) + 1) / 2;
+    156.0 + (rows.max(2) as f64) * 38.0
 }
 
 fn toggle_main_panel(app: &AppHandle) {
@@ -2451,11 +2447,28 @@ mod commands {
         action: String,
     ) -> Result<(), AppError> {
         let act = action.trim();
-        let keep_open = act.starts_with("skin_live:") || act.starts_with("size:");
+        let keep_open = act.starts_with("skin_live:")
+            || act.starts_with("size:")
+            || act.starts_with("menu_mode:");
         if !keep_open {
             if let Some(menu_win) = app.get_webview_window("ball-menu") {
                 crate::platform::hide_popup_window(&menu_win);
             }
+        }
+        if let Some(mode) = act.strip_prefix("menu_mode:") {
+            if let Some(menu_win) = app.get_webview_window("ball-menu") {
+                BALL_MENU_SHOWN_AT_MS.store(
+                    crate::monitor::limits::now_unix_ms(),
+                    Ordering::SeqCst,
+                );
+                let ball_win = app.get_webview_window("ball");
+                let (w, h) = match mode.trim() {
+                    "skins" => (268.0, 322.0),
+                    _ => (236.0, ball_menu_home_height(state.inner())),
+                };
+                crate::platform::position_popup_near_ball(&menu_win, ball_win.as_ref(), w, h);
+            }
+            return Ok(());
         }
         if let Some(sz) = act.strip_prefix("size:") {
             let norm = crate::config::normalize_ball_size(sz);
