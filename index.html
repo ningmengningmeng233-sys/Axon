@@ -88,6 +88,19 @@
           <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换只读 / 读写">读写</button>
         </div>
       </div>
+      <div class="bridge-hub-row">
+        <button id="btn-open-hub-wizard" class="ctrl-btn ctrl-accent hub-launch-btn" type="button" title="三步向导：连接 Muse 云电脑、手机 ADB、cmdc-pak 与 hark 网关">向导与多网关 ✦</button>
+        <button id="btn-open-hub-qr" class="ctrl-btn" type="button" title="生成离线二维码给手机扫码直连">手机扫码</button>
+      </div>
+    </section>
+
+    <!-- 首次 3 步通关引导条（全部完成后自动隐藏，绝不打扰老手） -->
+    <section id="onboarding-strip" class="onboarding-strip" hidden aria-label="新手三步连接引导">
+      <div class="ob-head">
+        <span class="ob-title">新手 3 步连云电脑与手机</span>
+        <button id="btn-dismiss-onboarding" class="ob-close" type="button" title="暂时收起引导（随时可在顶部桥接栏打开）">✕</button>
+      </div>
+      <div id="onboarding-steps" class="ob-steps"></div>
     </section>
 
     <!-- 隧道断线重连 / 错误横幅 -->
@@ -727,6 +740,25 @@
           </div>
         </section>
       </div>
+    </aside>
+
+    <!-- 智枢三步连接向导、多服务灯板与离线扫码弹窗 -->
+    <aside id="hub-wizard-modal" class="menu-editor-modal hub-wizard-modal glass-panel" hidden aria-label="连接向导与多服务中枢">
+      <div class="drawer-head row-between">
+        <div class="cc-head-left">
+          <span class="drawer-title">连接向导与多服务中枢</span>
+        </div>
+        <div class="cc-head-actions">
+          <button id="btn-hub-refresh" class="micro-btn" type="button" title="重新扫描 Tailscale、手机 ADB 与本地网关">重新体检</button>
+          <button id="btn-close-hub-wizard" class="icon-btn" type="button" title="关闭">✕</button>
+        </div>
+      </div>
+      <div id="hub-tabs" class="hub-tabs" role="tablist">
+        <button class="hub-tab-btn active" data-hub-tab="wizard" type="button">三步引导</button>
+        <button class="hub-tab-btn" data-hub-tab="services" type="button">软件与网关</button>
+        <button class="hub-tab-btn" data-hub-tab="qr" type="button">手机扫码</button>
+      </div>
+      <div id="hub-wizard-body" class="drawer-body hub-body"></div>
     </aside>
 
     <input id="input-custom-orb-img" type="file" accept="image/png,image/jpeg,image/webp" hidden />

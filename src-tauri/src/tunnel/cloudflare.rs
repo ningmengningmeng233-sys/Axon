@@ -81,7 +81,7 @@ impl CloudflareProvider {
         }
     }
 
-    async fn ensure_binary(&self) -> Result<PathBuf, AppError> {
+    pub async fn ensure_binary(&self) -> Result<PathBuf, AppError> {
         fs::create_dir_all(&self.bin_dir)?;
         let local_bin = self.bin_dir.join(CLOUDFLARED_BIN_NAME);
         if local_bin.is_file() {

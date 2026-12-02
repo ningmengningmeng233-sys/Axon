@@ -1,6 +1,7 @@
 pub mod config;
 pub mod fingerprint;
 pub mod fs_ops;
+pub mod hub;
 pub mod log_vault;
 pub mod mcp;
 pub mod monitor;
@@ -279,6 +280,7 @@ pub struct BallPrefsPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BallMenuState {
     pub tunnel_running: bool,
+    pub kill_switched: bool,
     pub skin: String,
     pub task_watchdog_enabled: bool,
     pub daily_budget_amount: u32,
@@ -291,6 +293,9 @@ pub struct BallMenuState {
     pub currency: String,
     pub live_rate_tok_per_min: u64,
     pub ball_menu_shortcuts: Vec<crate::config::BallMenuShortcut>,
+    pub service_lights: Vec<crate::hub::BallServiceLight>,
+    pub last_dropped_file: Option<crate::hub::DroppedFileItem>,
+    pub mode_hint: String,
     pub appearance: AppearanceConfig,
     pub theme: String,
 }
@@ -312,6 +317,7 @@ pub struct AppRuntimeState {
     auth: Arc<AuthContext>,
     mcp_service: Arc<LingoMcpService>,
     bridge_fp: Arc<BridgeFingerprintEngine>,
+    dropped_files: Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>,
     mcp_port: RwLock<u16>,
     mcp_server: AsyncMutex<Option<McpServerHandle>>,
     tunnel_manager: TunnelManager,
@@ -365,6 +371,8 @@ impl AppRuntimeState {
 
         let bridge_fp = Arc::new(BridgeFingerprintEngine::new(None));
         mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
+        let dropped_files = Arc::new(Mutex::new(Vec::new()));
+        mcp_service.set_dropped_files(Arc::clone(&dropped_files));
 
         let mut cfg = AppConfig::default();
         cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
@@ -393,6 +401,7 @@ impl AppRuntimeState {
             auth,
             mcp_service,
             bridge_fp,
+            dropped_files,
             mcp_port: RwLock::new(3927),
             mcp_server: AsyncMutex::new(None),
             tunnel_manager: TunnelManager::new(),
@@ -493,6 +502,9 @@ impl AppRuntimeState {
 
         let bridge_fp = Arc::new(BridgeFingerprintEngine::new(Some(paths.root.clone())));
         mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
+        let dropped_files = Arc::new(Mutex::new(Vec::new()));
+        mcp_service.set_dropped_files(Arc::clone(&dropped_files));
+        mcp_service.set_data_bin_dir(Some(paths.bin_dir.clone()));
 
         let task_watchdog = Arc::new(crate::monitor::task_watchdog::TaskWatchdog::new(
             cfg.task_watchdog_enabled,
@@ -516,6 +528,7 @@ impl AppRuntimeState {
             auth,
             mcp_service,
             bridge_fp,
+            dropped_files,
             mcp_port: RwLock::new(cfg.port),
             mcp_server: AsyncMutex::new(None),
             tunnel_manager,
@@ -1033,98 +1046,104 @@ fn handle_ball_native_drop(app: AppHandle, dropped_path: PathBuf) {
         .active_workspace
         .clone();
 
-    match classify_orb_drop(&dropped_path, active_ws.as_deref()) {
-        OrbDropAction::ApplyImageSkin(img_path) => {
-            if let Ok(bytes) = std::fs::read(&img_path) {
-                if bytes.len() <= 380_000 {
-                    let ext = img_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("png")
-                        .to_ascii_lowercase();
-                    let mime = match ext.as_str() {
-                        "jpg" | "jpeg" => "image/jpeg",
-                        "webp" => "image/webp",
-                        _ => "image/png",
-                    };
-                    let data_url = format!(
-                        "data:{};base64,{}",
-                        mime,
-                        base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    );
-                    let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, data_url);
-                    let _ = app.emit(
+    if dropped_path.is_dir() {
+        let app_sw = app.clone();
+        tauri::async_runtime::spawn(async move {
+            match switch_workspace(state.as_ref(), &dropped_path, false).await {
+                Ok(out) if out.switched => {
+                    let name = dropped_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("工作区");
+                    let _ = app_sw.emit(EVENT_WORKSPACE_CHANGED, out.workspace_id);
+                    emit_ball_state(&app_sw, state.as_ref(), "");
+                    let _ = app_sw.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "已换自定义外观".to_string(),
+                            label: format!("已切目录: {}", name),
                             kind: "done".to_string(),
-                            ttl_ms: 2200,
+                            ttl_ms: 3000,
                         },
                     );
-                } else {
-                    let _ = app.emit(
+                }
+                Ok(out) if out.requires_job_confirm => {
+                    open_or_focus_main_panel(&app_sw);
+                    let _ = app_sw.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "图片超过 380KB".to_string(),
+                            label: "有后台任务，请确认".to_string(),
                             kind: "warn".to_string(),
-                            ttl_ms: 2500,
+                            ttl_ms: 3000,
                         },
                     );
                 }
+                _ => {}
             }
+        });
+        return;
+    }
+
+    if dropped_path.is_file() {
+        let name = dropped_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("文件")
+            .to_string();
+        let ext = dropped_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+        let size_bytes = std::fs::metadata(&dropped_path).map(|m| m.len()).unwrap_or(0);
+        let item = crate::hub::DroppedFileItem {
+            path: dropped_path.display().to_string(),
+            name: name.clone(),
+            is_image,
+            size_bytes,
+            dropped_at_ms: crate::monitor::limits::now_unix_ms(),
+        };
+        {
+            let mut guard = state
+                .dropped_files
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.retain(|x| x.path != item.path);
+            guard.insert(0, item.clone());
+            guard.truncate(10);
         }
-        OrbDropAction::CopyRelativePath(rel) => {
-            let short = rel.rsplit('/').next().unwrap_or(&rel);
-            let ok = copy_text_to_clipboard_hidden(&rel);
-            let _ = app.emit(
-                EVENT_BALL_PROGRESS,
-                BallProgressPayload {
-                    label: if ok {
-                        format!("已复制: {}", short)
-                    } else {
-                        format!("工作区文件: {}", short)
-                    },
-                    kind: "done".to_string(),
-                    ttl_ms: 2500,
-                },
-            );
+        let _ = active_ws;
+        if let Some(ball_win) = app.get_webview_window("ball") {
+            crate::platform::set_ball_expanded(&ball_win, false);
         }
-        OrbDropAction::SwitchWorkspace(folder) => {
-            let app_sw = app.clone();
-            tauri::async_runtime::spawn(async move {
-                match switch_workspace(state.as_ref(), &folder, false).await {
-                    Ok(out) if out.switched => {
-                        let name = folder
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("工作区");
-                        let _ = app_sw.emit(EVENT_WORKSPACE_CHANGED, out.workspace_id);
-                        emit_ball_state(&app_sw, state.as_ref(), "");
-                        let _ = app_sw.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: format!("已切目录: {}", name),
-                                kind: "done".to_string(),
-                                ttl_ms: 3000,
-                            },
-                        );
-                    }
-                    Ok(out) if out.requires_job_confirm => {
-                        open_or_focus_main_panel(&app_sw);
-                        let _ = app_sw.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: "有后台任务，请确认".to_string(),
-                                kind: "warn".to_string(),
-                                ttl_ms: 3000,
-                            },
-                        );
-                    }
-                    _ => {}
+        let mut payload = commands::build_ball_menu_state_pub(state.as_ref());
+        payload.last_dropped_file = Some(item);
+        payload.mode_hint = "drop".to_string();
+        let p_emit = payload.clone();
+        show_or_create_window_bg(
+            app.clone(),
+            "ball-menu",
+            false,
+            Some(Box::new(move |app_ready| {
+                if let Some(menu_win) = app_ready.get_webview_window("ball-menu") {
+                    BALL_MENU_SHOWN_AT_MS
+                        .store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
+                    let ball_win = app_ready.get_webview_window("ball");
+                    crate::platform::position_popup_near_ball(
+                        &menu_win,
+                        ball_win.as_ref(),
+                        256.0,
+                        226.0,
+                    );
                 }
-            });
-        }
-        OrbDropAction::Unsupported => {}
+                let _ = app_ready.emit(EVENT_BALL_MENU_OPEN, p_emit.clone());
+                let app_d = app_ready.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let _ = app_d.emit(EVENT_BALL_MENU_OPEN, p_emit);
+                });
+            })),
+        );
     }
 }
 
@@ -1535,7 +1554,7 @@ fn ball_menu_home_height(state: &AppRuntimeState) -> f64 {
         .ball_menu_shortcuts
         .len();
     let rows = (n_items.clamp(1, 6) + 1) / 2;
-    156.0 + (rows.max(2) as f64) * 38.0
+    184.0 + (rows.max(2) as f64) * 38.0
 }
 
 fn toggle_main_panel(app: &AppHandle) {
@@ -2366,10 +2385,18 @@ mod commands {
         Ok(final_pos)
     }
 
+    pub(crate) fn build_ball_menu_state_pub(state: &AppRuntimeState) -> BallMenuState {
+        build_ball_menu_state(state)
+    }
+
     fn build_ball_menu_state(state: &AppRuntimeState) -> BallMenuState {
         let ts = state.tunnel_manager.state();
         let phase = ts.phase_name();
         let tunnel_running = phase != "Off" && phase != "Error";
+        let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let active_mcp_ep = ts
+            .public_url()
+            .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()));
         let mon = state.monitor.get_snapshot();
         let lb_rate = state.token_stats.snapshot().rate_tok_per_min.round().max(0.0) as u64;
         let wd_rate = state.task_watchdog.live_rate_tok_per_min();
@@ -2387,8 +2414,21 @@ mod commands {
         let avg_7d_tokens = last7d_total / active_7d_days;
         let mut shortcuts = cfg.ball_menu_shortcuts.clone();
         crate::config::migrate_ball_menu_shortcuts(&mut shortcuts);
+        let service_lights = crate::hub::build_fast_service_lights(
+            &cfg.hub_services,
+            tunnel_running,
+            mcp_port,
+            active_mcp_ep.as_deref(),
+        );
+        let last_dropped_file = state
+            .dropped_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .first()
+            .cloned();
         BallMenuState {
             tunnel_running,
+            kill_switched: state.approval_gate.is_kill_switched(),
             skin: cfg.skin.clone(),
             task_watchdog_enabled: cfg.task_watchdog_enabled,
             daily_budget_amount: cfg.daily_budget_amount,
@@ -2404,6 +2444,9 @@ mod commands {
             },
             live_rate_tok_per_min: lb_rate.max(wd_rate),
             ball_menu_shortcuts: shortcuts,
+            service_lights,
+            last_dropped_file,
+            mode_hint: "home".to_string(),
             appearance: cfg.appearance.clone(),
             theme: cfg.normalized_theme(),
         }
@@ -2464,6 +2507,8 @@ mod commands {
                 let ball_win = app.get_webview_window("ball");
                 let (w, h) = match mode.trim() {
                     "skins" => (268.0, 322.0),
+                    "qr" => (260.0, 328.0),
+                    "drop" => (256.0, 226.0),
                     _ => (236.0, ball_menu_home_height(state.inner())),
                 };
                 crate::platform::position_popup_near_ball(&menu_win, ball_win.as_ref(), w, h);
@@ -2811,9 +2856,180 @@ mod commands {
                     },
                 );
             }
+            "open_hub_wizard" | "open_hub_services" | "open_hub_qr" => {
+                let target_tab = match act {
+                    "open_hub_services" => "hub-services",
+                    "open_hub_qr" => "hub-qr",
+                    _ => "hub-wizard",
+                };
+                show_or_create_window_bg(
+                    app.clone(),
+                    "main",
+                    false,
+                    Some(Box::new(move |app_ready| {
+                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, target_tab);
+                        let app_d = app_ready.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(260)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, target_tab);
+                            tokio::time::sleep(Duration::from_millis(480)).await;
+                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, target_tab);
+                        });
+                    })),
+                );
+            }
+            "toggle_kill_switch" => {
+                if state.approval_gate.is_kill_switched() {
+                    state.approval_gate.release_kill_switch();
+                    emit_ball_state(&app, state.inner(), "");
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已解除急停，恢复远程桥接".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 2200,
+                        },
+                    );
+                } else {
+                    trigger_kill_switch_ui(&app, state.inner());
+                }
+            }
             "hide_ball" => handle_menu_action(&app, "toggle_ball"),
             "quit" => handle_menu_action(&app, "quit"),
             other => {
+                if let Some(light_id) = other.strip_prefix("hub_light:") {
+                    let lid = light_id.trim();
+                    if lid == "tailscale" {
+                        return run_ball_menu_action(app, state, "open_hub_wizard".to_string());
+                    }
+                    if lid == "muse-mcp" {
+                        let ts = state.tunnel_manager.state();
+                        if ts.phase_name() == "Off" || ts.phase_name() == "Error" {
+                            trigger_tunnel_toggle_async(app.clone(), Arc::clone(state.inner()));
+                            return Ok(());
+                        }
+                        return run_ball_menu_action(app, state, "open_hub_wizard".to_string());
+                    }
+                    let found_prof = state
+                        .config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .hub_services
+                        .iter()
+                        .find(|p| p.id == lid)
+                        .cloned();
+                    if let Some(prof) = found_prof {
+                        if prof.kind == "local_http" && !crate::hub::is_local_port_open(prof.port) {
+                            let app_s = app.clone();
+                            let p_clone = prof.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                match crate::hub::start_local_service(&p_clone) {
+                                    Ok(res) => {
+                                        let _ = app_s.emit(
+                                            EVENT_BALL_PROGRESS,
+                                            BallProgressPayload {
+                                                label: res.message,
+                                                kind: "done".to_string(),
+                                                ttl_ms: 2400,
+                                            },
+                                        );
+                                    }
+                                    Err(_) => {
+                                        show_or_create_window_bg(
+                                            app_s.clone(),
+                                            "main",
+                                            false,
+                                            Some(Box::new(|app_ready| {
+                                                let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "hub-services");
+                                            })),
+                                        );
+                                    }
+                                }
+                            });
+                            return Ok(());
+                        }
+                    }
+                    return run_ball_menu_action(app, state, "open_hub_services".to_string());
+                }
+                if let Some(path_str) = other.strip_prefix("drop_send_muse:") {
+                    let p = path_str.trim();
+                    let name = Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("文件");
+                    let prompt = format!("请查看并处理我刚拖给智枢的文件：{}", p);
+                    let ok = copy_text_to_clipboard_hidden(&prompt);
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: if ok {
+                                format!("已备好 {}，去云电脑粘贴或读收件箱", name)
+                            } else {
+                                format!("已入云电脑收件箱：{}", name)
+                            },
+                            kind: "done".to_string(),
+                            ttl_ms: 2800,
+                        },
+                    );
+                    return Ok(());
+                }
+                if let Some(path_str) = other.strip_prefix("drop_send_cmdc:") {
+                    let p = path_str.trim();
+                    let cmd_text = format!("cmdc-pool -p \"请分析并处理文件：{}\"", p);
+                    let _ = copy_text_to_clipboard_hidden(&cmd_text);
+                    let parent = Path::new(p).parent().map(Path::to_path_buf);
+                    let _ = crate::hub::run_cmdc_quick_action("open_terminal", parent.as_deref());
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已复制 cmdc 指令并打开终端".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 2600,
+                        },
+                    );
+                    return Ok(());
+                }
+                if let Some(path_str) = other.strip_prefix("drop_apply_skin:") {
+                    let img_path = PathBuf::from(path_str.trim());
+                    if let Ok(bytes) = std::fs::read(&img_path) {
+                        if bytes.len() <= 380_000 {
+                            let ext = img_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("png")
+                                .to_ascii_lowercase();
+                            let mime = match ext.as_str() {
+                                "jpg" | "jpeg" => "image/jpeg",
+                                "webp" => "image/webp",
+                                _ => "image/png",
+                            };
+                            let data_url = format!(
+                                "data:{};base64,{}",
+                                mime,
+                                base64::engine::general_purpose::STANDARD.encode(&bytes)
+                            );
+                            let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, data_url);
+                            let _ = app.emit(
+                                EVENT_BALL_PROGRESS,
+                                BallProgressPayload {
+                                    label: "已设为悬浮球皮肤".to_string(),
+                                    kind: "done".to_string(),
+                                    ttl_ms: 2200,
+                                },
+                            );
+                        } else {
+                            let _ = app.emit(
+                                EVENT_BALL_PROGRESS,
+                                BallProgressPayload {
+                                    label: "图片超过 380KB，请先压缩再换肤".to_string(),
+                                    kind: "warn".to_string(),
+                                    ttl_ms: 2600,
+                                },
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(sid) = other.strip_prefix("shortcut:") {
                     let found = state
                         .config
@@ -3840,6 +4056,344 @@ mod commands {
     ) -> Result<Vec<BridgeQuizReport>, String> {
         Ok(state.bridge_fp.list_reports())
     }
+
+    #[tauri::command]
+    pub async fn get_hub_snapshot(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::hub::HubSnapshot, AppError> {
+        let (profiles, onboarding_dismissed) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            (cfg.hub_services.clone(), cfg.onboarding_dismissed)
+        };
+        let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let mcp_token = state.auth.mcp_token().to_string();
+        let active_mcp_public_url = state
+            .tunnel_manager
+            .state()
+            .public_url()
+            .map(ToString::to_string);
+        let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::hub::inspect_hub_snapshot(
+                &profiles,
+                mcp_port,
+                &mcp_token,
+                active_mcp_public_url,
+                bin_dir.as_deref(),
+                onboarding_dismissed,
+            )
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))
+    }
+
+    #[tauri::command]
+    pub fn save_hub_services(
+        state: State<'_, Arc<AppRuntimeState>>,
+        services: Vec<crate::config::HubServiceProfile>,
+    ) -> Result<Vec<crate::config::HubServiceProfile>, AppError> {
+        let mut clean = Vec::new();
+        for mut s in services.into_iter().take(12) {
+            s.id = s.id.trim().to_string();
+            s.name = s.name.trim().to_string();
+            if s.id.is_empty() || s.name.is_empty() {
+                continue;
+            }
+            if !matches!(s.kind.as_str(), "builtin_mcp" | "local_http" | "cli_tool") {
+                s.kind = "local_http".to_string();
+            }
+            if !matches!(s.exposure.as_str(), "serve" | "funnel" | "none") {
+                s.exposure = "serve".to_string();
+            }
+            clean.push(s);
+        }
+        if clean.is_empty() {
+            clean = crate::config::default_hub_services();
+        }
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.hub_services = clean.clone();
+        }
+        state.persist_config();
+        Ok(clean)
+    }
+
+    #[tauri::command]
+    pub fn set_onboarding_dismissed(
+        state: State<'_, Arc<AppRuntimeState>>,
+        dismissed: bool,
+    ) -> Result<(), AppError> {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.onboarding_dismissed = dismissed;
+        }
+        state.persist_config();
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn hub_service_action(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        service_id: String,
+        action: String,
+    ) -> Result<crate::hub::HubActionResult, AppError> {
+        let sid = service_id.trim().to_string();
+        let act = action.trim().to_string();
+        let prof = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            cfg.hub_services.iter().find(|p| p.id == sid).cloned()
+        }
+        .ok_or_else(|| AppError::Config(format!("未找到服务配置：{}", sid)))?;
+
+        let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let effective_port = if prof.kind == "builtin_mcp" {
+            mcp_port
+        } else {
+            prof.port
+        };
+        let ws_dir = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_workspace
+            .clone();
+
+        match act.as_str() {
+            "start_local" => {
+                if prof.kind == "builtin_mcp" {
+                    let chosen = {
+                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                        let ts = crate::hub::inspect_tailscale_env();
+                        let k = if ts.installed && ts.logged_in {
+                            TunnelKind::Tailscale
+                        } else if cfg.tunnel_kind == TunnelKind::None {
+                            TunnelKind::Cloudflare
+                        } else {
+                            cfg.tunnel_kind
+                        };
+                        cfg.tunnel_kind = k;
+                        cfg.last_active_tunnel_kind = Some(k);
+                        k
+                    };
+                    state.persist_config();
+                    start_tunnel_kind_async(app, Arc::clone(state.inner()), chosen);
+                    return Ok(crate::hub::HubActionResult {
+                        ok: true,
+                        message: format!("正在启动「{:?}」通道连接云电脑…", chosen),
+                        url: None,
+                        detail: None,
+                    });
+                }
+                tokio::task::spawn_blocking(move || crate::hub::start_local_service(&prof))
+                    .await
+                    .map_err(|e| AppError::Io(e.to_string()))?
+            }
+            "expose_serve" | "expose_funnel" => {
+                let mode = if act == "expose_funnel" {
+                    "funnel"
+                } else {
+                    "serve"
+                };
+                if prof.kind == "builtin_mcp" && mode == "funnel" {
+                    {
+                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                        cfg.tunnel_kind = TunnelKind::Tailscale;
+                        cfg.last_active_tunnel_kind = Some(TunnelKind::Tailscale);
+                    }
+                    state.persist_config();
+                }
+                tokio::task::spawn_blocking(move || {
+                    crate::hub::expose_service_tailscale(&prof, effective_port, mode)
+                })
+                .await
+                .map_err(|e| AppError::Io(e.to_string()))?
+            }
+            "unexpose" => {
+                if prof.kind == "builtin_mcp" {
+                    let app_cb = app.clone();
+                    let state_cb = Arc::clone(state.inner());
+                    let cb = Arc::new(move |ts: &TunnelState| {
+                        let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+                        emit_ball_state(&app_cb, &state_cb, "");
+                    });
+                    let _ = state.tunnel_manager.stop(Some(cb)).await;
+                }
+                tokio::task::spawn_blocking(move || {
+                    crate::hub::unexpose_service_tailscale(&prof, effective_port)
+                })
+                .await
+                .map_err(|e| AppError::Io(e.to_string()))?
+            }
+            "cmdc_status" | "cmdc_reset" | "cmdc_terminal" => {
+                let sub = match act.as_str() {
+                    "cmdc_status" => "status",
+                    "cmdc_reset" => "reset",
+                    _ => "open_terminal",
+                };
+                tokio::task::spawn_blocking(move || {
+                    crate::hub::run_cmdc_quick_action(sub, ws_dir.as_deref())
+                })
+                .await
+                .map_err(|e| AppError::Io(e.to_string()))?
+            }
+            _ => Err(AppError::Config(format!("不支持的服务操作：{}", act))),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn hub_helper_action(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        action: String,
+    ) -> Result<crate::hub::HubActionResult, AppError> {
+        let act = action.trim().to_string();
+        use tauri_plugin_opener::OpenerExt;
+        match act.as_str() {
+            "tailscale_open_download" => {
+                let _ = app
+                    .opener()
+                    .open_url("https://tailscale.com/download/windows", None::<&str>);
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "已打开 Tailscale 官方下载页，装完登录回来点「重新体检」即可。".to_string(),
+                    url: None,
+                    detail: None,
+                })
+            }
+            "tailscale_admin_dns" => {
+                let _ = app
+                    .opener()
+                    .open_url("https://login.tailscale.com/admin/dns", None::<&str>);
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "已打开 Tailscale DNS 页，请打开 MagicDNS 与 HTTPS Certificates。".to_string(),
+                    url: None,
+                    detail: None,
+                })
+            }
+            "tailscale_admin_acls" => {
+                let _ = app
+                    .opener()
+                    .open_url("https://login.tailscale.com/admin/acls", None::<&str>);
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "已打开 Tailscale 权限后台，可在此为本机开启 Funnel 公网权限。".to_string(),
+                    url: None,
+                    detail: None,
+                })
+            }
+            "adb_open_download" => {
+                let _ = app.opener().open_url(
+                    "https://developer.android.com/tools/releases/platform-tools",
+                    None::<&str>,
+                );
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "已打开 Google 官方 Android Platform-Tools 页面。".to_string(),
+                    url: None,
+                    detail: None,
+                })
+            }
+            "scrcpy_open_download" => {
+                let _ = app.opener().open_url(
+                    "https://github.com/Genymobile/scrcpy/releases/latest",
+                    None::<&str>,
+                );
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "已打开开源手机投屏工具 scrcpy 官方发布页。".to_string(),
+                    url: None,
+                    detail: None,
+                })
+            }
+            "tailscale_winget" | "tailscale_launch_gui" => {
+                tokio::task::spawn_blocking(move || crate::hub::launch_tailscale_gui_or_install(&act))
+                    .await
+                    .map_err(|e| AppError::Io(e.to_string()))?
+            }
+            "adb_download" => {
+                let bin_dir = state
+                    .paths
+                    .as_ref()
+                    .map(|p| p.bin_dir.clone())
+                    .ok_or_else(|| AppError::Config("未找到数据目录".into()))?;
+                let proxy_mode = state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proxy_mode
+                    .clone();
+                crate::hub::download_official_adb(&bin_dir, &proxy_mode).await
+            }
+            "cloudflared_download" => {
+                let bin_dir = state
+                    .paths
+                    .as_ref()
+                    .map(|p| p.bin_dir.clone())
+                    .ok_or_else(|| AppError::Config("未找到数据目录".into()))?;
+                let proxy_mode = state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proxy_mode
+                    .clone();
+                let provider = CloudflareProvider::new(
+                    bin_dir,
+                    None,
+                    None,
+                    proxy_mode,
+                    Arc::clone(&state.driver),
+                );
+                let path = provider.ensure_binary().await?;
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "✅ 免登录备用通道（cloudflared）已按需装入数据目录！".to_string(),
+                    url: None,
+                    detail: Some(path.display().to_string()),
+                })
+            }
+            _ => Err(AppError::Config(format!("未知辅助动作：{}", act))),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn hub_adb_connect(
+        state: State<'_, Arc<AppRuntimeState>>,
+        addr: String,
+        pair_code: Option<String>,
+    ) -> Result<crate::hub::HubActionResult, AppError> {
+        let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::hub::adb_connect_wireless(bin_dir.as_deref(), &addr, pair_code.as_deref())
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))?
+    }
+
+    #[tauri::command]
+    pub async fn hub_probe_url(
+        state: State<'_, Arc<AppRuntimeState>>,
+        url: String,
+    ) -> Result<crate::hub::HubProbeResult, AppError> {
+        let proxy_mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        Ok(crate::hub::probe_hub_url(&url, &proxy_mode).await)
+    }
+
+    #[tauri::command]
+    pub fn generate_qr_svg_cmd(content: String) -> Result<String, AppError> {
+        crate::hub::generate_qr_svg(&content)
+    }
+
+    #[tauri::command]
+    pub fn copy_text_clipboard(text: String) -> Result<bool, AppError> {
+        Ok(copy_text_to_clipboard_hidden(&text))
+    }
 }
 
 pub fn run() {
@@ -3998,6 +4552,15 @@ pub fn run() {
             commands::list_bridge_quiz_reports,
             commands::get_ball_menu_state,
             commands::run_ball_menu_action,
+            commands::get_hub_snapshot,
+            commands::save_hub_services,
+            commands::set_onboarding_dismissed,
+            commands::hub_service_action,
+            commands::hub_helper_action,
+            commands::hub_adb_connect,
+            commands::hub_probe_url,
+            commands::generate_qr_svg_cmd,
+            commands::copy_text_clipboard,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());

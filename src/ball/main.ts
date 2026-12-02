@@ -222,7 +222,8 @@ function initBallUi(): void {
   const root = $('orb-root'), wrap = $('orb-wrap'), cv = $<HTMLCanvasElement>('orb-canvas');
   const img = $<HTMLImageElement>('orb-skin-img'), pill = $('orb-pill'), pillText = $('pill-text');
   const pillDot = $('pill-dot'), islandSpark = $<HTMLCanvasElement>('island-spark'), islandSub = $('island-sub');
-  const islandActs = $('island-acts');
+  const islandActs = $('island-acts'), stopBtn = $<HTMLButtonElement>('btn-island-stop');
+  const dashBtn = $('btn-island-dash'), fpBtn = $('btn-island-fp');
   if (!root || !img || !pill || !pillText) return;
 
   const orb = cv ? createOrbCanvasController(cv) : null;
@@ -232,7 +233,7 @@ function initBallUi(): void {
   };
   let peekOn = false, peekT: number | null = null, dropT: number | null = null;
   let hoverT: number | null = null, leaveT: number | null = null, hoverPillOn = false;
-  let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism';
+  let vis: BallVisualState = 'off', skin: OrbSkinId = 'prism', killSwitched = false;
   let ballSize: OrbSizeTier = 'md';
   let activePreset = 'obsidian-prism';
   let currentTier: OrbMeterTier = 'calm';
@@ -491,13 +492,27 @@ function initBallUi(): void {
     unpeek();
     pill.hidden = false;
 
+    const showStop = killSwitched || vis === 'working' || vis === 'approval';
+    if (stopBtn) {
+      stopBtn.hidden = !showStop;
+      stopBtn.classList.toggle('is-resume', killSwitched);
+      stopBtn.title = killSwitched
+        ? '已急停：点此解除急停恢复远程桥接'
+        : '紧急刹车：立刻截断云端远程操控';
+      stopBtn.innerHTML = killSwitched
+        ? '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><polygon points="5,3.2 13,8 5,12.8"></polygon></svg>'
+        : '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8"></rect></svg>';
+    }
+    if (dashBtn) dashBtn.hidden = showStop && !hoverPillOn;
+    if (fpBtn) fpBtn.hidden = showStop && !hoverPillOn;
+
     if (capOn && capSt) {
       root.dataset.pillKind = capSt.kind;
       pillText.textContent = capSt.label;
-      if (islandSub) islandSub.textContent = capSubText;
+      if (islandSub) islandSub.textContent = capSubText || (killSwitched ? '点右侧按钮可恢复' : vis === 'working' ? '点右侧红钮秒断操控' : '');
       if (islandSpark) islandSpark.hidden = true;
       if (pillDot) pillDot.hidden = false;
-      if (islandActs) islandActs.hidden = !hoverPillOn;
+      if (islandActs) islandActs.hidden = !(hoverPillOn || showStop);
     } else if (showLive) {
       root.dataset.pillKind = '';
       const rateTxt = formatLiveRateChip(liveRatePerMin);
@@ -507,7 +522,7 @@ function initBallUi(): void {
       }
       if (islandSpark) islandSpark.hidden = false;
       if (pillDot) pillDot.hidden = true;
-      if (islandActs) islandActs.hidden = !hoverPillOn;
+      if (islandActs) islandActs.hidden = !(hoverPillOn || showStop);
       renderSparkCanvas();
     } else {
       root.dataset.pillKind = '';
@@ -566,6 +581,11 @@ function initBallUi(): void {
   });
   capRef = cap;
 
+  stopBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (killSwitched) q(ipc.releaseKillSwitch());
+    else q(ipc.triggerKillSwitch());
+  });
   $('btn-island-dash')?.addEventListener('click', (e) => {
     e.stopPropagation();
     hideHoverPill();
@@ -585,6 +605,7 @@ function initBallUi(): void {
   };
   const applyState = (ev: BallStateEvent) => {
     peekOn = ev.edge_peek;
+    killSwitched = Boolean(ev.kill_switched);
     vis = ev.kill_switched ? 'approval' : mapTunnelToBallState(ev.tunnel_kind, ev.tunnel_phase, ev.has_working_job, ev.has_pending_approval);
     skin = normalizeOrbSkin(ev.skin);
     root.className = `${root.className.replace(/\b(?:state|skin)-\S+/g, '').trim()} state-${vis} skin-${skin}`;

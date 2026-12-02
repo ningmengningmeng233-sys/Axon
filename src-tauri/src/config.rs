@@ -516,6 +516,97 @@ pub struct AppConfig {
     pub ball_size: String,
     #[serde(default = "default_ball_menu_shortcuts")]
     pub ball_menu_shortcuts: Vec<BallMenuShortcut>,
+    #[serde(default = "default_hub_services")]
+    pub hub_services: Vec<HubServiceProfile>,
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubServiceProfile {
+    pub id: String,
+    pub name: String,
+    /// "builtin_mcp" | "local_http" | "cli_tool"
+    pub kind: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub launch_path: Option<String>,
+    #[serde(default)]
+    pub launch_args: Vec<String>,
+    /// "serve" (private Tailnet) | "funnel" (public) | "none"
+    #[serde(default = "default_hub_exposure")]
+    pub exposure: String,
+    /// Tailscale HTTPS port preference (0 = auto)
+    #[serde(default)]
+    pub tailscale_port: u16,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub guide_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub pinned_in_menu: bool,
+}
+
+fn default_hub_exposure() -> String {
+    "serve".to_string()
+}
+
+pub fn default_hub_services() -> Vec<HubServiceProfile> {
+    vec![
+        HubServiceProfile {
+            id: "muse-mcp".to_string(),
+            name: "Muse / 云电脑桥接".to_string(),
+            kind: "builtin_mcp".to_string(),
+            port: 0,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "funnel".to_string(),
+            tailscale_port: 443,
+            description: "安全把本机工作区与手机能力连给 Muse 等云电脑".to_string(),
+            guide_url: Some("https://tailscale.com/download/windows".to_string()),
+            pinned_in_menu: true,
+        },
+        HubServiceProfile {
+            id: "cmdc-pak".to_string(),
+            name: "cmdc-pak 网关".to_string(),
+            kind: "local_http".to_string(),
+            port: 8787,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 8443,
+            description: "本机 cmdc-pak 聚合网关（默认端口 8787）".to_string(),
+            guide_url: None,
+            pinned_in_menu: true,
+        },
+        HubServiceProfile {
+            id: "hark-gateway".to_string(),
+            name: "hark 账号网关".to_string(),
+            kind: "local_http".to_string(),
+            port: 8791,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 10000,
+            description: "自研 hark 账号池运维面板（默认端口 8791）".to_string(),
+            guide_url: None,
+            pinned_in_menu: true,
+        },
+        HubServiceProfile {
+            id: "cmdc-pool".to_string(),
+            name: "cmdc 命令行池".to_string(),
+            kind: "cli_tool".to_string(),
+            port: 0,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "none".to_string(),
+            tailscale_port: 0,
+            description: "本机 Command Code 多账号轮换池（一键体检 / 重置冷却）".to_string(),
+            guide_url: None,
+            pinned_in_menu: true,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +738,8 @@ impl Default for AppConfig {
             ball_opacity: default_ball_opacity(),
             ball_size: default_ball_size(),
             ball_menu_shortcuts: default_ball_menu_shortcuts(),
+            hub_services: default_hub_services(),
+            onboarding_dismissed: false,
         }
     }
 }
@@ -1343,6 +1436,7 @@ pub fn read_legacy_config_for_apply(legacy_path: &Path) -> Result<LegacyImportPa
             match raw.to_ascii_lowercase().as_str() {
                 "ngrok" => Some(TunnelKind::Ngrok),
                 "cloudflare" | "cf" | "cloudflared" => Some(TunnelKind::Cloudflare),
+                "tailscale" | "ts" => Some(TunnelKind::Tailscale),
                 "custom" | "frpc" | "bore" => Some(TunnelKind::Custom),
                 "none" | "local" => Some(TunnelKind::None),
                 _ => None,

@@ -515,8 +515,111 @@ export interface PickedShortcutTarget {
   label: string;
 }
 
+export interface HubServiceProfile {
+  id: string;
+  name: string;
+  kind: 'builtin_mcp' | 'local_http' | 'cli_tool';
+  port: number;
+  launch_path?: string | null;
+  launch_args: string[];
+  exposure: 'serve' | 'funnel' | 'none';
+  tailscale_port: number;
+  description: string;
+  guide_url?: string | null;
+  pinned_in_menu: boolean;
+}
+
+export interface TailscaleRouteInfo {
+  https_port: number;
+  local_port: number | null;
+  target: string;
+  funnel_public: boolean;
+  url: string;
+}
+
+export interface TailscaleEnvStatus {
+  installed: boolean;
+  bin_path: string | null;
+  service_running: boolean;
+  logged_in: boolean;
+  backend_state: string;
+  dns_name: string | null;
+  tailscale_ip: string | null;
+  funnel_ready: boolean;
+  hint: string;
+  active_routes: TailscaleRouteInfo[];
+}
+
+export interface AdbDeviceInfo {
+  serial: string;
+  state: string;
+  model: string;
+}
+
+export interface PhoneAdbStatus {
+  adb_installed: boolean;
+  adb_path: string | null;
+  scrcpy_installed: boolean;
+  devices: AdbDeviceInfo[];
+  hint: string;
+}
+
+export interface HubServiceStatus {
+  profile: HubServiceProfile;
+  effective_port: number;
+  local_online: boolean;
+  detected_path: string | null;
+  tailscale_exposed: boolean;
+  tailscale_mode: 'serve' | 'funnel' | 'none' | string;
+  tailscale_port: number;
+  tailscale_url: string | null;
+  local_url: string | null;
+}
+
+export interface HubSnapshot {
+  tailscale: TailscaleEnvStatus;
+  cloudflared_installed: boolean;
+  active_mcp_public_url: string | null;
+  active_mcp_endpoint: string | null;
+  phone: PhoneAdbStatus;
+  services: HubServiceStatus[];
+  onboarding_steps: [boolean, boolean, boolean];
+  onboarding_dismissed: boolean;
+}
+
+export interface HubActionResult {
+  ok: boolean;
+  message: string;
+  url: string | null;
+  detail: string | null;
+}
+
+export interface HubProbeResult {
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number;
+  diagnosis: string;
+}
+
+export interface DroppedFileItem {
+  path: string;
+  name: string;
+  is_image: boolean;
+  size_bytes: number;
+  dropped_at_ms: number;
+}
+
+export interface BallServiceLight {
+  id: string;
+  short_name: string;
+  state: 'online' | 'exposed' | 'offline' | 'warn';
+  title: string;
+  copy_url: string | null;
+}
+
 export interface BallMenuState {
   tunnel_running: boolean;
+  kill_switched?: boolean;
   skin: string;
   task_watchdog_enabled: boolean;
   daily_budget_amount: number;
@@ -529,6 +632,9 @@ export interface BallMenuState {
   currency: CurrencyCode;
   live_rate_tok_per_min: number;
   ball_menu_shortcuts: BallMenuShortcut[];
+  service_lights?: BallServiceLight[];
+  last_dropped_file?: DroppedFileItem | null;
+  mode_hint?: 'home' | 'drop' | 'qr' | string;
   appearance: AppearanceConfig;
   theme: ThemeMode;
 }
@@ -955,4 +1061,15 @@ export const ipc = {
   getBridgeQuizPrompt: (targetName?: string) => c<string>('get_bridge_quiz_prompt', { targetName: targetName ?? null }),
   evaluateBridgeQuiz: (peerName: string, rawAnswer: string) => c<BridgeQuizReport>('evaluate_bridge_quiz', { peerName, rawAnswer }),
   listBridgeQuizReports: z<BridgeQuizReport[]>('list_bridge_quiz_reports'),
+  getHubSnapshot: z<HubSnapshot>('get_hub_snapshot'),
+  saveHubServices: (services: HubServiceProfile[]) => c<HubServiceProfile[]>('save_hub_services', { services }),
+  setOnboardingDismissed: (dismissed: boolean) => c<void>('set_onboarding_dismissed', { dismissed }),
+  hubServiceAction: (serviceId: string, action: string) =>
+    c<HubActionResult>('hub_service_action', { serviceId, action }),
+  hubHelperAction: (action: string) => c<HubActionResult>('hub_helper_action', { action }),
+  hubAdbConnect: (addr: string, pairCode?: string | null) =>
+    c<HubActionResult>('hub_adb_connect', { addr, pairCode: pairCode ?? null }),
+  hubProbeUrl: (url: string) => c<HubProbeResult>('hub_probe_url', { url }),
+  generateQrSvg: (content: string) => c<string>('generate_qr_svg_cmd', { content }),
+  copyTextClipboard: (text: string) => c<boolean>('copy_text_clipboard', { text }),
 };

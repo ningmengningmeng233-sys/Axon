@@ -731,6 +731,7 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   const ballHtml = readFileSync(new URL('../../ball.html', import.meta.url), 'utf8');
   assert.match(ballHtml, /id="island-pill"/);
   assert.match(ballHtml, /id="island-spark"/);
+  assert.match(ballHtml, /id="btn-island-stop"/);
   assert.match(ballHtml, /id="btn-island-dash"/);
   assert.match(ballHtml, /id="btn-island-fp"/);
 
@@ -739,8 +740,14 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(panelHtml, /id="orb-preview-studio"/);
   assert.match(panelHtml, /id="orb-preview-canvas"/);
   assert.match(panelHtml, /id="orb-usage-demo"/);
+  assert.match(panelHtml, /id="onboarding-strip"/);
+  assert.match(panelHtml, /id="hub-wizard-modal"/);
+  assert.match(panelHtml, /id="btn-open-hub-wizard"/);
 
   const menuHtml = readFileSync(new URL('../../ball-menu.html', import.meta.url), 'utf8');
+  assert.match(menuHtml, /id="bmServiceLights"/);
+  assert.match(menuHtml, /id="bmQrPanel"/);
+  assert.match(menuHtml, /id="bmDropPanel"/);
   assert.match(menuHtml, /id="bmPreviewStudio"/);
   assert.match(menuHtml, /id="bmPreviewCanvas"/);
   assert.match(menuHtml, /id="bmTierBar"/);

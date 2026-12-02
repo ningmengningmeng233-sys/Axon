@@ -9,7 +9,14 @@ import {
   type OrbSkinId,
 } from '../ball/orb_canvas.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
-import type { AppearanceUpdatedPayload, BallMenuShortcut, BallMenuState } from '../shared/ipc.ts';
+import type {
+  AppearanceUpdatedPayload,
+  BallMenuShortcut,
+  BallMenuState,
+  BallServiceLight,
+  DroppedFileItem,
+  HubSnapshot,
+} from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 
 const $ = (id: string) => document.getElementById(id);
@@ -48,15 +55,19 @@ const ORB_SKIN_ITEMS: ReadonlyArray<readonly [OrbSkinId, string, string]> = [
   ['light', '钛金', '量子钛金虹彩'],
 ];
 
-let skinPickerOpen = false;
+type MenuViewMode = 'home' | 'skins' | 'qr' | 'drop';
+let viewMode: MenuViewMode = 'home';
 let skinGridBuilt = false;
-let lastSkinModeOpenedAt = 0;
+let lastModeSwitchAt = 0;
 let currentState: BallMenuState | null = null;
 let currentSkin: OrbSkinId = 'prism';
 let hoveredSkin: OrbSkinId | null = null;
 let previewTier: OrbMeterTier = 'calm';
 let previewOrb: OrbCanvasController | null = null;
 let currentSize: 'sm' | 'md' | 'lg' = 'md';
+let activeQrTargetId = 'muse-mcp';
+let activeQrUrl = '';
+let activeDroppedFile: DroppedFileItem | null = null;
 
 function disposePreviewOrb(): void {
   if (!previewOrb) return;
@@ -94,7 +105,7 @@ function syncTierButtons(): void {
 }
 
 function syncPreviewOrb(): void {
-  if (!skinPickerOpen) {
+  if (viewMode !== 'skins') {
     disposePreviewOrb();
     return;
   }
@@ -160,6 +171,12 @@ function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
       return wrap('<path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"></path><polyline points="13.5 2.5 13.5 5.6 10.4 5.6"></polyline>');
     case 'toggle_tunnel':
       return wrap('<path d="M8.8 2L3.8 9h4l-.6 5 5-7h-4z"></path>');
+    case 'open_hub_wizard':
+      return wrap('<circle cx="4.5" cy="8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><line x1="6.3" y1="7" x2="9.7" y2="5.2"></line><line x1="6.3" y1="9" x2="9.7" y2="10.8"></line>');
+    case 'open_qr_popup':
+      return wrap('<rect x="2.5" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="9.3" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="2.5" y="9.3" width="4.2" height="4.2" rx="0.6"></rect><path d="M9.5 9.5h1.8v1.8h-1.8zM12 11.8h1.5v1.7h-1.5zM9.5 12.2h1.5"></path>');
+    case 'toggle_kill_switch':
+      return wrap('<circle cx="8" cy="8" r="5.5"></circle><rect x="5.6" y="5.6" width="4.8" height="4.8" rx="0.9"></rect>');
     case 'copy_bridge':
       return wrap('<path d="M6.6 9.4l2.8-2.8"></path><path d="M5.2 10.8a2.6 2.6 0 0 1 0-3.7l1.2-1.2a2.6 2.6 0 0 1 3.7 0"></path><path d="M10.8 5.2a2.6 2.6 0 0 1 0 3.7l-1.2 1.2a2.6 2.6 0 0 1-3.7 0"></path>');
     default:
@@ -167,30 +184,161 @@ function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
   }
 }
 
-function setSkinPickerMode(open: boolean, notifyResize = true): void {
-  const wasOpen = skinPickerOpen;
-  skinPickerOpen = open;
+function fmtFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function renderServiceLights(lights: BallServiceLight[]): void {
+  const wrap = $('bmServiceLights');
+  if (!wrap) return;
+  wrap.replaceChildren();
+  for (const item of lights.slice(0, 4)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `bm-light-pill is-${item.state}`;
+    btn.title = item.title;
+    const dot = document.createElement('span');
+    dot.className = 'bm-light-dot';
+    const lb = document.createElement('span');
+    lb.textContent = item.short_name;
+    btn.append(dot, lb);
+    btn.addEventListener('click', () => {
+      void ipc.runBallMenuAction(`hub_light:${item.id}`);
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function renderDropPanel(file: DroppedFileItem | null): void {
+  activeDroppedFile = file;
+  const nameEl = $('bmDropName');
+  const sizeEl = $('bmDropSize');
+  const skinBtn = $('bmDropSkinBtn');
+  if (nameEl) nameEl.textContent = file ? file.name : '暂无拖放文件';
+  if (sizeEl) sizeEl.textContent = file ? fmtFileSize(file.size_bytes) : '';
+  if (skinBtn) skinBtn.hidden = !(file && file.is_image);
+}
+
+async function renderQrPanel(): Promise<void> {
+  const tabsEl = $('bmQrTabs');
+  const boxEl = $('bmQrBox');
+  const metaEl = $('bmQrMeta');
+  const copyBtn = $('bmQrCopyBtn') as HTMLButtonElement | null;
+  if (!tabsEl || !boxEl || !metaEl) return;
+
+  boxEl.innerHTML = '<span class="bm-qr-empty">正在检测在线通道…</span>';
+  activeQrUrl = '';
+  if (copyBtn) copyBtn.disabled = true;
+
+  let snap: HubSnapshot | null = null;
+  try {
+    snap = await ipc.getHubSnapshot();
+  } catch {
+    boxEl.innerHTML = '<span class="bm-qr-empty">读取服务状态失败</span>';
+    return;
+  }
+
+  const candidates = snap.services.filter((s) => s.profile.kind !== 'cli_tool');
+  if (!candidates.some((c) => c.profile.id === activeQrTargetId) && candidates.length > 0) {
+    activeQrTargetId = candidates[0].profile.id;
+  }
+
+  tabsEl.replaceChildren();
+  for (const svc of candidates.slice(0, 4)) {
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.className = `bm-qr-tab${svc.profile.id === activeQrTargetId ? ' is-active' : ''}`;
+    tab.textContent = svc.profile.id === 'muse-mcp'
+      ? '云电脑'
+      : svc.profile.id === 'cmdc-pak'
+        ? 'pak'
+        : svc.profile.id === 'hark-gateway'
+          ? 'hark'
+          : svc.profile.name.slice(0, 4);
+    tab.addEventListener('click', () => {
+      activeQrTargetId = svc.profile.id;
+      void renderQrPanel();
+    });
+    tabsEl.appendChild(tab);
+  }
+
+  const picked = candidates.find((c) => c.profile.id === activeQrTargetId);
+  const url = picked?.tailscale_url
+    || (picked?.profile.kind === 'builtin_mcp' ? snap.active_mcp_endpoint : null)
+    || null;
+
+  if (!url) {
+    boxEl.innerHTML = '<span class="bm-qr-empty">该服务还没开启远程通道<br/>点下方「连接向导」一键开启</span>';
+    metaEl.textContent = picked
+      ? `${picked.profile.name} 当前未暴露到 Tailscale / 公网`
+      : '尚未配置远程服务';
+    return;
+  }
+
+  activeQrUrl = url;
+  if (copyBtn) copyBtn.disabled = false;
+  metaEl.textContent = picked?.tailscale_mode === 'serve'
+    ? '🔒 仅限你自己的 Tailscale 设备扫码'
+    : '🌐 公网可扫（含地址/密钥，请勿外泄）';
+  try {
+    const svg = await ipc.generateQrSvg(url);
+    boxEl.innerHTML = svg;
+  } catch {
+    boxEl.innerHTML = '<span class="bm-qr-empty">二维码生成失败</span>';
+  }
+}
+
+function setViewMode(mode: MenuViewMode, notifyResize = true): void {
+  const prev = viewMode;
+  viewMode = mode;
   const glance = $('bmGlance');
+  const lights = $('bmServiceLights');
   const previewStudio = $('bmPreviewStudio');
   const grid = $('bmShortcutsGrid');
   const skinGrid = $('bmSkinGrid');
   const sizeBar = $('bmSizeBar');
+  const qrPanel = $('bmQrPanel');
+  const dropPanel = $('bmDropPanel');
   const titleEl = $('bmSectionTitle');
   const actBtn = $('bmSectionAction');
+  const qrBtn = $('bmQrOpenBtn');
   const body = $('bmBody');
-  if (glance) glance.hidden = open;
-  if (previewStudio) previewStudio.hidden = !open;
-  if (grid) grid.hidden = open;
-  if (skinGrid) skinGrid.hidden = !open;
-  if (sizeBar) sizeBar.hidden = !open;
+
+  if (glance) glance.hidden = mode !== 'home';
+  if (lights) lights.hidden = mode !== 'home';
+  if (previewStudio) previewStudio.hidden = mode !== 'skins';
+  if (grid) grid.hidden = mode !== 'home';
+  if (skinGrid) skinGrid.hidden = mode !== 'skins';
+  if (sizeBar) sizeBar.hidden = mode !== 'skins';
+  if (qrPanel) qrPanel.hidden = mode !== 'qr';
+  if (dropPanel) dropPanel.hidden = mode !== 'drop';
+  if (qrBtn) qrBtn.hidden = mode !== 'home';
   if (body) body.scrollTop = 0;
-  if (titleEl) titleEl.textContent = open ? '灵珠皮肤与大小' : '快捷动作';
-  if (actBtn) {
-    actBtn.textContent = open ? '← 返回' : '自定义';
-    actBtn.title = open ? '返回快捷动作' : '打开控制中心管理右键快捷项';
+
+  if (titleEl) {
+    titleEl.textContent = mode === 'skins'
+      ? '灵珠皮肤与大小'
+      : mode === 'qr'
+        ? '手机扫码直连'
+        : mode === 'drop'
+          ? '已接住拖放文件'
+          : '快捷动作';
   }
-  if (open) {
-    lastSkinModeOpenedAt = Date.now();
+  if (actBtn) {
+    actBtn.textContent = mode === 'home' ? '自定义' : '← 返回';
+    actBtn.title = mode === 'home' ? '打开控制中心管理右键快捷项' : '返回快捷动作';
+  }
+
+  if (mode !== 'skins') {
+    hoveredSkin = null;
+    disposePreviewOrb();
+  }
+
+  if (mode === 'skins') {
+    lastModeSwitchAt = Date.now();
     hoveredSkin = null;
     ensureSkinGridBuilt();
     syncActiveSkinButtons();
@@ -198,10 +346,16 @@ function setSkinPickerMode(open: boolean, notifyResize = true): void {
     syncTierButtons();
     syncPreviewOrb();
     if (notifyResize) void ipc.runBallMenuAction('menu_mode:skins');
-  } else {
-    hoveredSkin = null;
-    disposePreviewOrb();
-    if (notifyResize && wasOpen) void ipc.runBallMenuAction('menu_mode:home');
+  } else if (mode === 'qr') {
+    lastModeSwitchAt = Date.now();
+    void renderQrPanel();
+    if (notifyResize) void ipc.runBallMenuAction('menu_mode:qr');
+  } else if (mode === 'drop') {
+    lastModeSwitchAt = Date.now();
+    renderDropPanel(currentState?.last_dropped_file ?? activeDroppedFile);
+    if (notifyResize) void ipc.runBallMenuAction('menu_mode:drop');
+  } else if (notifyResize && prev !== 'home') {
+    void ipc.runBallMenuAction('menu_mode:home');
   }
 }
 
@@ -294,7 +448,11 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean, tunnelR
     if (lb) lb.textContent = labelText;
     btn.addEventListener('click', () => {
       if (item.kind === 'builtin' && item.target === 'open_orb_skin') {
-        setSkinPickerMode(true);
+        setViewMode('skins', true);
+        return;
+      }
+      if (item.kind === 'builtin' && item.target === 'open_qr_popup') {
+        setViewMode('qr', true);
         return;
       }
       void ipc.runBallMenuAction(`shortcut:${item.id}`);
@@ -338,8 +496,17 @@ function renderState(st: BallMenuState): void {
     rateEl.classList.toggle('is-live', live);
   }
 
-  if (!(skinPickerOpen && Date.now() - lastSkinModeOpenedAt < 450)) {
-    setSkinPickerMode(false, false);
+  renderServiceLights(st.service_lights ?? []);
+  renderDropPanel(st.last_dropped_file ?? null);
+  const desiredMode: MenuViewMode = st.mode_hint === 'drop' && st.last_dropped_file
+    ? 'drop'
+    : st.mode_hint === 'qr'
+      ? 'qr'
+      : 'home';
+  if (desiredMode !== 'home') {
+    setViewMode(desiredMode, false);
+  } else if (!(viewMode !== 'home' && Date.now() - lastModeSwitchAt < 450)) {
+    setViewMode('home', false);
   }
   renderShortcuts(st.ball_menu_shortcuts ?? [], Boolean(st.task_watchdog_enabled), Boolean(st.tunnel_running));
 }
@@ -385,12 +552,41 @@ function init(): void {
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      skinPickerOpen = false;
+      viewMode = 'home';
       hoveredSkin = null;
       disposePreviewOrb();
     }
   });
   window.addEventListener('beforeunload', disposePreviewOrb);
+
+  $('bmQrOpenBtn')?.addEventListener('click', () => {
+    setViewMode('qr', true);
+  });
+  $('bmQrCopyBtn')?.addEventListener('click', () => {
+    if (!activeQrUrl) return;
+    void ipc.copyTextClipboard(activeQrUrl).then((ok) => {
+      const btn = $('bmQrCopyBtn');
+      if (btn) btn.textContent = ok ? '已复制 ✓' : '复制失败';
+      window.setTimeout(() => {
+        if (btn) btn.textContent = '复制链接';
+      }, 1400);
+    });
+  });
+  $('bmQrWizardBtn')?.addEventListener('click', () => {
+    void ipc.runBallMenuAction('open_hub_wizard');
+  });
+  $('bmDropMuseBtn')?.addEventListener('click', () => {
+    if (!activeDroppedFile) return;
+    void ipc.runBallMenuAction(`drop_send_muse:${activeDroppedFile.path}`);
+  });
+  $('bmDropCmdcBtn')?.addEventListener('click', () => {
+    if (!activeDroppedFile) return;
+    void ipc.runBallMenuAction(`drop_send_cmdc:${activeDroppedFile.path}`);
+  });
+  $('bmDropSkinBtn')?.addEventListener('click', () => {
+    if (!activeDroppedFile) return;
+    void ipc.runBallMenuAction(`drop_apply_skin:${activeDroppedFile.path}`);
+  });
 
   document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -409,8 +605,8 @@ function init(): void {
   });
 
   $('bmSectionAction')?.addEventListener('click', () => {
-    if (skinPickerOpen) {
-      setSkinPickerMode(false);
+    if (viewMode !== 'home') {
+      setViewMode('home', true);
       if (currentState) renderShortcuts(currentState.ball_menu_shortcuts ?? [], Boolean(currentState.task_watchdog_enabled), Boolean(currentState.tunnel_running));
     } else {
       void ipc.runBallMenuAction('open_menu_editor');
@@ -419,7 +615,7 @@ function init(): void {
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (skinPickerOpen) setSkinPickerMode(false);
+      if (viewMode !== 'home') setViewMode('home', true);
       else void ipc.runBallMenuAction('__close__');
     }
   });

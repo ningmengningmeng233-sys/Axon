@@ -19,6 +19,8 @@
       </div>
     </button>
 
+    <div class="bm-lights-row" id="bmServiceLights" aria-label="本地服务红绿灯"></div>
+
     <div class="bm-preview-studio" id="bmPreviewStudio" hidden>
       <div class="bm-preview-stage" id="bmPreviewStage" title="移动鼠标可 3D 交互预览">
         <canvas id="bmPreviewCanvas" class="bm-preview-canvas" width="256" height="256" aria-hidden="true"></canvas>
@@ -35,7 +37,10 @@
 
     <div class="bm-section-head">
       <span class="bm-section-title" id="bmSectionTitle">快捷动作</span>
-      <button class="bm-edit-btn" id="bmSectionAction" type="button" title="打开控制中心管理右键快捷项">自定义</button>
+      <div class="bm-head-acts">
+        <button class="bm-edit-btn" id="bmQrOpenBtn" type="button" title="生成手机扫码直连二维码">扫码</button>
+        <button class="bm-edit-btn" id="bmSectionAction" type="button" title="打开控制中心管理右键快捷项">自定义</button>
+      </div>
     </div>
 
     <div class="bm-body" id="bmBody">
@@ -47,6 +52,28 @@
           <button class="bm-size-btn" data-size="sm" type="button">小巧</button>
           <button class="bm-size-btn is-active" data-size="md" type="button">标准</button>
           <button class="bm-size-btn" data-size="lg" type="button">醒目</button>
+        </div>
+      </div>
+
+      <div class="bm-qr-panel" id="bmQrPanel" hidden>
+        <div class="bm-qr-tabs" id="bmQrTabs"></div>
+        <div class="bm-qr-box" id="bmQrBox"><span class="bm-qr-empty">正在生成二维码…</span></div>
+        <div class="bm-qr-meta" id="bmQrMeta">选择服务生成离线二维码</div>
+        <div class="bm-qr-actions">
+          <button class="bm-qr-act is-primary" id="bmQrCopyBtn" type="button">复制链接</button>
+          <button class="bm-qr-act" id="bmQrWizardBtn" type="button">连接向导</button>
+        </div>
+      </div>
+
+      <div class="bm-drop-panel" id="bmDropPanel" hidden>
+        <div class="bm-drop-head">
+          <span class="bm-drop-name" id="bmDropName">已收到文件</span>
+          <span class="bm-drop-size" id="bmDropSize"></span>
+        </div>
+        <div class="bm-drop-actions">
+          <button class="bm-drop-btn is-primary" id="bmDropMuseBtn" type="button">发给 Muse / 云电脑</button>
+          <button class="bm-drop-btn" id="bmDropCmdcBtn" type="button">交给 cmdc 处理</button>
+          <button class="bm-drop-btn" id="bmDropSkinBtn" type="button" hidden>设为悬浮球皮肤</button>
         </div>
       </div>
     </div>

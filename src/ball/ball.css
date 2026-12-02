@@ -369,6 +369,24 @@ html, body {
   border-color: var(--dot-col);
   transform: scale(1.06);
 }
+.island-act-btn[hidden] { display: none !important; }
+.island-act-btn.is-stop {
+  background: rgba(244, 63, 94, 0.26);
+  border-color: rgba(244, 63, 94, 0.72);
+  color: #fb7185;
+  box-shadow: 0 0 10px rgba(244, 63, 94, 0.35);
+}
+.island-act-btn.is-stop:hover {
+  background: rgba(244, 63, 94, 0.42);
+  border-color: #f43f5e;
+  color: #ffffff;
+}
+.island-act-btn.is-stop.is-resume {
+  background: rgba(16, 185, 129, 0.24);
+  border-color: rgba(16, 185, 129, 0.68);
+  color: #34d399;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.3);
+}
 
 @keyframes islandFadeIn {
   from { opacity: 0; transform: translateX(-4px); }

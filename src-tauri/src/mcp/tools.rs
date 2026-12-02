@@ -106,6 +106,8 @@ pub struct McpToolsInner {
     pub progress_sink: RwLock<Option<ProgressSinkFn>>,
     pub bridge_fp: RwLock<Arc<BridgeFingerprintEngine>>,
     pub bridge_fp_sink: RwLock<Option<BridgeFpSinkFn>>,
+    pub dropped_files: RwLock<Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>>,
+    pub data_bin_dir: RwLock<Option<PathBuf>>,
     pub token_stats: Arc<TokenStatsEngine>,
     pub checkpoints: CheckpointStore,
     pub jobs: JobManager,
@@ -263,6 +265,9 @@ pub struct SubmitBridgeQuizArgs {
     pub answers_json: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EmptyHubArgs {}
+
 pub struct LingoMcpService {
     tool_router: ToolRouter<Self>,
     inner: Arc<McpToolsInner>,
@@ -329,6 +334,8 @@ impl LingoMcpService {
             progress_sink: RwLock::new(None),
             bridge_fp: RwLock::new(Arc::new(BridgeFingerprintEngine::new(None))),
             bridge_fp_sink: RwLock::new(None),
+            dropped_files: RwLock::new(Arc::new(Mutex::new(Vec::new()))),
+            data_bin_dir: RwLock::new(None),
             token_stats,
             checkpoints,
             jobs,
@@ -425,6 +432,22 @@ impl LingoMcpService {
             .bridge_fp
             .write()
             .unwrap_or_else(|p| p.into_inner()) = engine;
+    }
+
+    pub fn set_dropped_files(&self, files: Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>) {
+        *self
+            .inner
+            .dropped_files
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = files;
+    }
+
+    pub fn set_data_bin_dir(&self, dir: Option<PathBuf>) {
+        *self
+            .inner
+            .data_bin_dir
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = dir;
     }
 
     pub fn set_bridge_fp_sink(&self, sink: BridgeFpSinkFn) {
@@ -2278,6 +2301,60 @@ impl LingoMcpService {
             }
             Err(err) => tool_err(err),
         }
+    }
+
+    #[tool(
+        name = "get_dropped_files",
+        description = "Return the latest files or screenshots the user dragged and dropped onto the LingoHub floating orb. Read-only, no approval required."
+    )]
+    async fn get_dropped_files(
+        &self,
+        Parameters(_args): Parameters<EmptyHubArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let list = {
+            let store = self
+                .inner
+                .dropped_files
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let guard = store.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        let val = serde_json::json!({
+            "count": list.len(),
+            "dropped_files": list,
+        });
+        self.finish_json("get_dropped_files", 0, val, false, 0)
+    }
+
+    #[tool(
+        name = "phone_adb_status",
+        description = "Inspect connected Android phone ADB devices on the host computer so cloud agents know whether mobile automation is ready. Read-only, no approval required."
+    )]
+    async fn phone_adb_status(
+        &self,
+        Parameters(_args): Parameters<EmptyHubArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let bin_dir = self
+            .inner
+            .data_bin_dir
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let status = tokio::task::spawn_blocking(move || {
+            crate::hub::inspect_phone_adb(bin_dir.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| crate::hub::PhoneAdbStatus {
+            adb_installed: false,
+            adb_path: None,
+            scrcpy_installed: false,
+            devices: Vec::new(),
+            hint: "ADB 状态探测失败".to_string(),
+        });
+        let val = serde_json::to_value(&status).unwrap_or_default();
+        self.finish_json("phone_adb_status", 0, val, false, 0)
     }
 }
 

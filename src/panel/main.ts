@@ -27,6 +27,7 @@ import {
   type ToolsViewState,
   type TrendsViewState,
 } from './analytics_views.ts';
+import { initHubWizard } from './hub_wizard.ts';
 import {
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
@@ -2922,6 +2923,9 @@ function initPanelUi(): void {
   ];
   const CONTROL_CENTER_LIBRARY: ReadonlyArray<{ target: string; label: string; desc: string }> = [
     { target: 'toggle_tunnel', label: '启停桥接', desc: '一键开启或停止远程桥接' },
+    { target: 'open_hub_wizard', label: '连接向导', desc: 'Tailscale/手机/多网关' },
+    { target: 'open_qr_popup', label: '手机扫码', desc: '离线生成直连二维码' },
+    { target: 'toggle_kill_switch', label: '紧急刹车', desc: '一键截断远程操控' },
     { target: 'copy_bridge', label: '复制桥接', desc: '一键复制 MCP 桥接地址' },
     { target: 'open_dashboard', label: '使用仪表板', desc: '看趋势与明细' },
     { target: 'open_fingerprint_tab', label: '中转站验真', desc: '贴 URL+Key 防降智' },
@@ -2949,6 +2953,12 @@ function initPanelUi(): void {
         return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
       case 'toggle_tunnel':
         return wrap('<path d="M8.8 2L3.8 9h4l-.6 5 5-7h-4z"></path>');
+      case 'open_hub_wizard':
+        return wrap('<circle cx="4.5" cy="8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><line x1="6.3" y1="7" x2="9.7" y2="5.2"></line><line x1="6.3" y1="9" x2="9.7" y2="10.8"></line>');
+      case 'open_qr_popup':
+        return wrap('<rect x="2.5" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="9.3" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="2.5" y="9.3" width="4.2" height="4.2" rx="0.6"></rect><path d="M9.5 9.5h1.8v1.8h-1.8zM12 11.8h1.5v1.7h-1.5zM9.5 12.2h1.5"></path>');
+      case 'toggle_kill_switch':
+        return wrap('<circle cx="8" cy="8" r="5.5"></circle><rect x="5.6" y="5.6" width="4.8" height="4.8" rx="0.9"></rect>');
       case 'copy_bridge':
         return wrap('<path d="M6.6 9.4l2.8-2.8"></path><path d="M5.2 10.8a2.6 2.6 0 0 1 0-3.7l1.2-1.2a2.6 2.6 0 0 1 3.7 0"></path><path d="M10.8 5.2a2.6 2.6 0 0 1 0 3.7l-1.2 1.2a2.6 2.6 0 0 1-3.7 0"></path>');
       case 'toggle_watchdog':
@@ -3304,8 +3314,20 @@ function initPanelUi(): void {
     }
     quiet(refreshState());
   });
+  const hubWizard = initHubWizard({
+    showToast,
+    onRefreshMainState: refreshState,
+  });
+
   void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
     closeMenus();
+    if (target === 'hub-wizard' || target === 'hub-services' || target === 'hub-qr') {
+      if (settingsDrawer) settingsDrawer.hidden = true;
+      closeMenuEditorModal();
+      hubWizard.open(target === 'hub-services' ? 'services' : target === 'hub-qr' ? 'qr' : 'wizard');
+      return;
+    }
+    hubWizard.close();
     if (target === 'ball-menu-editor') {
       if (settingsDrawer) settingsDrawer.hidden = true;
       openMenuEditorModal();
