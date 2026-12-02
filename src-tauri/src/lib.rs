@@ -1554,7 +1554,7 @@ fn ball_menu_home_height(state: &AppRuntimeState) -> f64 {
         .ball_menu_shortcuts
         .len();
     let rows = (n_items.clamp(1, 6) + 1) / 2;
-    184.0 + (rows.max(2) as f64) * 38.0
+    188.0 + (rows.max(2) as f64) * 38.0
 }
 
 fn toggle_main_panel(app: &AppHandle) {
@@ -4394,6 +4394,44 @@ mod commands {
     pub fn copy_text_clipboard(text: String) -> Result<bool, AppError> {
         Ok(copy_text_to_clipboard_hidden(&text))
     }
+
+    #[tauri::command]
+    pub async fn hub_one_click_connect(
+        state: State<'_, Arc<AppRuntimeState>>,
+        service_id: String,
+        prefer_public: Option<bool>,
+    ) -> Result<crate::hub::HubOneClickConnectResult, AppError> {
+        let sid = service_id.trim().to_string();
+        let pub_flag = prefer_public.unwrap_or(false);
+        let prof = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            cfg.hub_services.iter().find(|p| p.id == sid).cloned()
+        }
+        .ok_or_else(|| AppError::Config(format!("未找到软件配置：{}", sid)))?;
+        let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let effective_port = if prof.kind == "builtin_mcp" {
+            mcp_port
+        } else {
+            prof.port
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::hub::one_click_connect_service(&prof, effective_port, pub_flag)
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))
+    }
+
+    #[tauri::command]
+    pub fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
+        let trimmed = url.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return Err(AppError::Config("只能打开 http/https 网址".into()));
+        }
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_url(trimmed, None::<&str>)
+            .map_err(|e| AppError::Io(e.to_string()))
+    }
 }
 
 pub fn run() {
@@ -4561,6 +4599,8 @@ pub fn run() {
             commands::hub_probe_url,
             commands::generate_qr_svg_cmd,
             commands::copy_text_clipboard,
+            commands::hub_one_click_connect,
+            commands::open_external_url,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());

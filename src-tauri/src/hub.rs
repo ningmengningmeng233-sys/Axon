@@ -776,6 +776,120 @@ pub fn inspect_hub_snapshot(
 }
 
 /// 快速采集右键菜单底部 1 排服务红绿灯（纯轻量 TCP 探活 + 路径检查，不阻塞右键弹出）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubOneClickConnectResult {
+    pub ok: bool,
+    pub step: String, // "ready" | "need_path" | "need_tailscale_install" | "need_tailscale_login" | "error"
+    pub message: String,
+    pub url: Option<String>,
+    pub local_url: Option<String>,
+    pub qr_svg: Option<String>,
+    pub is_public: bool,
+}
+
+/// 一键全自动：检查并拉起本机软件 → 自动用 Tailscale 暴露（默认仅自己设备安全内网）→ 离线生成二维码 SVG。
+pub fn one_click_connect_service(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+    prefer_public: bool,
+) -> HubOneClickConnectResult {
+    if effective_port == 0 {
+        return HubOneClickConnectResult {
+            ok: false,
+            step: "error".to_string(),
+            message: "这个工具不需要端口，直接在卡片里点按钮用就行。".to_string(),
+            url: None,
+            local_url: None,
+            qr_svg: None,
+            is_public: false,
+        };
+    }
+
+    let local_url = format!("http://127.0.0.1:{}", effective_port);
+
+    // 1. Ensure local service is running
+    if profile.kind == "local_http" && !is_local_port_open(effective_port) {
+        if auto_detect_service_path(profile).is_none() {
+            return HubOneClickConnectResult {
+                ok: false,
+                step: "need_path".to_string(),
+                message: format!("还没找到「{}」装在电脑哪里，点一下「选一下程序文件」选中它就行。", profile.name),
+                url: None,
+                local_url: Some(local_url),
+                qr_svg: None,
+                is_public: false,
+            };
+        }
+        if let Err(e) = start_local_service(profile) {
+            return HubOneClickConnectResult {
+                ok: false,
+                step: "error".to_string(),
+                message: format!("自动启动「{}」没成功：{}", profile.name, e),
+                url: None,
+                local_url: Some(local_url),
+                qr_svg: None,
+                is_public: false,
+            };
+        }
+    }
+
+    // 2. Check Tailscale readiness
+    let ts = inspect_tailscale_env();
+    if !ts.installed {
+        return HubOneClickConnectResult {
+            ok: false,
+            step: "need_tailscale_install".to_string(),
+            message: format!("「{}」已经在本机启动好了！要让手机远程打开它，请先装一下免费的 Tailscale。", profile.name),
+            url: None,
+            local_url: Some(local_url),
+            qr_svg: None,
+            is_public: false,
+        };
+    }
+    if !ts.service_running || !ts.logged_in {
+        return HubOneClickConnectResult {
+            ok: false,
+            step: "need_tailscale_login".to_string(),
+            message: format!("「{}」已经启动好了！只需要把电脑里的 Tailscale 打开并登录，就能立刻生成手机访问二维码。", profile.name),
+            url: None,
+            local_url: Some(local_url),
+            qr_svg: None,
+            is_public: false,
+        };
+    }
+
+    // 3. Expose via Tailscale (reuse existing route if already matching)
+    let mode = if prefer_public { "funnel" } else { "serve" };
+    match expose_service_tailscale(profile, effective_port, mode) {
+        Ok(res) => {
+            let url = res.url.clone();
+            let qr_svg = url.as_deref().and_then(|u| generate_qr_svg(u).ok());
+            HubOneClickConnectResult {
+                ok: true,
+                step: "ready".to_string(),
+                message: if prefer_public {
+                    format!("✅ 「{}」已开启公网连接，扫码或复制链接即可打开！", profile.name)
+                } else {
+                    format!("✅ 「{}」已就绪！用登了同一个 Tailscale 的手机扫一下就能直接打开。", profile.name)
+                },
+                url,
+                local_url: Some(local_url),
+                qr_svg,
+                is_public: prefer_public,
+            }
+        }
+        Err(e) => HubOneClickConnectResult {
+            ok: false,
+            step: "error".to_string(),
+            message: e.to_string(),
+            url: None,
+            local_url: Some(local_url),
+            qr_svg: None,
+            is_public: prefer_public,
+        },
+    }
+}
+
 pub fn build_fast_service_lights(
     profiles: &[HubServiceProfile],
     tunnel_running: bool,

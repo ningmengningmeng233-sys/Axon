@@ -3324,7 +3324,7 @@ function initPanelUi(): void {
     if (target === 'hub-wizard' || target === 'hub-services' || target === 'hub-qr') {
       if (settingsDrawer) settingsDrawer.hidden = true;
       closeMenuEditorModal();
-      hubWizard.open(target === 'hub-services' ? 'services' : target === 'hub-qr' ? 'qr' : 'wizard');
+      hubWizard.open(target === 'hub-services' ? 'apps' : target === 'hub-qr' ? 'apps' : 'home');
       return;
     }
     hubWizard.close();

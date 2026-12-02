@@ -601,6 +601,16 @@ export interface HubProbeResult {
   diagnosis: string;
 }
 
+export interface HubOneClickConnectResult {
+  ok: boolean;
+  step: 'ready' | 'need_path' | 'need_tailscale_install' | 'need_tailscale_login' | 'error';
+  message: string;
+  url: string | null;
+  local_url: string | null;
+  qr_svg: string | null;
+  is_public: boolean;
+}
+
 export interface DroppedFileItem {
   path: string;
   name: string;
@@ -1072,4 +1082,7 @@ export const ipc = {
   hubProbeUrl: (url: string) => c<HubProbeResult>('hub_probe_url', { url }),
   generateQrSvg: (content: string) => c<string>('generate_qr_svg_cmd', { content }),
   copyTextClipboard: (text: string) => c<boolean>('copy_text_clipboard', { text }),
+  hubOneClickConnect: (serviceId: string, preferPublic = false) =>
+    c<HubOneClickConnectResult>('hub_one_click_connect', { serviceId, preferPublic }),
+  openExternalUrl: (url: string) => c<void>('open_external_url', { url }),
 };

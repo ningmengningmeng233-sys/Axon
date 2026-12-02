@@ -195,21 +195,28 @@ function renderServiceLights(lights: BallServiceLight[]): void {
   const wrap = $('bmServiceLights');
   if (!wrap) return;
   wrap.replaceChildren();
-  for (const item of lights.slice(0, 4)) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `bm-light-pill is-${item.state}`;
-    btn.title = item.title;
-    const dot = document.createElement('span');
-    dot.className = 'bm-light-dot';
-    const lb = document.createElement('span');
-    lb.textContent = item.short_name;
-    btn.append(dot, lb);
-    btn.addEventListener('click', () => {
-      void ipc.runBallMenuAction(`hub_light:${item.id}`);
-    });
-    wrap.appendChild(btn);
-  }
+  const bridgeOn = Boolean(currentState?.tunnel_running);
+  const anyAppAlive = lights.some((l) => (l.id === 'cmdc-pak' || l.id === 'hark-gateway') && (l.state === 'online' || l.state === 'exposed'));
+
+  const wizardBtn = document.createElement('button');
+  wizardBtn.type = 'button';
+  wizardBtn.className = `bm-light-pill ${bridgeOn ? 'is-exposed' : ''}`;
+  wizardBtn.title = '打开傻瓜式连接向导：连云电脑、连手机或本机软件';
+  wizardBtn.innerHTML = `<span class="bm-light-dot"></span><span>${bridgeOn ? '云电脑已连' : '连云电脑·手机'}</span>`;
+  wizardBtn.addEventListener('click', () => {
+    void ipc.runBallMenuAction('open_hub_wizard');
+  });
+
+  const qrBtn = document.createElement('button');
+  qrBtn.type = 'button';
+  qrBtn.className = `bm-light-pill ${anyAppAlive ? 'is-online' : ''}`;
+  qrBtn.title = '一键生成手机扫码：打开 pak 网关、hark 网关或云电脑地址';
+  qrBtn.innerHTML = `<span class="bm-light-dot"></span><span>手机扫码连软件</span>`;
+  qrBtn.addEventListener('click', () => {
+    setViewMode('qr', true);
+  });
+
+  wrap.append(wizardBtn, qrBtn);
 }
 
 function renderDropPanel(file: DroppedFileItem | null): void {
@@ -254,9 +261,9 @@ async function renderQrPanel(): Promise<void> {
     tab.textContent = svc.profile.id === 'muse-mcp'
       ? '云电脑'
       : svc.profile.id === 'cmdc-pak'
-        ? 'pak'
+        ? 'pak 网关'
         : svc.profile.id === 'hark-gateway'
-          ? 'hark'
+          ? 'hark 网关'
           : svc.profile.name.slice(0, 4);
     tab.addEventListener('click', () => {
       activeQrTargetId = svc.profile.id;
@@ -271,10 +278,42 @@ async function renderQrPanel(): Promise<void> {
     || null;
 
   if (!url) {
-    boxEl.innerHTML = '<span class="bm-qr-empty">该服务还没开启远程通道<br/>点下方「连接向导」一键开启</span>';
-    metaEl.textContent = picked
-      ? `${picked.profile.name} 当前未暴露到 Tailscale / 公网`
-      : '尚未配置远程服务';
+    boxEl.replaceChildren();
+    const wrap = document.createElement('div');
+    wrap.className = 'bm-qr-empty';
+    wrap.textContent = picked?.profile.kind === 'builtin_mcp'
+      ? '云电脑连接还没开启'
+      : `${picked?.profile.name ?? '该软件'} 还没开启手机访问`;
+    if (picked && picked.profile.kind === 'local_http') {
+      const goBtn = document.createElement('button');
+      goBtn.type = 'button';
+      goBtn.className = 'bm-qr-inline-go';
+      goBtn.textContent = '一键启动并出码';
+      goBtn.addEventListener('click', () => {
+        goBtn.disabled = true;
+        goBtn.textContent = '自动处理中…';
+        void ipc.hubOneClickConnect(picked.profile.id, false).then((res) => {
+          if (res.ok && res.qr_svg && res.url) {
+            activeQrUrl = res.url;
+            if (copyBtn) copyBtn.disabled = false;
+            boxEl.innerHTML = res.qr_svg;
+            metaEl.textContent = res.is_public ? '🌐 公网可扫（切勿外泄）' : '🔒 仅限你自己的 Tailscale 手机可扫';
+          } else {
+            metaEl.textContent = res.message;
+            goBtn.disabled = false;
+            goBtn.textContent = '去连接向导搞定 ›';
+            goBtn.onclick = () => void ipc.runBallMenuAction('open_hub_wizard');
+          }
+        }).catch(() => {
+          void ipc.runBallMenuAction('open_hub_wizard');
+        });
+      });
+      wrap.append(document.createElement('br'), goBtn);
+    }
+    boxEl.appendChild(wrap);
+    metaEl.textContent = picked?.profile.kind === 'builtin_mcp'
+      ? '点右下角「连接向导」2 步连好'
+      : '点上面按钮可自动启动软件并生成二维码';
     return;
   }
 
