@@ -13,6 +13,7 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_PIPE_CAPTURE_BYTES: usize = 256 * 1024;
 
+#[allow(unused_mut)]
 pub fn hidden_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
@@ -20,6 +21,7 @@ pub fn hidden_command(bin: &Path) -> Command {
     cmd
 }
 
+#[allow(unused_mut)]
 pub fn hidden_command_str(bin: &str) -> Command {
     let mut cmd = Command::new(bin);
     #[cfg(windows)]

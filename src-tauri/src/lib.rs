@@ -5585,10 +5585,13 @@ pub fn run() {
                         }
                         continue;
                     }
+                    #[cfg(windows)]
                     let ball_hwnd = app_fs
                         .get_webview_window("ball")
                         .and_then(|w| w.hwnd().ok())
                         .map(|h| h.0 as isize);
+                    #[cfg(not(windows))]
+                    let ball_hwnd: Option<isize> = None;
                     let fs_active = st_fs.driver.is_fullscreen_active(ball_hwnd);
                     if fs_active && !hidden_for_fs {
                         if let Some(ball) = app_fs.get_webview_window("ball") {

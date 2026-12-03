@@ -2,7 +2,7 @@ use crate::platform::{ManagedChild, PlatformDriver};
 use crate::AppError;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, AnyThread};
+use objc2::{define_class, msg_send, sel, AnyThread, ClassType, Message};
 use objc2_app_kit::{
     NSWindow, NSWindowSharingType, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
