@@ -2200,7 +2200,7 @@ function initPanelUi(): void {
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
 
-    setTxt('ver-label', snap.is_portable ? '智枢 v2.0.0（便携版）' : '智枢 v2.0.0');
+    setTxt('ver-label', snap.is_portable ? '智枢 试验版 v2.0.0（绿色便携）' : '智枢 试验版 v2.0.0');
 
     const oauthList = byId('oauth-client-list');
     if (oauthList) {

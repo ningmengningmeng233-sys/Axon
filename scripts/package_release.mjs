@@ -14,31 +14,39 @@ const outDir = path.join(root, 'release-dist');
 const stageRoot = path.join(outDir, '_stage');
 fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
-// Clean legacy LingoBall-v2 zip artifacts if present
+// Clean legacy / superseded zip artifacts if present
 for (const entry of fs.readdirSync(outDir)) {
-  if (/^LingoBall-v2-.*\.zip$/i.test(entry)) {
+  if (/^(LingoBall-v2-.*|LingoHub-v.*-win-x64-portable-.*|智枢试验版-.*)\.zip$/i.test(entry)) {
     fs.rmSync(path.join(outDir, entry), { force: true });
   }
 }
 
-const quickStartTxt = [
-  `智枢 LingoHub v${version}（Windows 64 位绿色便携版）`,
-  '========================================',
+const APP_FOLDER_NAME = '智枢试验版';
+
+const quickStartTxt = '\uFEFF' + [
+  `智枢 试验版（LingoHub v${version} · Windows 64 位绿色即开即用版）`,
+  '==============================================================',
   '',
-  '【3 步上手】',
-  '1. 将本压缩包完整解压到任意目录，双击 LingoHub.exe 启动。',
-  '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为开源软件未购买商业签名，',
-  '     请点击左下角「更多信息」->「仍要运行」即可。',
-  '2. 点击桌面悬浮球打开主面板 -> 点击「选目录」指定要开放给 AI 的项目文件夹 -> 点击「启动」。',
-  '   * 新用户默认使用免注册 Cloudflare 通道，几秒变绿即可使用；如需固定域名可在右下角 ⚙ 设置切换 ngrok 或 Tailscale。',
-  '3. 点击「复制」，将 MCP 地址粘贴到你的 AI 客户端（Muse / Claude / Cherry Studio / Cursor 等）即可。',
+  '【给新朋友的使用提示（收到压缩包后必看）】',
+  '1. 请先把本压缩包「全部解压缩」到桌面或任意非系统盘文件夹（不要直接在压缩软件预览窗口里双击运行）。',
+  '2. 打开解压后的「智枢试验版」文件夹，双击运行里面的 LingoHub.exe 即可，无需安装、无需额外配置运行库。',
+  '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为开源试验版未购买商业签名证书，',
+  '     点击左下角「更多信息」->「仍要运行」即可。',
+  '   * 极少数精简版 Windows 10 若提示缺少 WebView2，搜索下载微软官方「Edge WebView2 Runtime」安装一次即可。',
   '',
-  '【关于绿色便携模式】',
-  '- 同目录下的 portable.flag 表示绿色便携模式：所有配置、日志与凭证均保存在同级 data/ 目录中，',
-  '  不写入系统目录，删除文件夹即可彻底清理。',
-  '- 分享软件给他人时，请勿连同你自己运行后生成的 data/config.json 与 data/secrets.enc 一起打包。',
+  '【3 步上手核心功能】',
+  '1. 启动后桌面会出现一个发光的「智枢悬浮球」，点击即可打开主面板。',
+  '2. 点「选目录」挑选一个你想交给 AI 处理的工作文件夹 -> 点连接条里的「启动」（默认免账号开启 Cloudflare 通道，几秒变绿）。',
+  '   * 若使用「开箱即用版」，内置通道组件已经打包好，开箱即用无需下载。',
+  '3. 点「复制」，将生成的 MCP 地址粘贴到你的云电脑或桌面 AI 客户端（Muse / Cursor / Claude Code / Cherry Studio 等）即可！',
+  '   * 手机控制或电脑软件分享：点「连接向导」，支持同 Wi-Fi 扫码 + 自动 6 位口令加锁（无需折腾 Tailscale）。',
   '',
-  '项目主页：https://github.com/ningmengningmeng233-sys/LingoBall-v2',
+  '【试验版说明 · 隐私与彻底清理】',
+  '- 同目录下的 portable.flag 代表绿色便携模式：所有配置、密钥和日志都存在同级 data/ 文件夹里，不写入电脑注册表；想卸载时直接删掉整个文件夹即可。',
+  '- 注意：如果要把软件再转给别人，请不要连同你自己运行后生成的 data/config.json 与 data/secrets.enc 一起打包。',
+  '- 遇到连不上时，可在主面板「设置 -> 运行日志」点击「复制脱敏诊断摘要」（会自动隐藏全部密码与令牌）发给作者排障。',
+  '',
+  '项目开源地址：https://github.com/ningmengningmeng233-sys/LingoBall-v2',
   '',
 ].join('\r\n');
 
@@ -51,7 +59,7 @@ function zipDir(srcDir, zipPath) {
     [
       '-NoProfile',
       '-Command',
-      `Compress-Archive -Path '${srcDir}\\*' -DestinationPath '${zipPath}' -CompressionLevel Optimal -Force`,
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('${srcDir}', '${zipPath}', [System.IO.Compression.CompressionLevel]::Optimal, $false, [System.Text.Encoding]::UTF8)`,
     ],
     { stdio: 'inherit' },
   );
@@ -63,7 +71,7 @@ function listZipEntries(zipPath) {
     [
       '-NoProfile',
       '-Command',
-      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::OpenRead('${zipPath}').Entries | ForEach-Object { $_.FullName }`,
+      `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [System.IO.Compression.ZipFile]::OpenRead('${zipPath}'); try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }`,
     ],
   ).toString('utf8');
   return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -80,8 +88,8 @@ function assertCleanZip(zipPath) {
   assert.ok(entries.some((e) => e.endsWith('LingoHub.exe')), `${zipPath} missing LingoHub.exe`);
   assert.ok(entries.some((e) => e.endsWith('portable.flag')), `${zipPath} missing portable.flag`);
   assert.ok(
-    entries.every((e) => e.replace(/\\/g, '/').startsWith('LingoHub/')),
-    `${zipPath} must extract cleanly inside top-level LingoHub/ directory`,
+    entries.every((e) => e.replace(/\\/g, '/').startsWith(`${APP_FOLDER_NAME}/`)),
+    `${zipPath} must extract cleanly inside top-level ${APP_FOLDER_NAME}/ directory`,
   );
   for (const entry of entries) {
     for (const bad of FORBIDDEN_PATTERNS) {
@@ -91,14 +99,14 @@ function assertCleanZip(zipPath) {
   return entries;
 }
 
-// 1. Build LITE clean portable zip (clean LingoHub/ root directory)
+// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory)
 const liteStage = path.join(stageRoot, 'lite');
-const liteAppDir = path.join(liteStage, 'LingoHub');
+const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
 fs.mkdirSync(liteAppDir, { recursive: true });
 fs.copyFileSync(exePath, path.join(liteAppDir, 'LingoHub.exe'));
 fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
 fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
-const liteZipName = `LingoHub-v${version}-win-x64-portable-lite.zip`;
+const liteZipName = `智枢试验版-v${version}-Windows轻量精简版.zip`;
 const liteZip = path.join(outDir, liteZipName);
 zipDir(liteStage, liteZip);
 const liteEntries = assertCleanZip(liteZip);
@@ -114,14 +122,14 @@ const cfCandidates = [
 const cfBin = cfCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024);
 if (cfBin) {
   const fullStage = path.join(stageRoot, 'full');
-  const fullAppDir = path.join(fullStage, 'LingoHub');
+  const fullAppDir = path.join(fullStage, APP_FOLDER_NAME);
   const fullBinDir = path.join(fullAppDir, 'data', 'bin');
   fs.mkdirSync(fullBinDir, { recursive: true });
   fs.copyFileSync(exePath, path.join(fullAppDir, 'LingoHub.exe'));
   fs.writeFileSync(path.join(fullAppDir, 'portable.flag'), '');
   fs.writeFileSync(path.join(fullAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
   fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
-  const fullZipName = `LingoHub-v${version}-win-x64-portable-full.zip`;
+  const fullZipName = `智枢试验版-v${version}-Windows开箱即用版.zip`;
   const fullZip = path.join(outDir, fullZipName);
   zipDir(fullStage, fullZip);
   const fullEntries = assertCleanZip(fullZip);

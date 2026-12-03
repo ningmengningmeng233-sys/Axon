@@ -765,6 +765,7 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.doesNotMatch(panelCss, /\.orb-p-bridge/);
 
   // 2026-12 Beginner UX + Hardening contracts
+  assert.match(panelHtml, /智枢 · 试验版/);
   assert.match(panelHtml, /value="Ctrl\+Shift\+Space"/);
   assert.match(panelHtml, /id="temp-dir-banner"/);
   assert.match(panelHtml, /id="mcp-401-banner"/);

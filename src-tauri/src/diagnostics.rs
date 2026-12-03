@@ -49,7 +49,7 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
         .map_err(|e| AppError::Io(format!("无法定位当前程序路径: {}", e)))?;
     let desktop = dirs::desktop_dir()
         .ok_or_else(|| AppError::Io("未能找到桌面目录，请手动解压到非临时文件夹".into()))?;
-    let target_dir = desktop.join("LingoHub");
+    let target_dir = desktop.join("智枢试验版");
     fs::create_dir_all(&target_dir)?;
 
     let exe_name = exe
@@ -60,8 +60,18 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
     if exe != dest_exe {
         fs::copy(&exe, &dest_exe)?;
     }
+    if let Some(src_dir) = exe.parent() {
+        let flag = src_dir.join("portable.flag");
+        if flag.is_file() || data_root.is_some() {
+            let _ = fs::write(target_dir.join("portable.flag"), b"");
+        }
+        let doc = src_dir.join("使用说明.txt");
+        if doc.is_file() {
+            let _ = fs::copy(doc, target_dir.join("使用说明.txt"));
+        }
+    }
 
-    // Preserve portable data configs/secrets cleanly while skipping WebView2 caches
+    // Preserve portable data configs/secrets/bin cleanly while skipping WebView2 caches
     if let Some(src_data) = data_root {
         if src_data.is_dir() {
             let dest_data = target_dir.join("data");
@@ -75,6 +85,21 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
                 let s = src_data.join(fname);
                 if s.is_file() {
                     let _ = fs::copy(s, dest_data.join(fname));
+                }
+            }
+            let src_bin = src_data.join("bin");
+            if src_bin.is_dir() {
+                let dest_bin = dest_data.join("bin");
+                let _ = fs::create_dir_all(&dest_bin);
+                if let Ok(entries) = fs::read_dir(&src_bin) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if p.is_file() {
+                            if let Some(n) = p.file_name() {
+                                let _ = fs::copy(&p, dest_bin.join(n));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -119,7 +144,7 @@ pub fn build_redacted_diagnostics(
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
-        "=== 智枢 LingoHub 脱敏诊断摘要 (v{}) ===",
+        "=== 智枢 试验版 (LingoHub Experimental) 脱敏诊断摘要 (v{}) ===",
         env!("CARGO_PKG_VERSION")
     ));
     lines.push(format!(

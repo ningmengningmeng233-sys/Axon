@@ -1179,16 +1179,16 @@ fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelSt
     if let Some(tray) = app.tray_by_id("main-tray") {
         let tip = match ts {
             TunnelState::Online { latency_ms, .. } => {
-                format!("智枢 · LingoHub — 已连接（{}ms）", latency_ms)
+                format!("智枢 试验版 · LingoHub — 已连接（{}ms）", latency_ms)
             }
             TunnelState::Starting | TunnelState::Probing { .. } => {
-                "智枢 · LingoHub — 连接中...".to_string()
+                "智枢 试验版 · LingoHub — 连接中...".to_string()
             }
             TunnelState::DegradedReconnecting { attempt, .. } => {
-                format!("智枢 · LingoHub — 断线重连中（第{}次）", attempt)
+                format!("智枢 试验版 · LingoHub — 断线重连中（第{}次）", attempt)
             }
-            TunnelState::Error { .. } => "智枢 · LingoHub — 通道异常".to_string(),
-            TunnelState::Off => "智枢 · LingoHub — 未连接".to_string(),
+            TunnelState::Error { .. } => "智枢 试验版 · LingoHub — 通道异常".to_string(),
+            TunnelState::Off => "智枢 试验版 · LingoHub — 未连接".to_string(),
         };
         let _ = tray.set_tooltip(Some(&tip));
     }
@@ -4736,7 +4736,7 @@ pub fn run() {
         }
         Err(e) => {
             crate::platform::show_fatal_error(
-                "智枢启动失败",
+                "智枢 试验版启动失败",
                 &format!("无法定位程序或数据目录：{}\n请将其解压到非系统保护的普通文件夹（例如桌面）后重试。", e),
             );
             return;
@@ -5321,7 +5321,7 @@ pub fn run() {
                                             let mut tray = TrayIconBuilder::with_id("main-tray")
                                                 .menu(&menu)
                                                 .show_menu_on_left_click(false)
-                                                .tooltip("智枢 · LingoHub — 未连接");
+                                                .tooltip("智枢 试验版 · LingoHub — 未连接");
                                             if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
                                                 tray = tray.icon(icon);
                                             }
