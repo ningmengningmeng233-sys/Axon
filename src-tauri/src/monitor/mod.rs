@@ -359,7 +359,7 @@ impl MonitorEngine {
             .clone();
         let stamp = current_local_stamp();
 
-        let (mut periods, daily_history, kpis) = aggregate_monitor_data(
+        let (mut periods, mut daily_history, kpis) = aggregate_monitor_data(
             &live,
             &[],
             &today_samples,
@@ -367,6 +367,7 @@ impl MonitorEngine {
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
+        apply_cost_adjustments(&mut periods, &mut daily_history, cfg.monitor.relay_price_percent);
         let windows = self
             .last_window_entries
             .read()
@@ -706,7 +707,7 @@ impl MonitorEngine {
         };
 
         let stamp = current_local_stamp();
-        let (mut periods, daily_history, kpis) = aggregate_monitor_data(
+        let (mut periods, mut daily_history, kpis) = aggregate_monitor_data(
             &effective_live,
             &[],
             &effective_samples,
@@ -714,6 +715,7 @@ impl MonitorEngine {
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
+        apply_cost_adjustments(&mut periods, &mut daily_history, cfg.monitor.relay_price_percent);
         let filter_set: HashSet<String> = cfg
             .monitor
             .enabled_clients
@@ -873,7 +875,7 @@ fn compute_local_sources_fingerprint() -> u64 {
             continue;
         }
         visited_any = true;
-        hash_dir_metadata_shallow(&root, 2, &mut budget, &mut hasher);
+        hash_dir_metadata_shallow(&root, 4, &mut budget, &mut hasher);
     }
     if !visited_any {
         0
@@ -1263,6 +1265,88 @@ pub fn period_start_epoch_day(period: UsagePeriodKey, today_epoch: i64) -> Optio
     }
 }
 
+fn fallback_model_price_usd(model: &str, input: u64, output: u64, cache_read: u64) -> f64 {
+    let m = model.to_ascii_lowercase();
+    let (in_per_m, out_per_m, cr_per_m) = if m.contains("opus") {
+        (15.0, 75.0, 1.5)
+    } else if m.contains("sonnet") {
+        (3.0, 15.0, 0.3)
+    } else if m.contains("haiku") {
+        (0.8, 4.0, 0.08)
+    } else if m.contains("gpt-5") || m.contains("gpt-4o") || m.contains("o3") || m.contains("o4") {
+        if m.contains("mini") || m.contains("nano") {
+            (0.15, 0.6, 0.075)
+        } else {
+            (2.5, 10.0, 1.25)
+        }
+    } else if m.contains("deepseek") {
+        (0.28, 0.42, 0.028)
+    } else if m.contains("gemini") {
+        if m.contains("flash") || m.contains("lite") {
+            (0.15, 0.6, 0.0375)
+        } else {
+            (1.25, 10.0, 0.31)
+        }
+    } else {
+        (1.0, 3.0, 0.1)
+    };
+    (input as f64 / 1_000_000.0) * in_per_m
+        + (output as f64 / 1_000_000.0) * out_per_m
+        + (cache_read as f64 / 1_000_000.0) * cr_per_m
+}
+
+fn apply_cost_adjustments(
+    periods: &mut HashMap<String, PeriodMonitorStats>,
+    daily_history: &mut [DailyUsageBucket],
+    relay_percent: u32,
+) {
+    let mult = (relay_percent.clamp(5, 500) as f64) / 100.0;
+    for stats in periods.values_mut() {
+        let mut recomputed_total = 0.0f64;
+        for c in &mut stats.clients {
+            if c.id == "lingoball" {
+                continue;
+            }
+            let mut client_cost = 0.0f64;
+            for m in &mut c.models {
+                let raw = if m.cost_usd > 0.0 {
+                    m.cost_usd
+                } else {
+                    fallback_model_price_usd(&m.model, m.input_tokens, m.output_tokens, m.cache_read_tokens)
+                };
+                m.cost_usd = raw * mult;
+                client_cost += m.cost_usd;
+            }
+            c.cost_usd = if c.models.is_empty() { c.cost_usd * mult } else { client_cost };
+            recomputed_total += c.cost_usd;
+        }
+        for m in &mut stats.models {
+            if m.client_id == "lingoball" {
+                continue;
+            }
+            let raw = if m.cost_usd > 0.0 {
+                m.cost_usd
+            } else {
+                fallback_model_price_usd(&m.model, m.input_tokens, m.output_tokens, m.cache_read_tokens)
+            };
+            m.cost_usd = raw * mult;
+        }
+        stats.cost_usd = if stats.clients.is_empty() {
+            stats.cost_usd * mult
+        } else {
+            recomputed_total
+        };
+    }
+    if relay_percent != 100 {
+        for day in daily_history.iter_mut() {
+            day.cost_usd *= mult;
+            for v in day.by_client_cost.values_mut() {
+                *v *= mult;
+            }
+        }
+    }
+}
+
 pub fn aggregate_monitor_data(
     live: &[DailyClientModelRecord],
     imported: &[DailyClientModelRecord],
@@ -1289,7 +1373,7 @@ pub fn aggregate_monitor_data(
             provider: "lingoball".to_string(),
             input_tokens: day.tokens,
             output_tokens: 0,
-            cache_read_tokens: day.saved_tokens,
+            cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             total_tokens: day.tokens,
@@ -1393,6 +1477,7 @@ fn build_period_stats(
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
     let mut cache_read_tokens = 0u64;
+    let mut cache_write_tokens = 0u64;
     let mut reasoning_tokens = 0u64;
     let mut cost_usd = 0.0f64;
     let mut message_count = 0u64;
@@ -1427,6 +1512,7 @@ fn build_period_stats(
         input_tokens = input_tokens.saturating_add(rec.input_tokens);
         output_tokens = output_tokens.saturating_add(rec.output_tokens);
         cache_read_tokens = cache_read_tokens.saturating_add(rec.cache_read_tokens);
+        cache_write_tokens = cache_write_tokens.saturating_add(rec.cache_write_tokens);
         reasoning_tokens = reasoning_tokens.saturating_add(rec.reasoning_tokens);
         cost_usd += rec.cost_usd;
         message_count = message_count.saturating_add(rec.message_count);
@@ -1551,7 +1637,9 @@ fn build_period_stats(
             .then_with(|| a.model.cmp(&b.model))
     });
 
-    let cache_denom = input_tokens.saturating_add(cache_read_tokens);
+    let cache_denom = input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
     let cache_hit_ratio = if cache_denom > 0 {
         (cache_read_tokens as f64 / cache_denom as f64).clamp(0.0, 1.0)
     } else {

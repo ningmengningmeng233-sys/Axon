@@ -4,6 +4,7 @@
 pub mod exec;
 pub mod phone;
 pub mod probe;
+pub mod proxy_gate;
 pub mod services;
 pub mod tailscale;
 
@@ -16,12 +17,15 @@ use std::time::{Duration, Instant};
 
 pub use exec::{find_adb_bin, find_cloudflared_bin, find_in_path, find_tailscale_bin};
 pub use phone::{
-    adb_connect_wireless, download_official_adb, inspect_phone_adb, parse_adb_devices_output,
+    adb_connect_wireless, check_sensitive_phone_screen, download_official_adb, inspect_phone_adb,
+    parse_adb_devices_output, phone_execute_action, phone_inspect_screen, usb_to_wireless_adb,
+    PhoneScreenState, PhoneUiElement,
 };
 pub use probe::{generate_qr_svg, probe_hub_url};
+pub use proxy_gate::{detect_lan_ipv4_addrs, GateInfo, LanGatekeeperManager};
 pub use services::{
-    auto_detect_service_path, build_fast_service_lights, is_local_port_open,
-    run_cmdc_quick_action, start_local_service,
+    auto_detect_service_path, beginner_service_presets, build_fast_service_lights,
+    is_local_port_open, run_cmdc_quick_action, start_local_service,
 };
 pub use tailscale::{
     choose_tailscale_port, expose_service_tailscale, inspect_tailscale_env,
@@ -113,6 +117,12 @@ pub struct HubSnapshot {
     pub services: Vec<HubServiceStatus>,
     pub onboarding_steps: [bool; 3],
     pub onboarding_dismissed: bool,
+    #[serde(default)]
+    pub lan_ips: Vec<String>,
+    #[serde(default)]
+    pub active_gates: Vec<GateInfo>,
+    #[serde(default)]
+    pub presets: Vec<HubServiceProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +332,9 @@ pub fn inspect_hub_snapshot(
         services,
         onboarding_steps: [step1_channel, step2_remote_or_phone, step3_tools],
         onboarding_dismissed,
+        lan_ips: detect_lan_ipv4_addrs(),
+        active_gates: Vec::new(),
+        presets: beginner_service_presets(),
     }
 }
 

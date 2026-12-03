@@ -9,6 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub id: String,
+    pub ts_unix_secs: u64,
+    pub op: String,
+    pub target_name: String,
+    pub target_path: String,
+    pub existed_before: bool,
+    pub undone: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CheckpointEntry {
     id: String,
     workspace_id: String,
@@ -186,6 +197,37 @@ impl CheckpointStore {
         }
         self.save_index(workspace_id, &index)?;
         Ok(count)
+    }
+
+    pub fn list_recent_entries(&self, workspace_id: &str, limit: usize) -> Vec<CheckpointSummary> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(index) = self.load_index(workspace_id) else {
+            return Vec::new();
+        };
+        let cap = limit.clamp(1, 50);
+        index
+            .entries
+            .into_iter()
+            .rev()
+            .take(cap)
+            .map(|e| {
+                let target_name = e
+                    .target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("文件")
+                    .to_string();
+                CheckpointSummary {
+                    id: e.id,
+                    ts_unix_secs: e.ts_unix_secs,
+                    op: e.op,
+                    target_name,
+                    target_path: e.target_path.display().to_string(),
+                    existed_before: e.existed_before,
+                    undone: e.undone,
+                }
+            })
+            .collect()
     }
 
     pub fn delete_to_trash(

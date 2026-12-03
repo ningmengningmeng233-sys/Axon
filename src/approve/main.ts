@@ -87,7 +87,7 @@ function initApproveUi(): void {
     detail.hidden = hasCmd;
     detail.textContent = hasCmd ? '' : req.detail;
     if (editWrap && cmdEdit) { editWrap.hidden = !hasCmd; cmdEdit.value = req.editable_command ?? ''; }
-    chkGrant.checked = shouldAllowSessionCheckbox(req.risk_level, req.allow_session_grant);
+    chkGrant.checked = false;
     syncEdit();
 
     diffEl.replaceChildren();

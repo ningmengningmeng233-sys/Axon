@@ -104,12 +104,18 @@ impl BridgeFingerprintEngine {
         let mut reports = Vec::new();
         if let Some(dir) = &data_dir {
             if let Ok(bytes) = std::fs::read(dir.join("bridge_peers.json")) {
-                if let Ok(list) = serde_json::from_slice::<Vec<BridgePeerProfile>>(&bytes) {
+                if let Ok(mut list) = serde_json::from_slice::<Vec<BridgePeerProfile>>(&bytes) {
+                    list.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms));
+                    list.truncate(30);
                     entries = list.into_iter().map(PeerEntry::new).collect();
                 }
             }
             if let Ok(bytes) = std::fs::read(dir.join("bridge_quiz_reports.json")) {
-                if let Ok(list) = serde_json::from_slice::<Vec<BridgeQuizReport>>(&bytes) {
+                if let Ok(mut list) = serde_json::from_slice::<Vec<BridgeQuizReport>>(&bytes) {
+                    if list.len() > 50 {
+                        let start = list.len() - 50;
+                        list = list.split_off(start);
+                    }
                     reports = list;
                 }
             }
@@ -290,6 +296,12 @@ impl BridgeFingerprintEngine {
             now.saturating_sub(last) >= 5000
         };
         let snapshot = if persist_now {
+            if store.entries.len() > 30 {
+                store
+                    .entries
+                    .sort_by(|a, b| b.profile.last_seen_ms.cmp(&a.profile.last_seen_ms));
+                store.entries.truncate(30);
+            }
             Some(store.profiles())
         } else {
             None

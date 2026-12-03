@@ -63,9 +63,12 @@ async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
     let svc = LingoMcpService::new_for_test(ws.path());
 
     let names = svc.list_tool_names();
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 19);
     assert!(names.contains(&"get_dropped_files"));
     assert!(names.contains(&"phone_adb_status"));
+    assert!(names.contains(&"read_dropped_file"));
+    assert!(names.contains(&"phone_screen"));
+    assert!(names.contains(&"phone_control"));
     assert!(!names.contains(&"screenshot"));
     assert!(!svc.build_instructions().contains("VS Code"));
 

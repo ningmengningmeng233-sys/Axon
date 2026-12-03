@@ -61,10 +61,20 @@ pub fn compute_etag(bytes: &[u8]) -> String {
     hex::encode(&digest[..4])
 }
 
+pub const MAX_TEXT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn read_text_lossless(
     path: &CanonicalPath,
     max_line_bytes: usize,
 ) -> Result<DecodedTextFile, CodecError> {
+    let meta = fs::metadata(path.as_path()).map_err(|e| CodecError::Io(e.to_string()))?;
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        return Err(CodecError::Io(format!(
+            "file too large ({} bytes > {} bytes limit)",
+            meta.len(),
+            MAX_TEXT_FILE_BYTES
+        )));
+    }
     let raw = fs::read(path.as_path()).map_err(|e| CodecError::Io(e.to_string()))?;
     let etag = compute_etag(&raw);
 
@@ -181,8 +191,15 @@ fn decode_bytes(raw: &[u8]) -> Result<(TextEncodingKind, String), CodecError> {
         return Ok((TextEncodingKind::Utf8Bom, s));
     }
 
+    // Check UTF-32 BOM before UTF-16LE (FF FE 00 00 starts with FF FE!)
+    if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return Err(CodecError::DecodeFailed(
+            "UTF-32 encoded text is not supported; convert to UTF-8 first".into(),
+        ));
+    }
+
     if raw.starts_with(&[0xFF, 0xFE]) {
-        let (cow, _, had_err) = UTF_16LE.decode(&raw[2..]);
+        let (cow, had_err) = UTF_16LE.decode_with_bom_removal(&raw);
         if had_err {
             return Err(CodecError::DecodeFailed("invalid UTF-16LE sequence".into()));
         }
@@ -190,7 +207,7 @@ fn decode_bytes(raw: &[u8]) -> Result<(TextEncodingKind, String), CodecError> {
     }
 
     if raw.starts_with(&[0xFE, 0xFF]) {
-        let (cow, _, had_err) = UTF_16BE.decode(&raw[2..]);
+        let (cow, had_err) = UTF_16BE.decode_with_bom_removal(&raw);
         if had_err {
             return Err(CodecError::DecodeFailed("invalid UTF-16BE sequence".into()));
         }
@@ -206,19 +223,16 @@ fn decode_bytes(raw: &[u8]) -> Result<(TextEncodingKind, String), CodecError> {
         return Ok((TextEncodingKind::Utf8, s.to_string()));
     }
 
-    // Use chardetng + GBK/GB18030 detection
+    // Use chardetng cleanly without forcing unrelated encodings (Windows-1252 / Shift-JIS) through GBK
     let mut detector = EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     detector.feed(raw, true);
     let guessed = detector.guess(None, chardetng::Utf8Detection::Allow);
 
     let enc: &'static Encoding = if guessed == GBK || guessed == GB18030 {
-        GBK
+        GB18030
+    } else if guessed == UTF_8 {
+        GB18030
     } else {
-        // Test GBK strict decode first if non-UTF8 (common on Windows CN)
-        let (gbk_cow, _, gbk_err) = GBK.decode(raw);
-        if !gbk_err {
-            return Ok((TextEncodingKind::Gbk, gbk_cow.into_owned()));
-        }
         guessed
     };
 
@@ -229,9 +243,7 @@ fn decode_bytes(raw: &[u8]) -> Result<(TextEncodingKind, String), CodecError> {
             enc.name()
         )));
     }
-    let kind = if enc == GBK || enc == GB18030 {
-        TextEncodingKind::Gbk
-    } else if enc == UTF_8 {
+    let kind = if enc == UTF_8 {
         TextEncodingKind::Utf8
     } else {
         TextEncodingKind::Gbk
@@ -249,7 +261,8 @@ fn encode_bytes(text: &str, encoding: TextEncodingKind) -> Vec<u8> {
             v
         }
         TextEncodingKind::Gbk => {
-            let (cow, _, _) = GBK.encode(text);
+            // Use GB18030 (superset of GBK, identical byte output for GBK range without HTML-entity mangling)
+            let (cow, _, _) = GB18030.encode(text);
             cow.into_owned()
         }
         TextEncodingKind::Utf16Le => {

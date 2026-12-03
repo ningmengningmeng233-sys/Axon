@@ -467,12 +467,9 @@ export function createOrbCanvasController(
     if (reduced || custom || document.hidden || dragging) return;
     if (keepAlive || idleLeft > 0) {
       raf = requestAnimationFrame(tick);
-    } else {
-      // Idle sleep at ~8fps via timer instead of busy 60Hz rAF spinning
-      idleTimer = setTimeout(() => {
-        idleTimer = null;
-        if (!custom && !document.hidden && !dragging) tick(performance.now());
-      }, 125);
+    } else if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
     }
   };
   const tick = (now: number) => {

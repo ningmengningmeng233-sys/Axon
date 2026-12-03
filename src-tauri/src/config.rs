@@ -66,8 +66,6 @@ impl AppDataPaths {
             .map(ToString::to_string)
             .collect();
         let defaults = [
-            "--renderer-process-limit=1",
-            "--process-per-site",
             "--disk-cache-size=16777216",
             "--disable-background-networking",
             "--disable-extensions",
@@ -263,7 +261,19 @@ impl AppearanceConfig {
         if let Some(bg_opt) = patch.background_image {
             self.background_image = bg_opt
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 750_000
+                        && [
+                            "data:image/png;base64,",
+                            "data:image/jpeg;base64,",
+                            "data:image/jpg;base64,",
+                            "data:image/webp;base64,",
+                            "data:image/gif;base64,",
+                        ]
+                        .iter()
+                        .any(|p| s.starts_with(p))
+                });
         }
         if let Some(bg_op) = patch.background_opacity {
             self.background_opacity = bg_op.min(100);
@@ -291,6 +301,10 @@ fn default_refresh_interval_sec() -> u32 {
     300
 }
 
+fn default_relay_price_percent() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {
@@ -306,6 +320,10 @@ pub struct MonitorConfig {
     pub enabled_limit_providers: Vec<String>,
     #[serde(default = "default_home_modules")]
     pub home_modules: Vec<HomeModulePref>,
+    #[serde(default = "default_relay_price_percent")]
+    pub relay_price_percent: u32,
+    #[serde(default)]
+    pub allow_third_party_cred_scan: bool,
 }
 
 impl Default for MonitorConfig {
@@ -317,6 +335,8 @@ impl Default for MonitorConfig {
             enabled_clients: Vec::new(),
             enabled_limit_providers: Vec::new(),
             home_modules: default_home_modules(),
+            relay_price_percent: default_relay_price_percent(),
+            allow_third_party_cred_scan: false,
         }
     }
 }
@@ -330,6 +350,8 @@ pub struct MonitorConfigPatch {
     pub enabled_clients: Option<Vec<String>>,
     pub enabled_limit_providers: Option<Vec<String>>,
     pub home_modules: Option<Vec<HomeModulePref>>,
+    pub relay_price_percent: Option<u32>,
+    pub allow_third_party_cred_scan: Option<bool>,
 }
 
 impl MonitorConfig {
@@ -348,6 +370,12 @@ impl MonitorConfig {
         }
         if let Some(providers) = patch.enabled_limit_providers {
             self.enabled_limit_providers = providers;
+        }
+        if let Some(pct) = patch.relay_price_percent {
+            self.relay_price_percent = pct.clamp(5, 500);
+        }
+        if let Some(allow) = patch.allow_third_party_cred_scan {
+            self.allow_third_party_cred_scan = allow;
         }
         if let Some(modules) = patch.home_modules {
             let valid: Vec<HomeModulePref> = modules
@@ -446,7 +474,7 @@ fn default_theme() -> String {
 }
 
 fn default_toggle_panel_shortcut() -> String {
-    "Alt+Space".to_string()
+    "Ctrl+Shift+Space".to_string()
 }
 
 fn default_edge_dock_side() -> String {
@@ -520,6 +548,10 @@ pub struct AppConfig {
     pub hub_services: Vec<HubServiceProfile>,
     #[serde(default)]
     pub onboarding_dismissed: bool,
+    #[serde(default = "default_true")]
+    pub keep_awake_on_tunnel: bool,
+    #[serde(default)]
+    pub lan_gate_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -740,6 +772,8 @@ impl Default for AppConfig {
             ball_menu_shortcuts: default_ball_menu_shortcuts(),
             hub_services: default_hub_services(),
             onboarding_dismissed: false,
+            keep_awake_on_tunnel: true,
+            lan_gate_pin: None,
         }
     }
 }
@@ -752,7 +786,12 @@ impl AppConfig {
         let raw = fs::read_to_string(path)?;
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
-                if migrate_ball_menu_shortcuts(&mut cfg.ball_menu_shortcuts) {
+                let mut migrated = migrate_ball_menu_shortcuts(&mut cfg.ball_menu_shortcuts);
+                if cfg.toggle_panel_shortcut.eq_ignore_ascii_case("Alt+Space") {
+                    cfg.toggle_panel_shortcut = default_toggle_panel_shortcut();
+                    migrated = true;
+                }
+                if migrated {
                     let _ = cfg.save(path);
                 }
                 Ok(cfg)
@@ -999,6 +1038,8 @@ pub trait SecretsStore: Send + Sync {
     fn load(&self) -> Result<SecretsBundle, SecretsLoadError>;
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError>;
 
+    fn backup_unreadable(&self) {}
+
     fn load_limit_credentials(&self) -> Result<HashMap<String, StoredLimitCredential>, AppError> {
         Ok(HashMap::new())
     }
@@ -1048,6 +1089,7 @@ pub fn load_or_rotate_secrets(store: &dyn SecretsStore) -> Result<(SecretsBundle
             Ok((bundle, false))
         }
         Err(SecretsLoadError::DecryptFailedReauthRequired(_)) => {
+            store.backup_unreadable();
             let bundle = SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
                 ngrok_authtoken: None,
@@ -1167,6 +1209,18 @@ impl SecretsStore for WindowsDpapiSecretsStore {
     fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
         let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         Ok(self.load_envelope()?.bundle)
+    }
+
+    fn backup_unreadable(&self) {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if self.secrets_file.is_file() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bak = self.secrets_file.with_extension(format!("enc.bak.{}", ts));
+            let _ = fs::copy(&self.secrets_file, &bak);
+        }
     }
 
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
@@ -1534,7 +1588,7 @@ mod merge_config_tests {
         assert_eq!(cfg.port, 3999);
         assert_eq!(cfg.tunnel_kind, TunnelKind::Ngrok);
         assert_eq!(cfg.window_behavior, WindowBehavior::Normal);
-        assert_eq!(cfg.toggle_panel_shortcut, "Alt+Space");
+        assert_eq!(cfg.toggle_panel_shortcut, "Ctrl+Shift+Space");
         assert!(!cfg.edge_dock_enabled);
         assert_eq!(cfg.edge_dock_side, "right");
         assert!(cfg.auto_reconnect_tunnel);

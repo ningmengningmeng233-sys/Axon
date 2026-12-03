@@ -6,7 +6,7 @@ use axum::{
     extract::{Path as AxumPath, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{any, get, post},
+    routing::{any, get},
     Json, Router,
 };
 use bytes::Bytes;
@@ -115,10 +115,10 @@ pub async fn start_mcp_http_server(
         .route("/mcp/{token}/", any(mcp_token_handler))
         .route(
             "/.well-known/oauth-protected-resource",
-            get(oauth_metadata_handler),
+            any(oauth_metadata_handler),
         )
-        .route("/register", post(oauth_register_handler))
-        .route("/authorize", post(oauth_authorize_handler))
+        .route("/register", any(oauth_register_handler))
+        .route("/authorize", any(oauth_authorize_handler))
         .with_state(state);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -191,7 +191,7 @@ async fn handle_mcp_dispatch(
     } else {
         "/mcp"
     };
-    let (host, origin, req_cors_hdrs, has_tunnel_fwd, auth_hdr) = {
+    let (host, origin, req_cors_hdrs, has_tunnel_fwd, auth_hdr, client_ip) = {
         let headers = req.headers();
         (
             header_str(headers, header::HOST).map(ToString::to_string),
@@ -201,8 +201,16 @@ async fn handle_mcp_dispatch(
             header_str(headers, header::AUTHORIZATION)
                 .or_else(|| headers.get("x-lingo-token").and_then(|v| v.to_str().ok()))
                 .map(ToString::to_string),
+            extract_client_ip(headers),
         )
     };
+    if method != Method::OPTIONS && state.auth.is_auth_rate_limited(&client_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many unauthorized requests; please retry shortly",
+        )
+            .into_response();
+    }
     let auth_res = state
         .auth
         .verify_bearer_or_path(path_token.as_deref(), auth_hdr.as_deref());
@@ -252,15 +260,22 @@ async fn handle_mcp_dispatch(
         return (StatusCode::FORBIDDEN, reason.to_string()).into_response();
     }
     if !auth_res.authorized {
+        let throttled = state.auth.record_auth_failure(&client_ip);
+        state.auth.notify_unauthorized(redacted_path);
         state.service.inner().log_vault.emit_log(
             "WARN",
             "mcp_http",
             &format!(
-                "401 {} {} 未授权（请检查 AI 客户端是否仍填着旧版小球 1 的链接/令牌，需重新点「复制」粘贴 v2 新地址）",
+                "401 {} {} 未授权（请检查 AI 客户端是否仍填着旧版链接/令牌，需重新点「复制」粘贴最新地址）",
                 method, redacted_path
             ),
         );
-        let mut resp = (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        let status = if throttled {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        let mut resp = (status, "unauthorized").into_response();
         if has_tunnel_fwd || origin.is_some() {
             apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
         }
@@ -424,7 +439,45 @@ fn normalize_sse_keepalive_chunk(chunk: Bytes) -> Bytes {
     chunk
 }
 
-async fn oauth_metadata_handler(State(state): State<ServerState>) -> Response {
+fn extract_oauth_headers(
+    state: &ServerState,
+    headers: &HeaderMap,
+    method: &Method,
+    expected_method: Method,
+) -> Result<(bool, Option<String>, Option<String>), Response> {
+    let host = header_str(headers, header::HOST).map(ToString::to_string);
+    let origin = header_str(headers, header::ORIGIN).map(ToString::to_string);
+    let req_cors_hdrs =
+        header_str(headers, header::ACCESS_CONTROL_REQUEST_HEADERS).map(ToString::to_string);
+    let has_tunnel_fwd = has_tunnel_forward_headers(headers);
+
+    if let CorsDecision::RejectDnsRebinding(reason) = state.auth.check_host_and_cors(
+        host.as_deref(),
+        origin.as_deref(),
+        has_tunnel_fwd,
+        true,
+    ) {
+        return Err((StatusCode::FORBIDDEN, reason.to_string()).into_response());
+    }
+    if *method == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if has_tunnel_fwd || origin.is_some() {
+            apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
+        }
+        return Err(resp);
+    }
+    if *method != expected_method {
+        return Err((StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response());
+    }
+    Ok((has_tunnel_fwd, origin, req_cors_hdrs))
+}
+
+async fn oauth_metadata_handler(State(state): State<ServerState>, req: Request) -> Response {
+    let (has_tunnel_fwd, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), Method::GET) {
+            Ok(meta) => meta,
+            Err(resp) => return resp,
+        };
     if !state.auth.oauth().is_window_open() {
         return (
             StatusCode::FORBIDDEN,
@@ -432,21 +485,30 @@ async fn oauth_metadata_handler(State(state): State<ServerState>) -> Response {
         )
             .into_response();
     }
-    Json(serde_json::json!({
+    let mut resp = Json(serde_json::json!({
         "resource": "/mcp",
         "authorization_servers": ["/"],
         "registration_endpoint": "/register",
         "authorization_endpoint": "/authorize",
         "scopes_supported": ["read", "read_write"],
     }))
-    .into_response()
+    .into_response();
+    if has_tunnel_fwd || origin.is_some() {
+        apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
+    }
+    resp
 }
 
-async fn oauth_register_handler(State(state): State<ServerState>) -> Response {
+async fn oauth_register_handler(State(state): State<ServerState>, req: Request) -> Response {
+    let (has_tunnel_fwd, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), Method::POST) {
+            Ok(meta) => meta,
+            Err(resp) => return resp,
+        };
     if !state.auth.oauth().is_window_open() {
         return (StatusCode::FORBIDDEN, "OAuth pairing window is closed").into_response();
     }
-    (
+    let mut resp = (
         StatusCode::CREATED,
         Json(serde_json::json!({
             "client_id": uuid::Uuid::new_v4().to_string(),
@@ -454,16 +516,35 @@ async fn oauth_register_handler(State(state): State<ServerState>) -> Response {
             "grant_types": ["authorization_code"],
         })),
     )
-        .into_response()
+        .into_response();
+    if has_tunnel_fwd || origin.is_some() {
+        apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
+    }
+    resp
 }
 
 async fn oauth_authorize_handler(
     State(state): State<ServerState>,
-    Json(body): Json<OAuthAuthorizeBody>,
+    req: Request,
 ) -> Response {
+    let client_ip = extract_client_ip(req.headers());
+    let (has_tunnel_fwd, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), Method::POST) {
+            Ok(meta) => meta,
+            Err(resp) => return resp,
+        };
+    if state.auth.is_auth_rate_limited(&client_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
+    }
     if !state.auth.oauth().is_window_open() {
         return (StatusCode::FORBIDDEN, "OAuth pairing window is closed").into_response();
     }
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
+        return (StatusCode::BAD_REQUEST, "invalid request body").into_response();
+    };
+    let Ok(body) = serde_json::from_slice::<OAuthAuthorizeBody>(&bytes) else {
+        return (StatusCode::BAD_REQUEST, "invalid JSON payload").into_response();
+    };
     let client_name = body
         .client_name
         .unwrap_or_else(|| "remote-oauth-client".to_string());
@@ -512,10 +593,35 @@ async fn oauth_authorize_handler(
         })
         .await;
 
-    match res {
+    let mut resp = match res {
         Ok(issued) => (StatusCode::OK, Json(issued)).into_response(),
-        Err(err) => (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+        Err(err) => {
+            if matches!(err, crate::mcp::auth::OAuthError::InvalidPin) {
+                state.auth.record_auth_failure(&client_ip);
+            }
+            (StatusCode::FORBIDDEN, err.to_string()).into_response()
+        }
+    };
+    if has_tunnel_fwd || origin.is_some() {
+        apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
     }
+    resp
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    header_str(headers, HeaderName::from_static("cf-connecting-ip"))
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            header_str(headers, HeaderName::from_static("x-forwarded-for"))
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_string())
+        })
+        .or_else(|| {
+            header_str(headers, HeaderName::from_static("x-real-ip"))
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local".to_string())
 }
 
 fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {

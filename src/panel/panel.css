@@ -303,6 +303,8 @@ input, textarea, .code-box, .ws-path { user-select: text; }
   flex-shrink: 0;
 }
 .err-banner.warn { background: rgba(241, 217, 115, 0.13); border-color: rgba(241, 217, 115, 0.34); color: var(--yellow); }
+.warn-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.warn-banner-row[hidden] { display: none !important; }
 
 .monitor-status-bar {
   display: flex;
@@ -1209,6 +1211,11 @@ html[data-theme="light"] .orb-preview-studio {
   overflow: hidden;
 }
 .menu-editor-modal[hidden] { display: none !important; }
+.hub-wizard-modal { z-index: 38; }
+.cf-named-fields { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.hub-pin-badge { font-family: ui-monospace, Consolas, monospace; font-size: 13px; font-weight: 800; letter-spacing: 2px; color: var(--accent); padding: 3px 8px; border-radius: 6px; background: var(--as); border: 1px solid rgba(var(--accent-rgb), 0.45); }
+.checkpoint-undo-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; max-height: 160px; overflow-y: auto; }
+.checkpoint-undo-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-radius: 6px; background: var(--sn); border: 1px solid var(--ln); font-size: 10px; }
 .bridge-hub-row { display: flex; align-items: center; gap: 5px; margin-top: 2px; }
 .hub-launch-btn { flex: 1; text-align: center; }
 
@@ -2331,6 +2338,10 @@ html[data-surface-style="optical"] .toast {
   background: var(--surface-popover);
   border-color: var(--card-border);
   box-shadow: 0 12px 30px var(--shadow), inset 0 1px 0 var(--specular-top);
+}
+html[data-surface-style="optical"] #glass-opacity-row,
+html[data-surface-style="optical"] #glass-blur-row {
+  opacity: 0.48;
 }
 
 /* 白昼冷晶 / 浅色可读性专项修正：零暗色残影 */

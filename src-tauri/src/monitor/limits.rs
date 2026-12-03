@@ -90,7 +90,7 @@ fn estimate_burn_rate_per_hour(
     }
     let start = reset - span;
     let elapsed = now_secs - start;
-    if elapsed < 300 {
+    if elapsed < 60 || (elapsed < 300 && used_percent < 2.0) {
         return None;
     }
     let hours = elapsed as f64 / 3600.0;
@@ -145,11 +145,17 @@ pub fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
     let rest = raw.get(11..)?;
     let hh: i64 = rest.get(0..2)?.parse().ok()?;
     let mm: i64 = rest.get(3..5)?.parse().ok()?;
-    let ss: i64 = rest.get(6..8).and_then(|x| x.parse().ok()).unwrap_or(0);
+    let mut after_hm = rest.get(5..).unwrap_or("");
+    let ss: i64 = if after_hm.starts_with(':') {
+        let s_val = after_hm.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
+        after_hm = after_hm.get(3..).unwrap_or("");
+        s_val
+    } else {
+        0
+    };
     let mut tz_offset_secs: i64 = 0;
-    let tail = rest.get(6..).unwrap_or("");
-    if let Some(tz_pos) = tail.find(['+', '-']) {
-        let tz = &tail[tz_pos..];
+    if let Some(tz_pos) = after_hm.find(['+', '-']) {
+        let tz = &after_hm[tz_pos..];
         let sign = if tz.starts_with('-') { -1 } else { 1 };
         let digits: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
         if digits.len() >= 2 {
@@ -267,6 +273,25 @@ pub async fn refresh_all_limits(
     enabled_providers: &[String],
     proxy_mode: &crate::config::ProxyMode,
 ) -> Vec<LimitProviderStatus> {
+    refresh_all_limits_with_options(
+        stored,
+        previous,
+        target_provider,
+        enabled_providers,
+        proxy_mode,
+        true,
+    )
+    .await
+}
+
+pub async fn refresh_all_limits_with_options(
+    stored: &HashMap<String, StoredLimitCredential>,
+    previous: &[LimitProviderStatus],
+    target_provider: Option<&str>,
+    enabled_providers: &[String],
+    proxy_mode: &crate::config::ProxyMode,
+    allow_cred_scan: bool,
+) -> Vec<LimitProviderStatus> {
     let pm = proxy_mode.clone();
     let proxy_url = tokio::task::spawn_blocking(move || {
         crate::tunnel::net_diag::resolve_proxy_url(&pm)
@@ -275,6 +300,8 @@ pub async fn refresh_all_limits(
     .ok()
     .flatten();
     let client = build_http_client(proxy_url.as_deref());
+    let direct_client = build_http_client(None);
+    let has_proxy = proxy_url.is_some();
     let prev_map: HashMap<&str, &LimitProviderStatus> =
         previous.iter().map(|p| (p.id.as_str(), p)).collect();
     let enabled_set: std::collections::HashSet<String> = enabled_providers
@@ -290,6 +317,7 @@ pub async fn refresh_all_limits(
             _ => enabled_set.is_empty() || enabled_set.contains(desc.id),
         };
         let cli = client.clone();
+        let d_cli = direct_client.clone();
         let stored_clone = stored.clone();
         let prev_opt = prev_map.get(desc.id).copied().cloned();
         let id = desc.id;
@@ -300,19 +328,25 @@ pub async fn refresh_all_limits(
                 if let Some(prev) = prev_opt {
                     return prev;
                 }
-                return LimitProviderStatus {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                    status: "unconfigured".to_string(),
-                    plan_label: None,
-                    windows: Vec::new(),
-                    error_message: None,
-                    updated_at_ms: now_unix_ms(),
-                    has_credential: false,
-                    credential_source: "none".to_string(),
-                };
+                return unconfigured(id, label);
             }
-            let fresh = probe_single_provider(&cli, id, label, &stored_clone).await;
+            if !allow_cred_scan
+                && !stored_clone.contains_key(id)
+                && !matches!(id, "antigravity" | "ollama" | "thirdparty")
+            {
+                let mut uncfg = unconfigured(id, label);
+                uncfg.error_message = Some(
+                    "已保护隐私：请在大盘「限额隐私开关」开启自动扫描，或手动填入该平台 Key".into(),
+                );
+                return uncfg;
+            }
+            let mut fresh = probe_single_provider(&cli, id, label, &stored_clone).await;
+            if has_proxy && fresh.status == "error" {
+                let direct_retry = probe_single_provider(&d_cli, id, label, &stored_clone).await;
+                if direct_retry.status != "error" {
+                    fresh = direct_retry;
+                }
+            }
             fallback_with_cache(fresh, prev_opt.as_ref())
         });
     }
@@ -642,10 +676,55 @@ async fn probe_codex(
     }
 }
 
+#[cfg(windows)]
+fn has_antigravity_process_fast() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return true;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if exe.starts_with("language_server")
+                    || exe.starts_with("language-server")
+                    || exe.starts_with("agy")
+                    || exe.starts_with("antigravity")
+                {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
 async fn probe_antigravity() -> LimitProviderStatus {
     #[cfg(windows)]
     {
         use std::path::Path;
+        if !has_antigravity_process_fast() {
+            return unconfigured("antigravity", "Antigravity");
+        }
         let ps = Path::new("powershell.exe");
         let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }"#;
         let Ok(stdout) = crate::monitor::tokscale::run_hidden_command_stdout(

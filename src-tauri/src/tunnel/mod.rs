@@ -304,8 +304,10 @@ struct ActiveLoop {
 pub struct TunnelManager {
     state: Arc<RwLock<TunnelState>>,
     active_kind: Arc<RwLock<Option<TunnelKind>>>,
+    proxy_mode: Arc<RwLock<ProxyMode>>,
     generation: Arc<AtomicU64>,
     auto_reconnect: Arc<AtomicBool>,
+    op_lock: Arc<AsyncMutex<()>>,
     in_flight_ct: Arc<AsyncMutex<Option<CancellationToken>>>,
     active_loop: Arc<AsyncMutex<Option<ActiveLoop>>>,
     provider: Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>>,
@@ -322,12 +324,25 @@ impl TunnelManager {
         Self {
             state: Arc::new(RwLock::new(TunnelState::Off)),
             active_kind: Arc::new(RwLock::new(None)),
+            proxy_mode: Arc::new(RwLock::new(ProxyMode::Auto)),
             generation: Arc::new(AtomicU64::new(0)),
             auto_reconnect: Arc::new(AtomicBool::new(true)),
+            op_lock: Arc::new(AsyncMutex::new(())),
             in_flight_ct: Arc::new(AsyncMutex::new(None)),
             active_loop: Arc::new(AsyncMutex::new(None)),
             provider: Arc::new(AsyncMutex::new(None)),
         }
+    }
+
+    pub fn set_proxy_mode(&self, mode: ProxyMode) {
+        *self.proxy_mode.write().unwrap_or_else(|p| p.into_inner()) = mode;
+    }
+
+    pub fn current_proxy_mode(&self) -> ProxyMode {
+        self.proxy_mode
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn set_auto_reconnect(&self, enabled: bool) {
@@ -387,7 +402,9 @@ impl TunnelManager {
         provider_box: Box<dyn TunnelProvider>,
         on_change: Option<StateCallback>,
     ) -> TunnelState {
-        self.stop(on_change.clone()).await;
+        let _op_guard = self.op_lock.lock().await;
+        self.stop_inner(on_change.clone()).await;
+        self.set_proxy_mode(proxy_mode.clone());
 
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let ct = CancellationToken::new();
@@ -407,7 +424,6 @@ impl TunnelManager {
         let ct_loop = ct.clone();
         let notify_loop = Arc::clone(&resume_notify);
         let cb_loop = on_change.clone();
-        let proxy_loop = proxy_mode.clone();
 
         // Cancellable initial connect so stop() or a competing start immediately interrupts it
         let initial_url_res = {
@@ -527,14 +543,22 @@ impl TunnelManager {
                     break;
                 }
                 if let Some(ref url) = current_url {
+                    let mut woke_from_sleep = false;
                     tokio::select! {
                         _ = ct_loop.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                        _ = notify_loop.notified() => {}
+                        _ = notify_loop.notified() => { woke_from_sleep = true; }
+                    }
+                    if woke_from_sleep {
+                        tokio::select! {
+                            _ = ct_loop.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        }
                     }
                     if ct_loop.is_cancelled() || !mgr.is_current_gen(gen) {
                         break;
                     }
+                    let cur_proxy = mgr.current_proxy_mode();
                     let probe_res = tokio::select! {
                         _ = ct_loop.cancelled() => break,
                         r = async {
@@ -545,13 +569,13 @@ impl TunnelManager {
                                         // Quietly retry once on a fresh resilient client (proxy + direct fallback)
                                         // so idle NAT/Clash keep-alive closes never cause false disconnect flickers.
                                         tokio::time::sleep(Duration::from_millis(400)).await;
-                                        probe_once_resilient(url, &proxy_loop)
+                                        probe_once_resilient(url, &cur_proxy)
                                             .await
                                             .map(|(ms, fresh)| (ms, Some(fresh)))
                                     }
                                 }
                             } else {
-                                probe_once_resilient(url, &proxy_loop)
+                                probe_once_resilient(url, &cur_proxy)
                                     .await
                                     .map(|(ms, fresh)| (ms, Some(fresh)))
                             }
@@ -613,20 +637,28 @@ impl TunnelManager {
 
                 let wait_secs = backoff_delay_secs(attempt);
                 attempt = attempt.saturating_add(1);
+                let mut woke_from_sleep = false;
                 tokio::select! {
                     _ = ct_loop.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
-                    _ = notify_loop.notified() => {}
+                    _ = notify_loop.notified() => { woke_from_sleep = true; }
+                }
+                if woke_from_sleep {
+                    tokio::select! {
+                        _ = ct_loop.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
                 }
                 if ct_loop.is_cancelled() || !mgr.is_current_gen(gen) {
                     break;
                 }
 
+                let cur_proxy = mgr.current_proxy_mode();
                 // Re-probe existing URL once before tearing down a healthy tunnel after a brief network blip
                 if let Some(ref existing_url) = fallback_url {
                     let reprobe = tokio::select! {
                         _ = ct_loop.cancelled() => break,
-                        r = probe_once_resilient(existing_url, &proxy_loop) => r,
+                        r = probe_once_resilient(existing_url, &cur_proxy) => r,
                     };
                     if let Ok((latency_ms, fresh_cli)) = reprobe {
                         attempt = 0;
@@ -677,7 +709,8 @@ impl TunnelManager {
                             break;
                         }
                         let probe_tries = if kind == TunnelKind::Cloudflare { 7 } else { 5 };
-                        match probe_with_retries(&url, &proxy_loop, &ct_loop, probe_tries).await {
+                        let cur_proxy_after = mgr.current_proxy_mode();
+                        match probe_with_retries(&url, &cur_proxy_after, &ct_loop, probe_tries).await {
                             Ok((latency_ms, next_client)) => {
                                 attempt = 0;
                                 current_url = Some(url.clone());
@@ -762,6 +795,11 @@ impl TunnelManager {
     }
 
     pub async fn stop(&self, on_change: Option<StateCallback>) -> TunnelState {
+        let _op_guard = self.op_lock.lock().await;
+        self.stop_inner(on_change).await
+    }
+
+    async fn stop_inner(&self, on_change: Option<StateCallback>) -> TunnelState {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(in_flight) = self.in_flight_ct.lock().await.take() {
             in_flight.cancel();

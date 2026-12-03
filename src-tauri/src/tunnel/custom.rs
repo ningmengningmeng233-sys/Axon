@@ -25,6 +25,34 @@ pub struct CustomProvider {
     child: Option<ManagedChild>,
 }
 
+fn escape_toml_str(raw: &str) -> String {
+    raw.trim()
+        .replace(['\r', '\n'], "")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+fn split_server_host_port(server_addr: &str) -> (&str, u16) {
+    let trimmed = server_addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .unwrap_or(7000);
+            return (host.trim(), port);
+        }
+    }
+    if trimmed.matches(':').count() == 1 {
+        if let Some((host, port_str)) = trimmed.split_once(':') {
+            if let Ok(port) = port_str.trim().parse::<u16>() {
+                return (host.trim(), port);
+            }
+        }
+    }
+    (trimmed, 7000)
+}
+
 impl CustomProvider {
     pub fn new(opts: CustomTunnelOptions, driver: Arc<dyn PlatformDriver>) -> Self {
         Self {
@@ -40,17 +68,14 @@ impl CustomProvider {
         token: Option<&str>,
         custom_domain: Option<&str>,
     ) -> String {
-        let (host, port_str) = server_addr
-            .rsplit_once(':')
-            .unwrap_or((server_addr, "7000"));
-        let port: u16 = port_str.trim().parse().unwrap_or(7000);
+        let (host, port) = split_server_host_port(server_addr);
         let mut toml = format!(
             "serverAddr = \"{}\"\nserverPort = {}\n",
-            host.trim(),
+            escape_toml_str(host),
             port
         );
         if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-            toml.push_str(&format!("auth.token = \"{}\"\n", tok));
+            toml.push_str(&format!("auth.token = \"{}\"\n", escape_toml_str(tok)));
         }
         toml.push_str(&format!(
             "\n[[proxies]]\nname = \"lingoball-v2\"\ntype = \"http\"\nlocalIP = \"127.0.0.1\"\nlocalPort = {}\n",
@@ -63,7 +88,7 @@ impl CustomProvider {
                 .split('/')
                 .next()
                 .unwrap_or(dom);
-            toml.push_str(&format!("customDomains = [\"{}\"]\n", bare));
+            toml.push_str(&format!("customDomains = [\"{}\"]\n", escape_toml_str(bare)));
         }
         toml
     }
@@ -94,8 +119,20 @@ impl CustomProvider {
     }
 
     fn resolve_bin(&self, default_name: &str) -> Result<PathBuf, AppError> {
+        let expected_stem = default_name.strip_suffix(".exe").unwrap_or(default_name);
         if let Some(ref p) = self.opts.bin_path {
             if p.is_file() {
+                let stem_ok = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(expected_stem));
+                if !stem_ok {
+                    return Err(AppError::Tunnel(format!(
+                        "custom_tunnel_bin 文件名必须为 {}（当前: {}）",
+                        default_name,
+                        p.display()
+                    )));
+                }
                 return Ok(p.clone());
             }
         }
@@ -169,7 +206,7 @@ impl TunnelProvider for CustomProvider {
             ]);
             if let Some(ref tok) = self.opts.token {
                 if !tok.trim().is_empty() {
-                    cmd.args(["--secret", tok.trim()]);
+                    cmd.env("BORE_SECRET", tok.trim());
                 }
             }
             cmd.stdin(Stdio::null())

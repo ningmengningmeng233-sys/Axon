@@ -1,4 +1,5 @@
 pub mod config;
+pub mod diagnostics;
 pub mod fingerprint;
 pub mod fs_ops;
 pub mod hub;
@@ -78,6 +79,7 @@ pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
 pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
 pub const EVENT_OPEN_SETTINGS: &str = "lingoball://open-settings";
 pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated";
+pub const EVENT_MCP_UNAUTHORIZED: &str = "mcp://unauthorized";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum AppError {
@@ -165,6 +167,8 @@ pub struct AppStateSnapshot {
     pub has_ngrok_token: bool,
     pub has_cf_token: bool,
     pub has_custom_token: bool,
+    pub running_in_temp: bool,
+    pub exe_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +229,8 @@ pub struct SaveSettingsPayload {
     pub ngrok_authtoken: Option<String>,
     pub cloudflare_token: Option<String>,
     pub custom_token: Option<String>,
+    pub keep_awake_on_tunnel: Option<bool>,
+    pub lan_gate_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +326,7 @@ pub struct AppRuntimeState {
     dropped_files: Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>,
     mcp_port: RwLock<u16>,
     mcp_server: AsyncMutex<Option<McpServerHandle>>,
+    lan_gate: crate::hub::LanGatekeeperManager,
     tunnel_manager: TunnelManager,
     token_stats: Arc<TokenStatsEngine>,
     monitor: Arc<MonitorEngine>,
@@ -404,6 +411,7 @@ impl AppRuntimeState {
             dropped_files,
             mcp_port: RwLock::new(3927),
             mcp_server: AsyncMutex::new(None),
+            lan_gate: crate::hub::LanGatekeeperManager::default(),
             tunnel_manager: TunnelManager::new(),
             token_stats,
             monitor: Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY)),
@@ -531,6 +539,7 @@ impl AppRuntimeState {
             dropped_files,
             mcp_port: RwLock::new(cfg.port),
             mcp_server: AsyncMutex::new(None),
+            lan_gate: crate::hub::LanGatekeeperManager::default(),
             tunnel_manager,
             token_stats,
             monitor,
@@ -728,6 +737,8 @@ impl AppRuntimeState {
                 .custom_token
                 .as_ref()
                 .is_some_and(|s| !s.trim().is_empty()),
+            running_in_temp: crate::diagnostics::detect_running_in_temp(),
+            exe_dir: crate::diagnostics::current_exe_dir_string(),
         }
     }
 
@@ -1147,6 +1158,42 @@ fn handle_ball_native_drop(app: AppHandle, dropped_path: PathBuf) {
     }
 }
 
+fn sync_keep_awake(state: &AppRuntimeState) {
+    let keep_pref = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .keep_awake_on_tunnel;
+    let phase = state.tunnel_manager.state().phase_name();
+    let tunnel_active = !matches!(phase, "Off" | "Error");
+    let ws_id = state.active_workspace_id();
+    let jobs_active = state.jobs.active_job_count(&ws_id) > 0;
+    crate::platform::set_keep_awake(keep_pref && (tunnel_active || jobs_active));
+}
+
+fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelState) {
+    state.auth.set_allowed_tunnel_host(ts.public_url());
+    let _ = app.emit(EVENT_TUNNEL_STATE, ts.clone());
+    emit_ball_state(app, state, "");
+    sync_keep_awake(state);
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let tip = match ts {
+            TunnelState::Online { latency_ms, .. } => {
+                format!("智枢 · LingoHub — 已连接（{}ms）", latency_ms)
+            }
+            TunnelState::Starting | TunnelState::Probing { .. } => {
+                "智枢 · LingoHub — 连接中...".to_string()
+            }
+            TunnelState::DegradedReconnecting { attempt, .. } => {
+                format!("智枢 · LingoHub — 断线重连中（第{}次）", attempt)
+            }
+            TunnelState::Error { .. } => "智枢 · LingoHub — 通道异常".to_string(),
+            TunnelState::Off => "智枢 · LingoHub — 未连接".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(&tip));
+    }
+}
+
 fn emit_ball_state(app: &AppHandle, state: &AppRuntimeState, label: &str) {
     let payload = state.ball_payload(label.to_string());
     let _ = app.emit(EVENT_BALL_STATE, payload);
@@ -1297,11 +1344,13 @@ fn request_graceful_exit(app: &AppHandle) {
     let app_clone = app.clone();
     let state_opt = app.try_state::<Arc<AppRuntimeState>>().map(|s| Arc::clone(s.inner()));
     tauri::async_runtime::spawn(async move {
+        crate::platform::set_keep_awake(false);
         if let Some(st) = state_opt {
             let _ = tokio::time::timeout(Duration::from_secs(4), async move {
                 st.task_watchdog.stop();
                 st.approval_gate.trigger_kill_switch();
                 let _ = st.jobs.kill_all_jobs();
+                st.lan_gate.stop_all().await;
                 let _ = st.tunnel_manager.stop(None).await;
                 if let Some(srv) = st.mcp_server.lock().await.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(1), srv.shutdown()).await;
@@ -1480,6 +1529,13 @@ fn show_or_create_window_bg(
                     .ok()?;
                 apply_window_app_icon(&app, &built);
                 if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                    let stealth_on = st
+                        .config
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stealth
+                        .capture_stealth;
+                    let _ = st.driver.set_capture_stealth(&built, stealth_on);
                     if label != "edge-dock" && label != "ball-menu" {
                         apply_surface_appearance(&built, st.inner());
                     }
@@ -1571,8 +1627,7 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
         let app_cb = app.clone();
         let state_cb = Arc::clone(&state);
         let cb = Arc::new(move |ts: &TunnelState| {
-            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
-            emit_ball_state(&app_cb, &state_cb, "");
+            emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
         });
         if phase == "Off" || phase == "Error" {
             let (chosen, proxy_mode) = {
@@ -1616,8 +1671,7 @@ fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: 
         let app_cb = app.clone();
         let state_cb = Arc::clone(&state);
         let cb = Arc::new(move |ts: &TunnelState| {
-            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
-            emit_ball_state(&app_cb, &state_cb, "");
+            emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
         });
         let _ = state
             .tunnel_manager
@@ -1629,6 +1683,28 @@ fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: 
 fn handle_menu_action(app: &AppHandle, id: &str) {
     match id {
         "toggle" => toggle_main_panel(app),
+        "dashboard" => {
+            show_or_create_window_bg(app.clone(), "dashboard", false, None);
+        }
+        "reset_ball_pos" => {
+            if let Some(ball_win) = app.get_webview_window("ball") {
+                if let Some((bx, by)) = crate::platform::default_ball_position(&ball_win) {
+                    crate::platform::set_window_pos_physical(&ball_win, bx, by);
+                    if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
+                        {
+                            let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                            cfg.show_ball = true;
+                            cfg.ball_position = Some((bx, by));
+                        }
+                        let st_bg = Arc::clone(st.inner());
+                        let _ =
+                            tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                    }
+                }
+                let _ = ball_win.show();
+                let _ = app.emit(EVENT_BALL_VISIBILITY, true);
+            }
+        }
         "toggle_ball" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                 let next_show = {
@@ -1783,8 +1859,7 @@ mod commands {
         let app_cb = app.clone();
         let state_cb = Arc::clone(state.inner());
         let cb = Arc::new(move |ts: &TunnelState| {
-            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
-            emit_ball_state(&app_cb, &state_cb, "");
+            emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
         });
         let final_state = state
             .tunnel_manager
@@ -1806,8 +1881,7 @@ mod commands {
         let app_cb = app.clone();
         let state_cb = Arc::clone(state.inner());
         let cb = Arc::new(move |ts: &TunnelState| {
-            let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
-            emit_ball_state(&app_cb, &state_cb, "");
+            emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
         });
         Ok(state.tunnel_manager.stop(Some(cb)).await)
     }
@@ -1830,7 +1904,15 @@ mod commands {
                 cfg.tunnel_kind = k;
             }
             if let Some(pm) = payload.proxy_mode {
-                cfg.proxy_mode = pm;
+                cfg.proxy_mode = pm.clone();
+                state.tunnel_manager.set_proxy_mode(pm);
+            }
+            if let Some(ka) = payload.keep_awake_on_tunnel {
+                cfg.keep_awake_on_tunnel = ka;
+            }
+            if let Some(pin) = payload.lan_gate_pin {
+                let t = pin.trim().chars().take(12).collect::<String>();
+                cfg.lan_gate_pin = if t.is_empty() { None } else { Some(t) };
             }
             if let Some(p) = payload.port {
                 cfg.port = p;
@@ -2021,6 +2103,7 @@ mod commands {
         }
 
         state.persist_config();
+        sync_keep_awake(state.inner());
         if secrets_changed {
             state.persist_secrets()?;
         }
@@ -2295,10 +2378,10 @@ mod commands {
             cfg.stealth = stealth.clone();
         }
         state.persist_config();
-        if let Some(ball_win) = app.get_webview_window("ball") {
-            let _ = state
-                .driver
-                .set_capture_stealth(&ball_win, stealth.capture_stealth);
+        for label in ["ball", "main", "approve", "dashboard", "ball-menu", "edge-dock"] {
+            if let Some(w) = app.get_webview_window(label) {
+                let _ = state.driver.set_capture_stealth(&w, stealth.capture_stealth);
+            }
         }
         emit_ball_state(&app, state.inner(), "");
         Ok(stealth)
@@ -3061,7 +3144,11 @@ mod commands {
                             }
                             "path" => {
                                 let p = item.target.trim();
-                                if !p.is_empty() {
+                                let local_ok = !p.is_empty()
+                                    && !p.starts_with(r"\\")
+                                    && !p.starts_with("//")
+                                    && Path::new(p).exists();
+                                if local_ok {
                                     use tauri_plugin_opener::OpenerExt;
                                     let _ = app.opener().open_path(p, None::<&str>);
                                     let _ = app.emit(
@@ -3346,20 +3433,22 @@ mod commands {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (enabled_providers, proxy_mode) = {
+        let (enabled_providers, proxy_mode, allow_cred_scan) = {
             let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
             (
                 cfg.monitor.enabled_limit_providers.clone(),
                 cfg.proxy_mode.clone(),
+                cfg.monitor.allow_third_party_cred_scan,
             )
         };
         let prev = state.monitor.get_snapshot().limits;
-        let updated = crate::monitor::limits::refresh_all_limits(
+        let updated = crate::monitor::limits::refresh_all_limits_with_options(
             &stored,
             &prev,
             provider_id.as_deref(),
             &enabled_providers,
             &proxy_mode,
+            allow_cred_scan,
         )
         .await;
         let snap = state.monitor.update_limits(updated.clone());
@@ -3405,19 +3494,18 @@ mod commands {
         };
         state.persist_limit_credentials()?;
 
-        let proxy_mode = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .proxy_mode
-            .clone();
+        let (proxy_mode, allow_cred_scan) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            (cfg.proxy_mode.clone(), cfg.monitor.allow_third_party_cred_scan)
+        };
         let prev = state.monitor.get_snapshot().limits;
-        let updated = crate::monitor::limits::refresh_all_limits(
+        let updated = crate::monitor::limits::refresh_all_limits_with_options(
             &stored_snapshot,
             &prev,
             Some(pid.as_str()),
             &[],
             &proxy_mode,
+            allow_cred_scan,
         )
         .await;
         let snap = state.monitor.update_limits(updated.clone());
@@ -3717,6 +3805,16 @@ mod commands {
             &mut request.base_url,
             &mut request.api_key,
         );
+        if request.proxy_mode.is_none() {
+            request.proxy_mode = Some(
+                state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proxy_mode
+                    .clone(),
+            );
+        }
         let data_dir = state
             .paths
             .as_ref()
@@ -4077,7 +4175,7 @@ mod commands {
             .public_url()
             .map(ToString::to_string);
         let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
-        tokio::task::spawn_blocking(move || {
+        let mut snap = tokio::task::spawn_blocking(move || {
             crate::hub::inspect_hub_snapshot(
                 &profiles,
                 mcp_port,
@@ -4088,7 +4186,9 @@ mod commands {
             )
         })
         .await
-        .map_err(|e| AppError::Io(e.to_string()))
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        snap.active_gates = state.lan_gate.list_gates().await;
+        Ok(snap)
     }
 
     #[tauri::command]
@@ -4402,6 +4502,81 @@ mod commands {
     }
 
     #[tauri::command]
+    pub async fn hub_adb_usb_to_wireless(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::hub::HubActionResult, AppError> {
+        let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
+        tokio::task::spawn_blocking(move || crate::hub::usb_to_wireless_adb(bin_dir.as_deref()))
+            .await
+            .map_err(|e| AppError::Io(e.to_string()))?
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct LanGateQrResult {
+        pub info: crate::hub::GateInfo,
+        pub primary_url: String,
+        pub qr_svg: Option<String>,
+    }
+
+    #[tauri::command]
+    pub async fn hub_start_lan_gate(
+        state: State<'_, Arc<AppRuntimeState>>,
+        service_id: String,
+    ) -> Result<LanGateQrResult, AppError> {
+        let sid = service_id.trim().to_string();
+        let (prof, custom_pin, mcp_port) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            let found = cfg
+                .hub_services
+                .iter()
+                .find(|p| p.id == sid)
+                .cloned()
+                .ok_or_else(|| AppError::Config(format!("未找到软件配置：{}", sid)))?;
+            (
+                found,
+                cfg.lan_gate_pin.clone(),
+                *state.mcp_port.read().unwrap_or_else(|p| p.into_inner()),
+            )
+        };
+        let target_port = if prof.kind == "builtin_mcp" {
+            mcp_port
+        } else {
+            prof.port
+        };
+        if target_port == 0 {
+            return Err(AppError::Config("该软件未配置端口，无法生成手机扫码访问地址".into()));
+        }
+        if prof.kind == "local_http" && !crate::hub::is_local_port_open(target_port) {
+            let p_clone = prof.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::hub::start_local_service(&p_clone)).await;
+        }
+        let info = state
+            .lan_gate
+            .start_gate(&prof.id, target_port, custom_pin.as_deref())
+            .await?;
+        let primary_url = info
+            .lan_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("{}/?ticket={}", info.local_gate_url, info.ticket));
+        let qr_svg = crate::hub::generate_qr_svg(&primary_url).ok();
+        Ok(LanGateQrResult {
+            info,
+            primary_url,
+            qr_svg,
+        })
+    }
+
+    #[tauri::command]
+    pub async fn hub_stop_lan_gate(
+        state: State<'_, Arc<AppRuntimeState>>,
+        service_id: String,
+    ) -> Result<(), AppError> {
+        state.lan_gate.stop_gate(service_id.trim()).await;
+        Ok(())
+    }
+
+    #[tauri::command]
     pub async fn hub_probe_url(
         state: State<'_, Arc<AppRuntimeState>>,
         url: String,
@@ -4433,22 +4608,56 @@ mod commands {
     ) -> Result<crate::hub::HubOneClickConnectResult, AppError> {
         let sid = service_id.trim().to_string();
         let pub_flag = prefer_public.unwrap_or(false);
-        let prof = {
+        let (prof, custom_pin, mcp_port) = {
             let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-            cfg.hub_services.iter().find(|p| p.id == sid).cloned()
-        }
-        .ok_or_else(|| AppError::Config(format!("未找到软件配置：{}", sid)))?;
-        let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+            let found = cfg
+                .hub_services
+                .iter()
+                .find(|p| p.id == sid)
+                .cloned()
+                .ok_or_else(|| AppError::Config(format!("未找到软件配置：{}", sid)))?;
+            (
+                found,
+                cfg.lan_gate_pin.clone(),
+                *state.mcp_port.read().unwrap_or_else(|p| p.into_inner()),
+            )
+        };
         let effective_port = if prof.kind == "builtin_mcp" {
             mcp_port
         } else {
             prof.port
         };
-        tokio::task::spawn_blocking(move || {
-            crate::hub::one_click_connect_service(&prof, effective_port, pub_flag)
+        // Wrap unauthenticated local web apps (e.g. hark, cmdc-pak, Ollama) behind智枢 auth gatekeeper before exposing!
+        let mut gate_ticket: Option<String> = None;
+        let expose_port = if prof.kind == "local_http" && effective_port > 0 {
+            if let Ok(gate_info) = state
+                .lan_gate
+                .start_gate(&prof.id, effective_port, custom_pin.as_deref())
+                .await
+            {
+                gate_ticket = Some(gate_info.ticket);
+                gate_info.gate_port
+            } else {
+                effective_port
+            }
+        } else {
+            effective_port
+        };
+        let mut res = tokio::task::spawn_blocking(move || {
+            crate::hub::one_click_connect_service(&prof, expose_port, pub_flag)
         })
         .await
-        .map_err(|e| AppError::Io(e.to_string()))
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        if let (Some(ticket), Some(u)) = (gate_ticket, res.url.as_mut()) {
+            let sep = if u.contains('?') { "&" } else { "?" };
+            *u = format!("{}{}ticket={}", u.trim_end_matches('/'), sep, ticket);
+            res.qr_svg = crate::hub::generate_qr_svg(u).ok();
+            res.message = format!(
+                "{}（已自动开启智枢访问口令保护）",
+                res.message
+            );
+        }
+        Ok(res)
     }
 
     #[tauri::command]
@@ -4462,60 +4671,85 @@ mod commands {
             .open_url(trimmed, None::<&str>)
             .map_err(|e| AppError::Io(e.to_string()))
     }
+
+    #[tauri::command]
+    pub fn list_recent_checkpoints(
+        state: State<'_, Arc<AppRuntimeState>>,
+        limit: Option<usize>,
+    ) -> Vec<crate::security::checkpoint::CheckpointSummary> {
+        let ws_id = state.active_workspace_id();
+        state
+            .checkpoints
+            .list_recent_entries(&ws_id, limit.unwrap_or(20))
+    }
+
+    #[tauri::command]
+    pub fn copy_portable_to_desktop_cmd(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<String, AppError> {
+        let data_root = state.paths.as_ref().map(|p| p.root.as_path());
+        crate::diagnostics::copy_portable_to_desktop(data_root)
+    }
+
+    #[tauri::command]
+    pub fn export_redacted_diagnostics_cmd(
+        state: State<'_, Arc<AppRuntimeState>>,
+        net_diag_note: Option<String>,
+    ) -> String {
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let phase = state.tunnel_manager.state().phase_name().to_string();
+        let logs = state.log_vault.recent_logs();
+        let is_portable = state.paths.as_ref().is_some_and(|p| p.is_portable);
+        let in_temp = crate::diagnostics::detect_running_in_temp();
+        crate::diagnostics::build_redacted_diagnostics(
+            &phase,
+            &format!("{:?}", cfg.tunnel_kind),
+            &format!("{:?}", cfg.proxy_mode),
+            port,
+            is_portable,
+            in_temp,
+            &logs,
+            net_diag_note.as_deref().unwrap_or(""),
+        )
+    }
+
+    #[tauri::command]
+    pub async fn check_app_update_cmd(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::diagnostics::ReleaseCheckResult, AppError> {
+        let mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        Ok(crate::diagnostics::check_github_latest_release(&mode).await)
+    }
 }
 
 pub fn run() {
     let paths = match AppDataPaths::resolve_current() {
         Ok(p) => {
             p.apply_webview2_env();
-            let _ = p.ensure_dirs();
             p
         }
-        Err(_) => return,
-    };
-
-    // Global panic forensic hook: capture unexpected crashes to data/crash.log
-    {
-        let crash_log = paths.root.join("crash.log");
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            use std::io::Write;
-            let ts = crate::monitor::limits::now_unix_ms();
-            let loc = info
-                .location()
-                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                .unwrap_or_else(|| "unknown".into());
-            let line = format!("[{}] PANIC at {}: {}\n", ts, loc, info);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&crash_log)
-            {
-                let _ = f.write_all(line.as_bytes());
-            }
-            prev_hook(info);
-        }));
-    }
-
-    let runtime_state = match AppRuntimeState::init_for_app(paths) {
-        Ok(s) => Arc::new(s),
         Err(e) => {
-            eprintln!("LingoBall-v2 init failed: {}", e);
+            crate::platform::show_fatal_error(
+                "智枢启动失败",
+                &format!("无法定位程序或数据目录：{}\n请将其解压到非系统保护的普通文件夹（例如桌面）后重试。", e),
+            );
             return;
         }
     };
 
-    let state_for_setup = Arc::clone(&runtime_state);
-    let state_for_exit = Arc::clone(&runtime_state);
-
     let builder = tauri::Builder::default()
-        .manage(runtime_state)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             open_or_focus_main_panel(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--autostart"]),
         ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -4626,11 +4860,18 @@ pub fn run() {
             commands::hub_service_action,
             commands::hub_helper_action,
             commands::hub_adb_connect,
+            commands::hub_adb_usb_to_wireless,
+            commands::hub_start_lan_gate,
+            commands::hub_stop_lan_gate,
             commands::hub_probe_url,
             commands::generate_qr_svg_cmd,
             commands::copy_text_clipboard,
             commands::hub_one_click_connect,
             commands::open_external_url,
+            commands::list_recent_checkpoints,
+            commands::copy_portable_to_desktop_cmd,
+            commands::export_redacted_diagnostics_cmd,
+            commands::check_app_update_cmd,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -4757,6 +4998,96 @@ pub fn run() {
             _ => {}
         })
         .setup(move |app| {
+            if let Err(e) = paths.ensure_dirs() {
+                crate::platform::show_fatal_error(
+                    "智枢数据目录不可写",
+                    &format!("无法创建配置与数据目录（{}）：{}\n若当前程序位于 C:\\Program Files 或只读压缩包内，请先解压到桌面普通文件夹后运行。", paths.root.display(), e),
+                );
+                return Err(Box::new(e));
+            }
+            {
+                let crash_log = paths.root.join("crash.log");
+                let prev_hook = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    use std::io::Write;
+                    let ts = crate::monitor::limits::now_unix_ms();
+                    let loc = info
+                        .location()
+                        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                        .unwrap_or_else(|| "unknown".into());
+                    let raw = format!("[{}] PANIC at {}: {}\n", ts, loc, info);
+                    let clean = crate::diagnostics::scrub_user_paths(&raw);
+                    if std::fs::metadata(&crash_log).map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
+                        let bak = crash_log.with_file_name("crash.log.1");
+                        let _ = std::fs::remove_file(&bak);
+                        let _ = std::fs::rename(&crash_log, &bak);
+                    }
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&crash_log)
+                    {
+                        let _ = f.write_all(clean.as_bytes());
+                    }
+                    prev_hook(info);
+                }));
+            }
+            let state_for_setup = match AppRuntimeState::init_for_app(paths) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    crate::platform::show_fatal_error(
+                        "智枢初始化失败",
+                        &format!("初始化运行环境失败：{}\n请检查数据目录读写权限。", e),
+                    );
+                    return Err(Box::new(e));
+                }
+            };
+            app.manage(Arc::clone(&state_for_setup));
+
+            // Self-heal Windows autostart registry path if user moved the portable folder
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let mgr = app.autolaunch();
+                if mgr.is_enabled().unwrap_or(false) {
+                    let _ = mgr.enable();
+                }
+            }
+
+            // Re-clamp floating windows inside visible monitors on display/DPI changes
+            let app_disp = app.handle().clone();
+            let _ = crate::platform::register_display_change(Arc::new(move || {
+                for label in ["ball", "main", "edge-dock"] {
+                    if let Some(w) = app_disp.get_webview_window(label) {
+                        crate::platform::clamp_window_inside_work_area(&w);
+                    }
+                }
+            }));
+
+            // Wire 401 unauthorized token alert to floating ball + main panel
+            {
+                let app_401 = app.handle().clone();
+                let last_401_ms = Arc::new(AtomicU64::new(0));
+                state_for_setup.auth.set_unauthorized_callback(Some(Arc::new(move |_path| {
+                    let now = crate::monitor::limits::now_unix_ms();
+                    let prev = last_401_ms.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 15_000
+                        && last_401_ms
+                            .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let _ = app_401.emit(EVENT_MCP_UNAUTHORIZED, ());
+                        let _ = app_401.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: "检测到旧链接/令牌失效 · 点我复制新地址".to_string(),
+                                kind: "warn".to_string(),
+                                ttl_ms: 5200,
+                            },
+                        );
+                    }
+                })));
+            }
+
             let handle = app.handle().clone();
 
             // Register global shortcuts: Kill Switch + Toggle Panel
@@ -4815,6 +5146,9 @@ pub fn run() {
             }
             if let Some(main_win) = handle.get_webview_window("main") {
                 apply_window_app_icon(&handle, &main_win);
+                let _ = state_for_setup
+                    .driver
+                    .set_capture_stealth(&main_win, stealth.capture_stealth);
                 apply_surface_appearance(&main_win, &state_for_setup);
                 let behavior = state_for_setup
                     .config
@@ -4966,30 +5300,45 @@ pub fn run() {
 
             // Build system tray (menu events are handled once globally on Builder::on_menu_event)
             if let Ok(item_toggle) = MenuItem::with_id(&handle, "toggle", "显示/隐藏面板", true, None::<&str>) {
-                if let Ok(item_ball) = MenuItem::with_id(&handle, "toggle_ball", "显示 / 隐藏悬浮球", true, None::<&str>) {
-                    if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止智枢", true, None::<&str>) {
-                        if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
-                            if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
-                                if let Ok(menu) = Menu::with_items(&handle, &[&item_toggle, &item_ball, &item_start, &item_kill, &item_quit]) {
-                                let mut tray = TrayIconBuilder::new()
-                                    .menu(&menu)
-                                    .show_menu_on_left_click(false)
-                                    .tooltip("智枢 · LingoHub");
-                                if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
-                                    tray = tray.icon(icon);
-                                }
-                                let _ = tray
-                                    .on_tray_icon_event(|tray, event| {
-                                        if let TrayIconEvent::Click {
-                                            button: MouseButton::Left,
-                                            button_state: MouseButtonState::Up,
-                                            ..
-                                        } = event
-                                        {
-                                            toggle_main_panel(tray.app_handle());
+                if let Ok(item_dash) = MenuItem::with_id(&handle, "dashboard", "打开算力统计大盘", true, None::<&str>) {
+                    if let Ok(item_ball) = MenuItem::with_id(&handle, "toggle_ball", "显示 / 隐藏悬浮球", true, None::<&str>) {
+                        if let Ok(item_reset_ball) = MenuItem::with_id(&handle, "reset_ball_pos", "找回悬浮球位置", true, None::<&str>) {
+                            if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止智枢", true, None::<&str>) {
+                                if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
+                                    if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
+                                        if let Ok(menu) = Menu::with_items(
+                                            &handle,
+                                            &[
+                                                &item_toggle,
+                                                &item_dash,
+                                                &item_ball,
+                                                &item_reset_ball,
+                                                &item_start,
+                                                &item_kill,
+                                                &item_quit,
+                                            ],
+                                        ) {
+                                            let mut tray = TrayIconBuilder::with_id("main-tray")
+                                                .menu(&menu)
+                                                .show_menu_on_left_click(false)
+                                                .tooltip("智枢 · LingoHub — 未连接");
+                                            if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
+                                                tray = tray.icon(icon);
+                                            }
+                                            let _ = tray
+                                                .on_tray_icon_event(|tray, event| {
+                                                    if let TrayIconEvent::Click {
+                                                        button: MouseButton::Left,
+                                                        button_state: MouseButtonState::Up,
+                                                        ..
+                                                    } = event
+                                                    {
+                                                        toggle_main_panel(tray.app_handle());
+                                                    }
+                                                })
+                                                .build(app);
                                         }
-                                    })
-                                    .build(app);
+                                    }
                                 }
                             }
                         }
@@ -5000,6 +5349,7 @@ pub fn run() {
             // Start local MCP server asynchronously with retry backoff & auto-recover last active tunnel
             let st_srv = Arc::clone(&state_for_setup);
             let app_auto = handle.clone();
+            let launched_via_autostart = std::env::args().any(|a| a == "--autostart");
             tauri::async_runtime::spawn(async move {
                 let mut bound_ok = false;
                 for (attempt, delay_ms) in [0u64, 500, 1500].into_iter().enumerate() {
@@ -5030,11 +5380,11 @@ pub fn run() {
                         start_tunnel_kind_async(app_auto.clone(), Arc::clone(&st_srv), kind);
                     } else if auto_connect {
                         trigger_tunnel_toggle_async(app_auto.clone(), Arc::clone(&st_srv));
-                    } else {
+                    } else if !launched_via_autostart {
                         tokio::time::sleep(Duration::from_millis(450)).await;
                         open_or_focus_main_panel(&app_auto);
                     }
-                } else {
+                } else if !launched_via_autostart {
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     open_or_focus_main_panel(&app_auto);
                 }
@@ -5085,12 +5435,13 @@ pub fn run() {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .clone();
                             let prev = snap.limits;
-                            let lims = crate::monitor::limits::refresh_all_limits(
+                            let lims = crate::monitor::limits::refresh_all_limits_with_options(
                                 &stored,
                                 &prev,
                                 None,
                                 &cfg_snap.monitor.enabled_limit_providers,
                                 &cfg_snap.proxy_mode,
+                                cfg_snap.monitor.allow_third_party_cred_scan,
                             )
                             .await;
                             let snap2 = st_mon.monitor.update_limits(lims);
@@ -5189,26 +5540,32 @@ pub fn run() {
                             if let Some(ball) = app_fs.get_webview_window("ball") {
                                 let _ = ball.show();
                             }
+                            if let Some(edge) = app_fs.get_webview_window("edge-dock") {
+                                let _ = edge.show();
+                            }
                             hidden_for_fs = false;
                         }
                         continue;
                     }
-                    let main_open = app_fs
-                        .get_webview_window("main")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    if main_open {
-                        continue;
-                    }
-                    let fs_active = st_fs.driver.is_fullscreen_active(None);
+                    let ball_hwnd = app_fs
+                        .get_webview_window("ball")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize);
+                    let fs_active = st_fs.driver.is_fullscreen_active(ball_hwnd);
                     if fs_active && !hidden_for_fs {
                         if let Some(ball) = app_fs.get_webview_window("ball") {
                             let _ = ball.hide();
+                        }
+                        if let Some(edge) = app_fs.get_webview_window("edge-dock") {
+                            let _ = edge.hide();
                         }
                         hidden_for_fs = true;
                     } else if !fs_active && hidden_for_fs {
                         if let Some(ball) = app_fs.get_webview_window("ball") {
                             let _ = ball.show();
+                        }
+                        if let Some(edge) = app_fs.get_webview_window("edge-dock") {
+                            let _ = edge.show();
                         }
                         hidden_for_fs = false;
                     }
@@ -5275,21 +5632,24 @@ pub fn run() {
                 }
             }
             RunEvent::Exit => {
+                crate::platform::set_keep_awake(false);
                 if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
-                    state_for_exit.task_watchdog.stop();
-                    state_for_exit.approval_gate.trigger_kill_switch();
-                    let _ = state_for_exit.token_stats.flush_if_dirty();
-                    let _ = state_for_exit.jobs.kill_all_jobs();
-                    let st = Arc::clone(&state_for_exit);
-                    tauri::async_runtime::block_on(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                            let _ = st.tunnel_manager.stop(None).await;
-                            if let Some(srv) = st.mcp_server.lock().await.take() {
-                                srv.shutdown().await;
-                            }
-                        })
-                        .await;
-                    });
+                    if let Some(st_ref) = app_handle.try_state::<Arc<AppRuntimeState>>() {
+                        let st = Arc::clone(st_ref.inner());
+                        st.task_watchdog.stop();
+                        st.approval_gate.trigger_kill_switch();
+                        let _ = st.token_stats.flush_if_dirty();
+                        let _ = st.jobs.kill_all_jobs();
+                        tauri::async_runtime::block_on(async move {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                                let _ = st.tunnel_manager.stop(None).await;
+                                if let Some(srv) = st.mcp_server.lock().await.take() {
+                                    srv.shutdown().await;
+                                }
+                            })
+                            .await;
+                        });
+                    }
                 }
             }
             _ => {}

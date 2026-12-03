@@ -27,7 +27,7 @@ import {
   type ToolsViewState,
   type TrendsViewState,
 } from './analytics_views.ts';
-import { initHubWizard } from './hub_wizard.ts';
+import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
 import {
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
@@ -45,6 +45,7 @@ import {
   type AppStateSnapshot,
   type BallPrefsPayload,
   type BallStateEvent,
+  type CheckpointSummary,
   type CurrencyCode,
   type ExportFormat,
   type HomeModuleId,
@@ -322,14 +323,18 @@ function initPanelUi(): void {
   const selProxyMode = selectById('sel-proxy-mode');
   const chkCfNamed = inputById('chk-cf-named');
   const inputCfToken = inputById('input-cf-token');
+  const inputCfPublicUrl = inputById('input-cf-public-url');
   const inputCustomUrl = inputById('input-custom-url');
   const inputCustomCfg = inputById('input-custom-cfg');
 
   const inputToggleShortcut = inputById('input-toggle-shortcut');
   const optAutostart = inputById('opt-autostart');
+  const optKeepAwake = inputById('opt-keep-awake');
   const selDefaultPeriod = selectById('sel-default-period');
   const selCurrency = selectById('sel-currency');
   const selRefreshInterval = selectById('sel-refresh-interval');
+  const selRelayPercent = selectById('sel-relay-percent');
+  const optCredScan = inputById('opt-cred-scan');
   const optEdgeDock = inputById('opt-edge-dock');
   const selEdgeDockSide = selectById('sel-edge-dock-side');
   const optShowBall = inputById('opt-show-ball');
@@ -381,13 +386,21 @@ function initPanelUi(): void {
   let appearanceSaveTimer: number | null = null;
   let reconnectTimer: number | null = null;
   let reconnectNextAtMs: number | null = null;
+  let tunnelRefreshTimer: number | null = null;
   let stateReqSeq = 0;
   let domainDirty = false;
+  let cfUrlDirty = false;
   let customUrlDirty = false;
   let customCfgDirty = false;
   let rulesDirty = false;
   let reauthNoticed = false;
   let dragActive = false;
+  let initialBridgeAutoExpanded = false;
+  let hubWizard: HubWizardController | null = null;
+  const unlisteners: Array<() => void> = [];
+  const trackUnlisten = (p: Promise<() => void>) => {
+    void p.then((fn) => unlisteners.push(fn)).catch(() => {});
+  };
 
   const showToast = (msg: string) => {
     if (!toastBar) return;
@@ -609,7 +622,18 @@ function initPanelUi(): void {
     });
     obs.observe(settingsDrawer, { attributes: true, attributeFilter: ['hidden'] });
   }
-  window.addEventListener('beforeunload', disposePreviewOrb);
+  window.addEventListener('beforeunload', () => {
+    disposePreviewOrb();
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    if (appearanceSaveTimer !== null) window.clearTimeout(appearanceSaveTimer);
+    if (reconnectTimer !== null) window.clearInterval(reconnectTimer);
+    if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
+    for (const fn of unlisteners) {
+      try {
+        fn();
+      } catch {}
+    }
+  });
 
   const syncBallSizeUi = (raw?: string | null): void => {
     currentBallSize = normalizeOrbSize(raw);
@@ -855,9 +879,18 @@ function initPanelUi(): void {
       .forEach((chip) => {
         chip.classList.toggle('active', chip.dataset.presetId === appearance.theme_preset);
       });
-    if (sliderGlassOpacity) sliderGlassOpacity.value = String(appearance.glass_opacity);
+    const isOptical = presetMeta.surfaceStyle === 'optical';
+    if (sliderGlassOpacity) {
+      sliderGlassOpacity.value = String(appearance.glass_opacity);
+      sliderGlassOpacity.disabled = isOptical;
+      sliderGlassOpacity.title = isOptical ? '当前光学皮肤为固定材质光泽，无需手调透明度' : '';
+    }
     setTxt('val-glass-opacity', `${appearance.glass_opacity}%`);
-    if (sliderGlassBlur) sliderGlassBlur.value = String(appearance.glass_blur);
+    if (sliderGlassBlur) {
+      sliderGlassBlur.value = String(appearance.glass_blur);
+      sliderGlassBlur.disabled = isOptical;
+      sliderGlassBlur.title = isOptical ? '当前光学皮肤为固定锐利材质，无需调模糊度' : '';
+    }
     setTxt('val-glass-blur', `${appearance.glass_blur}px`);
     if (sliderUiZoom) sliderUiZoom.value = String(appearance.ui_zoom);
     setTxt('val-ui-zoom', `${appearance.ui_zoom}%`);
@@ -1218,7 +1251,29 @@ function initPanelUi(): void {
 
     if (activeLimits.length === 0) {
       const strip = mk('div', 'limits-empty-strip');
-      strip.append(mk('span', 'limits-empty-txt', '暂未接入套餐额度 · 点击配置或自动探测'));
+      const allowScan = Boolean(currentSnap?.config.monitor?.allow_third_party_cred_scan);
+      strip.append(
+        mk(
+          'span',
+          'limits-empty-txt',
+          allowScan ? '暂未接入套餐额度 · 点击配置或自动探测' : '未开启本机客户端额度扫描 · 默认仅守本机隐私',
+        ),
+      );
+      if (!allowScan && isTauriRuntime()) {
+        const allowBtn = mk('button', 'mini-link', '授权读取额度');
+        allowBtn.type = 'button';
+        allowBtn.addEventListener('click', () => {
+          void ipc
+            .updateMonitorConfig({ allow_third_party_cred_scan: true })
+            .then(commitSnapshot)
+            .then(() => {
+              showToast('已授权扫描本机 AI 客户端额度');
+              triggerForceScan();
+            })
+            .catch(fail);
+        });
+        strip.appendChild(allowBtn);
+      }
       const goBtn = mk('button', 'mini-link', '探测 / 配置 ›');
       goBtn.type = 'button';
       goBtn.addEventListener('click', () => openSettingsGroup('monitor'));
@@ -1258,6 +1313,12 @@ function initPanelUi(): void {
           const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
           const valParts = [`余 ${rem}%`];
           if (win.balance_text) valParts.push(win.balance_text);
+          if (win.burn_rate_per_hour != null && win.burn_rate_per_hour > 0 && win.remaining_percent > 0) {
+            const etaHrs = win.remaining_percent / win.burn_rate_per_hour;
+            if (etaHrs < 48) {
+              valParts.push(etaHrs < 1 ? `约 ${Math.max(1, Math.round(etaHrs * 60))}m 耗尽` : `约 ${etaHrs.toFixed(1)}h 耗尽`);
+            }
+          }
           row.append(lbl, mk('span', 'limit-window-val', valParts.join(' · ')));
 
           const track = mk('div', 'limit-track');
@@ -2018,14 +2079,25 @@ function initPanelUi(): void {
     syncCurrencyToggle();
     if (selDefaultPeriod) selDefaultPeriod.value = defPeriod;
     if (selRefreshInterval) selRefreshInterval.value = String(monitorCfg.refresh_interval_sec ?? 60);
+    if (selRelayPercent) selRelayPercent.value = String(monitorCfg.relay_price_percent ?? 100);
+    setChk(optCredScan, Boolean(monitorCfg.allow_third_party_cred_scan));
     if (selExportPeriod) selExportPeriod.value = defPeriod === 'today' ? 'last30d' : defPeriod;
+
+    if (!initialBridgeAutoExpanded) {
+      initialBridgeAutoExpanded = true;
+      if (!cfg.onboarding_dismissed || snap.tunnel_state.phase === 'Online') {
+        bridgeBarExpanded = true;
+      }
+    }
+    setHid('temp-dir-banner', !snap.running_in_temp);
 
     applyHomeModulesLayout(monitorCfg.home_modules ?? DEFAULT_HOME_MODULE_PREFS);
     renderModulePrefsList();
 
     syncWindowBehaviorUi(cfg.window_behavior ?? 'normal');
-    if (inputToggleShortcut) inputToggleShortcut.value = cfg.toggle_panel_shortcut || 'Alt+Space';
-    setTxt('summary-general', cfg.toggle_panel_shortcut || 'Alt+Space');
+    if (inputToggleShortcut) inputToggleShortcut.value = cfg.toggle_panel_shortcut || 'Ctrl+Shift+Space';
+    setTxt('summary-general', cfg.toggle_panel_shortcut || 'Ctrl+Shift+Space');
+    setChk(optKeepAwake, cfg.keep_awake_on_tunnel ?? true);
     setChk(optEdgeDock, Boolean(cfg.edge_dock_enabled));
     setHid('edge-dock-side-row', !cfg.edge_dock_enabled);
     if (selEdgeDockSide) selEdgeDockSide.value = cfg.edge_dock_side ?? 'right';
@@ -2099,6 +2171,7 @@ function initPanelUi(): void {
     setChk(chkCfNamed, cfg.cf_named_tunnel);
     setHid('cf-token-row', !cfg.cf_named_tunnel);
     if (inputCfToken) inputCfToken.placeholder = snap.has_cf_token ? '已保存' : 'Cloudflare Token';
+    if (inputCfPublicUrl && !cfUrlDirty) inputCfPublicUrl.value = cfg.custom_tunnel_url ?? '';
     if (inputCustomUrl && !customUrlDirty) inputCustomUrl.value = cfg.custom_tunnel_url ?? '';
     if (inputCustomCfg && !customCfgDirty) inputCustomCfg.value = cfg.custom_tunnel_config ?? '';
 
@@ -2232,10 +2305,24 @@ function initPanelUi(): void {
   };
 
   const activeMcpUrl = () => currentSnap?.mcp_endpoint_url || currentSnap?.mcp_local_url || '';
+  const writeClipboard = async (text: string): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      try {
+        if (await ipc.copyTextClipboard(text)) return true;
+      } catch {}
+    }
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    return false;
+  };
   const copyTextWithToast = (text: string, okMsg: string, warnLocal = true) => {
     if (!text) return showToast('MCP 地址尚未就绪');
     const suffix = warnLocal && isLocalFallbackState(currentSnap) ? '（本机地址，点「启动」才有公网）' : '';
-    void navigator.clipboard.writeText(text).then(() => showToast(`${okMsg}${suffix}`)).catch(() => showToast('剪贴板写入失败'));
+    void writeClipboard(text)
+      .then((ok) => showToast(ok ? `${okMsg}${suffix}` : '剪贴板写入失败'))
+      .catch(() => showToast('剪贴板写入失败'));
   };
 
   // 设置手风琴与搜索
@@ -2393,6 +2480,8 @@ function initPanelUi(): void {
 
   byId('btn-settings-drawer')?.addEventListener('click', () => {
     closeMenus();
+    closeMenuEditorModal();
+    hubWizard?.close();
     if (settingsDrawer) settingsDrawer.hidden = !settingsDrawer.hidden;
   });
   byId('btn-close-drawer')?.addEventListener('click', () => {
@@ -2449,7 +2538,7 @@ function initPanelUi(): void {
         setTxt('oauth-pin-badge', `PIN: ${r.pin} (${r.expires_in_secs}s)`);
         setHid('oauth-pin-badge', false);
         const ep = splitMcpEndpointAndToken(activeMcpUrl()).endpoint;
-        if (ep) void navigator.clipboard.writeText(ep).catch(() => {});
+        if (ep) void writeClipboard(ep).catch(() => {});
         showToast(`OAuth 配对码 ${r.pin}（5分钟有效，已复制 /mcp 地址）`);
       })
       .catch(failMsg('开启配对失败'));
@@ -2568,7 +2657,7 @@ function initPanelUi(): void {
 
   // 设置项绑定
   byId('btn-save-shortcut')?.addEventListener('click', () => {
-    const val = inputToggleShortcut?.value.trim() || 'Alt+Space';
+    const val = inputToggleShortcut?.value.trim() || 'Ctrl+Shift+Space';
     void ipc
       .setToggleShortcut(val)
       .then((snap) => {
@@ -2595,6 +2684,32 @@ function initPanelUi(): void {
   selRefreshInterval?.addEventListener('change', () => {
     const sec = Number(selRefreshInterval.value) || 60;
     if (isTauriRuntime()) void ipc.updateMonitorConfig({ refresh_interval_sec: sec }).then(commitSnapshot).catch(fail);
+  });
+  selRelayPercent?.addEventListener('change', () => {
+    const pct = Number(selRelayPercent.value) || 100;
+    if (isTauriRuntime()) {
+      void ipc
+        .updateMonitorConfig({ relay_price_percent: pct })
+        .then(commitSnapshot)
+        .then(() => {
+          showToast(`已调整费用折算比例为 ${pct}%`);
+          return refreshMonitor(false);
+        })
+        .catch(fail);
+    }
+  });
+  optCredScan?.addEventListener('change', () => {
+    const allow = optCredScan.checked;
+    if (isTauriRuntime()) {
+      void ipc
+        .updateMonitorConfig({ allow_third_party_cred_scan: allow })
+        .then(commitSnapshot)
+        .then(() => {
+          showToast(allow ? '已允许扫描本机 AI 客户端额度' : '已关闭第三方客户端登录态扫描');
+          if (allow) triggerForceScan();
+        })
+        .catch(fail);
+    }
   });
 
   optEdgeDock?.addEventListener('change', () => {
@@ -2633,21 +2748,51 @@ function initPanelUi(): void {
   sliderBgOpacity?.addEventListener('input', () => {
     previewAndSaveAppearance({ background_opacity: Number(sliderBgOpacity.value) });
   });
+  const compressBgImage = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.onload = () => {
+        if (typeof reader.result !== 'string') return reject(new Error('图片格式无效'));
+        const src = reader.result;
+        const img = new Image();
+        img.onerror = () => reject(new Error('图片解码失败'));
+        img.onload = () => {
+          const maxEdge = 1280;
+          const scale = Math.min(1, maxEdge / Math.max(1, img.width, img.height));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const cv = document.createElement('canvas');
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext('2d');
+          if (!ctx) return resolve(src);
+          ctx.drawImage(img, 0, 0, w, h);
+          const out = cv.toDataURL('image/webp', 0.82);
+          resolve(out.startsWith('data:image/webp') ? out : cv.toDataURL('image/jpeg', 0.82));
+        };
+        img.src = src;
+      };
+      reader.readAsDataURL(file);
+    });
+
   inputBgImage?.addEventListener('change', () => {
     const file = inputBgImage.files?.[0];
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      showToast('背景图请控制在 4MB 以内');
+    if (file.size > 12 * 1024 * 1024) {
+      showToast('原图请控制在 12MB 以内');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        previewAndSaveAppearance({ background_image: reader.result });
-        showToast('已应用自定义背景图');
-      }
-    };
-    reader.readAsDataURL(file);
+    void compressBgImage(file)
+      .then((dataUrl) => {
+        if (dataUrl.length > 740 * 1024) {
+          showToast('压缩后体积仍偏大，请换一张简洁点的图片');
+          return;
+        }
+        previewAndSaveAppearance({ background_image: dataUrl });
+        showToast('已压缩并应用背景图');
+      })
+      .catch(failMsg('处理背景图失败'));
   });
   byId('btn-clear-bg-image')?.addEventListener('click', () => {
     if (inputBgImage) inputBgImage.value = '';
@@ -2732,6 +2877,7 @@ function initPanelUi(): void {
   }
 
   inputNgrokDomain?.addEventListener('input', () => { domainDirty = true; });
+  inputCfPublicUrl?.addEventListener('input', () => { cfUrlDirty = true; });
   inputCustomUrl?.addEventListener('input', () => { customUrlDirty = true; });
   inputCustomCfg?.addEventListener('input', () => { customCfgDirty = true; });
 
@@ -2756,15 +2902,19 @@ function initPanelUi(): void {
     saveLegacySettings({ cf_named_tunnel: chkCfNamed.checked });
   });
   byId('btn-save-cf')?.addEventListener('click', () => {
+    const cfHost = inputCfPublicUrl?.value.trim() || '';
+    const normCfUrl = cfHost ? (cfHost.startsWith('http://') || cfHost.startsWith('https://') ? cfHost : `https://${cfHost}`) : null;
     saveLegacySettings(
       {
         tunnel_kind: 'cloudflare',
         cf_named_tunnel: chkCfNamed?.checked ?? true,
         cloudflare_token: inputCfToken?.value.trim() || null,
+        custom_tunnel_url: normCfUrl,
       },
       'Cloudflare 已保存',
     );
     if (inputCfToken) inputCfToken.value = '';
+    cfUrlDirty = false;
   });
   byId('btn-save-custom')?.addEventListener('click', () => {
     saveLegacySettings(
@@ -2894,10 +3044,91 @@ function initPanelUi(): void {
   });
   byId('btn-refresh-logs')?.addEventListener('click', () => void refreshLogs());
   byId('btn-open-log-dir')?.addEventListener('click', () => void ipc.openPathInExplorer('logs').catch(fail));
+  byId('btn-copy-diag')?.addEventListener('click', () => {
+    if (!isTauriRuntime()) return showToast('仅桌面端支持导出诊断摘要');
+    void ipc
+      .exportRedactedDiagnostics(diagOutput?.textContent || null)
+      .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码和令牌已隐藏）', false))
+      .catch(failMsg('生成诊断摘要失败'));
+  });
+  byId('btn-check-update')?.addEventListener('click', () => {
+    if (!isTauriRuntime()) return;
+    void ipc
+      .checkAppUpdate()
+      .then((res) => {
+        if (res.has_update && res.latest_version) {
+          if (window.confirm(`发现新版本 ${res.latest_version}（当前 ${res.current_version}），是否打开下载页？`)) {
+            void ipc.openExternalUrl(res.release_url).catch(fail);
+          }
+        } else {
+          showToast(res.notes || `当前已是最新版 ${res.current_version}`);
+        }
+      })
+      .catch(failMsg('检查更新失败'));
+  });
 
-  const bindBoolCfg = (el: HTMLInputElement | null, key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball' | 'task_watchdog_enabled' | 'task_watchdog_sound') => {
+  const renderCheckpoints = (items: CheckpointSummary[]) => {
+    const box = byId('checkpoint-undo-list');
+    if (!box) return;
+    box.replaceChildren();
+    if (!items.length) {
+      box.appendChild(mk('div', 'muted small', '暂无 AI 修改可还原记录'));
+      return;
+    }
+    for (const cp of items) {
+      const row = mk('div', 'checkpoint-undo-row');
+      const left = mk('div', 'min-w-0');
+      const title = mk('div', 'small bold', `${cp.op === 'delete' ? '删除' : '修改'} ${cp.target_name}`);
+      const sub = mk('div', 'muted small', `${formatRelativeTime(cp.ts_unix_secs * 1000)}${cp.undone ? ' · 已还原' : ''}`);
+      sub.title = cp.target_path;
+      left.append(title, sub);
+      const btn = mk('button', 'micro-btn', cp.undone ? '已还原' : '还原');
+      btn.type = 'button';
+      btn.disabled = cp.undone;
+      btn.addEventListener('click', () => {
+        if (!window.confirm(`确定要将「${cp.target_name}」恢复到此前的备份版本吗？`)) return;
+        void ipc
+          .undoCheckpoint(cp.id)
+          .then(() => {
+            showToast(`✅ 已还原「${cp.target_name}」`);
+            void loadCheckpoints();
+            void refreshState();
+          })
+          .catch(failMsg('还原失败'));
+      });
+      row.append(left, btn);
+      box.appendChild(row);
+    }
+  };
+  const loadCheckpoints = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      renderCheckpoints(await ipc.listRecentCheckpoints(20));
+    } catch {}
+  };
+  byId('checkpoints-details')?.addEventListener('toggle', (ev) => {
+    if (ev.currentTarget instanceof HTMLDetailsElement && ev.currentTarget.open) void loadCheckpoints();
+  });
+  byId('btn-refresh-checkpoints')?.addEventListener('click', () => void loadCheckpoints());
+  byId('btn-move-to-desktop')?.addEventListener('click', () => {
+    void ipc
+      .copyPortableToDesktop()
+      .then((dest) => {
+        setHid('temp-dir-banner', true);
+        showToast(`✅ 已复制到桌面文件夹：${dest}，下次从桌面启动即可保住配置`);
+      })
+      .catch(failMsg('复制到桌面失败'));
+  });
+  byId('btn-401-copy-latest')?.addEventListener('click', () => {
+    setHid('mcp-401-banner', true);
+    copyTextWithToast(activeMcpUrl(), '已复制最新连接地址，去云电脑粘贴替换即可', false);
+  });
+  byId('btn-401-dismiss')?.addEventListener('click', () => setHid('mcp-401-banner', true));
+
+  const bindBoolCfg = (el: HTMLInputElement | null, key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball' | 'task_watchdog_enabled' | 'task_watchdog_sound' | 'keep_awake_on_tunnel') => {
     el?.addEventListener('change', () => saveLegacySettings({ [key]: el.checked }));
   };
+  bindBoolCfg(optKeepAwake, 'keep_awake_on_tunnel');
   bindBoolCfg(optAutoRo, 'auto_approve_readonly_cmds');
   bindBoolCfg(optAutoWrite, 'auto_approve_normal_writes');
   bindBoolCfg(optAutoConnect, 'auto_connect');
@@ -3209,6 +3440,10 @@ function initPanelUi(): void {
   });
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (hubWizard?.isOpen()) {
+      hubWizard.close();
+      return;
+    }
     if (menuEditorModal && !menuEditorModal.hidden) {
       closeMenuEditorModal();
       return;
@@ -3253,8 +3488,8 @@ function initPanelUi(): void {
     }
   };
 
-  void listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => syncCustomSkinButton());
-  void listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, (ev) => {
+  trackUnlisten(listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => syncCustomSkinButton()));
+  trackUnlisten(listenEvent<BallStateEvent>(TAURI_EVENTS.BALL_STATE, (ev) => {
     if (ev?.skin && !document.hidden) {
       if (currentSnap) currentSnap.config.skin = ev.skin;
       syncActiveOrbSkinUi(ev.skin);
@@ -3275,8 +3510,8 @@ function initPanelUi(): void {
       renderTunnelStatus(currentSnap.tunnel_state, ev.kill_switched, currentSnap);
       quiet(refreshState());
     }
-  });
-  void listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (stats) => {
+  }));
+  trackUnlisten(listenEvent<TokenStatsSnapshot>(TAURI_EVENTS.TOKEN_STATS, (stats) => {
     currentTokenStats = stats;
     if (document.hidden) {
       dirtyToken = true;
@@ -3284,21 +3519,31 @@ function initPanelUi(): void {
     }
     renderOverviewCard();
     renderHeatmap();
-  });
-  const hubWizard = initHubWizard({
+  }));
+  hubWizard = initHubWizard({
     showToast,
     onRefreshMainState: refreshState,
+    onOpen: () => {
+      closeMenus();
+      closeMenuEditorModal();
+      if (settingsDrawer) settingsDrawer.hidden = true;
+    },
   });
 
-  let tunnelRefreshTimer: number | null = null;
-  void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (st) => {
+  trackUnlisten(listenEvent<void>(TAURI_EVENTS.MCP_UNAUTHORIZED, () => {
+    setHid('mcp-401-banner', false);
+    hubWizard?.onUnauthorized();
+    showToast('检测到云电脑还在用旧地址重连，点上方按钮复制最新地址去替换');
+  }));
+
+  trackUnlisten(listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (st) => {
     if (currentSnap) {
       currentSnap.tunnel_state = st;
       if (!document.hidden) {
         renderTunnelStatus(st, currentSnap.kill_switched, currentSnap);
       }
     }
-    hubWizard.onTunnelState(st);
+    hubWizard?.onTunnelState(st);
     if (document.hidden) {
       dirtyState = true;
       return;
@@ -3308,7 +3553,7 @@ function initPanelUi(): void {
       tunnelRefreshTimer = null;
       quiet(refreshState());
     }, 180);
-  });
+  }));
   void listenEvent<ActivityEvent>(TAURI_EVENTS.ACTIVITY_EVENT, () => {
     if (document.hidden) {
       dirtyState = true;
@@ -3331,10 +3576,10 @@ function initPanelUi(): void {
     if (target === 'hub-wizard' || target === 'hub-services' || target === 'hub-qr') {
       if (settingsDrawer) settingsDrawer.hidden = true;
       closeMenuEditorModal();
-      hubWizard.open(target === 'hub-services' ? 'apps' : target === 'hub-qr' ? 'apps' : 'home');
+    hubWizard?.open(target === 'hub-services' ? 'apps' : target === 'hub-qr' ? 'apps' : 'home');
       return;
     }
-    hubWizard.close();
+    hubWizard?.close();
     if (target === 'ball-menu-editor') {
       if (settingsDrawer) settingsDrawer.hidden = true;
       openMenuEditorModal();

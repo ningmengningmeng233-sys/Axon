@@ -111,6 +111,8 @@ pub struct FingerprintProbeRequest {
     pub model: String,
     pub mode: String, // "quick" | "deep"
     pub baseline_id: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: Option<crate::config::ProxyMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3381,6 +3383,15 @@ fn build_probe_client_with_timeout(
     base_url: &str,
     timeout: Duration,
 ) -> Result<reqwest::Client, AppError> {
+    build_probe_client_with_proxy(protocol, base_url, timeout, None)
+}
+
+fn build_probe_client_with_proxy(
+    protocol: &str,
+    base_url: &str,
+    timeout: Duration,
+    proxy_mode: Option<&crate::config::ProxyMode>,
+) -> Result<reqwest::Client, AppError> {
     let ua = if protocol == "anthropic" {
         "claude-cli/2.1.0"
     } else {
@@ -3389,12 +3400,98 @@ fn build_probe_client_with_timeout(
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(ua);
-    if should_bypass_proxy(base_url) {
+    if should_bypass_proxy(base_url)
+        || matches!(proxy_mode, Some(crate::config::ProxyMode::Direct))
+    {
         builder = builder.no_proxy();
+    } else if let Some(crate::config::ProxyMode::Custom(px_raw)) = proxy_mode {
+        if let Some(norm) = crate::tunnel::net_diag::normalize_proxy_entry(px_raw) {
+            if let Ok(px) = reqwest::Proxy::all(&norm) {
+                builder = builder.proxy(px);
+            }
+        }
     }
     builder
         .build()
         .map_err(|e| AppError::Io(format!("构建 HTTP 客户端失败: {}", e)))
+}
+
+async fn measure_streaming_ttft_ms(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<u64> {
+    use futures_util::StreamExt;
+    if !matches!(protocol, "openai" | "anthropic") {
+        return None;
+    }
+    let (_, mut payload, _) = build_probe_request(
+        client,
+        protocol,
+        base_url,
+        api_key,
+        model,
+        BASELINE_HI_TEXT,
+        16,
+        Some(0.0),
+        false,
+        false,
+    );
+    payload["stream"] = json!(true);
+    let base = base_url.trim().trim_end_matches('/');
+    let endpoint = if protocol == "anthropic" {
+        if base.ends_with("/v1/messages") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{}/messages", base)
+        } else {
+            format!("{}/v1/messages", base)
+        }
+    } else if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if has_api_version_suffix(base) {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    };
+    let mut req = client
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream");
+    if !api_key.is_empty() {
+        if protocol == "anthropic" {
+            req = req
+                .header("x-api-key", api_key)
+                .header("authorization", format!("Bearer {}", api_key))
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.header("authorization", format!("Bearer {}", api_key));
+        }
+    }
+    let started = std::time::Instant::now();
+    let resp = req.json(&payload).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(Duration::from_secs(12), stream.next()).await
+    {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        if buf.contains("delta") || buf.contains("content_block") || buf.contains("data:") {
+            let ms = started.elapsed().as_millis() as u64;
+            if ms > 0 {
+                return Some(ms);
+            }
+        }
+        if buf.len() > 8192 {
+            break;
+        }
+    }
+    None
 }
 
 struct RawSendResult {
@@ -3840,8 +3937,9 @@ async fn probe_prompt_cache(
     } else {
         format!("{}/v1/messages", base)
     };
+    // Anthropic requires >= 1024-2048 tokens for cache activation depending on model; ~2300 tokens safely triggers both Sonnet & Opus.
     let block = "The quick brown fox jumps over the lazy dog near the riverbank at dawn. "
-        .repeat(96);
+        .repeat(190);
     let payload = json!({
         "model": model,
         "max_tokens": 16,
@@ -3877,22 +3975,33 @@ async fn probe_prompt_cache(
     Ok((read, creation))
 }
 
+fn has_distinct_tier_variant(short: &str, long: &str) -> bool {
+    let suffix = long.get(short.len()..).unwrap_or("").trim_start_matches('-');
+    let tiers = [
+        "mini", "nano", "lite", "flash", "haiku", "sonnet", "opus", "pro", "ultra", "turbo",
+        "distill", "instant", "thinking", "8b", "7b", "3b", "1b",
+    ];
+    suffix
+        .split(['-', '_', '.'])
+        .any(|tok| tiers.contains(&tok))
+}
+
 fn models_match_lenient(requested: &str, returned: Option<&str>) -> bool {
     let Some(ret) = returned else {
         return true;
     };
     let req_n = requested.trim().to_ascii_lowercase();
     let ret_n = ret.trim().to_ascii_lowercase();
-    if req_n == ret_n || ret_n.starts_with(&req_n) || req_n.starts_with(&ret_n) {
+    if req_n == ret_n {
         return true;
     }
     // Strip provider prefix (e.g. "anthropic/claude-sonnet-4-5" vs "claude-sonnet-4-5-20250929")
     let req_base = req_n.rsplit('/').next().unwrap_or(&req_n);
     let ret_base = ret_n.rsplit('/').next().unwrap_or(&ret_n);
-    if req_base == ret_base || ret_base.starts_with(req_base) || req_base.starts_with(ret_base) {
+    if req_base == ret_base {
         return true;
     }
-    // Version-suffix tolerant: "claude-sonnet-4-5" vs "claude-sonnet-4-5-20250929"
+    // Version-suffix tolerant ONLY when suffix does NOT cross size/tier models (reject gpt-4o vs gpt-4o-mini!)
     let (short, long) = if req_base.len() <= ret_base.len() {
         (req_base, ret_base)
     } else {
@@ -3901,9 +4010,14 @@ fn models_match_lenient(requested: &str, returned: Option<&str>) -> bool {
     if !short.is_empty()
         && long.starts_with(short)
         && long[short.len()..].starts_with('-')
-        && long[short.len() + 1..].chars().all(|c| c.is_ascii_digit() || c == '-')
+        && !has_distinct_tier_variant(short, long)
     {
-        return true;
+        let rest = &long[short.len() + 1..];
+        let is_ver_tag = rest.chars().all(|c| c.is_ascii_digit() || c == '-')
+            || matches!(rest, "latest" | "preview" | "exp" | "stable");
+        if is_ver_tag {
+            return true;
+        }
     }
     false
 }
@@ -4129,7 +4243,12 @@ pub async fn run_fingerprint_probe(
         }
     }
 
-    let mut client = build_probe_client(protocol, &base_url, 24)?;
+    let mut client = build_probe_client_with_proxy(
+        protocol,
+        &base_url,
+        Duration::from_secs(24),
+        req.proxy_mode.as_ref(),
+    )?;
 
     let mut total_requests: u32 = 0;
     let mut failed_requests: u32 = 0;
@@ -4284,7 +4403,12 @@ pub async fn run_fingerprint_probe(
     }
 
     let hi_res = hi_attempt.map_err(|e| AppError::Io(format!("连通性探针失败：{}", e)))?;
-    let ttft_ms = hi_res.latency_ms;
+    let mut ttft_ms = hi_res.latency_ms;
+    if let Some(stream_ttft) =
+        measure_streaming_ttft_ms(&client, protocol, &base_url, &resolved_key, &model).await
+    {
+        ttft_ms = stream_ttft;
+    }
     let hi_prompt_tokens = hi_res.prompt_tokens;
     let prompt_injection_suspected = is_prompt_injection_suspected(hi_prompt_tokens);
     record_meta(&hi_res);
@@ -4544,19 +4668,28 @@ pub async fn run_fingerprint_probe(
             match (first, second) {
                 (Ok((read1, create1)), Ok((read2, create2))) => {
                     let wrote = create1.unwrap_or(0) + create2.unwrap_or(0);
-                    let read = read1.unwrap_or(0).max(read2.unwrap_or(0));
-                    if wrote > 0 || read > 0 {
+                    let read_r2 = read2.unwrap_or(0);
+                    let read_any = read1.unwrap_or(0).max(read_r2);
+                    if read_r2 > 0 {
                         CapabilityCheck {
                             status: "pass".into(),
                             detail: format!(
-                                "原生提示词缓存生效：cache_creation={} tokens，cache_read={} tokens",
-                                wrote, read
+                                "第2轮命中缓存：cache_creation={} tokens，第2轮 cache_read={} tokens（真实开启 Prompt Caching）",
+                                wrote, read_r2
+                            ),
+                        }
+                    } else if wrote > 0 || read_any > 0 {
+                        CapabilityCheck {
+                            status: "partial".into(),
+                            detail: format!(
+                                "第1轮写入缓存 ({} tokens)，但连续第2轮 cache_read=0（可能跨节点路由或未真命中缓存）",
+                                wrote
                             ),
                         }
                     } else {
                         CapabilityCheck {
                             status: "stripped".into(),
-                            detail: "已发送带 cache_control 的 ~1100 tokens 前缀，但接口未返回原生缓存字段（中转可能剥除了 prompt caching）".into(),
+                            detail: "已发送带 cache_control 的 ~2300 tokens 前缀，但接口未返回原生缓存字段（中转可能剥除了 prompt caching）".into(),
                         }
                     }
                 }

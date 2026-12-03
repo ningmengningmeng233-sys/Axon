@@ -4,10 +4,13 @@ use crate::config::{
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+type UnauthorizedCb = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthResult {
@@ -225,6 +228,9 @@ impl OAuthPairingState {
 pub struct AuthContext {
     master_token: Arc<Mutex<String>>,
     oauth: OAuthPairingState,
+    allowed_tunnel_host: Arc<Mutex<Option<String>>>,
+    auth_failures: Arc<Mutex<HashMap<String, Vec<u64>>>>,
+    unauthorized_cb: Arc<Mutex<Option<UnauthorizedCb>>>,
 }
 
 impl AuthContext {
@@ -237,7 +243,77 @@ impl AuthContext {
         Self {
             master_token: Arc::new(Mutex::new(mcp_token)),
             oauth: OAuthPairingState::new(initial_clients, secrets_store, secrets_bundle),
+            allowed_tunnel_host: Arc::new(Mutex::new(None)),
+            auth_failures: Arc::new(Mutex::new(HashMap::new())),
+            unauthorized_cb: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_allowed_tunnel_host(&self, host_or_url: Option<&str>) {
+        let parsed = host_or_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| {
+                let without_scheme = raw
+                    .strip_prefix("https://")
+                    .or_else(|| raw.strip_prefix("http://"))
+                    .unwrap_or(raw);
+                let host_port = without_scheme.split('/').next().unwrap_or("").trim();
+                let bare = host_port
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                (!bare.is_empty()).then_some(bare)
+            });
+        *self
+            .allowed_tunnel_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = parsed;
+    }
+
+    pub fn set_unauthorized_callback(&self, cb: Option<UnauthorizedCb>) {
+        *self
+            .unauthorized_cb
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cb;
+    }
+
+    pub fn notify_unauthorized(&self, path: &str) {
+        let cb = self
+            .unauthorized_cb
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(f) = cb {
+            f(path);
+        }
+    }
+
+    pub fn is_auth_rate_limited(&self, client_key: &str) -> bool {
+        let now = now_unix_secs();
+        let mut map = self.auth_failures.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(times) = map.get_mut(client_key) else {
+            return false;
+        };
+        times.retain(|t| now.saturating_sub(*t) < 60);
+        times.len() >= 15
+    }
+
+    pub fn record_auth_failure(&self, client_key: &str) -> bool {
+        let now = now_unix_secs();
+        let mut map = self.auth_failures.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, v| {
+                v.retain(|t| now.saturating_sub(*t) < 60);
+                !v.is_empty()
+            });
+        }
+        let times = map.entry(client_key.to_string()).or_default();
+        times.retain(|t| now.saturating_sub(*t) < 60);
+        times.push(now);
+        times.len() >= 15
     }
 
     pub fn new_for_test(token: &str) -> Self {
@@ -327,6 +403,26 @@ impl AuthContext {
                 }
             }
             return CorsDecision::AllowLocal;
+        }
+
+        if let Some(expected_host) = self
+            .allowed_tunnel_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref()
+        {
+            if let Some(h) = host {
+                let req_bare = h
+                    .trim()
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !req_bare.is_empty() && req_bare != expected_host && !is_loopback_host(h) {
+                    return CorsDecision::RejectDnsRebinding("tunnel Host header mismatch");
+                }
+            }
         }
 
         if authed {

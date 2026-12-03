@@ -101,6 +101,9 @@ const BUCKET_LEGEND_LABELS: Readonly<Record<TrendBucket, string>> = {
 };
 type ClientSortKey = 'tokens' | 'cost' | 'speed' | 'calls';
 type ProjectSortKey = 'tokens' | 'cost' | 'sessions';
+let allowThirdPartyCredScan = false;
+let dailyBudgetAmount = 0;
+let dailyBudgetCurrency: 'CNY' | 'USD' = 'CNY';
 
 interface DashboardState {
   tab: DashboardTab;
@@ -507,6 +510,19 @@ function updateHeaderStatus(): void {
     if (isOfflineRate && state.snapshot.last_scan_ms > 0) {
       warnings.push(`汇率使用本地缓存 (1 USD ≈ ¥${state.snapshot.usd_to_cny.toFixed(2)})`);
     }
+    const todayCostUsd = state.snapshot.periods.today?.cost_usd ?? 0;
+    const rate = state.snapshot.usd_to_cny || 7.2;
+    const todayBudgetCurrency = dailyBudgetCurrency === 'USD' ? todayCostUsd : todayCostUsd * rate;
+    if (dailyBudgetAmount > 0 && todayBudgetCurrency >= dailyBudgetAmount) {
+      const sym = dailyBudgetCurrency === 'USD' ? '$' : '¥';
+      warnings.push(`⚠️ 今日 AI 花费 (${sym}${todayBudgetCurrency.toFixed(2)}) 已达到预设上限 ${sym}${dailyBudgetAmount}`);
+    } else if (
+      state.snapshot.limits.some((p) =>
+        p.windows.some((w) => w.burn_rate_per_hour != null && w.burn_rate_per_hour >= 40 && w.remaining_percent <= 35),
+      )
+    ) {
+      warnings.push('🔥 检测到部分套餐额度消耗速度较快，建议留意余量防断流');
+    }
     if (warnings.length > 0) {
       warningBanner.innerHTML = `<span>${escapeXml(warnings.join(' · '))}</span><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
       warningBanner.hidden = false;
@@ -723,15 +739,35 @@ function renderOverview(): void {
   // Plan quotas panorama
   if (limitsMeta) {
     const configuredCount = limits.filter((l) => l.has_credential).length;
-    limitsMeta.textContent = `已配置 ${configuredCount} / ${limits.length} 家`;
+    limitsMeta.textContent = `已接入 ${configuredCount} / ${limits.length} 家`;
   }
-  if (!limits.length) {
+  const optInCardHtml =
+    !allowThirdPartyCredScan && !limits.some((l) => l.has_credential) && isTauriRuntime()
+      ? `<div class="dash-limit-card" style="grid-column:1 / -1">`
+        + `<div class="dash-limit-head"><span class="dash-limit-title">🔒 默认已关闭第三方 AI 客户端登录态扫描</span>`
+        + `<button id="btn-dash-enable-cred-scan" class="dash-mini-btn" type="button">允许读取本机额度</button></div>`
+        + `<div class="dash-sub-meta">开启后将只读读取本机已登录的 Claude / Codex / Antigravity / Cursor 等官方额度余量，绝不上传或外发凭据。</div>`
+        + `</div>`
+      : '';
+  if (!limits.length && !optInCardHtml) {
     limitsEl.innerHTML = '<div class="dash-sub-meta">暂无套餐额度数据，请点击右上角刷新或在主面板设置中配置凭据。</div>';
     return;
   }
 
-  limitsEl.innerHTML = limits.map((provider) => renderLimitCard(provider)).join('');
+  limitsEl.innerHTML = optInCardHtml + limits.map((provider) => renderLimitCard(provider)).join('');
   applyBarScales(limitsEl);
+  byId('btn-dash-enable-cred-scan')?.addEventListener('click', async () => {
+    try {
+      await ipc.updateMonitorConfig({ allow_third_party_cred_scan: true });
+      allowThirdPartyCredScan = true;
+      const freshLimits = await ipc.refreshLimits(null);
+      state.snapshot = { ...state.snapshot, limits: freshLimits };
+      showToast('已授权并完成本机 AI 客户端额度刷新');
+      renderAll();
+    } catch (err) {
+      showToast(`开启失败：${formatIpcError(err)}`);
+    }
+  });
 }
 
 function renderLimitCard(provider: LimitProviderStatus): string {
@@ -742,7 +778,7 @@ function renderLimitCard(provider: LimitProviderStatus): string {
         ? '缓存'
         : provider.status === 'error'
           ? '异常'
-          : '未配置';
+          : '未接入';
   const badgeClass = provider.status === 'unconfigured' ? '' : provider.status;
 
   const windowsHtml = provider.windows.length
@@ -755,6 +791,12 @@ function renderLimitCard(provider: LimitProviderStatus): string {
           if (win.balance_text) extraParts.push(win.balance_text);
           if (win.burn_rate_per_hour != null && win.burn_rate_per_hour > 0) {
             extraParts.push(`燃烧 ${win.burn_rate_per_hour.toFixed(1)}%/h`);
+            if (win.remaining_percent > 0) {
+              const etaHrs = win.remaining_percent / win.burn_rate_per_hour;
+              if (etaHrs < 72) {
+                extraParts.push(etaHrs < 1 ? `预计 ${Math.max(1, Math.round(etaHrs * 60))} 分钟耗尽` : `预计 ${etaHrs.toFixed(1)}h 后耗尽`);
+              }
+            }
           }
           const subRight = extraParts.length ? `${extraParts.join(' · ')} · ${resetLabel}` : resetLabel;
           return (
@@ -2239,6 +2281,9 @@ async function boot(): Promise<void> {
     ]);
     currentAppearance = appState.config.appearance ?? {};
     currentShowBall = appState.config.show_ball ?? true;
+    allowThirdPartyCredScan = Boolean(appState.config.monitor?.allow_third_party_cred_scan);
+    dailyBudgetAmount = appState.config.daily_budget_amount ?? 0;
+    dailyBudgetCurrency = appState.config.daily_budget_currency === 'USD' ? 'USD' : 'CNY';
     applyAppearanceToDocument(currentAppearance, appState.theme, document);
     renderDashSkinMenu();
     syncWorkspaceMap(appState);

@@ -49,32 +49,16 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
         "hark-gateway" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Some(desk) = dirs::desktop_dir() {
-                candidates.push(
-                    desk.join("codex项目")
-                        .join("自研项目")
-                        .join("新仓库")
-                        .join("hark_pool")
-                        .join("release")
-                        .join("Hark账号指挥台_绿色版")
-                        .join("Hark账号指挥台.exe"),
-                );
-                candidates.push(
-                    desk.join("codex项目")
-                        .join("自研项目")
-                        .join("新仓库")
-                        .join("hark_pool")
-                        .join("app")
-                        .join("gateway.py"),
-                );
-                candidates.push(
-                    desk.join("codex项目")
-                        .join("自研项目")
-                        .join("新仓库")
-                        .join("hark_pool")
-                        .join("release")
-                        .join("hark.exe"),
-                );
                 candidates.push(desk.join("hark_pool").join("app").join("gateway.py"));
+                candidates.push(desk.join("hark").join("Hark账号指挥台.exe"));
+                if let Some(found) = find_shallow_file(&desk, &["Hark账号指挥台.exe", "hark.exe"], 4) {
+                    candidates.push(found);
+                }
+            }
+            if let Some(docs) = dirs::document_dir() {
+                if let Some(found) = find_shallow_file(&docs, &["Hark账号指挥台.exe"], 3) {
+                    candidates.push(found);
+                }
             }
             candidates.into_iter().find(|p| p.is_file())
         }
@@ -88,6 +72,112 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
         ]),
         _ => None,
     }
+}
+
+fn find_shallow_file(root: &Path, names: &[&str], max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 || !root.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut subdirs = Vec::new();
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if names.iter().any(|target| fname.eq_ignore_ascii_case(target)) {
+                    return Some(p);
+                }
+            }
+        } else if p.is_dir() {
+            if let Some(dname) = p.file_name().and_then(|n| n.to_str()) {
+                if !dname.starts_with('.')
+                    && !matches!(
+                        dname.to_ascii_lowercase().as_str(),
+                        "node_modules" | "target" | "dist" | "webview2"
+                    )
+                {
+                    subdirs.push(p);
+                }
+            }
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_shallow_file(&sub, names, max_depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Beginner-friendly one-click templates for common local AI & automation web tools.
+pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
+    vec![
+        HubServiceProfile {
+            id: "ollama-api".into(),
+            name: "Ollama 本地大模型".into(),
+            kind: "local_http".into(),
+            port: 11434,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".into(),
+            tailscale_port: 0,
+            description: "本机 Ollama 接口（11434 端口），手机/平板客户端可安全远程调用".into(),
+            guide_url: Some("https://ollama.com".into()),
+            pinned_in_menu: false,
+        },
+        HubServiceProfile {
+            id: "comfyui-web".into(),
+            name: "ComfyUI AI 绘画".into(),
+            kind: "local_http".into(),
+            port: 8188,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".into(),
+            tailscale_port: 0,
+            description: "ComfyUI 生图工作流网页（8188 端口），带智枢锁屏口令保护".into(),
+            guide_url: None,
+            pinned_in_menu: false,
+        },
+        HubServiceProfile {
+            id: "open-webui".into(),
+            name: "Open WebUI 对话面板".into(),
+            kind: "local_http".into(),
+            port: 3000,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".into(),
+            tailscale_port: 0,
+            description: "开源本地 AI 对话网页（3000 端口），用手机浏览器躺床上也能聊".into(),
+            guide_url: None,
+            pinned_in_menu: false,
+        },
+        HubServiceProfile {
+            id: "sillytavern-web".into(),
+            name: "SillyTavern 酒馆".into(),
+            kind: "local_http".into(),
+            port: 8000,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".into(),
+            tailscale_port: 0,
+            description: "角色扮演与长对话面板（8000 端口），自动加锁防同网蹭用".into(),
+            guide_url: None,
+            pinned_in_menu: false,
+        },
+        HubServiceProfile {
+            id: "lm-studio-api".into(),
+            name: "LM Studio 接口".into(),
+            kind: "local_http".into(),
+            port: 1234,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".into(),
+            tailscale_port: 0,
+            description: "LM Studio 本地兼容接口（1234 端口）".into(),
+            guide_url: None,
+            pinned_in_menu: false,
+        },
+    ]
 }
 
 /// 快速采集右键菜单底部服务状态（本地端口并发探活，避免阻塞右键弹出）。

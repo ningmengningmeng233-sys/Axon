@@ -126,3 +126,29 @@ fn cmd_guard_handles_multibyte_utf8_straddling_ws_root_len_without_panic() {
     assert_eq!(red_res.level, RiskLevel::Red);
     assert!(!red_res.allow_session_whitelist);
 }
+
+#[test]
+fn powershell_and_cmd_expansion_tokens_are_never_green() {
+    let ws = tempfile::tempdir().unwrap();
+    let guard = PathGuard::new(ws.path()).unwrap();
+
+    for bypass_cmd in [
+        "echo $env:OPENAI_API_KEY",
+        "echo @(whoami)",
+        "echo ${HOME}",
+        "echo %APPDATA%",
+        "git status & whoami",
+        "ls (pwd)",
+    ] {
+        let res = CmdGuard::classify(bypass_cmd, &guard);
+        assert_ne!(
+            res.level,
+            RiskLevel::Green,
+            "expansion/metachar command must NOT auto-pass as Green: {}",
+            bypass_cmd
+        );
+    }
+
+    let safe_echo = CmdGuard::classify("echo hello world", &guard);
+    assert_eq!(safe_echo.level, RiskLevel::Green);
+}

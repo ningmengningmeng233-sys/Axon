@@ -119,6 +119,7 @@ struct JobRecord {
     output: Arc<Mutex<Vec<u8>>>,
     exit_code: Arc<Mutex<Option<i32>>>,
     done: Arc<tokio::sync::Notify>,
+    created_at: Instant,
 }
 
 #[derive(Clone)]
@@ -197,10 +198,31 @@ impl JobManager {
             output: Arc::clone(&output_buf),
             exit_code: Arc::clone(&exit_code_slot),
             done: Arc::clone(&done_notify),
+            created_at: Instant::now(),
         });
 
         {
             let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() >= 20 {
+                let mut finished: Vec<(String, Instant)> = guard
+                    .iter()
+                    .filter_map(|(k, rec)| {
+                        let done = rec
+                            .exit_code
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .is_some();
+                        done.then_some((k.clone(), rec.created_at))
+                    })
+                    .collect();
+                if finished.len() > 20 {
+                    finished.sort_by_key(|(_, ts)| *ts);
+                    let to_remove = finished.len() - 20;
+                    for (old_id, _) in finished.into_iter().take(to_remove) {
+                        guard.remove(&old_id);
+                    }
+                }
+            }
             guard.insert(job_id.clone(), Arc::clone(&record));
         }
 
@@ -339,6 +361,16 @@ impl JobManager {
         job_id: &str,
         offset: usize,
     ) -> Result<JobOutputSlice, AppError> {
+        self.read_output_bounded(workspace_id, job_id, offset, 262_144)
+    }
+
+    pub fn read_output_bounded(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<JobOutputSlice, AppError> {
         let rec = {
             let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -350,8 +382,10 @@ impl JobManager {
 
         let buf = rec.output.lock().unwrap_or_else(|p| p.into_inner());
         let start = offset.min(buf.len());
-        let chunk = String::from_utf8_lossy(&buf[start..]).into_owned();
-        let next_offset = buf.len();
+        let cap = max_bytes.clamp(256, 262_144);
+        let end = start.saturating_add(cap).min(buf.len());
+        let chunk = String::from_utf8_lossy(&buf[start..end]).into_owned();
+        let next_offset = end;
         let exit_code = *rec.exit_code.lock().unwrap_or_else(|p| p.into_inner());
 
         Ok(JobOutputSlice {

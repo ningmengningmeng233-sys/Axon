@@ -222,9 +222,9 @@ impl ApprovalGate {
         } else {
             let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref());
             let can_remember = remember_session && entry.allow_session_grant && !never_auto;
-            // True approve-once: clicking Allow with the default-checked remember box OR clicking
-            // Trust Workspace grants full workspace trust for all routine ops so user never gets nagged again.
-            let can_trust_ws = (trust_workspace || can_remember) && !never_auto;
+            // Remember-session only trusts the specific operation kind; full workspace trust requires explicit confirmation.
+            let can_trust_ws =
+                trust_workspace && !Self::is_never_auto_trusted(&entry.kind) && !never_auto;
 
             if can_trust_ws {
                 guard.trusted_workspaces.insert(entry.workspace_id.clone());
@@ -433,23 +433,11 @@ impl ApprovalGate {
         )
     }
 
-    fn is_hard_redline(kind: &ApprovalKind, target_path: Option<&Path>) -> bool {
-        match kind {
-            ApprovalKind::Command(RiskLevel::Red) => true,
-            ApprovalKind::ScriptWrite => match target_path {
-                None => true,
-                Some(p) => {
-                    let norm = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-                    norm.contains("/.lingo/")
-                        || norm.ends_with("/.lingo")
-                        || norm.starts_with(".lingo/")
-                        || norm.contains("/.git/hooks/")
-                        || norm.ends_with("/.git/hooks")
-                        || norm.starts_with(".git/hooks/")
-                }
-            },
-            _ => false,
-        }
+    fn is_hard_redline(kind: &ApprovalKind, _target_path: Option<&Path>) -> bool {
+        matches!(
+            kind,
+            ApprovalKind::Command(RiskLevel::Red) | ApprovalKind::ScriptWrite
+        )
     }
 
     fn session_grant_key(workspace_id: &str, kind: &ApprovalKind) -> Option<SessionGrantKey> {

@@ -27,7 +27,7 @@ pub fn is_fake_ip_198_18(ip: IpAddr) -> bool {
 }
 
 pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
-    let detected = tokio::task::spawn_blocking(detect_system_proxy)
+    let detected = tokio::task::spawn_blocking(detect_system_proxy_uncached)
         .await
         .ok()
         .flatten();
@@ -72,11 +72,7 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
 
     let tcp_443_direct_ms = probe_tcp_ms("connect.ngrok-agent.com:443").await;
     let tcp_443_proxy_ms = if let Some(ref proxy) = system_proxy {
-        if let Some(addr) = extract_host_port(proxy) {
-            probe_tcp_ms(&addr).await
-        } else {
-            None
-        }
+        probe_via_proxy_ms(proxy, "https://region1.v2.argotunnel.com").await
     } else {
         None
     };
@@ -101,6 +97,16 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
         tcp_443_direct_ms,
         tcp_443_proxy_ms,
         suggested_clash_rules,
+    }
+}
+
+async fn probe_via_proxy_ms(proxy_url: &str, target_url: &str) -> Option<u64> {
+    let start = Instant::now();
+    let client = build_http_client(Some(proxy_url), Duration::from_secs(3), Duration::from_secs(4)).ok()?;
+    let res = tokio::time::timeout(Duration::from_secs(4), client.head(target_url).send()).await;
+    match res {
+        Ok(Ok(_)) => Some(start.elapsed().as_millis() as u64),
+        _ => extract_host_port(proxy_url).and_then(|_| None),
     }
 }
 

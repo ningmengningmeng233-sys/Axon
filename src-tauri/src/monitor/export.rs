@@ -5,10 +5,16 @@ use serde::Serialize;
 const UTF8_BOM: &str = "\u{FEFF}";
 
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let trimmed_start = value.trim_start();
+    let formula_safe = if trimmed_start.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{}", value)
     } else {
         value.to_string()
+    };
+    if formula_safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", formula_safe.replace('"', "\"\""))
+    } else {
+        formula_safe
     }
 }
 

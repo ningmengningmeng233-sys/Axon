@@ -763,4 +763,21 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
   assert.doesNotMatch(menuCss, /\.bm-orb-bridge/);
   assert.doesNotMatch(panelCss, /\.orb-p-bridge/);
+
+  // 2026-12 Beginner UX + Hardening contracts
+  assert.match(panelHtml, /value="Ctrl\+Shift\+Space"/);
+  assert.match(panelHtml, /id="temp-dir-banner"/);
+  assert.match(panelHtml, /id="mcp-401-banner"/);
+  assert.match(panelHtml, /id="opt-keep-awake"/);
+  assert.match(panelHtml, /id="sel-relay-percent"/);
+  assert.match(panelHtml, /id="opt-cred-scan"/);
+  assert.match(panelHtml, /id="input-cf-public-url"/);
+  assert.match(panelHtml, /id="checkpoint-undo-list"/);
+  assert.match(panelHtml, /id="btn-copy-diag"/);
+  assert.match(panelHtml, /id="btn-check-update"/);
+  assert.match(panelCss, /\.hub-wizard-modal\s*\{\s*z-index:\s*38/);
+
+  assert.match(formatIpcError('HTTP 401 Unauthorized'), /访问口令不对或旧令牌已过期/);
+  assert.match(formatIpcError('ECONNREFUSED 127.0.0.1:8791'), /连不上目标软件/);
+  assert.match(formatIpcError('429 Too Many Requests'), /请求太频繁被暂时限流/);
 });

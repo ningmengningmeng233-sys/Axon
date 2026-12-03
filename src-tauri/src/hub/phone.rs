@@ -5,8 +5,29 @@ use super::{AdbDeviceInfo, HubActionResult, PhoneAdbStatus};
 use crate::config::ProxyMode;
 use crate::tunnel::net_diag::{build_http_client, proxy_candidates_for_url};
 use crate::AppError;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneUiElement {
+    pub label: String,
+    pub center_x: i32,
+    pub center_y: i32,
+    pub clickable: bool,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneScreenState {
+    pub serial: String,
+    pub focused_window: String,
+    pub sensitive_blocked: bool,
+    pub sensitive_reason: Option<String>,
+    pub ui_elements: Vec<PhoneUiElement>,
+    pub screenshot_base64: Option<String>,
+    pub note: String,
+}
 
 pub fn parse_adb_devices_output(stdout: &str) -> Vec<AdbDeviceInfo> {
     let mut out = Vec::new();
@@ -224,6 +245,28 @@ pub async fn download_official_adb(
         if !adb_exe.is_file() {
             return Err(AppError::Io("解压完成但未找到 adb.exe".into()));
         }
+        let adb_check = adb_exe.clone();
+        let sig_ok = tokio::task::spawn_blocking(move || {
+            let p_str = adb_check.display().to_string().replace('\'', "''");
+            let script = format!(
+                "$s=Get-AuthenticodeSignature -LiteralPath '{}'; if($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Google'){{'OK'}}else{{$s.Status}}",
+                p_str
+            );
+            run_cmd_timeout(
+                Path::new("powershell"),
+                &["-NoProfile", "-Command", &script],
+                Duration::from_secs(12),
+            )
+            .map(|o| o.trim() == "OK")
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        if !matches!(sig_ok, Ok(true)) {
+            let _ = std::fs::remove_file(&adb_exe);
+            return Err(AppError::Tunnel(
+                "安全校验未通过：adb.exe 缺少有效 Google 官方数字签名，已拒绝使用".into(),
+            ));
+        }
         super::invalidate_hub_env_cache();
         Ok(HubActionResult {
             ok: true,
@@ -231,5 +274,444 @@ pub async fn download_official_adb(
             url: None,
             detail: Some(adb_exe.display().to_string()),
         })
+    }
+}
+
+fn parse_wlan_ipv4_from_adb(adb: &Path, serial: &str) -> Option<String> {
+    if let Ok(route) = run_cmd_timeout(
+        adb,
+        &["-s", serial, "shell", "ip", "route"],
+        Duration::from_secs(4),
+    ) {
+        for line in route.lines() {
+            if line.contains("wlan0") {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                for w in toks.windows(2) {
+                    if w[0] == "src" && w[1].split('.').count() == 4 {
+                        return Some(w[1].to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(addr_out) = run_cmd_timeout(
+        adb,
+        &["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"],
+        Duration::from_secs(4),
+    ) {
+        for line in addr_out.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("inet ") {
+                if let Some(ip) = rest.split('/').next().map(str::trim) {
+                    if ip.split('.').count() == 4 && !ip.starts_with("127.") {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// One-click convert a USB-connected Android device to wireless ADB over Wi-Fi (port 5555).
+pub fn usb_to_wireless_adb(data_bin_dir: Option<&Path>) -> Result<HubActionResult, AppError> {
+    let status = inspect_phone_adb(data_bin_dir);
+    let adb_path_str = status
+        .adb_path
+        .ok_or_else(|| AppError::Config("未找到 ADB，请先点击按需下载官方 ADB".into()))?;
+    let adb = Path::new(&adb_path_str);
+
+    let usb_dev = status
+        .devices
+        .iter()
+        .find(|d| d.state == "device" && !d.serial.contains(':'))
+        .ok_or_else(|| {
+            AppError::Config(
+                "未检测到通过 USB 数据线已授权连接的手机（请先插线并在手机上点允许 USB 调试）"
+                    .into(),
+            )
+        })?;
+
+    let ip = parse_wlan_ipv4_from_adb(adb, &usb_dev.serial).ok_or_else(|| {
+        AppError::Config(
+            "未能读到手机的 Wi-Fi 局域网 IP，请确认手机和电脑连在同一个 Wi-Fi 后重试".into(),
+        )
+    })?;
+
+    run_cmd_timeout(adb, &["-s", &usb_dev.serial, "tcpip", "5555"], Duration::from_secs(6))
+        .map_err(|e| AppError::Tunnel(format!("开启手机无线端口失败：{}", e)))?;
+    std::thread::sleep(Duration::from_millis(750));
+
+    let target = format!("{}:5555", ip);
+    let conn = run_cmd_timeout(adb, &["connect", &target], Duration::from_secs(8))
+        .map_err(|e| AppError::Tunnel(format!("无线连接 {} 失败：{}", target, e)))?;
+    super::invalidate_hub_env_cache();
+    let lower = conn.to_ascii_lowercase();
+    let ok = lower.contains("connected to") || lower.contains("already connected");
+    Ok(HubActionResult {
+        ok,
+        message: if ok {
+            format!("✅ 已切为 Wi-Fi 无线连接（{}），现在可以拔掉数据线了！", target)
+        } else {
+            format!("已开启手机 5555 端口，但连接 {} 未成功：{}", target, conn.trim())
+        },
+        url: None,
+        detail: Some(target),
+    })
+}
+
+fn resolve_target_serial(data_bin_dir: Option<&Path>, requested: Option<&str>) -> Result<(std::path::PathBuf, String), AppError> {
+    let status = inspect_phone_adb(data_bin_dir);
+    let adb = status
+        .adb_path
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| AppError::Config("本机尚未配置 ADB".into()))?;
+    let ready: Vec<&AdbDeviceInfo> = status
+        .devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .collect();
+    if ready.is_empty() {
+        return Err(AppError::State("当前没有已授权在线的手机设备".into()));
+    }
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = ready.iter().find(|d| d.serial == req) {
+            return Ok((adb, found.serial.clone()));
+        }
+        return Err(AppError::Config(format!("未找到设备序列号 {}", req)));
+    }
+    Ok((adb, ready[0].serial.clone()))
+}
+
+pub fn check_sensitive_phone_screen(focused: &str, ui_xml: &str) -> Option<&'static str> {
+    let f_low = focused.to_ascii_lowercase();
+    for kw in [
+        "alipaygphone",
+        "com.eg.android.alipaygphone",
+        "wallet",
+        "tenpay",
+        "unionpay",
+        "icbc",
+        "chinamworld",
+        "cmbchina",
+        "masterclear",
+        "bank",
+    ] {
+        if f_low.contains(kw) {
+            return Some("检测到支付/网银/恢复出厂设置界面，已自动拦截屏幕读取与遥控操作");
+        }
+    }
+    for kw in [
+        "付款码",
+        "向商家付款",
+        "收银台",
+        "支付密码",
+        "指纹支付",
+        "短信验证码",
+        "银行卡",
+        "重置手机",
+        "恢复出厂",
+        "verification code",
+        "enter pin",
+        "one-time password",
+    ] {
+        if ui_xml.contains(kw) || ui_xml.to_ascii_lowercase().contains(kw) {
+            return Some("检测到验证码、密码或资金支付关键词，已自动暂停自动操控，请用户本人查看手机");
+        }
+    }
+    None
+}
+
+fn extract_focused_window(dumpsys_out: &str) -> String {
+    for line in dumpsys_out.lines() {
+        let t = line.trim();
+        if t.contains("mCurrentFocus") || t.contains("mFocusedApp") {
+            if let Some((_, rest)) = t.split_once('=') {
+                let clean = rest.trim();
+                if !clean.is_empty() && clean != "null" {
+                    return clean.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_attr(node: &str, attr: &str) -> Option<String> {
+    let pat = format!("{}=\"", attr);
+    let idx = node.find(&pat)?;
+    let after = &node[idx + pat.len()..];
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+fn parse_bounds_center(bounds: &str) -> Option<(i32, i32)> {
+    // [x1,y1][x2,y2]
+    let inner = bounds.trim().strip_prefix('[')?;
+    let (p1, p2_raw) = inner.split_once("][")?;
+    let p2 = p2_raw.strip_suffix(']')?;
+    let (x1s, y1s) = p1.split_once(',')?;
+    let (x2s, y2s) = p2.split_once(',')?;
+    let x1: i32 = x1s.parse().ok()?;
+    let y1: i32 = y1s.parse().ok()?;
+    let x2: i32 = x2s.parse().ok()?;
+    let y2: i32 = y2s.parse().ok()?;
+    Some(((x1 + x2) / 2, (y1 + y2) / 2))
+}
+
+fn parse_ui_elements(xml: &str) -> Vec<PhoneUiElement> {
+    let mut out = Vec::new();
+    for seg in xml.split("<node ").skip(1) {
+        let text = parse_attr(seg, "text").unwrap_or_default();
+        let desc = parse_attr(seg, "content-desc").unwrap_or_default();
+        let clickable = parse_attr(seg, "clickable").as_deref() == Some("true");
+        let class_name = parse_attr(seg, "class").unwrap_or_default();
+        let editable = class_name.contains("EditText");
+        let label = if !text.trim().is_empty() {
+            text.trim().to_string()
+        } else {
+            desc.trim().to_string()
+        };
+        if label.is_empty() && !clickable && !editable {
+            continue;
+        }
+        let Some((cx, cy)) = parse_attr(seg, "bounds").as_deref().and_then(parse_bounds_center) else {
+            continue;
+        };
+        let display_label = if label.is_empty() {
+            class_name.rsplit('.').next().unwrap_or("控件").to_string()
+        } else {
+            label.chars().take(48).collect()
+        };
+        out.push(PhoneUiElement {
+            label: display_label,
+            center_x: cx,
+            center_y: cy,
+            clickable,
+            editable,
+        });
+        if out.len() >= 45 {
+            break;
+        }
+    }
+    out
+}
+
+pub fn phone_inspect_screen(
+    data_bin_dir: Option<&Path>,
+    serial_opt: Option<&str>,
+    include_screenshot: bool,
+) -> Result<PhoneScreenState, AppError> {
+    let (adb, serial) = resolve_target_serial(data_bin_dir, serial_opt)?;
+    let focus_out = run_cmd_timeout(
+        &adb,
+        &["-s", &serial, "shell", "dumpsys", "window", "windows"],
+        Duration::from_secs(5),
+    )
+    .unwrap_or_default();
+    let focused_window = extract_focused_window(&focus_out);
+
+    let _ = run_cmd_timeout(
+        &adb,
+        &["-s", &serial, "shell", "uiautomator", "dump", "/sdcard/.lingo_ui.xml"],
+        Duration::from_secs(6),
+    );
+    let ui_xml = run_cmd_timeout(
+        &adb,
+        &["-s", &serial, "shell", "cat", "/sdcard/.lingo_ui.xml"],
+        Duration::from_secs(4),
+    )
+    .unwrap_or_default();
+    let _ = run_cmd_timeout(
+        &adb,
+        &["-s", &serial, "shell", "rm", "-f", "/sdcard/.lingo_ui.xml"],
+        Duration::from_secs(2),
+    );
+
+    if let Some(reason) = check_sensitive_phone_screen(&focused_window, &ui_xml) {
+        return Ok(PhoneScreenState {
+            serial,
+            focused_window,
+            sensitive_blocked: true,
+            sensitive_reason: Some(reason.to_string()),
+            ui_elements: Vec::new(),
+            screenshot_base64: None,
+            note: reason.to_string(),
+        });
+    }
+
+    let ui_elements = parse_ui_elements(&ui_xml);
+    let mut screenshot_base64 = None;
+    let mut note = format!("已提取 {} 个屏幕可交互控件及坐标", ui_elements.len());
+    if include_screenshot {
+        let mut cmd = super::exec::hidden_command(&adb);
+        cmd.args(["-s", &serial, "exec-out", "screencap", "-p"]);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && !out.stdout.is_empty() {
+                if out.stdout.len() <= 40 * 1024 {
+                    use base64::Engine as _;
+                    screenshot_base64 =
+                        Some(base64::engine::general_purpose::STANDARD.encode(&out.stdout));
+                } else {
+                    note = format!(
+                        "原图 {} KB 超出安全负载上限，已返回轻量结构化控件树（可直接按 center_x/center_y 点击）",
+                        out.stdout.len() / 1024
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(PhoneScreenState {
+        serial,
+        focused_window,
+        sensitive_blocked: false,
+        sensitive_reason: None,
+        ui_elements,
+        screenshot_base64,
+        note,
+    })
+}
+
+pub fn phone_execute_action(
+    data_bin_dir: Option<&Path>,
+    serial_opt: Option<&str>,
+    action: &str,
+    x: Option<i32>,
+    y: Option<i32>,
+    x2: Option<i32>,
+    y2: Option<i32>,
+    text: Option<&str>,
+    key: Option<&str>,
+    package: Option<&str>,
+) -> Result<String, AppError> {
+    let (adb, serial) = resolve_target_serial(data_bin_dir, serial_opt)?;
+    let focus_out = run_cmd_timeout(
+        &adb,
+        &["-s", &serial, "shell", "dumpsys", "window", "windows"],
+        Duration::from_secs(4),
+    )
+    .unwrap_or_default();
+    let focused = extract_focused_window(&focus_out);
+    if let Some(reason) = check_sensitive_phone_screen(&focused, "") {
+        return Err(AppError::Security(reason.to_string()));
+    }
+
+    match action.trim().to_ascii_lowercase().as_str() {
+        "tap" => {
+            let (px, py) = (
+                x.ok_or_else(|| AppError::Config("tap 需要 x 坐标".into()))?,
+                y.ok_or_else(|| AppError::Config("tap 需要 y 坐标".into()))?,
+            );
+            run_cmd_timeout(
+                &adb,
+                &["-s", &serial, "shell", "input", "tap", &px.to_string(), &py.to_string()],
+                Duration::from_secs(5),
+            )
+            .map_err(|e| AppError::Io(e))?;
+            Ok(format!("已点击手机屏幕 ({}, {})", px, py))
+        }
+        "swipe" => {
+            let (ax, ay, bx, by) = (
+                x.ok_or_else(|| AppError::Config("swipe 需要起点 x".into()))?,
+                y.ok_or_else(|| AppError::Config("swipe 需要起点 y".into()))?,
+                x2.ok_or_else(|| AppError::Config("swipe 需要终点 x2".into()))?,
+                y2.ok_or_else(|| AppError::Config("swipe 需要终点 y2".into()))?,
+            );
+            run_cmd_timeout(
+                &adb,
+                &[
+                    "-s",
+                    &serial,
+                    "shell",
+                    "input",
+                    "swipe",
+                    &ax.to_string(),
+                    &ay.to_string(),
+                    &bx.to_string(),
+                    &by.to_string(),
+                    "280",
+                ],
+                Duration::from_secs(5),
+            )
+            .map_err(|e| AppError::Io(e))?;
+            Ok(format!("已从 ({},{}) 滑动到 ({},{})", ax, ay, bx, by))
+        }
+        "key" => {
+            let k = key.unwrap_or("").trim().to_ascii_lowercase();
+            let code = match k.as_str() {
+                "home" => "3",
+                "back" => "4",
+                "enter" => "66",
+                "recent" | "app_switch" => "187",
+                "del" | "backspace" => "67",
+                _ => return Err(AppError::Config("key 仅支持 home/back/enter/recent/del".into())),
+            };
+            run_cmd_timeout(
+                &adb,
+                &["-s", &serial, "shell", "input", "keyevent", code],
+                Duration::from_secs(5),
+            )
+            .map_err(|e| AppError::Io(e))?;
+            Ok(format!("已发送按键 {}", k))
+        }
+        "input" => {
+            let raw = text.ok_or_else(|| AppError::Config("input 需要 text".into()))?;
+            if raw.is_ascii() {
+                let encoded = raw.replace(' ', "%s").replace('&', r"\&").replace(';', r"\;");
+                run_cmd_timeout(
+                    &adb,
+                    &["-s", &serial, "shell", "input", "text", &encoded],
+                    Duration::from_secs(5),
+                )
+                .map_err(|e| AppError::Io(e))?;
+                Ok("已输入英文内容到当前手机焦点".to_string())
+            } else {
+                // Non-ASCII / Chinese text: stage into Android clipboard then trigger PASTE (KEYCODE_PASTE = 279)
+                let _ = run_cmd_timeout(
+                    &adb,
+                    &["-s", &serial, "shell", "cmd", "clipboard", "set", "text", raw],
+                    Duration::from_secs(5),
+                );
+                let paste_res = run_cmd_timeout(
+                    &adb,
+                    &["-s", &serial, "shell", "input", "keyevent", "279"],
+                    Duration::from_secs(4),
+                );
+                match paste_res {
+                    Ok(_) => Ok("已将中文内容写入手机剪贴板并尝试粘贴到当前输入框".to_string()),
+                    Err(e) => Err(AppError::Io(format!("手机粘贴中文失败：{}", e))),
+                }
+            }
+        }
+        "open_app" => {
+            let pkg = package.unwrap_or("").trim();
+            if pkg.is_empty()
+                || pkg.len() > 120
+                || !pkg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+            {
+                return Err(AppError::Config("package 包名格式不合法".into()));
+            }
+            run_cmd_timeout(
+                &adb,
+                &[
+                    "-s",
+                    &serial,
+                    "shell",
+                    "monkey",
+                    "-p",
+                    pkg,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
+                Duration::from_secs(6),
+            )
+            .map_err(|e| AppError::Io(e))?;
+            Ok(format!("已启动手机应用 {}", pkg))
+        }
+        other => Err(AppError::Config(format!("不支持的手机操作类型：{}", other))),
     }
 }

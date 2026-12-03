@@ -237,15 +237,21 @@ fn block_anchor_replacer(content: &str, find: &str) -> Vec<String> {
     let first_line = search_lines[0].trim();
     let last_line = search_lines[search_lines.len() - 1].trim();
 
+    let max_span = search_lines.len().saturating_mul(3).max(8);
     let mut anchors: Vec<(usize, usize)> = Vec::new();
     for i in 0..orig_lines.len() {
         if orig_lines[i].trim() != first_line {
             continue;
         }
-        for j in (i + 2)..orig_lines.len() {
+        let end_bound = (i + max_span).min(orig_lines.len());
+        let mut matched_for_i = 0usize;
+        for j in (i + 2)..end_bound {
             if orig_lines[j].trim() == last_line {
                 anchors.push((i, j));
-                break;
+                matched_for_i += 1;
+                if matched_for_i >= 6 {
+                    break;
+                }
             }
         }
     }
@@ -253,7 +259,7 @@ fn block_anchor_replacer(content: &str, find: &str) -> Vec<String> {
         return vec![];
     }
 
-    let threshold = if anchors.len() == 1 { 0.0 } else { 0.3 };
+    let threshold = 0.35;
     let mut best: Option<(f64, usize, usize)> = None;
 
     for (start, end) in anchors {
@@ -270,8 +276,10 @@ fn block_anchor_replacer(content: &str, find: &str) -> Vec<String> {
                 .sum();
             sum / (mid_check as f64)
         };
-        if sim >= threshold && best.map_or(true, |(b_sim, _, _)| sim > b_sim) {
-            best = Some((sim, start, end));
+        let len_penalty = (actual_len as isize - search_len as isize).unsigned_abs() as f64 * 0.01;
+        let score = sim - len_penalty;
+        if sim >= threshold && best.map_or(true, |(b_score, _, _)| score > b_score) {
+            best = Some((score, start, end));
         }
     }
 
@@ -354,15 +362,29 @@ fn indentation_flexible_replacer(content: &str, find: &str) -> Vec<String> {
     out
 }
 
-// Tier 6: Unescaped literal escape sequences (\n, \t, \", \\)
+// Tier 6: Unescaped literal escape sequences (\n, \t, \", \\) in single pass
 fn escape_normalized_replacer(content: &str, find: &str) -> Vec<String> {
-    let unescaped = find
-        .replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\r", "\r")
-        .replace("\\\"", "\"")
-        .replace("\\'", "'")
-        .replace("\\\\", "\\");
+    let mut unescaped = String::with_capacity(find.len());
+    let mut chars = find.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => unescaped.push('\n'),
+                Some('t') => unescaped.push('\t'),
+                Some('r') => unescaped.push('\r'),
+                Some('"') => unescaped.push('"'),
+                Some('\'') => unescaped.push('\''),
+                Some('\\') => unescaped.push('\\'),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
     let mut out = Vec::new();
     if unescaped != find && content.contains(&unescaped) {
         out.push(unescaped);

@@ -35,6 +35,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::JobObjects::TerminateJobObject;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
     SetProcessWorkingSetSize, CREATE_NO_WINDOW, PROCESS_NAME_WIN32,
@@ -51,15 +54,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadImageW,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_BOTTOM,
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_OVERLAPPED,
+    MB_ICONERROR, MB_OK, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
 
 pub struct WindowsPlatformDriver;
@@ -455,9 +458,9 @@ pub fn auto_dodge_caption_buttons(
                     x: (br.left + br.right) / 2,
                     y: (br.top + br.bottom) / 2,
                 });
-                let safe_y = (fg_top + (56.0 * scale).round() as i32)
-                    .min(work.bottom - bh - 8)
-                    .max(work.top + 4);
+                let min_y = work.top + 4;
+                let max_y = (work.bottom - bh - 8).max(min_y);
+                let safe_y = (fg_top + (56.0 * scale).round() as i32).clamp(min_y, max_y);
                 let _ = SetWindowPos(
                     bhwnd,
                     Some(HWND_TOPMOST),
@@ -1743,10 +1746,87 @@ pub(crate) fn terminate_job(job: &Job) -> Result<(), AppError> {
 }
 
 static POWER_RESUME_CALLBACKS: OnceLock<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+static DISPLAY_CHANGE_CALLBACKS: OnceLock<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
 static POWER_WATCHER_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
 fn callbacks_registry() -> &'static Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> {
     POWER_RESUME_CALLBACKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn display_callbacks_registry() -> &'static Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> {
+    DISPLAY_CHANGE_CALLBACKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn set_keep_awake(enabled: bool) {
+    unsafe {
+        let flags = if enabled {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+pub fn show_fatal_error(title: &str, msg: &str) {
+    let title_u16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_u16: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(msg_u16.as_ptr()),
+            PCWSTR(title_u16.as_ptr()),
+            MB_ICONERROR | MB_OK,
+        );
+    }
+}
+
+pub fn clamp_window_inside_work_area(window: &tauri::WebviewWindow) {
+    let Ok(hwnd) = window.hwnd() else { return };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hmon.0.is_null() || !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let max_x = (work.right - w).max(work.left);
+        let max_y = (work.bottom - h).max(work.top);
+        let nx = rc.left.clamp(work.left, max_x);
+        let ny = rc.top.clamp(work.top, max_y);
+        if nx != rc.left || ny != rc.top {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                nx,
+                ny,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+pub fn register_display_change(on_display: Arc<dyn Fn() + Send + Sync>) -> Result<(), AppError> {
+    ensure_power_watcher_started()?;
+    let mut guard = display_callbacks_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.push(on_display);
+    Ok(())
 }
 
 unsafe extern "system" fn power_wnd_proc(
@@ -1765,6 +1845,16 @@ unsafe extern "system" fn power_wnd_proc(
             for cb in list {
                 cb();
             }
+        }
+    } else if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+        let list = {
+            let guard = display_callbacks_registry()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.clone()
+        };
+        for cb in list {
+            cb();
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1869,20 +1959,31 @@ impl PlatformDriver for WindowsPlatformDriver {
     fn is_fullscreen_active(&self, self_hwnd: Option<isize>) -> bool {
         unsafe {
             let fg = GetForegroundWindow();
-            if let (Some(self_ptr), false) = (self_hwnd, fg.0.is_null()) {
+            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+                return false;
+            }
+            if let Some(self_ptr) = self_hwnd {
                 if fg.0 as isize == self_ptr {
                     return false;
                 }
             }
-
-            if let Ok(state) = SHQueryUserNotificationState() {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                    return true;
-                }
+            let mut fg_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == GetCurrentProcessId() {
+                return false;
             }
 
-            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            let hmon_fg = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if hmon_fg.0.is_null() {
                 return false;
+            }
+            // Only hide target floating orb if the fullscreen window is on the SAME monitor
+            if let Some(self_ptr) = self_hwnd {
+                let target = HWND(self_ptr as *mut std::ffi::c_void);
+                let hmon_target = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+                if !hmon_target.0.is_null() && hmon_target != hmon_fg {
+                    return false;
+                }
             }
 
             let mut class_buf = [0u16; 128];
@@ -1897,19 +1998,28 @@ impl PlatformDriver for WindowsPlatformDriver {
                 }
             }
 
-            let mut win_rect = RECT::default();
-            if GetWindowRect(fg, &mut win_rect).is_err() {
-                return false;
+            if let Ok(state) = SHQueryUserNotificationState() {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                    return true;
+                }
             }
-            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-            if hmon.0.is_null() {
+
+            let mut win_rect = RECT::default();
+            let ok_dwm = DwmGetWindowAttribute(
+                fg,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut win_rect as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !ok_dwm && GetWindowRect(fg, &mut win_rect).is_err() {
                 return false;
             }
             let mut mi = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            if !GetMonitorInfoW(hmon_fg, &mut mi).as_bool() {
                 return false;
             }
 

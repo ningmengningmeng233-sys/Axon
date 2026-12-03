@@ -179,7 +179,9 @@ export function createBridgeFingerprintController(
     }
     try {
       const prompt = await ipc.getBridgeQuizPrompt(target);
-      await navigator.clipboard.writeText(prompt);
+      if (!(await ipc.copyTextClipboard(prompt)) && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(prompt);
+      }
       showToast(`已复制「${target}」盲测考卷！直接发给对方即可（支持 MCP 自动交卷，或把回复粘回来点研判）`);
     } catch (err) {
       showToast(`复制盲测考卷失败：${formatIpcError(err)}`);

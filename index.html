@@ -102,7 +102,18 @@
       <div id="onboarding-steps" class="ob-steps"></div>
     </section>
 
-    <!-- 隧道断线重连 / 错误横幅 -->
+    <!-- 隧道断线重连 / 异常 / 提醒横幅 -->
+    <div id="temp-dir-banner" class="err-banner warn warn-banner-row" hidden>
+      <span>当前在压缩包临时目录运行，关闭后配置容易丢失</span>
+      <button id="btn-move-to-desktop" class="mini-link" type="button">一键移到桌面保存</button>
+    </div>
+    <div id="mcp-401-banner" class="err-banner warn warn-banner-row" hidden>
+      <span>检测到云电脑用旧密码连入失败</span>
+      <div class="row-actions">
+        <button id="btn-401-copy-latest" class="mini-link" type="button">复制最新地址</button>
+        <button id="btn-401-dismiss" class="ob-close" type="button" title="忽略">✕</button>
+      </div>
+    </div>
     <div id="err-banner" class="err-banner" hidden></div>
 
     <!-- 离线缓存 / 静态预览 / 刷新状态提示条 -->
@@ -278,15 +289,15 @@
         <section class="settings-collapsible-group expanded" data-settings-group="general">
           <button class="settings-section-toggle" type="button" aria-expanded="true">
             <span class="settings-section-title">常规与快捷键</span>
-            <span class="settings-section-meta"><span id="summary-general" class="settings-section-summary">Alt+Space</span><span class="settings-section-chevron">▾</span></span>
+            <span class="settings-section-meta"><span id="summary-general" class="settings-section-summary">Ctrl+Shift+Space</span><span class="settings-section-chevron">▾</span></span>
           </button>
           <div class="accordion-animated-container">
             <div class="accordion-animation-inner settings-group-body">
-              <div class="settings-item" data-search-item="general" data-search-keywords="呼出 快捷键 shortcut 热键 Alt+Space">
+              <div class="settings-item" data-search-item="general" data-search-keywords="呼出 快捷键 shortcut 热键 Ctrl+Shift+Space">
                 <div class="settings-item-row">
                   <span class="settings-item-label">全局呼出快捷键</span>
                   <div class="inline-field">
-                    <input id="input-toggle-shortcut" type="text" value="Alt+Space" placeholder="如 Alt+Space 或 Ctrl+Shift+L" />
+                    <input id="input-toggle-shortcut" type="text" value="Ctrl+Shift+Space" placeholder="如 Ctrl+Shift+Space 或 Ctrl+Shift+L" />
                     <button id="btn-save-shortcut" class="micro-btn" type="button">应用</button>
                   </div>
                 </div>
@@ -294,6 +305,10 @@
               <label class="ios-row settings-item" data-search-item="general" data-search-keywords="开机 自启 启动 autostart">
                 <span>开机自动运行</span>
                 <input id="opt-autostart" class="ios-switch" type="checkbox" />
+              </label>
+              <label class="ios-row settings-item" data-search-item="general" data-search-keywords="防休眠 锁屏 断联 挂机 sleep">
+                <span>连接或跑任务期间防止系统休眠</span>
+                <input id="opt-keep-awake" class="ios-switch" type="checkbox" checked />
               </label>
               <div class="settings-item" data-search-item="general" data-search-keywords="默认 周期 统计 今日 本周 本月">
                 <div class="settings-item-row">
@@ -328,9 +343,11 @@
               </div>
               <details id="log-details" class="settings-item sub-details" data-search-item="general" data-search-keywords="运行 日志 脱敏 debug">
                 <summary class="details-summary">运行日志（已脱敏）</summary>
-                <div class="row-actions" style="margin-top:6px">
+                <div class="row-actions wrap" style="margin-top:6px">
                   <button id="btn-refresh-logs" class="micro-btn" type="button">刷新日志</button>
                   <button id="btn-open-log-dir" class="micro-btn" type="button">打开日志目录</button>
+                  <button id="btn-copy-diag" class="micro-btn" type="button">复制脱敏诊断摘要</button>
+                  <button id="btn-check-update" class="micro-btn" type="button">检查更新</button>
                 </div>
                 <pre id="raw-log-box" class="code-box log-box">点击「刷新日志」查看最新记录</pre>
               </details>
@@ -457,12 +474,12 @@
                 <span class="settings-item-label">精选皮肤（4 套）</span>
                 <div id="theme-preset-chips" class="theme-preset-grid"></div>
               </div>
-              <div class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="透明 透明度 glass opacity">
+              <div id="glass-opacity-row" class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="透明 透明度 glass opacity">
                 <span class="slider-title">玻璃透明度</span>
                 <input id="slider-glass-opacity" type="range" min="15" max="100" step="1" value="68" />
                 <span id="val-glass-opacity" class="slider-value">68%</span>
               </div>
-              <div class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="模糊 磨砂 blur">
+              <div id="glass-blur-row" class="settings-slider-item settings-item" data-search-item="appearance" data-search-keywords="模糊 磨砂 blur">
                 <span class="slider-title">玻璃模糊度</span>
                 <input id="slider-glass-blur" type="range" min="0" max="64" step="1" value="32" />
                 <span id="val-glass-blur" class="slider-value">32px</span>
@@ -552,6 +569,21 @@
                   <button id="btn-import-legacy" class="micro-btn" type="button">导入</button>
                 </div>
               </div>
+              <div class="settings-item" data-search-item="monitor" data-search-keywords="中转 折扣 费用 费率 relay">
+                <div class="settings-item-row">
+                  <span class="settings-item-label">中转站费用折算比例</span>
+                  <select id="sel-relay-percent">
+                    <option value="100">100%（官方原价）</option>
+                    <option value="50">50%（五折）</option>
+                    <option value="20">20%（两折）</option>
+                    <option value="10">10%（一折）</option>
+                  </select>
+                </div>
+              </div>
+              <label class="ios-row settings-item" data-search-item="monitor" data-search-keywords="第三方 客户端 额度 读取 扫描 claude codex">
+                <span>允许读取本机 AI 客户端额度</span>
+                <input id="opt-cred-scan" class="ios-switch" type="checkbox" />
+              </label>
               <div class="settings-item" data-search-item="monitor" data-search-keywords="额度 凭据 Claude Codex Antigravity Cursor DeepSeek MiniMax Kimi GLM OpenRouter Copilot">
                 <span class="settings-item-label">套餐额度凭据配置（加密存入本地保险库）</span>
                 <div id="limit-creds-list" class="limit-creds-list"></div>
@@ -586,9 +618,12 @@
                 <label class="opt"><input type="radio" name="tunnel" value="cloudflare" /><span><strong>Cloudflare 隧道</strong><small>免注册或 Named Tunnel</small></span></label>
                 <div id="box-cloudflare" class="sub-box" hidden>
                   <label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用 Named Tunnel</span></label>
-                  <div id="cf-token-row" class="row-actions" hidden>
+                  <div id="cf-token-row" class="cf-named-fields" hidden>
                     <input id="input-cf-token" type="password" placeholder="Cloudflare Tunnel Token" />
-                    <button id="btn-save-cf" class="btn-pri nowrap" type="button">保存</button>
+                    <div class="row-actions">
+                      <input id="input-cf-public-url" type="text" placeholder="固定域名，如 mcp.yourdomain.com" />
+                      <button id="btn-save-cf" class="btn-pri nowrap" type="button">保存</button>
+                    </div>
                   </div>
                 </div>
                 <label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale Funnel</strong><small>本机零配置固定 HTTPS</small></span></label>
@@ -645,6 +680,17 @@
                   <span id="oauth-pin-badge" class="pin-badge" hidden></span>
                 </div>
                 <ul id="oauth-client-list" class="mini-list"></ul>
+              </details>
+
+              <details id="checkpoints-details" class="settings-item sub-details" data-search-item="bridge" data-search-keywords="后悔药 撤回 还原 checkpoint 文件">
+                <summary class="details-summary">后悔药：AI 刚改的文件一键还原</summary>
+                <div class="row-between" style="margin-top:6px">
+                  <span class="muted small">点击对应记录可恢复改动前内容</span>
+                  <button id="btn-refresh-checkpoints" class="micro-btn" type="button">刷新</button>
+                </div>
+                <div id="checkpoint-undo-list" class="checkpoint-undo-list">
+                  <div class="muted small">暂无可还原记录</div>
+                </div>
               </details>
 
               <div class="settings-item" data-search-item="bridge" data-search-keywords="账单 导出 CSV JSON HTML 报表">

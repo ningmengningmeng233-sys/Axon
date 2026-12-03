@@ -201,7 +201,8 @@ export function normalizeAppearance(
     windows_backdrop: input?.windows_backdrop === 'blur' ? 'blur' : 'acrylic',
     accent_color: normalizeHex(input?.accent_color),
     background_image:
-      typeof input?.background_image === 'string' && input.background_image.trim().length > 0
+      typeof input?.background_image === 'string' &&
+      /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(input.background_image.trim())
         ? input.background_image.trim()
         : null,
     background_opacity: clampNumber(input?.background_opacity, 0, 100, DEFAULT_APPEARANCE_CONFIG.background_opacity),

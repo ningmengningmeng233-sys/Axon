@@ -79,6 +79,10 @@ function assertCleanZip(zipPath) {
   const entries = listZipEntries(zipPath);
   assert.ok(entries.some((e) => e.endsWith('LingoHub.exe')), `${zipPath} missing LingoHub.exe`);
   assert.ok(entries.some((e) => e.endsWith('portable.flag')), `${zipPath} missing portable.flag`);
+  assert.ok(
+    entries.every((e) => e.replace(/\\/g, '/').startsWith('LingoHub/')),
+    `${zipPath} must extract cleanly inside top-level LingoHub/ directory`,
+  );
   for (const entry of entries) {
     for (const bad of FORBIDDEN_PATTERNS) {
       assert.ok(!bad.test(entry), `PRIVACY VIOLATION: forbidden entry '${entry}' found inside ${zipPath}`);
@@ -87,12 +91,13 @@ function assertCleanZip(zipPath) {
   return entries;
 }
 
-// 1. Build LITE clean portable zip
+// 1. Build LITE clean portable zip (clean LingoHub/ root directory)
 const liteStage = path.join(stageRoot, 'lite');
-fs.mkdirSync(liteStage, { recursive: true });
-fs.copyFileSync(exePath, path.join(liteStage, 'LingoHub.exe'));
-fs.writeFileSync(path.join(liteStage, 'portable.flag'), '');
-fs.writeFileSync(path.join(liteStage, '使用说明.txt'), quickStartTxt, 'utf8');
+const liteAppDir = path.join(liteStage, 'LingoHub');
+fs.mkdirSync(liteAppDir, { recursive: true });
+fs.copyFileSync(exePath, path.join(liteAppDir, 'LingoHub.exe'));
+fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
+fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
 const liteZipName = `LingoHub-v${version}-win-x64-portable-lite.zip`;
 const liteZip = path.join(outDir, liteZipName);
 zipDir(liteStage, liteZip);
@@ -109,11 +114,12 @@ const cfCandidates = [
 const cfBin = cfCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024);
 if (cfBin) {
   const fullStage = path.join(stageRoot, 'full');
-  const fullBinDir = path.join(fullStage, 'data', 'bin');
+  const fullAppDir = path.join(fullStage, 'LingoHub');
+  const fullBinDir = path.join(fullAppDir, 'data', 'bin');
   fs.mkdirSync(fullBinDir, { recursive: true });
-  fs.copyFileSync(exePath, path.join(fullStage, 'LingoHub.exe'));
-  fs.writeFileSync(path.join(fullStage, 'portable.flag'), '');
-  fs.writeFileSync(path.join(fullStage, '使用说明.txt'), quickStartTxt, 'utf8');
+  fs.copyFileSync(exePath, path.join(fullAppDir, 'LingoHub.exe'));
+  fs.writeFileSync(path.join(fullAppDir, 'portable.flag'), '');
+  fs.writeFileSync(path.join(fullAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
   fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
   const fullZipName = `LingoHub-v${version}-win-x64-portable-full.zip`;
   const fullZip = path.join(outDir, fullZipName);

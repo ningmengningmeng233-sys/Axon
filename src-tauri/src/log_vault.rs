@@ -174,6 +174,7 @@ pub fn group_activities_into_sessions(
 
 struct LogVaultInner {
     log_path: PathBuf,
+    activities_path: PathBuf,
     max_log_bytes: u64,
     capacity: usize,
     logs: VecDeque<String>,
@@ -231,6 +232,25 @@ fn redaction_rules() -> &'static Vec<RedactionRule> {
                 "[REDACTED]",
             ),
             RedactionRule::Replace(
+                Regex::new(r"\bsk-(?:proj-|svcacct-|ant-[A-Za-z0-9-]+-)?[A-Za-z0-9_-]{16,}\b")
+                    .expect("valid redaction regex"),
+                "[REDACTED_API_KEY]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}\b").expect("valid redaction regex"),
+                "[REDACTED_API_KEY]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{16,}\b")
+                    .expect("valid redaction regex"),
+                "[REDACTED_GH_TOKEN]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"\btskey-(?:auth|api|client)-[A-Za-z0-9_-]{10,}\b")
+                    .expect("valid redaction regex"),
+                "[REDACTED_TS_KEY]",
+            ),
+            RedactionRule::Replace(
                 Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b")
                     .expect("valid redaction regex"),
                 "[REDACTED_JWT]",
@@ -259,18 +279,38 @@ impl LogVault {
     ) -> Result<Self, AppError> {
         fs::create_dir_all(logs_dir)?;
         let log_path = logs_dir.join("lingoball.log");
+        let activities_path = logs_dir.join("activities.jsonl");
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log_path)?;
 
+        let cap = capacity.max(1);
+        let mut activities: HashMap<String, VecDeque<ActivityEvent>> = HashMap::new();
+        if let Ok(raw) = fs::read_to_string(&activities_path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<ActivityEvent>(trimmed) {
+                    let bucket = activities.entry(ev.workspace_id.clone()).or_default();
+                    if bucket.len() >= cap {
+                        bucket.pop_front();
+                    }
+                    bucket.push_back(ev);
+                }
+            }
+        }
+
         Ok(Self {
             inner: Arc::new(Mutex::new(LogVaultInner {
                 log_path,
+                activities_path,
                 max_log_bytes: max_log_bytes.max(1),
-                capacity: capacity.max(1),
+                capacity: cap,
                 logs: VecDeque::new(),
-                activities: HashMap::new(),
+                activities,
             })),
         })
     }
@@ -339,6 +379,7 @@ impl LogVault {
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let cap = guard.capacity;
+        let path = guard.activities_path.clone();
         let bucket = guard
             .activities
             .entry(event.workspace_id.clone())
@@ -347,6 +388,24 @@ impl LogVault {
             bucket.pop_front();
         }
         bucket.push_back(event.clone());
+
+        let cur_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if cur_len > 1_048_576 {
+            let mut all_lines = String::new();
+            for q in guard.activities.values() {
+                for item in q {
+                    if let Ok(line) = serde_json::to_string(item) {
+                        all_lines.push_str(&line);
+                        all_lines.push('\n');
+                    }
+                }
+            }
+            let _ = fs::write(&path, all_lines);
+        } else if let Ok(line) = serde_json::to_string(&event) {
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(file, "{}", line);
+            }
+        }
         event
     }
 

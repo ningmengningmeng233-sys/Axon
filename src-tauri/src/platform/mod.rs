@@ -122,6 +122,39 @@ pub fn apply_window_taskbar_icon(window: &tauri::WebviewWindow) {
     let _ = window;
 }
 
+pub fn set_keep_awake(enabled: bool) {
+    #[cfg(windows)]
+    win::set_keep_awake(enabled);
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
+pub fn show_fatal_error(title: &str, msg: &str) {
+    #[cfg(windows)]
+    win::show_fatal_error(title, msg);
+    #[cfg(not(windows))]
+    eprintln!("{}: {}", title, msg);
+}
+
+pub fn clamp_window_inside_work_area(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    win::clamp_window_inside_work_area(window);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+pub fn register_display_change(on_display: Arc<dyn Fn() + Send + Sync>) -> Result<(), AppError> {
+    #[cfg(windows)]
+    {
+        win::register_display_change(on_display)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on_display;
+        Ok(())
+    }
+}
+
 pub fn begin_ball_drag(
     window: &tauri::WebviewWindow,
     on_hardware_finish: Box<dyn FnOnce(bool, Option<(i32, i32)>) + Send>,

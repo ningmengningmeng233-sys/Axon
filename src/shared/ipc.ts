@@ -58,6 +58,8 @@ export interface MonitorConfig {
   enabled_clients: string[];
   enabled_limit_providers: string[];
   home_modules: HomeModulePref[];
+  relay_price_percent?: number;
+  allow_third_party_cred_scan?: boolean;
 }
 
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
@@ -86,6 +88,8 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   enabled_clients: [],
   enabled_limit_providers: [],
   home_modules: DEFAULT_HOME_MODULE_PREFS.map((item) => ({ ...item })),
+  relay_price_percent: 100,
+  allow_third_party_cred_scan: false,
 };
 
 export interface AppConfig {
@@ -127,6 +131,9 @@ export interface AppConfig {
   ball_opacity?: number;
   ball_size?: 'sm' | 'md' | 'lg';
   ball_menu_shortcuts?: BallMenuShortcut[];
+  keep_awake_on_tunnel?: boolean;
+  lan_gate_pin?: string | null;
+  onboarding_dismissed?: boolean;
 }
 
 export interface BallMenuShortcut {
@@ -186,6 +193,8 @@ export interface AppStateSnapshot {
   has_ngrok_token: boolean;
   has_cf_token: boolean;
   has_custom_token: boolean;
+  running_in_temp?: boolean;
+  exe_dir?: string | null;
 }
 
 export interface TokenToolEntry {
@@ -494,6 +503,8 @@ export interface SaveSettingsPayload {
   ngrok_authtoken?: string | null;
   cloudflare_token?: string | null;
   custom_token?: string | null;
+  keep_awake_on_tunnel?: boolean;
+  lan_gate_pin?: string | null;
 }
 
 export interface AppearanceUpdatedPayload {
@@ -576,6 +587,40 @@ export interface HubServiceStatus {
   local_url: string | null;
 }
 
+export interface GateInfo {
+  service_id: string;
+  gate_port: number;
+  target_port: number;
+  pin: string;
+  ticket: string;
+  lan_urls: string[];
+  local_gate_url: string;
+}
+
+export interface LanGateQrResult {
+  info: GateInfo;
+  primary_url: string;
+  qr_svg: string | null;
+}
+
+export interface CheckpointSummary {
+  id: string;
+  ts_unix_secs: number;
+  op: string;
+  target_name: string;
+  target_path: string;
+  existed_before: boolean;
+  undone: boolean;
+}
+
+export interface ReleaseCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  has_update: boolean;
+  release_url: string;
+  notes: string;
+}
+
 export interface HubSnapshot {
   tailscale: TailscaleEnvStatus;
   cloudflared_installed: boolean;
@@ -585,6 +630,9 @@ export interface HubSnapshot {
   services: HubServiceStatus[];
   onboarding_steps: [boolean, boolean, boolean];
   onboarding_dismissed: boolean;
+  lan_ips?: string[];
+  active_gates?: GateInfo[];
+  presets?: HubServiceProfile[];
 }
 
 export interface HubActionResult {
@@ -881,22 +929,56 @@ export const TAURI_EVENTS = {
   DASHBOARD_TAB: 'lingoball://dashboard-tab',
   OPEN_SETTINGS: 'lingoball://open-settings',
   BRIDGE_FINGERPRINT_UPDATED: 'bridge://fingerprint-updated',
+  MCP_UNAUTHORIZED: 'mcp://unauthorized',
 } as const;
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+function friendlyErrorHint(raw: string): string {
+  const s = raw.trim();
+  const low = s.toLowerCase();
+  if (/econnrefused|10061|connection refused/i.test(low)) {
+    return `连不上目标软件（连接被拒绝，可能程序还没启动或端口填错了）。详情：${s}`;
+  }
+  if (/\b401\b|unauthorized/i.test(low)) {
+    return `访问口令不对或旧令牌已过期，请重新复制最新地址。详情：${s}`;
+  }
+  if (/\b403\b|forbidden/i.test(low)) {
+    return `没有访问权限或触发安全策略限制。详情：${s}`;
+  }
+  if (/\b404\b|not found/i.test(low)) {
+    return `找不到对应路径（地址可能少写了结尾路径或软件版本太旧）。详情：${s}`;
+  }
+  if (/\b429\b|rate limit|too many requests/i.test(low)) {
+    return `请求太频繁被暂时限流，请等几分钟再试或切换稳定通道。详情：${s}`;
+  }
+  if (/\b50[023]\b|bad gateway|service unavailable/i.test(low)) {
+    return `对方服务暂时没响应或通道正在重启，请稍后再试。详情：${s}`;
+  }
+  if (/timed out|timeout/i.test(low)) {
+    return `连接超时（可能是代理、网络波动或防火墙拦截）。详情：${s}`;
+  }
+  if (/os error 10048|address already in use/i.test(low)) {
+    return `端口已被电脑上其他软件占用，换个端口或在托盘关闭重复进程即可。详情：${s}`;
+  }
+  return s;
+}
+
 export function formatIpcError(e: unknown): string {
-  if (typeof e === 'string') return e;
-  if (e instanceof Error) return e.message;
-  if (e && typeof e === 'object') {
+  let raw = '';
+  if (typeof e === 'string') raw = e;
+  else if (e instanceof Error) raw = e.message;
+  else if (e && typeof e === 'object') {
     const vals = Object.values(e).filter(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
-    if (vals.length > 0) return vals.join('：');
+    raw = vals.length > 0 ? vals.join('：') : String(e);
+  } else {
+    raw = String(e);
   }
-  return String(e);
+  return friendlyErrorHint(raw);
 }
 
 async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -1079,10 +1161,18 @@ export const ipc = {
   hubHelperAction: (action: string) => c<HubActionResult>('hub_helper_action', { action }),
   hubAdbConnect: (addr: string, pairCode?: string | null) =>
     c<HubActionResult>('hub_adb_connect', { addr, pairCode: pairCode ?? null }),
+  hubAdbUsbToWireless: z<HubActionResult>('hub_adb_usb_to_wireless'),
+  hubStartLanGate: (serviceId: string) => c<LanGateQrResult>('hub_start_lan_gate', { serviceId }),
+  hubStopLanGate: (serviceId: string) => c<void>('hub_stop_lan_gate', { serviceId }),
   hubProbeUrl: (url: string) => c<HubProbeResult>('hub_probe_url', { url }),
   generateQrSvg: (content: string) => c<string>('generate_qr_svg_cmd', { content }),
   copyTextClipboard: (text: string) => c<boolean>('copy_text_clipboard', { text }),
   hubOneClickConnect: (serviceId: string, preferPublic = false) =>
     c<HubOneClickConnectResult>('hub_one_click_connect', { serviceId, preferPublic }),
   openExternalUrl: (url: string) => c<void>('open_external_url', { url }),
+  listRecentCheckpoints: (limit = 20) => c<CheckpointSummary[]>('list_recent_checkpoints', { limit }),
+  copyPortableToDesktop: z<string>('copy_portable_to_desktop_cmd'),
+  exportRedactedDiagnostics: (netDiagNote?: string | null) =>
+    c<string>('export_redacted_diagnostics_cmd', { netDiagNote: netDiagNote ?? null }),
+  checkAppUpdate: z<ReleaseCheckResult>('check_app_update_cmd'),
 };

@@ -339,7 +339,12 @@ async fn dial_http_connect_proxy(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
     );
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        let cred = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
+        let user = reqwest::Url::parse(&format!("http://{}", parsed.username()))
+            .ok()
+            .and(Some(percent_decode_lossy(parsed.username())))
+            .unwrap_or_default();
+        let pass = percent_decode_lossy(parsed.password().unwrap_or(""));
+        let cred = format!("{}:{}", user, pass);
         let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
         req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", b64));
     }
@@ -362,6 +367,12 @@ async fn dial_http_connect_proxy(
         if header.ends_with(b"\r\n\r\n") {
             break;
         }
+    }
+    if !header.ends_with(b"\r\n\r\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP CONNECT proxy header incomplete or oversized",
+        ));
     }
 
     let header_str = String::from_utf8_lossy(&header);
@@ -404,6 +415,27 @@ async fn dial_socks5_proxy(
     .map_err(|e| io::Error::other(format!("socks5 connect failed: {}", e)))?;
 
     Ok(s5.into_inner())
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn format_error_chain(err: &dyn StdError) -> String {
@@ -500,14 +532,22 @@ impl TunnelProvider for NgrokNativeProvider {
                 ep.domain(dom);
             }
 
-            match ep.listen_and_forward(local_url.clone()).await {
-                Ok(forwarder) => {
+            let bind_res =
+                tokio::time::timeout(Duration::from_secs(18), ep.listen_and_forward(local_url.clone()))
+                    .await
+                    .map_err(|_| AppError::Tunnel("ngrok endpoint bind timed out".into()));
+            match bind_res {
+                Err(e) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                    return Err(e);
+                }
+                Ok(Ok(forwarder)) => {
                     let public_url = forwarder.url().to_string();
                     self.active_session = Some(session);
                     self.active_forwarder = Some(forwarder);
                     return Ok(public_url);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let msg = e.to_string();
                     // Always close session (bounded) on bind failure so v2 never leaks ghost endpoints
                     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;

@@ -95,7 +95,7 @@ async fn run_hidden_timeout(
                     break;
                 }
                 let mut g = buf.lock().unwrap_or_else(|p| p.into_inner());
-                if g.len() < 8192 {
+                if g.len() < 512 * 1024 {
                     g.extend_from_slice(&chunk[..n]);
                 }
             }
@@ -110,7 +110,7 @@ async fn run_hidden_timeout(
                     break;
                 }
                 let mut g = buf.lock().unwrap_or_else(|p| p.into_inner());
-                if g.len() < 8192 {
+                if g.len() < 64 * 1024 {
                     g.extend_from_slice(&chunk[..n]);
                 }
             }

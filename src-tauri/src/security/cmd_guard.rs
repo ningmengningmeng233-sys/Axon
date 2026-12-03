@@ -344,10 +344,13 @@ impl CmdGuard {
             }
         }
 
-        // 2. Check Green strict read-only whitelist
-        let has_shell_meta = ["|", ">", ">>", "<", ";", "&&", "||", "`", "$(", "\n", "\r"]
-            .iter()
-            .any(|op| trimmed.contains(op));
+        // 2. Check Green strict read-only whitelist (also block PowerShell/cmd expansion & call metacharacters)
+        let has_shell_meta = [
+            "|", ">", ">>", "<", ";", "&&", "||", "`", "$(", "@(", "${", "$", "%", "&", "{", "}",
+            "(", ")", "\n", "\r",
+        ]
+        .iter()
+        .any(|op| trimmed.contains(op));
 
         let tokens = split_shell_tokens(trimmed);
         let first_word = tokens

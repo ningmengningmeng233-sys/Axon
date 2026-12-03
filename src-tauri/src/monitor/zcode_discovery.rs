@@ -21,7 +21,7 @@ pub enum ZcodeConnectionKind {
     ApiUnsupported,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ZcodeDiscovery {
     pub kind: ZcodeConnectionKind,
     /// `"zai"` (global `api.z.ai`) or `"bigmodel"` (CN `open.bigmodel.cn`).
@@ -35,6 +35,27 @@ pub struct ZcodeDiscovery {
     pub billing_jwt: Option<String>,
     /// `deviceMid` from `~/.zcode/v2/telemetry-state.json` (`X-Device-Mid` header).
     pub device_mid: Option<String>,
+}
+
+impl std::fmt::Debug for ZcodeDiscovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZcodeDiscovery")
+            .field("kind", &self.kind)
+            .field("family", &self.family)
+            .field("provider_id", &self.provider_id)
+            .field("entitled", &self.entitled)
+            .field("reason", &self.reason)
+            .field(
+                "credential_token",
+                &self.credential_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "billing_jwt",
+                &self.billing_jwt.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("device_mid", &self.device_mid)
+            .finish()
+    }
 }
 
 impl ZcodeDiscovery {

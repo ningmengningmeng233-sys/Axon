@@ -303,8 +303,8 @@ function initBallUi(): void {
     root.classList.add(`tier-${m.tier}`);
     orb?.setUsageRatio(displayTok > 0 || todayCostUsd > 0 ? m.ratio : 0);
 
-    const mappedRate = m.ratio <= 0 ? 0 : Math.round(Math.min(1.15, m.ratio) * 420_000);
-    orb?.setTelemetry(undefined, Math.max(mappedRate, liveRatePerMin), recentDeltaTok > 0 ? 0.56 : 0);
+    // Only real-time streaming throughput drives 60fps flow; idle daily ratio must NOT spin GPU/CPU continuously.
+    orb?.setTelemetry(undefined, liveRatePerMin, recentDeltaTok > 0 ? 0.56 : 0);
 
     const spendStr = formatCompactSpend(todayCostUsd, usdToCny, displayCurrency);
     if (m.mode === 'baseline' && displayTok <= 0) {

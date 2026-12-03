@@ -154,7 +154,52 @@ impl CloudflareProvider {
             }
         }
 
-        fs::rename(&tmp, &local_bin)?;
+        #[cfg(target_os = "macos")]
+        {
+            // macOS release ships as `.tgz`; extract the binary before placing at local_bin
+            let tar_out = Command::new("tar")
+                .args([
+                    "-xzf",
+                    &tmp.to_string_lossy(),
+                    "-C",
+                    &self.bin_dir.to_string_lossy(),
+                ])
+                .output();
+            let _ = fs::remove_file(&tmp);
+            if !tar_out.is_ok_and(|o| o.status.success()) || !local_bin.is_file() {
+                return Err(AppError::Tunnel("解压 macOS cloudflared 压缩包失败".into()));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(windows)]
+            {
+                let tmp_check = tmp.clone();
+                let sig_ok = tokio::task::spawn_blocking(move || {
+                    let p_str = tmp_check.display().to_string().replace('\'', "''");
+                    let script = format!(
+                        "$s=Get-AuthenticodeSignature -LiteralPath '{}'; if($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Cloudflare'){{'OK'}}else{{$s.Status}}",
+                        p_str
+                    );
+                    crate::hub::exec::run_cmd_timeout(
+                        Path::new("powershell"),
+                        &["-NoProfile", "-Command", &script],
+                        Duration::from_secs(12),
+                    )
+                    .map(|o| o.trim() == "OK")
+                })
+                .await
+                .map_err(|e| AppError::Tunnel(e.to_string()))?;
+                if !matches!(sig_ok, Ok(true)) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(AppError::Security(
+                        "安全校验失败：cloudflared.exe 缺少有效 Cloudflare 官方签名，已丢弃文件"
+                            .into(),
+                    ));
+                }
+            }
+            fs::rename(&tmp, &local_bin)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
