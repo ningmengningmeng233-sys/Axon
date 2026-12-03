@@ -30,7 +30,7 @@ const quickStartTxt = '\uFEFF' + [
   '【给新朋友的使用提示（收到压缩包后必看）】',
   '1. 请先把本压缩包「全部解压缩」到桌面或任意非系统盘文件夹（不要直接在压缩软件预览窗口里双击运行）。',
   '2. 打开解压后的「智枢试验版」文件夹，双击运行里面的 LingoHub.exe 即可，无需安装、无需额外配置运行库。',
-  '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为开源试验版未购买商业签名证书，',
+  '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为内部试验版未购买商业签名证书，',
   '     点击左下角「更多信息」->「仍要运行」即可。',
   '   * 极少数精简版 Windows 10 若提示缺少 WebView2，搜索下载微软官方「Edge WebView2 Runtime」安装一次即可。',
   '',
@@ -41,12 +41,12 @@ const quickStartTxt = '\uFEFF' + [
   '3. 点「复制」，将生成的 MCP 地址粘贴到你的云电脑或桌面 AI 客户端（Muse / Cursor / Claude Code / Cherry Studio 等）即可！',
   '   * 手机控制或电脑软件分享：点「连接向导」，支持同 Wi-Fi 扫码 + 自动 6 位口令加锁（无需折腾 Tailscale）。',
   '',
-  '【试验版说明 · 隐私与彻底清理】',
+  '【授权声明与防盗说明】',
+  '- 本软件为「智枢 试验版」内部测试授权版，仅限受邀人员直接运行体验；',
+  '- 已开启防调试、防拆包改造及核心资源完整性校验，严禁反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发。',
   '- 同目录下的 portable.flag 代表绿色便携模式：所有配置、密钥和日志都存在同级 data/ 文件夹里，不写入电脑注册表；想卸载时直接删掉整个文件夹即可。',
-  '- 注意：如果要把软件再转给别人，请不要连同你自己运行后生成的 data/config.json 与 data/secrets.enc 一起打包。',
-  '- 遇到连不上时，可在主面板「设置 -> 运行日志」点击「复制脱敏诊断摘要」（会自动隐藏全部密码与令牌）发给作者排障。',
-  '',
-  '项目开源地址：https://github.com/ningmengningmeng233-sys/LingoBall-v2',
+  '- 注意：切勿把你自己运行后生成的 data/config.json 与 data/secrets.enc 发给他人，以免个人配置与口令外泄。',
+  '- 遇到连不上时，可在主面板「设置 -> 运行日志」点击「复制脱敏诊断摘要」（会自动隐藏全部密码与令牌）发给提供方排障。',
   '',
 ].join('\r\n');
 
@@ -140,6 +140,6 @@ if (cfBin) {
   console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');
 }
 
-fs.writeFileSync(path.join(outDir, 'SHA256SUMS.txt'), `${sums.join('\n')}\n`, 'utf8');
+fs.writeFileSync(path.join(outDir, 'SHA256SUMS.txt'), `\uFEFF${sums.join('\r\n')}\r\n`, 'utf8');
 fs.rmSync(stageRoot, { recursive: true, force: true });
 console.log('PACKAGE_RELEASE_OK');

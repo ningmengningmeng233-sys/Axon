@@ -1,11 +1,9 @@
 [package]
 name = "lingoball-v2"
 version = "2.0.0"
-description = "智枢 试验版 (LingoHub Experimental)：全机 AI 算力监控、安全 MCP 桥接与桌面审批中枢"
-authors = ["ningmengningmeng233-sys"]
-repository = "https://github.com/ningmengningmeng233-sys/LingoBall-v2"
+description = "智枢 试验版 (LingoHub Experimental)：内部测试专用版，严禁反编译或二次改造分发"
+publish = false
 edition = "2021"
-license = "MIT"
 
 [lib]
 name = "lingoball_v2_lib"

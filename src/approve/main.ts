@@ -1,4 +1,5 @@
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
+import { installBrandGuard } from '../shared/brand_guard.ts';
 import type { AppearanceUpdatedPayload, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 
@@ -135,6 +136,10 @@ function initApproveUi(): void {
 }
 
 if (typeof document !== 'undefined') {
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initApproveUi);
-  else initApproveUi();
+  const start = () => {
+    installBrandGuard();
+    initApproveUi();
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
 }

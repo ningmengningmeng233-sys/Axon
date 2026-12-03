@@ -28,6 +28,7 @@ import {
   type TrendsViewState,
 } from './analytics_views.ts';
 import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
+import { installBrandGuard } from '../shared/brand_guard.ts';
 import {
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
@@ -3685,6 +3686,10 @@ function initPanelUi(): void {
 }
 
 if (typeof document !== 'undefined') {
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initPanelUi);
-  else initPanelUi();
+  const start = () => {
+    initPanelUi();
+    installBrandGuard({ brandSelector: '.brand-mark', expectedTokens: ['智枢', '试验版'] });
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
 }

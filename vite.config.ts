@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 
 export default defineConfig({
   clearScreen: false,
-  esbuild: { legalComments: 'none' },
+  esbuild: { legalComments: 'none', drop: ['console', 'debugger'] },
   plugins: [
     {
       name: 'trim-html',
@@ -32,6 +32,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    sourcemap: false,
     target: 'es2022',
     cssTarget: 'chrome115',
     minify: 'esbuild',

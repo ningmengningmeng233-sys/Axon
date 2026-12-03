@@ -9,6 +9,7 @@ import {
   type OrbSkinId,
 } from '../ball/orb_canvas.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
+import { installBrandGuard } from '../shared/brand_guard.ts';
 import type {
   AppearanceUpdatedPayload,
   BallMenuShortcut,
@@ -669,7 +670,11 @@ function init(): void {
 }
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', () => {
+    installBrandGuard();
+    init();
+  });
 } else {
+  installBrandGuard();
   init();
 }

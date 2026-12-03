@@ -5,6 +5,7 @@ import {
   localTodayKey,
 } from '../shared/analytics.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
+import { installBrandGuard } from '../shared/brand_guard.ts';
 import {
   filterListItems,
   formatActivityTime,
@@ -2261,6 +2262,7 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
   bindEvents();
   bridgeFpCtrl.bind();
   currentAppearance = {};

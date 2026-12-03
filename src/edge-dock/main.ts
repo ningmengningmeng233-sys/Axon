@@ -24,6 +24,7 @@ import type {
   TunnelState,
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
+import { installBrandGuard } from '../shared/brand_guard.ts';
 
 const COLLAPSED_WIDTH = 32;
 const COLLAPSED_HEIGHT = 224;
@@ -384,4 +385,5 @@ async function boot(): Promise<void> {
   ]);
 }
 
+installBrandGuard();
 void boot();

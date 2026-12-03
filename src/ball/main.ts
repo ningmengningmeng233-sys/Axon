@@ -1,4 +1,5 @@
 import { localTodayKey } from '../shared/analytics.ts';
+import { installBrandGuard } from '../shared/brand_guard.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
 import { computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, createOrbCanvasController, formatOrbCompactTokens, normalizeOrbSize, normalizeOrbSkin } from './orb_canvas.ts';
@@ -804,6 +805,10 @@ function initBallUi(): void {
 }
 
 if (typeof document !== 'undefined') {
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initBallUi);
-  else initBallUi();
+  const start = () => {
+    installBrandGuard();
+    initBallUi();
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
 }

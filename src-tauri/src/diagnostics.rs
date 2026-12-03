@@ -1,11 +1,9 @@
 use crate::config::ProxyMode;
 use crate::log_vault::LogVault;
-use crate::tunnel::net_diag::{build_http_client, proxy_candidates_for_url};
 use crate::AppError;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseCheckResult {
@@ -169,77 +167,15 @@ pub fn build_redacted_diagnostics(
     scrub_user_paths(&lines.join("\n"))
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let core = cleaned.split(['-', '+']).next()?;
-    let mut it = core.split('.');
-    let major = it.next()?.parse::<u64>().ok()?;
-    let minor = it.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = it.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-pub async fn check_github_latest_release(proxy_mode: &ProxyMode) -> ReleaseCheckResult {
+pub async fn check_github_latest_release(_proxy_mode: &ProxyMode) -> ReleaseCheckResult {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let release_page = "https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases".to_string();
-    let api_url = "https://api.github.com/repos/ningmengningmeng233-sys/LingoBall-v2/releases/latest";
-
-    let candidates = proxy_candidates_for_url(api_url, proxy_mode).await;
-    for px in candidates {
-        let Ok(client) = build_http_client(
-            px.as_deref(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        ) else {
-            continue;
-        };
-        let req = client
-            .get(api_url)
-            .header("User-Agent", "LingoHub-Updater/2.0")
-            .header("Accept", "application/vnd.github+json");
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    let tag = json
-                        .get("tag_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let html_url = json
-                        .get("html_url")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&release_page)
-                        .to_string();
-                    let has_update = matches!(
-                        (parse_semver_tuple(&current), parse_semver_tuple(&tag)),
-                        (Some(cur), Some(lat)) if lat > cur
-                    );
-                    let notes = if has_update {
-                        format!("发现新版本 {}，当前为 v{}，可点击前往发布页更新。", tag, current)
-                    } else {
-                        format!("当前已是最新版本（v{}）。", current)
-                    };
-                    return ReleaseCheckResult {
-                        current_version: current,
-                        latest_version: if tag.is_empty() { None } else { Some(tag) },
-                        has_update,
-                        release_url: html_url,
-                        notes,
-                    };
-                }
-            }
-        }
-    }
-
     ReleaseCheckResult {
         current_version: current.clone(),
         latest_version: None,
         has_update: false,
-        release_url: release_page,
+        release_url: String::new(),
         notes: format!(
-            "当前版本 v{}，暂未获取到在线版本清单（仓库可能为私有或网络繁忙）。",
+            "当前为智枢 试验版 (v{})，内部测试版本不支持外部自助下载更新，如需新版请联系提供方获取。",
             current
         ),
     }

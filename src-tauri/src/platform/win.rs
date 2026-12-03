@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use win32job::{ExtendedLimitInfo, Job};
+#[cfg(not(debug_assertions))]
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    ICoreWebView2_19, ICoreWebView2_3,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::TrySuspendCompletedHandler;
 use windows::core::{w, Interface, PCWSTR, PWSTR};
@@ -1269,6 +1271,31 @@ pub fn resume_webview(window: &tauri::WebviewWindow, low_memory: bool) {
             }
         }
     });
+}
+
+/// Disables DevTools, native browser context menus, and browser shortcut keys in Release builds
+/// so recipients cannot casually inspect/dump embedded HTML/CSS/JS or rebrand the UI.
+pub fn harden_webview_release(window: &tauri::WebviewWindow) {
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = window.with_webview(|wv| unsafe {
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                if let Ok(settings) = core.Settings() {
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+                    let _ = settings.SetIsStatusBarEnabled(false);
+                    if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = window;
+    }
 }
 
 /// Disables Windows Acrylic / DWM blur behind opaque optical skins so DWM does not waste GPU

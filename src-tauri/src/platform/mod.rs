@@ -403,6 +403,17 @@ pub fn resume_webview(window: &tauri::WebviewWindow, low_memory: bool) {
     }
 }
 
+pub fn harden_webview_release(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        win::harden_webview_release(window);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
 pub fn clear_window_backdrop(window: &tauri::WebviewWindow, dark: bool) {
     #[cfg(windows)]
     {

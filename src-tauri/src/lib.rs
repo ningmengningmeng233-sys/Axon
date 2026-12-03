@@ -1528,6 +1528,7 @@ fn show_or_create_window_bg(
                     .build()
                     .ok()?;
                 apply_window_app_icon(&app, &built);
+                crate::platform::harden_webview_release(&built);
                 if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                     let stealth_on = st
                         .config
@@ -4998,6 +4999,17 @@ pub fn run() {
             _ => {}
         })
         .setup(move |app| {
+            #[cfg(all(not(debug_assertions), feature = "custom-protocol"))]
+            if let Err(reason) = verify_embedded_bundle_integrity(app.handle()) {
+                crate::platform::show_fatal_error(
+                    "智枢 试验版完整性校验失败",
+                    &format!("{}\n检测到程序资源或品牌标识已被篡改，请获取原版程序后运行。", reason),
+                );
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    reason,
+                )));
+            }
             if let Err(e) = paths.ensure_dirs() {
                 crate::platform::show_fatal_error(
                     "智枢数据目录不可写",
@@ -5131,6 +5143,7 @@ pub fn run() {
             }
             if let Some(ball_win) = handle.get_webview_window("ball") {
                 apply_window_app_icon(&handle, &ball_win);
+                crate::platform::harden_webview_release(&ball_win);
                 crate::platform::set_webview_low_memory(&ball_win, true);
                 let _ = state_for_setup.driver.set_no_activate(&ball_win, true);
                 let _ = state_for_setup
@@ -5146,6 +5159,7 @@ pub fn run() {
             }
             if let Some(main_win) = handle.get_webview_window("main") {
                 apply_window_app_icon(&handle, &main_win);
+                crate::platform::harden_webview_release(&main_win);
                 let _ = state_for_setup
                     .driver
                     .set_capture_stealth(&main_win, stealth.capture_stealth);
@@ -5662,4 +5676,73 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+macro_rules! xor_anchor {
+    ($s:literal) => {{
+        const RAW: &[u8] = $s.as_bytes();
+        const LEN: usize = RAW.len();
+        const fn encode() -> [u8; LEN] {
+            let mut buf = [0u8; LEN];
+            let mut i = 0;
+            while i < LEN {
+                buf[i] = RAW[i] ^ (0x5Du8.wrapping_add((i as u8).wrapping_mul(13)));
+                i += 1;
+            }
+            buf
+        }
+        const ENCODED: [u8; LEN] = encode();
+        ENCODED
+    }};
+}
+
+fn unmask_anchor(sealed: &[u8]) -> Vec<u8> {
+    sealed
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ (0x5Du8.wrapping_add((i as u8).wrapping_mul(13))))
+        .collect()
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(all(not(debug_assertions), feature = "custom-protocol"))]
+fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), String> {
+    let resolver = app.asset_resolver();
+    let checks: &[(&str, Vec<u8>)] = &[
+        ("index.html", unmask_anchor(&xor_anchor!("智枢 · 试验版"))),
+        ("dashboard.html", unmask_anchor(&xor_anchor!("智枢 试验版 · 使用仪表板"))),
+        ("ball.html", unmask_anchor(&xor_anchor!("智枢 试验版 · 悬浮球"))),
+        ("a/s.js", unmask_anchor(&xor_anchor!("智枢 试验版完整性校验失败"))),
+    ];
+    for (asset_path, needle) in checks {
+        let Some(asset) = resolver.get((*asset_path).to_string()) else {
+            return Err(format!("缺失核心内置界面资源：{}", asset_path));
+        };
+        if !contains_subslice(asset.bytes(), needle) {
+            return Err(format!("内置界面资源签名异常：{}", asset_path));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod bundle_integrity_tests {
+    use super::*;
+
+    #[test]
+    fn xor_anchor_roundtrip_and_subslice_verification() {
+        let sealed = xor_anchor!("智枢 · 试验版");
+        assert_ne!(sealed.as_slice(), "智枢 · 试验版".as_bytes());
+        let plain = unmask_anchor(&sealed);
+        assert_eq!(plain.as_slice(), "智枢 · 试验版".as_bytes());
+        let doc = "<title>智枢 试验版</title><span>智枢 · 试验版</span>".as_bytes();
+        assert!(contains_subslice(doc, &plain));
+        assert!(!contains_subslice("<span>假冒产品</span>".as_bytes(), &plain));
+    }
 }
