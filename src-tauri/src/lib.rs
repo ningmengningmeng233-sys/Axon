@@ -4060,7 +4060,11 @@ mod commands {
     #[tauri::command]
     pub async fn get_hub_snapshot(
         state: State<'_, Arc<AppRuntimeState>>,
+        force: Option<bool>,
     ) -> Result<crate::hub::HubSnapshot, AppError> {
+        if force.unwrap_or(false) {
+            crate::hub::invalidate_hub_env_cache();
+        }
         let (profiles, onboarding_dismissed) = {
             let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
             (cfg.hub_services.clone(), cfg.onboarding_dismissed)
@@ -4115,6 +4119,7 @@ mod commands {
             cfg.hub_services = clean.clone();
         }
         state.persist_config();
+        crate::hub::invalidate_hub_env_cache();
         Ok(clean)
     }
 

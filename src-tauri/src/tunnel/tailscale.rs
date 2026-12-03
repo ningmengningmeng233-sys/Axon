@@ -2,13 +2,10 @@ use crate::tunnel::TunnelProvider;
 use crate::AppError;
 use async_trait::async_trait;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -35,30 +32,7 @@ impl TailscaleFunnelProvider {
     }
 
     pub fn find_tailscale_bin() -> Option<PathBuf> {
-        #[cfg(windows)]
-        let candidates = [
-            PathBuf::from("tailscale.exe"),
-            PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
-        ];
-        #[cfg(not(windows))]
-        let candidates = [
-            PathBuf::from("tailscale"),
-            PathBuf::from("/usr/local/bin/tailscale"),
-            PathBuf::from("/opt/homebrew/bin/tailscale"),
-            PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
-        ];
-
-        for cand in candidates {
-            if cand.is_absolute() {
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            } else if run_hidden(&cand, &["version"]).is_ok() {
-                return Some(cand);
-            }
-        }
-        None
+        crate::hub::find_tailscale_bin()
     }
 
     pub fn parse_status_https_url(status_json: &str) -> Result<String, AppError> {
@@ -88,24 +62,6 @@ impl TailscaleFunnelProvider {
             })?;
 
         Ok(format!("https://{}", dns))
-    }
-}
-
-fn run_hidden(bin: &PathBuf, args: &[&str]) -> Result<String, AppError> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args).stdin(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .output()
-        .map_err(|e| AppError::Tunnel(format!("执行 tailscale 失败: {}", e)))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        Err(AppError::Tunnel(format!("tailscale {:?} 失败: {}", args, detail)))
     }
 }
 

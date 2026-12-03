@@ -1,6 +1,8 @@
 use crate::config::ProxyMode;
+use crate::AppError;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
@@ -233,7 +235,74 @@ pub async fn resolve_proxy_url_async(mode: &ProxyMode) -> Option<String> {
     }
 }
 
+pub fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]")
+}
+
+/// Returns ordered proxy candidates for a target URL (`Some(proxy)` / `None` direct).
+/// Shared across tunnel probes, hub URL probes, and on-demand component downloads.
+pub async fn proxy_candidates_for_url(url: &str, mode: &ProxyMode) -> Vec<Option<String>> {
+    if is_loopback_url(url) || matches!(mode, ProxyMode::Direct) {
+        return vec![None];
+    }
+    if let ProxyMode::Custom(ref raw) = mode {
+        return vec![normalize_proxy_entry(raw)];
+    }
+    let mut list = Vec::with_capacity(2);
+    if let Some(px) = resolve_proxy_url_async(mode).await {
+        list.push(Some(px));
+    }
+    list.push(None);
+    list
+}
+
+/// Shared reqwest client builder with explicit proxy/no-proxy isolation and keep-alive defaults.
+pub fn build_http_client(
+    proxy_url: Option<&str>,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<reqwest::Client, AppError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(px_str) = proxy_url {
+        let px = reqwest::Proxy::all(px_str)
+            .map_err(|e| AppError::Tunnel(format!("invalid proxy url {}: {}", px_str, e)))?;
+        builder = builder.proxy(px);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| AppError::Tunnel(e.to_string()))
+}
+
 fn detect_system_proxy() -> Option<String> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(5) {
+                return cached.clone();
+            }
+        }
+    }
+    let detected = detect_system_proxy_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), detected.clone()));
+    }
+    detected
+}
+
+fn detect_system_proxy_uncached() -> Option<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

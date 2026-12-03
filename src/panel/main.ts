@@ -3285,6 +3285,12 @@ function initPanelUi(): void {
     renderOverviewCard();
     renderHeatmap();
   });
+  const hubWizard = initHubWizard({
+    showToast,
+    onRefreshMainState: refreshState,
+  });
+
+  let tunnelRefreshTimer: number | null = null;
   void listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (st) => {
     if (currentSnap) {
       currentSnap.tunnel_state = st;
@@ -3292,11 +3298,16 @@ function initPanelUi(): void {
         renderTunnelStatus(st, currentSnap.kill_switched, currentSnap);
       }
     }
+    hubWizard.onTunnelState(st);
     if (document.hidden) {
       dirtyState = true;
       return;
     }
-    quiet(refreshState());
+    if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
+    tunnelRefreshTimer = window.setTimeout(() => {
+      tunnelRefreshTimer = null;
+      quiet(refreshState());
+    }, 180);
   });
   void listenEvent<ActivityEvent>(TAURI_EVENTS.ACTIVITY_EVENT, () => {
     if (document.hidden) {
@@ -3313,10 +3324,6 @@ function initPanelUi(): void {
       return;
     }
     quiet(refreshState());
-  });
-  const hubWizard = initHubWizard({
-    showToast,
-    onRefreshMainState: refreshState,
   });
 
   void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {

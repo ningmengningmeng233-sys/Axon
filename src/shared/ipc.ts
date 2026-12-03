@@ -1071,7 +1071,7 @@ export const ipc = {
   getBridgeQuizPrompt: (targetName?: string) => c<string>('get_bridge_quiz_prompt', { targetName: targetName ?? null }),
   evaluateBridgeQuiz: (peerName: string, rawAnswer: string) => c<BridgeQuizReport>('evaluate_bridge_quiz', { peerName, rawAnswer }),
   listBridgeQuizReports: z<BridgeQuizReport[]>('list_bridge_quiz_reports'),
-  getHubSnapshot: z<HubSnapshot>('get_hub_snapshot'),
+  getHubSnapshot: (force = false) => c<HubSnapshot>('get_hub_snapshot', { force }),
   saveHubServices: (services: HubServiceProfile[]) => c<HubServiceProfile[]>('save_hub_services', { services }),
   setOnboardingDismissed: (dismissed: boolean) => c<void>('set_onboarding_dismissed', { dismissed }),
   hubServiceAction: (serviceId: string, action: string) =>

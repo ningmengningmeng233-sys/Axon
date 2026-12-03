@@ -1,0 +1,445 @@
+//! Tailscale 环境体检、路由解析、无冲突端口分配与服务暴露管理。
+
+use super::exec::{find_tailscale_bin, hidden_command, run_cmd_timeout};
+use super::{HubActionResult, TailscaleEnvStatus, TailscaleRouteInfo, TAILSCALE_FUNNEL_PORTS};
+use crate::config::HubServiceProfile;
+use crate::AppError;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+fn parse_port_from_target(target: &str) -> Option<u16> {
+    let after_colon = target.rsplit(':').next()?;
+    let digits: String = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u16>().ok()
+}
+
+pub fn parse_tailscale_serve_routes(
+    json_raw: &str,
+    dns_name: Option<&str>,
+) -> Vec<TailscaleRouteInfo> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_raw) else {
+        return Vec::new();
+    };
+    let mut routes = Vec::new();
+    let allow_funnel = v.get("AllowFunnel").and_then(|x| x.as_object());
+    if let Some(web) = v.get("Web").and_then(|x| x.as_object()) {
+        for (host_port, cfg) in web {
+            let Some(port_str) = host_port.rsplit(':').next() else {
+                continue;
+            };
+            let Ok(https_port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            let host = host_port
+                .rsplit_once(':')
+                .map(|(h, _)| h.trim_end_matches('.'))
+                .or(dns_name)
+                .unwrap_or("localhost");
+            let is_funnel = allow_funnel
+                .and_then(|af| af.get(host_port))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            if let Some(handlers) = cfg.get("Handlers").and_then(|h| h.as_object()) {
+                for (mount_path, handler) in handlers {
+                    let target = handler
+                        .get("Proxy")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if target.is_empty() {
+                        continue;
+                    }
+                    let local_port = parse_port_from_target(&target);
+                    let suffix = if mount_path == "/" {
+                        ""
+                    } else {
+                        mount_path.as_str()
+                    };
+                    let url = if https_port == 443 {
+                        format!("https://{}{}", host, suffix)
+                    } else {
+                        format!("https://{}:{}{}", host, https_port, suffix)
+                    };
+                    routes.push(TailscaleRouteInfo {
+                        https_port,
+                        local_port,
+                        target,
+                        funnel_public: is_funnel,
+                        url,
+                    });
+                }
+            }
+        }
+    }
+    routes
+}
+
+pub fn inspect_tailscale_env() -> TailscaleEnvStatus {
+    let Some(bin) = find_tailscale_bin() else {
+        return TailscaleEnvStatus {
+            installed: false,
+            bin_path: None,
+            service_running: false,
+            logged_in: false,
+            backend_state: "NotInstalled".to_string(),
+            dns_name: None,
+            tailscale_ip: None,
+            funnel_ready: false,
+            hint: "还没装 Tailscale（最稳的免费固定域名通道）。点「一键安装」或去官网装完登录，智枢会自动亮绿灯。".to_string(),
+            active_routes: Vec::new(),
+        };
+    };
+
+    let status_res = run_cmd_timeout(&bin, &["status", "--json"], Duration::from_secs(3));
+    let Ok(status_raw) = status_res else {
+        let err = status_res.unwrap_err();
+        let service_down = err.contains("failed to connect")
+            || err.contains("pipe")
+            || err.contains("tailscaled");
+        return TailscaleEnvStatus {
+            installed: true,
+            bin_path: Some(bin.display().to_string()),
+            service_running: !service_down,
+            logged_in: false,
+            backend_state: if service_down {
+                "ServiceStopped".to_string()
+            } else {
+                "Error".to_string()
+            },
+            dns_name: None,
+            tailscale_ip: None,
+            funnel_ready: false,
+            hint: if service_down {
+                "电脑已装 Tailscale，但后台服务没启动。点一下「拉起 Tailscale」或在开始菜单打开 Tailscale 即可恢复。".to_string()
+            } else {
+                format!("读取 Tailscale 状态失败：{}", err)
+            },
+            active_routes: Vec::new(),
+        };
+    };
+
+    let parsed: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
+    let backend_state = parsed
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let logged_in = backend_state == "Running";
+    let dns_name = parsed
+        .get("Self")
+        .and_then(|s| s.get("DNSName"))
+        .and_then(|d| d.as_str())
+        .map(|s| s.trim().trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+    let tailscale_ip = parsed
+        .get("TailscaleIPs")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|x| x.as_str().filter(|ip| !ip.contains(':')))
+        })
+        .map(ToString::to_string);
+    let funnel_ready = parsed
+        .get("Self")
+        .and_then(|s| s.get("Capabilities"))
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|cap| cap.contains("funnel"))
+        })
+        .unwrap_or(false);
+
+    let active_routes = if logged_in {
+        run_cmd_timeout(&bin, &["serve", "status", "--json"], Duration::from_secs(3))
+            .map(|raw| parse_tailscale_serve_routes(&raw, dns_name.as_deref()))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let hint = if !logged_in {
+        format!(
+            "Tailscale 后台已跑起来，但还没完成登录（当前状态：{}）。点「打开 Tailscale 登录」后刷新即可。",
+            backend_state
+        )
+    } else if dns_name.is_none() {
+        "Tailscale 已登录，但未检测到固定域名。请去 Tailscale 后台打开 MagicDNS。".to_string()
+    } else if !funnel_ready {
+        "Tailscale 内网直连已就绪！如需给云电脑公网连接，点一下「开 Funnel 权限」允许公网访问。"
+            .to_string()
+    } else {
+        format!(
+            "Tailscale 已全线就绪（{}），支持内网私密直连与公网固定域名。",
+            dns_name.as_deref().unwrap_or("")
+        )
+    };
+
+    TailscaleEnvStatus {
+        installed: true,
+        bin_path: Some(bin.display().to_string()),
+        service_running: true,
+        logged_in,
+        backend_state,
+        dns_name,
+        tailscale_ip,
+        funnel_ready,
+        hint,
+        active_routes,
+    }
+}
+
+/// 智能分配 Tailscale 端口：内网 serve 自由用本机端口（不限数量），公网 funnel 从官方 443/8443/10000 自动避让冲突。
+pub fn choose_tailscale_port(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+    requested_mode: &str,
+    active_routes: &[TailscaleRouteInfo],
+) -> Result<u16, AppError> {
+    if requested_mode != "funnel" {
+        let p = if profile.tailscale_port > 0
+            && !TAILSCALE_FUNNEL_PORTS.contains(&profile.tailscale_port)
+        {
+            profile.tailscale_port
+        } else if effective_port > 0 {
+            effective_port
+        } else {
+            8443
+        };
+        return Ok(p);
+    }
+
+    if let Some(existing) = active_routes.iter().find(|r| {
+        r.local_port == Some(effective_port) && TAILSCALE_FUNNEL_PORTS.contains(&r.https_port)
+    }) {
+        return Ok(existing.https_port);
+    }
+
+    let occupied: HashSet<u16> = active_routes
+        .iter()
+        .filter(|r| r.local_port != Some(effective_port))
+        .map(|r| r.https_port)
+        .collect();
+
+    if TAILSCALE_FUNNEL_PORTS.contains(&profile.tailscale_port)
+        && !occupied.contains(&profile.tailscale_port)
+    {
+        return Ok(profile.tailscale_port);
+    }
+
+    let preferred_order = if profile.kind == "builtin_mcp" {
+        [443u16, 8443, 10000]
+    } else {
+        [8443u16, 10000, 443]
+    };
+
+    preferred_order
+        .into_iter()
+        .find(|p| !occupied.contains(p))
+        .ok_or_else(|| {
+            AppError::Tunnel(
+                "Tailscale 公网通道（Funnel）最多同时开放 3 个端口（443 / 8443 / 10000），目前已全占满。建议把只需要自己手机访问的网关改为「仅自己设备(内网)」模式，内网不限数量且更安全！".into(),
+            )
+        })
+}
+
+pub fn expose_service_tailscale(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+    requested_mode: &str,
+) -> Result<HubActionResult, AppError> {
+    if effective_port == 0 {
+        return Err(AppError::Config(
+            "该工具没有监听本地端口，无需做端口映射。".into(),
+        ));
+    }
+    let env = inspect_tailscale_env();
+    let Some(bin_str) = env.bin_path else {
+        return Err(AppError::Tunnel(
+            "还没安装 Tailscale，请先切到「三步向导」完成安装。".into(),
+        ));
+    };
+    if !env.service_running {
+        return Err(AppError::Tunnel(
+            "Tailscale 后台服务未运行，请先点「拉起 Tailscale」。".into(),
+        ));
+    }
+    if !env.logged_in {
+        return Err(AppError::Tunnel(
+            "Tailscale 尚未登录，请先完成登录后重试。".into(),
+        ));
+    }
+    let dns = env.dns_name.ok_or_else(|| {
+        AppError::Tunnel("未读取到 Tailscale 域名，请先在网页后台打开 MagicDNS。".into())
+    })?;
+
+    let mode = if requested_mode == "funnel" {
+        "funnel"
+    } else {
+        "serve"
+    };
+    let ts_port = choose_tailscale_port(profile, effective_port, mode, &env.active_routes)?;
+    let bin = PathBuf::from(bin_str);
+    let port_flag = format!("--https={}", ts_port);
+    let target = format!("http://127.0.0.1:{}", effective_port);
+
+    let subcmd = if mode == "funnel" { "funnel" } else { "serve" };
+    run_cmd_timeout(
+        &bin,
+        &[subcmd, "--bg", &port_flag, &target],
+        Duration::from_secs(12),
+    )
+    .map_err(|e| {
+        if mode == "funnel" {
+            AppError::Tunnel(format!(
+                "开启公网 Funnel 失败：{}（请在 Tailscale 网页后台确认已打开 Funnel 权限，或改选「仅自己设备」内网模式）",
+                e
+            ))
+        } else {
+            AppError::Tunnel(format!("开启 Tailscale 内网暴露失败：{}", e))
+        }
+    })?;
+
+    super::invalidate_hub_env_cache();
+    let exposed_url = if ts_port == 443 {
+        format!("https://{}", dns)
+    } else {
+        format!("https://{}:{}", dns, ts_port)
+    };
+
+    Ok(HubActionResult {
+        ok: true,
+        message: if mode == "funnel" {
+            format!("已通过 Tailscale 公网暴露「{}」（端口 {}）", profile.name, ts_port)
+        } else {
+            format!("已通过 Tailscale 私有内网暴露「{}」（仅自己设备可连）", profile.name)
+        },
+        url: Some(exposed_url),
+        detail: Some(format!("https_port={}", ts_port)),
+    })
+}
+
+pub fn unexpose_service_tailscale(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+) -> Result<HubActionResult, AppError> {
+    let env = inspect_tailscale_env();
+    let Some(bin_str) = env.bin_path else {
+        return Ok(HubActionResult {
+            ok: true,
+            message: "Tailscale 未安装，无需关闭。".to_string(),
+            url: None,
+            detail: None,
+        });
+    };
+    if !env.service_running || !env.logged_in {
+        return Ok(HubActionResult {
+            ok: true,
+            message: format!("已停止暴露「{}」", profile.name),
+            url: None,
+            detail: None,
+        });
+    }
+    let bin = PathBuf::from(bin_str);
+    let mut ports_to_close: HashSet<u16> = env
+        .active_routes
+        .iter()
+        .filter(|r| r.local_port == Some(effective_port))
+        .map(|r| r.https_port)
+        .collect();
+    if ports_to_close.is_empty() && profile.tailscale_port > 0 {
+        ports_to_close.insert(profile.tailscale_port);
+    }
+    if ports_to_close.is_empty() && effective_port > 0 {
+        ports_to_close.insert(effective_port);
+    }
+    for p in ports_to_close {
+        let flag = format!("--https={}", p);
+        let _ = run_cmd_timeout(&bin, &["funnel", &flag, "off"], Duration::from_secs(4));
+        let _ = run_cmd_timeout(&bin, &["serve", &flag, "off"], Duration::from_secs(4));
+    }
+    super::invalidate_hub_env_cache();
+    Ok(HubActionResult {
+        ok: true,
+        message: format!("已停止暴露「{}」", profile.name),
+        url: None,
+        detail: None,
+    })
+}
+
+pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, AppError> {
+    super::invalidate_hub_env_cache();
+    #[cfg(windows)]
+    match action {
+        "tailscale_winget" => {
+            let ps_cmd = "winget install --id Tailscale.Tailscale -e --accept-source-agreements --accept-package-agreements; Write-Host ''; Write-Host '安装完成后请登录 Tailscale，然后回到智枢点「重新体检」即可。' -ForegroundColor Green; pause";
+            Command::new("powershell")
+                .args(["-NoProfile", "-NoExit", "-Command", ps_cmd])
+                .spawn()
+                .map_err(|e| AppError::Io(format!("无法启动安装窗口：{}", e)))?;
+            Ok(HubActionResult {
+                ok: true,
+                message: "已打开 Tailscale 一键安装窗口，装完登录回来点「重新体检」即可。"
+                    .to_string(),
+                url: None,
+                detail: None,
+            })
+        }
+        "tailscale_launch_gui" => {
+            let svc_stopped = run_cmd_timeout(
+                Path::new("sc"),
+                &["query", "Tailscale"],
+                Duration::from_secs(3),
+            )
+            .map(|out| !out.to_ascii_uppercase().contains("RUNNING"))
+            .unwrap_or(false);
+
+            if svc_stopped {
+                let start_svc_ps = "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -WindowStyle Hidden -Command \"Set-Service Tailscale -StartupType Automatic; Start-Service Tailscale\"' -Wait";
+                let _ = run_cmd_timeout(
+                    Path::new("powershell"),
+                    &["-NoProfile", "-WindowStyle", "Hidden", "-Command", start_svc_ps],
+                    Duration::from_secs(20),
+                );
+            }
+
+            let ipn = PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
+            if ipn.is_file() {
+                let _ = Command::new(&ipn).spawn();
+                return Ok(HubActionResult {
+                    ok: true,
+                    message: if svc_stopped {
+                        "已拉起 Tailscale 后台服务与客户端（若弹出系统授权请点「是」），登录好回来点「刷新」即可。".to_string()
+                    } else {
+                        "已打开 Tailscale 客户端（看右下角托盘图标登录/连接即可）。".to_string()
+                    },
+                    url: None,
+                    detail: None,
+                });
+            }
+            if let Some(ts) = find_tailscale_bin() {
+                let _ = hidden_command(&ts).arg("up").spawn();
+                return Ok(HubActionResult {
+                    ok: true,
+                    message: "已发送 Tailscale 启动指令，请留意弹出的登录页。".to_string(),
+                    url: None,
+                    detail: None,
+                });
+            }
+            Err(AppError::Config(
+                "未找到 Tailscale 程序，请先点「一键安装 Tailscale」。".into(),
+            ))
+        }
+        _ => Err(AppError::Config("不支持的辅助动作".into())),
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Err(AppError::Config("请通过官方网页安装并打开 Tailscale。".into()))
+    }
+}

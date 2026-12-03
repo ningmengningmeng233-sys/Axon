@@ -94,6 +94,12 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
             "也可在「通道与自诊」一键切换 ngrok / Cloudflare".into(),
         );
     }
+    if lower.contains("status 429") || lower.contains("tunnelstore request failed") {
+        return (
+            "Cloudflare 免费通道短时申请过多，触发了临时限流（429）".into(),
+            "已自动暂停重连避免继续受限；请稍等 1~2 分钟再点「启动」，或先切 Tailscale / ngrok".into(),
+        );
+    }
     if lower.contains("download cloudflared")
         || lower.contains("cloudflared")
         || lower.contains("trycloudflare")
@@ -151,6 +157,8 @@ pub fn is_fatal_tunnel_error(raw: &str) -> bool {
         || lower.contains("already online")
         || lower.contains("err_ngrok_108")
         || lower.contains("simultaneous ngrok agent sessions")
+        || lower.contains("status 429")
+        || lower.contains("tunnelstore request failed")
         || lower.contains("err_ngrok_105")
         || lower.contains("err_ngrok_107")
         || lower.contains("authentication fail")
@@ -165,31 +173,11 @@ pub fn is_fatal_tunnel_error(raw: &str) -> bool {
 }
 
 fn is_loopback_url(url: &str) -> bool {
-    if let Ok(parsed) = reqwest::Url::parse(url) {
-        if let Some(host) = parsed.host_str() {
-            let h = host.trim_matches(['[', ']']);
-            return h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1";
-        }
-    }
-    false
+    net_diag::is_loopback_url(url)
 }
 
 fn build_probe_client_explicit(proxy_url: Option<&str>) -> Result<reqwest::Client, AppError> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_keepalive(Duration::from_secs(30));
-    if let Some(px_str) = proxy_url {
-        let px = reqwest::Proxy::all(px_str)
-            .map_err(|e| AppError::Tunnel(format!("invalid proxy url {}: {}", px_str, e)))?;
-        builder = builder.proxy(px);
-    } else {
-        builder = builder.no_proxy();
-    }
-    builder
-        .build()
-        .map_err(|e| AppError::Tunnel(e.to_string()))
+    net_diag::build_http_client(proxy_url, Duration::from_secs(4), Duration::from_secs(5))
 }
 
 async fn probe_once_with_client(
@@ -229,29 +217,18 @@ async fn probe_once_resilient(
     public_url: &str,
     proxy_mode: &ProxyMode,
 ) -> Result<(u64, reqwest::Client), AppError> {
-    if is_loopback_url(public_url) || matches!(proxy_mode, ProxyMode::Direct) {
-        let cli = build_probe_client_explicit(None)?;
-        let ms = probe_once_with_client(&cli, public_url).await?;
-        return Ok((ms, cli));
-    }
-    if let ProxyMode::Custom(ref raw) = proxy_mode {
-        let px = net_diag::normalize_proxy_entry(raw);
-        let cli = build_probe_client_explicit(px.as_deref())?;
-        let ms = probe_once_with_client(&cli, public_url).await?;
-        return Ok((ms, cli));
-    }
-
-    let sys_proxy = net_diag::resolve_proxy_url_async(proxy_mode).await;
-    if let Some(ref px) = sys_proxy {
-        if let Ok(cli) = build_probe_client_explicit(Some(px)) {
-            if let Ok(ms) = probe_once_with_client(&cli, public_url).await {
-                return Ok((ms, cli));
-            }
+    let candidates = net_diag::proxy_candidates_for_url(public_url, proxy_mode).await;
+    let mut last_err = AppError::Tunnel(format!("health probe {} failed", public_url));
+    for px_opt in candidates {
+        match build_probe_client_explicit(px_opt.as_deref()) {
+            Ok(cli) => match probe_once_with_client(&cli, public_url).await {
+                Ok(ms) => return Ok((ms, cli)),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
         }
     }
-    let direct_cli = build_probe_client_explicit(None)?;
-    let ms = probe_once_with_client(&direct_cli, public_url).await?;
-    Ok((ms, direct_cli))
+    Err(last_err)
 }
 
 /// Strictly verifies GET {public_url}/health returns HTTP 200 and body trim == "ok".
@@ -299,9 +276,14 @@ async fn probe_with_retries(
             Err(e) => {
                 last_err = e;
                 if retry + 1 < max_attempts {
+                    let wait = if last_err.to_string().contains("HTTP 530") {
+                        Duration::from_millis(1500)
+                    } else {
+                        Duration::from_secs(2)
+                    };
                     tokio::select! {
                         _ = ct.cancelled() => return Err(AppError::Tunnel("cancelled".into())),
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
             }
@@ -459,7 +441,8 @@ impl TunnelManager {
                 ) {
                     return self.state();
                 }
-                match probe_with_retries(&public_url, &proxy_mode, &ct, 5).await {
+                let probe_tries = if kind == TunnelKind::Cloudflare { 7 } else { 5 };
+                match probe_with_retries(&public_url, &proxy_mode, &ct, probe_tries).await {
                     Ok((latency_ms, warm_client)) => {
                         if ct.is_cancelled() || !self.is_current_gen(gen) {
                             return self.state();
@@ -693,7 +676,8 @@ impl TunnelManager {
                         ) {
                             break;
                         }
-                        match probe_with_retries(&url, &proxy_loop, &ct_loop, 5).await {
+                        let probe_tries = if kind == TunnelKind::Cloudflare { 7 } else { 5 };
+                        match probe_with_retries(&url, &proxy_loop, &ct_loop, probe_tries).await {
                             Ok((latency_ms, next_client)) => {
                                 attempt = 0;
                                 current_url = Some(url.clone());

@@ -21,7 +21,7 @@ async fn tunnel_never_false_green_enforces_http2_fake_ip_and_backoff() {
         vec![
             "tunnel",
             "--protocol",
-            "http2",
+            "auto",
             "--url",
             "http://127.0.0.1:3927"
         ]

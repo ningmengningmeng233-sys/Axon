@@ -44,13 +44,14 @@ impl CloudflareProvider {
         }
     }
 
-    /// Always enforces `--protocol http2` to bypass domestic UDP/QUIC blocking & Fake-IP stalls.
+    /// Uses `--protocol auto` so cloudflared negotiates QUIC when available and seamlessly falls back
+    /// to HTTP/2 inside the same tunnel process when UDP is blocked, avoiding wasted reconnects & 429s.
     pub fn build_args(port: u16, named_token: Option<&str>) -> Vec<String> {
         if let Some(tok) = named_token.map(str::trim).filter(|s| !s.is_empty()) {
             vec![
                 "tunnel".into(),
                 "--protocol".into(),
-                "http2".into(),
+                "auto".into(),
                 "run".into(),
                 "--token".into(),
                 tok.into(),
@@ -59,7 +60,7 @@ impl CloudflareProvider {
             vec![
                 "tunnel".into(),
                 "--protocol".into(),
-                "http2".into(),
+                "auto".into(),
                 "--url".into(),
                 format!("http://127.0.0.1:{}", port),
             ]
@@ -94,38 +95,18 @@ impl CloudflareProvider {
         // Download official cloudflared release into isolated data/bin/ (official GitHub first, then mirror fallbacks)
         let (official_url, expected_sha256_url) = official_cloudflared_release_urls();
         let candidate_urls = build_cloudflared_download_urls(official_url);
-        let proxy_candidates: Vec<Option<String>> = match self.proxy_mode {
-            ProxyMode::Direct => vec![None],
-            ProxyMode::Custom(ref raw) => {
-                vec![crate::tunnel::net_diag::normalize_proxy_entry(raw)]
-            }
-            ProxyMode::Auto | ProxyMode::System => {
-                let mut list = Vec::new();
-                if let Some(px) =
-                    crate::tunnel::net_diag::resolve_proxy_url_async(&self.proxy_mode).await
-                {
-                    list.push(Some(px));
-                }
-                list.push(None);
-                list
-            }
-        };
+        let proxy_candidates =
+            crate::tunnel::net_diag::proxy_candidates_for_url(official_url, &self.proxy_mode).await;
 
         let mut downloaded: Option<(Vec<u8>, reqwest::Client)> = None;
         let mut last_err = String::from("download cloudflared failed");
         'outer: for dl_url in &candidate_urls {
             for px_opt in &proxy_candidates {
-                let mut client_builder = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(90));
-                if let Some(ref px_url) = px_opt {
-                    if let Ok(px) = reqwest::Proxy::all(px_url) {
-                        client_builder = client_builder.proxy(px);
-                    }
-                } else {
-                    client_builder = client_builder.no_proxy();
-                }
-                let client = match client_builder.build() {
+                let client = match crate::tunnel::net_diag::build_http_client(
+                    px_opt.as_deref(),
+                    Duration::from_secs(10),
+                    Duration::from_secs(90),
+                ) {
                     Ok(c) => c,
                     Err(e) => {
                         last_err = e.to_string();
@@ -220,19 +201,26 @@ impl CloudflareProvider {
             .take_stderr()
             .ok_or_else(|| AppError::Tunnel("failed to capture cloudflared stderr".into()))?;
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         std::thread::spawn(move || {
             static URL_RE: OnceLock<Regex> = OnceLock::new();
             let re = URL_RE.get_or_init(|| {
                 Regex::new(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com").unwrap()
             });
             let reader = BufReader::new(stderr);
-            let mut tx_opt = Some(tx);
+            let mut url_tx_opt = Some(url_tx);
+            let mut ready_tx_opt = Some(ready_tx);
             let mut last_lines = Vec::new();
             for line in reader.lines().map_while(Result::ok) {
                 if let Some(m) = re.find(&line) {
-                    if let Some(sender) = tx_opt.take() {
+                    if let Some(sender) = url_tx_opt.take() {
                         let _ = sender.send(Ok(m.as_str().to_string()));
+                    }
+                }
+                if line.contains("Registered tunnel connection") {
+                    if let Some(sender) = ready_tx_opt.take() {
+                        let _ = sender.send(());
                     }
                 }
                 if last_lines.len() >= 10 {
@@ -240,7 +228,7 @@ impl CloudflareProvider {
                 }
                 last_lines.push(line);
             }
-            if let Some(sender) = tx_opt.take() {
+            if let Some(sender) = url_tx_opt.take() {
                 let _ = sender.send(Err(format!(
                     "cloudflared exited before emitting trycloudflare.com URL: {}",
                     last_lines.join(" | ")
@@ -249,8 +237,12 @@ impl CloudflareProvider {
         });
 
         self.child = Some(managed);
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(url))) => Ok(url),
+        match tokio::time::timeout(timeout, url_rx).await {
+            Ok(Ok(Ok(url))) => {
+                // 等待边缘节点完成首次注册（最多 6 秒，一旦注册完成毫秒级返回），消除刚上线时的 530 与重连抖动
+                let _ = tokio::time::timeout(Duration::from_secs(6), ready_rx).await;
+                Ok(url)
+            }
             Ok(Ok(Err(msg))) => {
                 let _ = self.disconnect().await;
                 Err(AppError::Tunnel(msg))
@@ -323,14 +315,14 @@ impl TunnelProvider for CloudflareProvider {
             return Ok(public_url);
         }
 
-        // Quick Tunnel: in Auto/System mode, try direct/TUN first if no proxy; if proxy is set and fails/stalls,
-        // automatically fall back to direct (clearing stale/congested ALL_PROXY/HTTPS_PROXY env vars).
+        // Quick Tunnel: cloudflared 的 HTTP/2 边缘隧道走直连/TUN 最稳（避免与本地 HTTP 代理产生分裂路由/530），
+        // Auto/System 下优先清代理直连，仅直连拿不到网址时再回退系统代理。
         let attempts: Vec<Option<String>> = match self.proxy_mode {
             ProxyMode::Direct => vec![None],
             ProxyMode::Custom(_) => vec![resolved_proxy],
             ProxyMode::Auto | ProxyMode::System => {
                 if let Some(px) = resolved_proxy {
-                    vec![Some(px), None]
+                    vec![None, Some(px)]
                 } else {
                     vec![None]
                 }
@@ -349,7 +341,14 @@ impl TunnelProvider for CloudflareProvider {
                 .await
             {
                 Ok(url) => return Ok(url),
-                Err(e) => last_err = e,
+                Err(e) => {
+                    let lower = e.to_string().to_ascii_lowercase();
+                    last_err = e;
+                    // Stop immediately on Cloudflare 429 rate-limit instead of hammering a 2nd attempt
+                    if lower.contains("status 429") || lower.contains("tunnelstore request failed") {
+                        break;
+                    }
+                }
             }
         }
         Err(last_err)

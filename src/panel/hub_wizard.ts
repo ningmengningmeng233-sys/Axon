@@ -5,6 +5,7 @@ import {
   type HubOneClickConnectResult,
   type HubServiceProfile,
   type HubSnapshot,
+  type TunnelState,
 } from '../shared/ipc.ts';
 
 export type HubViewId = 'home' | 'cloud' | 'phone' | 'apps';
@@ -13,7 +14,8 @@ export type HubTabId = HubViewId | 'wizard' | 'services' | 'qr';
 export interface HubWizardController {
   open: (view?: HubTabId, autoServiceId?: string) => void;
   close: () => void;
-  refresh: (silent?: boolean) => Promise<void>;
+  refresh: (silent?: boolean, force?: boolean) => Promise<void>;
+  onTunnelState: (st: TunnelState) => void;
   isOpen: () => boolean;
 }
 
@@ -53,6 +55,8 @@ export function initHubWizard(opts: {
   let cmdcOut = '';
   let activeQrName = '';
   let activeQrRes: HubOneClickConnectResult | null = null;
+  let refreshInFlight: Promise<void> | null = null;
+  let tunnelSyncTimer: number | null = null;
 
   const syncHeader = () => {
     const map: Record<HubViewId, string> = {
@@ -320,7 +324,8 @@ export function initHubWizard(opts: {
       const bTest = el('button', 'ctrl-btn', busyKey === 'probe' ? '测速中…' : '测一下通不通');
       bTest.type = 'button';
       bTest.addEventListener('click', () => void runBusy('probe', async () => {
-        const r = await ipc.hubProbeUrl(mcpUrl);
+        const targetUrl = latestSnap?.active_mcp_endpoint || mcpUrl;
+        const r = await ipc.hubProbeUrl(targetUrl);
         probeText = r.diagnosis;
         opts.showToast(r.diagnosis);
       }));
@@ -707,14 +712,59 @@ export function initHubWizard(opts: {
     else renderAppsView(latestSnap, body);
   };
 
-  const refresh = async (silent = false) => {
+  const refresh = async (silent = false, force = false) => {
     if (!isTauriRuntime()) return;
-    try {
-      latestSnap = await ipc.getHubSnapshot();
-      renderOnboardingStrip(latestSnap);
-      if (modal && !modal.hidden) renderBody();
-    } catch (e) {
-      if (!silent) opts.showToast(`检查失败：${formatIpcError(e)}`);
+    if (refreshInFlight && !force) {
+      return refreshInFlight;
+    }
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      try {
+        latestSnap = await ipc.getHubSnapshot(force);
+        renderOnboardingStrip(latestSnap);
+        if (modal && !modal.hidden) renderBody();
+      } catch (e) {
+        if (!silent) opts.showToast(`检查失败：${formatIpcError(e)}`);
+      } finally {
+        if (refreshInFlight === run) refreshInFlight = null;
+      }
+    })();
+    refreshInFlight = run;
+    return run;
+  };
+
+  const onTunnelState = (st: TunnelState) => {
+    if (latestSnap) {
+      if (st.phase === 'Online' || st.phase === 'Probing') {
+        const prevPub = latestSnap.active_mcp_public_url;
+        if (prevPub !== st.public_url) {
+          const tokPart = latestSnap.active_mcp_endpoint?.match(/\/mcp\/[^/?#]+$/)?.[0] ?? '';
+          latestSnap = {
+            ...latestSnap,
+            active_mcp_public_url: st.public_url,
+            active_mcp_endpoint: tokPart ? `${st.public_url.replace(/\/+$/, '')}${tokPart}` : latestSnap.active_mcp_endpoint,
+          };
+          probeText = '';
+          if (modal && !modal.hidden) renderBody();
+        }
+      } else if (st.phase === 'Off' || st.phase === 'Error') {
+        if (latestSnap.active_mcp_public_url || latestSnap.active_mcp_endpoint) {
+          latestSnap = {
+            ...latestSnap,
+            active_mcp_public_url: null,
+            active_mcp_endpoint: null,
+          };
+          probeText = '';
+          if (modal && !modal.hidden) renderBody();
+        }
+      }
+    }
+    if (modal && !modal.hidden) {
+      if (tunnelSyncTimer !== null) window.clearTimeout(tunnelSyncTimer);
+      tunnelSyncTimer = window.setTimeout(() => {
+        tunnelSyncTimer = null;
+        void refresh(true, false);
+      }, 260);
     }
   };
 
@@ -744,7 +794,7 @@ export function initHubWizard(opts: {
     renderBody();
   });
   document.getElementById('btn-hub-refresh')?.addEventListener('click', () => {
-    void refresh(false).then(() => opts.showToast('已刷新最新状态'));
+    void refresh(false, true).then(() => opts.showToast('已刷新最新状态'));
   });
   document.getElementById('btn-close-hub-wizard')?.addEventListener('click', close);
   document.getElementById('btn-dismiss-onboarding')?.addEventListener('click', () => {
@@ -760,6 +810,7 @@ export function initHubWizard(opts: {
     open,
     close,
     refresh,
+    onTunnelState,
     isOpen: () => Boolean(modal && !modal.hidden),
   };
 }
