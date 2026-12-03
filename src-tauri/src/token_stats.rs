@@ -736,6 +736,23 @@ pub fn current_local_stamp() -> LocalStamp {
         );
     }
 
+    #[cfg(unix)]
+    {
+        let seconds = (unix_ms / 1000) as libc::time_t;
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        if !unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) }.is_null() {
+            let local = unsafe { local.assume_init() };
+            return local_stamp_from_parts(
+                i64::from(local.tm_year) + 1900,
+                (local.tm_mon + 1) as u32,
+                local.tm_mday as u32,
+                local.tm_hour as u32,
+                local.tm_min as u32,
+                unix_ms,
+            );
+        }
+    }
+
     #[cfg(not(windows))]
     {
         let secs = (unix_ms / 1000) as i64;

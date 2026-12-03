@@ -170,6 +170,16 @@ pub fn find_adb_bin(data_bin_dir: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let system = ["/opt/homebrew/bin/adb", "/usr/local/bin/adb"];
+        return system
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(dirs::home_dir().map(|home| home.join("Library/Android/sdk/platform-tools/adb")))
+            .find(|path| path.is_file());
+    }
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -197,5 +207,11 @@ pub fn find_cloudflared_bin(data_bin_dir: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    return ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file());
+    #[cfg(not(target_os = "macos"))]
     None
 }

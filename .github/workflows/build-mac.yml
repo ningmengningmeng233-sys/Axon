@@ -1,0 +1,82 @@
+name: Build macOS Experimental Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_mode:
+        description: "macOS target architecture (universal = Apple Silicon + Intel)"
+        required: false
+        default: "universal"
+        type: choice
+        options:
+          - universal
+          - arm64
+          - x64
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Rust stable with Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies & Tauri CLI v2
+        run: |
+          npm ci || npm install
+          npm install --no-save --no-package-lock @tauri-apps/cli@2
+
+      - name: Frontend typecheck, unit tests, production build & bundle audit
+        run: |
+          npx tsc --noEmit
+          npm test
+          npm run build
+          node scripts/check_release_bundle.mjs
+
+      - name: Run Rust library tests on macOS
+        working-directory: src-tauri
+        run: cargo test --lib -- --test-threads=4
+
+      - name: Build macOS hardened release bundle
+        env:
+          TARGET_MODE: ${{ inputs.target_mode || 'universal' }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/s --remap-path-prefix=${RUNNER_TEMP}=/t --remap-path-prefix=${HOME}/.cargo=/c --remap-path-prefix=${HOME}=/h"
+          case "${TARGET_MODE}" in
+            universal) TAURI_TARGET="universal-apple-darwin" ;;
+            arm64)     TAURI_TARGET="aarch64-apple-darwin" ;;
+            x64)       TAURI_TARGET="x86_64-apple-darwin" ;;
+            *) echo "Invalid TARGET_MODE=${TARGET_MODE}" >&2; exit 1 ;;
+          esac
+          npx tauri build --target "${TAURI_TARGET}" --bundles app --features custom-protocol
+
+      - name: Package macOS DMG + ZIP with ad-hoc signature & Gatekeeper helper
+        env:
+          TARGET_MODE: ${{ inputs.target_mode || 'universal' }}
+        run: bash scripts/package_release_mac.sh
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lingohub-mac-trial-dist
+          path: release-dist-mac/
+          if-no-files-found: error
+          retention-days: 14

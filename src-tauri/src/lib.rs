@@ -1038,7 +1038,25 @@ fn copy_text_to_clipboard_hidden(text: &str) -> bool {
         }
         return child.wait().map(|s| s.success()).unwrap_or(false);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = match Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = text;
         false
@@ -2845,6 +2863,12 @@ mod commands {
                         let _ = std::process::Command::new("explorer.exe")
                             .arg(&dir)
                             .creation_flags(0x08000000)
+                            .spawn();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .arg(&dir)
                             .spawn();
                     }
                     let _ = app.emit(

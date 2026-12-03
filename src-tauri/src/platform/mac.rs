@@ -8,7 +8,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::Manager;
 use tauri_nspanel::{
@@ -31,6 +31,58 @@ impl Default for MacPlatformDriver {
 
 static WAKE_CALLBACKS: OnceLock<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
 static WAKE_OBSERVER_INIT: OnceLock<()> = OnceLock::new();
+static CAFFEINATE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+pub fn set_keep_awake(enabled: bool) {
+    let mut slot = CAFFEINATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if enabled {
+        if let Some(child) = slot.as_mut() {
+            if matches!(child.try_wait(), Ok(None) | Err(_)) {
+                return;
+            }
+        }
+        *slot = Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-s", "-w", &std::process::id().to_string()])
+            .spawn()
+            .ok();
+    } else if let Some(mut child) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+pub fn show_fatal_error(title: &str, msg: &str) {
+    eprintln!("{}: {}", title, msg);
+    let _ = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display alert (item 1 of argv) message (item 2 of argv) as critical",
+            "-e",
+            "end run",
+            "--",
+            title,
+            msg,
+        ])
+        .status();
+}
+
+pub fn harden_webview_release(window: &tauri::WebviewWindow) {
+    #[cfg(not(debug_assertions))]
+    let _ = window.with_webview(|webview| {
+        if let Some(view) = unsafe { webview.inner().cast::<NSObject>().as_ref() } {
+            if view.respondsToSelector(sel!(setInspectable:)) {
+                let _: () = unsafe { msg_send![view, setInspectable: objc2::runtime::Bool::NO] };
+            }
+        }
+    });
+    #[cfg(debug_assertions)]
+    let _ = window;
+}
 
 fn wake_registry() -> &'static Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> {
     WAKE_CALLBACKS.get_or_init(|| Mutex::new(Vec::new()))

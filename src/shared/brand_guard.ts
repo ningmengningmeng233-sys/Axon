@@ -37,6 +37,7 @@ export function installBrandGuard(opts: BrandGuardOptions = {}): void {
         const ctrl = ev.ctrlKey || ev.metaKey;
         const blocked =
           k === 'F12' ||
+          (ev.metaKey && ev.altKey && (k === 'I' || k === 'J' || k === 'C' || k === 'U')) ||
           (ctrl && ev.shiftKey && (k === 'I' || k === 'J' || k === 'C' || k === 'K')) ||
           (ctrl && (k === 'U' || k === 'S' || k === 'P'));
         if (blocked) {

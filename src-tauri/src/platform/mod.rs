@@ -125,22 +125,62 @@ pub fn apply_window_taskbar_icon(window: &tauri::WebviewWindow) {
 pub fn set_keep_awake(enabled: bool) {
     #[cfg(windows)]
     win::set_keep_awake(enabled);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    mac::set_keep_awake(enabled);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = enabled;
 }
 
 pub fn show_fatal_error(title: &str, msg: &str) {
     #[cfg(windows)]
     win::show_fatal_error(title, msg);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    mac::show_fatal_error(title, msg);
+    #[cfg(not(any(windows, target_os = "macos")))]
     eprintln!("{}: {}", title, msg);
+}
+
+#[cfg(not(windows))]
+fn current_or_primary_monitor(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+}
+
+#[cfg(not(windows))]
+fn clamp_to_work_area(
+    position: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    work: &tauri::PhysicalRect<i32, u32>,
+) -> tauri::PhysicalPosition<i32> {
+    tauri::PhysicalPosition::new(
+        position.x.clamp(
+            work.position.x,
+            work.position.x + work.size.width.saturating_sub(size.width) as i32,
+        ),
+        position.y.clamp(
+            work.position.y,
+            work.position.y + work.size.height.saturating_sub(size.height) as i32,
+        ),
+    )
 }
 
 pub fn clamp_window_inside_work_area(window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     win::clamp_window_inside_work_area(window);
     #[cfg(not(windows))]
-    let _ = window;
+    if let (Some(monitor), Ok(position), Ok(size)) = (
+        current_or_primary_monitor(window),
+        window.outer_position(),
+        window.outer_size(),
+    ) {
+        let clamped = clamp_to_work_area(position, size, monitor.work_area());
+        if clamped != position {
+            let _ = window.set_position(clamped);
+        }
+    }
 }
 
 pub fn register_display_change(on_display: Arc<dyn Fn() + Send + Sync>) -> Result<(), AppError> {
@@ -203,8 +243,22 @@ pub fn default_ball_position(window: &tauri::WebviewWindow) -> Option<(i32, i32)
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
-        None
+        let monitor = window
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.current_monitor().ok().flatten())?;
+        let work = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let window_scale = window.scale_factor().unwrap_or(scale);
+        let size = window.outer_size().ok()?.to_logical::<f64>(window_scale).to_physical(scale);
+        let margin = (32.0 * scale) as i32;
+        let position = tauri::PhysicalPosition::new(
+            work.position.x + work.size.width as i32 - size.width as i32 - margin,
+            work.position.y + margin,
+        );
+        let position = clamp_to_work_area(position, size, work);
+        Some((position.x, position.y))
     }
 }
 
@@ -304,8 +358,35 @@ pub fn position_popup_near_ball(
     }
     #[cfg(not(windows))]
     {
-        let _ = (ball, width_logical, height_logical);
+        let logical_size = tauri::LogicalSize::new(width_logical, height_logical);
+        let _ = popup.set_size(logical_size);
+        if let Some(ball) = ball {
+            if let (Some(monitor), Ok(ball_pos), Ok(ball_size)) = (
+                current_or_primary_monitor(ball),
+                ball.outer_position(),
+                ball.outer_size(),
+            ) {
+                let work = monitor.work_area();
+                let scale = monitor.scale_factor();
+                let size = logical_size.to_physical::<u32>(scale);
+                let gap = (8.0 * scale) as i32;
+                let ball_right = ball_pos.x + ball_size.width as i32;
+                let space_left = ball_pos.x - work.position.x;
+                let space_right = work.position.x + work.size.width as i32 - ball_right;
+                let x = if space_left >= space_right {
+                    ball_pos.x - size.width as i32 - gap
+                } else {
+                    ball_right + gap
+                };
+                let y = ball_pos.y + (ball_size.height as i32 - size.height as i32) / 2;
+                let position = tauri::PhysicalPosition::new(x, y);
+                let _ = popup.set_position(clamp_to_work_area(position, size, work));
+            }
+        } else {
+            clamp_window_inside_work_area(popup);
+        }
         let _ = popup.show();
+        let _ = popup.set_focus();
     }
 }
 
@@ -408,10 +489,10 @@ pub fn harden_webview_release(window: &tauri::WebviewWindow) {
     {
         win::harden_webview_release(window);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = window;
-    }
+    #[cfg(target_os = "macos")]
+    mac::harden_webview_release(window);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = window;
 }
 
 pub fn clear_window_backdrop(window: &tauri::WebviewWindow, dark: bool) {
@@ -464,8 +545,18 @@ pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
         win::position_edge_dock_window(window, side);
     }
     #[cfg(not(windows))]
-    {
-        let _ = (window, side);
+    if let (Some(monitor), Ok(size)) = (current_or_primary_monitor(window), window.outer_size()) {
+        let work = monitor.work_area();
+        let offset_x = if side == "right" {
+            work.size.width.saturating_sub(size.width) as i32
+        } else {
+            0
+        };
+        let offset_y = (work.size.height.saturating_sub(size.height) / 2) as i32;
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            work.position.x + offset_x,
+            work.position.y + offset_y,
+        ));
     }
 }
 

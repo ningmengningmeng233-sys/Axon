@@ -3,11 +3,13 @@ dist/
 data/
 release-portable/
 release-dist/
+release-dist-mac/
 portable.flag
 target/
 src-tauri/.cargo/config.toml
 *.log
 *.enc
 *.zip
+*.dmg
 .DS_Store
 Thumbs.db

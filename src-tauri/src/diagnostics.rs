@@ -18,7 +18,15 @@ pub fn detect_running_in_temp() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let lower = exe.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let path = exe.to_string_lossy().to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    if ["/apptranslocation/", "/volumes/", "/private/var/folders/", "/tmp/"]
+        .iter()
+        .any(|part| path.contains(part))
+    {
+        return true;
+    }
+    let lower = path.replace('/', "\\");
     if let Ok(temp_env) = std::env::var("TEMP").or_else(|_| std::env::var("TMP")) {
         let t_norm = temp_env
             .trim()
@@ -49,6 +57,37 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
         .ok_or_else(|| AppError::Io("未能找到桌面目录，请手动解压到非临时文件夹".into()))?;
     let target_dir = desktop.join("智枢试验版");
     fs::create_dir_all(&target_dir)?;
+
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = mac_app_bundle(&exe) {
+        if let Some(name) = bundle.file_name() {
+            let dest = target_dir.join(name);
+            if bundle != dest {
+                if fs::symlink_metadata(&dest).is_ok() {
+                    return Err(AppError::Io(format!(
+                        "桌面已有同名应用。请先挪走旧副本，再复制：{}",
+                        dest.display()
+                    )));
+                }
+                let stage = tempfile::tempdir_in(&target_dir)?;
+                let staged_app = stage.path().join(name);
+                let output = std::process::Command::new("/bin/cp")
+                    .arg("-R")
+                    .arg(bundle)
+                    .arg(&staged_app)
+                    .output()?;
+                if !output.status.success() {
+                    return Err(AppError::Io(format!(
+                        "复制应用失败：{}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
+                fs::rename(staged_app, &dest)?;
+            }
+            reveal_in_finder(&dest)?;
+            return Ok(dest.display().to_string());
+        }
+    }
 
     let exe_name = exe
         .file_name()
@@ -113,7 +152,29 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
             .spawn();
     }
 
+    #[cfg(target_os = "macos")]
+    reveal_in_finder(&dest_exe)?;
     Ok(dest_exe.display().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_app_bundle(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent().filter(|p| p.ends_with("MacOS"))?;
+    let contents = macos.parent().filter(|p| p.ends_with("Contents"))?;
+    contents.parent().filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app")))
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_finder(path: &Path) -> Result<(), AppError> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(AppError::Io(format!("已复制到 {}，但无法在 Finder 中选中。", path.display())))
+    }
 }
 
 pub fn scrub_user_paths(input: &str) -> String {

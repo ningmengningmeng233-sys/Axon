@@ -87,6 +87,8 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
         "  - DOMAIN-SUFFIX,trycloudflare.com,DIRECT",
         "  - PROCESS-NAME,LingoHub.exe,DIRECT",
         "  - PROCESS-NAME,cloudflared.exe,DIRECT",
+        "  - PROCESS-NAME,LingoHub,DIRECT",
+        "  - PROCESS-NAME,cloudflared,DIRECT",
     ]
     .join("\n");
 
@@ -222,6 +224,56 @@ pub fn parse_reg_proxy_server(output: &str) -> Option<String> {
     None
 }
 
+pub fn parse_scutil_proxy(output: &str) -> Option<String> {
+    let output = output.trim();
+    let body = output.strip_prefix("<dictionary> {").unwrap_or(output);
+    let mut fields = std::collections::HashMap::new();
+    let mut depth = 0u32;
+    for line in body.lines().map(str::trim) {
+        if line.ends_with('{') {
+            depth += 1;
+        } else if line == "}" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            if let Some((key, value)) = line.split_once(':') {
+                fields.insert(key.trim(), value.trim());
+            }
+        }
+    }
+
+    for (enable, proxy, port, scheme) in [
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"),
+    ] {
+        if fields.get(enable) != Some(&"1") {
+            continue;
+        }
+        let (Some(&host), Some(port)) = (fields.get(proxy), fields.get(port)) else {
+            continue;
+        };
+        let Ok(port) = port.parse::<std::num::NonZeroU16>() else {
+            continue;
+        };
+        if host.is_empty() {
+            continue;
+        }
+        let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let entry = format!("{scheme}://{authority}");
+        if reqwest::Url::parse(&entry).is_ok_and(|url| {
+            matches!(url.path(), "" | "/") && url.username().is_empty() && url.password().is_none()
+                && url.query().is_none() && url.fragment().is_none()
+        }) {
+            return normalize_proxy_entry(&entry);
+        }
+    }
+    None
+}
+
 pub fn resolve_proxy_url(mode: &ProxyMode) -> Option<String> {
     match mode {
         ProxyMode::Direct => None,
@@ -329,6 +381,17 @@ fn detect_system_proxy_uncached() -> Option<String> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+    {
+        if out.status.success() {
+            if let Some(proxy) = parse_scutil_proxy(&String::from_utf8_lossy(&out.stdout)) {
+                return Some(proxy);
+            }
+        }
+    }
     std::env::var("HTTPS_PROXY")
         .or_else(|_| std::env::var("HTTP_PROXY"))
         .or_else(|_| std::env::var("ALL_PROXY"))
@@ -358,6 +421,30 @@ pub fn derive_mixed_socks5_fallback(proxy_url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scutil_proxy_prefers_https_then_http_then_socks() {
+        let output = "<dictionary> {\n\
+            HTTPSEnable : 1\n HTTPSProxy : secure.local\n HTTPSPort : 8443\n\
+            HTTPEnable : 1\n HTTPProxy : web.local\n HTTPPort : 8080\n\
+            SOCKSEnable : 1\n SOCKSProxy : ::1\n SOCKSPort : 1080\n\
+            __SCOPED__ : <dictionary> {\n HTTPSProxy : ignored.local\n }\n}";
+        assert_eq!(parse_scutil_proxy(output).as_deref(), Some("http://secure.local:8443"));
+        let output = output.replace("HTTPSEnable : 1", "HTTPSEnable : 0");
+        assert_eq!(parse_scutil_proxy(&output).as_deref(), Some("http://web.local:8080"));
+        let output = output.replace("HTTPEnable : 1", "HTTPEnable : 0");
+        assert_eq!(parse_scutil_proxy(&output).as_deref(), Some("socks5://[::1]:1080"));
+        assert_eq!(parse_scutil_proxy(&output.replace("SOCKSEnable : 1", "SOCKSEnable : 0")), None);
+    }
+
+    #[test]
+    fn scutil_proxy_skips_incomplete_or_invalid_entries() {
+        let output = "HTTPSEnable : 1\nHTTPSPort : 65536\n\
+            HTTPEnable : 1\nHTTPProxy : invalid/host\nHTTPPort : 8080\n\
+            SOCKSEnable : 1\nSOCKSProxy : 127.0.0.1\nSOCKSPort : 1080";
+        assert_eq!(parse_scutil_proxy(output).as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(parse_scutil_proxy("HTTPEnable : 1\nHTTPProxy : localhost"), None);
+    }
 
     #[test]
     fn parses_registry_proxy_formats_and_ignores_blank_or_disabled() {

@@ -437,7 +437,47 @@ pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, 
         }
         _ => Err(AppError::Config("不支持的辅助动作".into())),
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        match action {
+            "tailscale_launch_gui" => {
+                if Path::new("/Applications/Tailscale.app").exists() {
+                    let _ = Command::new("/usr/bin/open").args(["-a", "Tailscale"]).spawn();
+                    return Ok(HubActionResult {
+                        ok: true,
+                        message: "已打开 Tailscale 客户端（请在顶部状态栏图标里登录并连接，完成后点「刷新」）。".to_string(),
+                        url: None,
+                        detail: None,
+                    });
+                }
+                if let Some(ts) = find_tailscale_bin() {
+                    let _ = hidden_command(&ts).arg("up").spawn();
+                    return Ok(HubActionResult {
+                        ok: true,
+                        message: "已发送 Tailscale 启动指令，请留意弹出的登录页面。".to_string(),
+                        url: None,
+                        detail: None,
+                    });
+                }
+                Err(AppError::Config(
+                    "未在「应用程序」中找到 Tailscale，请在 Mac App Store 或官网安装 Tailscale 后重试。".into(),
+                ))
+            }
+            "tailscale_winget" => {
+                let _ = Command::new("/usr/bin/open")
+                    .arg("https://tailscale.com/download/mac")
+                    .spawn();
+                Ok(HubActionResult {
+                    ok: true,
+                    message: "已在浏览器打开 Tailscale macOS 官方下载页，安装登录完成后点「刷新」即可。".to_string(),
+                    url: Some("https://tailscale.com/download/mac".to_string()),
+                    detail: None,
+                })
+            }
+            _ => Err(AppError::Config("不支持的辅助动作".into())),
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = action;
         Err(AppError::Config("请通过官方网页安装并打开 Tailscale。".into()))

@@ -178,12 +178,98 @@ pub async fn download_official_adb(
             detail: Some(existing.display().to_string()),
         });
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (data_bin_dir, proxy_mode);
         return Err(AppError::Config(
             "当前系统请通过官方链接手动下载 Android Platform-Tools。".into(),
         ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(data_bin_dir)?;
+        let url = "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip";
+        let proxy_candidates = proxy_candidates_for_url(url, proxy_mode).await;
+
+        let mut zip_bytes: Option<Vec<u8>> = None;
+        let mut last_err = String::from("下载超时");
+        for px_opt in proxy_candidates {
+            let Ok(client) = build_http_client(
+                px_opt.as_deref(),
+                Duration::from_secs(10),
+                Duration::from_secs(90),
+            ) else {
+                continue;
+            };
+            match client.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(b) if b.len() > 500_000 => {
+                        zip_bytes = Some(b.to_vec());
+                        break;
+                    }
+                    Ok(b) => last_err = format!("下载内容异常（仅 {} 字节）", b.len()),
+                    Err(e) => last_err = e.to_string(),
+                },
+                Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let bytes = zip_bytes.ok_or_else(|| {
+            AppError::Tunnel(format!(
+                "下载官方 macOS ADB 失败（{}），可先用 Homebrew 安装 `brew install --cask android-platform-tools`。",
+                last_err
+            ))
+        })?;
+
+        let zip_path = data_bin_dir.join("platform-tools-latest-darwin.zip");
+        std::fs::write(&zip_path, &bytes)?;
+        let zip_for_extract = zip_path.clone();
+        let dest_for_extract = data_bin_dir.to_path_buf();
+        let extract = tokio::task::spawn_blocking(move || {
+            let z = zip_for_extract.to_string_lossy().to_string();
+            let d = dest_for_extract.to_string_lossy().to_string();
+            run_cmd_timeout(
+                Path::new("/usr/bin/unzip"),
+                &["-o", &z, "-d", &d],
+                Duration::from_secs(30),
+            )
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        let _ = std::fs::remove_file(&zip_path);
+        extract.map_err(|e| AppError::Io(format!("解压 macOS ADB 失败：{}", e)))?;
+
+        let adb_bin = data_bin_dir.join("platform-tools").join("adb");
+        if !adb_bin.is_file() {
+            return Err(AppError::Io("解压完成但未找到 adb 程序".into()));
+        }
+        let _ = std::fs::set_permissions(&adb_bin, std::fs::Permissions::from_mode(0o755));
+        let adb_check = adb_bin.clone();
+        let sig_ok = tokio::task::spawn_blocking(move || {
+            let p = adb_check.to_string_lossy().to_string();
+            run_cmd_timeout(
+                Path::new("/usr/bin/codesign"),
+                &["--verify", "--strict", &p],
+                Duration::from_secs(12),
+            )
+            .is_ok()
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        if !sig_ok {
+            let _ = std::fs::remove_file(&adb_bin);
+            return Err(AppError::Tunnel(
+                "安全校验未通过：adb 缺少有效数字签名，已拒绝使用".into(),
+            ));
+        }
+        super::invalidate_hub_env_cache();
+        return Ok(HubActionResult {
+            ok: true,
+            message: "✅ 官方 macOS ADB 已按需装入数据目录，插上手机即可检测！".to_string(),
+            url: None,
+            detail: Some(adb_bin.display().to_string()),
+        });
     }
     #[cfg(windows)]
     {

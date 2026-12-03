@@ -729,7 +729,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         activeSavedRelayId = savedRelays[0]?.id ?? '';
       }
       paintSavedRelays();
-      showToast(`已加密收藏「${defaultHost}」，密钥由 Windows DPAPI 本地保护`);
+      showToast(`已加密收藏「${defaultHost}」，密钥由系统安全凭据库本地加密保护`);
     } catch (e) {
       showToast(`收藏失败：${formatIpcError(e)}`);
     }
