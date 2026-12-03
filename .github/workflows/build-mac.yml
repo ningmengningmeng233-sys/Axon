@@ -12,13 +12,23 @@ on:
           - universal
           - arm64
           - x64
+      runner:
+        description: "GitHub macOS runner pool"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26-intel
+          - macos-latest
 
 permissions:
   contents: read
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -53,11 +63,14 @@ jobs:
 
       - name: Run Rust library tests on macOS
         working-directory: src-tauri
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo test --lib -- --test-threads=4
 
       - name: Build macOS hardened release bundle
         env:
           TARGET_MODE: ${{ inputs.target_mode || 'universal' }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/s --remap-path-prefix=${RUNNER_TEMP}=/t --remap-path-prefix=${HOME}/.cargo=/c --remap-path-prefix=${HOME}=/h"
           case "${TARGET_MODE}" in
