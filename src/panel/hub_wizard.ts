@@ -14,7 +14,7 @@ export type HubTabId = HubViewId | 'wizard' | 'services' | 'qr';
 export interface HubWizardController {
   open: (view?: HubTabId, autoServiceId?: string) => void;
   close: () => void;
-  refresh: (silent?: boolean, force?: boolean) => Promise<void>;
+  refresh: (silent?: boolean, force?: boolean) => Promise<boolean>;
   onTunnelState: (st: TunnelState) => void;
   onUnauthorized: () => void;
   isOpen: () => boolean;
@@ -70,7 +70,7 @@ export function initHubWizard(opts: {
   let activeGatePin: string | null = null;
   let activeGateSvcId: string | null = null;
   let recent401Alert = false;
-  let refreshInFlight: Promise<void> | null = null;
+  let refreshInFlight: Promise<boolean> | null = null;
   let tunnelSyncTimer: number | null = null;
 
   const syncHeader = () => {
@@ -269,7 +269,7 @@ export function initHubWizard(opts: {
     if (!ts.installed && !mcpUrl) {
       hero.append(
         el('div', 'hub-hero-title', '第 1 步：装一个免费稳定的连接软件（Tailscale）'),
-        el('p', 'hub-hint', '它比临时线路稳得多、几乎不掉线。点下面按钮自动安装，装完登录回来点「重新体检」就会变绿。'),
+        el('p', 'hub-hint', '它比临时线路稳得多、几乎不掉线。点下面按钮自动安装，装完登录回来点右上角「刷新」就会变绿。'),
       );
       const bInst = el('button', 'hub-big-btn', busyKey === 'ts-win' ? '正在打开安装窗口…' : '一键帮我安装 Tailscale');
       bInst.type = 'button';
@@ -891,19 +891,21 @@ export function initHubWizard(opts: {
     else renderAppsView(latestSnap, body);
   };
 
-  const refresh = async (silent = false, force = false) => {
-    if (!isTauriRuntime()) return;
+  const refresh = async (silent = false, force = false): Promise<boolean> => {
+    if (!isTauriRuntime()) return false;
     if (refreshInFlight && !force) {
       return refreshInFlight;
     }
-    let run: Promise<void> | null = null;
+    let run: Promise<boolean> | null = null;
     run = (async () => {
       try {
         latestSnap = await ipc.getHubSnapshot(force);
         renderOnboardingStrip(latestSnap);
         if (modal && !modal.hidden) renderBody();
+        return true;
       } catch (e) {
         if (!silent) opts.showToast(`检查失败：${formatIpcError(e)}`);
+        return false;
       } finally {
         if (refreshInFlight === run) refreshInFlight = null;
       }
@@ -974,7 +976,9 @@ export function initHubWizard(opts: {
     renderBody();
   });
   document.getElementById('btn-hub-refresh')?.addEventListener('click', () => {
-    void refresh(false, true).then(() => opts.showToast('已刷新最新状态'));
+    void refresh(false, true).then((ok) => {
+      if (ok) opts.showToast('已刷新最新状态');
+    });
   });
   document.getElementById('btn-close-hub-wizard')?.addEventListener('click', close);
   document.getElementById('btn-dismiss-onboarding')?.addEventListener('click', () => {

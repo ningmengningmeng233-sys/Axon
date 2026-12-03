@@ -387,6 +387,7 @@ function initPanelUi(): void {
   let reconnectTimer: number | null = null;
   let reconnectNextAtMs: number | null = null;
   let tunnelRefreshTimer: number | null = null;
+  let activityRefreshTimer: number | null = null;
   let stateReqSeq = 0;
   let domainDirty = false;
   let cfUrlDirty = false;
@@ -628,6 +629,7 @@ function initPanelUi(): void {
     if (appearanceSaveTimer !== null) window.clearTimeout(appearanceSaveTimer);
     if (reconnectTimer !== null) window.clearInterval(reconnectTimer);
     if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
+    if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
     for (const fn of unlisteners) {
       try {
         fn();
@@ -3554,22 +3556,29 @@ function initPanelUi(): void {
       quiet(refreshState());
     }, 180);
   }));
-  void listenEvent<ActivityEvent>(TAURI_EVENTS.ACTIVITY_EVENT, () => {
+  const scheduleActivityRefresh = (withSessions: boolean) => {
+    if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
+    activityRefreshTimer = window.setTimeout(() => {
+      activityRefreshTimer = null;
+      quiet(refreshState());
+      if (withSessions) quiet(refreshSessions());
+    }, 350);
+  };
+  trackUnlisten(listenEvent<ActivityEvent>(TAURI_EVENTS.ACTIVITY_EVENT, () => {
     if (document.hidden) {
       dirtyState = true;
       dirtySessions = true;
       return;
     }
-    quiet(refreshState());
-    quiet(refreshSessions());
-  });
-  void listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
+    scheduleActivityRefresh(true);
+  }));
+  trackUnlisten(listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
     if (document.hidden) {
       dirtyState = true;
       return;
     }
-    quiet(refreshState());
-  });
+    scheduleActivityRefresh(false);
+  }));
 
   void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
     closeMenus();

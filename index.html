@@ -63,7 +63,7 @@
             <div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
               <button class="copy-preset-btn" type="button" data-copy-mode="json"><span>Cursor / 通用 JSON</span><small>URL</small></button>
               <button class="copy-preset-btn" type="button" data-copy-mode="cherry"><span>Cherry / VS Code</span><small>HTTP</small></button>
-              <button class="copy-preset-btn" type="button" data-copy-mode="header"><span>Bearer 鉴权头 JSON</span><small>Header</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="header"><span>带密码请求头配置</span><small>Header</small></button>
               <button class="copy-preset-btn" type="button" data-copy-mode="endpoint"><span>仅接口地址 (/mcp)</span><small>网页AI</small></button>
               <button class="copy-preset-btn" type="button" data-copy-mode="token"><span>仅访问令牌 (Token)</span></button>
               <button id="btn-quick-oauth" class="copy-oauth-btn" type="button"><span>OAuth 5m 配对码</span><small>PIN</small></button>
@@ -673,8 +673,8 @@
                 </div>
               </details>
 
-              <details class="settings-item sub-details" data-search-item="bridge" data-search-keywords="OAuth 配对 客户端">
-                <summary class="details-summary">OAuth 2.1 临时配对</summary>
+              <details class="settings-item sub-details" data-search-item="bridge" data-search-keywords="OAuth 配对 客户端 6位">
+                <summary class="details-summary">6 位临时配对码（免复制长令牌）</summary>
                 <div class="row-actions" style="margin-top:6px">
                   <button id="btn-start-oauth" class="micro-btn" type="button">开启 5m 配对窗</button>
                   <span id="oauth-pin-badge" class="pin-badge" hidden></span>
