@@ -82,6 +82,9 @@ impl CloudflareProvider {
     }
 
     pub async fn ensure_binary(&self) -> Result<PathBuf, AppError> {
+        if let Some(existing) = crate::hub::find_cloudflared_bin(Some(&self.bin_dir)) {
+            return Ok(existing);
+        }
         fs::create_dir_all(&self.bin_dir)?;
         let local_bin = self.bin_dir.join(CLOUDFLARED_BIN_NAME);
         if local_bin.is_file() {

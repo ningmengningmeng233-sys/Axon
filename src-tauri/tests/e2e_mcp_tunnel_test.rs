@@ -1,7 +1,8 @@
+use lingoball_v2_lib::hub::DroppedFileItem;
 use lingoball_v2_lib::mcp::{
     auth::AuthContext, server::start_mcp_http_server, tools::LingoMcpService,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn extract_mcp_json(content_type: &str, body: &str) -> serde_json::Value {
     if content_type.contains("text/event-stream") {
@@ -28,6 +29,14 @@ async fn e2e_local_mcp_13_tools_sse_keepalive_and_manage_job() {
     let svc = Arc::new(
         LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
     );
+    let dropped_store = Arc::new(Mutex::new(vec![DroppedFileItem {
+        path: ws.path().join("demo.png").display().to_string(),
+        name: "demo.png".to_string(),
+        is_image: true,
+        size_bytes: 1234,
+        dropped_at_ms: 1_700_000_000_000,
+    }]));
+    svc.set_dropped_files(Arc::clone(&dropped_store));
     let auth = Arc::new(AuthContext::new_for_test(
         "tok_test_e2e_000000000000005566",
     ));
@@ -61,7 +70,7 @@ async fn e2e_local_mcp_13_tools_sse_keepalive_and_manage_job() {
         .unwrap();
     assert_eq!(init_resp.status(), 200);
 
-    // 2. tools/list == 13
+    // 2. tools/list == 16 (includes get_dropped_files & phone_adb_status)
     let list_resp = client
         .post(&endpoint)
         .header("Accept", "application/json, text/event-stream")
@@ -78,7 +87,61 @@ async fn e2e_local_mcp_13_tools_sse_keepalive_and_manage_job() {
         .to_string();
     let list_body = list_resp.text().await.unwrap();
     let list_json = extract_mcp_json(&list_ct, &list_body);
-    assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 13);
+    let tools_arr = list_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools_arr.len(), 16);
+    assert!(tools_arr.iter().any(|t| t["name"] == "get_dropped_files"));
+    assert!(tools_arr.iter().any(|t| t["name"] == "phone_adb_status"));
+
+    // 2b. tools/call get_dropped_files
+    let drop_resp = client
+        .post(&endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc":"2.0","id":21,"method":"tools/call",
+            "params":{"name":"get_dropped_files","arguments":{}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drop_resp.status(), 200);
+    let drop_ct = drop_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let drop_body = drop_resp.text().await.unwrap();
+    let drop_json = extract_mcp_json(&drop_ct, &drop_body);
+    let drop_val: serde_json::Value =
+        serde_json::from_str(drop_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(drop_val["count"], 1);
+    assert_eq!(drop_val["dropped_files"][0]["name"], "demo.png");
+
+    // 2c. tools/call phone_adb_status
+    let adb_resp = client
+        .post(&endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc":"2.0","id":22,"method":"tools/call",
+            "params":{"name":"phone_adb_status","arguments":{}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adb_resp.status(), 200);
+    let adb_ct = adb_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let adb_body = adb_resp.text().await.unwrap();
+    let adb_json = extract_mcp_json(&adb_ct, &adb_body);
+    let adb_val: serde_json::Value =
+        serde_json::from_str(adb_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(adb_val.get("adb_installed").and_then(|v| v.as_bool()).is_some());
+    assert!(adb_val.get("devices").and_then(|v| v.as_array()).is_some());
+    assert!(adb_val.get("hint").and_then(|v| v.as_str()).is_some());
 
     // 3. run_command in background -> get job_id -> manage_job read & kill
     let cmd = if cfg!(windows) {

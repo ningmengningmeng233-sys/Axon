@@ -4160,6 +4160,24 @@ mod commands {
             .clone();
 
         match act.as_str() {
+            "start_cloudflare" => {
+                if prof.kind != "builtin_mcp" {
+                    return Err(AppError::Config("仅云电脑桥接支持直接切换 Cloudflare 通道".into()));
+                }
+                {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.tunnel_kind = TunnelKind::Cloudflare;
+                    cfg.last_active_tunnel_kind = Some(TunnelKind::Cloudflare);
+                }
+                state.persist_config();
+                start_tunnel_kind_async(app, Arc::clone(state.inner()), TunnelKind::Cloudflare);
+                Ok(crate::hub::HubActionResult {
+                    ok: true,
+                    message: "正在启动免费免登录通道（Cloudflare），约 5~10 秒就绪…".to_string(),
+                    url: None,
+                    detail: None,
+                })
+            }
             "start_local" => {
                 if prof.kind == "builtin_mcp" {
                     let chosen = {
@@ -4178,9 +4196,16 @@ mod commands {
                     };
                     state.persist_config();
                     start_tunnel_kind_async(app, Arc::clone(state.inner()), chosen);
+                    let label = match chosen {
+                        TunnelKind::Tailscale => "Tailscale 稳定通道",
+                        TunnelKind::Cloudflare => "Cloudflare 免费免登录通道",
+                        TunnelKind::Ngrok => "ngrok 通道",
+                        TunnelKind::Custom => "自定义通道",
+                        TunnelKind::None => "本机直连",
+                    };
                     return Ok(crate::hub::HubActionResult {
                         ok: true,
-                        message: format!("正在启动「{:?}」通道连接云电脑…", chosen),
+                        message: format!("正在启动「{}」连接云电脑…", label),
                         url: None,
                         detail: None,
                     });

@@ -37,7 +37,7 @@ pub fn is_current_request_read_only() -> bool {
     REQUEST_READ_ONLY_SCOPE.try_with(|v| *v).unwrap_or(false)
 }
 
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "workspace_info",
     "list_directory",
     "find_files",
@@ -52,6 +52,8 @@ pub const TOOL_NAMES: [&str; 14] = [
     "run_command",
     "manage_job",
     "submit_bridge_fingerprint_quiz",
+    "get_dropped_files",
+    "phone_adb_status",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -212,6 +212,7 @@ export function initHubWizard(opts: {
     const tsReady = ts.installed && ts.logged_in;
     const mcpUrl = snap.active_mcp_endpoint;
     const isTsBridge = Boolean(mcpUrl && mcpUrl.includes('.ts.net'));
+    const isCfBridge = Boolean(mcpUrl && mcpUrl.includes('.trycloudflare.com'));
 
     // 2-step clean progress bar
     const prog = el('div', 'hub-stepper');
@@ -239,11 +240,10 @@ export function initHubWizard(opts: {
       const bWeb = el('button', 'micro-btn', '自己去官网下');
       bWeb.type = 'button';
       bWeb.addEventListener('click', () => void ipc.hubHelperAction('tailscale_open_download').then((r) => opts.showToast(r.message)));
-      const bTmp = el('button', 'micro-btn', busyKey === 'cf-go' ? '启动临时线中…' : '不想注册？用 10 秒免登录临时线');
+      const bTmp = el('button', 'micro-btn', busyKey === 'cf-go' ? '启动免费通道中…' : '不想注册？用 10 秒免费免登录通道');
       bTmp.type = 'button';
       bTmp.addEventListener('click', () => void runBusy('cf-go', async () => {
-        await ipc.hubHelperAction('cloudflared_download');
-        const r = await ipc.hubServiceAction('muse-mcp', 'start_local');
+        const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
         opts.showToast(r.message);
         await opts.onRefreshMainState();
       }));
@@ -252,7 +252,7 @@ export function initHubWizard(opts: {
     } else if (ts.installed && !tsReady) {
       hero.append(
         el('div', 'hub-hero-title', '第 1 步：打开并登录电脑里的 Tailscale'),
-        el('p', 'hub-hint', '你电脑已经装好了 Tailscale，只是后台没运行。点下面大按钮拉起它并登录，完成后点一下「我登好了，刷新」。'),
+        el('p', 'hub-hint', '你电脑已经装好了 Tailscale，只是后台没运行。点下面按钮拉起它；暂时懒得登录也可以直接先用免费的 Cloudflare 免登录通道。'),
       );
       const bGui = el('button', 'hub-big-btn', '一键打开 Tailscale 登录');
       bGui.type = 'button';
@@ -260,10 +260,19 @@ export function initHubWizard(opts: {
         const r = await ipc.hubHelperAction('tailscale_launch_gui');
         opts.showToast(r.message);
       }));
+      const subRow = el('div', 'hub-btn-row');
       const bRef = el('button', 'ctrl-btn', '我登录好了，刷新检查');
       bRef.type = 'button';
       bRef.addEventListener('click', () => void refresh(false).then(() => opts.showToast('已重新检查 Tailscale 状态')));
-      hero.append(bGui, bRef);
+      const bCfNow = el('button', 'ctrl-btn ctrl-accent', busyKey === 'cf-go' ? '正在启动免费通道…' : '先不登录，用免费免登录通道');
+      bCfNow.type = 'button';
+      bCfNow.addEventListener('click', () => void runBusy('cf-go', async () => {
+        const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
+        opts.showToast(r.message);
+        await opts.onRefreshMainState();
+      }));
+      subRow.append(bRef, bCfNow);
+      hero.append(bGui, subRow);
     } else if (tsReady && !isTsBridge) {
       hero.append(
         el('div', 'hub-hero-title', 'Tailscale 已在线！一键切到最稳线路'),
@@ -290,12 +299,20 @@ export function initHubWizard(opts: {
       const readyCard = el('section', 'hub-card');
       const head = el('div', 'hub-card-head');
       head.append(
-        el('span', 'hub-card-title', isTsBridge ? '当前稳定连接地址（Tailscale）' : '当前可用临时地址（急用可直接复制）'),
+        el(
+          'span',
+          'hub-card-title',
+          isTsBridge
+            ? '当前稳定连接地址（Tailscale）'
+            : isCfBridge
+              ? '当前免费免登录地址（Cloudflare）'
+              : '当前可用临时地址（急用可直接复制）',
+        ),
         el('span', 'hub-badge is-ok', '在线'),
       );
       readyCard.append(head, el('div', 'hub-url-box', mcpUrl));
 
-      const bCopy = el('button', isTsBridge ? 'hub-big-btn' : 'ctrl-btn ctrl-accent', '一键复制地址给 Muse / 云电脑');
+      const bCopy = el('button', (isTsBridge || isCfBridge) ? 'hub-big-btn' : 'ctrl-btn ctrl-accent', '一键复制地址给 Muse / 云电脑');
       bCopy.type = 'button';
       bCopy.addEventListener('click', () => void ipc.copyTextClipboard(mcpUrl).then((ok) => opts.showToast(ok ? '✅ 已复制！现在去 Muse 里粘贴就行' : '复制失败')));
 
@@ -311,6 +328,16 @@ export function initHubWizard(opts: {
       bQr.type = 'button';
       bQr.addEventListener('click', () => void showDirectQr('Muse / 云电脑桥接', mcpUrl, true));
       subRow.append(bTest, bQr);
+      if (!isTsBridge && !isCfBridge) {
+        const bSwapCf = el('button', 'ctrl-btn', busyKey === 'cf-go' ? '切换中…' : '换更快免费通道');
+        bSwapCf.type = 'button';
+        bSwapCf.addEventListener('click', () => void runBusy('cf-go', async () => {
+          const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
+          opts.showToast(r.message);
+          await opts.onRefreshMainState();
+        }));
+        subRow.append(bSwapCf);
+      }
 
       readyCard.append(bCopy, subRow);
       if (probeText) readyCard.appendChild(el('div', 'hub-probe-out', probeText));

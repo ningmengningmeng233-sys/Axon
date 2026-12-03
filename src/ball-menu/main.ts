@@ -289,7 +289,7 @@ async function renderQrPanel(): Promise<void> {
       goBtn.type = 'button';
       goBtn.className = 'bm-qr-inline-go';
       goBtn.textContent = '一键启动并出码';
-      goBtn.addEventListener('click', () => {
+      goBtn.onclick = () => {
         goBtn.disabled = true;
         goBtn.textContent = '自动处理中…';
         void ipc.hubOneClickConnect(picked.profile.id, false).then((res) => {
@@ -307,7 +307,7 @@ async function renderQrPanel(): Promise<void> {
         }).catch(() => {
           void ipc.runBallMenuAction('open_hub_wizard');
         });
-      });
+      };
       wrap.append(document.createElement('br'), goBtn);
     }
     boxEl.appendChild(wrap);

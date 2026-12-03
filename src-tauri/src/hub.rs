@@ -1125,6 +1125,14 @@ pub fn unexpose_service_tailscale(
             detail: None,
         });
     };
+    if !env.service_running || !env.logged_in {
+        return Ok(HubActionResult {
+            ok: true,
+            message: format!("已停止暴露「{}」", profile.name),
+            url: None,
+            detail: None,
+        });
+    }
     let bin = PathBuf::from(bin_str);
     let mut ports_to_close: HashSet<u16> = env
         .active_routes
@@ -1446,66 +1454,98 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
     }
 
     let is_local = trimmed.contains("127.0.0.1") || trimmed.contains("localhost");
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(10));
-    if is_local {
-        builder = builder.no_proxy();
-    } else if let Some(px) = crate::tunnel::net_diag::resolve_proxy_url_async(proxy_mode).await {
-        if let Ok(p) = reqwest::Proxy::all(&px) {
-            builder = builder.proxy(p);
+    let mut proxy_candidates: Vec<Option<String>> = Vec::new();
+    if is_local || matches!(proxy_mode, ProxyMode::Direct) {
+        proxy_candidates.push(None);
+    } else if let ProxyMode::Custom(ref raw) = proxy_mode {
+        proxy_candidates.push(crate::tunnel::net_diag::normalize_proxy_entry(raw));
+    } else {
+        if let Some(px) = crate::tunnel::net_diag::resolve_proxy_url_async(proxy_mode).await {
+            proxy_candidates.push(Some(px));
+        }
+        proxy_candidates.push(None);
+    }
+
+    let mut last_err_raw: Option<String> = None;
+    let mut last_status: Option<(u16, u64)> = None;
+    let t_all = Instant::now();
+
+    for px_opt in proxy_candidates {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10));
+        if let Some(ref px) = px_opt {
+            if let Ok(p) = reqwest::Proxy::all(px) {
+                builder = builder.proxy(p);
+            }
+        } else {
+            builder = builder.no_proxy();
+        }
+        let Ok(client) = builder.build() else { continue };
+
+        for attempt in 0..2u8 {
+            let t0 = Instant::now();
+            match client.get(trimmed).send().await {
+                Ok(resp) => {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let code = resp.status().as_u16();
+                    // Cloudflare Quick Tunnel 边缘刚建立时前 2 秒偶发 530 预热，自动等 2 秒重试一次
+                    if code == 530 && attempt == 0 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    let reachable = code < 500;
+                    if reachable {
+                        return HubProbeResult {
+                            ok: true,
+                            status_code: Some(code),
+                            latency_ms: ms,
+                            diagnosis: if ms >= 2000 && !is_local {
+                                format!("✅ 链路已通（延迟 {}ms，当前线路偏慢，换 Cloudflare 或 Tailscale 会快很多）", ms)
+                            } else {
+                                format!("✅ 链路畅通（延迟 {}ms），可以直接连接使用！", ms)
+                            },
+                        };
+                    }
+                    last_status = Some((code, ms));
+                    break;
+                }
+                Err(e) => {
+                    last_err_raw = Some(e.to_string());
+                    break;
+                }
+            }
         }
     }
-    let Ok(client) = builder.build() else {
+
+    if let Some((code, ms)) = last_status {
         return HubProbeResult {
             ok: false,
-            status_code: None,
-            latency_ms: 0,
-            diagnosis: "初始化网络客户端失败".to_string(),
+            status_code: Some(code),
+            latency_ms: ms,
+            diagnosis: format!(
+                "⚠️ 通道已通但本机软件返回异常（{}ms），请确认对应软件是否已正常启动。",
+                ms
+            ),
         };
-    };
+    }
 
-    let t0 = Instant::now();
-    match client.get(trimmed).send().await {
-        Ok(resp) => {
-            let ms = t0.elapsed().as_millis() as u64;
-            let code = resp.status().as_u16();
-            // 200-499 (including 401/404/405 for MCP POST endpoints) proves tunnel + HTTP server is reachable!
-            let reachable = code < 500;
-            HubProbeResult {
-                ok: reachable,
-                status_code: Some(code),
-                latency_ms: ms,
-                diagnosis: if reachable {
-                    if ms >= 2000 && !is_local {
-                        format!("✅ 链路已通（延迟 {}ms，当前临时线路偏慢，换 Tailscale 会快很多）", ms)
-                    } else {
-                        format!("✅ 链路畅通（延迟 {}ms），可以直接连接使用！", ms)
-                    }
-                } else {
-                    format!("⚠️ 通道已通但本机软件返回异常（{}ms），请确认对应软件是否已正常启动。", ms)
-                },
-            }
-        }
-        Err(e) => {
-            let ms = t0.elapsed().as_millis() as u64;
-            let raw = e.to_string();
-            let diagnosis = if raw.contains("dns") || raw.contains("resolve") {
-                "❌ 域名无法解析：请检查 Tailscale 是否已开启 MagicDNS，或代理规则是否拦住了 .ts.net 域名。".to_string()
-            } else if raw.contains("refused") {
-                "❌ 目标端口拒绝连接：请先确认本机对应的软件/网关已经点过「启动」。".to_string()
-            } else if raw.contains("timed out") || raw.contains("timeout") {
-                "❌ 连接超时：如果是公网地址，请确认 Tailscale 网页后台已打开 Funnel 权限；如果是私有内网地址，请确认当前设备已登录同一 Tailscale。".to_string()
-            } else {
-                format!("❌ 探活未通过：{}", raw)
-            };
-            HubProbeResult {
-                ok: false,
-                status_code: None,
-                latency_ms: ms,
-                diagnosis,
-            }
-        }
+    let ms = t_all.elapsed().as_millis() as u64;
+    let raw = last_err_raw.unwrap_or_else(|| "连接失败".to_string());
+    let diagnosis = if raw.contains("dns") || raw.contains("resolve") {
+        "❌ 域名无法解析：请检查网络或代理规则是否拦住了该域名。".to_string()
+    } else if raw.contains("refused") {
+        "❌ 目标端口拒绝连接：请先确认本机对应的软件/网关已经点过「启动」。".to_string()
+    } else if raw.contains("timed out") || raw.contains("timeout") {
+        "❌ 连接超时：如果是 Tailscale 请确认已在网页后台打开权限；如果是临时通道请稍后重试或切换通道。".to_string()
+    } else {
+        format!("❌ 探活未通过：{}", raw)
+    };
+    HubProbeResult {
+        ok: false,
+        status_code: None,
+        latency_ms: ms,
+        diagnosis,
     }
 }
 
