@@ -48,11 +48,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
+          cache-on-failure: true
 
-      - name: Install frontend dependencies & Tauri CLI v2
+      - name: Install frontend dependencies & matched Tauri v2.12 CLI
         run: |
           npm ci || npm install
-          npm install --no-save --no-package-lock @tauri-apps/cli@2
+          npm install --no-save --no-package-lock @tauri-apps/api@2.12 @tauri-apps/cli@2.12
 
       - name: Frontend typecheck, unit tests, production build & bundle audit
         run: |
