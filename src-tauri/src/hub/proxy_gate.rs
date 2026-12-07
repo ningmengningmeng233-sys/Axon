@@ -10,7 +10,7 @@ use axum::{
 use rand::Rng;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,7 +41,15 @@ struct GateRuntimeState {
     upstream_client: reqwest::Client,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GateConsumer {
+    Lan,
+    Tunnel,
+}
+
 struct GateHandle {
+    consumers: HashSet<GateConsumer>,
+    active_tickets: Arc<Mutex<HashMap<String, u64>>>,
     info: GateInfo,
     ct: CancellationToken,
     task: JoinHandle<()>,
@@ -49,6 +57,7 @@ struct GateHandle {
 
 #[derive(Clone, Default)]
 pub struct LanGatekeeperManager {
+    tunnel_operations: Arc<Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>>,
     gates: Arc<AsyncMutex<HashMap<String, GateHandle>>>,
 }
 
@@ -243,10 +252,65 @@ impl LanGatekeeperManager {
         target_port: u16,
         custom_pin: Option<&str>,
     ) -> Result<GateInfo, AppError> {
+        self.acquire_gate(service_id, GateConsumer::Lan, target_port, custom_pin).await
+    }
+
+    pub(crate) async fn lock_tunnel(&self, service_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.tunnel_operations.lock().unwrap_or_else(|p| p.into_inner());
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let slot = locks.entry(service_id.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(AsyncMutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    pub async fn acquire_gate(
+        &self,
+        service_id: &str,
+        consumer: GateConsumer,
+        target_port: u16,
+        custom_pin: Option<&str>,
+    ) -> Result<GateInfo, AppError> {
+        self.acquire_with_ownership(service_id, consumer, target_port, custom_pin)
+            .await.map(|(info, _)| info)
+    }
+
+    pub(crate) async fn acquire_with_ownership(
+        &self,
+        service_id: &str,
+        consumer: GateConsumer,
+        target_port: u16,
+        custom_pin: Option<&str>,
+    ) -> Result<(GateInfo, bool), AppError> {
         if target_port == 0 {
             return Err(AppError::Config("该软件未配置本地端口，无法开启安全代理".into()));
         }
-        self.stop_gate(service_id).await;
+        let mut guard = self.gates.lock().await;
+        let custom_pin = custom_pin.map(str::trim).filter(|pin| (4..=12).contains(&pin.len()));
+        if let Some(existing) = guard.get_mut(service_id) {
+            if !existing.task.is_finished() {
+                if existing.info.target_port != target_port || custom_pin.is_some_and(|pin| pin != existing.info.pin) {
+                    return Err(AppError::Config("请先停止现有网关再更换目标端口或 PIN".into()));
+                }
+                let ticket = gen_ticket_token();
+                let now = now_unix_secs();
+                let mut tickets = existing.active_tickets.lock().unwrap_or_else(|p| p.into_inner());
+                tickets.retain(|_, expiry| *expiry > now);
+                tickets.insert(ticket.clone(), now + 1800);
+                for url in &mut existing.info.lan_urls {
+                    if let Some((base, _)) = url.split_once("?ticket=") {
+                        *url = format!("{base}?ticket={ticket}");
+                    }
+                }
+                existing.info.ticket = ticket;
+                return Ok((existing.info.clone(), existing.consumers.insert(consumer)));
+            }
+        }
 
         let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             .await
@@ -287,7 +351,7 @@ impl LanGatekeeperManager {
 
         let app = Router::new()
             .fallback(any(gate_proxy_handler))
-            .with_state(runtime);
+            .with_state(runtime.clone());
 
         let ct = CancellationToken::new();
         let ct_bg = ct.clone();
@@ -315,26 +379,40 @@ impl LanGatekeeperManager {
             local_gate_url,
         };
 
-        let mut guard = self.gates.lock().await;
         guard.insert(
             service_id.to_string(),
             GateHandle {
+                consumers: HashSet::from([consumer]),
+                active_tickets: runtime.active_tickets.clone(),
                 info: info.clone(),
                 ct,
                 task,
             },
         );
-        Ok(info)
+        Ok((info, true))
     }
 
     pub async fn stop_gate(&self, service_id: &str) {
-        let handle = {
+        self.release_gate(service_id, GateConsumer::Lan).await;
+    }
+
+    pub async fn release_gate(&self, service_id: &str, consumer: GateConsumer) {
+        let removed = {
             let mut guard = self.gates.lock().await;
-            guard.remove(service_id)
+            if let Some(handle) = guard.get_mut(service_id) {
+                handle.consumers.remove(&consumer);
+                if handle.consumers.is_empty() {
+                    guard.remove(service_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         };
-        if let Some(h) = handle {
-            h.ct.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(2), h.task).await;
+        if let Some(handle) = removed {
+            handle.ct.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle.task).await;
         }
     }
 
@@ -357,6 +435,15 @@ impl LanGatekeeperManager {
     pub async fn get_gate_port(&self, service_id: &str) -> Option<u16> {
         let guard = self.gates.lock().await;
         guard.get(service_id).map(|h| h.info.gate_port)
+    }
+
+    pub async fn ensure_gate(
+        &self,
+        service_id: &str,
+        target_port: u16,
+        custom_pin: Option<&str>,
+    ) -> Result<GateInfo, AppError> {
+        self.start_gate(service_id, target_port, custom_pin).await
     }
 }
 
@@ -405,9 +492,43 @@ fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_gate_redirect_path(raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    if !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn render_login_html(err_msg: Option<&str>) -> Response {
     let err_html = err_msg
-        .map(|m| format!("<p style='color:#f87171;font-size:13px;margin:8px 0'>{}</p>", m))
+        .map(|m| {
+            format!(
+                "<p style='color:#f87171;font-size:13px;margin:8px 0'>{}</p>",
+                escape_html(m)
+            )
+        })
         .unwrap_or_default();
     let html = format!(
         r#"<!DOCTYPE html>
@@ -431,6 +552,7 @@ button{{width:100%;padding:12px;border:none;border-radius:10px;background:#38bdf
 }
 
 fn issue_auth_redirect(state: &GateRuntimeState, location: &str) -> Response {
+    let safe_location = sanitize_gate_redirect_path(location);
     let exp = now_unix_secs().saturating_add(8 * 3600);
     let cookie_val = sign_session_cookie(&state.hmac_key, exp);
     let set_cookie = format!(
@@ -439,7 +561,7 @@ fn issue_auth_redirect(state: &GateRuntimeState, location: &str) -> Response {
     );
     let mut resp = Response::builder()
         .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
+        .header(header::LOCATION, safe_location)
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::FOUND.into_response());
     if let Ok(hv) = HeaderValue::from_str(&set_cookie) {
@@ -565,7 +687,7 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
             StatusCode::BAD_GATEWAY,
             Html(format!(
                 "<h3>本地软件暂时未响应</h3><p style='color:#64748b'>{}（请检查电脑上该软件是否已启动）</p>",
-                e
+                escape_html(&e.to_string())
             )),
         )
             .into_response(),
@@ -652,6 +774,101 @@ mod tests {
         assert_eq!(authed.status(), reqwest::StatusCode::OK);
         assert_eq!(authed.text().await.unwrap(), "secret_upstream_ok");
 
+        // 4. Open-redirect defense: //evil.com and /\evil.com collapse to "/" while /hello stays "/hello"
+        let open_redir = client
+            .get(format!("{}//evil.com/?ticket={}", info.local_gate_url, info.ticket))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(open_redir.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            open_redir
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert_eq!(sanitize_gate_redirect_path("//evil.com"), "/");
+        assert_eq!(sanitize_gate_redirect_path("/\\evil.com"), "/");
+        assert_eq!(sanitize_gate_redirect_path("/chat/room"), "/chat/room");
+        assert_eq!(
+            escape_html("<script>\"a\"&'b'</script>"),
+            "&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39;&lt;/script&gt;"
+        );
+
+        // 5. ensure_gate reuses existing gate_port & stop_gate clears it
+        let reused = mgr
+            .ensure_gate("test-app", up_port, Some("246810"))
+            .await
+            .unwrap();
+        assert_eq!(reused.gate_port, info.gate_port);
+        assert_eq!(mgr.get_gate_port("test-app").await, Some(info.gate_port));
+        mgr.stop_gate("test-app").await;
+        assert_eq!(mgr.get_gate_port("test-app").await, None);
+
         mgr.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn shared_gate_preserves_port_across_tunnel_and_lan_with_fresh_ticket_and_refcount() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let mgr = LanGatekeeperManager::default();
+        let tunnel_info = mgr
+            .acquire_gate("svc-shared", GateConsumer::Tunnel, up_port, Some("135790"))
+            .await
+            .unwrap();
+        let lan_info = mgr
+            .acquire_gate("svc-shared", GateConsumer::Lan, up_port, Some("135790"))
+            .await
+            .unwrap();
+        assert_eq!(lan_info.gate_port, tunnel_info.gate_port);
+        assert_ne!(lan_info.ticket, tunnel_info.ticket);
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("{}/ping?ticket={}", lan_info.local_gate_url, lan_info.ticket))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+
+        // Releasing Lan keeps Tunnel consumer alive on the same port
+        mgr.release_gate("svc-shared", GateConsumer::Lan).await;
+        assert_eq!(mgr.get_gate_port("svc-shared").await, Some(tunnel_info.gate_port));
+
+        // Releasing final Tunnel consumer shuts down the gate cleanly
+        mgr.release_gate("svc-shared", GateConsumer::Tunnel).await;
+        assert_eq!(mgr.get_gate_port("svc-shared").await, None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_acquire_gate_shares_single_port_without_orphan() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let mgr = LanGatekeeperManager::default();
+
+        let (a, b, c) = tokio::join!(
+            mgr.acquire_gate("svc-race", GateConsumer::Tunnel, up_port, Some("246810")),
+            mgr.acquire_gate("svc-race", GateConsumer::Lan, up_port, Some("246810")),
+            mgr.acquire_gate("svc-race", GateConsumer::Lan, up_port, Some("246810")),
+        );
+        let p_a = a.unwrap().gate_port;
+        let p_b = b.unwrap().gate_port;
+        let p_c = c.unwrap().gate_port;
+        assert_eq!(p_a, p_b);
+        assert_eq!(p_b, p_c);
+        assert_eq!(mgr.list_gates().await.len(), 1);
+        mgr.stop_all().await;
+        drop(up_listener);
     }
 }

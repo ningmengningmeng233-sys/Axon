@@ -2,6 +2,16 @@ declare module 'node:fs' {
   export function readFileSync(path: string | URL, encoding: 'utf8'): string;
 }
 
+declare module 'node:crypto' {
+  export function generateKeyPairSync(
+    type: 'ed25519',
+    options: {
+      publicKeyEncoding: { type: 'spki'; format: 'pem' };
+      privateKeyEncoding: { type: 'pkcs8'; format: 'pem' };
+    },
+  ): { publicKey: string; privateKey: string };
+}
+
 declare module 'node:test' {
   export interface TestContext {
     readonly name: string;

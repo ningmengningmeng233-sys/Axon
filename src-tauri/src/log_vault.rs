@@ -200,7 +200,14 @@ fn redaction_rules() -> &'static Vec<RedactionRule> {
                 "/mcp/[REDACTED]",
             ),
             RedactionRule::Replace(
-                Regex::new(r"(?i)(Authorization:\s*(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]+")
+                Regex::new(
+                    r#"(?i)((?:Authorization|x-api-key|x-goog-api-key|x-device-mid)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token)\s+)?)[A-Za-z0-9._~+/=-]+"#,
+                )
+                .expect("valid redaction regex"),
+                "${1}[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"(?i)(WorkosCursorSessionToken=)[A-Za-z0-9._~+%=-]+")
                     .expect("valid redaction regex"),
                 "${1}[REDACTED]",
             ),
@@ -221,7 +228,7 @@ fn redaction_rules() -> &'static Vec<RedactionRule> {
             ),
             RedactionRule::Replace(
                 Regex::new(
-                    r#"(?i)((?:ngrok_authtoken|cf_tunnel_token|cloudflare_token|tunnel_token|custom_token|access_token|mcp_token|authtoken|api_key|secret)["']?\s*[=:]\s*["']?)[A-Za-z0-9._~+/=-]+"#,
+                    r#"(?i)((?:ngrok_authtoken|cf_tunnel_token|cloudflare_token|tunnel_token|custom_token|access_token|mcp_token|authtoken|x[-_]?api[-_]?key|x[-_]?goog[-_]?api[-_]?key|x[-_]?device[-_]?mid|api[-_]?key|billing_?jwt|credential_?token|session_?token|zcodejwttoken|device_?mid|secret)["']?\s*[=:]\s*["']?)[A-Za-z0-9._~+/=-]+"#,
                 )
                 .expect("valid redaction regex"),
                 "${1}[REDACTED]",
@@ -233,6 +240,11 @@ fn redaction_rules() -> &'static Vec<RedactionRule> {
             ),
             RedactionRule::Replace(
                 Regex::new(r"\bsk-(?:proj-|svcacct-|ant-[A-Za-z0-9-]+-)?[A-Za-z0-9_-]{16,}\b")
+                    .expect("valid redaction regex"),
+                "[REDACTED_API_KEY]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"\b[0-9a-fA-F]{24,}\.[A-Za-z0-9_-]{10,}\b")
                     .expect("valid redaction regex"),
                 "[REDACTED_API_KEY]",
             ),

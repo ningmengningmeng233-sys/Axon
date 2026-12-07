@@ -51,12 +51,13 @@ html, body {
 .orb-shell {
   --win-h: 58px;
   --pad-x: 8px;
+  --exp-pad-x: 4px;
   --orb-sz: 42px;
-  --exp-w: 226px;
-  --exp-h: 38px;
+  --exp-w: 284px;
+  --exp-h: 44px;
   --exp-orb: 26px;
-  --title-fs: 11px;
-  --sub-fs: 9px;
+  --title-fs: 13px;
+  --sub-fs: 12px;
   --btn-sz: 22px;
   --spark-w: 76px;
   --spark-h: 22px;
@@ -65,6 +66,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  width: 100%;
   height: var(--win-h);
   padding: 0 var(--pad-x);
   cursor: pointer;
@@ -75,11 +77,11 @@ html, body {
   --win-h: 50px;
   --pad-x: 8px;
   --orb-sz: 34px;
-  --exp-w: 198px;
-  --exp-h: 32px;
+  --exp-w: 260px;
+  --exp-h: 42px;
   --exp-orb: 22px;
-  --title-fs: 10.5px;
-  --sub-fs: 8.5px;
+  --title-fs: 13px;
+  --sub-fs: 12px;
   --btn-sz: 20px;
   --spark-w: 62px;
   --spark-h: 19px;
@@ -90,15 +92,19 @@ html, body {
   --win-h: 72px;
   --pad-x: 9px;
   --orb-sz: 52px;
-  --exp-w: 262px;
-  --exp-h: 44px;
+  --exp-w: 312px;
+  --exp-h: 50px;
   --exp-orb: 30px;
-  --title-fs: 11.5px;
-  --sub-fs: 9.5px;
+  --title-fs: 13px;
+  --sub-fs: 12px;
   --btn-sz: 25px;
   --spark-w: 88px;
   --spark-h: 26px;
   --peek-dx: 24px;
+}
+
+.orb-shell.is-expanded {
+  padding: 0 var(--exp-pad-x);
 }
 
 .is-pill-left { justify-content: flex-end; }
@@ -133,9 +139,11 @@ html, body {
 
 .is-expanded .island-pill {
   width: var(--exp-w);
-  height: var(--exp-h);
-  gap: 7px;
-  padding: 0 8px 0 6px;
+  max-width: 100%;
+  min-height: var(--exp-h);
+  height: auto;
+  gap: 6px;
+  padding: 3px 6px 3px 5px;
   background: var(--pill-bg);
   border-color: var(--pill-bd);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
@@ -143,7 +151,7 @@ html, body {
 }
 
 .is-expanded.is-pill-left .island-pill {
-  padding: 0 6px 0 8px;
+  padding: 3px 5px 3px 6px;
 }
 
 .is-expanded.is-live-flow .island-pill {
@@ -182,7 +190,7 @@ html, body {
   content: "";
   position: absolute;
   right: 1px;
-  bottom: 1px;
+  top: 1px;
   z-index: 6;
   width: 8px;
   height: 8px;
@@ -261,6 +269,29 @@ html, body {
   transition: opacity 160ms ease, transform 160ms ease;
 }
 
+.orb-spend-chip {
+  position: absolute;
+  left: 50%;
+  bottom: -4px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 7;
+  max-width: calc(var(--orb-sz) + 14px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.15;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: var(--pill-bg);
+  color: var(--pill-fg);
+  border: 1px solid var(--pill-bd);
+  font-variant-numeric: tabular-nums;
+}
+.is-expanded .orb-spend-chip, .orb-spend-chip[hidden] { display: none !important; }
+
 .state-approval .orb-badge {
   opacity: 1;
   transform: scale(1);
@@ -274,7 +305,7 @@ html, body {
 .island-content {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex: 1;
   min-width: 0;
   color: var(--pill-fg);
@@ -341,6 +372,19 @@ html, body {
   text-overflow: ellipsis;
 }
 .island-sub:empty { display: none; }
+
+.is-spend-pill .pill-text {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 4px;
+  row-gap: 1px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.22;
+}
+.spend-seg { white-space: nowrap; }
+.orb-shell:not([data-size="lg"]).is-spend-pill .island-sub { display: none; }
 
 .island-acts {
   display: inline-flex;

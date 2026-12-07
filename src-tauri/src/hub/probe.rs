@@ -94,7 +94,7 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
                             latency_ms: ms,
                             diagnosis: if ms >= 2000 && !is_local {
                                 format!(
-                                    "✅ 链路已通（延迟 {}ms，当前线路偏慢，换 Cloudflare 或 Tailscale 会快很多）",
+                                    "✅ 链路已通（延迟 {}ms，当前线路偏慢，换免注册线路或 Tailscale 会快很多）",
                                     ms
                                 )
                             } else {
@@ -119,7 +119,7 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
             status_code: Some(code),
             latency_ms: ms,
             diagnosis: format!(
-                "⚠️ 通道已通但本机软件返回异常（{}ms），请确认对应软件是否已正常启动。",
+                "⚠️ 连接线路已通但本机软件返回异常（{}ms），请确认对应软件是否已正常打开。",
                 ms
             ),
         };
@@ -130,11 +130,11 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
     let diagnosis = if raw.contains("dns") || raw.contains("resolve") {
         "❌ 域名无法解析：请检查网络或代理规则是否拦住了该域名。".to_string()
     } else if raw.contains("refused") {
-        "❌ 目标端口拒绝连接：请先确认本机对应的软件/网关已经点过「启动」。".to_string()
+        "❌ 目标端口拒绝连接：请先确认本机对应的软件已经点过「开始连接」。".to_string()
     } else if raw.contains("timed out") || raw.contains("timeout") {
-        "❌ 连接超时：如果是 Tailscale 请确认已在网页后台打开权限；如果是临时通道请稍后重试或切换通道。".to_string()
+        "❌ 连接超时：如果是 Tailscale 请确认已在网页后台打开权限；如果是免注册线路请稍后重试或换条线路。".to_string()
     } else {
-        format!("❌ 探活未通过：{}", raw)
+        format!("❌ 测速未通过，请检查网络后重试\n[技术详情] {}", raw)
     };
     HubProbeResult {
         ok: false,

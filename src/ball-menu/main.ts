@@ -23,11 +23,11 @@ import { applyAppearanceToDocument } from '../shared/themes.ts';
 const $ = (id: string) => document.getElementById(id);
 
 function fmtTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '0 tok';
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B tok`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 0 : 1)}M tok`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K tok`;
-  return `${Math.round(n)} tok`;
+  if (!Number.isFinite(n) || n <= 0) return '0 字';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B 字`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 0 : 1)}M 字`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K 字`;
+  return `${Math.round(n)} 字`;
 }
 
 function fmtMoney(costUsd: number, rate: number, currency: string): string {
@@ -211,7 +211,7 @@ function renderServiceLights(lights: BallServiceLight[]): void {
   const qrBtn = document.createElement('button');
   qrBtn.type = 'button';
   qrBtn.className = `bm-light-pill ${anyAppAlive ? 'is-online' : ''}`;
-  qrBtn.title = '一键生成手机扫码：打开 pak 网关、hark 网关或云电脑地址';
+  qrBtn.title = '一键生成手机扫码：打开本机常用软件或云电脑连接地址';
   qrBtn.innerHTML = `<span class="bm-light-dot"></span><span>手机扫码连软件</span>`;
   qrBtn.addEventListener('click', () => {
     setViewMode('qr', true);
@@ -237,7 +237,7 @@ async function renderQrPanel(): Promise<void> {
   const copyBtn = $('bmQrCopyBtn') as HTMLButtonElement | null;
   if (!tabsEl || !boxEl || !metaEl) return;
 
-  boxEl.innerHTML = '<span class="bm-qr-empty">正在检测在线通道…</span>';
+  boxEl.innerHTML = '<span class="bm-qr-empty">正在检测连接线路…</span>';
   activeQrUrl = '';
   if (copyBtn) copyBtn.disabled = true;
 
@@ -262,9 +262,9 @@ async function renderQrPanel(): Promise<void> {
     tab.textContent = svc.profile.id === 'muse-mcp'
       ? '云电脑'
       : svc.profile.id === 'cmdc-pak'
-        ? 'pak 网关'
+        ? 'pak 工具'
         : svc.profile.id === 'hark-gateway'
-          ? 'hark 网关'
+          ? 'hark 工具'
           : svc.profile.name.slice(0, 4);
     tab.addEventListener('click', () => {
       activeQrTargetId = svc.profile.id;
@@ -283,7 +283,7 @@ async function renderQrPanel(): Promise<void> {
     const wrap = document.createElement('div');
     wrap.className = 'bm-qr-empty';
     wrap.textContent = picked?.profile.kind === 'builtin_mcp'
-      ? '云电脑连接还没开启'
+      ? '云电脑还没开始连接'
       : `${picked?.profile.name ?? '该软件'} 还没开启手机访问`;
     if (picked && picked.profile.kind === 'local_http') {
       const goBtn = document.createElement('button');
@@ -298,7 +298,7 @@ async function renderQrPanel(): Promise<void> {
             activeQrUrl = res.url;
             if (copyBtn) copyBtn.disabled = false;
             boxEl.innerHTML = res.qr_svg;
-            metaEl.textContent = res.is_public ? '🌐 公网可扫（切勿外泄）' : '🔒 仅限你自己的 Tailscale 手机可扫';
+            metaEl.textContent = res.is_public ? '🌐 公网可扫（切勿外泄）' : '🔒 仅限你自己的专属加密线路手机可扫';
           } else {
             metaEl.textContent = res.message;
             goBtn.disabled = false;
@@ -321,8 +321,8 @@ async function renderQrPanel(): Promise<void> {
   activeQrUrl = url;
   if (copyBtn) copyBtn.disabled = false;
   metaEl.textContent = picked?.tailscale_mode === 'serve'
-    ? '🔒 仅限你自己的 Tailscale 设备扫码'
-    : '🌐 公网可扫（含地址/密钥，请勿外泄）';
+    ? '🔒 仅限你自己的专属加密线路设备扫码'
+    : '🌐 公网可扫（含连接密码，请勿外泄）';
   try {
     const svg = await ipc.generateQrSvg(url);
     boxEl.innerHTML = svg;
@@ -480,7 +480,7 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean, tunnelR
     const labelText = isWatchdog
       ? (watchdogOn ? '完工提醒' : '提醒已静音')
       : isTunnel
-        ? (tunnelRunning ? '停止桥接' : '开启桥接')
+        ? (tunnelRunning ? '停止连接' : '开始连接')
         : item.label;
     btn.title = item.kind === 'builtin' ? labelText : `${item.label}（${item.target}）`;
     btn.innerHTML = `${iconMarkupFor(item, watchdogOn)}<span class="bm-tile-lb"></span>`;
@@ -596,6 +596,11 @@ function init(): void {
       hoveredSkin = null;
       disposePreviewOrb();
     }
+  });
+  window.addEventListener('blur', () => {
+    viewMode = 'home';
+    hoveredSkin = null;
+    disposePreviewOrb();
   });
   window.addEventListener('beforeunload', disposePreviewOrb);
 

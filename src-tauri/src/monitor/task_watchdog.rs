@@ -77,7 +77,7 @@ pub fn tool_display_label(tool_id: &str) -> &'static str {
         "commandcode" => "Command Code",
         "codex" => "Codex",
         "zcode" => "ZCode",
-        "mcp" => "远端桥接 AI",
+        "mcp" => "云电脑 AI",
         _ => "AI 助手",
     }
 }
@@ -447,6 +447,8 @@ impl TaskWatchdog {
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
+            self.last_pulse_ms.store(0, Ordering::Relaxed);
+            self.live_rate_tok_per_min.store(0, Ordering::Relaxed);
             let mut tr = self.tracker.lock().unwrap_or_else(|p| p.into_inner());
             tr.sessions.clear();
         }
@@ -529,10 +531,31 @@ impl TaskWatchdog {
     }
 }
 
+fn resolve_watchdog_home_dir_with(
+    userprofile: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    fallback: Option<PathBuf>,
+) -> Option<PathBuf> {
+    userprofile
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or(fallback)
+}
+
+#[cfg(windows)]
+fn resolve_watchdog_home_dir() -> Option<PathBuf> {
+    resolve_watchdog_home_dir_with(
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        dirs::home_dir(),
+    )
+}
+
 #[cfg(windows)]
 fn discover_watch_roots() -> Vec<(&'static str, PathBuf)> {
     let mut out = Vec::new();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = resolve_watchdog_home_dir() {
         let candidates: [(&'static str, PathBuf); 5] = [
             ("claude", home.join(".claude").join("projects")),
             ("antigravity", home.join(".gemini").join("antigravity").join("brain")),
@@ -636,6 +659,7 @@ fn watch_directory_win32<P>(
                 && !rel_low.contains("memory-")
                 && !rel_low.ends_with(".checkpoints.jsonl")
                 && !rel_low.ends_with("transcript_full.jsonl")
+                && wd.is_enabled()
             {
                 let full_path = root.join(&rel_name);
                 if let Some(tail) = read_tail_4kb(&full_path) {
@@ -647,15 +671,13 @@ fn watch_directory_win32<P>(
                             est_rate_tok_per_min: est_rate,
                         });
                     }
-                    if wd.is_enabled() {
-                        let sig = classify_session_tail(tool_id, &tail);
-                        let session_key = full_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&rel_name);
-                        let mut tr = wd.tracker.lock().unwrap_or_else(|p| p.into_inner());
-                        tr.record_event(tool_id, session_key, sig, now_unix_ms());
-                    }
+                    let sig = classify_session_tail(tool_id, &tail);
+                    let session_key = full_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&rel_name);
+                    let mut tr = wd.tracker.lock().unwrap_or_else(|p| p.into_inner());
+                    tr.record_event(tool_id, session_key, sig, now_unix_ms());
                 }
             }
 
@@ -730,5 +752,35 @@ mod tests {
         let events = tr.poll_completions(146_000, false);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].tool_id, "mcp");
+    }
+
+    #[test]
+    fn set_enabled_false_clears_live_pulse_and_rate() {
+        let wd = TaskWatchdog::new(true, false);
+        assert!(wd.note_live_pulse(24_000).is_some());
+        assert!(wd.live_rate_tok_per_min() > 0);
+        wd.set_enabled(false);
+        assert!(!wd.is_enabled());
+        assert_eq!(wd.live_rate_tok_per_min(), 0);
+    }
+
+    #[test]
+    fn resolve_watchdog_home_dir_prefers_sandbox_env_over_fallback() {
+        use std::ffi::OsStr;
+        let sb = OsStr::new(r"C:\sandbox_user");
+        let hm = OsStr::new(r"C:\unix_home");
+        let fb = Some(PathBuf::from(r"C:\real_host_user"));
+        assert_eq!(
+            resolve_watchdog_home_dir_with(Some(sb), Some(hm), fb.clone()),
+            Some(PathBuf::from(r"C:\sandbox_user"))
+        );
+        assert_eq!(
+            resolve_watchdog_home_dir_with(Some(OsStr::new("")), Some(hm), fb.clone()),
+            Some(PathBuf::from(r"C:\unix_home"))
+        );
+        assert_eq!(
+            resolve_watchdog_home_dir_with(None, Some(OsStr::new("")), fb.clone()),
+            fb
+        );
     }
 }

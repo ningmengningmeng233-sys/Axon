@@ -9,9 +9,9 @@ export interface BridgeFingerprintController {
 }
 
 const PEERS_EMPTY =
-  '暂未抓到远端请求；任何云电脑、远端 Agent 或外部 MCP 客户端连上智枢发起调用后，这里会自动抓出它的身份、技术栈与并发习惯。';
+  '暂未抓到远端请求；任何云电脑或外部 AI 工具连上智枢后，这里会自动识别它的身份与调用习惯。';
 const REPORTS_EMPTY =
-  '适用于任意云电脑或远端 AI：点「一键复制盲测题」发给对方，可让它直接调智枢工具自动交卷，或粘回回复立刻查清能力梯队、模型家族线索与防降智比对。';
+  '适用于任意云电脑或远端 AI：点「一键复制盲测题」发给对方，它可直接自动提交答卷，或粘回回复立刻检测是不是真货。';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
   document.getElementById(id) as T | null;
@@ -23,7 +23,7 @@ function tierClass(tier: string): string {
 }
 
 function sourceLabel(source: string): string {
-  return /mcp|auto|tool|自动/i.test(source) ? 'MCP 自动交卷' : '手动粘贴';
+  return /mcp|auto|tool|自动/i.test(source) ? 'AI 自动交卷' : '手动粘贴';
 }
 
 function samplingChip(value: boolean | null): string {
@@ -41,7 +41,7 @@ function peerCard(p: BridgePeerProfile): string {
   const stack =
     `技术栈：${p.runtime_hint} · ${p.network_hint}`
     + (p.remote_ip ? ` (${p.remote_ip})` : '')
-    + (p.protocol_version ? ` · MCP ${p.protocol_version}` : '');
+    + (p.protocol_version ? ` · 协议 ${p.protocol_version}` : '');
   const behavior =
     `累计 ${p.request_count} 次调用 · 最高 ${p.max_parallel_burst} 路并发`
     + (p.avg_poll_interval_sec ? ` · 约每 ${p.avg_poll_interval_sec} 秒轮询` : '')
@@ -51,7 +51,7 @@ function peerCard(p: BridgePeerProfile): string {
     .map((t) => `<span class="fp-tg muted">${x(t)}</span>`)
     .join('');
   const ua = p.user_agent
-    ? `<div class="bfp-ua" title="${x(p.user_agent)}">UA：${x(truncate(p.user_agent, 76))}</div>`
+    ? `<div class="bfp-ua" title="${x(p.user_agent)}">客户端标识：${x(truncate(p.user_agent, 76))}</div>`
     : '';
 
   return (
@@ -155,7 +155,7 @@ export function createBridgeFingerprintController(
       peers = nextPeers ?? [];
       reports = nextReports ?? [];
     } catch (err) {
-      showToast(`读取桥接来客透视失败：${formatIpcError(err)}`);
+      showToast(`读取云电脑来访记录失败：${formatIpcError(err)}`);
       return;
     }
     renderPeers();
@@ -182,7 +182,7 @@ export function createBridgeFingerprintController(
       if (!(await ipc.copyTextClipboard(prompt)) && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(prompt);
       }
-      showToast(`已复制「${target}」盲测考卷！直接发给对方即可（支持 MCP 自动交卷，或把回复粘回来点研判）`);
+      showToast(`已复制「${target}」盲测题！直接发给对方即可（支持自动交卷，或把回复粘回来点研判）`);
     } catch (err) {
       showToast(`复制盲测考卷失败：${formatIpcError(err)}`);
     }
@@ -222,7 +222,7 @@ export function createBridgeFingerprintController(
     bound = true;
 
     $('bfpRefreshPeersBtn')?.addEventListener('click', () => {
-      void refresh().then(() => showToast('桥接来客透视已刷新'));
+      void refresh().then(() => showToast('云电脑来访记录已刷新'));
     });
 
     $('bfpCopyPromptBtn')?.addEventListener('click', () => void copyPrompt());

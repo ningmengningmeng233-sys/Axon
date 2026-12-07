@@ -68,14 +68,14 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
     let lower = cleaned.to_ascii_lowercase();
     if lower.contains("err_ngrok_334") || lower.contains("already online") {
         return (
-            "ngrok 固定域名当前正被另一处连接占用（ERR_NGROK_334）".into(),
-            "若刚关掉旧版小球 1，ngrok 云端约需 15~30 秒释放旧会话，请稍等几秒再点「启动」；或切到「通道与自诊」改用 Cloudflare / Tailscale".into(),
+            "固定域名正被另一处连接占用\n[技术详情] ERR_NGROK_334".into(),
+            "若刚关掉旧版软件，请稍等 15~30 秒再点「开始连接」，或先切换免费备用线路 / Tailscale".into(),
         );
     }
     if lower.contains("err_ngrok_108") || lower.contains("simultaneous ngrok agent sessions") {
         return (
-            "ngrok 免费账号同时只能在线 1 条隧道（ERR_NGROK_108）".into(),
-            "请先关闭其他设备或旧版客户端上的 ngrok，或在「通道与自诊」切换 Cloudflare / Tailscale".into(),
+            "免费账号同时只能连 1 条外网线路\n[技术详情] ERR_NGROK_108".into(),
+            "请先关闭其他设备上的连接，或切换免费备用线路 / Tailscale".into(),
         );
     }
     if lower.contains("err_ngrok_105")
@@ -84,20 +84,20 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
         || lower.contains("authtoken is missing")
     {
         return (
-            "ngrok 凭证（Authtoken）缺失、无效或已过期".into(),
-            "请点右下角 ⚙ 设置重新粘贴正确的 ngrok Authtoken，或先切 Cloudflare 免注册通道".into(),
+            "连接密钥缺失、无效或已过期\n[技术详情] Authtoken invalid or missing".into(),
+            "请点右下角设置重新粘贴正确的连接密钥，或先切换免注册线路".into(),
         );
     }
     if lower.contains("tailscale") {
         return (
-            cleaned.to_string(),
-            "也可在「通道与自诊」一键切换 ngrok / Cloudflare".into(),
+            format!("Tailscale 连接异常，请检查登录状态后重试\n[技术详情] {}", cleaned),
+            "也可在设置里一键切换免注册线路".into(),
         );
     }
     if lower.contains("status 429") || lower.contains("tunnelstore request failed") {
         return (
-            "Cloudflare 免费通道短时申请过多，触发了临时限流（429）".into(),
-            "已自动暂停重连避免继续受限；请稍等 1~2 分钟再点「启动」，或先切 Tailscale / ngrok".into(),
+            "免费备用线路申请太频繁，触发了临时限流\n[技术详情] HTTP 429 rate limited".into(),
+            "请等 1~2 分钟再点「开始连接」，或先改用 Tailscale".into(),
         );
     }
     if lower.contains("download cloudflared")
@@ -105,8 +105,8 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
         || lower.contains("trycloudflare")
     {
         return (
-            "Cloudflare 通道启动失败，暂时无法连接 Cloudflare 服务".into(),
-            "请检查网络连接或切换代理节点后重试，也可改用 ngrok / Tailscale 通道".into(),
+            "免费备用线路暂时连不上，请检查网络或代理".into(),
+            "请检查网络连接或切换代理后重试，也可改用 Tailscale".into(),
         );
     }
     if lower.contains("tls")
@@ -118,20 +118,20 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
         || lower.contains("10054")
     {
         return (
-            "无法与通道服务器完成加密连接（网络或代理中途断开）".into(),
-            "已自动尝试代理与直连均未连通；请切换代理节点，或在「通道与自诊」改用 Cloudflare 通道".into(),
+            "无法完成加密连接，网络或代理中途断开了".into(),
+            "已尝试代理与直连均未连通；请切换代理，或在设置里改用免注册线路".into(),
         );
     }
     if lower.contains("timed out") || lower.contains("timeout") {
         return (
-            "连接通道服务器超时".into(),
-            "当前网络或代理节点延迟过高；请更换低延迟节点，或在「通道与自诊」跑网络自诊 / 切 Cloudflare".into(),
+            "连接超时，当前网络响应太慢".into(),
+            "请检查网络或更换低延迟代理，或在设置里点「网络自诊」排查".into(),
         );
     }
     if lower.contains("proxy") || lower.contains("connection refused") || lower.contains("10061") {
         return (
-            "代理端口无响应，且直连未能连通服务器".into(),
-            "请确认代理软件已启动，或在设置中切换代理模式 / 改用 Cloudflare 通道".into(),
+            "本机代理端口没有响应，且直连也未能连上".into(),
+            "请确认代理软件已打开，或在设置中改用直连 / 切换免注册线路".into(),
         );
     }
     if lower.contains("dns")
@@ -140,13 +140,13 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
         || lower.contains("11001")
     {
         return (
-            "域名解析失败，暂时无法访问外网通道".into(),
-            "请检查本地网络与 DNS 设置，可在「通道与自诊」运行网络自诊".into(),
+            "域名解析失败，暂时连不上外网线路".into(),
+            "请检查本地网络与 DNS 设置，可在设置里运行「网络自诊」".into(),
         );
     }
     (
-        cleaned.to_string(),
-        "请检查网络或代理设置，可在「通道与自诊」跑网络自诊或切换 Cloudflare 通道".into(),
+        format!("连接线路遇到异常，请重试或换条线路\n[技术详情] {}", cleaned),
+        "请检查网络或代理设置，可在设置里点「网络自诊」或切换免注册线路".into(),
     )
 }
 

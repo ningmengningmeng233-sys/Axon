@@ -1,7 +1,7 @@
 import { localTodayKey } from '../shared/analytics.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
-import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
+import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, DailySpendSnapshot, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
 import { computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, createOrbCanvasController, formatOrbCompactTokens, normalizeOrbSize, normalizeOrbSkin } from './orb_canvas.ts';
 import type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbSizeTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
@@ -9,9 +9,9 @@ export { computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, formatO
 export type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbSizeTier, OrbSkinId, OrbTelemetry };
 
 export const BALL_SIZE_DIMS: Record<OrbSizeTier, { collapsed: number; expanded: number }> = {
-  sm: { collapsed: 50, expanded: 216 },
-  md: { collapsed: 58, expanded: 244 },
-  lg: { collapsed: 72, expanded: 280 },
+  sm: { collapsed: 50, expanded: 268 },
+  md: { collapsed: 58, expanded: 292 },
+  lg: { collapsed: 72, expanded: 320 },
 };
 
 export interface SparkPoint {
@@ -144,7 +144,7 @@ export function isRightDocked(
   availWidth: number,
   pillLeft = false,
   collapsedW = 72,
-  expandedW = 284,
+  expandedW = 292,
 ): boolean {
   const orbX = pillLeft && outerWidth > collapsedW + 12 ? screenX + outerWidth - collapsedW : screenX;
   return orbX + collapsedW / 2 >= availLeft + availWidth / 2 || orbX + expandedW > availLeft + availWidth;
@@ -188,13 +188,47 @@ export function createBallCapsuleController(hooks: BallCapsuleControllerHooks): 
       const lbl = ev.label.trim();
       if (ev.kill_switched || ev.has_pending_approval) {
         clr(); pSrc = 'state';
-        return put(true, lbl || (ev.kill_switched ? '已熔断' : '待审批'), 'approval', true);
+        return put(true, lbl || (ev.kill_switched ? '已急停' : '等你确认'), 'approval', true);
       }
       if ((st.visible && st.persistent && pSrc === 'progress') || (st.visible && !st.persistent && st.kind !== 'working')) return;
       if (next === 'working' && lbl) { clr(); pSrc = 'none'; return put(true, lbl, 'working', false); }
       if (st.visible && ((st.persistent && pSrc === 'state') || st.kind === 'working')) { clr(); pSrc = 'none'; put(false, '', st.kind, false); }
     },
   };
+}
+
+const fmtChipNum = (v: number): string =>
+  v >= 10 ? String(Math.round(v)) : v >= 1 ? String(Number(v.toFixed(1))) : v.toFixed(2);
+
+export function formatBallCollapsedSpend(spend?: DailySpendSnapshot | null): string {
+  if (!spend || !spend.has_data) return '';
+  if (spend.actual_cny > 0 && (spend.has_actual || spend.actual_cny >= 0.005)) {
+    return `¥${fmtChipNum(spend.actual_cny)}`;
+  }
+  if (spend.estimated_cny > 0 && (spend.has_estimated || spend.estimated_cny > 0.0001)) {
+    return `约¥${fmtChipNum(spend.estimated_cny)}`;
+  }
+  return '';
+}
+
+export function formatBallExpandedSpend(
+  spend?: DailySpendSnapshot | null,
+): { title: string; sub: string } | null {
+  if (!spend || !spend.has_data || (spend.actual_cny <= 0 && spend.estimated_cny <= 0)) return null;
+  return {
+    title: `今天实扣 ¥${Math.max(0, spend.actual_cny).toFixed(2)} · 约值 ¥${Math.max(0, spend.estimated_cny).toFixed(2)}`,
+    sub: '按今天开机以来余额变化计算',
+  };
+}
+
+export function shouldShowLiveCapsule(
+  capOn: boolean,
+  bgBusy: boolean,
+  hoverPillOn: boolean,
+  liveBriefActive: boolean,
+  hasSpend: boolean,
+): boolean {
+  return !capOn && bgBusy && (hoverPillOn ? !hasSpend : liveBriefActive);
 }
 
 const SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
@@ -223,6 +257,7 @@ function initBallUi(): void {
   const root = $('orb-root'), wrap = $('orb-wrap'), cv = $<HTMLCanvasElement>('orb-canvas');
   const img = $<HTMLImageElement>('orb-skin-img'), pill = $('orb-pill'), pillText = $('pill-text');
   const pillDot = $('pill-dot'), islandSpark = $<HTMLCanvasElement>('island-spark'), islandSub = $('island-sub');
+  const spendChip = $('orb-spend-chip');
   const islandActs = $('island-acts'), stopBtn = $<HTMLButtonElement>('btn-island-stop');
   const dashBtn = $('btn-island-dash'), fpBtn = $('btn-island-fp');
   if (!root || !img || !pill || !pillText) return;
@@ -251,7 +286,8 @@ function initBallUi(): void {
   let secBucket = 0;
   let sparkTickT: ReturnType<typeof setInterval> | null = null;
   let capSubText = '', lastWindowExpanded = false;
-  let lastMeterTitle = '智枢待机', lastMeterSub = '右键切换皮肤与桥接';
+  let lastMeterTitle = '智枢待机', lastMeterSub = '右键换皮肤或开始连接';
+  let dailySpend: DailySpendSnapshot | null = null;
 
   const getDims = () => BALL_SIZE_DIMS[ballSize];
   const applyBallSize = (sz?: string | null) => {
@@ -260,7 +296,7 @@ function initBallUi(): void {
   };
   applyBallSize('md');
 
-  const isFlowActive = (now = Date.now()) => lastFlowAt > 0 && now - lastFlowAt <= 12_000;
+  const isFlowActive = (now = Date.now()) => lastFlowAt > 0 && now - lastFlowAt <= 4_500;
   const renderSparkCanvas = () => {
     if (!islandSpark || islandSpark.hidden) return;
     const hasLive = liveSpark.some((v) => v > 0);
@@ -310,7 +346,7 @@ function initBallUi(): void {
     const spendStr = formatCompactSpend(todayCostUsd, usdToCny, displayCurrency);
     if (m.mode === 'baseline' && displayTok <= 0) {
       lastMeterTitle = '智枢待机';
-      lastMeterSub = '悬停看曲线 · 右键启桥接';
+      lastMeterSub = '悬停看趋势 · 右键开始连接';
     } else {
       lastMeterTitle = `${spendStr} · ${m.mainText}`;
       lastMeterSub = `${m.scaleLabel} ${m.percent}%`;
@@ -318,7 +354,7 @@ function initBallUi(): void {
     syncIsland();
   };
 
-  const triggerLiveFlow = (deltaTokens: number, ratePerMin?: number) => {
+  const triggerLiveFlow = (deltaTokens: number, ratePerMin?: number, autoExpand = true) => {
     const now = Date.now();
     const wasIdle = !isFlowActive(now);
     const add = Math.max(0, Math.round(deltaTokens || 0));
@@ -336,7 +372,7 @@ function initBallUi(): void {
     }
     lastFlowAt = now;
 
-    if (wasIdle || now - lastAutoExpandAt >= 24_000) {
+    if (autoExpand && (wasIdle || now - lastAutoExpandAt >= 24_000)) {
       liveBriefUntil = now + 4500;
       lastAutoExpandAt = now;
       if (liveRetractT !== null) clearTimeout(liveRetractT);
@@ -346,6 +382,7 @@ function initBallUi(): void {
       }, 4550);
     }
 
+    renderOrbMeter();
     orb?.setTelemetry(undefined, Math.max(liveRatePerMin, 120_000), 0.78);
     if (livePruneT !== null) clearTimeout(livePruneT);
     livePruneT = setTimeout(() => {
@@ -353,8 +390,7 @@ function initBallUi(): void {
       recentDeltaTok = 0;
       liveRatePerMin = 0;
       renderOrbMeter();
-    }, 12_200);
-    renderOrbMeter();
+    }, 4_600);
   };
 
   const applyOpacity = (pct: number) => {
@@ -415,6 +451,7 @@ function initBallUi(): void {
     todayCostUsd = snap.periods?.today?.cost_usd ?? 0;
     usdToCny = snap.usd_to_cny || 7.2;
     if (snap.currency === 'USD' || snap.currency === 'CNY') displayCurrency = snap.currency;
+    dailySpend = snap.daily_spend ?? null;
     historySpark = (snap.daily_history ?? [])
       .slice(-14)
       .map((d) => Math.max(0, d.total_tokens ?? 0));
@@ -468,15 +505,23 @@ function initBallUi(): void {
     const capOn = Boolean(capSt?.visible);
     const bgBusy = isFlowActive(now) || vis === 'working';
     const liveBriefActive = now < liveBriefUntil;
-    const showLive = !capOn && bgBusy && (hoverPillOn || liveBriefActive);
+    const hasSpend = Boolean(formatBallExpandedSpend(dailySpend));
+    const showLive = shouldShowLiveCapsule(capOn, bgBusy, hoverPillOn, liveBriefActive, hasSpend);
     const wantExp = capOn || hoverPillOn || showLive;
 
     root.classList.toggle('is-bg-busy', bgBusy);
     root.classList.toggle('is-expanded', wantExp);
     root.classList.toggle('is-live-flow', showLive);
     root.classList.toggle('is-hover-acts', wantExp && hoverPillOn);
+    if (spendChip) {
+      const chipTxt = formatBallCollapsedSpend(dailySpend);
+      spendChip.textContent = chipTxt;
+      spendChip.hidden = !chipTxt;
+    }
 
     if (!wantExp) {
+      root.classList.remove('is-spend-pill');
+      pill.removeAttribute('title');
       pill.hidden = true;
       pillText.textContent = '';
       if (islandSub) islandSub.textContent = '';
@@ -498,8 +543,8 @@ function initBallUi(): void {
       stopBtn.hidden = !showStop;
       stopBtn.classList.toggle('is-resume', killSwitched);
       stopBtn.title = killSwitched
-        ? '已急停：点此解除急停恢复远程桥接'
-        : '紧急刹车：立刻截断云端远程操控';
+        ? '已急停：点此恢复云电脑连接'
+        : '急停：立刻断开云电脑控制';
       stopBtn.innerHTML = killSwitched
         ? '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><polygon points="5,3.2 13,8 5,12.8"></polygon></svg>'
         : '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8"></rect></svg>';
@@ -508,6 +553,8 @@ function initBallUi(): void {
     if (fpBtn) fpBtn.hidden = showStop && !hoverPillOn;
 
     if (capOn && capSt) {
+      root.classList.remove('is-spend-pill');
+      pill.removeAttribute('title');
       root.dataset.pillKind = capSt.kind;
       pillText.textContent = capSt.label;
       if (islandSub) islandSub.textContent = capSubText || (killSwitched ? '点右侧按钮可恢复' : vis === 'working' ? '点右侧红钮秒断操控' : '');
@@ -515,6 +562,8 @@ function initBallUi(): void {
       if (pillDot) pillDot.hidden = false;
       if (islandActs) islandActs.hidden = !(hoverPillOn || showStop);
     } else if (showLive) {
+      root.classList.remove('is-spend-pill');
+      pill.removeAttribute('title');
       root.dataset.pillKind = '';
       const rateTxt = formatLiveRateChip(liveRatePerMin);
       pillText.textContent = rateTxt || (recentDeltaTok > 0 ? `+${formatOrbCompactTokens(recentDeltaTok)}` : lastMeterTitle);
@@ -527,13 +576,37 @@ function initBallUi(): void {
       renderSparkCanvas();
     } else {
       root.dataset.pillKind = '';
-      pillText.textContent = lastMeterTitle;
-      if (islandSub) islandSub.textContent = lastMeterSub;
-      const showCurve = liveSpark.some((v) => v > 0) || historySpark.length >= 2;
-      if (islandSpark) islandSpark.hidden = !showCurve;
-      if (pillDot) pillDot.hidden = showCurve;
-      if (islandActs) islandActs.hidden = false;
-      if (showCurve) renderSparkCanvas();
+      const expSpend = formatBallExpandedSpend(dailySpend);
+      if (expSpend) {
+        root.classList.add('is-spend-pill');
+        pill.title = `${expSpend.title}（${expSpend.sub}）`;
+        const sepIdx = expSpend.title.indexOf(' · ');
+        if (sepIdx > 0) {
+          const s1 = document.createElement('span');
+          s1.className = 'spend-seg';
+          s1.textContent = `${expSpend.title.slice(0, sepIdx)} ·`;
+          const s2 = document.createElement('span');
+          s2.className = 'spend-seg';
+          s2.textContent = expSpend.title.slice(sepIdx + 3);
+          pillText.replaceChildren(s1, document.createTextNode(' '), s2);
+        } else {
+          pillText.textContent = expSpend.title;
+        }
+        if (islandSub) islandSub.textContent = expSpend.sub;
+        if (islandSpark) islandSpark.hidden = true;
+        if (pillDot) pillDot.hidden = true;
+        if (islandActs) islandActs.hidden = false;
+      } else {
+        root.classList.remove('is-spend-pill');
+        pill.removeAttribute('title');
+        pillText.textContent = lastMeterTitle;
+        if (islandSub) islandSub.textContent = lastMeterSub;
+        const showCurve = liveSpark.some((v) => v > 0) || historySpark.length >= 2;
+        if (islandSpark) islandSpark.hidden = !showCurve;
+        if (pillDot) pillDot.hidden = showCurve;
+        if (islandActs) islandActs.hidden = false;
+        if (showCurve) renderSparkCanvas();
+      }
     }
 
     syncExp(true);
@@ -757,12 +830,15 @@ function initBallUi(): void {
     TAURI_EVENTS.BALL_LIVE_PULSE,
     (p) => {
       if ((p.delta_tokens ?? 0) > 0) {
-        triggerLiveFlow(p.delta_tokens, p.est_rate_tok_per_min);
+        triggerLiveFlow(p.delta_tokens, p.est_rate_tok_per_min, false);
       }
     },
   );
   trackListen<boolean>(TAURI_EVENTS.BALL_PASSTHROUGH, (on) => {
     root.classList.toggle('is-passthrough', Boolean(on));
+  });
+  trackListen<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (v) => {
+    orb?.setVisible?.(Boolean(v));
   });
   trackListen<BallPrefsPayload>(TAURI_EVENTS.BALL_PREFS_UPDATED, (p) => {
     budgetAmount = p.daily_budget_amount || 0;
@@ -794,7 +870,7 @@ function initBallUi(): void {
     evalBudgetAlert();
     applyState({
       tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,
-      has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已熔断' : '',
+      has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已急停' : '',
       skin: s.config.skin, edge_peek: Boolean(s.config.stealth.edge_peek), latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
     });
   }).catch(() => {});

@@ -1,4 +1,4 @@
-import type { AppearanceConfig, ThemeMode } from './ipc.ts';
+import type { AppearanceConfig, BackgroundImagePayload, ThemeMode } from './ipc.ts';
 import { DEFAULT_APPEARANCE_CONFIG } from './ipc.ts';
 
 export interface ThemePalette {
@@ -188,11 +188,89 @@ export function clampNumber(value: unknown, min: number, max: number, fallback: 
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+const BG_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const BG_REV_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+let bgCache: BackgroundImagePayload | null = null;
+let bgDesiredRev: string | null = null;
+let bgInFlight: { rev: string; promise: Promise<void> } | null = null;
+
+export function primeBackgroundCache(rev: string, dataUrl: string): void {
+  const cleanRev = rev.trim();
+  const cleanUrl = dataUrl.trim();
+  if (BG_REV_RE.test(cleanRev) && BG_DATA_URL_RE.test(cleanUrl)) {
+    bgCache = { rev: cleanRev, data_url: cleanUrl };
+    bgDesiredRev = cleanRev;
+  }
+}
+
+export function clearBackgroundCache(): void {
+  bgCache = null;
+  bgDesiredRev = null;
+}
+
+function applyBgCssToDoc(doc: Document | null | undefined, dataUrl: string | null): void {
+  if (!doc?.documentElement) return;
+  const rootStyle = doc.documentElement.style;
+  const shell = doc.querySelector('.shell, .dash-shell');
+  if (dataUrl && BG_DATA_URL_RE.test(dataUrl)) {
+    const safeUrl = dataUrl.replace(/"/g, '%22');
+    rootStyle.setProperty('--custom-background-image', `url("${safeUrl}")`);
+    shell?.classList.add('has-custom-background');
+  } else {
+    rootStyle.removeProperty('--custom-background-image');
+    shell?.classList.remove('has-custom-background');
+  }
+}
+
+export async function syncCustomBackground(
+  rev: string | null | undefined,
+  fetcher: () => Promise<BackgroundImagePayload | null>,
+  doc: Document | null | undefined = typeof document !== 'undefined' ? document : null,
+): Promise<void> {
+  const cleanRev = typeof rev === 'string' && BG_REV_RE.test(rev.trim()) ? rev.trim() : null;
+  bgDesiredRev = cleanRev;
+  if (!cleanRev) {
+    bgCache = null;
+    applyBgCssToDoc(doc, null);
+    return;
+  }
+  if (bgCache && bgCache.rev === cleanRev) {
+    applyBgCssToDoc(doc, bgCache.data_url);
+    return;
+  }
+  if (bgInFlight && bgInFlight.rev === cleanRev) {
+    await bgInFlight.promise;
+    return;
+  }
+  const task = (async () => {
+    try {
+      const payload = await fetcher();
+      if (bgDesiredRev !== cleanRev) return;
+      if (payload && BG_DATA_URL_RE.test(payload.data_url.trim())) {
+        const activeRev = BG_REV_RE.test(payload.rev.trim()) ? payload.rev.trim() : cleanRev;
+        bgCache = { rev: activeRev, data_url: payload.data_url.trim() };
+        applyBgCssToDoc(doc, bgCache.data_url);
+      } else {
+        bgCache = null;
+        applyBgCssToDoc(doc, null);
+      }
+    } catch {
+      // Ignore background fetch error so UI remains responsive
+    } finally {
+      if (bgInFlight?.rev === cleanRev) bgInFlight = null;
+    }
+  })();
+  bgInFlight = { rev: cleanRev, promise: task };
+  await task;
+}
+
 export function normalizeAppearance(
   input: Partial<AppearanceConfig> | null | undefined,
   fallbackTheme?: ThemeMode,
 ): AppearanceConfig {
   const preset = resolveThemePreset(input?.theme_preset, fallbackTheme);
+  const rawRev = typeof input?.background_image_rev === 'string' ? input.background_image_rev.trim() : '';
   return {
     theme_preset: preset.id,
     glass_opacity: clampNumber(input?.glass_opacity, 15, 100, DEFAULT_APPEARANCE_CONFIG.glass_opacity),
@@ -200,11 +278,7 @@ export function normalizeAppearance(
     ui_zoom: clampNumber(input?.ui_zoom, 75, 150, DEFAULT_APPEARANCE_CONFIG.ui_zoom),
     windows_backdrop: input?.windows_backdrop === 'blur' ? 'blur' : 'acrylic',
     accent_color: normalizeHex(input?.accent_color),
-    background_image:
-      typeof input?.background_image === 'string' &&
-      /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(input.background_image.trim())
-        ? input.background_image.trim()
-        : null,
+    background_image_rev: BG_REV_RE.test(rawRev) ? rawRev : null,
     background_opacity: clampNumber(input?.background_opacity, 0, 100, DEFAULT_APPEARANCE_CONFIG.background_opacity),
   };
 }
@@ -293,14 +367,10 @@ export function applyAppearanceToDocument(
     rootStyle.setProperty(k, v);
   }
 
-  const shell = doc.querySelector('.shell');
-  if (resolved.background_image) {
-    const safeUrl = resolved.background_image.replace(/"/g, '%22');
-    rootStyle.setProperty('--custom-background-image', `url("${safeUrl}")`);
-    shell?.classList.add('has-custom-background');
-  } else {
-    rootStyle.removeProperty('--custom-background-image');
-    shell?.classList.remove('has-custom-background');
+  if (resolved.background_image_rev && bgCache?.rev === resolved.background_image_rev) {
+    applyBgCssToDoc(doc, bgCache.data_url);
+  } else if (!resolved.background_image_rev) {
+    applyBgCssToDoc(doc, null);
   }
 
   if (doc.body) {

@@ -71,6 +71,28 @@ pub fn show_fatal_error(title: &str, msg: &str) {
         .status();
 }
 
+pub fn send_system_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
+    let _ = std::thread::Builder::new()
+        .name("lingo-mac-notify".to_string())
+        .spawn(move || {
+            let _ = Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &title,
+                    &body,
+                ])
+                .status();
+        });
+}
+
 pub fn harden_webview_release(window: &tauri::WebviewWindow) {
     #[cfg(not(debug_assertions))]
     let _ = window.with_webview(|webview| {

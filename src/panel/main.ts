@@ -30,10 +30,12 @@ import {
 import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import {
+  askConfirm,
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_HOME_MODULE_PREFS,
   DEFAULT_MONITOR_CONFIG,
+  extractErrorParts,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -52,8 +54,10 @@ import {
   type HomeModuleId,
   type HomeModulePref,
   type LimitProviderStatus,
+  type McpClientConnectedEvent,
   type MonitorConfig,
   type MonitorSnapshot,
+  type RemoteConfigState,
   type SwitchWorkspaceOutcome,
   type TokenStatsSnapshot,
   type TunnelKind,
@@ -83,7 +87,14 @@ import {
   resolveVerticalDrag,
   resolveWorkspaceLabel,
 } from '../shared/format.ts';
-import { applyAppearanceToDocument, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
+import {
+  applyAppearanceToDocument,
+  clearBackgroundCache,
+  primeBackgroundCache,
+  syncCustomBackground,
+  THEME_PRESETS,
+  type ThemePreset,
+} from '../shared/themes.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
@@ -94,21 +105,29 @@ import {
   buildUniversalCopyPayload,
   completeWorkspaceSwitch,
   computeSettingsSearchVisibility,
+  countCombinedUndoableCheckpoints,
   countUndoableCheckpoints,
+  countUndoableFromDiskCheckpoints,
   createWorkspaceRulesLoader,
   formatActivityTime,
+  formatCloudConnectedBanner,
   formatHeroTokens,
   formatTunnelRetryStatus,
+  formatVersionBlockText,
+  formatVersionUpdateText,
   getWindowBehaviorMeta,
   groupActivitiesFallback,
   isLocalFallbackState,
   isMiniCardViewport,
+  isSafeHttpUrl,
   LIMIT_PROVIDER_CATALOG,
   nextWindowBehavior,
   PANEL_VIEWS,
   parseIgnorePatternSet,
   parseUnifiedDiffLines,
   PERIOD_SCOPES,
+  selectDiskFallbackCheckpoints,
+  shouldShowUpdateBanner,
   splitMcpEndpointAndToken,
   toggleIgnorePresetText,
   type McpCopyMode,
@@ -123,30 +142,39 @@ export {
   buildUniversalCopyPayload,
   completeWorkspaceSwitch,
   computeSettingsSearchVisibility,
+  countCombinedUndoableCheckpoints,
   countUndoableCheckpoints,
+  countUndoableFromDiskCheckpoints,
   createWorkspaceRulesLoader,
   formatActivityTime,
+  formatCloudConnectedBanner,
   formatCompactTokens,
   formatHeroTokens,
   formatTunnelRetryStatus,
+  formatVersionBlockText,
+  formatVersionUpdateText,
   getWindowBehaviorMeta,
   groupActivitiesFallback,
   isLocalFallbackState,
   isMiniCardViewport,
+  isSafeHttpUrl,
   nextWindowBehavior,
   PANEL_VIEWS,
   parseIgnorePatternSet,
   parseUnifiedDiffLines,
   PERIOD_SCOPES,
+  selectDiskFallbackCheckpoints,
+  shouldShowUpdateBanner,
   splitMcpEndpointAndToken,
   toggleIgnorePresetText,
 };
 export type { DiffLine } from './logic.ts';
 
 const CUSTOM_SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
+const DISMISSED_VER_KEY = 'lingohub.v2.dismissedVer';
 const TOOL_LABELS: Readonly<Record<string, string>> = {
-  workspace_info: '工作区',
-  list_directory: '列目录',
+  workspace_info: '文件夹信息',
+  list_directory: '查看文件夹',
   find_files: '找文件',
   search_text: '搜文本',
   read_file: '读文件',
@@ -168,11 +196,11 @@ const STATUS_LABELS: Readonly<Record<string, string>> = {
 };
 
 const CH_META: ReadonlyArray<readonly [TunnelKind, string, string]> = [
-  ['ngrok', 'ngrok', '固定域名 · Token'],
-  ['cloudflare', 'CF', '免费免注册'],
-  ['tailscale', 'Tailscale', '本机零配置'],
-  ['custom', '自建', 'frpc / bore / URL'],
-  ['none', '本机', '127.0.0.1 直连'],
+  ['ngrok', '固定域名', '固定域名 · 连接密码'],
+  ['cloudflare', '免注册线路', '10 秒就通'],
+  ['tailscale', 'Tailscale', '本机稳定直连'],
+  ['custom', '自建', '自定义中转地址'],
+  ['none', '本机', '仅本机使用'],
 ];
 
 type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions';
@@ -192,7 +220,7 @@ const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
   projects: '项目',
   models: '模型',
   trends: '趋势',
-  sessions: '桥接',
+  sessions: '记录',
 };
 
 const PANEL_VIEW_ICONS: Readonly<Record<ActivePanelView, string>> = {
@@ -251,7 +279,7 @@ function buttonById(id: string): HTMLButtonElement | null {
 }
 
 function basenameOf(p: string | null | undefined): string {
-  if (!p) return '未选择工作区';
+  if (!p) return '未选文件夹';
   const clean = p.replace(/[\\/]+$/, '');
   const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
   return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
@@ -363,8 +391,12 @@ function initPanelUi(): void {
   const selExportPeriod = selectById('sel-export-period');
 
   let currentSnap: AppStateSnapshot | null = null;
+  let currentRemoteConfig: RemoteConfigState | null = null;
   let currentMonitor: MonitorSnapshot = createEmptyMonitorSnapshot('CNY');
   let currentSessions: ActivitySessionGroup[] = [];
+  let currentCheckpoints: CheckpointSummary[] = [];
+  let cloudConnWsId: string | null = null;
+  let cloudConnWsName: string | null = null;
   let currentTokenStats: TokenStatsSnapshot | null = null;
   let currentPeriod: UsagePeriodKey = 'today';
   let currentCurrency: CurrencyCode = 'CNY';
@@ -372,7 +404,7 @@ function initPanelUi(): void {
   let currentModulePrefs: HomeModulePref[] = DEFAULT_HOME_MODULE_PREFS.map((m) => ({ ...m }));
   let currentWindowBehavior: WindowBehavior = 'normal';
   let activePanelView: ActivePanelView = 'home';
-  let bridgeBarExpanded = false;
+  let bridgeBarExpanded = true;
   let trendsViewState: TrendsViewState = { days: 14, metric: 'tokens', chartMode: 'area' };
   let toolsViewState: ToolsViewState = { sortBy: 'tokens', expandedToolId: null };
   let projectsViewState: ProjectsViewState = { sortBy: 'tokens', expandedProjectKey: null };
@@ -397,9 +429,16 @@ function initPanelUi(): void {
   let rulesDirty = false;
   let reauthNoticed = false;
   let dragActive = false;
-  let initialBridgeAutoExpanded = false;
   let hubWizard: HubWizardController | null = null;
   const unlisteners: Array<() => void> = [];
+  const renderTechErrorBox = (host: HTMLElement, mainText: string, detailText: string | null) => {
+    host.replaceChildren(mk('span', undefined, mainText));
+    if (detailText) {
+      const det = mk('details', 'tech-details');
+      det.append(mk('summary', undefined, '技术详情'), mk('pre', undefined, detailText));
+      host.appendChild(det);
+    }
+  };
   const trackUnlisten = (p: Promise<() => void>) => {
     void p.then((fn) => unlisteners.push(fn)).catch(() => {});
   };
@@ -899,8 +938,8 @@ function initPanelUi(): void {
     setTxt('val-ui-zoom', `${appearance.ui_zoom}%`);
     if (selWindowsBackdrop) selWindowsBackdrop.value = appearance.windows_backdrop;
     if (inputAccentColor) inputAccentColor.value = appearance.accent_color ?? presetMeta.colors.accent;
-    setHid('btn-clear-bg-image', !appearance.background_image);
-    setHid('bg-opacity-row', !appearance.background_image);
+    setHid('btn-clear-bg-image', !appearance.background_image_rev);
+    setHid('bg-opacity-row', !appearance.background_image_rev);
     if (sliderBgOpacity) sliderBgOpacity.value = String(appearance.background_opacity);
     setTxt('val-bg-opacity', `${appearance.background_opacity}%`);
   };
@@ -908,6 +947,9 @@ function initPanelUi(): void {
   let onThemePaletteChanged: (() => void) | null = null;
   const applyAndSyncAppearance = (partial: Partial<AppearanceConfig>, themeHint?: AppStateSnapshot['theme']) => {
     const resolved = applyAppearanceToDocument(partial, themeHint, document);
+    if (isTauriRuntime()) {
+      void syncCustomBackground(resolved.background_image_rev, ipc.getBackgroundImage, document);
+    }
     syncAppearanceControls(resolved);
     onThemePaletteChanged?.();
     return resolved;
@@ -1069,7 +1111,7 @@ function initPanelUi(): void {
     const pitch = cell + gap;
     const width = cols * cell + (cols - 1) * gap;
     const gridH = 7 * cell + 6 * gap;
-    const totalH = gridH + 13;
+    const totalH = gridH + 17;
     const source = currentMonitor.daily_history.length > 0
       ? currentMonitor.daily_history
       : (currentTokenStats?.heatmap ?? []);
@@ -1083,7 +1125,7 @@ function initPanelUi(): void {
       )
       .join('');
     const labels = model.months
-      .map((m) => `<text class="heat-month" x="${m.col * pitch}" y="${gridH + 10}">${m.label}</text>`)
+      .map((m) => `<text class="heat-month" x="${m.col * pitch}" y="${gridH + 14}">${m.label}</text>`)
       .join('');
     const defs =
       '<defs><filter id="homeHeatGlow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="2.2" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>';
@@ -1103,7 +1145,7 @@ function initPanelUi(): void {
     const calls = Number(target.dataset.calls || 0);
     const moneyText = cost > 0 ? ` · ${formatMoneyFromUsd(cost, currentCurrency, currentMonitor.usd_to_cny)}` : '';
     heatmapTip.textContent =
-      tok > 0 ? `${date} · ${formatCompactTokens(tok)} tok${moneyText} · ${calls}次` : `${date} · 无用量`;
+      tok > 0 ? `${date} · ${formatCompactTokens(tok)} 字数${moneyText} · ${calls}次` : `${date} · 无用量`;
     heatmapTip.hidden = false;
     const x = Math.min(window.innerWidth - heatmapTip.offsetWidth - 10, Math.max(10, ev.clientX - heatmapTip.offsetWidth / 2));
     const y = Math.max(10, ev.clientY - 34);
@@ -1145,10 +1187,13 @@ function initPanelUi(): void {
     if (currentMonitor.last_error || currentMonitor.rate_source !== 'live' || hasCachedLimit) {
       bar.hidden = false;
       bar.className = 'monitor-status-bar is-offline';
-      const detail = currentMonitor.last_error
-        ? `离线缓存：${currentMonitor.last_error}`
-        : `离线缓存 · 更新于 ${formatRelativeTime(currentMonitor.last_scan_ms)}`;
-      setTxt('monitor-status-text', detail);
+      const txtEl = byId('monitor-status-text');
+      if (currentMonitor.last_error) {
+        const parts = extractErrorParts(currentMonitor.last_error);
+        if (txtEl) renderTechErrorBox(txtEl, `离线缓存：${parts.message}`, parts.detail);
+      } else if (txtEl) {
+        txtEl.textContent = `离线缓存 · 更新于 ${formatRelativeTime(currentMonitor.last_scan_ms)}`;
+      }
       if (retryBtn) retryBtn.hidden = false;
       return;
     }
@@ -1177,7 +1222,7 @@ function initPanelUi(): void {
 
     const heroText = formatHeroTokens(totalTokens);
     heroTokens.textContent = heroText;
-    heroTokens.title = `${heroText} tokens`;
+    heroTokens.title = `${heroText} 字数单位`;
     heroTokens.classList.toggle('is-long', heroText.length >= 10 && heroText.length < 13);
     heroTokens.classList.toggle('is-xl', heroText.length >= 13);
     setTxt('hero-tokens-compact', formatCompactTokens(totalTokens));
@@ -1212,16 +1257,20 @@ function initPanelUi(): void {
     const rateColor = getRateHeatColor(rate, document.documentElement.dataset.theme === 'light');
     const heroRateEl = byId('hero-rate');
     if (heroRateEl) {
-      heroRateEl.textContent = `${formatCompactTokens(rate)} tok/m`;
+      heroRateEl.textContent = `${formatCompactTokens(rate)} 字/分`;
       heroRateEl.style.color = rate > 0 ? rateColor : '';
     }
     const tr = byId('title-rate');
     if (tr) {
       tr.hidden = rate <= 0;
-      tr.textContent = `${formatCompactTokens(rate)}/m`;
+      tr.textContent = `${formatCompactTokens(rate)}/分`;
       tr.style.color = rate > 0 ? rateColor : '';
     }
-    setTxt('etag-saved-badge', savedTokens > 0 ? `MCP 省 ${formatCompactTokens(savedTokens)}` : `MCP ${mcpCalls}次`);
+    const savedBadge = byId('etag-saved-badge');
+    if (savedBadge) {
+      savedBadge.hidden = savedTokens <= 0;
+      savedBadge.textContent = savedTokens > 0 ? `智枢帮你省了 ${formatCompactTokens(savedTokens)} 字数` : '';
+    }
 
     const hitPct = Math.round(Math.max(0, Math.min(1, stats.cache_hit_ratio)) * 100);
     setTxt(
@@ -1248,18 +1297,20 @@ function initPanelUi(): void {
     }
 
     const cardEl = byId('card-limits');
-    const activeLimits = currentMonitor.limits.filter((p) => p.status !== 'unconfigured' || p.windows.length > 0);
-    setTxt('limits-meta', activeLimits.length > 0 ? `${activeLimits.length} 家已接入` : '未配置');
+    const activeLimits = currentMonitor.limits.filter(
+      (p) => p.status !== 'unconfigured' || p.windows.length > 0 || Boolean(p.unavailable_reason),
+    );
+    setTxt('limits-meta', activeLimits.length > 0 ? `${activeLimits.length} 家已接入 · 按最快用完排序` : '未配置');
     if (cardEl) cardEl.classList.toggle('is-compact-empty', activeLimits.length === 0);
 
     if (activeLimits.length === 0) {
       const strip = mk('div', 'limits-empty-strip');
-      const allowScan = Boolean(currentSnap?.config.monitor?.allow_third_party_cred_scan);
+      const allowScan = currentSnap?.config.monitor?.allow_third_party_cred_scan ?? true;
       strip.append(
         mk(
           'span',
           'limits-empty-txt',
-          allowScan ? '暂未接入套餐额度 · 点击配置或自动探测' : '未开启本机客户端额度扫描 · 默认仅守本机隐私',
+          allowScan ? '暂未接入套餐额度 · 点击配置或自动探测' : '已关闭本机额度读取 · 只在自己电脑查余额，绝不上传或保存任何账号密码',
         ),
       );
       if (!allowScan && isTauriRuntime()) {
@@ -1295,17 +1346,34 @@ function initPanelUi(): void {
       left.append(icon, name);
       if (provider.plan_label) left.appendChild(mk('span', 'limit-plan-tag', provider.plan_label));
 
-      const statusLabel =
-        provider.status === 'ok' ? '实时' : provider.status === 'cached' ? '离线缓存' : provider.status === 'error' ? '异常' : '未配置';
-      const statusTag = mk('span', `limit-status-tag ${provider.status}`, statusLabel);
-      if (provider.error_message) statusTag.title = provider.error_message;
+      const isUnavail = provider.status === 'unavailable' || Boolean(provider.unavailable_reason);
+      const statusLabel = isUnavail
+        ? '暂不可查'
+        : provider.status === 'ok'
+          ? '实时'
+          : provider.status === 'cached'
+            ? '离线缓存'
+            : provider.status === 'error'
+              ? '异常'
+              : '未配置';
+      const statusTag = mk('span', `limit-status-tag ${isUnavail ? 'cached' : provider.status}`, statusLabel);
+      const tipMsg = provider.unavailable_reason || provider.error_message;
+      if (tipMsg) statusTag.title = tipMsg;
       head.append(left, statusTag);
       card.appendChild(head);
 
-      if (provider.windows.length === 0 && provider.error_message) {
-        const errLine = mk('div', 'small', provider.error_message);
-        errLine.title = provider.error_message;
-        card.appendChild(errLine);
+      if (provider.windows.length === 0 && (isUnavail || provider.error_message)) {
+        if (isUnavail) {
+          const note = provider.unavailable_reason || '这个渠道暂时查不到余额';
+          const errLine = mk('div', 'small muted', note);
+          errLine.title = note;
+          card.appendChild(errLine);
+        } else {
+          const parts = extractErrorParts(provider.error_message || '这个渠道暂时查不到余额');
+          const box = mk('div', 'small');
+          renderTechErrorBox(box, parts.message, parts.detail);
+          card.appendChild(box);
+        }
       } else {
         for (const win of provider.windows) {
           const item = mk('div', 'limit-window-item');
@@ -1426,10 +1494,10 @@ function initPanelUi(): void {
         line.append(lWrap, mk('span', 'token-split-val', formatHeroTokens(val)));
         rail.appendChild(line);
       };
-      addSplitLine('Input (缓存命中)', `${split.cacheHitPct}%`, split.cacheReadTokens);
-      addSplitLine('Input (缓存未命中)', `${split.cacheMissPct}%`, split.cacheMissTokens);
-      addSplitLine('Output', '', split.outputTokens);
-      if (split.reasoningTokens > 0) addSplitLine('Reasoning', '', split.reasoningTokens);
+      addSplitLine('输入（已缓存）', `${split.cacheHitPct}%`, split.cacheReadTokens);
+      addSplitLine('输入（新读取）', `${split.cacheMissPct}%`, split.cacheMissTokens);
+      addSplitLine('AI 回答', '', split.outputTokens);
+      if (split.reasoningTokens > 0) addSplitLine('深度思考', '', split.reasoningTokens);
       content.appendChild(rail);
 
       if (client.models.length > 0) {
@@ -1460,22 +1528,70 @@ function initPanelUi(): void {
     }
   };
 
+  const renderCloudConnBanner = () => {
+    const banner = byId('cloud-conn-banner');
+    if (!banner) return;
+    const tunnelAlive =
+      !currentSnap?.kill_switched &&
+      (currentSnap?.tunnel_state.phase !== 'Off' || currentSnap?.config.tunnel_kind === 'none');
+    const sameWs =
+      !cloudConnWsId ||
+      !currentSnap?.active_workspace_id ||
+      cloudConnWsId === currentSnap.active_workspace_id;
+    if (cloudConnWsName && tunnelAlive && sameWs) {
+      banner.textContent = formatCloudConnectedBanner(cloudConnWsName);
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+      banner.textContent = '';
+    }
+  };
+
   const renderSessionsCard = () => {
     const rawEvents = currentSnap?.recent_activities ?? [];
     const groups = currentSessions.length > 0
       ? currentSessions
       : groupActivitiesFallback(rawEvents, currentSnap?.active_workspace_id ?? '');
 
-    const undo = countUndoableCheckpoints(rawEvents);
-    setTxt('sessions-meta', `${groups.length} 组`);
+    const undoneIds = new Set(currentCheckpoints.filter((c) => c.undone).map((c) => c.id));
+    const undo = countCombinedUndoableCheckpoints(rawEvents, currentCheckpoints);
+    const coveredCpIds = new Set<string>();
+    for (const g of groups) {
+      for (const id of g.checkpoint_ids) coveredCpIds.add(id);
+      for (const ev of g.events) {
+        if (ev.checkpoint_id) coveredCpIds.add(ev.checkpoint_id);
+      }
+    }
+    const diskFallback = selectDiskFallbackCheckpoints(currentCheckpoints, coveredCpIds);
+
+    setTxt(
+      'sessions-meta',
+      groups.length > 0 ? `${groups.length} 组` : diskFallback.length > 0 ? `${diskFallback.length} 条可还原` : '0 组',
+    );
     setTxt('btn-undo-5m', undo.m5 ? `撤回 5m (${undo.m5})` : '撤回 5m');
     setTxt('btn-undo-15m', undo.m15 ? `15m (${undo.m15})` : '15m');
+
+    const runTimedUndo = async (mins: 5 | 15) => {
+      const cnt = mins === 5 ? undo.m5 : undo.m15;
+      if (cnt <= 0) {
+        showToast(`最近 ${mins} 分钟内没有可恢复的改动`);
+        return;
+      }
+      if (!(await askConfirm(`确定要撤回最近 ${mins} 分钟内的全部 AI 改动吗？当前文件里的新改动会被恢复为修改前版本。`, '确认撤回'))) return;
+      void ipc
+        .undoCheckpoint(undefined, mins)
+        .then((restored) => {
+          showToast(`已撤回 ${restored.length} 项改动`);
+          return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
+        })
+        .catch(fail);
+    };
 
     const populateSessionsList = (list: HTMLElement | null, maxGroups: number) => {
       if (!list) return;
       list.replaceChildren();
-      if (groups.length === 0) {
-        list.appendChild(mk('div', 'empty-quiet', '暂无桥接会话 · AI 连接后自动按任务归组'));
+      if (groups.length === 0 && diskFallback.length === 0) {
+        list.appendChild(mk('div', 'empty-quiet', '暂无云电脑干活记录 · 连上 AI 后自动按任务归组'));
         return;
       }
 
@@ -1497,20 +1613,27 @@ function initPanelUi(): void {
         main.append(titleEl, subEl);
 
         const actions = mk('div', 'session-actions');
+        const activeCpIds = group.checkpoint_ids.filter((id) => !undoneIds.has(id));
         if (group.checkpoint_ids.length > 0) {
-          const rbBtn = mk('button', 'micro-btn', `整段撤回 (${group.checkpoint_ids.length})`);
+          const rbBtn = mk(
+            'button',
+            'micro-btn',
+            activeCpIds.length > 0 ? `整段撤回 (${activeCpIds.length})` : '已整段撤回',
+          );
           rbBtn.type = 'button';
-          rbBtn.addEventListener('click', (ev) => {
+          rbBtn.disabled = activeCpIds.length === 0;
+          rbBtn.addEventListener('click', async (ev) => {
             ev.stopPropagation();
+            if (!(await askConfirm(`确定要一次撤回这 ${activeCpIds.length} 处改动，把文件恢复到操作前的样子吗？`, '确认撤回'))) return;
             void ipc
-              .rollbackSession(group.checkpoint_ids)
+              .rollbackSession(activeCpIds)
               .then((res) => {
                 showToast(
                   res.errors.length > 0
-                    ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败`
+                    ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败：${formatIpcError(res.errors[0])}`
                     : `已整段撤回 ${res.restored} 处改动`,
                 );
-                return Promise.allSettled([refreshState(), refreshSessions()]);
+                return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
               })
               .catch(failMsg('整段撤回失败'));
           });
@@ -1533,15 +1656,18 @@ function initPanelUi(): void {
           stepHead.appendChild(left);
           if (step.checkpoint_id) {
             const cid = step.checkpoint_id;
-            const undoStep = mk('button', 'micro-btn', '撤销');
+            const isUndone = undoneIds.has(cid);
+            const undoStep = mk('button', 'micro-btn', isUndone ? '已还原' : '撤销');
             undoStep.type = 'button';
-            undoStep.addEventListener('click', (ev) => {
+            undoStep.disabled = isUndone;
+            undoStep.addEventListener('click', async (ev) => {
               ev.stopPropagation();
+              if (!(await askConfirm('确定要把这步改动恢复到修改前的样子吗？当前文件里的新改动会被覆盖。', '确认撤回'))) return;
               void ipc
                 .undoCheckpoint(cid)
                 .then((restored) => {
                   showToast(`已撤销 ${restored.length} 个文件改动`);
-                  return Promise.allSettled([refreshState(), refreshSessions()]);
+                  return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
                 })
                 .catch(failMsg('撤销失败'));
             });
@@ -1566,6 +1692,42 @@ function initPanelUi(): void {
         card.append(head, acc);
         list.appendChild(card);
       }
+
+      if (diskFallback.length > 0) {
+        for (const cp of diskFallback.slice(0, Math.max(5, maxGroups))) {
+          const card = mk('div', 'session-card');
+          const head = mk('div', 'session-head');
+          const main = mk('div', 'session-main');
+          const opLabel = cp.op === 'delete' ? '删掉的' : cp.op === 'move' ? '移动的' : '改过的';
+          const titleEl = mk('span', 'session-title', `${opLabel} ${cp.target_name}`);
+          titleEl.title = cp.target_path;
+          const subEl = mk(
+            'span',
+            'session-sub',
+            `${formatRelativeTime(cp.ts_unix_secs * 1000)}${cp.undone ? ' · 已还原' : ' · 来自本机备份'}`,
+          );
+          main.append(titleEl, subEl);
+          const actions = mk('div', 'session-actions');
+          const btn = mk('button', 'micro-btn', cp.undone ? '已还原' : '还原');
+          btn.type = 'button';
+          btn.disabled = cp.undone;
+          btn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            if (!(await askConfirm(`确定要把「${cp.target_name}」恢复到 AI 改之前的样子吗？当前文件里的新改动会被覆盖。`, '确认还原'))) return;
+            void ipc
+              .undoCheckpoint(cp.id)
+              .then(() => {
+                showToast(`已还原「${cp.target_name}」`);
+                return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
+              })
+              .catch(failMsg('还原失败'));
+          });
+          actions.appendChild(btn);
+          head.append(main, actions);
+          card.appendChild(head);
+          list.appendChild(card);
+        }
+      }
     };
 
     populateSessionsList(byId('sessions-list'), 6);
@@ -1574,24 +1736,16 @@ function initPanelUi(): void {
     if (sessionsStage && activePanelView === 'sessions') {
       sessionsStage.replaceChildren();
       const tb = mk('div', 'subview-toolbar');
-      const leftMeta = mk('span', 'micro-label', `桥接任务会话 · ${groups.length} 组`);
+      const leftMeta = mk('span', 'micro-label', `云电脑干活记录 · ${groups.length} 组`);
       const acts = mk('div', 'card-toolbar-actions');
       for (const mins of [5, 15] as const) {
         const count = mins === 5 ? undo.m5 : undo.m15;
         const b = mk('button', 'micro-btn', count ? `撤回 ${mins}m (${count})` : `撤回 ${mins}m`);
         b.type = 'button';
-        b.addEventListener('click', () => {
-          void ipc
-            .undoCheckpoint(undefined, mins)
-            .then((restored) => {
-              showToast(`已撤回 ${restored.length} 项改动`);
-              return Promise.allSettled([refreshState(), refreshSessions()]);
-            })
-            .catch(fail);
-        });
+        b.addEventListener('click', () => runTimedUndo(mins));
         acts.appendChild(b);
       }
-      const wide = mk('button', 'ctrl-btn ctrl-accent', '仪表板查看 ↗');
+      const wide = mk('button', 'ctrl-btn ctrl-accent', '用量统计查看 ↗');
       wide.type = 'button';
       wide.addEventListener('click', () => openDashboard('sessions'));
       acts.appendChild(wide);
@@ -1605,11 +1759,10 @@ function initPanelUi(): void {
   const syncBridgeBarVisibility = () => {
     const bar = byId('bridge-bar');
     const btn = buttonById('btn-bridge-toggle');
-    const show = activePanelView === 'sessions' || bridgeBarExpanded;
-    if (bar) bar.hidden = !show;
+    if (bar) bar.hidden = false;
     if (btn) {
-      btn.setAttribute('aria-expanded', String(show));
-      btn.classList.toggle('is-open', show);
+      btn.setAttribute('aria-expanded', 'true');
+      btn.classList.add('is-open');
     }
   };
 
@@ -1725,7 +1878,6 @@ function initPanelUi(): void {
   };
 
   const switchPanelView = (view: ActivePanelView) => {
-    if (activePanelView === 'sessions' && view !== 'sessions') bridgeBarExpanded = false;
     activePanelView = view;
     if (settingsDrawer && !settingsDrawer.hidden) settingsDrawer.hidden = true;
     renderActiveSubview();
@@ -1772,7 +1924,7 @@ function initPanelUi(): void {
         if (item.needsBaseUrl) {
           baseUrlInput = mk('input');
           baseUrlInput.type = 'text';
-          baseUrlInput.placeholder = '接口 Base URL（如 https://api.example.com）';
+          baseUrlInput.placeholder = '接口网址（如 https://api.example.com）';
           form.appendChild(baseUrlInput);
         }
         form.appendChild(secretInput);
@@ -1835,8 +1987,8 @@ function initPanelUi(): void {
     renderActiveSubview();
 
     const tokText = snap.tokscale_available
-      ? `独立扫描引擎 tokscale ${snap.tokscale_version ?? '已就绪'}`
-      : '首次扫描将自动下载校验 tokscale 引擎';
+      ? `本地用量扫描引擎 ${snap.tokscale_version ?? '已就绪'}`
+      : '首次扫描将自动下载校验本地用量扫描引擎';
     const rtNames = snap.local_runtimes.filter((r) => r.running).map((r) => r.label);
     setTxt('scan-engine-status', `${tokText}${rtNames.length ? ` · 运行中: ${rtNames.join(' / ')}` : ''}`);
   };
@@ -1892,23 +2044,23 @@ function initPanelUi(): void {
 
     const cfgK = snap?.config.tunnel_kind ?? 'cloudflare';
     const runK = busy && snap?.active_tunnel_kind ? snap.active_tunnel_kind : cfgK;
-    const lbl = CH_META.find((m) => m[0] === runK)?.[1] ?? 'ngrok';
+    const lbl = CH_META.find((m) => m[0] === runK)?.[1] ?? '固定域名';
 
     const updateStatusText = () => {
       const countdown = reconnectNextAtMs !== null ? Math.max(0, Math.ceil((reconnectNextAtMs - Date.now()) / 1000)) : null;
       const statusText = kill
-        ? '● 已熔断 (只读)'
+        ? '● 已急停 (只让 AI 看)'
         : ph === 'Online'
           ? `● ${lbl} · ${st.latency_ms}ms`
           : ph === 'Starting'
-            ? `● ${lbl} 启动中…`
+            ? `● ${lbl} 连接中…`
             : ph === 'Probing'
-              ? `● ${lbl} 探活中…`
+              ? `● ${lbl} 测速中…`
               : ph === 'DegradedReconnecting'
                 ? `● 重连 #${st.attempt}${countdown ? ` (${countdown}s)` : ''}`
                 : ph === 'Error'
                   ? `● ${lbl} 出错`
-                  : `${lbl} · 未启动`;
+                  : `${lbl} · 未连接`;
 
       if (statusPillBtn) {
         statusPillBtn.className = kill ? 'ctrl-status killed' : ph === 'Online' ? `ctrl-status online${netCls}` : 'ctrl-status';
@@ -1918,31 +2070,39 @@ function initPanelUi(): void {
 
       const wsLabel = basenameOf(snap?.config.active_workspace);
       const chipText = kill
-        ? '桥接 · 已熔断'
+        ? '云电脑：已急停'
         : ph === 'Online'
-          ? '桥接 · 在线'
+          ? '云电脑：已连接'
           : ph === 'Starting' || ph === 'Probing'
-            ? '桥接 · 连接中'
+            ? '云电脑：连接中'
             : ph === 'DegradedReconnecting'
-              ? `桥接 · 重连#${st.attempt}`
+              ? `云电脑：重连#${st.attempt}`
               : ph === 'Error'
-                ? '桥接 · 出错'
-                : '桥接 · 未开启';
+                ? '云电脑：出错'
+                : '云电脑：未连接';
       setTxt('bridge-chip-label', chipText);
       const chipBtn = buttonById('btn-bridge-toggle');
-      if (chipBtn) chipBtn.title = `${lbl} · ${wsLabel} · 点击展开或收起远程桥接与工作区控制栏`;
+      if (chipBtn) chipBtn.title = `${lbl} · ${wsLabel} · 云电脑连接状态`;
 
       const err = byId('err-banner');
       if (err) {
         const rec = ph === 'DegradedReconnecting';
         err.hidden = ph !== 'Error' && !rec;
         err.className = rec ? 'err-banner warn' : 'err-banner';
-        err.textContent =
-          ph === 'Error'
-            ? `${st.message}${st.suggestion ? `：${st.suggestion}` : ''}`
-            : rec
-              ? formatTunnelRetryStatus(st, countdown)
-              : '';
+        if (ph === 'Error') {
+          const parts = extractErrorParts(st.message);
+          const msg = `${parts.message}${st.suggestion ? `：${st.suggestion}` : ''}`;
+          renderTechErrorBox(err, msg, parts.detail);
+        } else if (rec) {
+          const retryRaw = formatTunnelRetryStatus(st, countdown);
+          const parts = extractErrorParts(st.reason || '');
+          const cleanRetry = st.reason && parts.detail
+            ? `断线重连 #${st.attempt}${countdown ? ` · ${countdown}s 后重试` : ''}：${parts.message}`
+            : retryRaw;
+          renderTechErrorBox(err, cleanRetry, parts.detail);
+        } else {
+          err.textContent = '';
+        }
       }
     };
 
@@ -1952,20 +2112,22 @@ function initPanelUi(): void {
     }
 
     if (btnTunnelToggle) {
-      btnTunnelToggle.textContent = busy ? '停止' : '启动';
+      const blocked = Boolean(currentRemoteConfig?.force_blocked) && !busy;
+      btnTunnelToggle.textContent = busy ? '停止' : blocked ? '需更新' : '开始连接';
       btnTunnelToggle.dataset.busy = busy ? '1' : '0';
+      btnTunnelToggle.title = blocked ? '当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版' : '';
     }
     const bk = buttonById('btn-kill-switch');
     if (bk) {
       bk.classList.toggle('active', kill);
-      bk.textContent = kill ? '解除' : '熔断';
+      bk.textContent = kill ? '恢复' : '急停';
     }
 
     const pendingCount = snap?.pending_approvals_count ?? 0;
     const pendingBtn = buttonById('pending-approvals-badge');
     if (pendingBtn) {
       pendingBtn.hidden = pendingCount <= 0;
-      pendingBtn.textContent = `待批 ${pendingCount}`;
+      pendingBtn.textContent = `待确认 ${pendingCount}`;
     }
   };
 
@@ -2062,7 +2224,7 @@ function initPanelUi(): void {
 
   const confirmJobSwitch = (activeJobs: number) =>
     typeof window.confirm !== 'function' ||
-    window.confirm(`当前工作区仍有 ${activeJobs} 个后台任务在运行，切换将终止这些任务，确定继续？`);
+    window.confirm(`当前文件夹仍有 ${activeJobs} 个后台任务在运行，切换将终止这些任务，确定继续？`);
 
   const renderSnapshot = (snap: AppStateSnapshot) => {
     currentSnap = snap;
@@ -2083,15 +2245,9 @@ function initPanelUi(): void {
     if (selDefaultPeriod) selDefaultPeriod.value = defPeriod;
     if (selRefreshInterval) selRefreshInterval.value = String(monitorCfg.refresh_interval_sec ?? 60);
     if (selRelayPercent) selRelayPercent.value = String(monitorCfg.relay_price_percent ?? 100);
-    setChk(optCredScan, Boolean(monitorCfg.allow_third_party_cred_scan));
+    setChk(optCredScan, monitorCfg.allow_third_party_cred_scan ?? true);
     if (selExportPeriod) selExportPeriod.value = defPeriod === 'today' ? 'last30d' : defPeriod;
 
-    if (!initialBridgeAutoExpanded) {
-      initialBridgeAutoExpanded = true;
-      if (!cfg.onboarding_dismissed || snap.tunnel_state.phase === 'Online') {
-        bridgeBarExpanded = true;
-      }
-    }
     setHid('temp-dir-banner', !snap.running_in_temp);
 
     applyHomeModulesLayout(monitorCfg.home_modules ?? DEFAULT_HOME_MODULE_PREFS);
@@ -2110,7 +2266,7 @@ function initPanelUi(): void {
     setTxt('ws-name', basenameOf(cfg.active_workspace));
     const wsPathEl = byId('ws-path');
     if (wsPathEl) {
-      wsPathEl.textContent = cfg.active_workspace ?? '未选择工作文件夹';
+      wsPathEl.textContent = cfg.active_workspace ?? '未选给 AI 的文件夹';
       wsPathEl.title = cfg.active_workspace ?? '';
     }
 
@@ -2120,8 +2276,8 @@ function initPanelUi(): void {
       el.setAttribute('aria-pressed', String(on));
       el.classList.toggle(cls, on);
     };
-    setPill(btnWsTrust, Boolean(snap.workspace_trusted), '免审', '护航', 'is-tr');
-    setPill(btnWsReadonly, snap.active_workspace_readonly, '只读', '读写', 'is-ro');
+    setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
+    setPill(btnWsReadonly, snap.active_workspace_readonly, '只让 AI 看', '允许 AI 改文件', 'is-ro');
 
     if (wsSelectMenu) {
       wsSelectMenu.replaceChildren();
@@ -2131,7 +2287,7 @@ function initPanelUi(): void {
         btn.type = 'button';
         const top = mk('div', 'ws-menu-top');
         top.append(
-          mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只读' : ''}`),
+          mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只让 AI 看' : ''}`),
           mk('small', undefined, isCur ? '✓ 当前' : ''),
         );
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
@@ -2142,7 +2298,7 @@ function initPanelUi(): void {
             .switchWorkspace(bm.path, false)
             .then(async (res) => {
               if (await completeWorkspaceSwitch(res, bm.path, ipc.switchWorkspace, confirmJobSwitch)) {
-                showToast('工作区已切换');
+                showToast('已切换给 AI 的文件夹');
                 await refreshState();
               }
             })
@@ -2150,7 +2306,7 @@ function initPanelUi(): void {
         });
         wsSelectMenu.appendChild(btn);
       }
-      const addBtn = mk('button', 'ws-menu-add', '+ 选择其他工作文件夹…');
+      const addBtn = mk('button', 'ws-menu-add', '+ 选择其他文件夹…');
       addBtn.type = 'button';
       addBtn.addEventListener('click', () => {
         closeMenus();
@@ -2168,12 +2324,12 @@ function initPanelUi(): void {
     });
     updateTunnelSubBoxes(cfg.tunnel_kind);
 
-    if (inputNgrokToken) inputNgrokToken.placeholder = snap.has_ngrok_token ? '已保存（更换才填）' : '粘贴 ngrok Authtoken';
+    if (inputNgrokToken) inputNgrokToken.placeholder = snap.has_ngrok_token ? '已保存（更换才填）' : '粘贴固定线路连接密码';
     if (inputNgrokDomain && !domainDirty) inputNgrokDomain.value = cfg.ngrok_domain ?? '';
     if (selProxyMode && typeof cfg.proxy_mode === 'string') selProxyMode.value = cfg.proxy_mode;
     setChk(chkCfNamed, cfg.cf_named_tunnel);
     setHid('cf-token-row', !cfg.cf_named_tunnel);
-    if (inputCfToken) inputCfToken.placeholder = snap.has_cf_token ? '已保存' : 'Cloudflare Token';
+    if (inputCfToken) inputCfToken.placeholder = snap.has_cf_token ? '已保存' : '备用线路连接密码';
     if (inputCfPublicUrl && !cfUrlDirty) inputCfPublicUrl.value = cfg.custom_tunnel_url ?? '';
     if (inputCustomUrl && !customUrlDirty) inputCustomUrl.value = cfg.custom_tunnel_url ?? '';
     if (inputCustomCfg && !customCfgDirty) inputCustomCfg.value = cfg.custom_tunnel_config ?? '';
@@ -2213,15 +2369,30 @@ function initPanelUi(): void {
         revBtn.addEventListener('click', () => {
           void ipc.revokeOAuthClient(client.client_id).then(refreshState).catch(fail);
         });
-        li.append(mk('span', 'small', `${client.name} (${client.read_only ? '只读' : '读写'})`), revBtn);
+        li.append(mk('span', 'small', `${client.name} (${client.read_only ? '只让 AI 看' : '允许 AI 改文件'})`), revBtn);
         oauthList.appendChild(li);
       }
     }
 
     if (snap.needs_reauth_notice && !reauthNoticed) {
       reauthNoticed = true;
-      showToast('凭证已刷新，请重新复制 MCP 地址');
+      showToast('连接密码已刷新，请重新复制连接地址');
     }
+
+    if (snap.kill_switched || (snap.tunnel_state.phase === 'Off' && snap.config.tunnel_kind !== 'none')) {
+      cloudConnWsId = null;
+      cloudConnWsName = null;
+    } else if (snap.last_mcp_connected && snap.last_mcp_connected.workspace_id === snap.active_workspace_id) {
+      cloudConnWsId = snap.last_mcp_connected.workspace_id;
+      cloudConnWsName = snap.last_mcp_connected.workspace_name;
+    } else if (snap.cloud_connected) {
+      cloudConnWsId = snap.active_workspace_id;
+      cloudConnWsName = snap.last_cloud_workspace_name || basenameOf(cfg.active_workspace);
+    } else if (cloudConnWsId && cloudConnWsId !== snap.active_workspace_id) {
+      cloudConnWsId = null;
+      cloudConnWsName = null;
+    }
+    renderCloudConnBanner();
 
     renderOverviewCard();
     renderSessionsCard();
@@ -2250,7 +2421,15 @@ function initPanelUi(): void {
   const refreshSessions = async () => {
     if (!isTauriRuntime()) return;
     try {
-      currentSessions = await ipc.getActivitySessions(20);
+      const [sessRes, cpRes] = await Promise.allSettled([
+        ipc.getActivitySessions(20),
+        ipc.listRecentCheckpoints(20),
+      ]);
+      if (sessRes.status === 'fulfilled') currentSessions = sessRes.value;
+      if (cpRes.status === 'fulfilled') {
+        currentCheckpoints = cpRes.value;
+        renderCheckpoints(currentCheckpoints);
+      }
       renderSessionsCard();
     } catch {
       renderSessionsCard();
@@ -2321,8 +2500,8 @@ function initPanelUi(): void {
     return false;
   };
   const copyTextWithToast = (text: string, okMsg: string, warnLocal = true) => {
-    if (!text) return showToast('MCP 地址尚未就绪');
-    const suffix = warnLocal && isLocalFallbackState(currentSnap) ? '（本机地址，点「启动」才有公网）' : '';
+    if (!text) return showToast('连接地址尚未就绪');
+    const suffix = warnLocal && isLocalFallbackState(currentSnap) ? '（本机地址，点「开始连接」才有公网）' : '';
     void writeClipboard(text)
       .then((ok) => showToast(ok ? `${okMsg}${suffix}` : '剪贴板写入失败'))
       .catch(() => showToast('剪贴板写入失败'));
@@ -2414,10 +2593,10 @@ function initPanelUi(): void {
     modelHint?: string,
   ) => {
     if (!isTauriRuntime()) {
-      showToast('使用仪表板需在桌面端运行');
+      showToast('用量统计需在桌面端运行');
       return;
     }
-    void ipc.openDashboardWindow(tab, modelHint ?? null).catch(failMsg('打开仪表板失败'));
+    void ipc.openDashboardWindow(tab, modelHint ?? null).catch(failMsg('打开用量统计失败'));
   };
 
   byId('btn-open-dashboard')?.addEventListener('click', () => openDashboard('overview'));
@@ -2462,8 +2641,9 @@ function initPanelUi(): void {
   });
   byId('btn-bridge-toggle')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
-    bridgeBarExpanded = !bridgeBarExpanded;
+    bridgeBarExpanded = true;
     syncBridgeBarVisibility();
+    btnTunnelToggle?.focus();
   });
   document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2518,7 +2698,7 @@ function initPanelUi(): void {
   bindMenu('btn-copy-menu', copyPresetMenu, btnCopyMenu);
   bindMenu('ws-select-trigger', wsSelectMenu, wsSelectTrigger, true);
 
-  byId('btn-copy-mcp')?.addEventListener('click', () => copyTextWithToast(activeMcpUrl(), '已复制完整 MCP 地址'));
+  byId('btn-copy-mcp')?.addEventListener('click', () => copyTextWithToast(activeMcpUrl(), '已复制完整连接地址'));
 
   document.querySelectorAll<HTMLButtonElement>('.copy-preset-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2526,9 +2706,9 @@ function initPanelUi(): void {
       closeMenus();
       if (!isCopyMode(mode)) return;
       const url = activeMcpUrl();
-      if (!url) return showToast('请先等待本机端点就绪');
+      if (!url) return showToast('请先点击「开始连接」');
       const payload = buildUniversalCopyPayload(mode, url);
-      if (!payload.text) return showToast('当前地址中未包含访问令牌');
+      if (!payload.text) return showToast('当前地址里没有连接密码');
       copyTextWithToast(payload.text, `已复制${payload.label}`, mode !== 'token');
     });
   });
@@ -2538,30 +2718,88 @@ function initPanelUi(): void {
     void ipc
       .startOAuthPairing(300)
       .then((r) => {
-        setTxt('oauth-pin-badge', `PIN: ${r.pin} (${r.expires_in_secs}s)`);
+        setTxt('oauth-pin-badge', `配对码: ${r.pin} (${r.expires_in_secs}s)`);
         setHid('oauth-pin-badge', false);
         const ep = splitMcpEndpointAndToken(activeMcpUrl()).endpoint;
         if (ep) void writeClipboard(ep).catch(() => {});
-        showToast(`OAuth 配对码 ${r.pin}（5分钟有效，已复制 /mcp 地址）`);
+        showToast(`5 分钟配对码 ${r.pin}（已复制连接地址）`);
       })
       .catch(failMsg('开启配对失败'));
   });
 
+  const getDismissedVer = (): string | null => {
+    try {
+      return localStorage.getItem(DISMISSED_VER_KEY);
+    } catch {
+      return null;
+    }
+  };
+  const setDismissedVer = (ver: string): void => {
+    try {
+      localStorage.setItem(DISMISSED_VER_KEY, ver);
+    } catch {}
+  };
+
+  const applyRemoteConfigState = (rc: RemoteConfigState) => {
+    currentRemoteConfig = rc;
+    const blockBanner = byId('version-block-banner');
+    const blockText = byId('version-block-text');
+    const blockDlBtn = buttonById('btn-ver-block-dl');
+    if (blockBanner) blockBanner.hidden = !rc.force_blocked;
+    if (blockText) blockText.textContent = formatVersionBlockText(rc.min_version);
+    if (blockDlBtn) blockDlBtn.hidden = !isSafeHttpUrl(rc.download_url);
+
+    const updBanner = byId('version-update-banner');
+    const updText = byId('version-update-text');
+    const updDlBtn = buttonById('btn-ver-upd-dl');
+    const showUpd = shouldShowUpdateBanner(rc, getDismissedVer());
+    if (updBanner) updBanner.hidden = !showUpd;
+    if (updText && rc.latest_version) {
+      updText.textContent = formatVersionUpdateText(rc.latest_version, rc.release_notes);
+    }
+    if (updDlBtn) updDlBtn.hidden = !isSafeHttpUrl(rc.download_url);
+
+    if (currentSnap) {
+      renderTunnelStatus(currentSnap.tunnel_state, currentSnap.kill_switched, currentSnap);
+    }
+    hubWizard?.onRemoteConfigUpdated();
+  };
+
+  const openRemoteDownload = () => {
+    const url = currentRemoteConfig?.download_url;
+    if (!isSafeHttpUrl(url)) {
+      showToast('暂未配置安全的下载地址，请联系提供方获取新版');
+      return;
+    }
+    void ipc.openExternalUrl(url).catch(fail);
+  };
+  byId('btn-ver-block-dl')?.addEventListener('click', openRemoteDownload);
+  byId('btn-ver-upd-dl')?.addEventListener('click', openRemoteDownload);
+  byId('btn-ver-upd-dismiss')?.addEventListener('click', () => {
+    const ver = currentRemoteConfig?.latest_version?.trim();
+    if (ver) setDismissedVer(ver);
+    setHid('version-update-banner', true);
+  });
+
   byId('btn-tunnel-toggle')?.addEventListener('click', () => {
     if (!btnTunnelToggle) return;
+    const isBusy = btnTunnelToggle.dataset.busy === '1';
+    if (!isBusy && currentRemoteConfig?.force_blocked) {
+      showToast('当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版');
+      return;
+    }
     btnTunnelToggle.disabled = true;
     const checkedTunnel = document.querySelector<HTMLInputElement>('input[name="tunnel"]:checked')?.value;
     const kind = isTunnelKind(checkedTunnel) ? checkedTunnel : currentSnap?.config.tunnel_kind ?? 'cloudflare';
-    const task =
-      btnTunnelToggle.dataset.busy === '1'
-        ? ipc.stopTunnel().then(refreshState).then(() => showToast('已停止通道')).catch(fail)
-        : ipc
-            .startTunnel(kind)
-            .then(async (ts) => {
-              await refreshState();
-              if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), '通道上线并已复制 MCP URL', false);
-            })
-            .catch(failMsg('启动失败'));
+    const task = isBusy
+      ? ipc.stopTunnel().then(refreshState).then(() => showToast('已断开连接')).catch(fail)
+      : ipc
+          .startTunnel(kind)
+          .then(async (ts) => {
+            await refreshState();
+            if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), '已连上并复制连接地址', false);
+          })
+          .catch(failMsg('连接失败'));
     void task.finally(() => {
       btnTunnelToggle.disabled = false;
     });
@@ -2571,7 +2809,7 @@ function initPanelUi(): void {
     const killed = Boolean(currentSnap?.kill_switched);
     void (killed ? ipc.releaseKillSwitch() : ipc.triggerKillSwitch())
       .then(refreshState)
-      .then(() => showToast(killed ? '已解除熔断' : '已熔断保护'))
+      .then(() => showToast(killed ? '已恢复云电脑连接' : '已急停，AI 暂时无法操作电脑'))
       .catch(fail);
   });
 
@@ -2580,18 +2818,18 @@ function initPanelUi(): void {
       .pickWorkspaceFolder()
       .then(async (r) => {
         if (await completeWorkspaceSwitch(r, null, ipc.switchWorkspace, confirmJobSwitch)) {
-          showToast('已切换工作文件夹');
+          showToast('已切换给 AI 的文件夹');
           await refreshState();
         }
       })
-      .catch(failMsg('选择目录失败'));
+      .catch(failMsg('选择文件夹失败'));
   });
   byId('btn-open-ws')?.addEventListener('click', () => void ipc.openPathInExplorer('workspace').catch(fail));
   byId('btn-ws-trust')?.addEventListener('click', () => {
     void ipc
       .setWorkspaceTrust(!(currentSnap?.workspace_trusted ?? false))
       .then((ok) => {
-        showToast(ok ? '已开启免审（红线仍弹窗）' : '已恢复审批护航');
+        showToast(ok ? '已切为「不问直接改」（高危红线仍弹窗）' : '已切为「改文件前先问我」');
         return refreshState();
       })
       .catch(fail);
@@ -2601,7 +2839,7 @@ function initPanelUi(): void {
     void ipc
       .toggleWorkspaceReadonly(nextRo)
       .then(() => {
-        showToast(nextRo ? '已锁定只读' : '已恢复读写');
+        showToast(nextRo ? '已设为「只让 AI 看」' : '已设为「允许 AI 改文件」');
         return refreshState();
       })
       .catch(fail);
@@ -2647,12 +2885,20 @@ function initPanelUi(): void {
   });
 
   for (const mins of [5, 15] as const) {
-    byId(`btn-undo-${mins}m`)?.addEventListener('click', () => {
+    byId(`btn-undo-${mins}m`)?.addEventListener('click', async () => {
+      const rawEvents = currentSnap?.recent_activities ?? [];
+      const undo = countCombinedUndoableCheckpoints(rawEvents, currentCheckpoints);
+      const cnt = mins === 5 ? undo.m5 : undo.m15;
+      if (cnt <= 0) {
+        showToast(`最近 ${mins} 分钟内没有可恢复的改动`);
+        return;
+      }
+      if (!(await askConfirm(`确定要撤回最近 ${mins} 分钟内的全部 AI 改动吗？当前文件里的新改动会被恢复为修改前版本。`, '确认撤回'))) return;
       void ipc
         .undoCheckpoint(undefined, mins)
         .then((restored) => {
           showToast(`已撤回 ${restored.length} 项改动`);
-          return Promise.allSettled([refreshState(), refreshSessions()]);
+          return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
         })
         .catch(fail);
     });
@@ -2708,8 +2954,18 @@ function initPanelUi(): void {
         .updateMonitorConfig({ allow_third_party_cred_scan: allow })
         .then(commitSnapshot)
         .then(() => {
-          showToast(allow ? '已允许扫描本机 AI 客户端额度' : '已关闭第三方客户端登录态扫描');
+          showToast(allow ? '已允许扫描本机 AI 客户端额度' : '已关闭本机额度读取');
           if (allow) triggerForceScan();
+          else {
+            void ipc
+              .refreshLimits(null)
+              .then((limits) => {
+                currentMonitor = { ...currentMonitor, limits };
+                renderLimitsCard();
+                renderLimitCredsList();
+              })
+              .catch(fail);
+          }
         })
         .catch(fail);
     }
@@ -2792,15 +3048,30 @@ function initPanelUi(): void {
           showToast('压缩后体积仍偏大，请换一张简洁点的图片');
           return;
         }
-        previewAndSaveAppearance({ background_image: dataUrl });
-        showToast('已压缩并应用背景图');
+        if (!isTauriRuntime()) return;
+        void ipc
+          .setBackgroundImage(dataUrl)
+          .then((snap) => {
+            const rev = snap.config.appearance.background_image_rev;
+            if (rev) primeBackgroundCache(rev, dataUrl);
+            commitSnapshot(snap);
+            showToast('已压缩并应用背景图');
+          })
+          .catch(failMsg('保存背景图失败'));
       })
       .catch(failMsg('处理背景图失败'));
   });
   byId('btn-clear-bg-image')?.addEventListener('click', () => {
     if (inputBgImage) inputBgImage.value = '';
-    previewAndSaveAppearance({ background_image: null });
-    showToast('已清除自定义背景图');
+    clearBackgroundCache();
+    if (!isTauriRuntime()) return;
+    void ipc
+      .setBackgroundImage(null)
+      .then((snap) => {
+        commitSnapshot(snap);
+        showToast('已清除自定义背景图');
+      })
+      .catch(failMsg('清除背景图失败'));
   });
 
   byId('btn-reset-modules')?.addEventListener('click', () => {
@@ -2845,6 +3116,10 @@ function initPanelUi(): void {
       return;
     }
     if (autoReconnect && btnTunnelToggle?.dataset.busy === '1' && currentSnap?.active_tunnel_kind !== kind) {
+      if (currentRemoteConfig?.force_blocked) {
+        showToast('当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版');
+        return;
+      }
       btnTunnelToggle.disabled = true;
       showToast(`正在热切至 ${lbl}…`);
       void ipc
@@ -2859,7 +3134,7 @@ function initPanelUi(): void {
         });
       return;
     }
-    saveLegacySettings({ tunnel_kind: kind }, `已选 ${lbl}，点「启动」即连`);
+    saveLegacySettings({ tunnel_kind: kind }, `已选 ${lbl}，点「开始连接」即连`);
   };
 
   document.querySelectorAll<HTMLInputElement>('input[name="tunnel"]').forEach((r) => {
@@ -2894,7 +3169,7 @@ function initPanelUi(): void {
         ngrok_domain: inputNgrokDomain?.value.trim() ?? '',
         proxy_mode: proxyMode,
       },
-      'ngrok 已保存',
+      '固定域名线路已保存',
     );
     if (inputNgrokToken) inputNgrokToken.value = '';
     domainDirty = false;
@@ -2914,7 +3189,7 @@ function initPanelUi(): void {
         cloudflare_token: inputCfToken?.value.trim() || null,
         custom_tunnel_url: normCfUrl,
       },
-      'Cloudflare 已保存',
+      '免注册线路已保存',
     );
     if (inputCfToken) inputCfToken.value = '';
     cfUrlDirty = false;
@@ -3006,7 +3281,7 @@ function initPanelUi(): void {
       .then((o) => {
         domainDirty = false;
         commitSnapshot(o.snapshot);
-        const p = [o.workspace_applied && '目录', o.tunnel_applied && '隧道', o.secrets_imported && '凭证'].filter(Boolean);
+        const p = [o.workspace_applied && '文件夹', o.tunnel_applied && '连接线路', o.secrets_imported && '连接密码'].filter(Boolean);
         const msg = p.length ? `已导入：${p.join('、')}` : '未发现需覆盖项';
         setTxt('legacy-preview', msg);
         showToast(msg);
@@ -3014,31 +3289,39 @@ function initPanelUi(): void {
       .catch(failMsg('导入失败'));
   });
   byId('btn-run-diag')?.addEventListener('click', () => {
+    const wrap = byId('diag-output-wrap');
+    if (wrap) wrap.hidden = false;
     if (diagOutput) {
-      diagOutput.hidden = false;
-      diagOutput.textContent = '检测代理与 443 连通性…';
+      diagOutput.textContent = '正在检查本机代理与网络连通性…';
     }
     void ipc
       .runNetDiag()
       .then((r) => {
         lastClashRules = r.suggested_clash_rules;
-        if (diagOutput) {
-          diagOutput.hidden = false;
-          diagOutput.textContent = [
-            `代理：${r.system_proxy ?? '无'}`,
-            `Fake-IP：${r.clash_fake_ip_detected ? '命中' : '未命中'}`,
-            `443 直连：${r.tcp_443_direct_ms ?? '-'}ms ｜ 代理：${r.tcp_443_proxy_ms ?? '-'}ms`,
+        if (wrap && diagOutput) {
+          wrap.hidden = false;
+          const okDirect = r.tcp_443_direct_ms != null;
+          const okProxy = r.tcp_443_proxy_ms != null;
+          const summary = okDirect || okProxy
+            ? (r.clash_fake_ip_detected ? '网络通畅（检测到代理虚拟网卡模式，如连接不稳定建议开启直连规则）' : '网络连接正常')
+            : '网络连通异常，请检查本机网络或代理设置后重试';
+          const detailText = [
+            `系统代理：${r.system_proxy ?? '无'}`,
+            `代理虚拟网卡模式：${r.clash_fake_ip_detected ? '已命中' : '未命中'}`,
+            `直连延迟：${r.tcp_443_direct_ms ?? '-'}ms ｜ 代理延迟：${r.tcp_443_proxy_ms ?? '-'}ms`,
             lastClashRules,
           ]
             .filter(Boolean)
             .join('\n');
+          diagOutput.replaceChildren();
+          renderTechErrorBox(diagOutput, summary, detailText);
         }
         if (btnCopyClash) btnCopyClash.hidden = !lastClashRules;
       })
       .catch(fail);
   });
   byId('btn-copy-clash')?.addEventListener('click', () => {
-    if (lastClashRules) copyTextWithToast(lastClashRules, '已复制 Clash DIRECT', false);
+    if (lastClashRules) copyTextWithToast(lastClashRules, '已复制代理直连规则', false);
   });
 
   byId('log-details')?.addEventListener('toggle', (ev) => {
@@ -3051,17 +3334,22 @@ function initPanelUi(): void {
     if (!isTauriRuntime()) return showToast('仅桌面端支持导出诊断摘要');
     void ipc
       .exportRedactedDiagnostics(diagOutput?.textContent || null)
-      .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码和令牌已隐藏）', false))
+      .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false))
       .catch(failMsg('生成诊断摘要失败'));
   });
   byId('btn-check-update')?.addEventListener('click', () => {
     if (!isTauriRuntime()) return;
     void ipc
       .checkAppUpdate()
-      .then((res) => {
+      .then(async (res) => {
+        void ipc.getRemoteConfigState().then(applyRemoteConfigState).catch(() => {});
         if (res.has_update && res.latest_version) {
-          if (window.confirm(`发现新版本 ${res.latest_version}（当前 ${res.current_version}），是否打开下载页？`)) {
-            void ipc.openExternalUrl(res.release_url).catch(fail);
+          if (isSafeHttpUrl(res.release_url)) {
+            if (await askConfirm(`发现新版本 ${res.latest_version}（当前 ${res.current_version}），是否打开下载页？`, '打开下载页')) {
+              void ipc.openExternalUrl(res.release_url).catch(fail);
+            }
+          } else {
+            showToast(`发现新版本 ${res.latest_version}，但暂未提供安全下载地址`);
           }
         } else {
           showToast(res.notes || `当前已是最新版 ${res.current_version}`);
@@ -3088,8 +3376,8 @@ function initPanelUi(): void {
       const btn = mk('button', 'micro-btn', cp.undone ? '已还原' : '还原');
       btn.type = 'button';
       btn.disabled = cp.undone;
-      btn.addEventListener('click', () => {
-        if (!window.confirm(`确定要将「${cp.target_name}」恢复到此前的备份版本吗？`)) return;
+      btn.addEventListener('click', async () => {
+        if (!(await askConfirm(`确定要将「${cp.target_name}」恢复到此前的备份版本吗？`, '确认还原'))) return;
         void ipc
           .undoCheckpoint(cp.id)
           .then(() => {
@@ -3106,7 +3394,9 @@ function initPanelUi(): void {
   const loadCheckpoints = async () => {
     if (!isTauriRuntime()) return;
     try {
-      renderCheckpoints(await ipc.listRecentCheckpoints(20));
+      currentCheckpoints = await ipc.listRecentCheckpoints(20);
+      renderCheckpoints(currentCheckpoints);
+      renderSessionsCard();
     } catch {}
   };
   byId('checkpoints-details')?.addEventListener('toggle', (ev) => {
@@ -3150,23 +3440,23 @@ function initPanelUi(): void {
   type MenuShortcutItem = { id: string; label: string; kind: 'builtin' | 'url' | 'path' | 'snippet'; target: string };
   const MAX_MENU_SHORTCUTS = 6;
   const DEFAULT_MENU_SHORTCUTS: MenuShortcutItem[] = [
-    { id: 'dash', label: '使用仪表板', kind: 'builtin', target: 'open_dashboard' },
-    { id: 'bridge', label: '启停桥接', kind: 'builtin', target: 'toggle_tunnel' },
+    { id: 'dash', label: '用量统计', kind: 'builtin', target: 'open_dashboard' },
+    { id: 'bridge', label: '开始/停止连接', kind: 'builtin', target: 'toggle_tunnel' },
     { id: 'orb_skin', label: '换球皮肤', kind: 'builtin', target: 'open_orb_skin' },
     { id: 'watchdog', label: '完工提醒', kind: 'builtin', target: 'toggle_watchdog' },
   ];
   const CONTROL_CENTER_LIBRARY: ReadonlyArray<{ target: string; label: string; desc: string }> = [
-    { target: 'toggle_tunnel', label: '启停桥接', desc: '一键开启或停止远程桥接' },
-    { target: 'open_hub_wizard', label: '连接向导', desc: 'Tailscale/手机/多网关' },
+    { target: 'toggle_tunnel', label: '开始/停止连接', desc: '一键开始或断开云电脑连接' },
+    { target: 'open_hub_wizard', label: '连接向导', desc: '云电脑/手机/本机软件' },
     { target: 'open_qr_popup', label: '手机扫码', desc: '离线生成直连二维码' },
-    { target: 'toggle_kill_switch', label: '紧急刹车', desc: '一键截断远程操控' },
-    { target: 'copy_bridge', label: '复制桥接', desc: '一键复制 MCP 桥接地址' },
-    { target: 'open_dashboard', label: '使用仪表板', desc: '看趋势与明细' },
-    { target: 'open_fingerprint_tab', label: '中转站验真', desc: '贴 URL+Key 防降智' },
+    { target: 'toggle_kill_switch', label: '一键急停', desc: '立即断开 AI 操控' },
+    { target: 'copy_bridge', label: '复制连接地址', desc: '一键复制给云电脑' },
+    { target: 'open_dashboard', label: '用量统计', desc: '看趋势与明细' },
+    { target: 'open_fingerprint_tab', label: '中转站验真', desc: '测 AI 是不是真货' },
     { target: 'open_orb_skin', label: '换球皮肤', desc: '右键直选 7 款球与大小' },
     { target: 'toggle_watchdog', label: '完工提醒', desc: '一键静音或开启' },
     { target: 'toggle_panel', label: '打开主面板', desc: '呼出智枢主窗' },
-    { target: 'open_workspace', label: '工作目录', desc: '打开当前文件夹' },
+    { target: 'open_workspace', label: '打开文件夹', desc: '打开给 AI 的文件夹' },
     { target: 'refresh_stats', label: '刷新用量', desc: '同步本地记录' },
   ];
   const ccIconSvg = (item: Pick<MenuShortcutItem, 'kind' | 'target'>): string => {
@@ -3412,7 +3702,7 @@ function initPanelUi(): void {
     void ipc
       .startOAuthPairing(300)
       .then((r) => {
-        setTxt('oauth-pin-badge', `PIN: ${r.pin} (${r.expires_in_secs}s)`);
+        setTxt('oauth-pin-badge', `配对码: ${r.pin} (${r.expires_in_secs}s)`);
         setHid('oauth-pin-badge', false);
       })
       .catch(fail);
@@ -3421,12 +3711,12 @@ function initPanelUi(): void {
     e.preventDefault();
     void ipc.openPathInExplorer('logs').catch(fail);
   });
-  byId('link-reset-token')?.addEventListener('click', (e) => {
+  byId('link-reset-token')?.addEventListener('click', async (e) => {
     e.preventDefault();
-    if (window.confirm('重置后旧 MCP 地址立刻失效，确定继续？')) {
+    if (await askConfirm('重置后旧连接地址立刻失效，确定继续？', '确认重置')) {
       void ipc.resetMcpToken().then((s) => {
         commitSnapshot(s);
-        showToast('MCP 令牌已重置');
+        showToast('连接密码已重置');
       }).catch(fail);
     }
   });
@@ -3489,6 +3779,7 @@ function initPanelUi(): void {
       dirtySessions = false;
       quiet(refreshSessions());
     }
+    renderCloudConnBanner();
   };
 
   trackUnlisten(listenEvent<string>(TAURI_EVENTS.BALL_CUSTOM_SKIN, () => syncCustomSkinButton()));
@@ -3526,6 +3817,8 @@ function initPanelUi(): void {
   hubWizard = initHubWizard({
     showToast,
     onRefreshMainState: refreshState,
+    isCloudBlocked: () => Boolean(currentRemoteConfig?.force_blocked),
+    getRemoteConfig: () => currentRemoteConfig,
     onOpen: () => {
       closeMenus();
       closeMenuEditorModal();
@@ -3533,10 +3826,26 @@ function initPanelUi(): void {
     },
   });
 
+  trackUnlisten(listenEvent<RemoteConfigState>(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, (rc) => {
+    applyRemoteConfigState(rc);
+  }));
+
   trackUnlisten(listenEvent<void>(TAURI_EVENTS.MCP_UNAUTHORIZED, () => {
     setHid('mcp-401-banner', false);
     hubWizard?.onUnauthorized();
     showToast('检测到云电脑还在用旧地址重连，点上方按钮复制最新地址去替换');
+  }));
+
+  trackUnlisten(listenEvent<McpClientConnectedEvent>(TAURI_EVENTS.MCP_CLIENT_CONNECTED, (ev) => {
+    if (!ev?.workspace_id) return;
+    cloudConnWsId = ev.workspace_id;
+    cloudConnWsName = ev.workspace_name || basenameOf(currentSnap?.config.active_workspace);
+    if (currentSnap) {
+      currentSnap.last_mcp_connected = ev;
+      currentSnap.cloud_connected = true;
+      currentSnap.last_cloud_workspace_name = cloudConnWsName;
+    }
+    if (!document.hidden) renderCloudConnBanner();
   }));
 
   trackUnlisten(listenEvent<TunnelState>(TAURI_EVENTS.TUNNEL_STATE, (st) => {
@@ -3573,12 +3882,19 @@ function initPanelUi(): void {
     }
     scheduleActivityRefresh(true);
   }));
-  trackUnlisten(listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
+  trackUnlisten(listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, (wsId) => {
+    if (wsId && cloudConnWsId && wsId !== cloudConnWsId) {
+      cloudConnWsId = null;
+      cloudConnWsName = null;
+      if (!document.hidden) renderCloudConnBanner();
+    }
     if (document.hidden) {
       dirtyState = true;
+      dirtySessions = true;
       return;
     }
-    scheduleActivityRefresh(false);
+    scheduleActivityRefresh(true);
+    quiet(loadCheckpoints());
   }));
 
   void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
@@ -3642,6 +3958,7 @@ function initPanelUi(): void {
       refreshState(),
       refreshMonitor(false),
       refreshSessions(),
+      loadCheckpoints(),
       ipc.getTokenStats().then((stats) => {
         currentTokenStats = stats;
         renderOverviewCard();
@@ -3650,6 +3967,7 @@ function initPanelUi(): void {
       ipc.getAutostart().then((en) => {
         if (optAutostart) optAutostart.checked = en;
       }),
+      ipc.getRemoteConfigState().then(applyRemoteConfigState),
     ]);
 
     let lastRenderedDayKey = localTodayKey();

@@ -323,6 +323,7 @@ export interface OrbCanvasController {
   setTelemetry: (latencyMs?: number | null, rateTokPerMin?: number, pulse?: number) => void;
   setPointer: (x: number, y: number, active: boolean) => void;
   setDragging: (dragging: boolean) => void;
+  setVisible?: (visible: boolean) => void;
   dispose: () => void;
 }
 
@@ -410,14 +411,15 @@ export function createOrbCanvasController(
   const c2 = g ? null : canvas.getContext('2d');
   if (!g && !c2) return { update: () => {}, setThemePreset: () => {}, setUsageRatio: () => {}, setTelemetry: () => {}, setPointer: () => {}, setDragging: () => {}, dispose: () => {} };
 
-  let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false;
+  let state: BallVisualState = 'off', skin: OrbSkinId = 'prism', custom = false, hover = false, dragging = false, visible = true;
   let themePreset: string | null = null, usageRatio: number | null = null;
-  let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0;
+  let px = 0, py = 0, cpx = 0, cpy = 0, ptr = 0, lat: number | null = null, rate = 0, burst = 0, lastRateAt = 0;
   let raf: number | null = null, idleTimer: ReturnType<typeof setTimeout> | null = null, last = 0, lastPulseAt = 0;
   let flow = 2.4, cOut = 0, cSpd = 0.72, cCoast = 1, idleLeft = 3.2;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_T0[0]], [...P_T0[1]], [...P_T0[2]]];
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-  const isActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval' || state === 'working';
+  const isStreamingState = () => state === 'working';
+  const isSlowActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval';
 
   const step = (dt: number, force = false): number => {
     if (burst > 0) burst = max(0, burst - dt * 0.34);
@@ -464,9 +466,28 @@ export function createOrbCanvasController(
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
   };
   const scheduleNext = (keepAlive: boolean) => {
-    if (reduced || custom || document.hidden || dragging) return;
-    if (keepAlive || idleLeft > 0) {
+    if (reduced || custom || document.hidden || dragging || !visible) return;
+    const throttleFlow = keepAlive && !hover && burst <= 0.005 && (rate > 0 || isStreamingState());
+    if (throttleFlow) {
+      if (idleTimer === null) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          if (!reduced && !custom && !document.hidden && !dragging && visible) {
+            raf = requestAnimationFrame(tick);
+          }
+        }, 48);
+      }
+    } else if (keepAlive || idleLeft > 0) {
       raf = requestAnimationFrame(tick);
+    } else if (isSlowActiveState()) {
+      if (idleTimer === null) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          if (!reduced && !custom && !document.hidden && !dragging && visible && isSlowActiveState()) {
+            raf = requestAnimationFrame(tick);
+          }
+        }, 320);
+      }
     } else if (idleTimer !== null) {
       clearTimeout(idleTimer);
       idleTimer = null;
@@ -474,13 +495,19 @@ export function createOrbCanvasController(
   };
   const tick = (now: number) => {
     raf = null;
-    if (custom || document.hidden || dragging) return;
-    const keepAlive = hover || rate > 0 || burst > 0.005 || isActiveState();
+    if (custom || document.hidden || dragging || !visible) return;
+    if (rate > 0 && performance.now() - lastRateAt > 4_000) rate = 0;
+    const keepAlive = hover || rate > 0 || burst > 0.005 || isStreamingState();
     const dt = last ? min(0.14, max(0.004, (now - last) / 1000)) : 0.016;
     last = now;
-    step(dt);
+    const diff = step(dt);
     if (keepAlive) idleLeft = max(idleLeft, 3.6);
-    else if (idleLeft > 0) idleLeft = max(0, idleLeft - dt);
+    else if (idleLeft > 0) {
+      idleLeft = max(0, idleLeft - dt);
+      if (!isSlowActiveState() && diff < 0.35 && abs(ptr - (hover && !dragging ? 1 : 0)) < 0.02) {
+        idleLeft = min(idleLeft, 0.25);
+      }
+    }
     const tgtCoast = keepAlive ? 1 : max(0.45, min(1, idleLeft / 2.8));
     cCoast += (tgtCoast * tgtCoast * (3 - 2 * tgtCoast) - cCoast) * min(1, dt * 6);
     flow += dt * cSpd * (hover ? 1.25 : 1) * cCoast;
@@ -489,12 +516,12 @@ export function createOrbCanvasController(
   };
   const snap = () => { step(0.016, true); draw(); };
   const start = () => {
-    if (custom || document.hidden || dragging) return stop();
+    if (custom || document.hidden || dragging || !visible) return stop();
     if (reduced) return snap();
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
     if (raf === null) { last = 0; raf = requestAnimationFrame(tick); }
   };
-  const wake = (sec = 3.2) => { idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
+  const wake = (sec = 3.2) => { if (!visible) return; idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
   const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
   const onLost = (e: Event) => { e.preventDefault(); stop(); g = null; };
   const onRestored = () => { g = initWebGl(canvas); snap(); wake(1.6); };
@@ -532,6 +559,7 @@ export function createOrbCanvasController(
         const nextR = max(0, rt);
         if (abs(nextR - rate) >= 60 || (nextR === 0) !== (rate === 0)) changed = true;
         rate = nextR;
+        if (rate > 0) lastRateAt = performance.now();
       }
       const now = performance.now();
       let pulsed = false;
@@ -540,16 +568,21 @@ export function createOrbCanvasController(
         lastPulseAt = now;
         pulsed = true;
       }
-      if ((changed || pulsed) && !custom) reduced ? snap() : wake(pulsed ? 3.8 : 2.6);
+      if ((changed || pulsed) && !custom) reduced ? snap() : wake(pulsed ? 2.0 : 1.4);
     },
     setPointer: (nx, ny, h) => {
       const clx = max(-1, min(1, nx)), cly = max(-1, min(1, ny));
       if (!h && !hover) return;
       if (h && hover && abs(clx - px) < 0.015 && abs(cly - py) < 0.015) return;
       px = clx; py = cly; hover = h;
-      if (!custom && !reduced) wake(h ? 2.4 : 1.8);
+      if (!custom && !reduced) wake(h ? 2.0 : 0.6);
     },
     setDragging: (d) => { dragging = d; d ? stop() : wake(1.4); },
+    setVisible: (v) => {
+      visible = Boolean(v);
+      if (!visible) stop();
+      else if (!custom) { snap(); wake(0.8); }
+    },
     dispose: () => {
       stop();
       document.removeEventListener(EV_V, onVis);

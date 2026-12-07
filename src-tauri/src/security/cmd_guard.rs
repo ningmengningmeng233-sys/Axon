@@ -221,28 +221,10 @@ fn is_generic_keyword_only_token(candidate: &str, path_guard: &PathGuard) -> boo
     !path_guard.canonical_root().join(candidate).exists()
 }
 
-fn green_whitelist_prefixes() -> &'static [&'static str] {
+fn green_exact_only_prefixes() -> &'static [&'static str] {
     &[
-        "git status",
-        "git log",
-        "git diff",
-        "git branch",
-        "git show",
-        "git rev-parse",
-        "git remote",
-        "git tag",
-        "git stash list",
         "git --version",
         "gh --version",
-        "ls",
-        "dir",
-        "pwd",
-        "get-location",
-        "get-date",
-        "test-path",
-        "echo",
-        "where",
-        "which",
         "node -v",
         "node --version",
         "python --version",
@@ -259,6 +241,28 @@ fn green_whitelist_prefixes() -> &'static [&'static str] {
         "go version",
         "java -version",
         "dotnet --version",
+    ]
+}
+
+fn green_whitelist_prefixes() -> &'static [&'static str] {
+    &[
+        "git status",
+        "git log",
+        "git diff",
+        "git branch",
+        "git show",
+        "git rev-parse",
+        "git remote",
+        "git tag",
+        "git stash list",
+        "ls",
+        "dir",
+        "pwd",
+        "get-location",
+        "get-date",
+        "test-path",
+        "where",
+        "which",
     ]
 }
 
@@ -330,9 +334,16 @@ impl CmdGuard {
             }
         }
 
-        // Check if any token or compound/quoted subtoken references a .lingoignore sensitive file
+        // Check if any token or compound/quoted subtoken references a .lingoignore sensitive file or .git/hooks
         for sub_tok in extract_guard_subtokens(trimmed) {
             let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
+            if PathGuard::is_git_hook(Path::new(candidate)) {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: format!("references sensitive .git/hooks path: {}", sub_tok),
+                    allow_session_whitelist: false,
+                };
+            }
             if path_guard.is_ignored(Path::new(candidate))
                 && !is_generic_keyword_only_token(candidate, path_guard)
             {
@@ -347,7 +358,7 @@ impl CmdGuard {
         // 2. Check Green strict read-only whitelist (also block PowerShell/cmd expansion & call metacharacters)
         let has_shell_meta = [
             "|", ">", ">>", "<", ";", "&&", "||", "`", "$(", "@(", "${", "$", "%", "&", "{", "}",
-            "(", ")", "\n", "\r",
+            "(", ")", "[", "]", "\n", "\r",
         ]
         .iter()
         .any(|op| trimmed.contains(op));
@@ -365,9 +376,13 @@ impl CmdGuard {
 
         if !has_shell_meta && !has_read_cmd && !forbidden_green_read_cmds().contains(&first_word.as_str()) {
             let lower_cmd = trimmed.to_ascii_lowercase();
-            let matched_green = green_whitelist_prefixes().iter().any(|prefix| {
+            let matched_exact = green_exact_only_prefixes()
+                .iter()
+                .any(|exact| lower_cmd == *exact);
+            let matched_prefix = green_whitelist_prefixes().iter().any(|prefix| {
                 lower_cmd == *prefix || lower_cmd.starts_with(&format!("{} ", prefix))
             });
+            let matched_green = matched_exact || matched_prefix;
             if matched_green && !has_external_or_traversal_arg(&first_word, &tokens, path_guard) {
                 return CmdClassification {
                     level: RiskLevel::Green,
@@ -414,6 +429,13 @@ impl CmdGuard {
         }
         for sub_tok in extract_guard_subtokens(trimmed) {
             let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
+            if PathGuard::is_git_hook(Path::new(candidate)) {
+                return CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: format!("references sensitive .git/hooks path: {}", sub_tok),
+                    allow_session_whitelist: false,
+                };
+            }
             if path_guard.is_ignored(Path::new(candidate))
                 && !is_generic_keyword_only_token(candidate, path_guard)
             {
@@ -481,12 +503,15 @@ fn strip_ws_root_prefix<'a>(tok: &'a str, ws_root: &Path) -> &'a str {
 }
 
 fn has_parent_traversal_segment(arg: &str) -> bool {
-    let norm = arg.replace('\\', "/");
-    norm.split('/').any(|seg| seg == "..")
+    arg.split(',').any(|part| {
+        let norm = part.trim().replace('\\', "/");
+        norm.split('/').any(|seg| seg == "..")
+    })
 }
 
 fn is_win_dir_switch(arg: &str) -> bool {
     arg.starts_with('/')
+        && !arg.contains(',')
         && !arg[1..].contains(['/', '\\'])
         && (arg.len() == 2
             || arg.as_bytes().get(2) == Some(&b':')
@@ -501,6 +526,11 @@ fn looks_like_drive_path(arg: &str) -> bool {
 fn is_unsafe_arg_for_guard(arg: &str, path_guard: &PathGuard, strict_path: bool) -> bool {
     if arg.is_empty() {
         return false;
+    }
+    if arg.contains(',') {
+        return arg
+            .split(',')
+            .any(|part| is_unsafe_arg_for_guard(part.trim(), path_guard, strict_path));
     }
     if arg.starts_with('~') || arg.starts_with('$') || arg.contains('%') {
         return true;
@@ -530,11 +560,248 @@ fn is_unsafe_arg_for_guard(arg: &str, path_guard: &PathGuard, strict_path: bool)
     false
 }
 
+fn is_unsafe_git_branch_args(args: &[String], path_guard: &PathGuard) -> bool {
+    // Allowlist read-only query flags only.
+    // Note: in `git branch`, `-l` is `--create-reflog` (NOT `--list`) and MUST NOT be treated as read-only.
+    let has_list = args.iter().any(|a| a == "--list");
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let lower = arg.to_ascii_lowercase();
+        if arg.starts_with('-') {
+            if matches!(
+                lower.as_str(),
+                "-a" | "--all"
+                    | "-r" | "--remotes"
+                    | "-v" | "-vv" | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--merged" | "--no-merged"
+                    | "--abbrev" | "--no-abbrev"
+                    | "--color" | "--no-color"
+                    | "--column" | "--no-column"
+                    | "-i" | "--ignore-case"
+            ) {
+                i += 1;
+                continue;
+            }
+            if !arg.starts_with("--")
+                && arg.len() > 1
+                && arg
+                    .chars()
+                    .skip(1)
+                    .all(|ch| matches!(ch, 'a' | 'r' | 'v' | 'i'))
+            {
+                i += 1;
+                continue;
+            }
+            if let Some((flag_lower, _)) = lower.split_once('=') {
+                if matches!(
+                    flag_lower,
+                    "--merged"
+                        | "--no-merged"
+                        | "--contains"
+                        | "--no-contains"
+                        | "--points-at"
+                        | "--abbrev"
+                        | "--sort"
+                        | "--color"
+                        | "--column"
+                        | "--format"
+                ) {
+                    let raw_val = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if is_unsafe_arg_for_guard(raw_val, path_guard, false) {
+                        return true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            if matches!(
+                lower.as_str(),
+                "--contains" | "--no-contains" | "--points-at" | "--sort" | "--format"
+            ) {
+                let Some(next_val) = args.get(i + 1) else {
+                    return true;
+                };
+                if next_val.starts_with('-') || is_unsafe_arg_for_guard(next_val, path_guard, false)
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            return true;
+        } else {
+            if !has_list || is_unsafe_arg_for_guard(arg, path_guard, false) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_unsafe_git_tag_args(args: &[String], path_guard: &PathGuard) -> bool {
+    // Allowlist read-only query flags only; positional tag names are only allowed with `-l`/`--list`/`-v`/`--verify`.
+    let has_list_or_verify = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-l" | "--list" | "-v" | "--verify"));
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let lower = arg.to_ascii_lowercase();
+        if arg.starts_with('-') {
+            if matches!(
+                lower.as_str(),
+                "-l" | "--list"
+                    | "-v" | "--verify"
+                    | "--merged" | "--no-merged"
+                    | "--color" | "--no-color"
+                    | "--column" | "--no-column"
+                    | "-i" | "--ignore-case"
+                    | "-n"
+            ) {
+                i += 1;
+                continue;
+            }
+            if let Some(digits) = lower.strip_prefix("-n") {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    i += 1;
+                    continue;
+                }
+            }
+            if let Some((flag_lower, _)) = lower.split_once('=') {
+                if matches!(
+                    flag_lower,
+                    "--merged"
+                        | "--no-merged"
+                        | "--contains"
+                        | "--no-contains"
+                        | "--points-at"
+                        | "--sort"
+                        | "--color"
+                        | "--column"
+                        | "--format"
+                        | "-n"
+                ) {
+                    let raw_val = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if is_unsafe_arg_for_guard(raw_val, path_guard, false) {
+                        return true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            if matches!(
+                lower.as_str(),
+                "--contains" | "--no-contains" | "--points-at" | "--sort" | "--format"
+            ) {
+                let Some(next_val) = args.get(i + 1) else {
+                    return true;
+                };
+                if next_val.starts_with('-') || is_unsafe_arg_for_guard(next_val, path_guard, false)
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            return true;
+        } else {
+            if !has_list_or_verify || is_unsafe_arg_for_guard(arg, path_guard, false) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_unsafe_where_args(args: &[String], path_guard: &PathGuard) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let mut has_valid_workspace_r = false;
+    let mut has_wildcard = false;
+    let mut has_target = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let lower = arg.to_ascii_lowercase();
+        if lower == "/r" {
+            let Some(dir_arg) = args.get(i + 1) else {
+                return true;
+            };
+            if dir_arg.starts_with('/')
+                || dir_arg.starts_with('-')
+                || dir_arg.contains('*')
+                || dir_arg.contains('?')
+                || is_unsafe_arg_for_guard(dir_arg, path_guard, true)
+            {
+                return true;
+            }
+            has_valid_workspace_r = true;
+            i += 2;
+            continue;
+        }
+        if matches!(lower.as_str(), "/q" | "/f" | "/t") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('/') || arg.starts_with('-') {
+            return true;
+        }
+        if arg.contains('*') || arg.contains('?') {
+            has_wildcard = true;
+        }
+        if is_unsafe_arg_for_guard(arg, path_guard, true) {
+            return true;
+        }
+        has_target = true;
+        i += 1;
+    }
+    !has_target || (has_wildcard && !has_valid_workspace_r)
+}
+
 fn has_external_or_traversal_arg(first_word: &str, tokens: &[String], path_guard: &PathGuard) -> bool {
-    if !matches!(first_word, "ls" | "dir" | "git") {
+    if matches!(first_word, "pwd" | "get-location") {
+        return tokens.len() > 1;
+    }
+    if !matches!(
+        first_word,
+        "ls" | "dir" | "git" | "test-path" | "where" | "which" | "get-date"
+    ) {
         return false;
     }
-    for arg in tokens.iter().skip(1) {
+    if first_word == "where" {
+        return is_unsafe_where_args(&tokens[1..], path_guard);
+    }
+    let git_sub = if first_word == "git" {
+        tokens.get(1).map(|s| s.to_ascii_lowercase())
+    } else {
+        None
+    };
+    if first_word == "git" {
+        if let Some(rest) = tokens.get(2..) {
+            match git_sub.as_deref() {
+                Some("branch") => {
+                    if is_unsafe_git_branch_args(rest, path_guard) {
+                        return true;
+                    }
+                }
+                Some("tag") => {
+                    if is_unsafe_git_tag_args(rest, path_guard) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (idx, arg) in tokens.iter().enumerate().skip(1) {
         let lower = arg.to_ascii_lowercase();
         if first_word == "git"
             && (lower == "-c"
@@ -542,12 +809,31 @@ fn has_external_or_traversal_arg(first_word: &str, tokens: &[String], path_guard
                 || lower == "--git-dir"
                 || lower.starts_with("--git-dir=")
                 || lower == "--work-tree"
-                || lower.starts_with("--work-tree="))
+                || lower.starts_with("--work-tree=")
+                || lower == "--output"
+                || lower.starts_with("--output="))
         {
+            return true;
+        }
+        if idx >= 2 && git_sub.as_deref() == Some("remote") {
+            if matches!(
+                lower.as_str(),
+                "add" | "remove" | "rm" | "rename" | "set-url" | "set-head"
+                    | "prune" | "update" | "set-branches"
+            ) {
+                return true;
+            }
+        }
+        if first_word == "which" && (arg.contains('*') || arg.contains('?')) {
             return true;
         }
         if arg.starts_with('-') {
             if let Some((_, val)) = arg.split_once('=') {
+                if is_unsafe_arg_for_guard(val, path_guard, first_word != "git") {
+                    return true;
+                }
+            }
+            if let Some((_, val)) = arg.split_once(':') {
                 if is_unsafe_arg_for_guard(val, path_guard, first_word != "git") {
                     return true;
                 }

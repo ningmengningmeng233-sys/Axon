@@ -96,10 +96,29 @@ pub struct EndpointModelsResponse {
     pub detected_protocol: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ResolvedEndpointSecret {
     info: DiscoveredEndpoint,
     raw_key: String,
+}
+
+impl std::fmt::Debug for ResolvedEndpointSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedEndpointSecret")
+            .field("info", &self.info)
+            .field("raw_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ResolvedEndpointSecret {
+    pub(crate) fn info(&self) -> &DiscoveredEndpoint {
+        &self.info
+    }
+
+    pub(crate) fn raw_key(&self) -> &str {
+        &self.raw_key
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -578,11 +597,11 @@ pub(crate) fn classify_models_probe_health(
     match status_code {
         401 | 403 => (
             "auth_failed".to_string(),
-            Some(format!("密钥已失效或无权限 (HTTP {})", status_code)),
+            Some(format!("密钥已失效或无权限\n[技术详情] HTTP {}", status_code)),
         ),
         402 => (
             "quota_exhausted".to_string(),
-            Some("账户余额不足或额度已耗尽 (HTTP 402)".to_string()),
+            Some("账户余额不足或额度已耗尽\n[技术详情] HTTP 402".to_string()),
         ),
         404 | 405 | 400 | 422 => {
             let lower = body.to_ascii_lowercase();
@@ -616,12 +635,12 @@ pub(crate) fn classify_models_probe_health(
         }
         code if code >= 500 => (
             "unreachable".to_string(),
-            Some(format!("服务端异常 (HTTP {})", code)),
+            Some(format!("对方服务暂时异常，请稍后重试\n[技术详情] HTTP {}", code)),
         ),
         code if (200..=299).contains(&code) => classify_wrapped_probe_success(body),
         other => (
             "unreachable".to_string(),
-            Some(format!("服务端返回异常状态 (HTTP {})", other)),
+            Some(format!("对方服务暂时无法访问，请稍后重试\n[技术详情] HTTP {}", other)),
         ),
     }
 }
@@ -1065,21 +1084,31 @@ fn build_dsh_provider_endpoint(
 }
 
 /// Parses DSH custom provider configuration (JSON or YAML) into resolved endpoints.
+#[cfg(test)]
 pub(crate) fn parse_dsh_providers_config(
     raw: &str,
     creds: &HashMap<String, String>,
 ) -> Vec<ResolvedEndpointSecret> {
+    parse_dsh_providers_config_with(raw, creds, false)
+}
+
+pub(crate) fn parse_dsh_providers_config_with(
+    raw: &str,
+    creds: &HashMap<String, String>,
+    allow_invalid_url: bool,
+) -> Vec<ResolvedEndpointSecret> {
     let trimmed = raw.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        parse_dsh_providers_json(trimmed, creds)
+        parse_dsh_providers_json(trimmed, creds, allow_invalid_url)
     } else {
-        parse_dsh_providers_yaml(raw, creds)
+        parse_dsh_providers_yaml(raw, creds, allow_invalid_url)
     }
 }
 
 fn parse_dsh_providers_json(
     raw: &str,
     creds: &HashMap<String, String>,
+    allow_invalid_url: bool,
 ) -> Vec<ResolvedEndpointSecret> {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -1101,6 +1130,9 @@ fn parse_dsh_providers_json(
             let Some(obj) = pv.as_object() else {
                 continue;
             };
+            if obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
             let pick = |keys: &[&str]| -> Option<String> {
                 keys.iter().find_map(|k| {
                     obj.get(*k)
@@ -1112,7 +1144,9 @@ fn parse_dsh_providers_json(
             let Some(base_url) = pick(&["baseURL", "baseUrl", "url"]) else {
                 continue;
             };
-            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            if !allow_invalid_url
+                && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+            {
                 continue;
             }
             let display = pick(&["displayName", "name"]);
@@ -1159,11 +1193,13 @@ struct DshProviderDraft {
     credential_key: Option<String>,
     inline_key: Option<String>,
     models: Vec<String>,
+    enabled: bool,
 }
 
 fn parse_dsh_providers_yaml(
     raw: &str,
     creds: &HashMap<String, String>,
+    allow_invalid_url: bool,
 ) -> Vec<ResolvedEndpointSecret> {
     let lines: Vec<&str> = raw.lines().collect();
     let mut providers_indent: Option<usize> = None;
@@ -1225,34 +1261,39 @@ fn parse_dsh_providers_yaml(
                     Some(unquote_dsh(right))
                 },
                 models: Vec::new(),
+                enabled: true,
             });
             continue;
         }
 
         if indent > pi {
             if in_models {
-                if t.starts_with('-') && indent > models_indent {
-                    let item = t.trim_start_matches('-').trim();
-                    if !item.is_empty() {
-                        let model_id = match item.split_once(':') {
-                            Some((k, v)) => {
-                                let key = k.trim();
-                                if key == "id" || key == "name" {
-                                    unquote_dsh(v)
-                                } else {
-                                    unquote_dsh(item)
+                if indent <= models_indent && !t.starts_with('-') {
+                    in_models = false;
+                } else {
+                    if t.starts_with('-') && indent >= models_indent {
+                        let item = t.trim_start_matches('-').trim();
+                        if !item.is_empty() {
+                            let model_id = match item.split_once(':') {
+                                Some((k, v)) => {
+                                    let key = k.trim();
+                                    if key == "id" || key == "name" {
+                                        unquote_dsh(v)
+                                    } else {
+                                        unquote_dsh(item)
+                                    }
                                 }
-                            }
-                            None => unquote_dsh(item),
-                        };
-                        if !model_id.is_empty() {
-                            if let Some(d) = drafts.last_mut() {
-                                d.models.push(model_id);
+                                None => unquote_dsh(item),
+                            };
+                            if !model_id.is_empty() {
+                                if let Some(d) = drafts.last_mut() {
+                                    d.models.push(model_id);
+                                }
                             }
                         }
                     }
+                    continue;
                 }
-                continue;
             }
 
             if let Some((field, value)) = t.split_once(':') {
@@ -1268,9 +1309,16 @@ fn parse_dsh_providers_yaml(
                     "apiKeyEnv" => d.api_key_env = Some(value),
                     "credentialKey" => d.credential_key = Some(value),
                     "apiKey" => d.inline_key = Some(value),
+                    "enabled" => {
+                        if value.eq_ignore_ascii_case("false") || value == "0" {
+                            d.enabled = false;
+                        }
+                    }
                     "models" => {
-                        in_models = true;
-                        models_indent = indent;
+                        if value.is_empty() {
+                            in_models = true;
+                            models_indent = indent;
+                        }
                     }
                     _ => {}
                 }
@@ -1280,10 +1328,15 @@ fn parse_dsh_providers_yaml(
 
     let mut out: Vec<ResolvedEndpointSecret> = Vec::new();
     for d in drafts {
+        if !d.enabled {
+            continue;
+        }
         let Some(base_url) = d.base_url.clone() else {
             continue;
         };
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        if !allow_invalid_url
+            && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+        {
             continue;
         }
         out.push(build_dsh_provider_endpoint(
@@ -1340,15 +1393,15 @@ fn parse_dsh_agy_link(dsh_home: &Path) -> Option<ResolvedEndpointSecret> {
         .unwrap_or(0);
 
     let route_summary = if acc_count > 0 {
-        format!("DSH 内置 agy OAuth 订阅池（{} 个账号）", acc_count)
+        format!("DSH 内置 agy 订阅池（{} 个账号）", acc_count)
     } else {
-        "DSH 内置 agy OAuth 订阅通道".to_string()
+        "DSH 内置 agy 订阅线路".to_string()
     };
 
     Some(ResolvedEndpointSecret {
         info: DiscoveredEndpoint {
             id: "dsh-agy-link".into(),
-            label: "DSH · Agy-Link 订阅桥接".into(),
+            label: "DSH · Agy-Link 订阅线路".into(),
             protocol: "gemini".into(),
             base_url: "agy-cli://dsh-agy-link".into(),
             model_hint,
@@ -1360,13 +1413,13 @@ fn parse_dsh_agy_link(dsh_home: &Path) -> Option<ResolvedEndpointSecret> {
             auth_header_mode: "x-goog-api-key".into(),
             app_id: "dsh".into(),
             app_name: "DSH".into(),
-            agent_display_name: "Agy-Link 订阅桥接".into(),
+            agent_display_name: "Agy-Link 订阅线路".into(),
             route_summary,
             bound_agents: vec!["dsh-agy-link 插件".into()],
             active_model_hint: None,
             local_reachable: None,
             health_status: "oauth_managed".into(),
-            health_reason: Some("官方 agy 订阅登录（非外部 API Key，无需测活）".into()),
+            health_reason: Some("官方 agy 订阅登录（无需填写连接密码）".into()),
         },
         raw_key: String::new(),
     })
@@ -1901,81 +1954,8 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
 
     // 6. DSH (DeepSeek Harness / DSH Desktop / DSH NEXT) native discovery.
     if let Some(dsh_home) = resolve_dsh_home_dir() {
-        let creds = std::fs::read_to_string(dsh_home.join(".credentials.yaml"))
-            .ok()
-            .map(|raw| parse_dsh_credentials_yaml(&raw))
-            .unwrap_or_default();
-
-        let provider_files = [
-            dsh_home.join("settings.yaml"),
-            dsh_home
-                .join("profiles")
-                .join("desktop")
-                .join("cordis.patch.yml"),
-            dsh_home.join("settings.json"),
-            dsh_home.join("providers.json"),
-        ];
-        for path in provider_files {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                for ep in parse_dsh_providers_config(&raw, &creds) {
-                    push_unique_endpoint(&mut out, ep);
-                }
-            }
-        }
-
-        if let Some(ep) = parse_dsh_agy_link(&dsh_home) {
+        for ep in discover_dsh_endpoints_in_dir(&dsh_home, true, false) {
             push_unique_endpoint(&mut out, ep);
-        }
-
-        // DSH official DeepSeek credential fallback.
-        let has_dsh_deepseek = out.iter().any(|e| {
-            e.info.app_id == "dsh"
-                && extract_host_hint(&e.info.base_url).to_ascii_lowercase() == "api.deepseek.com"
-        });
-        if !has_dsh_deepseek {
-            let cred_key = creds.iter().find_map(|(k, v)| {
-                let kl = k.to_ascii_lowercase();
-                if kl.contains("deepseek") && !v.trim().is_empty() {
-                    Some(v.trim().to_string())
-                } else {
-                    None
-                }
-            });
-            let env_key = std::env::var("DEEPSEEK_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            if let Some(raw_key) = cred_key.or(env_key) {
-                let key_masked = mask_secret(&raw_key);
-                out.push(ResolvedEndpointSecret {
-                    info: DiscoveredEndpoint {
-                        id: "dsh-deepseek-official".into(),
-                        label: "DSH · DeepSeek 官方接口 (api.deepseek.com)".into(),
-                        protocol: "openai".into(),
-                        base_url: "https://api.deepseek.com/v1".into(),
-                        model_hint: "deepseek-chat".into(),
-                        has_key: true,
-                        key_masked,
-                        source_label: "DSH 官方凭据".into(),
-                        available_models: vec![
-                            "deepseek-v4.1-flash".into(),
-                            "deepseek-chat".into(),
-                            "deepseek-reasoner".into(),
-                        ],
-                        is_local: false,
-                        auth_header_mode: "bearer".into(),
-                        app_id: "dsh".into(),
-                        app_name: "DSH".into(),
-                        agent_display_name: "DeepSeek 官方接口".into(),
-                        route_summary: summarize_route("https://api.deepseek.com/v1", false),
-                        bound_agents: vec!["DSH 官方 DeepSeek".into()],
-                        active_model_hint: None,
-                        local_reachable: None,
-                        health_status: "unknown".into(),
-                        health_reason: None,
-                    },
-                    raw_key,
-                });
-            }
         }
     }
 
@@ -2034,6 +2014,101 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     };
     out.sort_by_key(tier);
     out
+}
+
+pub(crate) fn discover_dsh_endpoints_in_dir(
+    dsh_home: &Path,
+    include_env_deepseek: bool,
+    allow_invalid_url: bool,
+) -> Vec<ResolvedEndpointSecret> {
+    let mut out: Vec<ResolvedEndpointSecret> = Vec::new();
+    let creds = std::fs::read_to_string(dsh_home.join(".credentials.yaml"))
+        .ok()
+        .map(|raw| parse_dsh_credentials_yaml(&raw))
+        .unwrap_or_default();
+
+    let provider_files = [
+        dsh_home.join("settings.yaml"),
+        dsh_home
+            .join("profiles")
+            .join("desktop")
+            .join("cordis.patch.yml"),
+        dsh_home.join("settings.json"),
+        dsh_home.join("providers.json"),
+    ];
+    for path in provider_files {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            for ep in parse_dsh_providers_config_with(&raw, &creds, allow_invalid_url) {
+                push_unique_endpoint(&mut out, ep);
+            }
+        }
+    }
+
+    if let Some(ep) = parse_dsh_agy_link(dsh_home) {
+        push_unique_endpoint(&mut out, ep);
+    }
+
+    let has_dsh_deepseek = out.iter().any(|e| {
+        e.info.app_id == "dsh"
+            && extract_host_hint(&e.info.base_url).to_ascii_lowercase() == "api.deepseek.com"
+    });
+    if !has_dsh_deepseek {
+        let cred_key = creds.iter().find_map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("deepseek") && !v.trim().is_empty() {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        });
+        let env_key = if include_env_deepseek {
+            std::env::var("DEEPSEEK_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        if let Some(raw_key) = cred_key.or(env_key) {
+            let key_masked = mask_secret(&raw_key);
+            out.push(ResolvedEndpointSecret {
+                info: DiscoveredEndpoint {
+                    id: "dsh-deepseek-official".into(),
+                    label: "DSH · DeepSeek 官方接口 (api.deepseek.com)".into(),
+                    protocol: "openai".into(),
+                    base_url: "https://api.deepseek.com/v1".into(),
+                    model_hint: "deepseek-chat".into(),
+                    has_key: true,
+                    key_masked,
+                    source_label: "DSH 官方凭据".into(),
+                    available_models: vec![
+                        "deepseek-v4.1-flash".into(),
+                        "deepseek-chat".into(),
+                        "deepseek-reasoner".into(),
+                    ],
+                    is_local: false,
+                    auth_header_mode: "bearer".into(),
+                    app_id: "dsh".into(),
+                    app_name: "DSH".into(),
+                    agent_display_name: "DeepSeek 官方接口".into(),
+                    route_summary: summarize_route("https://api.deepseek.com/v1", false),
+                    bound_agents: vec!["DSH 官方 DeepSeek".into()],
+                    active_model_hint: None,
+                    local_reachable: None,
+                    health_status: "unknown".into(),
+                    health_reason: None,
+                },
+                raw_key,
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn discover_dsh_endpoints_for_limits() -> Vec<ResolvedEndpointSecret> {
+    let Some(dsh_home) = resolve_dsh_home_dir() else {
+        return Vec::new();
+    };
+    discover_dsh_endpoints_in_dir(&dsh_home, false, true)
 }
 
 pub fn discover_local_endpoints() -> Vec<DiscoveredEndpoint> {
@@ -2259,7 +2334,7 @@ pub(crate) fn classify_liveness_post_result(
             let reason = summary
                 .clone()
                 .filter(|s| has_cjk(s))
-                .unwrap_or_else(|| "密钥已失效或未授权 (HTTP 401/403)".to_string());
+                .unwrap_or_else(|| "密钥已失效或未授权\n[技术详情] HTTP 401/403".to_string());
             ("auth_failed".to_string(), Some(reason))
         }
         402 => {
@@ -2271,7 +2346,7 @@ pub(crate) fn classify_liveness_post_result(
                         format!("账户余额不足（{}）", s)
                     }
                 })
-                .unwrap_or_else(|| "账户余额不足或额度已耗尽 (HTTP 402)".to_string());
+                .unwrap_or_else(|| "账户余额不足或额度已耗尽\n[技术详情] HTTP 402".to_string());
             ("quota_exhausted".to_string(), Some(reason))
         }
         429 => {
@@ -2326,12 +2401,15 @@ pub(crate) fn classify_liveness_post_result(
             });
             (
                 "unreachable".to_string(),
-                Some(format!("接口返回 HTTP {}：{}", status_code, short_msg)),
+                Some(crate::log_vault::LogVault::redact(&format!(
+                    "接口暂时无法访问，请检查配置后重试\n[技术详情] HTTP {}：{}",
+                    status_code, short_msg
+                ))),
             )
         }
         code => (
             "unreachable".to_string(),
-            Some(format!("服务端异常 (HTTP {})", code)),
+            Some(format!("对方服务暂时异常，请稍后重试\n[技术详情] HTTP {}", code)),
         ),
     }
 }
@@ -2975,7 +3053,11 @@ pub async fn list_endpoint_models(
                     Ok(body) if status.is_success() => Ok(parse_models_response(&body)),
                     Ok(body) => {
                         let preview: String = body.chars().take(120).collect();
-                        Err(format!("HTTP {} — {}", status.as_u16(), preview))
+                        Err(crate::log_vault::LogVault::redact(&format!(
+                            "HTTP {} — {}",
+                            status.as_u16(),
+                            preview
+                        )))
                     }
                     Err(e) => Err(format!("读取响应体失败: {}", e)),
                 }
@@ -3246,11 +3328,11 @@ pub fn classify_channel_headers(base_url: &str, headers: &[HeaderClue]) -> (Stri
 
 fn infer_tokenizer_family_hint(delta: Option<i64>) -> String {
     match delta {
-        None => "接口未返回 prompt_tokens（无法计算分词器指纹）".to_string(),
-        Some(d) if d <= 20 => format!("纯校准增量 {} tokens（紧凑多语种高压缩词表，常见于 Qwen / DeepSeek / o200k）", d),
-        Some(d) if d <= 28 => format!("纯校准增量 {} tokens（主流新一代多语种 BPE，常见于 GPT-4o/5 o200k / Gemini / DeepSeek）", d),
-        Some(d) if d <= 36 => format!("纯校准增量 {} tokens（标准 BPE 词表，常见于 Claude / cl100k）", d),
-        Some(d) => format!("纯校准增量 {} tokens（偏细粒度分词，常见于老一代 BPE 或字符级切分）", d),
+        None => "接口未返回计费字数，暂无法判断切词特征".to_string(),
+        Some(d) if d <= 20 => format!("校准增量 {} 字词单位（高压缩多语种词表，常见于 Qwen / DeepSeek / 新一代 GPT）", d),
+        Some(d) if d <= 28 => format!("校准增量 {} 字词单位（主流多语种词表，常见于 GPT / Gemini / DeepSeek）", d),
+        Some(d) if d <= 36 => format!("校准增量 {} 字词单位（标准英文优化词表，常见于 Claude 系列）", d),
+        Some(d) => format!("校准增量 {} 字词单位（偏细粒度切分，常见于早期词表或字符级拆分）", d),
     }
 }
 
@@ -3743,7 +3825,11 @@ async fn send_llm_probe(
 
     if !status.is_success() {
         let preview: String = raw_body.chars().take(180).collect();
-        return Err(format!("HTTP {} — {}", status.as_u16(), preview));
+        return Err(crate::log_vault::LogVault::redact(&format!(
+            "HTTP {} — {}",
+            status.as_u16(),
+            preview
+        )));
     }
 
     let v: Value =
@@ -4112,7 +4198,7 @@ pub fn compare_against_baseline(
         (
             "verified".to_string(),
             format!(
-                "与基线「{}」高度吻合（D_JS={:.3}，相似度 {}%），分词器与单 Token 行为分布一致。",
+                "与基线「{}」高度吻合（D_JS={:.3}，相似度 {}%），切词与基础输出分布一致。",
                 baseline.name, mean_jsd, similarity_pct
             ),
         )
@@ -4674,7 +4760,7 @@ pub async fn run_fingerprint_probe(
                         CapabilityCheck {
                             status: "pass".into(),
                             detail: format!(
-                                "第2轮命中缓存：cache_creation={} tokens，第2轮 cache_read={} tokens（真实开启 Prompt Caching）",
+                                "第2轮命中缓存：写入 {} 字词，第2轮读取 {} 字词（已真实开启提示词缓存）",
                                 wrote, read_r2
                             ),
                         }
@@ -4682,14 +4768,14 @@ pub async fn run_fingerprint_probe(
                         CapabilityCheck {
                             status: "partial".into(),
                             detail: format!(
-                                "第1轮写入缓存 ({} tokens)，但连续第2轮 cache_read=0（可能跨节点路由或未真命中缓存）",
+                                "第1轮已写入缓存（{} 字词），但连续第2轮未命中读取（可能跨节点路由或未真开启缓存）",
                                 wrote
                             ),
                         }
                     } else {
                         CapabilityCheck {
                             status: "stripped".into(),
-                            detail: "已发送带 cache_control 的 ~2300 tokens 前缀，但接口未返回原生缓存字段（中转可能剥除了 prompt caching）".into(),
+                            detail: "已发送约 2300 字词的长前缀，但接口未返回缓存命中字段（中转站可能屏蔽了上下文缓存）".into(),
                         }
                     }
                 }
@@ -4758,7 +4844,7 @@ pub async fn run_fingerprint_probe(
     }
     if prompt_injection_suspected {
         findings.push(format!(
-            "疑似隐藏提示词注入：仅发一个 \"Hi\" 却计费 {} tokens（正常应低于 35），中转站可能在后台偷偷注入了大段系统提示词。",
+            "疑似隐藏提示词注入：仅发一个 \"Hi\" 却计费 {} 字词（正常应低于 35），中转站可能在后台偷偷塞入了大段隐藏指令。",
             hi_prompt_tokens.unwrap_or(0)
         ));
     }
@@ -4772,7 +4858,7 @@ pub async fn run_fingerprint_probe(
         findings.push(format!("模型回显正常：实际返回 `{}`。", rm));
     }
     if let Some(ref sf) = system_fingerprint {
-        findings.push(format!("响应携带系统指纹 `{}`。", sf));
+        findings.push(format!("响应携带系统特征 `{}`。", sf));
     }
     findings.push(format!("通道研判：{}（首包延迟 {} ms）。", channel_hint, ttft_ms));
     findings.push(infer_tokenizer_family_hint(pure_delta_tokens));
@@ -4804,7 +4890,7 @@ pub async fn run_fingerprint_probe(
             "warning".to_string(),
             48,
             format!(
-                "警示：仅发一个 \"Hi\" 竟计费 {} tokens，疑似中转站后台注入隐藏系统提示词（已扣分）",
+                "警示：仅发一个 \"Hi\" 竟计费 {} 字词，疑似中转站后台塞入隐藏指令（已扣分）",
                 hi_prompt_tokens.unwrap_or(0)
             ),
         )
@@ -4833,7 +4919,7 @@ pub async fn run_fingerprint_probe(
         (
             "collected".to_string(),
             base_score,
-            format!("指纹采集完成（{}），各项协议与能力正常——可一键存为本机标准基线", digest),
+            format!("模型体检完成（{}），各项协议与能力正常——可一键存为本机标准基线", digest),
         )
     };
 
@@ -5461,5 +5547,129 @@ providers:
         assert!(should_cache_health_status("quota_exhausted"));
         assert!(!should_cache_health_status("unreachable"));
         assert!(!should_cache_health_status("offline_local"));
+    }
+
+    #[test]
+    fn models_match_lenient_rejects_smaller_tiers_and_accepts_date_tags() {
+        assert!(!models_match_lenient("gpt-4o", Some("gpt-4o-mini")));
+        assert!(!models_match_lenient("gpt-4o-mini", Some("gpt-4o")));
+        assert!(!models_match_lenient("claude-3-5-sonnet", Some("claude-3-5-haiku")));
+        assert!(!models_match_lenient("gemini-2.5-pro", Some("gemini-2.5-flash")));
+        assert!(!models_match_lenient("qwen-72b", Some("qwen-72b-7b")));
+
+        assert!(models_match_lenient("gpt-4o", Some("gpt-4o-latest")));
+        assert!(models_match_lenient(
+            "anthropic/claude-sonnet-4-5",
+            Some("claude-sonnet-4-5-20250929")
+        ));
+        assert!(models_match_lenient("gemini-2.5-pro", Some("gemini-2.5-pro-preview")));
+        assert!(models_match_lenient("gpt-4o", None));
+    }
+
+    #[test]
+    fn parse_dsh_providers_yaml_resets_in_models_and_skips_disabled_and_redacts_debug() {
+        let mut creds = HashMap::new();
+        creds.insert(
+            "providers/models-first".to_string(),
+            "sk-canary-dsh-9876".to_string(),
+        );
+        let raw = r#"
+providers:
+  models-first:
+    models:
+      - id: deepseek-chat
+      - deepseek-reasoner
+    displayName: Models First DeepSeek
+    baseURL: https://api.deepseek.com/v1
+    api: openai
+    credentialKey: providers/models-first
+  disabled-relay:
+    displayName: Disabled Relay
+    baseURL: https://disabled.example.com/v1
+    enabled: false
+    apiKey: sk-disabled-0000
+"#;
+        let eps = parse_dsh_providers_config(raw, &creds);
+        assert_eq!(eps.len(), 1);
+        let ep = &eps[0];
+        assert_eq!(ep.info().id, "dsh-prov-models-first");
+        assert_eq!(ep.info().base_url, "https://api.deepseek.com/v1");
+        assert_eq!(ep.info().agent_display_name, "Models First DeepSeek");
+        assert_eq!(ep.raw_key(), "sk-canary-dsh-9876");
+        let dbg = format!("{:?}", ep);
+        assert!(!dbg.contains("sk-canary-dsh-9876"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_liveness_errors_split_tech_details_and_tokenizer_hint_is_plain() {
+        for (code, expected_status) in [
+            (401u16, "auth_failed"),
+            (402, "quota_exhausted"),
+            (404, "unreachable"),
+            (502, "unreachable"),
+        ] {
+            let (st, reason) = classify_liveness_post_result(code, "");
+            assert_eq!(st, expected_status);
+            let msg = reason.expect("reason must exist");
+            let (head, tail) = msg
+                .split_once("\n[技术详情]")
+                .unwrap_or_else(|| panic!("expected [技术详情] split for HTTP {}: {}", code, msg));
+            assert!(!head.contains("HTTP"), "headline leaked HTTP: {}", head);
+            assert!(tail.contains("HTTP"), "detail missing HTTP: {}", tail);
+        }
+
+        for delta in [None, Some(15), Some(24), Some(32), Some(45)] {
+            let hint = infer_tokenizer_family_hint(delta);
+            assert!(!hint.to_ascii_lowercase().contains("token"));
+            assert!(!hint.contains("分词器"));
+            assert!(!hint.contains("指纹"));
+        }
+    }
+
+    #[test]
+    fn parse_dsh_providers_config_preserves_invalid_url_only_when_allowed() {
+        let mut creds = HashMap::new();
+        creds.insert("providers/deepseek-valid".to_string(), "sk-valid-123".to_string());
+        creds.insert("providers/uncheckable-relay".to_string(), "sk-broken-123".to_string());
+
+        let yaml_raw = r#"
+providers:
+  deepseek-valid:
+    name: DeepSeekValid
+    baseUrl: https://api.deepseek.com/v1
+    api: openai
+  uncheckable-relay:
+    name: BrokenRelay
+    api: anthropic-messages
+    baseUrl: "not-a-valid-url"
+"#;
+        let strict_eps = parse_dsh_providers_config(yaml_raw, &creds);
+        assert_eq!(strict_eps.len(), 1);
+        assert_eq!(strict_eps[0].info().id, "dsh-prov-deepseek-valid");
+
+        let limits_eps = parse_dsh_providers_config_with(yaml_raw, &creds, true);
+        assert_eq!(limits_eps.len(), 2);
+        let broken = limits_eps
+            .iter()
+            .find(|e| e.info().id == "dsh-prov-uncheckable-relay")
+            .expect("uncheckable-relay should be preserved when allow_invalid_url=true");
+        assert_eq!(broken.info().base_url, "not-a-valid-url");
+
+        let json_raw = r#"{"providers":{"broken":{"name":"BrokenJson","baseUrl":"not-a-valid-url","apiKey":"sk-1"}}}"#;
+        assert!(parse_dsh_providers_config(json_raw, &creds).is_empty());
+        assert_eq!(parse_dsh_providers_config_with(json_raw, &creds, true).len(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".credentials.yaml"),
+            "providers/deepseek-valid: sk-valid-123\nproviders/uncheckable-relay: sk-broken-123\n:::broken_yaml:::\n  [unclosed\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("settings.yaml"), yaml_raw).unwrap();
+        assert_eq!(discover_dsh_endpoints_in_dir(dir.path(), false, false).len(), 1);
+        let dir_limits = discover_dsh_endpoints_in_dir(dir.path(), false, true);
+        assert_eq!(dir_limits.len(), 2);
+        assert!(dir_limits.iter().any(|e| e.info().id == "dsh-prov-uncheckable-relay"));
     }
 }

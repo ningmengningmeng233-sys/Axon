@@ -107,7 +107,7 @@ pub fn normalize_project_identity(
     if display_label.eq_ignore_ascii_case("unknown workspace") {
         return Some((
             "__unassigned_workspace__".to_string(),
-            "未归属工作区".to_string(),
+            "未归属文件夹".to_string(),
             None,
         ));
     }

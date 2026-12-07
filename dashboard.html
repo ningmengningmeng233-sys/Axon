@@ -22,17 +22,17 @@
           <polygon points="64,24 103,88 85,88 64,53" fill="#A4B1C4" />
           <polygon points="64,71 78,88 64,102 50,88" fill="#86EACA" />
         </svg>
-        <span class="dash-title">智枢 试验版 · 使用仪表板</span>
+        <span class="dash-title">智枢 试验版 · 用量统计</span>
         <span id="dashStatusPill" class="dash-status-pill" data-state="idle">就绪</span>
       </div>
 
-      <nav class="dash-tabs" aria-label="仪表板视图">
+      <nav class="dash-tabs" aria-label="用量统计视图">
         <button class="dash-tab active" data-tab="overview" type="button">总览</button>
         <button class="dash-tab" data-tab="trends" type="button">趋势</button>
         <button class="dash-tab" data-tab="clients" type="button">软件与模型</button>
         <button class="dash-tab" data-tab="projects" type="button">项目</button>
-        <button class="dash-tab" data-tab="fingerprint" type="button">模型指纹</button>
-        <button class="dash-tab" data-tab="sessions" type="button">桥接会话</button>
+        <button class="dash-tab" data-tab="fingerprint" type="button">检测 AI 是不是真货</button>
+        <button class="dash-tab" data-tab="sessions" type="button">云电脑干活记录</button>
       </nav>
 
       <div class="dash-header-actions">
@@ -55,7 +55,7 @@
         <button id="refreshBtn" class="icon-button" type="button" title="立即扫描并刷新额度">↻</button>
         <button id="minBtn" class="icon-button" type="button" title="最小化">−</button>
         <button id="maxBtn" class="icon-button" type="button" title="最大化窗口">□</button>
-        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭仪表板">×</button>
+        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭用量统计">×</button>
       </div>
     </header>
 
@@ -66,7 +66,7 @@
       <div id="dashEmpty" class="dash-empty" hidden>
         <div class="dash-empty-card">
           <div class="dash-empty-title">尚未扫到本机 AI 使用记录</div>
-          <p class="dash-empty-desc">暂未发现 Claude Code、Codex、Antigravity、Cursor、Ollama 或智枢 MCP 的历史记录。点击下方按钮立即触发全机扫描。</p>
+          <p class="dash-empty-desc">暂未发现 Claude Code、Codex、Antigravity、Cursor、Ollama 或智枢连接的历史记录。点击下方按钮立即触发全机扫描。</p>
           <div class="dash-empty-actions">
             <button id="emptyScanBtn" class="dash-btn-primary" type="button">立即扫描</button>
             <button id="emptyLimitsBtn" class="dash-btn-ghost" type="button">刷新套餐额度</button>
@@ -98,7 +98,7 @@
               <span id="heatmapSubMeta" class="dash-sub-meta">近一年每日强度 · 移动鼠标开启聚光灯</span>
             </div>
             <div class="seg seg--sm" data-control="heatmapMetric">
-              <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">Tokens</button>
+              <button class="seg-btn" data-val="tokens" type="button" aria-pressed="false">用量</button>
               <button class="seg-btn active" data-val="cost" type="button" aria-pressed="true">费用</button>
             </div>
           </div>
@@ -126,7 +126,7 @@
               <button class="seg-btn" data-mode="area" type="button">曲线均线</button>
             </div>
             <div class="seg" data-control="metric">
-              <button class="seg-btn active" data-metric="tokens" type="button">Tokens</button>
+              <button class="seg-btn active" data-metric="tokens" type="button">用量</button>
               <button class="seg-btn" data-metric="cost" type="button">费用</button>
             </div>
             <div class="seg" data-control="stack">
@@ -157,7 +157,7 @@
             <button class="seg-btn" data-period="all" type="button">全部</button>
           </div>
           <div class="seg" data-control="clientsSort">
-            <button class="seg-btn active" data-sort="tokens" type="button">按 Token</button>
+            <button class="seg-btn active" data-sort="tokens" type="button">按用量</button>
             <button class="seg-btn" data-sort="cost" type="button">按费用</button>
             <button class="seg-btn" data-sort="speed" type="button">按速度</button>
             <button class="seg-btn" data-sort="calls" type="button">按调用</button>
@@ -175,7 +175,7 @@
                 <th class="num">输入</th>
                 <th class="num">输出</th>
                 <th class="num">缓存读取</th>
-                <th class="num">总 Tokens</th>
+                <th class="num">总用量</th>
                 <th class="num">调用数</th>
                 <th class="num">速率</th>
                 <th class="num">费用</th>
@@ -197,9 +197,9 @@
             <button class="seg-btn" data-period="all" type="button">全部</button>
           </div>
           <div class="seg" data-control="projectsSort">
-            <button class="seg-btn active" data-sort="tokens" type="button">按 Token</button>
+            <button class="seg-btn active" data-sort="tokens" type="button">按用量</button>
             <button class="seg-btn" data-sort="cost" type="button">按费用</button>
-            <button class="seg-btn" data-sort="sessions" type="button">按会话数</button>
+            <button class="seg-btn" data-sort="sessions" type="button">按对话数</button>
           </div>
         </div>
 
@@ -249,7 +249,7 @@
               <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="模型名（留空自动挑主力模型，或拉取后多选）" />
               <datalist id="fpModelList"></datalist>
               <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型</button>
-              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本地保险库（Windows DPAPI），下次一键复检防降智">☆ 加密收藏</button>
+              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智">☆ 加密收藏</button>
               <button id="fpRunBtn" class="fp-rb" type="button">⚡ 一键验真</button>
             </div>
             <div id="fpModelChips" class="fp-chips-bar hidden"></div>
@@ -263,7 +263,7 @@
 
         <div class="fp-s">
           <div class="dash-section-head">
-            <span class="dash-section-title">本机已用模型（标明对应软件与通道，点右侧直接验真）</span>
+            <span class="dash-section-title">本机已用模型（标明对应软件与线路，点右侧直接验真）</span>
             <div id="fpArchiveFilter" class="fp-af"></div>
           </div>
           <div id="fpArchiveGrid" class="fp-ag"></div>
@@ -281,7 +281,7 @@
           <div class="bfp-top">
             <div class="bfp-panel bfp-peers-card">
               <div class="dash-section-head">
-                <span class="dash-section-title">桥接来客透视（自动抓现行 · 零消耗）</span>
+                <span class="dash-section-title">云电脑来访记录（自动识别 · 零消耗）</span>
                 <button id="bfpRefreshPeersBtn" class="dash-mini-btn" type="button">刷新</button>
               </div>
               <div id="bfpPeersList" class="bfp-peers-list"></div>
@@ -289,7 +289,7 @@
             <div class="bfp-panel bfp-quiz-card">
               <div class="dash-section-head">
                 <span class="dash-section-title">云电脑 / 远端 AI 底层模型盲测</span>
-                <span class="bfp-hint">支持 MCP 自动交卷或粘贴回复研判</span>
+                <span class="bfp-hint">支持自动提交答卷或粘贴回复研判</span>
               </div>
               <div class="bfp-quiz-bar">
                 <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（任意云电脑 / 远端 AI，留空自动填）" />
@@ -297,9 +297,9 @@
                 <button id="bfpTogglePasteBtn" class="dash-mini-btn" type="button">粘贴答卷研判 ▾</button>
               </div>
               <div id="bfpPasteBox" class="bfp-paste hidden">
-                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把任意云电脑、远端 Agent 或网页 AI 的回复直接粘贴到这里（自动提取 JSON 并研判）…"></textarea>
+                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把任意云电脑或网页 AI 的回复直接粘贴到这里（自动提取结果并研判）…"></textarea>
                 <div class="bfp-paste-act">
-                  <span class="bfp-hint">支持任意云电脑或远端 AI：已连智枢 MCP 可让它调 submit_bridge_fingerprint_quiz 自动交卷；未连工具直接粘贴回复即可</span>
+                  <span class="bfp-hint">已连上智枢的 AI 可直接自动提交答卷；未连接时把对方回复粘到上面点研判即可</span>
                   <button id="bfpEvalBtn" class="fp-rb" type="button">🔍 立即研判</button>
                 </div>
               </div>
@@ -310,7 +310,7 @@
         <div class="dash-sessions-layout">
           <aside class="dash-sessions-list-pane">
             <div class="dash-section-head">
-              <span class="dash-section-title">远程桥接会话</span>
+              <span class="dash-section-title">云电脑干活记录</span>
               <button id="refreshSessionsBtn" class="dash-mini-btn" type="button">刷新</button>
             </div>
             <div id="sessionsList" class="dash-sessions-list"></div>

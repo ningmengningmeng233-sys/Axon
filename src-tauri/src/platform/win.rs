@@ -49,22 +49,36 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
+use windows::Win32::Security::Cryptography::{
+    CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW,
+    CryptMsgClose, CryptMsgGetParam, CryptQueryObject, CERT_FIND_SUBJECT_CERT, CERT_INFO,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+    CMSG_SIGNER_INFO_PARAM, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+};
+use windows::Win32::Security::WinTrust::{
+    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadImageW,
     MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    MB_ICONERROR, MB_OK, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TRANSPARENT, WS_OVERLAPPED,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_SHARED, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_POWERBROADCAST, WM_SETICON, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
 
 pub struct WindowsPlatformDriver;
@@ -201,9 +215,16 @@ pub fn ball_size_tier_from_str(size: &str) -> u8 {
 
 pub fn ball_size_dims(tier: u8) -> (f64, f64, f64) {
     match tier {
-        0 => (50.0, 216.0, 50.0),
-        2 => (72.0, 280.0, 72.0),
-        _ => (58.0, 244.0, 58.0),
+        0 => (50.0, 268.0, 50.0),
+        2 => (72.0, 320.0, 72.0),
+        _ => (58.0, 292.0, 58.0),
+    }
+}
+
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y))
     }
 }
 
@@ -1808,6 +1829,84 @@ pub fn show_fatal_error(title: &str, msg: &str) {
     }
 }
 
+fn fill_utf16_buf(dst: &mut [u16], src: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let max_units = dst.len() - 1;
+    for (i, unit) in src.encode_utf16().take(max_units).enumerate() {
+        dst[i] = unit;
+    }
+}
+
+pub fn send_system_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
+    let _ = std::thread::Builder::new()
+        .name("lingo-win-notify".to_string())
+        .spawn(move || unsafe {
+            let Ok(hmod) = GetModuleHandleW(None) else {
+                return;
+            };
+            let hinst = HINSTANCE(hmod.0);
+            let Ok(hwnd) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("LingoHubNotify"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst),
+                None,
+            ) else {
+                return;
+            };
+            let res_id = PCWSTR(32512usize as *const u16);
+            let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            let hicon = LoadImageW(
+                Some(hinst),
+                res_id,
+                IMAGE_ICON,
+                small_w,
+                small_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .map(|h| windows::Win32::UI::WindowsAndMessaging::HICON(h.0))
+            .unwrap_or_default();
+
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 0x4C48_544E,
+                uFlags: if hicon.0.is_null() {
+                    NIF_INFO
+                } else {
+                    NIF_INFO | NIF_ICON
+                },
+                hIcon: hicon,
+                dwInfoFlags: NIIF_INFO,
+                ..Default::default()
+            };
+            fill_utf16_buf(&mut nid.szInfoTitle, &title);
+            fill_utf16_buf(&mut nid.szInfo, &body);
+
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                std::thread::sleep(Duration::from_secs(6));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+}
+
 pub fn clamp_window_inside_work_area(window: &tauri::WebviewWindow) {
     let Ok(hwnd) = window.hwnd() else { return };
     unsafe {
@@ -2162,16 +2261,252 @@ mod size_tests {
         let sm_c = compute_ball_expand_geometry_for_tier((1800, 900, 1850, 950), work, 1.0, false, false, 0, 0);
         let sm_e = compute_ball_expand_geometry_for_tier((1800, 900, 1850, 950), work, 1.0, true, false, 0, 0);
         assert_eq!((sm_c.width, sm_c.height), (50, 50));
-        assert_eq!((sm_e.width, sm_e.height), (216, 50));
+        assert_eq!((sm_e.width, sm_e.height), (268, 50));
 
         let md_c = compute_ball_expand_geometry_for_tier((1800, 900, 1858, 958), work, 1.0, false, false, 0, 1);
         let md_e = compute_ball_expand_geometry_for_tier((1800, 900, 1858, 958), work, 1.0, true, false, 0, 1);
         assert_eq!((md_c.width, md_c.height), (58, 58));
-        assert_eq!((md_e.width, md_e.height), (244, 58));
+        assert_eq!((md_e.width, md_e.height), (292, 58));
 
         let lg_c = compute_ball_expand_geometry_for_tier((1800, 900, 1872, 972), work, 1.0, false, false, 0, 2);
         let lg_e = compute_ball_expand_geometry_for_tier((1800, 900, 1872, 972), work, 1.0, true, false, 0, 2);
         assert_eq!((lg_c.width, lg_c.height), (72, 72));
-        assert_eq!((lg_e.width, lg_e.height), (280, 72));
+        assert_eq!((lg_e.width, lg_e.height), (320, 72));
     }
+
+    #[test]
+    fn webview2_version_parser_handles_valid_empty_and_err() {
+        assert_eq!(parse_webview2_major_version("131.0.2903.112"), Some(131));
+        assert_eq!(parse_webview2_major_version("  120.0.1.2 "), Some(120));
+        assert_eq!(parse_webview2_major_version(""), None);
+        assert_eq!(parse_webview2_major_version("0.0.0.0"), None);
+        assert_eq!(parse_webview2_major_version("invalid"), None);
+        assert_eq!(parse_webview2_major_version("131.invalid"), None);
+        assert_eq!(parse_webview2_major_version("131."), None);
+        assert_eq!(parse_webview2_major_version("131..0.1"), None);
+
+        assert!(is_webview2_version_usable(Ok("131.0.2903.112".to_string())));
+        assert!(!is_webview2_version_usable(Ok(String::new())));
+        assert!(!is_webview2_version_usable(Ok("0.0.0.0".to_string())));
+        assert!(!is_webview2_version_usable(Ok("131.invalid".to_string())));
+        assert!(!is_webview2_version_usable(Err("not found".to_string())));
+    }
+
+    #[test]
+    fn authenticode_rejects_unsigned_dummy_pe_and_matches_vendor_strictly() {
+        assert!(signer_matches_vendor("Cloudflare, Inc.", "Cloudflare"));
+        assert!(signer_matches_vendor("Google LLC", "Google"));
+        assert!(signer_matches_vendor("Cloudflare", "Cloudflare"));
+        assert!(signer_matches_vendor("Google", "Google"));
+        assert!(!signer_matches_vendor("NotCloudflareFake", "Cloudflare"));
+        assert!(!signer_matches_vendor("evil-cloudflare", "Cloudflare"));
+        assert!(!signer_matches_vendor("Fake-Cloudflare LLC", "Cloudflare"));
+        assert!(!signer_matches_vendor("Cloudflare Imposter Ltd", "Cloudflare"));
+        assert!(!signer_matches_vendor("Google-Evil Tools", "Google"));
+        assert!(!signer_matches_vendor("", "Cloudflare"));
+        assert!(!signer_matches_vendor("Cloudflare, Inc.", ""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_exe = dir.path().join("unsigned_dummy.exe");
+        std::fs::write(&fake_exe, b"MZ\x90\x00unsigned_dummy_payload").unwrap();
+        let res = verify_pe_authenticode(&fake_exe, "Cloudflare");
+        assert!(res.is_err(), "unsigned dummy PE must be rejected: {:?}", res);
+    }
+}
+
+pub fn parse_webview2_major_version(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major_str = parts.next()?;
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major = major_str.parse::<u32>().ok()?;
+    for seg in parts {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        seg.parse::<u32>().ok()?;
+    }
+    (major > 0).then_some(major)
+}
+
+pub fn is_webview2_version_usable(res: Result<String, String>) -> bool {
+    res.ok()
+        .and_then(|v| parse_webview2_major_version(&v))
+        .is_some()
+}
+
+pub fn ensure_webview2_or_prompt() -> bool {
+    let ver = tauri::webview_version().map_err(|e| e.to_string());
+    if is_webview2_version_usable(ver) {
+        return true;
+    }
+    unsafe {
+        let choice = MessageBoxW(
+            None,
+            w!("您的电脑缺少微软官方的「WebView2 运行组件」，所以智枢界面暂时打不开。\n\n请安装免费的微软官方组件后重新打开智枢：\nhttps://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download\n\n是否现在用浏览器打开这个官方下载页面？"),
+            w!("智枢需要安装微软网页运行组件"),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+        if choice == IDYES {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    false
+}
+
+pub use crate::platform::signer_matches_vendor;
+
+pub fn verify_pe_authenticode(path: &std::path::Path, expected_vendor: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    if !path.is_file() {
+        return Err(format!("file not found: {}", path.display()));
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    unsafe {
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: PCWSTR(wide.as_ptr()),
+            hFile: HANDLE::default(),
+            pgKnownSubject: std::ptr::null_mut(),
+        };
+        let mut wt_data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            ..Default::default()
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let trust_status = WinVerifyTrust(
+            HWND::default(),
+            &mut action,
+            (&mut wt_data as *mut WINTRUST_DATA).cast(),
+        );
+        wt_data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = WinVerifyTrust(
+            HWND::default(),
+            &mut action,
+            (&mut wt_data as *mut WINTRUST_DATA).cast(),
+        );
+        if trust_status != 0 {
+            return Err(format!(
+                "WinVerifyTrust failed with status 0x{:08X}",
+                trust_status as u32
+            ));
+        }
+
+        let mut h_store = HCERTSTORE::default();
+        let mut h_msg: *mut c_void = std::ptr::null_mut();
+        if let Err(e) = CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            None,
+            None,
+            None,
+            Some(&mut h_store),
+            Some(&mut h_msg),
+            None,
+        ) {
+            return Err(format!("CryptQueryObject failed: {}", e));
+        }
+
+        struct CryptoCleanup {
+            store: HCERTSTORE,
+            msg: *mut c_void,
+        }
+        impl Drop for CryptoCleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.msg.is_null() {
+                        let _ = CryptMsgClose(Some(self.msg));
+                    }
+                    if !self.store.0.is_null() {
+                        let _ = CertCloseStore(Some(self.store), 0);
+                    }
+                }
+            }
+        }
+        let _cleanup = CryptoCleanup {
+            store: h_store,
+            msg: h_msg,
+        };
+
+        let mut signer_size: u32 = 0;
+        CryptMsgGetParam(h_msg, CMSG_SIGNER_INFO_PARAM, 0, None, &mut signer_size)
+            .map_err(|e| format!("CryptMsgGetParam(size) failed: {}", e))?;
+        if signer_size < size_of::<CMSG_SIGNER_INFO>() as u32 {
+            return Err("invalid signer info size".into());
+        }
+        let mut signer_buf = vec![0u8; signer_size as usize];
+        CryptMsgGetParam(
+            h_msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            Some(signer_buf.as_mut_ptr().cast()),
+            &mut signer_size,
+        )
+        .map_err(|e| format!("CryptMsgGetParam(data) failed: {}", e))?;
+
+        let signer_info = std::ptr::read_unaligned(signer_buf.as_ptr() as *const CMSG_SIGNER_INFO);
+        let cert_info = CERT_INFO {
+            Issuer: signer_info.Issuer,
+            SerialNumber: signer_info.SerialNumber,
+            ..Default::default()
+        };
+        let cert_ctx = CertFindCertificateInStore(
+            h_store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            Some((&cert_info as *const CERT_INFO).cast()),
+            None,
+        );
+        if cert_ctx.is_null() {
+            return Err("signer certificate not found in embedded store".into());
+        }
+
+        let mut name_buf = [0u16; 512];
+        let chars_written = CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            None,
+            Some(&mut name_buf),
+        );
+        let _ = CertFreeCertificateContext(Some(cert_ctx));
+
+        if chars_written <= 1 {
+            return Err("failed to read signer certificate display name".into());
+        }
+        let signer_name =
+            String::from_utf16_lossy(&name_buf[..(chars_written as usize).saturating_sub(1)]);
+        if !signer_matches_vendor(&signer_name, expected_vendor) {
+            return Err(format!(
+                "Authenticode signer mismatch: got '{}', expected '{}'",
+                signer_name, expected_vendor
+            ));
+        }
+    }
+    Ok(())
 }

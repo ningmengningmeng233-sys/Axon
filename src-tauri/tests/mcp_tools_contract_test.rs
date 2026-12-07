@@ -129,7 +129,7 @@ async fn mcp_tools_utf8_rules_relative_ignore_etag_saved_tokens_and_sinks() {
     std::fs::write(ws.path().join(".lingo/rules.md"), &long_cn_rules).unwrap();
 
     std::fs::write(ws.path().join("node_modules/dep/a.js"), "ignored").unwrap();
-    std::fs::write(ws.path().join("sub/secret.txt"), "Bearer tok_secret_should_not_leak_9999").unwrap();
+    std::fs::write(ws.path().join("sub/secret.txt"), "dummy_ignored_secret_9999").unwrap();
     std::fs::write(ws.path().join("sub/visible.txt"), "hello world\nsecond line\nthird line").unwrap();
 
     let svc = Arc::new(
@@ -359,6 +359,112 @@ async fn mcp_edit_file_and_move_path_gate_lingo_config_with_script_write() {
         assert_eq!(*kind, ApprovalKind::ScriptWrite);
         assert!(!allow_session);
     }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_controlled_tools_require_reason_in_schema_and_stay_backward_compatible() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.txt"), "hello\n").unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<(Option<String>, String, usize)>::new()));
+    let cap_cb = Arc::clone(&captured);
+    let svc = Arc::new(LingoMcpService::new_for_test(ws.path()));
+    let gate = svc.inner().approval_gate.clone();
+    svc.set_approval_sink(Arc::new(move |req| {
+        cap_cb.lock().unwrap().push((
+            req.ai_reason.clone(),
+            req.verified_facts.action_label.clone(),
+            req.verified_facts.total_files,
+        ));
+        gate.resolve(&req.id, true, false);
+    }));
+
+    let auth = Arc::new(AuthContext::new_for_test("tok_test_reason_000000001122"));
+    let handle = start_mcp_http_server(0, Arc::clone(&svc), auth, 1)
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}/mcp/tok_test_reason_000000001122", handle.bound_addr);
+    let client = reqwest::Client::new();
+
+    let _ = client
+        .post(&endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 1. tools/list schema requires "reason" for all 7 controlled tools
+    let list_resp = client
+        .post(&endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
+        .send()
+        .await
+        .unwrap();
+    let list_ct = list_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let list_json = extract_mcp_json(&list_ct, &list_resp.text().await.unwrap());
+    let tools = list_json["result"]["tools"].as_array().unwrap();
+    for tool_name in [
+        "write_file",
+        "edit_file",
+        "write_binary_file",
+        "delete_path",
+        "move_path",
+        "run_command",
+        "phone_control",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .expect("controlled tool present");
+        let req_arr = tool["inputSchema"]["required"].as_array().unwrap();
+        assert!(
+            req_arr.iter().any(|r| r.as_str() == Some("reason")),
+            "{} must require reason in tools/list",
+            tool_name
+        );
+    }
+
+    // 2. Calling delete_path WITH reason forwards ai_reason + verified_facts
+    let del_with_reason = call_mcp_tool(
+        &client,
+        &endpoint,
+        3,
+        "delete_path",
+        serde_json::json!({ "path": "a.txt", "reason": "清理无用草稿文件" }),
+    )
+    .await;
+    assert_eq!(del_with_reason["deleted"], "a.txt");
+
+    // 3. Calling write_file on .ps1 WITHOUT reason (legacy client) still enters approval with ai_reason=None
+    let write_no_reason = call_mcp_tool(
+        &client,
+        &endpoint,
+        4,
+        "write_file",
+        serde_json::json!({ "path": "helper.ps1", "content": "Write-Output ok" }),
+    )
+    .await;
+    assert_eq!(write_no_reason["path"], "helper.ps1");
+
+    let recs = captured.lock().unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].0.as_deref(), Some("清理无用草稿文件"));
+    assert_eq!(recs[0].1, "把文件移入系统回收站");
+    assert_eq!(recs[0].2, 1);
+    assert_eq!(recs[1].0, None);
+    assert_eq!(recs[1].1, "写入可执行脚本文件");
 
     handle.shutdown().await;
 }

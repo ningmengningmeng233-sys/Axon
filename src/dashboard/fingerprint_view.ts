@@ -1,6 +1,6 @@
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { formatCompactTokens, formatReadableMoneyFromUsd, getVendorLabel } from '../shared/format.ts';
-import { formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
+import { extractErrorParts, formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
 import type { DiscoveredEndpoint, EndpointHealthResult, FingerprintBaseline, FingerprintReport, ModelUsageItem, MonitorSnapshot, SavedRelayInfo } from '../shared/ipc.ts';
 import { escapeXml as x } from './charts.ts';
 
@@ -12,7 +12,7 @@ export interface FingerprintController {
 
 type Proto = 'auto' | 'openai' | 'anthropic' | 'gemini';
 type RunReq = { epId: string; protocol: Proto; base_url: string; api_key: string | null; model: string; savedRelayId?: string };
-type BatchItem = { label: string; report?: FingerprintReport; error?: string; req?: RunReq };
+type BatchItem = { label: string; report?: FingerprintReport; error?: string; errorDetail?: string | null; req?: RunReq };
 
 export function parseSmartRelayPaste(raw: string): { baseUrl?: string; apiKey?: string; protocol?: Proto } | null {
   const txt = raw.trim();
@@ -274,7 +274,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const busy = probing && probingEpId === `saved:${r.id}`;
       return `<div class="fp-relay-card${activeSavedRelayId === r.id ? ' is-active' : ''}"><div class="fp-relay-main"><div class="fp-relay-top"><strong>${x(r.name)}</strong>${badge}<span class="fp-ot">${x(protoTxt)}</span></div><div class="fp-relay-sub"><span>${x(host)}</span> · <span>${x(r.key_masked || '加密密钥')}</span>${r.last_model || r.default_model ? ` · <span>${x(r.last_model || r.default_model)}</span>` : ''}</div></div><div class="fp-relay-acts">${B(`data-fp-sr-run="${x(r.id)}"${probing ? ' disabled' : ''}`, busy ? '复检中…' : '⚡ 一键复检', ' fp-rb--ghost')}${B(`data-fp-sr-load="${x(r.id)}"`, '载入')}${B(`data-fp-sr-del="${x(r.id)}"`, '×', ' fp-db')}</div></div>`;
     }).join('');
-    bar.innerHTML = `<div class="fp-relays-head"><span>我的中转站收藏夹（DPAPI 本地加密，一键复检防降智）</span><span>${savedRelays.length} 站</span></div><div class="fp-relays-grid">${cards}</div>`;
+    bar.innerHTML = `<div class="fp-relays-head"><span>我的中转站收藏夹（本机系统加密保险库保存，一键复检防降智）</span><span>${savedRelays.length} 站</span></div><div class="fp-relays-grid">${cards}</div>`;
   };
 
   const fetchModelsFor = async (ep: DiscoveredEndpoint, silent = true): Promise<string[]> => {
@@ -328,7 +328,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (mode === 'folded') {
       const [fl, fc] = failBadge(e);
       const reason = healthOf(e).reason;
-      const reasonHtml = reason ? `<span class="fp-fail-reason">${x(reason)}</span>` : '';
+      const reasonParts = reason ? extractErrorParts(reason) : null;
+      const reasonHtml = reasonParts
+        ? `<span class="fp-fail-reason">${x(reasonParts.message)}</span>${reasonParts.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${x(reasonParts.detail)}</pre></details>` : ''}`
+        : '';
       const acts = hiddenIds.has(e.id)
         ? B(`data-fp-unhide="${x(e.id)}"`, '恢复')
         : `${B(`data-fp-ep="${x(e.id)}"${probing ? ' disabled' : ''}`, probing && probingEpId === e.id ? '检测中…' : '重试')}${B(`data-fp-hide="${x(e.id)}"`, '隐藏')}`;
@@ -390,7 +393,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const appName = ep ? ep.app_name || vlabel(m.client_id) : vlabel(m.client_id);
     const deadLabel = epHealth === 'auth_failed' ? '密钥已失效' : epHealth === 'quota_exhausted' ? '余额不足' : '不可用';
     const attr = !ep
-      ? `${x(appName)} 客户端内置通道（非外置 Key）`
+      ? `${x(appName)} 软件内置线路（非外置密码）`
       : dead
         ? `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（${deadLabel}）`
         : offline
@@ -419,7 +422,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const oauthCount = eps.filter((e) => !hiddenIds.has(e.id) && isOauthManaged(e)).length;
     if (sum) {
       sum.textContent = checkingHealth
-        ? '正在并发发送 1-token 实测（单次不到 0.01 分钱），精准区分可用与失效…'
+        ? '正在并发发送极简探测（单次不到 0.01 分钱），精准区分可用与失效…'
         : `已按 AI 软件分组 · ${live.length} 个实测可用配置可一键验真${oauthCount ? ` · ${oauthCount} 个内置订阅` : ''}${folded.length ? `（${folded.length} 个失效/停用/未启动已折叠）` : ''}`;
     }
     if (ab) { ab.disabled = probing; ab.textContent = probing ? '体检中…' : live.length ? `⚡ 一键体检(${live.length})` : '⚡ 测中转站'; }
@@ -479,7 +482,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const err = active?.error;
     if (err) {
       const isSkip = err === '本地服务未启动（已跳过）';
-      host.innerHTML = `${bHtml}<div class="fp-vb is-${isSkip ? 'info' : 'err'}"><div class="fp-vm"><span class="fp-vp is-${isSkip ? 'info' : 'err'}">${isSkip ? '未启动' : '连接失败'}</span><strong class="fp-vt">${x(active.label)}</strong></div>${closeBtn}<span class="fp-kh" style="flex-basis:100%">${x(err)}</span></div>`;
+      const detailHtml = !isSkip && active?.errorDetail
+        ? `<details class="tech-details" style="flex-basis:100%"><summary>技术详情</summary><pre>${x(active.errorDetail)}</pre></details>`
+        : '';
+      host.innerHTML = `${bHtml}<div class="fp-vb is-${isSkip ? 'info' : 'err'}"><div class="fp-vm"><span class="fp-vp is-${isSkip ? 'info' : 'err'}">${isSkip ? '未启动' : '连接失败'}</span><strong class="fp-vt">${x(active.label)}</strong></div>${closeBtn}<span class="fp-kh" style="flex-basis:100%">${x(err)}</span>${detailHtml}</div>`;
       bindClose();
       return;
     }
@@ -488,9 +494,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const [vl, vc] = VM[r.verdict] ?? VM.collected;
     const capTag = (prefix: string, cap?: { status: string; detail: string }) => { if (!cap) return T('muted', `${prefix}:未测`); const [t, c] = CAP[cap.status] ?? [cap.status, 'muted']; return T(c, `${prefix}:${t}`); };
     const inj = r.metadata.prompt_injection_suspected, hiTok = r.tokenizer.hi_prompt_tokens;
-    const injVal = inj ? `疑似暗塞提示词（Hi 占 ${hiTok ?? '—'} tok）` : `正常 · 无隐藏注入（Hi 仅 ${hiTok ?? '—'} tok）`;
+    const injVal = inj ? `疑似暗塞提示词（占用 ${hiTok ?? '—'} 字数）` : `正常 · 无隐藏注入（仅 ${hiTok ?? '—'} 字数）`;
     const injTag = inj ? T('warn', '疑似暗塞') : T('ok', '无注入');
-    const speed = r.metadata.tok_per_sec != null ? ` · ${Math.round(r.metadata.tok_per_sec)} tok/s` : '';
+    const speed = r.metadata.tok_per_sec != null ? ` · ${Math.round(r.metadata.tok_per_sec)} 字/秒` : '';
     const cells = r.behavioral.map((c) => {
       const es = Object.entries(c.counts).sort((a, b) => b[1] - a[1]).slice(0, 4), tot = Math.max(1, c.samples);
       const bars = es.length ? es.map(([t, n]) => { const pct = Math.round((n / tot) * 100); return `<div class="fp-dr"><span class="fp-dt">${x(t)}</span><div class="fp-dk"><div class="fp-df" style="width:${pct}%"></div></div><span class="fp-dp">${pct}%</span></div>`; }).join('') : `<div class="fp-es">无采样</div>`;
@@ -499,7 +505,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const hdrs = r.metadata.headers_observed.length ? `<div class="fp-hs">${r.metadata.headers_observed.slice(0, 6).map((h) => `<span class="fp-hc" title="${x(h.value)}">${x(h.name)}: ${x(h.value.slice(0, 22))}</span>`).join('')}</div>` : '';
     const autoHint = r.metadata.auto_resolved_model ? `<div class="fp-auto-hint">已自动匹配该渠道真实可用模型：${x(r.metadata.auto_resolved_model)}</div>` : '';
     const capsCard = `<div class="fp-mt"><small>满血能力校验</small><div class="fp-mt-tags">${capTag('工具', r.capabilities.tool_use)}${capTag('思考', r.capabilities.thinking)}${capTag('缓存', r.capabilities.prompt_cache)}</div><span>共测 ${r.total_requests} 题（${r.failed_requests} 失败）</span></div>`;
-    host.innerHTML = `${bHtml}<div class="fp-vb is-${vc}"><div class="fp-vm"><span class="fp-vp is-${vc}">${x(vl)} · ${r.confidence_score}分</span><strong class="fp-vt">${x(r.headline)}</strong></div><div class="fp-va">${r.mode === 'quick' && active?.req ? B('id="fpDeepBtn"', '深度复检') : ''}${B('id="fpSaveBaselineBtn"', '存为基准')}${B('id="fpCopyBtn"', '复制报告')}${closeBtn}</div></div>${autoHint}<div class="fp-mg">${M('真实身份与线路', x(r.metadata.returned_model || '未回显'), `${x(r.metadata.channel_hint)} · 首字 ${r.metadata.ttft_ms}ms${speed}`)}${M('暗塞提示词检查', x(injVal), injTag)}${M('切词特征指纹', x(r.tokenizer.pure_delta_tokens != null ? `切词 Δ${r.tokenizer.pure_delta_tokens}` : '未返回切词数'), x(r.tokenizer.family_hint || '与官方切词差异越小越可信'))}${capsCard}${M('前后防降智对比', r.comparison ? `相似 ${r.comparison.similarity_pct}%` : '首次自动留档', r.comparison ? x(r.comparison.baseline_name) : '下次再测自动比对')}</div><ul class="fp-fn">${r.findings.map((f) => `<li>${x(f)}</li>`).join('')}</ul><details class="fp-det"><summary>专业技术取证（回答分布、响应头 · ${x(r.digest)}）</summary><div class="fp-cg">${cells}</div>${hdrs}</details>`;
+    host.innerHTML = `${bHtml}<div class="fp-vb is-${vc}"><div class="fp-vm"><span class="fp-vp is-${vc}">${x(vl)} · ${r.confidence_score}分</span><strong class="fp-vt">${x(r.headline)}</strong></div><div class="fp-va">${r.mode === 'quick' && active?.req ? B('id="fpDeepBtn"', '深度复检') : ''}${B('id="fpSaveBaselineBtn"', '存为基准')}${B('id="fpCopyBtn"', '复制报告')}${closeBtn}</div></div>${autoHint}<div class="fp-mg">${M('真实身份与线路', x(r.metadata.returned_model || '未回显'), `${x(r.metadata.channel_hint)} · 首字 ${r.metadata.ttft_ms}ms${speed}`)}${M('暗塞提示词检查', x(injVal), injTag)}${M('切词特征', x(r.tokenizer.pure_delta_tokens != null ? `切词 Δ${r.tokenizer.pure_delta_tokens}` : '未返回切词数'), x(r.tokenizer.family_hint || '与官方切词差异越小越可信'))}${capsCard}${M('前后防降智对比', r.comparison ? `相似 ${r.comparison.similarity_pct}%` : '首次自动留档', r.comparison ? x(r.comparison.baseline_name) : '下次再测自动比对')}</div><ul class="fp-fn">${r.findings.map((f) => `<li>${x(f)}</li>`).join('')}</ul><details class="fp-det"><summary>专业技术取证（回答分布、响应头 · ${x(r.digest)}）</summary><div class="fp-cg">${cells}</div>${hdrs}</details>`;
     bindReportActions(r);
     bindClose();
   };
@@ -561,7 +567,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const runHealthCheck = async (notify = false, force = false) => {
     if (!isTauriRuntime()) return;
     checkingHealth = true; paintAll();
-    if (notify) showToast('正在并发发送 1-token 实测，排查过期与余额不足…');
+    if (notify) showToast('正在并发发送极简探测，排查过期与余额不足…');
     try {
       const list = await ipc.checkFingerprintEndpointsHealth(force);
       for (const item of list ?? []) {
@@ -596,10 +602,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       }
       showToast(`体检完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)${promoted ? '，已自动恢复至可用区' : ''}`);
     } catch (e) {
-      const msg = formatIpcError(e);
-      batch = [{ label: o.title, error: msg }]; report = null;
-      const demoted = demoteOnProbeFailure(o.epId, msg);
-      showToast(demoted ? '该配置余额不足/未授权，已自动移入底部「已失效配置」折叠区' : `体检失败：${msg}`);
+      const parts = extractErrorParts(e);
+      batch = [{ label: o.title, error: parts.message, errorDetail: parts.detail }]; report = null;
+      const demoted = demoteOnProbeFailure(o.epId, `${parts.message}\n${parts.detail ?? ''}`);
+      showToast(demoted ? '该配置余额不足/未授权，已自动移入底部「已失效配置」折叠区' : `体检失败：${parts.message}`);
     }
     finally { probing = false; probingEpId = ''; paintAll(); scrollTopTo('fpReportHost'); }
   };
@@ -628,9 +634,15 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         promoteOnProbeSuccess(ep.id, r.metadata.ttft_ms);
         batch.push({ label: lbl, report: r, req }); remember(r.metadata.returned_model || m || ep.id, r); await autoSave(r);
       } catch (e) {
+        const parts = extractErrorParts(e);
         const msg = friendlyError(ep, e);
-        batch.push({ label: lbl, error: msg, req });
-        if (demoteOnProbeFailure(ep.id, formatIpcError(e))) demotedCount += 1;
+        batch.push({
+          label: lbl,
+          error: msg,
+          errorDetail: msg === '本地服务未启动（已跳过）' ? null : parts.detail,
+          req,
+        });
+        if (demoteOnProbeFailure(ep.id, `${parts.message}\n${parts.detail ?? ''}`)) demotedCount += 1;
       }
     }
     const firstOk = batch.findIndex((b) => b.report);

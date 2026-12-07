@@ -1,8 +1,10 @@
 use crate::config::StoredLimitCredential;
+use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
 use futures_util::future::join_all;
 use serde_json::Value;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,6 +45,10 @@ pub fn default_unconfigured_limits() -> Vec<LimitProviderStatus> {
             updated_at_ms: now,
             has_credential: false,
             credential_source: "none".to_string(),
+            unavailable_reason: None,
+            billing_mode: "unknown".to_string(),
+            native_balance: None,
+            native_currency: None,
         })
         .collect()
 }
@@ -178,10 +184,14 @@ fn num_f64(val: Option<&Value>) -> Option<f64> {
     None
 }
 
-fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+fn build_http_client_with_timeouts(
+    proxy_url: Option<&str>,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(LIMIT_TIMEOUT);
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout);
     if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
         if let Ok(px) = reqwest::Proxy::all(p) {
             builder = builder.proxy(px);
@@ -190,6 +200,14 @@ fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
     builder
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    build_http_client_with_timeouts(proxy_url, Duration::from_secs(6), LIMIT_TIMEOUT)
+}
+
+fn build_short_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    build_http_client_with_timeouts(proxy_url, Duration::from_secs(2), Duration::from_secs(3))
 }
 
 fn env_nonempty(keys: &[&str]) -> Option<String> {
@@ -259,11 +277,170 @@ fn fallback_with_cache(
                     updated_at_ms: prev.updated_at_ms,
                     has_credential: fresh.has_credential,
                     credential_source: fresh.credential_source,
+                    unavailable_reason: prev.unavailable_reason.clone(),
+                    billing_mode: prev.billing_mode.clone(),
+                    native_balance: prev.native_balance,
+                    native_currency: prev.native_currency.clone(),
                 };
             }
         }
     }
     fresh
+}
+
+fn key_fingerprint(raw: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw.trim().as_bytes());
+    let hex = format!("{:x}", h.finalize());
+    hex.chars().take(16).collect()
+}
+
+fn extract_host_from_url(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+fn normalize_provider_base_url(raw: Option<&str>, default_base: &str) -> String {
+    let mut u = raw.unwrap_or("").trim().trim_end_matches('/');
+    if let Some(stripped) = u.strip_suffix("/v1").or_else(|| u.strip_suffix("/V1")) {
+        u = stripped.trim_end_matches('/');
+    }
+    if u.starts_with("http://") || u.starts_with("https://") {
+        u.to_string()
+    } else {
+        default_base.to_string()
+    }
+}
+
+fn unavailable_dsh_status(
+    id: &str,
+    label: &str,
+    has_credential: bool,
+    reason: &str,
+) -> LimitProviderStatus {
+    LimitProviderStatus {
+        id: id.to_string(),
+        label: label.to_string(),
+        status: "unavailable".to_string(),
+        plan_label: None,
+        windows: Vec::new(),
+        error_message: None,
+        updated_at_ms: now_unix_ms(),
+        has_credential,
+        credential_source: "local_auto".to_string(),
+        unavailable_reason: Some(reason.to_string()),
+        billing_mode: "unknown".to_string(),
+        native_balance: None,
+        native_currency: None,
+    }
+}
+
+pub fn sort_limits_soonest_first(limits: &mut [LimitProviderStatus], usd_to_cny: f64) {
+    let fx = if usd_to_cny.is_finite() && usd_to_cny > 0.1 {
+        usd_to_cny
+    } else {
+        7.20
+    };
+    let now_s = now_unix_secs();
+    let key_for = |lim: &LimitProviderStatus| -> (u8, f64) {
+        if lim.status == "unconfigured" {
+            return (6, 0.0);
+        }
+        if lim.status == "unavailable" || lim.unavailable_reason.is_some() {
+            return (5, 0.0);
+        }
+        if lim.status == "error" {
+            return (4, 0.0);
+        }
+        if lim.billing_mode == "unlimited" {
+            return (3, 0.0);
+        }
+
+        // Tier 0: Exhausted
+        let bal_exhausted = lim.native_balance.is_some_and(|b| b <= 0.0);
+        let win_exhausted = lim.windows.iter().any(|w| {
+            w.remaining_percent <= 0.0
+                && !w.balance_text.as_deref().is_some_and(|t| t.contains("无限"))
+        });
+        if bal_exhausted || win_exhausted {
+            return (0, 0.0);
+        }
+
+        // Tier 1: Imminent burn-rate ETA that will actually exhaust before reset
+        // (high-remaining or post-reset ETAs fall through to Tier 2 so they don't
+        // outrank low-remaining pay-as-you-go channels lacking burn-rate telemetry).
+        let min_eta = lim
+            .windows
+            .iter()
+            .filter_map(|w| {
+                let rate = w.burn_rate_per_hour?;
+                if rate > 0.0 && w.remaining_percent > 0.0 {
+                    let eta_hours = w.remaining_percent / rate;
+                    let exhausts_before_reset = match w.reset_at_unix {
+                        Some(reset_s) if reset_s > now_s => {
+                            eta_hours <= ((reset_s - now_s) as f64) / 3600.0
+                        }
+                        Some(_) => false,
+                        None => true,
+                    };
+                    (exhausts_before_reset && eta_hours <= 24.0 && w.remaining_percent <= 50.0)
+                        .then_some(eta_hours)
+                } else {
+                    None
+                }
+            })
+            .reduce(f64::min);
+        if let Some(eta) = min_eta {
+            return (1, eta);
+        }
+
+        // Tier 2: Low balance / low remaining percentage urgency
+        let min_win_rem = lim
+            .windows
+            .iter()
+            .map(|w| w.remaining_percent.clamp(0.0, 100.0))
+            .reduce(f64::min);
+        let bal_urgency = if lim.billing_mode == "payg" {
+            lim.native_balance.map(|bal| {
+                let bal_cny = if lim
+                    .native_currency
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+                {
+                    bal * fx
+                } else {
+                    bal
+                };
+                (bal_cny * 5.0).clamp(0.01, 99.9)
+            })
+        } else {
+            None
+        };
+        let score = match (min_win_rem, bal_urgency) {
+            (Some(w), Some(b)) => {
+                if lim.billing_mode == "payg" && (w - 100.0).abs() < 0.01 {
+                    b
+                } else {
+                    w.min(b)
+                }
+            }
+            (Some(w), None) => w,
+            (None, Some(b)) => b,
+            (None, None) => 100.0,
+        };
+        (2, score)
+    };
+
+    limits.sort_by(|a, b| {
+        let ka = key_for(a);
+        let kb = key_for(b);
+        ka.0.cmp(&kb.0)
+            .then_with(|| ka.1.total_cmp(&kb.1))
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 pub async fn refresh_all_limits(
@@ -301,6 +478,8 @@ pub async fn refresh_all_limits_with_options(
     .flatten();
     let client = build_http_client(proxy_url.as_deref());
     let direct_client = build_http_client(None);
+    let short_client = build_short_http_client(proxy_url.as_deref());
+    let short_direct_client = build_short_http_client(None);
     let has_proxy = proxy_url.is_some();
     let prev_map: HashMap<&str, &LimitProviderStatus> =
         previous.iter().map(|p| (p.id.as_str(), p)).collect();
@@ -318,6 +497,8 @@ pub async fn refresh_all_limits_with_options(
         };
         let cli = client.clone();
         let d_cli = direct_client.clone();
+        let s_cli = short_client.clone();
+        let s_d_cli = short_direct_client.clone();
         let stored_clone = stored.clone();
         let prev_opt = prev_map.get(desc.id).copied().cloned();
         let id = desc.id;
@@ -336,13 +517,14 @@ pub async fn refresh_all_limits_with_options(
             {
                 let mut uncfg = unconfigured(id, label);
                 uncfg.error_message = Some(
-                    "已保护隐私：请在大盘「限额隐私开关」开启自动扫描，或手动填入该平台 Key".into(),
+                    "已保护隐私：请在设置「AI 监控与额度账号」开启自动查找，或手动填入连接密码".into(),
                 );
                 return uncfg;
             }
-            let mut fresh = probe_single_provider(&cli, id, label, &stored_clone).await;
+            let mut fresh = probe_single_provider(&cli, &s_cli, id, label, &stored_clone).await;
             if has_proxy && fresh.status == "error" {
-                let direct_retry = probe_single_provider(&d_cli, id, label, &stored_clone).await;
+                let direct_retry =
+                    probe_single_provider(&d_cli, &s_d_cli, id, label, &stored_clone).await;
                 if direct_retry.status != "error" {
                     fresh = direct_retry;
                 }
@@ -351,11 +533,143 @@ pub async fn refresh_all_limits_with_options(
         });
     }
 
-    join_all(tasks).await
+    let targeted = target_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let want_dsh = allow_cred_scan
+        && match targeted {
+            Some(t) => t.starts_with("dsh-"),
+            None => enabled_set.is_empty()
+                || enabled_set.contains("dsh")
+                || enabled_set.iter().any(|s| s.starts_with("dsh-")),
+        };
+
+    // Build seen_host_keys synchronously up front (in-memory/env only) so DSH probing
+    // runs concurrently with built-in providers via tokio::join!.
+    let seen_host_keys: HashSet<(String, String)> = if want_dsh {
+        let mut keys = HashSet::new();
+        if let Some((k, _, _)) =
+            resolve_stored_or_env("deepseek", &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], stored)
+        {
+            keys.insert(("api.deepseek.com".into(), key_fingerprint(&k)));
+        }
+        if let Some((k, _, _)) = resolve_stored_or_env(
+            "openrouter",
+            &["TOKEN_MONITOR_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
+            stored,
+        ) {
+            keys.insert(("openrouter.ai".into(), key_fingerprint(&k)));
+        }
+        if let Some((k, _, _)) =
+            resolve_stored_or_env("minimax", &["MINIMAX_CODING_API_KEY"], stored)
+        {
+            keys.insert(("api.minimaxi.com".into(), key_fingerprint(&k)));
+            keys.insert(("api.minimax.io".into(), key_fingerprint(&k)));
+        }
+        if let Some((k, _, _)) =
+            resolve_stored_or_env("kimi", &["KIMI_CODE_API_KEY", "KIMI_AUTH_TOKEN"], stored)
+        {
+            keys.insert(("api.kimi.com".into(), key_fingerprint(&k)));
+        }
+        keys
+    } else {
+        HashSet::new()
+    };
+
+    let dsh_fut = async {
+        if !want_dsh {
+            return Vec::new();
+        }
+        let mut seen_host_keys = seen_host_keys;
+        let dsh_eps =
+            tokio::task::spawn_blocking(crate::fingerprint::discover_dsh_endpoints_for_limits)
+                .await
+                .unwrap_or_default();
+        let mut dsh_tasks = Vec::new();
+        for ep in dsh_eps {
+            let info = ep.info();
+            if info.id == "dsh-agy-link" {
+                continue;
+            }
+            if let Some(t) = targeted {
+                if info.id != t {
+                    continue;
+                }
+            } else if !enabled_set.is_empty()
+                && !enabled_set.contains(&info.id.to_ascii_lowercase())
+                && !enabled_set.contains("dsh")
+            {
+                continue;
+            }
+            let host = extract_host_from_url(&info.base_url);
+            let raw_key = ep.raw_key().trim().to_string();
+            if !raw_key.is_empty() && !host.is_empty() {
+                if !seen_host_keys.insert((host.clone(), key_fingerprint(&raw_key))) {
+                    continue;
+                }
+            }
+            let cli = client.clone();
+            let d_cli = direct_client.clone();
+            let s_cli = short_client.clone();
+            let s_d_cli = short_direct_client.clone();
+            let prev_opt = prev_map.get(info.id.as_str()).copied().cloned();
+            let id = info.id.clone();
+            let label = info.label.clone();
+            let base_url = info.base_url.clone();
+            let is_local = info.is_local;
+            let has_key = info.has_key;
+            dsh_tasks.push(async move {
+                let mut fresh = probe_dsh_endpoint(
+                    &cli, &s_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
+                )
+                .await;
+                if has_proxy && fresh.status == "error" {
+                    let direct_retry = probe_dsh_endpoint(
+                        &d_cli, &s_d_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
+                    )
+                    .await;
+                    if direct_retry.status != "error" {
+                        fresh = direct_retry;
+                    }
+                }
+                fallback_with_cache(fresh, prev_opt.as_ref())
+            });
+        }
+        join_all(dsh_tasks).await
+    };
+
+    let (mut results, dsh_results) = tokio::join!(join_all(tasks), dsh_fut);
+    results.extend(dsh_results);
+
+    if allow_cred_scan {
+        let seen_ids: HashSet<String> = results.iter().map(|r| r.id.clone()).collect();
+        for prev in previous {
+            if !prev.id.starts_with("dsh-") || seen_ids.contains(&prev.id) {
+                continue;
+            }
+            let skipped_by_scope = match targeted {
+                Some(t) => prev.id != t,
+                None => {
+                    !want_dsh
+                        || (!enabled_set.is_empty()
+                            && !enabled_set.contains("dsh")
+                            && !enabled_set.contains(&prev.id.to_ascii_lowercase()))
+                }
+            };
+            if skipped_by_scope {
+                results.push(prev.clone());
+            }
+        }
+    }
+
+    sort_limits_soonest_first(&mut results, 7.20);
+    results
 }
 
 async fn probe_single_provider(
     client: &reqwest::Client,
+    short_client: &reqwest::Client,
     id: &str,
     label: &str,
     stored: &HashMap<String, StoredLimitCredential>,
@@ -372,7 +686,7 @@ async fn probe_single_provider(
         "zai" => probe_zai(client, stored).await,
         "openrouter" => probe_openrouter(client, stored).await,
         "ollama" => probe_ollama(client, stored).await,
-        "thirdparty" => probe_thirdparty(client, stored).await,
+        "thirdparty" => probe_thirdparty(short_client, stored).await,
         _ => LimitProviderStatus {
             id: id.to_string(),
             label: label.to_string(),
@@ -383,6 +697,10 @@ async fn probe_single_provider(
             updated_at_ms: now_unix_ms(),
             has_credential: false,
             credential_source: "none".to_string(),
+            unavailable_reason: None,
+            billing_mode: "unknown".to_string(),
+            native_balance: None,
+            native_currency: None,
         },
     }
 }
@@ -398,6 +716,10 @@ fn unconfigured(id: &str, label: &str) -> LimitProviderStatus {
         updated_at_ms: now_unix_ms(),
         has_credential: false,
         credential_source: "none".to_string(),
+        unavailable_reason: None,
+        billing_mode: "unknown".to_string(),
+        native_balance: None,
+        native_currency: None,
     }
 }
 
@@ -408,10 +730,14 @@ fn error_status(id: &str, label: &str, source: String, msg: String) -> LimitProv
         status: "error".to_string(),
         plan_label: None,
         windows: Vec::new(),
-        error_message: Some(msg),
+        error_message: Some(LogVault::redact(&msg)),
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "unknown".to_string(),
+        native_balance: None,
+        native_currency: None,
     }
 }
 
@@ -465,19 +791,19 @@ async fn probe_claude(
 
     let resp = match resp {
         Ok(r) => r,
-        Err(e) => return error_status("claude", "Claude Code", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status("claude", "Claude Code", source, format!("查询余额失败，请检查网络或重新登录\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
             "claude",
             "Claude Code",
             source,
-            format!("接口返回 HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("claude", "Claude Code", source, format!("解析失败: {}", e)),
+        Err(e) => return error_status("claude", "Claude Code", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
     };
 
     let mut windows = Vec::new();
@@ -521,6 +847,10 @@ async fn probe_claude(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "subscription".to_string(),
+        native_balance: None,
+        native_currency: None,
     }
 }
 
@@ -608,19 +938,19 @@ async fn probe_codex(
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(e) => return error_status("codex", "Codex", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status("codex", "Codex", source, format!("查询余额失败，请检查网络或重新登录\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
             "codex",
             "Codex",
             source,
-            format!("接口返回 HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("codex", "Codex", source, format!("解析失败: {}", e)),
+        Err(e) => return error_status("codex", "Codex", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
     };
 
     let plan = body
@@ -673,6 +1003,10 @@ async fn probe_codex(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "subscription".to_string(),
+        native_balance: None,
+        native_currency: None,
     }
 }
 
@@ -719,6 +1053,13 @@ fn has_antigravity_process_fast() -> bool {
 }
 
 async fn probe_antigravity() -> LimitProviderStatus {
+    match tokio::time::timeout(Duration::from_secs(3), probe_antigravity_inner()).await {
+        Ok(status) => status,
+        Err(_) => unconfigured("antigravity", "Antigravity"),
+    }
+}
+
+async fn probe_antigravity_inner() -> LimitProviderStatus {
     #[cfg(windows)]
     {
         use std::path::Path;
@@ -868,6 +1209,10 @@ async fn probe_antigravity() -> LimitProviderStatus {
                             updated_at_ms: now_unix_ms(),
                             has_credential: true,
                             credential_source: "local_auto".into(),
+                            unavailable_reason: None,
+                            billing_mode: "subscription".into(),
+                            native_balance: None,
+                            native_currency: None,
                         };
                     }
                 }
@@ -900,6 +1245,10 @@ async fn probe_antigravity() -> LimitProviderStatus {
                             updated_at_ms: now_unix_ms(),
                             has_credential: true,
                             credential_source: "local_auto".into(),
+                            unavailable_reason: None,
+                            billing_mode: "subscription".into(),
+                            native_balance: None,
+                            native_currency: None,
                         };
                     }
                 }
@@ -930,6 +1279,10 @@ async fn probe_antigravity() -> LimitProviderStatus {
                             updated_at_ms: now_unix_ms(),
                             has_credential: true,
                             credential_source: "local_auto".into(),
+                            unavailable_reason: None,
+                            billing_mode: "subscription".into(),
+                            native_balance: None,
+                            native_currency: None,
                         };
                     }
                 }
@@ -1090,13 +1443,26 @@ fn parse_antigravity_quota_windows(body: &Value) -> Vec<LimitWindowItem> {
     out
 }
 
+fn cursor_credentials_path_with(
+    xdg_config_home: Option<&str>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    xdg_config_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.map(|h| h.join(".config")))
+        .map(|cfg| cfg.join("tokscale").join("cursor-credentials.json"))
+}
+
 async fn probe_cursor(
     client: &reqwest::Client,
     stored: &HashMap<String, StoredLimitCredential>,
 ) -> LimitProviderStatus {
     let mut token_opt = resolve_stored_or_env("cursor", &["CURSOR_SESSION_TOKEN"], stored);
     if token_opt.is_none() {
-        if let Some(path) = dirs::home_dir().map(|h| h.join(".config").join("tokscale").join("cursor-credentials.json")) {
+        let xdg_cfg = env_nonempty(&["XDG_CONFIG_HOME"]);
+        if let Some(path) = cursor_credentials_path_with(xdg_cfg.as_deref(), dirs::home_dir()) {
             if path.is_file() {
                 if let Ok(raw) = fs::read_to_string(&path) {
                     if let Ok(json) = serde_json::from_str::<Value>(&raw) {
@@ -1138,19 +1504,19 @@ async fn probe_cursor(
         .await
     {
         Ok(r) => r,
-        Err(e) => return error_status("cursor", "Cursor", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status("cursor", "Cursor", source, format!("查询余额失败，请检查网络或重新登录\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
             "cursor",
             "Cursor",
             source,
-            format!("接口返回 HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("cursor", "Cursor", source, format!("解析失败: {}", e)),
+        Err(e) => return error_status("cursor", "Cursor", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
     };
 
     let plan_label = body
@@ -1185,6 +1551,10 @@ async fn probe_cursor(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "subscription".into(),
+        native_balance: None,
+        native_currency: None,
     }
 }
 
@@ -1217,19 +1587,19 @@ async fn probe_copilot(
         .await
     {
         Ok(r) => r,
-        Err(e) => return error_status("copilot", "GitHub Copilot", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status("copilot", "GitHub Copilot", source, format!("查询余额失败，请检查网络或连接密码\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
             "copilot",
             "GitHub Copilot",
             source,
-            format!("接口返回 HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查连接密码是否有效\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("copilot", "GitHub Copilot", source, format!("解析失败: {}", e)),
+        Err(e) => return error_status("copilot", "GitHub Copilot", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
     };
 
     let plan = body
@@ -1271,65 +1641,88 @@ async fn probe_copilot(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "subscription".into(),
+        native_balance: None,
+        native_currency: None,
     }
 }
 
-async fn probe_deepseek(
+async fn probe_deepseek_with_key(
     client: &reqwest::Client,
-    stored: &HashMap<String, StoredLimitCredential>,
+    id: &str,
+    label: &str,
+    source: String,
+    key: &str,
+    base_url: Option<&str>,
 ) -> LimitProviderStatus {
-    let Some((key, _, source)) =
-        resolve_stored_or_env("deepseek", &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], stored)
-    else {
-        return unconfigured("deepseek", "DeepSeek");
-    };
-
+    let base = normalize_provider_base_url(base_url, "https://api.deepseek.com");
     let resp = match client
-        .get("https://api.deepseek.com/user/balance")
+        .get(format!("{}/user/balance", base))
         .header("Authorization", format!("Bearer {}", key))
         .header("Accept", "application/json")
         .send()
         .await
     {
         Ok(r) => r,
-        Err(e) => return error_status("deepseek", "DeepSeek", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status(id, label, source, format!("查询余额失败，请检查网络\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
-            "deepseek",
-            "DeepSeek",
+            id,
+            label,
             source,
-            format!("接口返回 HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查连接密码\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("deepseek", "DeepSeek", source, format!("解析失败: {}", e)),
+        Err(e) => return error_status(id, label, source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
     };
 
     let mut windows = Vec::new();
+    let mut native_balance: Option<f64> = None;
+    let mut native_currency: Option<String> = None;
     if let Some(rows) = body.get("balance_infos").and_then(|v| v.as_array()) {
-        for row in rows {
-            let cur = row
-                .get("currency")
-                .and_then(|v| v.as_str())
-                .unwrap_or("CNY");
-            let total = num_f64(row.get("total_balance")).unwrap_or(0.0);
-            let sym = if cur.eq_ignore_ascii_case("USD") { "$" } else { "¥" };
+        let parsed: Vec<(String, f64)> = rows
+            .iter()
+            .filter_map(|row| {
+                let cur = row
+                    .get("currency")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("CNY");
+                let total = num_f64(row.get("total_balance")).filter(|v| *v >= 0.0)?;
+                let norm_cur = if cur.eq_ignore_ascii_case("USD") {
+                    "USD".to_string()
+                } else {
+                    "CNY".to_string()
+                };
+                Some((norm_cur, total))
+            })
+            .collect();
+        let chosen = parsed
+            .iter()
+            .find(|(c, t)| c == "CNY" && *t > 0.0)
+            .or_else(|| parsed.iter().find(|(_, t)| *t > 0.0))
+            .or_else(|| parsed.iter().find(|(c, _)| c == "CNY"))
+            .or_else(|| parsed.first());
+        if let Some((cur, total)) = chosen {
+            let sym = if cur == "USD" { "$" } else { "¥" };
+            native_balance = Some(*total);
+            native_currency = Some(cur.clone());
             windows.push(make_window(
                 "账户余额",
-                if total > 0.0 { 0.0 } else { 100.0 },
+                if *total > 0.0 { 0.0 } else { 100.0 },
                 None,
                 None,
                 Some(format!("{}{:.2}", sym, total)),
             ));
-            break;
         }
     }
 
     LimitProviderStatus {
-        id: "deepseek".into(),
-        label: "DeepSeek".into(),
+        id: id.into(),
+        label: label.into(),
         status: if windows.is_empty() { "error" } else { "ok" }.into(),
         plan_label: Some("按量计费".into()),
         error_message: if windows.is_empty() {
@@ -1341,19 +1734,41 @@ async fn probe_deepseek(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "payg".into(),
+        native_balance,
+        native_currency,
     }
 }
 
-async fn probe_minimax(
+async fn probe_deepseek(
     client: &reqwest::Client,
     stored: &HashMap<String, StoredLimitCredential>,
 ) -> LimitProviderStatus {
-    let Some((key, _, source)) =
-        resolve_stored_or_env("minimax", &["MINIMAX_CODING_API_KEY"], stored)
+    let Some((key, base_opt, source)) =
+        resolve_stored_or_env("deepseek", &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], stored)
     else {
-        return unconfigured("minimax", "MiniMax");
+        return unconfigured("deepseek", "DeepSeek");
     };
+    let base_url = base_opt.or_else(|| env_nonempty(&["DEEPSEEK_BASE_URL", "DEEPSEEK_API_BASE"]));
+    probe_deepseek_with_key(
+        client,
+        "deepseek",
+        "DeepSeek",
+        source,
+        &key,
+        base_url.as_deref(),
+    )
+    .await
+}
 
+async fn probe_minimax_with_key(
+    client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    source: String,
+    key: &str,
+) -> LimitProviderStatus {
     let endpoints = [
         "https://api.minimaxi.com/v1/token_plan/remains",
         "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
@@ -1400,34 +1815,47 @@ async fn probe_minimax(
                 }
                 if !windows.is_empty() {
                     return LimitProviderStatus {
-                        id: "minimax".into(),
-                        label: "MiniMax".into(),
+                        id: id.into(),
+                        label: label.into(),
                         status: "ok".into(),
-                        plan_label: Some("Token Plan".into()),
+                        plan_label: Some("包月用量额度".into()),
                         windows,
                         error_message: None,
                         updated_at_ms: now_unix_ms(),
                         has_credential: true,
                         credential_source: source,
+                        unavailable_reason: None,
+                        billing_mode: "subscription".into(),
+                        native_balance: None,
+                        native_currency: None,
                     };
                 }
             }
         }
     }
 
-    error_status("minimax", "MiniMax", source, last_err)
+    error_status(id, label, source, last_err)
 }
 
-async fn probe_kimi(
+async fn probe_minimax(
     client: &reqwest::Client,
     stored: &HashMap<String, StoredLimitCredential>,
 ) -> LimitProviderStatus {
     let Some((key, _, source)) =
-        resolve_stored_or_env("kimi", &["KIMI_CODE_API_KEY", "KIMI_AUTH_TOKEN"], stored)
+        resolve_stored_or_env("minimax", &["MINIMAX_CODING_API_KEY"], stored)
     else {
-        return unconfigured("kimi", "Kimi");
+        return unconfigured("minimax", "MiniMax");
     };
+    probe_minimax_with_key(client, "minimax", "MiniMax", source, &key).await
+}
 
+async fn probe_kimi_with_key(
+    client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    source: String,
+    key: &str,
+) -> LimitProviderStatus {
     let resp = match client
         .get("https://api.kimi.com/coding/v1/usages")
         .header("Authorization", format!("Bearer {}", key))
@@ -1436,19 +1864,19 @@ async fn probe_kimi(
         .await
     {
         Ok(r) => r,
-        Err(e) => return error_status("kimi", "Kimi", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status(id, label, source, format!("查询余额失败，请检查网络\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
-            "kimi",
-            "Kimi",
+            id,
+            label,
             source,
-            format!("接口返回 HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查连接密码\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("kimi", "Kimi", source, format!("解析失败: {}", e)),
+        Err(e) => return error_status(id, label, source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
     };
 
     let root = body.get("data").unwrap_or(&body);
@@ -1493,8 +1921,8 @@ async fn probe_kimi(
     }
 
     LimitProviderStatus {
-        id: "kimi".into(),
-        label: "Kimi".into(),
+        id: id.into(),
+        label: label.into(),
         status: if windows.is_empty() { "error" } else { "ok" }.into(),
         plan_label: Some("Kimi Code".into()),
         error_message: if windows.is_empty() {
@@ -1506,7 +1934,23 @@ async fn probe_kimi(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "subscription".into(),
+        native_balance: None,
+        native_currency: None,
     }
+}
+
+async fn probe_kimi(
+    client: &reqwest::Client,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> LimitProviderStatus {
+    let Some((key, _, source)) =
+        resolve_stored_or_env("kimi", &["KIMI_CODE_API_KEY", "KIMI_AUTH_TOKEN"], stored)
+    else {
+        return unconfigured("kimi", "Kimi");
+    };
+    probe_kimi_with_key(client, "kimi", "Kimi", source, &key).await
 }
 
 fn zai_window_minutes(unit: Option<i64>, number: Option<i64>) -> Option<i64> {
@@ -1595,7 +2039,7 @@ fn parse_zai_quota_windows(quota_body: &Value) -> (Option<String>, Vec<LimitWind
             lim.get("nextResetTime").or_else(|| lim.get("next_reset_time")),
         );
         let rem_text = num_f64(lim.get("remaining")).map(|r| format!("余 {} 次", r.round() as u64));
-        windows.push(make_window("MCP 月度", pct, reset, None, rem_text));
+        windows.push(make_window("月度套餐", pct, reset, None, rem_text));
     }
 
     (plan, windows)
@@ -1747,8 +2191,12 @@ async fn fetch_zcode_billing_lane(
     jwt: &str,
     device_mid: Option<&str>,
 ) -> Result<(Option<String>, Vec<LimitWindowItem>), String> {
+    let billing_base = normalize_provider_base_url(
+        env_nonempty(&["ZCODE_API_BASE_URL", "ZAI_API_BASE_URL"]).as_deref(),
+        "https://zcode.z.ai",
+    );
     let mut req = client
-        .get("https://zcode.z.ai/api/v1/zcode-plan/billing/balance")
+        .get(format!("{}/api/v1/zcode-plan/billing/balance", billing_base))
         .header("Authorization", format!("Bearer {}", jwt))
         .header("Accept", "application/json");
     if let Some(mid) = device_mid.filter(|s| !s.trim().is_empty()) {
@@ -1787,10 +2235,22 @@ async fn probe_zai(
     let mut source = "none".to_string();
     let mut attempted = false;
 
+    let env_zai_base = env_nonempty(&["ZAI_API_BASE_URL", "ZCODE_API_BASE_URL"]);
+
     if let Some((ref key, ref base_opt, ref src)) = manual {
         attempted = true;
         source = src.clone();
-        let hosts: Vec<&str> = match base_opt.as_deref().map(str::trim) {
+        let chosen_base = base_opt
+            .as_deref()
+            .or(env_zai_base.as_deref())
+            .map(str::trim);
+        let custom_base_owned: Option<String>;
+        let hosts: Vec<&str> = match chosen_base {
+            Some(h) if h.starts_with("http://") || h.starts_with("https://") => {
+                custom_base_owned =
+                    Some(normalize_provider_base_url(Some(h), "https://open.bigmodel.cn"));
+                vec![custom_base_owned.as_deref().unwrap()]
+            }
             Some(h) if h.contains("bigmodel") || h.eq_ignore_ascii_case("cn") => {
                 vec!["https://open.bigmodel.cn"]
             }
@@ -1824,7 +2284,14 @@ async fn probe_zai(
                         if source == "none" {
                             source = "local_auto".into();
                         }
-                        let hosts: Vec<&str> = if disc.family == "bigmodel" {
+                        let custom_disc_owned: Option<String>;
+                        let hosts: Vec<&str> = if let Some(ref eb) = env_zai_base {
+                            custom_disc_owned = Some(normalize_provider_base_url(
+                                Some(eb.as_str()),
+                                "https://open.bigmodel.cn",
+                            ));
+                            vec![custom_disc_owned.as_deref().unwrap()]
+                        } else if disc.family == "bigmodel" {
                             vec!["https://open.bigmodel.cn", "https://api.z.ai"]
                         } else {
                             vec!["https://api.z.ai", "https://open.bigmodel.cn"]
@@ -1895,6 +2362,10 @@ async fn probe_zai(
             updated_at_ms: now_unix_ms(),
             has_credential: true,
             credential_source: source,
+            unavailable_reason: None,
+            billing_mode: "subscription".into(),
+            native_balance: None,
+            native_currency: None,
         };
     }
 
@@ -1911,26 +2382,23 @@ async fn probe_zai(
     unconfigured("zai", "Z.ai / GLM")
 }
 
-async fn probe_openrouter(
+async fn probe_openrouter_with_key(
     client: &reqwest::Client,
-    stored: &HashMap<String, StoredLimitCredential>,
+    id: &str,
+    label: &str,
+    source: String,
+    key: &str,
+    base_url: Option<&str>,
 ) -> LimitProviderStatus {
-    let Some((key, _, source)) = resolve_stored_or_env(
-        "openrouter",
-        &["TOKEN_MONITOR_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
-        stored,
-    ) else {
-        return unconfigured("openrouter", "OpenRouter");
-    };
-
+    let base = normalize_provider_base_url(base_url, "https://openrouter.ai");
     let (key_res, cred_res) = tokio::join!(
         client
-            .get("https://openrouter.ai/api/v1/key")
+            .get(format!("{}/api/v1/key", base))
             .header("Authorization", format!("Bearer {}", key))
             .header("Accept", "application/json")
             .send(),
         client
-            .get("https://openrouter.ai/api/v1/credits")
+            .get(format!("{}/api/v1/credits", base))
             .header("Authorization", format!("Bearer {}", key))
             .header("Accept", "application/json")
             .send(),
@@ -1938,27 +2406,32 @@ async fn probe_openrouter(
 
     let mut windows = Vec::new();
     let mut plan_label = None;
+    let mut native_balance: Option<f64> = None;
 
     if let Ok(r) = cred_res {
         if r.status().is_success() {
             if let Ok(body) = r.json::<Value>().await {
                 if let Some(d) = body.get("data") {
-                    if let (Some(total), Some(used)) =
-                        (num_f64(d.get("total_credits")), num_f64(d.get("total_usage")))
-                    {
-                        let rem = (total - used).max(0.0);
-                        let pct = if total > 0.0 {
-                            (used / total) * 100.0
-                        } else {
-                            100.0
-                        };
-                        windows.push(make_window(
-                            "账户余额",
-                            pct,
-                            None,
-                            None,
-                            Some(format!("${:.2}", rem)),
-                        ));
+                    if let (Some(total), Some(used)) = (
+                        num_f64(d.get("total_credits")).filter(|v| *v >= 0.0),
+                        num_f64(d.get("total_usage")).filter(|v| *v >= 0.0),
+                    ) {
+                        let rem = total - used;
+                        if rem >= 0.0 {
+                            native_balance = Some(rem);
+                            let pct = if total > 0.0 {
+                                (used / total) * 100.0
+                            } else {
+                                100.0
+                            };
+                            windows.push(make_window(
+                                "账户余额",
+                                pct,
+                                None,
+                                None,
+                                Some(format!("${:.2}", rem)),
+                            ));
+                        }
                     }
                 }
             }
@@ -1975,16 +2448,29 @@ async fn probe_openrouter(
                         plan_label = Some("Pay-as-you-go".into());
                     }
                     if let Some(limit) = num_f64(d.get("limit")).filter(|l| *l > 0.0) {
-                        let rem = num_f64(d.get("limit_remaining"))
-                            .unwrap_or_else(|| (limit - num_f64(d.get("usage")).unwrap_or(0.0)).max(0.0));
-                        let used_pct = ((limit - rem).max(0.0) / limit) * 100.0;
-                        windows.push(make_window(
-                            "API Key 限额",
-                            used_pct,
-                            None,
-                            None,
-                            Some(format!("${:.2}", rem)),
-                        ));
+                        let rem_opt = if d.get("limit_remaining").is_some_and(|v| !v.is_null()) {
+                            num_f64(d.get("limit_remaining")).filter(|v| *v >= 0.0)
+                        } else if d.get("usage").is_some_and(|v| !v.is_null()) {
+                            num_f64(d.get("usage"))
+                                .filter(|v| *v >= 0.0)
+                                .map(|u| limit - u)
+                                .filter(|r| *r >= 0.0)
+                        } else {
+                            None
+                        };
+                        if let Some(rem) = rem_opt {
+                            if native_balance.is_none() {
+                                native_balance = Some(rem);
+                            }
+                            let used_pct = ((limit - rem).max(0.0) / limit) * 100.0;
+                            windows.push(make_window(
+                                "接口密钥额度",
+                                used_pct,
+                                None,
+                                None,
+                                Some(format!("${:.2}", rem)),
+                            ));
+                        }
                     }
                 }
             }
@@ -1992,8 +2478,8 @@ async fn probe_openrouter(
     }
 
     LimitProviderStatus {
-        id: "openrouter".into(),
-        label: "OpenRouter".into(),
+        id: id.into(),
+        label: label.into(),
         status: if windows.is_empty() { "error" } else { "ok" }.into(),
         plan_label,
         error_message: if windows.is_empty() {
@@ -2005,7 +2491,35 @@ async fn probe_openrouter(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "payg".into(),
+        native_balance,
+        native_currency: native_balance.map(|_| "USD".to_string()),
     }
+}
+
+async fn probe_openrouter(
+    client: &reqwest::Client,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> LimitProviderStatus {
+    let Some((key, base_opt, source)) = resolve_stored_or_env(
+        "openrouter",
+        &["TOKEN_MONITOR_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
+        stored,
+    ) else {
+        return unconfigured("openrouter", "OpenRouter");
+    };
+    let base_url = base_opt
+        .or_else(|| env_nonempty(&["OPENROUTER_BASE_URL", "TOKEN_MONITOR_OPENROUTER_BASE_URL"]));
+    probe_openrouter_with_key(
+        client,
+        "openrouter",
+        "OpenRouter",
+        source,
+        &key,
+        base_url.as_deref(),
+    )
+    .await
 }
 
 async fn probe_ollama(
@@ -2044,6 +2558,10 @@ async fn probe_ollama(
                     updated_at_ms: now_unix_ms(),
                     has_credential: true,
                     credential_source: "local_auto".into(),
+                    unavailable_reason: None,
+                    billing_mode: "unlimited".into(),
+                    native_balance: None,
+                    native_currency: None,
                 };
             }
         }
@@ -2063,14 +2581,14 @@ async fn probe_ollama(
         .await
     {
         Ok(r) => r,
-        Err(e) => return error_status("ollama", "Ollama", source, format!("连接失败: {}", e)),
+        Err(e) => return error_status("ollama", "Ollama", source, format!("查询余额失败，请检查网络\n[技术详情] {}", e)),
     };
     if !resp.status().is_success() {
         return error_status(
             "ollama",
             "Ollama",
             source,
-            format!("HTTP {}", resp.status().as_u16()),
+            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
         );
     }
     let html = resp.text().await.unwrap_or_default();
@@ -2079,7 +2597,7 @@ async fn probe_ollama(
     if let Some(re) = re {
         for (idx, cap) in re.captures_iter(&html).take(2).enumerate() {
             if let Ok(pct) = cap[1].parse::<f64>() {
-                let lbl = if idx == 0 { "会话额度" } else { "周额度" };
+                let lbl = if idx == 0 { "单次对话额度" } else { "周额度" };
                 windows.push(make_window(lbl, pct, None, None, None));
             }
         }
@@ -2099,7 +2617,130 @@ async fn probe_ollama(
         updated_at_ms: now_unix_ms(),
         has_credential: true,
         credential_source: source,
+        unavailable_reason: None,
+        billing_mode: "subscription".into(),
+        native_balance: None,
+        native_currency: None,
     }
+}
+
+async fn probe_newapi_with_key(
+    short_client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    source: &str,
+    key: &str,
+    raw_base: &str,
+) -> Option<LimitProviderStatus> {
+    let base_url = raw_base
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/v1")
+        .to_string();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return None;
+    }
+
+    let mut unit = 500_000.0_f64;
+    let status_res = tokio::time::timeout(Duration::from_millis(1500), async {
+        let sr = short_client
+            .get(format!("{}/api/status", base_url))
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if sr.status().is_success() {
+            if let Ok(sv) = sr.json::<Value>().await {
+                if let Some(qpu) = num_f64(sv.pointer("/data/quota_per_unit")).filter(|v| *v > 0.0)
+                {
+                    return Ok(Some(qpu));
+                }
+            }
+        }
+        Ok::<Option<f64>, ()>(None)
+    })
+    .await;
+
+    match status_res {
+        Ok(Ok(Some(qpu))) => unit = qpu,
+        Ok(Ok(None)) => {}
+        // Unreachable host / DNS failure / 1.5s timeout: fail fast instead of stalling 16~20s.
+        Ok(Err(())) | Err(_) => return None,
+    }
+
+    let tok_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        short_client
+            .get(format!("{}/api/usage/token/", base_url))
+            .header("Authorization", format!("Bearer {}", key))
+            .header("Accept", "application/json")
+            .send(),
+    )
+    .await;
+
+    if let Ok(Ok(r)) = tok_res {
+        if r.status().is_success() {
+            if let Ok(Ok(body)) =
+                tokio::time::timeout(Duration::from_secs(2), r.json::<Value>()).await
+            {
+                if let Some(data) = body.get("data") {
+                    let unlimited = data
+                        .get("unlimited_quota")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let avail = num_f64(data.get("total_available"))
+                        .map(|v| v / unit)
+                        .filter(|v| *v >= 0.0);
+                    let used = num_f64(data.get("total_used"))
+                        .map(|v| v / unit)
+                        .filter(|v| *v >= 0.0);
+                    if unlimited {
+                        return Some(LimitProviderStatus {
+                            id: id.into(),
+                            label: label.into(),
+                            status: "ok".into(),
+                            plan_label: Some("无限额度".into()),
+                            windows: vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))],
+                            error_message: None,
+                            updated_at_ms: now_unix_ms(),
+                            has_credential: true,
+                            credential_source: source.into(),
+                            unavailable_reason: None,
+                            billing_mode: "unlimited".into(),
+                            native_balance: None,
+                            native_currency: None,
+                        });
+                    }
+                    if let Some(rem) = avail {
+                        let u = used.unwrap_or(0.0);
+                        let tot = rem + u;
+                        let pct = if tot > 0.0 { (u / tot) * 100.0 } else { 0.0 };
+                        return Some(LimitProviderStatus {
+                            id: id.into(),
+                            label: label.into(),
+                            status: "ok".into(),
+                            plan_label: Some("NewAPI".into()),
+                            windows: vec![make_window(
+                                "账号余额",
+                                pct,
+                                None,
+                                None,
+                                Some(format!("${:.2}", rem)),
+                            )],
+                            error_message: None,
+                            updated_at_ms: now_unix_ms(),
+                            has_credential: true,
+                            credential_source: source.into(),
+                            unavailable_reason: None,
+                            billing_mode: "payg".into(),
+                            native_balance: Some(rem),
+                            native_currency: Some("USD".into()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn probe_thirdparty(
@@ -2120,80 +2761,775 @@ async fn probe_thirdparty(
             "thirdparty",
             "第三方中转 API",
             source,
-            "请填写中转站 Base URL（例如 https://api.example.com）".into(),
+            "请填写中转站网址（例如 https://api.example.com）".into(),
         );
     };
 
-    // Query NewAPI / OneAPI `/api/usage/token/` first, fallback to `/user/balance`
-    let mut unit = 500_000.0_f64;
-    if let Ok(sr) = client.get(format!("{}/api/status", base_url)).send().await {
-        if let Ok(sv) = sr.json::<Value>().await {
-            if let Some(qpu) = num_f64(sv.pointer("/data/quota_per_unit")).filter(|v| *v > 0.0) {
-                unit = qpu;
-            }
-        }
-    }
-
-    if let Ok(r) = client
-        .get(format!("{}/api/usage/token/", base_url))
-        .header("Authorization", format!("Bearer {}", key))
-        .header("Accept", "application/json")
-        .send()
-        .await
+    if let Some(ok_status) =
+        probe_newapi_with_key(client, "thirdparty", "第三方中转 API", &source, &key, &base_url).await
     {
-        if r.status().is_success() {
-            if let Ok(body) = r.json::<Value>().await {
-                if let Some(data) = body.get("data") {
-                    let unlimited = data
-                        .get("unlimited_quota")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let avail = num_f64(data.get("total_available")).map(|v| v / unit);
-                    let used = num_f64(data.get("total_used")).map(|v| v / unit);
-                    if unlimited {
-                        return LimitProviderStatus {
-                            id: "thirdparty".into(),
-                            label: "第三方中转 API".into(),
-                            status: "ok".into(),
-                            plan_label: Some("无限额度".into()),
-                            windows: vec![make_window("令牌额度", 0.0, None, None, Some("无限".into()))],
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: source,
-                        };
-                    }
-                    if let Some(rem) = avail {
-                        let u = used.unwrap_or(0.0);
-                        let tot = rem + u;
-                        let pct = if tot > 0.0 { (u / tot) * 100.0 } else { 0.0 };
-                        return LimitProviderStatus {
-                            id: "thirdparty".into(),
-                            label: "第三方中转 API".into(),
-                            status: "ok".into(),
-                            plan_label: Some("NewAPI".into()),
-                            windows: vec![make_window(
-                                "令牌余额",
-                                pct,
-                                None,
-                                None,
-                                Some(format!("${:.2}", rem)),
-                            )],
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: source,
-                        };
-                    }
-                }
-            }
-        }
+        return ok_status;
     }
 
     error_status(
         "thirdparty",
         "第三方中转 API",
         source,
-        "未能从中转站读取令牌余额，请检查地址与密钥".into(),
+        "未能从这个中转站查到余额，请检查地址与连接密码".into(),
     )
+}
+
+async fn probe_moonshot_balance(
+    client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    host: &str,
+    key: &str,
+) -> LimitProviderStatus {
+    let url = format!("https://{}/v1/users/me/balance", host);
+    let resp = match client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", key))
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return error_status(
+                id,
+                label,
+                "local_auto".into(),
+                format!("查询余额失败，请检查网络\n[技术详情] {}", e),
+            );
+        }
+    };
+    if !resp.status().is_success() {
+        return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
+    }
+    let Ok(body) = resp.json::<Value>().await else {
+        return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
+    };
+    let bal_opt = num_f64(body.pointer("/data/available_balance"))
+        .or_else(|| num_f64(body.get("available_balance")))
+        .filter(|v| *v >= 0.0);
+    let Some(bal) = bal_opt else {
+        return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
+    };
+    LimitProviderStatus {
+        id: id.to_string(),
+        label: label.to_string(),
+        status: "ok".to_string(),
+        plan_label: Some("按量计费".to_string()),
+        windows: vec![make_window(
+            "账户余额",
+            if bal > 0.0 { 0.0 } else { 100.0 },
+            None,
+            None,
+            Some(format!("¥{:.2}", bal)),
+        )],
+        error_message: None,
+        updated_at_ms: now_unix_ms(),
+        has_credential: true,
+        credential_source: "local_auto".to_string(),
+        unavailable_reason: None,
+        billing_mode: "payg".to_string(),
+        native_balance: Some(bal),
+        native_currency: Some("CNY".to_string()),
+    }
+}
+
+fn is_dsh_unsupported_host(host: &str) -> bool {
+    matches!(
+        host,
+        "api.openai.com"
+            | "api.anthropic.com"
+            | "generativelanguage.googleapis.com"
+            | "aiplatform.googleapis.com"
+            | "api.x.ai"
+            | "api.groq.com"
+            | "api.mistral.ai"
+    )
+}
+
+async fn probe_dsh_endpoint(
+    client: &reqwest::Client,
+    short_client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    base_url: &str,
+    _is_local: bool,
+    has_key: bool,
+    raw_key: &str,
+) -> LimitProviderStatus {
+    if !has_key || crate::fingerprint::is_placeholder_local_key(raw_key) {
+        return unavailable_dsh_status(id, label, has_key, "这个渠道暂时查不到余额");
+    }
+    let host = extract_host_from_url(base_url);
+    if host.is_empty() || is_dsh_unsupported_host(&host) {
+        return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
+    }
+
+    let id_lower = id.to_ascii_lowercase();
+    let label_lower = label.to_ascii_lowercase();
+
+    if host == "api.deepseek.com"
+        || host.ends_with(".deepseek.com")
+        || id_lower.contains("deepseek")
+        || label_lower.contains("deepseek")
+    {
+        return probe_deepseek_with_key(
+            client,
+            id,
+            label,
+            "local_auto".into(),
+            raw_key,
+            Some(base_url),
+        )
+        .await;
+    }
+    if host == "open.bigmodel.cn" || host.ends_with(".bigmodel.cn") || host == "api.z.ai" || host == "zcode.z.ai" {
+        let custom = normalize_provider_base_url(Some(base_url), "https://open.bigmodel.cn");
+        let hosts: Vec<&str> = if host == "open.bigmodel.cn" || host.ends_with(".bigmodel.cn") {
+            vec![custom.as_str(), "https://open.bigmodel.cn", "https://api.z.ai"]
+        } else {
+            vec![custom.as_str(), "https://api.z.ai", "https://open.bigmodel.cn"]
+        };
+        return match fetch_zai_quota_lane(client, &hosts, raw_key).await {
+            Ok((plan, windows)) => LimitProviderStatus {
+                id: id.into(),
+                label: label.into(),
+                status: "ok".into(),
+                plan_label: plan,
+                windows,
+                error_message: None,
+                updated_at_ms: now_unix_ms(),
+                has_credential: true,
+                credential_source: "local_auto".into(),
+                unavailable_reason: None,
+                billing_mode: "subscription".into(),
+                native_balance: None,
+                native_currency: None,
+            },
+            Err(_) => unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额"),
+        };
+    }
+    if host.contains("minimaxi.com") || host.contains("minimax.io") || host.contains("minimax.chat") {
+        let res = probe_minimax_with_key(client, id, label, "local_auto".into(), raw_key).await;
+        return if res.status == "ok" {
+            res
+        } else {
+            unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额")
+        };
+    }
+    if host == "api.kimi.com" {
+        let res = probe_kimi_with_key(client, id, label, "local_auto".into(), raw_key).await;
+        return if res.status == "ok" {
+            res
+        } else {
+            unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额")
+        };
+    }
+    if host == "api.moonshot.cn" || host == "api.moonshot.ai" {
+        return probe_moonshot_balance(client, id, label, &host, raw_key).await;
+    }
+    if host == "openrouter.ai"
+        || host.ends_with(".openrouter.ai")
+        || id_lower.contains("openrouter")
+        || label_lower.contains("openrouter")
+    {
+        return probe_openrouter_with_key(
+            client,
+            id,
+            label,
+            "local_auto".into(),
+            raw_key,
+            Some(base_url),
+        )
+        .await;
+    }
+
+    if let Some(ok_status) =
+        probe_newapi_with_key(short_client, id, label, "local_auto", raw_key, base_url).await
+    {
+        return ok_status;
+    }
+
+    unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_test_lim(
+        id: &str,
+        label: &str,
+        status: &str,
+        billing_mode: &str,
+        rem_pct: Option<f64>,
+        burn: Option<f64>,
+        bal: Option<f64>,
+        cur: Option<&str>,
+    ) -> LimitProviderStatus {
+        let windows = rem_pct
+            .map(|r| {
+                vec![LimitWindowItem {
+                    label: "额度".into(),
+                    used_percent: 100.0 - r,
+                    remaining_percent: r,
+                    reset_at_unix: None,
+                    reset_text: String::new(),
+                    balance_text: None,
+                    burn_rate_per_hour: burn,
+                }]
+            })
+            .unwrap_or_default();
+        LimitProviderStatus {
+            id: id.into(),
+            label: label.into(),
+            status: status.into(),
+            plan_label: None,
+            windows,
+            error_message: None,
+            updated_at_ms: 1000,
+            has_credential: status != "unconfigured",
+            credential_source: "local_auto".into(),
+            unavailable_reason: (status == "unavailable")
+                .then(|| "这个渠道暂时查不到余额".to_string()),
+            billing_mode: billing_mode.into(),
+            native_balance: bal,
+            native_currency: cur.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn sort_limits_soonest_first_orders_exhausted_eta_low_balance_unlimited_err_unavail_uncfg() {
+        let mut items = vec![
+            mk_test_lim("uncfg", "未配置", "unconfigured", "unknown", None, None, None, None),
+            mk_test_lim("unavail", "OpenAI", "unavailable", "unknown", None, None, None, None),
+            mk_test_lim("err", "坏掉的", "error", "unknown", None, None, None, None),
+            mk_test_lim("ollama", "Ollama", "ok", "unlimited", Some(100.0), None, None, None),
+            mk_test_lim("zai", "ZCode", "ok", "subscription", Some(80.0), None, None, None),
+            mk_test_lim("ds_low", "DeepSeek", "ok", "payg", Some(100.0), None, Some(1.5), Some("CNY")),
+            mk_test_lim("claude_slow", "Claude", "ok", "subscription", Some(40.0), Some(5.0), None, None), // 8h
+            mk_test_lim("codex_fast", "Codex", "ok", "subscription", Some(20.0), Some(20.0), None, None), // 1h
+            mk_test_lim("empty", "耗尽", "ok", "subscription", Some(0.0), None, None, None),
+        ];
+
+        sort_limits_soonest_first(&mut items, 7.2);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "empty",
+                "codex_fast",
+                "claude_slow",
+                "ds_low",
+                "zai",
+                "ollama",
+                "err",
+                "unavail",
+                "uncfg"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_limits_soonest_first_demotes_post_reset_and_high_remaining_windows_below_low_payg() {
+        let now = now_unix_secs();
+        let mut zai = mk_test_lim(
+            "zai",
+            "Z.ai / GLM",
+            "ok",
+            "subscription",
+            Some(65.0),
+            Some(11.7),
+            None,
+            None,
+        );
+        zai.windows[0].reset_at_unix = Some(now + 2 * 3600);
+
+        let mut claude_weekly = mk_test_lim(
+            "claude_weekly",
+            "Claude Code",
+            "ok",
+            "subscription",
+            Some(80.0),
+            Some(1.2),
+            None,
+            None,
+        );
+        claude_weekly.windows[0].reset_at_unix = Some(now + 150 * 3600);
+
+        let openrouter = mk_test_lim(
+            "dsh-prov-openrouter-main",
+            "DSH · OpenRouter",
+            "ok",
+            "payg",
+            Some(20.0),
+            None,
+            Some(20.0),
+            Some("USD"),
+        );
+
+        let mut items = vec![claude_weekly, zai, openrouter];
+        sort_limits_soonest_first(&mut items, 7.2);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        let or_idx = ids.iter().position(|&id| id == "dsh-prov-openrouter-main").unwrap();
+        let zai_idx = ids.iter().position(|&id| id == "zai").unwrap();
+        let claude_idx = ids.iter().position(|&id| id == "claude_weekly").unwrap();
+        assert!(or_idx < zai_idx, "openrouter must rank before zai: {:?}", ids);
+        assert!(
+            or_idx < claude_idx,
+            "openrouter must rank before claude_weekly: {:?}",
+            ids
+        );
+        assert_eq!(ids, vec!["dsh-prov-openrouter-main", "zai", "claude_weekly"]);
+
+        // Imminent low-remaining window that truly exhausts before reset stays in Tier 1.
+        let mut codex_imminent = mk_test_lim(
+            "codex_imminent",
+            "Codex",
+            "ok",
+            "subscription",
+            Some(15.0),
+            Some(10.0),
+            None,
+            None,
+        );
+        codex_imminent.windows[0].reset_at_unix = Some(now + 3 * 3600);
+        items.push(codex_imminent);
+        sort_limits_soonest_first(&mut items, 7.2);
+        let ids_with_imminent: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids_with_imminent,
+            vec![
+                "codex_imminent",
+                "dsh-prov-openrouter-main",
+                "zai",
+                "claude_weekly"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_dsh_endpoint_marks_unsupported_and_local_channels_unavailable() {
+        let cli = build_http_client(None);
+        let short_cli = build_short_http_client(None);
+        let openai = probe_dsh_endpoint(
+            &cli,
+            &short_cli,
+            "dsh-prov-oa",
+            "DSH · OpenAI",
+            "https://api.openai.com/v1",
+            false,
+            true,
+            "sk-test-oa-123456",
+        )
+        .await;
+        assert_eq!(openai.status, "unavailable");
+        assert_eq!(
+            openai.unavailable_reason.as_deref(),
+            Some("这个渠道暂时查不到余额")
+        );
+
+        let local = probe_dsh_endpoint(
+            &cli,
+            &short_cli,
+            "dsh-prov-local",
+            "DSH · Local",
+            "http://127.0.0.1:8080/v1",
+            true,
+            true,
+            "sk-local",
+        )
+        .await;
+        assert_eq!(local.status, "unavailable");
+        assert_eq!(
+            local.unavailable_reason.as_deref(),
+            Some("这个渠道暂时查不到余额")
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_refresh_preserves_unprobed_dsh_when_scan_enabled_and_clears_when_disabled() {
+        let previous = vec![
+            mk_test_lim("deepseek", "DeepSeek", "ok", "payg", Some(80.0), None, Some(12.5), Some("CNY")),
+            mk_test_lim("dsh-prov-demo", "DSH · Demo", "ok", "payg", Some(60.0), None, Some(8.0), Some("CNY")),
+        ];
+        let stored = HashMap::new();
+
+        let kept = refresh_all_limits_with_options(
+            &stored,
+            &previous,
+            Some("deepseek"),
+            &[],
+            &crate::config::ProxyMode::Direct,
+            true,
+        )
+        .await;
+        let demo_kept = kept.iter().find(|p| p.id == "dsh-prov-demo");
+        assert!(demo_kept.is_some(), "expected dsh-prov-demo to be preserved during targeted deepseek refresh");
+        assert_eq!(demo_kept.unwrap().native_balance, Some(8.0));
+
+        let cleared_targeted = refresh_all_limits_with_options(
+            &stored,
+            &previous,
+            Some("deepseek"),
+            &[],
+            &crate::config::ProxyMode::Direct,
+            false,
+        )
+        .await;
+        assert!(
+            cleared_targeted.iter().all(|p| p.id != "dsh-prov-demo"),
+            "expected dsh-prov-demo to be cleared when allow_cred_scan is false"
+        );
+
+        let cleared_enabled = refresh_all_limits_with_options(
+            &stored,
+            &previous,
+            None,
+            &["deepseek".to_string()],
+            &crate::config::ProxyMode::Direct,
+            false,
+        )
+        .await;
+        assert!(
+            cleared_enabled.iter().all(|p| p.id != "dsh-prov-demo"),
+            "expected dsh-prov-demo to be cleared on full/scoped refresh when allow_cred_scan is false"
+        );
+    }
+
+    #[test]
+    fn normalize_provider_base_url_strips_v1_and_falls_back() {
+        assert_eq!(
+            normalize_provider_base_url(Some("http://127.0.0.1:9001/v1/"), "https://api.deepseek.com"),
+            "http://127.0.0.1:9001"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("https://relay.example.com/V1"), "https://openrouter.ai"),
+            "https://relay.example.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("not-a-url"), "https://api.deepseek.com"),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url(None, "https://openrouter.ai"),
+            "https://openrouter.ai"
+        );
+        // Multibyte UTF-8 characters near tail must never panic on byte slicing
+        assert_eq!(
+            normalize_provider_base_url(Some("https://api.example.com/中1"), "https://api.deepseek.com"),
+            "https://api.example.com/中1"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("https://api.example.com/🚀"), "https://api.deepseek.com"),
+            "https://api.example.com/🚀"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("https://api.example.com/中/V1/"), "https://api.deepseek.com"),
+            "https://api.example.com/中"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepseek_multi_currency_prefers_cny_or_positive_balance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = if idx == 0 {
+                        r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"0.00"},{"currency":"CNY","total_balance":"42.50"}]}"#
+                    } else {
+                        r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"0.00"},{"currency":"USD","total_balance":"12.00"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cli = build_http_client(None);
+        let base = format!("http://{}/v1", addr);
+        let r1 = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "key-test-1", Some(&base)).await;
+        assert_eq!(r1.native_currency.as_deref(), Some("CNY"));
+        assert_eq!(r1.native_balance, Some(42.5));
+
+        let r2 = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "key-test-2", Some(&base)).await;
+        assert_eq!(r2.native_currency.as_deref(), Some("USD"));
+        assert_eq!(r2.native_balance, Some(12.0));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_dsh_endpoint_allows_local_mock_with_real_key_and_blocks_placeholder() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/user/balance" {
+                        r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"42.50"}]}"#
+                    } else if path == "/api/v1/credits" {
+                        r#"{"data":{"total_credits":20.0,"total_usage":5.0}}"#
+                    } else if path == "/api/v1/key" {
+                        r#"{"data":{"is_free_tier":false}}"#
+                    } else {
+                        r#"{"error":"not found"}"#
+                    };
+                    let status = if body.contains("not found") {
+                        "404 Not Found"
+                    } else {
+                        "200 OK"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cli = build_http_client(None);
+        let short_cli = build_short_http_client(None);
+        let base = format!("http://{}/v1", addr);
+
+        // Placeholder key on loopback must still return unavailable
+        let ph = probe_dsh_endpoint(
+            &cli,
+            &short_cli,
+            "dsh-prov-deepseek",
+            "DSH · DeepSeek",
+            &base,
+            true,
+            true,
+            "local-proxy",
+        )
+        .await;
+        assert_eq!(ph.status, "unavailable");
+
+        // Real key on loopback DeepSeek mock must probe {base}/user/balance
+        let ds = probe_dsh_endpoint(
+            &cli,
+            &short_cli,
+            "dsh-prov-deepseek",
+            "DSH · DeepSeek",
+            &base,
+            true,
+            true,
+            "sk-mock-ds-1234",
+        )
+        .await;
+        assert_eq!(ds.status, "ok", "unexpected ds status: {:?}", ds);
+        assert_eq!(ds.native_balance, Some(42.5));
+        assert_eq!(ds.native_currency.as_deref(), Some("CNY"));
+
+        // Real key on loopback OpenRouter mock must probe {base}/api/v1/credits & /key
+        let or = probe_dsh_endpoint(
+            &cli,
+            &short_cli,
+            "dsh-prov-or",
+            "DSH · OpenRouter",
+            &base,
+            true,
+            true,
+            "sk-or-v1-mock-1234",
+        )
+        .await;
+        assert_eq!(or.status, "ok", "unexpected or status: {:?}", or);
+        assert_eq!(or.native_balance, Some(15.0));
+        assert_eq!(or.native_currency.as_deref(), Some("USD"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn cursor_credentials_path_prefers_xdg_config_home_over_home_dir() {
+        let p = cursor_credentials_path_with(
+            Some("  /sandbox/xdg-cfg  "),
+            Some(PathBuf::from("/host/home")),
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from("/sandbox/xdg-cfg")
+                .join("tokscale")
+                .join("cursor-credentials.json")
+        );
+
+        let fb = cursor_credentials_path_with(Some("   "), Some(PathBuf::from("/host/home"))).unwrap();
+        assert_eq!(
+            fb,
+            PathBuf::from("/host/home")
+                .join(".config")
+                .join("tokscale")
+                .join("cursor-credentials.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_newapi_with_key_fails_fast_when_status_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept TCP connection and hold it open without responding so /api/status stalls.
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let short_cli = build_short_http_client(None);
+        let base = format!("http://{}/v1", addr);
+        let started = std::time::Instant::now();
+        let res = probe_newapi_with_key(
+            &short_cli,
+            "dsh-prov-stalled",
+            "DSH · Stalled",
+            "local_auto",
+            "sk-stalled-test-key",
+            &base,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_none(), "stalled /api/status should fail fast and return None");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected fast failure < 3s, got {:?}",
+            elapsed
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn nan_and_negative_balances_do_not_clamp_to_zero_or_corrupt_spend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ds_mode = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ds_mode_srv = Arc::clone(&ds_mode);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = ds_mode_srv.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/user/balance" {
+                        match mode {
+                            0 => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"100.000"}]}"#,
+                            1 => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"NaN"}]}"#,
+                            2 => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"-5.00"}]}"#,
+                            _ => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"0.00"}]}"#,
+                        }
+                    } else if path == "/api/status" {
+                        r#"{"success":true,"data":{"quota_per_unit":500000}}"#
+                    } else if path == "/api/usage/token/" {
+                        r#"{"code":true,"data":{"unlimited_quota":false,"total_available":-500000,"total_used":100}}"#
+                    } else if path == "/api/v1/credits" {
+                        r#"{"data":{"total_credits":10.0,"total_usage":15.0}}"#
+                    } else if path == "/api/v1/key" {
+                        r#"{"data":{"is_free_tier":false,"limit":10.0,"limit_remaining":-2.0}}"#
+                    } else {
+                        r#"{"error":"not found"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cli = build_http_client(None);
+        let short_cli = build_short_http_client(None);
+        let base = format!("http://{}/v1", addr);
+        let mut tracker = crate::monitor::DailySpendTracker::load_or_init(None, "2026-12-07");
+
+        // Baseline 100.000
+        let ok100 = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(ok100.status, "ok");
+        assert_eq!(ok100.native_balance, Some(100.0));
+        tracker.ingest_limits_for_date(&[ok100], "2026-12-07", 1000);
+
+        // NaN must error and NOT update accumulated_spend
+        ds_mode.store(1, Ordering::Relaxed);
+        let nan_res = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(nan_res.status, "error");
+        assert_eq!(nan_res.native_balance, None);
+        tracker.ingest_limits_for_date(&[nan_res], "2026-12-07", 2000);
+
+        // Negative must error and NOT update accumulated_spend
+        ds_mode.store(2, Ordering::Relaxed);
+        let neg_res = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(neg_res.status, "error");
+        assert_eq!(neg_res.native_balance, None);
+        tracker.ingest_limits_for_date(&[neg_res], "2026-12-07", 3000);
+
+        let rec = tracker.disk().channels.get("dsh-ds").unwrap();
+        assert_eq!(rec.last_observed_amount, 100.0);
+        assert_eq!(rec.accumulated_spend, 0.0);
+
+        // Genuine 0.00 still reports ok
+        ds_mode.store(3, Ordering::Relaxed);
+        let zero_res = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(zero_res.status, "ok");
+        assert_eq!(zero_res.native_balance, Some(0.0));
+
+        // NewAPI negative total_available -> None
+        let na_neg = probe_newapi_with_key(&short_cli, "dsh-na", "NA", "local_auto", "sk-1", &base).await;
+        assert!(na_neg.is_none());
+
+        // OpenRouter over-used / negative remaining -> error
+        let or_neg = probe_openrouter_with_key(&cli, "dsh-or", "OR", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(or_neg.status, "error");
+        assert_eq!(or_neg.native_balance, None);
+
+        srv.abort();
+    }
 }

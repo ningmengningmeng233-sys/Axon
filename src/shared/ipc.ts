@@ -42,8 +42,13 @@ export interface AppearanceConfig {
   ui_zoom: number;
   windows_backdrop: WindowsBackdrop;
   accent_color: string | null;
-  background_image: string | null;
+  background_image_rev: string | null;
   background_opacity: number;
+}
+
+export interface BackgroundImagePayload {
+  rev: string;
+  data_url: string;
 }
 
 export interface HomeModulePref {
@@ -69,7 +74,7 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   ui_zoom: 100,
   windows_backdrop: 'acrylic',
   accent_color: null,
-  background_image: null,
+  background_image_rev: null,
   background_opacity: 28,
 };
 
@@ -89,7 +94,7 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   enabled_limit_providers: [],
   home_modules: DEFAULT_HOME_MODULE_PREFS.map((item) => ({ ...item })),
   relay_price_percent: 100,
-  allow_third_party_cred_scan: false,
+  allow_third_party_cred_scan: true,
 };
 
 export interface AppConfig {
@@ -133,7 +138,6 @@ export interface AppConfig {
   ball_menu_shortcuts?: BallMenuShortcut[];
   keep_awake_on_tunnel?: boolean;
   lan_gate_pin?: string | null;
-  onboarding_dismissed?: boolean;
 }
 
 export interface BallMenuShortcut {
@@ -169,6 +173,14 @@ export interface OAuthClientSummary {
   expires_at_unix: number;
 }
 
+export interface McpClientConnectedEvent {
+  workspace_id: string;
+  workspace_name: string;
+  tool: string;
+  first_time: boolean;
+  connected_at_ms: number;
+}
+
 export interface AppStateSnapshot {
   config: AppConfig;
   theme: ThemeMode;
@@ -195,6 +207,9 @@ export interface AppStateSnapshot {
   has_custom_token: boolean;
   running_in_temp?: boolean;
   exe_dir?: string | null;
+  last_mcp_connected?: McpClientConnectedEvent | null;
+  cloud_connected?: boolean;
+  last_cloud_workspace_name?: string | null;
 }
 
 export interface TokenToolEntry {
@@ -337,13 +352,29 @@ export interface LimitWindowItem {
 export interface LimitProviderStatus {
   id: string;
   label: string;
-  status: 'ok' | 'cached' | 'unconfigured' | 'error';
+  status: 'ok' | 'cached' | 'unavailable' | 'unconfigured' | 'error';
   plan_label: string | null;
   windows: LimitWindowItem[];
   error_message: string | null;
   updated_at_ms: number;
   has_credential: boolean;
   credential_source: 'local_auto' | 'imported' | 'manual' | 'none';
+  unavailable_reason?: string | null;
+  billing_mode?: 'payg' | 'subscription' | 'unlimited' | 'unknown' | string;
+  native_balance?: number | null;
+  native_currency?: string | null;
+}
+
+export interface DailySpendSnapshot {
+  date: string;
+  actual_cny: number;
+  actual_usd: number;
+  estimated_cny: number;
+  estimated_usd: number;
+  has_actual: boolean;
+  has_estimated: boolean;
+  has_data: boolean;
+  payg_channels_count: number;
 }
 
 export interface MonitorSummaryKpis {
@@ -380,6 +411,7 @@ export interface MonitorSnapshot {
   local_runtimes: LocalRuntimeInfo[];
   last_scan_ms: number;
   last_error: string | null;
+  daily_spend?: DailySpendSnapshot;
 }
 
 export interface ActivitySessionGroup {
@@ -441,6 +473,16 @@ export interface LegacyImportApplyOutcome {
   snapshot: AppStateSnapshot;
 }
 
+export interface ApprovalVerifiedFacts {
+  action_label: string;
+  files_preview: string[];
+  total_files: number;
+  risk_level: RiskLevel;
+  risk_reason: string;
+  raw_command?: string | null;
+  raw_diff?: string | null;
+}
+
 export interface ApprovalRequestPayload {
   id: string;
   workspace_id: string;
@@ -452,6 +494,8 @@ export interface ApprovalRequestPayload {
   allow_session_grant: boolean;
   timeout_secs: number;
   editable_command?: string | null;
+  ai_reason?: string | null;
+  verified_facts?: ApprovalVerifiedFacts | null;
 }
 
 export interface BallStateEvent {
@@ -619,6 +663,34 @@ export interface ReleaseCheckResult {
   has_update: boolean;
   release_url: string;
   notes: string;
+  min_version?: string | null;
+  force_blocked?: boolean;
+  source_ok?: boolean;
+}
+
+export interface RemoteToolConfig {
+  download_url?: string | null;
+  desc?: string | null;
+}
+
+export interface RemoteDownloadsConfig {
+  windows?: string | null;
+  macos?: string | null;
+}
+
+export interface RemoteConfigState {
+  current_version: string;
+  latest_version: string | null;
+  min_version: string | null;
+  release_notes: string;
+  downloads: RemoteDownloadsConfig;
+  download_url: string | null;
+  tools: Record<string, RemoteToolConfig>;
+  update_available: boolean;
+  force_blocked: boolean;
+  source_ok: boolean;
+  last_checked_unix_ms?: number | null;
+  published_at?: string | null;
 }
 
 export interface HubSnapshot {
@@ -628,8 +700,6 @@ export interface HubSnapshot {
   active_mcp_endpoint: string | null;
   phone: PhoneAdbStatus;
   services: HubServiceStatus[];
-  onboarding_steps: [boolean, boolean, boolean];
-  onboarding_dismissed: boolean;
   lan_ips?: string[];
   active_gates?: GateInfo[];
   presets?: HubServiceProfile[];
@@ -930,55 +1000,67 @@ export const TAURI_EVENTS = {
   OPEN_SETTINGS: 'lingoball://open-settings',
   BRIDGE_FINGERPRINT_UPDATED: 'bridge://fingerprint-updated',
   MCP_UNAUTHORIZED: 'mcp://unauthorized',
+  MCP_CLIENT_CONNECTED: 'mcp://client-connected',
+  REMOTE_CONFIG_UPDATED: 'lingoball://remote-config-updated',
 } as const;
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-function friendlyErrorHint(raw: string): string {
-  const s = raw.trim();
-  const low = s.toLowerCase();
-  if (/econnrefused|10061|connection refused/i.test(low)) {
-    return `连不上目标软件（连接被拒绝，可能程序还没启动或端口填错了）。详情：${s}`;
-  }
-  if (/\b401\b|unauthorized/i.test(low)) {
-    return `访问口令不对或旧令牌已过期，请重新复制最新地址。详情：${s}`;
-  }
-  if (/\b403\b|forbidden/i.test(low)) {
-    return `没有访问权限或触发安全策略限制。详情：${s}`;
-  }
-  if (/\b404\b|not found/i.test(low)) {
-    return `找不到对应路径（地址可能少写了结尾路径或软件版本太旧）。详情：${s}`;
-  }
-  if (/\b429\b|rate limit|too many requests/i.test(low)) {
-    return `请求太频繁被暂时限流，请等几分钟再试或切换稳定通道。详情：${s}`;
-  }
-  if (/\b50[023]\b|bad gateway|service unavailable/i.test(low)) {
-    return `对方服务暂时没响应或通道正在重启，请稍后再试。详情：${s}`;
-  }
-  if (/timed out|timeout/i.test(low)) {
-    return `连接超时（可能是代理、网络波动或防火墙拦截）。详情：${s}`;
-  }
-  if (/os error 10048|address already in use/i.test(low)) {
-    return `端口已被电脑上其他软件占用，换个端口或在托盘关闭重复进程即可。详情：${s}`;
-  }
-  return s;
-}
+const ERR_MAP: ReadonlyArray<readonly [RegExp, string]> = [
+  [/econnrefused|10061|connection refused/i, '连不上目标软件，请先确认程序已打开'],
+  [/getaddrinfo|eai_again|enotfound/i, '域名解析失败，请检查网络连接或代理设置'],
+  [/econnreset|connection reset/i, '网络半路断开了，请稍后重试'],
+  [/\b401\b|unauthorized/i, '连接密码不对或已过期，请重新复制最新地址'],
+  [/\b403\b|forbidden/i, '没有访问权限或触发了安全拦截'],
+  [/\b404\b|not found/i, '找不到这个地址，请检查链接是否完整'],
+  [/\b429\b|rate limit|too many requests/i, '请求太频繁被暂时限流，请等几分钟再试'],
+  [/\b50[023]\b|bad gateway|service unavailable/i, '对方服务暂时没响应，请稍后再试'],
+  [/timed out|timeout/i, '连接超时，请检查网络或代理设置'],
+  [/os error 10048|address already in use/i, '端口被其他软件占用了，换个端口或关闭重复进程'],
+];
 
-export function formatIpcError(e: unknown): string {
-  let raw = '';
-  if (typeof e === 'string') raw = e;
-  else if (e instanceof Error) raw = e.message;
-  else if (e && typeof e === 'object') {
+function unwrapErrorText(e: unknown): string {
+  if (typeof e === 'string') return e;
+  if (e instanceof Error) return e.message;
+  if (e && typeof e === 'object') {
     const vals = Object.values(e).filter(
       (v): v is string => typeof v === 'string' && v.trim().length > 0,
     );
-    raw = vals.length > 0 ? vals.join('：') : String(e);
-  } else {
-    raw = String(e);
+    return vals.length > 0 ? vals.join('：') : String(e);
   }
-  return friendlyErrorHint(raw);
+  return String(e);
+}
+
+export function extractErrorParts(e: unknown): { message: string; detail: string | null } {
+  const raw = unwrapErrorText(e).trim();
+  if (!raw) return { message: '操作没有成功，请重试', detail: null };
+  const idx = raw.indexOf('\n[技术详情]');
+  const head = (idx >= 0 ? raw.slice(0, idx) : raw).trim();
+  const tail = idx >= 0 ? raw.slice(idx + 7).trim() : '';
+  if (idx >= 0) {
+    return { message: head || '操作没有成功，请重试', detail: tail || null };
+  }
+  for (const [re, msg] of ERR_MAP) {
+    if (re.test(raw)) {
+      return { message: msg, detail: tail || (head !== msg ? raw : null) };
+    }
+  }
+  const hasZh = /[\u4e00-\u9fff]/.test(head);
+  const looksTech =
+    /\b(error|failed|exception|http\s*\d{3}|os error|eof|dns|tls|ssl|getaddrinfo|eai_again|enotfound|econnreset|etimedout|epipe|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|socket\s+hang\s+up)\b|(?:返回|状态|错误|异常|码|status|code)\s*[:：(（]?\s*[45]\d{2}\b|\([45]\d{2}\)/i.test(head);
+  if (!hasZh || looksTech) {
+    return {
+      message: '操作没有成功，请重试或展开下方“技术详情”查看原因',
+      detail: raw,
+    };
+  }
+  return { message: head, detail: null };
+}
+
+export function formatIpcError(e: unknown): string {
+  return extractErrorParts(e).message;
 }
 
 async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -991,6 +1073,53 @@ async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promis
 export async function listenEvent<T>(eventName: string, handler: (payload: T) => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   return listen<T>(eventName, (ev) => handler(ev.payload));
+}
+
+export function askConfirm(msg: string, okLabel = '确定'): Promise<boolean> {
+  if (typeof document === 'undefined') return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const mk = <K extends keyof HTMLElementTagNameMap>(t: K, css: string) => {
+      const n = document.createElement(t);
+      n.style.cssText = css;
+      return n;
+    };
+    const bd = '1px solid var(--ls,rgba(255,255,255,.2))';
+    const ov = mk('div', 'position:fixed;inset:0;z-index:99;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.5)');
+    const box = mk('div', `width:100%;max-width:300px;padding:14px;border-radius:10px;background:rgba(var(--panel-rgb,22,26,34),.97);border:${bd};color:var(--text,#eef5fb);font-size:13px;line-height:1.5`);
+    box.setAttribute('role', 'dialog');
+    const p = document.createElement('div');
+    p.textContent = msg;
+    const row = mk('div', 'display:flex;justify-content:flex-end;gap:8px;margin-top:12px');
+    const done = (v: boolean) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey);
+      ov.remove();
+      resolve(v);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') done(false);
+    };
+    const mkBtn = (txt: string, css: string, v: boolean) => {
+      const b = mk('button', `padding:5px 12px;border-radius:6px;font-size:12px;cursor:pointer;${css}`);
+      b.type = 'button';
+      b.textContent = txt;
+      b.onclick = () => done(v);
+      return b;
+    };
+    const btnNo = mkBtn('取消', `border:${bd};background:transparent;color:inherit`, false);
+    const btnOk = mkBtn(okLabel, 'border:1px solid rgba(244,119,136,.5);background:rgba(244,119,136,.18);color:#f47788;font-weight:600', true);
+    ov.onclick = (e) => {
+      if (e.target === ov) done(false);
+    };
+    document.addEventListener('keydown', onKey);
+    row.append(btnNo, btnOk);
+    box.append(p, row);
+    ov.appendChild(box);
+    document.body.appendChild(ov);
+    btnNo.focus();
+  });
 }
 
 const z = <T>(cmd: string) => () => invokeCmd<T>(cmd);
@@ -1155,7 +1284,6 @@ export const ipc = {
   listBridgeQuizReports: z<BridgeQuizReport[]>('list_bridge_quiz_reports'),
   getHubSnapshot: (force = false) => c<HubSnapshot>('get_hub_snapshot', { force }),
   saveHubServices: (services: HubServiceProfile[]) => c<HubServiceProfile[]>('save_hub_services', { services }),
-  setOnboardingDismissed: (dismissed: boolean) => c<void>('set_onboarding_dismissed', { dismissed }),
   hubServiceAction: (serviceId: string, action: string) =>
     c<HubActionResult>('hub_service_action', { serviceId, action }),
   hubHelperAction: (action: string) => c<HubActionResult>('hub_helper_action', { action }),
@@ -1175,4 +1303,8 @@ export const ipc = {
   exportRedactedDiagnostics: (netDiagNote?: string | null) =>
     c<string>('export_redacted_diagnostics_cmd', { netDiagNote: netDiagNote ?? null }),
   checkAppUpdate: z<ReleaseCheckResult>('check_app_update_cmd'),
+  getRemoteConfigState: z<RemoteConfigState>('get_remote_config_state'),
+  refreshRemoteConfig: z<RemoteConfigState>('refresh_remote_config'),
+  getBackgroundImage: z<BackgroundImagePayload | null>('get_background_image'),
+  setBackgroundImage: (dataUrl: string | null) => c<AppStateSnapshot>('set_background_image', { dataUrl }),
 };

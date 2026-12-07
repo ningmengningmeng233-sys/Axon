@@ -41,6 +41,17 @@ function scanFiles(dir, exts) {
   return out;
 }
 
+const brandAnchors = [
+  ['index.html', '智枢 · 试验版'],
+  ['dashboard.html', '<title>智枢 试验版 · 使用仪表板</title>'],
+  ['ball.html', '<title>智枢 试验版 · 悬浮球</title>'],
+  ['src/shared/brand_guard.ts', '智枢 试验版完整性校验失败'],
+];
+for (const [rel, anchor] of brandAnchors) {
+  const txt = fs.readFileSync(path.join(root, rel), 'utf8');
+  assert.ok(txt.includes(anchor), `missing brand integrity anchor "${anchor}" in ${rel}`);
+}
+
 const codeFiles = [
   ...scanFiles(path.join(root, 'src'), ['.ts', '.css']),
   ...scanFiles(path.join(root, 'src-tauri/src'), ['.rs']),

@@ -261,7 +261,7 @@ export const VENDOR_LABELS: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
   ollama: 'Ollama (本地)',
   lmstudio: 'LM Studio (本地)',
-  lingoball: '智枢 MCP',
+  lingoball: '智枢连接',
   deepseek: 'DeepSeek',
   dsh: 'DSH',
   minimax: 'MiniMax',
@@ -389,11 +389,11 @@ export function getQuotaRemainingGradient(
 
 // 吸收自 Token-Monitor homeModulePreferences.js
 export const HOME_MODULE_META: ReadonlyArray<{ id: HomeModuleId; label: string; desc: string }> = [
-  { id: 'overview', label: '用量总览与费用', desc: '周期切换、Token 与 ¥/$ 费用' },
+  { id: 'overview', label: '用量总览与费用', desc: '周期切换、字数单位与 ¥/$ 费用' },
   { id: 'limits', label: '套餐剩余额度', desc: '各家窗口余量进度与重置倒计时' },
   { id: 'clients', label: 'AI 工具与本地模型', desc: '全机客户端与 Ollama/LM Studio 拆解' },
-  { id: 'heatmap', label: '22 周活跃热力图', desc: '近 22 周调用强度，点击直达仪表板' },
-  { id: 'sessions', label: '桥接任务会话', desc: '按任务分组、Diff 展开与整段撤回' },
+  { id: 'heatmap', label: '22 周活跃热力图', desc: '近 22 周使用强度，点一下看全年' },
+  { id: 'sessions', label: '云电脑干活记录', desc: '按任务分组、改动对比与一键撤回' },
 ];
 
 const KNOWN_HOME_MODULE_IDS = new Set<HomeModuleId>(['overview', 'limits', 'clients', 'heatmap', 'sessions']);
@@ -561,7 +561,7 @@ export function filterListItems<T>(
 }
 
 export function basenameOfPath(path: string | null | undefined): string {
-  if (!path) return '未选择工作区';
+  if (!path) return '未选文件夹';
   const clean = path.replace(/[\\/]+$/, '');
   const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
   return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
@@ -580,7 +580,7 @@ export function resolveWorkspaceLabel(
   snap: WorkspaceLookupContext | null,
 ): string {
   const raw = String(workspaceId ?? '').trim();
-  if (!raw) return '默认工作区';
+  if (!raw) return '默认文件夹';
   if (snap) {
     if (snap.active_workspace_id === raw && snap.config.active_workspace) {
       return basenameOfPath(snap.config.active_workspace);
@@ -593,5 +593,5 @@ export function resolveWorkspaceLabel(
   if (raw.includes('/') || raw.includes('\\')) {
     return basenameOfPath(raw);
   }
-  return `工作区 #${raw.slice(0, 6)}`;
+  return `文件夹 #${raw.slice(0, 6)}`;
 }

@@ -254,7 +254,7 @@ pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
     <div class="sub">活跃天数 {active_days} 天 · 连续打卡 {streak} 天</div>
   </header>
   <section class="kpis">
-    <div class="kpi"><div class="lbl">总 Token 消耗</div><div class="val">{total_tokens}</div></div>
+    <div class="kpi"><div class="lbl">总字词用量</div><div class="val">{total_tokens}</div></div>
     <div class="kpi"><div class="lbl">预估费用</div><div class="val">{total_cost}</div></div>
     <div class="kpi"><div class="lbl">缓存命中率</div><div class="val">{cache_pct:.1}%</div></div>
     <div class="kpi"><div class="lbl">总对话/消息数</div><div class="val">{messages}</div></div>
@@ -262,14 +262,14 @@ pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
   <section class="card">
     <h2>按 AI 工具拆解</h2>
     <table>
-      <thead><tr><th>工具</th><th class="num">Tokens</th><th class="num">费用</th><th class="num">消息数</th></tr></thead>
+      <thead><tr><th>工具</th><th class="num">字词量</th><th class="num">费用</th><th class="num">消息数</th></tr></thead>
       <tbody>{client_rows}</tbody>
     </table>
   </section>
   <section class="card">
     <h2>按模型拆解 (Top 40)</h2>
     <table>
-      <thead><tr><th>模型</th><th>厂商</th><th class="num">Tokens</th><th class="num">费用</th><th class="num">消息数</th></tr></thead>
+      <thead><tr><th>模型</th><th>厂商</th><th class="num">字词量</th><th class="num">费用</th><th class="num">消息数</th></tr></thead>
       <tbody>{model_rows}</tbody>
     </table>
   </section>

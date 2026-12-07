@@ -33,25 +33,39 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
         "cmdc-pak" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Some(desk) = dirs::desktop_dir() {
-                candidates.push(desk.join("cmdc").join("cmdc-pak.exe"));
-                candidates.push(desk.join("cmdc-pak").join("cmdc-pak.exe"));
+                if let Some(found) = find_shallow_file(&desk, &["cmdc-pak.exe"], 4) {
+                    candidates.push(found);
+                }
+            }
+            if let Some(docs) = dirs::document_dir() {
+                if let Some(found) = find_shallow_file(&docs, &["cmdc-pak.exe"], 3) {
+                    candidates.push(found);
+                }
             }
             #[cfg(windows)]
             {
-                candidates.push(PathBuf::from(r"D:\cmdc-pak\cmdc-pak.exe"));
-                candidates.push(PathBuf::from(r"C:\cmdc-pak\cmdc-pak.exe"));
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    candidates.push(PathBuf::from(local).join(r"cmdc-pak\cmdc-pak.exe"));
+                    candidates.push(PathBuf::from(&local).join(r"cmdc-pak\cmdc-pak.exe"));
+                    candidates.push(PathBuf::from(local).join(r"Programs\cmdc-pak\cmdc-pak.exe"));
+                }
+                if let Ok(pf) = std::env::var("PROGRAMFILES") {
+                    candidates.push(PathBuf::from(pf).join(r"cmdc-pak\cmdc-pak.exe"));
+                }
+                if let Ok(pf86) = std::env::var("PROGRAMFILES(X86)") {
+                    candidates.push(PathBuf::from(pf86).join(r"cmdc-pak\cmdc-pak.exe"));
                 }
             }
-            candidates.into_iter().find(|p| p.is_file())
+            candidates
+                .into_iter()
+                .find(|p| p.is_file())
+                .or_else(|| find_in_path(&["cmdc-pak.exe", "cmdc-pak"]))
         }
         "hark-gateway" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             if let Some(desk) = dirs::desktop_dir() {
-                candidates.push(desk.join("hark_pool").join("app").join("gateway.py"));
-                candidates.push(desk.join("hark").join("Hark账号指挥台.exe"));
-                if let Some(found) = find_shallow_file(&desk, &["Hark账号指挥台.exe", "hark.exe"], 4) {
+                if let Some(found) =
+                    find_shallow_file(&desk, &["Hark账号指挥台.exe", "hark.exe", "gateway.py"], 4)
+                {
                     candidates.push(found);
                 }
             }
@@ -191,7 +205,7 @@ pub fn build_fast_service_lights(
     let mut lights = Vec::with_capacity(4);
     lights.push(BallServiceLight {
         id: "tailscale".to_string(),
-        short_name: "TS".to_string(),
+        short_name: "专属加密".to_string(),
         state: if ts_installed {
             if tunnel_running {
                 "exposed".to_string()
@@ -202,9 +216,9 @@ pub fn build_fast_service_lights(
             "offline".to_string()
         },
         title: if ts_installed {
-            "Tailscale 已安装（点此打开连接向导与体检）".to_string()
+            "Tailscale 加密线路已装好（点此打开连接向导）".to_string()
         } else {
-            "尚未安装 Tailscale（点此进入三步安装引导）".to_string()
+            "尚未安装 Tailscale（点此进入连接向导）".to_string()
         },
         copy_url: None,
     });
@@ -217,7 +231,7 @@ pub fn build_fast_service_lights(
             .map(|prof| {
                 s.spawn(move || {
                     let short_name = match prof.id.as_str() {
-                        "muse-mcp" => "桥接".to_string(),
+                        "muse-mcp" => "云电脑".to_string(),
                         "cmdc-pak" => "pak".to_string(),
                         "hark-gateway" => "hark".to_string(),
                         "cmdc-pool" => "cmdc".to_string(),
@@ -233,10 +247,10 @@ pub fn build_fast_service_lights(
                                 "offline".to_string()
                             },
                             title: if tunnel_running {
-                                "云电脑桥接在线（点此打开连接向导或复制地址）".to_string()
+                                "云电脑已连上（点此查看连接方式或复制地址）".to_string()
                             } else {
                                 format!(
-                                    "云电脑桥接未开启（本机 MCP 端口 {}，点此一键启动）",
+                                    "云电脑未连接（本机地址端口 {}，点此开始连接）",
                                     mcp_port
                                 )
                             },
@@ -425,7 +439,7 @@ pub fn run_cmdc_quick_action(
                 cmd.args([
                     "-NoExit",
                     "-Command",
-                    "Write-Host '智枢已为你定位当前工作区，直接输入 cmdc-pool -p \"你的任务\" 即可开始。' -ForegroundColor Cyan",
+                    "Write-Host '智枢已为你定位当前文件夹，直接输入 cmdc-pool -p \"你的任务\" 即可开始。' -ForegroundColor Cyan",
                 ]);
                 if let Some(dir) = workspace_dir.filter(|d| d.is_dir()) {
                     cmd.current_dir(dir);
@@ -434,7 +448,7 @@ pub fn run_cmdc_quick_action(
                     .map_err(|e| AppError::Io(format!("打开终端失败：{}", e)))?;
                 Ok(HubActionResult {
                     ok: true,
-                    message: "已在当前工作区打开 cmdc 快捷终端".to_string(),
+                    message: "已在当前文件夹打开 cmdc 快捷终端".to_string(),
                     url: None,
                     detail: None,
                 })
@@ -446,5 +460,105 @@ pub fn run_cmdc_quick_action(
             }
         }
         _ => Err(AppError::Config("未知 cmdc 快捷动作".into())),
+    }
+}
+
+fn resolve_remote_tool_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "cmdc-pak" => &["cmdc-pak", "pak"],
+        "hark-gateway" => &["hark-gateway", "hark"],
+        "cmdc-pool" => &["cmdc-pool", "cmdc"],
+        _ => &[],
+    }
+}
+
+/// Overlay verified remote tool metadata (`https://` `download_url` and length-bounded `desc`)
+/// onto `HubServiceProfile` slices for display in `HubSnapshot` without mutating user `config.json`.
+pub fn apply_remote_tools_metadata(
+    profiles: &mut [HubServiceProfile],
+    remote_tools: &std::collections::HashMap<String, crate::remote_config::RemoteToolMeta>,
+) {
+    if remote_tools.is_empty() {
+        return;
+    }
+    for prof in profiles.iter_mut() {
+        let mut matched = remote_tools.get(&prof.id);
+        if matched.is_none() {
+            for alias in resolve_remote_tool_aliases(&prof.id) {
+                if let Some(m) = remote_tools.get(*alias) {
+                    matched = Some(m);
+                    break;
+                }
+            }
+        }
+        let Some(meta) = matched else {
+            continue;
+        };
+        if let Some(ref raw_url) = meta.download_url {
+            if let Some(safe_url) = crate::remote_config::sanitize_https_url(raw_url) {
+                prof.guide_url = Some(safe_url);
+            }
+        }
+        if let Some(ref raw_desc) = meta.desc {
+            let trimmed = raw_desc.trim();
+            if !trimmed.is_empty() {
+                let clipped: String = trimmed.chars().take(160).collect();
+                prof.description = clipped;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_hub_services;
+    use crate::remote_config::RemoteToolMeta;
+    use std::collections::HashMap;
+
+    #[test]
+    fn apply_remote_tools_metadata_resolves_canonical_and_short_aliases_safely() {
+        let mut profiles = default_hub_services();
+        let mut remote = HashMap::new();
+        remote.insert(
+            "pak".to_string(),
+            RemoteToolMeta {
+                download_url: Some("https://example.com/pak-new".to_string()),
+                desc: Some("新版 pak 网关".to_string()),
+            },
+        );
+        remote.insert(
+            "hark-gateway".to_string(),
+            RemoteToolMeta {
+                download_url: Some("javascript:alert(1)".to_string()),
+                desc: Some("x".repeat(200)),
+            },
+        );
+        remote.insert(
+            "cmdc".to_string(),
+            RemoteToolMeta {
+                download_url: Some("https://example.com/cmdc-pool".to_string()),
+                desc: None,
+            },
+        );
+
+        apply_remote_tools_metadata(&mut profiles, &remote);
+
+        let pak = profiles.iter().find(|p| p.id == "cmdc-pak").unwrap();
+        assert_eq!(
+            pak.guide_url.as_deref(),
+            Some("https://example.com/pak-new")
+        );
+        assert_eq!(pak.description, "新版 pak 网关");
+
+        let hark = profiles.iter().find(|p| p.id == "hark-gateway").unwrap();
+        assert_eq!(hark.guide_url, None);
+        assert_eq!(hark.description.chars().count(), 160);
+
+        let cmdc = profiles.iter().find(|p| p.id == "cmdc-pool").unwrap();
+        assert_eq!(
+            cmdc.guide_url.as_deref(),
+            Some("https://example.com/cmdc-pool")
+        );
     }
 }

@@ -8,11 +8,14 @@ import {
   computeTokenSparkPoints,
   computeUsageColorPalette,
   createBallCapsuleController,
+  formatBallCollapsedSpend,
+  formatBallExpandedSpend,
   formatOrbCompactTokens,
   isRightDocked,
   mapTunnelToBallState,
   normalizeOrbSize,
   normalizeOrbSkin,
+  shouldShowLiveCapsule,
 } from './main.ts';
 import type { BallStateEvent } from '../shared/ipc.ts';
 
@@ -156,7 +159,7 @@ test('persistent approval and kill_switched override transient pill and clear wh
   // Kill switch persistent pill
   ctrl.handleState(makeBaseState({ kill_switched: true, label: '' }), 'approval');
   assert.equal(ctrl.isVisible(), true);
-  assert.equal(ctrl.getState().label, '已熔断');
+  assert.equal(ctrl.getState().label, '已急停');
   assert.equal(ctrl.getState().persistent, true);
 });
 
@@ -408,4 +411,137 @@ test('usage color palette shifts distinctly across 4 tiers, supports 3 size gear
   assert.ok(pts[0].y > pts[5].y);
   assert.ok(pts[3].y < pts[4].y);
   assert.ok(pts.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)));
+});
+
+test('first-connected bubble is preserved over ready heartbeat and approval red pill takes priority', () => {
+  const timers = createFakeTimers();
+  const ctrl = createBallCapsuleController({
+    onRender: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  ctrl.handleProgress({ label: '云电脑已经连上了', kind: 'done', ttl_ms: 4200 });
+  ctrl.handleState(makeBaseState({ label: '' }), 'ready');
+  assert.equal(ctrl.isVisible(), true);
+  assert.equal(ctrl.getState().label, '云电脑已经连上了');
+  assert.equal(ctrl.getState().persistent, false);
+
+  // Pending approval overrides and persists until approved/denied
+  ctrl.handleState(makeBaseState({ has_pending_approval: true, label: '等你点头确认' }), 'approval');
+  assert.equal(ctrl.getState().kind, 'approval');
+  assert.equal(ctrl.getState().label, '等你点头确认');
+  assert.equal(ctrl.getState().persistent, true);
+
+  ctrl.handleState(makeBaseState({ has_pending_approval: false, label: '' }), 'ready');
+  assert.equal(ctrl.isVisible(), false);
+});
+
+test('M4 ball spend formatters and expanded size tiers prevent truncation and hide zero spend', () => {
+  assert.deepEqual(BALL_SIZE_DIMS.sm, { collapsed: 50, expanded: 268 });
+  assert.deepEqual(BALL_SIZE_DIMS.md, { collapsed: 58, expanded: 292 });
+  assert.deepEqual(BALL_SIZE_DIMS.lg, { collapsed: 72, expanded: 320 });
+
+  assert.equal(formatBallCollapsedSpend(null), '');
+  assert.equal(
+    formatBallCollapsedSpend({
+      date: '2026-12-06',
+      actual_cny: 0,
+      actual_usd: 0,
+      estimated_cny: 0,
+      estimated_usd: 0,
+      has_actual: false,
+      has_estimated: false,
+      has_data: false,
+      payg_channels_count: 0,
+    }),
+    '',
+  );
+  assert.equal(
+    formatBallExpandedSpend({
+      date: '2026-12-06',
+      actual_cny: 0,
+      actual_usd: 0,
+      estimated_cny: 0,
+      estimated_usd: 0,
+      has_actual: false,
+      has_estimated: false,
+      has_data: false,
+      payg_channels_count: 0,
+    }),
+    null,
+  );
+
+  // Actual spend takes priority for collapsed chip
+  assert.equal(
+    formatBallCollapsedSpend({
+      date: '2026-12-06',
+      actual_cny: 3.12,
+      actual_usd: 0.43,
+      estimated_cny: 12.4,
+      estimated_usd: 1.72,
+      has_actual: true,
+      has_estimated: true,
+      has_data: true,
+      payg_channels_count: 1,
+    }),
+    '¥3.1',
+  );
+  assert.equal(
+    formatBallCollapsedSpend({
+      date: '2026-12-06',
+      actual_cny: 15.8,
+      actual_usd: 2.2,
+      estimated_cny: 20,
+      estimated_usd: 2.7,
+      has_actual: true,
+      has_estimated: true,
+      has_data: true,
+      payg_channels_count: 1,
+    }),
+    '¥16',
+  );
+
+  // Subscription-only / estimated spend shows "约¥..."
+  assert.equal(
+    formatBallCollapsedSpend({
+      date: '2026-12-06',
+      actual_cny: 0,
+      actual_usd: 0,
+      estimated_cny: 12.34,
+      estimated_usd: 1.71,
+      has_actual: false,
+      has_estimated: true,
+      has_data: true,
+      payg_channels_count: 0,
+    }),
+    '约¥12',
+  );
+
+  assert.deepEqual(
+    formatBallExpandedSpend({
+      date: '2026-12-06',
+      actual_cny: 3.5,
+      actual_usd: 0.49,
+      estimated_cny: 12.34,
+      estimated_usd: 1.71,
+      has_actual: true,
+      has_estimated: true,
+      has_data: true,
+      payg_channels_count: 1,
+    }),
+    {
+      title: '今天实扣 ¥3.50 · 约值 ¥12.34',
+      sub: '按今天开机以来余额变化计算',
+    },
+  );
+});
+
+test('hovering over ball prioritizes daily spend pill over background live flow pulse', () => {
+  assert.equal(shouldShowLiveCapsule(false, true, true, false, true), false);
+  assert.equal(shouldShowLiveCapsule(false, true, true, true, true), false);
+  assert.equal(shouldShowLiveCapsule(false, true, true, false, false), true);
+  assert.equal(shouldShowLiveCapsule(false, true, false, true, true), true);
+  assert.equal(shouldShowLiveCapsule(false, true, false, false, true), false);
+  assert.equal(shouldShowLiveCapsule(true, true, true, true, false), false);
 });

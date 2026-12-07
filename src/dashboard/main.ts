@@ -22,8 +22,10 @@ import {
   getVendorLabel,
 } from '../shared/format.ts';
 import {
+  askConfirm,
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
+  extractErrorParts,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -46,7 +48,13 @@ import type {
   ProjectUsageItem,
   UsagePeriodKey,
 } from '../shared/ipc.ts';
-import { applyAppearanceToDocument, resolveThemePreset, THEME_PRESETS, type ThemePreset } from '../shared/themes.ts';
+import {
+  applyAppearanceToDocument,
+  resolveThemePreset,
+  syncCustomBackground,
+  THEME_PRESETS,
+  type ThemePreset,
+} from '../shared/themes.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
@@ -151,9 +159,9 @@ const STATUS_TEXT: Readonly<Record<string, string>> = {
 };
 
 const SOURCE_TEXT: Readonly<Record<string, string>> = {
-  tokscale: 'Tokscale',
+  tokscale: '本地扫描',
   local_runtime: '本地模型',
-  lingoball: '智枢 MCP',
+  lingoball: '智枢连接',
   imported: '导入历史',
 };
 
@@ -506,8 +514,13 @@ function updateHeaderStatus(): void {
 
   if (warningBanner) {
     const warnings: string[] = [];
-    if (state.snapshot.last_error) warnings.push(`扫描提示：${state.snapshot.last_error}`);
-    if (hasCachedLimit) warnings.push('部分套餐额度当前使用离线缓存（网络或鉴权暂不可用）');
+    let errDetail: string | null = null;
+    if (state.snapshot.last_error) {
+      const parts = extractErrorParts(state.snapshot.last_error);
+      warnings.push(`扫描提示：${parts.message}`);
+      errDetail = parts.detail;
+    }
+    if (hasCachedLimit) warnings.push('部分套餐额度当前使用离线缓存（网络或连接密码暂不可用）');
     if (isOfflineRate && state.snapshot.last_scan_ms > 0) {
       warnings.push(`汇率使用本地缓存 (1 USD ≈ ¥${state.snapshot.usd_to_cny.toFixed(2)})`);
     }
@@ -525,7 +538,10 @@ function updateHeaderStatus(): void {
       warnings.push('🔥 检测到部分套餐额度消耗速度较快，建议留意余量防断流');
     }
     if (warnings.length > 0) {
-      warningBanner.innerHTML = `<span>${escapeXml(warnings.join(' · '))}</span><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
+      const detailHtml = errDetail
+        ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errDetail)}</pre></details>`
+        : '';
+      warningBanner.innerHTML = `<div class="dash-warn-main"><span>${escapeXml(warnings.join(' · '))}</span>${detailHtml}</div><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
       warningBanner.hidden = false;
       byId('warningRetryBtn')?.addEventListener('click', () => {
         void triggerRefresh(true);
@@ -577,9 +593,9 @@ function renderOverview(): void {
 
   const kpiList: Array<{ label: string; value: string; tip: string }> = [
     {
-      label: `${prefix}消耗 Tokens`,
+      label: `${prefix}消耗用量`,
       value: formatCompactTokens(bucket.total_tokens),
-      tip: `精确值：${formatExactTokens(bucket.total_tokens)} tokens`,
+      tip: `精确值：${formatExactTokens(bucket.total_tokens)} 字数单位`,
     },
     {
       label: `${prefix}费用 (${state.snapshot.currency})`,
@@ -604,17 +620,17 @@ function renderOverview(): void {
     {
       label: `${prefix}主力工具`,
       value: topClient ? topClient.label || getVendorLabel(topClient.id, '—') : '—',
-      tip: topClient ? `${topClient.label || topClient.id} · ${formatExactTokens(topClient.total_tokens)} tokens` : '暂无主力工具',
+      tip: topClient ? `${topClient.label || topClient.id} · ${formatExactTokens(topClient.total_tokens)} 字数单位` : '暂无主力工具',
     },
     {
       label: `${prefix}主力模型`,
       value: topModel?.model || '—',
-      tip: topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} tokens` : '暂无模型记录',
+      tip: topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} 字数单位` : '暂无模型记录',
     },
     {
-      label: '智枢 MCP 省流',
+      label: '智枢帮你省下',
       value: formatCompactTokens(kpis.lingoball_saved_tokens),
-      tip: `智枢调用 ${kpis.lingoball_calls} 次，ETag 节省 ${formatExactTokens(kpis.lingoball_saved_tokens)} tokens`,
+      tip: `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} 字数单位（${kpis.lingoball_calls} 次重复读取）`,
     },
   ];
 
@@ -698,7 +714,7 @@ function renderOverview(): void {
     const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
     const iconHtml = renderBrandIconHtml(item.id, { label: item.label, size: 20 });
     return (
-      `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
+      `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} 字数单位 · ${formatCost(item.cost_usd)}`)}">`
       + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(item.label)}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
@@ -715,7 +731,7 @@ function renderOverview(): void {
     const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
     const iconHtml = renderBrandIconHtml(item.model, { provider: item.provider, label: item.model, size: 20 });
     return (
-      `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} tokens · ${formatCost(item.cost_usd)}`)}">`
+      `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} 字数单位 · ${formatCost(item.cost_usd)}`)}">`
       + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(item.model)}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
@@ -745,9 +761,9 @@ function renderOverview(): void {
   const optInCardHtml =
     !allowThirdPartyCredScan && !limits.some((l) => l.has_credential) && isTauriRuntime()
       ? `<div class="dash-limit-card" style="grid-column:1 / -1">`
-        + `<div class="dash-limit-head"><span class="dash-limit-title">🔒 默认已关闭第三方 AI 客户端登录态扫描</span>`
+        + `<div class="dash-limit-head"><span class="dash-limit-title">🔒 已关闭本机额度读取</span>`
         + `<button id="btn-dash-enable-cred-scan" class="dash-mini-btn" type="button">允许读取本机额度</button></div>`
-        + `<div class="dash-sub-meta">开启后将只读读取本机已登录的 Claude / Codex / Antigravity / Cursor 等官方额度余量，绝不上传或外发凭据。</div>`
+        + `<div class="dash-sub-meta">开启后只在自己电脑上读取配置查余额，绝不上传或保存任何账号密码。</div>`
         + `</div>`
       : '';
   if (!limits.length && !optInCardHtml) {
@@ -772,16 +788,24 @@ function renderOverview(): void {
 }
 
 function renderLimitCard(provider: LimitProviderStatus): string {
-  const badgeText =
-    provider.status === 'ok'
+  const isUnavail = provider.status === 'unavailable' || Boolean(provider.unavailable_reason);
+  const badgeText = isUnavail
+    ? '暂不可查'
+    : provider.status === 'ok'
       ? '实时'
       : provider.status === 'cached'
         ? '缓存'
         : provider.status === 'error'
           ? '异常'
           : '未接入';
-  const badgeClass = provider.status === 'unconfigured' ? '' : provider.status;
+  const badgeClass = isUnavail || provider.status === 'unconfigured' ? '' : provider.status;
 
+  const fallbackMsg = isUnavail
+    ? (provider.unavailable_reason || '这个渠道暂时查不到余额')
+    : provider.has_credential ? '等待首次额度拉取' : '未检测到本地登录或手动凭据';
+  const errParts = !isUnavail && provider.error_message
+    ? extractErrorParts(provider.error_message)
+    : { message: fallbackMsg, detail: null };
   const windowsHtml = provider.windows.length
     ? provider.windows
         .map((win) => {
@@ -809,9 +833,8 @@ function renderLimitCard(provider: LimitProviderStatus): string {
           );
         })
         .join('')
-    : `<div class="dash-sub-meta" title="${escapeXml(provider.error_message || '')}">${escapeXml(
-        provider.error_message || (provider.has_credential ? '等待首次额度拉取' : '未检测到本地登录或手动凭据'),
-      )}</div>`;
+    : `<div class="dash-sub-meta" title="${escapeXml(errParts.message)}">${escapeXml(errParts.message)}</div>`
+      + (errParts.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errParts.detail)}</pre></details>` : '');
 
   return (
     `<div class="dash-limit-card">`
@@ -1317,7 +1340,7 @@ function renderProjectDetail(project: ProjectUsageItem): string {
     .map((c) => {
       const share = ((c.total_tokens / total) * 100).toFixed(1);
       return (
-        `<div class="dash-proj-detail-row" title="${escapeXml(`${c.label} · ${formatExactTokens(c.total_tokens)} tokens · ${formatCost(c.cost_usd)}`)}">`
+        `<div class="dash-proj-detail-row" title="${escapeXml(`${c.label} · ${formatExactTokens(c.total_tokens)} 字数单位 · ${formatCost(c.cost_usd)}`)}">`
         + `<span class="dash-bd-name">${renderBrandIconHtml(c.id, { label: c.label, size: 18 })}<span>${escapeXml(getVendorLabel(c.id, c.label))}</span></span>`
         + `<span class="dash-proj-detail-share">${share}%</span>`
         + `<span class="dash-proj-detail-val">${escapeXml(formatCompactTokens(c.total_tokens))}</span>`
@@ -1335,7 +1358,7 @@ function renderProjectDetail(project: ProjectUsageItem): string {
       const ratio = maxModel > 0 ? (m.total_tokens / maxModel).toFixed(4) : '0';
       const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight, m.total_tokens, 'all');
       return (
-        `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} tokens · ${formatCost(m.cost_usd)}`)}">`
+        `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} 字数单位 · ${formatCost(m.cost_usd)}`)}">`
         + `<span class="dash-bd-name">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 18 })}<span>${escapeXml(m.model)}</span></span>`
         + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
         + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(m.total_tokens))}</span>`
@@ -1398,12 +1421,12 @@ function renderProjects(): void {
         sub: `${getUsagePeriodLabel(state.projectsPeriod)}有用量记录`,
       },
       {
-        label: '项目总 Tokens',
+        label: '项目总用量',
         value: formatCompactTokens(totalTokens),
         sub: `${formatCost(totalCost)} 累计`,
       },
       {
-        label: '总会话数',
+        label: '总对话数',
         value: formatExactTokens(totalSessions),
         sub: `覆盖 ${distinctClients.size} 个 AI 工具`,
       },
@@ -1429,7 +1452,7 @@ function renderProjects(): void {
     listEl.innerHTML =
       `<div class="dash-project-empty">`
       + `<div class="dash-project-empty-title">${escapeXml(getUsagePeriodLabel(state.projectsPeriod))}暂无项目用量记录</div>`
-      + `<p class="dash-project-empty-desc">扫描本机 AI 客户端后，将按工作目录聚合每个项目的 Token、费用与所使用软件 / 模型明细。</p>`
+      + `<p class="dash-project-empty-desc">扫描本机 AI 客户端后，将按文件夹聚合每个项目的用量、费用与所使用软件 / 模型明细。</p>`
       + `<div class="dash-empty-actions"><button class="dash-btn-primary" type="button" data-projects-scan>立即扫描</button></div>`
       + `</div>`;
     return;
@@ -1452,7 +1475,7 @@ function renderProjects(): void {
     1,
     state.projectsSort === 'cost' ? totalCost : state.projectsSort === 'sessions' ? totalSessions : totalTokens,
   );
-  const shareUnitLabel = state.projectsSort === 'cost' ? '占总费用' : state.projectsSort === 'sessions' ? '占总会话' : '占总用量';
+  const shareUnitLabel = state.projectsSort === 'cost' ? '占总费用' : state.projectsSort === 'sessions' ? '占总对话' : '占总用量';
 
   listEl.innerHTML = sorted
     .map((p) => {
@@ -1489,7 +1512,7 @@ function renderProjects(): void {
         + `<button class="dash-proj-head" type="button" data-project-toggle aria-expanded="${expanded}">`
         + `<div class="dash-proj-top">`
         + `<span class="dash-proj-name">${escapeXml(p.label)}</span>`
-        + `<span class="dash-proj-badges"><span>${escapeXml(formatExactTokens(p.session_count))} 会话</span><span>${escapeXml(formatExactTokens(p.message_count))} 调用</span></span>`
+        + `<span class="dash-proj-badges"><span>${escapeXml(formatExactTokens(p.session_count))} 对话</span><span>${escapeXml(formatExactTokens(p.message_count))} 调用</span></span>`
         + `</div>`
         + `<div class="dash-proj-subrow">`
         + `<div class="dash-proj-tools">${toolChips}</div>`
@@ -1500,7 +1523,7 @@ function renderProjects(): void {
         + `<span class="dash-proj-share">${shareUnitLabel} <strong>${shareText}</strong></span>`
         + `</div>`
         + `<div class="dash-proj-metrics">`
-        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总 Tokens</span><strong title="${escapeXml(formatExactTokens(p.total_tokens))}">${escapeXml(formatCompactTokens(p.total_tokens))}</strong></span>`
+        + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总用量</span><strong title="${escapeXml(formatExactTokens(p.total_tokens))}">${escapeXml(formatCompactTokens(p.total_tokens))}</strong></span>`
         + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">总费用</span><strong>${escapeXml(formatCost(p.cost_usd))}</strong></span>`
         + `<span class="dash-proj-metric"><span class="dash-proj-metric-k">缓存命中</span><strong>${cachePct}%</strong></span>`
         + `<span class="dash-proj-caret">${expanded ? '收起明细 ▴' : '查看明细 ▾'}</span>`
@@ -1538,7 +1561,7 @@ function resolveWorkspaceDisplay(workspaceId: string): { name: string; fullPath:
   const hit = state.workspaceMap.get(workspaceId);
   if (hit) return { name: hit.name, fullPath: hit.path };
   const shortId = workspaceId.slice(0, 6);
-  return { name: shortId ? `工作区 #${shortId}` : '未知工作区', fullPath: workspaceId };
+  return { name: shortId ? `文件夹 #${shortId}` : '未知文件夹', fullPath: workspaceId };
 }
 
 function renderSessions(): void {
@@ -1547,8 +1570,8 @@ function renderSessions(): void {
   if (!listEl || !detailEl) return;
 
   if (!state.sessions.length) {
-    listEl.innerHTML = '<div class="dash-sub-meta">暂无远程桥接会话记录。连接 AI 客户端执行操作后会自动按任务分组。</div>';
-    detailEl.innerHTML = '<div class="dash-sub-meta">选择左侧会话以查看每步调用详情、文件 Diff 与一键撤回。</div>';
+    listEl.innerHTML = '<div class="dash-sub-meta">暂无云电脑干活记录。连上云电脑 AI 后会自动按任务分组。</div>';
+    detailEl.innerHTML = '<div class="dash-sub-meta">选择左侧记录以查看每步操作详情、改动对比与一键撤回。</div>';
     return;
   }
 
@@ -1605,8 +1628,8 @@ function renderSessions(): void {
     .join('');
 
   const rollbackAllBtn = selected.checkpoint_ids.length
-    ? `<button id="rollbackSessionBtn" class="dash-btn-danger" type="button">整段撤回 (${selected.checkpoint_ids.length} 个检查点)</button>`
-    : '<span class="dash-sub-meta">无可撤回检查点</span>';
+    ? `<button id="rollbackSessionBtn" class="dash-btn-danger" type="button">整段撤回 (${selected.checkpoint_ids.length} 份后悔药)</button>`
+    : '<span class="dash-sub-meta">无可撤回后悔药</span>';
 
   const loadMoreBtn =
     totalEvents > sessionStepLimit
@@ -1615,7 +1638,7 @@ function renderSessions(): void {
 
   detailEl.innerHTML =
     `<div class="dash-section-head">`
-    + `<div><div class="dash-section-title" title="${escapeXml(selected.session_id)}">会话 ${escapeXml(selected.session_id)}</div><div class="dash-sub-meta" title="${escapeXml(selectedWs.fullPath)}">${escapeXml(selectedWs.name)} · ${selected.total_steps} 步 (${selected.failed_steps} 失败)</div></div>`
+    + `<div><div class="dash-section-title" title="${escapeXml(selected.session_id)}">干活记录 ${escapeXml(selected.session_id)}</div><div class="dash-sub-meta" title="${escapeXml(selectedWs.fullPath)}">${escapeXml(selectedWs.name)} · ${selected.total_steps} 步 (${selected.failed_steps} 失败)</div></div>`
     + rollbackAllBtn
     + `</div>`
     + `<div class="dash-runtimes-bar">${filesChips}</div>`
@@ -1640,10 +1663,11 @@ function renderSessions(): void {
 
 async function handleRollbackSession(checkpointIds: string[]): Promise<void> {
   if (!checkpointIds.length || !isTauriRuntime()) return;
+  if (!(await askConfirm(`确定要一次撤回这 ${checkpointIds.length} 处改动，把文件恢复到操作前的样子吗？`, '确认撤回'))) return;
   try {
     const res = await ipc.rollbackSession(checkpointIds);
-    const errText = res.errors.length ? `（${res.errors.length} 个失败）` : '';
-    showToast(`整段撤回完成：已恢复 ${res.restored} 个检查点${errText}`);
+    const errText = res.errors.length ? `（${res.errors.length} 个失败：${formatIpcError(res.errors[0])}）` : '';
+    showToast(`整段撤回完成：已用后悔药恢复 ${res.restored} 处改动${errText}`);
     await loadSessions();
   } catch (err) {
     showToast(`整段撤回失败：${formatIpcError(err)}`);
@@ -1652,6 +1676,7 @@ async function handleRollbackSession(checkpointIds: string[]): Promise<void> {
 
 async function handleUndoCheckpoint(checkpointId: string): Promise<void> {
   if (!isTauriRuntime()) return;
+  if (!(await askConfirm('确定要把这处改动恢复到操作前的样子吗？当前文件里的新改动会被覆盖。', '确认撤回'))) return;
   try {
     const restored = await ipc.undoCheckpoint(checkpointId);
     showToast(`已撤回此步，恢复 ${restored.length} 个文件`);
@@ -1686,7 +1711,7 @@ function showHeatTooltip(date: string, day: { tokens: number; cost: number } | u
   const cost = day?.cost ?? 0;
   tt.innerHTML =
     `<div class="tt-head">${escapeXml(longDate(date))}</div>`
-    + `<div class="tt-row"><span class="tt-name">Tokens</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
+    + `<div class="tt-row"><span class="tt-name">用量</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
     + `<div class="tt-row"><span class="tt-name">费用</span><span class="tt-val">${escapeXml(formatCost(cost))}</span></div>`;
   positionTooltip(ev);
 }
@@ -1720,10 +1745,10 @@ function showCandleTooltip(c: CandleChartModel['candles'][number], ev: MouseEven
   const short = (key: string): string => (state.trendBucket === 'day' ? shortDate(key) : formatBucketShort(key));
   const head = c.endKey && c.endKey !== c.key ? `${short(c.key)} – ${short(c.endKey)}` : short(c.key);
   const ohlc: Array<[string, number]> = [
-    ['开盘 O', c.open],
-    ['最高 H', c.high],
-    ['最低 L', c.low],
-    ['收盘 C', c.close],
+    ['起始', c.open],
+    ['峰值', c.high],
+    ['最低', c.low],
+    ['结束', c.close],
   ];
   tt.innerHTML =
     `<div class="tt-head">${escapeXml(head)}</div>`
@@ -1765,7 +1790,7 @@ function showAreaTooltip(point: AreaPoint, index: number, ev: MouseEvent): void 
   const pointHead = state.trendBucket === 'day' ? longDate(point.label) : formatBucketLong(point.label);
   tt.innerHTML =
     `<div class="tt-head">${escapeXml(pointHead)}</div>`
-    + `<div class="tt-row"><span class="tt-name">Tokens</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
+    + `<div class="tt-row"><span class="tt-name">用量</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
     + `<div class="tt-row"><span class="tt-name">费用</span><span class="tt-val">${escapeXml(formatCost(cost))}</span></div>`
     + maRow
     + `<div class="tt-row"><span class="tt-name">主力工具</span><span class="tt-val">${escapeXml(topClientLabel)}</span></div>`;
@@ -1810,7 +1835,7 @@ async function loadSessions(): Promise<void> {
     sessionStepLimit = 60;
     if (state.tab === 'sessions') renderSessions();
   } catch (err) {
-    showToast(`读取桥接会话失败：${formatIpcError(err)}`);
+    showToast(`读取云电脑干活记录失败：${formatIpcError(err)}`);
   }
 }
 
@@ -2283,16 +2308,17 @@ async function boot(): Promise<void> {
     ]);
     currentAppearance = appState.config.appearance ?? {};
     currentShowBall = appState.config.show_ball ?? true;
-    allowThirdPartyCredScan = Boolean(appState.config.monitor?.allow_third_party_cred_scan);
+    allowThirdPartyCredScan = appState.config.monitor?.allow_third_party_cred_scan ?? true;
     dailyBudgetAmount = appState.config.daily_budget_amount ?? 0;
     dailyBudgetCurrency = appState.config.daily_budget_currency === 'USD' ? 'USD' : 'CNY';
     applyAppearanceToDocument(currentAppearance, appState.theme, document);
+    void syncCustomBackground(currentAppearance.background_image_rev ?? null, ipc.getBackgroundImage, document);
     renderDashSkinMenu();
     syncWorkspaceMap(appState);
     state.snapshot = snapshot;
     state.sessions = sessions;
   } catch (err) {
-    showToast(`初始化仪表板失败：${formatIpcError(err)}`);
+    showToast(`初始化用量统计失败：${formatIpcError(err)}`);
   }
 
   renderAll();
@@ -2304,9 +2330,10 @@ async function boot(): Promise<void> {
   await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
       const limitsSig = snapshot.limits
-        .map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}`)
+        .map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}:${l.unavailable_reason ?? ''}:${l.error_message ?? ''}`)
         .join(',');
-      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.periods.all.total_tokens}|${snapshot.loading}|${snapshot.last_error ?? ''}|${limitsSig}`;
+      const ds = snapshot.daily_spend;
+      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.periods.all.total_tokens}|${snapshot.loading}|${snapshot.last_error ?? ''}|${ds?.actual_cny ?? 0}|${ds?.estimated_cny ?? 0}|${limitsSig}`;
       state.snapshot = snapshot;
       if (document.hidden) {
         dirtyDash = true;
@@ -2321,6 +2348,7 @@ async function boot(): Promise<void> {
     listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
       currentAppearance = payload.appearance;
       applyAppearanceToDocument(payload.appearance, payload.theme, document);
+      void syncCustomBackground(payload.appearance.background_image_rev ?? null, ipc.getBackgroundImage, document);
       if (!document.hidden) {
         renderDashSkinMenu();
         renderAll();

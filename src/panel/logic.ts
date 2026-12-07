@@ -3,11 +3,13 @@ import {
   type ActivityEvent,
   type ActivitySessionGroup,
   type AppStateSnapshot,
+  type CheckpointSummary,
   type CurrencyCode,
   type DailyUsageBucket,
   type HomeModuleId,
   type HomeModulePref,
   type MonitorSnapshot,
+  type RemoteConfigState,
   type SwitchWorkspaceOutcome,
   type TokenHeatmapDay,
   type TunnelState,
@@ -33,7 +35,7 @@ export const PERIOD_SCOPES: ReadonlyArray<UsagePeriodKey> = ['today', 'last7d', 
 export const PANEL_VIEWS = ['overview', 'limits', 'clients', 'heatmap', 'sessions'] as const;
 export type McpCopyMode = 'url' | 'json' | 'cherry' | 'header' | 'endpoint' | 'token';
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const MONTHS = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'] as const;
 
 export function formatHeroTokens(n: number): string {
   return !Number.isFinite(n) || n <= 0 ? '0' : Math.round(n).toLocaleString('en-US');
@@ -69,22 +71,28 @@ export function buildUniversalCopyPayload(mode: McpCopyMode, fullUrl: string): {
       text: token
         ? JSON.stringify({ mcpServers: { lingoball: { url: endpoint, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)
         : '',
-      label: 'Bearer 鉴权头配置',
+      label: '高级验证请求头配置',
     };
   }
-  if (mode === 'endpoint') return { text: endpoint, label: '接口地址（/mcp）' };
-  if (mode === 'token') return { text: token, label: '访问令牌（Token）' };
-  return { text: fullUrl.trim(), label: '完整 MCP 地址' };
+  if (mode === 'endpoint') return { text: endpoint, label: '连接接口地址' };
+  if (mode === 'token') return { text: token, label: '连接密码' };
+  return { text: fullUrl.trim(), label: '完整连接地址' };
+}
+
+export function formatCloudConnectedBanner(wsName?: string | null): string {
+  const name = (wsName ?? '').trim() || '当前文件夹';
+  return `已连上 · 刚刚看了『${name}』`;
 }
 
 export function countUndoableCheckpoints(
   items: ReadonlyArray<Pick<ActivityEvent, 'ts_unix_ms' | 'checkpoint_id'>>,
   nowMs = Date.now(),
+  undoneIds?: ReadonlySet<string>,
 ): { m5: number; m15: number } {
   let m5 = 0;
   let m15 = 0;
   for (const it of items) {
-    if (!it.checkpoint_id) continue;
+    if (!it.checkpoint_id || undoneIds?.has(it.checkpoint_id)) continue;
     const age = Math.max(0, nowMs - it.ts_unix_ms);
     if (age <= 900_000) {
       m15 += 1;
@@ -92,6 +100,64 @@ export function countUndoableCheckpoints(
     }
   }
   return { m5, m15 };
+}
+
+export function countUndoableFromDiskCheckpoints(
+  checkpoints: ReadonlyArray<Pick<CheckpointSummary, 'ts_unix_secs' | 'undone'>>,
+  nowMs = Date.now(),
+): { m5: number; m15: number } {
+  let m5 = 0;
+  let m15 = 0;
+  for (const cp of checkpoints) {
+    if (cp.undone) continue;
+    const age = Math.max(0, nowMs - cp.ts_unix_secs * 1000);
+    if (age <= 900_000) {
+      m15 += 1;
+      if (age <= 300_000) m5 += 1;
+    }
+  }
+  return { m5, m15 };
+}
+
+export function countCombinedUndoableCheckpoints(
+  rawEvents: ReadonlyArray<Pick<ActivityEvent, 'ts_unix_ms' | 'checkpoint_id'>>,
+  diskCheckpoints: ReadonlyArray<Pick<CheckpointSummary, 'id' | 'ts_unix_secs' | 'undone'>>,
+  nowMs = Date.now(),
+): { m5: number; m15: number } {
+  const undoneIds = new Set<string>();
+  for (const cp of diskCheckpoints) {
+    if (cp.undone) undoneIds.add(cp.id);
+  }
+  const seen = new Set<string>();
+  let m5 = 0;
+  let m15 = 0;
+  for (const ev of rawEvents) {
+    const id = ev.checkpoint_id;
+    if (!id || undoneIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    const age = Math.max(0, nowMs - ev.ts_unix_ms);
+    if (age <= 900_000) {
+      m15 += 1;
+      if (age <= 300_000) m5 += 1;
+    }
+  }
+  for (const cp of diskCheckpoints) {
+    if (cp.undone || seen.has(cp.id)) continue;
+    seen.add(cp.id);
+    const age = Math.max(0, nowMs - cp.ts_unix_secs * 1000);
+    if (age <= 900_000) {
+      m15 += 1;
+      if (age <= 300_000) m5 += 1;
+    }
+  }
+  return { m5, m15 };
+}
+
+export function selectDiskFallbackCheckpoints(
+  checkpoints: ReadonlyArray<CheckpointSummary>,
+  coveredIds: ReadonlySet<string>,
+): CheckpointSummary[] {
+  return checkpoints.filter((cp) => !coveredIds.has(cp.id));
 }
 
 export interface HeatmapCell {
@@ -294,7 +360,7 @@ export async function completeWorkspaceSwitch(
   if (initial.switched) return initial;
   if (!initial.requires_job_confirm) return null;
   const target = initial.target_path || fallbackPath;
-  if (!target) throw new Error('缺少目标工作区路径');
+  if (!target) throw new Error('缺少目标文件夹路径');
   if (!confirmTerminate(initial.active_job_count)) return null;
   const next = await switchWorkspace(target, true);
   return next.switched ? next : null;
@@ -480,15 +546,51 @@ export const LIMIT_PROVIDER_CATALOG: ReadonlyArray<{
   placeholder: string;
   needsBaseUrl?: boolean;
 }> = [
-  { id: 'claude', label: 'Claude (Anthropic)', placeholder: 'Session Key / OAuth Token（本地自动探测优先）' },
-  { id: 'codex', label: 'Codex (OpenAI)', placeholder: 'Auth Token（~/.codex/auth.json 自动探测）' },
+  { id: 'claude', label: 'Claude (Anthropic)', placeholder: '登录凭证或连接密钥（优先自动读取本机）' },
+  { id: 'codex', label: 'Codex (OpenAI)', placeholder: '登录凭证（默认自动读取 ~/.codex/auth.json）' },
   { id: 'antigravity', label: 'Antigravity', placeholder: '自动探测本地配额（可选填覆盖凭证）' },
-  { id: 'cursor', label: 'Cursor', placeholder: 'WorkOS Session Token（可选）' },
-  { id: 'copilot', label: 'GitHub Copilot', placeholder: 'GitHub Token (gho_ / ghp_)' },
-  { id: 'deepseek', label: 'DeepSeek', placeholder: 'DeepSeek API Key (sk-...)' },
-  { id: 'minimax', label: 'MiniMax', placeholder: 'MiniMax API Key / Group Token' },
-  { id: 'kimi', label: 'Kimi (Moonshot)', placeholder: 'Moonshot API Key / Refresh Token' },
-  { id: 'zai', label: '智谱 GLM / Z.ai', placeholder: 'Zhipu / Z.ai API Key' },
-  { id: 'openrouter', label: 'OpenRouter', placeholder: 'OpenRouter API Key (sk-or-...)' },
-  { id: 'thirdparty', label: '第三方中转 API (NewAPI)', placeholder: 'API Key / Access Token', needsBaseUrl: true },
+  { id: 'cursor', label: 'Cursor', placeholder: '网页登录凭证（可选填）' },
+  { id: 'copilot', label: 'GitHub Copilot', placeholder: 'GitHub 授权密钥 (gho_ / ghp_)' },
+  { id: 'deepseek', label: 'DeepSeek', placeholder: 'DeepSeek 接口密钥 (sk-...)' },
+  { id: 'minimax', label: 'MiniMax', placeholder: 'MiniMax 接口密钥或分组凭证' },
+  { id: 'kimi', label: 'Kimi (Moonshot)', placeholder: 'Kimi 接口密钥或刷新凭证' },
+  { id: 'zai', label: '智谱 GLM / Z.ai', placeholder: '智谱 GLM / Z.ai 接口密钥' },
+  { id: 'openrouter', label: 'OpenRouter', placeholder: 'OpenRouter 接口密钥 (sk-or-...)' },
+  { id: 'thirdparty', label: '第三方中转 API (NewAPI)', placeholder: '中转站接口密钥或访问凭证', needsBaseUrl: true },
 ];
+
+export function isSafeHttpUrl(url: string | null | undefined): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return false;
+    return Boolean(parsed.hostname) && (parsed.protocol === 'http:' || parsed.protocol === 'https:');
+  } catch {
+    return false;
+  }
+}
+
+export function formatVersionBlockText(minVersion: string | null | undefined): string {
+  const minStr = typeof minVersion === 'string' && minVersion.trim() ? `（最低要求 v${minVersion.trim()}）` : '';
+  return `这个版本有严重问题，请下载新版${minStr}；已暂停连接云电脑，本机额度监控仍可正常使用`;
+}
+
+export function formatVersionUpdateText(latestVersion: string, releaseNotes?: string | null): string {
+  const ver = latestVersion.trim();
+  const rawNotes = typeof releaseNotes === 'string' ? releaseNotes.trim() : '';
+  if (!rawNotes) return `发现新版本 v${ver}，建议更新以获得更稳连接体验`;
+  const clipped = rawNotes.length > 90 ? `${rawNotes.slice(0, 90)}…` : rawNotes;
+  return `发现新版本 v${ver}：${clipped}`;
+}
+
+export function shouldShowUpdateBanner(
+  state: Pick<RemoteConfigState, 'force_blocked' | 'update_available' | 'latest_version'> | null | undefined,
+  dismissedVersion: string | null | undefined,
+): boolean {
+  if (!state || state.force_blocked || !state.update_available) return false;
+  const latest = state.latest_version?.trim();
+  if (!latest) return false;
+  return dismissedVersion?.trim() !== latest;
+}

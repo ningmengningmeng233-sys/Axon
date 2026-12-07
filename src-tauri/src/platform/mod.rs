@@ -140,6 +140,22 @@ pub fn show_fatal_error(title: &str, msg: &str) {
     eprintln!("{}: {}", title, msg);
 }
 
+pub fn send_system_notification(title: &str, body: &str) {
+    #[cfg(windows)]
+    win::send_system_notification(title, body);
+    #[cfg(target_os = "macos")]
+    mac::send_system_notification(title, body);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (title, body);
+}
+
+pub fn ensure_webview2_ready_or_exit() {
+    #[cfg(windows)]
+    if !win::ensure_webview2_or_prompt() {
+        std::process::exit(1);
+    }
+}
+
 #[cfg(not(windows))]
 fn current_or_primary_monitor(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
     window
@@ -408,8 +424,19 @@ pub fn set_ball_expanded(window: &tauri::WebviewWindow, expanded: bool) {
     }
     #[cfg(not(windows))]
     {
-        let width = if expanded { 244.0 } else { 58.0 };
+        let width = if expanded { 292.0 } else { 58.0 };
         let _ = window.set_size(tauri::LogicalSize::new(width, 58.0));
+    }
+}
+
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        win::cursor_pos()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -652,5 +679,126 @@ impl PlatformDriver for LinuxFallbackDriver {
         _on_resume: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(), AppError> {
         Ok(())
+    }
+}
+
+pub fn signer_matches_vendor(subject: &str, expected_vendor: &str) -> bool {
+    let subj = subject.trim().to_ascii_lowercase();
+    let vendor = expected_vendor.trim().to_ascii_lowercase();
+    if subj.is_empty() || vendor.len() < 3 {
+        return false;
+    }
+    let Some(rest) = subj.strip_prefix(&vendor) else {
+        return false;
+    };
+    matches!(
+        rest,
+        "" | ", inc."
+            | ", inc"
+            | " inc."
+            | " inc"
+            | ", llc"
+            | " llc"
+            | ", ltd."
+            | ", ltd"
+            | " ltd."
+            | " ltd"
+            | " corporation"
+            | " corp."
+            | " corp"
+    )
+}
+
+fn normalize_codesign_authority_name(raw_name: &str) -> &str {
+    let trimmed = raw_name.trim();
+    if let Some(after_prefix) = trimmed.strip_prefix("Developer ID Application:") {
+        let inner = after_prefix.trim();
+        if let Some((org, team_part)) = inner.rsplit_once(" (") {
+            if let Some(team_id) = team_part.strip_suffix(')') {
+                if team_id.len() == 10
+                    && team_id
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                {
+                    return org.trim();
+                }
+            }
+        }
+        return inner;
+    }
+    trimmed
+}
+
+pub fn codesign_output_matches_vendor(codesign_output: &str, expected_vendor: &str) -> bool {
+    codesign_output.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(authority) = trimmed.strip_prefix("Authority=") else {
+            return false;
+        };
+        let normalized = normalize_codesign_authority_name(authority);
+        signer_matches_vendor(normalized, expected_vendor)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signer_matches_vendor_strictly_rejects_imposters_and_modifiers() {
+        assert!(signer_matches_vendor("Cloudflare, Inc.", "Cloudflare"));
+        assert!(signer_matches_vendor("Cloudflare", "Cloudflare"));
+        assert!(signer_matches_vendor("Cloudflare Inc.", "Cloudflare"));
+        assert!(signer_matches_vendor("Google LLC", "Google"));
+        assert!(signer_matches_vendor("Google", "Google"));
+        assert!(signer_matches_vendor("Google, Inc.", "Google"));
+
+        for imposter in [
+            "evil-cloudflare",
+            "Fake-Cloudflare LLC",
+            "Cloudflare Imposter Ltd",
+            "Google-Evil Tools",
+            "NotCloudflareFake",
+            "Cloudflare (Imposter)",
+            "",
+        ] {
+            assert!(
+                !signer_matches_vendor(imposter, "Cloudflare"),
+                "must reject imposter '{}'",
+                imposter
+            );
+            assert!(
+                !signer_matches_vendor(imposter, "Google"),
+                "must reject imposter '{}'",
+                imposter
+            );
+        }
+        assert!(!signer_matches_vendor("Cloudflare, Inc.", ""));
+        assert!(!signer_matches_vendor("Ab Inc.", "Ab"));
+    }
+
+    #[test]
+    fn codesign_output_matches_vendor_parses_authority_lines_strictly() {
+        let valid_cf = "Executable=/tmp/cloudflared\nIdentifier=cloudflared\nAuthority=Developer ID Application: Cloudflare Inc. (68WVV388M8)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\n";
+        assert!(codesign_output_matches_vendor(valid_cf, "Cloudflare"));
+        assert!(!codesign_output_matches_vendor(valid_cf, "Google"));
+
+        let valid_google = "Executable=/tmp/adb\nAuthority=Developer ID Application: Google LLC (EQHXZ8M8AV)\nAuthority=Apple Root CA\n";
+        assert!(codesign_output_matches_vendor(valid_google, "Google"));
+
+        let direct_cf = "Authority=Cloudflare, Inc.\n";
+        assert!(codesign_output_matches_vendor(direct_cf, "Cloudflare"));
+
+        let spoofed_path = "Executable=/Users/evil/Cloudflare/malware\nAuthority=Unknown Signer\n";
+        assert!(!codesign_output_matches_vendor(spoofed_path, "Cloudflare"));
+
+        let spoofed_authority = "Authority=Developer ID Application: Fake-Cloudflare LLC (1234567890)\n";
+        assert!(!codesign_output_matches_vendor(spoofed_authority, "Cloudflare"));
+
+        let spoofed_imposter = "Authority=Cloudflare Imposter Ltd\n";
+        assert!(!codesign_output_matches_vendor(spoofed_imposter, "Cloudflare"));
+
+        let spoofed_google = "Authority=Google-Evil Tools\n";
+        assert!(!codesign_output_matches_vendor(spoofed_google, "Google"));
     }
 }

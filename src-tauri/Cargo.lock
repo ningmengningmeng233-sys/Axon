@@ -2650,6 +2650,7 @@ dependencies = [
  "ring",
  "rmcp",
  "schemars 1.2.3",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

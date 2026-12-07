@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   buildHeatmapModel,
@@ -9,26 +10,48 @@ import {
   buildUniversalCopyPayload,
   completeWorkspaceSwitch,
   computeSettingsSearchVisibility,
+  countCombinedUndoableCheckpoints,
   countUndoableCheckpoints,
+  countUndoableFromDiskCheckpoints,
   createWorkspaceRulesLoader,
   formatActivityTime,
+  formatCloudConnectedBanner,
   formatCompactTokens,
   formatTunnelRetryStatus,
+  formatVersionBlockText,
+  formatVersionUpdateText,
   groupActivitiesFallback,
   isLocalFallbackState,
   isMiniCardViewport,
+  isSafeHttpUrl,
   nextWindowBehavior,
   PANEL_VIEWS,
   parseIgnorePatternSet,
   parseUnifiedDiffLines,
   PERIOD_SCOPES,
+  selectDiskFallbackCheckpoints,
+  shouldShowUpdateBanner,
   splitMcpEndpointAndToken,
   toggleIgnorePresetText,
 } from './main.ts';
-import { resolveCommandEdit, shouldAllowSessionCheckbox } from '../approve/main.ts';
 import {
+  canonicalizeJson,
+  signRemoteConfigObject,
+  verifyRemoteConfigObject,
+} from '../../scripts/sign_remote_config.mjs';
+import {
+  formatAiReason,
+  formatFactsViewModel,
+  resolveApproveKeyAction,
+  resolveCommandEdit,
+  shouldAllowSessionCheckbox,
+} from '../approve/main.ts';
+import {
+  askConfirm,
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
+  DEFAULT_MONITOR_CONFIG,
+  extractErrorParts,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -267,7 +290,7 @@ test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects
         switchFn,
         () => true,
       ),
-    /缺少目标工作区路径/,
+    /缺少目标文件夹路径/,
   );
 
   const viaFallback = await completeWorkspaceSwitch(
@@ -353,11 +376,13 @@ test('createWorkspaceRulesLoader prevents out-of-order A->B->A race, coalesces l
   assert.equal(rendered[rendered.length - 1].rules_text, 'RULES_SAVED');
 });
 
-test('formatIpcError unwraps Rust AppError enum objects without [object Object] and isLocalFallbackState checks phase', () => {
-  assert.equal(formatIpcError({ Tunnel: 'ngrok 域名被占用' }), 'ngrok 域名被占用');
-  assert.equal(formatIpcError({ Io: '目录不存在' }), '目录不存在');
-  assert.equal(formatIpcError(new Error('network boom')), 'network boom');
-  assert.equal(formatIpcError('plain error'), 'plain error');
+test('formatIpcError unwraps Rust AppError enum objects without [object Object] and strips raw technical details', () => {
+  assert.equal(formatIpcError({ Tunnel: '连接线路域名被占用' }), '连接线路域名被占用');
+  assert.equal(formatIpcError({ Io: '文件夹不存在' }), '文件夹不存在');
+  const netMsg = formatIpcError(new Error('network boom'));
+  assert.ok(!/network boom/.test(netMsg) && /[\u4e00-\u9fff]/.test(netMsg));
+  assert.equal(extractErrorParts('出错了\n[技术详情] trace id xyz-99').message, '出错了');
+  assert.equal(extractErrorParts('出错了\n[技术详情] trace id xyz-99').detail, 'trace id xyz-99');
   assert.equal(TAURI_EVENTS.BALL_DRAG_ENDED, 'ball://drag-ended');
 
   assert.equal(
@@ -480,7 +505,7 @@ test('panel window behavior cycle, mini-card breakpoint, search filter, and sess
     resolveWorkspaceLabel('9f86d081884c7d65', {
       active_workspace_id: '9f86d081884c7d65',
       config: {
-        active_workspace: 'C:\\Users\\Janson\\Desktop\\LingoBall-v2',
+        active_workspace: 'C:\\Workspaces\\LingoBall-v2',
         recent_workspaces: [],
       },
     }),
@@ -490,13 +515,13 @@ test('panel window behavior cycle, mini-card breakpoint, search filter, and sess
     resolveWorkspaceLabel('abcd1234ef567890', {
       active_workspace_id: '9f86d081884c7d65',
       config: {
-        active_workspace: 'C:\\Users\\Janson\\Desktop\\LingoBall-v2',
+        active_workspace: 'C:\\Workspaces\\LingoBall-v2',
         recent_workspaces: [{ workspace_id: 'abcd1234ef567890', path: 'D:\\Projects\\DemoApp' }],
       },
     }),
     'DemoApp',
   );
-  assert.equal(resolveWorkspaceLabel('deadbeef12345678', null), '工作区 #deadbe');
+  assert.equal(resolveWorkspaceLabel('deadbeef12345678', null), '文件夹 #deadbe');
 
   for (const method of [
     ipc.getMonitorSnapshot,
@@ -723,9 +748,9 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(dashHtml, /id="fpRunBtn"/);
   assert.match(dashHtml, /id="fpBaselinesList"/);
 
-  const parsed = parseSmartRelayPaste('接口地址：https://api.susu.example/v1\nAPI Key: sk-ant-api03-abcdef1234567890');
+  const parsed = parseSmartRelayPaste('接口地址：https://api.susu.example/v1\nAPI Key: sk-ant-demo-12345678');
   assert.equal(parsed?.baseUrl, 'https://api.susu.example/v1');
-  assert.equal(parsed?.apiKey, 'sk-ant-api03-abcdef1234567890');
+  assert.equal(parsed?.apiKey, 'sk-ant-demo-12345678');
   assert.equal(parsed?.protocol, 'anthropic');
 
   const ballHtml = readFileSync(new URL('../../ball.html', import.meta.url), 'utf8');
@@ -740,7 +765,7 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(panelHtml, /id="orb-preview-studio"/);
   assert.match(panelHtml, /id="orb-preview-canvas"/);
   assert.match(panelHtml, /id="orb-usage-demo"/);
-  assert.match(panelHtml, /id="onboarding-strip"/);
+  assert.doesNotMatch(panelHtml, /id="onboarding-strip"/);
   assert.match(panelHtml, /id="hub-wizard-modal"/);
   assert.match(panelHtml, /id="btn-open-hub-wizard"/);
 
@@ -778,7 +803,492 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(panelHtml, /id="btn-check-update"/);
   assert.match(panelCss, /\.hub-wizard-modal\s*\{\s*z-index:\s*38/);
 
-  assert.match(formatIpcError('HTTP 401 Unauthorized'), /访问口令不对或旧令牌已过期/);
+  const e401 = formatIpcError('HTTP 401 Unauthorized');
+  assert.match(e401, /连接密码不对或已过期/);
+  assert.doesNotMatch(e401, /401|Unauthorized/);
   assert.match(formatIpcError('ECONNREFUSED 127.0.0.1:8791'), /连不上目标软件/);
   assert.match(formatIpcError('429 Too Many Requests'), /请求太频繁被暂时限流/);
+});
+
+test('M2 remote config banners, URL guard, P0-11 background rev, and Ed25519 signing contracts', () => {
+  assert.equal(isSafeHttpUrl('https://github.com/example/releases'), true);
+  assert.equal(isSafeHttpUrl('http://127.0.0.1:8080/dl'), true);
+  assert.equal(isSafeHttpUrl('https://user:pass@evil.com'), false);
+  assert.equal(isSafeHttpUrl('https://user@evil.com'), false);
+  assert.equal(isSafeHttpUrl('http://user:pass@evil.com/path'), false);
+  assert.equal(isSafeHttpUrl('https://:pass@evil.com'), false);
+  assert.equal(isSafeHttpUrl('https://example.com/a\nb'), false);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('data:text/html,<script>1</script>'), false);
+  assert.equal(isSafeHttpUrl('file:///C:/Windows/calc.exe'), false);
+  assert.equal(isSafeHttpUrl(''), false);
+
+  assert.match(formatVersionBlockText('2.1.0'), /2\.1\.0/);
+  assert.match(formatVersionBlockText('2.1.0'), /这个版本有严重问题，请下载新版/);
+  assert.match(formatVersionBlockText('2.1.0'), /本机额度监控仍可正常使用/);
+  assert.match(formatVersionUpdateText('2.2.0', '修复连接稳定性'), /2\.2\.0/);
+
+  assert.equal(
+    shouldShowUpdateBanner({ force_blocked: true, update_available: true, latest_version: '2.2.0' }, null),
+    false,
+  );
+  assert.equal(
+    shouldShowUpdateBanner({ force_blocked: false, update_available: true, latest_version: '2.2.0' }, '2.2.0'),
+    false,
+  );
+  assert.equal(
+    shouldShowUpdateBanner({ force_blocked: false, update_available: true, latest_version: '2.3.0' }, '2.2.0'),
+    true,
+  );
+
+  // P0-11: AppearanceConfig uses lightweight background_image_rev instead of inline DataURL
+  assert.equal(DEFAULT_APPEARANCE_CONFIG.background_image_rev, null);
+  assert.equal('background_image' in DEFAULT_APPEARANCE_CONFIG, false);
+  assert.equal(normalizeAppearance({ background_image_rev: 'bg_0123456789abcdef' }).background_image_rev, 'bg_0123456789abcdef');
+  assert.equal(normalizeAppearance({ background_image_rev: '../secret' }).background_image_rev, null);
+
+  // M2 DOM banners + 4 integrity anchors intact + #onboarding-strip removed in M5
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const dashboardHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+  const ballHtml = readFileSync(new URL('ball.html', root), 'utf8');
+  const brandGuardSrc = readFileSync(new URL('src/shared/brand_guard.ts', root), 'utf8');
+
+  assert.match(indexHtml, /id="version-block-banner"/);
+  assert.match(indexHtml, /id="version-update-banner"/);
+  assert.doesNotMatch(indexHtml, /id="onboarding-strip"/);
+  assert.match(indexHtml, /智枢 · 试验版/);
+  assert.match(dashboardHtml, /智枢 试验版 · 使用仪表板/);
+  assert.match(ballHtml, /智枢 试验版 · 悬浮球/);
+  assert.match(brandGuardSrc, /智枢 试验版完整性校验失败/);
+
+  assert.equal(typeof ipc.getRemoteConfigState, 'function');
+  assert.equal(typeof ipc.refreshRemoteConfig, 'function');
+  assert.equal(typeof ipc.getBackgroundImage, 'function');
+  assert.equal(typeof ipc.setBackgroundImage, 'function');
+  assert.equal(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, 'lingoball://remote-config-updated');
+
+  // Ed25519 sign/verify/canonical roundtrip with in-memory ephemeral keypair
+  const exampleRaw = readFileSync(new URL('scripts/remote-config.example.json', root), 'utf8');
+  const exampleObj = JSON.parse(exampleRaw);
+  const canon = canonicalizeJson(exampleObj, true);
+  assert.equal(canon.includes('signature'), false);
+  assert.equal(canon.includes('\\/'), false);
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const signed = signRemoteConfigObject(exampleObj, privateKey);
+  const sig = String(signed.signature);
+  assert.equal(sig.length, 88);
+  assert.equal(verifyRemoteConfigObject(signed, publicKey), true);
+  assert.equal(verifyRemoteConfigObject({ ...signed, min_version: '9.9.9' }, publicKey), false);
+  assert.equal(verifyRemoteConfigObject({ ...signed, signature: `${sig}AAAA` }, publicKey), false);
+  assert.equal(verifyRemoteConfigObject({ ...signed, signature: `${sig}!@#` }, publicKey), false);
+  assert.equal(verifyRemoteConfigObject({ ...signed, signature: `${sig.slice(0, -1)}X` }, publicKey), false);
+  assert.equal(verifyRemoteConfigObject({ ...signed, extra_float: 1.5 }, publicKey), false);
+  assert.equal(verifyRemoteConfigObject(signed, 'invalid-public-key'), false);
+});
+
+test('M3 approval window DOM, no-timeout, XSS safety, font sizes >= 12/13px, first-connected banner, and cross-restart checkpoints', () => {
+  const root = new URL('../../', import.meta.url);
+  const approveHtml = readFileSync(new URL('approve.html', root), 'utf8');
+  const approveCss = readFileSync(new URL('src/approve/approve.css', root), 'utf8');
+  const approveTs = readFileSync(new URL('src/approve/main.ts', root), 'utf8');
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+
+  // Approve HTML: no countdown, no pre-checked checkboxes, dual-layer cards + details + new button labels
+  assert.doesNotMatch(approveHtml, /countdown-label|countdown-bar/i);
+  assert.doesNotMatch(approveHtml, /\bchecked\b/i);
+  assert.match(approveHtml, /id="ai-reason-text"/);
+  assert.match(approveHtml, /AI 自己说的（仅供参考）/);
+  assert.match(approveHtml, /智枢核实的客观事实/);
+  assert.match(approveHtml, /id="tech-details"/);
+  assert.match(approveHtml, /id="more-options"/);
+  assert.match(approveHtml, /同意这一次/);
+  assert.match(approveHtml, /不同意/);
+
+  // Approve CSS: base >= 13px, no font-size < 12px, and .fact-files > .fk clears vertical 56px basis
+  assert.match(approveCss, /font:\s*13px/);
+  assert.match(approveCss, /\.fact-files\s*>\s*\.fk\s*\{\s*flex:\s*none\s*\}/);
+  for (const m of approveCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)) {
+    assert.ok(Number(m[1]) >= 12, `approve.css font-size ${m[1]}px must be >= 12px`);
+  }
+
+  // Rollback session surfaces first formatted error (e.g. OS trash restore guidance) in panel & dashboard
+  const panelMainTs = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const dashMainTs = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  assert.match(panelMainTs, /rollbackSession[\s\S]{0,300}formatIpcError\(res\.errors\[0\]\)/);
+  assert.match(dashMainTs, /rollbackSession[\s\S]{0,300}formatIpcError\(res\.errors\[0\]\)/);
+
+  // Approve TS: no setInterval countdown auto-reject, no innerHTML, no single-key 'a'/'y'/'n' shortcuts
+  assert.doesNotMatch(approveTs, /setInterval/);
+  assert.doesNotMatch(approveTs, /\.innerHTML\s*=/);
+  assert.doesNotMatch(approveTs, /k\s*===\s*'a'/);
+  assert.doesNotMatch(approveTs, /k\s*===\s*'y'/);
+  assert.doesNotMatch(approveTs, /k\s*===\s*'n'/);
+  assert.equal(resolveApproveKeyAction({ key: 'y' }), null);
+  assert.equal(resolveApproveKeyAction({ key: 'Y' }), null);
+  assert.equal(resolveApproveKeyAction({ key: 'n' }), null);
+  assert.equal(resolveApproveKeyAction({ key: 'Escape' }), 'deny');
+  assert.equal(resolveApproveKeyAction({ key: 'Escape', isComposing: true }), null);
+  assert.equal(resolveApproveKeyAction({ key: 'Enter' }), null);
+  assert.equal(resolveApproveKeyAction({ key: 'Enter', ctrlKey: true }), 'allow');
+  assert.equal(resolveApproveKeyAction({ key: 'Enter', ctrlKey: true, repeat: true }), null);
+
+  // Pure helpers: formatAiReason + formatFactsViewModel (>5 files truncation)
+  assert.equal(formatAiReason(null), 'AI 没有说明理由，请看下面的事实再决定');
+  assert.equal(formatAiReason('   '), 'AI 没有说明理由，请看下面的事实再决定');
+  assert.equal(formatAiReason('  清理测试缓存文件  '), '清理测试缓存文件');
+
+  const vm = formatFactsViewModel({
+    id: 'r1',
+    workspace_id: 'ws1',
+    kind: 'Delete',
+    risk_level: 'Yellow',
+    title: 'delete',
+    detail: 'dir',
+    diff_preview: null,
+    allow_session_grant: true,
+    timeout_secs: 0,
+    ai_reason: '<img src=x onerror=alert(1)>',
+    verified_facts: {
+      action_label: '把文件夹移入系统回收站',
+      files_preview: ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', 'f.txt'],
+      total_files: 8,
+      risk_level: 'Yellow',
+      risk_reason: '可在回收站找回',
+    },
+  });
+  assert.equal(vm.filesPreview.length, 5);
+  assert.equal(vm.extraFilesText, '等 3 个（共 8 个）');
+  assert.equal(vm.actionLabel, '把文件夹移入系统回收站');
+
+  // First connected banner + IPC event contract
+  assert.equal(TAURI_EVENTS.MCP_CLIENT_CONNECTED, 'mcp://client-connected');
+  assert.match(indexHtml, /id="cloud-conn-banner"/);
+  assert.match(panelCss, /\.cloud-conn-banner\s*\{[^}]*font-size:\s*12px/);
+  assert.equal(formatCloudConnectedBanner('我的项目'), '已连上 · 刚刚看了『我的项目』');
+  assert.equal(formatCloudConnectedBanner(''), '已连上 · 刚刚看了『当前文件夹』');
+
+  // Cross-restart disk checkpoint fallback & undone filtering
+  const now = 1_700_000_000_000;
+  const undone = new Set(['cp1']);
+  assert.deepEqual(
+    countUndoableCheckpoints(
+      [
+        { ts_unix_ms: now - 30_000, checkpoint_id: 'cp1' },
+        { ts_unix_ms: now - 60_000, checkpoint_id: 'cp2' },
+      ],
+      now,
+      undone,
+    ),
+    { m5: 1, m15: 1 },
+  );
+
+  const diskCps = [
+    { id: 'd1', ts_unix_secs: Math.floor((now - 60_000) / 1000), op: 'write', target_name: 'a.txt', target_path: '/ws/a.txt', existed_before: true, undone: false },
+    { id: 'd2', ts_unix_secs: Math.floor((now - 600_000) / 1000), op: 'delete', target_name: 'b.txt', target_path: '/ws/b.txt', existed_before: true, undone: true },
+  ];
+  assert.deepEqual(countUndoableFromDiskCheckpoints(diskCps, now), { m5: 1, m15: 1 });
+  assert.deepEqual(
+    selectDiskFallbackCheckpoints(diskCps, new Set(['d2'])).map((c) => c.id),
+    ['d1'],
+  );
+
+  // Restart + readonly activity (checkpoint_id: null) must still count un-undone disk checkpoints in 5m/15m
+  const combinedRestart = countCombinedUndoableCheckpoints(
+    [{ ts_unix_ms: now - 10_000, checkpoint_id: null }],
+    [
+      { id: 'disk-3m', ts_unix_secs: Math.floor((now - 180_000) / 1000), undone: false },
+      { id: 'disk-10m', ts_unix_secs: Math.floor((now - 600_000) / 1000), undone: false },
+      { id: 'disk-undone', ts_unix_secs: Math.floor((now - 120_000) / 1000), undone: true },
+      { id: 'disk-old-20m', ts_unix_secs: Math.floor((now - 1_200_000) / 1000), undone: false },
+    ],
+    now,
+  );
+  assert.deepEqual(combinedRestart, { m5: 1, m15: 2 });
+
+  // Deduplicates overlapping checkpoint_id and honors disk undone=true even when rawEvents still holds it
+  const combinedDedup = countCombinedUndoableCheckpoints(
+    [
+      { ts_unix_ms: now - 60_000, checkpoint_id: 'cp-overlap' },
+      { ts_unix_ms: now - 60_000, checkpoint_id: 'cp-overlap' },
+      { ts_unix_ms: now - 90_000, checkpoint_id: 'cp-undone-on-disk' },
+    ],
+    [
+      { id: 'cp-overlap', ts_unix_secs: Math.floor((now - 60_000) / 1000), undone: false },
+      { id: 'cp-undone-on-disk', ts_unix_secs: Math.floor((now - 90_000) / 1000), undone: true },
+      { id: 'cp-disk-10m', ts_unix_secs: Math.floor((now - 600_000) / 1000), undone: false },
+    ],
+    now,
+  );
+  assert.deepEqual(combinedDedup, { m5: 1, m15: 2 });
+});
+
+test('M4 quota defaults, privacy caption, unavailable channel fallback, and ball spend chip contracts', () => {
+  assert.equal(DEFAULT_MONITOR_CONFIG.allow_third_party_cred_scan, true);
+
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const ballHtml = readFileSync(new URL('ball.html', root), 'utf8');
+  const panelSrc = readFileSync(new URL('../panel/main.ts', import.meta.url), 'utf8');
+  const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
+
+  assert.match(indexHtml, /本机读取 DSH、Z Code 等配置查余额，绝不上传或保存任何账号密码/);
+  assert.match(ballHtml, /id="orb-spend-chip"/);
+  assert.match(panelSrc, /这个渠道暂时查不到余额/);
+  assert.match(dashSrc, /这个渠道暂时查不到余额/);
+});
+
+test('M5 plain terminology, collapsed copy options, always-open bridge bar, Muse wizard, font-size floor, and macOS 15 guide contracts', () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const wizardSrc = readFileSync(new URL('../panel/hub_wizard.ts', import.meta.url), 'utf8');
+  const logicSrc = readFileSync(new URL('../panel/logic.ts', import.meta.url), 'utf8');
+  const macSh = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
+
+  assert.match(indexHtml, /<section id="bridge-bar" class="bridge-bar"[^>]*>/);
+  assert.doesNotMatch(indexHtml, /<section id="bridge-bar"[^>]*\bhidden\b/);
+  assert.match(indexHtml, /<details class="copy-adv">\s*<summary>高级连接方式<\/summary>/);
+  assert.doesNotMatch(indexHtml, /MCP 省 0/);
+
+  assert.match(wizardSrc, /装 Tailscale/);
+  assert.match(wizardSrc, /要注册，但最稳/);
+  assert.match(wizardSrc, /免注册线路/);
+  assert.match(wizardSrc, /10 秒就通，偶尔会断/);
+  assert.match(wizardSrc, /我用的是别的云电脑/);
+  assert.match(wizardSrc, /还没有？去下载/);
+  assert.match(wizardSrc, /下载地址暂未提供/);
+
+  assert.match(logicSrc, /'1月'.*'12月'/);
+  assert.match(macSh, /macOS 15\+[\s\S]*完成[\s\S]*隐私与安全性[\s\S]*仍要打开/);
+
+  for (const rel of [
+    'src/panel/panel.css',
+    'src/dashboard/dashboard.css',
+    'src/ball/ball.css',
+    'src/edge-dock/dock.css',
+    'src/ball-menu/menu.css',
+    'src/approve/approve.css',
+  ]) {
+    const css = readFileSync(new URL(rel, root), 'utf8');
+    const small = [...css.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].filter((m) => Number(m[1]) < 12);
+    assert.equal(small.length, 0, `${rel} still contains font-size < 12px`);
+  }
+});
+
+test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-residue, and cleaned UI strings', () => {
+  // 1. Explicit [技术详情] preserves domain-specific Chinese headline instead of falling into MCP 401 override
+  const quotaAuth = extractErrorParts('查询余额失败，请检查登录状态\n[技术详情] HTTP 401');
+  assert.equal(quotaAuth.message, '查询余额失败，请检查登录状态');
+  assert.equal(quotaAuth.detail, 'HTTP 401');
+
+  // 2. Mixed-language & HTTP status edge cases
+  const http405 = extractErrorParts('网关返回 405');
+  assert.equal(http405.detail, '网关返回 405');
+  assert.doesNotMatch(http405.message, /405/);
+
+  const connReset = extractErrorParts('连接断开: connection reset by peer');
+  assert.equal(connReset.detail, '连接断开: connection reset by peer');
+  assert.doesNotMatch(connReset.message, /[A-Za-z]/);
+
+  const dnsErr = extractErrorParts('解析域名失败: getaddrinfo EAI_AGAIN api.example.com');
+  assert.ok(dnsErr.detail);
+  assert.doesNotMatch(dnsErr.message, /[A-Za-z]/);
+
+  // 3. Positive latency / URL hints must not be falsely folded
+  const latencyOk = extractErrorParts('✅ 链路畅通（延迟 450ms），可以直接连接使用！');
+  assert.equal(latencyOk.detail, null);
+  assert.match(latencyOk.message, /450ms/);
+
+  // 4. Bare English HTTP 401 still maps cleanly
+  const bare401 = extractErrorParts('HTTP 401 Unauthorized');
+  assert.match(bare401.message, /连接密码不对或已过期/);
+  assert.equal(bare401.detail, 'HTTP 401 Unauthorized');
+
+  // 5. Personal path & cleaned UI term negative guards
+  const root = new URL('../../', import.meta.url);
+  const selfSrc = readFileSync(new URL('../panel/ui_contract.test.ts', import.meta.url), 'utf8');
+  const setupPs1 = readFileSync(new URL('scripts/setup_tokscale.ps1', root), 'utf8');
+  const personalUserRe = new RegExp(`Users[/\\\\]${'Jan'}${'son'}`, 'i');
+  const personalAiRe = new RegExp(`F:[/\\\\]${'AI'}[/\\\\]${'Token-Monitor'}`, 'i');
+  assert.doesNotMatch(selfSrc, personalUserRe);
+  assert.doesNotMatch(setupPs1, personalAiRe);
+
+  const ballSrc = readFileSync(new URL('../ball/main.ts', import.meta.url), 'utf8');
+  const ballCss = readFileSync(new URL('../ball/ball.css', import.meta.url), 'utf8');
+  const panelSrc = readFileSync(new URL('../panel/main.ts', import.meta.url), 'utf8');
+  const logicSrc = readFileSync(new URL('../panel/logic.ts', import.meta.url), 'utf8');
+  const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
+  const fpSrc = readFileSync(new URL('../dashboard/fingerprint_view.ts', import.meta.url), 'utf8');
+  const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+
+  assert.doesNotMatch(ballSrc, /已熔断/);
+  assert.match(ballSrc, /is-spend-pill/);
+  assert.match(ballCss, /\.orb-shell\.is-expanded\s*\{\s*padding:\s*0 var\(--exp-pad-x\)/);
+
+  assert.doesNotMatch(panelSrc, /桥接任务会话|仪表板查看|接口 Base URL|MCP 地址尚未就绪|点「启动」|Cloudflare 已保存|PIN:/);
+  assert.doesNotMatch(logicSrc, /OAuth Token|Auth Token|Session Token|GitHub Token|API Key/);
+  assert.doesNotMatch(dashSrc, /项目总 Tokens|总会话数|占总会话|按工作目录|总 Tokens|tokens\s*·/);
+  assert.match(dashSrc, /extractErrorParts\(provider\.error_message\)/);
+  assert.doesNotMatch(fpSrc, /切词特征指纹/);
+  assert.match(fpSrc, /extractErrorParts\(reason\)/);
+  assert.doesNotMatch(dashHtml, /按会话数/);
+  assert.match(dashHtml, /<title>智枢 试验版 · 使用仪表板<\/title>/);
+  assert.match(indexHtml, /<title>智枢 · 试验版<\/title>/);
+
+  // 6. M5 Iter3 cleanup guards (read-only/read-write, PIN, limits.rs terms, ngrok UI labels, socket hang up)
+  const sockHang = extractErrorParts('请求失败：socket hang up');
+  assert.equal(sockHang.detail, '请求失败：socket hang up');
+  assert.doesNotMatch(sockHang.message, /[A-Za-z]/);
+
+  const wizardSrc = readFileSync(new URL('../panel/hub_wizard.ts', import.meta.url), 'utf8');
+  const limitsRs = readFileSync(new URL('src-tauri/src/monitor/limits.rs', root), 'utf8');
+  const toolsRs = readFileSync(new URL('src-tauri/src/mcp/tools.rs', root), 'utf8');
+  const serverRs = readFileSync(new URL('src-tauri/src/mcp/server.rs', root), 'utf8');
+  const libRs = readFileSync(new URL('src-tauri/src/lib.rs', root), 'utf8');
+  const cfRs = readFileSync(new URL('src-tauri/src/tunnel/cloudflare.rs', root), 'utf8');
+
+  assert.doesNotMatch(panelSrc, /已急停 \(只读\)|'只读'|'读写'|粘贴 ngrok 连接密钥|ngrok 已保存|\?\?\s*'ngrok'|\['ngrok',\s*'ngrok'/);
+  assert.match(panelSrc, /'● 已急停 \(只让 AI 看\)'/);
+  assert.match(panelSrc, /\['ngrok',\s*'固定域名'/);
+  assert.doesNotMatch(wizardSrc, /安全读写/);
+  assert.doesNotMatch(indexHtml, /只读导入文件夹|低危只读命令自动放行|ngrok 固定线路|粘贴 ngrok 连接密钥/);
+  assert.doesNotMatch(limitsRs, /API Key 限额|"会话额度"|中转站 Base URL/);
+  assert.doesNotMatch(toolsRs, /只读查看命令/);
+  assert.doesNotMatch(serverRs, /6 位配对码（PIN）|仅允许查看文件（只读）/);
+  assert.doesNotMatch(libRs, /ngrok 固定线路/);
+  assert.doesNotMatch(cfRs, /请检查 Cloudflare Tunnel Token 是否正确|未通过 Cloudflare 签名校验|未通过 Cloudflare 官方签名校验/);
+
+  const panelCss = readFileSync(new URL('../panel/panel.css', import.meta.url), 'utf8');
+  const menuCss = readFileSync(new URL('../ball-menu/menu.css', import.meta.url), 'utf8');
+  assert.match(panelCss, /\.bridge-ws-row\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(panelCss, /\.ws-name-btn\s*\{[^}]*min-width:\s*0/);
+  assert.doesNotMatch(panelCss, /\.ws-name-btn\s*\{[^}]*flex-shrink:\s*0/);
+  assert.match(menuCss, /\.bm-light-pill\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(menuCss, /\.bm-light-pill\s*>\s*span:last-child\s*\{[^}]*text-overflow:\s*ellipsis/);
+});
+
+test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal replaces window.confirm', async () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const ipcSrc = readFileSync(new URL('../shared/ipc.ts', import.meta.url), 'utf8');
+  const panelSrc = readFileSync(new URL('../panel/main.ts', import.meta.url), 'utf8');
+  const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
+
+  assert.match(indexHtml, /id="version-block-text"[^>]*>这个版本有严重问题，请下载新版/);
+  assert.match(ipcSrc, /export function askConfirm\(/);
+  assert.doesNotMatch(ipcSrc, /\.innerHTML\s*=/);
+  assert.doesNotMatch(dashSrc, /window\.confirm\(/);
+  const panelConfirms = [...panelSrc.matchAll(/window\.confirm\(/g)];
+  assert.equal(panelConfirms.length, 1, 'panel/main.ts should only retain synchronous confirmJobSwitch guard');
+
+  // Behavioral test for askConfirm with minimal DOM mock
+  type MockEl = {
+    tag: string;
+    type?: string;
+    textContent: string;
+    style: { cssText: string };
+    attrs: Record<string, string>;
+    children: MockEl[];
+    removed: boolean;
+    focused: boolean;
+    onclick: ((ev: { target: MockEl }) => void) | null;
+    setAttribute(k: string, v: string): void;
+    append(...nodes: MockEl[]): void;
+    appendChild(node: MockEl): void;
+    remove(): void;
+    focus(): void;
+  };
+  const makeEl = (tag: string): MockEl => ({
+    tag,
+    textContent: '',
+    style: { cssText: '' },
+    attrs: {},
+    children: [],
+    removed: false,
+    focused: false,
+    onclick: null,
+    setAttribute(k: string, v: string) {
+      this.attrs[k] = v;
+    },
+    append(...nodes: MockEl[]) {
+      this.children.push(...nodes);
+    },
+    appendChild(node: MockEl) {
+      this.children.push(node);
+    },
+    remove() {
+      this.removed = true;
+    },
+    focus() {
+      this.focused = true;
+    },
+  });
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  try {
+    const keyHolder: { fn: ((e: { key: string }) => void) | null } = { fn: null };
+    const body = makeEl('body');
+    (globalThis as { document: unknown }).document = {
+      body,
+      createElement: (tag: string) => makeEl(tag),
+      addEventListener: (_evt: string, fn: (e: { key: string }) => void) => {
+        keyHolder.fn = fn;
+      },
+      removeEventListener: (_evt: string, fn: (e: { key: string }) => void) => {
+        if (keyHolder.fn === fn) keyHolder.fn = null;
+      },
+    };
+
+    // 1. Clicking Cancel resolves false
+    const pCancel = askConfirm('确认撤回？', '确认撤回');
+    const ov1 = body.children[0];
+    const box1 = ov1.children[0];
+    assert.equal(box1.attrs.role, 'dialog');
+    assert.match(box1.style.cssText, /font-size:13px/);
+    const row1 = box1.children[1];
+    const [btnNo1, btnOk1] = row1.children;
+    assert.equal(btnNo1.textContent, '取消');
+    assert.equal(btnOk1.textContent, '确认撤回');
+    assert.match(btnNo1.style.cssText, /font-size:12px/);
+    assert.match(btnOk1.style.cssText, /font-size:12px/);
+    assert.equal(btnNo1.focused, true);
+    btnNo1.onclick?.({ target: btnNo1 });
+    assert.equal(await pCancel, false);
+    assert.equal(ov1.removed, true);
+    assert.equal(keyHolder.fn, null);
+
+    // 2. Clicking OK resolves true
+    body.children.length = 0;
+    const pOk = askConfirm('确认？');
+    const ov2 = body.children[0];
+    const [, btnOk2] = ov2.children[0].children[1].children;
+    btnOk2.onclick?.({ target: btnOk2 });
+    assert.equal(await pOk, true);
+
+    // 3. Pressing Escape resolves false
+    body.children.length = 0;
+    const pEsc = askConfirm('按Esc取消');
+    keyHolder.fn?.({ key: 'Escape' });
+    assert.equal(await pEsc, false);
+    assert.equal(keyHolder.fn, null);
+
+    // 4. Clicking backdrop overlay resolves false
+    body.children.length = 0;
+    const pBg = askConfirm('点遮罩取消');
+    const ov4 = body.children[0];
+    ov4.onclick?.({ target: ov4 });
+    assert.equal(await pBg, false);
+  } finally {
+    if (prevDoc === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  }
 });

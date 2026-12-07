@@ -82,6 +82,14 @@ impl CloudflareProvider {
         }
     }
 
+    pub fn verify_sha256_or_cleanup(path: &Path, expected_hex: &str) -> Result<(), AppError> {
+        if let Err(err) = Self::verify_sha256(path, expected_hex) {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub async fn ensure_binary(&self) -> Result<PathBuf, AppError> {
         if let Some(existing) = crate::hub::find_cloudflared_bin(Some(&self.bin_dir)) {
             return Ok(existing);
@@ -92,13 +100,13 @@ impl CloudflareProvider {
             return Ok(local_bin);
         }
 
-        // Download official cloudflared release into isolated data/bin/ (official GitHub first, then mirror fallbacks)
-        let (official_url, expected_sha256_url) = official_cloudflared_release_urls();
+        // Download pinned official cloudflared release into isolated data/bin/ (official GitHub first, then mirror fallbacks)
+        let (official_url, pinned_sha256) = official_cloudflared_release_urls();
         let candidate_urls = build_cloudflared_download_urls(official_url);
         let proxy_candidates =
             crate::tunnel::net_diag::proxy_candidates_for_url(official_url, &self.proxy_mode).await;
 
-        let mut downloaded: Option<(Vec<u8>, reqwest::Client)> = None;
+        let mut downloaded: Option<Vec<u8>> = None;
         let mut last_err = String::from("download cloudflared failed");
         'outer: for dl_url in &candidate_urls {
             for px_opt in &proxy_candidates {
@@ -116,7 +124,7 @@ impl CloudflareProvider {
                 match client.get(dl_url).send().await {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(bytes) if is_valid_cloudflared_binary(&bytes) => {
-                            downloaded = Some((bytes.to_vec(), client));
+                            downloaded = Some(bytes.to_vec());
                             break 'outer;
                         }
                         Ok(bytes) => {
@@ -136,66 +144,99 @@ impl CloudflareProvider {
                 }
             }
         }
-        let (bytes, client) = downloaded.ok_or(AppError::Tunnel(last_err))?;
+        let bytes = downloaded.ok_or(AppError::Tunnel(last_err))?;
 
-        let tmp = self.bin_dir.join(format!("{}.downloading", CLOUDFLARED_BIN_NAME));
+        let tmp = self.bin_dir.join(format!(
+            "{}.downloading.{}",
+            CLOUDFLARED_BIN_NAME,
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::write(&tmp, &bytes)?;
 
-        if let Some(sha_url) = expected_sha256_url {
-            if let Ok(r) = client.get(sha_url).send().await {
-                if let Ok(text) = r.text().await {
-                    if let Some(expected) = parse_sha256_for_asset(&text, official_url) {
-                        if let Err(err) = Self::verify_sha256(&tmp, &expected) {
-                            let _ = fs::remove_file(&tmp);
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-        }
+        // Fail-closed SHA-256 verification before any extraction or promotion (protects official & mirrors alike)
+        Self::verify_sha256_or_cleanup(&tmp, pinned_sha256)?;
 
         #[cfg(target_os = "macos")]
         {
-            // macOS release ships as `.tgz`; extract the binary before placing at local_bin
+            // macOS release ships as `.tgz`; extract into an isolated staging dir and verify codesign identity before promote
+            let stage_dir = self
+                .bin_dir
+                .join(format!(".cf_stage_{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&stage_dir)?;
             let tar_out = Command::new("tar")
                 .args([
                     "-xzf",
                     &tmp.to_string_lossy(),
                     "-C",
-                    &self.bin_dir.to_string_lossy(),
+                    &stage_dir.to_string_lossy(),
                 ])
                 .output();
             let _ = fs::remove_file(&tmp);
-            if !tar_out.is_ok_and(|o| o.status.success()) || !local_bin.is_file() {
+            let staged_bin = stage_dir.join(CLOUDFLARED_BIN_NAME);
+            if !tar_out.is_ok_and(|o| o.status.success()) || !staged_bin.is_file() {
+                let _ = fs::remove_dir_all(&stage_dir);
                 return Err(AppError::Tunnel("解压 macOS cloudflared 压缩包失败".into()));
             }
+            let staged_check = staged_bin.clone();
+            let sig_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let p = staged_check.to_string_lossy().to_string();
+                let verify = Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict", &p])
+                    .output()
+                    .map_err(|e| format!("codesign verify failed to spawn: {}", e))?;
+                if !verify.status.success() {
+                    return Err(format!(
+                        "codesign --verify failed: {}",
+                        String::from_utf8_lossy(&verify.stderr)
+                    ));
+                }
+                let dv = Command::new("/usr/bin/codesign")
+                    .args(["-dv", "--verbose=2", &p])
+                    .output()
+                    .map_err(|e| format!("codesign -dv failed to spawn: {}", e))?;
+                let info = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&dv.stdout),
+                    String::from_utf8_lossy(&dv.stderr)
+                );
+                if !dv.status.success()
+                    || !crate::platform::codesign_output_matches_vendor(&info, "Cloudflare")
+                {
+                    return Err("macOS codesign signer is not Cloudflare".into());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| AppError::Tunnel(e.to_string()))?;
+            if let Err(reason) = sig_res {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(AppError::Security(format!(
+                    "安全校验失败：备用线路组件未通过官方签名校验，已删除临时文件\n[技术详情] macOS cloudflared codesign failed: {}",
+                    reason
+                )));
+            }
+            if let Err(e) = fs::rename(&staged_bin, &local_bin) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e.into());
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
         }
         #[cfg(not(target_os = "macos"))]
         {
             #[cfg(windows)]
             {
                 let tmp_check = tmp.clone();
-                let sig_ok = tokio::task::spawn_blocking(move || {
-                    let p_str = tmp_check.display().to_string().replace('\'', "''");
-                    let script = format!(
-                        "$s=Get-AuthenticodeSignature -LiteralPath '{}'; if($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Cloudflare'){{'OK'}}else{{$s.Status}}",
-                        p_str
-                    );
-                    crate::hub::exec::run_cmd_timeout(
-                        Path::new("powershell"),
-                        &["-NoProfile", "-Command", &script],
-                        Duration::from_secs(12),
-                    )
-                    .map(|o| o.trim() == "OK")
+                let sig_res = tokio::task::spawn_blocking(move || {
+                    crate::platform::win::verify_pe_authenticode(&tmp_check, "Cloudflare")
                 })
                 .await
                 .map_err(|e| AppError::Tunnel(e.to_string()))?;
-                if !matches!(sig_ok, Ok(true)) {
+                if let Err(reason) = sig_res {
                     let _ = fs::remove_file(&tmp);
-                    return Err(AppError::Security(
-                        "安全校验失败：cloudflared.exe 缺少有效 Cloudflare 官方签名，已丢弃文件"
-                            .into(),
-                    ));
+                    return Err(AppError::Security(format!(
+                        "安全校验失败：备用线路组件未通过官方签名校验，已丢弃文件\n[技术详情] cloudflared.exe Authenticode failed: {}",
+                        reason
+                    )));
                 }
             }
             fs::rename(&tmp, &local_bin)?;
@@ -352,7 +393,7 @@ impl TunnelProvider for CloudflareProvider {
                 if let Ok(Some(status)) = ch.try_wait() {
                     let _ = self.disconnect().await;
                     return Err(AppError::Tunnel(format!(
-                        "cloudflared Named Tunnel exited immediately ({}): 请检查 Cloudflare Tunnel Token 是否正确",
+                        "固定域名模式启动失败，请检查备用线路连接密码是否正确\n[技术详情] cloudflared Named Tunnel exited immediately ({})",
                         status
                     )));
                 }
@@ -407,26 +448,26 @@ impl TunnelProvider for CloudflareProvider {
     }
 }
 
-fn official_cloudflared_release_urls() -> (&'static str, Option<&'static str>) {
+fn official_cloudflared_release_urls() -> (&'static str, &'static str) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
-            None,
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe",
+            "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba",
         )
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz",
-            None,
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-darwin-arm64.tgz",
+            "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60",
         )
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz",
-            None,
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-darwin-amd64.tgz",
+            "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7",
         )
     }
     #[cfg(not(any(
@@ -436,8 +477,8 @@ fn official_cloudflared_release_urls() -> (&'static str, Option<&'static str>) {
     )))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-            None,
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-linux-amd64",
+            "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
         )
     }
 }
@@ -469,13 +510,13 @@ fn is_valid_cloudflared_binary(bytes: &[u8]) -> bool {
     }
 }
 
-fn parse_sha256_for_asset(manifest: &str, asset_url: &str) -> Option<String> {
+pub fn parse_sha256_for_asset(manifest: &str, asset_url: &str) -> Option<String> {
     let filename = asset_url.rsplit('/').next()?;
     for line in manifest.lines() {
         if line.contains(filename) {
             if let Some(hex_tok) = line.split_whitespace().next() {
                 if hex_tok.len() == 64 && hex_tok.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(hex_tok.to_string());
+                    return Some(hex_tok.to_ascii_lowercase());
                 }
             }
         }
@@ -489,12 +530,51 @@ mod tests {
 
     #[test]
     fn cloudflared_download_urls_prioritize_official_and_validate_binary_magic() {
-        let urls = build_cloudflared_download_urls(
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
-        );
-        assert!(urls[0].starts_with("https://github.com/cloudflare/cloudflared/"));
+        let (official, sha) = official_cloudflared_release_urls();
+        assert!(official.contains("/releases/download/2026.12.0/"));
+        assert_eq!(sha.len(), 64);
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let urls = build_cloudflared_download_urls(official);
+        assert!(urls[0].starts_with("https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/"));
         assert!(urls.len() >= 2);
+        assert!(urls[1].contains("2026.12.0"));
         assert!(!is_valid_cloudflared_binary(b"<html>502 Bad Gateway</html>"));
         assert!(!is_valid_cloudflared_binary(b"MZtiny"));
+    }
+
+    #[test]
+    fn verify_sha256_or_cleanup_deletes_mismatched_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("cloudflared.downloading");
+        std::fs::write(&tmp, b"tampered-mirror-binary").unwrap();
+        let err = CloudflareProvider::verify_sha256_or_cleanup(
+            &tmp,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        assert!(matches!(err, Err(AppError::Security(_))));
+        assert!(!tmp.exists(), "mismatched temp file must be deleted");
+
+        let ok_file = dir.path().join("cloudflared.ok");
+        std::fs::write(&ok_file, b"abc").unwrap();
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        CloudflareProvider::verify_sha256_or_cleanup(&ok_file, expected).unwrap();
+        assert!(ok_file.exists());
+    }
+
+    #[test]
+    fn parse_sha256_for_asset_validates_hex_and_filename() {
+        let manifest = concat!(
+            "D0E5EA55D46D0D28E5B55029F5A960B08751594634EB75E43652AEEB0082BCBA  cloudflared-windows-amd64.exe\n",
+            "shorthex cloudflared-linux-amd64\n"
+        );
+        assert_eq!(
+            parse_sha256_for_asset(manifest, "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe").as_deref(),
+            Some("d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba")
+        );
+        assert_eq!(
+            parse_sha256_for_asset(manifest, "https://example.com/cloudflared-linux-amd64"),
+            None
+        );
     }
 }

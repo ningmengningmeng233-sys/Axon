@@ -12,6 +12,12 @@ pub struct ReleaseCheckResult {
     pub has_update: bool,
     pub release_url: String,
     pub notes: String,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub force_blocked: bool,
+    #[serde(default)]
+    pub source_ok: bool,
 }
 
 pub fn detect_running_in_temp() -> bool {
@@ -117,7 +123,9 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
                 "config.json",
                 "secrets.enc",
                 "token_stats.json",
+                "daily_spend.json",
                 "bridge_peers.json",
+                "bg.webp",
             ] {
                 let s = src_data.join(fname);
                 if s.is_file() {
@@ -228,16 +236,54 @@ pub fn build_redacted_diagnostics(
     scrub_user_paths(&lines.join("\n"))
 }
 
-pub async fn check_github_latest_release(_proxy_mode: &ProxyMode) -> ReleaseCheckResult {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    ReleaseCheckResult {
-        current_version: current.clone(),
-        latest_version: None,
-        has_update: false,
-        release_url: String::new(),
-        notes: format!(
-            "当前为智枢 试验版 (v{})，内部测试版本不支持外部自助下载更新，如需新版请联系提供方获取。",
-            current
-        ),
+pub fn release_check_from_remote_snapshot(
+    snap: &crate::remote_config::RemoteConfigStateSnapshot,
+) -> ReleaseCheckResult {
+    if snap.source_ok {
+        let notes = if snap.release_notes.trim().is_empty() {
+            if snap.update_available {
+                format!(
+                    "发现新版本 v{}（当前 v{}），可点击下载安装。",
+                    snap.latest_version.as_deref().unwrap_or(""),
+                    snap.current_version
+                )
+            } else {
+                format!("当前已是最新版本（v{}）。", snap.current_version)
+            }
+        } else {
+            snap.release_notes.clone()
+        };
+        ReleaseCheckResult {
+            current_version: snap.current_version.clone(),
+            latest_version: snap.latest_version.clone(),
+            has_update: snap.update_available,
+            release_url: snap.download_url.clone().unwrap_or_default(),
+            notes,
+            min_version: snap.min_version.clone(),
+            force_blocked: snap.force_blocked,
+            source_ok: true,
+        }
+    } else {
+        ReleaseCheckResult {
+            current_version: snap.current_version.clone(),
+            latest_version: None,
+            has_update: false,
+            release_url: String::new(),
+            notes: format!(
+                "当前已是本地版本（v{}），暂未获取到线上版本信息，稍后会自动重查。",
+                snap.current_version
+            ),
+            min_version: None,
+            force_blocked: false,
+            source_ok: false,
+        }
     }
+}
+
+/// 无状态版本检查兜底辅助函数；主命令 `check_app_update_cmd` 直接复用
+/// `AppRuntimeState::remote_config`（支持 `AppConfig` URL 覆盖与磁盘缓存）。
+pub async fn check_github_latest_release(proxy_mode: &ProxyMode) -> ReleaseCheckResult {
+    let mgr = crate::remote_config::RemoteConfigManager::new_in_memory();
+    let _ = mgr.refresh(proxy_mode, None).await;
+    release_check_from_remote_snapshot(&mgr.snapshot())
 }

@@ -223,17 +223,24 @@ fn decode_bytes(raw: &[u8]) -> Result<(TextEncodingKind, String), CodecError> {
         return Ok((TextEncodingKind::Utf8, s.to_string()));
     }
 
-    // Use chardetng cleanly without forcing unrelated encodings (Windows-1252 / Shift-JIS) through GBK
+    // Use chardetng cleanly without forcing unrelated encodings (Windows-1252 / Shift-JIS) or corrupted UTF-8 through GBK
     let mut detector = EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     detector.feed(raw, true);
     let guessed = detector.guess(None, chardetng::Utf8Detection::Allow);
 
+    if guessed == UTF_8 {
+        return Err(CodecError::DecodeFailed(
+            "invalid UTF-8 byte sequence; refusing lossy GB18030 fallback".into(),
+        ));
+    }
+
     let enc: &'static Encoding = if guessed == GBK || guessed == GB18030 {
         GB18030
-    } else if guessed == UTF_8 {
-        GB18030
     } else {
-        guessed
+        return Err(CodecError::DecodeFailed(format!(
+            "unsupported non-UTF-8 encoding for lossless roundtrip: {}",
+            guessed.name()
+        )));
     };
 
     let (cow, _, had_err) = enc.decode(raw);
@@ -243,12 +250,7 @@ fn decode_bytes(raw: &[u8]) -> Result<(TextEncodingKind, String), CodecError> {
             enc.name()
         )));
     }
-    let kind = if enc == UTF_8 {
-        TextEncodingKind::Utf8
-    } else {
-        TextEncodingKind::Gbk
-    };
-    Ok((kind, cow.into_owned()))
+    Ok((TextEncodingKind::Gbk, cow.into_owned()))
 }
 
 fn encode_bytes(text: &str, encoding: TextEncodingKind) -> Vec<u8> {

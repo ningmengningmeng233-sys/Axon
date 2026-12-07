@@ -173,18 +173,16 @@ async fn run_hidden_timeout(
     }
 }
 
+const TAILSCALE_MISSING_MSG: &str =
+    "未检测到 Tailscale（请先安装并登录 Tailscale，或在设置中改用免注册线路）";
+
 #[async_trait]
 impl TunnelProvider for TailscaleFunnelProvider {
     async fn connect(&mut self, local_port: u16) -> Result<String, AppError> {
         let bin = tokio::task::spawn_blocking(Self::find_tailscale_bin)
             .await
             .map_err(|e| AppError::Tunnel(e.to_string()))?
-            .ok_or_else(|| {
-                AppError::Tunnel(
-                    "未检测到 Tailscale CLI（请先安装并登录 Tailscale，或在设置中切换 ngrok / Cloudflare）"
-                        .into(),
-                )
-            })?;
+            .ok_or_else(|| AppError::Tunnel(TAILSCALE_MISSING_MSG.into()))?;
 
         let status_json =
             run_hidden_timeout(&bin, &["status", "--json"], Duration::from_secs(5)).await?;
@@ -246,5 +244,13 @@ mod tests {
 
         let no_dns = r#"{"BackendState":"Running","Self":{"DNSName":""}}"#;
         assert!(TailscaleFunnelProvider::parse_status_https_url(no_dns).is_err());
+    }
+
+    #[test]
+    fn missing_tailscale_message_triggers_fatal_tunnel_stop_and_avoids_tech_jargon() {
+        assert!(super::super::is_fatal_tunnel_error(TAILSCALE_MISSING_MSG));
+        assert!(!TAILSCALE_MISSING_MSG.contains("CLI"));
+        assert!(!TAILSCALE_MISSING_MSG.contains("Cloudflare"));
+        assert!(!TAILSCALE_MISSING_MSG.contains("ngrok"));
     }
 }

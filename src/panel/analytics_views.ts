@@ -119,11 +119,11 @@ function appendTokenSplitRail(
     line.append(lWrap, mk('span', 'token-split-val', formatExactNum(val)));
     rail.appendChild(line);
   };
-  addSplitLine('Input（缓存命中）', `${split.cacheHitPct}%`, split.cacheReadTokens);
-  addSplitLine('Input（缓存未命中）', `${split.cacheMissPct}%`, split.cacheMissTokens);
-  addSplitLine('Output', '', split.outputTokens);
+  addSplitLine('输入（已缓存）', `${split.cacheHitPct}%`, split.cacheReadTokens);
+  addSplitLine('输入（新读取）', `${split.cacheMissPct}%`, split.cacheMissTokens);
+  addSplitLine('AI 回答', '', split.outputTokens);
   if (split.reasoningTokens > 0) {
-    addSplitLine('Reasoning（推理）', '', split.reasoningTokens);
+    addSplitLine('深度思考', '', split.reasoningTokens);
   }
   container.appendChild(rail);
 }
@@ -149,7 +149,7 @@ function buildQuickPeriodToolbar(
   sortBtn.type = 'button';
   sortBtn.addEventListener('click', () => onChangeSort(sortBy === 'tokens' ? 'cost' : 'tokens'));
 
-  const dashLink = mk('button', 'mini-link', '仪表板 ›');
+  const dashLink = mk('button', 'mini-link', '用量统计 ›');
   dashLink.type = 'button';
   dashLink.addEventListener('click', () => onOpenWideDashboard());
 
@@ -389,7 +389,7 @@ export function renderTrendsCompareView(
     b.addEventListener('click', () => callbacks.onChangeDays(r.days));
     rangeSeg.appendChild(b);
   }
-  const dashBtn = mk('button', 'ctrl-btn ctrl-accent', '仪表板 ↗');
+  const dashBtn = mk('button', 'ctrl-btn ctrl-accent', '用量统计 ↗');
   dashBtn.type = 'button';
   dashBtn.addEventListener('click', () => callbacks.onOpenWideDashboard());
   toolbar1.append(rangeSeg, dashBtn);
@@ -409,7 +409,7 @@ export function renderTrendsCompareView(
   }
   const metricSeg = mk('div', 'period-pills');
   for (const mt of [
-    { id: 'tokens' as const, label: 'Tokens' },
+    { id: 'tokens' as const, label: '用量' },
     { id: 'cost' as const, label: currency === 'CNY' ? '费用 ¥' : '费用 $' },
   ]) {
     const b = mk('button', `period-pill${viewState.metric === mt.id ? ' active' : ''}`, mt.label);
@@ -985,7 +985,7 @@ export function renderProjectsDeepView(
     mk(
       'div',
       'subview-meta-strip',
-      `${getUsagePeriodLabel(period)} · ${rawProjects.length} 个项目 · ${totalSessions} 次会话 · ${formatCompactTokens(projTotalTok)} (${formatReadableMoneyFromUsd(projTotalCost, currency, monitor.usd_to_cny)})`,
+      `${getUsagePeriodLabel(period)} · ${rawProjects.length} 个项目 · ${totalSessions} 次对话 · ${formatCompactTokens(projTotalTok)} (${formatReadableMoneyFromUsd(projTotalCost, currency, monitor.usd_to_cny)})`,
     ),
   );
 
@@ -1024,7 +1024,7 @@ export function renderProjectsDeepView(
     title.title = project.path || project.label;
     left.append(icon, title);
     if (project.session_count > 0) {
-      left.appendChild(mk('span', 'bd-raw', `${project.session_count}会话`));
+      left.appendChild(mk('span', 'bd-raw', `${project.session_count}对话`));
     }
 
     const curMetric = viewState.sortBy === 'cost' ? project.cost_usd : project.total_tokens;
@@ -1178,9 +1178,9 @@ export function renderModelsDeepView(
     const subMeta = mk('div', 'model-rank-sub');
     subMeta.appendChild(mk('span', undefined, `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`));
     if (callbacks.onOpenFingerprint) {
-      const fpBtn = mk('button', 'model-fp-btn', '验指纹 ↗');
+      const fpBtn = mk('button', 'model-fp-btn', '验真假 ↗');
       fpBtn.type = 'button';
-      fpBtn.title = `前往仪表板校验「${m.model}」真实模型指纹`;
+      fpBtn.title = `前往用量统计检测「${m.model}」是不是真货`;
       fpBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         callbacks.onOpenFingerprint?.(m.model, m.provider);

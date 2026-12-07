@@ -94,64 +94,81 @@ fn fullscreen_check_and_power_resume_registration_are_safe() {
 #[cfg(windows)]
 #[test]
 fn ball_expand_geometry_shifts_left_on_right_dock_restores_and_is_idempotent() {
-    use lingoball_v2_lib::platform::win::compute_ball_expand_geometry;
+    use lingoball_v2_lib::platform::win::compute_ball_expand_geometry_for_tier;
 
     let work = (0, 0, 1920, 1040);
 
-    // 100% DPI right-docked: x = 1920 - 72 - 8 = 1840
-    let g1 = compute_ball_expand_geometry((1840, 800, 1912, 872), work, 1.0, true, false, 0);
-    assert_eq!(g1.x, 1676); // 1920 - 236 - 8
-    assert_eq!(g1.width, 236);
-    assert_eq!(g1.height, 72);
+    // Tier 1 (md, default): collapsed=58, expanded=292, delta=234; right-docked x = 1920 - 58 - 8 = 1854
+    let g1 = compute_ball_expand_geometry_for_tier((1854, 800, 1912, 858), work, 1.0, true, false, 0, 1);
+    assert_eq!(g1.x, 1620); // 1920 - 292 - 8
+    assert_eq!(g1.width, 292);
+    assert_eq!(g1.height, 58);
     assert!(g1.next_expanded);
-    assert_eq!(g1.next_shifted_left, 164);
+    assert_eq!(g1.next_shifted_left, 234);
 
     // Repeat expand=true must be idempotent (must NOT shift left again)
-    let g_repeat = compute_ball_expand_geometry(
+    let g_repeat = compute_ball_expand_geometry_for_tier(
         (g1.x, g1.y, g1.x + g1.width, g1.y + g1.height),
         work,
         1.0,
         true,
         g1.next_expanded,
         g1.next_shifted_left,
+        1,
     );
-    assert_eq!(g_repeat.x, 1676);
-    assert_eq!(g_repeat.next_shifted_left, 164);
+    assert_eq!(g_repeat.x, 1620);
+    assert_eq!(g_repeat.next_shifted_left, 234);
 
     // Collapse restores exact original right-docked x
-    let g_collapse = compute_ball_expand_geometry(
+    let g_collapse = compute_ball_expand_geometry_for_tier(
         (g1.x, g1.y, g1.x + g1.width, g1.y + g1.height),
         work,
         1.0,
         false,
         g1.next_expanded,
         g1.next_shifted_left,
+        1,
     );
-    assert_eq!(g_collapse.x, 1840);
-    assert_eq!(g_collapse.width, 72);
+    assert_eq!(g_collapse.x, 1854);
+    assert_eq!(g_collapse.width, 58);
     assert!(!g_collapse.next_expanded);
     assert_eq!(g_collapse.next_shifted_left, 0);
 
-    // 150% DPI right-docked: collapsed=108, expanded=354, delta=246
-    let g_dpi = compute_ball_expand_geometry((1804, 700, 1912, 808), work, 1.5, true, false, 0);
-    assert_eq!(g_dpi.width, 354);
-    assert_eq!(g_dpi.height, 108);
-    assert_eq!(g_dpi.x, 1558);
-    assert_eq!(g_dpi.next_shifted_left, 246);
+    // Tier 0 (sm): collapsed=50, expanded=268, delta=218
+    let g_sm = compute_ball_expand_geometry_for_tier((1862, 800, 1912, 850), work, 1.0, true, false, 0, 0);
+    assert_eq!(g_sm.width, 268);
+    assert_eq!(g_sm.height, 50);
+    assert_eq!(g_sm.x, 1644);
+    assert_eq!(g_sm.next_shifted_left, 218);
 
-    let g_dpi_collapse = compute_ball_expand_geometry(
+    // Tier 2 (lg): collapsed=72, expanded=320, delta=248
+    let g_lg = compute_ball_expand_geometry_for_tier((1840, 800, 1912, 872), work, 1.0, true, false, 0, 2);
+    assert_eq!(g_lg.width, 320);
+    assert_eq!(g_lg.height, 72);
+    assert_eq!(g_lg.x, 1592);
+    assert_eq!(g_lg.next_shifted_left, 248);
+
+    // 150% DPI (md tier=1): collapsed=87, expanded=438, delta=351
+    let g_dpi = compute_ball_expand_geometry_for_tier((1825, 700, 1912, 787), work, 1.5, true, false, 0, 1);
+    assert_eq!(g_dpi.width, 438);
+    assert_eq!(g_dpi.height, 87);
+    assert_eq!(g_dpi.x, 1474);
+    assert_eq!(g_dpi.next_shifted_left, 351);
+
+    let g_dpi_collapse = compute_ball_expand_geometry_for_tier(
         (g_dpi.x, g_dpi.y, g_dpi.x + g_dpi.width, g_dpi.y + g_dpi.height),
         work,
         1.5,
         false,
         g_dpi.next_expanded,
         g_dpi.next_shifted_left,
+        1,
     );
-    assert_eq!(g_dpi_collapse.x, 1804);
-    assert_eq!(g_dpi_collapse.width, 108);
+    assert_eq!(g_dpi_collapse.x, 1825);
+    assert_eq!(g_dpi_collapse.width, 87);
 
     // Left-docked ball does not shift left
-    let g_left = compute_ball_expand_geometry((8, 800, 80, 872), work, 1.0, true, false, 0);
+    let g_left = compute_ball_expand_geometry_for_tier((8, 800, 66, 858), work, 1.0, true, false, 0, 1);
     assert_eq!(g_left.x, 8);
     assert_eq!(g_left.next_shifted_left, 0);
 }

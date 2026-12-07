@@ -9,7 +9,10 @@ use crate::log_vault::{ActivityEvent, ActivityStatus, LogVault};
 use crate::mcp::bridge_fingerprint::BridgeFingerprintEngine;
 use crate::platform::default_driver;
 use crate::security::{
-    approval::{ApprovalDecision, ApprovalGate, ApprovalKind, ApprovalRequest},
+    approval::{
+        ApprovalDecision, ApprovalFingerprint, ApprovalGate, ApprovalKind, ApprovalRequest,
+        VerifiedApprovalFacts,
+    },
     checkpoint::CheckpointStore,
     cmd_guard::{CmdGuard, RiskLevel},
     path_guard::PathGuard,
@@ -23,6 +26,8 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -71,6 +76,7 @@ type ApprovalSettledSinkFn = Arc<dyn Fn(&ApprovalDecision) + Send + Sync>;
 type ActivitySinkFn = Arc<dyn Fn(&ActivityEvent) + Send + Sync>;
 type ProgressSinkFn = Arc<dyn Fn(&BallProgressPayload) + Send + Sync>;
 type BridgeFpSinkFn = Arc<dyn Fn() + Send + Sync>;
+type McpConnectedSinkFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 struct RulesCacheEntry {
     workspace_id: String,
@@ -111,6 +117,7 @@ pub struct McpToolsInner {
     pub progress_sink: RwLock<Option<ProgressSinkFn>>,
     pub bridge_fp: RwLock<Arc<BridgeFingerprintEngine>>,
     pub bridge_fp_sink: RwLock<Option<BridgeFpSinkFn>>,
+    pub mcp_connected_sink: RwLock<Option<McpConnectedSinkFn>>,
     pub dropped_files: RwLock<Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>>,
     pub data_bin_dir: RwLock<Option<PathBuf>>,
     pub token_stats: Arc<TokenStatsEngine>,
@@ -189,15 +196,18 @@ pub struct ReadFilesArgs {
     pub files: Vec<ReadFilesItem>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct WriteFileArgs {
     pub path: String,
     pub content: String,
     #[serde(default)]
     pub expected_etag: Option<String>,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct EditHunkArg {
     pub old_string: String,
     pub new_string: String,
@@ -205,7 +215,7 @@ pub struct EditHunkArg {
     pub replace_all: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct EditFileArgs {
     pub path: String,
     #[serde(default)]
@@ -220,9 +230,12 @@ pub struct EditFileArgs {
     pub expected_etag: Option<String>,
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct WriteBinaryFileArgs {
     pub path: String,
     pub base64_data: String,
@@ -230,26 +243,38 @@ pub struct WriteBinaryFileArgs {
     pub append: Option<bool>,
     #[serde(default)]
     pub chunk_token: Option<String>,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DeletePathArgs {
     pub path: String,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct MovePathArgs {
     pub from: String,
     pub to: String,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunCommandArgs {
     pub command: String,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub background: Option<bool>,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -289,7 +314,7 @@ pub struct PhoneScreenArgs {
     pub include_screenshot: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PhoneControlArgs {
     pub action: String,
     #[serde(default)]
@@ -308,6 +333,9 @@ pub struct PhoneControlArgs {
     pub key: Option<String>,
     #[serde(default)]
     pub package: Option<String>,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 pub struct LingoMcpService {
@@ -318,7 +346,7 @@ pub struct LingoMcpService {
 impl Clone for LingoMcpService {
     fn clone(&self) -> Self {
         Self {
-            tool_router: Self::tool_router(),
+            tool_router: Self::build_tool_router(),
             inner: Arc::clone(&self.inner),
         }
     }
@@ -376,6 +404,7 @@ impl LingoMcpService {
             progress_sink: RwLock::new(None),
             bridge_fp: RwLock::new(Arc::new(BridgeFingerprintEngine::new(None))),
             bridge_fp_sink: RwLock::new(None),
+            mcp_connected_sink: RwLock::new(None),
             dropped_files: RwLock::new(Arc::new(Mutex::new(Vec::new()))),
             data_bin_dir: RwLock::new(None),
             token_stats,
@@ -386,9 +415,53 @@ impl LingoMcpService {
             rules_cache: Mutex::new(None),
         });
         Ok(Self {
-            tool_router: Self::tool_router(),
+            tool_router: Self::build_tool_router(),
             inner,
         })
+    }
+
+    fn build_tool_router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        const REASON_TOOLS: [&str; 7] = [
+            "write_file",
+            "edit_file",
+            "write_binary_file",
+            "delete_path",
+            "move_path",
+            "run_command",
+            "phone_control",
+        ];
+        const REASON_DESC: &str = "用一句中文说明你要做什么、为什么（会展示给桌面用户确认）";
+        for name in REASON_TOOLS {
+            if let Some(route) = router.map.get_mut(name) {
+                let mut schema = (*route.attr.input_schema).clone();
+                if let Some(props) = schema
+                    .entry("properties".to_string())
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                {
+                    props.insert(
+                        "reason".to_string(),
+                        serde_json::json!({
+                            "type": "string",
+                            "description": REASON_DESC,
+                        }),
+                    );
+                }
+                let req_arr = schema
+                    .entry("required".to_string())
+                    .or_insert_with(|| serde_json::json!([]));
+                if let Some(arr) = req_arr.as_array_mut() {
+                    if !arr.iter().any(|v| v.as_str() == Some("reason")) {
+                        arr.push(serde_json::Value::String("reason".to_string()));
+                    }
+                } else {
+                    *req_arr = serde_json::json!(["reason"]);
+                }
+                route.attr.input_schema = Arc::new(schema);
+            }
+        }
+        router
     }
 
     pub fn new_for_test(ws_root: &Path) -> Self {
@@ -498,6 +571,33 @@ impl LingoMcpService {
             .bridge_fp_sink
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    pub fn set_mcp_connected_sink(&self, sink: McpConnectedSinkFn) {
+        *self
+            .inner
+            .mcp_connected_sink
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    fn notify_legal_tool_call(&self, ws: &WorkspaceRuntimeHandle, tool_name: &str) {
+        let sink = self
+            .inner
+            .mcp_connected_sink
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(cb) = sink {
+            let root = ws.path_guard.canonical_root();
+            let folder_name = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| root.display().to_string());
+            cb(&ws.workspace_id, &folder_name, tool_name);
+        }
     }
 
     pub fn bridge_fp(&self) -> Arc<BridgeFingerprintEngine> {
@@ -688,29 +788,6 @@ impl LingoMcpService {
         Ok(())
     }
 
-    async fn request_approval(
-        &self,
-        ws: &WorkspaceRuntimeHandle,
-        kind: ApprovalKind,
-        title: String,
-        detail: String,
-        diff_preview: Option<String>,
-        allow_session_grant: bool,
-        target_path: Option<PathBuf>,
-    ) -> Result<ApprovalDecision, AppError> {
-        self.request_approval_inner(
-            ws,
-            kind,
-            title,
-            detail,
-            diff_preview,
-            allow_session_grant,
-            target_path,
-            None,
-        )
-        .await
-    }
-
     async fn request_approval_inner(
         &self,
         ws: &WorkspaceRuntimeHandle,
@@ -721,6 +798,9 @@ impl LingoMcpService {
         allow_session_grant: bool,
         target_path: Option<PathBuf>,
         editable_command: Option<String>,
+        ai_reason: Option<String>,
+        verified_facts: VerifiedApprovalFacts,
+        fingerprint: Option<ApprovalFingerprint>,
     ) -> Result<ApprovalDecision, AppError> {
         let req = ApprovalRequest {
             id: uuid::Uuid::new_v4().to_string(),
@@ -731,6 +811,9 @@ impl LingoMcpService {
             diff_preview,
             allow_session_grant,
             editable_command,
+            ai_reason,
+            verified_facts,
+            fingerprint,
         };
         let sink = self
             .inner
@@ -748,19 +831,10 @@ impl LingoMcpService {
             | ApprovalDecision::ApprovedSession { .. }
             | ApprovalDecision::ApprovedEdited { .. } => Ok(dec),
             ApprovalDecision::Denied => Err(AppError::Security("operation denied by user".into())),
-            ApprovalDecision::Timeout => {
-                self.emit_progress("审批超时", "warn", 2600);
-                if let Some(cb) = self
-                    .inner
-                    .approval_settled_sink
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone()
-                {
-                    cb(&ApprovalDecision::Timeout);
-                }
-                Err(AppError::Security("approval request timed out".into()))
-            }
+            ApprovalDecision::ParkedRetry => Err(AppError::ApprovalParked(
+                "用户还没有在桌面端点击确认，该审批请求已保留在审批窗中。请不要修改参数，稍后使用完全相同的工具名和参数重试一次；用户同意后 10 分钟内同参数重试将直接放行。"
+                    .into(),
+            )),
             ApprovalDecision::KillSwitched => {
                 Err(AppError::Security("blocked by active Kill Switch".into()))
             }
@@ -869,6 +943,20 @@ impl LingoMcpService {
         tool_err(msg)
     }
 
+    fn finish_app_err(
+        &self,
+        ws: &WorkspaceRuntimeHandle,
+        tool: &str,
+        args_tokens: u64,
+        err: AppError,
+        activity_status: Option<ActivityStatus>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let AppError::ApprovalParked(msg) = err {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+        }
+        self.finish_err(ws, tool, args_tokens, err, activity_status)
+    }
+
     pub async fn call_read_file_for_test(
         &self,
         path: &str,
@@ -936,6 +1024,7 @@ impl LingoMcpService {
             path: path.to_string(),
             content: content.to_string(),
             expected_etag: expected_etag.map(ToString::to_string),
+            reason: None,
         })
         .await
     }
@@ -952,6 +1041,7 @@ impl LingoMcpService {
             base64_data: base64_data.to_string(),
             append: Some(append),
             chunk_token: chunk_token.map(ToString::to_string),
+            reason: None,
         })
         .await
     }
@@ -975,13 +1065,43 @@ impl LingoMcpService {
             .unwrap_or_else(|p| p.into_inner())
             .auto_approve_normal_writes;
 
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "write_file".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
+        let (files_preview, total_files) =
+            collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
+
         if is_script || is_lingo_cfg {
             let title = if is_lingo_cfg {
                 format!("修改智枢规则/配置: {}", args.path)
             } else {
                 format!("写入可执行脚本: {}", args.path)
             };
-            self.request_approval(
+            let facts = VerifiedApprovalFacts {
+                action_label: if is_lingo_cfg {
+                    "修改智枢安全规则或屏蔽配置".to_string()
+                } else {
+                    "写入可执行脚本文件".to_string()
+                },
+                files_preview,
+                total_files,
+                risk_level: if is_hard_script {
+                    RiskLevel::Red
+                } else {
+                    RiskLevel::Yellow
+                },
+                risk_reason: if is_hard_script {
+                    "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+                } else {
+                    "脚本文件后续可能被电脑直接执行，需要你确认".to_string()
+                },
+                raw_command: None,
+                raw_diff: None,
+            };
+            self.request_approval_inner(
                 &ws,
                 ApprovalKind::ScriptWrite,
                 title,
@@ -989,10 +1109,23 @@ impl LingoMcpService {
                 None,
                 !is_hard_script,
                 Some(target.as_path().to_path_buf()),
+                None,
+                ai_reason,
+                facts,
+                Some(fp),
             )
             .await?;
         } else if !auto_write {
-            self.request_approval(
+            let facts = VerifiedApprovalFacts {
+                action_label: "写入或覆盖文件内容".to_string(),
+                files_preview,
+                total_files,
+                risk_level: RiskLevel::Yellow,
+                risk_reason: "会修改或新建文件夹里的文件内容".to_string(),
+                raw_command: None,
+                raw_diff: None,
+            };
+            self.request_approval_inner(
                 &ws,
                 ApprovalKind::FileWrite,
                 format!("写入文件: {}", args.path),
@@ -1000,6 +1133,10 @@ impl LingoMcpService {
                 None,
                 true,
                 Some(target.as_path().to_path_buf()),
+                None,
+                ai_reason,
+                facts,
+                Some(fp),
             )
             .await?;
         }
@@ -1055,61 +1192,45 @@ impl LingoMcpService {
             .decode(args.base64_data.trim())
             .map_err(|e| AppError::Mcp(format!("invalid base64 payload: {}", e)))?;
 
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "write_binary_file".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
+        let (files_preview, total_files) =
+            collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
+
         let append = args.append.unwrap_or(false);
-        let next_chunk_token = if append {
-            let valid_chunk = args.chunk_token.as_deref().is_some_and(|tok| {
-                self.inner.approval_gate.verify_and_consume_binary_chunk(
-                    &ws.workspace_id,
-                    target.as_path(),
-                    tok,
-                )
-            });
-            if valid_chunk {
-                Some(
-                    self.inner
-                        .approval_gate
-                        .issue_binary_chunk_token(&ws.workspace_id, target.as_path()),
-                )
-            } else {
-                let dec = self
-                    .request_approval(
-                        &ws,
-                        ApprovalKind::BinaryWrite { chunk_token: None },
-                        format!("追加二进制文件: {}", args.path),
-                        format!("{} ({} bytes, append=true)", args.path, bytes.len()),
-                        None,
-                        true,
-                        Some(target.as_path().to_path_buf()),
-                    )
-                    .await?;
-                match dec {
-                    ApprovalDecision::ApprovedSession { chunk_token } => chunk_token,
-                    _ => Some(
-                        self.inner
-                            .approval_gate
-                            .issue_binary_chunk_token(&ws.workspace_id, target.as_path()),
-                    ),
-                }
-            }
+        let protected = ApprovalGate::protected_binary_path(target.as_path());
+        let valid_chunk = !protected && append && args.chunk_token.as_deref().is_some_and(|token| {
+            self.inner.approval_gate.verify_and_consume_binary_chunk(&ws.workspace_id, target.as_path(), token)
+        });
+        let next_chunk_token = if valid_chunk {
+            Some(self.inner.approval_gate.issue_binary_chunk_token(&ws.workspace_id, target.as_path()))
         } else {
-            let dec = self
-                .request_approval(
-                    &ws,
-                    ApprovalKind::BinaryWrite { chunk_token: None },
-                    format!("写入二进制文件: {}", args.path),
-                    format!("{} ({} bytes)", args.path, bytes.len()),
-                    None,
-                    true,
-                    Some(target.as_path().to_path_buf()),
-                )
-                .await?;
-            match dec {
-                ApprovalDecision::ApprovedSession { chunk_token } => chunk_token,
-                _ => Some(
-                    self.inner
-                        .approval_gate
-                        .issue_binary_chunk_token(&ws.workspace_id, target.as_path()),
-                ),
+            let rel = target.rel_to(ws.path_guard.canonical_root());
+            let facts = VerifiedApprovalFacts {
+                action_label: format!("{}二进制文件（{} 字节）", if append { "追加" } else { "写入" }, bytes.len()),
+                files_preview,
+                total_files,
+                risk_level: if PathGuard::is_lingo_config(&rel) || PathGuard::is_git_hook(&rel) { RiskLevel::Red } else { RiskLevel::Yellow },
+                risk_reason: "二进制文件内容无法直接用文本对比预览，请确认是否允许写入".to_string(),
+                raw_command: None,
+                raw_diff: None,
+            };
+            let kind = if protected { ApprovalKind::ScriptWrite } else { ApprovalKind::BinaryWrite { chunk_token: None } };
+            let decision = self.request_approval_inner(
+                &ws, kind, format!("{}: {}", facts.action_label, args.path),
+                format!("{} ({} bytes, append={append})", args.path, bytes.len()),
+                None, !protected, Some(target.as_path().to_path_buf()), None, ai_reason, facts, Some(fp),
+            ).await?;
+            if protected {
+                None
+            } else if let ApprovalDecision::ApprovedSession { chunk_token } = decision {
+                chunk_token
+            } else {
+                Some(self.inner.approval_gate.issue_binary_chunk_token(&ws.workspace_id, target.as_path()))
             }
         };
 
@@ -1171,6 +1292,7 @@ impl LingoMcpService {
         Parameters(_args): Parameters<WorkspaceInfoArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "workspace_info");
         let (rules_source, rules_text) = self.load_cached_rules_with_source(&ws);
         let rules_preview = truncate_utf8_bytes(&rules_text, 2048);
         let ignore_patterns = ws.path_guard.ignore_patterns();
@@ -1207,6 +1329,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<ListDirectoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "list_directory");
         let rel = args.path.as_deref().unwrap_or(".");
         let args_tokens = estimate_tokens(rel);
         let target = match ws.path_guard.validate_read(rel) {
@@ -1257,6 +1380,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<FindFilesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "find_files");
         let args_tokens = estimate_tokens(&args.pattern);
         let limit = args.limit.unwrap_or(200).clamp(1, 2000);
         let pat = if args.pattern.trim().is_empty() {
@@ -1302,6 +1426,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<SearchTextArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "search_text");
         let args_tokens = estimate_tokens(&args.query)
             + args.glob.as_deref().map(estimate_tokens).unwrap_or(0);
         let is_regex = args.is_regex.unwrap_or(false);
@@ -1357,6 +1482,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<ReadFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "read_file");
         let args_tokens = estimate_tokens(&args.path)
             + args
                 .if_none_match
@@ -1446,6 +1572,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<ReadFilesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "read_files");
         let mut results = Vec::new();
         let mut args_tokens: u64 = 0;
         let mut saved_tokens_acc: u64 = 0;
@@ -1530,6 +1657,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<WriteFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "write_file");
         let args_tokens = estimate_tokens(&args.path)
             + estimate_tokens(&args.content)
             + args
@@ -1545,7 +1673,7 @@ impl LingoMcpService {
                 } else {
                     ActivityStatus::Failed
                 };
-                self.finish_err(&ws, "write_file", args_tokens, e, Some(st))
+                self.finish_app_err(&ws, "write_file", args_tokens, e, Some(st))
             }
         }
     }
@@ -1559,6 +1687,13 @@ impl LingoMcpService {
         Parameters(args): Parameters<EditFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "edit_file");
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "edit_file".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let hunks = match resolve_edit_hunks(&args) {
             Ok(h) => h,
             Err(e) => return self.finish_err(&ws, "edit_file", estimate_tokens(&args.path), e, Some(ActivityStatus::Failed)),
@@ -1670,14 +1805,38 @@ impl LingoMcpService {
             .unwrap_or_else(|p| p.into_inner())
             .auto_approve_normal_writes;
 
+        let (files_preview, total_files) =
+            collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
+
         if is_script || is_lingo_cfg {
             let title = if is_lingo_cfg {
                 format!("修改智枢规则/配置: {}", args.path)
             } else {
                 format!("修改可执行脚本: {}", args.path)
             };
+            let facts = VerifiedApprovalFacts {
+                action_label: if is_lingo_cfg {
+                    "修改智枢安全规则或屏蔽配置".to_string()
+                } else {
+                    "修改可执行脚本文件".to_string()
+                },
+                files_preview,
+                total_files,
+                risk_level: if is_hard_script {
+                    RiskLevel::Red
+                } else {
+                    RiskLevel::Yellow
+                },
+                risk_reason: if is_hard_script {
+                    "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+                } else {
+                    "脚本文件后续可能被电脑直接执行，需要你确认".to_string()
+                },
+                raw_command: None,
+                raw_diff: Some(preview.diff.clone()),
+            };
             if let Err(e) = self
-                .request_approval(
+                .request_approval_inner(
                     &ws,
                     ApprovalKind::ScriptWrite,
                     title,
@@ -1685,10 +1844,14 @@ impl LingoMcpService {
                     Some(preview.diff.clone()),
                     !is_hard_script,
                     Some(target.as_path().to_path_buf()),
+                    None,
+                    ai_reason,
+                    facts,
+                    Some(fp),
                 )
                 .await
             {
-                return self.finish_err(
+                return self.finish_app_err(
                     &ws,
                     "edit_file",
                     args_tokens,
@@ -1697,8 +1860,17 @@ impl LingoMcpService {
                 );
             }
         } else if !auto_write {
+            let facts = VerifiedApprovalFacts {
+                action_label: "修改文件内容".to_string(),
+                files_preview,
+                total_files,
+                risk_level: RiskLevel::Yellow,
+                risk_reason: "会修改文件夹里的文件内容".to_string(),
+                raw_command: None,
+                raw_diff: Some(preview.diff.clone()),
+            };
             if let Err(e) = self
-                .request_approval(
+                .request_approval_inner(
                     &ws,
                     ApprovalKind::FileWrite,
                     format!("修改文件: {}", args.path),
@@ -1706,10 +1878,14 @@ impl LingoMcpService {
                     Some(preview.diff.clone()),
                     true,
                     Some(target.as_path().to_path_buf()),
+                    None,
+                    ai_reason,
+                    facts,
+                    Some(fp),
                 )
                 .await
             {
-                return self.finish_err(
+                return self.finish_app_err(
                     &ws,
                     "edit_file",
                     args_tokens,
@@ -1785,6 +1961,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<WriteBinaryFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "write_binary_file");
         let args_tokens = estimate_tokens(&args.path)
             + estimate_tokens(&args.base64_data)
             + args
@@ -1800,7 +1977,7 @@ impl LingoMcpService {
                 } else {
                     ActivityStatus::Failed
                 };
-                self.finish_err(&ws, "write_binary_file", args_tokens, e, Some(st))
+                self.finish_app_err(&ws, "write_binary_file", args_tokens, e, Some(st))
             }
         }
     }
@@ -1814,6 +1991,13 @@ impl LingoMcpService {
         Parameters(args): Parameters<DeletePathArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "delete_path");
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "delete_path".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let args_tokens = estimate_tokens(&args.path);
         if let Err(e) = self.check_mutation_allowed(&ws) {
             return self.finish_err(
@@ -1841,8 +2025,33 @@ impl LingoMcpService {
             || PathGuard::is_executable_script_or_hook(&del_rel);
         let is_hard_protected =
             PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_hook(&del_rel);
+        let (files_preview, total_files) =
+            collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
+        let facts = VerifiedApprovalFacts {
+            action_label: if target.as_path().is_dir() {
+                "把文件夹移入系统回收站".to_string()
+            } else {
+                "把文件移入系统回收站".to_string()
+            },
+            files_preview,
+            total_files,
+            risk_level: if is_hard_protected {
+                RiskLevel::Red
+            } else {
+                RiskLevel::Yellow
+            },
+            risk_reason: if is_hard_protected {
+                "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+            } else if is_protected {
+                "涉及可执行脚本文件，移入回收站前请先确认".to_string()
+            } else {
+                "会把目标移入电脑回收站（可在回收站或后悔药中找回）".to_string()
+            },
+            raw_command: None,
+            raw_diff: None,
+        };
         if let Err(e) = self
-            .request_approval(
+            .request_approval_inner(
                 &ws,
                 if is_protected {
                     ApprovalKind::ScriptWrite
@@ -1854,10 +2063,14 @@ impl LingoMcpService {
                 None,
                 !is_hard_protected,
                 Some(target.as_path().to_path_buf()),
+                None,
+                ai_reason,
+                facts,
+                Some(fp),
             )
             .await
         {
-            return self.finish_err(
+            return self.finish_app_err(
                 &ws,
                 "delete_path",
                 args_tokens,
@@ -1915,6 +2128,13 @@ impl LingoMcpService {
         Parameters(args): Parameters<MovePathArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "move_path");
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "move_path".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let args_tokens = estimate_tokens(&args.from) + estimate_tokens(&args.to);
         if let Err(e) = self.check_mutation_allowed(&ws) {
             return self.finish_err(
@@ -1957,8 +2177,31 @@ impl LingoMcpService {
         let is_hard_move = PathGuard::is_git_hook(&dst_rel)
             || PathGuard::is_lingo_config(&src_rel)
             || PathGuard::is_lingo_config(&dst_rel);
+        let (files_preview, total_files) = collect_target_files_summary(
+            ws.path_guard.canonical_root(),
+            &[src.as_path(), dst.as_path()],
+        );
+        let facts = VerifiedApprovalFacts {
+            action_label: "移动或重命名文件/文件夹".to_string(),
+            files_preview,
+            total_files,
+            risk_level: if is_hard_move {
+                RiskLevel::Red
+            } else {
+                RiskLevel::Yellow
+            },
+            risk_reason: if is_hard_move {
+                "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+            } else if is_script_or_lingo {
+                "目标位置涉及可执行脚本文件，请确认是否允许移动".to_string()
+            } else {
+                format!("将 {} 移动或改名为 {}", args.from, args.to)
+            },
+            raw_command: None,
+            raw_diff: None,
+        };
         if let Err(e) = self
-            .request_approval(
+            .request_approval_inner(
                 &ws,
                 if is_script_or_lingo {
                     ApprovalKind::ScriptWrite
@@ -1974,10 +2217,14 @@ impl LingoMcpService {
                 None,
                 !is_hard_move,
                 Some(dst.as_path().to_path_buf()),
+                None,
+                ai_reason,
+                facts,
+                Some(fp),
             )
             .await
         {
-            return self.finish_err(
+            return self.finish_app_err(
                 &ws,
                 "move_path",
                 args_tokens,
@@ -2052,6 +2299,13 @@ impl LingoMcpService {
         Parameters(args): Parameters<RunCommandArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "run_command");
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "run_command".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let args_tokens = estimate_tokens(&args.command)
             + args.cwd.as_deref().map(estimate_tokens).unwrap_or(0);
         if let Err(e) = self.check_mutation_allowed(&ws) {
@@ -2094,6 +2348,19 @@ impl LingoMcpService {
         let mut user_edited = false;
 
         if needs_approval {
+            let facts = VerifiedApprovalFacts {
+                action_label: "在你的电脑上运行命令".to_string(),
+                files_preview: if cwd_rel != "." {
+                    vec![cwd_rel.to_string()]
+                } else {
+                    Vec::new()
+                },
+                total_files: if cwd_rel != "." { 1 } else { 0 },
+                risk_level: class.level,
+                risk_reason: translate_cmd_risk_reason(class.level, &class.reason),
+                raw_command: Some(args.command.clone()),
+                raw_diff: None,
+            };
             match self
                 .request_approval_inner(
                     &ws,
@@ -2104,6 +2371,9 @@ impl LingoMcpService {
                     class.allow_session_whitelist,
                     None,
                     Some(args.command.clone()),
+                    ai_reason,
+                    facts,
+                    Some(fp),
                 )
                 .await
             {
@@ -2113,6 +2383,9 @@ impl LingoMcpService {
                     exec_command = edited_command;
                 }
                 Ok(_) => {}
+                Err(AppError::ApprovalParked(msg)) => {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+                }
                 Err(e) => {
                     self.record_activity(
                         &ws,
@@ -2214,6 +2487,7 @@ impl LingoMcpService {
         Parameters(args): Parameters<ManageJobArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "manage_job");
         let args_tokens = estimate_tokens(&args.action)
             + args.job_id.as_deref().map(estimate_tokens).unwrap_or(0);
         match args.action.trim().to_ascii_lowercase().as_str() {
@@ -2333,6 +2607,8 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<SubmitBridgeQuizArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "submit_bridge_fingerprint_quiz");
         let engine = self.bridge_fp();
         let peer_name = args
             .peer_name
@@ -2367,6 +2643,8 @@ impl LingoMcpService {
         &self,
         Parameters(_args): Parameters<EmptyHubArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "get_dropped_files");
         let list = {
             let store = self
                 .inner
@@ -2392,6 +2670,8 @@ impl LingoMcpService {
         &self,
         Parameters(_args): Parameters<EmptyHubArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "phone_adb_status");
         let bin_dir = self
             .inner
             .data_bin_dir
@@ -2421,6 +2701,8 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ReadDroppedFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "read_dropped_file");
         let item_opt = {
             let store = self
                 .inner
@@ -2445,7 +2727,7 @@ impl LingoMcpService {
             return tool_err("该拖入文件已不存在或被移动");
         };
         if meta.len() > 2 * 1024 * 1024 {
-            return tool_err("文件大于 2MB，暂不支持直接整文件读取，请切换工作区或分段读取");
+            return tool_err("文件大于 2MB，暂不支持整文件查看，请换一个更小的文件夹或分段读取");
         }
         let Ok(bytes) = fs::read(p) else {
             return tool_err("读取拖入文件失败");
@@ -2505,6 +2787,8 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<PhoneScreenArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "phone_screen");
         let bin_dir = self
             .inner
             .data_bin_dir
@@ -2533,46 +2817,54 @@ impl LingoMcpService {
     )]
     async fn phone_control(
         &self,
-        Parameters(args): Parameters<PhoneControlArgs>,
+        Parameters(mut args): Parameters<PhoneControlArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        args.action = args.action.trim().to_ascii_lowercase();
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "phone_control");
         if is_current_request_read_only() {
             return tool_err("当前客户端仅具备只读权限，禁止操控手机动作");
         }
-        let ws = self.current_workspace();
         if ws.read_only {
             return tool_err("当前处于只读保护模式，禁止执行手机操控");
         }
+        let fp = ApprovalFingerprint {
+            workspace_id: ws.workspace_id.clone(),
+            tool_name: "phone_control".to_string(),
+            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+        };
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let auto_ok = {
             let pol = self
                 .inner
                 .policy
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            pol.auto_approve_normal_writes && !args.action.eq_ignore_ascii_case("open_app")
+            !phone_control_requires_approval(pol.auto_approve_normal_writes, &args.action)
         };
         if !auto_ok {
-            let req = ApprovalRequest {
-                id: uuid::Uuid::new_v4().to_string(),
-                workspace_id: ws.workspace_id.clone(),
-                kind: ApprovalKind::Command(RiskLevel::Yellow),
-                title: format!("手机遥控请求：{}", args.action),
-                detail: format!(
-                    "云端 AI 请求操控已连接手机：action={}, key={:?}, pkg={:?}",
-                    args.action, args.key, args.package
-                ),
-                diff_preview: None,
-                allow_session_grant: true,
-                editable_command: None,
-            };
-            let sink = self
-                .inner
-                .approval_sink
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            match self.inner.approval_gate.request(req, sink.as_ref()).await {
-                ApprovalDecision::ApprovedOnce | ApprovalDecision::ApprovedSession { .. } => {}
-                other => return tool_err(format!("手机操作未获桌面批准：{:?}", other)),
+            let (facts, detail) = build_phone_control_approval_details(&args);
+            let sensitive = matches!(args.action.as_str(), "input" | "open_app");
+            if let Err(e) = self
+                .request_approval_inner(
+                    &ws,
+                    if sensitive { ApprovalKind::PhoneSensitive(args.action.clone()) } else { ApprovalKind::Command(RiskLevel::Yellow) },
+                    format!("手机遥控请求：{}", args.action),
+                    detail,
+                    None,
+                    !sensitive,
+                    None,
+                    None,
+                    ai_reason,
+                    facts,
+                    Some(fp),
+                )
+                .await
+            {
+                if let AppError::ApprovalParked(msg) = e {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+                }
+                return tool_err(e.to_string());
             }
         }
         let bin_dir = self
@@ -2694,6 +2986,165 @@ fn short_name(path: &str) -> &str {
     path.rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
         .unwrap_or(path)
+}
+
+fn normalize_ai_reason(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_bytes(s, 512))
+}
+
+fn canonicalize_json_value(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            let out: serde_json::Map<String, serde_json::Value> = sorted.into_iter().collect();
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn canonical_args_hash(val: &serde_json::Value) -> String {
+    let norm = canonicalize_json_value(val);
+    let encoded = serde_json::to_string(&norm).unwrap_or_default();
+    hex::encode(Sha256::digest(encoded.as_bytes()))
+}
+
+fn rel_display(ws_root: &Path, target: &Path) -> String {
+    let raw = target
+        .strip_prefix(ws_root)
+        .unwrap_or(target)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() {
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(".")
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collect_target_files_summary(ws_root: &Path, targets: &[&Path]) -> (Vec<String>, usize) {
+    const MAX_SCAN: usize = 1000;
+    let mut preview: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total: usize = 0;
+
+    for target in targets {
+        if total >= MAX_SCAN {
+            break;
+        }
+        if target.is_dir() {
+            let mut stack = vec![target.to_path_buf()];
+            let mut dir_had_files = false;
+            while let Some(dir) = stack.pop() {
+                if total >= MAX_SCAN {
+                    break;
+                }
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for ent in entries {
+                    if total >= MAX_SCAN {
+                        break;
+                    }
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        dir_had_files = true;
+                        let rel = rel_display(ws_root, &p);
+                        if seen.insert(rel.clone()) {
+                            total += 1;
+                            if preview.len() < 5 {
+                                preview.push(rel);
+                            }
+                        }
+                    }
+                }
+            }
+            if !dir_had_files {
+                let rel = rel_display(ws_root, target);
+                if seen.insert(rel.clone()) {
+                    total += 1;
+                    if preview.len() < 5 {
+                        preview.push(rel);
+                    }
+                }
+            }
+        } else {
+            let rel = rel_display(ws_root, target);
+            if seen.insert(rel.clone()) {
+                total += 1;
+                if preview.len() < 5 {
+                    preview.push(rel);
+                }
+            }
+        }
+    }
+
+    (preview, total)
+}
+
+fn translate_cmd_risk_reason(level: RiskLevel, raw_reason: &str) -> String {
+    let low = raw_reason.trim().to_ascii_lowercase();
+    if low.contains("disk/boot") || low.contains("format") {
+        return "可能格式化磁盘或修改系统启动区，风险极高".to_string();
+    }
+    if low.contains("registry") {
+        return "会修改电脑系统注册表，可能影响系统稳定".to_string();
+    }
+    if low.contains("defender") || low.contains("policy tampering") {
+        return "会修改系统安全防护规则，存在安全风险".to_string();
+    }
+    if low.contains("power control") {
+        return "会关机或重启你的电脑".to_string();
+    }
+    if low.contains("remote script") {
+        return "会从网上下载脚本并直接运行，风险极高".to_string();
+    }
+    if low.contains("sensitive external") || low.contains("credential") {
+        return "可能访问电脑敏感目录或密码凭证".to_string();
+    }
+    if low.contains("recursive") || low.contains("rm -rf") || low.contains("remove-item") {
+        return "会强制批量删除文件，删错后难以恢复".to_string();
+    }
+    if low.contains("encodedcommand") || low.contains("obfuscated") {
+        return "命令内容经过编码隐藏，看不清实际要做什么".to_string();
+    }
+    if low.contains(".git/hooks") {
+        return "涉及 Git 钩子目录，可能自动执行隐藏脚本".to_string();
+    }
+    if low.contains(".lingoignore") {
+        return "涉及你设置过保护（忽略）的敏感文件".to_string();
+    }
+    if low.contains("whitelisted") || low.contains("read-only") {
+        return "仅查看内容，不会改动文件".to_string();
+    }
+    if low.contains("empty command") {
+        return "命令为空，请先确认再决定".to_string();
+    }
+    if low.contains("standard development") || low.contains("decoded safe") {
+        return "会在你的电脑上运行命令，可能安装依赖或修改文件".to_string();
+    }
+    if level == RiskLevel::Red {
+        "触及高危安全红线，需要你仔细确认".to_string()
+    } else {
+        "需要你点头确认后才会执行".to_string()
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -2829,4 +3280,423 @@ mod extra_tests {
         assert!(ok.diff.contains("-fn a() { 1 }"));
         assert!(ok.diff.contains("+fn b() { 20 }"));
     }
+
+    #[test]
+    fn canonical_args_hash_and_collect_files_summary_limit_to_5() {
+        let a = serde_json::json!({"b": 2, "a": {"y": 1, "x": 0}});
+        let b = serde_json::json!({"a": {"x": 0, "y": 1}, "b": 2});
+        assert_eq!(canonical_args_hash(&a), canonical_args_hash(&b));
+
+        let c = serde_json::json!({"a": {"x": 0, "y": 2}, "b": 2});
+        assert_ne!(canonical_args_hash(&a), canonical_args_hash(&c));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("batch");
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 1..=8 {
+            std::fs::write(sub.join(format!("f{}.txt", i)), "x").unwrap();
+        }
+        let (preview, total) = collect_target_files_summary(dir.path(), &[sub.as_path()]);
+        assert_eq!(preview.len(), 5);
+        assert_eq!(total, 8);
+    }
+
+    #[test]
+    fn build_tool_router_marks_reason_required_for_controlled_tools() {
+        let router = LingoMcpService::build_tool_router();
+        for controlled in [
+            "write_file",
+            "edit_file",
+            "write_binary_file",
+            "delete_path",
+            "move_path",
+            "run_command",
+            "phone_control",
+        ] {
+            let route = router.map.get(controlled).expect("controlled tool exists");
+            let req = route
+                .attr
+                .input_schema
+                .get("required")
+                .and_then(|v| v.as_array())
+                .expect("required array");
+            assert!(
+                req.iter().any(|v| v.as_str() == Some("reason")),
+                "{} must require reason in schema",
+                controlled
+            );
+            assert!(
+                route
+                    .attr
+                    .input_schema
+                    .get("properties")
+                    .and_then(|p| p.get("reason"))
+                    .is_some(),
+                "{} must define reason property",
+                controlled
+            );
+        }
+        // Read-only tools must not require reason
+        let read_route = router.map.get("read_file").unwrap();
+        let read_req = read_route
+            .attr
+            .input_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(!read_req.iter().any(|v| v.as_str() == Some("reason")));
+    }
+
+    #[tokio::test]
+    async fn parked_retry_returns_non_error_without_denied_or_failed_activity_across_tools() {
+        let ws = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("script.ps1"), "Write-Host 1\n").unwrap();
+        std::fs::write(ws.path().join("to_del.txt"), "bye\n").unwrap();
+        std::fs::write(ws.path().join("to_move.txt"), "mv\n").unwrap();
+
+        let gate = ApprovalGate::new_for_test(
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(600),
+        );
+        // No-op sink leaves every approval request pending until park_after (20ms) triggers ParkedRetry.
+        let sink: ApprovalSinkFn = Arc::new(|_req| {});
+        let checkpoints =
+            CheckpointStore::new(&data_dir.path().join("checkpoints"), 10 * 1024 * 1024).unwrap();
+        let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
+        let jobs = JobManager::new(default_driver());
+
+        let svc = LingoMcpService::new(
+            ws.path(),
+            false,
+            McpToolsPolicy {
+                auto_approve_normal_writes: false,
+                ..McpToolsPolicy::default()
+            },
+            gate,
+            sink,
+            checkpoints,
+            jobs,
+            log_vault.clone(),
+        )
+        .unwrap();
+
+        let assert_parked_ok = |res: CallToolResult, name: &str| {
+            assert_ne!(res.is_error, Some(true), "{name} must not set is_error=true");
+            let v = serde_json::to_value(&res).unwrap();
+            assert_ne!(v.get("isError").and_then(|x| x.as_bool()), Some(true));
+            let txt = v["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                txt.contains("用户还没有在桌面端点击确认"),
+                "{name} missing retry prompt, got: {txt}"
+            );
+            assert!(
+                !txt.to_ascii_lowercase().contains("mcp error:"),
+                "{name} must not contain 'mcp error:' prefix, got: {txt}"
+            );
+        };
+
+        let r_write = svc
+            .write_file(Parameters(WriteFileArgs {
+                path: "new.ps1".into(),
+                content: "Write-Host 2".into(),
+                expected_etag: None,
+                reason: Some("写入脚本测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_write, "write_file");
+
+        let r_edit = svc
+            .edit_file(Parameters(EditFileArgs {
+                path: "script.ps1".into(),
+                old_string: Some("Write-Host 1".into()),
+                new_string: Some("Write-Host 2".into()),
+                edits: None,
+                replace_all: None,
+                expected_etag: None,
+                dry_run: None,
+                reason: Some("修改脚本测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_edit, "edit_file");
+
+        let r_bin = svc
+            .write_binary_file(Parameters(WriteBinaryFileArgs {
+                path: "blob.bin".into(),
+                base64_data: "AQID".into(),
+                append: None,
+                chunk_token: None,
+                reason: Some("写入二进制测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_bin, "write_binary_file");
+
+        let r_del = svc
+            .delete_path(Parameters(DeletePathArgs {
+                path: "to_del.txt".into(),
+                reason: Some("删除测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_del, "delete_path");
+
+        let r_move = svc
+            .move_path(Parameters(MovePathArgs {
+                from: "to_move.txt".into(),
+                to: "moved.txt".into(),
+                reason: Some("移动测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_move, "move_path");
+
+        let r_cmd = svc
+            .run_command(Parameters(RunCommandArgs {
+                command: "git reset --hard".into(),
+                cwd: None,
+                background: None,
+                reason: Some("危险命令测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_cmd, "run_command");
+
+        let r_phone = svc
+            .phone_control(Parameters(PhoneControlArgs {
+                serial: None,
+                action: "tap".into(),
+                x: Some(10),
+                y: Some(20),
+                x2: None,
+                y2: None,
+                text: None,
+                key: None,
+                package: None,
+                reason: Some("手机点击测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_parked_ok(r_phone, "phone_control");
+
+        let acts = log_vault.list_activities(&svc.current_workspace().workspace_id);
+        assert!(
+            !acts
+                .iter()
+                .any(|a| matches!(a.status, ActivityStatus::Denied | ActivityStatus::Failed)),
+            "ParkedRetry must not log Denied or Failed activities: {:?}",
+            acts
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_control_input_never_auto_approves_and_exposes_text_in_approval_card() {
+        let ws = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let approval_gate = ApprovalGate::new_for_test(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(600),
+        );
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<ApprovalRequest>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let gate_clone = approval_gate.clone();
+        let sink: ApprovalSinkFn = Arc::new(move |req| {
+            cap_clone.lock().unwrap().push(req.clone());
+            gate_clone.resolve(&req.id, false, false);
+        });
+        let checkpoints =
+            CheckpointStore::new(&data_dir.path().join("checkpoints"), 10 * 1024 * 1024).unwrap();
+        let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
+        let jobs = JobManager::new(default_driver());
+
+        let svc = LingoMcpService::new(
+            ws.path(),
+            false,
+            McpToolsPolicy {
+                auto_approve_normal_writes: true,
+                ..McpToolsPolicy::default()
+            },
+            approval_gate,
+            sink,
+            checkpoints,
+            jobs,
+            log_vault,
+        )
+        .unwrap();
+
+        assert!(phone_control_requires_approval(true, "input"));
+        assert!(phone_control_requires_approval(true, "open_app"));
+        assert!(phone_control_requires_approval(true, " input "));
+        assert!(phone_control_requires_approval(true, " open_app\t"));
+        assert!(phone_control_requires_approval(true, "\nINPUT\r "));
+        assert!(!phone_control_requires_approval(true, "tap"));
+        assert!(!phone_control_requires_approval(true, " tap "));
+
+        let ws_padded = PhoneControlArgs {
+            serial: None,
+            action: " input ".into(),
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            text: Some("preview_alpha_text".into()),
+            key: None,
+            package: None,
+            reason: None,
+        };
+        let (ws_facts, ws_detail) = build_phone_control_approval_details(&ws_padded);
+        assert!(ws_facts.risk_reason.contains("preview_alpha_text"));
+        assert!(ws_detail.contains("action=input,"));
+        assert!(ws_facts.action_label.contains("（input）"));
+
+        svc.inner.approval_gate.trust_workspace(&svc.current_workspace().workspace_id);
+        let payload = "hi$(id>/data/local/tmp/pwn);测试|sh";
+        let res = svc
+            .phone_control(Parameters(PhoneControlArgs {
+                serial: None,
+                action: "input".into(),
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                text: Some(payload.into()),
+                key: None,
+                package: None,
+                reason: Some("在手机输入框打字".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true), "rejected input must return tool_err");
+
+        let res_padded_input = svc
+            .phone_control(Parameters(PhoneControlArgs {
+                serial: None,
+                action: " input ".into(),
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                text: Some(payload.into()),
+                key: None,
+                package: None,
+                reason: Some("带空格 action 输入测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            res_padded_input.is_error,
+            Some(true),
+            "rejected padded ' input ' must return tool_err"
+        );
+
+        let res_padded_open = svc
+            .phone_control(Parameters(PhoneControlArgs {
+                serial: None,
+                action: " open_app\t".into(),
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                text: None,
+                key: None,
+                package: Some("com.example.demo".into()),
+                reason: Some("带制表符 action 打开应用测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            res_padded_open.is_error,
+            Some(true),
+            "rejected padded ' open_app\\t' must return tool_err"
+        );
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "input, padded ' input ', and padded ' open_app\\t' must all prompt even with auto_approve_normal_writes=true"
+        );
+        for req in reqs.iter() {
+            assert!(matches!(&req.kind, ApprovalKind::PhoneSensitive(_)));
+            assert!(!req.allow_session_grant);
+            assert_eq!(req.verified_facts.risk_level, RiskLevel::Yellow);
+        }
+        for idx in [0usize, 1usize] {
+            let req = &reqs[idx];
+            let raw_cmd = req.verified_facts.raw_command.as_deref().unwrap_or("");
+            assert!(raw_cmd.contains(payload), "raw_command must expose text payload: {}", raw_cmd);
+            assert!(req.detail.contains(payload), "detail must expose text payload: {}", req.detail);
+            assert!(
+                req.verified_facts.risk_reason.contains(payload),
+                "risk_reason must expose text payload: {}",
+                req.verified_facts.risk_reason
+            );
+        }
+        assert!(
+            reqs[2].verified_facts.risk_reason.contains("com.example.demo"),
+            "padded open_app must expose package name: {}",
+            reqs[2].verified_facts.risk_reason
+        );
+    }
+}
+
+fn phone_control_requires_approval(auto_approve_normal_writes: bool, action: &str) -> bool {
+    let normalized = action.trim();
+    if normalized.eq_ignore_ascii_case("open_app") || normalized.eq_ignore_ascii_case("input") {
+        return true;
+    }
+    !auto_approve_normal_writes
+}
+
+fn truncate_phone_text_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{}…(已截断)", prefix)
+    } else {
+        prefix
+    }
+}
+
+fn build_phone_control_approval_details(args: &PhoneControlArgs) -> (VerifiedApprovalFacts, String) {
+    let action_norm = args.action.trim();
+    let text_summary = args.text.as_deref().map(|raw| {
+        let redacted = crate::log_vault::redact_str(raw);
+        truncate_phone_text_chars(&redacted, 160)
+    });
+    let text_disp = text_summary.as_deref().unwrap_or("-");
+    let risk_reason = if action_norm.eq_ignore_ascii_case("open_app") {
+        format!(
+            "将在手机上打开应用：{}",
+            args.package.as_deref().unwrap_or("指定应用")
+        )
+    } else if action_norm.eq_ignore_ascii_case("input") {
+        format!("将在手机当前输入框输入文本：{}", text_disp)
+    } else {
+        "会在已连接的手机上执行点击、滑动或按键操作".to_string()
+    };
+    let raw_command = format!(
+        "action={} key={:?} package={:?} text={:?}",
+        action_norm, args.key, args.package, text_summary
+    );
+    let detail = format!(
+        "云端 AI 请求操控已连接手机：action={}, key={:?}, pkg={:?}, text={:?}",
+        action_norm, args.key, args.package, text_summary
+    );
+    let facts = VerifiedApprovalFacts {
+        action_label: format!("控制已连接的手机（{}）", action_norm),
+        files_preview: Vec::new(),
+        total_files: 0,
+        risk_level: RiskLevel::Yellow,
+        risk_reason,
+        raw_command: Some(raw_command),
+        raw_diff: None,
+    };
+    (facts, detail)
 }

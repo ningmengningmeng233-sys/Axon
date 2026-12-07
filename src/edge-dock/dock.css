@@ -32,7 +32,7 @@ html, body.edge-dock-body {
   background: transparent;
   color: var(--text);
   font-family: var(--ui-font);
-  font-size: 11px;
+  font-size: 13px;
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
@@ -195,7 +195,7 @@ button { font: inherit; color: inherit; }
 
 .edge-bridge-label {
   font-weight: 700;
-  font-size: 11px;
+  font-size: 13px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -208,7 +208,7 @@ button { font: inherit; color: inherit; }
   border: 1px solid var(--line);
   background: rgba(var(--overlay-rgb), 0.05);
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -225,7 +225,7 @@ button { font: inherit; color: inherit; }
 }
 
 .edge-today-label {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted);
   letter-spacing: 0.03em;
 }
@@ -246,14 +246,14 @@ button { font: inherit; color: inherit; }
 }
 
 .edge-today-cost {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--accent);
   font-variant-numeric: tabular-nums;
 }
 
 .edge-today-sub {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -273,7 +273,7 @@ button { font: inherit; color: inherit; }
 .edge-limits-sec::-webkit-scrollbar { display: none; }
 
 .edge-sec-title {
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--muted);
   letter-spacing: 0.03em;
@@ -342,7 +342,7 @@ button { font: inherit; color: inherit; }
 }
 
 .edge-limit-meta {
-  font-size: 9.5px;
+  font-size: 12px;
   color: var(--muted);
   display: flex;
   justify-content: space-between;
@@ -355,7 +355,7 @@ button { font: inherit; color: inherit; }
   border: 1px dashed var(--line);
   color: var(--muted);
   text-align: center;
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1.45;
 }
 
@@ -373,7 +373,7 @@ button { font: inherit; color: inherit; }
   background: rgba(var(--overlay-rgb), 0.06);
   border-radius: 8px;
   padding: 6px 8px;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease;

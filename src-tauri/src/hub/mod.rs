@@ -28,8 +28,9 @@ pub use services::{
     is_local_port_open, run_cmdc_quick_action, start_local_service,
 };
 pub use tailscale::{
-    choose_tailscale_port, expose_service_tailscale, inspect_tailscale_env,
-    launch_tailscale_gui_or_install, parse_tailscale_serve_routes, unexpose_service_tailscale,
+    choose_tailscale_port, collect_tailscale_ports_to_close, expose_service_tailscale,
+    inspect_tailscale_env, launch_tailscale_gui_or_install, parse_tailscale_serve_routes,
+    unexpose_service_tailscale, unexpose_service_tailscale_with_gate,
 };
 
 pub const TAILSCALE_FUNNEL_PORTS: [u16; 3] = [443, 8443, 10000];
@@ -115,8 +116,6 @@ pub struct HubSnapshot {
     pub active_mcp_endpoint: Option<String>,
     pub phone: PhoneAdbStatus,
     pub services: Vec<HubServiceStatus>,
-    pub onboarding_steps: [bool; 3],
-    pub onboarding_dismissed: bool,
     #[serde(default)]
     pub lan_ips: Vec<String>,
     #[serde(default)]
@@ -203,6 +202,107 @@ fn inspect_env_parallel_cached(
     (tailscale, phone, cloudflared_installed)
 }
 
+pub fn resolve_service_tailscale_route<'a>(
+    route_by_local: &HashMap<u16, &'a TailscaleRouteInfo>,
+    effective_port: u16,
+    gate_port: Option<u16>,
+) -> Option<&'a TailscaleRouteInfo> {
+    if let Some(gp) = gate_port.filter(|&p| p > 0) {
+        if let Some(r) = route_by_local.get(&gp).copied() {
+            return Some(r);
+        }
+    }
+    if effective_port > 0 {
+        route_by_local.get(&effective_port).copied()
+    } else {
+        None
+    }
+}
+
+pub fn build_hub_service_statuses(
+    profiles: &[HubServiceProfile],
+    local_probes: &[(u16, Option<std::path::PathBuf>, bool)],
+    mcp_token: &str,
+    active_mcp_endpoint: Option<&str>,
+    active_routes: &[TailscaleRouteInfo],
+    active_gates: &[GateInfo],
+) -> Vec<HubServiceStatus> {
+    let mut route_by_local: HashMap<u16, &TailscaleRouteInfo> = HashMap::new();
+    for r in active_routes {
+        if let Some(lp) = r.local_port {
+            route_by_local.insert(lp, r);
+        }
+    }
+    let gate_port_by_id: HashMap<&str, u16> = active_gates
+        .iter()
+        .map(|g| (g.service_id.as_str(), g.gate_port))
+        .collect();
+
+    let mut services = Vec::with_capacity(profiles.len());
+    for (idx, prof) in profiles.iter().enumerate() {
+        let (effective_port, detected, local_online) = local_probes
+            .get(idx)
+            .cloned()
+            .unwrap_or((prof.port, None, false));
+        let gate_port = gate_port_by_id.get(prof.id.as_str()).copied();
+        let route = resolve_service_tailscale_route(&route_by_local, effective_port, gate_port);
+
+        let (tailscale_exposed, tailscale_mode, tailscale_port, tailscale_url) =
+            if let Some(r) = route {
+                let full_url = if prof.kind == "builtin_mcp" {
+                    format!("{}/mcp/{}", r.url.trim_end_matches('/'), mcp_token)
+                } else {
+                    r.url.clone()
+                };
+                (
+                    true,
+                    if r.funnel_public {
+                        "funnel".to_string()
+                    } else {
+                        "serve".to_string()
+                    },
+                    r.https_port,
+                    Some(full_url),
+                )
+            } else if prof.kind == "builtin_mcp" && active_mcp_endpoint.is_some() {
+                (
+                    true,
+                    "funnel".to_string(),
+                    443,
+                    active_mcp_endpoint.map(ToString::to_string),
+                )
+            } else {
+                (false, prof.exposure.clone(), prof.tailscale_port, None)
+            };
+
+        let local_url = if effective_port > 0 {
+            if prof.kind == "builtin_mcp" {
+                Some(format!(
+                    "http://127.0.0.1:{}/mcp/{}",
+                    effective_port, mcp_token
+                ))
+            } else {
+                Some(format!("http://127.0.0.1:{}", effective_port))
+            }
+        } else {
+            None
+        };
+
+        services.push(HubServiceStatus {
+            profile: prof.clone(),
+            effective_port,
+            local_online,
+            detected_path: detected.map(|p| p.display().to_string()),
+            tailscale_exposed,
+            tailscale_mode,
+            tailscale_port,
+            tailscale_url,
+            local_url,
+        });
+    }
+    services
+}
+
 /// 三路并行采样（Tailscale + 手机 ADB + 本机服务端口），消除串行阻塞卡顿。
 pub fn inspect_hub_snapshot(
     profiles: &[HubServiceProfile],
@@ -210,7 +310,24 @@ pub fn inspect_hub_snapshot(
     mcp_token: &str,
     active_mcp_public_url: Option<String>,
     data_bin_dir: Option<&Path>,
-    onboarding_dismissed: bool,
+) -> HubSnapshot {
+    inspect_hub_snapshot_with_gates(
+        profiles,
+        mcp_port,
+        mcp_token,
+        active_mcp_public_url,
+        data_bin_dir,
+        Vec::new(),
+    )
+}
+
+pub fn inspect_hub_snapshot_with_gates(
+    profiles: &[HubServiceProfile],
+    mcp_port: u16,
+    mcp_token: &str,
+    active_mcp_public_url: Option<String>,
+    data_bin_dir: Option<&Path>,
+    active_gates: Vec<GateInfo>,
 ) -> HubSnapshot {
     let ((tailscale, phone, cloudflared_installed), local_probes) = std::thread::scope(|s| {
         let env_h = s.spawn(move || inspect_env_parallel_cached(data_bin_dir));
@@ -246,82 +363,14 @@ pub fn inspect_hub_snapshot(
         .as_deref()
         .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), mcp_token));
 
-    let mut route_by_local: HashMap<u16, &TailscaleRouteInfo> = HashMap::new();
-    for r in &tailscale.active_routes {
-        if let Some(lp) = r.local_port {
-            route_by_local.insert(lp, r);
-        }
-    }
-
-    let mut services = Vec::with_capacity(profiles.len());
-    for (idx, prof) in profiles.iter().enumerate() {
-        let (effective_port, detected, local_online) = local_probes
-            .get(idx)
-            .cloned()
-            .unwrap_or((prof.port, None, false));
-
-        let route = if effective_port > 0 {
-            route_by_local.get(&effective_port).copied()
-        } else {
-            None
-        };
-
-        let (tailscale_exposed, tailscale_mode, tailscale_port, tailscale_url) =
-            if let Some(r) = route {
-                let full_url = if prof.kind == "builtin_mcp" {
-                    format!("{}/mcp/{}", r.url.trim_end_matches('/'), mcp_token)
-                } else {
-                    r.url.clone()
-                };
-                (
-                    true,
-                    if r.funnel_public {
-                        "funnel".to_string()
-                    } else {
-                        "serve".to_string()
-                    },
-                    r.https_port,
-                    Some(full_url),
-                )
-            } else if prof.kind == "builtin_mcp" && active_mcp_endpoint.is_some() {
-                (true, "funnel".to_string(), 443, active_mcp_endpoint.clone())
-            } else {
-                (false, prof.exposure.clone(), prof.tailscale_port, None)
-            };
-
-        let local_url = if effective_port > 0 {
-            if prof.kind == "builtin_mcp" {
-                Some(format!(
-                    "http://127.0.0.1:{}/mcp/{}",
-                    effective_port, mcp_token
-                ))
-            } else {
-                Some(format!("http://127.0.0.1:{}", effective_port))
-            }
-        } else {
-            None
-        };
-
-        services.push(HubServiceStatus {
-            profile: prof.clone(),
-            effective_port,
-            local_online,
-            detected_path: detected.map(|p| p.display().to_string()),
-            tailscale_exposed,
-            tailscale_mode,
-            tailscale_port,
-            tailscale_url,
-            local_url,
-        });
-    }
-
-    let step1_channel = (tailscale.installed && tailscale.logged_in) || cloudflared_installed;
-    let step2_remote_or_phone = active_mcp_public_url.is_some()
-        || phone.devices.iter().any(|d| d.state == "device")
-        || services.iter().any(|s| s.tailscale_exposed);
-    let step3_tools = services
-        .iter()
-        .any(|s| s.profile.kind != "builtin_mcp" && (s.local_online || s.detected_path.is_some()));
+    let services = build_hub_service_statuses(
+        profiles,
+        &local_probes,
+        mcp_token,
+        active_mcp_endpoint.as_deref(),
+        &tailscale.active_routes,
+        &active_gates,
+    );
 
     HubSnapshot {
         tailscale,
@@ -330,21 +379,99 @@ pub fn inspect_hub_snapshot(
         active_mcp_endpoint,
         phone,
         services,
-        onboarding_steps: [step1_channel, step2_remote_or_phone, step3_tools],
-        onboarding_dismissed,
         lan_ips: detect_lan_ipv4_addrs(),
-        active_gates: Vec::new(),
+        active_gates,
         presets: beginner_service_presets(),
     }
 }
 
-/// 一键全自动：检查并拉起本机软件 → 自动用 Tailscale 暴露（默认仅自己设备安全内网）→ 离线生成二维码 SVG。
-pub fn one_click_connect_service(
+/// 在启动前置访问门锁（`lan_gate`）之前先检查 `local_http` 真实端口与可执行路径并按需自动拉起，
+/// 防止 `lan_gate` 占住 `gate_port` 后掩盖目标端口未监听，从而跳过 `need_path` 或自动启动逻辑。
+pub fn ensure_local_http_service_ready(
     profile: &HubServiceProfile,
-    effective_port: u16,
+    target_port: u16,
+) -> Result<(), HubOneClickConnectResult> {
+    if target_port == 0 {
+        return Err(HubOneClickConnectResult {
+            ok: false,
+            step: "error".to_string(),
+            message: "这个工具不需要端口，直接在卡片里点按钮用就行。".to_string(),
+            url: None,
+            local_url: None,
+            qr_svg: None,
+            is_public: false,
+        });
+    }
+
+    let local_url = format!("http://127.0.0.1:{}", target_port);
+    if profile.kind == "local_http" && !is_local_port_open(target_port) {
+        if auto_detect_service_path(profile).is_none() {
+            return Err(HubOneClickConnectResult {
+                ok: false,
+                step: "need_path".to_string(),
+                message: format!(
+                    "还没找到「{}」装在电脑哪里，点一下「选一下程序文件」选中它就行。",
+                    profile.name
+                ),
+                url: None,
+                local_url: Some(local_url),
+                qr_svg: None,
+                is_public: false,
+            });
+        }
+        if let Err(e) = start_local_service(profile) {
+            return Err(HubOneClickConnectResult {
+                ok: false,
+                step: "error".to_string(),
+                message: format!("自动启动「{}」没成功：{}", profile.name, e),
+                url: None,
+                local_url: Some(local_url),
+                qr_svg: None,
+                is_public: false,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn match_existing_tailscale_route_result(
+    profile: &HubServiceProfile,
+    target_port: u16,
+    expose_port: u16,
+    prefer_public: bool,
+    active_routes: &[TailscaleRouteInfo],
+) -> Option<HubOneClickConnectResult> {
+    let existing = active_routes
+        .iter()
+        .find(|r| r.local_port == Some(expose_port) && r.funnel_public == prefer_public)?;
+    let url = existing.url.clone();
+    let qr_svg = generate_qr_svg(&url).ok();
+    Some(HubOneClickConnectResult {
+        ok: true,
+        step: "ready".to_string(),
+        message: if prefer_public {
+            format!("✅ 「{}」已开启公网连接，扫码或复制链接即可打开！", profile.name)
+        } else {
+            format!(
+                "✅ 「{}」已就绪！用登了同一个 Tailscale 的手机扫一下就能直接打开。",
+                profile.name
+            )
+        },
+        url: Some(url),
+        local_url: Some(format!("http://127.0.0.1:{}", target_port)),
+        qr_svg,
+        is_public: prefer_public,
+    })
+}
+
+pub fn connect_service_tailscale_stage(
+    profile: &HubServiceProfile,
+    target_port: u16,
+    expose_port: u16,
     prefer_public: bool,
 ) -> HubOneClickConnectResult {
-    if effective_port == 0 {
+    if target_port == 0 || expose_port == 0 {
         return HubOneClickConnectResult {
             ok: false,
             step: "error".to_string(),
@@ -356,36 +483,7 @@ pub fn one_click_connect_service(
         };
     }
 
-    let local_url = format!("http://127.0.0.1:{}", effective_port);
-
-    if profile.kind == "local_http" && !is_local_port_open(effective_port) {
-        if auto_detect_service_path(profile).is_none() {
-            return HubOneClickConnectResult {
-                ok: false,
-                step: "need_path".to_string(),
-                message: format!(
-                    "还没找到「{}」装在电脑哪里，点一下「选一下程序文件」选中它就行。",
-                    profile.name
-                ),
-                url: None,
-                local_url: Some(local_url),
-                qr_svg: None,
-                is_public: false,
-            };
-        }
-        if let Err(e) = start_local_service(profile) {
-            return HubOneClickConnectResult {
-                ok: false,
-                step: "error".to_string(),
-                message: format!("自动启动「{}」没成功：{}", profile.name, e),
-                url: None,
-                local_url: Some(local_url),
-                qr_svg: None,
-                is_public: false,
-            };
-        }
-    }
-
+    let local_url = format!("http://127.0.0.1:{}", target_port);
     let ts = inspect_tailscale_env();
     if !ts.installed {
         return HubOneClickConnectResult {
@@ -416,8 +514,18 @@ pub fn one_click_connect_service(
         };
     }
 
+    if let Some(ready) = match_existing_tailscale_route_result(
+        profile,
+        target_port,
+        expose_port,
+        prefer_public,
+        &ts.active_routes,
+    ) {
+        return ready;
+    }
+
     let mode = if prefer_public { "funnel" } else { "serve" };
-    match expose_service_tailscale(profile, effective_port, mode) {
+    match expose_service_tailscale(profile, expose_port, mode) {
         Ok(res) => {
             let url = res.url.clone();
             let qr_svg = url.as_deref().and_then(|u| generate_qr_svg(u).ok());
@@ -448,6 +556,27 @@ pub fn one_click_connect_service(
             is_public: prefer_public,
         },
     }
+}
+
+pub fn one_click_connect_service_with_ports(
+    profile: &HubServiceProfile,
+    target_port: u16,
+    expose_port: u16,
+    prefer_public: bool,
+) -> HubOneClickConnectResult {
+    if let Err(early) = ensure_local_http_service_ready(profile, target_port) {
+        return early;
+    }
+    connect_service_tailscale_stage(profile, target_port, expose_port, prefer_public)
+}
+
+/// 一键全自动：检查并拉起本机软件 → 自动用 Tailscale 暴露（默认仅自己设备安全内网）→ 离线生成二维码 SVG。
+pub fn one_click_connect_service(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+    prefer_public: bool,
+) -> HubOneClickConnectResult {
+    one_click_connect_service_with_ports(profile, effective_port, effective_port, prefer_public)
 }
 
 #[cfg(test)]
@@ -535,5 +664,104 @@ mod tests {
         let res = one_click_connect_service(&missing, 19991, false);
         assert!(!res.ok);
         assert_eq!(res.step, "need_path");
+    }
+
+    #[test]
+    fn gate_port_mismatch_resolves_tailscale_route_and_unexpose_ports() {
+        let defaults = default_hub_services();
+        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap().clone();
+        let gate_port: u16 = 54321;
+        assert_ne!(hark.port, gate_port);
+
+        let routes = vec![TailscaleRouteInfo {
+            https_port: 8791,
+            local_port: Some(gate_port),
+            target: format!("http://127.0.0.1:{}", gate_port),
+            funnel_public: false,
+            url: "https://pc.tail123.ts.net:8791".to_string(),
+        }];
+        let gates = vec![GateInfo {
+            service_id: hark.id.clone(),
+            gate_port,
+            target_port: hark.port,
+            pin: "246810".to_string(),
+            ticket: "tok123".to_string(),
+            lan_urls: Vec::new(),
+            local_gate_url: format!("http://127.0.0.1:{}", gate_port),
+        }];
+
+        let statuses = build_hub_service_statuses(
+            std::slice::from_ref(&hark),
+            &[(hark.port, None, true)],
+            "mcp_tok",
+            None,
+            &routes,
+            &gates,
+        );
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].tailscale_exposed);
+        assert_eq!(
+            statuses[0].tailscale_url.as_deref(),
+            Some("https://pc.tail123.ts.net:8791")
+        );
+        assert_eq!(statuses[0].tailscale_port, 8791);
+
+        let close_ports =
+            collect_tailscale_ports_to_close(&hark, hark.port, Some(gate_port), &routes);
+        assert!(close_ports.contains(&8791));
+    }
+
+    #[test]
+    fn one_click_connect_with_ports_reports_need_path_even_when_expose_port_is_open() {
+        let gate_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate_port = gate_listener.local_addr().unwrap().port();
+        let closed_target_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let missing = HubServiceProfile {
+            id: "custom-missing-gate-masked".to_string(),
+            name: "测试门锁不掩盖缺失路径".to_string(),
+            kind: "local_http".to_string(),
+            port: closed_target_port,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 0,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        };
+        let res = one_click_connect_service_with_ports(&missing, closed_target_port, gate_port, false);
+        drop(gate_listener);
+        assert!(!res.ok);
+        assert_eq!(res.step, "need_path");
+        assert_eq!(
+            res.local_url.as_deref(),
+            Some(format!("http://127.0.0.1:{}", closed_target_port).as_str())
+        );
+    }
+
+    #[test]
+    fn existing_tailscale_route_matches_expose_gate_port_while_preserving_target_local_url() {
+        let defaults = default_hub_services();
+        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap().clone();
+        let gate_port: u16 = 54322;
+        let routes = vec![TailscaleRouteInfo {
+            https_port: 8791,
+            local_port: Some(gate_port),
+            target: format!("http://127.0.0.1:{}", gate_port),
+            funnel_public: false,
+            url: "https://pc.tail123.ts.net:8791".to_string(),
+        }];
+        let matched = match_existing_tailscale_route_result(&hark, hark.port, gate_port, false, &routes)
+            .expect("existing route mapped to gate_port must match");
+        assert!(matched.ok);
+        assert_eq!(matched.step, "ready");
+        assert_eq!(matched.url.as_deref(), Some("https://pc.tail123.ts.net:8791"));
+        assert_eq!(
+            matched.local_url.as_deref(),
+            Some(format!("http://127.0.0.1:{}", hark.port).as_str())
+        );
     }
 }

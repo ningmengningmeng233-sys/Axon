@@ -787,8 +787,8 @@ fn infer_network_hint(ip: Option<&str>, origin: Option<&str>) -> String {
         return "局域网内连".to_string();
     }
     match origin {
-        Some(o) => format!("公网隧道 · {}", o),
-        None => "公网云端隧道接入".to_string(),
+        Some(o) => format!("公网线路 · {}", o),
+        None => "公网云端线路接入".to_string(),
     }
 }
 
@@ -806,7 +806,7 @@ fn is_private_172(ip: &str) -> bool {
 fn transport_mode(sse: u32, json: u32) -> &'static str {
     match (sse > 0, json > 0) {
         (true, true) => "混合",
-        (true, false) => "SSE 流式",
+        (true, false) => "实时流式",
         _ => "纯 JSON 短连",
     }
 }
@@ -1184,5 +1184,19 @@ mod tests {
             .expect("fenced report");
         assert!(report.count_passed);
         assert!(report.constraint_passed);
+    }
+
+    #[test]
+    fn test_plain_network_and_transport_labels() {
+        assert_eq!(infer_network_hint(Some("127.0.0.1"), None), "本机直连");
+        assert_eq!(infer_network_hint(Some("192.168.1.20"), None), "局域网内连");
+        assert_eq!(
+            infer_network_hint(Some("1.2.3.4"), Some("https://muse.example")),
+            "公网线路 · https://muse.example"
+        );
+        assert_eq!(infer_network_hint(Some("1.2.3.4"), None), "公网云端线路接入");
+        assert_eq!(transport_mode(3, 0), "实时流式");
+        assert_eq!(transport_mode(1, 2), "混合");
+        assert_eq!(transport_mode(0, 2), "纯 JSON 短连");
     }
 }

@@ -180,17 +180,28 @@ fn selected_provider_id(settings: &Value, family: &str) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return match (kind, family) {
-            ("start-plan", "zai") => "builtin:zai-start-plan".to_string(),
-            ("start-plan", "bigmodel") => "builtin:bigmodel-start-plan".to_string(),
-            ("individual-coding-plan" | "team-coding-plan", "zai") => {
-                "builtin:zai-coding-plan".to_string()
+        match (kind, family) {
+            ("start-plan", "zai") => return "builtin:zai-start-plan".to_string(),
+            ("start-plan", "bigmodel") => return "builtin:bigmodel-start-plan".to_string(),
+            ("individual-coding-plan" | "team-coding-plan" | "coding-plan", "zai") => {
+                return "builtin:zai-coding-plan".to_string();
             }
-            ("individual-coding-plan" | "team-coding-plan", "bigmodel") => {
-                "builtin:bigmodel-coding-plan".to_string()
+            ("individual-coding-plan" | "team-coding-plan" | "coding-plan", "bigmodel") => {
+                return "builtin:bigmodel-coding-plan".to_string();
             }
-            _ => String::new(),
-        };
+            _ => {}
+        }
+    }
+    if let Some(pid) = settings
+        .pointer(&format!(
+            "/providerFamilyConnectionSelections/{}/providerId",
+            family
+        ))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return pid.to_string();
     }
     if let Some(selected) = settings
         .pointer(&format!("/modelProviderFamilySelectedKeys/{}", family))
@@ -201,7 +212,10 @@ fn selected_provider_id(settings: &Value, family: &str) -> String {
             .strip_prefix("coding-plan:")
             .or_else(|| selected.strip_prefix("preset:"))
         {
-            return rest.trim().to_string();
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
     }
     String::new()
@@ -436,7 +450,8 @@ pub fn discover_zcode_connection_in_dir(zcode_dir: &Path, secret: &str) -> Zcode
         }
     }
 
-    if identity_without_key {
+    let mirror_key = mirror_api_key(provider);
+    if identity_without_key && mirror_key.is_none() {
         return ZcodeDiscovery {
             kind: ZcodeConnectionKind::CodingQuota,
             family,
@@ -449,7 +464,7 @@ pub fn discover_zcode_connection_in_dir(zcode_dir: &Path, secret: &str) -> Zcode
         };
     }
 
-    let cred = quota_token.or_else(|| mirror_api_key(provider));
+    let cred = quota_token.or(mirror_key);
     let entitled = cred.is_some();
     ZcodeDiscovery {
         kind: ZcodeConnectionKind::CodingQuota,
@@ -543,5 +558,93 @@ mod tests {
         assert_eq!(disc.credential_token.as_deref(), Some("zai_live_key_12345"));
         assert_eq!(disc.billing_jwt.as_deref(), Some("eyJhbGciOi.test.jwt"));
         assert_eq!(disc.device_mid.as_deref(), Some("dev-mid-42"));
+    }
+
+    #[test]
+    fn discovers_bigmodel_coding_plan_with_oauth_identity_falling_back_to_mirror_api_key() {
+        let secret = "zcode-credential-fallback:win32:C:\\Users\\Demo:Demo";
+        let env_jwt = encrypt_test_envelope("eyJhbGciOi.test.jwt", secret);
+        let env_profile = encrypt_test_envelope(
+            r#"{"id":"e2e-synthetic-user-01","username":"tester","displayName":"Tester"}"#,
+            secret,
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lingoball_zcode_coding_plan_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("setting.json"),
+            r#"{
+                "providerFamilyDomain": "bigmodel",
+                "providerFamilyConnectionSelections": {
+                    "bigmodel": { "kind": "coding-plan", "providerId": "builtin:bigmodel-coding-plan" }
+                },
+                "modelProviderFamilySelectedKeys": {
+                    "bigmodel": "coding-plan:builtin:bigmodel-coding-plan"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("config.json"),
+            r#"{"provider":{"builtin:bigmodel-coding-plan":{"enabled":true,"options":{"apiKey":"sk-mirror-test-key"}}}}"#,
+        )
+        .unwrap();
+        let cred_json = serde_json::json!({
+            "zcodejwttoken": env_jwt,
+            "oauth:bigmodel:user_info": env_profile,
+        });
+        fs::write(
+            tmp.join("credentials.json"),
+            serde_json::to_string(&cred_json).unwrap(),
+        )
+        .unwrap();
+
+        let disc = discover_zcode_connection_in_dir(&tmp, secret);
+        assert_eq!(disc.kind, ZcodeConnectionKind::CodingQuota);
+        assert_eq!(disc.family, "bigmodel");
+        assert_eq!(disc.provider_id, "builtin:bigmodel-coding-plan");
+        assert!(disc.entitled);
+        assert_eq!(disc.reason, None);
+        assert_eq!(disc.credential_token.as_deref(), Some("sk-mirror-test-key"));
+
+        // Without mirror_api_key either, it must report coding_plan_key_missing
+        fs::write(
+            tmp.join("config.json"),
+            r#"{"provider":{"builtin:bigmodel-coding-plan":{"enabled":true,"options":{}}}}"#,
+        )
+        .unwrap();
+        let missing = discover_zcode_connection_in_dir(&tmp, secret);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(!missing.entitled);
+        assert_eq!(missing.reason.as_deref(), Some("coding_plan_key_missing"));
+    }
+
+    #[test]
+    fn selected_provider_id_falls_back_when_kind_unrecognized() {
+        let s_with_pid = serde_json::json!({
+            "providerFamilyConnectionSelections": {
+                "bigmodel": { "kind": "custom-other", "providerId": "builtin:bigmodel-coding-plan" }
+            }
+        });
+        assert_eq!(
+            selected_provider_id(&s_with_pid, "bigmodel"),
+            "builtin:bigmodel-coding-plan"
+        );
+
+        let s_with_selected_key = serde_json::json!({
+            "providerFamilyConnectionSelections": {
+                "zai": { "kind": "custom-other" }
+            },
+            "modelProviderFamilySelectedKeys": {
+                "zai": "coding-plan:builtin:zai-coding-plan"
+            }
+        });
+        assert_eq!(
+            selected_provider_id(&s_with_selected_key, "zai"),
+            "builtin:zai-coding-plan"
+        );
     }
 }

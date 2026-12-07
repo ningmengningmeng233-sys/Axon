@@ -90,7 +90,7 @@ pub fn inspect_tailscale_env() -> TailscaleEnvStatus {
             dns_name: None,
             tailscale_ip: None,
             funnel_ready: false,
-            hint: "还没装 Tailscale（最稳的免费固定域名通道）。点「一键安装」或去官网装完登录，智枢会自动亮绿灯。".to_string(),
+            hint: "还没装 Tailscale（最稳的免费固定域名线路）。点「一键安装」或去官网装完登录，智枢会自动亮绿灯。".to_string(),
             active_routes: Vec::new(),
         };
     };
@@ -243,7 +243,7 @@ pub fn choose_tailscale_port(
         .find(|p| !occupied.contains(p))
         .ok_or_else(|| {
             AppError::Tunnel(
-                "Tailscale 公网通道（Funnel）最多同时开放 3 个端口（443 / 8443 / 10000），目前已全占满。建议把只需要自己手机访问的网关改为「仅自己设备(内网)」模式，内网不限数量且更安全！".into(),
+                "Tailscale 专属公网访问开关最多同时开放 3 个端口（443 / 8443 / 10000），目前已全占满。建议把只需要自己手机访问的软件改为「仅自己设备(内网)」模式，内网不限数量且更安全！".into(),
             )
         })
 }
@@ -297,11 +297,11 @@ pub fn expose_service_tailscale(
     .map_err(|e| {
         if mode == "funnel" {
             AppError::Tunnel(format!(
-                "开启公网 Funnel 失败：{}（请在 Tailscale 网页后台确认已打开 Funnel 权限，或改选「仅自己设备」内网模式）",
+                "开启公网访问失败，请在 Tailscale 网页后台确认已打开公网访问权限，或改选「仅自己设备」内网模式\n[技术详情] {}",
                 e
             ))
         } else {
-            AppError::Tunnel(format!("开启 Tailscale 内网暴露失败：{}", e))
+            AppError::Tunnel(format!("开启 Tailscale 内网访问失败\n[技术详情] {}", e))
         }
     })?;
 
@@ -324,52 +324,103 @@ pub fn expose_service_tailscale(
     })
 }
 
+pub fn collect_tailscale_ports_to_close(
+    _profile: &HubServiceProfile,
+    effective_port: u16,
+    gate_port: Option<u16>,
+    active_routes: &[TailscaleRouteInfo],
+) -> HashSet<u16> {
+    active_routes.iter().filter(|route| {
+        [Some(effective_port), gate_port].into_iter().flatten().any(|port| {
+            port != 0 && route.local_port == Some(port) && ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+                route.target.strip_suffix('/').unwrap_or(&route.target) == format!("http://{host}:{port}")
+            })
+        })
+    }).map(|route| route.https_port).collect()
+}
+
 pub fn unexpose_service_tailscale(
     profile: &HubServiceProfile,
     effective_port: u16,
 ) -> Result<HubActionResult, AppError> {
-    let env = inspect_tailscale_env();
-    let Some(bin_str) = env.bin_path else {
-        return Ok(HubActionResult {
-            ok: true,
-            message: "Tailscale 未安装，无需关闭。".to_string(),
-            url: None,
-            detail: None,
-        });
-    };
-    if !env.service_running || !env.logged_in {
-        return Ok(HubActionResult {
-            ok: true,
-            message: format!("已停止暴露「{}」", profile.name),
-            url: None,
-            detail: None,
-        });
-    }
-    let bin = PathBuf::from(bin_str);
-    let mut ports_to_close: HashSet<u16> = env
-        .active_routes
-        .iter()
-        .filter(|r| r.local_port == Some(effective_port))
-        .map(|r| r.https_port)
-        .collect();
-    if ports_to_close.is_empty() && profile.tailscale_port > 0 {
-        ports_to_close.insert(profile.tailscale_port);
-    }
-    if ports_to_close.is_empty() && effective_port > 0 {
-        ports_to_close.insert(effective_port);
-    }
-    for p in ports_to_close {
-        let flag = format!("--https={}", p);
-        let _ = run_cmd_timeout(&bin, &["funnel", &flag, "off"], Duration::from_secs(4));
-        let _ = run_cmd_timeout(&bin, &["serve", &flag, "off"], Duration::from_secs(4));
-    }
+    unexpose_service_tailscale_with_gate(profile, effective_port, None)
+}
+
+pub fn unexpose_service_tailscale_with_gate(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+    gate_port: Option<u16>,
+) -> Result<HubActionResult, AppError> {
+    let bin = find_tailscale_bin();
+    let result = revoke_routes(profile, effective_port, gate_port, |args| {
+        let bin = bin.as_deref().ok_or_else(|| "找不到 Tailscale，无法确认路由状态".to_string())?;
+        run_cmd_timeout(bin, args, Duration::from_secs(4))
+    });
     super::invalidate_hub_env_cache();
-    Ok(HubActionResult {
-        ok: true,
-        message: format!("已停止暴露「{}」", profile.name),
+    Ok(result)
+}
+
+fn revoke_routes(
+    profile: &HubServiceProfile,
+    effective_port: u16,
+    gate_port: Option<u16>,
+    mut run: impl FnMut(&[&str]) -> Result<String, String>,
+) -> HubActionResult {
+    let result = (|| -> Result<(), String> {
+        let mut attempted = HashSet::new();
+        loop {
+            let raw = run(&["serve", "status", "--json"])?;
+            let config: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("路由状态无效：{e}"))?;
+            let config = config.as_object().ok_or("无效的 Tailscale 配置")?;
+            let routes = parse_tailscale_serve_routes(&raw, None);
+            let ports = collect_tailscale_ports_to_close(profile, effective_port, gate_port, &routes);
+            let mut counts = std::collections::HashMap::new();
+            if let Some(web) = config.get("Web").filter(|web| !web.is_null()) {
+                for (host, entry) in web.as_object().ok_or("无效的 Web 路由")? {
+                    let port = host.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).ok_or("无效的路由端口")?;
+                    let handlers = entry.get("Handlers").and_then(|h| h.as_object()).ok_or("无法核对路由处理程序")?;
+                    *counts.entry(port).or_insert(0) += handlers.len();
+                }
+            }
+            let Some(port) = ports.into_iter().min() else { return Ok(()) };
+            if !attempted.insert(port) { return Err(format!("撤销后端口 {port} 的路由仍然存在")); }
+            if counts.get(&port) != Some(&1) { return Err(format!("端口 {port} 包含共享路由，无法独立撤销")); }
+            let route = routes.iter().find(|route| route.https_port == port).ok_or("路由状态不一致")?;
+            let mode = if route.funnel_public { "funnel" } else { "serve" };
+            run(&[mode, &format!("--https={port}"), "off"]).map_err(|e| format!("关闭 {mode} 端口 {port} 失败：{e}"))?;
+        }
+    })();
+    HubActionResult {
+        ok: result.is_ok(),
+        message: result.err().unwrap_or_else(|| format!("已停止暴露「{}」", profile.name)),
         url: None,
         detail: None,
-    })
+    }
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+
+    #[test]
+    fn confirms_removal_and_preserves_foreign_backends() {
+        let profile = crate::config::default_hub_services().remove(0);
+        for scenario in ["failure", "residual", "foreign", "removed"] {
+            let mut closes = 0;
+            let result = revoke_routes(&profile, 8080, None, |args| {
+                if args == ["serve", "status", "--json"] {
+                    if scenario == "removed" && closes > 0 { return Ok("{}".into()); }
+                    let host = if scenario == "foreign" { "192.0.2.1" } else { "127.0.0.1" };
+                    return Ok(serde_json::json!({"Web":{"node:443":{"Handlers":{"/":{"Proxy":format!("http://{host}:8080")}}}}}).to_string());
+                }
+                assert_eq!(args, ["serve", "--https=443", "off"]);
+                closes += 1;
+                if scenario == "failure" { Err("denied".into()) } else { Ok(String::new()) }
+            });
+            assert_eq!(result.ok, matches!(scenario, "foreign" | "removed"));
+            assert_eq!(closes, usize::from(scenario != "foreign"));
+        }
+    }
 }
 
 pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, AppError> {

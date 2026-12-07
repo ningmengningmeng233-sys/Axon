@@ -1,3 +1,4 @@
+pub mod daily_spend;
 pub mod export;
 pub mod limits;
 pub mod task_watchdog;
@@ -5,7 +6,10 @@ pub mod tokscale;
 pub mod zcode_discovery;
 
 use crate::config::{AppConfig, CurrencyCode, UsagePeriodKey};
-use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms};
+pub use crate::monitor::daily_spend::{
+    DailySpendChannelRecord, DailySpendDisk, DailySpendSnapshot, DailySpendTracker,
+};
+use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms, sort_limits_soonest_first};
 use crate::monitor::tokscale::{
     client_display_label, ensure_tokscale_binary, normalize_project_identity,
     parse_tokscale_graph_json, parse_tokscale_windowed_models_json, query_tokscale_version,
@@ -21,7 +25,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 const SELF_SYNC_THROTTLE_MS: u64 = 600_000;
@@ -166,6 +170,14 @@ pub struct LimitProviderStatus {
     pub updated_at_ms: u64,
     pub has_credential: bool,
     pub credential_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub billing_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_currency: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -205,6 +217,8 @@ pub struct MonitorSnapshot {
     pub local_runtimes: Vec<LocalRuntimeInfo>,
     pub last_scan_ms: u64,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub daily_spend: DailySpendSnapshot,
 }
 
 impl MonitorSnapshot {
@@ -227,6 +241,7 @@ impl MonitorSnapshot {
             local_runtimes: Vec::new(),
             last_scan_ms: 0,
             last_error: None,
+            daily_spend: DailySpendSnapshot::default(),
         }
     }
 }
@@ -253,6 +268,8 @@ pub struct MonitorEngine {
     last_graph_day: AtomicI64,
     cached_tokscale_version: RwLock<Option<String>>,
     rate_state: RwLock<RateState>,
+    daily_spend: Mutex<DailySpendTracker>,
+    last_lingoball_today_tokens: AtomicU64,
 }
 
 impl MonitorEngine {
@@ -292,6 +309,18 @@ impl MonitorEngine {
             },
             fetched_at_ms: 0,
         };
+        let today_date = current_local_stamp().date;
+        let daily_spend_path = data_dir.as_ref().map(|d| d.join("daily_spend.json"));
+        let tracker = DailySpendTracker::load_or_init(daily_spend_path, &today_date);
+        let initial_lb_tokens = initial_snap
+            .periods
+            .get("today")
+            .and_then(|p| p.clients.iter().find(|c| c.id == "lingoball"))
+            .map(|c| c.total_tokens)
+            .unwrap_or(0);
+        let today_cost_usd = effective_today_estimated_usd(&initial_snap.periods, initial_lb_tokens);
+        initial_snap.daily_spend =
+            tracker.snapshot_for_date(&today_date, today_cost_usd, initial_rate.usd_to_cny);
 
         Self {
             snapshot: RwLock::new(initial_snap),
@@ -308,6 +337,8 @@ impl MonitorEngine {
             last_graph_day: AtomicI64::new(-1),
             cached_tokscale_version: RwLock::new(None),
             rate_state: RwLock::new(initial_rate),
+            daily_spend: Mutex::new(tracker),
+            last_lingoball_today_tokens: AtomicU64::new(initial_lb_tokens),
         }
     }
 
@@ -332,13 +363,32 @@ impl MonitorEngine {
         snap
     }
 
-    pub fn update_limits(&self, limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
+    pub fn sync_lingoball_today_tokens(&self, today_tokens: u64) {
+        self.last_lingoball_today_tokens
+            .store(today_tokens, Ordering::Relaxed);
+    }
+
+    pub fn update_limits(&self, mut limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
+        let today_date = current_local_stamp().date;
+        let now_ms = now_unix_ms();
+        let lb_today_tokens = self.last_lingoball_today_tokens.load(Ordering::Relaxed);
         let snap = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            let fx = g.usd_to_cny;
+            sort_limits_soonest_first(&mut limits, fx);
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let ds = {
+                let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
+                tr.ingest_limits_for_date(&limits, &today_date, now_ms);
+                tr.snapshot_for_date(&today_date, today_cost_usd, fx)
+            };
             g.limits = limits;
+            g.daily_spend = ds;
             g.clone()
         };
-        self.persist_cache(&snap);
+        let mut disk_snap = snap.clone();
+        disk_snap.loading = false;
+        self.persist_cache(&disk_snap);
         snap
     }
 
@@ -389,12 +439,22 @@ impl MonitorEngine {
             }
         }
 
+        let lb_today_tokens = lingoball_stats.today.total_tokens;
+        self.sync_lingoball_today_tokens(lb_today_tokens);
         let snap = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
             g.currency = cfg.monitor.currency;
             g.periods = periods;
             g.daily_history = daily_history;
             g.kpis = kpis;
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let fx = g.usd_to_cny;
+            let ds = {
+                let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
+                tr.rollover_if_needed(&stamp.date);
+                tr.snapshot_for_date(&stamp.date, today_cost_usd, fx)
+            };
+            g.daily_spend = ds;
             g.clone()
         };
         self.persist_cache(&snap);
@@ -407,6 +467,8 @@ impl MonitorEngine {
         cfg: &AppConfig,
         lingoball_stats: &TokenStatsSnapshot,
     ) -> MonitorSnapshot {
+        let lb_today_tokens = lingoball_stats.today.total_tokens;
+        self.sync_lingoball_today_tokens(lb_today_tokens);
         let _scan_guard = if force {
             self.refresh_lock.lock().await
         } else {
@@ -497,7 +559,7 @@ impl MonitorEngine {
                 let Some(ref bin) = bin_opt else {
                     return (None, Vec::new(), Vec::new(), HashMap::new(), bootstrap_err.clone(), false);
                 };
-                if should_self_sync {
+                if should_self_sync && current_sources_fp != 0 {
                     self.last_self_sync_ms
                         .store(now_before_sync, Ordering::Relaxed);
                     run_pre_scan_self_syncs(bin, proxy_url.as_deref()).await;
@@ -550,52 +612,76 @@ impl MonitorEngine {
 
                 // Run full 370-day graph scan only when due (startup / force / day rollover / every 15m).
                 // On intermediate updates when files changed, only run the single windowed scan (50%+ less disk I/O).
-                // Never immediately retry --offline after a timeout (avoids back-to-back 240 MB/s disk thrashing).
+                // Bound initial online pricing fetch to 8s and fall back immediately to --offline on timeout/error,
+                // or skip online fetch altogether when no local AI session directory exists (current_sources_fp == 0).
+                const TOKSCALE_ONLINE_TIMEOUT: Duration = Duration::from_secs(8);
+                const TOKSCALE_OFFLINE_TIMEOUT: Duration = Duration::from_secs(60);
+                let has_local_sources = current_sources_fp != 0;
+                let mut online_failed = false;
                 let mut ran_graph = false;
                 let graph_out = if graph_due {
                     ran_graph = true;
+                    if should_try_tokscale_online(has_local_sources, online_failed) {
+                        match run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &graph_online,
+                            TOKSCALE_ONLINE_TIMEOUT,
+                            proxy_url.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(s) => Ok(s),
+                            Err(_) => {
+                                online_failed = true;
+                                run_hidden_command_stdout_with_proxy(
+                                    bin,
+                                    &graph_offline,
+                                    TOKSCALE_OFFLINE_TIMEOUT,
+                                    None,
+                                )
+                                .await
+                            }
+                        }
+                    } else {
+                        run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &graph_offline,
+                            TOKSCALE_OFFLINE_TIMEOUT,
+                            None,
+                        )
+                        .await
+                    }
+                } else {
+                    Ok(String::new())
+                };
+                let windows_out = if should_try_tokscale_online(has_local_sources, online_failed) {
                     match run_hidden_command_stdout_with_proxy(
                         bin,
-                        &graph_online,
-                        Duration::from_secs(120),
+                        &win_online_refs,
+                        TOKSCALE_ONLINE_TIMEOUT,
                         proxy_url.as_deref(),
                     )
                     .await
                     {
                         Ok(s) => Ok(s),
-                        Err(e) if e.contains("timed out") => Err(e),
                         Err(_) => {
                             run_hidden_command_stdout_with_proxy(
                                 bin,
-                                &graph_offline,
-                                Duration::from_secs(90),
+                                &win_offline_refs,
+                                TOKSCALE_OFFLINE_TIMEOUT,
                                 None,
                             )
                             .await
                         }
                     }
                 } else {
-                    Ok(String::new())
-                };
-                let windows_out = match run_hidden_command_stdout_with_proxy(
-                    bin,
-                    &win_online_refs,
-                    Duration::from_secs(120),
-                    proxy_url.as_deref(),
-                )
-                .await
-                {
-                    Ok(s) => Ok(s),
-                    Err(e) if e.contains("timed out") => Err(e),
-                    Err(_) => {
-                        run_hidden_command_stdout_with_proxy(
-                            bin,
-                            &win_offline_refs,
-                            Duration::from_secs(90),
-                            None,
-                        )
-                        .await
-                    }
+                    run_hidden_command_stdout_with_proxy(
+                        bin,
+                        &win_offline_refs,
+                        TOKSCALE_OFFLINE_TIMEOUT,
+                        None,
+                    )
+                    .await
                 };
                 let mut err_msg: Option<String> = None;
                 let records = if ran_graph {
@@ -755,6 +841,13 @@ impl MonitorEngine {
             g.local_runtimes = runtimes;
             g.last_scan_ms = now_ms;
             g.last_error = scan_err;
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let ds = {
+                let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
+                tr.rollover_if_needed(&stamp.date);
+                tr.snapshot_for_date(&stamp.date, today_cost_usd, usd_to_cny)
+            };
+            g.daily_spend = ds;
             (g.clone(), preserve_cache)
         };
 
@@ -1293,6 +1386,33 @@ fn fallback_model_price_usd(model: &str, input: u64, output: u64, cache_read: u6
     (input as f64 / 1_000_000.0) * in_per_m
         + (output as f64 / 1_000_000.0) * out_per_m
         + (cache_read as f64 / 1_000_000.0) * cr_per_m
+}
+
+fn effective_today_estimated_usd(
+    periods: &HashMap<String, PeriodMonitorStats>,
+    lingoball_today_tokens: u64,
+) -> f64 {
+    let period_cost_usd = periods
+        .get("today")
+        .map(|p| p.cost_usd)
+        .unwrap_or(0.0);
+    if period_cost_usd > 0.0 {
+        return period_cost_usd;
+    }
+    let lb_tokens = if lingoball_today_tokens > 0 {
+        lingoball_today_tokens
+    } else {
+        periods
+            .get("today")
+            .and_then(|p| p.clients.iter().find(|c| c.id == "lingoball"))
+            .map(|c| c.total_tokens)
+            .unwrap_or(0)
+    };
+    if lb_tokens > 0 {
+        fallback_model_price_usd("default", lb_tokens, 0, 0)
+    } else {
+        0.0
+    }
 }
 
 fn apply_cost_adjustments(
@@ -1905,8 +2025,8 @@ mod tests {
                     "entries": [
                         {
                             "client": "antigravity-extension",
-                            "workspaceKey": "c:/Users/Janson/Desktop/codex项目",
-                            "workspaceLabel": "c:/Users/Janson/Desktop/codex项目",
+                            "workspaceKey": "D:/demo/workspace",
+                            "workspaceLabel": "D:/demo/workspace",
                             "sessionId": "sess-1",
                             "model": "gemini-4-neon",
                             "provider": "google",
@@ -1920,8 +2040,8 @@ mod tests {
                         },
                         {
                             "client": "zcode",
-                            "workspaceKey": "c:/Users/Janson/Desktop/codex项目",
-                            "workspaceLabel": "codex项目",
+                            "workspaceKey": "D:/demo/workspace",
+                            "workspaceLabel": "workspace",
                             "sessionId": "sess-2",
                             "model": "glm-5",
                             "provider": "zhipu",
@@ -1941,7 +2061,7 @@ mod tests {
         let entries = map.get("today").unwrap();
         let projects = aggregate_projects_for_entries(entries, &HashSet::new());
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].label, "codex项目");
+        assert_eq!(projects[0].label, "workspace");
         assert_eq!(projects[0].session_count, 2);
         assert_eq!(projects[0].clients.len(), 2);
         assert_eq!(projects[0].clients[0].id, "antigravity");
@@ -1969,6 +2089,62 @@ mod tests {
         assert!(!should_preserve_cached_snapshot(&snap, false, true));
         assert!(!should_preserve_cached_snapshot(&snap, true, false));
     }
+
+    #[test]
+    fn tokscale_online_strategy_skips_online_when_empty_or_prior_failed() {
+        assert!(!should_try_tokscale_online(false, false));
+        assert!(!should_try_tokscale_online(false, true));
+        assert!(!should_try_tokscale_online(true, true));
+        assert!(should_try_tokscale_online(true, false));
+    }
+
+    #[test]
+    fn update_limits_during_loading_never_persists_loading_true_to_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("monitor_cache.json");
+        let engine = MonitorEngine::new(
+            None,
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::CNY,
+        );
+        {
+            let mut g = engine.snapshot.write().unwrap();
+            g.loading = true;
+        }
+        let mem_snap = engine.update_limits(default_unconfigured_limits());
+        assert!(mem_snap.loading);
+
+        let disk_raw = fs::read_to_string(&cache_path).unwrap();
+        let disk_snap: MonitorSnapshot = serde_json::from_str(&disk_raw).unwrap();
+        assert!(!disk_snap.loading);
+    }
+
+    #[test]
+    fn lingoball_today_tokens_yields_estimated_cny_when_tokscale_cost_is_zero() {
+        let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
+        engine.sync_lingoball_today_tokens(165_000);
+        let snap = engine.update_limits(default_unconfigured_limits());
+        assert_eq!(snap.daily_spend.actual_cny, 0.0);
+        assert!(!snap.daily_spend.has_actual);
+        assert!(snap.daily_spend.has_estimated);
+        assert!((snap.daily_spend.estimated_usd - 0.165).abs() < 1e-6);
+        assert!(snap.daily_spend.estimated_cny > 0.0);
+
+        // When external tokscale cost_usd > 0 exists, do not override or double-count
+        let mut periods = HashMap::new();
+        let mut p_today = PeriodMonitorStats::empty(UsagePeriodKey::Today);
+        p_today.cost_usd = 1.25;
+        periods.insert("today".to_string(), p_today);
+        assert!((effective_today_estimated_usd(&periods, 165_000) - 1.25).abs() < 1e-6);
+    }
+}
+
+pub(crate) fn should_try_tokscale_online(
+    has_local_sources: bool,
+    prior_online_failed: bool,
+) -> bool {
+    has_local_sources && !prior_online_failed
 }
 
 pub(crate) fn should_preserve_cached_snapshot(

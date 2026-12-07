@@ -1,10 +1,12 @@
 import {
+  extractErrorParts,
   formatIpcError,
   ipc,
   isTauriRuntime,
   type HubOneClickConnectResult,
   type HubServiceProfile,
   type HubSnapshot,
+  type RemoteConfigState,
   type TunnelState,
 } from '../shared/ipc.ts';
 
@@ -16,8 +18,54 @@ export interface HubWizardController {
   close: () => void;
   refresh: (silent?: boolean, force?: boolean) => Promise<boolean>;
   onTunnelState: (st: TunnelState) => void;
+  onRemoteConfigUpdated: () => void;
   onUnauthorized: () => void;
   isOpen: () => boolean;
+}
+
+function isSafeDlUrl(raw?: string | null): raw is string {
+  const s = (raw ?? '').trim();
+  if (!s || /[\r\n\0]/.test(s)) return false;
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'https:' || (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'))) && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+const TOOL_ALIASES: Record<string, string[]> = {
+  'cmdc-pak': ['cmdc-pak', 'pak'],
+  'hark-gateway': ['hark-gateway', 'hark'],
+  'cmdc-pool': ['cmdc-pool', 'cmdc'],
+};
+
+function resolveToolDownloadInfo(prof: HubServiceProfile, rc: RemoteConfigState | null): { url: string | null; desc: string } {
+  let url = isSafeDlUrl(prof.guide_url) ? prof.guide_url : null;
+  let desc = prof.description || '';
+  const tools = rc?.tools;
+  if (tools) {
+    for (const key of TOOL_ALIASES[prof.id] ?? [prof.id]) {
+      const meta = tools[key];
+      if (!meta) continue;
+      if (!url && isSafeDlUrl(meta.download_url)) url = meta.download_url;
+      if (meta.desc && meta.desc.trim()) desc = meta.desc.trim();
+      break;
+    }
+  }
+  return { url, desc };
+}
+
+function appendTechError(parent: HTMLElement, rawErr: unknown, fallbackPrefix = ''): void {
+  const parts = extractErrorParts(rawErr);
+  const msg = fallbackPrefix ? `${fallbackPrefix}${parts.message}` : parts.message;
+  parent.appendChild(el('div', 'hub-probe-out', msg));
+  if (parts.detail) {
+    const det = el('details', 'tech-details');
+    det.appendChild(el('summary', undefined, '技术详情'));
+    det.appendChild(el('pre', undefined, parts.detail));
+    parent.appendChild(det);
+  }
 }
 
 function buildMcpClientTemplate(kind: 'cursor' | 'claude' | 'cherry', url: string): string {
@@ -52,13 +100,13 @@ export function initHubWizard(opts: {
   showToast: (msg: string) => void;
   onRefreshMainState: () => Promise<void>;
   onOpen?: () => void;
+  isCloudBlocked?: () => boolean;
+  getRemoteConfig?: () => RemoteConfigState | null;
 }): HubWizardController {
   const modal = document.getElementById('hub-wizard-modal');
   const body = document.getElementById('hub-wizard-body');
   const titleEl = document.getElementById('hub-modal-title');
   const backBtn = document.getElementById('btn-hub-back');
-  const onboardingStrip = document.getElementById('onboarding-strip');
-  const onboardingStepsEl = document.getElementById('onboarding-steps');
 
   let view: HubViewId = 'home';
   let latestSnap: HubSnapshot | null = null;
@@ -82,26 +130,6 @@ export function initHubWizard(opts: {
     };
     if (titleEl) titleEl.textContent = map[view];
     if (backBtn) backBtn.hidden = view === 'home';
-  };
-
-  const renderOnboardingStrip = (snap: HubSnapshot) => {
-    if (!onboardingStrip || !onboardingStepsEl) return;
-    const allDone = snap.onboarding_steps.every(Boolean);
-    onboardingStrip.hidden = snap.onboarding_dismissed || allDone;
-    if (onboardingStrip.hidden) return;
-    const chips: ReadonlyArray<readonly [string, HubViewId]> = [
-      ['① 连云电脑', 'cloud'],
-      ['② 连手机', 'phone'],
-      ['③ 连本机软件', 'apps'],
-    ];
-    onboardingStepsEl.replaceChildren();
-    chips.forEach(([txt, target], idx) => {
-      const done = Boolean(snap.onboarding_steps[idx]);
-      const b = el('button', `ob-step-chip${done ? ' is-done' : ''}`, done ? `✓ ${txt.slice(2)}` : txt);
-      b.type = 'button';
-      b.addEventListener('click', () => open(target));
-      onboardingStepsEl.appendChild(b);
-    });
   };
 
   const runBusy = async (key: string, fn: () => Promise<void>) => {
@@ -144,7 +172,14 @@ export function initHubWizard(opts: {
     }
   };
 
+  const guardCloudConnect = (): boolean => {
+    if (!opts.isCloudBlocked?.()) return false;
+    opts.showToast('当前版本过旧，已暂停开启新的云电脑连接，请先在主面板顶部下载新版');
+    return true;
+  };
+
   const triggerOneClickService = async (svcId: string, svcName: string, preferPublic = false) => {
+    if (svcId === 'muse-mcp' && guardCloudConnect()) return;
     await runBusy(`one-${svcId}`, async () => {
       const res = await ipc.hubOneClickConnect(svcId, preferPublic);
       activeQrName = svcName;
@@ -194,8 +229,8 @@ export function initHubWizard(opts: {
       mkTaskCard(
         '☁️',
         '让云电脑连上我电脑',
-        '连 Muse 等云电脑，让云端帮我读写文件、跑任务',
-        bridgeOn ? (tsReady ? '已稳连 ✓' : '已连上 · 可换更稳') : '2 步连好',
+        '推荐配合 Muse 云电脑，安全查看或修改你选好的文件夹',
+        bridgeOn ? (tsReady ? '已稳连 ✓' : '已连上 · 可换更稳') : '选线路连接',
         bridgeOn ? 'is-ok' : 'is-warn',
         'cloud',
       ),
@@ -210,8 +245,8 @@ export function initHubWizard(opts: {
       mkTaskCard(
         '📲',
         '用手机打开电脑里的软件',
-        '一键启动并出二维码：pak 网关、hark 网关、cmdc 等',
-        runningApps.length > 0 ? `${runningApps.length} 个运行中` : '一键启动出码',
+        '一键打开电脑里的常用工具（含作者推荐工具）',
+        runningApps.length > 0 ? `${runningApps.length} 个运行中` : '一键打开',
         runningApps.length > 0 ? 'is-ok' : '',
         'apps',
       ),
@@ -222,10 +257,10 @@ export function initHubWizard(opts: {
       'div',
       'hub-soft-note',
       tsReady
-        ? `🟢 稳定通道（Tailscale）已登录在线，电脑休眠唤醒后也能自动稳连。`
+        ? `🟢 Tailscale 稳定线路已登录在线，电脑休眠唤醒后也能自动稳连。`
         : snap.tailscale.installed
-          ? `🟡 你电脑已装 Tailscale 但还没启动登录——点进上面任意卡片都能一键拉起它。`
-          : `💡 智枢安装包仅 4 MB，需要什么工具时按需引导下载，绝不塞一堆垃圾进电脑。`,
+          ? `🟡 你电脑已装 Tailscale 但还没登录——点上面卡片就能一键打开它。`
+          : `💡 智枢安装包小巧轻便，需要什么工具时再按需下载，不往电脑塞多余软件。`,
     );
     root.appendChild(note);
   };
@@ -237,26 +272,21 @@ export function initHubWizard(opts: {
     const isTsBridge = Boolean(mcpUrl && mcpUrl.includes('.ts.net'));
     const isCfBridge = Boolean(mcpUrl && mcpUrl.includes('.trycloudflare.com'));
 
-    // 2-step clean progress bar
-    const prog = el('div', 'hub-stepper');
-    prog.append(
-      el('span', `hub-step-pill ${tsReady ? 'is-done' : 'is-now'}`, tsReady ? '✓ 1. 稳定通道就绪' : '1. 准备稳定通道'),
-      el('span', 'hub-step-sep', '→'),
-      el('span', `hub-step-pill ${mcpUrl ? 'is-done' : tsReady ? 'is-now' : ''}`, mcpUrl ? '✓ 2. 复制给云电脑' : '2. 复制给云电脑'),
+    root.appendChild(
+      el('p', 'hub-lead', '主推配合 Muse 云电脑使用：选一条连接线路，把生成的连接地址粘进 Muse 就行。'),
     );
-    root.appendChild(prog);
 
     if (recent401Alert && mcpUrl) {
       const warnCard = el('section', 'hub-card');
       const wHead = el('div', 'hub-card-head');
-      wHead.append(el('span', 'hub-card-title', '⚠️ 检测到云电脑正在用旧口令/旧地址重连'), el('span', 'hub-badge is-warn', '需更新'));
-      warnCard.append(wHead, el('p', 'hub-hint', '智枢口令换过以后，云电脑里的旧链接会报 401 拒绝。点下面按钮立刻复制最新地址去粘贴覆盖：'));
+      wHead.append(el('span', 'hub-card-title', '⚠️ 云电脑还在用旧连接密码重连'), el('span', 'hub-badge is-warn', '需更新'));
+      warnCard.append(wHead, el('p', 'hub-hint', '智枢的连接密码换过以后，云电脑里的旧链接会被拒绝。点下面按钮复制最新地址去粘贴覆盖：'));
       const wRow = el('div', 'hub-btn-row');
       const bFix401 = el('button', 'ctrl-btn ctrl-accent', '复制最新地址去替换');
       bFix401.type = 'button';
       bFix401.addEventListener('click', () => {
         recent401Alert = false;
-        void ipc.copyTextClipboard(mcpUrl).then((ok) => opts.showToast(ok ? '✅ 已复制最新地址，去云电脑粘贴替换即可' : '复制失败'));
+        void ipc.copyTextClipboard(mcpUrl).then((ok) => opts.showToast(ok ? '✅ 已复制最新地址，去 Muse 粘贴替换即可' : '复制失败'));
         renderBody();
       });
       wRow.appendChild(bFix401);
@@ -264,78 +294,100 @@ export function initHubWizard(opts: {
       root.appendChild(warnCard);
     }
 
-    // Primary single-focus action card
-    const hero = el('section', 'hub-card hub-hero-card');
-    if (!ts.installed && !mcpUrl) {
-      hero.append(
-        el('div', 'hub-hero-title', '第 1 步：装一个免费稳定的连接软件（Tailscale）'),
-        el('p', 'hub-hint', '它比临时线路稳得多、几乎不掉线。点下面按钮自动安装，装完登录回来点右上角「刷新」就会变绿。'),
-      );
-      const bInst = el('button', 'hub-big-btn', busyKey === 'ts-win' ? '正在打开安装窗口…' : '一键帮我安装 Tailscale');
-      bInst.type = 'button';
-      bInst.addEventListener('click', () => void runBusy('ts-win', async () => {
-        const r = await ipc.hubHelperAction('tailscale_winget');
-        opts.showToast(r.message);
-      }));
-      const sub = el('div', 'hub-sub-links');
-      const bWeb = el('button', 'micro-btn', '自己去官网下');
+    // Two equal side-by-side cards: Tailscale vs No-registration line
+    const dualGrid = el('div', 'hub-dual-grid');
+
+    // Card 1: Install / Use Tailscale
+    const tsCard = el('section', `hub-card hub-choice-card${isTsBridge ? ' is-active' : ''}`);
+    const tsHead = el('div', 'hub-card-head');
+    tsHead.append(
+      el('span', 'hub-card-title', '装 Tailscale'),
+      el('span', `hub-badge ${isTsBridge ? 'is-ok' : tsReady ? 'is-ok' : ''}`, isTsBridge ? '连接中' : tsReady ? '已就绪' : '推荐'),
+    );
+    tsCard.append(
+      tsHead,
+      el('p', 'hub-choice-sub', '要注册，但最稳'),
+      el('p', 'hub-hint', '连上后几乎不掉线，电脑休眠唤醒也能自动恢复。'),
+    );
+    const tsAct = el(
+      'button',
+      `hub-big-btn${isTsBridge ? '' : ' is-primary'}`,
+      !ts.installed
+        ? (busyKey === 'ts-win' ? '正在打开安装…' : '一键安装 Tailscale')
+        : !tsReady
+          ? '打开并登录 Tailscale'
+          : isTsBridge
+            ? '✓ 正在使用此线路'
+            : (busyKey === 'ts-start' ? '正在切换…' : '开始连接（稳连）'),
+    );
+    tsAct.type = 'button';
+    tsAct.disabled = isTsBridge || (tsReady && Boolean(opts.isCloudBlocked?.()));
+    tsAct.addEventListener('click', () => {
+      if (!ts.installed) {
+        void runBusy('ts-win', async () => {
+          const r = await ipc.hubHelperAction('tailscale_winget');
+          opts.showToast(r.message);
+        });
+      } else if (!tsReady) {
+        void runBusy('ts-gui', async () => {
+          const r = await ipc.hubHelperAction('tailscale_launch_gui');
+          opts.showToast(r.message);
+        });
+      } else {
+        if (guardCloudConnect()) return;
+        void runBusy('ts-start', async () => {
+          const r = await ipc.hubServiceAction('muse-mcp', 'start_local');
+          opts.showToast(r.message);
+          await opts.onRefreshMainState();
+        });
+      }
+    });
+    tsCard.appendChild(tsAct);
+    if (!ts.installed) {
+      const bWeb = el('button', 'micro-btn', '去官网下载');
       bWeb.type = 'button';
       bWeb.addEventListener('click', () => void ipc.hubHelperAction('tailscale_open_download').then((r) => opts.showToast(r.message)));
-      const bTmp = el('button', 'micro-btn', busyKey === 'cf-go' ? '启动免费通道中…' : '不想注册？用 10 秒免费免登录通道');
-      bTmp.type = 'button';
-      bTmp.addEventListener('click', () => void runBusy('cf-go', async () => {
-        const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
-        opts.showToast(r.message);
-        await opts.onRefreshMainState();
-      }));
-      sub.append(bWeb, bTmp);
-      hero.append(bInst, sub);
-    } else if (ts.installed && !tsReady) {
-      hero.append(
-        el('div', 'hub-hero-title', '第 1 步：打开并登录电脑里的 Tailscale'),
-        el('p', 'hub-hint', '你电脑已经装好了 Tailscale，只是后台没运行。点下面按钮拉起它；暂时懒得登录也可以直接先用免费的 Cloudflare 免登录通道。'),
-      );
-      const bGui = el('button', 'hub-big-btn', '一键打开 Tailscale 登录');
-      bGui.type = 'button';
-      bGui.addEventListener('click', () => void runBusy('ts-gui', async () => {
-        const r = await ipc.hubHelperAction('tailscale_launch_gui');
-        opts.showToast(r.message);
-      }));
-      const subRow = el('div', 'hub-btn-row');
-      const bRef = el('button', 'ctrl-btn', '我登录好了，刷新检查');
+      tsCard.appendChild(bWeb);
+    } else if (!tsReady) {
+      const bRef = el('button', 'micro-btn', '登录好了，点此刷新');
       bRef.type = 'button';
       bRef.addEventListener('click', () => void refresh(false).then(() => opts.showToast('已重新检查 Tailscale 状态')));
-      const bCfNow = el('button', 'ctrl-btn ctrl-accent', busyKey === 'cf-go' ? '正在启动免费通道…' : '先不登录，用免费免登录通道');
-      bCfNow.type = 'button';
-      bCfNow.addEventListener('click', () => void runBusy('cf-go', async () => {
+      tsCard.appendChild(bRef);
+    }
+
+    // Card 2: No-registration line
+    const cfCard = el('section', `hub-card hub-choice-card${isCfBridge ? ' is-active' : ''}`);
+    const cfHead = el('div', 'hub-card-head');
+    cfHead.append(
+      el('span', 'hub-card-title', '免注册线路'),
+      el('span', `hub-badge ${isCfBridge ? 'is-ok' : ''}`, isCfBridge ? '连接中' : '免账号'),
+    );
+    cfCard.append(
+      cfHead,
+      el('p', 'hub-choice-sub', '10 秒就通，偶尔会断'),
+      el('p', 'hub-hint', '不用注册任何账号，点一下等几秒就能把地址粘给 Muse。'),
+    );
+    const cfAct = el(
+      'button',
+      'hub-big-btn',
+      isCfBridge ? '✓ 正在使用此线路' : (busyKey === 'cf-go' ? '正在连接…' : '10 秒开始连接'),
+    );
+    cfAct.type = 'button';
+    cfAct.disabled = isCfBridge || Boolean(opts.isCloudBlocked?.());
+    cfAct.addEventListener('click', () => {
+      if (guardCloudConnect()) return;
+      void runBusy('cf-go', async () => {
         const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
         opts.showToast(r.message);
         await opts.onRefreshMainState();
-      }));
-      subRow.append(bRef, bCfNow);
-      hero.append(bGui, subRow);
-    } else if (tsReady && !isTsBridge) {
-      hero.append(
-        el('div', 'hub-hero-title', 'Tailscale 已在线！一键切到最稳线路'),
-        el('p', 'hub-hint', mcpUrl ? '你现在走的是旧临时线路，容易断线。点下面按钮立刻切到固定不变的 Tailscale 稳连地址。' : '通道已经准备好，点一下大按钮生成专属连接地址！'),
-      );
-      const bGo = el('button', 'hub-big-btn', busyKey === 'ts-start' ? '正在切换稳定线路…' : '一键启动 Tailscale 稳定连接');
-      bGo.type = 'button';
-      bGo.addEventListener('click', () => void runBusy('ts-start', async () => {
-        const r = await ipc.hubServiceAction('muse-mcp', 'start_local');
-        opts.showToast(r.message);
-        await opts.onRefreshMainState();
-      }));
-      hero.append(bGo);
-    } else if (mcpUrl) {
-      hero.append(
-        el('div', 'hub-hero-title', '✅ 已连通！复制到云电脑就能用'),
-        el('p', 'hub-hint', '打开 Muse（或你的云电脑）→ 找到「连接本地电脑 / 远程工具」→ 粘贴下面地址即可。'),
-      );
-    }
-    root.appendChild(hero);
+      });
+    });
+    cfCard.appendChild(cfAct);
 
-    // If any bridge is already online, ALWAYS let user copy / test / QR immediately!
+    dualGrid.append(tsCard, cfCard);
+    root.appendChild(dualGrid);
+
+    // If any connection is already online, ALWAYS let user copy to Muse / test / QR immediately!
     if (mcpUrl) {
       const readyCard = el('section', 'hub-card');
       const head = el('div', 'hub-card-head');
@@ -344,35 +396,21 @@ export function initHubWizard(opts: {
           'span',
           'hub-card-title',
           isTsBridge
-            ? '当前稳定连接地址（Tailscale）'
+            ? 'Muse 连接地址已就绪（Tailscale 稳连）'
             : isCfBridge
-              ? '当前免费免登录地址（Cloudflare）'
-              : '当前可用临时地址（急用可直接复制）',
+              ? 'Muse 连接地址已就绪（免注册线路）'
+              : 'Muse 连接地址已就绪',
         ),
-        el('span', 'hub-badge is-ok', '在线'),
+        el('span', 'hub-badge is-ok', '已连接'),
       );
       readyCard.append(head, el('div', 'hub-url-box', mcpUrl));
 
-      const bCopy = el('button', (isTsBridge || isCfBridge) ? 'hub-big-btn' : 'ctrl-btn ctrl-accent', '一键复制地址给 Muse / 云电脑');
+      const bCopy = el('button', 'hub-big-btn', '一键复制连接地址给 Muse');
       bCopy.type = 'button';
       bCopy.addEventListener('click', () => void ipc.copyTextClipboard(mcpUrl).then((ok) => {
         recent401Alert = false;
-        opts.showToast(ok ? '✅ 已复制！现在去 Muse 里粘贴就行' : '复制失败');
+        opts.showToast(ok ? '✅ 已复制！打开 Muse 粘贴进去就会看到“已连上”' : '复制失败');
       }));
-
-      const tplRow = el('div', 'hub-btn-row');
-      const tplItems: ReadonlyArray<readonly [string, () => string, string]> = [
-        ['Cursor 配置', () => buildMcpClientTemplate('cursor', mcpUrl), '已复制 Cursor MCP JSON'],
-        ['Claude Code 命令', () => buildMcpClientTemplate('claude', mcpUrl), '已复制 Claude Code CLI 命令'],
-        ['Cherry / 通用 JSON', () => buildMcpClientTemplate('cherry', mcpUrl), '已复制 Cherry Studio 配置'],
-        ['📋 复制破冰验证指令', () => '请调用 workspace_info 确认你已连上我的智枢工作区', '已复制破冰试跑指令，直接发给云电脑验证！'],
-      ];
-      for (const [label, gen, okMsg] of tplItems) {
-        const bt = el('button', 'micro-btn', label);
-        bt.type = 'button';
-        bt.addEventListener('click', () => void ipc.copyTextClipboard(gen()).then((ok) => opts.showToast(ok ? okMsg : '复制失败')));
-        tplRow.appendChild(bt);
-      }
 
       const subRow = el('div', 'hub-btn-row');
       const bTest = el('button', 'ctrl-btn', busyKey === 'probe' ? '测速中…' : '测一下通不通');
@@ -381,31 +419,46 @@ export function initHubWizard(opts: {
         const targetUrl = latestSnap?.active_mcp_endpoint || mcpUrl;
         const r = await ipc.hubProbeUrl(targetUrl);
         probeText = r.diagnosis;
-        opts.showToast(r.diagnosis);
+        opts.showToast(formatIpcError(r.diagnosis));
       }));
       const bQr = el('button', 'ctrl-btn', '弹二维码手机扫');
       bQr.type = 'button';
-      bQr.addEventListener('click', () => void showDirectQr('Muse / 云电脑桥接', mcpUrl, true));
+      bQr.addEventListener('click', () => void showDirectQr('Muse 云电脑连接', mcpUrl, true));
       subRow.append(bTest, bQr);
-      if (!isTsBridge && !isCfBridge) {
-        const bSwapCf = el('button', 'ctrl-btn', busyKey === 'cf-go' ? '切换中…' : '换更快免费通道');
-        bSwapCf.type = 'button';
-        bSwapCf.addEventListener('click', () => void runBusy('cf-go', async () => {
-          const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
-          opts.showToast(r.message);
-          await opts.onRefreshMainState();
-        }));
-        subRow.append(bSwapCf);
-      }
 
-      readyCard.append(bCopy, tplRow, subRow);
-      if (probeText) readyCard.appendChild(el('div', 'hub-probe-out', probeText));
+      readyCard.append(bCopy, subRow);
+      if (probeText) appendTechError(readyCard, probeText);
       root.appendChild(readyCard);
     }
 
     if (activeQrRes && view === 'cloud') {
       renderInlineQrBanner(root);
     }
+
+    // Collapsed generic instructions for other cloud computers
+    const otherDet = el('details', 'hub-more');
+    otherDet.appendChild(el('summary', 'hub-more-sum', '我用的是别的云电脑'));
+    const otherLead = el('p', 'hub-hint', '不管是 Cursor、Claude Code、Cherry Studio 还是其他支持远程工具的云电脑，只要把连接地址粘到对方的工具配置里即可：');
+    otherDet.appendChild(otherLead);
+    if (mcpUrl) {
+      const tplRow = el('div', 'hub-btn-row');
+      const tplItems: ReadonlyArray<readonly [string, () => string, string]> = [
+        ['复制 Cursor 通用配置', () => buildMcpClientTemplate('cursor', mcpUrl), '已复制 Cursor 通用配置'],
+        ['复制 Claude Code 命令', () => buildMcpClientTemplate('claude', mcpUrl), '已复制 Claude Code 配置命令'],
+        ['复制 Cherry Studio 配置', () => buildMcpClientTemplate('cherry', mcpUrl), '已复制 Cherry Studio 配置'],
+        ['复制测试是否连上指令', () => '请调用 workspace_info 确认你已连上我选好的文件夹', '已复制验证指令，直接发给云电脑 AI 即可'],
+      ];
+      for (const [label, gen, okMsg] of tplItems) {
+        const bt = el('button', 'micro-btn', label);
+        bt.type = 'button';
+        bt.addEventListener('click', () => void ipc.copyTextClipboard(gen()).then((ok) => opts.showToast(ok ? okMsg : '复制失败')));
+        tplRow.appendChild(bt);
+      }
+      otherDet.appendChild(tplRow);
+    } else {
+      otherDet.appendChild(el('p', 'hub-hint', '先在上面选一条线路点「开始连接」，连上后这里会自动出现可复制的通用配置。'));
+    }
+    root.appendChild(otherDet);
 
     // Advanced troubleshooting neatly tucked away
     const det = el('details', 'hub-more');
@@ -417,7 +470,7 @@ export function initHubWizard(opts: {
     const bAcl = el('button', 'micro-btn', '去网页开公网权限');
     bAcl.type = 'button';
     bAcl.addEventListener('click', () => void ipc.hubHelperAction('tailscale_admin_acls').then((r) => opts.showToast(r.message)));
-    const bCf = el('button', 'micro-btn', snap.cloudflared_installed ? '免登录备用线已装' : '下载免登录备用线');
+    const bCf = el('button', 'micro-btn', snap.cloudflared_installed ? '免注册备用组件已装' : '下载免注册备用组件');
     bCf.type = 'button';
     bCf.disabled = snap.cloudflared_installed;
     bCf.addEventListener('click', () => void runBusy('cf-dl', async () => {
@@ -449,7 +502,7 @@ export function initHubWizard(opts: {
       );
       const list = el('div', 'hub-dev-list');
       for (const d of readyList) {
-        list.appendChild(el('div', 'hub-dev-chip is-ok', `📱 ${d.model}（在线就绪${d.serial.includes(':') ? ' · 无线' : ' · USB'}）`));
+        list.appendChild(el('div', 'hub-dev-chip is-ok', `📱 ${d.model}（在线就绪${d.serial.includes(':') ? ' · 无线' : ' · 有线'}）`));
       }
       hero.appendChild(list);
       if (readyList.some((d) => !d.serial.includes(':'))) {
@@ -479,7 +532,7 @@ export function initHubWizard(opts: {
     } else if (unauthList.length > 0) {
       hero.append(
         el('div', 'hub-hero-title', '📱 请看手机屏幕，点一下「允许」'),
-        el('p', 'hub-hint', '电脑已经插上手机了，但手机弹出的「允许 USB 调试」还没确认。点完允许再点下面检查。'),
+        el('p', 'hub-hint', '电脑已经插上手机了，但手机弹出的「允许调试」还没确认。点完允许再点下面检查。'),
       );
       const bChk = el('button', 'hub-big-btn', '我点好了，重新检测');
       bChk.type = 'button';
@@ -489,7 +542,7 @@ export function initHubWizard(opts: {
       hero.append(
         el('div', 'hub-hero-title', '方式一：用数据线把手机插电脑上（最稳）'),
         el('p', 'hub-hint', '1. 手机打开「设置 → 关于手机」，对着「版本号」连点 7 次'),
-        el('p', 'hub-hint', '2. 返回打开「开发者选项 → USB 调试」'),
+        el('p', 'hub-hint', '2. 返回打开「开发者选项 → 调试开关」'),
         el('p', 'hub-hint', '3. 手机插上电脑，弹出窗口点「允许」，然后点下面检查'),
       );
       const bChk = el('button', 'hub-big-btn', '插好了，检测我的手机');
@@ -642,21 +695,26 @@ export function initHubWizard(opts: {
 
   const renderAppsView = (snap: HubSnapshot, root: HTMLElement) => {
     root.appendChild(
-      el('p', 'hub-lead', '点一下软件的「一键出手机扫码」，智枢会自动帮你启动程序 + 连好通道 + 弹出二维码：'),
+      el('p', 'hub-lead', '一键打开电脑里的常用工具（含作者推荐工具），需要时也能生成手机扫码链接：'),
     );
 
     if (activeQrRes) renderInlineQrBanner(root);
 
+    const rc = opts.getRemoteConfig?.() ?? null;
     const list = snap.services.filter((s) => s.profile.kind !== 'builtin_mcp');
     const gates = snap.active_gates ?? [];
+    if (list.length === 0) {
+      root.appendChild(el('div', 'hub-soft-note', '你已清空常用工具列表，随时可在下方自己添加电脑里的软件。'));
+    }
     for (const svc of list) {
       const prof = svc.profile;
+      const dlInfo = resolveToolDownloadInfo(prof, rc);
       const gate = gates.find((g) => g.service_id === prof.id);
       const card = el('section', 'hub-card');
       const head = el('div', 'hub-card-head');
       const badgeCls = gate || svc.tailscale_exposed ? 'is-exposed' : svc.local_online ? 'is-ok' : '';
       const badgeTxt = gate
-        ? `同Wi-Fi安全口令: ${gate.pin}`
+        ? `同Wi-Fi连接密码: ${gate.pin}`
         : svc.tailscale_exposed
           ? '手机可扫码 ✓'
           : svc.local_online
@@ -664,7 +722,7 @@ export function initHubWizard(opts: {
             : '未启动';
       head.append(el('span', 'hub-card-title', prof.name), el('span', `hub-badge ${badgeCls}`, badgeTxt));
       card.appendChild(head);
-      if (prof.description) card.appendChild(el('p', 'hub-hint', prof.description));
+      if (dlInfo.desc) card.appendChild(el('p', 'hub-hint', dlInfo.desc));
 
       const row = el('div', 'hub-btn-row');
       if (prof.kind === 'cli_tool') {
@@ -673,28 +731,35 @@ export function initHubWizard(opts: {
         bCheck.addEventListener('click', () => void runBusy('cmdc-st', async () => {
           const r = await ipc.hubServiceAction(prof.id, 'cmdc_status');
           cmdcOut = r.detail || r.message;
-          opts.showToast(r.message);
+          opts.showToast(formatIpcError(r.message));
         }));
         const bFix = el('button', 'ctrl-btn', '卡住了？一键恢复');
         bFix.type = 'button';
         bFix.addEventListener('click', () => void runBusy('cmdc-rs', async () => {
           const r = await ipc.hubServiceAction(prof.id, 'cmdc_reset');
           cmdcOut = r.detail || r.message;
-          opts.showToast(r.message);
+          opts.showToast(formatIpcError(r.message));
         }));
         const bTerm = el('button', 'micro-btn', '开命令窗');
         bTerm.type = 'button';
         bTerm.addEventListener('click', () => void runBusy('cmdc-tm', async () => {
           const r = await ipc.hubServiceAction(prof.id, 'cmdc_terminal');
-          opts.showToast(r.message);
+          opts.showToast(formatIpcError(r.message));
         }));
-        row.append(bCheck, bFix, bTerm);
+        const bDelCli = el('button', 'micro-btn', '删除');
+        bDelCli.type = 'button';
+        bDelCli.addEventListener('click', () => void runBusy(`del-${prof.id}`, async () => {
+          const next = snap.services.map((s) => s.profile).filter((p) => p.id !== prof.id);
+          await ipc.saveHubServices(next);
+          opts.showToast(`已移除 ${prof.name}`);
+        }));
+        row.append(bCheck, bFix, bTerm, bDelCli);
       } else {
         const bOne = el(
           'button',
           'ctrl-btn ctrl-accent',
           busyKey === `one-${prof.id}`
-            ? '正在自动启动并出码…'
+            ? '正在自动打开并出码…'
             : svc.tailscale_exposed
               ? '看手机二维码'
               : '一键出手机扫码',
@@ -709,7 +774,7 @@ export function initHubWizard(opts: {
         });
         row.appendChild(bOne);
 
-        const bLan = el('button', 'ctrl-btn', busyKey === `lan-${prof.id}` ? '开启中…' : '📲 同Wi-Fi直连（免Tailscale）');
+        const bLan = el('button', 'ctrl-btn', busyKey === `lan-${prof.id}` ? '开启中…' : '📲 同Wi-Fi直连');
         bLan.type = 'button';
         bLan.addEventListener('click', () => void runBusy(`lan-${prof.id}`, async () => {
           const qr = await ipc.hubStartLanGate(prof.id);
@@ -719,13 +784,13 @@ export function initHubWizard(opts: {
           activeQrRes = {
             ok: true,
             step: 'ready',
-            message: `✅ 已开启「${prof.name}」局域网安全口令保护`,
+            message: `✅ 已开启「${prof.name}」同 Wi-Fi 连接密码保护`,
             url: qr.primary_url,
             local_url: svc.local_url ?? null,
             qr_svg: qr.qr_svg,
             is_public: false,
           };
-          opts.showToast(`同 Wi-Fi 安全码已生成（口令 ${qr.info.pin}）`);
+          opts.showToast(`同 Wi-Fi 安全码已生成（密码 ${qr.info.pin}）`);
           window.setTimeout(() => {
             body?.querySelector('.hub-qr-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }, 40);
@@ -733,7 +798,7 @@ export function initHubWizard(opts: {
         row.appendChild(bLan);
 
         if (gate) {
-          const bStopGate = el('button', 'micro-btn', '关闭局域网口令');
+          const bStopGate = el('button', 'micro-btn', '关闭同Wi-Fi密码');
           bStopGate.type = 'button';
           bStopGate.addEventListener('click', () => void runBusy(`stop-gate-${prof.id}`, async () => {
             await ipc.hubStopLanGate(prof.id);
@@ -800,7 +865,7 @@ export function initHubWizard(opts: {
           });
           row.appendChild(bPort);
 
-          const bDel = el('button', 'micro-btn', '删');
+          const bDel = el('button', 'micro-btn', '删除');
           bDel.type = 'button';
           bDel.addEventListener('click', () => void runBusy(`del-${prof.id}`, async () => {
             const next = snap.services.map((s) => s.profile).filter((p) => p.id !== prof.id);
@@ -810,6 +875,18 @@ export function initHubWizard(opts: {
           row.appendChild(bDel);
         }
       }
+
+      if (dlInfo.url) {
+        const bDl = el('button', 'micro-btn', '还没有？去下载');
+        bDl.type = 'button';
+        bDl.addEventListener('click', () => {
+          void ipc.openExternalUrl(dlInfo.url!).catch((e) => opts.showToast(formatIpcError(e)));
+        });
+        row.appendChild(bDl);
+      } else {
+        row.appendChild(el('span', 'hub-dl-none', '下载地址暂未提供'));
+      }
+
       card.appendChild(row);
       if (prof.kind === 'cli_tool' && cmdcOut) {
         card.appendChild(el('pre', 'hub-pre', cmdcOut));
@@ -900,7 +977,6 @@ export function initHubWizard(opts: {
     run = (async () => {
       try {
         latestSnap = await ipc.getHubSnapshot(force);
-        renderOnboardingStrip(latestSnap);
         if (modal && !modal.hidden) renderBody();
         return true;
       } catch (e) {
@@ -981,10 +1057,6 @@ export function initHubWizard(opts: {
     });
   });
   document.getElementById('btn-close-hub-wizard')?.addEventListener('click', close);
-  document.getElementById('btn-dismiss-onboarding')?.addEventListener('click', () => {
-    if (onboardingStrip) onboardingStrip.hidden = true;
-    void ipc.setOnboardingDismissed(true).catch(() => {});
-  });
   document.getElementById('btn-open-hub-wizard')?.addEventListener('click', () => open('home'));
   document.getElementById('btn-open-hub-qr')?.addEventListener('click', () => open('apps'));
 
@@ -995,6 +1067,12 @@ export function initHubWizard(opts: {
     close,
     refresh,
     onTunnelState,
+    onRemoteConfigUpdated: () => {
+      if (modal && !modal.hidden) {
+        void refresh(true, false);
+        renderBody();
+      }
+    },
     onUnauthorized: () => {
       recent401Alert = true;
       if (modal && !modal.hidden && view === 'cloud') renderBody();

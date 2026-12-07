@@ -44,8 +44,8 @@ interface EdgeDockState {
 const state: EdgeDockState = {
   side: 'right',
   expanded: false,
-  workspaceLabel: '未选工作区',
-  workspaceTitle: '当前工作区',
+  workspaceLabel: '未选文件夹',
+  workspaceTitle: '给 AI 的文件夹',
   tunnelState: { phase: 'Off' },
   snapshot: createEmptyMonitorSnapshot('CNY'),
 };
@@ -89,11 +89,11 @@ function resolveWorkspaceDisplay(appState: AppStateSnapshot): { label: string; t
   }
   if (appState.active_workspace_id) {
     return {
-      label: `工作区 #${appState.active_workspace_id.slice(0, 6)}`,
+      label: `文件夹 #${appState.active_workspace_id.slice(0, 6)}`,
       title: appState.active_workspace_id,
     };
   }
-  return { label: '未选工作区', title: '未选工作区' };
+  return { label: '未选文件夹', title: '未选文件夹' };
 }
 
 function tunnelDotPhase(tunnel: TunnelState): 'online' | 'reconnecting' | 'error' | 'off' {
@@ -108,18 +108,18 @@ function tunnelDotPhase(tunnel: TunnelState): 'online' | 'reconnecting' | 'error
 function tunnelStatusText(tunnel: TunnelState): string {
   switch (tunnel.phase) {
     case 'Online':
-      return `桥接在线 · ${tunnel.latency_ms}ms`;
+      return `云电脑已连接 · ${tunnel.latency_ms}ms`;
     case 'Probing':
-      return '正在探测链路…';
+      return '正在测速线路…';
     case 'Starting':
-      return '通道启动中…';
+      return '正在开始连接…';
     case 'DegradedReconnecting':
-      return `重连中 (第 ${tunnel.attempt} 次)`;
+      return `正在重连 (第 ${tunnel.attempt} 次)`;
     case 'Error':
-      return '通道异常';
+      return '连接线路异常';
     case 'Off':
     default:
-      return '桥接未启动';
+      return '云电脑：未连接';
   }
 }
 
@@ -156,8 +156,8 @@ function renderDock(): void {
 
   const wsLabel = byId('cardWorkspaceLabel');
   if (wsLabel) {
-    wsLabel.textContent = state.workspaceLabel || '未选工作区';
-    wsLabel.title = state.workspaceTitle || state.workspaceLabel || '未选工作区';
+    wsLabel.textContent = state.workspaceLabel || '未选文件夹';
+    wsLabel.title = state.workspaceTitle || state.workspaceLabel || '未选文件夹';
   }
 
   const today = state.snapshot.periods.today;
@@ -167,7 +167,7 @@ function renderDock(): void {
 
   if (tokensEl) {
     tokensEl.textContent = formatCompactTokens(today.total_tokens);
-    tokensEl.title = `${formatExactTokens(today.total_tokens)} tokens`;
+    tokensEl.title = `${formatExactTokens(today.total_tokens)} 字数单位`;
   }
   if (costEl) {
     costEl.textContent = formatMoneyFromUsd(today.cost_usd, state.snapshot.currency, state.snapshot.usd_to_cny);
@@ -178,7 +178,7 @@ function renderDock(): void {
     } else if (today.clients.length > 0) {
       subEl.textContent = `活跃工具 ${today.clients.length} 个 · ${today.message_count} 次调用`;
     } else {
-      subEl.textContent = '今日尚无记录 · 点仪表板可触发扫描';
+      subEl.textContent = '今日尚无记录 · 点用量统计可触发扫描';
     }
   }
 
@@ -197,7 +197,7 @@ function renderDock(): void {
   const listEl = byId('cardLimitsList');
   if (listEl) {
     if (!top3.length) {
-      listEl.innerHTML = '<div class="edge-limit-empty">暂无套餐额度记录<br/>可在主面板或仪表板配置凭据</div>';
+      listEl.innerHTML = '<div class="edge-limit-empty">暂无套餐额度记录<br/>可在主面板或用量统计配置</div>';
     } else {
       listEl.innerHTML = top3
         .map((provider) => {

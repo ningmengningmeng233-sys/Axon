@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>智枢 试验版 · 全机 AI 算力监控与工作区中枢</title>
+  <title>智枢 · 试验版</title>
   <link rel="stylesheet" href="/src/panel/panel.css" />
 </head>
 <body>
@@ -25,9 +25,9 @@
         </svg>
         <span class="brand-mark">智枢 · 试验版</span>
         <span id="title-rate" class="title-rate" hidden></span>
-        <span id="mini-status-chip" class="mini-status-chip" hidden>未启动</span>
+        <span id="mini-status-chip" class="mini-status-chip" hidden>未连接</span>
       </div>
-      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="false" title="点击展开或收起远程桥接与工作区控制栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">桥接 · 未开启</span><span class="bridge-chip-caret">▾</span></button>
+      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="true" title="云电脑连接状态与快捷操作栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">云电脑：未连接</span></button>
       <div class="title-controls">
         <button id="btn-window-behavior" class="icon-btn" type="button" title="切换窗口形态（悬浮置顶 / 普通 / 贴桌面）" aria-label="切换窗口形态">▫</button>
         <div class="skin-picker-wrap">
@@ -36,7 +36,7 @@
           </button>
           <div id="skin-picker-popover" class="glass-menu skin-menu" hidden></div>
         </div>
-        <button id="btn-open-dashboard" class="icon-btn" type="button" title="打开使用仪表板" aria-label="打开使用仪表板">
+        <button id="btn-open-dashboard" class="icon-btn" type="button" title="打开用量统计" aria-label="打开用量统计">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
         </button>
         <button id="btn-settings-drawer" class="icon-btn" type="button" title="打开设置" aria-label="打开设置">
@@ -47,62 +47,69 @@
       </div>
     </header>
 
-    <!-- 2. 常驻精简「桥接条」 -->
-    <section id="bridge-bar" class="bridge-bar" aria-label="远程桥接控制条" hidden>
+    <div id="version-block-banner" class="ver-banner is-block" role="alert" hidden>
+      <span id="version-block-text" class="ver-banner-txt">这个版本有严重问题，请下载新版；已暂停连接云电脑</span>
+      <button id="btn-ver-block-dl" class="ctrl-btn ver-dl-btn" type="button">下载新版</button>
+    </div>
+    <div id="version-update-banner" class="ver-banner is-upd" hidden>
+      <span id="version-update-text" class="ver-banner-txt"></span>
+      <div class="row-actions">
+        <button id="btn-ver-upd-dl" class="mini-link ver-dl-btn" type="button">去下载</button>
+        <button id="btn-ver-upd-dismiss" class="ob-close ver-dl-btn" type="button" title="忽略此版本">✕</button>
+      </div>
+    </div>
+
+    <!-- 2. 常驻「连接控制条」 -->
+    <section id="bridge-bar" class="bridge-bar" aria-label="云电脑连接控制条">
       <div class="bridge-top-row">
         <div class="status-split">
-          <button id="status-latency-pill" class="ctrl-status" type="button" aria-expanded="false" title="点击切换传输通道">未启动 ▾</button>
+          <button id="status-latency-pill" class="ctrl-status" type="button" aria-expanded="false" title="点击切换连接线路">未连接 ▾</button>
           <div id="ch-quick-menu" class="glass-menu ch-menu" hidden></div>
         </div>
-        <button id="pending-approvals-badge" class="pending-badge" type="button" hidden title="点击立即处理待审批请求">待批 0</button>
+        <button id="pending-approvals-badge" class="pending-badge" type="button" hidden title="点击立即处理待确认请求">待确认 0</button>
         <div class="ctrl-actions">
-          <button id="btn-tunnel-toggle" class="ctrl-btn ctrl-accent" type="button">启动</button>
+          <button id="btn-tunnel-toggle" class="ctrl-btn ctrl-accent" type="button">开始连接</button>
           <div class="copy-split">
-            <button id="btn-copy-mcp" class="ctrl-btn" type="button" title="一键复制 MCP 地址">复制</button>
-            <button id="btn-copy-menu" class="ctrl-btn ctrl-caret" type="button" aria-expanded="false" title="更多连接格式">▾</button>
+            <button id="btn-copy-mcp" class="ctrl-btn" type="button" title="一键复制连接地址">复制</button>
+            <button id="btn-copy-menu" class="ctrl-btn ctrl-caret" type="button" aria-expanded="false" title="更多连接方式">▾</button>
             <div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
-              <button class="copy-preset-btn" type="button" data-copy-mode="json"><span>Cursor / 通用 JSON</span><small>URL</small></button>
-              <button class="copy-preset-btn" type="button" data-copy-mode="cherry"><span>Cherry / VS Code</span><small>HTTP</small></button>
-              <button class="copy-preset-btn" type="button" data-copy-mode="header"><span>带密码请求头配置</span><small>Header</small></button>
-              <button class="copy-preset-btn" type="button" data-copy-mode="endpoint"><span>仅接口地址 (/mcp)</span><small>网页AI</small></button>
-              <button class="copy-preset-btn" type="button" data-copy-mode="token"><span>仅访问令牌 (Token)</span></button>
-              <button id="btn-quick-oauth" class="copy-oauth-btn" type="button"><span>OAuth 5m 配对码</span><small>PIN</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="json"><span>Cursor / 通用配置</span><small>推荐</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="cherry"><span>Cherry / 网页 AI 配置</span><small>通用</small></button>
+              <button class="copy-preset-btn" type="button" data-copy-mode="endpoint"><span>仅连接地址</span><small>直填</small></button>
+              <details class="copy-adv">
+                <summary>高级连接方式</summary>
+                <button id="btn-quick-oauth" class="copy-oauth-btn" type="button"><span>5 分钟配对码</span><small>配对</small></button>
+                <button class="copy-preset-btn" type="button" data-copy-mode="header"><span>高级验证请求头</span></button>
+                <button class="copy-preset-btn" type="button" data-copy-mode="token"><span>仅连接密码</span></button>
+              </details>
             </div>
           </div>
-          <button id="btn-kill-switch" class="ctrl-btn ctrl-danger" type="button" title="紧急熔断 Ctrl+Shift+Alt+X">熔断</button>
+          <button id="btn-kill-switch" class="ctrl-btn ctrl-danger" type="button" title="急停 Ctrl+Shift+Alt+X">急停</button>
         </div>
       </div>
       <div class="bridge-ws-row">
         <div class="ws-selector">
-          <button id="ws-select-trigger" class="ws-name-btn" type="button" aria-expanded="false" title="点击切换工作区">
-            <span id="ws-name" class="ws-name">未选择工作区</span>
+          <button id="ws-select-trigger" class="ws-name-btn" type="button" aria-expanded="false" title="点击切换给 AI 的文件夹">
+            <span id="ws-name" class="ws-name">未选文件夹</span>
             <span class="ws-caret">▾</span>
           </button>
           <span id="ws-path" class="ws-path" title="">—</span>
           <div id="ws-select-menu" class="glass-menu ws-menu" hidden></div>
         </div>
         <div class="ws-actions">
-          <button id="btn-pick-ws" class="micro-btn" type="button" title="选择工作文件夹">目录</button>
+          <button id="btn-pick-ws" class="micro-btn" type="button" title="选择给 AI 的文件夹">选文件夹</button>
           <button id="btn-open-ws" class="micro-btn" type="button" title="在资源管理器打开">打开</button>
-          <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换免审 / 护航审批模式">护航</button>
-          <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换只读 / 读写">读写</button>
+          <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换「改文件前先问我 / 不问直接改」">改文件前先问我</button>
+          <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换「允许 AI 改文件 / 只让 AI 看」">允许 AI 改文件</button>
         </div>
       </div>
+      <div id="cloud-conn-banner" class="cloud-conn-banner" hidden></div>
       <div class="bridge-hub-row">
         <button id="btn-open-hub-wizard" class="ctrl-btn ctrl-accent hub-launch-btn" type="button" title="手把手向导：连云电脑、连手机、手机扫码打开软件">连接向导（云电脑 · 手机 · 软件）</button>
       </div>
     </section>
 
-    <!-- 首次 3 步通关引导条（全部完成后自动隐藏，绝不打扰老手） -->
-    <section id="onboarding-strip" class="onboarding-strip" hidden aria-label="新手连接引导">
-      <div class="ob-head">
-        <span class="ob-title">第一次用？点下面照着走就行</span>
-        <button id="btn-dismiss-onboarding" class="ob-close" type="button" title="暂时收起引导（随时可在顶部桥接栏打开）">✕</button>
-      </div>
-      <div id="onboarding-steps" class="ob-steps"></div>
-    </section>
-
-    <!-- 隧道断线重连 / 异常 / 提醒横幅 -->
+    <!-- 断线重连 / 异常 / 提醒横幅 -->
     <div id="temp-dir-banner" class="err-banner warn warn-banner-row" hidden>
       <span>当前在临时目录或磁盘映像中运行。请把软件移到桌面，Mac 也可移到「应用程序」。</span>
       <button id="btn-move-to-desktop" class="mini-link" type="button">一键移到桌面保存</button>
@@ -155,8 +162,8 @@
               </div>
             </div>
             <div class="overview-side-col">
-              <span id="hero-rate" class="rate-chip">0 tok/m</span>
-              <span id="etag-saved-badge" class="etag-inline">MCP 省 0</span>
+              <span id="hero-rate" class="rate-chip">0 字/分</span>
+              <span id="etag-saved-badge" class="etag-inline" hidden></span>
             </div>
           </div>
           <div id="hero-sub-meta" class="hero-sub">全机 AI 0 次调用 · 缓存命中 0%</div>
@@ -202,13 +209,13 @@
           </div>
           <div class="module-head-actions">
             <button id="btn-heatmap-compare" class="mini-link" type="button">对比 ›</button>
-            <button id="btn-heatmap-dashboard" class="mini-link" type="button">仪表板 ↗</button>
+            <button id="btn-heatmap-dashboard" class="mini-link" type="button">用量统计 ↗</button>
           </div>
         </div>
-        <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开仪表板查看全年 370 天聚光灯热力图"></div>
+        <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开用量统计查看全年 370 天热力图"></div>
         <div class="home-trend-block">
           <div class="home-trend-head">
-            <span class="micro-label">TREND · 近 45 天走势</span>
+            <span class="micro-label">近 45 天走势</span>
             <span id="home-trend-meta" class="module-meta">峰值 0</span>
           </div>
           <div id="home-trend-plot" class="home-trend-plot" role="button" tabindex="0" title="悬停查看每日消耗 · 点击进入趋势对比视图"></div>
@@ -216,29 +223,29 @@
         </div>
       </section>
 
-      <!-- 卡 5: 按任务分组的最近桥接会话展开看每步 Diff 与一键单步/整段撤回 -->
+      <!-- 卡 5: 按任务分组的云电脑干活记录展开看每步对比与一键撤回 -->
       <section class="home-card module-recent" data-module-id="sessions">
         <div class="module-head">
           <div class="module-title-left">
-            <span class="micro-label">桥接任务会话</span>
+            <span class="micro-label">云电脑干活记录</span>
             <span id="sessions-meta" class="module-meta">0 组</span>
           </div>
           <div class="module-head-actions">
             <button id="btn-undo-5m" class="micro-btn" type="button">撤回 5m</button>
             <button id="btn-undo-15m" class="micro-btn" type="button">15m</button>
-            <button id="btn-sessions-dashboard" class="mini-link" type="button">展开桥接 ›</button>
+            <button id="btn-sessions-dashboard" class="mini-link" type="button">展开全部 ›</button>
           </div>
         </div>
         <div id="sessions-list" class="sessions-list"></div>
       </section>
     </div>
 
-    <!-- 4b. 主面板内嵌深度子视图（近期趋势对比 / 工具 / 项目 / 模型 / 完整桥接会话） -->
+    <!-- 4b. 主面板内嵌深度子视图 -->
     <div id="panel-trends-view" class="view-stage subview-stage" hidden aria-label="近期消耗与周期对比"></div>
     <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具细拆"></div>
     <div id="panel-projects-view" class="view-stage subview-stage" hidden aria-label="项目用量细拆"></div>
     <div id="panel-models-view" class="view-stage subview-stage" hidden aria-label="模型排行细拆"></div>
-    <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="桥接会话记录"></div>
+    <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="云电脑干活记录"></div>
 
     <!-- 4c. 底部常驻栏：6 模式切换器 + 高频快捷入口 + 仪表板与设置 -->
     <footer id="panel-footer" class="panel-footer" aria-label="主视图切换">
@@ -256,7 +263,7 @@
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="projects"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>项目</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>桥接</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
         </div>
       </div>
       <div class="footer-quick-pills">
@@ -265,7 +272,7 @@
         <button class="quick-pill" type="button" data-panel-view="trends">趋势</button>
       </div>
       <div class="footer-actions">
-        <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开仪表板（全年热力图 / K 线 / 账单导出）">仪表板 ↗</button>
+        <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开用量统计（全年热力图 / 波动图 / 账单导出）">用量统计 ↗</button>
         <button id="btn-footer-settings" class="icon-btn footer-gear-btn" type="button" title="打开设置" aria-label="打开设置">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
@@ -279,7 +286,7 @@
         <button id="btn-close-drawer" class="icon-btn drawer-close" type="button" title="关闭设置">×</button>
       </div>
       <div class="settings-search-bar">
-        <input id="settings-search-input" type="text" placeholder="搜索设置：快捷键、透明度、额度、Edge Dock、导出…" autocomplete="off" />
+        <input id="settings-search-input" type="text" placeholder="搜索设置：快捷键、透明度、额度、侧边条、导出…" autocomplete="off" />
         <button id="btn-clear-search" class="micro-btn" type="button" hidden>清空</button>
       </div>
       <div id="settings-drawer-body" class="drawer-body">
@@ -371,13 +378,13 @@
                   <button class="seg-btn" type="button" data-win-behavior="desktop">⇩ 贴桌面</button>
                 </div>
               </div>
-              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="侧边 停靠 Edge Dock 边缘 条">
-                <span>启用屏幕侧边停靠条（Edge Dock）</span>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="侧边 停靠 边缘 条">
+                <span>启用屏幕侧边停靠条</span>
                 <input id="opt-edge-dock" class="ios-switch" type="checkbox" />
               </label>
-              <div id="edge-dock-side-row" class="settings-item" data-search-item="window" data-search-keywords="Edge Dock 左 右 侧边">
+              <div id="edge-dock-side-row" class="settings-item" data-search-item="window" data-search-keywords="侧边 停靠 左 右">
                 <div class="settings-item-row">
-                  <span class="settings-item-label">Edge Dock 停靠侧</span>
+                  <span class="settings-item-label">侧边停靠位置</span>
                   <select id="sel-edge-dock-side">
                     <option value="right">屏幕右侧（默认）</option>
                     <option value="left">屏幕左侧</option>
@@ -564,7 +571,7 @@
                 <div class="row-between">
                   <div>
                     <div class="small bold">灵桥 1.0 旧版导入</div>
-                    <div id="legacy-preview" class="muted small">只读导入工作区与隧道设置</div>
+                    <div id="legacy-preview" class="muted small">仅导入文件夹与连接设置（不改文件）</div>
                   </div>
                   <button id="btn-import-legacy" class="micro-btn" type="button">导入</button>
                 </div>
@@ -584,6 +591,7 @@
                 <span>允许读取本机 AI 客户端额度</span>
                 <input id="opt-cred-scan" class="ios-switch" type="checkbox" />
               </label>
+              <div class="muted small" style="padding:2px 0 4px">本机读取 DSH、Z Code 等配置查余额，绝不上传或保存任何账号密码</div>
               <div class="settings-item" data-search-item="monitor" data-search-keywords="额度 凭据 Claude Codex Antigravity Cursor DeepSeek MiniMax Kimi GLM OpenRouter Copilot">
                 <span class="settings-item-label">套餐额度凭据配置（加密存入本地保险库）</span>
                 <div id="limit-creds-list" class="limit-creds-list"></div>
@@ -592,19 +600,19 @@
           </div>
         </section>
 
-        <!-- 分组 6: 通道工作区与安全规则 + 账单导出 -->
+        <!-- 分组 6: 连接线路、安全规则与导出 -->
         <section class="settings-collapsible-group" data-settings-group="bridge">
           <button class="settings-section-toggle" type="button" aria-expanded="false">
-            <span class="settings-section-title">远程桥接、安全规则与导出</span>
-            <span class="settings-section-meta"><span id="summary-bridge" class="settings-section-summary">桥接 · 通道 · 导出</span><span class="settings-section-chevron">▾</span></span>
+            <span class="settings-section-title">连接线路、安全规则与导出</span>
+            <span class="settings-section-meta"><span id="summary-bridge" class="settings-section-summary">连接 · 线路 · 导出</span><span class="settings-section-chevron">▾</span></span>
           </button>
           <div class="accordion-animated-container hidden">
             <div class="accordion-animation-inner settings-group-body">
-              <div id="tunnel-config-sec" class="settings-item" data-search-item="bridge" data-search-keywords="桥接 远程 隧道 通道 ngrok cloudflare tailscale frpc bore 代理">
-                <span class="settings-item-label">远程通道设置</span>
-                <label class="opt"><input type="radio" name="tunnel" value="ngrok" /><span><strong>ngrok 固定链接</strong><small>内置 Rust 直连</small></span></label>
+              <div id="tunnel-config-sec" class="settings-item" data-search-item="bridge" data-search-keywords="连接 远程 线路 ngrok tailscale frpc bore 代理">
+                <span class="settings-item-label">连接线路设置</span>
+                <label class="opt"><input type="radio" name="tunnel" value="ngrok" /><span><strong>固定域名线路</strong><small>内置直连</small></span></label>
                 <div id="box-ngrok" class="sub-box">
-                  <input id="input-ngrok-token" type="password" placeholder="粘贴 ngrok Authtoken" />
+                  <input id="input-ngrok-token" type="password" placeholder="粘贴固定线路连接密码" />
                   <input id="input-ngrok-domain" type="text" placeholder="固定域名（可选）" />
                   <div class="row-actions">
                     <select id="sel-proxy-mode">
@@ -615,37 +623,37 @@
                     <button id="btn-save-ngrok" class="btn-pri nowrap" type="button">保存</button>
                   </div>
                 </div>
-                <label class="opt"><input type="radio" name="tunnel" value="cloudflare" /><span><strong>Cloudflare 隧道</strong><small>免注册或 Named Tunnel</small></span></label>
+                <label class="opt"><input type="radio" name="tunnel" value="cloudflare" /><span><strong>免注册备用线路</strong><small>10 秒直连或固定域名</small></span></label>
                 <div id="box-cloudflare" class="sub-box" hidden>
-                  <label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用 Named Tunnel</span></label>
+                  <label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用固定域名模式</span></label>
                   <div id="cf-token-row" class="cf-named-fields" hidden>
-                    <input id="input-cf-token" type="password" placeholder="Cloudflare Tunnel Token" />
+                    <input id="input-cf-token" type="password" placeholder="备用线路连接密码" />
                     <div class="row-actions">
-                      <input id="input-cf-public-url" type="text" placeholder="固定域名，如 mcp.yourdomain.com" />
+                      <input id="input-cf-public-url" type="text" placeholder="固定域名，如 ai.yourdomain.com" />
                       <button id="btn-save-cf" class="btn-pri nowrap" type="button">保存</button>
                     </div>
                   </div>
                 </div>
-                <label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale Funnel</strong><small>本机零配置固定 HTTPS</small></span></label>
-                <label class="opt"><input type="radio" name="tunnel" value="custom" /><span><strong>自建中转（frpc / bore）</strong></span></label>
+                <label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale 加密线路</strong><small>本机零配置固定地址</small></span></label>
+                <label class="opt"><input type="radio" name="tunnel" value="custom" /><span><strong>自建中转线路（frpc / bore）</strong></span></label>
                 <div id="box-custom" class="sub-box" hidden>
                   <input id="input-custom-url" type="text" placeholder="公网地址 https://..." />
                   <input id="input-custom-cfg" type="text" placeholder="frpc.toml（可选）" />
                   <button id="btn-save-custom" class="btn-pri" type="button">保存自建</button>
                 </div>
-                <label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机 (127.0.0.1)</strong></span></label>
+                <label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机使用 (127.0.0.1)</strong></span></label>
               </div>
 
-              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="桥接 启动 自动 连接 通道">
-                <span>启动时自动开启上次通道</span>
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="连接 启动 自动 线路">
+                <span>打开软件时自动恢复上次连接</span>
                 <input id="opt-auto-connect" class="ios-switch" type="checkbox" />
               </label>
-              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="断线 自动 重连 退避">
-                <span>通道异常掉线自动指数重连</span>
+              <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="断线 自动 重连">
+                <span>连接异常掉线时自动重连</span>
                 <input id="opt-auto-reconnect" class="ios-switch" type="checkbox" />
               </label>
               <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="只读 命令 自动 放行 权限">
-                <span>低危只读命令自动放行</span>
+                <span>只看不改的安全命令自动放行</span>
                 <input id="opt-auto-ro" class="ios-switch" type="checkbox" />
               </label>
               <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="普通 文件 修改 自动 放行 权限">
@@ -655,14 +663,16 @@
 
               <div class="settings-item" data-search-item="bridge" data-search-keywords="网络 自诊 Clash 代理 443">
                 <div class="row-actions wrap">
-                  <button id="btn-run-diag" class="ctrl-btn ctrl-accent" type="button">网络自诊（Clash / 443）</button>
-                  <button id="btn-copy-clash" class="ctrl-btn" type="button" hidden>复制 Clash DIRECT</button>
+                  <button id="btn-run-diag" class="ctrl-btn ctrl-accent" type="button">网络自诊（代理 / 443）</button>
+                  <button id="btn-copy-clash" class="ctrl-btn" type="button" hidden>复制代理直连规则</button>
                 </div>
-                <pre id="diag-output" class="code-box" hidden></pre>
+                <div id="diag-output-wrap" hidden>
+                  <div id="diag-output" class="code-box"></div>
+                </div>
               </div>
 
-              <details id="rules-accordion" class="settings-item sub-details" data-search-item="bridge" data-search-keywords="工作区 规矩 ignore rules.md 禁读">
-                <summary class="details-summary">工作区安全规矩 (.lingo/ignore &amp; rules.md) <span id="rules-active-source" class="etag-inline">未配置</span></summary>
+              <details id="rules-accordion" class="settings-item sub-details" data-search-item="bridge" data-search-keywords="文件夹 规矩 ignore rules.md 禁读">
+                <summary class="details-summary">文件夹安全规矩 (.lingo/ignore &amp; rules.md) <span id="rules-active-source" class="etag-inline">未配置</span></summary>
                 <div class="rules-editor-box">
                   <div id="ignore-presets-grid" class="ignore-presets-grid"></div>
                   <label class="field-label" for="rules-ignore-input">.lingo/ignore</label>
@@ -673,10 +683,10 @@
                 </div>
               </details>
 
-              <details class="settings-item sub-details" data-search-item="bridge" data-search-keywords="OAuth 配对 客户端 6位">
-                <summary class="details-summary">6 位临时配对码（免复制长令牌）</summary>
+              <details class="settings-item sub-details" data-search-item="bridge" data-search-keywords="配对 客户端 6位">
+                <summary class="details-summary">5 分钟临时配对码（免复制长密码）</summary>
                 <div class="row-actions" style="margin-top:6px">
-                  <button id="btn-start-oauth" class="micro-btn" type="button">开启 5m 配对窗</button>
+                  <button id="btn-start-oauth" class="micro-btn" type="button">开启 5 分钟配对码</button>
                   <span id="oauth-pin-badge" class="pin-badge" hidden></span>
                 </div>
                 <ul id="oauth-client-list" class="mini-list"></ul>
@@ -715,7 +725,7 @@
           <span id="ver-label">智枢 试验版 v2.0.0</span>
           <span class="foot-links">
             <a id="link-open-log" href="#">日志</a> ·
-            <a id="link-reset-token" href="#">重置令牌</a> ·
+            <a id="link-reset-token" href="#">重置连接密码</a> ·
             <a id="link-quit" href="#">退出</a>
           </span>
         </div>

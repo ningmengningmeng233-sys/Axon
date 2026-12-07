@@ -222,13 +222,19 @@ pub async fn download_official_adb(
             ))
         })?;
 
-        let zip_path = data_bin_dir.join("platform-tools-latest-darwin.zip");
-        std::fs::write(&zip_path, &bytes)?;
+        let stage_id = uuid::Uuid::new_v4().simple().to_string();
+        let stage_dir = data_bin_dir.join(format!(".adb_stage_{}", stage_id));
+        let zip_path = data_bin_dir.join(format!(".adb_dl_{}.zip", stage_id));
+        std::fs::create_dir_all(&stage_dir)?;
+        if let Err(e) = std::fs::write(&zip_path, &bytes) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e.into());
+        }
         let zip_for_extract = zip_path.clone();
-        let dest_for_extract = data_bin_dir.to_path_buf();
+        let stage_for_extract = stage_dir.clone();
         let extract = tokio::task::spawn_blocking(move || {
             let z = zip_for_extract.to_string_lossy().to_string();
-            let d = dest_for_extract.to_string_lossy().to_string();
+            let d = stage_for_extract.to_string_lossy().to_string();
             run_cmd_timeout(
                 Path::new("/usr/bin/unzip"),
                 &["-o", &z, "-d", &d],
@@ -238,31 +244,62 @@ pub async fn download_official_adb(
         .await
         .map_err(|e| AppError::Io(e.to_string()))?;
         let _ = std::fs::remove_file(&zip_path);
-        extract.map_err(|e| AppError::Io(format!("解压 macOS ADB 失败：{}", e)))?;
+        if let Err(e) = extract {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(AppError::Io(format!("解压 macOS ADB 失败：{}", e)));
+        }
 
-        let adb_bin = data_bin_dir.join("platform-tools").join("adb");
-        if !adb_bin.is_file() {
+        let staged_pt = stage_dir.join("platform-tools");
+        let staged_adb = staged_pt.join("adb");
+        if !staged_adb.is_file() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(AppError::Io("解压完成但未找到 adb 程序".into()));
         }
-        let _ = std::fs::set_permissions(&adb_bin, std::fs::Permissions::from_mode(0o755));
-        let adb_check = adb_bin.clone();
-        let sig_ok = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::set_permissions(&staged_adb, std::fs::Permissions::from_mode(0o755));
+        let adb_check = staged_adb.clone();
+        let sig_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let p = adb_check.to_string_lossy().to_string();
             run_cmd_timeout(
                 Path::new("/usr/bin/codesign"),
                 &["--verify", "--strict", &p],
                 Duration::from_secs(12),
-            )
-            .is_ok()
+            )?;
+            let dv = std::process::Command::new("/usr/bin/codesign")
+                .args(["-dv", "--verbose=2", &p])
+                .output()
+                .map_err(|e| format!("codesign -dv failed: {}", e))?;
+            let info = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&dv.stdout),
+                String::from_utf8_lossy(&dv.stderr)
+            );
+            if !dv.status.success()
+                || !crate::platform::codesign_output_matches_vendor(&info, "Google")
+            {
+                return Err("macOS codesign signer is not Google".into());
+            }
+            Ok(())
         })
         .await
         .map_err(|e| AppError::Io(e.to_string()))?;
-        if !sig_ok {
-            let _ = std::fs::remove_file(&adb_bin);
-            return Err(AppError::Tunnel(
-                "安全校验未通过：adb 缺少有效数字签名，已拒绝使用".into(),
-            ));
+        if let Err(reason) = sig_res {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(AppError::Security(format!(
+                "安全校验未通过：adb 未通过 Google 官方数字签名校验（{}），已清理临时目录",
+                reason
+            )));
         }
+
+        let dest_pt = data_bin_dir.join("platform-tools");
+        if dest_pt.exists() {
+            let _ = std::fs::remove_dir_all(&dest_pt);
+        }
+        if let Err(e) = std::fs::rename(&staged_pt, &dest_pt) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e.into());
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let adb_bin = dest_pt.join("adb");
         super::invalidate_hub_env_cache();
         return Ok(HubActionResult {
             ok: true,
@@ -307,9 +344,15 @@ pub async fn download_official_adb(
             ))
         })?;
 
-        let zip_path = data_bin_dir.join("platform-tools-latest-windows.zip");
-        std::fs::write(&zip_path, &bytes)?;
-        let dest_str = data_bin_dir.display().to_string().replace('\'', "''");
+        let stage_id = uuid::Uuid::new_v4().simple().to_string();
+        let stage_dir = data_bin_dir.join(format!(".adb_stage_{}", stage_id));
+        let zip_path = data_bin_dir.join(format!(".adb_dl_{}.zip", stage_id));
+        std::fs::create_dir_all(&stage_dir)?;
+        if let Err(e) = std::fs::write(&zip_path, &bytes) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e.into());
+        }
+        let dest_str = stage_dir.display().to_string().replace('\'', "''");
         let zip_str = zip_path.display().to_string().replace('\'', "''");
         let ps_script = format!(
             "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
@@ -325,34 +368,36 @@ pub async fn download_official_adb(
         .await
         .map_err(|e| AppError::Io(e.to_string()))?;
         let _ = std::fs::remove_file(&zip_path);
-        extract.map_err(|e| AppError::Io(format!("解压 ADB 失败：{}", e)))?;
-
-        let adb_exe = data_bin_dir.join("platform-tools").join("adb.exe");
-        if !adb_exe.is_file() {
-            return Err(AppError::Io("解压完成但未找到 adb.exe".into()));
+        if let Err(e) = extract {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(AppError::Io(format!("解压 ADB 失败：{}", e)));
         }
-        let adb_check = adb_exe.clone();
-        let sig_ok = tokio::task::spawn_blocking(move || {
-            let p_str = adb_check.display().to_string().replace('\'', "''");
-            let script = format!(
-                "$s=Get-AuthenticodeSignature -LiteralPath '{}'; if($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Google'){{'OK'}}else{{$s.Status}}",
-                p_str
-            );
-            run_cmd_timeout(
-                Path::new("powershell"),
-                &["-NoProfile", "-Command", &script],
-                Duration::from_secs(12),
-            )
-            .map(|o| o.trim() == "OK")
+
+        let staged_pt = stage_dir.join("platform-tools");
+        let staged_pt_check = staged_pt.clone();
+        let sig_res = tokio::task::spawn_blocking(move || {
+            verify_staged_adb_dir_windows(&staged_pt_check)
         })
         .await
         .map_err(|e| AppError::Io(e.to_string()))?;
-        if !matches!(sig_ok, Ok(true)) {
-            let _ = std::fs::remove_file(&adb_exe);
-            return Err(AppError::Tunnel(
-                "安全校验未通过：adb.exe 缺少有效 Google 官方数字签名，已拒绝使用".into(),
-            ));
+        if let Err(reason) = sig_res {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(AppError::Security(format!(
+                "安全校验未通过：ADB 组件未通过 Google 官方数字签名校验（{}），已清理临时目录",
+                reason
+            )));
         }
+
+        let dest_pt = data_bin_dir.join("platform-tools");
+        if dest_pt.exists() {
+            let _ = std::fs::remove_dir_all(&dest_pt);
+        }
+        if let Err(e) = std::fs::rename(&staged_pt, &dest_pt) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e.into());
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let adb_exe = dest_pt.join("adb.exe");
         super::invalidate_hub_env_cache();
         Ok(HubActionResult {
             ok: true,
@@ -361,6 +406,23 @@ pub async fn download_official_adb(
             detail: Some(adb_exe.display().to_string()),
         })
     }
+}
+
+#[cfg(windows)]
+pub fn verify_staged_adb_dir_windows(pt_dir: &Path) -> Result<(), String> {
+    let adb_exe = pt_dir.join("adb.exe");
+    if !adb_exe.is_file() {
+        return Err("missing adb.exe in platform-tools".into());
+    }
+    crate::platform::win::verify_pe_authenticode(&adb_exe, "Google")?;
+    for dll_name in ["AdbWinApi.dll", "AdbWinUsbApi.dll"] {
+        let dll = pt_dir.join(dll_name);
+        if dll.is_file() {
+            crate::platform::win::verify_pe_authenticode(&dll, "Google")
+                .map_err(|e| format!("{}: {}", dll_name, e))?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_wlan_ipv4_from_adb(adb: &Path, serial: &str) -> Option<String> {
@@ -743,22 +805,16 @@ pub fn phone_execute_action(
         }
         "input" => {
             let raw = text.ok_or_else(|| AppError::Config("input 需要 text".into()))?;
+            let adb_args = build_phone_input_adb_args(&serial, raw)?;
+            let arg_refs: Vec<&str> = adb_args.iter().map(String::as_str).collect();
             if raw.is_ascii() {
-                let encoded = raw.replace(' ', "%s").replace('&', r"\&").replace(';', r"\;");
-                run_cmd_timeout(
-                    &adb,
-                    &["-s", &serial, "shell", "input", "text", &encoded],
-                    Duration::from_secs(5),
-                )
-                .map_err(|e| AppError::Io(e))?;
+                run_cmd_timeout(&adb, &arg_refs, Duration::from_secs(5))
+                    .map_err(|e| AppError::Io(e))?;
                 Ok("已输入英文内容到当前手机焦点".to_string())
             } else {
                 // Non-ASCII / Chinese text: stage into Android clipboard then trigger PASTE (KEYCODE_PASTE = 279)
-                let _ = run_cmd_timeout(
-                    &adb,
-                    &["-s", &serial, "shell", "cmd", "clipboard", "set", "text", raw],
-                    Duration::from_secs(5),
-                );
+                run_cmd_timeout(&adb, &arg_refs, Duration::from_secs(5))
+                    .map_err(|e| AppError::Io(format!("写入手机剪贴板失败：{}", e)))?;
                 let paste_res = run_cmd_timeout(
                     &adb,
                     &["-s", &serial, "shell", "input", "keyevent", "279"],
@@ -799,5 +855,93 @@ pub fn phone_execute_action(
             Ok(format!("已启动手机应用 {}", pkg))
         }
         other => Err(AppError::Config(format!("不支持的手机操作类型：{}", other))),
+    }
+}
+
+fn posix_shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub(crate) fn build_phone_input_adb_args(
+    serial: &str,
+    raw: &str,
+) -> Result<Vec<String>, AppError> {
+    if raw.is_empty() {
+        return Err(AppError::Config("input 需要非空 text".into()));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(AppError::Security(
+            "手机输入内容包含换行或控制字符，已拦截以防命令注入".into(),
+        ));
+    }
+    let shell_cmd = if raw.is_ascii() {
+        let encoded = raw.replace(' ', "%s");
+        format!("input text {}", posix_shell_single_quote(&encoded))
+    } else {
+        format!("cmd clipboard set text {}", posix_shell_single_quote(raw))
+    };
+    Ok(vec![
+        "-s".to_string(),
+        serial.to_string(),
+        "shell".to_string(),
+        shell_cmd,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_phone_input_adb_args_single_quotes_all_metacharacters_and_blocks_control_chars() {
+        // Spaces become %s inside a single POSIX single-quoted shell argument
+        let args_space = build_phone_input_adb_args("SER1", "hello world!").unwrap();
+        assert_eq!(args_space, vec!["-s", "SER1", "shell", "input text 'hello%sworld!'"]);
+
+        // ASCII injection payloads stay strictly single-quoted inside one shell arg
+        for payload in [
+            "hi$(id>/data/local/tmp/pwn)|sh",
+            "testing;id",
+            "`id`",
+            "a|sh",
+            "a&b;c\"d",
+        ] {
+            let args = build_phone_input_adb_args("SER1", payload).unwrap();
+            assert_eq!(args.len(), 4);
+            assert_eq!(args[2], "shell");
+            assert!(args[3].starts_with("input text '") && args[3].ends_with('\''));
+        }
+
+        // Embedded single quotes are escaped cleanly as '\''
+        let args_sq = build_phone_input_adb_args("SER1", "it's $(id)").unwrap();
+        assert_eq!(args_sq[3], "input text 'it'\\''s%s$(id)'");
+
+        // Non-ASCII clipboard path is also single-quoted in one shell arg
+        let args_zh = build_phone_input_adb_args("SER1", "测试;id>/data/local/tmp/pwn'ok").unwrap();
+        assert_eq!(
+            args_zh,
+            vec![
+                "-s",
+                "SER1",
+                "shell",
+                "cmd clipboard set text '测试;id>/data/local/tmp/pwn'\\''ok'"
+            ]
+        );
+
+        // Control chars (\r, \n, \0) and empty text are explicitly rejected
+        assert!(build_phone_input_adb_args("SER1", "hi\nid").is_err());
+        assert!(build_phone_input_adb_args("SER1", "hi\rid").is_err());
+        assert!(build_phone_input_adb_args("SER1", "hi\0id").is_err());
+        assert!(build_phone_input_adb_args("SER1", "").is_err());
     }
 }

@@ -1,4 +1,8 @@
+use lingoball_v2_lib::diagnostics::build_redacted_diagnostics;
 use lingoball_v2_lib::log_vault::{redact_str, ActivityEvent, ActivityStatus, LogVault};
+use lingoball_v2_lib::monitor::zcode_discovery::{ZcodeConnectionKind, ZcodeDiscovery};
+use lingoball_v2_lib::monitor::{DailySpendChannelRecord, DailySpendDisk};
+use std::collections::HashMap;
 
 #[test]
 fn redact_covers_all_token_env_query_header_and_jwt_patterns() {
@@ -169,4 +173,176 @@ fn redact_handles_cli_equals_flags_and_json_quoted_keys_without_corrupting_keys(
         "json key api_key was corrupted in: {}",
         json_multi
     );
+}
+
+#[test]
+fn redact_covers_common_vendor_key_prefixes() {
+    let sample = concat!(
+        "openai=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456 ",
+        "anthropic=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz1234 ",
+        "google=AIzaSyDummyKeyValue1234567890abcdef ",
+        "github=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456 ",
+        "tailscale=tskey-auth-kAbCdEf1234CNTRL-SecretPart999"
+    );
+    let redacted = LogVault::redact(sample);
+    for leaked in [
+        "AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+        "AIzaSyDummyKeyValue1234567890abcdef",
+        "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+        "tskey-auth-kAbCdEf1234CNTRL-SecretPart999",
+    ] {
+        assert!(!redacted.contains(leaked), "vendor secret leaked: {}", leaked);
+    }
+    assert!(redacted.contains("[REDACTED_API_KEY]"));
+    assert!(redacted.contains("[REDACTED_GH_TOKEN]"));
+    assert!(redacted.contains("[REDACTED_TS_KEY]"));
+}
+
+#[test]
+fn canary_dsh_and_zcode_secrets_never_leak_into_logs_diagnostics_daily_spend_or_debug() {
+    let canary_sk = "sk-canary-dsh-9876543210abcdef";
+    let canary_zai = "0123456789abcdef01234567.AbCdEfGhIj12";
+    let canary_camel = "camelApiKeyCanaryValue999";
+    let canary_xapi = "xApiHeaderCanaryValue888";
+    let canary_goog = "xGoogHeaderCanaryValue777";
+    let canary_jwt_field = "billingJwtCanaryValue666";
+    let canary_cred_tok = "credTokCanaryValue555";
+    let canary_sess_tok = "sessTokCanaryValue444";
+    let canary_zcode_jwt = "zcodeJwtCanaryValue333";
+    let canary_cursor = "WorkosCursorCanaryValue222";
+
+    let raw = format!(
+        "dsh={} zai={} apiKey=\"{}\" x-api-key: {} x-goog-api-key: {} billing_jwt={} credential_token={} sessionToken={} zcodejwttoken={} Cookie: WorkosCursorSessionToken={}",
+        canary_sk,
+        canary_zai,
+        canary_camel,
+        canary_xapi,
+        canary_goog,
+        canary_jwt_field,
+        canary_cred_tok,
+        canary_sess_tok,
+        canary_zcode_jwt,
+        canary_cursor,
+    );
+
+    let redacted = LogVault::redact(&raw);
+    let diag = build_redacted_diagnostics(
+        "Online",
+        "cloudflare",
+        "auto",
+        3927,
+        true,
+        false,
+        std::slice::from_ref(&redacted),
+        &raw,
+    );
+
+    let zcode_disc = ZcodeDiscovery {
+        kind: ZcodeConnectionKind::CodingQuota,
+        family: "bigmodel".into(),
+        provider_id: "glm".into(),
+        entitled: true,
+        reason: None,
+        credential_token: Some(canary_zai.into()),
+        billing_jwt: Some(canary_jwt_field.into()),
+        device_mid: Some("mid-nonsecret".into()),
+    };
+    let zcode_dbg = format!("{:?}", zcode_disc);
+
+    let mut channels = HashMap::new();
+    channels.insert(
+        "dsh-prov-deepseek".into(),
+        DailySpendChannelRecord {
+            label: "DSH · DeepSeek".into(),
+            currency: "CNY".into(),
+            baseline_amount: 50.0,
+            last_observed_amount: 48.0,
+            accumulated_spend: 2.0,
+            updated_at_ms: 123456,
+        },
+    );
+    let disk_json = serde_json::to_string(&DailySpendDisk {
+        version: 1,
+        date: "2026-12-06".into(),
+        channels,
+    })
+    .unwrap();
+
+    for canary in [
+        canary_sk,
+        canary_zai,
+        canary_camel,
+        canary_xapi,
+        canary_goog,
+        canary_jwt_field,
+        canary_cred_tok,
+        canary_sess_tok,
+        canary_zcode_jwt,
+        canary_cursor,
+    ] {
+        assert!(!redacted.contains(canary), "redact leaked canary: {}", canary);
+        assert!(!diag.contains(canary), "diagnostics leaked canary: {}", canary);
+        assert!(!zcode_dbg.contains(canary), "ZcodeDiscovery Debug leaked canary: {}", canary);
+        assert!(!disk_json.contains(canary), "DailySpendDisk JSON leaked canary: {}", canary);
+    }
+}
+
+#[test]
+fn canary_json_equals_and_camelcase_header_variants_never_leak() {
+    let canaries = [
+        "canaryXApiJsonVal_444",
+        "canaryXGoogJsonVal_333",
+        "canaryBillingJwtCamel_777",
+        "canaryCredTokCamel_888",
+        "canaryXDevMidJson_999",
+        "canaryXApiEqVal_222",
+        "canaryXGoogEqVal_111",
+        "canaryXDevMidEq_555",
+        "canaryHyphenApiKeyEq_666",
+    ];
+    let payload = concat!(
+        r#"{"x-api-key": "canaryXApiJsonVal_444", "#,
+        r#""x-goog-api-key": "canaryXGoogJsonVal_333", "#,
+        r#""billingJwt": "canaryBillingJwtCamel_777", "#,
+        r#""credentialToken": "canaryCredTokCamel_888", "#,
+        r#""x-device-mid": "canaryXDevMidJson_999"} "#,
+        "x-api-key=canaryXApiEqVal_222 ",
+        "x-goog-api-key=canaryXGoogEqVal_111 ",
+        "x-device-mid=canaryXDevMidEq_555 ",
+        "api-key=canaryHyphenApiKeyEq_666",
+    );
+
+    let redacted = LogVault::redact(payload);
+    assert!(redacted.contains("\"x-api-key\""));
+    assert!(redacted.contains("\"x-goog-api-key\""));
+    assert!(redacted.contains("\"billingJwt\""));
+    assert!(redacted.contains("\"credentialToken\""));
+    assert!(redacted.contains("\"x-device-mid\""));
+
+    let diag = build_redacted_diagnostics(
+        "Online",
+        "cloudflare",
+        "auto",
+        3927,
+        true,
+        false,
+        std::slice::from_ref(&redacted),
+        payload,
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault = LogVault::new(dir.path(), 16).unwrap();
+    vault.emit_log("ERROR", "limits", payload);
+    let disk_log = std::fs::read_to_string(dir.path().join("lingoball.log")).unwrap();
+
+    for canary in canaries {
+        assert!(!redacted.contains(canary), "LogVault::redact leaked: {}", canary);
+        assert!(
+            !diag.contains(canary),
+            "build_redacted_diagnostics leaked: {}",
+            canary
+        );
+        assert!(!disk_log.contains(canary), "lingoball.log leaked: {}", canary);
+    }
 }

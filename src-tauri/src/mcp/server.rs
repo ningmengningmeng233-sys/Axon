@@ -1,11 +1,11 @@
-use crate::mcp::auth::{AuthContext, CorsDecision};
+use crate::mcp::auth::{is_loopback_host, AuthContext, CorsDecision, OAuthError};
 use crate::mcp::tools::{LingoMcpService, REQUEST_READ_ONLY_SCOPE};
 use crate::AppError;
 use axum::{
     body::Body,
     extract::{Path as AxumPath, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{any, get},
     Json, Router,
 };
@@ -15,6 +15,7 @@ use rmcp::transport::streamable_http_server::{
     session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,12 +50,45 @@ struct ServerState {
 }
 
 #[derive(Debug, Deserialize)]
-struct OAuthAuthorizeBody {
-    pin: String,
+struct OAuthRegisterBody {
     #[serde(default)]
     client_name: Option<String>,
     #[serde(default)]
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Option<Vec<String>>,
+    #[serde(default)]
+    response_types: Option<Vec<String>>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthAuthorizeBody {
+    pin: String,
+    #[serde(default)]
+    tx_id: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    code_challenge: Option<String>,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
     read_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthTokenBody {
+    grant_type: String,
+    code: String,
+    code_verifier: String,
+    client_id: String,
+    redirect_uri: String,
 }
 
 pub async fn start_mcp_http_server(
@@ -117,8 +151,13 @@ pub async fn start_mcp_http_server(
             "/.well-known/oauth-protected-resource",
             any(oauth_metadata_handler),
         )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            any(oauth_auth_server_metadata_handler),
+        )
         .route("/register", any(oauth_register_handler))
         .route("/authorize", any(oauth_authorize_handler))
+        .route("/token", any(oauth_token_handler))
         .with_state(state);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -191,6 +230,15 @@ async fn handle_mcp_dispatch(
     } else {
         "/mcp"
     };
+    if req.headers().get_all(header::HOST).iter().count() > 1 {
+        let reason = "multiple Host headers rejected";
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "mcp_http",
+            &format!("403 {} {} blocked: {}", method, redacted_path, reason),
+        );
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
     let (host, origin, req_cors_hdrs, has_tunnel_fwd, auth_hdr, client_ip) = {
         let headers = req.headers();
         (
@@ -201,7 +249,7 @@ async fn handle_mcp_dispatch(
             header_str(headers, header::AUTHORIZATION)
                 .or_else(|| headers.get("x-lingo-token").and_then(|v| v.to_str().ok()))
                 .map(ToString::to_string),
-            extract_client_ip(headers),
+            extract_client_ip(headers, &state.auth),
         )
     };
     if method != Method::OPTIONS && state.auth.is_auth_rate_limited(&client_ip) {
@@ -232,12 +280,7 @@ async fn handle_mcp_dispatch(
                 );
                 (StatusCode::FORBIDDEN, reason.to_string()).into_response()
             }
-            CorsDecision::AllowTunnelCors | CorsDecision::Unauthorized => {
-                let mut resp = StatusCode::NO_CONTENT.into_response();
-                apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
-                resp
-            }
-            CorsDecision::AllowLocal => {
+            CorsDecision::AllowTunnelCors | CorsDecision::Unauthorized | CorsDecision::AllowLocal => {
                 let mut resp = StatusCode::NO_CONTENT.into_response();
                 if origin.is_some() {
                     apply_cors_headers(
@@ -266,7 +309,7 @@ async fn handle_mcp_dispatch(
             "WARN",
             "mcp_http",
             &format!(
-                "401 {} {} 未授权（请检查 AI 客户端是否仍填着旧版链接/令牌，需重新点「复制」粘贴最新地址）",
+                "401 {} {} 未授权（请检查 AI 客户端是否仍填着旧版连接地址/连接密码，需重新点「复制」粘贴最新地址）",
                 method, redacted_path
             ),
         );
@@ -276,7 +319,7 @@ async fn handle_mcp_dispatch(
             StatusCode::UNAUTHORIZED
         };
         let mut resp = (status, "unauthorized").into_response();
-        if has_tunnel_fwd || origin.is_some() {
+        if origin.is_some() {
             apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
         }
         return resp;
@@ -443,8 +486,11 @@ fn extract_oauth_headers(
     state: &ServerState,
     headers: &HeaderMap,
     method: &Method,
-    expected_method: Method,
-) -> Result<(bool, Option<String>, Option<String>), Response> {
+    allowed_methods: &[Method],
+) -> Result<(Option<String>, Option<String>, Option<String>), Response> {
+    if headers.get_all(header::HOST).iter().count() > 1 {
+        return Err((StatusCode::FORBIDDEN, "multiple Host headers rejected").into_response());
+    }
     let host = header_str(headers, header::HOST).map(ToString::to_string);
     let origin = header_str(headers, header::ORIGIN).map(ToString::to_string);
     let req_cors_hdrs =
@@ -461,20 +507,20 @@ fn extract_oauth_headers(
     }
     if *method == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        if has_tunnel_fwd || origin.is_some() {
+        if origin.is_some() {
             apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
         }
         return Err(resp);
     }
-    if *method != expected_method {
+    if !allowed_methods.contains(method) {
         return Err((StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response());
     }
-    Ok((has_tunnel_fwd, origin, req_cors_hdrs))
+    Ok((host, origin, req_cors_hdrs))
 }
 
 async fn oauth_metadata_handler(State(state): State<ServerState>, req: Request) -> Response {
-    let (has_tunnel_fwd, origin, req_cors_hdrs) =
-        match extract_oauth_headers(&state, req.headers(), req.method(), Method::GET) {
+    let (_host, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), &[Method::GET]) {
             Ok(meta) => meta,
             Err(resp) => return resp,
         };
@@ -490,34 +536,118 @@ async fn oauth_metadata_handler(State(state): State<ServerState>, req: Request) 
         "authorization_servers": ["/"],
         "registration_endpoint": "/register",
         "authorization_endpoint": "/authorize",
+        "token_endpoint": "/token",
+        "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["read", "read_write"],
     }))
     .into_response();
-    if has_tunnel_fwd || origin.is_some() {
+    if origin.is_some() {
+        apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
+    }
+    resp
+}
+
+async fn oauth_auth_server_metadata_handler(
+    State(state): State<ServerState>,
+    req: Request,
+) -> Response {
+    let (host, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), &[Method::GET]) {
+            Ok(meta) => meta,
+            Err(resp) => return resp,
+        };
+    if !state.auth.oauth().is_window_open() {
+        return (
+            StatusCode::FORBIDDEN,
+            "OAuth pairing window is closed; open it from LingoHub desktop panel",
+        )
+            .into_response();
+    }
+    let base = host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            let scheme = if is_loopback_host(h) { "http" } else { "https" };
+            format!("{}://{}", scheme, h)
+        })
+        .unwrap_or_default();
+    let endpoint = |path: &str| {
+        if base.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}{}", base, path)
+        }
+    };
+    let mut resp = Json(serde_json::json!({
+        "issuer": if base.is_empty() { "/" } else { base.as_str() },
+        "registration_endpoint": endpoint("/register"),
+        "authorization_endpoint": endpoint("/authorize"),
+        "token_endpoint": endpoint("/token"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["read", "read_write"],
+    }))
+    .into_response();
+    if origin.is_some() {
         apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
     }
     resp
 }
 
 async fn oauth_register_handler(State(state): State<ServerState>, req: Request) -> Response {
-    let (has_tunnel_fwd, origin, req_cors_hdrs) =
-        match extract_oauth_headers(&state, req.headers(), req.method(), Method::POST) {
+    let (_host, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), &[Method::POST]) {
             Ok(meta) => meta,
             Err(resp) => return resp,
         };
     if !state.auth.oauth().is_window_open() {
         return (StatusCode::FORBIDDEN, "OAuth pairing window is closed").into_response();
     }
-    let mut resp = (
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "client_id": uuid::Uuid::new_v4().to_string(),
-            "token_endpoint_auth_method": "none",
-            "grant_types": ["authorization_code"],
-        })),
-    )
-        .into_response();
-    if has_tunnel_fwd || origin.is_some() {
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
+        return (StatusCode::BAD_REQUEST, "invalid request body").into_response();
+    };
+    let Ok(body) = serde_json::from_slice::<OAuthRegisterBody>(&bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_client_metadata",
+                "error_description": "invalid JSON payload"
+            })),
+        )
+            .into_response();
+    };
+    let mut resp = match state.auth.oauth().register_client(
+        body.client_name.as_deref(),
+        body.redirect_uris,
+        body.grant_types,
+        body.response_types,
+        body.token_endpoint_auth_method.as_deref(),
+    ) {
+        Ok(reg) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "client_id": reg.client_id,
+                "client_name": reg.client_name,
+                "redirect_uris": reg.redirect_uris,
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_client_metadata",
+                "error_description": err.to_string(),
+            })),
+        )
+            .into_response(),
+    };
+    if origin.is_some() {
         apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
     }
     resp
@@ -527,28 +657,108 @@ async fn oauth_authorize_handler(
     State(state): State<ServerState>,
     req: Request,
 ) -> Response {
-    let client_ip = extract_client_ip(req.headers());
-    let (has_tunnel_fwd, origin, req_cors_hdrs) =
-        match extract_oauth_headers(&state, req.headers(), req.method(), Method::POST) {
-            Ok(meta) => meta,
-            Err(resp) => return resp,
-        };
+    let client_ip = extract_client_ip(req.headers(), &state.auth);
+    let (_host, origin, req_cors_hdrs) = match extract_oauth_headers(
+        &state,
+        req.headers(),
+        req.method(),
+        &[Method::GET, Method::POST],
+    ) {
+        Ok(meta) => meta,
+        Err(resp) => return resp,
+    };
     if state.auth.is_auth_rate_limited(&client_ip) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
     }
     if !state.auth.oauth().is_window_open() {
         return (StatusCode::FORBIDDEN, "OAuth pairing window is closed").into_response();
     }
+
+    if *req.method() == Method::GET {
+        let query = req.uri().query().unwrap_or("");
+        let params = parse_form_urlencoded(query.as_bytes());
+        let response_type = params.get("response_type").map(String::as_str).unwrap_or("");
+        let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
+        let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+        let code_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
+        let code_challenge_method = params
+            .get("code_challenge_method")
+            .map(String::as_str)
+            .unwrap_or("");
+        let oauth_state = params.get("state").cloned().filter(|s| !s.is_empty());
+
+        if response_type != "code" {
+            return (StatusCode::BAD_REQUEST, "unsupported response_type").into_response();
+        }
+        let mut resp = match state.auth.oauth().begin_authorize_tx(
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+            oauth_state,
+        ) {
+            Ok((tx_id, client_name)) => {
+                let html = format!(
+                    concat!(
+                        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+                        "<title>智枢授权配对</title></head><body style=\"font-family:sans-serif;max-width:420px;margin:40px auto;padding:16px;\">",
+                        "<h2>允许「{name}」连接智枢</h2>",
+                        "<p>请输入智枢桌面端显示的 6 位配对码，并在电脑弹窗中确认。</p>",
+                        "<form method=\"POST\" action=\"/authorize\">",
+                        "<input type=\"hidden\" name=\"tx_id\" value=\"{tx}\" />",
+                        "<p><label>6 位配对码：<input name=\"pin\" maxlength=\"6\" required autocomplete=\"off\" /></label></p>",
+                        "<p><label><input type=\"radio\" name=\"read_only\" value=\"true\" checked /> 仅允许查看文件（只让 AI 看）</label><br/>",
+                        "<label><input type=\"radio\" name=\"read_only\" value=\"false\" /> 允许修改文件与执行命令（需按规则审批）</label></p>",
+                        "<button type=\"submit\">确认授权</button></form></body></html>"
+                    ),
+                    name = escape_html(&client_name),
+                    tx = escape_html(&tx_id),
+                );
+                (StatusCode::OK, Html(html)).into_response()
+            }
+            Err(OAuthError::WindowClosed) => {
+                (StatusCode::FORBIDDEN, "OAuth pairing window is closed").into_response()
+            }
+            Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        };
+        if origin.is_some() {
+            apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
+        }
+        return resp;
+    }
+
+    let content_type = header_str(req.headers(), header::CONTENT_TYPE)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_json_req = content_type.contains("application/json");
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
         return (StatusCode::BAD_REQUEST, "invalid request body").into_response();
     };
-    let Ok(body) = serde_json::from_slice::<OAuthAuthorizeBody>(&bytes) else {
-        return (StatusCode::BAD_REQUEST, "invalid JSON payload").into_response();
+    let body = if is_json_req {
+        let Ok(parsed) = serde_json::from_slice::<OAuthAuthorizeBody>(&bytes) else {
+            return (StatusCode::BAD_REQUEST, "invalid JSON payload").into_response();
+        };
+        parsed
+    } else {
+        let form = parse_form_urlencoded(&bytes);
+        let Some(pin) = form.get("pin").cloned() else {
+            return (StatusCode::BAD_REQUEST, "missing pin").into_response();
+        };
+        OAuthAuthorizeBody {
+            pin,
+            tx_id: form.get("tx_id").cloned().filter(|s| !s.is_empty()),
+            client_id: form.get("client_id").cloned().filter(|s| !s.is_empty()),
+            redirect_uri: form.get("redirect_uri").cloned().filter(|s| !s.is_empty()),
+            code_challenge: form.get("code_challenge").cloned().filter(|s| !s.is_empty()),
+            code_challenge_method: form
+                .get("code_challenge_method")
+                .cloned()
+                .filter(|s| !s.is_empty()),
+            state: form.get("state").cloned().filter(|s| !s.is_empty()),
+            read_only: form.get("read_only").map(|v| v != "false" && v != "0"),
+        }
     };
-    let client_name = body
-        .client_name
-        .unwrap_or_else(|| "remote-oauth-client".to_string());
-    let client_name_cb = client_name.clone();
+
     let read_only = body.read_only.unwrap_or(true);
     let svc = Arc::clone(&state.service);
     let ws_id = svc
@@ -558,12 +768,13 @@ async fn oauth_authorize_handler(
         .unwrap_or_else(|p| p.into_inner())
         .workspace_id
         .clone();
-    let res = state
-        .auth
-        .oauth()
-        .submit_authorize(&body.pin, &client_name, read_only, || async move {
-            let gate = svc.inner().approval_gate.clone();
-            let sink = svc
+
+    let confirm_fn = move |client_name_cb: String, ro: bool| {
+        let svc_inner = Arc::clone(&svc);
+        let ws = ws_id.clone();
+        async move {
+            let gate = svc_inner.inner().approval_gate.clone();
+            let sink = svc_inner
                 .inner()
                 .approval_sink
                 .read()
@@ -571,44 +782,281 @@ async fn oauth_authorize_handler(
                 .clone();
             let req = crate::security::approval::ApprovalRequest {
                 id: uuid::Uuid::new_v4().to_string(),
-                workspace_id: ws_id,
+                workspace_id: ws,
                 kind: crate::security::approval::ApprovalKind::Command(
                     crate::security::cmd_guard::RiskLevel::Yellow,
                 ),
-                title: format!("OAuth 2.1 配对确认: {}", client_name_cb),
+                title: format!("连接授权确认: {}", client_name_cb),
                 detail: format!(
-                    "允许远程客户端 {} 获取 {} Token？",
+                    "允许远程软件「{}」以「{}」权限连接电脑？",
                     client_name_cb,
-                    if read_only { "只读" } else { "读写" }
+                    if ro { "只让 AI 看" } else { "允许 AI 改文件" }
                 ),
                 diff_preview: None,
                 allow_session_grant: false,
                 editable_command: None,
+                ..Default::default()
             };
             matches!(
                 gate.request(req, sink.as_ref()).await,
                 crate::security::approval::ApprovalDecision::ApprovedOnce
                     | crate::security::approval::ApprovalDecision::ApprovedSession { .. }
             )
-        })
-        .await;
-
-    let mut resp = match res {
-        Ok(issued) => (StatusCode::OK, Json(issued)).into_response(),
-        Err(err) => {
-            if matches!(err, crate::mcp::auth::OAuthError::InvalidPin) {
-                state.auth.record_auth_failure(&client_ip);
-            }
-            (StatusCode::FORBIDDEN, err.to_string()).into_response()
         }
     };
-    if has_tunnel_fwd || origin.is_some() {
+
+    let res = if let Some(tx_id) = body.tx_id.as_deref() {
+        state
+            .auth
+            .oauth()
+            .issue_auth_code_for_tx(tx_id, &body.pin, read_only, confirm_fn)
+            .await
+    } else {
+        let (Some(cid), Some(ruri), Some(cc), Some(ccm)) = (
+            body.client_id.as_deref(),
+            body.redirect_uri.as_deref(),
+            body.code_challenge.as_deref(),
+            body.code_challenge_method.as_deref(),
+        ) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                "missing tx_id or PKCE authorization parameters",
+            )
+                .into_response();
+        };
+        state
+            .auth
+            .oauth()
+            .issue_auth_code_direct(
+                cid,
+                ruri,
+                cc,
+                ccm,
+                &body.pin,
+                read_only,
+                body.state.clone(),
+                confirm_fn,
+            )
+            .await
+    };
+
+    let mut resp = match res {
+        Ok((code, redirect_uri, oauth_state)) => {
+            let redirect_target = build_oauth_redirect_url(&redirect_uri, &code, oauth_state.as_deref());
+            if is_json_req {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "code": code,
+                        "redirect_uri": redirect_target,
+                        "state": oauth_state,
+                    })),
+                )
+                    .into_response()
+            } else {
+                let mut r = StatusCode::FOUND.into_response();
+                if let Ok(loc) = HeaderValue::from_str(&redirect_target) {
+                    r.headers_mut().insert(header::LOCATION, loc);
+                }
+                r
+            }
+        }
+        Err(err) => {
+            if matches!(err, OAuthError::InvalidPin) {
+                state.auth.record_auth_failure(&client_ip);
+            }
+            let status = match err {
+                OAuthError::InvalidClientOrRedirect
+                | OAuthError::InvalidPkce
+                | OAuthError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::FORBIDDEN,
+            };
+            (status, err.to_string()).into_response()
+        }
+    };
+    if origin.is_some() {
         apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
     }
     resp
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
+async fn oauth_token_handler(State(state): State<ServerState>, req: Request) -> Response {
+    let client_ip = extract_client_ip(req.headers(), &state.auth);
+    let (_host, origin, req_cors_hdrs) =
+        match extract_oauth_headers(&state, req.headers(), req.method(), &[Method::POST]) {
+            Ok(meta) => meta,
+            Err(resp) => return resp,
+        };
+    if state.auth.is_auth_rate_limited(&client_ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
+    }
+    let content_type = header_str(req.headers(), header::CONTENT_TYPE)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_json_req = content_type.contains("application/json");
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
+        return (StatusCode::BAD_REQUEST, "invalid request body").into_response();
+    };
+    let body = if is_json_req {
+        let Ok(parsed) = serde_json::from_slice::<OAuthTokenBody>(&bytes) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid_request" })),
+            )
+                .into_response();
+        };
+        parsed
+    } else {
+        let form = parse_form_urlencoded(&bytes);
+        OAuthTokenBody {
+            grant_type: form.get("grant_type").cloned().unwrap_or_default(),
+            code: form.get("code").cloned().unwrap_or_default(),
+            code_verifier: form.get("code_verifier").cloned().unwrap_or_default(),
+            client_id: form.get("client_id").cloned().unwrap_or_default(),
+            redirect_uri: form.get("redirect_uri").cloned().unwrap_or_default(),
+        }
+    };
+
+    let mut resp = if body.grant_type != "authorization_code" {
+        state.auth.record_auth_failure(&client_ip);
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "unsupported_grant_type",
+                "error_description": "only authorization_code is supported"
+            })),
+        )
+            .into_response()
+    } else {
+        match state.auth.oauth().exchange_auth_code(
+            &body.code,
+            &body.client_id,
+            &body.redirect_uri,
+            &body.code_verifier,
+        ) {
+            Ok(issued) => {
+                let mut r = (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "access_token": issued.access_token,
+                        "token_type": "Bearer",
+                        "expires_in": issued.expires_in,
+                        "scope": if issued.read_only { "read" } else { "read_write" },
+                    })),
+                )
+                    .into_response();
+                r.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                r.headers_mut()
+                    .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+                r
+            }
+            Err(err) => {
+                state.auth.record_auth_failure(&client_ip);
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "invalid_grant",
+                        "error_description": err.to_string(),
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    if origin.is_some() {
+        apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
+    }
+    resp
+}
+
+fn parse_form_urlencoded(raw: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return map;
+    };
+    for pair in text.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode_plus(k), percent_decode_plus(v));
+    }
+    map
+}
+
+fn percent_decode_plus(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn build_oauth_redirect_url(redirect_uri: &str, code: &str, state: Option<&str>) -> String {
+    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
+    let mut url = format!("{}{}code={}", redirect_uri, sep, percent_encode_query_val(code));
+    if let Some(st) = state.filter(|s| !s.is_empty()) {
+        url.push_str("&state=");
+        url.push_str(&percent_encode_query_val(st));
+    }
+    url
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn extract_client_ip(headers: &HeaderMap, auth: &AuthContext) -> String {
+    let host = header_str(headers, header::HOST);
+    if !auth.matches_active_tunnel_host(host) {
+        return "local".to_string();
+    }
     header_str(headers, HeaderName::from_static("cf-connecting-ip"))
         .map(|s| s.trim().to_string())
         .or_else(|| {
@@ -621,7 +1069,7 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
                 .map(|s| s.trim().to_string())
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local".to_string())
+        .unwrap_or_else(|| "tunnel".to_string())
 }
 
 fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
@@ -656,9 +1104,9 @@ fn apply_cors_headers(
     origin: Option<&str>,
     requested_headers: Option<&str>,
 ) {
-    let allow_origin = origin
-        .and_then(|o| HeaderValue::from_str(o).ok())
-        .unwrap_or_else(|| HeaderValue::from_static("*"));
+    let Some(allow_origin) = origin.and_then(|o| HeaderValue::from_str(o).ok()) else {
+        return;
+    };
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,

@@ -1106,15 +1106,15 @@ export function areaTrendChartSvg(
     : '';
 
   const peakOnRight = Boolean(model.peak && model.peak.x > p.x + p.w * 0.55);
-  const legendX = peakOnRight ? p.x + 12 : Math.max(p.x + 8, p.x + p.w - 150);
+  const legendX = peakOnRight ? p.x + 12 : Math.max(p.x + 8, p.x + p.w - 166);
   const legendY = p.y + 8;
   const legend =
     `<g class="area-legend" transform="translate(${svgRound(legendX)},${svgRound(legendY)})">`
-    + `<rect class="area-legend-bg" x="0" y="0" width="142" height="38" rx="7"></rect>`
-    + `<rect x="9" y="11" width="14" height="2.2" rx="1.1" fill="url(#${escapeXml(gid)}LegendLine)"></rect>`
-    + `<text class="area-legend-text" x="28" y="15.5">${escapeXml(seriesLabel)}</text>`
-    + `<line class="area-legend-ma" x1="9" y1="27" x2="23" y2="27" stroke="${escapeXml(pal.ma)}"></line>`
-    + `<text class="area-legend-text" x="28" y="30.5">${escapeXml(maLabel)}</text>`
+    + `<rect class="area-legend-bg" x="0" y="0" width="158" height="42" rx="7"></rect>`
+    + `<rect x="9" y="12" width="14" height="2.2" rx="1.1" fill="url(#${escapeXml(gid)}LegendLine)"></rect>`
+    + `<text class="area-legend-text" x="28" y="16.5">${escapeXml(seriesLabel)}</text>`
+    + `<line class="area-legend-ma" x1="9" y1="29" x2="23" y2="29" stroke="${escapeXml(pal.ma)}"></line>`
+    + `<text class="area-legend-text" x="28" y="33">${escapeXml(maLabel)}</text>`
     + `</g>`;
 
   const crosshair = withCrosshair
@@ -1147,7 +1147,7 @@ export function heatmapSvg(model: HeatmapModel, options: HeatmapSvgOptions = {})
     return renderEmptyChartSvg(600, 112, '暂无 370 天活跃热力数据');
   }
 
-  const botPad = 16;
+  const botPad = 18;
   const modelWidth = Math.max(0, Number(model.width) || 0);
   const modelHeight = Math.max(0, Number(model.height) || 0);
   const pitch = (model.cell || 11) + (model.gap || 2);
@@ -1204,7 +1204,7 @@ export function heatmapSvg(model: HeatmapModel, options: HeatmapSvgOptions = {})
       + `</g>`
     : '';
 
-  const labelY = modelHeight + 12;
+  const labelY = modelHeight + 14;
   const months = model.monthLabels
     .map(
       (m) =>

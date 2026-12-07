@@ -111,10 +111,16 @@ impl CheckpointStore {
             .find(|e| e.id == checkpoint_id && e.workspace_id == workspace_id)
         else {
             return Err(AppError::Security(format!(
-                "checkpoint {} not found in workspace {}",
+                "找不到这条后悔药记录\n[技术详情] checkpoint {} not found in workspace {}",
                 checkpoint_id, workspace_id
             )));
         };
+
+        if entry.undone {
+            return Err(AppError::Security(
+                "该修改记录已经还原过了，不能重复覆盖".into(),
+            ));
+        }
 
         let restored = self.restore_entry(entry)?;
         entry.undone = true;
@@ -164,13 +170,13 @@ impl CheckpointStore {
 
         for id in &wanted {
             if !matched.contains(*id) {
-                errors.push(format!("未找到检查点 {}", id));
+                errors.push(format!("未找到后悔药记录 {}", id));
             }
         }
 
         if restored > 0 {
             if let Err(e) = self.save_index(workspace_id, &index) {
-                errors.push(format!("保存检查点索引失败: {}", e));
+                errors.push(format!("保存后悔药记录失败: {}", e));
             }
         }
 
@@ -237,7 +243,10 @@ impl CheckpointStore {
     ) -> Result<String, AppError> {
         let cp_id = self.snapshot_before_mutation(workspace_id, path, "delete", None)?;
         trash::delete(path.as_path()).map_err(|e| {
-            AppError::Io(format!("failed to move path to system trash: {}", e))
+            AppError::Io(format!(
+                "移入系统回收站失败，请检查文件是否被其他程序占用\n[技术详情] failed to move path to system trash: {}",
+                e
+            ))
         })?;
         Ok(cp_id)
     }
@@ -264,17 +273,22 @@ impl CheckpointStore {
 
         if entry.existed_before {
             let Some(ref sha) = entry.blob_sha256 else {
-                return Err(AppError::Io("checkpoint blob missing for file restore".into()));
+                if entry.op == "delete" {
+                    return Err(AppError::Io(
+                        "这个被删文件夹当时已直接移入系统回收站，请打开电脑「回收站」右键还原\n[技术详情] whole-directory delete has no file blob; target was moved to OS trash".into(),
+                    ));
+                }
+                return Err(AppError::Io("这份后悔药的备份内容已缺失，无法还原\n[技术详情] checkpoint blob missing for file restore".into()));
             };
             let blob_path = self.blobs_dir.join(sha);
             if !blob_path.exists() {
-                return Err(AppError::Io(format!("checkpoint blob {} was evicted", sha)));
+                return Err(AppError::Io(format!("这份后悔药的备份已被清理，无法还原\n[技术详情] checkpoint blob {} was evicted", sha)));
             }
             let data = fs::read(&blob_path)?;
             if let Some(parent) = entry.target_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&entry.target_path, data)?;
+            crate::config::atomic_write_bytes(&entry.target_path, &data)?;
         } else if entry.target_path.exists() {
             if entry.target_path.is_dir() {
                 fs::remove_dir_all(&entry.target_path)?;
@@ -433,5 +447,32 @@ mod batch_undo_tests {
         assert_eq!(restored, 2);
         assert_eq!(errors.len(), 1);
         assert_eq!(fs::read_to_string(&file).unwrap(), "v0");
+    }
+
+    #[test]
+    fn undo_whole_directory_delete_returns_trash_guidance_without_marking_undone() {
+        let ws = tempfile::tempdir().unwrap();
+        let cp_dir = tempfile::tempdir().unwrap();
+        let subdir = ws.path().join("dir_delete_e09");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::write(subdir.join("inner.txt"), "hello").unwrap();
+
+        let guard = PathGuard::new(ws.path()).unwrap();
+        let store = CheckpointStore::new(cp_dir.path(), 4 * 1024 * 1024).unwrap();
+        let canon = guard.validate_write("dir_delete_e09").unwrap();
+
+        let cp_id = store
+            .snapshot_before_mutation("ws_dir_del", &canon, "delete", None)
+            .unwrap();
+        fs::remove_dir_all(&subdir).unwrap();
+
+        let err = store.undo_single("ws_dir_del", &cp_id).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("回收站"), "expected trash guidance, got: {}", msg);
+        assert!(msg.contains("\n[技术详情]"), "expected tech details split, got: {}", msg);
+
+        let recent = store.list_recent_entries("ws_dir_del", 10);
+        let item = recent.iter().find(|e| e.id == cp_id).unwrap();
+        assert!(!item.undone, "failed dir undo must keep undone = false");
     }
 }

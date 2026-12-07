@@ -114,9 +114,13 @@ fn cmd_guard_handles_multibyte_utf8_straddling_ws_root_len_without_panic() {
     // Multi-byte Chinese characters straddling root_len and preceding offsets
     for offset in [0usize, 1, 2, 3] {
         let pad = root_len.saturating_sub(offset);
-        let cmd = format!("echo {}中文边界测试", "a".repeat(pad));
-        let res = CmdGuard::classify(&cmd, &guard);
-        assert_eq!(res.level, RiskLevel::Green);
+        let echo_cmd = format!("echo {}中文边界测试", "a".repeat(pad));
+        let echo_res = CmdGuard::classify(&echo_cmd, &guard);
+        assert_eq!(echo_res.level, RiskLevel::Yellow);
+
+        let dir_cmd = format!("dir {}中文边界", "a".repeat(pad));
+        let dir_res = CmdGuard::classify(&dir_cmd, &guard);
+        assert_eq!(dir_res.level, RiskLevel::Green);
     }
 
     // Multi-byte prefix before workspace root + sensitive file path still classified Red
@@ -135,20 +139,101 @@ fn powershell_and_cmd_expansion_tokens_are_never_green() {
     for bypass_cmd in [
         "echo $env:OPENAI_API_KEY",
         "echo @(whoami)",
+        "ECHO $env:PATH",
         "echo ${HOME}",
         "echo %APPDATA%",
+        "echo hello",
+        "echo hello world",
+        "Write-Output hello",
         "git status & whoami",
         "ls (pwd)",
+        "ls [System.Environment]::GetEnvironmentVariables()",
+        r"test-path C:\Windows\System32",
+        r"Test-Path -Path C:\Windows\System32",
+        r"Test-Path -LiteralPath:C:\Windows\System32",
+        r"test-path \\attacker\share",
+        r"Test-Path ..\..\secret",
+        "Test-Path Env:OPENAI_API_KEY",
+        "where $env:PATH",
+        r"where C:\Windows\System32\cmd.exe",
+        r"where /R C:\Windows *.dll",
+        "where.exe cmd",
+        "which /etc/passwd",
+        "which ../outside",
+        r"ls -Path:C:\Windows",
+        r"dir -LiteralPath:..\outside",
+        "Get-Location -PSDrive C",
+        "pwd ../outside",
+        r#"python --version -c "import os""#,
+        "node -v extra",
+        "git branch -D main",
+        "git branch pwned",
+        "git branch --create-reflog pwned",
+        "git branch -l pwned",
+        "git branch -l",
+        "git branch --track pwned origin/main",
+        "git branch -t pwned origin/main",
+        "git branch --no-track evil",
+        "git branch --unset-upstream",
+        "git remote add origin https://evil.example",
+        "git tag -d v1",
+        "git tag v999",
+        "git tag -m msg v999",
+        "git tag --message=msg v999",
+        "git tag --file=msg.txt v999",
+        "git tag --create-reflog v999",
+        "git diff --output=evil.ps1",
+        "git diff --output .git/hooks/pre-commit",
+        "git diff --output=.git/hooks/pre-commit",
+        "git log --output=evil.ps1",
+        "git show --output=evil.ps1 HEAD",
+        "ls .,..",
+        "dir ..,.",
+        "test-path .,..",
+        r"Test-Path -Path:.,..",
+        r"ls -Path=.,..",
+        "where *.exe",
+        "where *",
+        "which *.sh",
     ] {
         let res = CmdGuard::classify(bypass_cmd, &guard);
         assert_ne!(
             res.level,
             RiskLevel::Green,
-            "expansion/metachar command must NOT auto-pass as Green: {}",
+            "bypass/unsafe command must NOT auto-pass as Green: {}",
             bypass_cmd
         );
     }
 
-    let safe_echo = CmdGuard::classify("echo hello world", &guard);
-    assert_eq!(safe_echo.level, RiskLevel::Green);
+    let hook_res = CmdGuard::classify("git diff --output=.git/hooks/pre-commit", &guard);
+    assert_eq!(hook_res.level, RiskLevel::Red);
+    assert!(!hook_res.allow_session_whitelist);
+
+    for safe_green in [
+        "test-path src/main.rs",
+        "where git",
+        "where /R . *.rs",
+        "Get-Location",
+        "pwd",
+        "python --version",
+        "node -v",
+        "git branch",
+        "git branch -a",
+        "git branch --show-current",
+        "git branch --list",
+        "git branch --list feat/*",
+        "git branch -vv",
+        "git remote -v",
+        "git tag",
+        "git tag -l",
+        "git tag --list",
+    ] {
+        let res = CmdGuard::classify(safe_green, &guard);
+        assert_eq!(
+            res.level,
+            RiskLevel::Green,
+            "safe read-only command must stay Green: {}",
+            safe_green
+        );
+    }
 }

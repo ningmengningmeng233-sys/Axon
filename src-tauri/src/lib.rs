@@ -7,6 +7,7 @@ pub mod log_vault;
 pub mod mcp;
 pub mod monitor;
 pub mod platform;
+pub mod remote_config;
 pub mod security;
 pub mod token_stats;
 pub mod tunnel;
@@ -14,9 +15,9 @@ pub mod tunnel;
 use crate::config::{
     compute_workspace_id, default_secrets_store, generate_mcp_token_192bit,
     load_or_rotate_secrets, AppConfig, AppDataPaths, AppearanceConfig, AppearancePatch,
-    CurrencyCode, LegacyImportPreview, MonitorConfigPatch, ProxyMode, SecretsBundle, SecretsStore,
-    StealthConfig, StoredLimitCredential, TunnelKind, UsagePeriodKey, WindowBehavior,
-    WorkspaceBookmark, WorkspaceSafetyPolicy,
+    BackgroundImagePayload, CurrencyCode, LegacyImportPreview, MonitorConfigPatch, ProxyMode,
+    SecretsBundle, SecretsStore, StealthConfig, StoredLimitCredential, TunnelKind, UsagePeriodKey,
+    WindowBehavior, WorkspaceBookmark, WorkspaceSafetyPolicy,
 };
 use crate::fs_ops::jobs::JobManager;
 use crate::log_vault::{ActivityEvent, ActivitySessionGroup, LogVault};
@@ -30,7 +31,7 @@ pub use crate::mcp::tools::BallProgressPayload;
 use crate::monitor::{LimitProviderStatus, MonitorEngine, MonitorSnapshot};
 use crate::platform::{default_driver, PlatformDriver};
 use crate::security::{
-    approval::{ApprovalGate, ApprovalKind, ApprovalRequest},
+    approval::{ApprovalGate, ApprovalKind, ApprovalRequest, VerifiedApprovalFacts},
     checkpoint::CheckpointStore,
     cmd_guard::RiskLevel,
     path_guard::PathGuard,
@@ -80,6 +81,8 @@ pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
 pub const EVENT_OPEN_SETTINGS: &str = "lingoball://open-settings";
 pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated";
 pub const EVENT_MCP_UNAUTHORIZED: &str = "mcp://unauthorized";
+pub const EVENT_MCP_CONNECTED: &str = "mcp://client-connected";
+pub const EVENT_REMOTE_CONFIG_UPDATED: &str = "lingoball://remote-config-updated";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum AppError {
@@ -91,6 +94,8 @@ pub enum AppError {
     Io(String),
     #[error("mcp error: {0}")]
     Mcp(String),
+    #[error("{0}")]
+    ApprovalParked(String),
     #[error("tunnel error: {0}")]
     Tunnel(String),
     #[error("platform error: {0}")]
@@ -143,6 +148,15 @@ pub struct WorkspaceRulesPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpClientConnectedEvent {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub tool: String,
+    pub first_time: bool,
+    pub connected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStateSnapshot {
     pub config: AppConfig,
     pub theme: String,
@@ -169,6 +183,12 @@ pub struct AppStateSnapshot {
     pub has_custom_token: bool,
     pub running_in_temp: bool,
     pub exe_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mcp_connected: Option<McpClientConnectedEvent>,
+    #[serde(default)]
+    pub cloud_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cloud_workspace_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +219,10 @@ pub struct ApprovalRequestEventPayload {
     pub timeout_secs: u64,
     #[serde(default)]
     pub editable_command: Option<String>,
+    #[serde(default)]
+    pub ai_reason: Option<String>,
+    #[serde(default)]
+    pub verified_facts: VerifiedApprovalFacts,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -331,11 +355,17 @@ pub struct AppRuntimeState {
     token_stats: Arc<TokenStatsEngine>,
     monitor: Arc<MonitorEngine>,
     task_watchdog: Arc<crate::monitor::task_watchdog::TaskWatchdog>,
+    remote_config: Arc<crate::remote_config::RemoteConfigManager>,
+    last_mcp_connected: RwLock<Option<McpClientConnectedEvent>>,
     driver: Arc<dyn PlatformDriver>,
 }
 
 impl AppRuntimeState {
     pub fn new_for_test(initial_root: &Path) -> Self {
+        Self::new_for_test_with_approval(initial_root, ApprovalGate::new_default())
+    }
+
+    pub fn new_for_test_with_approval(initial_root: &Path, gate: ApprovalGate) -> Self {
         let driver = default_driver();
         let guard = Arc::new(PathGuard::new(initial_root).expect("PathGuard::new"));
         let ws_id = compute_workspace_id(guard.canonical_root());
@@ -352,7 +382,6 @@ impl AppRuntimeState {
         let log_vault = LogVault::new(&tmp_dir.join("logs"), 200).expect("LogVault");
         let checkpoints =
             CheckpointStore::new(&tmp_dir.join("checkpoints"), 20 * 1024 * 1024).expect("Checkpoint");
-        let gate = ApprovalGate::new(120);
         let jobs = JobManager::new(Arc::clone(&driver));
         let auth = Arc::new(AuthContext::new(token.clone(), Vec::new(), None, None));
 
@@ -416,6 +445,8 @@ impl AppRuntimeState {
             token_stats,
             monitor: Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY)),
             task_watchdog: Arc::new(crate::monitor::task_watchdog::TaskWatchdog::new(false, false)),
+            remote_config: Arc::new(crate::remote_config::RemoteConfigManager::new_in_memory()),
+            last_mcp_connected: RwLock::new(None),
             driver,
         }
     }
@@ -423,6 +454,14 @@ impl AppRuntimeState {
     pub fn init_for_app(paths: AppDataPaths) -> Result<Self, AppError> {
         paths.ensure_dirs()?;
         let mut cfg = AppConfig::load_or_default(&paths.config_file)?;
+        if crate::config::migrate_legacy_background_image(&mut cfg, &paths) {
+            let _ = cfg.save(&paths.config_file);
+        }
+        let remote_config = Arc::new(crate::remote_config::RemoteConfigManager::load_cached(
+            paths.remote_config_file(),
+            cfg.remote_config_url.as_deref(),
+            cfg.remote_config_fallback_url.as_deref(),
+        ));
         let token_stats = Arc::new(TokenStatsEngine::load_or_init(Some(
             paths.token_stats_file.clone(),
         )));
@@ -445,13 +484,14 @@ impl AppRuntimeState {
             Some(paths.monitor_cache_file()),
             cfg.monitor.currency,
         ));
+        monitor.sync_lingoball_today_tokens(token_stats.snapshot().today.total_tokens);
         let tunnel_manager = TunnelManager::new();
         tunnel_manager.set_auto_reconnect(cfg.auto_reconnect_tunnel);
 
         let driver = default_driver();
         let log_vault = LogVault::new(&paths.logs_dir, 500)?;
         let checkpoints = CheckpointStore::new(&paths.checkpoints_dir, 100 * 1024 * 1024)?;
-        let gate = ApprovalGate::new(120);
+        let gate = ApprovalGate::new_default();
         let jobs = JobManager::new(Arc::clone(&driver));
 
         let initial_ws = cfg
@@ -544,8 +584,50 @@ impl AppRuntimeState {
             token_stats,
             monitor,
             task_watchdog,
+            remote_config,
+            last_mcp_connected: RwLock::new(None),
             driver,
         })
+    }
+
+    pub fn record_legal_mcp_connection(
+        &self,
+        ws_id: &str,
+        folder_name: &str,
+        tool: &str,
+    ) -> McpClientConnectedEvent {
+        let is_first = {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut pol = cfg.policy_for_workspace(ws_id);
+            let first = !pol.first_connected_announced;
+            if first {
+                pol.first_connected_announced = true;
+                cfg.set_workspace_policy(ws_id, pol);
+            }
+            first
+        };
+        if is_first {
+            self.persist_config();
+        }
+        let ev = McpClientConnectedEvent {
+            workspace_id: ws_id.to_string(),
+            workspace_name: folder_name.to_string(),
+            tool: tool.to_string(),
+            first_time: is_first,
+            connected_at_ms: crate::monitor::limits::now_unix_ms(),
+        };
+        *self
+            .last_mcp_connected
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(ev.clone());
+        ev
+    }
+
+    pub fn ensure_cloud_connection_allowed(&self) -> Result<(), AppError> {
+        if let Some(msg) = self.remote_config.cloud_block_reason() {
+            return Err(AppError::State(msg));
+        }
+        Ok(())
     }
 
     pub fn mcp_token(&self) -> String {
@@ -698,6 +780,20 @@ impl AppRuntimeState {
             .collect();
 
         let sec = self.secrets.lock().unwrap_or_else(|p| p.into_inner());
+        let kill_switched = self.approval_gate.is_kill_switched();
+        let last_mcp_connected = if kill_switched {
+            None
+        } else {
+            self.last_mcp_connected
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .filter(|c| c.workspace_id == ws_id)
+        };
+        let cloud_connected = last_mcp_connected.is_some();
+        let last_cloud_workspace_name = last_mcp_connected
+            .as_ref()
+            .map(|c| c.workspace_name.clone());
         AppStateSnapshot {
             config: cfg,
             theme,
@@ -711,7 +807,7 @@ impl AppRuntimeState {
             mcp_token_masked: masked,
             tunnel_state,
             active_tunnel_kind: self.tunnel_manager.active_kind(),
-            kill_switched: self.approval_gate.is_kill_switched(),
+            kill_switched,
             active_jobs_count: self.jobs.active_job_count(&ws_id),
             pending_approvals_count: self.approval_gate.pending_count(),
             oauth_window_open: self.auth.oauth().is_window_open(),
@@ -739,6 +835,9 @@ impl AppRuntimeState {
                 .is_some_and(|s| !s.trim().is_empty()),
             running_in_temp: crate::diagnostics::detect_running_in_temp(),
             exe_dir: crate::diagnostics::current_exe_dir_string(),
+            last_mcp_connected,
+            cloud_connected,
+            last_cloud_workspace_name,
         }
     }
 
@@ -918,6 +1017,10 @@ pub async fn switch_workspace(
 
     // Always clear session whitelist on workspace switch; preserve tunnel & MCP token!
     state.approval_gate.clear_session_whitelist();
+    *state
+        .last_mcp_connected
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = None;
 
     let ws_policy = {
         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
@@ -1083,13 +1186,13 @@ fn handle_ball_native_drop(app: AppHandle, dropped_path: PathBuf) {
                     let name = dropped_path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("工作区");
+                        .unwrap_or("文件夹");
                     let _ = app_sw.emit(EVENT_WORKSPACE_CHANGED, out.workspace_id);
                     emit_ball_state(&app_sw, state.as_ref(), "");
                     let _ = app_sw.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: format!("已切目录: {}", name),
+                            label: format!("已切换文件夹: {}", name),
                             kind: "done".to_string(),
                             ttl_ms: 3000,
                         },
@@ -1205,7 +1308,7 @@ fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelSt
             TunnelState::DegradedReconnecting { attempt, .. } => {
                 format!("智枢 试验版 · LingoHub — 断线重连中（第{}次）", attempt)
             }
-            TunnelState::Error { .. } => "智枢 试验版 · LingoHub — 通道异常".to_string(),
+            TunnelState::Error { .. } => "智枢 试验版 · LingoHub — 连接线路异常".to_string(),
             TunnelState::Off => "智枢 试验版 · LingoHub — 未连接".to_string(),
         };
         let _ = tray.set_tooltip(Some(&tip));
@@ -1262,6 +1365,9 @@ fn monitor_snapshot_fingerprint(snap: &crate::monitor::MonitorSnapshot) -> u64 {
     today_tok.hash(&mut h);
     all_tok.hash(&mut h);
     all_cost_bits.hash(&mut h);
+    snap.loading.hash(&mut h);
+    snap.tokscale_available.hash(&mut h);
+    (snap.last_scan_ms > 0).hash(&mut h);
     snap.kpis.lingoball_calls.hash(&mut h);
     snap.kpis.lingoball_saved_tokens.hash(&mut h);
     (snap.currency as u8).hash(&mut h);
@@ -1277,7 +1383,23 @@ fn monitor_snapshot_fingerprint(snap: &crate::monitor::MonitorSnapshot) -> u64 {
         lim.id.hash(&mut h);
         lim.status.hash(&mut h);
         lim.windows.len().hash(&mut h);
+        lim.unavailable_reason.hash(&mut h);
+        lim.error_message.hash(&mut h);
+        lim.billing_mode.hash(&mut h);
+        lim.native_balance.map(f64::to_bits).hash(&mut h);
+        lim.native_currency.hash(&mut h);
+        for w in &lim.windows {
+            w.remaining_percent.to_bits().hash(&mut h);
+            w.balance_text.hash(&mut h);
+        }
     }
+    snap.daily_spend.date.hash(&mut h);
+    snap.daily_spend.actual_cny.to_bits().hash(&mut h);
+    snap.daily_spend.actual_usd.to_bits().hash(&mut h);
+    snap.daily_spend.estimated_cny.to_bits().hash(&mut h);
+    snap.daily_spend.estimated_usd.to_bits().hash(&mut h);
+    snap.daily_spend.has_data.hash(&mut h);
+    snap.daily_spend.payg_channels_count.hash(&mut h);
     h.finish()
 }
 
@@ -1293,6 +1415,23 @@ fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventP
         }
         _ => RiskLevel::Yellow,
     };
+    let verified_facts = if !req.verified_facts.action_label.trim().is_empty() {
+        req.verified_facts.clone()
+    } else {
+        VerifiedApprovalFacts {
+            action_label: req.title.clone(),
+            files_preview: Vec::new(),
+            total_files: 0,
+            risk_level: risk,
+            risk_reason: if req.detail.trim().is_empty() {
+                "需要你确认后才会放行".to_string()
+            } else {
+                req.detail.clone()
+            },
+            raw_command: req.editable_command.clone(),
+            raw_diff: req.diff_preview.clone(),
+        }
+    };
     ApprovalRequestEventPayload {
         id: req.id.clone(),
         workspace_id: req.workspace_id.clone(),
@@ -1302,18 +1441,28 @@ fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventP
         detail: req.detail.clone(),
         diff_preview: req.diff_preview.clone(),
         allow_session_grant: req.allow_session_grant,
-        timeout_secs: 120,
+        timeout_secs: 0,
         editable_command: req.editable_command.clone(),
+        ai_reason: req.ai_reason.clone(),
+        verified_facts,
     }
+}
+
+pub fn handle_approve_window_close_requested(state: &AppRuntimeState) -> usize {
+    state.approval_gate.deny_all_and_clear_passes_if_pending()
 }
 
 fn trigger_kill_switch_ui(app: &AppHandle, state: &AppRuntimeState) {
     state.approval_gate.trigger_kill_switch();
+    *state
+        .last_mcp_connected
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = None;
     let _ = state.jobs.kill_all_jobs();
     if let Some(win) = app.get_webview_window("approve") {
-        let _ = win.close();
+        let _ = win.destroy();
     }
-    emit_ball_state(app, state, "已熔断");
+    emit_ball_state(app, state, "已急停");
 }
 
 fn focus_or_open_approval(app: &AppHandle, state: &AppRuntimeState) -> bool {
@@ -1487,7 +1636,7 @@ fn show_or_create_window_bg(
                 .map(|st| ball_menu_home_height(st.inner()))
                 .unwrap_or(232.0);
             let ball_win = app.get_webview_window("ball");
-            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 236.0, menu_h);
+            crate::platform::position_popup_near_ball(&existing, ball_win.as_ref(), 256.0, menu_h);
         } else if label == "edge-dock" {
             let side = app
                 .try_state::<Arc<AppRuntimeState>>()
@@ -1585,12 +1734,13 @@ fn show_or_create_window_bg(
                             crate::platform::position_popup_near_ball(
                                 &built,
                                 ball_win.as_ref(),
-                                236.0,
+                                256.0,
                                 menu_h,
                             );
                         }
                         "edge-dock" => {
                             let _ = st.driver.set_no_activate(&built, true);
+                            let _ = st.driver.set_capture_stealth(&built, stealth_on);
                             let side = st
                                 .config
                                 .read()
@@ -1649,6 +1799,20 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
             emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
         });
         if phase == "Off" || phase == "Error" {
+            if let Err(err) = state.ensure_cloud_connection_allowed() {
+                state
+                    .log_vault
+                    .emit_log("WARN", "remote_config", &err.to_string());
+                let _ = app.emit(
+                    EVENT_BALL_PROGRESS,
+                    BallProgressPayload {
+                        label: "版本过旧，请先下载新版".to_string(),
+                        kind: "warn".to_string(),
+                        ttl_ms: 4000,
+                    },
+                );
+                return;
+            }
             let (chosen, proxy_mode) = {
                 let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
                 let kind = cfg.tunnel_kind;
@@ -1679,6 +1843,20 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
 
 fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: TunnelKind) {
     tauri::async_runtime::spawn(async move {
+        if let Err(err) = state.ensure_cloud_connection_allowed() {
+            state
+                .log_vault
+                .emit_log("WARN", "remote_config", &err.to_string());
+            let _ = app.emit(
+                EVENT_BALL_PROGRESS,
+                BallProgressPayload {
+                    label: "版本过旧，请先下载新版".to_string(),
+                    kind: "warn".to_string(),
+                    ttl_ms: 4000,
+                },
+            );
+            return;
+        }
         let proxy_mode = state
             .config
             .read()
@@ -1773,6 +1951,40 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
     }
 }
 
+pub(crate) fn check_hub_service_action_gate(
+    state: &AppRuntimeState,
+    service_kind: &str,
+    action: &str,
+) -> Result<(), AppError> {
+    if service_kind == "builtin_mcp"
+        && matches!(
+            action,
+            "start_cloudflare" | "start_local" | "expose_serve" | "expose_funnel"
+        )
+    {
+        state.ensure_cloud_connection_allowed()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_external_http_url(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::Config("只能打开有效的 http/https 网址".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| AppError::Config("只能打开有效的 http/https 网址".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::Config("只能打开 http/https 网址".into()));
+    }
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::Config(
+            "网址格式不安全或包含登录凭据，已拒绝打开".into(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 mod commands {
     use super::*;
     use tauri::State;
@@ -1858,6 +2070,7 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         kind: Option<TunnelKind>,
     ) -> Result<TunnelState, AppError> {
+        state.ensure_cloud_connection_allowed()?;
         let chosen = {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             let k = kind.unwrap_or(cfg.tunnel_kind);
@@ -1896,6 +2109,10 @@ mod commands {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             cfg.last_active_tunnel_kind = None;
         }
+        *state
+            .last_mcp_connected
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         state.persist_config();
         let app_cb = app.clone();
         let state_cb = Arc::clone(state.inner());
@@ -2097,8 +2314,9 @@ mod commands {
 
         if tunnel_kind_changed {
             let app_cb = app.clone();
+            let state_cb = Arc::clone(state.inner());
             let cb = Arc::new(move |ts: &TunnelState| {
-                let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
+                emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
             });
             state.tunnel_manager.clear_error_state(Some(cb));
         }
@@ -2305,7 +2523,7 @@ mod commands {
             }
         } else {
             if let Some(win) = app.get_webview_window("approve") {
-                let _ = win.close();
+                let _ = win.destroy();
             }
             crate::platform::trim_working_set();
             let _ = app.emit(
@@ -2316,7 +2534,7 @@ mod commands {
                     } else if was_edited {
                         "已修改并放行"
                     } else if trust_ws {
-                        "已信任本工作区"
+                        "已信任本文件夹"
                     } else {
                         "已放行"
                     }
@@ -2342,7 +2560,7 @@ mod commands {
             if let Some(next_req) = state.approval_gate.next_pending_request() {
                 let _ = app.emit(EVENT_APPROVAL_REQUEST, approval_payload_from_request(&next_req));
             } else if let Some(win) = app.get_webview_window("approve") {
-                let _ = win.close();
+                let _ = win.destroy();
             }
         } else {
             state.approval_gate.revoke_workspace_trust(&ws_id);
@@ -2611,7 +2829,7 @@ mod commands {
                     "skins" => (268.0, 322.0),
                     "qr" => (260.0, 328.0),
                     "drop" => (256.0, 226.0),
-                    _ => (236.0, ball_menu_home_height(state.inner())),
+                    _ => (256.0, ball_menu_home_height(state.inner())),
                 };
                 crate::platform::position_popup_near_ball(&menu_win, ball_win.as_ref(), w, h);
             }
@@ -2695,9 +2913,9 @@ mod commands {
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
                             label: if ok {
-                                "已复制桥接地址".to_string()
+                                "已复制连接地址".to_string()
                             } else {
-                                "复制桥接地址失败".to_string()
+                                "复制连接地址失败".to_string()
                             },
                             kind: if ok { "done" } else { "warn" }.to_string(),
                             ttl_ms: 2400,
@@ -2707,7 +2925,7 @@ mod commands {
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "桥接未启动".to_string(),
+                            label: "尚未开始连接".to_string(),
                             kind: "warn".to_string(),
                             ttl_ms: 2400,
                         },
@@ -2874,7 +3092,7 @@ mod commands {
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "已打开工作目录".to_string(),
+                            label: "已打开文件夹".to_string(),
                             kind: "done".to_string(),
                             ttl_ms: 1800,
                         },
@@ -2883,7 +3101,7 @@ mod commands {
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "请先选择工作目录".to_string(),
+                            label: "请先选择给 AI 的文件夹".to_string(),
                             kind: "warn".to_string(),
                             ttl_ms: 2200,
                         },
@@ -2917,8 +3135,8 @@ mod commands {
                     .map(|c| c.label.as_str())
                     .unwrap_or("无");
                 let report = format!(
-                    "智枢今日 AI 用量战报：消耗 {} Token，约 {}，主力工具 {}",
-                    tok_str, money_str, top_tool
+                    "智枢今日 AI 用量：约 {}（{} 字数单位），常用工具 {}",
+                    money_str, tok_str, top_tool
                 );
                 let ok = copy_text_to_clipboard_hidden(&report);
                 let _ = app.emit(
@@ -2993,7 +3211,7 @@ mod commands {
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "已解除急停，恢复远程桥接".to_string(),
+                            label: "已解除急停，恢复云电脑连接".to_string(),
                             kind: "done".to_string(),
                             ttl_ms: 2200,
                         },
@@ -3153,18 +3371,29 @@ mod commands {
                                 return run_ball_menu_action(app, state, item.target);
                             }
                             "url" => {
-                                let u = item.target.trim();
-                                if u.starts_with("https://") || u.starts_with("http://") {
-                                    use tauri_plugin_opener::OpenerExt;
-                                    let _ = app.opener().open_url(u, None::<&str>);
-                                    let _ = app.emit(
-                                        EVENT_BALL_PROGRESS,
-                                        BallProgressPayload {
-                                            label: format!("已打开 {}", item.label),
-                                            kind: "done".to_string(),
-                                            ttl_ms: 1800,
-                                        },
-                                    );
+                                match validate_external_http_url(&item.target) {
+                                    Ok(valid_url) => {
+                                        use tauri_plugin_opener::OpenerExt;
+                                        let _ = app.opener().open_url(&valid_url, None::<&str>);
+                                        let _ = app.emit(
+                                            EVENT_BALL_PROGRESS,
+                                            BallProgressPayload {
+                                                label: format!("已打开 {}", item.label),
+                                                kind: "done".to_string(),
+                                                ttl_ms: 1800,
+                                            },
+                                        );
+                                    }
+                                    Err(_) => {
+                                        let _ = app.emit(
+                                            EVENT_BALL_PROGRESS,
+                                            BallProgressPayload {
+                                                label: "无效或不安全的网址，已拦截".to_string(),
+                                                kind: "warn".to_string(),
+                                                ttl_ms: 2600,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             "path" => {
@@ -3476,6 +3705,9 @@ mod commands {
             allow_cred_scan,
         )
         .await;
+        state
+            .monitor
+            .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
         let snap = state.monitor.update_limits(updated.clone());
         let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
         Ok(updated)
@@ -3533,6 +3765,9 @@ mod commands {
             allow_cred_scan,
         )
         .await;
+        state
+            .monitor
+            .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
         let snap = state.monitor.update_limits(updated.clone());
         let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
         Ok(updated)
@@ -3637,7 +3872,7 @@ mod commands {
             if let Ok(kill_parsed) = Shortcut::from_str(&kill_shortcut) {
                 if parsed == kill_parsed {
                     return Err(AppError::Config(
-                        "呼出面板快捷键不能与一键熔断快捷键相同".into(),
+                        "呼出面板快捷键不能与一键急停快捷键相同".into(),
                     ));
                 }
             }
@@ -4188,10 +4423,12 @@ mod commands {
         if force.unwrap_or(false) {
             crate::hub::invalidate_hub_env_cache();
         }
-        let (profiles, onboarding_dismissed) = {
+        let mut profiles = {
             let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-            (cfg.hub_services.clone(), cfg.onboarding_dismissed)
+            cfg.hub_services.clone()
         };
+        let remote_tools = state.remote_config.tools_snapshot();
+        crate::hub::services::apply_remote_tools_metadata(&mut profiles, &remote_tools);
         let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
         let mcp_token = state.auth.mcp_token().to_string();
         let active_mcp_public_url = state
@@ -4200,19 +4437,19 @@ mod commands {
             .public_url()
             .map(ToString::to_string);
         let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
-        let mut snap = tokio::task::spawn_blocking(move || {
-            crate::hub::inspect_hub_snapshot(
+        let active_gates = state.lan_gate.list_gates().await;
+        let snap = tokio::task::spawn_blocking(move || {
+            crate::hub::inspect_hub_snapshot_with_gates(
                 &profiles,
                 mcp_port,
                 &mcp_token,
                 active_mcp_public_url,
                 bin_dir.as_deref(),
-                onboarding_dismissed,
+                active_gates,
             )
         })
         .await
         .map_err(|e| AppError::Io(e.to_string()))?;
-        snap.active_gates = state.lan_gate.list_gates().await;
         Ok(snap)
     }
 
@@ -4234,10 +4471,19 @@ mod commands {
             if !matches!(s.exposure.as_str(), "serve" | "funnel" | "none") {
                 s.exposure = "serve".to_string();
             }
+            s.guide_url = s
+                .guide_url
+                .as_deref()
+                .and_then(crate::remote_config::sanitize_https_url);
             clean.push(s);
         }
-        if clean.is_empty() {
-            clean = crate::config::default_hub_services();
+        if !clean.iter().any(|s| s.kind == "builtin_mcp") {
+            if let Some(muse) = crate::config::default_hub_services()
+                .into_iter()
+                .find(|s| s.kind == "builtin_mcp")
+            {
+                clean.insert(0, muse);
+            }
         }
         {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
@@ -4246,19 +4492,6 @@ mod commands {
         state.persist_config();
         crate::hub::invalidate_hub_env_cache();
         Ok(clean)
-    }
-
-    #[tauri::command]
-    pub fn set_onboarding_dismissed(
-        state: State<'_, Arc<AppRuntimeState>>,
-        dismissed: bool,
-    ) -> Result<(), AppError> {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            cfg.onboarding_dismissed = dismissed;
-        }
-        state.persist_config();
-        Ok(())
     }
 
     #[tauri::command]
@@ -4277,7 +4510,8 @@ mod commands {
         .ok_or_else(|| AppError::Config(format!("未找到服务配置：{}", sid)))?;
 
         let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
-        let effective_port = if prof.kind == "builtin_mcp" {
+        let is_builtin_mcp = prof.kind == "builtin_mcp";
+        let effective_port = if is_builtin_mcp {
             mcp_port
         } else {
             prof.port
@@ -4292,8 +4526,9 @@ mod commands {
         match act.as_str() {
             "start_cloudflare" => {
                 if prof.kind != "builtin_mcp" {
-                    return Err(AppError::Config("仅云电脑桥接支持直接切换 Cloudflare 通道".into()));
+                    return Err(AppError::Config("仅云电脑连接支持切换免费备用线路".into()));
                 }
+                check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
                 {
                     let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
                     cfg.tunnel_kind = TunnelKind::Cloudflare;
@@ -4303,13 +4538,14 @@ mod commands {
                 start_tunnel_kind_async(app, Arc::clone(state.inner()), TunnelKind::Cloudflare);
                 Ok(crate::hub::HubActionResult {
                     ok: true,
-                    message: "正在启动免费免登录通道（Cloudflare），约 5~10 秒就绪…".to_string(),
+                    message: "正在打开免注册线路，约 5~10 秒就绪…".to_string(),
                     url: None,
                     detail: None,
                 })
             }
             "start_local" => {
                 if prof.kind == "builtin_mcp" {
+                    check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
                     let chosen = {
                         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
                         let ts = crate::hub::inspect_tailscale_env();
@@ -4327,15 +4563,15 @@ mod commands {
                     state.persist_config();
                     start_tunnel_kind_async(app, Arc::clone(state.inner()), chosen);
                     let label = match chosen {
-                        TunnelKind::Tailscale => "Tailscale 稳定通道",
-                        TunnelKind::Cloudflare => "Cloudflare 免费免登录通道",
-                        TunnelKind::Ngrok => "ngrok 通道",
-                        TunnelKind::Custom => "自定义通道",
+                        TunnelKind::Tailscale => "Tailscale 稳定线路",
+                        TunnelKind::Cloudflare => "免注册备用线路",
+                        TunnelKind::Ngrok => "固定域名线路",
+                        TunnelKind::Custom => "自定义线路",
                         TunnelKind::None => "本机直连",
                     };
                     return Ok(crate::hub::HubActionResult {
                         ok: true,
-                        message: format!("正在启动「{}」连接云电脑…", label),
+                        message: format!("正在用「{}」连接云电脑…", label),
                         url: None,
                         detail: None,
                     });
@@ -4350,7 +4586,11 @@ mod commands {
                 } else {
                     "serve"
                 };
-                if prof.kind == "builtin_mcp" && mode == "funnel" {
+                let is_builtin_mcp = prof.kind == "builtin_mcp";
+                if is_builtin_mcp {
+                    check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
+                }
+                if is_builtin_mcp && mode == "funnel" {
                     {
                         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
                         cfg.tunnel_kind = TunnelKind::Tailscale;
@@ -4358,27 +4598,54 @@ mod commands {
                     }
                     state.persist_config();
                 }
-                tokio::task::spawn_blocking(move || {
-                    crate::hub::expose_service_tailscale(&prof, effective_port, mode)
+                let id = prof.id.clone();
+                let _operation = state.lan_gate.lock_tunnel(&id).await;
+                let pin = state.config.read().unwrap_or_else(|p| p.into_inner()).lan_gate_pin.clone();
+                let gate = acquire_tunnel_gate(&state.lan_gate, &prof, effective_port, pin.as_deref()).await?;
+                let expose_port = gate.as_ref().map_or(effective_port, |(info, _)| info.gate_port);
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::hub::expose_service_tailscale(&prof, expose_port, mode)
                 })
                 .await
-                .map_err(|e| AppError::Io(e.to_string()))?
+                .map_err(|e| AppError::Io(e.to_string())).and_then(|res| res);
+                if gate.is_some_and(|(_, added)| added) && !result.as_ref().is_ok_and(|res| res.ok) {
+                    state.lan_gate.release_gate(&id, GateConsumer::Tunnel).await;
+                }
+                let res = result?;
+                if is_builtin_mcp && res.ok {
+                    state.auth.set_allowed_tunnel_host(res.url.as_deref());
+                }
+                Ok(res)
             }
             "unexpose" => {
-                if prof.kind == "builtin_mcp" {
+                let is_builtin_mcp = prof.kind == "builtin_mcp";
+                if is_builtin_mcp {
                     let app_cb = app.clone();
                     let state_cb = Arc::clone(state.inner());
                     let cb = Arc::new(move |ts: &TunnelState| {
-                        let _ = app_cb.emit(EVENT_TUNNEL_STATE, ts.clone());
-                        emit_ball_state(&app_cb, &state_cb, "");
+                        emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
                     });
                     let _ = state.tunnel_manager.stop(Some(cb)).await;
                 }
-                tokio::task::spawn_blocking(move || {
-                    crate::hub::unexpose_service_tailscale(&prof, effective_port)
+                let prof_id = prof.id.clone();
+                let _operation = state.lan_gate.lock_tunnel(&prof_id).await;
+                let gate_port = state.lan_gate.get_gate_port(&prof_id).await;
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::hub::unexpose_service_tailscale_with_gate(
+                        &prof,
+                        effective_port,
+                        gate_port,
+                    )
                 })
                 .await
-                .map_err(|e| AppError::Io(e.to_string()))?
+                .map_err(|e| AppError::Io(e.to_string()))??;
+                if res.ok && !is_builtin_mcp {
+                    state.lan_gate.release_gate(&prof_id, GateConsumer::Tunnel).await;
+                }
+                if is_builtin_mcp && res.ok {
+                    state.auth.set_allowed_tunnel_host(None);
+                }
+                Ok(res)
             }
             "cmdc_status" | "cmdc_reset" | "cmdc_terminal" => {
                 let sub = match act.as_str() {
@@ -4503,7 +4770,7 @@ mod commands {
                 let path = provider.ensure_binary().await?;
                 Ok(crate::hub::HubActionResult {
                     ok: true,
-                    message: "✅ 免登录备用通道（cloudflared）已按需装入数据目录！".to_string(),
+                    message: "✅ 免注册备用线路组件已按需装好！".to_string(),
                     url: None,
                     detail: Some(path.display().to_string()),
                 })
@@ -4577,7 +4844,7 @@ mod commands {
         }
         let info = state
             .lan_gate
-            .start_gate(&prof.id, target_port, custom_pin.as_deref())
+            .acquire_gate(&prof.id, GateConsumer::Lan, target_port, custom_pin.as_deref())
             .await?;
         let primary_url = info
             .lan_urls
@@ -4597,7 +4864,7 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         service_id: String,
     ) -> Result<(), AppError> {
-        state.lan_gate.stop_gate(service_id.trim()).await;
+        state.lan_gate.release_gate(service_id.trim(), GateConsumer::Lan).await;
         Ok(())
     }
 
@@ -4647,53 +4914,31 @@ mod commands {
                 *state.mcp_port.read().unwrap_or_else(|p| p.into_inner()),
             )
         };
-        let effective_port = if prof.kind == "builtin_mcp" {
-            mcp_port
-        } else {
-            prof.port
-        };
-        // Wrap unauthenticated local web apps (e.g. hark, cmdc-pak, Ollama) behind智枢 auth gatekeeper before exposing!
-        let mut gate_ticket: Option<String> = None;
-        let expose_port = if prof.kind == "local_http" && effective_port > 0 {
-            if let Ok(gate_info) = state
-                .lan_gate
-                .start_gate(&prof.id, effective_port, custom_pin.as_deref())
-                .await
-            {
-                gate_ticket = Some(gate_info.ticket);
-                gate_info.gate_port
-            } else {
-                effective_port
-            }
-        } else {
-            effective_port
-        };
-        let mut res = tokio::task::spawn_blocking(move || {
-            crate::hub::one_click_connect_service(&prof, expose_port, pub_flag)
-        })
-        .await
-        .map_err(|e| AppError::Io(e.to_string()))?;
-        if let (Some(ticket), Some(u)) = (gate_ticket, res.url.as_mut()) {
-            let sep = if u.contains('?') { "&" } else { "?" };
-            *u = format!("{}{}ticket={}", u.trim_end_matches('/'), sep, ticket);
-            res.qr_svg = crate::hub::generate_qr_svg(u).ok();
-            res.message = format!(
-                "{}（已自动开启智枢访问口令保护）",
-                res.message
-            );
+        let is_builtin_mcp = prof.kind == "builtin_mcp";
+        if is_builtin_mcp {
+            state.ensure_cloud_connection_allowed()?;
+        }
+        let res = crate::hub_one_click_connect_with_gate_and_connector(
+            &prof,
+            custom_pin.as_deref(),
+            mcp_port,
+            pub_flag,
+            &state.lan_gate,
+            crate::hub::connect_service_tailscale_stage,
+        )
+        .await?;
+        if is_builtin_mcp && res.ok {
+            state.auth.set_allowed_tunnel_host(res.url.as_deref());
         }
         Ok(res)
     }
 
     #[tauri::command]
     pub fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
-        let trimmed = url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            return Err(AppError::Config("只能打开 http/https 网址".into()));
-        }
+        let safe_url = validate_external_http_url(&url)?;
         use tauri_plugin_opener::OpenerExt;
         app.opener()
-            .open_url(trimmed, None::<&str>)
+            .open_url(&safe_url, None::<&str>)
             .map_err(|e| AppError::Io(e.to_string()))
     }
 
@@ -4741,6 +4986,7 @@ mod commands {
 
     #[tauri::command]
     pub async fn check_app_update_cmd(
+        app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
     ) -> Result<crate::diagnostics::ReleaseCheckResult, AppError> {
         let mode = state
@@ -4749,7 +4995,111 @@ mod commands {
             .unwrap_or_else(|p| p.into_inner())
             .proxy_mode
             .clone();
-        Ok(crate::diagnostics::check_github_latest_release(&mode).await)
+        let updated = state
+            .remote_config
+            .refresh(&mode, Some(&state.log_vault))
+            .await;
+        let snap = state.remote_config.snapshot();
+        if updated {
+            let _ = app.emit(EVENT_REMOTE_CONFIG_UPDATED, &snap);
+        }
+        Ok(crate::diagnostics::release_check_from_remote_snapshot(&snap))
+    }
+
+    #[tauri::command]
+    pub fn get_remote_config_state(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> crate::remote_config::RemoteConfigStateSnapshot {
+        state.remote_config.snapshot()
+    }
+
+    #[tauri::command]
+    pub async fn refresh_remote_config(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::remote_config::RemoteConfigStateSnapshot, AppError> {
+        let mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        let updated = state
+            .remote_config
+            .refresh(&mode, Some(&state.log_vault))
+            .await;
+        let snap = state.remote_config.snapshot();
+        if updated {
+            let _ = app.emit(EVENT_REMOTE_CONFIG_UPDATED, &snap);
+        }
+        Ok(snap)
+    }
+
+    #[tauri::command]
+    pub fn get_background_image(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<Option<BackgroundImagePayload>, AppError> {
+        let Some(ref paths) = state.paths else {
+            return Ok(None);
+        };
+        let rev = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .appearance
+            .background_image_rev
+            .clone();
+        if rev.is_none() {
+            return Ok(None);
+        }
+        crate::config::read_background_image_payload(paths, rev.as_deref())
+    }
+
+    #[tauri::command]
+    pub fn set_background_image(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        data_url: Option<String>,
+    ) -> Result<AppStateSnapshot, AppError> {
+        let Some(ref paths) = state.paths else {
+            return Err(AppError::State("当前运行模式不支持持久化背景图".into()));
+        };
+        let trimmed_opt = data_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let next_rev = if let Some(raw) = trimmed_opt {
+            let (bytes, _mime) = crate::config::decode_and_validate_bg_data_url(raw)?;
+            crate::config::atomic_write_bytes(&paths.background_image_file(), &bytes)?;
+            Some(crate::config::make_bg_rev(&bytes))
+        } else {
+            let _ = std::fs::remove_file(paths.background_image_file());
+            None
+        };
+
+        let (theme, updated_appearance) = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.appearance.background_image_rev = next_rev;
+            (cfg.normalized_theme(), cfg.appearance.clone())
+        };
+        let snap = state.snapshot();
+        let st = Arc::clone(state.inner());
+        let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
+
+        for label in ["main", "dashboard", "approve"] {
+            if let Some(win) = app.get_webview_window(label) {
+                apply_surface_appearance(&win, state.inner());
+            }
+        }
+        let _ = app.emit(
+            EVENT_APPEARANCE_UPDATED,
+            AppearanceUpdatedPayload {
+                theme,
+                appearance: updated_appearance,
+            },
+        );
+        Ok(snap)
     }
 }
 
@@ -4881,7 +5231,6 @@ pub fn run() {
             commands::run_ball_menu_action,
             commands::get_hub_snapshot,
             commands::save_hub_services,
-            commands::set_onboarding_dismissed,
             commands::hub_service_action,
             commands::hub_helper_action,
             commands::hub_adb_connect,
@@ -4897,6 +5246,10 @@ pub fn run() {
             commands::copy_portable_to_desktop_cmd,
             commands::export_redacted_diagnostics_cmd,
             commands::check_app_update_cmd,
+            commands::get_remote_config_state,
+            commands::refresh_remote_config,
+            commands::get_background_image,
+            commands::set_background_image,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -4978,7 +5331,7 @@ pub fn run() {
                 } else if label == "approve" {
                     let app = window.app_handle();
                     if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                        let denied = st.approval_gate.deny_all_pending();
+                        let denied = handle_approve_window_close_requested(st.inner());
                         if denied > 0 {
                             let _ = app.emit(
                                 EVENT_BALL_PROGRESS,
@@ -5115,7 +5468,7 @@ pub fn run() {
                         let _ = app_401.emit(
                             EVENT_BALL_PROGRESS,
                             BallProgressPayload {
-                                label: "检测到旧链接/令牌失效 · 点我复制新地址".to_string(),
+                                label: "连接密码已更新 · 点我复制新地址".to_string(),
                                 kind: "warn".to_string(),
                                 ttl_ms: 5200,
                             },
@@ -5241,6 +5594,15 @@ pub fn run() {
                     },
                     move |pulse| {
                         let _ = app_pulse.emit(EVENT_BALL_LIVE_PULSE, pulse);
+                        let ui_visible = ["main", "dashboard"].iter().any(|lbl| {
+                            app_pulse
+                                .get_webview_window(lbl)
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false)
+                        });
+                        if !ui_visible {
+                            return;
+                        }
                         let now_ms = crate::monitor::limits::now_unix_ms();
                         let prev = last_fast_refresh_ms.load(Ordering::Relaxed);
                         if now_ms.saturating_sub(prev) >= 12_000
@@ -5285,6 +5647,28 @@ pub fn run() {
                     }));
             }
 
+            // Wire legal MCP client connected feedback (F07: bubble once per workspace, always update panel banner)
+            {
+                let app_conn = handle.clone();
+                let st_conn = Arc::clone(&state_for_setup);
+                state_for_setup
+                    .mcp_service
+                    .set_mcp_connected_sink(Arc::new(move |ws_id, folder_name, tool_name| {
+                        let ev = st_conn.record_legal_mcp_connection(ws_id, folder_name, tool_name);
+                        let _ = app_conn.emit(EVENT_MCP_CONNECTED, &ev);
+                        if ev.first_time {
+                            let _ = app_conn.emit(
+                                EVENT_BALL_PROGRESS,
+                                BallProgressPayload {
+                                    label: "云电脑已经连上了".to_string(),
+                                    kind: "done".to_string(),
+                                    ttl_ms: 4200,
+                                },
+                            );
+                        }
+                    }));
+            }
+
             // Wire desktop approval UI sink (FIFO queue-safe: never overwrites active dialog mid-edit)
             {
                 let app_ap = handle.clone();
@@ -5299,7 +5683,7 @@ pub fn run() {
                     if is_head {
                         let _ = app_ap.emit(EVENT_APPROVAL_REQUEST, payload.clone());
                     }
-                    emit_ball_state(&app_ap, &st_ap, "待审批");
+                    emit_ball_state(&app_ap, &st_ap, "等你点头确认");
                     let st_ready = Arc::clone(&st_ap);
                     show_or_create_window_bg(
                         app_ap.clone(),
@@ -5321,6 +5705,24 @@ pub fn run() {
                     );
                 }));
 
+                let app_rem = handle.clone();
+                let st_rem = Arc::clone(&state_for_setup);
+                state_for_setup.approval_gate.set_reminder_sink(Arc::new(move |_req| {
+                    let _ = app_rem.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "审批已等待超 10 分钟，请点开确认".to_string(),
+                            kind: "approval".to_string(),
+                            ttl_ms: 0,
+                        },
+                    );
+                    focus_or_open_approval(&app_rem, &st_rem);
+                    crate::platform::send_system_notification(
+                        "智枢有操作等你确认",
+                        "已等待超过 10 分钟，请点开桌面确认窗决定是否放行。",
+                    );
+                }));
+
                 let app_settled = handle.clone();
                 let st_settled = Arc::clone(&state_for_setup);
                 state_for_setup.mcp_service.set_approval_settled_sink(Arc::new(move |_dec| {
@@ -5330,7 +5732,7 @@ pub fn run() {
                             approval_payload_from_request(&next_req),
                         );
                     } else if let Some(win) = app_settled.get_webview_window("approve") {
-                        let _ = win.close();
+                        let _ = win.destroy();
                     }
                     emit_ball_state(&app_settled, &st_settled, "");
                 }));
@@ -5338,11 +5740,11 @@ pub fn run() {
 
             // Build system tray (menu events are handled once globally on Builder::on_menu_event)
             if let Ok(item_toggle) = MenuItem::with_id(&handle, "toggle", "显示/隐藏面板", true, None::<&str>) {
-                if let Ok(item_dash) = MenuItem::with_id(&handle, "dashboard", "打开算力统计大盘", true, None::<&str>) {
+                if let Ok(item_dash) = MenuItem::with_id(&handle, "dashboard", "打开用量统计", true, None::<&str>) {
                     if let Ok(item_ball) = MenuItem::with_id(&handle, "toggle_ball", "显示 / 隐藏悬浮球", true, None::<&str>) {
                         if let Ok(item_reset_ball) = MenuItem::with_id(&handle, "reset_ball_pos", "找回悬浮球位置", true, None::<&str>) {
-                            if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "启动 / 停止智枢", true, None::<&str>) {
-                                if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键熔断 (Kill Switch)", true, None::<&str>) {
+                            if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "开始 / 停止连接", true, None::<&str>) {
+                                if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键急停", true, None::<&str>) {
                                     if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
                                         if let Ok(menu) = Menu::with_items(
                                             &handle,
@@ -5430,12 +5832,50 @@ pub fn run() {
                 crate::platform::trim_working_set();
             });
 
+            // Background remote config fetch loop (1.5s startup delay, then every 24h)
+            {
+                let st_rc = Arc::clone(&state_for_setup);
+                let app_rc = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    loop {
+                        if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let mode = st_rc
+                            .config
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .proxy_mode
+                            .clone();
+                        let updated = st_rc
+                            .remote_config
+                            .refresh(&mode, Some(&st_rc.log_vault))
+                            .await;
+                        if updated {
+                            let snap = st_rc.remote_config.snapshot();
+                            let _ = app_rc.emit(EVENT_REMOTE_CONFIG_UPDATED, &snap);
+                        }
+                        let total_secs = crate::remote_config::REMOTE_CONFIG_REFRESH_INTERVAL.as_secs();
+                        let mut waited = 0u64;
+                        while waited < total_secs {
+                            if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let step = (total_secs - waited).min(30);
+                            tokio::time::sleep(Duration::from_secs(step)).await;
+                            waited += step;
+                        }
+                    }
+                });
+            }
+
             // Background full-machine AI usage & limits refresh loop (foreground-aware + deduped emit)
             {
                 let st_mon = Arc::clone(&state_for_setup);
                 let app_mon = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                     let mut last_limits_refresh_ms: u64 = 0;
                     let mut last_emit_fp: Option<u64> = None;
                     loop {
@@ -5445,49 +5885,64 @@ pub fn run() {
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
                         let lb_stats = st_mon.token_stats.snapshot();
-                        let snap = st_mon
-                            .monitor
-                            .refresh_usage(false, &cfg_snap, &lb_stats)
-                            .await;
                         let any_ui_visible = ["ball", "main", "dashboard", "edge-dock"].iter().any(|lbl| {
                             app_mon
                                 .get_webview_window(lbl)
                                 .and_then(|w| w.is_visible().ok())
                                 .unwrap_or(false)
                         });
-                        let fp = monitor_snapshot_fingerprint(&snap);
+                        let last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
+                        let now_ms = crate::monitor::limits::now_unix_ms();
+                        let limits_due = last_limits_refresh_ms == 0
+                            || now_ms.saturating_sub(last_limits_refresh_ms) >= 300_000;
+                        if limits_due {
+                            last_limits_refresh_ms = now_ms;
+                        }
+
+                        // Decouple fast quota/balance probing from cold-start tokscale scanning so
+                        // monitor_cache.json & daily_spend.json are persisted within ~1.5-2s of launch.
+                        st_mon
+                            .monitor
+                            .sync_lingoball_today_tokens(lb_stats.today.total_tokens);
+                        let (_snap_usage, snap_limits_opt) = tokio::join!(
+                            st_mon.monitor.refresh_usage(false, &cfg_snap, &lb_stats),
+                            async {
+                                if !limits_due {
+                                    return None;
+                                }
+                                let stored = st_mon
+                                    .limit_credentials
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .clone();
+                                let prev = st_mon.monitor.get_snapshot().limits;
+                                let lims = crate::monitor::limits::refresh_all_limits_with_options(
+                                    &stored,
+                                    &prev,
+                                    None,
+                                    &cfg_snap.monitor.enabled_limit_providers,
+                                    &cfg_snap.proxy_mode,
+                                    cfg_snap.monitor.allow_third_party_cred_scan,
+                                )
+                                .await;
+                                let snap2 = st_mon.monitor.update_limits(lims);
+                                if any_ui_visible {
+                                    let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
+                                }
+                                Some(snap2)
+                            }
+                        );
+
+                        if any_ui_visible {
+                            if let Some(ref snap_limits) = snap_limits_opt {
+                                last_emit_fp = Some(monitor_snapshot_fingerprint(snap_limits));
+                            }
+                        }
+                        let latest_snap = st_mon.monitor.get_snapshot();
+                        let fp = monitor_snapshot_fingerprint(&latest_snap);
                         if any_ui_visible && last_emit_fp != Some(fp) {
                             last_emit_fp = Some(fp);
-                            let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap);
-                        }
-                        let last_seen_day = crate::token_stats::current_local_stamp().epoch_days;
-
-                        let now_ms = crate::monitor::limits::now_unix_ms();
-                        if last_limits_refresh_ms == 0
-                            || now_ms.saturating_sub(last_limits_refresh_ms) >= 300_000
-                        {
-                            last_limits_refresh_ms = now_ms;
-                            let stored = st_mon
-                                .limit_credentials
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone();
-                            let prev = snap.limits;
-                            let lims = crate::monitor::limits::refresh_all_limits_with_options(
-                                &stored,
-                                &prev,
-                                None,
-                                &cfg_snap.monitor.enabled_limit_providers,
-                                &cfg_snap.proxy_mode,
-                                cfg_snap.monitor.allow_third_party_cred_scan,
-                            )
-                            .await;
-                            let snap2 = st_mon.monitor.update_limits(lims);
-                            let fp2 = monitor_snapshot_fingerprint(&snap2);
-                            if any_ui_visible && last_emit_fp != Some(fp2) {
-                                last_emit_fp = Some(fp2);
-                                let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
-                            }
+                            let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &latest_snap);
                         }
 
                         let ui_foreground = ["main", "dashboard"].iter().any(|lbl| {
@@ -5621,6 +6076,8 @@ pub fn run() {
                 let mut auto_avoid_on = false;
                 let mut dodged_from: Option<(i32, i32)> = None;
                 let mut tick_count: u32 = 0;
+                let mut last_cursor: Option<(i32, i32)> = None;
+                let mut cursor_idle_ticks: u32 = 0;
                 loop {
                     if SHUTDOWN_DONE.load(Ordering::SeqCst) {
                         break;
@@ -5639,11 +6096,24 @@ pub fn run() {
                         }
                         drag_started_outside = false;
                         dodged_from = None;
+                        cursor_idle_ticks = 0;
                         tokio::time::sleep(Duration::from_millis(800)).await;
                         continue;
                     }
-                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let sleep_ms = if !auto_avoid_on && !drag_started_outside && cursor_idle_ticks >= 12 {
+                        220
+                    } else {
+                        60
+                    };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     tick_count = tick_count.wrapping_add(1);
+                    let cur = crate::platform::cursor_pos();
+                    if cur.is_some() && cur == last_cursor {
+                        cursor_idle_ticks = cursor_idle_ticks.saturating_add(1);
+                    } else {
+                        last_cursor = cur;
+                        cursor_idle_ticks = 0;
+                    }
                     if let Some(ball) = app_avoid.get_webview_window("ball") {
                         let want = crate::platform::should_auto_avoid_ball(
                             &ball,
@@ -5653,8 +6123,9 @@ pub fn run() {
                             crate::platform::set_window_click_through(&ball, want);
                             let _ = app_avoid.emit(EVENT_BALL_PASSTHROUGH, want);
                             auto_avoid_on = want;
+                            cursor_idle_ticks = 0;
                         }
-                        if tick_count % 4 == 0 {
+                        if sleep_ms >= 200 || tick_count % 4 == 0 {
                             crate::platform::auto_dodge_caption_buttons(&ball, &mut dodged_from);
                         }
                     }
@@ -5664,38 +6135,126 @@ pub fn run() {
             Ok(())
         });
 
-    if let Ok(app) = builder.build(tauri::generate_context!()) {
-        app.run(move |app_handle, event| match event {
-            RunEvent::ExitRequested { api, .. } => {
-                if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
-                    api.prevent_exit();
-                    request_graceful_exit(app_handle);
-                }
-            }
-            RunEvent::Exit => {
-                crate::platform::set_keep_awake(false);
-                if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
-                    if let Some(st_ref) = app_handle.try_state::<Arc<AppRuntimeState>>() {
-                        let st = Arc::clone(st_ref.inner());
-                        st.task_watchdog.stop();
-                        st.approval_gate.trigger_kill_switch();
-                        let _ = st.token_stats.flush_if_dirty();
-                        let _ = st.jobs.kill_all_jobs();
-                        tauri::async_runtime::block_on(async move {
-                            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                                let _ = st.tunnel_manager.stop(None).await;
-                                if let Some(srv) = st.mcp_server.lock().await.take() {
-                                    srv.shutdown().await;
-                                }
-                            })
-                            .await;
-                        });
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(move |app_handle, event| match event {
+                RunEvent::ExitRequested { api, .. } => {
+                    if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                        api.prevent_exit();
+                        request_graceful_exit(app_handle);
                     }
                 }
-            }
-            _ => {}
-        });
+                RunEvent::Exit => {
+                    crate::platform::set_keep_awake(false);
+                    if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                        if let Some(st_ref) = app_handle.try_state::<Arc<AppRuntimeState>>() {
+                            let st = Arc::clone(st_ref.inner());
+                            st.task_watchdog.stop();
+                            st.approval_gate.trigger_kill_switch();
+                            let _ = st.token_stats.flush_if_dirty();
+                            let _ = st.jobs.kill_all_jobs();
+                            tauri::async_runtime::block_on(async move {
+                                let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                                    let _ = st.tunnel_manager.stop(None).await;
+                                    if let Some(srv) = st.mcp_server.lock().await.take() {
+                                        srv.shutdown().await;
+                                    }
+                                })
+                                .await;
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            });
+        }
+        Err(e) => {
+            crate::platform::show_fatal_error(
+                "智枢启动失败",
+                &format!(
+                    "界面运行环境初始化失败，智枢暂时无法打开。\n\n请确认系统已安装微软 WebView2 运行组件，或尝试重启电脑后再试。\n（详情：{}）",
+                    e
+                ),
+            );
+        }
     }
+}
+
+use crate::hub::proxy_gate::GateConsumer;
+
+async fn acquire_tunnel_gate(
+    manager: &crate::hub::LanGatekeeperManager,
+    profile: &crate::config::HubServiceProfile,
+    port: u16,
+    pin: Option<&str>,
+) -> Result<Option<(crate::hub::GateInfo, bool)>, AppError> {
+    if profile.kind == "local_http" {
+        return manager.acquire_with_ownership(&profile.id, GateConsumer::Tunnel, port, pin).await.map(Some);
+    }
+    Ok(None)
+}
+
+async fn hub_one_click_connect_with_gate_and_connector<F>(
+    prof: &crate::config::HubServiceProfile,
+    custom_pin: Option<&str>,
+    mcp_port: u16,
+    prefer_public: bool,
+    lan_gate: &crate::hub::LanGatekeeperManager,
+    tailscale_connector: F,
+) -> Result<crate::hub::HubOneClickConnectResult, AppError>
+where
+    F: FnOnce(&crate::config::HubServiceProfile, u16, u16, bool) -> crate::hub::HubOneClickConnectResult
+        + Send
+        + 'static,
+{
+    let effective_port = if prof.kind == "builtin_mcp" {
+        mcp_port
+    } else {
+        prof.port
+    };
+    if effective_port == 0 {
+        let prof_zero = prof.clone();
+        return tokio::task::spawn_blocking(move || {
+            crate::hub::one_click_connect_service_with_ports(&prof_zero, 0, 0, prefer_public)
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()));
+    }
+
+    // Check local_http port & auto-launch BEFORE starting lan_gate so the gate port never masks prof.port.
+    if prof.kind == "local_http" {
+        let prof_ready = prof.clone();
+        let ready_res = tokio::task::spawn_blocking(move || {
+            crate::hub::ensure_local_http_service_ready(&prof_ready, effective_port)
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        if let Err(early_res) = ready_res {
+            return Ok(early_res);
+        }
+    }
+
+    // Wrap unauthenticated local web apps (e.g. hark, cmdc-pak, Ollama) behind智枢 auth gatekeeper before exposing!
+    let _operation = lan_gate.lock_tunnel(&prof.id).await;
+    let gate = acquire_tunnel_gate(lan_gate, prof, effective_port, custom_pin).await?;
+    let expose_port = gate.as_ref().map_or(effective_port, |(info, _)| info.gate_port);
+    let prof_for_connect = prof.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        tailscale_connector(&prof_for_connect, effective_port, expose_port, prefer_public)
+    })
+    .await.map_err(|e| AppError::Io(e.to_string()));
+    if gate.as_ref().is_some_and(|(_, added)| *added) && !result.as_ref().is_ok_and(|res| res.ok) {
+        lan_gate.release_gate(&prof.id, GateConsumer::Tunnel).await;
+    }
+    let mut res = result?;
+    let gate_ticket = gate.map(|(info, _)| info.ticket);
+    if let (Some(ticket), Some(u)) = (gate_ticket, res.url.as_mut()) {
+        let sep = if u.contains('?') { "&" } else { "?" };
+        *u = format!("{}{}ticket={}", u.trim_end_matches('/'), sep, ticket);
+        res.qr_svg = crate::hub::generate_qr_svg(u).ok();
+        res.message = format!("{}（已自动开启智枢访问口令保护）", res.message);
+    }
+    Ok(res)
 }
 
 fn now_unix_secs() -> u64 {
@@ -5705,6 +6264,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
 macro_rules! xor_anchor {
     ($s:literal) => {{
         const RAW: &[u8] = $s.as_bytes();
@@ -5723,6 +6283,7 @@ macro_rules! xor_anchor {
     }};
 }
 
+#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
 fn unmask_anchor(sealed: &[u8]) -> Vec<u8> {
     sealed
         .iter()
@@ -5731,6 +6292,7 @@ fn unmask_anchor(sealed: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -5771,5 +6333,750 @@ mod bundle_integrity_tests {
         let doc = "<title>智枢 试验版</title><span>智枢 · 试验版</span>".as_bytes();
         assert!(contains_subslice(doc, &plain));
         assert!(!contains_subslice("<span>假冒产品</span>".as_bytes(), &plain));
+    }
+
+    #[test]
+    fn remote_config_force_block_blocks_cloud_connection_but_allows_monitor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppRuntimeState::new_for_test(tmp.path());
+        assert!(st.ensure_cloud_connection_allowed().is_ok());
+
+        st.remote_config
+            .set_payload_for_test(crate::remote_config::RemoteConfigPayload {
+                schema_version: 1,
+                published_at: "2026-12-06T10:00:00Z".to_string(),
+                latest_version: "9.9.9".to_string(),
+                min_version: "9.0.0".to_string(),
+                release_notes: "强制升级测试".to_string(),
+                downloads: Default::default(),
+                tools: Default::default(),
+                signature: String::new(),
+            });
+
+        let err = st
+            .ensure_cloud_connection_allowed()
+            .expect_err("force_blocked must reject cloud connection");
+        let msg = err.to_string();
+        assert!(msg.contains("已暂停开启新的云电脑连接"));
+        assert!(msg.contains("9.0.0"));
+
+        // Local monitor snapshot and token stats remain completely unblocked
+        let mon_snap = st.monitor.get_snapshot();
+        assert_eq!(mon_snap.currency, CurrencyCode::CNY);
+        let tok_snap = st.token_stats.snapshot();
+        assert_eq!(tok_snap.today.call_count, 0);
+    }
+
+    #[test]
+    fn hub_service_action_gate_allows_unexpose_and_blocks_cloud_start_when_force_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppRuntimeState::new_for_test(tmp.path());
+        st.remote_config
+            .set_payload_for_test(crate::remote_config::RemoteConfigPayload {
+                schema_version: 1,
+                published_at: "2026-12-06T10:00:00Z".to_string(),
+                latest_version: "9.9.9".to_string(),
+                min_version: "9.0.0".to_string(),
+                release_notes: "强制升级测试".to_string(),
+                downloads: Default::default(),
+                tools: Default::default(),
+                signature: String::new(),
+            });
+
+        assert!(check_hub_service_action_gate(&st, "builtin_mcp", "unexpose").is_ok());
+        assert!(check_hub_service_action_gate(&st, "local_tool", "start_local").is_ok());
+        assert!(check_hub_service_action_gate(&st, "local_tool", "expose_serve").is_ok());
+
+        for blocked_action in [
+            "start_cloudflare",
+            "start_local",
+            "expose_serve",
+            "expose_funnel",
+        ] {
+            let err = check_hub_service_action_gate(&st, "builtin_mcp", blocked_action)
+                .expect_err("blocked action should fail under force_blocked");
+            assert!(
+                err.to_string().contains("已暂停开启新的云电脑连接"),
+                "unexpected error for {}: {}",
+                blocked_action,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn validate_external_http_url_rejects_userinfo_controls_and_non_http() {
+        assert_eq!(
+            validate_external_http_url("https://github.com/example/releases").unwrap(),
+            "https://github.com/example/releases"
+        );
+        assert_eq!(
+            validate_external_http_url("  http://127.0.0.1:8080/dl  ").unwrap(),
+            "http://127.0.0.1:8080/dl"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "https://user:pass@evil.com",
+            "https://user@evil.com",
+            "http://user:pass@evil.com/path",
+            "https://:pass@evil.com",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "https://example.com/a\nb",
+            "https://example.com/a b",
+            "http://",
+            "https://:8080/path",
+        ] {
+            assert!(
+                validate_external_http_url(bad).is_err(),
+                "expected url to be rejected: {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn init_for_app_persists_legacy_background_migration_immediately() {
+        use base64::Engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(tmp.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(tmp.path()).unwrap();
+        paths.ensure_dirs().unwrap();
+
+        let valid_webp = b"RIFF\x12\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
+        let valid_url = format!(
+            "data:image/webp;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(valid_webp)
+        );
+        let legacy_cfg_json = serde_json::json!({
+            "active_workspace": ws,
+            "appearance": {
+                "theme_preset": "obsidian-prism",
+                "background_image": valid_url
+            }
+        });
+        std::fs::write(&paths.config_file, legacy_cfg_json.to_string()).unwrap();
+
+        let st = AppRuntimeState::init_for_app(paths.clone()).unwrap();
+        assert!(paths.background_image_file().is_file());
+        assert!(st.snapshot().config.appearance.background_image_rev.is_some());
+
+        let disk_raw = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(!disk_raw.contains("\"background_image\""));
+        assert!(!disk_raw.contains("data:image/webp;base64,"));
+        assert!(disk_raw.contains("background_image_rev"));
+    }
+
+    #[tokio::test]
+    async fn first_connected_announced_persists_per_workspace_and_401_never_triggers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws1 = tmp.path().join("ws_alpha");
+        let ws2 = tmp.path().join("ws_beta");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::write(ws1.join("hello.txt"), "hi").unwrap();
+        std::fs::write(ws2.join("world.txt"), "yo").unwrap();
+        std::fs::write(tmp.path().join("portable.flag"), b"").unwrap();
+
+        let paths = AppDataPaths::resolve_from_exe_dir(tmp.path()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let mut init_cfg = AppConfig::default();
+        init_cfg.active_workspace = Some(std::fs::canonicalize(&ws1).unwrap());
+        init_cfg.save(&paths.config_file).unwrap();
+
+        let st = Arc::new(AppRuntimeState::init_for_app(paths.clone()).unwrap());
+        let st_cb = Arc::clone(&st);
+        let events = Arc::new(Mutex::new(Vec::<McpClientConnectedEvent>::new()));
+        let ev_cb = Arc::clone(&events);
+        st.mcp_service
+            .set_mcp_connected_sink(Arc::new(move |ws_id, folder_name, tool_name| {
+                let ev = st_cb.record_legal_mcp_connection(ws_id, folder_name, tool_name);
+                ev_cb.lock().unwrap().push(ev);
+            }));
+
+        let handle = start_mcp_http_server(
+            0,
+            Arc::clone(&st.mcp_service),
+            Arc::clone(&st.auth),
+            1,
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.bound_addr);
+        let client = reqwest::Client::new();
+
+        // 1. 401 unauthorized request must NEVER trigger first_connected_announced
+        let bad_resp = client
+            .post(format!("{}/mcp", base))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "workspace_info", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), 401);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(!st.snapshot().cloud_connected);
+
+        // 2. initialize / tools/list also must NOT trigger connected tool event
+        let valid_ep = format!("{}/mcp/{}", base, st.mcp_token());
+        let init_resp = client
+            .post(&valid_ep)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "initialize",
+                "params": {"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), 200);
+        assert!(events.lock().unwrap().is_empty());
+
+        // 3. First legal tool call on ws1 -> first_time = true, persisted to config.json
+        let call1 = client
+            .post(&valid_ep)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "path": "hello.txt" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call1.status(), 200);
+        {
+            let evs = events.lock().unwrap();
+            assert_eq!(evs.len(), 1);
+            assert!(evs[0].first_time);
+            assert_eq!(evs[0].workspace_name, "ws_alpha");
+        }
+        assert!(st.snapshot().cloud_connected);
+        assert_eq!(st.snapshot().last_cloud_workspace_name.as_deref(), Some("ws_alpha"));
+
+        // 4. Second legal tool call on ws1 -> first_time = false (no repeat bubble!)
+        let call2 = client
+            .post(&valid_ep)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "workspace_info", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call2.status(), 200);
+        {
+            let evs = events.lock().unwrap();
+            assert_eq!(evs.len(), 2);
+            assert!(!evs[1].first_time);
+        }
+
+        // 5. Switch to ws2 -> cloud_connected resets, first call on ws2 -> first_time = true
+        let sw = switch_workspace(&st, &ws2, true).await.unwrap();
+        assert!(sw.switched);
+        assert!(!st.snapshot().cloud_connected);
+
+        let call3 = client
+            .post(&valid_ep)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "read_file", "arguments": { "path": "world.txt" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call3.status(), 200);
+        {
+            let evs = events.lock().unwrap();
+            assert_eq!(evs.len(), 3);
+            assert!(evs[2].first_time);
+            assert_eq!(evs[2].workspace_name, "ws_beta");
+        }
+
+        // Verify persisted across reload from disk
+        let reloaded_cfg = AppConfig::load_or_default(&paths.config_file).unwrap();
+        let ws1_id = compute_workspace_id(&std::fs::canonicalize(&ws1).unwrap());
+        assert!(reloaded_cfg.policy_for_workspace(&ws1_id).first_connected_announced);
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn approval_payload_from_request_exposes_no_timeout_and_verified_facts() {
+        let req = ApprovalRequest {
+            id: "ap-1".into(),
+            workspace_id: "ws-1".into(),
+            kind: ApprovalKind::Delete,
+            title: "删除文件".into(),
+            detail: "a.txt".into(),
+            diff_preview: None,
+            allow_session_grant: true,
+            editable_command: None,
+            ai_reason: Some("清理临时文件".into()),
+            verified_facts: VerifiedApprovalFacts {
+                action_label: "把文件移入系统回收站".into(),
+                files_preview: vec!["a.txt".into()],
+                total_files: 1,
+                risk_level: RiskLevel::Yellow,
+                risk_reason: "可在回收站找回".into(),
+                raw_command: None,
+                raw_diff: None,
+            },
+            fingerprint: None,
+        };
+        let payload = approval_payload_from_request(&req);
+        assert_eq!(payload.timeout_secs, 0);
+        assert_eq!(payload.ai_reason.as_deref(), Some("清理临时文件"));
+        assert_eq!(payload.verified_facts.action_label, "把文件移入系统回收站");
+        assert_eq!(payload.verified_facts.total_files, 1);
+    }
+
+    #[tokio::test]
+    async fn approve_window_close_requested_preserves_one_time_pass_when_pending_queue_is_empty() {
+        use crate::security::approval::{
+            ApprovalDecision, ApprovalFingerprint, ApprovalGate, ApprovalKind, ApprovalRequest,
+        };
+        use crate::security::cmd_guard::RiskLevel;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_millis(25),
+            Duration::from_millis(500),
+            Duration::from_secs(60),
+        );
+        let st = AppRuntimeState::new_for_test_with_approval(tmp.path(), gate.clone());
+
+        // Case 1: Single parked approval resolved as approved -> queue becomes empty -> CloseRequested must NOT clear pass
+        let fp_a = ApprovalFingerprint {
+            workspace_id: "ws-a".into(),
+            tool_name: "run_command".into(),
+            canonical_args_hash: "hash-a".into(),
+        };
+        let dec_a = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "parked-a".into(),
+                    workspace_id: "ws-a".into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    title: "cmd".into(),
+                    detail: "echo a".into(),
+                    fingerprint: Some(fp_a.clone()),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await;
+        assert_eq!(dec_a, ApprovalDecision::ParkedRetry);
+        assert!(st.approval_gate.resolve_with_options("parked-a", true, false, false, None));
+        assert_eq!(st.approval_gate.pending_count(), 0);
+
+        // Even if CloseRequested runs when pending_count == 0, one_time_passes must remain intact
+        assert_eq!(handle_approve_window_close_requested(&st), 0);
+
+        let retry_a = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "retry-a".into(),
+                    workspace_id: "ws-a".into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    title: "cmd".into(),
+                    detail: "echo a".into(),
+                    fingerprint: Some(fp_a.clone()),
+                    ..Default::default()
+                },
+                &|_| panic!("same-fingerprint retry after approval close must consume one_time_pass"),
+            )
+            .await;
+        assert_eq!(retry_a, ApprovalDecision::ApprovedOnce);
+
+        // Case 2: Queued multi-approval (parked A approved, then B approved -> queue empty -> CloseRequested preserves A's pass)
+        let dec_a2 = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "parked-a2".into(),
+                    workspace_id: "ws-a".into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    title: "cmd".into(),
+                    detail: "echo a".into(),
+                    fingerprint: Some(fp_a.clone()),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await;
+        assert_eq!(dec_a2, ApprovalDecision::ParkedRetry);
+
+        let dec_b = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "parked-b".into(),
+                    workspace_id: "ws-a".into(),
+                    kind: ApprovalKind::Delete,
+                    title: "del".into(),
+                    detail: "tmp.txt".into(),
+                    fingerprint: Some(ApprovalFingerprint {
+                        workspace_id: "ws-a".into(),
+                        tool_name: "delete_path".into(),
+                        canonical_args_hash: "hash-b".into(),
+                    }),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await;
+        assert_eq!(dec_b, ApprovalDecision::ParkedRetry);
+        assert_eq!(st.approval_gate.pending_count(), 2);
+
+        assert!(st.approval_gate.resolve_with_options("parked-a2", true, false, false, None));
+        assert_eq!(st.approval_gate.pending_count(), 1);
+        assert!(st.approval_gate.resolve_with_options("parked-b", true, false, false, None));
+        assert_eq!(st.approval_gate.pending_count(), 0);
+        assert_eq!(handle_approve_window_close_requested(&st), 0);
+
+        let retry_a2 = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "retry-a2".into(),
+                    workspace_id: "ws-a".into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    title: "cmd".into(),
+                    detail: "echo a".into(),
+                    fingerprint: Some(fp_a),
+                    ..Default::default()
+                },
+                &|_| panic!("queued pass A must survive closing after B is approved"),
+            )
+            .await;
+        assert_eq!(retry_a2, ApprovalDecision::ApprovedOnce);
+    }
+
+    #[tokio::test]
+    async fn approve_window_close_requested_denies_pending_and_clears_one_time_passes_when_pending_nonempty() {
+        use crate::security::approval::{
+            ApprovalDecision, ApprovalFingerprint, ApprovalGate, ApprovalKind, ApprovalRequest,
+        };
+        use crate::security::cmd_guard::RiskLevel;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_millis(25),
+            Duration::from_millis(500),
+            Duration::from_secs(60),
+        );
+        let st = AppRuntimeState::new_for_test_with_approval(tmp.path(), gate.clone());
+
+        // Issue an unconsumed one_time_pass for A
+        let fp_a = ApprovalFingerprint {
+            workspace_id: "ws-b".into(),
+            tool_name: "run_command".into(),
+            canonical_args_hash: "hash-a".into(),
+        };
+        let dec_a = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "parked-pass".into(),
+                    workspace_id: "ws-b".into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    title: "cmd".into(),
+                    detail: "echo a".into(),
+                    fingerprint: Some(fp_a.clone()),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await;
+        assert_eq!(dec_a, ApprovalDecision::ParkedRetry);
+        assert!(st.approval_gate.resolve_with_options("parked-pass", true, false, false, None));
+
+        // Enqueue an unresolved pending request B (waiting in live task)
+        let gate_b = st.approval_gate.clone();
+        let task_b = tokio::spawn(async move {
+            gate_b
+                .request(
+                    ApprovalRequest {
+                        id: "pending-b".into(),
+                        workspace_id: "ws-b".into(),
+                        kind: ApprovalKind::Delete,
+                        title: "del".into(),
+                        detail: "important.txt".into(),
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+
+        // Wait briefly until pending-b enters pending queue
+        for _ in 0..40 {
+            if st.approval_gate.pending_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(st.approval_gate.pending_count(), 1);
+
+        // User force-closes approve window while pending-b is still awaiting decision
+        let denied = handle_approve_window_close_requested(&st);
+        assert_eq!(denied, 1);
+        assert_eq!(st.approval_gate.pending_count(), 0);
+        assert_eq!(task_b.await.unwrap(), ApprovalDecision::Denied);
+
+        // Existing one_time_pass for A MUST also be cleared -> retry prompts again instead of ApprovedOnce
+        let prompted = AtomicBool::new(false);
+        let retry_a = st
+            .approval_gate
+            .request(
+                ApprovalRequest {
+                    id: "retry-after-force-close".into(),
+                    workspace_id: "ws-b".into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    title: "cmd".into(),
+                    detail: "echo a".into(),
+                    fingerprint: Some(fp_a),
+                    ..Default::default()
+                },
+                &|r| {
+                    prompted.store(true, Ordering::SeqCst);
+                    st.approval_gate.resolve_with_options(&r.id, false, false, false, None);
+                },
+            )
+            .await;
+        assert!(prompted.load(Ordering::SeqCst));
+        assert_eq!(retry_a, ApprovalDecision::Denied);
+    }
+
+    #[test]
+    fn ball_menu_url_validator_blocks_unsafe_schemes_credentials_and_controls() {
+        assert!(validate_external_http_url("https://example.com/docs").is_ok());
+        assert!(validate_external_http_url("http://127.0.0.1:8080/health").is_ok());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_external_http_url("https://user:pass@example.com").is_err());
+        assert!(validate_external_http_url("https://example.com/a\nb").is_err());
+        assert!(validate_external_http_url("http://").is_err());
+        assert!(validate_external_http_url("").is_err());
+    }
+
+    #[test]
+    fn monitor_snapshot_fingerprint_distinguishes_loading_availability_and_scan_state() {
+        let base = MonitorSnapshot::empty(CurrencyCode::CNY);
+        let fp_base = monitor_snapshot_fingerprint(&base);
+
+        let mut loading_snap = base.clone();
+        loading_snap.loading = true;
+        assert_ne!(monitor_snapshot_fingerprint(&loading_snap), fp_base);
+
+        let mut avail_snap = base.clone();
+        avail_snap.tokscale_available = true;
+        assert_ne!(monitor_snapshot_fingerprint(&avail_snap), fp_base);
+
+        let mut scanned_snap = base.clone();
+        scanned_snap.last_scan_ms = 1_796_597_000_000;
+        assert_ne!(monitor_snapshot_fingerprint(&scanned_snap), fp_base);
+    }
+
+    #[tokio::test]
+    async fn monitor_concurrent_refresh_and_update_limits_resolves_loading_to_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("monitor_cache.json");
+        let monitor = Arc::new(MonitorEngine::new(
+            None,
+            None,
+            Some(cache_path.clone()),
+            CurrencyCode::CNY,
+        ));
+        let cfg = AppConfig::default();
+        let lb_stats = crate::token_stats::TokenStatsEngine::new_in_memory().snapshot();
+
+        let mon_r = Arc::clone(&monitor);
+        let mon_l = Arc::clone(&monitor);
+        let (snap_usage, snap_limits) = tokio::join!(
+            mon_r.refresh_usage(false, &cfg, &lb_stats),
+            async move {
+                tokio::task::yield_now().await;
+                mon_l.update_limits(crate::monitor::limits::default_unconfigured_limits())
+            }
+        );
+
+        let latest = monitor.get_snapshot();
+        assert!(!latest.loading, "latest snapshot must never remain stuck in loading=true");
+        assert!(!snap_usage.loading);
+        assert!(latest.last_scan_ms > 0);
+        // Even if update_limits raced first and saw loading=true, fingerprint of latest != snap_limits
+        if snap_limits.loading {
+            assert_ne!(
+                monitor_snapshot_fingerprint(&snap_limits),
+                monitor_snapshot_fingerprint(&latest)
+            );
+        }
+        let disk_raw = std::fs::read_to_string(&cache_path).unwrap();
+        let disk_snap: MonitorSnapshot = serde_json::from_str(&disk_raw).unwrap();
+        assert!(!disk_snap.loading);
+        assert!(disk_snap.last_scan_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn hub_one_click_connect_local_http_missing_path_never_starts_lan_gate() {
+        let closed_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let prof = crate::config::HubServiceProfile {
+            id: "test-need-path-app".to_string(),
+            name: "测试缺路径应用".to_string(),
+            kind: "local_http".to_string(),
+            port: closed_port,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 0,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        };
+        let lan_gate = crate::hub::LanGatekeeperManager::default();
+        let res = hub_one_click_connect_with_gate_and_connector(
+            &prof,
+            None,
+            0,
+            false,
+            &lan_gate,
+            |_p, _target, _expose, _pub| {
+                panic!("tailscale connector must not run when local_http needs path")
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!res.ok);
+        assert_eq!(res.step, "need_path");
+        assert_eq!(
+            res.local_url.as_deref(),
+            Some(format!("http://127.0.0.1:{}", closed_port).as_str())
+        );
+        assert!(
+            lan_gate.list_gates().await.is_empty(),
+            "need_path must not start or leave any lan_gate"
+        );
+        assert!(lan_gate.get_gate_port(&prof.id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn hub_one_click_connect_local_http_listening_exposes_gate_port_and_cleans_up_on_fail() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = upstream.local_addr().unwrap().port();
+        let prof = crate::config::HubServiceProfile {
+            id: "test-ready-app".to_string(),
+            name: "测试已启动应用".to_string(),
+            kind: "local_http".to_string(),
+            port: target_port,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 0,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        };
+        let lan_gate = crate::hub::LanGatekeeperManager::default();
+
+        // Case 1: Tailscale fails -> newly started lan_gate must be stopped cleanly
+        let fail_res = hub_one_click_connect_with_gate_and_connector(
+            &prof,
+            None,
+            0,
+            false,
+            &lan_gate,
+            move |p, t_port, e_port, _| {
+                assert_eq!(t_port, target_port);
+                assert_ne!(e_port, target_port);
+                crate::hub::HubOneClickConnectResult {
+                    ok: false,
+                    step: "need_tailscale_login".to_string(),
+                    message: format!("「{}」等待登录 Tailscale", p.name),
+                    url: None,
+                    local_url: Some(format!("http://127.0.0.1:{}", t_port)),
+                    qr_svg: None,
+                    is_public: false,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!fail_res.ok);
+        assert_eq!(fail_res.step, "need_tailscale_login");
+        assert!(
+            lan_gate.get_gate_port(&prof.id).await.is_none(),
+            "failed Tailscale exposure must clean up newly created lan_gate"
+        );
+
+        // Case 2: Tailscale succeeds -> exposes gate_port, appends ticket, keeps local_url on target_port
+        let observed_expose_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let observed_clone = Arc::clone(&observed_expose_port);
+        let ok_res = hub_one_click_connect_with_gate_and_connector(
+            &prof,
+            Some("246810"),
+            0,
+            false,
+            &lan_gate,
+            move |p, t_port, e_port, _| {
+                assert_eq!(t_port, target_port);
+                assert_ne!(e_port, target_port);
+                observed_clone.store(e_port, Ordering::SeqCst);
+                crate::hub::HubOneClickConnectResult {
+                    ok: true,
+                    step: "ready".to_string(),
+                    message: format!("「{}」已就绪", p.name),
+                    url: Some("https://demo.tail123.ts.net:8791".to_string()),
+                    local_url: Some(format!("http://127.0.0.1:{}", t_port)),
+                    qr_svg: None,
+                    is_public: false,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let active_gate_port = lan_gate.get_gate_port(&prof.id).await.expect("active gate port");
+        assert_eq!(observed_expose_port.load(Ordering::SeqCst), active_gate_port);
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = called.clone();
+        let failed = hub_one_click_connect_with_gate_and_connector(
+            &prof, Some("different"), 0, false, &lan_gate, move |_, _, _, _| {
+                marker.store(true, Ordering::SeqCst);
+                unreachable!()
+            },
+        ).await;
+        assert!(failed.is_err());
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(lan_gate.get_gate_port(&prof.id).await, Some(active_gate_port));
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.step, "ready");
+        assert_eq!(
+            ok_res.local_url.as_deref(),
+            Some(format!("http://127.0.0.1:{}", target_port).as_str())
+        );
+        let exposed_url = ok_res.url.as_deref().unwrap_or("");
+        assert!(
+            exposed_url.starts_with("https://demo.tail123.ts.net:8791?ticket="),
+            "expected ticket query on exposed url: {}",
+            exposed_url
+        );
+        lan_gate.stop_all().await;
+        drop(upstream);
     }
 }

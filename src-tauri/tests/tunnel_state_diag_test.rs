@@ -56,6 +56,7 @@ async fn switch_workspace_preserves_tunnel_clears_whitelist_and_isolates_jobs() 
         diff_preview: None,
         allow_session_grant: true,
         editable_command: None,
+        ..Default::default()
     };
     let dec1 = gate
         .request(req1, &|r| {
@@ -75,6 +76,7 @@ async fn switch_workspace_preserves_tunnel_clears_whitelist_and_isolates_jobs() 
         diff_preview: None,
         allow_session_grant: true,
         editable_command: None,
+        ..Default::default()
     };
     let dec2 = gate
         .request(req2, &move |r| {
@@ -137,6 +139,7 @@ async fn switch_workspace_preserves_tunnel_clears_whitelist_and_isolates_jobs() 
         diff_preview: None,
         allow_session_grant: true,
         editable_command: None,
+        ..Default::default()
     };
     let dec3 = gate
         .request(req3, &move |r| {
@@ -178,6 +181,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
             auto_approve_readonly_cmds: false,
             auto_approve_normal_writes: false,
             trusted_auto_approve: false,
+            first_connected_announced: false,
         },
     );
     init_cfg.set_workspace_policy(
@@ -187,6 +191,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
             auto_approve_readonly_cmds: true,
             auto_approve_normal_writes: true,
             trusted_auto_approve: false,
+            first_connected_announced: false,
         },
     );
     paths.ensure_dirs().unwrap();
@@ -246,4 +251,34 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
     assert!(snap1_again.active_workspace_readonly);
     assert!(!snap1_again.auto_approve_readonly_cmds);
     assert!(!snap1_again.auto_approve_normal_writes);
+}
+
+#[test]
+fn p0_4_sha256_cleanup_and_native_signature_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("cloudflared.downloading");
+    std::fs::write(&tmp, b"MZfake_cloudflared_payload").unwrap();
+
+    let res = CloudflareProvider::verify_sha256_or_cleanup(
+        &tmp,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+    assert!(res.is_err());
+    assert!(!tmp.exists(), "failed SHA-256 verification must delete temp file");
+
+    #[cfg(windows)]
+    {
+        use lingoball_v2_lib::hub::phone::verify_staged_adb_dir_windows;
+        use lingoball_v2_lib::platform::win::verify_pe_authenticode;
+
+        let stage_pt = dir.path().join("platform-tools");
+        std::fs::create_dir_all(&stage_pt).unwrap();
+        let fake_adb = stage_pt.join("adb.exe");
+        let fake_dll = stage_pt.join("AdbWinApi.dll");
+        std::fs::write(&fake_adb, b"MZunsigned_adb").unwrap();
+        std::fs::write(&fake_dll, b"MZunsigned_dll").unwrap();
+
+        assert!(verify_pe_authenticode(&fake_adb, "Google").is_err());
+        assert!(verify_staged_adb_dir_windows(&stage_pt).is_err());
+    }
 }

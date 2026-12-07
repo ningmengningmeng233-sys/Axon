@@ -161,7 +161,6 @@ pub fn find_adb_bin(data_bin_dir: Option<&Path>) -> Option<PathBuf> {
         let mut candidates = vec![
             PathBuf::from(r"C:\platform-tools\adb.exe"),
             PathBuf::from(r"D:\platform-tools\adb.exe"),
-            PathBuf::from(r"F:\AI\tools\platform-tools\adb.exe"),
         ];
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             candidates.push(PathBuf::from(local).join(r"Android\Sdk\platform-tools\adb.exe"));
@@ -201,7 +200,6 @@ pub fn find_cloudflared_bin(data_bin_dir: Option<&Path>) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         for p in [
-            PathBuf::from(r"F:\AI\tools\cloudflared\cloudflared.exe"),
             PathBuf::from(r"C:\Program Files\cloudflared\cloudflared.exe"),
         ] {
             if p.is_file() {

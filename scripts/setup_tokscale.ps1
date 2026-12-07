@@ -27,9 +27,17 @@ $Candidates = @()
 if (-not [string]::IsNullOrWhiteSpace($SourcePath)) {
     $Candidates += $SourcePath
 }
+if (-not [string]::IsNullOrWhiteSpace($env:TOKSCALE_BIN)) {
+    $Candidates += $env:TOKSCALE_BIN
+}
+if (-not [string]::IsNullOrWhiteSpace($env:TOKSCALE_PATH)) {
+    $Candidates += $env:TOKSCALE_PATH
+}
 
 $Candidates += @(
-    "F:\AI\Token-Monitor\Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe",
+    (Join-Path $env:LOCALAPPDATA "Programs\Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
+    (Join-Path $env:ProgramFiles "Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
+    (Join-Path $env:APPDATA "npm\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
     (Join-Path $env:LOCALAPPDATA "LingoBall-v2\bin\tokscale.exe"),
     (Join-Path $RepoRoot "src-tauri\target\release\bin\tokscale.exe")
 )

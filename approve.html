@@ -9,21 +9,44 @@
 <body>
 <div id="approve-shell" class="sh" data-risk="Yellow">
 <header class="hd" data-tauri-drag-region>
-<div class="hl" data-tauri-drag-region><span class="rd"></span><strong id="req-title" class="tt">安全操作确认</strong><span id="risk-badge" class="badge risk-yellow" data-risk="Yellow">常规确认</span></div>
-<div class="hr"><span id="countdown-label" class="cd">120s</span><button id="btn-close" class="xb" type="button" title="拒绝并关闭">×</button></div>
+<div class="hl" data-tauri-drag-region><span class="rd"></span><strong id="req-title" class="tt">需要你点头确认</strong><span id="risk-badge" class="badge risk-yellow" data-risk="Yellow">需要确认</span></div>
+<div class="hr"><span class="wt">不限时 · 等你决定</span><button id="btn-close" class="xb" type="button" title="不同意并关闭">×</button></div>
 </header>
-<div class="pt"><div id="countdown-bar" class="pf"></div></div>
 <div class="bd">
-<div id="req-meta" class="mr" hidden><span id="req-reason" class="rc"></span><span id="req-hint" class="eh">可直接微调后放行</span></div>
-<div id="req-detail" class="db"></div>
-<div id="cmd-edit-wrap" class="cw" hidden><textarea id="cmd-edit" class="ce" rows="4" spellcheck="false"></textarea></div>
+<section class="card ai-card" aria-label="AI 说明的理由">
+<div class="sec-k">AI 自己说的（仅供参考）</div>
+<div id="ai-reason-text" class="ai-txt"></div>
+</section>
+<section class="card fact-card" aria-label="智枢核实的客观事实">
+<div class="sec-k fact-k">智枢核实的客观事实</div>
+<div class="fact-row"><span class="fk">操作类型</span><strong id="fact-action" class="fv"></strong></div>
+<div class="fact-row"><span class="fk">风险评估</span><span id="fact-risk" class="fv"></span></div>
+<div id="fact-files-wrap" class="fact-files" hidden>
+<span class="fk">涉及文件</span>
+<ul id="fact-files-list" class="fl"></ul>
+<div id="fact-files-more" class="fm" hidden></div>
+</div>
+</section>
+<details id="tech-details" class="fd">
+<summary class="fs">技术详情（原始命令 / 改动对比）</summary>
+<div class="fb">
+<div id="req-meta" class="mr" hidden><span id="req-reason" class="rc"></span><span id="req-hint" class="eh">可微调命令后单次放行</span></div>
+<div id="req-detail" class="db" hidden></div>
+<div id="cmd-edit-wrap" class="cw" hidden><textarea id="cmd-edit" class="ce" rows="3" spellcheck="false"></textarea></div>
 <div id="req-diff" class="dv" hidden></div>
 </div>
-<label id="session-grant-wrap" class="gr"><input id="chk-session-grant" type="checkbox" checked /><span>记住本工作区（后续操作不再反复弹窗，面板可关）</span></label>
+</details>
+<details id="more-options" class="fd">
+<summary class="fs">更多</summary>
+<div class="fb more-fb">
+<label id="session-grant-wrap" class="gr"><input id="chk-session-grant" type="checkbox" /><span>记住这类操作（本次打开软件内，这个文件夹不再问）</span></label>
+<button id="btn-trust" class="pb b1" type="button">本次运行信任整个文件夹</button>
+</div>
+</details>
+</div>
 <footer class="ac">
-<button id="btn-deny" class="pb b0" type="button">拒绝 (N)</button>
-<button id="btn-trust" class="pb b1" type="button" title="本次运行本目录常规操作免弹窗，红线仍拦截">信任本工作区 (A)</button>
-<button id="btn-allow" class="pb b2" type="button">允许 (Y)</button>
+<button id="btn-deny" class="pb b0" type="button">不同意</button>
+<button id="btn-allow" class="pb b2" type="button">同意这一次</button>
 </footer>
 </div>
 <script type="module" src="/src/approve/main.ts"></script>

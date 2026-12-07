@@ -156,8 +156,10 @@ fn legacy_app_config_deserializes_with_theme_and_workspace_policy_defaults() {
     }"#;
     std::fs::write(&cfg_path, legacy_json).unwrap();
     let mut cfg = AppConfig::load_or_default(&cfg_path).unwrap();
-    assert_eq!(cfg.theme, "dark");
-    assert_eq!(cfg.normalized_theme(), "dark");
+    assert_eq!(cfg.theme, "obsidian");
+    assert_eq!(cfg.normalized_theme(), "obsidian");
+    assert!(cfg.monitor.allow_third_party_cred_scan);
+    assert!(cfg.monitor.cred_scan_default_migrated);
     assert!(cfg.workspace_policies.is_empty());
 
     let pol = cfg.policy_for_workspace("ws1234");
@@ -173,6 +175,7 @@ fn legacy_app_config_deserializes_with_theme_and_workspace_policy_defaults() {
             auto_approve_readonly_cmds: true,
             auto_approve_normal_writes: false,
             trusted_auto_approve: false,
+            first_connected_announced: false,
         },
     );
     cfg.save(&cfg_path).unwrap();
@@ -240,4 +243,60 @@ fn dpapi_valid_ciphertext_with_invalid_json_returns_reauth_and_rotates() {
     assert!(rotated.custom_token.is_none());
     assert!(rotated.oauth_clients.is_empty());
     assert_eq!(store.load().unwrap(), rotated);
+}
+
+#[test]
+fn monitor_cred_scan_defaults_true_migrates_legacy_once_and_persists_user_opt_out() {
+    let def = AppConfig::default();
+    assert!(def.monitor.allow_third_party_cred_scan);
+    assert!(def.monitor.cred_scan_default_migrated);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+
+    // Legacy config without allow_third_party_cred_scan defaults to true via serde default
+    std::fs::write(&cfg_path, r#"{ "monitor": {} }"#).unwrap();
+
+    let defaulted = AppConfig::load_or_default(&cfg_path).unwrap();
+    assert!(defaulted.monitor.allow_third_party_cred_scan);
+    assert!(defaulted.monitor.cred_scan_default_migrated);
+    let saved_default = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved_default.contains("cred_scan_default_migrated"));
+
+    // Explicit allow_third_party_cred_scan=false without migration flag must be preserved
+    std::fs::write(
+        &cfg_path,
+        r#"{
+            "monitor": {
+                "allow_third_party_cred_scan": false
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut migrated = AppConfig::load_or_default(&cfg_path).unwrap();
+    assert!(!migrated.monitor.allow_third_party_cred_scan);
+    assert!(migrated.monitor.cred_scan_default_migrated);
+
+    // Ensure migration flag was persisted atomically to disk without overwriting explicit false
+    let saved_raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved_raw.contains("cred_scan_default_migrated"));
+
+    // User subsequently opts in and then opts out -> both persist across reloads
+    let patch_on: MonitorConfigPatch =
+        serde_json::from_str(r#"{"allow_third_party_cred_scan": true}"#).unwrap();
+    migrated.monitor.apply_patch(patch_on);
+    assert!(migrated.monitor.allow_third_party_cred_scan);
+    migrated.save(&cfg_path).unwrap();
+
+    let patch: MonitorConfigPatch =
+        serde_json::from_str(r#"{"allow_third_party_cred_scan": false}"#).unwrap();
+    migrated.monitor.apply_patch(patch);
+    assert!(!migrated.monitor.allow_third_party_cred_scan);
+    assert!(migrated.monitor.cred_scan_default_migrated);
+    migrated.save(&cfg_path).unwrap();
+
+    let reloaded = AppConfig::load_or_default(&cfg_path).unwrap();
+    assert!(!reloaded.monitor.allow_third_party_cred_scan);
+    assert!(reloaded.monitor.cred_scan_default_migrated);
 }

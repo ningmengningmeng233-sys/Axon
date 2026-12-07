@@ -95,6 +95,18 @@ impl AppDataPaths {
     pub fn monitor_cache_file(&self) -> PathBuf {
         self.root.join("monitor_cache.json")
     }
+
+    pub fn remote_config_file(&self) -> PathBuf {
+        self.root.join("remote_config.json")
+    }
+
+    pub fn background_image_file(&self) -> PathBuf {
+        self.root.join("bg.webp")
+    }
+
+    pub fn daily_spend_file(&self) -> PathBuf {
+        self.root.join("daily_spend.json")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -191,7 +203,9 @@ pub struct AppearanceConfig {
     #[serde(default)]
     pub accent_color: Option<String>,
     #[serde(default)]
-    pub background_image: Option<String>,
+    pub background_image_rev: Option<String>,
+    #[serde(default, rename = "background_image", skip_serializing)]
+    pub legacy_background_image: Option<String>,
     #[serde(default = "default_background_opacity")]
     pub background_opacity: u8,
 }
@@ -205,7 +219,8 @@ impl Default for AppearanceConfig {
             ui_zoom: default_ui_zoom(),
             windows_backdrop: WindowsBackdrop::Acrylic,
             accent_color: None,
-            background_image: None,
+            background_image_rev: None,
+            legacy_background_image: None,
             background_opacity: default_background_opacity(),
         }
     }
@@ -229,8 +244,137 @@ pub struct AppearancePatch {
     #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub accent_color: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable_string")]
-    pub background_image: Option<Option<String>>,
+    pub background_image_rev: Option<Option<String>>,
     pub background_opacity: Option<u8>,
+}
+
+pub const MAX_BG_IMAGE_BYTES: usize = 750_000;
+pub const MAX_BG_DATA_URL_LEN: usize = 1_050_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundImagePayload {
+    pub rev: String,
+    pub data_url: String,
+}
+
+pub fn sanitize_bg_rev(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if !t.is_empty()
+        && t.len() <= 64
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn sniff_bg_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+pub fn make_bg_rev(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    format!("bg_{}", hex::encode(&digest[..8]))
+}
+
+pub fn decode_and_validate_bg_data_url(raw: &str) -> Result<(Vec<u8>, &'static str), AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_BG_DATA_URL_LEN {
+        return Err(AppError::Config(
+            "背景图体积超出限制（请压缩至 750KB 以内）".into(),
+        ));
+    }
+    let Some(comma_idx) = trimmed.find(',') else {
+        return Err(AppError::Config("背景图数据格式无效".into()));
+    };
+    let header = trimmed[..=comma_idx].to_ascii_lowercase();
+    let expected_mime = match header.as_str() {
+        "data:image/webp;base64," => "image/webp",
+        "data:image/png;base64," => "image/png",
+        "data:image/jpeg;base64," | "data:image/jpg;base64," => "image/jpeg",
+        "data:image/gif;base64," => "image/gif",
+        _ => {
+            return Err(AppError::Config(
+                "仅支持 WebP / PNG / JPG / GIF 格式图片".into(),
+            ));
+        }
+    };
+    let b64_part = trimmed[comma_idx + 1..].trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_part)
+        .map_err(|_| AppError::Config("背景图 Base64 数据损坏".into()))?;
+    if bytes.is_empty() || bytes.len() > MAX_BG_IMAGE_BYTES {
+        return Err(AppError::Config(
+            "背景图体积超出 750KB 上限，请换一张小一点的图片".into(),
+        ));
+    }
+    let Some(actual_mime) = sniff_bg_image_mime(&bytes) else {
+        return Err(AppError::Config(
+            "文件内容不是有效的 WebP / PNG / JPG / GIF 图片".into(),
+        ));
+    };
+    if actual_mime != expected_mime {
+        return Err(AppError::Config(
+            "图片扩展名与实际文件头不一致，已拒绝保存".into(),
+        ));
+    }
+    Ok((bytes, actual_mime))
+}
+
+pub fn read_background_image_payload(
+    paths: &AppDataPaths,
+    expected_rev: Option<&str>,
+) -> Result<Option<BackgroundImagePayload>, AppError> {
+    let bg_path = paths.background_image_file();
+    if !bg_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&bg_path)?;
+    if bytes.is_empty() || bytes.len() > MAX_BG_IMAGE_BYTES {
+        return Ok(None);
+    }
+    let Some(mime) = sniff_bg_image_mime(&bytes) else {
+        return Ok(None);
+    };
+    let rev = expected_rev
+        .and_then(sanitize_bg_rev)
+        .unwrap_or_else(|| make_bg_rev(&bytes));
+    let data_url = format!(
+        "data:{};base64,{}",
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    Ok(Some(BackgroundImagePayload { rev, data_url }))
+}
+
+pub fn migrate_legacy_background_image(cfg: &mut AppConfig, paths: &AppDataPaths) -> bool {
+    let mut dirty = false;
+    if let Some(raw_legacy) = cfg.appearance.legacy_background_image.take() {
+        dirty = true;
+        if let Ok((bytes, _mime)) = decode_and_validate_bg_data_url(&raw_legacy) {
+            let bg_path = paths.background_image_file();
+            if atomic_write_bytes(&bg_path, &bytes).is_ok() {
+                cfg.appearance.background_image_rev = Some(make_bg_rev(&bytes));
+            }
+        }
+    }
+    if cfg.appearance.background_image_rev.is_some() && !paths.background_image_file().is_file() {
+        cfg.appearance.background_image_rev = None;
+        dirty = true;
+    }
+    dirty
 }
 
 impl AppearanceConfig {
@@ -258,22 +402,8 @@ impl AppearanceConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
         }
-        if let Some(bg_opt) = patch.background_image {
-            self.background_image = bg_opt
-                .map(|s| s.trim().to_string())
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 750_000
-                        && [
-                            "data:image/png;base64,",
-                            "data:image/jpeg;base64,",
-                            "data:image/jpg;base64,",
-                            "data:image/webp;base64,",
-                            "data:image/gif;base64,",
-                        ]
-                        .iter()
-                        .any(|p| s.starts_with(p))
-                });
+        if let Some(rev_opt) = patch.background_image_rev {
+            self.background_image_rev = rev_opt.and_then(|s| sanitize_bg_rev(&s));
         }
         if let Some(bg_op) = patch.background_opacity {
             self.background_opacity = bg_op.min(100);
@@ -322,8 +452,10 @@ pub struct MonitorConfig {
     pub home_modules: Vec<HomeModulePref>,
     #[serde(default = "default_relay_price_percent")]
     pub relay_price_percent: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_third_party_cred_scan: bool,
+    #[serde(default)]
+    pub cred_scan_default_migrated: bool,
 }
 
 impl Default for MonitorConfig {
@@ -336,7 +468,8 @@ impl Default for MonitorConfig {
             enabled_limit_providers: Vec::new(),
             home_modules: default_home_modules(),
             relay_price_percent: default_relay_price_percent(),
-            allow_third_party_cred_scan: false,
+            allow_third_party_cred_scan: true,
+            cred_scan_default_migrated: true,
         }
     }
 }
@@ -456,6 +589,8 @@ pub struct WorkspaceSafetyPolicy {
     pub auto_approve_normal_writes: bool,
     #[serde(default)]
     pub trusted_auto_approve: bool,
+    #[serde(default)]
+    pub first_connected_announced: bool,
 }
 
 impl Default for WorkspaceSafetyPolicy {
@@ -465,6 +600,7 @@ impl Default for WorkspaceSafetyPolicy {
             auto_approve_readonly_cmds: true,
             auto_approve_normal_writes: true,
             trusted_auto_approve: false,
+            first_connected_announced: false,
         }
     }
 }
@@ -546,12 +682,14 @@ pub struct AppConfig {
     pub ball_menu_shortcuts: Vec<BallMenuShortcut>,
     #[serde(default = "default_hub_services")]
     pub hub_services: Vec<HubServiceProfile>,
-    #[serde(default)]
-    pub onboarding_dismissed: bool,
     #[serde(default = "default_true")]
     pub keep_awake_on_tunnel: bool,
     #[serde(default)]
     pub lan_gate_pin: Option<String>,
+    #[serde(default)]
+    pub remote_config_url: Option<String>,
+    #[serde(default)]
+    pub remote_config_fallback_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,27 +726,27 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
     vec![
         HubServiceProfile {
             id: "muse-mcp".to_string(),
-            name: "Muse / 云电脑桥接".to_string(),
+            name: "Muse / 云电脑连接".to_string(),
             kind: "builtin_mcp".to_string(),
             port: 0,
             launch_path: None,
             launch_args: Vec::new(),
             exposure: "funnel".to_string(),
             tailscale_port: 443,
-            description: "安全把本机工作区与手机能力连给 Muse 等云电脑".to_string(),
+            description: "把给 AI 的文件夹和手机能力安全连给 Muse 等云电脑".to_string(),
             guide_url: Some("https://tailscale.com/download/windows".to_string()),
             pinned_in_menu: true,
         },
         HubServiceProfile {
             id: "cmdc-pak".to_string(),
-            name: "cmdc-pak 网关".to_string(),
+            name: "pak 工具网关".to_string(),
             kind: "local_http".to_string(),
             port: 8787,
             launch_path: None,
             launch_args: Vec::new(),
             exposure: "serve".to_string(),
             tailscale_port: 8443,
-            description: "本机 cmdc-pak 聚合网关（默认端口 8787）".to_string(),
+            description: "一键打开电脑里的常用工具（含作者推荐工具，默认端口 8787）".to_string(),
             guide_url: None,
             pinned_in_menu: true,
         },
@@ -621,20 +759,20 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
             launch_args: Vec::new(),
             exposure: "serve".to_string(),
             tailscale_port: 10000,
-            description: "自研 hark 账号池运维面板（默认端口 8791）".to_string(),
+            description: "一键打开电脑里的常用工具（含作者推荐工具，默认端口 8791）".to_string(),
             guide_url: None,
             pinned_in_menu: true,
         },
         HubServiceProfile {
             id: "cmdc-pool".to_string(),
-            name: "cmdc 命令行池".to_string(),
+            name: "cmdc 命令行工具".to_string(),
             kind: "cli_tool".to_string(),
             port: 0,
             launch_path: None,
             launch_args: Vec::new(),
             exposure: "none".to_string(),
             tailscale_port: 0,
-            description: "本机 Command Code 多账号轮换池（一键体检 / 重置冷却）".to_string(),
+            description: "一键打开电脑里的常用工具（含作者推荐工具）".to_string(),
             guide_url: None,
             pinned_in_menu: true,
         },
@@ -654,13 +792,13 @@ pub fn default_ball_menu_shortcuts() -> Vec<BallMenuShortcut> {
     vec![
         BallMenuShortcut {
             id: "dash".to_string(),
-            label: "使用仪表板".to_string(),
+            label: "用量统计".to_string(),
             kind: "builtin".to_string(),
             target: "open_dashboard".to_string(),
         },
         BallMenuShortcut {
             id: "bridge".to_string(),
-            label: "启停桥接".to_string(),
+            label: "开始/停止连接".to_string(),
             kind: "builtin".to_string(),
             target: "toggle_tunnel".to_string(),
         },
@@ -692,7 +830,7 @@ pub fn migrate_ball_menu_shortcuts(items: &mut Vec<BallMenuShortcut>) -> bool {
             changed = true;
             if !replaced_bridge {
                 it.id = "bridge".to_string();
-                it.label = "启停桥接".to_string();
+                it.label = "开始/停止连接".to_string();
                 it.target = "toggle_tunnel".to_string();
                 replaced_bridge = true;
                 out.push(it);
@@ -771,9 +909,10 @@ impl Default for AppConfig {
             ball_size: default_ball_size(),
             ball_menu_shortcuts: default_ball_menu_shortcuts(),
             hub_services: default_hub_services(),
-            onboarding_dismissed: false,
             keep_awake_on_tunnel: true,
             lan_gate_pin: None,
+            remote_config_url: None,
+            remote_config_fallback_url: None,
         }
     }
 }
@@ -789,6 +928,10 @@ impl AppConfig {
                 let mut migrated = migrate_ball_menu_shortcuts(&mut cfg.ball_menu_shortcuts);
                 if cfg.toggle_panel_shortcut.eq_ignore_ascii_case("Alt+Space") {
                     cfg.toggle_panel_shortcut = default_toggle_panel_shortcut();
+                    migrated = true;
+                }
+                if !cfg.monitor.cred_scan_default_migrated {
+                    cfg.monitor.cred_scan_default_migrated = true;
                     migrated = true;
                 }
                 if migrated {
@@ -841,6 +984,7 @@ impl AppConfig {
             auto_approve_readonly_cmds: self.auto_approve_readonly_cmds,
             auto_approve_normal_writes: self.auto_approve_normal_writes,
             trusted_auto_approve: false,
+            first_connected_announced: false,
         }
     }
 
@@ -1610,7 +1754,7 @@ mod merge_config_tests {
     fn appearance_and_monitor_patches_clamp_and_clear_nullable_fields() {
         let mut app = AppearanceConfig::default();
         let patch: AppearancePatch = serde_json::from_str(
-            r#"{"glass_opacity": 200, "glass_blur": 99, "ui_zoom": 50, "accent_color": " #ff8800 ", "background_image": "data:image/png;base64,AAA"}"#,
+            r#"{"glass_opacity": 200, "glass_blur": 99, "ui_zoom": 50, "accent_color": " #ff8800 ", "background_image_rev": " bg_0123456789abcdef "}"#,
         )
         .unwrap();
         app.apply_patch(patch);
@@ -1619,15 +1763,24 @@ mod merge_config_tests {
         assert_eq!(app.ui_zoom, 70);
         assert_eq!(app.accent_color.as_deref(), Some("#ff8800"));
         assert_eq!(
-            app.background_image.as_deref(),
-            Some("data:image/png;base64,AAA")
+            app.background_image_rev.as_deref(),
+            Some("bg_0123456789abcdef")
         );
 
-        let clear_patch: AppearancePatch =
-            serde_json::from_str(r#"{"accent_color": null, "background_image": null}"#).unwrap();
+        let clear_patch: AppearancePatch = serde_json::from_str(
+            r#"{"accent_color": null, "background_image_rev": null}"#,
+        )
+        .unwrap();
         app.apply_patch(clear_patch);
         assert_eq!(app.accent_color, None);
-        assert_eq!(app.background_image, None);
+        assert_eq!(app.background_image_rev, None);
+
+        let bad_rev_patch: AppearancePatch = serde_json::from_str(
+            r#"{"background_image_rev": "../etc/passwd"}"#,
+        )
+        .unwrap();
+        app.apply_patch(bad_rev_patch);
+        assert_eq!(app.background_image_rev, None);
 
         let mut mon = MonitorConfig::default();
         let mon_patch: MonitorConfigPatch = serde_json::from_str(
@@ -1638,6 +1791,78 @@ mod merge_config_tests {
         assert_eq!(mon.currency, CurrencyCode::USD);
         assert_eq!(mon.refresh_interval_sec, 15);
         assert_eq!(mon.default_period, UsagePeriodKey::Last30d);
+    }
+
+    #[test]
+    fn bg_image_validation_and_legacy_config_migration_work() {
+        let valid_webp = b"RIFF\x12\x00\x00\x00WEBPVP8 \x00\x00\x00\x00";
+        let valid_url = format!(
+            "data:image/webp;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(valid_webp)
+        );
+        let (decoded, mime) = decode_and_validate_bg_data_url(&valid_url).unwrap();
+        assert_eq!(mime, "image/webp");
+        assert_eq!(decoded, valid_webp);
+
+        // Reject SVG/HTML masquerading as PNG
+        let fake_png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(b"<svg onload=alert(1)>")
+        );
+        assert!(decode_and_validate_bg_data_url(&fake_png).is_err());
+        assert!(decode_and_validate_bg_data_url("data:image/svg+xml;base64,PHN2Zz4=").is_err());
+
+        // Reject oversized (>750_000 bytes) payload
+        let mut huge = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        huge.resize(MAX_BG_IMAGE_BYTES + 1, 0);
+        let huge_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&huge)
+        );
+        assert!(decode_and_validate_bg_data_url(&huge_url).is_err());
+
+        // Legacy config.json auto-migration to data/bg.webp and stripping background_image
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(tmp.path()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let legacy_cfg_json = serde_json::json!({
+            "appearance": {
+                "theme_preset": "obsidian-prism",
+                "background_image": valid_url
+            }
+        });
+        fs::write(&paths.config_file, legacy_cfg_json.to_string()).unwrap();
+
+        let mut cfg = AppConfig::load_or_default(&paths.config_file).unwrap();
+        assert!(cfg.appearance.legacy_background_image.is_some());
+        assert!(migrate_legacy_background_image(&mut cfg, &paths));
+        cfg.save(&paths.config_file).unwrap();
+
+        assert!(paths.background_image_file().is_file());
+        assert!(cfg.appearance.background_image_rev.is_some());
+        let saved_raw = fs::read_to_string(&paths.config_file).unwrap();
+        assert!(!saved_raw.contains("data:image/webp;base64,"));
+        assert!(!saved_raw.contains("\"background_image\""));
+        assert!(saved_raw.contains("background_image_rev"));
+
+        let loaded = read_background_image_payload(
+            &paths,
+            cfg.appearance.background_image_rev.as_deref(),
+        )
+        .unwrap()
+        .expect("bg payload");
+        assert_eq!(loaded.data_url, valid_url);
+        assert_eq!(
+            Some(loaded.rev),
+            cfg.appearance.background_image_rev
+        );
+
+        // Orphaned background_image_rev (when data/bg.webp is missing) must be cleaned and return dirty=true
+        fs::remove_file(paths.background_image_file()).unwrap();
+        assert!(migrate_legacy_background_image(&mut cfg, &paths));
+        assert_eq!(cfg.appearance.background_image_rev, None);
+        assert!(!migrate_legacy_background_image(&mut cfg, &paths));
     }
 
     #[cfg(windows)]
@@ -1654,7 +1879,7 @@ mod merge_config_tests {
         creds.insert(
             "deepseek".to_string(),
             StoredLimitCredential {
-                secret: "sk-test-deepseek-secret-value".into(),
+                secret: "sk-test-ds-0001".into(),
                 base_url: None,
                 source: "manual".into(),
             },
@@ -1662,12 +1887,12 @@ mod merge_config_tests {
         store.save_limit_credentials(&creds).unwrap();
 
         let raw = std::fs::read(&paths.secrets_file).unwrap();
-        assert!(!String::from_utf8_lossy(&raw).contains("sk-test-deepseek-secret-value"));
+        assert!(!String::from_utf8_lossy(&raw).contains("sk-test-ds-0001"));
         assert_eq!(store.load().unwrap().mcp_token, bundle.mcp_token);
         let loaded = store.load_limit_credentials().unwrap();
         assert_eq!(
             loaded.get("deepseek").map(|c| c.secret.as_str()),
-            Some("sk-test-deepseek-secret-value")
+            Some("sk-test-ds-0001")
         );
         // Saving SecretsBundle again must NOT wipe limit credentials
         store.save(&bundle).unwrap();
@@ -1735,7 +1960,7 @@ mod merge_config_tests {
         ];
         assert!(migrate_ball_menu_shortcuts(&mut legacy));
         assert_eq!(legacy[0].target, "toggle_tunnel");
-        assert_eq!(legacy[0].label, "启停桥接");
+        assert_eq!(legacy[0].label, "开始/停止连接");
         assert!(!legacy.iter().any(|x| x.target == "capture_screenshot"));
     }
 }
