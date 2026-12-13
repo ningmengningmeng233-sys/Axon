@@ -12,6 +12,7 @@ fn portable_flag_routes_all_paths_into_exe_data_dir() {
     assert_eq!(paths.token_stats_file, dir.path().join("data").join("token_stats.json"));
 }
 
+#[cfg(windows)]
 #[test]
 fn mcp_token_is_192bit_unpadded_base64url_and_dpapi_corrupt_returns_reauth() {
     let tok = generate_mcp_token_192bit();
@@ -61,6 +62,7 @@ fn legacy_import_is_strictly_readonly_and_does_not_leak_secrets() {
     assert!(!dbg.contains("dummy_legacy_mcp_tok"));
 }
 
+#[cfg(windows)]
 #[test]
 fn data_dir_triggers_portable_and_load_or_rotate_recovers_corrupt_secrets() {
     let dir = tempfile::tempdir().unwrap();
@@ -104,6 +106,74 @@ fn data_dir_triggers_portable_and_load_or_rotate_recovers_corrupt_secrets() {
     assert!(rotated.ngrok_authtoken.is_none());
     assert!(rotated.cloudflare_token.is_none());
     assert!(rotated.custom_token.is_none());
+    assert!(rotated.oauth_clients.is_empty());
+    assert_eq!(store.load().unwrap(), rotated);
+}
+
+#[test]
+fn mcp_token_format_data_dir_portable_and_load_or_rotate_with_mock_store() {
+    use std::sync::Mutex;
+
+    struct MemSecretsStore {
+        state: Mutex<Result<SecretsBundle, SecretsLoadError>>,
+    }
+    impl SecretsStore for MemSecretsStore {
+        fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+            self.state.lock().unwrap().clone()
+        }
+        fn save(&self, bundle: &SecretsBundle) -> Result<(), lingoball_v2_lib::AppError> {
+            *self.state.lock().unwrap() = Ok(bundle.clone());
+            Ok(())
+        }
+    }
+
+    let tok = generate_mcp_token_192bit();
+    assert_eq!(tok.len(), 32);
+    assert!(tok
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let paths = AppDataPaths::resolve_from_exe_dir(dir.path()).unwrap();
+    assert!(paths.is_portable);
+
+    let store = MemSecretsStore {
+        state: Mutex::new(Err(SecretsLoadError::NotFound)),
+    };
+    let (initial, rotated_first) = load_or_rotate_secrets(&store).unwrap();
+    assert!(!rotated_first);
+    assert_eq!(initial.mcp_token.len(), 32);
+
+    let with_tunnel = SecretsBundle {
+        mcp_token: initial.mcp_token.clone(),
+        ngrok_authtoken: Some("ngrok_secret_abc".into()),
+        cloudflare_token: Some("cf_secret_def".into()),
+        custom_token: Some("custom_secret_ghi".into()),
+        oauth_clients: vec![OAuthClientRecord {
+            client_id: "c1".into(),
+            name: "client".into(),
+            token_hash: "hash_secret_xyz".into(),
+            read_only: true,
+            expires_at_unix: 9999999999,
+        }],
+        ..Default::default()
+    };
+    let dbg_str = format!("{:?}", with_tunnel);
+    assert!(!dbg_str.contains("ngrok_secret_abc"));
+    assert!(!dbg_str.contains("cf_secret_def"));
+    assert!(!dbg_str.contains("custom_secret_ghi"));
+    assert!(!dbg_str.contains("hash_secret_xyz"));
+    assert!(!dbg_str.contains(&initial.mcp_token));
+    store.save(&with_tunnel).unwrap();
+
+    *store.state.lock().unwrap() =
+        Err(SecretsLoadError::DecryptFailedReauthRequired("corrupted".into()));
+    let (rotated, was_rotated) = load_or_rotate_secrets(&store).unwrap();
+    assert!(was_rotated);
+    assert_eq!(rotated.mcp_token.len(), 32);
+    assert_ne!(rotated.mcp_token, initial.mcp_token);
+    assert!(rotated.ngrok_authtoken.is_none());
     assert!(rotated.oauth_clients.is_empty());
     assert_eq!(store.load().unwrap(), rotated);
 }

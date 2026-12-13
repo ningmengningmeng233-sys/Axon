@@ -151,6 +151,7 @@ async fn switch_workspace_preserves_tunnel_clears_whitelist_and_isolates_jobs() 
     assert!(matches!(dec3, ApprovalDecision::Denied));
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules_hot_swaps() {
     use lingoball_v2_lib::config::AppDataPaths;
@@ -253,6 +254,43 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
     assert!(snap1_again.active_workspace_readonly);
     assert!(!snap1_again.auto_approve_readonly_cmds);
     assert!(!snap1_again.auto_approve_normal_writes);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn save_workspace_rules_hot_swaps_and_switches_without_keychain() {
+    use lingoball_v2_lib::security::path_guard::PathGuardError;
+
+    let ws1 = tempfile::tempdir().unwrap();
+    let ws2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws1.path().join("dist")).unwrap();
+    std::fs::write(ws1.path().join("dist/app.js"), "console.log(1);").unwrap();
+    std::fs::write(ws1.path().join("keep.txt"), "ok").unwrap();
+
+    let state = AppRuntimeState::new_for_test(ws1.path());
+    let ws1_id = state.active_workspace_id();
+
+    let rules_before = state.get_workspace_rules().unwrap();
+    assert!(!rules_before.ignore_exists);
+    assert!(!rules_before.rules_exists);
+
+    let saved = state
+        .save_workspace_rules("dist/\n", "始终保持只读检查\n")
+        .unwrap();
+    assert!(saved.ignore_exists);
+    assert!(saved.rules_exists);
+    assert_eq!(saved.active_rules_source.as_deref(), Some(".lingo/rules.md"));
+    assert!(matches!(
+        state.path_guard().validate_read("dist/app.js"),
+        Err(PathGuardError::LingoIgnored(_))
+    ));
+    assert!(state.mcp_service().build_instructions().contains("始终保持只读检查"));
+
+    let token_before = state.mcp_token().to_string();
+    let out = switch_workspace(&state, ws2.path(), true).await.unwrap();
+    assert!(out.switched);
+    assert_eq!(state.mcp_token(), token_before);
+    assert_ne!(state.active_workspace_id(), ws1_id);
 }
 
 #[test]
