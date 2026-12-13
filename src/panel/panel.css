@@ -391,6 +391,8 @@ html[data-surface-style="glass"] .shell {
   flex-shrink: 0;
 }
 .err-banner.warn { background: rgba(241, 217, 115, 0.13); border-color: rgba(241, 217, 115, 0.34); color: var(--yellow); }
+.err-banner-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.err-banner-actions .err-act-primary { background: rgba(var(--accent-rgb, 110, 168, 254), 0.18); border-color: rgba(var(--accent-rgb, 110, 168, 254), 0.45); font-weight: 600; }
 .warn-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .warn-banner-row[hidden] { display: none !important; }
 .ver-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; font-size: 13px; line-height: 1.45; flex-shrink: 0; }

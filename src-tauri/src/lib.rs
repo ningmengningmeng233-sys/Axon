@@ -1397,6 +1397,36 @@ fn sync_keep_awake(state: &AppRuntimeState) {
 fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelState) {
     state.auth.set_allowed_tunnel_host(ts.public_url());
     state.pinky_proxy.set_allowed_tunnel_host(ts.public_url());
+    match ts {
+        TunnelState::Online {
+            public_url,
+            latency_ms,
+        } => {
+            state.log_vault.emit_log(
+                "INFO",
+                "tunnel",
+                &LogVault::redact(&format!("Tunnel Online: {} ({}ms)", public_url, latency_ms)),
+            );
+        }
+        TunnelState::DegradedReconnecting { attempt, reason } => {
+            state.log_vault.emit_log(
+                "WARN",
+                "tunnel",
+                &LogVault::redact(&format!("Tunnel Reconnecting #{}: {}", attempt, reason)),
+            );
+        }
+        TunnelState::Error {
+            message,
+            suggestion,
+        } => {
+            state.log_vault.emit_log(
+                "ERROR",
+                "tunnel",
+                &LogVault::redact(&format!("Tunnel Error: {} | {}", message, suggestion)),
+            );
+        }
+        _ => {}
+    }
     let _ = app.emit(EVENT_TUNNEL_STATE, ts.clone());
     emit_ball_state(app, state, "");
     sync_keep_awake(state);
@@ -4805,7 +4835,7 @@ mod commands {
                         let ts = crate::hub::inspect_tailscale_env();
                         let k = if ts.installed && ts.logged_in {
                             TunnelKind::Tailscale
-                        } else if cfg.tunnel_kind == TunnelKind::None {
+                        } else if matches!(cfg.tunnel_kind, TunnelKind::None | TunnelKind::Tailscale) {
                             TunnelKind::Cloudflare
                         } else {
                             cfg.tunnel_kind

@@ -2166,6 +2166,50 @@ function initPanelUi(): void {
         } else {
           err.textContent = '';
         }
+        if (ph === 'Error' || rec) {
+          const actRow = mk('div', 'err-banner-actions');
+          const addBtn = (text: string, primary: boolean, onClick: () => void) => {
+            const b = mk('button', primary ? 'mini-link err-act-primary' : 'mini-link', text);
+            b.type = 'button';
+            b.addEventListener('click', onClick);
+            actRow.appendChild(b);
+          };
+          const switchAndConnect = (nextKind: TunnelKind, labelText: string) => {
+            if (currentRemoteConfig?.force_blocked) {
+              showToast('当前版本过旧，已暂停开启新的云电脑连接');
+              return;
+            }
+            showToast(`正在切换至${labelText}并连接…`);
+            void ipc
+              .startTunnel(nextKind)
+              .then(async (nextSt) => {
+                await refreshState();
+                if (nextSt.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已连上${labelText}并复制地址`, false);
+              })
+              .catch(failMsg('连接失败'));
+          };
+          if (runK === 'tailscale') {
+            addBtn('打开 Tailscale', true, () => {
+              void ipc
+                .hubHelperAction('tailscale_launch_gui')
+                .then((r) => showToast(r.message))
+                .catch(failMsg('启动 Tailscale 失败'));
+            });
+            addBtn('改用免注册线路并连接', false, () => switchAndConnect('cloudflare', '免注册线路'));
+          } else if (runK === 'cloudflare') {
+            if (snap?.has_ngrok_token) {
+              addBtn('改用固定域名连接', true, () => switchAndConnect('ngrok', '固定域名'));
+            }
+            addBtn('改用 Tailscale 连接', !snap?.has_ngrok_token, () => switchAndConnect('tailscale', 'Tailscale'));
+            addBtn('网络自诊', false, () => openSettingsGroup('bridge'));
+          } else if (runK === 'ngrok') {
+            addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
+            addBtn('网络自诊', false, () => openSettingsGroup('bridge'));
+          } else {
+            addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
+          }
+          if (actRow.childElementCount > 0) err.appendChild(actRow);
+        }
       }
     };
 
@@ -2178,6 +2222,7 @@ function initPanelUi(): void {
       const blocked = Boolean(currentRemoteConfig?.force_blocked) && !busy;
       btnTunnelToggle.textContent = busy ? '停止' : blocked ? '需更新' : '开始连接';
       btnTunnelToggle.dataset.busy = busy ? '1' : '0';
+      if (busy) btnTunnelToggle.disabled = false;
       btnTunnelToggle.title = blocked ? '当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版' : '';
     }
     const bk = buttonById('btn-kill-switch');
@@ -2911,21 +2956,36 @@ function initPanelUi(): void {
       showToast('当前版本过旧，已暂停开启新的云电脑连接，请先在顶部下载新版');
       return;
     }
+    if (isBusy) {
+      btnTunnelToggle.disabled = true;
+      void ipc
+        .stopTunnel()
+        .then(refreshState)
+        .then(() => showToast('已断开连接'))
+        .catch(fail)
+        .finally(() => {
+          btnTunnelToggle.disabled = false;
+        });
+      return;
+    }
     btnTunnelToggle.disabled = true;
     const checkedTunnel = document.querySelector<HTMLInputElement>('input[name="tunnel"]:checked')?.value;
     const kind = isTunnelKind(checkedTunnel) ? checkedTunnel : currentSnap?.config.tunnel_kind ?? 'cloudflare';
-    const task = isBusy
-      ? ipc.stopTunnel().then(refreshState).then(() => showToast('已断开连接')).catch(fail)
-      : ipc
-          .startTunnel(kind)
-          .then(async (ts) => {
-            await refreshState();
-            if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), '已连上并复制连接地址', false);
-          })
-          .catch(failMsg('连接失败'));
-    void task.finally(() => {
-      btnTunnelToggle.disabled = false;
-    });
+    // 允许用户在连接/测速阶段立刻点「停止」取消，避免按钮被长连接锁死 30 秒
+    const unlockTimer = window.setTimeout(() => {
+      if (btnTunnelToggle) btnTunnelToggle.disabled = false;
+    }, 350);
+    void ipc
+      .startTunnel(kind)
+      .then(async (ts) => {
+        await refreshState();
+        if (ts.phase === 'Online') copyTextWithToast(activeMcpUrl(), '已连上并复制连接地址', false);
+      })
+      .catch(failMsg('连接失败'))
+      .finally(() => {
+        window.clearTimeout(unlockTimer);
+        btnTunnelToggle.disabled = false;
+      });
   });
 
   byId('btn-kill-switch')?.addEventListener('click', (ev) => {

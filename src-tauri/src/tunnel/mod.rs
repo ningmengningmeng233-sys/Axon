@@ -88,7 +88,35 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
             "请点右下角设置重新粘贴正确的连接密钥，或先切换免注册线路".into(),
         );
     }
-    if lower.contains("tailscale") {
+    if lower.contains("tailscale") || lower.contains("tailscaled") {
+        if lower.contains("后台服务未启动")
+            || lower.contains("failed to connect to local tailscaled")
+            || lower.contains("tailscaled")
+            || lower.contains("is the tailscale service running")
+        {
+            return (
+                "Tailscale 后台服务未启动\n[技术详情] tailscaled service is not running".into(),
+                "请点右侧「打开 Tailscale」启动服务，或直接点「改用免注册线路」".into(),
+            );
+        }
+        if lower.contains("未检测到 tailscale") {
+            return (
+                "电脑尚未安装 Tailscale".into(),
+                "请先安装并登录 Tailscale，或点右侧直接改用「免注册线路」".into(),
+            );
+        }
+        if lower.contains("未登录运行") || lower.contains("needslogin") || lower.contains("not logged in") {
+            return (
+                "Tailscale 尚未登录".into(),
+                "请点右侧「打开 Tailscale」完成登录，或直接改用「免注册线路」".into(),
+            );
+        }
+        if lower.contains("funnel 未开启") || lower.contains("funnel 权限") || lower.contains("funnel is not enabled") {
+            return (
+                format!("Tailscale 尚未开启公网 Funnel 权限\n[技术详情] {}", cleaned),
+                "请到 Tailscale 控制台开启 Funnel，或先改用「免注册线路」".into(),
+            );
+        }
         return (
             format!("Tailscale 连接异常，请检查登录状态后重试\n[技术详情] {}", cleaned),
             "也可在设置里一键切换免注册线路".into(),
@@ -110,8 +138,8 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
     }
     if lower.contains("status 429") || lower.contains("429 too many requests") {
         return (
-            "免费备用线路申请太频繁，触发了临时限流\n[技术详情] HTTP 429 rate limited".into(),
-            "请等 1~2 分钟再点「开始连接」，或先改用 Tailscale".into(),
+            "免费备用线路当前出口 IP 触发了临时限流\n[技术详情] HTTP 429 Tunnelstore rate limited".into(),
+            "若开着代理（如 Clash），换个冷门节点或把 trycloudflare.com 设为直连即可秒通；也可等 1~2 分钟或改用 Tailscale / 固定域名".into(),
         );
     }
     if lower.contains("tunnelstore request failed") {
@@ -192,7 +220,16 @@ pub fn is_fatal_tunnel_error(raw: &str) -> bool {
         || lower.contains("config not found")
         || lower.contains("binary '")
         || lower.contains("未检测到 tailscale")
+        || lower.contains("tailscale 后台服务未启动")
+        || lower.contains("failed to connect to local tailscaled")
+        || lower.contains("is the tailscale service running")
+        || lower.contains("tailscaled service is not running")
         || lower.contains("未登录运行")
+        || lower.contains("needslogin")
+        || lower.contains("not logged in")
+        || lower.contains("funnel 未开启")
+        || lower.contains("funnel 权限")
+        || lower.contains("funnel is not enabled")
         || lower.contains("magicdns")
 }
 
@@ -300,8 +337,14 @@ async fn probe_with_retries(
             Err(e) => {
                 last_err = e;
                 if retry + 1 < max_attempts {
-                    let wait = if last_err.to_string().contains("HTTP 530") {
-                        Duration::from_millis(1500)
+                    let err_low = last_err.to_string().to_ascii_lowercase();
+                    let wait = if err_low.contains("http 530") {
+                        Duration::from_millis(1800)
+                    } else if err_low.contains("dns")
+                        || err_low.contains("lookup")
+                        || err_low.contains("no such host")
+                    {
+                        Duration::from_millis(2500)
                     } else {
                         Duration::from_secs(2)
                     };
@@ -529,7 +572,7 @@ impl TunnelManager {
                     self.cleanup_cancelled_provider().await;
                     return self.state();
                 }
-                let probe_tries = if kind == TunnelKind::Cloudflare { 7 } else { 5 };
+                let probe_tries = if kind == TunnelKind::Cloudflare { 10 } else { 5 };
                 match probe_with_retries(&public_url, &proxy_mode, &ct, probe_tries).await {
                     Ok((latency_ms, warm_client)) => {
                         if ct.is_cancelled() || !self.is_current_gen(gen) {
@@ -784,7 +827,7 @@ impl TunnelManager {
                         ) {
                             break;
                         }
-                        let probe_tries = if kind == TunnelKind::Cloudflare { 7 } else { 5 };
+                        let probe_tries = if kind == TunnelKind::Cloudflare { 10 } else { 5 };
                         let cur_proxy_after = mgr.current_proxy_mode();
                         match probe_with_retries(&url, &cur_proxy_after, &ct_loop, probe_tries).await {
                             Ok((latency_ms, next_client)) => {

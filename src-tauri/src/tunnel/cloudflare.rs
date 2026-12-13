@@ -262,9 +262,12 @@ impl CloudflareProvider {
             "HTTP_PROXY",
             "HTTPS_PROXY",
             "ALL_PROXY",
+            "NO_PROXY",
             "http_proxy",
             "https_proxy",
             "all_proxy",
+            "no_proxy",
+            "TUNNEL_TRANSPORT_PROTOCOL",
         ] {
             cmd.env_remove(key);
         }
@@ -355,8 +358,11 @@ impl CloudflareProvider {
         self.child = Some(managed);
         match tokio::time::timeout(timeout, url_rx).await {
             Ok(Ok(Ok(url))) => {
-                // 等待边缘节点完成首次注册（最多 6 秒，一旦注册完成毫秒级返回），消除刚上线时的 530 与重连抖动
-                let _ = tokio::time::timeout(Duration::from_secs(6), ready_rx).await;
+                // 等待边缘节点完成首次注册（最多 12 秒，注册完成即毫秒级返回），
+                // 注册后再留 1.2 秒让新随机域名完成权威 DNS 传播，避免代理/Clash 缓存 NXDOMAIN 导致误判掉线
+                if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(12), ready_rx).await {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
                 Ok(url)
             }
             Ok(Ok(Err(msg))) => {
@@ -399,6 +405,7 @@ impl CloudflareProvider {
         args: &[String],
         attempts: &[Option<String>],
         per_attempt: Duration,
+        same_exit_fake_ip: bool,
     ) -> Result<String, AppError> {
         let mut last_err = AppError::Tunnel("Cloudflare Quick Tunnel connect failed".into());
         for (idx, px_opt) in attempts.iter().enumerate() {
@@ -410,10 +417,11 @@ impl CloudflareProvider {
                 Err(e) => {
                     let msg = e.to_string();
                     last_err = e;
-                    if !should_fallback_to_proxy_after_direct_failure(
+                    if !should_fallback_to_proxy_after_direct_failure_with_tun(
                         px_opt.is_none(),
                         idx + 1 < attempts.len(),
                         &msg,
+                        same_exit_fake_ip,
                     ) {
                         break;
                     }
@@ -508,13 +516,20 @@ impl TunnelProvider for CloudflareProvider {
             }
         };
 
-        let per_attempt = if attempts.len() > 1 {
-            Duration::from_secs(16)
+        let per_attempt = Duration::from_secs(28);
+        let same_exit_fake_ip = if attempts.len() > 1 {
+            detect_trycloudflare_fake_ip().await
         } else {
-            Duration::from_secs(28)
+            false
         };
-        self.connect_quick_tunnel_with_attempts(&bin, &args, &attempts, per_attempt)
-            .await
+        self.connect_quick_tunnel_with_attempts(
+            &bin,
+            &args,
+            &attempts,
+            per_attempt,
+            same_exit_fake_ip,
+        )
+        .await
     }
 
     async fn disconnect(&mut self) -> Result<(), AppError> {
@@ -601,16 +616,49 @@ pub fn parse_sha256_for_asset(manifest: &str, asset_url: &str) -> Option<String>
     None
 }
 
+async fn detect_trycloudflare_fake_ip() -> bool {
+    let lookup = tokio::time::timeout(
+        Duration::from_millis(600),
+        tokio::net::lookup_host(("api.trycloudflare.com", 443)),
+    )
+    .await;
+    match lookup {
+        Ok(Ok(addrs)) => addrs
+            .take(4)
+            .any(|sa| crate::tunnel::net_diag::is_fake_ip_198_18(sa.ip())),
+        _ => false,
+    }
+}
+
 pub fn should_fallback_to_proxy_after_direct_failure(
     was_direct: bool,
     has_fallback_attempt: bool,
     err_msg: &str,
+) -> bool {
+    should_fallback_to_proxy_after_direct_failure_with_tun(
+        was_direct,
+        has_fallback_attempt,
+        err_msg,
+        false,
+    )
+}
+
+pub fn should_fallback_to_proxy_after_direct_failure_with_tun(
+    was_direct: bool,
+    has_fallback_attempt: bool,
+    err_msg: &str,
+    same_exit_fake_ip: bool,
 ) -> bool {
     if !was_direct || !has_fallback_attempt {
         return false;
     }
     let lower = err_msg.to_ascii_lowercase();
     if lower.contains("named tunnel exited immediately") {
+        return false;
+    }
+    if same_exit_fake_ip
+        && (lower.contains("status 429") || lower.contains("429 too many requests"))
+    {
         return false;
     }
     true
@@ -636,6 +684,18 @@ mod tests {
             false,
             false,
             "status 429 Too Many Requests"
+        ));
+        assert!(!should_fallback_to_proxy_after_direct_failure_with_tun(
+            true,
+            true,
+            "cloudflared exited: failed to request quick Tunnel: status 429 Too Many Requests",
+            true
+        ));
+        assert!(should_fallback_to_proxy_after_direct_failure_with_tun(
+            true,
+            true,
+            "cloudflared exited: tunnelstore request failed: dial tcp timeout",
+            true
         ));
         assert!(!should_fallback_to_proxy_after_direct_failure(
             true,
@@ -812,11 +872,41 @@ mod tests {
             driver_ok.clone(),
         );
         let url = prov_ok
-            .connect_quick_tunnel_with_attempts(&fake_bin, &args, &attempts, Duration::from_secs(3))
+            .connect_quick_tunnel_with_attempts(
+                &fake_bin,
+                &args,
+                &attempts,
+                Duration::from_secs(3),
+                false,
+            )
             .await
             .expect("proxy fallback attempt should succeed");
         assert_eq!(url, "https://demo-fallback-ok.trycloudflare.com");
         assert_eq!(driver_ok.calls.load(Ordering::SeqCst), 2);
+
+        let driver_tun = Arc::new(FallbackDriver {
+            calls: AtomicUsize::new(0),
+            second_succeeds: true,
+        });
+        let mut prov_tun = CloudflareProvider::new(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            ProxyMode::Auto,
+            driver_tun.clone(),
+        );
+        let err_tun = prov_tun
+            .connect_quick_tunnel_with_attempts(
+                &fake_bin,
+                &args,
+                &attempts,
+                Duration::from_secs(3),
+                true,
+            )
+            .await
+            .expect_err("same-exit Clash Fake-IP 429 must not hammer proxy a second time");
+        assert!(err_tun.to_string().contains("429"));
+        assert_eq!(driver_tun.calls.load(Ordering::SeqCst), 1);
 
         let driver_fail = Arc::new(FallbackDriver {
             calls: AtomicUsize::new(0),
@@ -830,7 +920,13 @@ mod tests {
             driver_fail.clone(),
         );
         let err = prov_fail
-            .connect_quick_tunnel_with_attempts(&fake_bin, &args, &attempts, Duration::from_secs(3))
+            .connect_quick_tunnel_with_attempts(
+                &fake_bin,
+                &args,
+                &attempts,
+                Duration::from_secs(3),
+                false,
+            )
             .await
             .expect_err("second failure should stop without extra loops");
         assert!(err.to_string().contains("tunnelstore request failed"));

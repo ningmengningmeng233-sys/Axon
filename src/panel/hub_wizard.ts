@@ -734,6 +734,35 @@ export function initHubWizard(opts: {
     dualGrid.append(tsCard, cfCard);
     root.appendChild(dualGrid);
 
+    const curTunnel = opts.getAppState?.()?.tunnel_state;
+    if (curTunnel && (curTunnel.phase === 'Starting' || curTunnel.phase === 'Probing' || curTunnel.phase === 'DegradedReconnecting' || curTunnel.phase === 'Error')) {
+      const stCard = el('section', 'hub-card');
+      const stHead = el('div', 'hub-card-head');
+      const isErr = curTunnel.phase === 'Error';
+      const isRec = curTunnel.phase === 'DegradedReconnecting';
+      const stTitle = isErr
+        ? '当前线路连接失败'
+        : isRec
+          ? `连接中断，正在自动重连（第 ${curTunnel.attempt} 次）`
+          : curTunnel.phase === 'Probing'
+            ? '通道已打通，正在测速验证…'
+            : '正在建立外网连接…';
+      stHead.append(
+        el('span', 'hub-card-title', stTitle),
+        el('span', `hub-badge ${isErr ? 'is-err' : 'is-warn'}`, isErr ? '失败' : '连接中'),
+      );
+      stCard.appendChild(stHead);
+      if (curTunnel.phase === 'Error') {
+        const raw = curTunnel.suggestion ? `${curTunnel.message}（${curTunnel.suggestion}）` : curTunnel.message;
+        appendTechError(stCard, raw);
+      } else if (curTunnel.phase === 'DegradedReconnecting') {
+        appendTechError(stCard, curTunnel.reason);
+      } else {
+        stCard.appendChild(el('p', 'hub-hint', '请稍等几秒，连通后下面会自动出现可一键复制的连接地址。'));
+      }
+      root.appendChild(stCard);
+    }
+
     if (mcpUrl) {
       const readyCard = el('section', 'hub-card');
       const head = el('div', 'hub-card-head');
@@ -1870,9 +1899,9 @@ export function initHubWizard(opts: {
             active_mcp_endpoint: null,
           };
           probeText = '';
-          if (modal && !modal.hidden) renderBody();
         }
       }
+      if (modal && !modal.hidden && view === 'cloud') renderBody();
     }
     if (modal && !modal.hidden) {
       if (tunnelSyncTimer !== null) window.clearTimeout(tunnelSyncTimer);

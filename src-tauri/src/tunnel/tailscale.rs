@@ -209,7 +209,24 @@ impl TunnelProvider for TailscaleFunnelProvider {
             .ok_or_else(|| AppError::Tunnel(TAILSCALE_MISSING_MSG.into()))?;
 
         let status_json =
-            run_hidden_timeout(&bin, &["status", "--json"], Duration::from_secs(5)).await?;
+            match run_hidden_timeout(&bin, &["status", "--json"], Duration::from_secs(5)).await {
+                Ok(out) => out,
+                Err(e) => {
+                    let raw = e.to_string();
+                    let lower = raw.to_ascii_lowercase();
+                    if lower.contains("failed to connect")
+                        || lower.contains("tailscaled")
+                        || lower.contains("pipe")
+                        || lower.contains("service running")
+                    {
+                        return Err(AppError::Tunnel(
+                            "Tailscale 后台服务未启动，请先打开 Tailscale 客户端并登录，或改用免注册线路\n[技术详情] tailscaled service is not running"
+                                .into(),
+                        ));
+                    }
+                    return Err(e);
+                }
+            };
         let public_url = Self::parse_status_https_url(&status_json)?;
 
         let target = format!("http://127.0.0.1:{}", local_port);
@@ -223,9 +240,21 @@ impl TunnelProvider for TailscaleFunnelProvider {
         .await
         {
             self.active_port = None;
+            let raw = e.to_string();
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("funnel is not enabled")
+                || lower.contains("not available")
+                || lower.contains("not allowed")
+                || lower.contains("permission denied")
+            {
+                return Err(AppError::Tunnel(format!(
+                    "Tailscale 尚未开启公网 Funnel 权限，请到 Tailscale 控制台开启 Funnel，或先改用免注册线路\n[技术详情] {}",
+                    raw
+                )));
+            }
             return Err(AppError::Tunnel(format!(
                 "{}（若提示 Funnel 未启用，请在 Tailscale Admin ACLs 中为本机开启 Funnel 权限）",
-                e
+                raw
             )));
         }
 
@@ -274,6 +303,20 @@ mod tests {
     #[test]
     fn missing_tailscale_message_triggers_fatal_tunnel_stop_and_avoids_tech_jargon() {
         assert!(super::super::is_fatal_tunnel_error(TAILSCALE_MISSING_MSG));
+        assert!(super::super::is_fatal_tunnel_error(
+            "failed to connect to local tailscaled process; is the Tailscale service running?"
+        ));
+        assert!(super::super::is_fatal_tunnel_error(
+            "Tailscale 后台服务未启动\n[技术详情] tailscaled service is not running"
+        ));
+        assert!(super::super::is_fatal_tunnel_error(
+            "Tailscale 尚未开启公网 Funnel 权限"
+        ));
+        let (msg, tip) = super::super::classify_tunnel_error(
+            "failed to connect to local tailscaled process; is the Tailscale service running?",
+        );
+        assert!(msg.contains("Tailscale 后台服务未启动"));
+        assert!(tip.contains("打开 Tailscale"));
         assert!(!TAILSCALE_MISSING_MSG.contains("CLI"));
         assert!(!TAILSCALE_MISSING_MSG.contains("Cloudflare"));
         assert!(!TAILSCALE_MISSING_MSG.contains("ngrok"));
