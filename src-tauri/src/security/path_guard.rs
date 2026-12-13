@@ -449,8 +449,9 @@ impl PathGuard {
             if stripped.is_empty() || stripped == "." || stripped == ".." {
                 return Err(PathGuardError::WindowsReservedOrAds(raw.to_string()));
             }
-            // Drive letter like "C:" is only valid as index 0
-            let is_drive = idx == 0
+            // Drive letter like "C:" is only valid as index 0 on Windows; on Unix it must not pass as a relative workspace filename
+            let is_drive = cfg!(windows)
+                && idx == 0
                 && seg.len() == 2
                 && seg.as_bytes()[0].is_ascii_alphabetic()
                 && seg.as_bytes()[1] == b':';
