@@ -28,6 +28,7 @@ fn mcp_token_is_192bit_unpadded_base64url_and_dpapi_corrupt_returns_reauth() {
         cloudflare_token: None,
         custom_token: None,
         oauth_clients: vec![],
+        ..Default::default()
     };
     store.save(&bundle).unwrap();
     let raw = std::fs::read(&paths.secrets_file).unwrap();
@@ -84,6 +85,7 @@ fn data_dir_triggers_portable_and_load_or_rotate_recovers_corrupt_secrets() {
             read_only: true,
             expires_at_unix: 9999999999,
         }],
+        ..Default::default()
     };
     let dbg_str = format!("{:?}", with_tunnel);
     assert!(!dbg_str.contains("ngrok_secret_abc"));
@@ -176,6 +178,7 @@ fn legacy_app_config_deserializes_with_theme_and_workspace_policy_defaults() {
             auto_approve_normal_writes: false,
             trusted_auto_approve: false,
             first_connected_announced: false,
+            ..Default::default()
         },
     );
     cfg.save(&cfg_path).unwrap();

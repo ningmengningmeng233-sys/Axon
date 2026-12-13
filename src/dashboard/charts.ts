@@ -4,6 +4,8 @@
  * unit-tested directly under `node --test`.
  */
 
+import type { ModelUsageItem, MonitorSnapshot } from '../shared/ipc.ts';
+
 export type ChartMetric = 'tokens' | 'cost';
 export type StackByMode = 'client' | 'model';
 
@@ -326,7 +328,7 @@ export function dailyBarsChart(
     for (const k of keys) {
       const entryVal = source[k];
       if (entryVal === undefined) continue;
-      const value = n(entryVal[metric]);
+      const value = Math.max(0, n(entryVal[metric]));
       const segHeight = (innerH * value) / maxTotal;
       cum += segHeight;
       segments.push({
@@ -377,7 +379,7 @@ export function candleChart(
       const raw = String(d.date ?? '');
       const label = raw.length === 7 ? raw : raw.slice(0, 10);
       const date = /^\d{4}-\d{2}$/.test(label) ? `${label}-01` : label;
-      return { label, date, value: n(d[metric]) };
+      return { label, date, value: Math.max(0, n(d[metric])) };
     })
     .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d.date))
     .sort((a, b) => a.date.localeCompare(b.date));
@@ -428,7 +430,10 @@ export function candleChart(
   const innerH = Math.max(1, height - padTop - padBottom);
   const slot = base.length ? innerW / base.length : innerW;
   const bodyW = Math.max(2, slot * (1 - gap));
-  const yOf = (v: number): number => padTop + innerH - (innerH * v) / maxVal;
+  const yOf = (v: number): number => {
+    const clamped = Math.max(0, n(v));
+    return Math.max(padTop, Math.min(padTop + innerH, padTop + innerH - (innerH * clamped) / maxVal));
+  };
 
   const candles: CandleItem[] = base.map((c, i) => {
     const x = padLeft + i * slot + (slot - bodyW) / 2;
@@ -591,9 +596,10 @@ export function movingAverageSeries(values: readonly number[], window = 7): numb
   const out: number[] = [];
   let sum = 0;
   for (let i = 0; i < values.length; i += 1) {
-    sum += n(values[i]);
-    if (i >= w) sum -= n(values[i - w]);
-    out.push(sum / Math.min(i + 1, w));
+    const cur = Math.max(0, n(values[i]));
+    sum += cur;
+    if (i >= w) sum -= Math.max(0, n(values[i - w]));
+    out.push(Math.max(0, sum / Math.min(i + 1, w)));
   }
   return out;
 }
@@ -617,14 +623,18 @@ export function areaTrendChart(
 
   const arr = (Array.isArray(daily) ? daily : []).map((d) => ({
     label: String(d.date),
-    value: n(d[metric]),
+    value: Math.max(0, n(d[metric])),
   }));
   const values = arr.map((p) => p.value);
   const maxVal = Math.max(metric === 'cost' ? 0.01 : 1, ...values);
   const innerW = Math.max(0, width - padLeft - padRight);
   const innerH = Math.max(0, height - padTop - padBottom);
+  const baseline = padTop + innerH;
   const xOf = (i: number): number => padLeft + (arr.length <= 1 ? innerW / 2 : (innerW * i) / (arr.length - 1));
-  const yOf = (value: number): number => padTop + innerH - (innerH * value) / maxVal;
+  const yOf = (value: number): number => {
+    const clamped = Math.max(0, n(value));
+    return Math.max(padTop, Math.min(baseline, baseline - (innerH * clamped) / maxVal));
+  };
 
   const points: AreaPoint[] = arr.map((p, i) => ({
     label: p.label,
@@ -640,7 +650,6 @@ export function areaTrendChart(
     y: yOf(value),
   }));
 
-  const baseline = padTop + innerH;
   const yBounds = { minY: padTop, maxY: baseline };
   const linePath = smoothLinePath(points, yBounds);
   const areaPath = points.length
@@ -782,11 +791,294 @@ export function displayColor(hex: string): string {
   return `rgb(${lift(r)}, ${lift(g)}, ${lift(b)})`;
 }
 
-export function clampDaily<T>(daily: readonly T[], rangeDays: number | 'all'): T[] {
+const MODEL_CHANNEL_PREFIXES = new Set([
+  'zhipu',
+  'zai',
+  'openai',
+  'anthropic',
+  'google',
+  'gemini',
+  'deepseek',
+  'openrouter',
+  'dashscope',
+  'alibaba',
+  'moonshot',
+  'kimi',
+  'minimax',
+  'volcengine',
+  'doubao',
+  'custom',
+  'relay',
+  'thirdparty',
+]);
+
+function stripModelRoutingPrefix(rawModel: string, provider?: string | null): string {
+  let clean = String(rawModel ?? '').trim();
+  if (!clean) return '';
+  clean = clean.replace(/^[0-9a-f]{8}-[0-9a-f]{4}-[^:]+:/i, '');
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = clean.slice(0, colonIdx).trim().toLowerCase();
+    const provLow = String(provider ?? '').trim().toLowerCase();
+    if (MODEL_CHANNEL_PREFIXES.has(prefix) || (provLow && prefix === provLow)) {
+      clean = clean.slice(colonIdx + 1).trim();
+    }
+  }
+  const slashIdx = clean.lastIndexOf('/');
+  if (slashIdx >= 0 && slashIdx < clean.length - 1) {
+    clean = clean.slice(slashIdx + 1).trim();
+  }
+  return clean;
+}
+
+export function canonicalModelKey(rawModel: string | null | undefined, provider?: string | null): string {
+  const stripped = stripModelRoutingPrefix(String(rawModel ?? ''), provider);
+  if (!stripped) return '';
+  return stripped
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+export function mergeModelUsageItems(models: readonly ModelUsageItem[]): ModelUsageItem[] {
+  const list = Array.isArray(models) ? models : [];
+  const groups = new Map<
+    string,
+    ModelUsageItem & { _weightedMsSum: number; _weightedMsTok: number; _bestDisplayScore: number }
+  >();
+
+  for (const item of list) {
+    const cleanModel = stripModelRoutingPrefix(item.model, item.provider) || item.model.trim();
+    const key = canonicalModelKey(item.model, item.provider) || item.model.trim().toLowerCase();
+    if (!key) continue;
+
+    const hasSlashOrPrefix = item.model.includes('/') || /^[a-z0-9_-]{2,24}:/i.test(item.model) && !/:\d+[bm]$/i.test(item.model);
+    const displayScore = (hasSlashOrPrefix ? 0 : 1000) - cleanModel.length;
+    const tok = Math.max(0, n(item.total_tokens));
+    const ms = item.ms_per_1k_tokens != null && Number.isFinite(item.ms_per_1k_tokens) && item.ms_per_1k_tokens >= 0
+      ? item.ms_per_1k_tokens
+      : null;
+
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        ...item,
+        model: cleanModel,
+        input_tokens: Math.max(0, n(item.input_tokens)),
+        output_tokens: Math.max(0, n(item.output_tokens)),
+        cache_read_tokens: Math.max(0, n(item.cache_read_tokens)),
+        reasoning_tokens: Math.max(0, n(item.reasoning_tokens)),
+        total_tokens: tok,
+        cost_usd: Math.max(0, n(item.cost_usd)),
+        message_count: Math.max(0, n(item.message_count)),
+        ms_per_1k_tokens: ms,
+        _weightedMsSum: ms != null && tok > 0 ? ms * tok : 0,
+        _weightedMsTok: ms != null && tok > 0 ? tok : 0,
+        _bestDisplayScore: displayScore,
+      });
+    } else {
+      existing.input_tokens += Math.max(0, n(item.input_tokens));
+      existing.output_tokens += Math.max(0, n(item.output_tokens));
+      existing.cache_read_tokens += Math.max(0, n(item.cache_read_tokens));
+      existing.reasoning_tokens += Math.max(0, n(item.reasoning_tokens));
+      existing.total_tokens += tok;
+      existing.cost_usd += Math.max(0, n(item.cost_usd));
+      existing.message_count += Math.max(0, n(item.message_count));
+      if (ms != null && tok > 0) {
+        existing._weightedMsSum += ms * tok;
+        existing._weightedMsTok += tok;
+      }
+      if (existing._weightedMsTok > 0) {
+        existing.ms_per_1k_tokens = existing._weightedMsSum / existing._weightedMsTok;
+      }
+      if (displayScore > existing._bestDisplayScore) {
+        existing.model = cleanModel;
+        existing._bestDisplayScore = displayScore;
+      }
+    }
+  }
+
+  return [...groups.values()].map(({ _weightedMsSum: _a, _weightedMsTok: _b, _bestDisplayScore: _c, ...item }) => item);
+}
+
+export function buildPatchedDailyEntries(
+  snapshot: MonitorSnapshot,
+  todayKey: string = localDayKey(),
+): DailyChartEntry[] {
+  const allClients = snapshot.periods?.all?.clients ?? [];
+  const clientModelShares = new Map<string, Array<{ model: string; share: number }>>();
+  for (const client of allClients) {
+    const total = client.total_tokens || 0;
+    if (total <= 0 || !client.models.length) continue;
+    const mergedModels = mergeModelUsageItems(client.models);
+    clientModelShares.set(
+      canonicalClientKey(client.id).toLowerCase(),
+      mergedModels.map((m) => ({ model: m.model, share: m.total_tokens / total })),
+    );
+  }
+
+  const byDate = new Map<string, DailyChartEntry>();
+  for (const bucket of snapshot.daily_history ?? []) {
+    const dayKey = String(bucket.date ?? '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) continue;
+    const perClient: Record<string, UsageMetricValue> = {};
+    const perModel: Record<string, UsageMetricValue> = {};
+
+    for (const [cid, rawToks] of Object.entries(bucket.by_client || {})) {
+      const toks = Math.max(0, n(rawToks));
+      const cost = Math.max(0, n(bucket.by_client_cost?.[cid]));
+      const cKey = canonicalClientKey(cid);
+      const prevC = perClient[cKey] ?? { tokens: 0, cost: 0 };
+      perClient[cKey] = { tokens: prevC.tokens + toks, cost: prevC.cost + cost };
+
+      const shares = clientModelShares.get(cKey.toLowerCase());
+      if (shares && shares.length > 0) {
+        for (const s of shares) {
+          const mKey = stripModelRoutingPrefix(s.model) || s.model;
+          const prevM = perModel[mKey] ?? { tokens: 0, cost: 0 };
+          perModel[mKey] = {
+            tokens: prevM.tokens + toks * s.share,
+            cost: prevM.cost + cost * s.share,
+          };
+        }
+      } else {
+        const prevM = perModel[cKey] ?? { tokens: 0, cost: 0 };
+        perModel[cKey] = { tokens: prevM.tokens + toks, cost: prevM.cost + cost };
+      }
+    }
+
+    byDate.set(dayKey, {
+      date: dayKey,
+      tokens: Math.max(0, n(bucket.total_tokens)),
+      cost: Math.max(0, n(bucket.cost_usd)),
+      perClient,
+      perModel,
+    });
+  }
+
+  const cleanToday = String(todayKey ?? '').slice(0, 10);
+  const liveTodayTokens = Math.max(0, n(snapshot.periods?.today?.total_tokens));
+  const liveTodayCost = Math.max(0, n(snapshot.periods?.today?.cost_usd));
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanToday)) {
+    const existing = byDate.get(cleanToday);
+    if (existing || liveTodayTokens > 0 || liveTodayCost > 0) {
+      const targetTokens = Math.max(existing?.tokens ?? 0, liveTodayTokens);
+      const targetCost = Math.max(existing?.cost ?? 0, liveTodayCost);
+      const perClient: Record<string, UsageMetricValue> = { ...(existing?.perClient ?? {}) };
+      const perModel: Record<string, UsageMetricValue> = { ...(existing?.perModel ?? {}) };
+
+      for (const c of snapshot.periods?.today?.clients ?? []) {
+        const cKey = canonicalClientKey(c.id);
+        const prevC = perClient[cKey] ?? { tokens: 0, cost: 0 };
+        perClient[cKey] = {
+          tokens: Math.max(prevC.tokens, Math.max(0, n(c.total_tokens))),
+          cost: Math.max(prevC.cost, Math.max(0, n(c.cost_usd))),
+        };
+        for (const m of mergeModelUsageItems(c.models ?? [])) {
+          const mKey = stripModelRoutingPrefix(m.model, m.provider) || m.model;
+          const prevM = perModel[mKey] ?? { tokens: 0, cost: 0 };
+          perModel[mKey] = {
+            tokens: Math.max(prevM.tokens, Math.max(0, n(m.total_tokens))),
+            cost: Math.max(prevM.cost, Math.max(0, n(m.cost_usd))),
+          };
+        }
+      }
+
+      const clientSumTok = sumMetric(perClient, 'tokens');
+      const clientSumCost = sumMetric(perClient, 'cost');
+      if (targetTokens > clientSumTok || targetCost > clientSumCost) {
+        const topClient =
+          Object.entries(perClient).sort((a, b) => b[1].tokens - a[1].tokens)[0]?.[0] ?? 'lingoball';
+        const prevTop = perClient[topClient] ?? { tokens: 0, cost: 0 };
+        perClient[topClient] = {
+          tokens: prevTop.tokens + Math.max(0, targetTokens - clientSumTok),
+          cost: prevTop.cost + Math.max(0, targetCost - clientSumCost),
+        };
+      }
+
+      const modelSumTok = sumMetric(perModel, 'tokens');
+      const modelSumCost = sumMetric(perModel, 'cost');
+      if (targetTokens > modelSumTok || targetCost > modelSumCost) {
+        const topModel =
+          Object.entries(perModel).sort((a, b) => b[1].tokens - a[1].tokens)[0]?.[0] ?? 'lingoball';
+        const prevM = perModel[topModel] ?? { tokens: 0, cost: 0 };
+        perModel[topModel] = {
+          tokens: prevM.tokens + Math.max(0, targetTokens - modelSumTok),
+          cost: prevM.cost + Math.max(0, targetCost - modelSumCost),
+        };
+      }
+
+      byDate.set(cleanToday, {
+        date: cleanToday,
+        tokens: targetTokens,
+        cost: targetCost,
+        perClient,
+        perModel,
+      });
+    }
+  }
+
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function fillCalendarDailyEntries(
+  entries: readonly DailyChartEntry[],
+  startDate: string,
+  endDate: string,
+): DailyChartEntry[] {
+  const start = String(startDate ?? '').slice(0, 10);
+  const end = String(endDate ?? '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || end < start) {
+    return [...entries];
+  }
+  const span = daysBetweenKeys(start, end);
+  if (span > 730) return [...entries];
+  const map = new Map<string, DailyChartEntry>();
+  for (const e of entries) {
+    const k = String(e.date ?? '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(k)) map.set(k, e);
+  }
+  const out: DailyChartEntry[] = [];
+  for (let i = 0; i <= span; i += 1) {
+    const key = addDaysUTC(start, i);
+    out.push(map.get(key) ?? { date: key, tokens: 0, cost: 0, perClient: {}, perModel: {} });
+  }
+  return out;
+}
+
+export function clampDaily<T extends { date?: unknown }>(
+  daily: readonly T[],
+  rangeDays: number | 'all',
+  endDate?: string,
+): T[] {
   const arr = Array.isArray(daily) ? [...daily] : [];
   if (rangeDays === 'all') return arr;
   const num = Number(rangeDays);
-  return Number.isFinite(num) && num > 0 ? arr.slice(-num) : arr;
+  if (!Number.isFinite(num) || num <= 0) return arr;
+  const days = Math.max(1, Math.round(num));
+
+  const explicitEnd =
+    typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(endDate.trim())
+      ? endDate.trim().slice(0, 10)
+      : null;
+
+  let maxDate: string | null = explicitEnd;
+  if (!maxDate) {
+    for (const item of arr) {
+      const k = String(item?.date ?? '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(k) && (!maxDate || k > maxDate)) {
+        maxDate = k;
+      }
+    }
+  }
+  if (!maxDate) return arr.slice(-days);
+
+  const startKey = addDaysUTC(maxDate, -(days - 1));
+  return arr.filter((item) => {
+    const k = String(item?.date ?? '').slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(k) && k >= startKey && k <= maxDate;
+  });
 }
 
 export type TrendBucket = 'day' | 'week' | 'month';
@@ -1106,11 +1398,11 @@ export function areaTrendChartSvg(
     : '';
 
   const peakOnRight = Boolean(model.peak && model.peak.x > p.x + p.w * 0.55);
-  const legendX = peakOnRight ? p.x + 12 : Math.max(p.x + 8, p.x + p.w - 166);
+  const legendX = peakOnRight ? p.x + 12 : Math.max(p.x + 8, p.x + p.w - 178);
   const legendY = p.y + 8;
   const legend =
     `<g class="area-legend" transform="translate(${svgRound(legendX)},${svgRound(legendY)})">`
-    + `<rect class="area-legend-bg" x="0" y="0" width="158" height="42" rx="7"></rect>`
+    + `<rect class="area-legend-bg" x="0" y="0" width="170" height="42" rx="7"></rect>`
     + `<rect x="9" y="12" width="14" height="2.2" rx="1.1" fill="url(#${escapeXml(gid)}LegendLine)"></rect>`
     + `<text class="area-legend-text" x="28" y="16.5">${escapeXml(seriesLabel)}</text>`
     + `<line class="area-legend-ma" x1="9" y1="29" x2="23" y2="29" stroke="${escapeXml(pal.ma)}"></line>`
@@ -1213,7 +1505,7 @@ export function heatmapSvg(model: HeatmapModel, options: HeatmapSvgOptions = {})
     .join('');
 
   return (
-    `<svg class="dash-heatmap" viewBox="0 0 ${svgRound(modelWidth)} ${svgRound(modelHeight + botPad)}" width="${svgRound(modelWidth)}" height="${svgRound(modelHeight + botPad)}">`
+    `<svg class="dash-heatmap" viewBox="0 0 ${svgRound(modelWidth)} ${svgRound(modelHeight + botPad)}" width="${svgRound(modelWidth)}" height="${svgRound(modelHeight + botPad)}" style="max-width:100%;height:auto">`
     + `${defs}<g class="heat-base-layer">${cells}</g>${brightLayer}${months}</svg>`
   );
 }

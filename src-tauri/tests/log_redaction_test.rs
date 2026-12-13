@@ -260,6 +260,7 @@ fn canary_dsh_and_zcode_secrets_never_leak_into_logs_diagnostics_daily_spend_or_
             last_observed_amount: 48.0,
             accumulated_spend: 2.0,
             updated_at_ms: 123456,
+            cred_fingerprint: String::new(),
         },
     );
     let disk_json = serde_json::to_string(&DailySpendDisk {

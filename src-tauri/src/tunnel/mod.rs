@@ -94,10 +94,33 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
             "也可在设置里一键切换免注册线路".into(),
         );
     }
-    if lower.contains("status 429") || lower.contains("tunnelstore request failed") {
+    if lower.contains("named tunnel exited immediately") {
+        let detail = cleaned
+            .split_once("[技术详情]")
+            .map(|(_, d)| d.trim())
+            .unwrap_or(cleaned);
+        return (
+            format!(
+                "固定域名模式启动失败，请检查备用线路连接密码是否正确\n[技术详情] {}",
+                detail
+            ),
+            "请核对 Cloudflare Named Tunnel Token 是否正确有效，或先切换免注册线路 / Tailscale"
+                .into(),
+        );
+    }
+    if lower.contains("status 429") || lower.contains("429 too many requests") {
         return (
             "免费备用线路申请太频繁，触发了临时限流\n[技术详情] HTTP 429 rate limited".into(),
             "请等 1~2 分钟再点「开始连接」，或先改用 Tailscale".into(),
+        );
+    }
+    if lower.contains("tunnelstore request failed") {
+        return (
+            format!(
+                "免费备用线路网络请求失败，请检查网络或代理\n[技术详情] {}",
+                cleaned
+            ),
+            "请检查网络连接或切换代理后重试，也可改用 Tailscale".into(),
         );
     }
     if lower.contains("download cloudflared")
@@ -158,7 +181,8 @@ pub fn is_fatal_tunnel_error(raw: &str) -> bool {
         || lower.contains("err_ngrok_108")
         || lower.contains("simultaneous ngrok agent sessions")
         || lower.contains("status 429")
-        || lower.contains("tunnelstore request failed")
+        || lower.contains("429 too many requests")
+        || lower.contains("named tunnel exited immediately")
         || lower.contains("err_ngrok_105")
         || lower.contains("err_ngrok_107")
         || lower.contains("authentication fail")
@@ -306,8 +330,10 @@ pub struct TunnelManager {
     active_kind: Arc<RwLock<Option<TunnelKind>>>,
     proxy_mode: Arc<RwLock<ProxyMode>>,
     generation: Arc<AtomicU64>,
+    stop_epoch: Arc<AtomicU64>,
     auto_reconnect: Arc<AtomicBool>,
     op_lock: Arc<AsyncMutex<()>>,
+    cb_lock: Arc<std::sync::Mutex<()>>,
     in_flight_ct: Arc<AsyncMutex<Option<CancellationToken>>>,
     active_loop: Arc<AsyncMutex<Option<ActiveLoop>>>,
     provider: Arc<AsyncMutex<Option<Box<dyn TunnelProvider>>>>,
@@ -326,8 +352,10 @@ impl TunnelManager {
             active_kind: Arc::new(RwLock::new(None)),
             proxy_mode: Arc::new(RwLock::new(ProxyMode::Auto)),
             generation: Arc::new(AtomicU64::new(0)),
+            stop_epoch: Arc::new(AtomicU64::new(0)),
             auto_reconnect: Arc::new(AtomicBool::new(true)),
             op_lock: Arc::new(AsyncMutex::new(())),
+            cb_lock: Arc::new(std::sync::Mutex::new(())),
             in_flight_ct: Arc::new(AsyncMutex::new(None)),
             active_loop: Arc::new(AsyncMutex::new(None)),
             provider: Arc::new(AsyncMutex::new(None)),
@@ -369,6 +397,7 @@ impl TunnelManager {
     }
 
     fn set_state(&self, next: TunnelState, cb: &Option<StateCallback>) {
+        let _cb_guard = self.cb_lock.lock().unwrap_or_else(|p| p.into_inner());
         *self.state.write().unwrap_or_else(|p| p.into_inner()) = next.clone();
         if let Some(ref f) = cb {
             f(&next);
@@ -376,10 +405,14 @@ impl TunnelManager {
     }
 
     fn set_state_if_gen(&self, gen: u64, next: TunnelState, cb: &Option<StateCallback>) -> bool {
-        if !self.is_current_gen(gen) {
-            return false;
+        let _cb_guard = self.cb_lock.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut state_guard = self.state.write().unwrap_or_else(|p| p.into_inner());
+            if !self.is_current_gen(gen) {
+                return false;
+            }
+            *state_guard = next.clone();
         }
-        *self.state.write().unwrap_or_else(|p| p.into_inner()) = next.clone();
         if let Some(ref f) = cb {
             f(&next);
         }
@@ -394,6 +427,19 @@ impl TunnelManager {
         }
     }
 
+    async fn cleanup_cancelled_provider(&self) {
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(150), self.provider.lock()).await
+        {
+            if let Some(mut prov) = guard.take() {
+                drop(guard);
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), prov.disconnect()).await;
+                });
+            }
+        }
+    }
+
     pub async fn start_with_provider(
         &self,
         kind: TunnelKind,
@@ -402,8 +448,15 @@ impl TunnelManager {
         provider_box: Box<dyn TunnelProvider>,
         on_change: Option<StateCallback>,
     ) -> TunnelState {
+        let enter_epoch = self.stop_epoch.load(Ordering::SeqCst);
         let _op_guard = self.op_lock.lock().await;
+        if self.stop_epoch.load(Ordering::SeqCst) != enter_epoch {
+            return TunnelState::Off;
+        }
         self.stop_inner(on_change.clone()).await;
+        if self.stop_epoch.load(Ordering::SeqCst) != enter_epoch {
+            return TunnelState::Off;
+        }
         self.set_proxy_mode(proxy_mode.clone());
 
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -412,8 +465,24 @@ impl TunnelManager {
             let mut slot = self.in_flight_ct.lock().await;
             *slot = Some(ct.clone());
         }
-        *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = Some(kind);
+        if self.stop_epoch.load(Ordering::SeqCst) != enter_epoch {
+            if let Some(in_flight) = self.in_flight_ct.lock().await.take() {
+                in_flight.cancel();
+            }
+            self.cleanup_cancelled_provider().await;
+            return TunnelState::Off;
+        }
+        {
+            let mut kind_guard = self.active_kind.write().unwrap_or_else(|p| p.into_inner());
+            if self.is_current_gen(gen) {
+                *kind_guard = Some(kind);
+            }
+        }
         self.set_state_if_gen(gen, TunnelState::Starting, &on_change);
+        if ct.is_cancelled() || !self.is_current_gen(gen) {
+            self.cleanup_cancelled_provider().await;
+            return self.state();
+        }
         {
             let mut prov = self.provider.lock().await;
             *prov = Some(provider_box);
@@ -430,6 +499,7 @@ impl TunnelManager {
             let mut prov = self.provider.lock().await;
             match prov.as_mut() {
                 Some(p) => tokio::select! {
+                    biased;
                     _ = ct.cancelled() => Err(AppError::Tunnel("cancelled".into())),
                     res = p.connect(local_port) => res,
                 },
@@ -438,6 +508,7 @@ impl TunnelManager {
         };
 
         if ct.is_cancelled() || !self.is_current_gen(gen) {
+            self.cleanup_cancelled_provider().await;
             return self.state();
         }
 
@@ -455,12 +526,14 @@ impl TunnelManager {
                     },
                     &on_change,
                 ) {
+                    self.cleanup_cancelled_provider().await;
                     return self.state();
                 }
                 let probe_tries = if kind == TunnelKind::Cloudflare { 7 } else { 5 };
                 match probe_with_retries(&public_url, &proxy_mode, &ct, probe_tries).await {
                     Ok((latency_ms, warm_client)) => {
                         if ct.is_cancelled() || !self.is_current_gen(gen) {
+                            self.cleanup_cancelled_provider().await;
                             return self.state();
                         }
                         initial_online_url = Some(public_url.clone());
@@ -476,6 +549,7 @@ impl TunnelManager {
                     }
                     Err(e) => {
                         if ct.is_cancelled() || !self.is_current_gen(gen) {
+                            self.cleanup_cancelled_provider().await;
                             return self.state();
                         }
                         initial_attempt = 1;
@@ -493,6 +567,7 @@ impl TunnelManager {
             }
             Err(err) => {
                 if ct.is_cancelled() || !self.is_current_gen(gen) {
+                    self.cleanup_cancelled_provider().await;
                     return self.state();
                 }
                 let raw = err.to_string();
@@ -528,6 +603,7 @@ impl TunnelManager {
         }
 
         if ct.is_cancelled() || !self.is_current_gen(gen) {
+            self.cleanup_cancelled_provider().await;
             return self.state();
         }
 
@@ -782,6 +858,8 @@ impl TunnelManager {
             });
         } else {
             task.abort();
+            drop(loop_guard);
+            self.cleanup_cancelled_provider().await;
         }
 
         self.state()
@@ -795,7 +873,7 @@ impl TunnelManager {
     }
 
     pub async fn stop(&self, on_change: Option<StateCallback>) -> TunnelState {
-        let _op_guard = self.op_lock.lock().await;
+        self.stop_epoch.fetch_add(1, Ordering::SeqCst);
         self.stop_inner(on_change).await
     }
 
@@ -807,18 +885,26 @@ impl TunnelManager {
         if let Some(mut active) = self.active_loop.lock().await.take() {
             active.ct.cancel();
             active.resume_notify.notify_one();
-            if tokio::time::timeout(Duration::from_secs(3), &mut active.task)
+            if tokio::time::timeout(Duration::from_millis(200), &mut active.task)
                 .await
                 .is_err()
             {
                 active.task.abort();
             }
         }
-        if let Some(mut prov) = self.provider.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), prov.disconnect()).await;
-        }
         *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
         self.set_state(TunnelState::Off, &on_change);
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(150), self.provider.lock()).await
+        {
+            if let Some(mut prov) = guard.take() {
+                drop(guard);
+                let handle = tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), prov.disconnect()).await;
+                });
+                let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+            }
+        }
         TunnelState::Off
     }
 }
@@ -971,10 +1057,93 @@ mod error_hint_tests {
         );
     }
 
+    #[test]
+    fn classifies_tunnelstore_separately_from_429_and_named_tunnel_is_fatal() {
+        let (msg, sug) = classify_tunnel_error("tunnelstore request failed: dial tcp timeout");
+        assert!(
+            !msg.contains("429"),
+            "non-429 tunnelstore error must not be mislabeled as 429, got: {}",
+            msg
+        );
+        assert!(
+            msg.contains("tunnelstore request failed: dial tcp timeout"),
+            "must preserve raw technical detail, got: {}",
+            msg
+        );
+        assert!(
+            !sug.is_empty(),
+            "suggestion should be non-empty"
+        );
+        assert!(
+            !is_fatal_tunnel_error("tunnelstore request failed: dial tcp timeout"),
+            "transient tunnelstore network failure must not be fatal"
+        );
+
+        let (named_msg, _) = classify_tunnel_error("cloudflared Named Tunnel exited immediately (1)");
+        assert!(
+            named_msg.contains("固定域名模式启动失败"),
+            "Named Tunnel exit must hit fixed-domain token diagnosis, got: {}",
+            named_msg
+        );
+        assert!(
+            is_fatal_tunnel_error("cloudflared Named Tunnel exited immediately (1)"),
+            "Named Tunnel immediate exit must be fatal"
+        );
+
+        let (rate_msg, _) = classify_tunnel_error("failed to request quick Tunnel: status 429 Too Many Requests");
+        assert!(rate_msg.contains("429"));
+        assert!(is_fatal_tunnel_error("status 429 Too Many Requests"));
+    }
+
+    #[tokio::test]
+    async fn reqwest_supports_socks5_proxy_on_current_platform() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_socks5_greeting = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_socks5_greeting);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    if n >= 1 && buf[0] == 0x05 {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let px = reqwest::Proxy::all(format!("socks5://127.0.0.1:{}", addr.port()))
+            .expect("parse socks5 proxy");
+        let client = reqwest::Client::builder()
+            .proxy(px)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build reqwest client");
+        let _ = client.get("http://example.com/health").send().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        assert!(
+            saw_socks5_greeting.load(Ordering::SeqCst),
+            "reqwest must dial SOCKS5 greeting (requires reqwest 'socks' feature in Cargo.toml)"
+        );
+    }
+
     #[tokio::test]
     async fn stop_during_inflight_connect_cancels_cleanly_to_off() {
         let mgr = TunnelManager::new();
+        let observed: Arc<std::sync::Mutex<Vec<TunnelState>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_cb = Arc::clone(&observed);
+        let cb: StateCallback = Arc::new(move |st| {
+            observed_cb.lock().unwrap().push(st.clone());
+        });
+
         let mgr_start = mgr.clone();
+        let cb_start = Arc::clone(&cb);
         let start_task = tokio::spawn(async move {
             mgr_start
                 .start_with_provider(
@@ -982,17 +1151,371 @@ mod error_hint_tests {
                     3928,
                     ProxyMode::Direct,
                     Box::new(SlowCancelProvider),
-                    None,
+                    Some(cb_start),
                 )
                 .await
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
-        let stopped = mgr.stop(None).await;
+        let stop_started = Instant::now();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), mgr.stop(Some(cb)))
+            .await
+            .expect("mgr.stop() must not block on op_lock (< 2s)");
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(1),
+            "stop() took {:?}, expected < 1s",
+            stop_started.elapsed()
+        );
         assert_eq!(stopped, TunnelState::Off);
         assert_eq!(mgr.active_kind(), None);
         let _ = tokio::time::timeout(Duration::from_secs(2), start_task)
             .await
             .expect("start_with_provider must exit promptly on stop");
         assert_eq!(mgr.state(), TunnelState::Off);
+        let states = observed.lock().unwrap();
+        assert!(
+            !states.iter().any(|s| matches!(s, TunnelState::Online { .. } | TunnelState::Probing { .. })),
+            "cancelled connect must never flash Probing/Online, observed: {:?}",
+            *states
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_with_slow_disconnect_returns_under_1s_and_runs_disconnect() {
+        let disconnect_started = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&disconnect_started);
+
+        struct SlowDisconnectProvider {
+            flag: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl TunnelProvider for SlowDisconnectProvider {
+            async fn connect(&mut self, _local_port: u16) -> Result<String, AppError> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("http://127.0.0.1:9".into())
+            }
+            async fn disconnect(&mut self) -> Result<(), AppError> {
+                self.flag.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(())
+            }
+        }
+
+        let mgr = TunnelManager::new();
+        let mgr_start = mgr.clone();
+        let start_task = tokio::spawn(async move {
+            mgr_start
+                .start_with_provider(
+                    TunnelKind::Tailscale,
+                    3928,
+                    ProxyMode::Direct,
+                    Box::new(SlowDisconnectProvider { flag }),
+                    None,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stop_started = Instant::now();
+        let stopped = tokio::time::timeout(Duration::from_secs(1), mgr.stop(None))
+            .await
+            .expect("stop() must return in < 1s even when disconnect() is slow");
+        assert_eq!(stopped, TunnelState::Off);
+        assert!(stop_started.elapsed() < Duration::from_secs(1));
+        assert!(disconnect_started.load(Ordering::SeqCst));
+        let _ = tokio::time::timeout(Duration::from_secs(2), start_task)
+            .await
+            .expect("start_with_provider must exit promptly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_cancels_pre_op_lock_queued_start_and_600_iter_race_never_flashes_online() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let health_url = format!("http://{}", addr);
+        let health_srv = tokio::spawn(async move {
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = sock.read(&mut buf).await;
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    });
+                }
+            }
+        });
+
+        struct YieldHealthProvider {
+            url: String,
+            delay: Duration,
+            disconnects: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl TunnelProvider for YieldHealthProvider {
+            async fn connect(&mut self, _local_port: u16) -> Result<String, AppError> {
+                if self.delay.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Ok(self.url.clone())
+            }
+            async fn disconnect(&mut self) -> Result<(), AppError> {
+                self.disconnects.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // Part 1: Deterministic pre-op_lock window race (start_2 parked on op_lock before in_flight_ct)
+        {
+            let mgr = TunnelManager::new();
+            let disconnects = Arc::new(AtomicUsize::new(0));
+            let post_stop = Arc::new(AtomicBool::new(false));
+            let cb_after_stop: Arc<std::sync::Mutex<Vec<String>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+
+            let post_stop_cb = Arc::clone(&post_stop);
+            let cb_vec = Arc::clone(&cb_after_stop);
+            let cb: StateCallback = Arc::new(move |st| {
+                if post_stop_cb.load(Ordering::SeqCst) {
+                    cb_vec.lock().unwrap().push(st.phase_name().to_string());
+                }
+            });
+
+            let mgr1 = mgr.clone();
+            let url1 = health_url.clone();
+            let d1 = Arc::clone(&disconnects);
+            let cb1 = Arc::clone(&cb);
+            let start_1 = tokio::spawn(async move {
+                mgr1.start_with_provider(
+                    TunnelKind::Ngrok,
+                    addr.port(),
+                    ProxyMode::Direct,
+                    Box::new(YieldHealthProvider {
+                        url: url1,
+                        delay: Duration::from_millis(40),
+                        disconnects: d1,
+                    }),
+                    Some(cb1),
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            let mgr2 = mgr.clone();
+            let url2 = health_url.clone();
+            let d2 = Arc::clone(&disconnects);
+            let cb2 = Arc::clone(&cb);
+            let start_2 = tokio::spawn(async move {
+                mgr2.start_with_provider(
+                    TunnelKind::Ngrok,
+                    addr.port(),
+                    ProxyMode::Direct,
+                    Box::new(YieldHealthProvider {
+                        url: url2,
+                        delay: Duration::ZERO,
+                        disconnects: d2,
+                    }),
+                    Some(cb2),
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            let stopped = mgr.stop(Some(Arc::clone(&cb))).await;
+            post_stop.store(true, Ordering::SeqCst);
+            assert_eq!(stopped, TunnelState::Off);
+
+            let res1 = tokio::time::timeout(Duration::from_secs(2), start_1)
+                .await
+                .expect("start_1 must exit promptly")
+                .unwrap();
+            let res2 = tokio::time::timeout(Duration::from_secs(2), start_2)
+                .await
+                .expect("start_2 must exit promptly")
+                .unwrap();
+            assert_eq!(res1, TunnelState::Off);
+            assert_eq!(res2, TunnelState::Off);
+            assert_eq!(
+                mgr.state(),
+                TunnelState::Off,
+                "queued pre-op_lock start_2 must not bounce back from Off"
+            );
+            assert_eq!(mgr.active_kind(), None);
+            let flashes = cb_after_stop.lock().unwrap().clone();
+            assert!(
+                flashes.is_empty(),
+                "no state callbacks may flash after stop(), got: {:?}",
+                flashes
+            );
+        }
+
+        // Part 2: 600-iteration concurrent start + stop stress race across multiple interleavings
+        for iter in 0..600usize {
+            let mgr = TunnelManager::new();
+            let disconnects = Arc::new(AtomicUsize::new(0));
+            let post_stop = Arc::new(AtomicBool::new(false));
+            let cb_after_stop: Arc<std::sync::Mutex<Vec<String>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+
+            let post_stop_cb = Arc::clone(&post_stop);
+            let cb_vec = Arc::clone(&cb_after_stop);
+            let cb: StateCallback = Arc::new(move |st| {
+                if post_stop_cb.load(Ordering::SeqCst) {
+                    cb_vec.lock().unwrap().push(st.phase_name().to_string());
+                }
+            });
+
+            match iter % 3 {
+                0 => {
+                    let s1 = mgr.start_with_provider(
+                        TunnelKind::Ngrok,
+                        addr.port(),
+                        ProxyMode::Direct,
+                        Box::new(YieldHealthProvider {
+                            url: health_url.clone(),
+                            delay: Duration::ZERO,
+                            disconnects: Arc::clone(&disconnects),
+                        }),
+                        Some(Arc::clone(&cb)),
+                    );
+                    let stopper = async {
+                        tokio::task::yield_now().await;
+                        let st = mgr.stop(Some(Arc::clone(&cb))).await;
+                        post_stop.store(true, Ordering::SeqCst);
+                        st
+                    };
+                    let (_, stopped) = tokio::join!(s1, stopper);
+                    assert_eq!(stopped, TunnelState::Off, "iter {} stop must return Off", iter);
+                }
+                1 => {
+                    let s1 = mgr.start_with_provider(
+                        TunnelKind::Ngrok,
+                        addr.port(),
+                        ProxyMode::Direct,
+                        Box::new(YieldHealthProvider {
+                            url: health_url.clone(),
+                            delay: Duration::from_millis(2),
+                            disconnects: Arc::clone(&disconnects),
+                        }),
+                        Some(Arc::clone(&cb)),
+                    );
+                    let s2 = mgr.start_with_provider(
+                        TunnelKind::Ngrok,
+                        addr.port(),
+                        ProxyMode::Direct,
+                        Box::new(YieldHealthProvider {
+                            url: health_url.clone(),
+                            delay: Duration::ZERO,
+                            disconnects: Arc::clone(&disconnects),
+                        }),
+                        Some(Arc::clone(&cb)),
+                    );
+                    let stopper = async {
+                        tokio::task::yield_now().await;
+                        let st = mgr.stop(Some(Arc::clone(&cb))).await;
+                        post_stop.store(true, Ordering::SeqCst);
+                        st
+                    };
+                    let (_, _, stopped) = tokio::join!(s1, s2, stopper);
+                    assert_eq!(stopped, TunnelState::Off, "iter {} stop must return Off", iter);
+                }
+                _ => {
+                    let mgr_bg = mgr.clone();
+                    let url_bg = health_url.clone();
+                    let cb_bg = Arc::clone(&cb);
+                    let entered = Arc::new(AtomicBool::new(false));
+                    let entered_srv = Arc::clone(&entered);
+
+                    struct SignalProvider {
+                        url: String,
+                        entered: Arc<AtomicBool>,
+                    }
+                    #[async_trait]
+                    impl TunnelProvider for SignalProvider {
+                        async fn connect(&mut self, _local_port: u16) -> Result<String, AppError> {
+                            self.entered.store(true, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Ok(self.url.clone())
+                        }
+                        async fn disconnect(&mut self) -> Result<(), AppError> {
+                            Ok(())
+                        }
+                    }
+
+                    let t1 = tokio::spawn(async move {
+                        mgr_bg
+                            .start_with_provider(
+                                TunnelKind::Ngrok,
+                                addr.port(),
+                                ProxyMode::Direct,
+                                Box::new(SignalProvider {
+                                    url: url_bg,
+                                    entered: entered_srv,
+                                }),
+                                Some(cb_bg),
+                            )
+                            .await
+                    });
+                    while !entered.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    let mgr_q = mgr.clone();
+                    let url_q = health_url.clone();
+                    let d_q = Arc::clone(&disconnects);
+                    let cb_q = Arc::clone(&cb);
+                    let t2_entered = Arc::new(AtomicBool::new(false));
+                    let t2_flag = Arc::clone(&t2_entered);
+                    let t2 = tokio::spawn(async move {
+                        t2_flag.store(true, Ordering::SeqCst);
+                        mgr_q
+                            .start_with_provider(
+                                TunnelKind::Ngrok,
+                                addr.port(),
+                                ProxyMode::Direct,
+                                Box::new(YieldHealthProvider {
+                                    url: url_q,
+                                    delay: Duration::ZERO,
+                                    disconnects: d_q,
+                                }),
+                                Some(cb_q),
+                            )
+                            .await
+                    });
+                    while !t2_entered.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let stopped = mgr.stop(Some(Arc::clone(&cb))).await;
+                    post_stop.store(true, Ordering::SeqCst);
+                    assert_eq!(stopped, TunnelState::Off, "iter {} stop must return Off", iter);
+                    let _ = t1.await.unwrap();
+                    let _ = t2.await.unwrap();
+                }
+            }
+
+            assert_eq!(
+                mgr.state(),
+                TunnelState::Off,
+                "iter {} final state must be Off",
+                iter
+            );
+            assert_eq!(mgr.active_kind(), None, "iter {} active_kind must be None", iter);
+            let flashes = cb_after_stop.lock().unwrap().clone();
+            assert!(
+                flashes.is_empty(),
+                "iter {} callback flashed after stop(): {:?}",
+                iter,
+                flashes
+            );
+        }
+
+        health_srv.abort();
     }
 }

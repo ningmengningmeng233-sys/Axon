@@ -21,11 +21,14 @@ import { createBrandIconElement } from '../shared/brand_icons.ts';
 import {
   buildAreaSplineModel,
   buildRichTrendChartModel,
+  computeCacheHitRate,
   computeComparisonMatrix,
   computeRangeWindowComparison,
   computeToolTokenSplit,
   formatDeltaBadgeText,
+  formatWorkspaceProjectName,
   localTodayKey,
+  middleEllipsisModel,
   shortDateMd,
   type PeriodComparison,
   type RichTrendPoint,
@@ -199,7 +202,7 @@ export function renderHomeTrendSpline(
 
   const svg = mkSvg('svg', {
     class: 'home-spline-svg',
-    viewBox: `0 0 ${model.width} ${model.height}`,
+    viewBox: `-4 0 ${model.width + 8} ${model.height + 4}`,
     preserveAspectRatio: 'none',
     width: '100%',
     height: '70',
@@ -428,10 +431,13 @@ export function renderTrendsCompareView(
     todayCost,
     todayKey,
   );
+  const plotLeftOffset = 38;
+  const plotModelWidth = 280;
+  const svgTotalWidth = 326;
   const chartModel = buildRichTrendChartModel(monitor.daily_history, {
     days: viewState.days,
     metric: viewState.metric,
-    width: 320,
+    width: plotModelWidth,
     height: 136,
     liveTodayTokens: todayTok,
     liveTodayCostUsd: todayCost,
@@ -510,9 +516,9 @@ export function renderTrendsCompareView(
   } else {
     const svg = mkSvg('svg', {
       class: 'trend-svg',
-      viewBox: `0 0 ${chartModel.width} ${chartModel.height}`,
+      viewBox: `0 0 ${svgTotalWidth} ${chartModel.height + 6}`,
       width: '100%',
-      height: '136',
+      height: '142',
     });
 
     const formatTick = (v: number): string => {
@@ -522,7 +528,7 @@ export function renderTrendsCompareView(
         : formatCompactTokens(v);
     };
 
-    // 3 dashed horizontal reference gridlines (top, mid, baseline)
+    // 3 dashed horizontal reference gridlines (top, mid, baseline) with dedicated left Y-axis column
     const padTop = 14;
     const baselineY = chartModel.height - 4;
     const midY = (padTop + baselineY) / 2;
@@ -535,22 +541,26 @@ export function renderTrendsCompareView(
       svg.appendChild(
         mkSvg('line', {
           class: 'trend-grid-line',
-          x1: 2,
+          x1: plotLeftOffset + 2,
           y1: gr.y.toFixed(1),
-          x2: chartModel.width - 2,
+          x2: svgTotalWidth - 6,
           y2: gr.y.toFixed(1),
         }),
       );
       if (gr.label) {
         const tick = mkSvg('text', {
           class: 'trend-axis-tick',
-          x: 4,
-          y: (gr.y - 3).toFixed(1),
+          x: plotLeftOffset - 3,
+          y: (gr.y + 4).toFixed(1),
+          'text-anchor': 'end',
         });
         tick.textContent = gr.label;
         svg.appendChild(tick);
       }
     }
+
+    const plotGroup = mkSvg('g', { transform: `translate(${plotLeftOffset}, 0)` });
+    svg.appendChild(plotGroup);
 
     if (viewState.chartMode === 'area') {
       const cPal = getThemeChartPalette(isLightSurface());
@@ -587,16 +597,16 @@ export function renderTrendsCompareView(
       svg.appendChild(defs);
 
       if (chartModel.areaPath) {
-        svg.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath, fill: 'url(#lb-trend-area-grad)' }));
+        plotGroup.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath, fill: 'url(#lb-trend-area-grad)' }));
       }
       if (chartModel.ma7Path) {
-        svg.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
+        plotGroup.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
       }
       if (chartModel.linePath) {
-        svg.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath, stroke: 'url(#lb-trend-stroke-grad)' }));
+        plotGroup.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath, stroke: 'url(#lb-trend-stroke-grad)' }));
       }
       if (chartModel.peakPoint) {
-        svg.appendChild(
+        plotGroup.appendChild(
           mkSvg('circle', {
             class: 'trend-peak-dot',
             cx: chartModel.peakPoint.x,
@@ -620,12 +630,14 @@ export function renderTrendsCompareView(
         cy: -20,
         r: 4,
       });
-      svg.append(crosshair, hoverDot);
+      plotGroup.append(crosshair, hoverDot);
 
       svg.addEventListener('mousemove', (ev) => {
         const rect = svg.getBoundingClientRect();
         if (rect.width <= 0 || chartModel.points.length === 0) return;
-        const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+        const svgX = ((ev.clientX - rect.left) / rect.width) * svgTotalWidth;
+        const innerSpan = Math.max(1, plotModelWidth - 8);
+        const ratio = Math.max(0, Math.min(1, (svgX - plotLeftOffset - 4) / innerSpan));
         const idx = Math.round(ratio * (chartModel.points.length - 1));
         const pt = chartModel.points[idx];
         if (!pt) return;
@@ -659,7 +671,7 @@ export function renderTrendsCompareView(
         const totalH = chartModel.maxValue > 0 ? (pt.value / chartModel.maxValue) * innerH : 0;
 
         if (totalH <= 0.5) {
-          svg.appendChild(
+          plotGroup.appendChild(
             mkSvg('line', {
               class: `spark-zero${i === count - 1 ? ' is-last' : ''}`,
               x1: x.toFixed(1),
@@ -669,7 +681,7 @@ export function renderTrendsCompareView(
             }),
           );
         } else if (pt.segments.length === 0) {
-          svg.appendChild(
+          plotGroup.appendChild(
             mkSvg('rect', {
               class: 'trend-stack-bar',
               x: x.toFixed(1),
@@ -688,7 +700,7 @@ export function renderTrendsCompareView(
             const segY = Math.max(padTop, curBottom - segH);
             const drawH = Math.max(1, curBottom - segY);
             const isTopSeg = sIdx === pt.segments.length - 1;
-            svg.appendChild(
+            plotGroup.appendChild(
               mkSvg('rect', {
                 class: 'trend-stack-bar',
                 x: x.toFixed(1),
@@ -712,7 +724,7 @@ export function renderTrendsCompareView(
         });
         hit.addEventListener('mouseenter', () => setHoverReadout(pt));
         hit.addEventListener('click', () => callbacks.onOpenWideDashboard());
-        svg.appendChild(hit);
+        plotGroup.appendChild(hit);
       }
       svg.addEventListener('mouseleave', () => setDefaultReadout());
     }
@@ -921,7 +933,7 @@ export function renderToolsDeepView(
       const mWrap = mk('div', 'tool-models-sublist');
       for (const m of client.models.slice(0, 10)) {
         const mRow = mk('div', 'model-sub-row');
-        const mName = mk('span', 'model-sub-name', m.model);
+        const mName = mk('span', 'model-sub-name', middleEllipsisModel(m.model, 24));
         mName.title = `${m.provider} / ${m.model} (${m.message_count} 次调用)`;
         const speed = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
         mRow.append(
@@ -1019,9 +1031,10 @@ export function renderProjectsDeepView(
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
-    const icon = createBrandIconElement(project.clients[0]?.id, { label: project.label, size: 18 });
-    const title = mk('span', 'bd-title', project.label);
-    title.title = project.path || project.label;
+    const wsInfo = formatWorkspaceProjectName(project.key, project.label, project.path);
+    const icon = createBrandIconElement(project.clients[0]?.id, { label: wsInfo.label, size: 18 });
+    const title = mk('span', 'bd-title', wsInfo.label);
+    title.title = wsInfo.fullPath;
     left.append(icon, title);
     if (project.session_count > 0) {
       left.appendChild(mk('span', 'bd-raw', `${project.session_count}对话`));
@@ -1047,9 +1060,9 @@ export function renderProjectsDeepView(
     const inner = mk('div', 'row-accordion-inner');
     const content = mk('div', 'acc-content');
 
-    if (project.path) {
-      const pathEl = mk('div', 'project-path-sub', project.path);
-      pathEl.title = project.path;
+    if (project.path && !wsInfo.isUnassigned) {
+      const pathEl = mk('div', 'project-path-sub', wsInfo.fullPath);
+      pathEl.title = wsInfo.fullPath;
       content.appendChild(pathEl);
     }
 
@@ -1071,7 +1084,7 @@ export function renderProjectsDeepView(
       const mWrap = mk('div', 'tool-models-sublist');
       for (const m of project.models.slice(0, 8)) {
         const mRow = mk('div', 'model-sub-row');
-        const mName = mk('span', 'model-sub-name', m.model);
+        const mName = mk('span', 'model-sub-name', middleEllipsisModel(m.model, 24));
         mName.title = `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}`;
         mRow.append(
           mName,
@@ -1155,7 +1168,7 @@ export function renderModelsDeepView(
 
     const left = mk('div', 'bd-name');
     const icon = createBrandIconElement(m.model, { provider: m.provider, label: m.model, size: 18 });
-    const title = mk('span', 'bd-title', m.model);
+    const title = mk('span', 'bd-title', middleEllipsisModel(m.model, 24));
     title.title = `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}\n输入 ${formatExactNum(m.input_tokens)} · 缓存 ${formatExactNum(m.cache_read_tokens)} · 输出 ${formatExactNum(m.output_tokens)}`;
     left.append(icon, title, mk('span', 'bd-raw', getVendorLabel(m.client_id)));
 
@@ -1172,8 +1185,7 @@ export function renderModelsDeepView(
     fill.style.background = getUsageIntensityGradient(curVal / totalM, isLightSurface(), m.total_tokens, period);
     bar.appendChild(fill);
 
-    const cacheDenom = m.input_tokens + m.cache_read_tokens;
-    const hitPct = cacheDenom > 0 ? Math.round((m.cache_read_tokens / cacheDenom) * 100) : 0;
+    const hitPct = Math.round(computeCacheHitRate(m));
     const speedPart = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
     const subMeta = mk('div', 'model-rank-sub');
     subMeta.appendChild(mk('span', undefined, `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`));

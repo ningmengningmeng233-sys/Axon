@@ -33,6 +33,7 @@ export interface WorkspaceSafetyPolicy {
   auto_approve_readonly_cmds: boolean;
   auto_approve_normal_writes: boolean;
   trusted_auto_approve?: boolean;
+  allowed_command_prefixes?: string[];
 }
 
 export interface AppearanceConfig {
@@ -138,6 +139,7 @@ export interface AppConfig {
   ball_menu_shortcuts?: BallMenuShortcut[];
   keep_awake_on_tunnel?: boolean;
   lan_gate_pin?: string | null;
+  pinky_bridge_enabled?: boolean;
 }
 
 export interface BallMenuShortcut {
@@ -210,6 +212,9 @@ export interface AppStateSnapshot {
   last_mcp_connected?: McpClientConnectedEvent | null;
   cloud_connected?: boolean;
   last_cloud_workspace_name?: string | null;
+  gemini_bridge?: GeminiBridgeStatus;
+  pinky?: PinkyStatus;
+  owner_notes_count?: number;
 }
 
 export interface TokenToolEntry {
@@ -483,15 +488,29 @@ export interface ApprovalVerifiedFacts {
   raw_diff?: string | null;
 }
 
+export type ApprovalKind =
+  | 'FileWrite'
+  | 'ScriptWrite'
+  | 'Delete'
+  | 'Move'
+  | 'OAuthPairing'
+  | 'WindowScreenshot'
+  | { BinaryWrite: { chunk_token?: string | null } }
+  | { Command: RiskLevel }
+  | { PhoneSensitive: string }
+  | (string & {})
+  | Record<string, unknown>;
+
 export interface ApprovalRequestPayload {
   id: string;
   workspace_id: string;
-  kind: unknown;
+  kind: ApprovalKind;
   risk_level: RiskLevel;
   title: string;
   detail: string;
   diff_preview: string | null;
   allow_session_grant: boolean;
+  allow_similar_prefix?: string | null;
   timeout_secs: number;
   editable_command?: string | null;
   ai_reason?: string | null;
@@ -549,6 +568,7 @@ export interface SaveSettingsPayload {
   custom_token?: string | null;
   keep_awake_on_tunnel?: boolean;
   lan_gate_pin?: string | null;
+  pinky_bridge_enabled?: boolean;
 }
 
 export interface AppearanceUpdatedPayload {
@@ -693,6 +713,50 @@ export interface RemoteConfigState {
   published_at?: string | null;
 }
 
+export interface AwayReadinessEnv {
+  platform: string;
+  ac_sleep_timeout_mins: number | null;
+  power_plan_name?: string | null;
+  oauth_min_remaining_days?: number | null;
+  oauth_client_count?: number;
+  can_disable_ac_sleep?: boolean;
+}
+
+export interface GeminiBridgeStatus {
+  has_token: boolean;
+  token_masked: string | null;
+  gemini_mcp_url: string | null;
+  native_host_registered_chromium: boolean;
+  native_host_registered_firefox: boolean;
+  registered_chromium_ids: string[];
+  registered_firefox_ids: string[];
+  control_port: number | null;
+  extension_dir: string | null;
+}
+
+export interface GeminiTokenIssueResult {
+  token: string;
+  token_masked: string;
+  gemini_mcp_url: string | null;
+}
+
+export interface PinkyStatus {
+  installed: boolean;
+  exe_path: string | null;
+  running_http: boolean;
+  http_port: number;
+  has_token: boolean;
+  bridge_enabled: boolean;
+  remote_mcp_url: string | null;
+}
+
+export interface OwnerNoteItem {
+  id: string;
+  client_tag: string;
+  text: string;
+  created_at_ms: number;
+}
+
 export interface HubSnapshot {
   tailscale: TailscaleEnvStatus;
   cloudflared_installed: boolean;
@@ -703,6 +767,8 @@ export interface HubSnapshot {
   lan_ips?: string[];
   active_gates?: GateInfo[];
   presets?: HubServiceProfile[];
+  gemini_bridge?: GeminiBridgeStatus;
+  pinky?: PinkyStatus;
 }
 
 export interface HubActionResult {
@@ -1200,7 +1266,21 @@ export const ipc = {
     rememberSession: boolean,
     editedCommand?: string | null,
     trustWorkspace = false,
-  ) => c<boolean>('resolve_approval', { id, approved, rememberSession, editedCommand: editedCommand ?? null, trustWorkspace }),
+    allowSimilarPrefix?: string | null,
+    grantMode?: string | null,
+  ) =>
+    c<boolean>('resolve_approval', {
+      id,
+      approved,
+      rememberSession,
+      editedCommand: editedCommand ?? null,
+      trustWorkspace,
+      allowSimilarPrefix: allowSimilarPrefix ?? null,
+      grantMode: grantMode ?? null,
+    }),
+  revokeCommandPrefix: (workspaceId: string, prefix: string) =>
+    c<boolean>('revoke_command_prefix', { workspaceId, prefix }),
+  showMainPanel: z<void>('show_main_panel'),
   setWorkspaceTrust: (trusted: boolean) => c<boolean>('set_workspace_trust', { trusted }),
   focusApprovalWindow: z<boolean>('focus_approval_window'),
   undoCheckpoint: (checkpointId?: string, recentMinutes?: number) =>
@@ -1307,4 +1387,54 @@ export const ipc = {
   refreshRemoteConfig: z<RemoteConfigState>('refresh_remote_config'),
   getBackgroundImage: z<BackgroundImagePayload | null>('get_background_image'),
   setBackgroundImage: (dataUrl: string | null) => c<AppStateSnapshot>('set_background_image', { dataUrl }),
+
+  // Wave 2 生态接口（静态预览向后兼容）
+  getAwayReadinessEnv: (): Promise<AwayReadinessEnv> =>
+    isTauriRuntime()
+      ? c<AwayReadinessEnv>('get_away_readiness_env')
+      : Promise.resolve({
+          platform: 'web',
+          ac_sleep_timeout_mins: null,
+          power_plan_name: null,
+          oauth_min_remaining_days: null,
+          oauth_client_count: 0,
+          can_disable_ac_sleep: false,
+        }),
+  getGeminiBridgeStatus: (): Promise<GeminiBridgeStatus> =>
+    isTauriRuntime()
+      ? c<GeminiBridgeStatus>('get_gemini_bridge_status')
+      : Promise.resolve({
+          has_token: false,
+          token_masked: null,
+          gemini_mcp_url: null,
+          native_host_registered_chromium: false,
+          native_host_registered_firefox: false,
+          registered_chromium_ids: [],
+          registered_firefox_ids: [],
+          control_port: null,
+          extension_dir: null,
+        }),
+  issueGeminiPathToken: z<GeminiTokenIssueResult>('issue_gemini_path_token'),
+  revokeGeminiPathToken: z<boolean>('revoke_gemini_path_token'),
+  registerGeminiExtensionHost: (browser: 'chromium' | 'firefox', extensionId: string) =>
+    c<HubActionResult>('register_gemini_extension_host', { browser, extensionId }),
+  openGeminiExtensionFolder: z<void>('open_gemini_extension_folder'),
+  getPinkyStatus: (): Promise<PinkyStatus> =>
+    isTauriRuntime()
+      ? c<PinkyStatus>('get_pinky_status')
+      : Promise.resolve({
+          installed: false,
+          exe_path: null,
+          running_http: false,
+          http_port: 7465,
+          has_token: false,
+          bridge_enabled: false,
+          remote_mcp_url: null,
+        }),
+  setPinkyBridgeEnabled: (enabled: boolean) => c<PinkyStatus>('set_pinky_bridge_enabled', { enabled }),
+  savePinkyAgentToken: (token: string) => c<PinkyStatus>('save_pinky_agent_token', { token }),
+  launchPinkyApp: z<HubActionResult>('launch_pinky_app'),
+  listOwnerNotes: (): Promise<OwnerNoteItem[]> =>
+    isTauriRuntime() ? c<OwnerNoteItem[]>('list_owner_notes') : Promise.resolve([]),
+  cancelOwnerNote: (id: string) => c<boolean>('cancel_owner_note', { id }),
 };

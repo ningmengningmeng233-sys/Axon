@@ -603,7 +603,7 @@ impl BridgeFingerprintEngine {
                 ));
             }
             return Some(format!(
-                "⚠️ 疑似后台换模型或降智：{}（上次留档 {}）",
+                "[WARN] 疑似后台换模型或降智：{}（上次留档 {}）",
                 parts.join("；"),
                 prev.digest
             ));

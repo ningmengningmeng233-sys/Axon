@@ -203,26 +203,7 @@ impl JobManager {
 
         {
             let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() >= 20 {
-                let mut finished: Vec<(String, Instant)> = guard
-                    .iter()
-                    .filter_map(|(k, rec)| {
-                        let done = rec
-                            .exit_code
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .is_some();
-                        done.then_some((k.clone(), rec.created_at))
-                    })
-                    .collect();
-                if finished.len() > 20 {
-                    finished.sort_by_key(|(_, ts)| *ts);
-                    let to_remove = finished.len() - 20;
-                    for (old_id, _) in finished.into_iter().take(to_remove) {
-                        guard.remove(&old_id);
-                    }
-                }
-            }
+            trim_jobs_to_fit(&mut guard);
             guard.insert(job_id.clone(), Arc::clone(&record));
         }
 
@@ -457,6 +438,28 @@ impl JobManager {
     }
 }
 
+fn trim_jobs_to_fit(guard: &mut HashMap<String, Arc<JobRecord>>) {
+    if guard.len() < 20 {
+        return;
+    }
+    let need_evict = guard.len() - 19;
+    let mut finished: Vec<(String, Instant)> = guard
+        .iter()
+        .filter_map(|(k, rec)| {
+            let done = rec
+                .exit_code
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            done.then_some((k.clone(), rec.created_at))
+        })
+        .collect();
+    finished.sort_by_key(|(_, ts)| *ts);
+    for (old_id, _) in finished.into_iter().take(need_evict) {
+        guard.remove(&old_id);
+    }
+}
+
 fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec<u8>>>) {
     std::thread::spawn(move || {
         let mut tmp = [0u8; 4096];
@@ -472,4 +475,46 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dummy_record(id: &str, exit: Option<i32>, age_ms: u64) -> Arc<JobRecord> {
+        Arc::new(JobRecord {
+            job_id: id.to_string(),
+            workspace_id: "ws-jobs".to_string(),
+            command: "echo ok".to_string(),
+            child: Arc::new(Mutex::new(None)),
+            output: Arc::new(Mutex::new(Vec::new())),
+            exit_code: Arc::new(Mutex::new(exit)),
+            done: Arc::new(tokio::sync::Notify::new()),
+            created_at: Instant::now() - Duration::from_millis(age_ms),
+        })
+    }
+
+    #[test]
+    fn trim_jobs_to_fit_enforces_exact_20_cap_without_off_by_one() {
+        let mut map = HashMap::new();
+        for i in 0..20 {
+            let id = format!("job_done_{}", i);
+            map.insert(id.clone(), mk_dummy_record(&id, Some(0), (30 - i) as u64));
+        }
+        assert_eq!(map.len(), 20);
+
+        // Before inserting the 21st job, trim_jobs_to_fit must evict oldest finished down to 19
+        trim_jobs_to_fit(&mut map);
+        assert_eq!(map.len(), 19);
+        assert!(!map.contains_key("job_done_0"), "oldest finished job must be evicted");
+        assert!(map.contains_key("job_done_19"));
+
+        // Mixed: 18 finished + 2 running = 20 -> must still evict oldest finished down to 19
+        map.insert("job_run_a".into(), mk_dummy_record("job_run_a", None, 100));
+        assert_eq!(map.len(), 20);
+        trim_jobs_to_fit(&mut map);
+        assert_eq!(map.len(), 19);
+        assert!(map.contains_key("job_run_a"), "running job must never be evicted");
+        assert!(!map.contains_key("job_done_1"), "oldest remaining finished job must be evicted");
+    }
 }

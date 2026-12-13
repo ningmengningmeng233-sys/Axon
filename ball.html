@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智枢 试验版 · 悬浮球</title>
+<link rel="stylesheet" href="/src/shared/glisse.css" />
 <link rel="stylesheet" href="/src/ball/ball.css" />
 </head>
 <body>
@@ -15,7 +16,6 @@
         <img id="orb-skin-img" class="orb-skin-img" alt="智枢灵动岛" draggable="false" />
       </div>
       <span class="orb-badge" id="orb-badge"></span>
-      <span class="orb-spend-chip" id="orb-spend-chip" hidden></span>
     </div>
     <div class="island-content" id="orb-pill" hidden>
       <span class="pill-dot" id="pill-dot" hidden></span>
@@ -25,14 +25,14 @@
         <span class="island-sub" id="island-sub"></span>
       </div>
       <div class="island-acts" id="island-acts" hidden>
-        <button class="island-act-btn is-stop" id="btn-island-stop" type="button" hidden title="紧急刹车：立刻截断云端远程操控">
+        <button class="island-act-btn is-stop" id="btn-island-stop" type="button" hidden title="断开：立刻断开云端连接">
           <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8"></rect></svg>
         </button>
         <button class="island-act-btn" id="btn-island-dash" type="button" title="打开用量统计">
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect></svg>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect></svg>
         </button>
         <button class="island-act-btn" id="btn-island-fp" type="button" title="打开中转站一键验真台">
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path></svg>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path></svg>
         </button>
       </div>
     </div>

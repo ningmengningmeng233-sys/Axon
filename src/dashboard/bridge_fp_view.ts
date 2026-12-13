@@ -1,4 +1,5 @@
 import { formatRelativeTime } from '../shared/format.ts';
+import { renderIconHtml } from '../shared/icons.ts';
 import { formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
 import type { BridgePeerProfile, BridgeQuizReport } from '../shared/ipc.ts';
 import { escapeXml as x } from './charts.ts';
@@ -75,7 +76,7 @@ function reportCard(r: BridgeQuizReport): string {
   const drift = r.drift_summary;
   const driftWarn = !!drift && !/一致/.test(drift);
   const driftBar = drift
-    ? `<div class="bfp-drift${driftWarn ? ' is-warn' : ''}">${driftWarn ? '⚠️ ' : '✅ '}${x(drift)}</div>`
+    ? `<div class="bfp-drift${driftWarn ? ' is-warn' : ''}">${renderIconHtml(driftWarn ? 'warning' : 'check', { size: 14 })}<span>${x(drift)}</span></div>`
     : '';
   const findings = r.findings
     .slice(0, 6)

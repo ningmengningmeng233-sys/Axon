@@ -21,8 +21,21 @@ interface RimEntry {
 }
 
 const SHELL_SELECTOR = '.shell, .dash-shell';
-const CARD_SELECTOR =
-  '.home-card, .bridge-bar, .session-card, .dash-panel-card, .dash-cards, .dash-breakdown-col, .dash-proj-card, .dash-limit-card';
+const CARD_SELECTOR = [
+  '.home-card',
+  '.bridge-bar',
+  '.session-card',
+  '.limit-provider-card',
+  '.bd-row',
+  '.subview-card',
+  '.cmp-card',
+  '.trend-chart-card',
+  '.dash-panel-card',
+  '.dash-cards',
+  '.dash-breakdown-col',
+  '.dash-proj-card',
+  '.dash-limit-card',
+].join(', ');
 const RIM_CANVAS_CLASS = 'prism-rim-cv';
 
 const RIM_PALETTES: Readonly<Record<RimTone, ReadonlyArray<RimStop>>> = {
@@ -101,7 +114,17 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   const MIN_FRAME_MS = 32;
   let destroyed = false;
 
-  const isOptical = (): boolean => root.dataset.surfaceStyle === 'optical';
+  const motionMq =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null;
+  let reducedMotion = Boolean(motionMq?.matches);
+
+  const isSurfaceFxEnabled = (): boolean =>
+    !reducedMotion &&
+    (root.dataset.surfaceStyle === 'optical' ||
+      root.dataset.surfaceStyle === 'glass' ||
+      root.dataset.themePreset === 'smoked-glass');
   const resolveTone = (): RimTone => {
     if (root.dataset.theme === 'light') return 'light';
     if (root.dataset.themePreset === 'warm-carbon') return 'warm';
@@ -198,7 +221,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   };
 
   const rebuildEntries = (): void => {
-    if (!isOptical()) {
+    if (!isSurfaceFxEnabled()) {
       removeAllCanvases();
       return;
     }
@@ -381,7 +404,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   const paint = (): void => {
     rafId = 0;
     if (destroyed) return;
-    if (!isOptical() || doc.visibilityState === 'hidden') {
+    if (!isSurfaceFxEnabled() || doc.visibilityState === 'hidden') {
       shrinkCleared(true);
       return;
     }
@@ -415,7 +438,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
   };
 
   const onMove = (ev: PointerEvent): void => {
-    if (!isOptical()) return;
+    if (!isSurfaceFxEnabled()) return;
     pointerX = ev.clientX;
     pointerY = ev.clientY;
     schedule();
@@ -443,7 +466,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
 
   const onScrollOrResize = (): void => {
     cacheDirty = true;
-    if (pointerX >= -1000 && isOptical()) schedule();
+    if (pointerX >= -1000 && isSurfaceFxEnabled()) schedule();
   };
 
   const onVisibility = (): void => {
@@ -452,11 +475,20 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     }
   };
 
+  const onMotionChange = (ev: MediaQueryListEvent): void => {
+    reducedMotion = ev.matches;
+    if (reducedMotion) {
+      onBlurOrHidden();
+      removeAllCanvases();
+    }
+  };
+  motionMq?.addEventListener?.('change', onMotionChange);
+
   const attrObserver =
     typeof MutationObserver === 'function'
       ? new MutationObserver(() => {
           cacheDirty = true;
-          if (!isOptical()) {
+          if (!isSurfaceFxEnabled()) {
             removeAllCanvases();
           } else if (pointerX >= -1000) {
             schedule();
@@ -479,6 +511,7 @@ export function installPrismPointerFx(doc: Document = document): () => void {
     destroyed = true;
     if (rafId) window.cancelAnimationFrame(rafId);
     if (throttleId) window.clearTimeout(throttleId);
+    motionMq?.removeEventListener?.('change', onMotionChange);
     attrObserver?.disconnect();
     doc.removeEventListener('pointermove', onMove);
     doc.removeEventListener('pointerleave', onReset);

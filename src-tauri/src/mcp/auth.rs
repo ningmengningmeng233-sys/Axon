@@ -33,6 +33,7 @@ pub struct AuthResult {
     pub authorized: bool,
     pub read_only_scope: bool,
     pub client_id: Option<String>,
+    pub client_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +92,7 @@ struct PendingAuthTx {
     redirect_uri: String,
     code_challenge: String,
     state: Option<String>,
+    resource_path: Option<String>,
     expires_at_unix: u64,
 }
 
@@ -100,6 +102,7 @@ struct IssuedAuthCode {
     redirect_uri: String,
     code_challenge: String,
     read_only: bool,
+    resource_path: Option<String>,
     expires_at_unix: u64,
 }
 
@@ -109,6 +112,7 @@ struct OAuthInner {
     registered_clients: Vec<RegisteredOAuthClient>,
     pending_txs: HashMap<String, PendingAuthTx>,
     auth_codes: HashMap<String, IssuedAuthCode>,
+    token_resources: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -131,6 +135,7 @@ impl OAuthPairingState {
                 registered_clients: Vec::new(),
                 pending_txs: HashMap::new(),
                 auth_codes: HashMap::new(),
+                token_resources: HashMap::new(),
             })),
             secrets_store,
             secrets_bundle,
@@ -207,12 +212,35 @@ impl OAuthPairingState {
         code_challenge_method: &str,
         state: Option<String>,
     ) -> Result<(String, String), OAuthError> {
+        self.begin_authorize_tx_with_resource(
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+            state,
+            None,
+        )
+    }
+
+    pub fn begin_authorize_tx_with_resource(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        code_challenge_method: &str,
+        state: Option<String>,
+        resource: Option<&str>,
+    ) -> Result<(String, String), OAuthError> {
         if !self.is_window_open() {
             return Err(OAuthError::WindowClosed);
         }
         if code_challenge_method != "S256" || !is_valid_pkce_challenge(code_challenge) {
             return Err(OAuthError::InvalidPkce);
         }
+        let resource_path = match resource.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => Some(normalize_resource_path(r)?),
+            None => None,
+        };
         let now = now_unix_secs();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(client) = guard
@@ -239,6 +267,7 @@ impl OAuthPairingState {
                 redirect_uri: redirect_uri.to_string(),
                 code_challenge: code_challenge.to_string(),
                 state,
+                resource_path,
                 expires_at_unix: now.saturating_add(300),
             },
         );
@@ -256,7 +285,7 @@ impl OAuthPairingState {
         F: FnOnce(String, bool) -> Fut,
         Fut: Future<Output = bool>,
     {
-        let (client_id, client_name, redirect_uri, code_challenge, state) = {
+        let (client_id, client_name, redirect_uri, code_challenge, state, resource_path) = {
             let now = now_unix_secs();
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.pending_txs.retain(|_, tx| tx.expires_at_unix > now);
@@ -271,6 +300,7 @@ impl OAuthPairingState {
                 tx.redirect_uri.clone(),
                 tx.code_challenge.clone(),
                 tx.state.clone(),
+                tx.resource_path.clone(),
             );
             let Some(ref mut win) = guard.window else {
                 return Err(OAuthError::WindowClosed);
@@ -317,6 +347,7 @@ impl OAuthPairingState {
                 redirect_uri: redirect_uri.clone(),
                 code_challenge,
                 read_only,
+                resource_path,
                 expires_at_unix: now.saturating_add(120),
             },
         );
@@ -339,12 +370,44 @@ impl OAuthPairingState {
         F: FnOnce(String, bool) -> Fut,
         Fut: Future<Output = bool>,
     {
-        let (tx_id, _) = self.begin_authorize_tx(
+        self.issue_auth_code_direct_with_resource(
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+            pin,
+            read_only,
+            state,
+            None,
+            confirm_desktop,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_auth_code_direct_with_resource<F, Fut>(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        code_challenge: &str,
+        code_challenge_method: &str,
+        pin: &str,
+        read_only: bool,
+        state: Option<String>,
+        resource: Option<&str>,
+        confirm_desktop: F,
+    ) -> Result<(String, String, Option<String>), OAuthError>
+    where
+        F: FnOnce(String, bool) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let (tx_id, _) = self.begin_authorize_tx_with_resource(
             client_id,
             redirect_uri,
             code_challenge,
             code_challenge_method,
             state,
+            resource,
         )?;
         self.issue_auth_code_for_tx(&tx_id, pin, read_only, confirm_desktop)
             .await
@@ -357,9 +420,24 @@ impl OAuthPairingState {
         redirect_uri: &str,
         code_verifier: &str,
     ) -> Result<IssuedOAuthToken, OAuthError> {
+        self.exchange_auth_code_with_resource(code, client_id, redirect_uri, code_verifier, None)
+    }
+
+    pub fn exchange_auth_code_with_resource(
+        &self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+        resource: Option<&str>,
+    ) -> Result<IssuedOAuthToken, OAuthError> {
         if !is_valid_pkce_verifier(code_verifier) {
             return Err(OAuthError::InvalidPkce);
         }
+        let req_resource = match resource.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => Some(normalize_resource_path(r)?),
+            None => None,
+        };
         let now = now_unix_secs();
         let entry = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -379,6 +457,14 @@ impl OAuthPairingState {
         if !ct_str_eq(&computed, &entry.code_challenge) {
             return Err(OAuthError::InvalidPkce);
         }
+        if let (Some(auth_res), Some(tok_res)) = (&entry.resource_path, &req_resource) {
+            if !resource_paths_match(auth_res, tok_res) {
+                return Err(OAuthError::InvalidRequest(
+                    "OAuth RFC 8707 resource mismatch".into(),
+                ));
+            }
+        }
+        let bound_resource = req_resource.or(entry.resource_path);
 
         let access_token = generate_mcp_token_192bit();
         let token_hash = sha256_hex(access_token.as_bytes());
@@ -387,12 +473,15 @@ impl OAuthPairingState {
         let record = OAuthClientRecord {
             client_id: entry.client_id.clone(),
             name: entry.client_name,
-            token_hash,
+            token_hash: token_hash.clone(),
             read_only: entry.read_only,
             expires_at_unix,
         };
         let snapshot = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(res_path) = bound_resource {
+                guard.token_resources.insert(token_hash, res_path);
+            }
             guard.clients.push(record);
             guard.clients.clone()
         };
@@ -527,13 +616,17 @@ impl OAuthPairingState {
             .collect()
     }
 
-    fn verify_oauth_token(&self, candidate: &str) -> Option<(String, bool)> {
+    fn verify_oauth_token_with_resource(
+        &self,
+        candidate: &str,
+    ) -> Option<(String, bool, Option<String>)> {
         let cand_hash = sha256_hex(candidate.as_bytes());
         let now = now_unix_secs();
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         for rec in &guard.clients {
             if rec.expires_at_unix > now && ct_str_eq(&rec.token_hash, &cand_hash) {
-                return Some((rec.client_id.clone(), rec.read_only));
+                let bound_res = guard.token_resources.get(&rec.token_hash).cloned();
+                return Some((rec.client_id.clone(), rec.read_only, bound_res));
             }
         }
         None
@@ -551,7 +644,10 @@ impl OAuthPairingState {
 #[derive(Clone)]
 pub struct AuthContext {
     master_token: Arc<Mutex<String>>,
+    gemini_token_hash: Arc<Mutex<Option<String>>>,
     oauth: OAuthPairingState,
+    secrets_store: Option<Arc<dyn SecretsStore>>,
+    secrets_bundle: Option<Arc<Mutex<SecretsBundle>>>,
     allowed_tunnel_host: Arc<Mutex<Option<AllowedTunnelTarget>>>,
     auth_failures: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     unauthorized_cb: Arc<Mutex<Option<UnauthorizedCb>>>,
@@ -564,9 +660,19 @@ impl AuthContext {
         secrets_store: Option<Arc<dyn SecretsStore>>,
         secrets_bundle: Option<Arc<Mutex<SecretsBundle>>>,
     ) -> Self {
+        let initial_gemini_hash = secrets_bundle
+            .as_ref()
+            .and_then(|b| b.lock().ok().and_then(|g| g.gemini_token_hash.clone()));
         Self {
             master_token: Arc::new(Mutex::new(mcp_token)),
-            oauth: OAuthPairingState::new(initial_clients, secrets_store, secrets_bundle),
+            gemini_token_hash: Arc::new(Mutex::new(initial_gemini_hash)),
+            oauth: OAuthPairingState::new(
+                initial_clients,
+                secrets_store.clone(),
+                secrets_bundle.clone(),
+            ),
+            secrets_store,
+            secrets_bundle,
             allowed_tunnel_host: Arc::new(Mutex::new(None)),
             auth_failures: Arc::new(Mutex::new(HashMap::new())),
             unauthorized_cb: Arc::new(Mutex::new(None)),
@@ -677,16 +783,65 @@ impl AuthContext {
         *guard = new_token;
     }
 
+    pub fn set_gemini_token_hash(&self, hash: Option<String>) {
+        let cleaned = hash
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        *self
+            .gemini_token_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cleaned;
+    }
+
+    pub fn has_gemini_token(&self) -> bool {
+        self.gemini_token_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// Issues an independent revocable Gemini path token stored strictly as SHA-256 hash.
+    /// Existing 192-bit `mcp_token` is never rotated or modified.
+    pub fn issue_gemini_token(&self) -> String {
+        let raw_token = generate_mcp_token_192bit();
+        let hash = sha256_hex(raw_token.as_bytes());
+        *self
+            .gemini_token_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hash.clone());
+        if let Some(ref bundle_lock) = self.secrets_bundle {
+            let mut bundle = bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
+            bundle.gemini_token_hash = Some(hash);
+            if let Some(ref store) = self.secrets_store {
+                let _ = store.save(&bundle);
+            }
+        }
+        raw_token
+    }
+
+    pub fn revoke_gemini_token(&self) {
+        *self
+            .gemini_token_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(ref bundle_lock) = self.secrets_bundle {
+            let mut bundle = bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
+            bundle.gemini_token_hash = None;
+            if let Some(ref store) = self.secrets_store {
+                let _ = store.save(&bundle);
+            }
+        }
+    }
+
     pub fn oauth(&self) -> &OAuthPairingState {
         &self.oauth
     }
 
-    pub fn verify_bearer_or_path(
-        &self,
-        path_token: Option<&str>,
-        auth_header: Option<&str>,
-    ) -> AuthResult {
-        let mut candidates: Vec<&str> = Vec::new();
+    fn collect_candidates<'a>(
+        path_token: Option<&'a str>,
+        auth_header: Option<&'a str>,
+    ) -> Vec<&'a str> {
+        let mut candidates: Vec<&'a str> = Vec::new();
         if let Some(pt) = path_token.map(str::trim).filter(|s| !s.is_empty()) {
             candidates.push(pt);
         }
@@ -703,21 +858,79 @@ impl AuthContext {
                 candidates.push(ah);
             }
         }
+        candidates
+    }
 
+    pub fn verify_bearer_or_path(
+        &self,
+        path_token: Option<&str>,
+        auth_header: Option<&str>,
+    ) -> AuthResult {
+        self.verify_bearer_or_path_for_resource(path_token, auth_header, None)
+    }
+
+    pub fn verify_bearer_or_path_for_resource(
+        &self,
+        path_token: Option<&str>,
+        auth_header: Option<&str>,
+        request_resource_path: Option<&str>,
+    ) -> AuthResult {
+        let candidates = Self::collect_candidates(path_token, auth_header);
         let master = self.mcp_token();
+        let gemini_hash_opt = self
+            .gemini_token_hash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
         for cand in candidates {
             if ct_str_eq(&master, cand) {
                 return AuthResult {
                     authorized: true,
                     read_only_scope: false,
                     client_id: None,
+                    client_tag: Some("default".to_string()),
                 };
             }
-            if let Some((client_id, read_only)) = self.oauth.verify_oauth_token(cand) {
+            if let Some(ref gem_hash) = gemini_hash_opt {
+                let cand_hash = sha256_hex(cand.as_bytes());
+                if ct_str_eq(gem_hash, &cand_hash) {
+                    if request_resource_path
+                        .is_some_and(|rp| !resource_paths_match("/mcp", rp))
+                    {
+                        return AuthResult {
+                            authorized: false,
+                            read_only_scope: false,
+                            client_id: Some("gemini".to_string()),
+                            client_tag: Some("gemini".to_string()),
+                        };
+                    }
+                    return AuthResult {
+                        authorized: true,
+                        read_only_scope: false,
+                        client_id: Some("gemini".to_string()),
+                        client_tag: Some("gemini".to_string()),
+                    };
+                }
+            }
+            if let Some((client_id, read_only, bound_res)) =
+                self.oauth.verify_oauth_token_with_resource(cand)
+            {
+                if let (Some(bound), Some(req_rp)) = (&bound_res, request_resource_path) {
+                    if !resource_paths_match(bound, req_rp) {
+                        return AuthResult {
+                            authorized: false,
+                            read_only_scope: read_only,
+                            client_id: Some(client_id),
+                            client_tag: None,
+                        };
+                    }
+                }
                 return AuthResult {
                     authorized: true,
                     read_only_scope: read_only,
-                    client_id: Some(client_id),
+                    client_id: Some(client_id.clone()),
+                    client_tag: Some(format!("oauth:{}", client_id)),
                 };
             }
         }
@@ -726,7 +939,26 @@ impl AuthContext {
             authorized: false,
             read_only_scope: false,
             client_id: None,
+            client_tag: None,
         }
+    }
+
+    pub fn is_token_forbidden_for_resource(
+        &self,
+        path_token: Option<&str>,
+        auth_header: Option<&str>,
+        request_resource_path: &str,
+    ) -> bool {
+        let general = self.verify_bearer_or_path_for_resource(path_token, auth_header, None);
+        if !general.authorized {
+            return false;
+        }
+        let scoped = self.verify_bearer_or_path_for_resource(
+            path_token,
+            auth_header,
+            Some(request_resource_path),
+        );
+        !scoped.authorized
     }
 
     pub fn check_host_and_cors(
@@ -1021,9 +1253,253 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+pub fn normalize_resource_path(raw: &str) -> Result<String, OAuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('#')
+    {
+        return Err(OAuthError::InvalidRequest(
+            "invalid RFC 8707 resource URI".into(),
+        ));
+    }
+    let path_raw = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if parse_authority(auth, false).is_none() {
+            return Err(OAuthError::InvalidRequest(
+                "invalid RFC 8707 resource authority".into(),
+            ));
+        }
+        format!("/{}", path)
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some(parsed) = parse_authority(auth, false) else {
+            return Err(OAuthError::InvalidRequest(
+                "invalid RFC 8707 resource authority".into(),
+            ));
+        };
+        if !is_loopback_host(&parsed.host) {
+            return Err(OAuthError::InvalidRequest(
+                "non-loopback http resource URI is disallowed".into(),
+            ));
+        }
+        format!("/{}", path)
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        return Err(OAuthError::InvalidRequest(
+            "RFC 8707 resource must be an absolute URI or path".into(),
+        ));
+    };
+
+    Ok(canonical_route_prefix(&path_raw))
+}
+
+fn canonical_route_prefix(raw_path_or_uri: &str) -> String {
+    let path_only = if let Some(rest) = strip_prefix_ignore_ascii_case(raw_path_or_uri.trim(), "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw_path_or_uri.trim(), "http://"))
+    {
+        match rest.split_once('/') {
+            Some((_, p)) => format!("/{}", p),
+            None => "/".to_string(),
+        }
+    } else {
+        raw_path_or_uri.trim().to_string()
+    };
+    let no_query = path_only.split('?').next().unwrap_or(&path_only);
+    let trimmed = no_query.trim_end_matches('/');
+    if trimmed == "/pinky-mcp" || trimmed.starts_with("/pinky-mcp/") {
+        "/pinky-mcp".to_string()
+    } else if trimmed == "/mcp" || trimmed.starts_with("/mcp/") {
+        "/mcp".to_string()
+    } else if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn resource_paths_match(bound_path: &str, request_path_or_uri: &str) -> bool {
+    let b = canonical_route_prefix(bound_path);
+    let r = canonical_route_prefix(request_path_or_uri);
+    b == r
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_tagged_token_is_sha256_hashed_and_revocable_without_rotating_master() {
+        let master = generate_mcp_token_192bit();
+        let bundle = Arc::new(Mutex::new(SecretsBundle {
+            mcp_token: master.clone(),
+            ..Default::default()
+        }));
+        let ctx = AuthContext::new(master.clone(), Vec::new(), None, Some(Arc::clone(&bundle)));
+
+        let gem_tok = ctx.issue_gemini_token();
+        assert_ne!(gem_tok, master);
+        assert!(ctx.has_gemini_token());
+        let stored_hash = bundle.lock().unwrap().gemini_token_hash.clone().unwrap();
+        assert_ne!(stored_hash, gem_tok);
+        assert_eq!(stored_hash.len(), 64);
+
+        let res_gem = ctx.verify_bearer_or_path(Some(&gem_tok), None);
+        assert!(res_gem.authorized);
+        assert_eq!(res_gem.client_tag.as_deref(), Some("gemini"));
+
+        // Gemini token must be forbidden on /pinky-mcp
+        assert!(ctx.is_token_forbidden_for_resource(Some(&gem_tok), None, "/pinky-mcp"));
+        assert!(!ctx
+            .verify_bearer_or_path_for_resource(Some(&gem_tok), None, Some("/pinky-mcp"))
+            .authorized);
+
+        // Revoking Gemini token keeps original 192-bit master token 100% intact
+        ctx.revoke_gemini_token();
+        assert!(!ctx.has_gemini_token());
+        assert!(!ctx.verify_bearer_or_path(Some(&gem_tok), None).authorized);
+        let res_master = ctx.verify_bearer_or_path(Some(&master), None);
+        assert!(res_master.authorized);
+        assert_eq!(res_master.client_tag.as_deref(), Some("default"));
+    }
+
+    #[tokio::test]
+    async fn oauth_rfc8707_resource_binds_by_path_across_quick_tunnel_hosts_and_allows_legacy() {
+        let ctx = AuthContext::new_for_test("master_tok_123456");
+        let pin = ctx.oauth().start_pairing_window(300);
+        let reg = ctx
+            .oauth()
+            .register_client(
+                Some("gemini-web"),
+                vec!["https://claude.ai/api/mcp/auth_callback".into()],
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let verifier = "a".repeat(48);
+        let challenge = compute_pkce_s256(&verifier);
+
+        let (code, _, _) = ctx
+            .oauth()
+            .issue_auth_code_direct_with_resource(
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &challenge,
+                "S256",
+                &pin,
+                false,
+                None,
+                Some("https://host-one.trycloudflare.com/mcp"),
+                |_, _| async { true },
+            )
+            .await
+            .unwrap();
+
+        // Mismatched resource on token exchange must fail
+        assert!(ctx
+            .oauth()
+            .exchange_auth_code_with_resource(
+                &code,
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &verifier,
+                Some("https://host-one.trycloudflare.com/pinky-mcp"),
+            )
+            .is_err());
+
+        // Re-issue and exchange with matching /mcp path
+        let pin2 = ctx.oauth().start_pairing_window(300);
+        let (code2, _, _) = ctx
+            .oauth()
+            .issue_auth_code_direct_with_resource(
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &challenge,
+                "S256",
+                &pin2,
+                false,
+                None,
+                Some("https://host-one.trycloudflare.com/mcp"),
+                |_, _| async { true },
+            )
+            .await
+            .unwrap();
+        let issued = ctx
+            .oauth()
+            .exchange_auth_code_with_resource(
+                &code2,
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &verifier,
+                Some("https://host-two.trycloudflare.com/mcp"),
+            )
+            .unwrap();
+
+        // Different Quick Tunnel host with /mcp path is accepted
+        assert!(
+            ctx.verify_bearer_or_path_for_resource(
+                None,
+                Some(&format!("Bearer {}", issued.access_token)),
+                Some("https://host-three.trycloudflare.com/mcp")
+            )
+            .authorized
+        );
+        // Cross-path /pinky-mcp is rejected and flagged forbidden
+        assert!(ctx.is_token_forbidden_for_resource(
+            None,
+            Some(&format!("Bearer {}", issued.access_token)),
+            "/pinky-mcp"
+        ));
+        assert!(
+            !ctx.verify_bearer_or_path_for_resource(
+                None,
+                Some(&format!("Bearer {}", issued.access_token)),
+                Some("/pinky-mcp")
+            )
+            .authorized
+        );
+
+        // Legacy client without resource parameter remains compatible across routes
+        let pin3 = ctx.oauth().start_pairing_window(300);
+        let (code3, _, _) = ctx
+            .oauth()
+            .issue_auth_code_direct(
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &challenge,
+                "S256",
+                &pin3,
+                false,
+                None,
+                |_, _| async { true },
+            )
+            .await
+            .unwrap();
+        let legacy_tok = ctx
+            .oauth()
+            .exchange_auth_code(
+                &code3,
+                &reg.client_id,
+                "https://claude.ai/api/mcp/auth_callback",
+                &verifier,
+            )
+            .unwrap();
+        assert!(
+            ctx.verify_bearer_or_path_for_resource(
+                None,
+                Some(&format!("Bearer {}", legacy_tok.access_token)),
+                Some("/mcp")
+            )
+            .authorized
+        );
+    }
 }

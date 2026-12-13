@@ -1,7 +1,7 @@
 import { localTodayKey } from '../shared/analytics.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
-import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, DailySpendSnapshot, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
+import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
 import { computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, createOrbCanvasController, formatOrbCompactTokens, normalizeOrbSize, normalizeOrbSkin } from './orb_canvas.ts';
 import type { OrbMeterInput, OrbMeterMode, OrbMeterState, OrbMeterTier, OrbSizeTier, OrbSkinId, OrbTelemetry } from './orb_canvas.ts';
 
@@ -55,7 +55,6 @@ function drawTokenSparkline(canvas: HTMLCanvasElement, samples: readonly number[
   if (pts.length < 2) return;
   const col = SPARK_TIER_COLORS[tier] ?? SPARK_TIER_COLORS.calm;
 
-  // Build smooth quadratic path
   const trace = () => {
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
@@ -68,7 +67,6 @@ function drawTokenSparkline(canvas: HTMLCanvasElement, samples: readonly number[
     ctx.lineTo(last.x, last.y);
   };
 
-  // Gradient area fill under curve
   trace();
   ctx.lineTo(pts[pts.length - 1].x, h - 2);
   ctx.lineTo(pts[0].x, h - 2);
@@ -79,7 +77,6 @@ function drawTokenSparkline(canvas: HTMLCanvasElement, samples: readonly number[
   ctx.fillStyle = grad;
   ctx.fill();
 
-  // Luminous curve stroke
   ctx.save();
   trace();
   ctx.strokeStyle = col.stroke;
@@ -91,7 +88,6 @@ function drawTokenSparkline(canvas: HTMLCanvasElement, samples: readonly number[
   ctx.stroke();
   ctx.restore();
 
-  // Live pulse beacon on latest sample
   const end = pts[pts.length - 1];
   ctx.beginPath();
   ctx.arc(end.x, end.y, isLive ? 5.2 : 3.6, 0, Math.PI * 2);
@@ -102,6 +98,7 @@ function drawTokenSparkline(canvas: HTMLCanvasElement, samples: readonly number[
   ctx.fillStyle = '#ffffff';
   ctx.fill();
 }
+
 export type BallVisualState = 'off' | 'starting' | 'ready' | 'working' | 'reconnecting' | 'approval';
 export type PillKind = 'read' | 'write' | 'done' | 'approval' | 'working' | 'warn';
 export interface BallCapsuleState { visible: boolean; label: string; kind: PillKind; persistent: boolean; generation: number; }
@@ -188,7 +185,7 @@ export function createBallCapsuleController(hooks: BallCapsuleControllerHooks): 
       const lbl = ev.label.trim();
       if (ev.kill_switched || ev.has_pending_approval) {
         clr(); pSrc = 'state';
-        return put(true, lbl || (ev.kill_switched ? '已急停' : '等你确认'), 'approval', true);
+        return put(true, lbl || (ev.kill_switched ? '已断开' : '等你确认'), 'approval', true);
       }
       if ((st.visible && st.persistent && pSrc === 'progress') || (st.visible && !st.persistent && st.kind !== 'working')) return;
       if (next === 'working' && lbl) { clr(); pSrc = 'none'; return put(true, lbl, 'working', false); }
@@ -197,38 +194,13 @@ export function createBallCapsuleController(hooks: BallCapsuleControllerHooks): 
   };
 }
 
-const fmtChipNum = (v: number): string =>
-  v >= 10 ? String(Math.round(v)) : v >= 1 ? String(Number(v.toFixed(1))) : v.toFixed(2);
-
-export function formatBallCollapsedSpend(spend?: DailySpendSnapshot | null): string {
-  if (!spend || !spend.has_data) return '';
-  if (spend.actual_cny > 0 && (spend.has_actual || spend.actual_cny >= 0.005)) {
-    return `¥${fmtChipNum(spend.actual_cny)}`;
-  }
-  if (spend.estimated_cny > 0 && (spend.has_estimated || spend.estimated_cny > 0.0001)) {
-    return `约¥${fmtChipNum(spend.estimated_cny)}`;
-  }
-  return '';
-}
-
-export function formatBallExpandedSpend(
-  spend?: DailySpendSnapshot | null,
-): { title: string; sub: string } | null {
-  if (!spend || !spend.has_data || (spend.actual_cny <= 0 && spend.estimated_cny <= 0)) return null;
-  return {
-    title: `今天实扣 ¥${Math.max(0, spend.actual_cny).toFixed(2)} · 约值 ¥${Math.max(0, spend.estimated_cny).toFixed(2)}`,
-    sub: '按今天开机以来余额变化计算',
-  };
-}
-
 export function shouldShowLiveCapsule(
   capOn: boolean,
   bgBusy: boolean,
   hoverPillOn: boolean,
   liveBriefActive: boolean,
-  hasSpend: boolean,
 ): boolean {
-  return !capOn && bgBusy && (hoverPillOn ? !hasSpend : liveBriefActive);
+  return !capOn && bgBusy && (hoverPillOn || liveBriefActive);
 }
 
 const SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
@@ -238,14 +210,17 @@ const formatLiveRateChip = (ratePerMin: number): string => {
   if (ratePerMin >= 1_000) return `${(ratePerMin / 1_000).toFixed(1)}K/分`;
   return `${Math.round(ratePerMin)}/分`;
 };
-const formatCompactSpend = (costUsd: number, fx: number, currency: string): string => {
-  const isCny = currency === 'CNY';
-  const sym = isCny ? '¥' : '$';
-  const val = Math.max(0, Number.isFinite(costUsd) ? (isCny ? costUsd * Math.max(1, fx || 7.2) : costUsd) : 0);
+
+export function formatCompactSpend(costUsd: number, fx: number, currency: string): string {
+  const norm = (currency || 'CNY').trim().toUpperCase();
+  const isUsd = norm === 'USD' || norm === '$';
+  const sym = isUsd ? '$' : '¥';
+  const val = Math.max(0, Number.isFinite(costUsd) ? (isUsd ? costUsd : costUsd * Math.max(1, fx || 7.2)) : 0);
   if (val >= 100) return `${sym}${Math.round(val)}`;
   if (val >= 10) return `${sym}${val.toFixed(1)}`;
   return `${sym}${val.toFixed(2)}`;
-};
+}
+
 const formatDurationBrief = (secs: number): string => {
   const s = Math.max(1, Math.round(secs || 0));
   if (s >= 60) return `${Math.floor(s / 60)}分${s % 60 ? `${s % 60}秒` : ''}`;
@@ -257,7 +232,6 @@ function initBallUi(): void {
   const root = $('orb-root'), wrap = $('orb-wrap'), cv = $<HTMLCanvasElement>('orb-canvas');
   const img = $<HTMLImageElement>('orb-skin-img'), pill = $('orb-pill'), pillText = $('pill-text');
   const pillDot = $('pill-dot'), islandSpark = $<HTMLCanvasElement>('island-spark'), islandSub = $('island-sub');
-  const spendChip = $('orb-spend-chip');
   const islandActs = $('island-acts'), stopBtn = $<HTMLButtonElement>('btn-island-stop');
   const dashBtn = $('btn-island-dash'), fpBtn = $('btn-island-fp');
   if (!root || !img || !pill || !pillText) return;
@@ -285,9 +259,8 @@ function initBallUi(): void {
   let historySpark: number[] = [];
   let secBucket = 0;
   let sparkTickT: ReturnType<typeof setInterval> | null = null;
-  let capSubText = '', lastWindowExpanded = false;
+  let capSubText = '', lastWindowExpanded = false, expSeq = 0;
   let lastMeterTitle = '智枢待机', lastMeterSub = '右键换皮肤或开始连接';
-  let dailySpend: DailySpendSnapshot | null = null;
 
   const getDims = () => BALL_SIZE_DIMS[ballSize];
   const applyBallSize = (sz?: string | null) => {
@@ -451,7 +424,6 @@ function initBallUi(): void {
     todayCostUsd = snap.periods?.today?.cost_usd ?? 0;
     usdToCny = snap.usd_to_cny || 7.2;
     if (snap.currency === 'USD' || snap.currency === 'CNY') displayCurrency = snap.currency;
-    dailySpend = snap.daily_spend ?? null;
     historySpark = (snap.daily_history ?? [])
       .slice(-14)
       .map((d) => Math.max(0, d.total_tokens ?? 0));
@@ -482,6 +454,7 @@ function initBallUi(): void {
     );
   };
   const syncExp = (exp: boolean) => {
+    const seq = ++expSeq;
     const thresh = getDims().collapsed + 24;
     if (exp) {
       root.classList.toggle('is-pill-left', rightDock());
@@ -492,9 +465,17 @@ function initBallUi(): void {
     } else {
       if (lastWindowExpanded || outerWidth > thresh) {
         lastWindowExpanded = false;
-        q(ipc.expandBallWindow(false, false));
+        // Wait until native window shrinks back before removing is-pill-left so right-docked orb never flashes left.
+        void ipc.expandBallWindow(false, false)
+          .catch(() => {})
+          .finally(() => {
+            if (seq === expSeq && !lastWindowExpanded) {
+              root.classList.remove('is-pill-left');
+            }
+          });
+      } else {
+        root.classList.remove('is-pill-left');
       }
-      root.classList.remove('is-pill-left');
     }
   };
 
@@ -505,22 +486,15 @@ function initBallUi(): void {
     const capOn = Boolean(capSt?.visible);
     const bgBusy = isFlowActive(now) || vis === 'working';
     const liveBriefActive = now < liveBriefUntil;
-    const hasSpend = Boolean(formatBallExpandedSpend(dailySpend));
-    const showLive = shouldShowLiveCapsule(capOn, bgBusy, hoverPillOn, liveBriefActive, hasSpend);
+    const showLive = shouldShowLiveCapsule(capOn, bgBusy, hoverPillOn, liveBriefActive);
     const wantExp = capOn || hoverPillOn || showLive;
 
     root.classList.toggle('is-bg-busy', bgBusy);
     root.classList.toggle('is-expanded', wantExp);
     root.classList.toggle('is-live-flow', showLive);
     root.classList.toggle('is-hover-acts', wantExp && hoverPillOn);
-    if (spendChip) {
-      const chipTxt = formatBallCollapsedSpend(dailySpend);
-      spendChip.textContent = chipTxt;
-      spendChip.hidden = !chipTxt;
-    }
 
     if (!wantExp) {
-      root.classList.remove('is-spend-pill');
       pill.removeAttribute('title');
       pill.hidden = true;
       pillText.textContent = '';
@@ -543,8 +517,8 @@ function initBallUi(): void {
       stopBtn.hidden = !showStop;
       stopBtn.classList.toggle('is-resume', killSwitched);
       stopBtn.title = killSwitched
-        ? '已急停：点此恢复云电脑连接'
-        : '急停：立刻断开云电脑控制';
+        ? '已断开 · 点此恢复云电脑连接'
+        : '断开：立刻断开云端连接';
       stopBtn.innerHTML = killSwitched
         ? '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><polygon points="5,3.2 13,8 5,12.8"></polygon></svg>'
         : '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8"></rect></svg>';
@@ -553,16 +527,14 @@ function initBallUi(): void {
     if (fpBtn) fpBtn.hidden = showStop && !hoverPillOn;
 
     if (capOn && capSt) {
-      root.classList.remove('is-spend-pill');
       pill.removeAttribute('title');
       root.dataset.pillKind = capSt.kind;
       pillText.textContent = capSt.label;
-      if (islandSub) islandSub.textContent = capSubText || (killSwitched ? '点右侧按钮可恢复' : vis === 'working' ? '点右侧红钮秒断操控' : '');
+      if (islandSub) islandSub.textContent = capSubText || (killSwitched ? '点右侧按钮可恢复' : vis === 'working' ? '点右侧红钮秒断连接' : '');
       if (islandSpark) islandSpark.hidden = true;
       if (pillDot) pillDot.hidden = false;
       if (islandActs) islandActs.hidden = !(hoverPillOn || showStop);
     } else if (showLive) {
-      root.classList.remove('is-spend-pill');
       pill.removeAttribute('title');
       root.dataset.pillKind = '';
       const rateTxt = formatLiveRateChip(liveRatePerMin);
@@ -576,37 +548,14 @@ function initBallUi(): void {
       renderSparkCanvas();
     } else {
       root.dataset.pillKind = '';
-      const expSpend = formatBallExpandedSpend(dailySpend);
-      if (expSpend) {
-        root.classList.add('is-spend-pill');
-        pill.title = `${expSpend.title}（${expSpend.sub}）`;
-        const sepIdx = expSpend.title.indexOf(' · ');
-        if (sepIdx > 0) {
-          const s1 = document.createElement('span');
-          s1.className = 'spend-seg';
-          s1.textContent = `${expSpend.title.slice(0, sepIdx)} ·`;
-          const s2 = document.createElement('span');
-          s2.className = 'spend-seg';
-          s2.textContent = expSpend.title.slice(sepIdx + 3);
-          pillText.replaceChildren(s1, document.createTextNode(' '), s2);
-        } else {
-          pillText.textContent = expSpend.title;
-        }
-        if (islandSub) islandSub.textContent = expSpend.sub;
-        if (islandSpark) islandSpark.hidden = true;
-        if (pillDot) pillDot.hidden = true;
-        if (islandActs) islandActs.hidden = false;
-      } else {
-        root.classList.remove('is-spend-pill');
-        pill.removeAttribute('title');
-        pillText.textContent = lastMeterTitle;
-        if (islandSub) islandSub.textContent = lastMeterSub;
-        const showCurve = liveSpark.some((v) => v > 0) || historySpark.length >= 2;
-        if (islandSpark) islandSpark.hidden = !showCurve;
-        if (pillDot) pillDot.hidden = showCurve;
-        if (islandActs) islandActs.hidden = false;
-        if (showCurve) renderSparkCanvas();
-      }
+      pill.removeAttribute('title');
+      pillText.textContent = lastMeterTitle;
+      if (islandSub) islandSub.textContent = lastMeterSub;
+      const showCurve = liveSpark.some((v) => v > 0) || historySpark.length >= 2;
+      if (islandSpark) islandSpark.hidden = !showCurve;
+      if (pillDot) pillDot.hidden = showCurve;
+      if (islandActs) islandActs.hidden = false;
+      if (showCurve) renderSparkCanvas();
     }
 
     syncExp(true);
@@ -720,6 +669,7 @@ function initBallUi(): void {
   });
   addEventListener('blur', () => { setDrop(false); hideHoverPill(); });
 
+  const isWin = /windows/i.test(navigator.userAgent);
   let pid: number | null = null, sx0 = 0, sy0 = 0, ldx = 0, ldy = 0, drag = false, rafP = false, hw = false;
   let begP: Promise<boolean> | null = null;
   const clrDrag = () => { pid = null; drag = rafP = hw = false; begP = null; root.classList.remove('is-dragging'); orb?.setDragging(false); };
@@ -741,18 +691,29 @@ function initBallUi(): void {
   root.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     if ((e.target as Element | null)?.closest('.island-act-btn')) return;
+    if (hoverT !== null) { clearTimeout(hoverT); hoverT = null; }
+    if (leaveT !== null) { clearTimeout(leaveT); leaveT = null; }
     setDrop(false); clrPeek(); unpeek();
     pid = e.pointerId; sx0 = e.screenX; sy0 = e.screenY; ldx = ldy = 0; drag = rafP = hw = false;
     root.classList.add('is-dragging');
     try { root.setPointerCapture(e.pointerId); } catch {}
-    begP = ipc.beginBallDrag().then((h) => ((hw = h), h)).catch(() => false);
+    begP = isWin ? ipc.beginBallDrag().then((h) => ((hw = h), h)).catch(() => false) : null;
   });
   addEventListener('pointermove', (e) => {
     if (pid === null || e.pointerId !== pid || hw) return;
     if ((e.buttons & 1) === 0) return endGest(false);
     const dpr = devicePixelRatio || 1;
     ldx = Math.round((e.screenX - sx0) * dpr); ldy = Math.round((e.screenY - sy0) * dpr);
-    if (!drag) { if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return; drag = true; hideHoverPill(); orb?.setDragging(true); return q(ipc.updateBallDrag(ldx, ldy)); }
+    if (!drag) {
+      if (Math.hypot(e.screenX - sx0, e.screenY - sy0) <= 4) return;
+      drag = true;
+      hideHoverPill();
+      orb?.setDragging(true);
+      if (!isWin && !begP) {
+        begP = ipc.beginBallDrag().then((h) => ((hw = h), h)).catch(() => false);
+      }
+      return q(ipc.updateBallDrag(ldx, ldy));
+    }
     if (!rafP) { rafP = true; requestAnimationFrame(() => { rafP = false; if (drag && !hw) q(ipc.updateBallDrag(ldx, ldy)); }); }
   });
   addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) endGest(e.button === 0); else if (root.classList.contains('is-dragging')) clrDrag(); });
@@ -852,7 +813,7 @@ function initBallUi(): void {
     void root.offsetWidth;
     root.classList.add('is-task-done');
     capSubText = `耗时 ${formatDurationBrief(ev.duration_secs)} · 点击查看`;
-    cap.handleProgress({ label: `✓ ${ev.tool_label} 任务完成`, kind: 'done', ttl_ms: 4800 });
+    cap.handleProgress({ label: `${ev.tool_label} 任务完成`, kind: 'done', ttl_ms: 4800 });
     if (taskDoneT !== null) clearTimeout(taskDoneT);
     taskDoneT = setTimeout(() => { taskDoneT = null; root.classList.remove('is-task-done'); }, 4800);
     if (ev.play_sound) playSoftChime();
@@ -870,7 +831,7 @@ function initBallUi(): void {
     evalBudgetAlert();
     applyState({
       tunnel_kind: s.config.tunnel_kind, tunnel_phase: s.tunnel_state.phase, has_working_job: s.active_jobs_count > 0,
-      has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已急停' : '',
+      has_pending_approval: s.pending_approvals_count > 0, kill_switched: s.kill_switched, label: s.kill_switched ? '已断开' : '',
       skin: s.config.skin, edge_peek: Boolean(s.config.stealth.edge_peek), latency_ms: s.tunnel_state.phase === 'Online' ? s.tunnel_state.latency_ms : null,
     });
   }).catch(() => {});

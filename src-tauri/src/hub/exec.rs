@@ -29,8 +29,26 @@ pub fn hidden_command_str(bin: &str) -> Command {
     cmd
 }
 
-fn spawn_pipe_drainer<R: Read + Send + 'static>(
+/// 将外部命令字节输出按 UTF-8 优先、Windows 回退 GB18030/CP936 容错解码为文本。
+pub fn decode_command_output(bytes: &[u8]) -> String {
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(utf8) = std::str::from_utf8(clean) {
+        return utf8.to_string();
+    }
+    #[cfg(windows)]
+    {
+        let (decoded, _, _) = encoding_rs::GB18030.decode(clean);
+        decoded.into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(clean).into_owned()
+    }
+}
+
+fn spawn_pipe_drainer_capped<R: Read + Send + 'static>(
     mut reader: R,
+    max_bytes: usize,
 ) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -39,7 +57,7 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
             if n == 0 {
                 break;
             }
-            let remaining = MAX_PIPE_CAPTURE_BYTES.saturating_sub(buf.len());
+            let remaining = max_bytes.saturating_sub(buf.len());
             if remaining > 0 {
                 buf.extend_from_slice(&chunk[..n.min(remaining)]);
             }
@@ -48,8 +66,13 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
     })
 }
 
-/// 执行短时外部命令并实时排空 stdout/stderr，避免 Windows 管道缓冲写满触发假死锁。
-pub fn run_cmd_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+/// 执行短时外部命令并实时排空 stdout/stderr，返回原始 stdout 字节（用于 screencap 等二进制输出）。
+pub fn run_cmd_bytes_timeout(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut child = hidden_command(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -58,8 +81,14 @@ pub fn run_cmd_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<S
         .spawn()
         .map_err(|e| format!("无法启动 {}: {}", bin.display(), e))?;
 
-    let out_handle = child.stdout.take().map(spawn_pipe_drainer);
-    let err_handle = child.stderr.take().map(spawn_pipe_drainer);
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|r| spawn_pipe_drainer_capped(r, max_stdout_bytes));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_pipe_drainer_capped(r, MAX_PIPE_CAPTURE_BYTES));
 
     let start = Instant::now();
     loop {
@@ -71,11 +100,11 @@ pub fn run_cmd_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<S
                 let stderr_bytes = err_handle
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
-                let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-                let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
                 if status.success() {
-                    return Ok(stdout);
+                    return Ok(stdout_bytes);
                 }
+                let stderr = decode_command_output(&stderr_bytes);
+                let stdout = decode_command_output(&stdout_bytes);
                 let msg = if !stderr.trim().is_empty() {
                     stderr.trim().to_string()
                 } else {
@@ -98,6 +127,12 @@ pub fn run_cmd_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<S
             Err(e) => return Err(format!("等待命令失败: {}", e)),
         }
     }
+}
+
+/// 执行短时外部命令并实时排空 stdout/stderr，避免 Windows 管道缓冲写满触发假死锁。
+pub fn run_cmd_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let stdout_bytes = run_cmd_bytes_timeout(bin, args, timeout, MAX_PIPE_CAPTURE_BYTES)?;
+    Ok(decode_command_output(&stdout_bytes))
 }
 
 pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
@@ -214,4 +249,22 @@ pub fn find_cloudflared_bin(data_bin_dir: Option<&Path>) -> Option<PathBuf> {
         .find(|path| path.is_file());
     #[cfg(not(target_os = "macos"))]
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_command_output_prefers_utf8_and_handles_gb18030_on_windows() {
+        let utf8_text = "智枢 UTF-8 输出成功 123";
+        assert_eq!(decode_command_output(utf8_text.as_bytes()), utf8_text);
+
+        #[cfg(windows)]
+        {
+            let (gb_bytes, _, had_err) = encoding_rs::GB18030.encode("无线配对成功：设备已就绪");
+            assert!(!had_err);
+            assert_eq!(decode_command_output(&gb_bytes), "无线配对成功：设备已就绪");
+        }
+    }
 }

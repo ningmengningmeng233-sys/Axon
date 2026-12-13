@@ -232,16 +232,75 @@ pub fn detect_lan_ipv4_addrs() -> Vec<String> {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect("192.168.0.1:80").is_ok() {
-                if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
-                    if is_valid_lan_ipv4(*v4.ip()) {
-                        return vec![v4.ip().to_string()];
+        let mut preferred: Vec<(u8, String)> = Vec::new();
+        #[cfg(unix)]
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    let flags = ifa.ifa_flags as i32;
+                    let is_up = (flags & libc::IFF_UP) != 0;
+                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                    if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                        if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                            let if_name = if !ifa.ifa_name.is_null() {
+                                std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            } else {
+                                String::new()
+                            };
+                            let lower = if_name.to_ascii_lowercase();
+                            let skip_macos_virtual = lower.starts_with("awdl")
+                                || lower.starts_with("llw")
+                                || lower.starts_with("gif")
+                                || lower.starts_with("stf")
+                                || lower.starts_with("bridge");
+                            if !skip_macos_virtual && !is_virtual_adapter_name(&lower) {
+                                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                                if is_valid_lan_ipv4(ip) {
+                                    let prio = if lower.starts_with("en0")
+                                        || lower.contains("wlan")
+                                        || lower.contains("wi-fi")
+                                    {
+                                        0u8
+                                    } else if lower.starts_with("en") || lower.starts_with("eth") {
+                                        1u8
+                                    } else {
+                                        2u8
+                                    };
+                                    preferred.push((prio, ip.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+        preferred.sort_by_key(|(p, _)| *p);
+        let mut out = Vec::new();
+        for (_, ip) in preferred {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        if out.is_empty() {
+            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                if sock.connect("192.168.0.1:80").is_ok() {
+                    if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                        if is_valid_lan_ipv4(*v4.ip()) {
+                            out.push(v4.ip().to_string());
+                        }
                     }
                 }
             }
         }
-        Vec::new()
+        out
     }
 }
 
@@ -355,11 +414,40 @@ impl LanGatekeeperManager {
 
         let ct = CancellationToken::new();
         let ct_bg = ct.clone();
+        let ct_accept = ct.clone();
+        let runtime_ws = runtime.clone();
+        let local_addr = listener
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], gate_port)));
+        let (conn_tx, conn_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate_listener = GateListener {
+            local_addr,
+            rx: conn_rx,
+        };
         let task = tokio::spawn(async move {
-            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let accept_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = ct_accept.cancelled() => break,
+                        res = listener.accept() => {
+                            let Ok((stream, addr)) = res else {
+                                break;
+                            };
+                            let tx = conn_tx.clone();
+                            let rt = runtime_ws.clone();
+                            let ct_conn = ct_accept.clone();
+                            tokio::spawn(async move {
+                                handle_accepted_gate_connection(stream, addr, rt, tx, ct_conn).await;
+                            });
+                        }
+                    }
+                }
+            });
+            let server = axum::serve(gate_listener, app).with_graceful_shutdown(async move {
                 ct_bg.cancelled().await;
             });
             let _ = server.await;
+            accept_task.abort();
         });
 
         let lan_ips = detect_lan_ipv4_addrs();
@@ -480,6 +568,232 @@ fn verify_session_cookie(key: &hmac::Key, cookie: &str) -> bool {
     hmac::verify(key, exp_str.as_bytes(), &sig_bytes).is_ok()
 }
 
+pub(crate) fn decode_form_urlencoded(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+struct GateListener {
+    local_addr: SocketAddr,
+    rx: tokio::sync::mpsc::UnboundedReceiver<(tokio::net::TcpStream, SocketAddr)>,
+}
+
+impl axum::serve::Listener for GateListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn is_websocket_upgrade_head(head: &str) -> bool {
+    let mut has_upgrade_ws = false;
+    let mut has_conn_upgrade = false;
+    let mut has_ws_key = false;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let n = name.trim().to_ascii_lowercase();
+            let v = val.trim().to_ascii_lowercase();
+            if n == "upgrade" && v.split(',').any(|tok| tok.trim() == "websocket") {
+                has_upgrade_ws = true;
+            } else if n == "connection" && v.split(',').any(|tok| tok.trim() == "upgrade") {
+                has_conn_upgrade = true;
+            } else if n == "sec-websocket-key" && !v.is_empty() {
+                has_ws_key = true;
+            }
+        }
+    }
+    has_upgrade_ws && (has_conn_upgrade || has_ws_key)
+}
+
+fn extract_cookie_session_from_str(raw: &str) -> Option<String> {
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("lingo_gate_sess=") {
+            return Some(val.trim().to_string());
+        }
+    }
+    None
+}
+
+async fn handle_accepted_gate_connection(
+    mut stream: tokio::net::TcpStream,
+    addr: SocketAddr,
+    runtime: Arc<GateRuntimeState>,
+    tx: tokio::sync::mpsc::UnboundedSender<(tokio::net::TcpStream, SocketAddr)>,
+    ct: CancellationToken,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut peek_buf = vec![0u8; 8192];
+    let mut head_end_opt: Option<usize> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let Ok(Ok(n)) = tokio::time::timeout(deadline - now, stream.peek(&mut peek_buf)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if let Some(end) = find_header_end(&peek_buf[..n]) {
+            head_end_opt = Some(end);
+            break;
+        }
+        if n >= peek_buf.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let Some(head_end) = head_end_opt else {
+        let _ = tx.send((stream, addr));
+        return;
+    };
+    let peek_head = String::from_utf8_lossy(&peek_buf[..head_end]);
+    if !is_websocket_upgrade_head(&peek_head) {
+        let _ = tx.send((stream, addr));
+        return;
+    }
+
+    let mut raw_head = vec![0u8; head_end + 4];
+    if stream.read_exact(&mut raw_head).await.is_err() {
+        return;
+    }
+    let head_str = String::from_utf8_lossy(&raw_head[..head_end]);
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+
+    let mut authed = false;
+    if let Some(target_uri) = req_line.split_whitespace().nth(1) {
+        if let Some((_, query)) = target_uri.split_once('?') {
+            if let Some(ticket) = query_param(Some(query), "ticket") {
+                let now = now_unix_secs();
+                if let Ok(mut map) = runtime.active_tickets.lock() {
+                    map.retain(|_, exp| *exp > now);
+                    if map.get(&ticket).is_some_and(|exp| *exp > now) {
+                        authed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rebuilt = String::with_capacity(raw_head.len() + 64);
+    rebuilt.push_str(req_line);
+    rebuilt.push_str("\r\n");
+    rebuilt.push_str(&format!("Host: 127.0.0.1:{}\r\n", runtime.target_port));
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "host" {
+            continue;
+        }
+        if lower == "cookie" {
+            if !authed {
+                if let Some(sess) = extract_cookie_session_from_str(val) {
+                    if verify_session_cookie(&runtime.hmac_key, &sess) {
+                        authed = true;
+                    }
+                }
+            }
+            let kept: Vec<&str> = val
+                .split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.starts_with("lingo_gate_sess="))
+                .collect();
+            if !kept.is_empty() {
+                rebuilt.push_str("Cookie: ");
+                rebuilt.push_str(&kept.join("; "));
+                rebuilt.push_str("\r\n");
+            }
+            continue;
+        }
+        rebuilt.push_str(line);
+        rebuilt.push_str("\r\n");
+    }
+    rebuilt.push_str("\r\n");
+
+    if !authed {
+        let _ = stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let Ok(Ok(mut upstream)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(("127.0.0.1", runtime.target_port)),
+    )
+    .await
+    else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return;
+    };
+
+    if upstream.write_all(rebuilt.as_bytes()).await.is_err() {
+        return;
+    }
+
+    tokio::select! {
+        _ = ct.cancelled() => {}
+        _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream) => {}
+    }
+}
+
 fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     let q = query?;
     for pair in q.split('&') {
@@ -542,7 +856,7 @@ p{{margin:0 0 16px;font-size:13px;color:#94a3b8;line-height:1.5}}
 input{{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #334155;background:#0f141d;color:#fff;font-size:18px;text-align:center;letter-spacing:4px;margin-bottom:12px}}
 button{{width:100%;padding:12px;border:none;border-radius:10px;background:#38bdf8;color:#082f49;font-weight:700;font-size:15px;cursor:pointer}}
 </style></head><body><div class="card">
-<h2>🔒 智枢安全保护</h2>
+<h2><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-3px;margin-right:6px"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>智枢安全保护</h2>
 <p>当前电脑软件没有自带密码，智枢已自动上锁。<br>请输入电脑端显示的访问口令（或重扫桌面二维码）：</p>
 {}<form method="POST" action="/__lingo_gate_login"><input name="pin" type="password" inputmode="numeric" placeholder="输入访问口令" autocomplete="off" required><button type="submit">验证并进入</button></form>
 </div></body></html>"#,
@@ -581,7 +895,7 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
         };
         let body_str = String::from_utf8_lossy(&bytes);
         let pin_raw = query_param(Some(&body_str), "pin").unwrap_or_default();
-        let pin = pin_raw.replace('+', " ").trim().to_string();
+        let pin = decode_form_urlencoded(&pin_raw).trim().to_string();
 
         let now = now_unix_secs();
         {
@@ -870,5 +1184,133 @@ mod tests {
         assert_eq!(mgr.list_gates().await.len(), 1);
         mgr.stop_all().await;
         drop(up_listener);
+    }
+
+    #[tokio::test]
+    async fn login_form_decodes_percent_encoded_special_chars_and_authenticates() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = Router::new().route("/ok", axum::routing::get(|| async { "ok" }));
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let mgr = LanGatekeeperManager::default();
+        let info = mgr
+            .start_gate("test-percent-pin", up_port, Some("a+b&c%12"))
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let login_res = client
+            .post(format!("{}/__lingo_gate_login", info.local_gate_url))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body("pin=a%2Bb%26c%2512")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), reqwest::StatusCode::FOUND);
+        assert!(login_res.headers().contains_key(reqwest::header::SET_COOKIE));
+
+        assert_eq!(decode_form_urlencoded("a%2Bb%26c%2512+ok"), "a+b&c%12 ok");
+        mgr.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_proxies_websocket_upgrade_bidirectionally_when_authenticated() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = up_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.contains(&format!("127.0.0.1:{}", up_port)));
+                assert!(!req_str.contains("lingo_gate_sess="));
+                assert!(req_str.contains("other=keep"));
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    )
+                    .await;
+                let mut echo = [0u8; 64];
+                if let Ok(m) = sock.read(&mut echo).await {
+                    let _ = sock.write_all(&echo[..m]).await;
+                }
+            }
+        });
+
+        let mgr = LanGatekeeperManager::default();
+        let info = mgr
+            .start_gate("test-ws", up_port, Some("246810"))
+            .await
+            .unwrap();
+
+        // 1. Unauthenticated WebSocket upgrade must be rejected with 401
+        let mut unauth_ws = tokio::net::TcpStream::connect(("127.0.0.1", info.gate_port))
+            .await
+            .unwrap();
+        unauth_ws
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut unauth_resp = vec![0u8; 512];
+        let n = unauth_ws.read(&mut unauth_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&unauth_resp[..n]).starts_with("HTTP/1.1 401"));
+
+        // 2. Obtain valid session cookie via ticket
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let ticket_res = client
+            .get(format!("{}/?ticket={}", info.local_gate_url, info.ticket))
+            .send()
+            .await
+            .unwrap();
+        let cookie_kv = ticket_res
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 3. Authenticated WebSocket upgrade tunnels bidirectionally
+        let mut ws = tokio::net::TcpStream::connect(("127.0.0.1", info.gate_port))
+            .await
+            .unwrap();
+        let handshake = format!(
+            "GET /ws HTTP/1.1\r\nHost: lan.local:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: {}; other=keep\r\n\r\n",
+            info.gate_port, cookie_kv
+        );
+        ws.write_all(handshake.as_bytes()).await.unwrap();
+        let mut resp_buf = vec![0u8; 512];
+        let n = ws.read(&mut resp_buf).await.unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.starts_with("HTTP/1.1 101"), "unexpected ws response: {}", resp_head);
+
+        ws.write_all(b"ping_ws_payload").await.unwrap();
+        let mut echo_buf = vec![0u8; 64];
+        let m = ws.read(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf[..m], b"ping_ws_payload");
+
+        mgr.stop_all().await;
     }
 }

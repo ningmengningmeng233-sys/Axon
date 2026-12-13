@@ -63,12 +63,13 @@ async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
     let svc = LingoMcpService::new_for_test(ws.path());
 
     let names = svc.list_tool_names();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     assert!(names.contains(&"get_dropped_files"));
     assert!(names.contains(&"phone_adb_status"));
     assert!(names.contains(&"read_dropped_file"));
     assert!(names.contains(&"phone_screen"));
     assert!(names.contains(&"phone_control"));
+    assert!(names.contains(&"window_screenshot"));
     assert!(!names.contains(&"screenshot"));
     assert!(!svc.build_instructions().contains("VS Code"));
 
@@ -399,7 +400,7 @@ async fn mcp_controlled_tools_require_reason_in_schema_and_stay_backward_compati
         .await
         .unwrap();
 
-    // 1. tools/list schema requires "reason" for all 7 controlled tools
+    // 1. tools/list schema requires "reason" for all 8 controlled tools
     let list_resp = client
         .post(&endpoint)
         .header("Accept", "application/json, text/event-stream")
@@ -423,6 +424,7 @@ async fn mcp_controlled_tools_require_reason_in_schema_and_stay_backward_compati
         "move_path",
         "run_command",
         "phone_control",
+        "window_screenshot",
     ] {
         let tool = tools
             .iter()

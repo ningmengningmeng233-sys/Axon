@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="$(node -p "require('${ROOT_DIR}/package.json').version || '2.0.0'")"
+VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.1.0'")}"
 TARGET_MODE="${TARGET_MODE:-universal}"
 
 if [[ -n "${APP_BUNDLE_PATH:-}" ]]; then
@@ -36,6 +36,25 @@ if [[ ! -f "${MAIN_BIN}" ]]; then
   exit 1
 fi
 
+THIRD_PARTY_FILE="${ROOT_DIR}/THIRD_PARTY_NOTICES.md"
+if [[ ! -f "${THIRD_PARTY_FILE}" ]]; then
+  echo "ERROR: Missing ${THIRD_PARTY_FILE}" >&2
+  exit 1
+fi
+if ! grep -q "MIT License" "${THIRD_PARTY_FILE}" || ! grep -q "0kzh/glisse" "${THIRD_PARTY_FILE}" || ! grep -q "Sword-New-New/Gemini-Bridge" "${THIRD_PARTY_FILE}"; then
+  echo "ERROR: THIRD_PARTY_NOTICES.md missing required MIT notices" >&2
+  exit 1
+fi
+
+if [[ -n "${RUSTFLAGS:-}" ]]; then
+  REMAP_COUNT="$(printf '%s' "${RUSTFLAGS}" | grep -oE -- '--remap-path-prefix=[^[:space:]]+' | wc -l | tr -d ' ')"
+  if [[ "${REMAP_COUNT}" -lt 4 ]]; then
+    echo "ERROR: RUSTFLAGS has only ${REMAP_COUNT} --remap-path-prefix flags (expected >= 4)" >&2
+    exit 1
+  fi
+  echo "==> Verified RUSTFLAGS --remap-path-prefix count: ${REMAP_COUNT}"
+fi
+
 echo "==> Checking Mach-O architecture"
 LIPO_INFO="$(lipo -info "${MAIN_BIN}")"
 echo "    ${LIPO_INFO}"
@@ -45,8 +64,8 @@ if [[ "${TARGET_MODE}" == "universal" ]]; then
 fi
 
 echo "==> Verifying path scrubbing & anti-rip markers"
-if strings -a "${MAIN_BIN}" | grep -qiE "/Users/runner|C:\\\\Users\\\\"; then
-  echo "ERROR: build machine user path leaked into release binary!" >&2
+if strings -a "${MAIN_BIN}" | grep -qiE "/Users/runner|C:\\\\Users\\\\|/home/runner|e2e-test-hooks"; then
+  echo "ERROR: build machine user path or e2e-test-hooks leaked into release binary!" >&2
   exit 1
 fi
 echo "    PATH_SCRUB_OK=true"
@@ -119,7 +138,7 @@ xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
 echo "正在为你启动 智枢试验版 ..."
 open "${TARGET_APP}"
 echo ""
-echo "✅ 完成！桌面右上角很快会出现「智枢悬浮球」，本窗口可以直接关闭。"
+echo "完成！桌面右上角很快会出现「智枢悬浮球」，本窗口可以直接关闭。"
 sleep 2
 EOF
 chmod +x "${UNLOCK_SCRIPT}"
@@ -145,10 +164,12 @@ cat > "${README_TXT}" << EOF
     先双击一次「智枢试验版.app」，弹窗提示后点击「完成」（旧版系统点「取消」）-> 打开「系统设置」->「隐私与安全性」-> 滑到最下方找到拦截提示 -> 点「仍要打开」-> 再次弹窗确认点「仍要打开」（按提示输入开机密码即可）。
 
 【3 步上手核心功能】
-1. 启动后屏幕右上角会出现发光的「智枢悬浮球」，点击即可打开主面板。
+1. 启动后屏幕右上角会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」（支持 4 套液态玻璃皮肤与原生界面缩放），点击即可打开主面板。
 2. 点「选文件夹」挑选一个给 AI 的文件夹 -> 点连接条里的「开始连接」（默认启用免注册连接线路，首次会自动按需下载对应芯片的官方组件，几秒变绿）。
+   * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「不同意」「始终允许此文件夹 / 允许同类命令」「同意这一次」），45 秒内点同意同轮直出结果。
+   * 需要立刻暂停远程操作时，点「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。
 3. 点「复制」，将生成的连接地址粘贴到你的云电脑（如 Muse）或桌面 AI 客户端即可！
-   * 手机控制或分享本机软件：点「连接向导」，支持同 Wi-Fi 扫码 + 自动 6 位连接密码加锁。
+   * 微信 / Gemini / 手机控制：点「连接向导」，支持把 Muse 接进微信（附出门防卡自检）、连接 Gemini 网页版/官方桌面端（附带独立「智枢-Gemini网页伴侣扩展.zip」，免装 Python），以及按需安装 Pinky 控制 iPhone 与安卓手机（未塞入轻量安装包）。
 
 【授权声明与防盗说明】
 - 本软件为「智枢 试验版」内部测试授权版，仅限受邀人员直接运行体验；
@@ -197,6 +218,29 @@ esac
 
 ZIP_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-便携压缩包.zip"
 DMG_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-安装包.dmg"
+EXT_FOLDER_NAME="智枢-Gemini网页伴侣扩展"
+EXT_ZIP_NAME="${EXT_FOLDER_NAME}.zip"
+
+echo "==> Building standalone Gemini companion extension ZIP: ${EXT_ZIP_NAME}"
+node "${ROOT_DIR}/gemini-extension/build.mjs"
+EXT_STAGE="${OUT_DIR}/_ext_stage"
+rm -rf "${EXT_STAGE}"
+mkdir -p "${EXT_STAGE}/${EXT_FOLDER_NAME}"
+ditto "${ROOT_DIR}/gemini-extension/dist/chromium" "${EXT_STAGE}/${EXT_FOLDER_NAME}/chromium"
+ditto "${ROOT_DIR}/gemini-extension/dist/firefox" "${EXT_STAGE}/${EXT_FOLDER_NAME}/firefox"
+cp -p "${THIRD_PARTY_FILE}" "${EXT_STAGE}/${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md"
+cat > "${EXT_STAGE}/${EXT_FOLDER_NAME}/扩展安装说明.txt" << EOF
+智枢 Gemini 网页伴侣扩展（v${VERSION} · 独立附件包）
+====================================================
+
+本扩展与智枢轻量安装包分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。
+
+【安装步骤】
+1. 打开浏览器扩展管理页面，开启右上角「开发者模式」。
+2. 加载本文件夹内的 chromium 目录（Firefox 加载 firefox/manifest.json）。
+3. 复制浏览器显示的扩展 ID，打开智枢主面板「连接向导 -> Gemini 网页版 / 官方桌面端」，粘贴扩展 ID 点「一键注册本机通信」。
+EOF
+ditto -c -k --sequesterRsrc --keepParent "${EXT_STAGE}/${EXT_FOLDER_NAME}" "${OUT_DIR}/${EXT_ZIP_NAME}"
 
 echo "==> Building portable ZIP: ${ZIP_NAME}"
 ZIP_STAGE="${OUT_DIR}/_zip_stage"
@@ -205,15 +249,16 @@ mkdir -p "${ZIP_STAGE}/${APP_DISPLAY_NAME}"
 ditto "${TARGET_APP}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/${APP_DISPLAY_NAME}.app"
 cp -p "${UNLOCK_SCRIPT}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/"
 cp -p "${README_TXT}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/"
+cp -p "${THIRD_PARTY_FILE}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/THIRD_PARTY_NOTICES.md"
 if [[ -d "${TUTORIAL_STAGE_DIR}" ]]; then
   mkdir -p "${ZIP_STAGE}/${APP_DISPLAY_NAME}/docs"
   ditto "${TUTORIAL_STAGE_DIR}" "${ZIP_STAGE}/${APP_DISPLAY_NAME}/docs/新手教程"
 fi
 ditto -c -k --sequesterRsrc --keepParent "${ZIP_STAGE}/${APP_DISPLAY_NAME}" "${OUT_DIR}/${ZIP_NAME}"
 
-# Privacy cleanliness check on zip
-if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|checkpoints/|^${APP_DISPLAY_NAME}/data/)"; then
-  echo "ERROR: privacy file leaked into ${ZIP_NAME}!" >&2
+# Privacy & lightweight-boundary cleanliness check on zip
+if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-Gemini网页伴侣扩展|pinky)"; then
+  echo "ERROR: privacy file or disallowed component leaked into ${ZIP_NAME}!" >&2
   exit 1
 fi
 
@@ -225,6 +270,7 @@ ditto "${TARGET_APP}" "${DMG_STAGE}/${APP_DISPLAY_NAME}.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 cp -p "${UNLOCK_SCRIPT}" "${DMG_STAGE}/"
 cp -p "${README_TXT}" "${DMG_STAGE}/"
+cp -p "${THIRD_PARTY_FILE}" "${DMG_STAGE}/THIRD_PARTY_NOTICES.md"
 if [[ -d "${TUTORIAL_STAGE_DIR}" ]]; then
   mkdir -p "${DMG_STAGE}/docs"
   ditto "${TUTORIAL_STAGE_DIR}" "${DMG_STAGE}/docs/新手教程"
@@ -238,11 +284,14 @@ hdiutil create \
   -imagekey zlib-level=9 \
   "${OUT_DIR}/${DMG_NAME}"
 
-rm -rf "${STAGE_DIR}" "${ZIP_STAGE}" "${DMG_STAGE}"
+rm -rf "${STAGE_DIR}" "${ZIP_STAGE}" "${DMG_STAGE}" "${EXT_STAGE}"
 
 (
   cd "${OUT_DIR}"
-  shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS-mac.txt
+  shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256"
+  shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+  shasum -a 256 "${EXT_ZIP_NAME}" > "${EXT_ZIP_NAME}.sha256"
+  shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" "${EXT_ZIP_NAME}" > SHA256SUMS-mac.txt
 )
 
 echo "==> Packaged macOS release artifacts:"

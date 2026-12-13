@@ -28,6 +28,8 @@ pub struct DailySpendChannelRecord {
     pub last_observed_amount: f64,
     pub accumulated_spend: f64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub cred_fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -121,6 +123,12 @@ impl DailySpendTracker {
             } else {
                 "CNY".to_string()
             };
+            let fp = lim
+                .cred_fingerprint
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
 
             match self.disk.channels.get_mut(&lim.id) {
                 None => {
@@ -133,32 +141,50 @@ impl DailySpendTracker {
                             last_observed_amount: bal,
                             accumulated_spend: 0.0,
                             updated_at_ms: now_ms,
+                            cred_fingerprint: fp,
                         },
                     );
                     changed = true;
                 }
                 Some(rec) => {
-                    if rec.currency != cur {
+                    if !fp.is_empty()
+                        && !rec.cred_fingerprint.is_empty()
+                        && rec.cred_fingerprint != fp
+                    {
+                        // Switched credential key/endpoint: reset baseline without counting balance delta as spend.
+                        rec.cred_fingerprint = fp;
                         rec.currency = cur;
                         rec.baseline_amount = bal;
                         rec.last_observed_amount = bal;
-                        rec.accumulated_spend = 0.0;
                         rec.updated_at_ms = now_ms;
                         changed = true;
-                    } else if bal < rec.last_observed_amount {
-                        let delta = (rec.last_observed_amount - bal).max(0.0);
-                        if delta > 0.0 {
-                            rec.accumulated_spend += delta;
+                    } else {
+                        if rec.cred_fingerprint.is_empty() && !fp.is_empty() {
+                            rec.cred_fingerprint = fp;
+                            changed = true;
                         }
-                        rec.last_observed_amount = bal;
-                        rec.updated_at_ms = now_ms;
-                        changed = true;
-                    } else if bal > rec.last_observed_amount {
-                        // Recharge / quota top-up: preserve accumulated spend, reset baseline to new balance.
-                        rec.baseline_amount = bal;
-                        rec.last_observed_amount = bal;
-                        rec.updated_at_ms = now_ms;
-                        changed = true;
+                        if rec.currency != cur {
+                            rec.currency = cur;
+                            rec.baseline_amount = bal;
+                            rec.last_observed_amount = bal;
+                            rec.accumulated_spend = 0.0;
+                            rec.updated_at_ms = now_ms;
+                            changed = true;
+                        } else if bal < rec.last_observed_amount {
+                            let delta = (rec.last_observed_amount - bal).max(0.0);
+                            if delta > 0.0 {
+                                rec.accumulated_spend += delta;
+                            }
+                            rec.last_observed_amount = bal;
+                            rec.updated_at_ms = now_ms;
+                            changed = true;
+                        } else if bal > rec.last_observed_amount {
+                            // Recharge / quota top-up: preserve accumulated spend, reset baseline to new balance.
+                            rec.baseline_amount = bal;
+                            rec.last_observed_amount = bal;
+                            rec.updated_at_ms = now_ms;
+                            changed = true;
+                        }
                     }
                     if rec.label != lim.label {
                         rec.label = lim.label.clone();
@@ -273,6 +299,7 @@ mod tests {
             billing_mode: billing_mode.into(),
             native_balance,
             native_currency: native_currency.map(|s| s.to_string()),
+            cred_fingerprint: None,
         }
     }
 
@@ -361,5 +388,36 @@ mod tests {
         assert_eq!(s_day2.actual_cny, 0.0);
         assert!(!s_day2.has_data);
         assert_eq!(s_day2.payg_channels_count, 0);
+    }
+
+    #[test]
+    fn switching_cred_fingerprint_resets_baseline_without_inventing_spend() {
+        let day = "2026-12-08";
+        let mut tr = DailySpendTracker::load_or_init(None, day);
+
+        let mut k1 = mk_lim("deepseek", "ok", "payg", Some(50.0), Some("CNY"));
+        k1.cred_fingerprint = Some("fp_key_a".into());
+        tr.ingest_limits_for_date(&[k1], day, 1000);
+
+        let mut k1_spent = mk_lim("deepseek", "ok", "payg", Some(48.0), Some("CNY"));
+        k1_spent.cred_fingerprint = Some("fp_key_a".into());
+        tr.ingest_limits_for_date(&[k1_spent], day, 2000);
+        assert!((tr.snapshot_for_date(day, 0.0, 7.2).actual_cny - 2.0).abs() < 1e-6);
+
+        // Switch to another key on the same channel with lower balance (¥10.00 < ¥48.00)
+        let mut k2 = mk_lim("deepseek", "ok", "payg", Some(10.0), Some("CNY"));
+        k2.cred_fingerprint = Some("fp_key_b".into());
+        tr.ingest_limits_for_date(&[k2], day, 3000);
+        assert!((tr.snapshot_for_date(day, 0.0, 7.2).actual_cny - 2.0).abs() < 1e-6);
+        let rec = tr.disk().channels.get("deepseek").unwrap();
+        assert_eq!(rec.baseline_amount, 10.0);
+        assert_eq!(rec.last_observed_amount, 10.0);
+        assert_eq!(rec.cred_fingerprint, "fp_key_b");
+
+        // Subsequent spend on key B accumulates normally
+        let mut k2_spent = mk_lim("deepseek", "ok", "payg", Some(8.5), Some("CNY"));
+        k2_spent.cred_fingerprint = Some("fp_key_b".into());
+        tr.ingest_limits_for_date(&[k2_spent], day, 4000);
+        assert!((tr.snapshot_for_date(day, 0.0, 7.2).actual_cny - 3.5).abs() < 1e-6);
     }
 }

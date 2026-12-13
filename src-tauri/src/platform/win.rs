@@ -1,4 +1,7 @@
-use crate::platform::{ManagedChild, PlatformDriver};
+use crate::platform::{
+    ball_size_dims, ball_size_tier_from_str, compute_ball_expand_geometry_for_tier,
+    BallExpandGeometry, ManagedChild, PlatformDriver,
+};
 use crate::AppError;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -24,13 +27,12 @@ use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute,
     DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
-    DWM_BB_TRANSITIONONMAXIMIZED, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
+    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -205,22 +207,6 @@ struct BallExpandState {
 static BALL_EXPAND_STATE: OnceLock<Mutex<BallExpandState>> = OnceLock::new();
 static BALL_SIZE_TIER: AtomicU8 = AtomicU8::new(1); // 0=sm, 1=md, 2=lg
 
-pub fn ball_size_tier_from_str(size: &str) -> u8 {
-    match size.trim().to_ascii_lowercase().as_str() {
-        "sm" | "small" => 0,
-        "lg" | "large" => 2,
-        _ => 1,
-    }
-}
-
-pub fn ball_size_dims(tier: u8) -> (f64, f64, f64) {
-    match tier {
-        0 => (50.0, 268.0, 50.0),
-        2 => (72.0, 320.0, 72.0),
-        _ => (58.0, 292.0, 58.0),
-    }
-}
-
 pub fn cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
@@ -230,16 +216,6 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
 
 fn ball_expand_state_slot() -> &'static Mutex<BallExpandState> {
     BALL_EXPAND_STATE.get_or_init(|| Mutex::new(BallExpandState::default()))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BallExpandGeometry {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub next_expanded: bool,
-    pub next_shifted_left: i32,
 }
 
 pub fn compute_ball_expand_geometry(
@@ -259,70 +235,6 @@ pub fn compute_ball_expand_geometry(
         prev_shifted_left,
         BALL_SIZE_TIER.load(Ordering::Relaxed),
     )
-}
-
-pub fn compute_ball_expand_geometry_for_tier(
-    cur_rect: (i32, i32, i32, i32),
-    work: (i32, i32, i32, i32),
-    scale: f64,
-    expanded: bool,
-    currently_expanded: bool,
-    prev_shifted_left: i32,
-    tier: u8,
-) -> BallExpandGeometry {
-    let eff_scale = if scale.is_finite() && scale > 0.1 {
-        scale
-    } else {
-        1.0
-    };
-    let (base_c, base_e, base_h) = ball_size_dims(tier);
-    let collapsed_w = (base_c * eff_scale).round() as i32;
-    let expanded_w = (base_e * eff_scale).round() as i32;
-    let h = (base_h * eff_scale).round() as i32;
-    let delta = (expanded_w - collapsed_w).max(0);
-    let target_w = if expanded { expanded_w } else { collapsed_w };
-    let target_y = cur_rect.1.clamp(work.1, (work.3 - h).max(work.1));
-
-    if expanded && !currently_expanded {
-        let center_x = (cur_rect.0 + cur_rect.2) / 2;
-        let work_center_x = (work.0 + work.2) / 2;
-        let right_docked = center_x >= work_center_x || (cur_rect.0 + expanded_w) > work.2;
-        let target_x = if right_docked {
-            (cur_rect.0 - delta).clamp(work.0, (work.2 - expanded_w).max(work.0))
-        } else {
-            cur_rect.0.clamp(work.0, (work.2 - expanded_w).max(work.0))
-        };
-        let next_shifted = (cur_rect.0 - target_x).max(0);
-        BallExpandGeometry {
-            x: target_x,
-            y: target_y,
-            width: expanded_w,
-            height: h,
-            next_expanded: true,
-            next_shifted_left: next_shifted,
-        }
-    } else if !expanded && currently_expanded {
-        let target_x = (cur_rect.0 + prev_shifted_left)
-            .clamp(work.0, (work.2 - collapsed_w).max(work.0));
-        BallExpandGeometry {
-            x: target_x,
-            y: target_y,
-            width: collapsed_w,
-            height: h,
-            next_expanded: false,
-            next_shifted_left: 0,
-        }
-    } else {
-        let target_x = cur_rect.0.clamp(work.0, (work.2 - target_w).max(work.0));
-        BallExpandGeometry {
-            x: target_x,
-            y: target_y,
-            width: target_w,
-            height: h,
-            next_expanded: expanded,
-            next_shifted_left: if expanded { prev_shifted_left } else { 0 },
-        }
-    }
 }
 
 pub fn set_window_click_through(window: &tauri::WebviewWindow, enabled: bool) {
@@ -533,6 +445,55 @@ pub fn hide_popup_window(popup: &tauri::WebviewWindow) {
     let _ = popup.hide();
 }
 
+pub fn compute_popup_rect_near_ball(
+    ball_rect: Option<RECT>,
+    anchor: POINT,
+    work: RECT,
+    scale: f64,
+    width_logical: f64,
+    height_logical: f64,
+    ball_tier: u8,
+) -> (i32, i32, i32, i32) {
+    let eff_scale = if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    };
+    let pw = (width_logical * eff_scale).round() as i32;
+    let ph = (height_logical * eff_scale).round() as i32;
+    let gap = (8.0 * eff_scale).round() as i32;
+    let (base_c, _, _) = ball_size_dims(ball_tier);
+    let (has_ball, br) = match ball_rect {
+        Some(r) => (true, r),
+        None => (false, RECT::default()),
+    };
+    let ball_right = if has_ball {
+        br.left + (base_c * eff_scale).round() as i32
+    } else {
+        anchor.x
+    };
+    let mut x = if anchor.x > (work.left + work.right) / 2 {
+        (if has_ball { br.left } else { anchor.x }) - pw - gap
+    } else {
+        ball_right + gap
+    };
+    let mut y = if has_ball { br.top } else { anchor.y };
+    let margin = (8.0 * eff_scale).round() as i32;
+    if x + pw > work.right - margin {
+        x = work.right - pw - margin;
+    }
+    if x < work.left + margin {
+        x = work.left + margin;
+    }
+    if y + ph > work.bottom - margin {
+        y = work.bottom - ph - margin;
+    }
+    if y < work.top + margin {
+        y = work.top + margin;
+    }
+    (x, y, pw, ph)
+}
+
 pub fn position_popup_near_ball(
     popup: &tauri::WebviewWindow,
     ball: Option<&tauri::WebviewWindow>,
@@ -540,11 +501,16 @@ pub fn position_popup_near_ball(
     height_logical: f64,
 ) {
     let Ok(phwnd) = popup.hwnd() else { return };
-    let scale = popup.scale_factor().unwrap_or(1.0);
-    let pw = (width_logical * scale).round() as i32;
-    let ph = (height_logical * scale).round() as i32;
-    let gap = (8.0 * scale).round() as i32;
-    let (x, y) = unsafe {
+    let scale = ball
+        .and_then(|b| {
+            b.current_monitor()
+                .ok()
+                .flatten()
+                .map(|m| m.scale_factor())
+                .or_else(|| b.scale_factor().ok())
+        })
+        .unwrap_or_else(|| popup.scale_factor().unwrap_or(1.0));
+    let (x, y, pw, ph) = unsafe {
         let mut br = RECT::default();
         let has_ball = ball
             .and_then(|b| b.hwnd().ok())
@@ -561,28 +527,15 @@ pub fn position_popup_near_ball(
             cur
         };
         let work = monitor_work_area_for_point(anchor);
-        let (base_c, _, _) = ball_size_dims(BALL_SIZE_TIER.load(Ordering::Relaxed));
-        let ball_right = if has_ball { br.left + (base_c * scale).round() as i32 } else { anchor.x };
-        let mut x = if anchor.x > (work.left + work.right) / 2 {
-            (if has_ball { br.left } else { anchor.x }) - pw - gap
-        } else {
-            ball_right + gap
-        };
-        let mut y = if has_ball { br.top } else { anchor.y };
-        let margin = (8.0 * scale).round() as i32;
-        if x + pw > work.right - margin {
-            x = work.right - pw - margin;
-        }
-        if x < work.left + margin {
-            x = work.left + margin;
-        }
-        if y + ph > work.bottom - margin {
-            y = work.bottom - ph - margin;
-        }
-        if y < work.top + margin {
-            y = work.top + margin;
-        }
-        (x, y)
+        compute_popup_rect_near_ball(
+            has_ball.then_some(br),
+            anchor,
+            work,
+            scale,
+            width_logical,
+            height_logical,
+            BALL_SIZE_TIER.load(Ordering::Relaxed),
+        )
     };
     let _ = popup.show();
     let _ = popup.set_always_on_top(true);
@@ -1212,8 +1165,66 @@ type SetWindowCompositionAttributeFn =
 
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: i32 = 0;
-const ACCENT_ENABLE_BLURBEHIND: i32 = 3;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropStrategy {
+    DwmSystemBackdrop,
+    SwcaAcrylic,
+}
+
+pub fn select_backdrop_strategy(build_number: u32) -> BackdropStrategy {
+    if build_number >= 22000 {
+        BackdropStrategy::DwmSystemBackdrop
+    } else {
+        BackdropStrategy::SwcaAcrylic
+    }
+}
+
+pub fn compute_win10_acrylic_alpha(glass_opacity: u8) -> u32 {
+    let clamped = glass_opacity.min(100) as u32;
+    (0x18 + (clamped * (0x40 - 0x18)) / 100).clamp(0x18, 0x40)
+}
+
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+fn windows_build_number() -> u32 {
+    use windows::core::s;
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| unsafe {
+        let Some(ntdll) = GetModuleHandleW(w!("ntdll.dll")).ok() else {
+            return 0;
+        };
+        let Some(proc) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
+            return 0;
+        };
+        let rtl_get_version: RtlGetVersionFn =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(proc);
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0u16; 128],
+        };
+        if rtl_get_version(&mut info) == 0 {
+            info.dw_build_number
+        } else {
+            0
+        }
+    })
+}
 
 fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
     use windows::core::s;
@@ -1378,9 +1389,11 @@ pub fn clear_window_backdrop(window: &tauri::WebviewWindow, dark: bool) {
     }
 }
 
-/// Applies Windows Acrylic / Blur behind using SetWindowCompositionAttribute
-/// (ported from Token-Monitor's windowsBackdrop.js) so the window retains frosted
-/// translucency even when unfocused, falling back to DWM system backdrop if unavailable.
+/// Applies single-path Windows backdrop:
+/// - Win11 (`build >= 22000`): uses `DWMWA_SYSTEMBACKDROP_TYPE` (`DWMSBT_*`) only without stacking
+///   `DwmEnableBlurBehindWindow` or `WCA_ACCENT_POLICY`.
+/// - Win10 (`build < 22000`, or Win11 21H2 lacking `DWMWA_SYSTEMBACKDROP_TYPE`): uses SWCA
+///   `ACCENT_ENABLE_ACRYLICBLURBEHIND` only with alpha strictly clamped to `0x18..=0x40`.
 pub fn apply_window_backdrop(
     window: &tauri::WebviewWindow,
     backdrop: crate::config::WindowsBackdrop,
@@ -1401,18 +1414,6 @@ pub fn apply_window_backdrop(
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
 
-        let rgn = CreateRectRgn(0, 0, -1, -1);
-        if !rgn.is_invalid() {
-            let bb = DWM_BLURBEHIND {
-                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION | DWM_BB_TRANSITIONONMAXIMIZED,
-                fEnable: true.into(),
-                hRgnBlur: rgn,
-                fTransitionOnMaximized: true.into(),
-            };
-            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-            let _ = DeleteObject(rgn.into());
-        }
-
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -1421,20 +1422,30 @@ pub fn apply_window_backdrop(
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        // Build ABGR tint matching Token-Monitor's smoked/light glass aesthetic.
-        // Scale alpha softly so Acrylic never turns fully opaque or zero-alpha.
-        let alpha = ((glass_opacity as u32 * 140) / 100).clamp(24, 180);
+        if select_backdrop_strategy(windows_build_number()) == BackdropStrategy::DwmSystemBackdrop {
+            let preferred = match backdrop {
+                crate::config::WindowsBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+                crate::config::WindowsBackdrop::Blur => DWMSBT_MAINWINDOW,
+            };
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&preferred as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            )
+            .is_ok()
+            {
+                return;
+            }
+        }
+
+        let alpha = compute_win10_acrylic_alpha(glass_opacity);
         let (r, g, b): (u32, u32, u32) = if dark { (22, 24, 30) } else { (242, 244, 248) };
         let abgr = (alpha << 24) | (b << 16) | (g << 8) | r;
 
-        let accent_state = match backdrop {
-            crate::config::WindowsBackdrop::Acrylic => ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            crate::config::WindowsBackdrop::Blur => ACCENT_ENABLE_BLURBEHIND,
-        };
-
-        let applied_wca = if let Some(set_wca) = resolve_set_window_composition_attribute() {
+        if let Some(set_wca) = resolve_set_window_composition_attribute() {
             let mut policy = AccentPolicy {
-                accent_state,
+                accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
                 accent_flags: 2,
                 gradient_color: abgr,
                 animation_id: 0,
@@ -1444,22 +1455,7 @@ pub fn apply_window_backdrop(
                 pv_data: (&mut policy as *mut AccentPolicy).cast(),
                 cb_data: size_of::<AccentPolicy>(),
             };
-            set_wca(hwnd, &data) != 0
-        } else {
-            false
-        };
-
-        if !applied_wca {
-            let preferred = match backdrop {
-                crate::config::WindowsBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
-                crate::config::WindowsBackdrop::Blur => DWMSBT_MAINWINDOW,
-            };
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&preferred as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
-                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-            );
+            let _ = set_wca(hwnd, &data);
         }
     }
 }
@@ -1528,15 +1524,30 @@ pub fn apply_window_behavior(
     Ok(())
 }
 
-/// Positions the optional Edge Dock window flush against the left or right screen edge,
-/// preserving its current physical size (compact 32x224 dormant rail or expanded panel).
+pub fn compute_edge_dock_xy(work: RECT, w: i32, h: i32, side: &str) -> (i32, i32) {
+    let x = if side.eq_ignore_ascii_case("left") {
+        work.left
+    } else {
+        (work.right - w).max(work.left)
+    };
+    let y = work.top + ((work.bottom - work.top - h).max(0) / 2);
+    (x, y)
+}
+
+/// Positions the optional Edge Dock window flush against the left or right edge of its
+/// current monitor, preserving its current physical size.
 pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
     let Ok(hwnd) = window.hwnd() else {
         return;
     };
+    let scale = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
     unsafe {
         let mut wr = RECT::default();
-        let scale = window.scale_factor().unwrap_or(1.0);
         let (w, h) = if GetWindowRect(hwnd, &mut wr).is_ok() {
             let cur_w = wr.right - wr.left;
             let cur_h = wr.bottom - wr.top;
@@ -1548,7 +1559,7 @@ pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
         } else {
             ((32.0 * scale).round() as i32, (224.0 * scale).round() as i32)
         };
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -1556,13 +1567,7 @@ pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
         if hmon.0.is_null() || !GetMonitorInfoW(hmon, &mut mi).as_bool() {
             return;
         }
-        let work = mi.rcWork;
-        let x = if side.eq_ignore_ascii_case("left") {
-            work.left
-        } else {
-            (work.right - w).max(work.left)
-        };
-        let y = work.top + ((work.bottom - work.top - h).max(0) / 2);
+        let (x, y) = compute_edge_dock_xy(mi.rcWork, w, h, side);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -1573,6 +1578,10 @@ pub fn position_edge_dock_window(window: &tauri::WebviewWindow, side: &str) {
             SWP_NOACTIVATE,
         );
     }
+}
+
+pub fn is_panel_healthy_state(visible: bool, iconic: bool, width: i32, height: i32) -> bool {
+    visible && !iconic && width >= 200 && height >= 120
 }
 
 /// Captures a window's current physical `[x, y, w, h]` if visible and not minimized.
@@ -1603,19 +1612,13 @@ pub fn is_panel_foreground_and_healthy(panel: &tauri::WebviewWindow) -> bool {
         return false;
     };
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return false;
-        }
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let iconic = IsIconic(hwnd).as_bool();
         let mut pr = RECT::default();
         if GetWindowRect(hwnd, &mut pr).is_err() {
             return false;
         }
-        let w = pr.right - pr.left;
-        let h = pr.bottom - pr.top;
-        if w < 200 || h < 120 {
-            return false;
-        }
-        GetForegroundWindow() == hwnd
+        is_panel_healthy_state(visible, iconic, pr.right - pr.left, pr.bottom - pr.top)
     }
 }
 
@@ -2223,21 +2226,23 @@ impl PlatformDriver for WindowsPlatformDriver {
                 size_of::<i32>() as u32,
             );
 
-            let transient = DWMSBT_TRANSIENTWINDOW;
-            let res = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&transient as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
-                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-            );
-            if res.is_err() {
-                let main = DWMSBT_MAINWINDOW;
-                let _ = DwmSetWindowAttribute(
+            if select_backdrop_strategy(windows_build_number()) == BackdropStrategy::DwmSystemBackdrop {
+                let transient = DWMSBT_TRANSIENTWINDOW;
+                let res = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_SYSTEMBACKDROP_TYPE,
-                    (&main as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                    (&transient as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
                     size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                 );
+                if res.is_err() {
+                    let main = DWMSBT_MAINWINDOW;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        (&main as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+                    );
+                }
             }
         }
         Ok(())
@@ -2311,6 +2316,61 @@ mod size_tests {
         std::fs::write(&fake_exe, b"MZ\x90\x00unsigned_dummy_payload").unwrap();
         let res = verify_pe_authenticode(&fake_exe, "Cloudflare");
         assert!(res.is_err(), "unsigned dummy PE must be rejected: {:?}", res);
+    }
+
+    #[test]
+    fn single_path_dwm_strategy_and_win10_alpha_clamping() {
+        assert_eq!(select_backdrop_strategy(22631), BackdropStrategy::DwmSystemBackdrop);
+        assert_eq!(select_backdrop_strategy(22000), BackdropStrategy::DwmSystemBackdrop);
+        assert_eq!(select_backdrop_strategy(19045), BackdropStrategy::SwcaAcrylic);
+
+        for op in [0u8, 10, 50, 95, 100, 255] {
+            let a = compute_win10_acrylic_alpha(op);
+            assert!((0x18..=0x40).contains(&a), "alpha out of 0x18..=0x40 for opacity {}: {:#x}", op, a);
+        }
+        assert_eq!(compute_win10_acrylic_alpha(0), 0x18);
+        assert_eq!(compute_win10_acrylic_alpha(100), 0x40);
+    }
+
+    #[test]
+    fn panel_health_check_allows_visible_non_iconic_when_tray_stole_focus() {
+        assert!(is_panel_healthy_state(true, false, 360, 616));
+        assert!(!is_panel_healthy_state(false, false, 360, 616));
+        assert!(!is_panel_healthy_state(true, true, 360, 616));
+        assert!(!is_panel_healthy_state(true, false, 150, 616));
+        assert!(!is_panel_healthy_state(true, false, 360, 100));
+    }
+
+    #[test]
+    fn edge_dock_follows_current_monitor_work_area_on_secondary_display() {
+        // Secondary monitor to the left: [-1920, 0, 0, 1040]
+        let secondary = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        let (lx, ly) = compute_edge_dock_xy(secondary, 32, 224, "left");
+        assert_eq!(lx, -1920);
+        assert_eq!(ly, (1040 - 224) / 2);
+
+        let (rx, ry) = compute_edge_dock_xy(secondary, 32, 224, "right");
+        assert_eq!(rx, -32);
+        assert_eq!(ry, (1040 - 224) / 2);
+    }
+
+    #[test]
+    fn popup_coords_use_ball_monitor_scale_factor() {
+        let work = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let ball_rect = RECT { left: 3600, top: 200, right: 3687, bottom: 287 }; // 58 * 1.5 = 87
+        let (x, y, pw, ph) = compute_popup_rect_near_ball(
+            Some(ball_rect),
+            POINT { x: 3643, y: 243 },
+            work,
+            1.5,
+            256.0,
+            320.0,
+            1,
+        );
+        assert_eq!(pw, 384); // 256 * 1.5
+        assert_eq!(ph, 480); // 320 * 1.5
+        assert_eq!(x, 3600 - 384 - 12); // gap = 8 * 1.5 = 12
+        assert_eq!(y, 200);
     }
 }
 

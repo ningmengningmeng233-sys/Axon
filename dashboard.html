@@ -52,17 +52,17 @@
             <button type="button" data-export-format="html">导出 HTML 账单报告</button>
           </div>
         </div>
-        <button id="refreshBtn" class="icon-button" type="button" title="立即扫描并刷新额度">↻</button>
-        <button id="minBtn" class="icon-button" type="button" title="最小化">−</button>
-        <button id="maxBtn" class="icon-button" type="button" title="最大化窗口">□</button>
-        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭用量统计">×</button>
+        <button id="refreshBtn" class="icon-button" type="button" title="立即扫描并刷新额度" aria-label="立即扫描并刷新额度">↻</button>
+        <button id="minBtn" class="icon-button" type="button" title="最小化" aria-label="最小化">−</button>
+        <button id="maxBtn" class="icon-button" type="button" title="最大化窗口" aria-label="最大化窗口"><svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg></button>
+        <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭用量统计" aria-label="关闭用量统计">×</button>
       </div>
     </header>
 
     <div id="dashLoadingBar" class="dash-loading-bar" hidden></div>
     <div id="dashWarningBanner" class="dash-warning-banner" hidden></div>
 
-    <main class="dash-body">
+    <main class="dash-body" data-glisse-backdrop>
       <div id="dashEmpty" class="dash-empty" hidden>
         <div class="dash-empty-card">
           <div class="dash-empty-title">尚未扫到本机 AI 使用记录</div>
@@ -149,7 +149,7 @@
       <!-- 3. 工具与模型 -->
       <section id="clientsPane" class="dash-pane hidden">
         <div class="dash-toolbar">
-          <input id="clientsSearchInput" class="dash-search-input" type="search" placeholder="搜索工具、模型或来源（如 claude、qwen、ollama）..." />
+          <input id="clientsSearchInput" class="dash-search-input" type="search" placeholder="搜索工具、模型或来源（如 claude、qwen、ollama）…" />
           <div class="seg" data-control="clientsPeriod">
             <button class="seg-btn" data-period="today" type="button">今日</button>
             <button class="seg-btn" data-period="last7d" type="button">近7天</button>
@@ -189,7 +189,7 @@
       <!-- 4. 项目 -->
       <section id="projectsPane" class="dash-pane hidden">
         <div class="dash-toolbar">
-          <input id="projectsSearchInput" class="dash-search-input" type="search" placeholder="搜索项目名称、路径或工具（如 lingoball、desktop、claude）..." />
+          <input id="projectsSearchInput" class="dash-search-input" type="search" placeholder="搜索项目名称、路径或工具（如 lingoball、desktop、claude）…" />
           <div class="seg" data-control="projectsPeriod">
             <button class="seg-btn" data-period="today" type="button">今日</button>
             <button class="seg-btn" data-period="last7d" type="button">近7天</button>
@@ -216,7 +216,7 @@
             <span id="fpAutoSummary" class="fp-kh">贴入任意中转站 URL + 密钥即可一键验真（支持自动识别协议与思考签名/缓存核验）</span>
           </div>
           <div class="fp-hda">
-            <button id="fpAutoAllBtn" class="dash-mini-btn" type="button">⚡ 一键体检本机渠道</button>
+            <button id="fpAutoAllBtn" class="dash-mini-btn" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>一键体检本机渠道</span></button>
             <button id="fpManualToggle" class="dash-mini-btn" type="button">收起验真台 ▴</button>
             <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫本机</button>
             <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">测云电脑 / 远端 AI ↗</button>
@@ -236,8 +236,8 @@
           </div>
           <div class="fp-fm">
             <div class="fp-fr fp-fr--hero">
-              <input id="fpBaseUrl" class="fp-in" type="url" placeholder="中转站网址（如 https://api.xxx.com/v1，也支持贴整段配置自动识别）" />
-              <input id="fpApiKey" class="fp-in" type="password" autocomplete="off" placeholder="粘贴 API 密钥 sk-...（即测即焚，或点下方加密收藏）" />
+              <input id="fpBaseUrl" class="fp-in" type="url" placeholder="中转站网址（如 https://api.xxx.com/v1，支持贴整段配置）" />
+              <input id="fpApiKey" class="fp-in" type="password" autocomplete="off" placeholder="粘贴 API 密钥 sk-…（即测即焚，或加密收藏）" />
             </div>
             <div class="fp-fr fp-fr--actions">
               <select id="fpProtocol" class="fp-in">
@@ -246,11 +246,11 @@
                 <option value="anthropic">Claude 接口</option>
                 <option value="gemini">Gemini 接口</option>
               </select>
-              <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="模型名（留空自动挑主力模型，或拉取后多选）" />
+              <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="模型名（留空自动选，或拉取后多选）" />
               <datalist id="fpModelList"></datalist>
               <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型</button>
-              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智">☆ 加密收藏</button>
-              <button id="fpRunBtn" class="fp-rb" type="button">⚡ 一键验真</button>
+              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.2 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.6l6-.9L12 3.2Z"/></svg><span>加密收藏</span></button>
+              <button id="fpRunBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>一键验真</span></button>
             </div>
             <div id="fpModelChips" class="fp-chips-bar hidden"></div>
           </div>
@@ -292,15 +292,15 @@
                 <span class="bfp-hint">支持自动提交答卷或粘贴回复研判</span>
               </div>
               <div class="bfp-quiz-bar">
-                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（任意云电脑 / 远端 AI，留空自动填）" />
-                <button id="bfpCopyPromptBtn" class="fp-rb" type="button">📋 一键复制盲测题</button>
+                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（留空自动填）" />
+                <button id="bfpCopyPromptBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>一键复制盲测题</span></button>
                 <button id="bfpTogglePasteBtn" class="dash-mini-btn" type="button">粘贴答卷研判 ▾</button>
               </div>
               <div id="bfpPasteBox" class="bfp-paste hidden">
                 <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把任意云电脑或网页 AI 的回复直接粘贴到这里（自动提取结果并研判）…"></textarea>
                 <div class="bfp-paste-act">
                   <span class="bfp-hint">已连上智枢的 AI 可直接自动提交答卷；未连接时把对方回复粘到上面点研判即可</span>
-                  <button id="bfpEvalBtn" class="fp-rb" type="button">🔍 立即研判</button>
+                  <button id="bfpEvalBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-4.2-4.2"/></svg><span>立即研判</span></button>
                 </div>
               </div>
               <div id="bfpReportsHost" class="bfp-reports"></div>

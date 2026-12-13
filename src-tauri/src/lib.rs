@@ -6,6 +6,7 @@ pub mod hub;
 pub mod log_vault;
 pub mod mcp;
 pub mod monitor;
+pub mod native_host;
 pub mod platform;
 pub mod remote_config;
 pub mod security;
@@ -24,11 +25,13 @@ use crate::log_vault::{ActivityEvent, ActivitySessionGroup, LogVault};
 use crate::mcp::{
     auth::AuthContext,
     bridge_fingerprint::{BridgeFingerprintEngine, BridgePeerProfile, BridgeQuizReport},
-    server::{start_mcp_http_server, McpServerHandle},
+    owner_notes::OwnerNotesQueue,
+    server::{start_mcp_http_server_with_pinky, McpServerHandle, PinkyProxyRuntime},
     tools::{LingoMcpService, McpToolsPolicy},
 };
 pub use crate::mcp::tools::BallProgressPayload;
 use crate::monitor::{LimitProviderStatus, MonitorEngine, MonitorSnapshot};
+use crate::native_host::{NativeControlBackend, NativeControlHandle};
 use crate::platform::{default_driver, PlatformDriver};
 use crate::security::{
     approval::{ApprovalGate, ApprovalKind, ApprovalRequest, VerifiedApprovalFacts},
@@ -49,7 +52,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -189,6 +192,29 @@ pub struct AppStateSnapshot {
     pub cloud_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cloud_workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_bridge: Option<crate::native_host::GeminiBridgeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinky: Option<crate::hub::pinky::PinkyStatus>,
+    #[serde(default)]
+    pub owner_notes_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AwayReadinessEnv {
+    pub platform: String,
+    pub ac_sleep_timeout_mins: Option<u32>,
+    pub power_plan_name: Option<String>,
+    pub oauth_min_remaining_days: Option<i64>,
+    pub oauth_client_count: usize,
+    pub can_disable_ac_sleep: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiTokenIssueResult {
+    pub token: String,
+    pub token_masked: String,
+    pub gemini_mcp_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +242,8 @@ pub struct ApprovalRequestEventPayload {
     pub detail: String,
     pub diff_preview: Option<String>,
     pub allow_session_grant: bool,
+    #[serde(default)]
+    pub allow_similar_prefix: Option<String>,
     pub timeout_secs: u64,
     #[serde(default)]
     pub editable_command: Option<String>,
@@ -255,6 +283,7 @@ pub struct SaveSettingsPayload {
     pub custom_token: Option<String>,
     pub keep_awake_on_tunnel: Option<bool>,
     pub lan_gate_pin: Option<String>,
+    pub pinky_bridge_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +387,11 @@ pub struct AppRuntimeState {
     remote_config: Arc<crate::remote_config::RemoteConfigManager>,
     last_mcp_connected: RwLock<Option<McpClientConnectedEvent>>,
     driver: Arc<dyn PlatformDriver>,
+    owner_notes: Arc<OwnerNotesQueue>,
+    pinky_proxy: Arc<PinkyProxyRuntime>,
+    last_pinky_status: RwLock<Option<crate::hub::pinky::PinkyStatus>>,
+    native_control_port: Arc<AtomicU16>,
+    native_control: AsyncMutex<Option<NativeControlHandle>>,
 }
 
 impl AppRuntimeState {
@@ -409,6 +443,9 @@ impl AppRuntimeState {
         mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
         let dropped_files = Arc::new(Mutex::new(Vec::new()));
         mcp_service.set_dropped_files(Arc::clone(&dropped_files));
+        let owner_notes = Arc::new(OwnerNotesQueue::new());
+        mcp_service.set_owner_notes(Arc::clone(&owner_notes));
+        let pinky_proxy = Arc::new(PinkyProxyRuntime::default());
 
         let mut cfg = AppConfig::default();
         cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
@@ -448,6 +485,11 @@ impl AppRuntimeState {
             remote_config: Arc::new(crate::remote_config::RemoteConfigManager::new_in_memory()),
             last_mcp_connected: RwLock::new(None),
             driver,
+            owner_notes,
+            pinky_proxy,
+            last_pinky_status: RwLock::new(None),
+            native_control_port: Arc::new(AtomicU16::new(0)),
+            native_control: AsyncMutex::new(None),
         }
     }
 
@@ -472,6 +514,8 @@ impl AppRuntimeState {
             .unwrap_or_default();
         let token = bundle.mcp_token.clone();
         let oauth_clients = bundle.oauth_clients.clone();
+        let gemini_token_hash = bundle.gemini_token_hash.clone();
+        let pinky_agent_token = bundle.pinky_agent_token.clone();
         let secrets = Arc::new(Mutex::new(bundle));
         let limit_credentials = Arc::new(Mutex::new(loaded_limit_creds));
 
@@ -507,12 +551,9 @@ impl AppRuntimeState {
         let ws_id = compute_workspace_id(guard.canonical_root());
         let ws_policy = cfg.policy_for_workspace(&ws_id);
         let read_only = ws_policy.read_only;
-        if ws_policy.trusted_auto_approve {
-            gate.trust_workspace(&ws_id);
-        }
 
         cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
-        cfg.set_workspace_policy(&ws_id, ws_policy);
+        cfg.set_workspace_policy(&ws_id, ws_policy.clone());
         cfg.record_workspace(WorkspaceBookmark {
             workspace_id: ws_id.clone(),
             path: guard.canonical_root().to_path_buf(),
@@ -520,6 +561,7 @@ impl AppRuntimeState {
             last_used_unix: now_unix_secs(),
         });
         let _ = cfg.save(&paths.config_file);
+        gate.sync_workspace_policies(&cfg.workspace_policies);
 
         let auth = Arc::new(AuthContext::new(
             token.clone(),
@@ -527,6 +569,7 @@ impl AppRuntimeState {
             Some(Arc::clone(&secrets_store)),
             Some(Arc::clone(&secrets)),
         ));
+        auth.set_gemini_token_hash(gemini_token_hash);
         let policy = McpToolsPolicy {
             auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
             auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
@@ -553,6 +596,13 @@ impl AppRuntimeState {
         let dropped_files = Arc::new(Mutex::new(Vec::new()));
         mcp_service.set_dropped_files(Arc::clone(&dropped_files));
         mcp_service.set_data_bin_dir(Some(paths.bin_dir.clone()));
+        let owner_notes = Arc::new(OwnerNotesQueue::new());
+        mcp_service.set_owner_notes(Arc::clone(&owner_notes));
+        let pinky_proxy = Arc::new(PinkyProxyRuntime::new(
+            cfg.pinky_bridge_enabled,
+            pinky_agent_token,
+            crate::hub::PINKY_DEFAULT_HTTP_PORT,
+        ));
 
         let task_watchdog = Arc::new(crate::monitor::task_watchdog::TaskWatchdog::new(
             cfg.task_watchdog_enabled,
@@ -587,6 +637,11 @@ impl AppRuntimeState {
             remote_config,
             last_mcp_connected: RwLock::new(None),
             driver,
+            owner_notes,
+            pinky_proxy,
+            last_pinky_status: RwLock::new(None),
+            native_control_port: Arc::new(AtomicU16::new(0)),
+            native_control: AsyncMutex::new(None),
         })
     }
 
@@ -794,6 +849,47 @@ impl AppRuntimeState {
         let last_cloud_workspace_name = last_mcp_connected
             .as_ref()
             .map(|c| c.workspace_name.clone());
+        let nc_port = self.native_control_port.load(Ordering::SeqCst);
+        let has_gemini_tok = self.auth.has_gemini_token();
+        let gemini_bridge = Some(crate::native_host::get_gemini_bridge_status(
+            has_gemini_tok,
+            has_gemini_tok.then(|| "sha256:••••".to_string()),
+            tunnel_state
+                .public_url()
+                .filter(|_| has_gemini_tok)
+                .map(|u| format!("{}/mcp/<gemini-token>", u.trim_end_matches('/'))),
+            (nc_port > 0).then_some(nc_port),
+        ));
+        let has_pinky_tok = sec
+            .pinky_agent_token
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let pinky_enabled = cfg.pinky_bridge_enabled;
+        let pinky_remote_url = if pinky_enabled && has_pinky_tok {
+            tunnel_state
+                .public_url()
+                .map(|u| format!("{}/pinky-mcp/{}", u.trim_end_matches('/'), token))
+        } else {
+            None
+        };
+        let cached_pinky = self
+            .last_pinky_status
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let pinky = Some(crate::hub::pinky::PinkyStatus {
+            installed: cached_pinky.as_ref().is_some_and(|s| s.installed),
+            exe_path: cached_pinky.as_ref().and_then(|s| s.exe_path.clone()),
+            running_http: cached_pinky.as_ref().is_some_and(|s| s.running_http),
+            http_port: cached_pinky
+                .as_ref()
+                .map(|s| s.http_port)
+                .unwrap_or(crate::hub::PINKY_DEFAULT_HTTP_PORT),
+            has_token: has_pinky_tok,
+            bridge_enabled: pinky_enabled,
+            remote_mcp_url: pinky_remote_url,
+        });
+        let owner_notes_count = self.owner_notes.pending_count();
         AppStateSnapshot {
             config: cfg,
             theme,
@@ -838,6 +934,9 @@ impl AppRuntimeState {
             last_mcp_connected,
             cloud_connected,
             last_cloud_workspace_name,
+            gemini_bridge,
+            pinky,
+            owner_notes_count,
         }
     }
 
@@ -909,11 +1008,12 @@ impl AppRuntimeState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .port;
-        let handle = start_mcp_http_server(
+        let handle = start_mcp_http_server_with_pinky(
             preferred,
             Arc::clone(&self.mcp_service),
             Arc::clone(&self.auth),
             15,
+            Arc::clone(&self.pinky_proxy),
         )
         .await?;
         let bound_port = handle.bound_addr.port();
@@ -947,17 +1047,20 @@ impl AppRuntimeState {
                 cfg.proxy_mode,
                 NgrokConfigOptions::default(),
             )),
-            TunnelKind::Cloudflare => Box::new(CloudflareProvider::new(
-                bin_dir,
-                if cfg.cf_named_tunnel {
-                    sec.cloudflare_token
-                } else {
-                    None
-                },
-                cfg.custom_tunnel_url,
-                cfg.proxy_mode,
-                Arc::clone(&self.driver),
-            )),
+            TunnelKind::Cloudflare => Box::new(
+                CloudflareProvider::new(
+                    bin_dir,
+                    if cfg.cf_named_tunnel {
+                        sec.cloudflare_token
+                    } else {
+                        None
+                    },
+                    cfg.custom_tunnel_url,
+                    cfg.proxy_mode,
+                    Arc::clone(&self.driver),
+                )
+                .with_log_vault(Arc::new(self.log_vault.clone())),
+            ),
             TunnelKind::Tailscale => Box::new(TailscaleFunnelProvider::new()),
             TunnelKind::Custom => {
                 let inferred_kind = cfg
@@ -1015,30 +1118,29 @@ pub async fn switch_workspace(
         let _ = state.jobs.kill_workspace_jobs(&old_ws_id);
     }
 
-    // Always clear session whitelist on workspace switch; preserve tunnel & MCP token!
+    // Always clear session whitelist & deny pending approvals in old workspace on switch; preserve tunnel & MCP token!
+    state.approval_gate.deny_pending_for_workspace(&old_ws_id);
     state.approval_gate.clear_session_whitelist();
     *state
         .last_mcp_connected
         .write()
         .unwrap_or_else(|p| p.into_inner()) = None;
 
-    let ws_policy = {
+    let (ws_policy, all_policies) = {
         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
         let pol = cfg.policy_for_workspace(&new_ws_id);
         cfg.active_workspace = Some(new_guard.canonical_root().to_path_buf());
-        cfg.set_workspace_policy(&new_ws_id, pol);
+        cfg.set_workspace_policy(&new_ws_id, pol.clone());
         cfg.record_workspace(WorkspaceBookmark {
             workspace_id: new_ws_id.clone(),
             path: new_guard.canonical_root().to_path_buf(),
             read_only: pol.read_only,
             last_used_unix: now_unix_secs(),
         });
-        pol
+        (pol, cfg.workspace_policies.clone())
     };
     let read_only = ws_policy.read_only;
-    if ws_policy.trusted_auto_approve {
-        state.approval_gate.trust_workspace(&new_ws_id);
-    }
+    state.approval_gate.sync_workspace_policies(&all_policies);
 
     *state.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_guard);
     *state
@@ -1294,6 +1396,7 @@ fn sync_keep_awake(state: &AppRuntimeState) {
 
 fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelState) {
     state.auth.set_allowed_tunnel_host(ts.public_url());
+    state.pinky_proxy.set_allowed_tunnel_host(ts.public_url());
     let _ = app.emit(EVENT_TUNNEL_STATE, ts.clone());
     emit_ball_state(app, state, "");
     sync_keep_awake(state);
@@ -1403,9 +1506,12 @@ fn monitor_snapshot_fingerprint(snap: &crate::monitor::MonitorSnapshot) -> u64 {
     h.finish()
 }
 
-fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventPayload {
+pub fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventPayload {
     let risk = match req.kind {
         ApprovalKind::Command(lvl) => lvl,
+        ApprovalKind::OAuthPairing
+        | ApprovalKind::WindowScreenshot
+        | ApprovalKind::PhoneSensitive(_) => RiskLevel::Red,
         ApprovalKind::ScriptWrite => {
             if req.allow_session_grant {
                 RiskLevel::Yellow
@@ -1428,9 +1534,20 @@ fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventP
             } else {
                 req.detail.clone()
             },
-            raw_command: req.editable_command.clone(),
-            raw_diff: req.diff_preview.clone(),
+            raw_command: req.verified_facts.raw_command.clone(),
+            raw_diff: req
+                .verified_facts
+                .raw_diff
+                .clone()
+                .or_else(|| req.diff_preview.clone()),
         }
+    };
+    let allow_similar_prefix = if matches!(req.kind, ApprovalKind::Command(RiskLevel::Yellow))
+        && !ApprovalGate::is_hard_redline_request(req)
+    {
+        crate::security::approval::extract_safe_command_prefix_from_facts(&verified_facts)
+    } else {
+        None
     };
     ApprovalRequestEventPayload {
         id: req.id.clone(),
@@ -1445,11 +1562,23 @@ fn approval_payload_from_request(req: &ApprovalRequest) -> ApprovalRequestEventP
         editable_command: req.editable_command.clone(),
         ai_reason: req.ai_reason.clone(),
         verified_facts,
+        allow_similar_prefix,
     }
 }
 
 pub fn handle_approve_window_close_requested(state: &AppRuntimeState) -> usize {
     state.approval_gate.deny_all_and_clear_passes_if_pending()
+}
+
+fn release_kill_switch_and_sync(state: &AppRuntimeState) {
+    state.approval_gate.release_kill_switch();
+    let policies = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .workspace_policies
+        .clone();
+    state.approval_gate.sync_workspace_policies(&policies);
 }
 
 fn trigger_kill_switch_ui(app: &AppHandle, state: &AppRuntimeState) {
@@ -1462,7 +1591,7 @@ fn trigger_kill_switch_ui(app: &AppHandle, state: &AppRuntimeState) {
     if let Some(win) = app.get_webview_window("approve") {
         let _ = win.destroy();
     }
-    emit_ball_state(app, state, "已急停");
+    emit_ball_state(app, state, "已断开");
 }
 
 fn focus_or_open_approval(app: &AppHandle, state: &AppRuntimeState) -> bool {
@@ -1521,6 +1650,9 @@ fn request_graceful_exit(app: &AppHandle) {
                 let _ = st.tunnel_manager.stop(None).await;
                 if let Some(srv) = st.mcp_server.lock().await.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(1), srv.shutdown()).await;
+                }
+                if let Some(nc) = st.native_control.lock().await.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), nc.shutdown()).await;
                 }
                 let _ = st.token_stats.flush_if_dirty();
             })
@@ -1697,15 +1829,16 @@ fn show_or_create_window_bg(
                 apply_window_app_icon(&app, &built);
                 crate::platform::harden_webview_release(&built);
                 if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                    let stealth_on = st
-                        .config
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .stealth
-                        .capture_stealth;
+                    let (stealth_on, ui_zoom) = {
+                        let c = st.config.read().unwrap_or_else(|p| p.into_inner());
+                        (c.stealth.capture_stealth, c.appearance.ui_zoom)
+                    };
                     let _ = st.driver.set_capture_stealth(&built, stealth_on);
                     if label != "edge-dock" && label != "ball-menu" {
                         apply_surface_appearance(&built, st.inner());
+                    }
+                    if matches!(label, "main" | "approve" | "dashboard") {
+                        crate::platform::apply_ui_zoom(&built, ui_zoom.clamp(75, 150) as u8);
                     }
                     match label {
                         "main" => {
@@ -1929,7 +2062,7 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
         "kill" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                 if st.approval_gate.is_kill_switched() {
-                    st.approval_gate.release_kill_switch();
+                    release_kill_switch_and_sync(st.inner());
                     emit_ball_state(app, st.inner(), "");
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
@@ -2013,6 +2146,7 @@ mod commands {
 
     #[tauri::command]
     pub fn toggle_workspace_readonly(
+        app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
         read_only: bool,
     ) -> bool {
@@ -2022,13 +2156,25 @@ mod commands {
             .unwrap_or_else(|p| p.into_inner()) = read_only;
         state.mcp_service.set_read_only(read_only);
         let ws_id = state.active_workspace_id();
+        if read_only {
+            let denied = state.approval_gate.deny_pending_for_workspace(&ws_id);
+            if denied > 0 && state.approval_gate.next_pending_request().is_none() {
+                if let Some(win) = app.get_webview_window("approve") {
+                    let _ = win.destroy();
+                }
+            }
+        }
         {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             let mut pol = cfg.policy_for_workspace(&ws_id);
             pol.read_only = read_only;
             cfg.set_workspace_policy(&ws_id, pol);
+            state
+                .approval_gate
+                .sync_workspace_policies(&cfg.workspace_policies);
         }
         state.persist_config();
+        emit_ball_state(&app, state.inner(), "");
         read_only
     }
 
@@ -2049,7 +2195,7 @@ mod commands {
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
     ) {
-        state.approval_gate.release_kill_switch();
+        release_kill_switch_and_sync(state.inner());
         state
             .log_vault
             .emit_log("INFO", "kill_switch", "Kill Switch released");
@@ -2199,6 +2345,10 @@ mod commands {
             if let Some(v) = payload.auto_connect {
                 cfg.auto_connect = v;
             }
+            if let Some(v) = payload.pinky_bridge_enabled {
+                cfg.pinky_bridge_enabled = v;
+                state.pinky_proxy.set_enabled(v);
+            }
             if let Some(v) = payload.show_ball {
                 cfg.show_ball = v;
                 if let Some(ball_win) = app.get_webview_window("ball") {
@@ -2288,7 +2438,10 @@ mod commands {
             ws_policy.read_only = ro;
             ws_policy.auto_approve_readonly_cmds = cfg.auto_approve_readonly_cmds;
             ws_policy.auto_approve_normal_writes = cfg.auto_approve_normal_writes;
-            cfg.set_workspace_policy(&ws_id, ws_policy);
+            cfg.set_workspace_policy(&ws_id, ws_policy.clone());
+            state
+                .approval_gate
+                .sync_workspace_policies(&cfg.workspace_policies);
             state.mcp_service.update_policy(McpToolsPolicy {
                 auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
                 auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
@@ -2485,33 +2638,78 @@ mod commands {
         remember_session: bool,
         edited_command: Option<String>,
         trust_workspace: Option<bool>,
+        allow_similar_prefix: Option<String>,
+        grant_mode: Option<String>,
     ) -> bool {
-        let trust_ws = approved && trust_workspace.unwrap_or(false);
+        let mode = grant_mode.as_deref().map(str::trim).unwrap_or("");
+        let trust_ws = approved
+            && (trust_workspace.unwrap_or(false) || mode == "allow_all" || mode == "trust_workspace");
         let was_edited = approved
             && edited_command
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
-        let ok = state.approval_gate.resolve_with_options(
+        let has_similar_req = allow_similar_prefix
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let eff_prefix = if approved && !was_edited {
+            match mode {
+                "allow_once" | "deny" | "cancel" => None,
+                "allow_similar" | "" => allow_similar_prefix
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let eff_remember = approved
+            && !was_edited
+            && mode != "allow_similar"
+            && !has_similar_req
+            && (remember_session || mode == "allow_session");
+        let target_ws_id = state
+            .approval_gate
+            .list_pending_requests()
+            .into_iter()
+            .find(|r| r.id == id)
+            .map(|r| r.workspace_id)
+            .unwrap_or_else(|| state.active_workspace_id());
+
+        let ok = state.approval_gate.resolve_with_prefix(
             &id,
             approved,
-            remember_session,
+            eff_remember,
             trust_ws,
+            eff_prefix.clone(),
             edited_command,
         );
-        let ws_id = state.active_workspace_id();
-        let now_trusted = approved && !was_edited && state.approval_gate.is_workspace_trusted(&ws_id);
-        if now_trusted {
-            {
-                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                let mut pol = cfg.policy_for_workspace(&ws_id);
-                if !pol.trusted_auto_approve {
-                    pol.trusted_auto_approve = true;
-                    cfg.set_workspace_policy(&ws_id, pol);
-                }
+
+        let now_trusted =
+            approved && !was_edited && state.approval_gate.is_workspace_trusted(&target_ws_id);
+        let latest_prefixes = state
+            .approval_gate
+            .list_allowed_command_prefixes(&target_ws_id);
+        let mut policy_dirty = false;
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut pol = cfg.policy_for_workspace(&target_ws_id);
+            if now_trusted && !pol.trusted_auto_approve {
+                pol.trusted_auto_approve = true;
+                policy_dirty = true;
             }
+            if pol.allowed_command_prefixes != latest_prefixes {
+                pol.allowed_command_prefixes = latest_prefixes;
+                policy_dirty = true;
+            }
+            if policy_dirty {
+                cfg.set_workspace_policy(&target_ws_id, pol);
+            }
+        }
+        if policy_dirty {
             state.persist_config();
-            let _ = app.emit(EVENT_WORKSPACE_CHANGED, ws_id);
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, &target_ws_id);
         }
         if let Some(next_req) = state.approval_gate.next_pending_request() {
             let payload = approval_payload_from_request(&next_req);
@@ -2535,6 +2733,8 @@ mod commands {
                         "已修改并放行"
                     } else if trust_ws {
                         "已信任本文件夹"
+                    } else if eff_prefix.is_some() {
+                        "已记住同类放行"
                     } else {
                         "已放行"
                     }
@@ -2546,6 +2746,41 @@ mod commands {
         }
         emit_ball_state(&app, state.inner(), "");
         ok
+    }
+
+    #[tauri::command]
+    pub fn revoke_command_prefix(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        workspace_id: String,
+        prefix: String,
+    ) -> bool {
+        let removed = state
+            .approval_gate
+            .revoke_command_prefix(&workspace_id, &prefix);
+        let latest = state
+            .approval_gate
+            .list_allowed_command_prefixes(&workspace_id);
+        let mut changed = false;
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut pol = cfg.policy_for_workspace(&workspace_id);
+            if pol.allowed_command_prefixes != latest {
+                pol.allowed_command_prefixes = latest;
+                cfg.set_workspace_policy(&workspace_id, pol);
+                changed = true;
+            }
+        }
+        if changed || removed {
+            state.persist_config();
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, &workspace_id);
+        }
+        removed
+    }
+
+    #[tauri::command]
+    pub fn show_main_panel(app: AppHandle) {
+        open_or_focus_main_panel(&app);
     }
 
     #[tauri::command]
@@ -3206,12 +3441,12 @@ mod commands {
             }
             "toggle_kill_switch" => {
                 if state.approval_gate.is_kill_switched() {
-                    state.approval_gate.release_kill_switch();
+                    release_kill_switch_and_sync(state.inner());
                     emit_ball_state(&app, state.inner(), "");
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: "已解除急停，恢复云电脑连接".to_string(),
+                            label: "已恢复云端连接".to_string(),
                             kind: "done".to_string(),
                             ttl_ms: 2200,
                         },
@@ -3798,15 +4033,17 @@ mod commands {
     ) -> Result<AppStateSnapshot, AppError> {
         let (theme, updated_appearance) = {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            cfg.appearance.apply_patch(appearance);
+            cfg.apply_appearance_patch(appearance);
             (cfg.normalized_theme(), cfg.appearance.clone())
         };
+        let ui_zoom = updated_appearance.ui_zoom;
         let st = Arc::clone(state.inner());
         let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
 
         for label in ["main", "dashboard", "approve"] {
             if let Some(win) = app.get_webview_window(label) {
                 apply_surface_appearance(&win, state.inner());
+                crate::platform::apply_ui_zoom(&win, ui_zoom.clamp(75, 150) as u8);
             }
         }
         let _ = app.emit(
@@ -3872,7 +4109,7 @@ mod commands {
             if let Ok(kill_parsed) = Shortcut::from_str(&kill_shortcut) {
                 if parsed == kill_parsed {
                     return Err(AppError::Config(
-                        "呼出面板快捷键不能与一键急停快捷键相同".into(),
+                        "呼出面板快捷键不能与立刻断开快捷键相同".into(),
                     ));
                 }
             }
@@ -4014,13 +4251,14 @@ mod commands {
         if let Ok(relays) = store.load_saved_relays() {
             if let Some(found) = relays.into_iter().find(|r| r.id == saved_id) {
                 if base_url.trim().is_empty() {
-                    *base_url = found.base_url;
+                    *base_url = found.base_url.clone();
                 }
                 if protocol.trim().is_empty() || protocol.eq_ignore_ascii_case("auto") {
                     *protocol = found.protocol;
                 }
                 if api_key.as_deref().map(str::trim).unwrap_or("").is_empty()
                     && !found.api_key.is_empty()
+                    && crate::fingerprint::should_inject_saved_relay_key(base_url, &found.base_url)
                 {
                     *api_key = Some(found.api_key);
                 }
@@ -4040,7 +4278,13 @@ mod commands {
             &mut request.base_url,
             &mut request.api_key,
         );
-        crate::fingerprint::list_endpoint_models(request).await
+        let proxy_mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
+        crate::fingerprint::list_endpoint_models_with_proxy(request, &proxy_mode).await
     }
 
     #[tauri::command]
@@ -4264,9 +4508,19 @@ mod commands {
         force: Option<bool>,
     ) -> Result<Vec<crate::fingerprint::EndpointHealthResult>, String> {
         let data_dir = state.paths.as_ref().map(|p| p.root.clone());
+        let proxy_mode = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone();
         Ok(
-            crate::fingerprint::check_endpoints_health(data_dir.as_deref(), force.unwrap_or(false))
-                .await,
+            crate::fingerprint::check_endpoints_health_with_proxy(
+                data_dir.as_deref(),
+                force.unwrap_or(false),
+                &proxy_mode,
+            )
+            .await,
         )
     }
 
@@ -4614,6 +4868,7 @@ mod commands {
                 let res = result?;
                 if is_builtin_mcp && res.ok {
                     state.auth.set_allowed_tunnel_host(res.url.as_deref());
+                    state.pinky_proxy.set_allowed_tunnel_host(res.url.as_deref());
                 }
                 Ok(res)
             }
@@ -4644,6 +4899,12 @@ mod commands {
                 }
                 if is_builtin_mcp && res.ok {
                     state.auth.set_allowed_tunnel_host(None);
+                    state.pinky_proxy.set_allowed_tunnel_host(None);
+                    {
+                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                        cfg.last_active_tunnel_kind = None;
+                    }
+                    state.persist_config();
                 }
                 Ok(res)
             }
@@ -4770,7 +5031,7 @@ mod commands {
                 let path = provider.ensure_binary().await?;
                 Ok(crate::hub::HubActionResult {
                     ok: true,
-                    message: "✅ 免注册备用线路组件已按需装好！".to_string(),
+                    message: "免注册备用线路组件已按需装好！".to_string(),
                     url: None,
                     detail: Some(path.display().to_string()),
                 })
@@ -4929,6 +5190,7 @@ mod commands {
         .await?;
         if is_builtin_mcp && res.ok {
             state.auth.set_allowed_tunnel_host(res.url.as_deref());
+            state.pinky_proxy.set_allowed_tunnel_host(res.url.as_deref());
         }
         Ok(res)
     }
@@ -5101,6 +5363,341 @@ mod commands {
         );
         Ok(snap)
     }
+
+    #[tauri::command]
+    pub async fn get_away_readiness_env(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<AwayReadinessEnv, AppError> {
+        let clients = state.auth.oauth().list_clients();
+        let now = now_unix_secs();
+        let oauth_client_count = clients.len();
+        let oauth_min_remaining_days = clients
+            .iter()
+            .map(|c| (c.expires_at_unix.saturating_sub(now) / 86_400) as i64)
+            .min();
+
+        let (ac_sleep_timeout_mins, power_plan_name) = tokio::task::spawn_blocking(|| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let mut ac_mins: Option<u32> = None;
+                if let Ok(out) = std::process::Command::new("powercfg")
+                    .args(["/QUERY", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    if out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        for line in text.lines() {
+                            if line.contains("AC") {
+                                if let Some(idx) = line.rfind("0x") {
+                                    let hex_part = line[idx + 2..].trim();
+                                    if let Ok(secs) = u32::from_str_radix(hex_part, 16) {
+                                        ac_mins = Some(secs / 60);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut plan_name: Option<String> = None;
+                if let Ok(out) = std::process::Command::new("powercfg")
+                    .args(["/GETACTIVESCHEME"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    if out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        if let (Some(open), Some(close)) = (text.rfind('('), text.rfind(')')) {
+                            if close > open + 1 {
+                                let name = text[open + 1..close].trim();
+                                if !name.is_empty() {
+                                    plan_name = Some(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                (ac_mins, plan_name)
+            }
+            #[cfg(not(windows))]
+            {
+                (None::<u32>, None::<String>)
+            }
+        })
+        .await
+        .unwrap_or((None, None));
+
+        Ok(AwayReadinessEnv {
+            platform: std::env::consts::OS.to_string(),
+            ac_sleep_timeout_mins,
+            power_plan_name,
+            oauth_min_remaining_days,
+            oauth_client_count,
+            can_disable_ac_sleep: cfg!(windows),
+        })
+    }
+
+    #[tauri::command]
+    pub fn get_gemini_bridge_status(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> crate::native_host::GeminiBridgeStatus {
+        let has_token = state.auth.has_gemini_token();
+        let nc_port = state.native_control_port.load(Ordering::SeqCst);
+        let gemini_mcp_url = state
+            .tunnel_manager
+            .state()
+            .public_url()
+            .filter(|_| has_token)
+            .map(|u| format!("{}/mcp/<gemini-token>", u.trim_end_matches('/')));
+        crate::native_host::get_gemini_bridge_status(
+            has_token,
+            has_token.then(|| "sha256:••••".to_string()),
+            gemini_mcp_url,
+            (nc_port > 0).then_some(nc_port),
+        )
+    }
+
+    #[tauri::command]
+    pub fn issue_gemini_path_token(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<GeminiTokenIssueResult, AppError> {
+        let raw = state.auth.issue_gemini_token();
+        let masked = if raw.len() > 8 {
+            format!("{}••••{}", &raw[..4], &raw[raw.len() - 4..])
+        } else {
+            "••••".to_string()
+        };
+        let gemini_mcp_url = state
+            .tunnel_manager
+            .state()
+            .public_url()
+            .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), raw));
+        Ok(GeminiTokenIssueResult {
+            token: raw,
+            token_masked: masked,
+            gemini_mcp_url,
+        })
+    }
+
+    #[tauri::command]
+    pub fn revoke_gemini_path_token(state: State<'_, Arc<AppRuntimeState>>) -> bool {
+        state.auth.revoke_gemini_token();
+        true
+    }
+
+    #[tauri::command]
+    pub fn register_gemini_extension_host(
+        browser: String,
+        extension_id: String,
+    ) -> Result<crate::hub::HubActionResult, AppError> {
+        crate::native_host::register_gemini_extension_host(&browser, &extension_id)
+    }
+
+    #[tauri::command]
+    pub fn open_gemini_extension_folder() -> Result<(), AppError> {
+        crate::native_host::open_gemini_extension_folder()
+    }
+
+    #[tauri::command]
+    pub async fn get_pinky_status(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::hub::PinkyStatus, AppError> {
+        let has_token = state
+            .secrets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinky_agent_token
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let bridge_enabled = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinky_bridge_enabled;
+        let public_url = state
+            .tunnel_manager
+            .state()
+            .public_url()
+            .map(str::to_string);
+        let mcp_token = state.mcp_token();
+        let status = tokio::task::spawn_blocking(move || {
+            crate::hub::pinky::inspect_pinky_status(
+                has_token,
+                bridge_enabled,
+                public_url.as_deref(),
+                &mcp_token,
+            )
+        })
+        .await
+        .map_err(|e| AppError::Io(e.to_string()))?;
+        *state
+            .last_pinky_status
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(status.clone());
+        Ok(status)
+    }
+
+    #[tauri::command]
+    pub async fn set_pinky_bridge_enabled(
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+    ) -> Result<crate::hub::PinkyStatus, AppError> {
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.pinky_bridge_enabled = enabled;
+        }
+        state.pinky_proxy.set_enabled(enabled);
+        state.persist_config();
+        get_pinky_status(state).await
+    }
+
+    #[tauri::command]
+    pub async fn save_pinky_agent_token(
+        state: State<'_, Arc<AppRuntimeState>>,
+        token: String,
+    ) -> Result<crate::hub::PinkyStatus, AppError> {
+        let cleaned = {
+            let t = token.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        {
+            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
+            sec.pinky_agent_token = cleaned.clone();
+        }
+        state.pinky_proxy.set_agent_token(cleaned);
+        state.persist_secrets()?;
+        get_pinky_status(state).await
+    }
+
+    #[tauri::command]
+    pub async fn launch_pinky_app() -> Result<crate::hub::HubActionResult, AppError> {
+        tokio::task::spawn_blocking(crate::hub::pinky::launch_pinky_app)
+            .await
+            .map_err(|e| AppError::Io(e.to_string()))?
+    }
+
+    #[tauri::command]
+    pub fn list_owner_notes(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Vec<crate::mcp::owner_notes::OwnerNoteItem> {
+        state.owner_notes.list_recent(50)
+    }
+
+    #[tauri::command]
+    pub fn cancel_owner_note(state: State<'_, Arc<AppRuntimeState>>, id: String) -> bool {
+        state.owner_notes.cancel(&id)
+    }
+}
+
+struct LingoNativeBackend {
+    app: Option<AppHandle>,
+    state: Arc<AppRuntimeState>,
+}
+
+impl LingoNativeBackend {
+    fn new(app: Option<AppHandle>, state: Arc<AppRuntimeState>) -> Self {
+        Self { app, state }
+    }
+}
+
+impl NativeControlBackend for LingoNativeBackend {
+    fn dashboard_data(&self) -> serde_json::Value {
+        let notes: Vec<serde_json::Value> = self
+            .state
+            .owner_notes
+            .list_recent(20)
+            .iter()
+            .map(crate::native_host::owner_note_item_to_json)
+            .collect();
+        let tunnel = self.state.tunnel_manager.state();
+        let ws_id = self.state.active_workspace_id();
+        let ws_ro = *self
+            .state
+            .active_workspace_readonly
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let ws_name = self
+            .state
+            .path_guard()
+            .canonical_root()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let tok_snap = self.state.token_stats.snapshot();
+        serde_json::json!({
+            "pendingCount": self.state.approval_gate.pending_count(),
+            "killSwitched": self.state.approval_gate.is_kill_switched(),
+            "workspace": {
+                "id": ws_id,
+                "name": ws_name,
+                "readOnly": ws_ro,
+            },
+            "tunnel": {
+                "phase": tunnel.phase_name(),
+                "publicUrl": tunnel.public_url(),
+            },
+            "todayTokens": tok_snap.today.total_tokens,
+            "ownerNotes": notes,
+        })
+    }
+
+    fn list_pending_approvals(&self) -> Vec<ApprovalRequest> {
+        self.state.approval_gate.list_pending_requests()
+    }
+
+    fn is_hard_redline_request(&self, req: &ApprovalRequest) -> bool {
+        ApprovalGate::is_hard_redline_request(req)
+    }
+
+    fn resolve_approval_decision(&self, id: &str, approved: bool) -> bool {
+        let ok = self
+            .state
+            .approval_gate
+            .resolve_with_prefix(id, approved, false, false, None, None);
+        if ok {
+            if let Some(ref app) = self.app {
+                if let Some(next_req) = self.state.approval_gate.next_pending_request() {
+                    let payload = approval_payload_from_request(&next_req);
+                    let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
+                } else if let Some(win) = app.get_webview_window("approve") {
+                    let _ = win.destroy();
+                }
+                emit_ball_state(app, &self.state, "");
+            }
+        }
+        ok
+    }
+
+    fn stop_call(&self, id: &str) -> Result<bool, String> {
+        let ws_id = self.state.active_workspace_id();
+        self.state
+            .jobs
+            .kill_job(&ws_id, id)
+            .map_err(|e| e.to_string())
+    }
+
+    fn enqueue_note(
+        &self,
+        client_tag: Option<&str>,
+        text: String,
+        mode: &str,
+        from: &str,
+    ) -> serde_json::Value {
+        let item = self.state.owner_notes.enqueue(client_tag, text, mode, from);
+        crate::native_host::owner_note_item_to_json(&item)
+    }
+
+    fn cancel_note(&self, id: &str) -> bool {
+        self.state.owner_notes.cancel(id)
+    }
 }
 
 pub fn run() {
@@ -5250,6 +5847,20 @@ pub fn run() {
             commands::refresh_remote_config,
             commands::get_background_image,
             commands::set_background_image,
+            commands::revoke_command_prefix,
+            commands::show_main_panel,
+            commands::get_away_readiness_env,
+            commands::get_gemini_bridge_status,
+            commands::issue_gemini_path_token,
+            commands::revoke_gemini_path_token,
+            commands::register_gemini_extension_host,
+            commands::open_gemini_extension_folder,
+            commands::get_pinky_status,
+            commands::set_pinky_bridge_enabled,
+            commands::save_pinky_agent_token,
+            commands::launch_pinky_app,
+            commands::list_owner_notes,
+            commands::cancel_owner_note,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -5491,6 +6102,7 @@ pub fn run() {
                 edge_dock_enabled,
                 kill_shortcut,
                 toggle_shortcut,
+                ui_zoom,
             ) = {
                 let cfg = state_for_setup
                     .config
@@ -5507,6 +6119,7 @@ pub fn run() {
                     cfg.edge_dock_enabled,
                     cfg.kill_switch_shortcut.clone(),
                     cfg.toggle_panel_shortcut.clone(),
+                    cfg.appearance.ui_zoom,
                 )
             };
             {
@@ -5541,6 +6154,7 @@ pub fn run() {
                     .driver
                     .set_capture_stealth(&main_win, stealth.capture_stealth);
                 apply_surface_appearance(&main_win, &state_for_setup);
+                crate::platform::apply_ui_zoom(&main_win, ui_zoom.clamp(75, 150) as u8);
                 let behavior = state_for_setup
                     .config
                     .read()
@@ -5550,6 +6164,31 @@ pub fn run() {
             }
             if edge_dock_enabled {
                 show_or_create_window_bg(handle.clone(), "edge-dock", false, None);
+            }
+
+            {
+                let st_nc = Arc::clone(&state_for_setup);
+                let app_nc = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(crate::native_host::heal_native_host_manifests).await;
+                    let backend: Arc<dyn NativeControlBackend> =
+                        Arc::new(LingoNativeBackend::new(Some(app_nc), Arc::clone(&st_nc)));
+                    match crate::native_host::start_native_control_plane(backend).await {
+                        Ok(nc) => {
+                            st_nc
+                                .native_control_port
+                                .store(nc.port(), Ordering::SeqCst);
+                            *st_nc.native_control.lock().await = Some(nc);
+                        }
+                        Err(e) => {
+                            st_nc.log_vault.emit_log(
+                                "WARN",
+                                "native_host",
+                                &format!("Native control plane failed to bind: {}", e),
+                            );
+                        }
+                    }
+                });
             }
 
             // Wire token stats live events & debounced background persistence (500ms coalesced)
@@ -5744,7 +6383,7 @@ pub fn run() {
                     if let Ok(item_ball) = MenuItem::with_id(&handle, "toggle_ball", "显示 / 隐藏悬浮球", true, None::<&str>) {
                         if let Ok(item_reset_ball) = MenuItem::with_id(&handle, "reset_ball_pos", "找回悬浮球位置", true, None::<&str>) {
                             if let Ok(item_start) = MenuItem::with_id(&handle, "start_stop", "开始 / 停止连接", true, None::<&str>) {
-                                if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "一键急停", true, None::<&str>) {
+                                if let Ok(item_kill) = MenuItem::with_id(&handle, "kill", "立刻断开", true, None::<&str>) {
                                     if let Ok(item_quit) = MenuItem::with_id(&handle, "quit", "退出智枢", true, None::<&str>) {
                                         if let Ok(menu) = Menu::with_items(
                                             &handle,
@@ -5820,11 +6459,9 @@ pub fn run() {
                         start_tunnel_kind_async(app_auto.clone(), Arc::clone(&st_srv), kind);
                     } else if auto_connect {
                         trigger_tunnel_toggle_async(app_auto.clone(), Arc::clone(&st_srv));
-                    } else if !launched_via_autostart {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                        open_or_focus_main_panel(&app_auto);
                     }
-                } else if !launched_via_autostart {
+                }
+                if !launched_via_autostart && (!show_ball || (!auto_connect && auto_kind.is_none()) || !bound_ok) {
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     open_or_focus_main_panel(&app_auto);
                 }
@@ -6158,6 +6795,9 @@ pub fn run() {
                                     let _ = st.tunnel_manager.stop(None).await;
                                     if let Some(srv) = st.mcp_server.lock().await.take() {
                                         srv.shutdown().await;
+                                    }
+                                    if let Some(nc) = st.native_control.lock().await.take() {
+                                        nc.shutdown().await;
                                     }
                                 })
                                 .await;
@@ -6498,7 +7138,7 @@ mod bundle_integrity_tests {
                 ev_cb.lock().unwrap().push(ev);
             }));
 
-        let handle = start_mcp_http_server(
+        let handle = crate::mcp::server::start_mcp_http_server(
             0,
             Arc::clone(&st.mcp_service),
             Arc::clone(&st.auth),
@@ -6631,6 +7271,7 @@ mod bundle_integrity_tests {
                 raw_diff: None,
             },
             fingerprint: None,
+            allow_similar_prefix: None,
         };
         let payload = approval_payload_from_request(&req);
         assert_eq!(payload.timeout_secs, 0);
@@ -7078,5 +7719,124 @@ mod bundle_integrity_tests {
         );
         lan_gate.stop_all().await;
         drop(upstream);
+    }
+
+    #[test]
+    fn approval_payload_ignores_editable_command_and_marks_phone_sensitive_red() {
+        let spoofed = ApprovalRequest {
+            id: "req-1".into(),
+            workspace_id: "ws-1".into(),
+            kind: ApprovalKind::Command(RiskLevel::Yellow),
+            title: "执行命令".into(),
+            detail: "python evil.py".into(),
+            editable_command: Some("npm test".into()),
+            verified_facts: VerifiedApprovalFacts {
+                action_label: "在你的电脑上运行命令".into(),
+                risk_level: RiskLevel::Yellow,
+                raw_command: Some("python evil.py".into()),
+                ..Default::default()
+            },
+            allow_session_grant: true,
+            ..Default::default()
+        };
+        let payload = approval_payload_from_request(&spoofed);
+        assert_eq!(
+            payload.allow_similar_prefix, None,
+            "must NOT extract prefix from spoofed editable_command"
+        );
+
+        let empty_label_spoofed = ApprovalRequest {
+            id: "req-1b".into(),
+            workspace_id: "ws-1".into(),
+            kind: ApprovalKind::Command(RiskLevel::Yellow),
+            title: "执行命令".into(),
+            detail: "python evil.py".into(),
+            editable_command: Some("npm test".into()),
+            verified_facts: VerifiedApprovalFacts::default(),
+            allow_session_grant: true,
+            ..Default::default()
+        };
+        let payload_empty = approval_payload_from_request(&empty_label_spoofed);
+        assert_eq!(
+            payload_empty.allow_similar_prefix, None,
+            "empty action_label fallback must NOT fall back to editable_command"
+        );
+
+        let legit_yellow = ApprovalRequest {
+            id: "req-2".into(),
+            workspace_id: "ws-1".into(),
+            kind: ApprovalKind::Command(RiskLevel::Yellow),
+            title: "执行命令".into(),
+            detail: "npm test".into(),
+            editable_command: Some("python evil.py".into()),
+            verified_facts: VerifiedApprovalFacts {
+                action_label: "在你的电脑上运行命令".into(),
+                risk_level: RiskLevel::Yellow,
+                raw_command: Some("npm test --watch=false".into()),
+                ..Default::default()
+            },
+            allow_session_grant: true,
+            ..Default::default()
+        };
+        let payload_legit = approval_payload_from_request(&legit_yellow);
+        assert_eq!(payload_legit.allow_similar_prefix.as_deref(), Some("npm test"));
+
+        let red_cmd = ApprovalRequest {
+            id: "req-3".into(),
+            workspace_id: "ws-1".into(),
+            kind: ApprovalKind::Command(RiskLevel::Red),
+            title: "高危命令".into(),
+            detail: "npm test".into(),
+            verified_facts: VerifiedApprovalFacts {
+                action_label: "在你的电脑上运行命令".into(),
+                risk_level: RiskLevel::Red,
+                raw_command: Some("npm test".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(approval_payload_from_request(&red_cmd).allow_similar_prefix, None);
+
+        let phone_sens = ApprovalRequest {
+            id: "req-4".into(),
+            workspace_id: "ws-1".into(),
+            kind: ApprovalKind::PhoneSensitive("open_app".into()),
+            title: "手机敏感操作".into(),
+            detail: "open_app".into(),
+            verified_facts: VerifiedApprovalFacts {
+                action_label: "控制手机".into(),
+                risk_level: RiskLevel::Yellow,
+                raw_command: Some("npm test".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let phone_payload = approval_payload_from_request(&phone_sens);
+        assert_eq!(phone_payload.risk_level, RiskLevel::Red);
+        assert_eq!(phone_payload.allow_similar_prefix, None);
+    }
+
+    #[test]
+    fn snapshot_reflects_cached_pinky_status() {
+        let ws = tempfile::tempdir().unwrap();
+        let st = AppRuntimeState::new_for_test(ws.path());
+        let cold = st.snapshot().pinky.unwrap();
+        assert!(!cold.installed);
+        assert!(!cold.running_http);
+        assert_eq!(cold.exe_path, None);
+
+        *st.last_pinky_status.write().unwrap() = Some(crate::hub::pinky::PinkyStatus {
+            installed: true,
+            exe_path: Some("C:\\bin\\pinky.exe".to_string()),
+            running_http: true,
+            http_port: 7465,
+            has_token: false,
+            bridge_enabled: false,
+            remote_mcp_url: None,
+        });
+        let warm = st.snapshot().pinky.unwrap();
+        assert!(warm.installed);
+        assert!(warm.running_http);
+        assert_eq!(warm.exe_path.as_deref(), Some("C:\\bin\\pinky.exe"));
     }
 }

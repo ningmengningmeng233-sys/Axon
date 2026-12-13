@@ -31,6 +31,30 @@ impl TailscaleFunnelProvider {
         }
     }
 
+    fn mark_funnel_pending(&mut self, bin: PathBuf, local_port: u16) {
+        self.resolved_bin = Some(bin);
+        self.active_port = Some(local_port);
+    }
+
+    #[cfg(test)]
+    async fn disconnect_with_runner<F>(&mut self, mut run_off: F)
+    where
+        F: FnMut(&PathBuf, &[&str]) -> Result<String, AppError>,
+    {
+        if self.active_port.take().is_some() {
+            let bin_opt = match self.resolved_bin.clone() {
+                Some(b) => Some(b),
+                None => tokio::task::spawn_blocking(Self::find_tailscale_bin)
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            if let Some(bin) = bin_opt {
+                let _ = run_off(&bin, &["funnel", "--https=443", "off"]);
+            }
+        }
+    }
+
     pub fn find_tailscale_bin() -> Option<PathBuf> {
         crate::hub::find_tailscale_bin()
     }
@@ -189,21 +213,22 @@ impl TunnelProvider for TailscaleFunnelProvider {
         let public_url = Self::parse_status_https_url(&status_json)?;
 
         let target = format!("http://127.0.0.1:{}", local_port);
-        run_hidden_timeout(
+        // Pre-record resolved_bin and active_port before `funnel --bg` so cancellation triggers `funnel off` in disconnect().
+        self.mark_funnel_pending(bin.clone(), local_port);
+        if let Err(e) = run_hidden_timeout(
             &bin,
             &["funnel", "--bg", "--https=443", &target],
             Duration::from_secs(12),
         )
         .await
-        .map_err(|e| {
-            AppError::Tunnel(format!(
+        {
+            self.active_port = None;
+            return Err(AppError::Tunnel(format!(
                 "{}（若提示 Funnel 未启用，请在 Tailscale Admin ACLs 中为本机开启 Funnel 权限）",
                 e
-            ))
-        })?;
+            )));
+        }
 
-        self.resolved_bin = Some(bin);
-        self.active_port = Some(local_port);
         Ok(public_url)
     }
 
@@ -252,5 +277,19 @@ mod tests {
         assert!(!TAILSCALE_MISSING_MSG.contains("CLI"));
         assert!(!TAILSCALE_MISSING_MSG.contains("Cloudflare"));
         assert!(!TAILSCALE_MISSING_MSG.contains("ngrok"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_runs_funnel_off_when_pre_marked_before_funnel_bg_completes() {
+        let mut prov = TailscaleFunnelProvider::new();
+        prov.mark_funnel_pending(PathBuf::from("tailscale"), 3927);
+        let mut called_args: Vec<Vec<String>> = Vec::new();
+        prov.disconnect_with_runner(|_bin, args| {
+            called_args.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(String::new())
+        })
+        .await;
+        assert_eq!(called_args, vec![vec!["funnel", "--https=443", "off"]]);
+        assert_eq!(prov.active_port, None);
     }
 }

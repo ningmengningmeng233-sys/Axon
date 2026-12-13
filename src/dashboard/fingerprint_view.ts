@@ -1,5 +1,7 @@
+import { computeCacheHitRate, middleEllipsisModel } from '../shared/analytics.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { formatCompactTokens, formatReadableMoneyFromUsd, getVendorLabel } from '../shared/format.ts';
+import { renderIconHtml, type IconName } from '../shared/icons.ts';
 import { extractErrorParts, formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
 import type { DiscoveredEndpoint, EndpointHealthResult, FingerprintBaseline, FingerprintReport, ModelUsageItem, MonitorSnapshot, SavedRelayInfo } from '../shared/ipc.ts';
 import { escapeXml as x } from './charts.ts';
@@ -8,6 +10,8 @@ export interface FingerprintController {
   render: (snapshot: MonitorSnapshot) => void;
   prefillModel: (model: string, providerHint?: string) => void;
   ensureLoaded: () => Promise<void>;
+  debugGetActiveSavedRelayId?: () => string;
+  debugSetActiveSavedRelayId?: (id: string) => void;
 }
 
 type Proto = 'auto' | 'openai' | 'anthropic' | 'gemini';
@@ -39,7 +43,7 @@ const EP_CID: Record<string, string> = { 'local-claude-code': 'claude', 'local-c
 const protoOf = (m: string, p?: string): Proto => /claude|anthropic/i.test(`${m} ${p ?? ''}`) ? 'anthropic' : /gemini|google/i.test(`${m} ${p ?? ''}`) ? 'gemini' : 'openai';
 const urlOf = (p: string) => p === 'anthropic' ? 'https://api.anthropic.com' : p === 'gemini' ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1';
 const B = (attr: string, txt: string, cls = '') => `<button class="dash-mini-btn${cls}" type="button" ${attr}>${txt}</button>`;
-const T = (cls: string, txt: string) => `<span class="fp-tg ${cls}">${x(txt)}</span>`;
+const T = (cls: string, txt: string, icon?: IconName) => `<span class="fp-tg ${cls}">${icon ? renderIconHtml(icon, { size: 12 }) : ''}${x(txt)}</span>`;
 const M = (k: string, v: string, s: string) => `<div class="fp-mt"><small>${k}</small><strong>${v}</strong><span>${s}</span></div>`;
 const isLocalEngine = (e: DiscoveredEndpoint) => e.id === 'local-ollama' || e.id === 'local-lmstudio';
 const VENDOR_LABEL_OVERRIDES: Record<string, string> = { zcode: 'ZCode' };
@@ -182,9 +186,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (checkingHealth && health.status === 'unknown') return `<span class="fp-lat is-busy">实测中…</span>`;
     return '';
   };
-  const statusOf = (e: DiscoveredEndpoint): [string, string] => {
-    if (e.bound_agents?.length) return ['★ 正在使用', 'live'];
-    if (e.is_local && localReachable(e) === true) return ['● 运行中', 'ok'];
+  const statusOf = (e: DiscoveredEndpoint): [string, string, IconName?] => {
+    if (e.bound_agents?.length) return ['正在使用', 'live', 'star'];
+    if (e.is_local && localReachable(e) === true) return ['运行中', 'ok'];
     const route = e.route_summary ?? '';
     if (route.includes('官网直连') || route.includes('官方套餐')) return ['官网直连', 'info'];
     return ['在线中转', 'info'];
@@ -230,7 +234,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (manual) {
       scrollTopTo('fpWorkbench');
       const target = ($<HTMLInputElement>('fpBaseUrl')?.value.trim()) ? 'fpApiKey' : 'fpBaseUrl';
-      window.setTimeout(() => $<HTMLInputElement>(target)?.focus(), 200);
+      const sched = typeof window !== 'undefined' && typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : setTimeout;
+      const t = sched(() => $<HTMLInputElement>(target)?.focus(), 200) as unknown as { unref?: () => void };
+      t?.unref?.();
     }
   };
 
@@ -247,10 +253,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const selCount = selectedManualModels.size;
     const chips = top.map((m) => {
       const on = selectedManualModels.has(m);
-      return `<button class="fp-mchip${on ? ' is-on' : ''}" type="button" data-fp-mchip="${x(m)}" title="点击勾选/取消，支持最多 6 个模型批量验真">${on ? '✓ ' : ''}${x(m)}</button>`;
+      return `<button class="fp-mchip${on ? ' is-on' : ''}" type="button" data-fp-mchip="${x(m)}" title="点击勾选/取消，支持最多 6 个模型批量验真">${on ? renderIconHtml('check', { size: 12 }) : ''}${x(m)}</button>`;
     }).join('');
     const batchBtn = selCount > 1
-      ? `<button id="fpBatchManualBtn" class="fp-rb fp-rb--sm" type="button" ${probing ? 'disabled' : ''}>⚡ 批量验真已选 (${selCount})</button>`
+      ? `<button id="fpBatchManualBtn" class="fp-rb fp-rb--sm" type="button" ${probing ? 'disabled' : ''}>${renderIconHtml('bolt', { size: 13 })}<span>批量验真已选 (${selCount})</span></button>`
       : '';
     bar.innerHTML = `<div class="fp-chips-head"><span>共拉取 ${manualModels.length} 个模型（点选单测，或勾选多个批量验真）</span>${batchBtn}</div><div class="fp-chips-list">${chips}</div>`;
   };
@@ -272,7 +278,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         : T('muted', '未复检');
       const protoTxt = r.protocol === 'anthropic' ? 'Claude' : r.protocol === 'gemini' ? 'Gemini' : r.protocol === 'openai' ? 'OpenAI' : '自动协议';
       const busy = probing && probingEpId === `saved:${r.id}`;
-      return `<div class="fp-relay-card${activeSavedRelayId === r.id ? ' is-active' : ''}"><div class="fp-relay-main"><div class="fp-relay-top"><strong>${x(r.name)}</strong>${badge}<span class="fp-ot">${x(protoTxt)}</span></div><div class="fp-relay-sub"><span>${x(host)}</span> · <span>${x(r.key_masked || '加密密钥')}</span>${r.last_model || r.default_model ? ` · <span>${x(r.last_model || r.default_model)}</span>` : ''}</div></div><div class="fp-relay-acts">${B(`data-fp-sr-run="${x(r.id)}"${probing ? ' disabled' : ''}`, busy ? '复检中…' : '⚡ 一键复检', ' fp-rb--ghost')}${B(`data-fp-sr-load="${x(r.id)}"`, '载入')}${B(`data-fp-sr-del="${x(r.id)}"`, '×', ' fp-db')}</div></div>`;
+      return `<div class="fp-relay-card${activeSavedRelayId === r.id ? ' is-active' : ''}"><div class="fp-relay-main"><div class="fp-relay-top"><strong>${x(r.name)}</strong>${badge}<span class="fp-ot">${x(protoTxt)}</span></div><div class="fp-relay-sub"><span>${x(host)}</span> · <span>${x(r.key_masked || '加密密钥')}</span>${r.last_model || r.default_model ? ` · <span>${x(r.last_model || r.default_model)}</span>` : ''}</div></div><div class="fp-relay-acts">${B(`data-fp-sr-run="${x(r.id)}"${probing ? ' disabled' : ''}`, busy ? '复检中…' : `${renderIconHtml('bolt', { size: 13 })}<span>一键复检</span>`, ' fp-rb--ghost')}${B(`data-fp-sr-load="${x(r.id)}"`, '载入')}${B(`data-fp-sr-del="${x(r.id)}"`, '×', ' fp-db')}</div></div>`;
     }).join('');
     bar.innerHTML = `<div class="fp-relays-head"><span>我的中转站收藏夹（本机系统加密保险库保存，一键复检防降智）</span><span>${savedRelays.length} 站</span></div><div class="fp-relays-grid">${cards}</div>`;
   };
@@ -308,7 +314,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const hintBase = e.active_model_hint ? baseModelName(e.active_model_hint) : '';
     const opts = pool.map((m) => {
       const used = usageTokensFor(e.app_id ?? '', m);
-      const star = hintBase && baseModelName(m) === hintBase ? '★ ' : '';
+      const star = hintBase && baseModelName(m) === hintBase ? '[主力] ' : '';
       const note = used > 0 ? `（已用 ${formatCompactTokens(used)}）` : '';
       const selected = m === cur || (!curInPool && baseModelName(m) === curBase) ? ' selected' : '';
       return `<option value="${x(m)}"${selected}>${x(`${star}${m}${note}`)}</option>`;
@@ -342,10 +348,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const roleHtml = role ? `<div class="fp-binds">${T('info', role)}</div>` : '';
       return `<div class="fp-cp"><div class="fp-cph"><span class="fp-cnm">${x(disp)}</span>${T('info', '内置订阅')}<span class="fp-cact">${B(`data-fp-oauth-test="${x(e.id)}"`, '测同款中转')}${hideBtn(e)}</span></div><span class="fp-crt">${x(route)}</span>${roleHtml}${selHtml(e)}</div>`;
     }
-    const [sl, sc] = statusOf(e);
+    const [sl, sc, sIcon] = statusOf(e);
     const lmTxt = loadingModelsEpId === e.id ? '…' : '↻';
     const verifyTxt = probing && probingEpId === e.id ? '检测中…' : '验真';
-    return `<div class="fp-cp"><div class="fp-cph"><span class="fp-cnm">${x(disp)}</span>${T(sc, sl)}${latencyBadge(e)}<span class="fp-cact">${B(`data-fp-lm="${x(e.id)}"${loadingModelsEpId === e.id || probing ? ' disabled' : ''} title="免费拉取最新模型列表"`, lmTxt)}${B(`data-fp-ep="${x(e.id)}"${probing ? ' disabled' : ''}`, verifyTxt)}${hideBtn(e)}</span></div><span class="fp-crt">${x(route)}</span>${binds}${selHtml(e)}</div>`;
+    return `<div class="fp-cp"><div class="fp-cph"><span class="fp-cnm">${x(disp)}</span>${T(sc, sl, sIcon)}${latencyBadge(e)}<span class="fp-cact">${B(`data-fp-lm="${x(e.id)}"${loadingModelsEpId === e.id || probing ? ' disabled' : ''} title="免费拉取最新模型列表"`, lmTxt)}${B(`data-fp-ep="${x(e.id)}"${probing ? ' disabled' : ''}`, verifyTxt)}${hideBtn(e)}</span></div><span class="fp-crt">${x(route)}</span>${binds}${selHtml(e)}</div>`;
   };
 
   const paintChannels = (bar: HTMLElement) => {
@@ -382,7 +388,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const archiveCard = (m: ModelUsageItem) => {
-    const p = m.input_tokens + m.cache_read_tokens, hit = p > 0 ? Math.round((m.cache_read_tokens / p) * 100) : 0;
+    const hit = Math.round(computeCacheHitRate(m as ModelUsageItem & { cache_write_tokens?: number | null }));
     const ep = epFor(m.client_id, m.model);
     const epHealth = ep ? healthOf(ep).status : 'unknown';
     const dead = !!ep && isDeadStatus(epHealth);
@@ -401,7 +407,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
           : `在 ${x(appName)} 对应 → ${x(ep.agent_display_name || ep.label)}（${x(ep.route_summary || ep.base_url)}）`;
     const btn = !ep ? '测同款中转' : dead ? '测中转' : offline ? '测中转' : '一键验真';
     const tag = pretty.originTag ? ` <i class="fp-ot">${x(pretty.originTag)}</i>` : '';
-    return `<div class="fp-ac"><div class="fp-ah"><span class="fp-an" title="${x(`${m.model} (${m.provider})`)}">${renderBrandIconHtml(m.model, { provider: m.provider, size: 18 })}<span class="fp-om">${x(pretty.display)}</span></span>${B(`data-fp-m="${x(m.model)}" data-fp-p="${x(m.provider)}" data-fp-c="${x(m.client_id)}"${probing ? ' disabled' : ''}`, btn)}</div><div class="fp-ar${ep && !dead && !offline ? ' is-live' : ''}">${attr}</div><div class="fp-am">${x(vlabel(m.client_id))} · ${x(formatCompactTokens(m.total_tokens))} · ${x(formatReadableMoneyFromUsd(m.cost_usd, snap!.currency, snap!.usd_to_cny))}${tag}</div><div class="fp-as"><span>速度 ${m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)}ms/1k` : '—'}</span><span>缓存 ${hit}%</span>${T(rc, r ? `${rl} ${r.confidence_score}分` : rl)}</div></div>`;
+    return `<div class="fp-ac"><div class="fp-ah"><span class="fp-an" title="${x(`${m.model} (${m.provider})`)}">${renderBrandIconHtml(m.model, { provider: m.provider, size: 18 })}<span class="fp-om">${x(middleEllipsisModel(pretty.display, 26))}</span></span>${B(`data-fp-m="${x(m.model)}" data-fp-p="${x(m.provider)}" data-fp-c="${x(m.client_id)}"${probing ? ' disabled' : ''}`, btn)}</div><div class="fp-ar${ep && !dead && !offline ? ' is-live' : ''}">${attr}</div><div class="fp-am">${x(vlabel(m.client_id))} · ${x(formatCompactTokens(m.total_tokens))} · ${x(formatReadableMoneyFromUsd(m.cost_usd, snap!.currency, snap!.usd_to_cny))}${tag}</div><div class="fp-as"><span>速度 ${m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)}ms/1k` : '—'}</span><span>缓存 ${hit}%</span>${T(rc, r ? `${rl} ${r.confidence_score}分` : rl)}</div></div>`;
   };
 
   const paintArchiveSection = () => {
@@ -425,7 +431,14 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         ? '正在并发发送极简探测（单次不到 0.01 分钱），精准区分可用与失效…'
         : `已按 AI 软件分组 · ${live.length} 个实测可用配置可一键验真${oauthCount ? ` · ${oauthCount} 个内置订阅` : ''}${folded.length ? `（${folded.length} 个失效/停用/未启动已折叠）` : ''}`;
     }
-    if (ab) { ab.disabled = probing; ab.textContent = probing ? '体检中…' : live.length ? `⚡ 一键体检(${live.length})` : '⚡ 测中转站'; }
+    if (ab) {
+      ab.disabled = probing;
+      ab.innerHTML = probing
+        ? '体检中…'
+        : live.length
+          ? `${renderIconHtml('bolt', { size: 14 })}<span>一键体检(${live.length})</span>`
+          : `${renderIconHtml('bolt', { size: 14 })}<span>测中转站</span>`;
+    }
     if (rb) { rb.disabled = checkingHealth || probing; rb.textContent = checkingHealth ? '实测中…' : '重扫实测'; }
     if (bar) paintChannels(bar);
     const bl = $('fpBaselinesList');
@@ -748,6 +761,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const openOauthRelay = (e: DiscoveredEndpoint) => {
+    activeSavedRelayId = '';
+    paintSavedRelays();
     const m = bestModel(e) || e.model_hint || '';
     const p = protoOf(m, e.protocol);
     const pr = $<HTMLSelectElement>('fpProtocol'); if (pr) pr.value = p;
@@ -759,6 +774,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
 
   const pickModel = (model: string, provider?: string, cid?: string) => {
     bind(); const clean = model.trim(); if (!clean) return;
+    activeSavedRelayId = '';
+    paintSavedRelays();
     const ep = cid ? epFor(cid, clean) : undefined;
     if (ep && isDeadStatus(healthOf(ep).status)) {
       toggleManual(true);
@@ -799,12 +816,31 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         if (kEl) kEl.value = parsed.apiKey;
         if (pEl && parsed.protocol) pEl.value = parsed.protocol;
         activeSavedRelayId = '';
+        paintSavedRelays();
         showToast('已自动识别并拆分中转站网址与密钥');
       }
     };
     $<HTMLInputElement>('fpBaseUrl')?.addEventListener('paste', handleSmartPaste);
     $<HTMLInputElement>('fpApiKey')?.addEventListener('paste', handleSmartPaste);
-    $<HTMLInputElement>('fpBaseUrl')?.addEventListener('input', () => { activeSavedRelayId = ''; });
+    $<HTMLInputElement>('fpBaseUrl')?.addEventListener('input', () => {
+      if (activeSavedRelayId) {
+        activeSavedRelayId = '';
+        paintSavedRelays();
+      }
+    });
+    $<HTMLInputElement>('fpModel')?.addEventListener('input', () => {
+      if (activeSavedRelayId) {
+        activeSavedRelayId = '';
+        paintSavedRelays();
+      }
+    });
+    $<HTMLInputElement>('fpApiKey')?.addEventListener('input', (e) => {
+      const val = (e.target as HTMLInputElement).value.trim();
+      if (!val && activeSavedRelayId) {
+        activeSavedRelayId = '';
+        paintSavedRelays();
+      }
+    });
 
     $('fpRunBtn')?.addEventListener('click', () => {
       if (selectedManualModels.size > 1) {
@@ -987,5 +1023,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     render: (s) => { snap = s; bind(); if (!loaded) void ensureLoaded(); else paintAll(); },
     prefillModel: (m, p) => { const f = snap?.periods.all?.models?.find((k) => k.model.toLowerCase() === m.trim().toLowerCase()); pickModel(m, p ?? f?.provider, f?.client_id); },
     ensureLoaded,
+    debugGetActiveSavedRelayId: () => activeSavedRelayId,
+    debugSetActiveSavedRelayId: (id: string) => { activeSavedRelayId = id; },
   };
 }

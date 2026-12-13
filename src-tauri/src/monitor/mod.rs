@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -178,6 +178,8 @@ pub struct LimitProviderStatus {
     pub native_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_currency: Option<String>,
+    #[serde(skip)]
+    pub cred_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -270,6 +272,8 @@ pub struct MonitorEngine {
     rate_state: RwLock<RateState>,
     daily_spend: Mutex<DailySpendTracker>,
     last_lingoball_today_tokens: AtomicU64,
+    first_scan_done: AtomicBool,
+    pending_force_rescan: AtomicBool,
 }
 
 impl MonitorEngine {
@@ -339,6 +343,8 @@ impl MonitorEngine {
             rate_state: RwLock::new(initial_rate),
             daily_spend: Mutex::new(tracker),
             last_lingoball_today_tokens: AtomicU64::new(initial_lb_tokens),
+            first_scan_done: AtomicBool::new(false),
+            pending_force_rescan: AtomicBool::new(false),
         }
     }
 
@@ -397,6 +403,27 @@ impl MonitorEngine {
         cfg: &AppConfig,
         lingoball_stats: &TokenStatsSnapshot,
     ) -> MonitorSnapshot {
+        let stamp = current_local_stamp();
+        let lb_today_tokens = lingoball_stats.today.total_tokens;
+        self.sync_lingoball_today_tokens(lb_today_tokens);
+
+        if !self.first_scan_done.load(Ordering::Acquire) {
+            let snap = {
+                let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+                g.currency = cfg.monitor.currency;
+                let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+                let fx = g.usd_to_cny;
+                let ds = {
+                    let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
+                    tr.rollover_if_needed(&stamp.date);
+                    tr.snapshot_for_date(&stamp.date, today_cost_usd, fx)
+                };
+                g.daily_spend = ds;
+                g.clone()
+            };
+            return snap;
+        }
+
         let live = self
             .last_live_records
             .read()
@@ -407,7 +434,6 @@ impl MonitorEngine {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let stamp = current_local_stamp();
 
         let (mut periods, mut daily_history, kpis) = aggregate_monitor_data(
             &live,
@@ -417,7 +443,6 @@ impl MonitorEngine {
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
-        apply_cost_adjustments(&mut periods, &mut daily_history, cfg.monitor.relay_price_percent);
         let windows = self
             .last_window_entries
             .read()
@@ -438,9 +463,8 @@ impl MonitorEngine {
                 }
             }
         }
+        apply_cost_adjustments(&mut periods, &mut daily_history, cfg.monitor.relay_price_percent);
 
-        let lb_today_tokens = lingoball_stats.today.total_tokens;
-        self.sync_lingoball_today_tokens(lb_today_tokens);
         let snap = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
             g.currency = cfg.monitor.currency;
@@ -469,6 +493,9 @@ impl MonitorEngine {
     ) -> MonitorSnapshot {
         let lb_today_tokens = lingoball_stats.today.total_tokens;
         self.sync_lingoball_today_tokens(lb_today_tokens);
+        if force {
+            self.pending_force_rescan.store(true, Ordering::Release);
+        }
         let _scan_guard = if force {
             self.refresh_lock.lock().await
         } else {
@@ -477,6 +504,7 @@ impl MonitorEngine {
                 Err(_) => return self.get_snapshot(),
             }
         };
+        let effective_force = force | self.pending_force_rescan.swap(false, Ordering::AcqRel);
 
         struct LoadingResetGuard<'a>(&'a RwLock<MonitorSnapshot>);
         impl<'a> Drop for LoadingResetGuard<'a> {
@@ -523,7 +551,7 @@ impl MonitorEngine {
         let prev_graph_ms = self.last_full_graph_ms.load(Ordering::Relaxed);
         let prev_graph_day = self.last_graph_day.load(Ordering::Relaxed);
         let day_changed = prev_graph_day != stamp_for_cmd.epoch_days;
-        let graph_due = force
+        let graph_due = effective_force
             || !has_live_cache
             || day_changed
             || now_before_sync.saturating_sub(prev_graph_ms) >= FULL_GRAPH_INTERVAL_MS;
@@ -535,22 +563,33 @@ impl MonitorEngine {
             .await
             .unwrap_or(0);
         let prev_sources_fp = self.last_sources_fp.load(Ordering::Relaxed);
-        if !force
+        if !effective_force
             && !graph_due
             && has_live_cache
             && current_sources_fp != 0
             && current_sources_fp == prev_sources_fp
         {
-            let _ = self.rebuild_from_cached_sources(cfg, lingoball_stats);
+            let (runtimes, rate_res) = tokio::join!(
+                scan_local_runtimes(),
+                self.fetch_exchange_rate_if_stale(proxy_url.as_deref()),
+            );
+            let (usd_to_cny, rate_source) = rate_res;
             let now_ms = now_unix_ms();
-            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
-            g.loading = false;
-            g.last_scan_ms = now_ms;
-            return g.clone();
+            {
+                let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+                g.usd_to_cny = usd_to_cny;
+                g.rate_source = rate_source;
+                g.local_runtimes = runtimes;
+                g.last_error = None;
+                g.last_scan_ms = now_ms;
+                g.loading = false;
+            }
+            self.first_scan_done.store(true, Ordering::Release);
+            return self.rebuild_from_cached_sources(cfg, lingoball_stats);
         }
 
         let last_sync = self.last_self_sync_ms.load(Ordering::Relaxed);
-        let should_self_sync = force
+        let should_self_sync = effective_force
             || last_sync == 0
             || now_before_sync.saturating_sub(last_sync) >= SELF_SYNC_THROTTLE_MS;
 
@@ -701,8 +740,8 @@ impl MonitorEngine {
                 } else {
                     Vec::new()
                 };
-                let window_map = match windows_out {
-                    Ok(s) => parse_tokscale_windowed_models_json(&s).unwrap_or_default(),
+                let window_map = match parse_windows_output_strict(windows_out) {
+                    Ok(map) => map,
                     Err(e) => {
                         if err_msg.is_none() {
                             err_msg = Some(e);
@@ -724,7 +763,15 @@ impl MonitorEngine {
 
         let (tokscale_version, live_records, today_samples, window_entries, scan_err, ran_graph) = tokscale_res;
         let today_iso = epoch_days_to_iso(stamp_for_cmd.epoch_days);
-        if !live_records.is_empty() {
+        let scan_ok = scan_err.is_none();
+        if ran_graph && scan_ok {
+            *self
+                .last_live_records
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = live_records.clone();
+            self.last_full_graph_ms.store(now_unix_ms(), Ordering::Relaxed);
+            self.last_graph_day.store(stamp_for_cmd.epoch_days, Ordering::Relaxed);
+        } else if !live_records.is_empty() {
             *self
                 .last_live_records
                 .write()
@@ -751,45 +798,45 @@ impl MonitorEngine {
                     .unwrap_or_else(|p| p.into_inner()) = merged;
             }
         }
-        if current_sources_fp != 0 && scan_err.is_none() {
+        if current_sources_fp != 0 && scan_ok {
             self.last_sources_fp.store(current_sources_fp, Ordering::Relaxed);
         }
-        if !today_samples.is_empty() {
+        if scan_ok || !today_samples.is_empty() {
             *self
                 .last_today_samples
                 .write()
                 .unwrap_or_else(|p| p.into_inner()) = today_samples.clone();
         }
-        if !window_entries.is_empty() {
+        if scan_ok || !window_entries.is_empty() {
             *self
                 .last_window_entries
                 .write()
                 .unwrap_or_else(|p| p.into_inner()) = window_entries.clone();
         }
 
-        let effective_live = if live_records.is_empty() {
+        let effective_live = if (ran_graph && scan_ok) || !live_records.is_empty() {
+            live_records
+        } else {
             self.last_live_records
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
-        } else {
-            live_records
         };
-        let effective_samples = if today_samples.is_empty() {
+        let effective_samples = if scan_ok || !today_samples.is_empty() {
+            today_samples
+        } else {
             self.last_today_samples
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
-        } else {
-            today_samples
         };
-        let effective_windows = if window_entries.is_empty() {
+        let effective_windows = if scan_ok || !window_entries.is_empty() {
+            window_entries
+        } else {
             self.last_window_entries
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
-        } else {
-            window_entries
         };
 
         let stamp = current_local_stamp();
@@ -801,7 +848,6 @@ impl MonitorEngine {
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
-        apply_cost_adjustments(&mut periods, &mut daily_history, cfg.monitor.relay_price_percent);
         let filter_set: HashSet<String> = cfg
             .monitor
             .enabled_clients
@@ -817,11 +863,12 @@ impl MonitorEngine {
                 }
             }
         }
+        apply_cost_adjustments(&mut periods, &mut daily_history, cfg.monitor.relay_price_percent);
 
         let (usd_to_cny, rate_source) = rate_res;
         let now_ms = now_unix_ms();
 
-        let (snap, preserved_cache) = {
+        let (snap, preserved_cache, scan_ok) = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
             let preserve_cache =
                 should_preserve_cached_snapshot(&g, effective_live.is_empty(), scan_err.is_some());
@@ -840,6 +887,7 @@ impl MonitorEngine {
             }
             g.local_runtimes = runtimes;
             g.last_scan_ms = now_ms;
+            let scan_ok = scan_err.is_none();
             g.last_error = scan_err;
             let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
             let ds = {
@@ -848,8 +896,11 @@ impl MonitorEngine {
                 tr.snapshot_for_date(&stamp.date, today_cost_usd, usd_to_cny)
             };
             g.daily_spend = ds;
-            (g.clone(), preserve_cache)
+            (g.clone(), preserve_cache, scan_ok)
         };
+        if scan_ok || !effective_live.is_empty() {
+            self.first_scan_done.store(true, Ordering::Release);
+        }
 
         if !preserved_cache {
             self.persist_cache(&snap);
@@ -1415,6 +1466,20 @@ fn effective_today_estimated_usd(
     }
 }
 
+fn parse_windows_output_strict(
+    windows_out: Result<String, String>,
+) -> Result<HashMap<String, Vec<WindowedModelEntry>>, String> {
+    let raw = windows_out?;
+    parse_tokscale_windowed_models_json(&raw)
+}
+
+fn is_free_local_engine(client_id: &str, provider: &str) -> bool {
+    let cid = client_id.trim().to_ascii_lowercase();
+    let prov = provider.trim().to_ascii_lowercase();
+    matches!(cid.as_str(), "ollama" | "lmstudio" | "local")
+        || matches!(prov.as_str(), "ollama" | "lmstudio" | "local")
+}
+
 fn apply_cost_adjustments(
     periods: &mut HashMap<String, PeriodMonitorStats>,
     daily_history: &mut [DailyUsageBucket],
@@ -1427,8 +1492,19 @@ fn apply_cost_adjustments(
             if c.id == "lingoball" {
                 continue;
             }
+            if is_free_local_engine(&c.id, "") {
+                for m in &mut c.models {
+                    m.cost_usd = 0.0;
+                }
+                c.cost_usd = 0.0;
+                continue;
+            }
             let mut client_cost = 0.0f64;
             for m in &mut c.models {
+                if is_free_local_engine(&m.client_id, &m.provider) {
+                    m.cost_usd = 0.0;
+                    continue;
+                }
                 let raw = if m.cost_usd > 0.0 {
                     m.cost_usd
                 } else {
@@ -1444,6 +1520,10 @@ fn apply_cost_adjustments(
             if m.client_id == "lingoball" {
                 continue;
             }
+            if is_free_local_engine(&m.client_id, &m.provider) {
+                m.cost_usd = 0.0;
+                continue;
+            }
             let raw = if m.cost_usd > 0.0 {
                 m.cost_usd
             } else {
@@ -1451,18 +1531,65 @@ fn apply_cost_adjustments(
             };
             m.cost_usd = raw * mult;
         }
+        for proj in &mut stats.projects {
+            let mut proj_cost = 0.0f64;
+            let mut client_costs: HashMap<String, f64> = HashMap::new();
+            for m in &mut proj.models {
+                if m.client_id == "lingoball" {
+                    continue;
+                }
+                if is_free_local_engine(&m.client_id, &m.provider) {
+                    m.cost_usd = 0.0;
+                    continue;
+                }
+                let raw = if m.cost_usd > 0.0 {
+                    m.cost_usd
+                } else {
+                    fallback_model_price_usd(&m.model, m.input_tokens, m.output_tokens, m.cache_read_tokens)
+                };
+                m.cost_usd = raw * mult;
+                proj_cost += m.cost_usd;
+                *client_costs.entry(m.client_id.clone()).or_insert(0.0) += m.cost_usd;
+            }
+            for pc in &mut proj.clients {
+                if pc.id == "lingoball" {
+                    continue;
+                }
+                if is_free_local_engine(&pc.id, "") {
+                    pc.cost_usd = 0.0;
+                } else if let Some(&c_cost) = client_costs.get(&pc.id) {
+                    pc.cost_usd = c_cost;
+                } else {
+                    pc.cost_usd *= mult;
+                }
+            }
+            proj.cost_usd = if proj.models.is_empty() {
+                proj.cost_usd * mult
+            } else {
+                proj_cost
+            };
+        }
         stats.cost_usd = if stats.clients.is_empty() {
             stats.cost_usd * mult
         } else {
             recomputed_total
         };
     }
-    if relay_percent != 100 {
-        for day in daily_history.iter_mut() {
-            day.cost_usd *= mult;
-            for v in day.by_client_cost.values_mut() {
+    for day in daily_history.iter_mut() {
+        let mut removed_free = 0.0f64;
+        for (cid, v) in day.by_client_cost.iter_mut() {
+            if is_free_local_engine(cid, "") {
+                removed_free += *v;
+                *v = 0.0;
+            } else if relay_percent != 100 {
                 *v *= mult;
             }
+        }
+        if removed_free > 0.0 {
+            day.cost_usd = (day.cost_usd - removed_free).max(0.0);
+        }
+        if relay_percent != 100 {
+            day.cost_usd *= mult;
         }
     }
 }
@@ -2137,6 +2264,335 @@ mod tests {
         p_today.cost_usd = 1.25;
         periods.insert("today".to_string(), p_today);
         assert!((effective_today_estimated_usd(&periods, 165_000) - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cold_start_rebuild_preserves_cache_and_skips_disk_persist_until_first_scan_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("monitor_cache.json");
+
+        let mut cached = MonitorSnapshot::empty(CurrencyCode::USD);
+        cached.daily_history.push(DailyUsageBucket {
+            date: "2026-12-01".into(),
+            weekday: 2,
+            total_tokens: 12_000,
+            input_tokens: 8_000,
+            output_tokens: 4_000,
+            cache_read_tokens: 0,
+            cost_usd: 1.80,
+            message_count: 5,
+            by_client: HashMap::new(),
+            by_client_cost: HashMap::new(),
+        });
+        if let Some(p_all) = cached.periods.get_mut("all") {
+            p_all.total_tokens = 12_000;
+            p_all.cost_usd = 1.80;
+        }
+        cached.kpis.active_days = 1;
+        let initial_bytes = serde_json::to_vec(&cached).unwrap();
+        fs::write(&cache_path, &initial_bytes).unwrap();
+
+        let engine = MonitorEngine::new(
+            None,
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::USD,
+        );
+        assert!(!engine.first_scan_done.load(Ordering::Acquire));
+        assert!(!engine.pending_force_rescan.load(Ordering::Acquire));
+
+        let mut cfg = AppConfig::default();
+        cfg.monitor.currency = CurrencyCode::CNY;
+        let lb_snap = TokenStatsEngine::new_in_memory().snapshot();
+
+        let snap = engine.rebuild_from_cached_sources(&cfg, &lb_snap);
+        assert_eq!(snap.currency, CurrencyCode::CNY);
+        assert_eq!(snap.daily_history.len(), 1);
+        assert_eq!(snap.periods.get("all").unwrap().total_tokens, 12_000);
+        assert_eq!(snap.kpis.active_days, 1);
+        // Disk cache must NOT be overwritten while first_scan_done == false
+        assert_eq!(fs::read(&cache_path).unwrap(), initial_bytes);
+
+        // Once first_scan_done is true, rebuild_from_cached_sources reflects empty live sources and persists
+        engine.first_scan_done.store(true, Ordering::Release);
+        let snap_after = engine.rebuild_from_cached_sources(&cfg, &lb_snap);
+        assert_eq!(snap_after.periods.get("all").unwrap().total_tokens, 0);
+        assert_ne!(fs::read(&cache_path).unwrap(), initial_bytes);
+    }
+
+    #[test]
+    fn apply_cost_adjustments_scales_projects_and_skips_free_local_models() {
+        let mut periods = HashMap::new();
+        let mut p_today = PeriodMonitorStats::empty(UsagePeriodKey::Today);
+        p_today.clients = vec![
+            ClientUsageItem {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 1_000_000,
+                cost_usd: 0.0,
+                message_count: 1,
+                ms_per_1k_tokens: None,
+                source: "tokscale".into(),
+                models: vec![ModelUsageItem {
+                    model: "claude-sonnet-4-5".into(),
+                    provider: "anthropic".into(),
+                    client_id: "claude".into(),
+                    input_tokens: 1_000_000,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    reasoning_tokens: 0,
+                    total_tokens: 1_000_000,
+                    cost_usd: 0.0,
+                    message_count: 1,
+                    ms_per_1k_tokens: None,
+                }],
+            },
+            ClientUsageItem {
+                id: "ollama".into(),
+                label: "Ollama".into(),
+                input_tokens: 1_000_000,
+                output_tokens: 500_000,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 1_500_000,
+                cost_usd: 0.0,
+                message_count: 2,
+                ms_per_1k_tokens: None,
+                source: "tokscale".into(),
+                models: vec![ModelUsageItem {
+                    model: "qwen3-8b".into(),
+                    provider: "local".into(),
+                    client_id: "ollama".into(),
+                    input_tokens: 1_000_000,
+                    output_tokens: 500_000,
+                    cache_read_tokens: 0,
+                    reasoning_tokens: 0,
+                    total_tokens: 1_500_000,
+                    cost_usd: 0.0,
+                    message_count: 2,
+                    ms_per_1k_tokens: None,
+                }],
+            },
+        ];
+        p_today.models = vec![
+            p_today.clients[0].models[0].clone(),
+            p_today.clients[1].models[0].clone(),
+        ];
+        p_today.projects = vec![ProjectUsageItem {
+            key: "proj-1".into(),
+            label: "proj-1".into(),
+            path: None,
+            input_tokens: 2_000_000,
+            output_tokens: 500_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 2_500_000,
+            cost_usd: 0.0,
+            message_count: 3,
+            session_count: 1,
+            clients: vec![
+                ProjectClientShare {
+                    id: "claude".into(),
+                    label: "Claude Code".into(),
+                    total_tokens: 1_000_000,
+                    cost_usd: 0.0,
+                },
+                ProjectClientShare {
+                    id: "ollama".into(),
+                    label: "Ollama".into(),
+                    total_tokens: 1_500_000,
+                    cost_usd: 0.0,
+                },
+            ],
+            models: vec![
+                p_today.clients[0].models[0].clone(),
+                p_today.clients[1].models[0].clone(),
+            ],
+        }];
+        periods.insert("today".to_string(), p_today);
+
+        let mut daily = Vec::new();
+        apply_cost_adjustments(&mut periods, &mut daily, 150);
+
+        let stats = periods.get("today").unwrap();
+        // Sonnet input is $3.0/1M -> * 1.5 = $4.5
+        assert!((stats.cost_usd - 4.5).abs() < 1e-6);
+        assert_eq!(stats.clients[1].cost_usd, 0.0);
+        assert_eq!(stats.models[1].cost_usd, 0.0);
+        assert!((stats.projects[0].cost_usd - 4.5).abs() < 1e-6);
+        assert!((stats.projects[0].clients[0].cost_usd - 4.5).abs() < 1e-6);
+        assert_eq!(stats.projects[0].clients[1].cost_usd, 0.0);
+        assert_eq!(stats.projects[0].models[1].cost_usd, 0.0);
+    }
+
+    #[test]
+    fn parse_windows_json_error_is_preserved_not_swallowed() {
+        let res = parse_windows_output_strict(Ok("not-valid-json".to_string()));
+        assert!(res.is_err());
+    }
+
+    fn compile_mock_tokscale(dir: &Path, today_iso: &str) -> PathBuf {
+        let bin_name = if cfg!(windows) {
+            "tokscale.exe"
+        } else {
+            "tokscale"
+        };
+        let bin_path = dir.join(bin_name);
+        let src_path = dir.join("mock_tokscale.rs");
+        let src = format!(
+            r###"
+use std::env;
+use std::fs;
+use std::process;
+
+fn main() {{
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {{
+        println!("tokscale 0.1.0-mock");
+        return;
+    }}
+    if args.iter().any(|a| a == "sync") {{
+        return;
+    }}
+    let exe = env::current_exe().unwrap();
+    let mode_path = exe.parent().unwrap().join("mock_mode.txt");
+    let mode = fs::read_to_string(&mode_path).unwrap_or_default();
+    let mode = mode.trim();
+    if mode == "error" {{
+        eprintln!("simulated tokscale scan failure");
+        process::exit(1);
+    }}
+    if args.iter().any(|a| a == "graph") {{
+        if mode == "empty" {{
+            println!("{{}}", r#"{{"contributions":[]}}"#);
+        }} else {{
+            println!(
+                "{{}}",
+                r#"{{"contributions":[{{"date":"{today}","clients":[{{"client":"claude","modelId":"claude-sonnet-4-5","tokens":{{"input":600000,"output":400000,"cacheRead":0,"cacheWrite":0,"reasoning":0}},"cost":2.5,"messages":3}}]}}]}}"#
+            );
+        }}
+        return;
+    }}
+    if args.iter().any(|a| a == "--window") {{
+        if mode == "empty" {{
+            println!("{{}}", r#"{{"windows":{{"today":[],"all":[]}}}}"#);
+        }} else {{
+            println!(
+                "{{}}",
+                r#"{{"schemaVersion":1,"windows":{{"today":{{"entries":[{{"client":"claude","workspaceKey":"D:/proj/demo","workspaceLabel":"demo","sessionId":"s1","model":"claude-sonnet-4-5","provider":"anthropic","input":600000,"output":400000,"cacheRead":0,"cacheWrite":0,"reasoning":0,"messageCount":3,"cost":2.5}}]}},"all":{{"entries":[{{"client":"claude","workspaceKey":"D:/proj/demo","workspaceLabel":"demo","sessionId":"s1","model":"claude-sonnet-4-5","provider":"anthropic","input":600000,"output":400000,"cacheRead":0,"cacheWrite":0,"reasoning":0,"messageCount":3,"cost":2.5}}]}}}}}}"#
+            );
+        }}
+        return;
+    }}
+}}
+"###,
+            today = today_iso
+        );
+        fs::write(&src_path, src).unwrap();
+        let rustc = option_env!("RUSTC").unwrap_or("rustc");
+        let mut cmd = std::process::Command::new(rustc);
+        cmd.arg(&src_path).arg("-o").arg(&bin_path);
+        if let Ok(linker) = std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER") {
+            if !linker.trim().is_empty() {
+                cmd.arg("-C").arg(format!("linker={}", linker.trim()));
+            }
+        }
+        let status = cmd.status().expect("invoke rustc for mock tokscale");
+        assert!(status.success(), "rustc failed compiling mock tokscale");
+        bin_path
+    }
+
+    #[tokio::test]
+    async fn refresh_usage_clears_cached_totals_when_subsequent_scan_returns_valid_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today_iso = epoch_days_to_iso(current_local_stamp().epoch_days);
+        let _bin = compile_mock_tokscale(tmp.path(), &today_iso);
+        let mode_path = tmp.path().join("mock_mode.txt");
+        let cache_path = tmp.path().join("monitor_cache.json");
+
+        fs::write(&mode_path, "populated").unwrap();
+
+        let engine = MonitorEngine::new(
+            Some(tmp.path().to_path_buf()),
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::USD,
+        );
+        {
+            let mut rs = engine.rate_state.write().unwrap();
+            rs.fetched_at_ms = now_unix_ms();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = crate::config::ProxyMode::Direct;
+        let lb_snap = TokenStatsEngine::new_in_memory().snapshot();
+
+        let snap1 = engine.refresh_usage(true, &cfg, &lb_snap).await;
+        assert!(engine.first_scan_done.load(Ordering::Acquire));
+        assert!(snap1.last_error.is_none());
+        let all1 = snap1.periods.get("all").unwrap();
+        assert_eq!(all1.total_tokens, 1_000_000);
+        assert!(!all1.projects.is_empty());
+
+        // Second scan: all clients cleared, tokscale exits 0 with valid empty JSON
+        fs::write(&mode_path, "empty").unwrap();
+        let snap2 = engine.refresh_usage(true, &cfg, &lb_snap).await;
+        assert!(snap2.last_error.is_none());
+        let all2 = snap2.periods.get("all").unwrap();
+        assert_eq!(all2.total_tokens, 0);
+        assert!(all2.projects.is_empty());
+        assert!(snap2.daily_history.is_empty());
+
+        let rebuilt = engine.rebuild_from_cached_sources(&cfg, &lb_snap);
+        assert_eq!(rebuilt.periods.get("all").unwrap().total_tokens, 0);
+        let disk_snap: MonitorSnapshot =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk_snap.periods.get("all").unwrap().total_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_usage_preserves_cached_totals_when_subsequent_scan_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today_iso = epoch_days_to_iso(current_local_stamp().epoch_days);
+        let _bin = compile_mock_tokscale(tmp.path(), &today_iso);
+        let mode_path = tmp.path().join("mock_mode.txt");
+        let cache_path = tmp.path().join("monitor_cache.json");
+
+        fs::write(&mode_path, "populated").unwrap();
+
+        let engine = MonitorEngine::new(
+            Some(tmp.path().to_path_buf()),
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::USD,
+        );
+        {
+            let mut rs = engine.rate_state.write().unwrap();
+            rs.fetched_at_ms = now_unix_ms();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = crate::config::ProxyMode::Direct;
+        let lb_snap = TokenStatsEngine::new_in_memory().snapshot();
+
+        let snap1 = engine.refresh_usage(true, &cfg, &lb_snap).await;
+        assert!(engine.first_scan_done.load(Ordering::Acquire));
+        assert!(snap1.last_error.is_none());
+        assert_eq!(snap1.periods.get("all").unwrap().total_tokens, 1_000_000);
+
+        // Second scan: tokscale fails -> scan_err.is_some(), must preserve prior cached usage
+        fs::write(&mode_path, "error").unwrap();
+        let snap2 = engine.refresh_usage(true, &cfg, &lb_snap).await;
+        assert!(snap2.last_error.is_some());
+        let all2 = snap2.periods.get("all").unwrap();
+        assert_eq!(all2.total_tokens, 1_000_000);
+        assert!(!all2.projects.is_empty());
+        assert!(!snap2.daily_history.is_empty());
     }
 }
 

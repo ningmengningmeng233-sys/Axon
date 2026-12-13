@@ -1,34 +1,140 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const root = process.cwd();
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-const version = pkg.version || '2.0.0';
+const version = process.env.RELEASE_VERSION || (pkg.version && pkg.version !== '2.0.0' ? pkg.version : '2.1.0');
+
+function buildDynamicRemapFlags() {
+  const candidates = [
+    [root, '/s'],
+    [path.dirname(root), '/w'],
+    [path.join(root, 'src-tauri'), '/st'],
+    [os.homedir(), '/h'],
+    [os.tmpdir(), '/t'],
+    [process.env.CARGO_HOME || path.join(os.homedir(), '.cargo'), '/c'],
+    [process.env.RUSTUP_HOME || path.join(os.homedir(), '.rustup'), '/r'],
+    [process.env.CARGO_TARGET_DIR || path.join(root, 'src-tauri', 'target'), '/tgt'],
+    [process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), '/la'],
+    [process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), '/ad'],
+    [root.replace(/\\/g, '/'), '/s'],
+    [os.homedir().replace(/\\/g, '/'), '/h'],
+  ];
+
+  const seen = new Set();
+  const flags = [];
+  for (const [srcRaw, dst] of candidates) {
+    if (!srcRaw) continue;
+    const src = srcRaw.trim();
+    if (!src || seen.has(src)) continue;
+    seen.add(src);
+    flags.push(`--remap-path-prefix=${src}=${dst}`);
+    if (flags.length >= 10) break;
+  }
+  return flags;
+}
+
+function countRemapPrefixes(rustflags) {
+  const matches = String(rustflags || '').match(/--remap-path-prefix=\S+/g);
+  return matches ? matches.length : 0;
+}
+
+if (process.argv.includes('--print-rustflags')) {
+  console.log(buildDynamicRemapFlags().join(' '));
+  process.exit(0);
+}
+
+const requireRemap = process.argv.includes('--require-remap');
+const currentRustflags = process.env.RUSTFLAGS || '';
+if (requireRemap || currentRustflags.trim().length > 0) {
+  const remapCount = countRemapPrefixes(currentRustflags);
+  assert.ok(
+    remapCount >= 10,
+    `RUSTFLAGS must include at least 10 --remap-path-prefix flags (found ${remapCount}). Run "node scripts/package_release.mjs --print-rustflags" to generate dynamically from current environment.`,
+  );
+}
+
 const exePath = path.join(root, 'release-portable', 'LingoHub.exe');
 assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
+
+function auditReleaseBinary(binPath) {
+  const buf = fs.readFileSync(binPath);
+  const ascii = buf.toString('latin1');
+  const utf16 = buf.toString('utf16le');
+
+  const runtimeUser = (() => {
+    try {
+      return os.userInfo().username || '';
+    } catch {
+      return '';
+    }
+  })();
+
+  const forbiddenNeedles = [
+    { label: 'e2e-test-hooks', value: 'e2e-test-hooks', ci: true },
+    { label: 'windows_users_dir', value: 'C:\\Users\\', ci: true },
+    { label: 'windows_users_slash', value: 'C:/Users/', ci: true },
+    { label: 'mac_runner_path', value: '/Users/runner', ci: true },
+    { label: 'linux_runner_path', value: '/home/runner', ci: true },
+    { label: 'workspace_root', value: root, ci: true },
+    { label: 'user_home', value: os.homedir(), ci: true },
+  ];
+
+  for (const envKey of ['CARGO_HOME', 'RUSTUP_HOME', 'CARGO_TARGET_DIR']) {
+    const val = process.env[envKey];
+    if (val && val.trim().length >= 4) {
+      forbiddenNeedles.push({ label: `env_${envKey}`, value: val.trim(), ci: true });
+    }
+  }
+  if (runtimeUser && runtimeUser.length >= 4 && !/^(root|user|admin|runner)$/i.test(runtimeUser)) {
+    forbiddenNeedles.push({ label: 'runtime_username', value: runtimeUser, ci: false });
+  }
+
+  for (const item of forbiddenNeedles) {
+    const needle = item.ci ? item.value.toLowerCase() : item.value;
+    const hayA = item.ci ? ascii.toLowerCase() : ascii;
+    const hayU = item.ci ? utf16.toLowerCase() : utf16;
+    assert.ok(
+      !hayA.includes(needle) && !hayU.includes(needle),
+      `BINARY PRIVACY VIOLATION (${item.label}): sensitive marker leaked in ${binPath}`,
+    );
+  }
+}
+
+auditReleaseBinary(exePath);
+
+const thirdPartyPath = path.join(root, 'THIRD_PARTY_NOTICES.md');
+assert.ok(fs.existsSync(thirdPartyPath), `Missing required ${thirdPartyPath}`);
+const thirdPartyText = fs.readFileSync(thirdPartyPath, 'utf8');
+assert.ok(
+  /MIT License/.test(thirdPartyText) && /0kzh\/glisse/.test(thirdPartyText) && /Sword-New-New\/Gemini-Bridge/.test(thirdPartyText),
+  'THIRD_PARTY_NOTICES.md must preserve MIT license notices for 0kzh/glisse and Sword-New-New/Gemini-Bridge',
+);
 
 const outDir = path.join(root, 'release-dist');
 const stageRoot = path.join(outDir, '_stage');
 fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
-// Clean legacy / superseded zip artifacts if present
+// Clean legacy / superseded zip & sha256 artifacts if present
 for (const entry of fs.readdirSync(outDir)) {
-  if (/^(LingoBall-v2-.*|LingoHub-v.*-win-x64-portable-.*|智枢试验版-.*)\.zip$/i.test(entry)) {
+  if (/^(LingoBall-v2-.*|LingoHub-v.*-win-x64-portable-.*|智枢试验版-.*|智枢-Gemini网页伴侣扩展)\.(zip|zip\.sha256)$/i.test(entry)) {
     fs.rmSync(path.join(outDir, entry), { force: true });
   }
 }
 
 const APP_FOLDER_NAME = '智枢试验版';
+const EXT_FOLDER_NAME = '智枢-Gemini网页伴侣扩展';
 const MAX_LITE_ZIP_BYTES = 5 * 1024 * 1024; // 5,242,880 bytes
 const TUTORIAL_SRC_DIR = path.join(root, 'docs', '新手教程');
 const TUTORIAL_ALLOWED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.txt']);
 
 const quickStartTxt = [
   `智枢 试验版（LingoHub v${version} · Windows 64 位绿色轻量便携版）`,
-  '==============================================================',
+  '====================================================================',
   '',
   '【给新朋友的使用提示（收到压缩包后必看）】',
   '1. 请先把本压缩包「全部解压缩」到桌面或任意非系统盘文件夹（不要直接在压缩软件预览窗口里双击运行）。',
@@ -39,19 +145,23 @@ const quickStartTxt = [
   '   * 如遇 360 / 火绒 / 腾讯电脑管家拦截，可在弹窗点「信任/放行」，或将「智枢试验版」文件夹加入信任区。',
   '',
   '【3 步上手核心功能】',
-  '1. 启动后桌面会出现一个发光的「智枢悬浮球」，点击即可打开主面板。',
-  '2. 点「选文件夹」挑选一个你想交给 AI 处理的「给 AI 的文件夹」（默认「改文件前先问我」，也可切到「只让 AI 看」）。',
-  '3. 点「连接向导（云电脑 · 手机 · 软件）」->「让云电脑连上我电脑」：',
-  '   * 可选「装 Tailscale（要注册，但最稳）」或「免注册线路（10 秒就通，偶尔会断）」，点「开始连接」等待变绿；',
-  '   * 再点「一键复制连接地址给 Muse」（或主面板「复制」），把连接地址粘进 Muse 或其他云电脑软件即可！',
-  '   * 更多图文说明见同文件夹下的 docs/新手教程/（含 3 步打开、连 Muse、看额度与花费、8 条自查表）。',
+  '1. 启动后桌面会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」，点击即可打开主面板（支持 4 套液态玻璃皮肤与原生缩放）。',
+  '2. 点「选文件夹」挑选一个你想交给 AI 处理的文件夹（默认「改文件前先问我」，也可切到「只让 AI 看」）。',
+  '   * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「不同意」「始终允许此文件夹 / 允许同类命令」「同意这一次」），45 秒内点同意同轮直出结果。',
+  '   * 想随时暂停全部远程连接，点击主面板或菜单里的「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。',
+  '3. 点「连接向导」即可按需接入：',
+  '   * 连 Muse 云电脑：可选「装 Tailscale（网址固定最稳）」或「免注册线路（10 秒就通）」，连绿后一键复制连接地址；',
+  '   * 把 Muse 接进微信：向导内一键复制话术给 Muse，并附带「出门 6 项防卡自检」（含插电不休眠检测）；',
+  '   * 连 Gemini 网页版 / 官方桌面端：单独签发专属私密网址，配合独立下载的「智枢-Gemini网页伴侣扩展.zip」使用；',
+  '   * 连手机：主推开源 Pinky 控苹果/安卓（按需下载不进轻量包），底部折叠保留极简安卓直连备用。',
+  '   * 更多图文说明见同文件夹下的 docs/新手教程/（含 3 步打开、连 Muse/微信/Gemini/Pinky、看额度与花费、8 条自查表）。',
   '',
   '【安全、便携与排障说明】',
   '- 本软件为「智枢 试验版」内部受邀体验版，仅限受邀人员直接运行体验；',
   '- 已开启防调试、防拆包改造及核心资源完整性校验，严禁反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发。',
   '- 同目录下的 portable.flag 代表绿色便携模式：所有配置、本地加密凭据与「后悔药」快照都存在同级 data 文件夹里，不写入系统注册表；不想用了直接删掉整个文件夹即可。',
   '- 切勿把你自己运行后生成的配置或加密凭据文件发给他人，以免个人配置与连接密码外泄。',
-  '- 本机读取 DSH / Z Code 额度时，密钥仅在电脑内存里向官方余额接口查询，不上传不写日志。',
+  '- 本机读取 DSH / Z Code / Pinky 密钥仅在本机加密存储与本地调用，不上传无关第三方、不写日志。',
   '- 遇到连不上时，可先对照 docs/新手教程/4-连不上怎么办-8条自查表.txt，或在主面板「设置 -> 常规与快捷键 -> 运行日志（已脱敏）」点「复制脱敏诊断摘要」（会自动隐藏全部密码与密钥）发给提供方排障。',
   '',
 ].join('\r\n');
@@ -73,7 +183,25 @@ const FORBIDDEN_PATTERNS = [
   { name: 'pem_file', re: /\.pem$/i },
   { name: 'checkpoints', re: /checkpoints/i },
   { name: 'webview2', re: /webview2/i },
+  { name: 'e2e_test_hooks', re: /e2e-test-hooks/i },
 ];
+
+const LITE_ONLY_FORBIDDEN_PATTERNS = [
+  { name: 'pinky_in_lite', re: /(?:^|\/)pinky(?:\.exe|ctl|$|\/)/i },
+  { name: 'gemini_ext_in_lite', re: /(?:gemini-extension|智枢-Gemini网页伴侣扩展|lingohub-gemini|bridge_overlay\.js|manifest\.(?:chromium|firefox)\.json)/i },
+  { name: 'react_in_lite', re: /(?:^|\/)react(?:-dom)?(?:\.min|\.production)?\.js$/i },
+  { name: 'webp_encoder_in_lite', re: /(?:cwebp|dwebp|libwebp|webp[-_]?enc)/i },
+];
+
+function copyDirRecursive(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const src = path.join(srcDir, ent.name);
+    const dst = path.join(dstDir, ent.name);
+    if (ent.isDirectory()) copyDirRecursive(src, dst);
+    else if (ent.isFile()) fs.copyFileSync(src, dst);
+  }
+}
 
 function copyTutorials(destAppDir) {
   assert.ok(
@@ -144,12 +272,21 @@ function sha256File(filePath) {
   return hash.digest('hex').toUpperCase();
 }
 
-function assertCleanZip(zipPath, { allowCloudflaredBin = false } = {}) {
+function writePerArtifactSha256(filePath) {
+  const digest = sha256File(filePath);
+  const name = path.basename(filePath);
+  const line = `${digest}  ${name}`;
+  fs.writeFileSync(`${filePath}.sha256`, `${line}\r\n`, 'utf8');
+  return line;
+}
+
+function assertCleanZip(zipPath, { allowCloudflaredBin = false, allowExtensionDir = false } = {}) {
   const entries = listZipEntries(zipPath);
   const normEntries = entries.map((e) => e.replace(/\\/g, '/'));
   assert.ok(normEntries.some((e) => e.endsWith('LingoHub.exe')), `${zipPath} missing LingoHub.exe`);
   assert.ok(normEntries.some((e) => e.endsWith('portable.flag')), `${zipPath} missing portable.flag`);
   assert.ok(normEntries.some((e) => e.endsWith('使用说明.txt')), `${zipPath} missing 使用说明.txt`);
+  assert.ok(normEntries.some((e) => e.endsWith('THIRD_PARTY_NOTICES.md')), `${zipPath} missing THIRD_PARTY_NOTICES.md`);
   assert.ok(
     normEntries.every((e) => e.startsWith(`${APP_FOLDER_NAME}/`)),
     `${zipPath} must extract cleanly inside top-level ${APP_FOLDER_NAME}/ directory`,
@@ -179,6 +316,14 @@ function assertCleanZip(zipPath, { allowCloudflaredBin = false } = {}) {
         `PRIVACY VIOLATION (${bad.name}): forbidden entry '${rawEntry}' found inside ${zipPath}`,
       );
     }
+    if (!allowExtensionDir) {
+      for (const bad of LITE_ONLY_FORBIDDEN_PATTERNS) {
+        assert.ok(
+          !bad.re.test(rawEntry) && !bad.re.test(normEntry),
+          `LITE BOUNDARY VIOLATION (${bad.name}): '${rawEntry}' must not be bundled in ${zipPath}`,
+        );
+      }
+    }
     if (/(?:^|\/)data(?:\/|$)/i.test(normEntry)) {
       if (!(allowCloudflaredBin && allowedFullDataSet.has(normEntry.toLowerCase()))) {
         throw new Error(`PRIVACY VIOLATION (data_dir): forbidden data entry '${rawEntry}' found inside ${zipPath}`);
@@ -188,18 +333,50 @@ function assertCleanZip(zipPath, { allowCloudflaredBin = false } = {}) {
   return entries;
 }
 
-// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory)
+// 0. Build standalone Gemini companion extension (Chromium + Firefox, NEVER inside lite ZIP)
+const extBuildScript = path.join(root, 'gemini-extension', 'build.mjs');
+assert.ok(fs.existsSync(extBuildScript), `Missing Gemini extension build script: ${extBuildScript}`);
+execFileSync(process.execPath, [extBuildScript], { cwd: root, stdio: 'inherit' });
+const extChromiumDir = path.join(root, 'gemini-extension', 'dist', 'chromium');
+const extFirefoxDir = path.join(root, 'gemini-extension', 'dist', 'firefox');
+assert.ok(fs.existsSync(path.join(extChromiumDir, 'manifest.json')), 'Missing built gemini-extension/dist/chromium/manifest.json');
+assert.ok(fs.existsSync(path.join(extFirefoxDir, 'manifest.json')), 'Missing built gemini-extension/dist/firefox/manifest.json');
+
+function stageGeminiExtensionFolder(destParentDir) {
+  const destExtDir = path.join(destParentDir, EXT_FOLDER_NAME);
+  copyDirRecursive(extChromiumDir, path.join(destExtDir, 'chromium'));
+  copyDirRecursive(extFirefoxDir, path.join(destExtDir, 'firefox'));
+  fs.copyFileSync(thirdPartyPath, path.join(destExtDir, 'THIRD_PARTY_NOTICES.md'));
+  const extReadme = [
+    `智枢 Gemini 网页伴侣扩展（v${version} · 独立附件包）`,
+    '====================================================',
+    '',
+    '本扩展与 5 MB 轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
+    '',
+    '【安装步骤】',
+    '1. 打开浏览器扩展管理页面（Chrome: chrome://extensions / Edge: edge://extensions），开启右上角「开发者模式」。',
+    '2. 点击「加载已解压的扩展程序」，选择本文件夹内的 chromium 目录（Firefox 用户可在 about:debugging 加载 firefox/manifest.json）。',
+    '3. 复制浏览器显示的 32 位扩展 ID，打开智枢主面板「连接向导 -> Gemini 网页版 / 官方桌面端」，粘贴扩展 ID 点「一键注册本机通信」。',
+    '4. 打开 gemini.google.com 即可在右上角使用灵动岛与页内审批卡片；可在智枢内随时停用专属网址，不影响 Muse 等其他工具。',
+    '',
+  ].join('\r\n');
+  fs.writeFileSync(path.join(destExtDir, '扩展安装说明.txt'), extReadme, 'utf8');
+  return destExtDir;
+}
+
+// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory, <= 5 MB, no Pinky/Gemini ext/React/WebP encoder)
 const liteStage = path.join(stageRoot, 'lite');
 const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
 fs.mkdirSync(liteAppDir, { recursive: true });
 fs.copyFileSync(exePath, path.join(liteAppDir, 'LingoHub.exe'));
 fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
 fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
+fs.copyFileSync(thirdPartyPath, path.join(liteAppDir, 'THIRD_PARTY_NOTICES.md'));
 const liteTutCopied = copyTutorials(liteAppDir);
 const liteZipName = `智枢试验版-v${version}-Windows轻量精简版.zip`;
 const liteZip = path.join(outDir, liteZipName);
 zipDir(liteStage, liteZip);
-const liteEntries = assertCleanZip(liteZip, { allowCloudflaredBin: false });
+const liteEntries = assertCleanZip(liteZip, { allowCloudflaredBin: false, allowExtensionDir: false });
 const liteZipBytes = fs.statSync(liteZip).size;
 assert.ok(
   liteZipBytes > 0 && liteZipBytes <= MAX_LITE_ZIP_BYTES,
@@ -208,13 +385,31 @@ assert.ok(
 
 const sums = [
   `${sha256File(exePath)}  LingoHub.exe`,
-  `${sha256File(liteZip)}  ${liteZipName}`,
+  writePerArtifactSha256(liteZip),
 ];
 console.log(
   `PACKAGED LITE: ${liteZipName} (${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(2)} MB, ${liteEntries.length} entries, ${liteTutCopied.length} tutorial files)`,
 );
 
-// 2. Build FULL clean portable zip (with official cloudflared.exe if staged at release-dist/_cache/cloudflared.exe or release-portable/data/bin/cloudflared.exe)
+// 2. Build standalone Gemini companion extension ZIP (智枢-Gemini网页伴侣扩展.zip)
+const extStage = path.join(stageRoot, 'ext');
+stageGeminiExtensionFolder(extStage);
+const extZipName = `${EXT_FOLDER_NAME}.zip`;
+const extZip = path.join(outDir, extZipName);
+zipDir(extStage, extZip);
+const extEntries = listZipEntries(extZip).map((e) => e.replace(/\\/g, '/'));
+assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)), `${extZipName} missing chromium/manifest.json`);
+assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/firefox/manifest.json`)), `${extZipName} missing firefox/manifest.json`);
+assert.ok(extEntries.some((e) => e.endsWith(`${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md`)), `${extZipName} missing THIRD_PARTY_NOTICES.md`);
+for (const entry of extEntries) {
+  for (const bad of FORBIDDEN_PATTERNS) {
+    assert.ok(!bad.re.test(entry), `PRIVACY VIOLATION (${bad.name}) inside ${extZipName}: ${entry}`);
+  }
+}
+sums.push(writePerArtifactSha256(extZip));
+console.log(`PACKAGED EXT: ${extZipName} (${(fs.statSync(extZip).size / 1024).toFixed(1)} KiB, ${extEntries.length} entries)`);
+
+// 3. Build FULL clean portable zip (with official cloudflared.exe + standalone Gemini extension folder)
 const cfCandidates = [
   path.join(outDir, '_cache', 'cloudflared.exe'),
   path.join(root, 'release-portable', 'data', 'bin', 'cloudflared.exe'),
@@ -228,14 +423,20 @@ if (cfBin) {
   fs.copyFileSync(exePath, path.join(fullAppDir, 'LingoHub.exe'));
   fs.writeFileSync(path.join(fullAppDir, 'portable.flag'), '');
   fs.writeFileSync(path.join(fullAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
+  fs.copyFileSync(thirdPartyPath, path.join(fullAppDir, 'THIRD_PARTY_NOTICES.md'));
   copyTutorials(fullAppDir);
+  stageGeminiExtensionFolder(fullAppDir);
   fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
   const fullZipName = `智枢试验版-v${version}-Windows开箱即用版.zip`;
   const fullZip = path.join(outDir, fullZipName);
   zipDir(fullStage, fullZip);
-  const fullEntries = assertCleanZip(fullZip, { allowCloudflaredBin: true });
+  const fullEntries = assertCleanZip(fullZip, { allowCloudflaredBin: true, allowExtensionDir: true });
   assert.ok(fullEntries.some((e) => e.replace(/\\/g, '/').endsWith('data/bin/cloudflared.exe')), 'full zip missing cloudflared.exe');
-  sums.push(`${sha256File(fullZip)}  ${fullZipName}`);
+  assert.ok(
+    fullEntries.some((e) => e.replace(/\\/g, '/').endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)),
+    'full zip missing 智枢-Gemini网页伴侣扩展/chromium/manifest.json',
+  );
+  sums.push(writePerArtifactSha256(fullZip));
   console.log(`PACKAGED FULL: ${fullZipName} (${(fs.statSync(fullZip).size / 1048576).toFixed(2)} MB, ${fullEntries.length} files)`);
 } else {
   console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');

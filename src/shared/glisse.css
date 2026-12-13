@@ -1,0 +1,263 @@
+/* Zero-React Glisse Liquid Glass Tokens, Concentric Radii, Shadows & Accessibility */
+
+:root {
+  --lg-glass: rgba(255, 255, 255, 0.06);
+  --lg-blur: 18px;
+  --lg-glass-bend: 0.4;
+  --lg-glass-depth: 0.25;
+  --lg-glass-dispersion: 0.5;
+  --lg-glass-zoom: 1;
+  --lg-rim-shine: 0.85;
+  --lg-corner-shape: squircle;
+  --lg-press-stretch: normal;
+  --lg-fill: var(--accent, #669df6);
+  --lg-on: #30d158;
+  --lg-off: rgba(255, 255, 255, 0.18);
+  --lg-destructive: #f47788;
+  --lg-foreground: var(--text, #f2f2f5);
+  --lg-r-outer: 16px;
+  --lg-r-pad: 6px;
+  --lg-r-inner: calc(max(0px, var(--lg-r-outer) - var(--lg-r-pad)));
+  --lg-r-sm: 6px;
+  --lg-r-md: 10px;
+  --lg-r-lg: 14px;
+  --lg-ease: cubic-bezier(0.2, 0, 0, 1);
+  --shadow-border: 0 0 0 1px oklch(1 0 0 / 0.08);
+  --shadow-border-hover: 0 0 0 1px oklch(1 0 0 / 0.13);
+  --image-outline: oklch(1 0 0 / 0.1);
+}
+
+html[data-theme="light"] {
+  --lg-glass: rgba(255, 255, 255, 0.78);
+  --lg-on: #18794e;
+  --lg-off: rgba(15, 23, 42, 0.16);
+  --lg-destructive: #dc2626;
+  --lg-rim-shine: 0.65;
+  --shadow-border: 0 0 0 1px oklch(0 0 0 / 0.06), 0 1px 2px -1px oklch(0 0 0 / 0.06), 0 2px 4px 0 oklch(0 0 0 / 0.04);
+  --shadow-border-hover: 0 0 0 1px oklch(0 0 0 / 0.1), 0 2px 6px -1px oklch(0 0 0 / 0.08);
+  --image-outline: oklch(0 0 0 / 0.1);
+}
+
+/* Suppress transition smear during skin/theme switching */
+html.is-theme-switching *,
+html.is-theme-switching *::before,
+html.is-theme-switching *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
+/* Outer window shells stay standard round for Win11 DWM & Prism canvas alignment */
+.shell,
+.dash-shell,
+.approve-shell,
+.orb-shell,
+.bm-shell,
+.dock-shell {
+  corner-shape: round;
+}
+
+/* Inner controls & cards adopt squircle progressively where supported */
+@supports (corner-shape: squircle) {
+  .lg-squircle,
+  .lg-glass,
+  .lg-btn,
+  .lg-card,
+  .lg-pill,
+  .ctrl-btn,
+  .micro-btn,
+  .period-pill,
+  .currency-seg-btn,
+  .skin-card,
+  .hub-task-card,
+  .hub-big-btn,
+  .dash-mini-btn,
+  .fp-rb,
+  .approve-btn {
+    corner-shape: var(--lg-corner-shape, squircle);
+  }
+}
+
+/* Concentric radius utilities */
+.lg-concentric-outer {
+  border-radius: var(--lg-r-outer);
+  padding: var(--lg-r-pad);
+}
+
+.lg-concentric-inner {
+  border-radius: var(--lg-r-inner);
+}
+
+/* Glisse glass surface + static cached rimMap overlay */
+.lg-glass,
+[data-glisse-rim] {
+  position: relative;
+  border: 1px solid transparent;
+  box-shadow: var(--shadow-border);
+}
+
+.lg-glass::before,
+[data-glisse-rim]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background-image: var(--lg-rim, none);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  opacity: var(--lg-rim-shine, 0.85);
+}
+
+html[data-glisse-refraction="off"] .lg-glass::before,
+html[data-glisse-refraction="off"] [data-glisse-rim]::before {
+  opacity: 0.45;
+}
+
+/* Static multi-stop soft aurora backdrop so glass always has light to refract */
+[data-glisse-backdrop] {
+  background-image:
+    radial-gradient(120% 70% at 18% 0%, var(--horizon-a, rgba(102, 157, 246, 0.14)) 0%, transparent 62%),
+    radial-gradient(110% 75% at 88% 100%, var(--horizon-b, rgba(155, 114, 203, 0.10)) 0%, transparent 65%);
+}
+
+/* Interactive pointer-press spring transform & specular tracking */
+.lg-interactive {
+  position: relative;
+  transform: translate3d(var(--lg-press-tx, 0px), var(--lg-press-ty, 0px), 0) scale(var(--lg-press-scale, 1));
+  transition: transform 150ms var(--lg-ease), box-shadow 150ms var(--lg-ease), background-color 150ms var(--lg-ease);
+}
+
+.lg-interactive:not(:disabled):active {
+  transform: translate3d(var(--lg-press-tx, 0px), var(--lg-press-ty, 0px), 0) scale(var(--lg-press-scale, 0.96));
+}
+
+@media (hover: hover) {
+  .lg-glass:hover,
+  .lg-interactive:hover {
+    box-shadow: var(--shadow-border-hover);
+  }
+}
+
+/* Optical button padding trim & icon cross-fade */
+.lg-icon-btn-opt {
+  padding-inline-start: 8px;
+}
+
+.lg-trim {
+  text-box: trim-both cap alphabetic;
+}
+
+.lg-img-frame {
+  outline: 1px solid var(--image-outline);
+  outline-offset: -1px;
+}
+
+.lg-icon-swap {
+  animation: lg-icon-in 280ms var(--lg-ease) both;
+}
+
+@keyframes lg-icon-in {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: scale(0.25);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: scale(1);
+  }
+}
+
+/* Visible keyboard focus ring across all interactive elements */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent, var(--lg-fill, #669df6));
+  outline-offset: 2px;
+}
+
+/* Contain scroll chaining inside modals, drawers, and lists */
+.lg-scroll,
+.view-stage,
+.dash-main,
+.settings-body,
+.hub-wizard-body,
+.bm-body,
+.bd,
+#req-diff,
+pre {
+  overscroll-behavior: contain;
+}
+
+/* Unified dark & light thin scrollbars (never bright white native Windows bar) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--overlay-rgb, 255, 255, 255), 0.18) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.18);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--overlay-rgb, 255, 255, 255), 0.32);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Accessibility: reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .lg-interactive,
+  .lg-interactive:not(:disabled):active {
+    transform: none !important;
+  }
+}
+
+/* Accessibility: reduced transparency */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass-alpha: 0.96;
+    --lg-blur: 0px;
+    --glass-filter: none;
+  }
+
+  .shell,
+  .dash-shell,
+  .lg-glass {
+    backdrop-filter: none !important;
+  }
+}
+
+/* Accessibility: high contrast */
+@media (prefers-contrast: more) {
+  :root {
+    --shadow-border: 0 0 0 1.5px currentColor;
+    --shadow-border-hover: 0 0 0 2px currentColor;
+  }
+}

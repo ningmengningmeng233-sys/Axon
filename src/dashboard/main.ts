@@ -1,11 +1,19 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  computeCacheHitRate,
+  computePeriodComparison,
   computeRangeWindowComparison,
+  decodeWorkspaceSlug,
   formatDeltaBadgeText,
+  formatWorkspaceProjectName,
+  isUnassignedWorkspace,
   localTodayKey,
+  middleEllipsisModel,
 } from '../shared/analytics.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initGlisseGlass, isReducedMotion } from '../shared/glisse_glass.ts';
+import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
   filterListItems,
   formatActivityTime,
@@ -60,10 +68,12 @@ import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
+  addDaysUTC,
   aggregateDailyEntries,
   areaTrendChart,
   areaTrendChartSvg,
   barsChartSvg,
+  buildPatchedDailyEntries,
   candleChart,
   candleChartSvg,
   clampDaily,
@@ -72,8 +82,10 @@ import {
   dailyBarsChart,
   displayColor,
   escapeXml,
+  fillCalendarDailyEntries,
   heatmapSvg,
   localDayKey,
+  mergeModelUsageItems,
   modelColor,
   rollingYearHeatmap,
   statCardColumnWidths,
@@ -101,12 +113,6 @@ const PERIOD_LABELS: Readonly<Record<UsagePeriodKey, string>> = {
   month: '本月',
   last30d: '近30天',
   all: '累计',
-};
-
-const BUCKET_LEGEND_LABELS: Readonly<Record<TrendBucket, string>> = {
-  day: '每日走势',
-  week: '每周走势',
-  month: '每月走势',
 };
 type ClientSortKey = 'tokens' | 'cost' | 'speed' | 'calls';
 type ProjectSortKey = 'tokens' | 'cost' | 'sessions';
@@ -236,7 +242,7 @@ function renderDashSkinMenu(): void {
 
     const check = document.createElement('span');
     check.className = 'dash-skin-check';
-    check.textContent = '✓';
+    check.replaceChildren(renderIcon('check', { size: 14 }));
 
     btn.append(swatch, text, check);
     btn.addEventListener('click', (ev) => {
@@ -352,6 +358,7 @@ let toastTimer = 0;
 let sessionStepLimit = 60;
 let sessionReloadTimer = 0;
 let cachedDailySnap: MonitorSnapshot | null = null;
+let cachedDailyKey = '';
 let cachedDailyEntries: DailyChartEntry[] = [];
 let lastMonitorSig = '';
 
@@ -420,49 +427,13 @@ function filterEntriesByPeriod(
 }
 
 function buildDailyEntries(): DailyChartEntry[] {
-  if (cachedDailySnap === state.snapshot) return cachedDailyEntries;
-  const allClients = state.snapshot.periods.all.clients;
-  const clientModelShares = new Map<string, Array<{ model: string; share: number }>>();
-  for (const client of allClients) {
-    const total = client.total_tokens || 0;
-    if (total <= 0 || !client.models.length) continue;
-    clientModelShares.set(
-      client.id.toLowerCase(),
-      client.models.map((m) => ({ model: m.model, share: m.total_tokens / total })),
-    );
+  const todayKey = localTodayKey();
+  if (cachedDailySnap === state.snapshot && cachedDailyKey === todayKey) {
+    return cachedDailyEntries;
   }
-
-  const entries = state.snapshot.daily_history.map((bucket) => {
-    const perClient: Record<string, UsageMetricValue> = {};
-    const perModel: Record<string, UsageMetricValue> = {};
-
-    for (const [cid, toks] of Object.entries(bucket.by_client || {})) {
-      const cost = bucket.by_client_cost?.[cid] ?? 0;
-      perClient[cid] = { tokens: toks, cost };
-      const shares = clientModelShares.get(cid.toLowerCase());
-      if (shares && shares.length > 0) {
-        for (const s of shares) {
-          const prev = perModel[s.model] ?? { tokens: 0, cost: 0 };
-          perModel[s.model] = {
-            tokens: prev.tokens + toks * s.share,
-            cost: prev.cost + cost * s.share,
-          };
-        }
-      } else {
-        const prev = perModel[cid] ?? { tokens: 0, cost: 0 };
-        perModel[cid] = { tokens: prev.tokens + toks, cost: prev.cost + cost };
-      }
-    }
-
-    return {
-      date: bucket.date,
-      tokens: bucket.total_tokens,
-      cost: bucket.cost_usd,
-      perClient,
-      perModel,
-    };
-  });
+  const entries = buildPatchedDailyEntries(state.snapshot, todayKey);
   cachedDailySnap = state.snapshot;
+  cachedDailyKey = todayKey;
   cachedDailyEntries = entries;
   return entries;
 }
@@ -500,48 +471,60 @@ function updateHeaderStatus(): void {
     if (isBusy) {
       pill.dataset.state = 'loading';
       pill.textContent = '扫描中…';
+      pill.title = '正在后台扫描本机 AI 工具与套餐额度';
     } else if (state.snapshot.last_error || hasCachedLimit) {
       pill.dataset.state = 'cached';
       pill.textContent = '离线缓存';
+      pill.title = state.snapshot.last_error ? '部分数据暂用本地缓存' : '部分套餐额度当前使用离线缓存';
     } else if (state.snapshot.last_scan_ms > 0) {
       pill.dataset.state = 'live';
-      pill.textContent = `已同步 · ${formatRelativeTime(state.snapshot.last_scan_ms)}`;
+      pill.textContent = '已同步';
+      pill.title = `最近同步 · ${formatRelativeTime(state.snapshot.last_scan_ms)}`;
     } else {
       pill.dataset.state = 'idle';
       pill.textContent = '待扫描';
+      pill.title = '点击右上角立即扫描';
     }
   }
 
   if (warningBanner) {
-    const warnings: string[] = [];
+    const warnings: Array<{ icon: IconName; text: string }> = [];
     let errDetail: string | null = null;
     if (state.snapshot.last_error) {
       const parts = extractErrorParts(state.snapshot.last_error);
-      warnings.push(`扫描提示：${parts.message}`);
+      warnings.push({ icon: 'info', text: `扫描提示：${parts.message}` });
       errDetail = parts.detail;
     }
-    if (hasCachedLimit) warnings.push('部分套餐额度当前使用离线缓存（网络或连接密码暂不可用）');
+    if (hasCachedLimit) {
+      warnings.push({ icon: 'info', text: '部分套餐额度当前使用离线缓存（网络或连接密码暂不可用）' });
+    }
     if (isOfflineRate && state.snapshot.last_scan_ms > 0) {
-      warnings.push(`汇率使用本地缓存 (1 USD ≈ ¥${state.snapshot.usd_to_cny.toFixed(2)})`);
+      warnings.push({ icon: 'info', text: `汇率使用本地缓存 (1 USD ≈ ¥${state.snapshot.usd_to_cny.toFixed(2)})` });
     }
     const todayCostUsd = state.snapshot.periods.today?.cost_usd ?? 0;
     const rate = state.snapshot.usd_to_cny || 7.2;
     const todayBudgetCurrency = dailyBudgetCurrency === 'USD' ? todayCostUsd : todayCostUsd * rate;
     if (dailyBudgetAmount > 0 && todayBudgetCurrency >= dailyBudgetAmount) {
       const sym = dailyBudgetCurrency === 'USD' ? '$' : '¥';
-      warnings.push(`⚠️ 今日 AI 花费 (${sym}${todayBudgetCurrency.toFixed(2)}) 已达到预设上限 ${sym}${dailyBudgetAmount}`);
+      warnings.push({
+        icon: 'warning',
+        text: `今日 AI 花费 (${sym}${todayBudgetCurrency.toFixed(2)}) 已达到预设上限 ${sym}${dailyBudgetAmount}`,
+      });
     } else if (
       state.snapshot.limits.some((p) =>
         p.windows.some((w) => w.burn_rate_per_hour != null && w.burn_rate_per_hour >= 40 && w.remaining_percent <= 35),
       )
     ) {
-      warnings.push('🔥 检测到部分套餐额度消耗速度较快，建议留意余量防断流');
+      warnings.push({ icon: 'flame', text: '检测到部分套餐额度消耗速度较快，建议留意余量防断流' });
     }
     if (warnings.length > 0) {
       const detailHtml = errDetail
         ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errDetail)}</pre></details>`
         : '';
-      warningBanner.innerHTML = `<div class="dash-warn-main"><span>${escapeXml(warnings.join(' · '))}</span>${detailHtml}</div><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
+      const msgHtml = warnings
+        .map((w) => `<span class="dash-warn-line">${renderIconHtml(w.icon, { size: 14 })}<span>${escapeXml(w.text)}</span></span>`)
+        .join('<span aria-hidden="true"> · </span>');
+      warningBanner.innerHTML = `<div class="dash-warn-main"><div class="dash-warn-line">${msgHtml}</div>${detailHtml}</div><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
       warningBanner.hidden = false;
       byId('warningRetryBtn')?.addEventListener('click', () => {
         void triggerRefresh(true);
@@ -588,8 +571,9 @@ function renderOverview(): void {
     null,
   );
 
+  const mergedBucketModels = mergeModelUsageItems(bucket.models);
   const topClient = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens)[0];
-  const topModel = [...bucket.models].sort((a, b) => b.total_tokens - a.total_tokens)[0];
+  const topModel = [...mergedBucketModels].sort((a, b) => b.total_tokens - a.total_tokens)[0];
 
   const kpiList: Array<{ label: string; value: string; tip: string }> = [
     {
@@ -624,13 +608,13 @@ function renderOverview(): void {
     },
     {
       label: `${prefix}主力模型`,
-      value: topModel?.model || '—',
+      value: topModel ? middleEllipsisModel(topModel.model, 24) : '—',
       tip: topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} 字数单位` : '暂无模型记录',
     },
     {
-      label: '智枢帮你省下',
-      value: formatCompactTokens(kpis.lingoball_saved_tokens),
-      tip: `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} 字数单位（${kpis.lingoball_calls} 次重复读取）`,
+      label: '智枢帮你省下 (Tokens)',
+      value: `${formatCompactTokens(kpis.lingoball_saved_tokens)} Tokens`,
+      tip: `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} Tokens（${kpis.lingoball_calls} 次重复读取省流）`,
     },
   ];
 
@@ -664,10 +648,10 @@ function renderOverview(): void {
   const todayKey = localDayKey();
   const metric = state.heatmapMetric;
   const intensityKey = metric === 'cost' ? 'costIntensity' : 'tokenIntensity';
-  const availW = Math.max(540, heatmapEl.clientWidth || 900);
-  const gap = 3;
+  const availW = Math.max(280, heatmapEl.clientWidth || 900);
   const approxWeeks = 54;
-  const cellSize = Math.max(9, Math.min(18, (availW - approxWeeks * gap) / approxWeeks));
+  const gap = availW < 520 ? 2 : 3;
+  const cellSize = Math.max(5, Math.min(18, (availW - (approxWeeks - 1) * gap) / approxWeeks));
   const heat = rollingYearHeatmap(dailyEntries, {
     endDate: todayKey,
     daysWindow: 370,
@@ -703,7 +687,7 @@ function renderOverview(): void {
 
   // Top Models & Top Tools breakdown (percentages relative to the selected period)
   const topTools = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
-  const topModels = [...bucket.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
+  const topModels = [...mergedBucketModels].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
   const grandTokens = Math.max(1, bucket.total_tokens);
 
   const isLight = document.documentElement.dataset.theme === 'light';
@@ -732,7 +716,7 @@ function renderOverview(): void {
     const iconHtml = renderBrandIconHtml(item.model, { provider: item.provider, label: item.model, size: 20 });
     return (
       `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} 字数单位 · ${formatCost(item.cost_usd)}`)}">`
-      + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(item.model)}</span></span>`
+      + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(middleEllipsisModel(item.model, 26))}</span></span>`
       + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
       + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
       + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
@@ -761,7 +745,7 @@ function renderOverview(): void {
   const optInCardHtml =
     !allowThirdPartyCredScan && !limits.some((l) => l.has_credential) && isTauriRuntime()
       ? `<div class="dash-limit-card" style="grid-column:1 / -1">`
-        + `<div class="dash-limit-head"><span class="dash-limit-title">🔒 已关闭本机额度读取</span>`
+        + `<div class="dash-limit-head"><span class="dash-limit-title">${renderIconHtml('lock', { size: 15 })}<span>已关闭本机额度读取</span></span>`
         + `<button id="btn-dash-enable-cred-scan" class="dash-mini-btn" type="button">允许读取本机额度</button></div>`
         + `<div class="dash-sub-meta">开启后只在自己电脑上读取配置查余额，绝不上传或保存任何账号密码。</div>`
         + `</div>`
@@ -870,6 +854,12 @@ function bindHeatmapSpotlight(wrap: HTMLElement): void {
 
   const schedule = (): void => {
     if (frame || !gradient) return;
+    if (isReducedMotion()) {
+      current.x = target.x;
+      current.y = target.y;
+      setSpotlight(current.x, current.y);
+      return;
+    }
     frame = window.requestAnimationFrame(() => {
       frame = 0;
       const dx = target.x - current.x;
@@ -958,9 +948,19 @@ function renderTrends(): void {
     stackGroup.hidden = state.trendMode !== 'bars';
   }
 
+  const todayKey = localDayKey();
   const allDaily = buildDailyEntries();
-  const clamped = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range));
-  const daily = aggregateDailyEntries(clamped, state.trendBucket);
+  const clamped = clampDaily(allDaily, state.range === 'all' ? 'all' : Number(state.range), todayKey);
+  const hasRangeActivity = clamped.some((d) => d.tokens > 0 || d.cost > 0);
+  const daySeries =
+    state.trendBucket === 'day' && hasRangeActivity
+      ? fillCalendarDailyEntries(
+          clamped,
+          state.range === 'all' ? clamped[0].date : addDaysUTC(todayKey, -(Number(state.range) - 1)),
+          todayKey,
+        )
+      : clamped;
+  const daily = aggregateDailyEntries(daySeries, state.trendBucket);
   state.trendEntries = daily;
 
   const axisLabelOf = (label: string): string =>
@@ -973,14 +973,11 @@ function renderTrends(): void {
     const snap = state.snapshot;
     const todayTok = snap.periods.today?.total_tokens ?? 0;
     const todayCost = snap.periods.today?.cost_usd ?? 0;
-    const rangeDays = state.range === 'all' ? Math.max(1, daily.length) : Number(state.range);
-    const cmp = computeRangeWindowComparison(
-      snap.daily_history,
-      rangeDays,
-      todayTok,
-      todayCost,
-      localTodayKey(),
-    );
+    const rangeDays = state.range === 'all' ? 0 : Number(state.range);
+    const cmp =
+      state.range === 'all'
+        ? computePeriodComparison(snap.daily_history, 'all', todayTok, todayCost, todayKey)
+        : computeRangeWindowComparison(snap.daily_history, rangeDays, todayTok, todayCost, todayKey);
     const tokDelta = formatDeltaBadgeText(cmp.deltaPercent, state.range === 'all' ? '' : cmp.previousLabel);
     const costDelta = formatDeltaBadgeText(cmp.costDeltaPercent, state.range === 'all' ? '' : cmp.previousLabel);
     const peakDay = daily.reduce(
@@ -1071,11 +1068,18 @@ function renderTrends(): void {
     const isLight = document.documentElement.dataset.theme === 'light';
     const chartPal = getThemeChartPalette(isLight);
     const every = Math.max(1, Math.ceil(model.points.length / 9));
+    const metricName = state.trendMetric === 'cost' ? '费用' : '用量';
+    const seriesBase = state.trendBucket === 'month' ? '每月' : state.trendBucket === 'week' ? '每周' : '每日';
+    const maUnit = state.trendBucket === 'month' ? '7 月均值' : state.trendBucket === 'week' ? '7 周均值' : '7 日均值';
+    const seriesLabel = `${seriesBase}${metricName}`;
+    const maLabel = `${maUnit}（${metricName}）`;
     chartEl.innerHTML = areaTrendChartSvg(model, {
       yTicks: 4,
       formatTick: (v) => formatMetricVal(v, state.trendMetric),
       formatValue: (v) => formatMetricVal(v, state.trendMetric),
       axisLabel: (point, i) => (i % every === 0 ? axisLabelOf(point.label) : ''),
+      seriesLabel,
+      maLabel,
       palette: chartPal,
     });
     bindChartCrosshair(chartEl);
@@ -1093,8 +1097,8 @@ function renderTrends(): void {
       + `</div>`;
     const curveSwatch = `linear-gradient(90deg, ${chartPal.low}, ${chartPal.midLow}, ${chartPal.midHigh}, ${chartPal.peak})`;
     legendEl.innerHTML =
-      legendRow(`${BUCKET_LEGEND_LABELS[state.trendBucket]}（低→高）`, curveSwatch, formatMetricVal(total, state.trendMetric), '累计')
-      + legendRow('7 日均线', chartPal.ma, formatMetricVal(latestMa, state.trendMetric), '最新');
+      legendRow(`${seriesLabel}（低→高）`, curveSwatch, formatMetricVal(total, state.trendMetric), '累计')
+      + legendRow(maLabel, chartPal.ma, formatMetricVal(latestMa, state.trendMetric), '最新');
     applyBarScales(legendEl);
     return;
   }
@@ -1138,7 +1142,7 @@ function renderTrends(): void {
     .map(
       (r) =>
         `<div class="dash-legend-row" title="${escapeXml(r.key)}">`
-        + `<span class="dash-legend-name"><span class="dash-legend-swatch" data-color="${escapeXml(colorFor(r.key))}"></span><span>${escapeXml(state.stackBy === 'client' ? getVendorLabel(r.key, r.key) : r.key)}</span></span>`
+        + `<span class="dash-legend-name"><span class="dash-legend-swatch" data-color="${escapeXml(colorFor(r.key))}"></span><span>${escapeXml(state.stackBy === 'client' ? getVendorLabel(r.key, r.key) : middleEllipsisModel(r.key, 26))}</span></span>`
         + `<span class="dash-legend-val">${escapeXml(formatMetricVal(r.value, state.trendMetric))}</span>`
         + `<span class="dash-legend-pct">${((r.value / grand) * 100).toFixed(1)}%</span>`
         + `</div>`,
@@ -1274,8 +1278,9 @@ function renderClients(): void {
       + `</tr>`,
     );
 
-    const matchingModels = filterListItems(client.models, state.clientsQuery, (m) => `${m.model} ${m.provider} ${client.label}`);
-    const modelsToShow = matchingModels.length > 0 ? matchingModels : client.models;
+    const mergedClientModels = mergeModelUsageItems(client.models);
+    const matchingModels = filterListItems(mergedClientModels, state.clientsQuery, (m) => `${m.model} ${m.provider} ${client.label}`);
+    const modelsToShow = matchingModels.length > 0 ? matchingModels : mergedClientModels;
     const sortedModels = [...modelsToShow].sort((a, b) => {
       if (state.clientsSort === 'cost') return b.cost_usd - a.cost_usd;
       if (state.clientsSort === 'calls') return b.message_count - a.message_count;
@@ -1291,7 +1296,7 @@ function renderClients(): void {
       const mSpeed = m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)} ms/1k` : '—';
       rowsHtml.push(
         `<tr class="model-sub-row">`
-        + `<td title="${escapeXml(`${m.model} · ${m.provider}`)}"><span class="ellipsis-cell">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 16 })}<span>${escapeXml(m.model)}</span></span></td>`
+        + `<td title="${escapeXml(`${m.model} · ${m.provider}`)}"><span class="ellipsis-cell">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 16 })}<span>${escapeXml(middleEllipsisModel(m.model, 34))}</span></span></td>`
         + `<td>${escapeXml(m.provider)}</td>`
         + `<td class="num">${escapeXml(formatCompactTokens(m.input_tokens))}</td>`
         + `<td class="num">${escapeXml(formatCompactTokens(m.output_tokens))}</td>`
@@ -1310,8 +1315,7 @@ function renderClients(): void {
 }
 
 function projectCacheHitRate(project: ProjectUsageItem): number {
-  const prompt = project.input_tokens + project.cache_read_tokens;
-  return prompt > 0 ? (project.cache_read_tokens / prompt) * 100 : 0;
+  return computeCacheHitRate(project);
 }
 
 function projectGradientSegments(project: ProjectUsageItem): Array<{ id: string; label: string; color: string; pct: number; tokens: number }> {
@@ -1350,7 +1354,7 @@ function renderProjectDetail(project: ProjectUsageItem): string {
     })
     .join('');
 
-  const models = [...project.models].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 10);
+  const models = [...mergeModelUsageItems(project.models)].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 10);
   const maxModel = models.length ? models[0].total_tokens : 1;
   const isLight = document.documentElement.dataset.theme === 'light';
   const modelRows = models
@@ -1359,7 +1363,7 @@ function renderProjectDetail(project: ProjectUsageItem): string {
       const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight, m.total_tokens, 'all');
       return (
         `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} 字数单位 · ${formatCost(m.cost_usd)}`)}">`
-        + `<span class="dash-bd-name">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 18 })}<span>${escapeXml(m.model)}</span></span>`
+        + `<span class="dash-bd-name">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 18 })}<span>${escapeXml(middleEllipsisModel(m.model, 26))}</span></span>`
         + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
         + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(m.total_tokens))}</span>`
         + `<span class="dash-bd-pct">${escapeXml(formatCost(m.cost_usd))}</span>`
@@ -1391,9 +1395,10 @@ function renderProjects(): void {
   const allProjects = periodStats.projects ?? [];
 
   const filtered = filterListItems(allProjects, state.projectsQuery, (p) => {
+    const fmt = formatWorkspaceProjectName(p.key, p.label, p.path);
     const clientText = p.clients.map((c) => `${c.id} ${c.label}`).join(' ');
     const modelText = p.models.map((m) => `${m.model} ${m.provider}`).join(' ');
-    return `${p.key} ${p.label} ${p.path ?? ''} ${clientText} ${modelText}`;
+    return `${fmt.label} ${fmt.fullPath} ${p.label} ${p.path ?? ''} ${clientText} ${modelText}`;
   });
 
   const sorted = [...filtered].sort((a, b) => {
@@ -1409,9 +1414,14 @@ function renderProjects(): void {
   for (const p of allProjects) {
     for (const c of p.clients) distinctClients.add(c.id);
   }
-  const topProject = allProjects.length
-    ? [...allProjects].sort((a, b) => b.total_tokens - a.total_tokens)[0]
-    : null;
+  const rankedProjects = [...allProjects].sort((a, b) => b.total_tokens - a.total_tokens);
+  const topProject =
+    rankedProjects.find((p) => !formatWorkspaceProjectName(p.key, p.label, p.path).isUnassigned) ??
+    rankedProjects[0] ??
+    null;
+  const topProjectName = topProject
+    ? formatWorkspaceProjectName(topProject.key, topProject.label, topProject.path).label
+    : '—';
 
   if (summaryEl) {
     const tiles = [
@@ -1432,7 +1442,7 @@ function renderProjects(): void {
       },
       {
         label: '最重项目',
-        value: topProject ? topProject.label : '—',
+        value: topProjectName,
         sub: topProject ? `${formatCompactTokens(topProject.total_tokens)} · ${((topProject.total_tokens / Math.max(1, totalTokens)) * 100).toFixed(1)}%` : '暂无项目记录',
       },
     ];
@@ -1479,7 +1489,8 @@ function renderProjects(): void {
 
   listEl.innerHTML = sorted
     .map((p) => {
-      const pathText = p.path ?? p.key;
+      const projFmt = formatWorkspaceProjectName(p.key, p.label, p.path);
+      const pathText = projFmt.isUnassigned ? '跨文件夹或未归属项目的临时对话' : projFmt.fullPath;
       const expanded = state.expandedProjects.has(p.key);
       const segList = projectGradientSegments(p);
       const sortVal = state.projectsSort === 'cost' ? p.cost_usd : state.projectsSort === 'sessions' ? p.session_count : p.total_tokens;
@@ -1511,7 +1522,7 @@ function renderProjects(): void {
         `<article class="dash-proj-card${expanded ? ' is-open' : ''}" data-project-key="${escapeXml(p.key)}">`
         + `<button class="dash-proj-head" type="button" data-project-toggle aria-expanded="${expanded}">`
         + `<div class="dash-proj-top">`
-        + `<span class="dash-proj-name">${escapeXml(p.label)}</span>`
+        + `<span class="dash-proj-name">${escapeXml(projFmt.label)}</span>`
         + `<span class="dash-proj-badges"><span>${escapeXml(formatExactTokens(p.session_count))} 对话</span><span>${escapeXml(formatExactTokens(p.message_count))} 调用</span></span>`
         + `</div>`
         + `<div class="dash-proj-subrow">`
@@ -1558,8 +1569,14 @@ function syncWorkspaceMap(appState: AppStateSnapshot): void {
 }
 
 function resolveWorkspaceDisplay(workspaceId: string): { name: string; fullPath: string } {
+  if (isUnassignedWorkspace(workspaceId)) {
+    return { name: '未归类文件夹', fullPath: '未归类文件夹' };
+  }
   const hit = state.workspaceMap.get(workspaceId);
-  if (hit) return { name: hit.name, fullPath: hit.path };
+  if (hit) return { name: decodeWorkspaceSlug(hit.name), fullPath: hit.path };
+  if (/^[a-z]-(?:users|home|var|opt|mnt)-|[\\/]/i.test(workspaceId)) {
+    return { name: decodeWorkspaceSlug(workspaceId), fullPath: workspaceId };
+  }
   const shortId = workspaceId.slice(0, 6);
   return { name: shortId ? `文件夹 #${shortId}` : '未知文件夹', fullPath: workspaceId };
 }
@@ -1783,8 +1800,9 @@ function showAreaTooltip(point: AreaPoint, index: number, ev: MouseEvent): void 
   const diffPct = maPoint && maPoint.value > 0 ? ((point.value - maPoint.value) / maPoint.value) * 100 : 0;
   const diffText = `${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(1)}%`;
   const diffClass = diffPct >= 0 ? 'is-up' : 'is-down';
+  const maUnit = state.trendBucket === 'month' ? '7 月均值' : state.trendBucket === 'week' ? '7 周均值' : '7 日均值';
   const maRow = maPoint
-    ? `<div class="tt-row"><span class="tt-name">7 日均值</span><span class="tt-val">${escapeXml(maText)}</span><span class="tt-badge ${diffClass}">${escapeXml(diffText)}</span></div>`
+    ? `<div class="tt-row"><span class="tt-name">${maUnit}</span><span class="tt-val">${escapeXml(maText)}</span><span class="tt-badge ${diffClass}">${escapeXml(diffText)}</span></div>`
     : '';
 
   const pointHead = state.trendBucket === 'day' ? longDate(point.label) : formatBucketLong(point.label);
@@ -1921,6 +1939,7 @@ function bindEvents(): void {
       if (!isDashboardTab(tab) || state.tab === tab) return;
       state.tab = tab;
       renderAll();
+      document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
       if (tab === 'sessions') {
         void loadSessions();
         void bridgeFpCtrl.refresh();
@@ -2005,7 +2024,9 @@ function bindEvents(): void {
       byId('dashShell')?.classList.toggle('is-maximized', maxed);
       const mb = byId('maxBtn');
       if (mb) {
-        mb.textContent = maxed ? '❐' : '□';
+        mb.innerHTML = maxed
+          ? '<svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="8" width="10" height="10" rx="1.5"/><path d="M9 8V6.5A1.5 1.5 0 0 1 10.5 5H17.5A1.5 1.5 0 0 1 19 6.5V13.5A1.5 1.5 0 0 1 17.5 15H16"/></svg>'
+          : '<svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg>';
         mb.title = maxed ? '还原窗口大小' : '最大化窗口';
       }
     } catch {}
@@ -2293,10 +2314,17 @@ async function boot(): Promise<void> {
   currentAppearance = {};
   applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
   renderDashSkinMenu();
-  installPrismPointerFx(document);
+  const disposeGlisse = initGlisseGlass(document);
+  const disposePrism = installPrismPointerFx(document);
 
   if (!isTauriRuntime()) {
     renderAll();
+    window.addEventListener('beforeunload', () => {
+      disposeGlisse();
+      disposePrism();
+      spotlightCleanup?.();
+      chartHoverCleanup?.();
+    }, { once: true });
     return;
   }
 
@@ -2327,13 +2355,13 @@ async function boot(): Promise<void> {
   let dirtyDashSessions = false;
   let lastDashVisibleMs = Date.now();
 
-  await Promise.all([
+  const unlisteners = await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
       const limitsSig = snapshot.limits
         .map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}:${l.unavailable_reason ?? ''}:${l.error_message ?? ''}`)
         .join(',');
       const ds = snapshot.daily_spend;
-      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.periods.all.total_tokens}|${snapshot.loading}|${snapshot.last_error ?? ''}|${ds?.actual_cny ?? 0}|${ds?.estimated_cny ?? 0}|${limitsSig}`;
+      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.usd_to_cny}|${snapshot.periods.all.total_tokens}|${snapshot.periods.all.cost_usd}|${snapshot.periods.today?.total_tokens ?? 0}|${snapshot.periods.today?.cost_usd ?? 0}|${snapshot.loading}|${snapshot.last_error ?? ''}|${ds?.actual_cny ?? 0}|${ds?.estimated_cny ?? 0}|${limitsSig}`;
       state.snapshot = snapshot;
       if (document.hidden) {
         dirtyDash = true;
@@ -2376,6 +2404,7 @@ async function boot(): Promise<void> {
           return;
         }
         renderAll();
+        document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
         if (payload.tab === 'sessions') {
           void loadSessions();
           void bridgeFpCtrl.refresh();
@@ -2419,7 +2448,7 @@ async function boot(): Promise<void> {
   ]);
 
   let lastDashDay = localTodayKey();
-  window.setInterval(() => {
+  const dayTickTimer = window.setInterval(() => {
     if (document.hidden) return;
     const nowKey = localTodayKey();
     if (nowKey !== lastDashDay) {
@@ -2427,7 +2456,7 @@ async function boot(): Promise<void> {
       void triggerRefresh(false);
     }
   }, 60_000);
-  document.addEventListener('visibilitychange', () => {
+  const onVisibilityChange = () => {
     if (document.visibilityState === 'visible') {
       if (dirtyDash) {
         dirtyDash = false;
@@ -2450,13 +2479,38 @@ async function boot(): Promise<void> {
         void triggerRefresh(false);
       }
     }
-  });
-  window.addEventListener('error', (ev) => {
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  const onError = (ev: ErrorEvent) => {
     console.error('[LingoHub dashboard error]', ev.message);
-  });
-  window.addEventListener('unhandledrejection', (ev) => {
+  };
+  const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
     console.error('[LingoHub dashboard rejection]', ev.reason);
-  });
+  };
+  window.addEventListener('error', onError);
+  window.addEventListener('unhandledrejection', onUnhandledRejection);
+
+  window.addEventListener(
+    'beforeunload',
+    () => {
+      for (const unlisten of unlisteners) {
+        try {
+          unlisten();
+        } catch {}
+      }
+      window.clearInterval(dayTickTimer);
+      window.clearTimeout(sessionReloadTimer);
+      window.clearTimeout(toastTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('error', onError);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+      spotlightCleanup?.();
+      chartHoverCleanup?.();
+      disposeGlisse();
+      disposePrism();
+    },
+    { once: true },
+  );
 }
 
 void boot();

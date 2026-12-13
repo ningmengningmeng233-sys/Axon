@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CALIBRATION_TEXT: &str =
-    "智枢LingoHub#2026: αβγ ∑(x²) -> [\"hello_world\", 3.14159] 🚀✨";
+    "智枢LingoHub#2026: αβγ ∑(x²) -> [\"hello_world\", 3.14159] \u{1F680}\u{2728}";
 const BASELINE_HI_TEXT: &str = "Hi";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +89,7 @@ pub struct EndpointModelsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointModelsResponse {
     pub models: Vec<String>,
-    pub source: String, // "live_api" | "config_cache" | "empty"
+    pub source: String, // "live_api" | "config_cache" | "static_fallback" | "empty"
     pub latency_ms: u64,
     pub warning: Option<String>,
     #[serde(default)]
@@ -728,13 +728,33 @@ pub(crate) fn is_prompt_injection_suspected(hi_prompt_tokens: Option<u64>) -> bo
 
 fn protocol_for_url(url: &str) -> &'static str {
     let lower = url.to_ascii_lowercase();
-    if lower.contains("/anthropic") {
+    if lower.contains("/anthropic") || lower.contains("api.anthropic.com") {
         "anthropic"
     } else if lower.contains("generativelanguage") || lower.contains("/v1beta") {
         "gemini"
     } else {
         "openai"
     }
+}
+
+pub fn should_inject_saved_relay_key(req_base_url: &str, saved_base_url: &str) -> bool {
+    let req_trimmed = req_base_url.trim();
+    if req_trimmed.is_empty() {
+        return true;
+    }
+    let req_cleaned = clean_relay_base_url(req_trimmed);
+    let saved_cleaned = clean_relay_base_url(saved_base_url);
+    let (Ok(req_u), Ok(saved_u)) = (
+        reqwest::Url::parse(&req_cleaned),
+        reqwest::Url::parse(&saved_cleaned),
+    ) else {
+        return false;
+    };
+    let (Some(req_host), Some(saved_host)) = (req_u.host_str(), saved_u.host_str()) else {
+        return false;
+    };
+    req_host.eq_ignore_ascii_case(saved_host)
+        && req_u.port_or_known_default() == saved_u.port_or_known_default()
 }
 
 fn push_unique_endpoint(list: &mut Vec<ResolvedEndpointSecret>, item: ResolvedEndpointSecret) {
@@ -2053,18 +2073,54 @@ pub(crate) fn discover_dsh_endpoints_in_dir(
             && extract_host_hint(&e.info.base_url).to_ascii_lowercase() == "api.deepseek.com"
     });
     if !has_dsh_deepseek {
-        let cred_key = creds.iter().find_map(|(k, v)| {
+        let occupied_raw_keys: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|e| e.info.app_id == "dsh")
+            .map(|e| e.raw_key.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let occupied_pids: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|e| e.info.app_id == "dsh")
+            .filter_map(|e| e.info.id.strip_prefix("dsh-prov-"))
+            .map(|pid| pid.to_ascii_lowercase())
+            .collect();
+
+        let mut sorted_creds: Vec<(&String, &String)> = creds.iter().collect();
+        sorted_creds.sort_by_key(|(k, _)| {
             let kl = k.to_ascii_lowercase();
-            if kl.contains("deepseek") && !v.trim().is_empty() {
-                Some(v.trim().to_string())
-            } else {
-                None
+            let priority = match kl.as_str() {
+                "llm/deepseek" => 0,
+                "deepseek" => 1,
+                "providers/deepseek" => 2,
+                _ => 3,
+            };
+            (priority, kl)
+        });
+
+        let cred_key = sorted_creds.into_iter().find_map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            let val = v.trim();
+            if !kl.contains("deepseek") || val.is_empty() {
+                return None;
             }
+            if occupied_raw_keys.contains(val) {
+                return None;
+            }
+            let bare_pid = kl
+                .strip_prefix("providers/")
+                .or_else(|| kl.strip_prefix("llm/"))
+                .unwrap_or(&kl);
+            if occupied_pids.contains(bare_pid) {
+                return None;
+            }
+            Some(val.to_string())
         });
         let env_key = if include_env_deepseek {
             std::env::var("DEEPSEEK_API_KEY")
                 .ok()
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !occupied_raw_keys.contains(s))
         } else {
             None
         };
@@ -2558,6 +2614,14 @@ pub async fn check_endpoints_health(
     data_dir: Option<&Path>,
     force: bool,
 ) -> Vec<EndpointHealthResult> {
+    check_endpoints_health_with_proxy(data_dir, force, &crate::config::ProxyMode::Auto).await
+}
+
+pub async fn check_endpoints_health_with_proxy(
+    data_dir: Option<&Path>,
+    force: bool,
+    proxy_mode: &crate::config::ProxyMode,
+) -> Vec<EndpointHealthResult> {
     let endpoints = discover_endpoints_internal();
     let cache = load_health_cache(data_dir);
     let known_entries = Arc::new(cache.entries.clone());
@@ -2568,6 +2632,7 @@ pub async fn check_endpoints_health(
     for (idx, ep) in endpoints.into_iter().enumerate() {
         let sem_c = Arc::clone(&sem);
         let known = Arc::clone(&known_entries);
+        let pm = proxy_mode.clone();
         join_set.spawn(async move {
             let _permit = sem_c.acquire_owned().await;
             let ResolvedEndpointSecret { info, raw_key } = ep;
@@ -2644,8 +2709,12 @@ pub async fn check_endpoints_health(
             // routinely take 5~15s for the first token; only pure local engines use a short cap.
             let timeout = liveness_probe_timeout(&info);
             let mut active_proto = normalize_protocol(&info.protocol);
-            let mut client = match build_probe_client_with_timeout(active_proto, &info.base_url, timeout)
-            {
+            let mut client = match build_probe_client_with_proxy(
+                active_proto,
+                &info.base_url,
+                timeout,
+                Some(&pm),
+            ) {
                 Ok(c) => c,
                 Err(_) => {
                     let result = make(
@@ -2718,9 +2787,12 @@ pub async fn check_endpoints_health(
                 Err(_) => None,
             };
             if let Some(next_proto) = proto_switch {
-                if let Ok(next_client) =
-                    build_probe_client_with_timeout(next_proto, &info.base_url, timeout)
-                {
+                if let Ok(next_client) = build_probe_client_with_proxy(
+                    next_proto,
+                    &info.base_url,
+                    timeout,
+                    Some(&pm),
+                ) {
                     match send_liveness_post(
                         &next_client,
                         next_proto,
@@ -2766,17 +2838,14 @@ pub async fn check_endpoints_health(
                     .find(|m| !m.eq_ignore_ascii_case(&probe_model))
                     .cloned()
                 {
-                    if let Ok(retry) = send_liveness_post(
+                    attempt = send_liveness_post(
                         &client,
                         active_proto,
                         &info.base_url,
                         &raw_key,
                         &alt,
                     )
-                    .await
-                    {
-                        attempt = Ok(retry);
-                    }
+                    .await;
                 }
             }
 
@@ -2799,10 +2868,11 @@ pub async fn check_endpoints_health(
                         info.active_model_hint.as_deref(),
                     )
                 } else {
-                    match build_probe_client_with_timeout(
+                    match build_probe_client_with_proxy(
                         active_proto,
                         &info.base_url,
                         Duration::from_millis(2500),
+                        Some(&pm),
                     ) {
                         Ok(short_client) => {
                             let (_, models) = fetch_models_via_get(
@@ -2883,8 +2953,14 @@ fn models_endpoint_url(protocol: &str, base_url: &str) -> String {
         }
         "anthropic" => {
             if let Some(stripped) = base.strip_suffix("/v1/messages") {
-                format!("{}/models", stripped)
-            } else if base.ends_with("/v1") {
+                format!("{}/v1/models", stripped)
+            } else if let Some(stripped) = base.strip_suffix("/messages") {
+                if has_api_version_suffix(stripped) {
+                    format!("{}/models", stripped)
+                } else {
+                    format!("{}/v1/models", stripped)
+                }
+            } else if base.ends_with("/v1") || has_api_version_suffix(base) {
                 format!("{}/models", base)
             } else {
                 format!("{}/v1/models", base)
@@ -2988,10 +3064,36 @@ fn infer_protocol_candidates(protocol: &str, base_url: &str, api_key: &str, mode
     }
 }
 
+fn static_fallback_models(protocol: &str) -> Vec<String> {
+    match protocol {
+        "anthropic" => vec![
+            "claude-sonnet-4-5".into(),
+            "claude-opus-4-5".into(),
+            "claude-haiku-4-5".into(),
+        ],
+        "gemini" => vec![
+            "gemini-2.5-flash".into(),
+            "gemini-2.5-pro".into(),
+        ],
+        _ => vec![
+            "gpt-4o-mini".into(),
+            "gpt-4o".into(),
+            "gpt-5".into(),
+        ],
+    }
+}
+
 /// Queries the live `/models` endpoint (8s timeout), merges static config models,
-/// supports `"auto"` protocol auto-detection, and degrades gracefully to `config_cache` / `empty`.
+/// supports `"auto"` protocol auto-detection, and degrades gracefully to `config_cache` / `static_fallback` / `empty`.
 pub async fn list_endpoint_models(
     req: EndpointModelsRequest,
+) -> Result<EndpointModelsResponse, AppError> {
+    list_endpoint_models_with_proxy(req, &crate::config::ProxyMode::Auto).await
+}
+
+pub async fn list_endpoint_models_with_proxy(
+    req: EndpointModelsRequest,
+    proxy_mode: &crate::config::ProxyMode,
 ) -> Result<EndpointModelsResponse, AppError> {
     let raw_proto = req.protocol.trim().to_ascii_lowercase();
     let is_auto = raw_proto.is_empty() || raw_proto == "auto";
@@ -3005,13 +3107,16 @@ pub async fn list_endpoint_models(
             .into_iter()
             .find(|e| e.info.id == *eid)
         {
+            let same_host = should_inject_saved_relay_key(&req.base_url, &found.info.base_url);
             if base_url.is_empty() {
                 base_url = clean_relay_base_url(&found.info.base_url);
             }
-            if api_key.is_empty() {
+            if api_key.is_empty() && same_host {
                 api_key = found.raw_key;
             }
-            static_models = found.info.available_models;
+            if same_host {
+                static_models = found.info.available_models;
+            }
         }
     }
 
@@ -3033,52 +3138,68 @@ pub async fn list_endpoint_models(
 
     let started = Instant::now();
     let mut winning_proto = first_proto;
-    let mut live: Result<Vec<String>, String> = Err("未尝试探测".into());
+    let mut live_ok: Option<Vec<String>> = None;
+    let mut best_err: Option<(u8, Option<u16>, &'static str, String)> = None;
 
     for &proto in &candidates {
         let url = models_endpoint_url(proto, &base_url);
-        let client = match build_probe_client(proto, &base_url, if is_auto { 6 } else { 8 }) {
+        let client = match build_probe_client_with_proxy(
+            proto,
+            &base_url,
+            Duration::from_secs(if is_auto { 6 } else { 8 }),
+            Some(proxy_mode),
+        ) {
             Ok(c) => c,
             Err(e) => {
-                if live.is_err() {
-                    live = Err(e.to_string());
+                if best_err.is_none() {
+                    best_err = Some((0, None, proto, e.to_string()));
                 }
                 continue;
             }
         };
-        let attempt = match build_models_request(&client, proto, &url, &api_key).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                match resp.text().await {
-                    Ok(body) if status.is_success() => Ok(parse_models_response(&body)),
-                    Ok(body) => {
-                        let preview: String = body.chars().take(120).collect();
-                        Err(crate::log_vault::LogVault::redact(&format!(
-                            "HTTP {} — {}",
-                            status.as_u16(),
-                            preview
-                        )))
+        let attempt: Result<Vec<String>, (Option<u16>, String)> =
+            match build_models_request(&client, proto, &url, &api_key).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let code = status.as_u16();
+                    match resp.text().await {
+                        Ok(body) if status.is_success() => Ok(parse_models_response(&body)),
+                        Ok(body) => {
+                            let preview: String = body.chars().take(120).collect();
+                            Err((
+                                Some(code),
+                                crate::log_vault::LogVault::redact(&format!(
+                                    "HTTP {} — {}",
+                                    code, preview
+                                )),
+                            ))
+                        }
+                        Err(e) => Err((Some(code), format!("读取响应体失败: {}", e))),
                     }
-                    Err(e) => Err(format!("读取响应体失败: {}", e)),
                 }
-            }
-            Err(e) => Err(format!("请求失败: {}", e)),
-        };
+                Err(e) => Err((None, format!("请求失败: {}", e))),
+            };
         match attempt {
             Ok(models) if !models.is_empty() => {
                 winning_proto = proto;
-                live = Ok(models);
+                live_ok = Some(models);
                 break;
             }
             Ok(empty_models) => {
-                if live.is_err() {
+                if live_ok.is_none() {
                     winning_proto = proto;
-                    live = Ok(empty_models);
+                    live_ok = Some(empty_models);
                 }
             }
-            Err(reason) => {
-                if live.is_err() {
-                    live = Err(reason);
+            Err((status_opt, reason)) => {
+                let prio = match status_opt {
+                    Some(401 | 403 | 402) => 3,
+                    Some(404) => 1,
+                    Some(_) => 2,
+                    None => 0,
+                };
+                if best_err.as_ref().is_none_or(|(bp, _, _, _)| prio > *bp) {
+                    best_err = Some((prio, status_opt, proto, reason));
                 }
             }
         }
@@ -3087,8 +3208,8 @@ pub async fn list_endpoint_models(
 
     let mut merged: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    match live {
-        Ok(live_models) => {
+    match live_ok {
+        Some(live_models) => {
             for m in live_models.into_iter().chain(static_models.drain(..)) {
                 if seen.insert(m.to_ascii_lowercase()) {
                     merged.push(m);
@@ -3111,7 +3232,10 @@ pub async fn list_endpoint_models(
                 detected_protocol: Some(winning_proto.to_string()),
             })
         }
-        Err(reason) => {
+        None => {
+            let (_, status_opt, err_proto, reason) = best_err
+                .unwrap_or((0, None, first_proto, "未尝试探测".into()));
+            winning_proto = err_proto;
             let has_static = static_models.iter().any(|m| !m.trim().is_empty());
             if has_static {
                 for m in static_models.drain(..) {
@@ -3126,6 +3250,17 @@ pub async fn list_endpoint_models(
                     warning: Some(format!(
                         "在线模型列表获取失败，已回退本地配置（{}）",
                         reason.chars().take(120).collect::<String>()
+                    )),
+                    detected_protocol: Some(winning_proto.to_string()),
+                })
+            } else if matches!(status_opt, Some(404 | 405 | 501)) {
+                Ok(EndpointModelsResponse {
+                    models: finalize(static_fallback_models(winning_proto)),
+                    source: "static_fallback".into(),
+                    latency_ms,
+                    warning: Some(format!(
+                        "该接口未提供模型列表接口（{}），已回退常用模型清单",
+                        reason.chars().take(100).collect::<String>()
                     )),
                     detected_protocol: Some(winning_proto.to_string()),
                 })
@@ -3452,22 +3587,6 @@ fn should_bypass_proxy(base_url: &str) -> bool {
 
 /// Builds a protocol-appropriate HTTP client, forcing direct connections for local
 /// gateways / `NO_PROXY` targets so they are never hijacked by a system proxy.
-fn build_probe_client(
-    protocol: &str,
-    base_url: &str,
-    timeout_secs: u64,
-) -> Result<reqwest::Client, AppError> {
-    build_probe_client_with_timeout(protocol, base_url, Duration::from_secs(timeout_secs))
-}
-
-fn build_probe_client_with_timeout(
-    protocol: &str,
-    base_url: &str,
-    timeout: Duration,
-) -> Result<reqwest::Client, AppError> {
-    build_probe_client_with_proxy(protocol, base_url, timeout, None)
-}
-
 fn build_probe_client_with_proxy(
     protocol: &str,
     base_url: &str,
@@ -3583,6 +3702,40 @@ struct RawSendResult {
     latency_ms: u64,
 }
 
+fn is_reasoning_model_name(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let base = m.rsplit('/').next().unwrap_or(&m);
+    base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+        || base.contains("gpt-5")
+        || base.contains("gemini-2.5")
+        || base.contains("gemini-3")
+        || base.contains("gemini-4")
+        || base.contains("reasoner")
+        || base.contains("thinking")
+        || base.contains("-r1")
+}
+
+fn effective_probe_max_tokens(
+    protocol: &str,
+    model: &str,
+    max_tokens: u32,
+    with_thinking: bool,
+) -> u32 {
+    if with_thinking && protocol == "anthropic" {
+        return max_tokens.max(1200);
+    }
+    if is_reasoning_model_name(model) {
+        return max_tokens.max(512);
+    }
+    match protocol {
+        "anthropic" | "gemini" => max_tokens.max(16),
+        _ => max_tokens.max(12),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_probe_request(
     client: &reqwest::Client,
     protocol: &str,
@@ -3595,7 +3748,37 @@ fn build_probe_request(
     with_tool: bool,
     with_thinking: bool,
 ) -> (String, Value, reqwest::RequestBuilder) {
+    build_probe_request_with_opts(
+        client,
+        protocol,
+        base_url,
+        api_key,
+        model,
+        prompt,
+        max_tokens,
+        temperature,
+        with_tool,
+        with_thinking,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_probe_request_with_opts(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: Option<f64>,
+    with_tool: bool,
+    with_thinking: bool,
+    use_max_completion_tokens: bool,
+) -> (String, Value, reqwest::RequestBuilder) {
     let base = base_url.trim().trim_end_matches('/');
+    let budget = effective_probe_max_tokens(protocol, model, max_tokens, with_thinking);
 
     match protocol {
         "anthropic" => {
@@ -3608,7 +3791,7 @@ fn build_probe_request(
             };
             let mut payload = json!({
                 "model": model,
-                "max_tokens": if with_thinking { max_tokens.max(1200) } else { max_tokens.max(16) },
+                "max_tokens": budget,
                 "messages": [{ "role": "user", "content": prompt }]
             });
             if let Some(t) = temperature {
@@ -3650,7 +3833,7 @@ fn build_probe_request(
             } else {
                 format!("{}/v1beta/models/{}:generateContent", base, model)
             };
-            let mut gen_cfg = json!({ "maxOutputTokens": max_tokens.max(16) });
+            let mut gen_cfg = json!({ "maxOutputTokens": budget });
             if let Some(t) = temperature {
                 gen_cfg["temperature"] = json!(t);
             }
@@ -3690,8 +3873,12 @@ fn build_probe_request(
             let mut payload = json!({
                 "model": model,
                 "messages": [{ "role": "user", "content": prompt }],
-                "max_tokens": max_tokens.max(12)
             });
+            if use_max_completion_tokens {
+                payload["max_completion_tokens"] = json!(budget);
+            } else {
+                payload["max_tokens"] = json!(budget);
+            }
             if let Some(t) = temperature {
                 payload["temperature"] = json!(t);
             }
@@ -3733,8 +3920,9 @@ async fn send_probe_http(
     temperature: Option<f64>,
     with_tool: bool,
     with_thinking: bool,
+    use_max_completion_tokens: bool,
 ) -> Result<RawSendResult, String> {
-    let (url, body, req_builder) = build_probe_request(
+    let (url, body, req_builder) = build_probe_request_with_opts(
         client,
         protocol,
         base_url,
@@ -3745,6 +3933,7 @@ async fn send_probe_http(
         temperature,
         with_tool,
         with_thinking,
+        use_max_completion_tokens,
     );
     let started = Instant::now();
     let resp = req_builder
@@ -3780,6 +3969,8 @@ async fn send_llm_probe(
     with_tool: bool,
     with_thinking: bool,
 ) -> Result<SingleCallOutcome, String> {
+    let mut cur_temp = temperature;
+    let mut use_mct = false;
     let mut raw = send_probe_http(
         client,
         protocol,
@@ -3788,18 +3979,32 @@ async fn send_llm_probe(
         model,
         prompt,
         max_tokens,
-        temperature,
+        cur_temp,
         with_tool,
         with_thinking,
+        use_mct,
     )
     .await?;
 
-    // Reasoning models often reject `temperature` with HTTP 400; retry once without it.
-    if !raw.status.is_success()
-        && raw.status.as_u16() == 400
-        && temperature.is_some()
-        && raw.body.to_ascii_lowercase().contains("temperature")
-    {
+    // Reasoning models often reject `max_tokens` (requiring `max_completion_tokens`) and/or `temperature` with HTTP 400.
+    for _ in 0..2 {
+        if raw.status.is_success() || raw.status.as_u16() != 400 {
+            break;
+        }
+        let lower = raw.body.to_ascii_lowercase();
+        let need_mct = protocol == "openai"
+            && !use_mct
+            && (lower.contains("max_completion_tokens") || lower.contains("max_tokens"));
+        let drop_temp = cur_temp.is_some() && lower.contains("temperature");
+        if !need_mct && !drop_temp {
+            break;
+        }
+        if need_mct {
+            use_mct = true;
+        }
+        if drop_temp {
+            cur_temp = None;
+        }
         raw = send_probe_http(
             client,
             protocol,
@@ -3808,9 +4013,10 @@ async fn send_llm_probe(
             model,
             prompt,
             max_tokens,
-            None,
+            cur_temp,
             with_tool,
             with_thinking,
+            use_mct,
         )
         .await?;
     }
@@ -4142,15 +4348,48 @@ pub fn compare_against_baseline(
     tokenizer_delta: Option<i64>,
     behavioral: &mut [BehavioralCellResult],
 ) -> BaselineComparison {
+    compare_against_baseline_with_probe_status(
+        baseline,
+        returned_model,
+        tokenizer_delta,
+        behavioral,
+        "pass",
+        0,
+        0,
+    )
+}
+
+pub fn compare_against_baseline_with_probe_status(
+    baseline: &FingerprintBaseline,
+    returned_model: Option<&str>,
+    tokenizer_delta: Option<i64>,
+    behavioral: &mut [BehavioralCellResult],
+    tool_use_status: &str,
+    failed_requests: u32,
+    total_requests: u32,
+) -> BaselineComparison {
     let mut jsds = Vec::new();
     for cell in behavioral.iter_mut() {
+        if cell.samples == 0 || cell.counts.is_empty() {
+            cell.jsd_vs_baseline = None;
+            continue;
+        }
         if let Some(ref_cell) = baseline.behavioral.iter().find(|c| c.cell_id == cell.cell_id) {
+            if ref_cell.samples == 0 || ref_cell.counts.is_empty() {
+                cell.jsd_vs_baseline = None;
+                continue;
+            }
             let d = jensen_shannon_divergence(&cell.counts, &ref_cell.counts);
             let rounded = (d * 1000.0).round() / 1000.0;
             cell.jsd_vs_baseline = Some(rounded);
             jsds.push(d);
         }
     }
+    let all_cells_empty = behavioral.is_empty() || behavioral.iter().all(|c| c.samples == 0);
+    let high_failure_rate = total_requests > 0 && failed_requests * 2 > total_requests;
+    let probe_incomplete =
+        tool_use_status == "error" || all_cells_empty || high_failure_rate;
+
     let mean_jsd = if jsds.is_empty() {
         0.0
     } else {
@@ -4164,6 +4403,27 @@ pub fn compare_against_baseline(
         (Some(a), Some(b)) => !models_match_lenient(b, Some(a)),
         _ => false,
     };
+
+    if probe_incomplete {
+        let mut penalty = 0.45_f64;
+        if model_echo_changed {
+            penalty += 0.25;
+        }
+        let similarity_pct = ((1.0 - penalty).clamp(0.0, 1.0) * 100.0).round() as u32;
+        return BaselineComparison {
+            baseline_id: baseline.id.clone(),
+            baseline_name: baseline.name.clone(),
+            mean_jsd: (mean_jsd * 1000.0).round() / 1000.0,
+            similarity_pct,
+            tokenizer_delta_diff: tok_diff,
+            model_echo_changed,
+            verdict: "warning".to_string(),
+            summary: format!(
+                "与基线「{}」对比时探测不完整（工具状态={}，有效采样不足或失败率过高），请检查网络/限流后重试。",
+                baseline.name, tool_use_status
+            ),
+        };
+    }
 
     let mut penalty = mean_jsd * 0.72;
     if model_echo_changed {
@@ -4259,10 +4519,11 @@ pub async fn run_fingerprint_probe(
             .into_iter()
             .find(|e| e.info.id == *eid)
         {
+            let same_host = should_inject_saved_relay_key(&req.base_url, &found.info.base_url);
             if base_url.is_empty() {
                 base_url = clean_relay_base_url(&found.info.base_url);
             }
-            if resolved_key.is_empty() {
+            if resolved_key.is_empty() && same_host {
                 resolved_key = found.raw_key;
             }
         }
@@ -4294,12 +4555,17 @@ pub async fn run_fingerprint_probe(
 
     // Auto-detect protocol and/or auto-pick top model when protocol is "auto" or model is blank.
     if want_auto_proto || model.is_empty() || model.eq_ignore_ascii_case("auto") {
-        let resp = list_endpoint_models(EndpointModelsRequest {
-            protocol: if want_auto_proto { "auto".to_string() } else { protocol.to_string() },
-            base_url: base_url.clone(),
-            api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
-            endpoint_id: req.endpoint_id.clone(),
-        })
+        let resp = list_endpoint_models_with_proxy(
+            EndpointModelsRequest {
+                protocol: if want_auto_proto { "auto".to_string() } else { protocol.to_string() },
+                base_url: base_url.clone(),
+                api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
+                endpoint_id: req.endpoint_id.clone(),
+            },
+            req.proxy_mode
+                .as_ref()
+                .unwrap_or(&crate::config::ProxyMode::Auto),
+        )
         .await?;
         if want_auto_proto {
             if let Some(det) = resp.detected_protocol.as_deref() {
@@ -4407,7 +4673,12 @@ pub async fn run_fingerprint_probe(
             None
         };
         if let Some(next_proto) = alt_proto {
-            if let Ok(next_client) = build_probe_client(next_proto, &base_url, 24) {
+            if let Ok(next_client) = build_probe_client_with_proxy(
+                next_proto,
+                &base_url,
+                Duration::from_secs(24),
+                req.proxy_mode.as_ref(),
+            ) {
                 total_requests += 1;
                 if let Ok(retry) = send_llm_probe(
                     &next_client,
@@ -4449,12 +4720,17 @@ pub async fn run_fingerprint_probe(
             || lower.contains("invalid model");
         if looks_missing {
             let old_model = model.clone();
-            if let Ok(resp) = list_endpoint_models(EndpointModelsRequest {
-                protocol: protocol.to_string(),
-                base_url: base_url.clone(),
-                api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
-                endpoint_id: req.endpoint_id.clone(),
-            })
+            if let Ok(resp) = list_endpoint_models_with_proxy(
+                EndpointModelsRequest {
+                    protocol: protocol.to_string(),
+                    base_url: base_url.clone(),
+                    api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
+                    endpoint_id: req.endpoint_id.clone(),
+                },
+                req.proxy_mode
+                    .as_ref()
+                    .unwrap_or(&crate::config::ProxyMode::Auto),
+            )
             .await
             {
                 if let Some(new_model) = pick_resolved_model(&old_model, &resp.models) {
@@ -4835,8 +5111,22 @@ pub async fn run_fingerprint_probe(
                 .find(|b| models_match_lenient(&b.claimed_model, Some(&model)))
         });
 
-    let comparison = target_baseline
-        .map(|b| compare_against_baseline(b, returned_model.as_deref(), pure_delta_tokens, &mut behavioral));
+    let comparison = target_baseline.map(|b| {
+        compare_against_baseline_with_probe_status(
+            b,
+            returned_model.as_deref(),
+            pure_delta_tokens,
+            &mut behavioral,
+            &tool_check.status,
+            failed_requests,
+            total_requests,
+        )
+    });
+
+    let all_behavioral_empty = behavioral.iter().all(|c| c.samples == 0);
+    let high_failure_rate = total_requests > 0 && failed_requests * 2 > total_requests;
+    let probe_incomplete =
+        tool_check.status == "error" || all_behavioral_empty || high_failure_rate;
 
     let mut findings: Vec<String> = Vec::new();
     if let Some(ref note) = auto_resolved_note {
@@ -4892,6 +5182,18 @@ pub async fn run_fingerprint_probe(
             format!(
                 "警示：仅发一个 \"Hi\" 竟计费 {} 字词，疑似中转站后台塞入隐藏指令（已扣分）",
                 hi_prompt_tokens.unwrap_or(0)
+            ),
+        )
+    } else if probe_incomplete {
+        (
+            "warning".to_string(),
+            comparison
+                .as_ref()
+                .map(|c| c.similarity_pct.min(55))
+                .unwrap_or(45),
+            format!(
+                "探测不完整：部分探针请求失败（{}/{}）或行为分布未采样到有效数据，请检查网络或限流后重试",
+                failed_requests, total_requests
             ),
         )
     } else if let Some(ref cmp) = comparison {
@@ -5671,5 +5973,286 @@ providers:
         let dir_limits = discover_dsh_endpoints_in_dir(dir.path(), false, true);
         assert_eq!(dir_limits.len(), 2);
         assert!(dir_limits.iter().any(|e| e.info().id == "dsh-prov-uncheckable-relay"));
+    }
+
+    #[test]
+    fn protocol_for_url_and_models_endpoint_url_handle_anthropic() {
+        assert_eq!(protocol_for_url("https://api.anthropic.com"), "anthropic");
+        assert_eq!(protocol_for_url("https://api.anthropic.com/v1"), "anthropic");
+        assert_eq!(
+            models_endpoint_url("anthropic", "https://api.anthropic.com/v1/messages"),
+            "https://api.anthropic.com/v1/models"
+        );
+    }
+
+    #[test]
+    fn should_inject_saved_relay_key_checks_host_and_port() {
+        assert!(!should_inject_saved_relay_key(
+            "https://api.openai.com/v1",
+            "https://relay.example.com/v1"
+        ));
+        assert!(!should_inject_saved_relay_key(
+            "http://127.0.0.1:9999/v1",
+            "http://127.0.0.1:8787/v1"
+        ));
+        assert!(!should_inject_saved_relay_key(
+            "https://evil.com#@relay.example.com/v1",
+            "https://relay.example.com/v1"
+        ));
+        assert!(should_inject_saved_relay_key("", "https://relay.example.com/v1"));
+        assert!(should_inject_saved_relay_key(
+            "https://RELAY.example.com/v1/chat/completions",
+            "https://relay.example.com/v1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_endpoint_models_preserves_401_over_404_and_marks_static_fallback_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener_401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = listener_401.local_addr().unwrap();
+        let srv_401 = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener_401.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_anthropic_hdr = req.to_ascii_lowercase().contains("anthropic-version");
+                    let has_goog_hdr = req.to_ascii_lowercase().contains("x-goog-api-key");
+                    let (status, body) = if !has_anthropic_hdr && !has_goog_hdr {
+                        ("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#)
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let res_401 = list_endpoint_models_with_proxy(
+            EndpointModelsRequest {
+                protocol: "auto".into(),
+                base_url: format!("http://{}", addr_401),
+                api_key: Some("sk-bad".into()),
+                endpoint_id: None,
+            },
+            &crate::config::ProxyMode::Direct,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_401.source, "empty");
+        assert!(
+            res_401.warning.as_deref().unwrap_or("").contains("401"),
+            "expected 401 not overwritten by 404, got: {:?}",
+            res_401.warning
+        );
+        srv_401.abort();
+
+        let listener_404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_404 = listener_404.local_addr().unwrap();
+        let srv_404 = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener_404.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"error":"not found"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let res_404 = list_endpoint_models_with_proxy(
+            EndpointModelsRequest {
+                protocol: "openai".into(),
+                base_url: format!("http://{}", addr_404),
+                api_key: Some("sk-ok".into()),
+                endpoint_id: None,
+            },
+            &crate::config::ProxyMode::Direct,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_404.source, "static_fallback");
+        assert!(!res_404.models.is_empty());
+        srv_404.abort();
+    }
+
+    #[tokio::test]
+    async fn send_llm_probe_retries_max_completion_tokens_and_raises_reasoning_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: Value = serde_json::from_str(body_part).unwrap_or(Value::Null);
+                    let (status, body) = if v.get("max_tokens").is_some() {
+                        (
+                            "400 Bad Request",
+                            r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#,
+                        )
+                    } else if v.get("max_completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0) >= 512 {
+                        (
+                            "200 OK",
+                            r#"{"id":"chatcmpl-1","model":"gpt-5","choices":[{"message":{"content":"42"}}],"usage":{"prompt_tokens":5,"completion_tokens":200}}"#,
+                        )
+                    } else {
+                        ("400 Bad Request", r#"{"error":{"message":"token budget too low"}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cli = build_probe_client_with_proxy(
+            "openai",
+            &format!("http://{}/v1", addr),
+            Duration::from_secs(5),
+            Some(&crate::config::ProxyMode::Direct),
+        )
+        .unwrap();
+        let out = send_llm_probe(
+            &cli,
+            "openai",
+            &format!("http://{}/v1", addr),
+            "sk-test",
+            "gpt-5",
+            "Hi",
+            16,
+            Some(0.0),
+            false,
+            false,
+        )
+        .await
+        .expect("should retry with max_completion_tokens and high budget");
+        assert_eq!(out.text, "42");
+        srv.abort();
+    }
+
+    #[test]
+    fn compare_against_baseline_skips_empty_cells_and_forces_warning_on_incomplete() {
+        let mut counts = BTreeMap::new();
+        counts.insert("42".into(), 6);
+        let base_cell = BehavioralCellResult {
+            cell_id: "random_number".into(),
+            title: "随机数".into(),
+            samples: 6,
+            counts,
+            top_token: "42".into(),
+            top_ratio: 1.0,
+            entropy_bits: 0.0,
+            jsd_vs_baseline: None,
+        };
+        let baseline = FingerprintBaseline {
+            id: "fp-base".into(),
+            name: "Official".into(),
+            created_at_ms: 1,
+            protocol: "openai".into(),
+            host_hint: "api.openai.com".into(),
+            claimed_model: "gpt-5".into(),
+            returned_model: Some("gpt-5".into()),
+            system_fingerprint: None,
+            tokenizer_delta: Some(24),
+            tool_use_status: "pass".into(),
+            thinking_status: "not_applicable".into(),
+            ttft_ms: 200,
+            digest: "FP-1111-2222".into(),
+            behavioral: vec![base_cell.clone()],
+        };
+
+        let mut empty_cells = vec![BehavioralCellResult {
+            cell_id: "random_number".into(),
+            title: "随机数".into(),
+            samples: 0,
+            counts: BTreeMap::new(),
+            top_token: "—".into(),
+            top_ratio: 0.0,
+            entropy_bits: 0.0,
+            jsd_vs_baseline: None,
+        }];
+        let cmp = compare_against_baseline(&baseline, Some("gpt-5"), Some(24), &mut empty_cells);
+        assert_eq!(cmp.verdict, "warning");
+        assert_eq!(cmp.mean_jsd, 0.0);
+        assert!(empty_cells[0].jsd_vs_baseline.is_none());
+
+        let mut valid_cells = vec![base_cell];
+        let cmp_tool_err = compare_against_baseline_with_probe_status(
+            &baseline,
+            Some("gpt-5"),
+            Some(24),
+            &mut valid_cells,
+            "error",
+            1,
+            6,
+        );
+        assert_eq!(cmp_tool_err.verdict, "warning");
+    }
+
+    #[test]
+    fn discover_dsh_endpoints_does_not_synthesize_official_deepseek_from_custom_provider_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".credentials.yaml"),
+            "records:\n  providers/deepseek-payg:\n    apiKey: sk-custom-relay-secret\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            r#"
+providers:
+  deepseek-payg:
+    name: DeepSeekPayg
+    baseUrl: http://127.0.0.1:19999/v1
+    api: openai
+"#,
+        )
+        .unwrap();
+
+        let eps = discover_dsh_endpoints_in_dir(dir.path(), false, true);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].info().id, "dsh-prov-deepseek-payg");
+        assert_eq!(eps[0].raw_key(), "sk-custom-relay-secret");
+        assert!(
+            !eps.iter().any(|e| e.info().id == "dsh-deepseek-official"),
+            "custom deepseek-payg key must not leak to dsh-deepseek-official"
+        );
+
+        std::fs::write(
+            dir.path().join(".credentials.yaml"),
+            "records:\n  providers/deepseek-payg:\n    apiKey: sk-custom-relay-secret\n  deepseek:\n    apiKey: sk-official-unused\n",
+        )
+        .unwrap();
+        let eps_with_official = discover_dsh_endpoints_in_dir(dir.path(), false, true);
+        let official = eps_with_official
+            .iter()
+            .find(|e| e.info().id == "dsh-deepseek-official")
+            .expect("unoccupied official deepseek key should synthesize dsh-deepseek-official");
+        assert_eq!(official.raw_key(), "sk-official-unused");
     }
 }

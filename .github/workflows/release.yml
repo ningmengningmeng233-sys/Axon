@@ -17,13 +17,13 @@ jobs:
         include:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
-            args: "--target x86_64-pc-windows-msvc"
+            args: "--target x86_64-pc-windows-msvc --features custom-protocol"
           - platform: macos-latest
             target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin"
+            args: "--target aarch64-apple-darwin --features custom-protocol"
           - platform: macos-latest
             target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
+            args: "--target x86_64-apple-darwin --features custom-protocol"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -43,15 +43,60 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci || npm install
 
-      - name: Run frontend unit tests and bundle checks
+      - name: Run frontend typecheck, unit tests, Gemini extension & 720 KiB bundle checks
         run: |
-          node --test src/ball/ball_state.test.ts src/panel/ui_contract.test.ts
+          npx tsc --noEmit
+          npm test
+          node --test src/shared/glisse_glass.test.ts src/approve/approve.test.ts src/ball-menu/ball_menu.test.ts
+          node gemini-extension/build.mjs
+          node gemini-extension/test_frontend.mjs
           npm run build
           node scripts/check_release_bundle.mjs
 
-      - name: Run Rust test suite
+      - name: Privacy and e2e-test-hooks compliance gate
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const toml = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            if (/^default\s*=.*e2e-test-hooks/m.test(toml)) {
+              throw new Error("Cargo.toml must not enable e2e-test-hooks by default");
+            }
+            const scanDirs = ["src", "gemini-extension/src", "docs/新手教程"];
+            const exts = new Set([".ts", ".css", ".html", ".js", ".txt", ".md"]);
+            const badPatterns = [
+              { name: "legacy_kill_word", re: new RegExp("\\u6025\\u505c") },
+              { name: "win_user_path", re: /[A-Za-z]:\\\\Users\\\\/ },
+              { name: "placeholder_marker", re: new RegExp("//\\s*(?:\\u0054\\u004f\\u0044\\u004f|\\u0046\\u0049\\u0058\\u004d\\u0045)\\b") },
+            ];
+            function walk(dir) {
+              if (!fs.existsSync(dir)) return;
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(p);
+                else if (exts.has(path.extname(ent.name).toLowerCase())) {
+                  if (ent.name.endsWith(".test.ts")) continue;
+                  const txt = fs.readFileSync(p, "utf8");
+                  for (const rule of badPatterns) {
+                    if (rule.re.test(txt)) throw new Error(`${rule.name} found in ${p}`);
+                  }
+                }
+              }
+            }
+            for (const d of scanDirs) walk(d);
+            console.log("PRIVACY_AND_COMPLIANCE_GATE_OK");
+          '
+
+      - name: Run Rust test suite (without e2e-test-hooks)
         working-directory: src-tauri
         run: cargo test -- --test-threads=4
+
+      - name: Configure dynamic --remap-path-prefix RUSTFLAGS
+        shell: bash
+        run: |
+          RUSTFLAGS_VAL="$(node scripts/package_release.mjs --print-rustflags)"
+          echo "RUSTFLAGS=${RUSTFLAGS_VAL}" >> "$GITHUB_ENV"
 
       - name: Build and sign Tauri release artifacts (Ed25519)
         uses: tauri-apps/tauri-action@v0

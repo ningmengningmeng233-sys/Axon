@@ -28,5 +28,5 @@
 - **极端态**：长模型名/文件路径/超宽数字自动省略号+完整 Tooltip；窗口缩至最小（≥240×140）平滑切换极简卡片无裁切溢出。
 
 ## 4. 复用资产与改动面
-- **直接吸收复用（`F:\AI\Token-Monitor\source\`, MIT）**：`usageCharts.js`、`themePresets.js`、`styles.css`（玻璃变量/热力图/手风琴/紧凑卡）、`dashboard.js/css`、`fixedPeriodRanges.js`、`homeModulePreferences.js`、`verticalDragSort.js`、`compactTokens.js`/`compactMoney.js`/`currency.js`、`clientCatalog.js`、`limits/` 架构与 `tokscale` 扫描引擎。
+- **直接吸收复用（上游 MIT 开源 Token-Monitor 源码）**：`usageCharts.js`、`themePresets.js`、`styles.css`（玻璃变量/热力图/手风琴/紧凑卡）、`dashboard.js/css`、`fixedPeriodRanges.js`、`homeModulePreferences.js`、`verticalDragSort.js`、`compactTokens.js`/`compactMoney.js`/`currency.js`、`clientCatalog.js`、`limits/` 架构与 `tokscale` 扫描引擎。
 - **扩展现有 `LingoBall-v2` 模块**：`src-tauri/src/`（`config.rs`、`platform/win.rs`、`tunnel/mod.rs`、`token_stats.rs`、新增 `monitor/` 引擎与 `edge_dock`）、`src/panel/`、`src/shared/ipc.ts`、新增 `dashboard.html` & `src/dashboard/`、`edge-dock.html` & `src/edge-dock/`。

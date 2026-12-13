@@ -131,10 +131,19 @@ pub fn default_credential_secret_for(platform: &str, home_dir: &str, username: &
     format!("zcode-credential-fallback:{}:{}:{}", platform, home_dir, username)
 }
 
+fn default_credential_secret_from_base(
+    base_dir: Option<&Path>,
+    platform: &str,
+    username: &str,
+) -> Option<String> {
+    let home = base_dir?.to_string_lossy().into_owned();
+    Some(default_credential_secret_for(platform, &home, username))
+}
+
 fn default_credential_secret() -> Option<String> {
-    let home = dirs::home_dir()?.to_string_lossy().into_owned();
+    let base = zcode_data_base_dir()?;
     let user = current_username();
-    Some(default_credential_secret_for(node_platform_name(), &home, &user))
+    default_credential_secret_from_base(Some(&base), node_platform_name(), &user)
 }
 
 /// Decrypts ZCode's `enc:v1:<b64url(iv)>.<b64url(tag)>.<b64url(cipher)>` envelope.
@@ -646,5 +655,16 @@ mod tests {
             selected_provider_id(&s_with_selected_key, "zai"),
             "builtin:zai-coding-plan"
         );
+    }
+
+    #[test]
+    fn default_credential_secret_uses_zcode_data_base_dir_not_raw_home() {
+        let custom_base = PathBuf::from("/custom/zcode_sandbox_dir");
+        let sec = default_credential_secret_from_base(Some(custom_base.as_path()), "win32", "tester");
+        assert_eq!(
+            sec.as_deref(),
+            Some("zcode-credential-fallback:win32:/custom/zcode_sandbox_dir:tester")
+        );
+        assert!(default_credential_secret_from_base(None, "win32", "tester").is_none());
     }
 }

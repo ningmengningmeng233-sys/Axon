@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   BALL_SIZE_DIMS,
   computeEdgePeekPosition,
@@ -8,13 +9,12 @@ import {
   computeTokenSparkPoints,
   computeUsageColorPalette,
   createBallCapsuleController,
-  formatBallCollapsedSpend,
-  formatBallExpandedSpend,
+  formatCompactSpend,
   formatOrbCompactTokens,
   isRightDocked,
-  mapTunnelToBallState,
   normalizeOrbSize,
   normalizeOrbSkin,
+  mapTunnelToBallState,
   shouldShowLiveCapsule,
 } from './main.ts';
 import type { BallStateEvent } from '../shared/ipc.ts';
@@ -159,7 +159,7 @@ test('persistent approval and kill_switched override transient pill and clear wh
   // Kill switch persistent pill
   ctrl.handleState(makeBaseState({ kill_switched: true, label: '' }), 'approval');
   assert.equal(ctrl.isVisible(), true);
-  assert.equal(ctrl.getState().label, '已急停');
+  assert.equal(ctrl.getState().label, '已断开');
   assert.equal(ctrl.getState().persistent, true);
 });
 
@@ -437,111 +437,45 @@ test('first-connected bubble is preserved over ready heartbeat and approval red 
   assert.equal(ctrl.isVisible(), false);
 });
 
-test('M4 ball spend formatters and expanded size tiers prevent truncation and hide zero spend', () => {
+test('v2.1 ball removes spend pill/chip, supports USD/CNY compact spend, shows live capsule on hover, uses 2x supersampling & OKLab, and renames kill-switch to 断开', () => {
   assert.deepEqual(BALL_SIZE_DIMS.sm, { collapsed: 50, expanded: 268 });
   assert.deepEqual(BALL_SIZE_DIMS.md, { collapsed: 58, expanded: 292 });
   assert.deepEqual(BALL_SIZE_DIMS.lg, { collapsed: 72, expanded: 320 });
 
-  assert.equal(formatBallCollapsedSpend(null), '');
-  assert.equal(
-    formatBallCollapsedSpend({
-      date: '2026-12-06',
-      actual_cny: 0,
-      actual_usd: 0,
-      estimated_cny: 0,
-      estimated_usd: 0,
-      has_actual: false,
-      has_estimated: false,
-      has_data: false,
-      payg_channels_count: 0,
-    }),
-    '',
-  );
-  assert.equal(
-    formatBallExpandedSpend({
-      date: '2026-12-06',
-      actual_cny: 0,
-      actual_usd: 0,
-      estimated_cny: 0,
-      estimated_usd: 0,
-      has_actual: false,
-      has_estimated: false,
-      has_data: false,
-      payg_channels_count: 0,
-    }),
-    null,
-  );
+  // Multi-currency compact spend (no hardcoded ¥)
+  assert.equal(formatCompactSpend(1.5, 7.2, 'USD'), '$1.50');
+  assert.equal(formatCompactSpend(15.2, 7.2, 'USD'), '$15.2');
+  assert.equal(formatCompactSpend(120, 7.2, 'USD'), '$120');
+  assert.equal(formatCompactSpend(1.5, 7.2, 'CNY'), '¥10.8');
+  assert.equal(formatCompactSpend(0, 7.2, 'USD'), '$0.00');
 
-  // Actual spend takes priority for collapsed chip
-  assert.equal(
-    formatBallCollapsedSpend({
-      date: '2026-12-06',
-      actual_cny: 3.12,
-      actual_usd: 0.43,
-      estimated_cny: 12.4,
-      estimated_usd: 1.72,
-      has_actual: true,
-      has_estimated: true,
-      has_data: true,
-      payg_channels_count: 1,
-    }),
-    '¥3.1',
-  );
-  assert.equal(
-    formatBallCollapsedSpend({
-      date: '2026-12-06',
-      actual_cny: 15.8,
-      actual_usd: 2.2,
-      estimated_cny: 20,
-      estimated_usd: 2.7,
-      has_actual: true,
-      has_estimated: true,
-      has_data: true,
-      payg_channels_count: 1,
-    }),
-    '¥16',
-  );
+  // shouldShowLiveCapsule without hasSpend: hovering while bgBusy immediately activates live capsule
+  assert.equal(shouldShowLiveCapsule(false, true, true, false), true);
+  assert.equal(shouldShowLiveCapsule(false, true, true, true), true);
+  assert.equal(shouldShowLiveCapsule(false, true, false, true), true);
+  assert.equal(shouldShowLiveCapsule(false, true, false, false), false);
+  assert.equal(shouldShowLiveCapsule(true, true, true, true), false);
 
-  // Subscription-only / estimated spend shows "约¥..."
-  assert.equal(
-    formatBallCollapsedSpend({
-      date: '2026-12-06',
-      actual_cny: 0,
-      actual_usd: 0,
-      estimated_cny: 12.34,
-      estimated_usd: 1.71,
-      has_actual: false,
-      has_estimated: true,
-      has_data: true,
-      payg_channels_count: 0,
-    }),
-    '约¥12',
-  );
+  // Source contract guards for 2x orb recast
+  const ballHtml = readFileSync(new URL('../../ball.html', import.meta.url), 'utf8');
+  const ballCss = readFileSync(new URL('./ball.css', import.meta.url), 'utf8');
+  const ballTs = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const orbTs = readFileSync(new URL('./orb_canvas.ts', import.meta.url), 'utf8');
 
-  assert.deepEqual(
-    formatBallExpandedSpend({
-      date: '2026-12-06',
-      actual_cny: 3.5,
-      actual_usd: 0.49,
-      estimated_cny: 12.34,
-      estimated_usd: 1.71,
-      has_actual: true,
-      has_estimated: true,
-      has_data: true,
-      payg_channels_count: 1,
-    }),
-    {
-      title: '今天实扣 ¥3.50 · 约值 ¥12.34',
-      sub: '按今天开机以来余额变化计算',
-    },
-  );
-});
+  assert.match(ballHtml, /<title>智枢 试验版 · 悬浮球<\/title>/);
+  assert.doesNotMatch(ballHtml, /orb-spend-chip/);
+  assert.doesNotMatch(ballHtml, /急停|紧急刹车/);
 
-test('hovering over ball prioritizes daily spend pill over background live flow pulse', () => {
-  assert.equal(shouldShowLiveCapsule(false, true, true, false, true), false);
-  assert.equal(shouldShowLiveCapsule(false, true, true, true, true), false);
-  assert.equal(shouldShowLiveCapsule(false, true, true, false, false), true);
-  assert.equal(shouldShowLiveCapsule(false, true, false, true, true), true);
-  assert.equal(shouldShowLiveCapsule(false, true, false, false, true), false);
-  assert.equal(shouldShowLiveCapsule(true, true, true, true, false), false);
+  assert.doesNotMatch(ballCss, /orb-spend-chip|is-spend-pill/);
+  assert.doesNotMatch(ballCss, /\.is-bg-busy[^{]*::after\s*\{[^}]*width:\s*8px/);
+  assert.match(ballCss, /\.is-bg-busy[^{]*::after\s*\{[^}]*1\.5px/);
+  assert.match(ballCss, /prefers-reduced-motion/);
+
+  assert.doesNotMatch(ballTs, /orb-spend-chip|is-spend-pill|今天实扣|formatBallExpandedSpend|formatBallCollapsedSpend|急停/);
+  assert.match(ballTs, /pointerdown[\s\S]{0,240}hoverT/);
+  assert.match(ballTs, /expandBallWindow\(false,\s*false\)[\s\S]{0,200}remove\('is-pill-left'\)/);
+
+  assert.doesNotMatch(orbTs, /const sz = 256;/);
+  assert.match(orbTs, /devicePixelRatio/);
+  assert.match(orbTs, /mixOklab/);
 });

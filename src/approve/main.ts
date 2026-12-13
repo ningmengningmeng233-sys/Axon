@@ -1,10 +1,143 @@
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
-import type { AppearanceUpdatedPayload, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
+import { applyAppearanceToDocument } from '../shared/themes.ts';
+import { initGlisseGlass } from '../shared/glisse_glass.ts';
+import type { AppearanceUpdatedPayload, ApprovalKind, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 
 export function shouldAllowSessionCheckbox(riskLevel: RiskLevel, allowSessionGrant: boolean): boolean {
   return riskLevel !== 'Red' && allowSessionGrant;
+}
+
+export function isHardRedlineApproval(req: Pick<ApprovalRequestPayload, 'kind' | 'risk_level'>): boolean {
+  if (req.risk_level === 'Red') return true;
+  const k: ApprovalKind = req.kind;
+  if (k === 'OAuthPairing' || k === 'WindowScreenshot' || k === 'ScriptWrite') return true;
+  if (typeof k === 'object' && k !== null && 'PhoneSensitive' in k) return true;
+  if (typeof k === 'object' && k !== null && 'Command' in k && k.Command === 'Red') return true;
+  return false;
+}
+
+export function isCommandApproval(req: Pick<ApprovalRequestPayload, 'kind' | 'editable_command' | 'verified_facts'>): boolean {
+  const k = req.kind;
+  if (typeof k === 'object' && k !== null && 'Command' in k) return true;
+  if (typeof k === 'string' && k === 'Command') return true;
+  return Boolean(req.editable_command || req.verified_facts?.raw_command);
+}
+
+export type ApprovalActionMode = 'none' | 'trust_workspace' | 'allow_similar';
+
+export interface ApprovalActionButtonsModel {
+  mode: ApprovalActionMode;
+  showTrustWorkspace: boolean;
+  showSimilarCommand: boolean;
+  similarPrefix: string | null;
+  similarLabel: string;
+}
+
+export function resolveApprovalActionButtons(
+  req: ApprovalRequestPayload,
+  editedCommand: string | null,
+): ApprovalActionButtonsModel {
+  const none: ApprovalActionButtonsModel = {
+    mode: 'none',
+    showTrustWorkspace: false,
+    showSimilarCommand: false,
+    similarPrefix: null,
+    similarLabel: '',
+  };
+  if (editedCommand || isHardRedlineApproval(req) || !req.allow_session_grant) {
+    return none;
+  }
+  if (isCommandApproval(req)) {
+    const prefix = typeof req.allow_similar_prefix === 'string' ? req.allow_similar_prefix.trim() : '';
+    if (!prefix) {
+      // Commands without a validated safe 2-word prefix NEVER fall back to whole-workspace trust.
+      return none;
+    }
+    return {
+      mode: 'allow_similar',
+      showTrustWorkspace: false,
+      showSimilarCommand: true,
+      similarPrefix: prefix,
+      similarLabel: `允许同类命令（${prefix}）`,
+    };
+  }
+  return {
+    mode: 'trust_workspace',
+    showTrustWorkspace: true,
+    showSimilarCommand: false,
+    similarPrefix: null,
+    similarLabel: '',
+  };
+}
+
+export type ApproveGrantChoice = 'none' | 'trust_workspace' | 'allow_similar';
+
+export interface ApproveSubmissionPayload {
+  id: string;
+  approved: boolean;
+  remember: boolean;
+  editedCommand: string | null;
+  trustWs: boolean;
+  similarPrefix: string | null;
+  grantMode: 'deny' | 'trust_workspace' | 'allow_similar' | 'allow_edited' | 'allow_once';
+}
+
+export function resolveApproveSubmission(
+  req: ApprovalRequestPayload,
+  approved: boolean,
+  grantChoice: ApproveGrantChoice = 'none',
+  rawDraft = '',
+): ApproveSubmissionPayload {
+  const editedCommand = approved ? resolveCommandEdit(req.editable_command, rawDraft) : null;
+  const btns = resolveApprovalActionButtons(req, editedCommand);
+  const trustWs = approved && grantChoice === 'trust_workspace' && btns.showTrustWorkspace;
+  const similarPrefix =
+    approved && grantChoice === 'allow_similar' && btns.showSimilarCommand ? btns.similarPrefix : null;
+  // Only workspace-wide trust sets remember=true; allow_similar must remain strictly prefix-scoped.
+  const remember = Boolean(trustWs);
+  const grantMode = !approved
+    ? 'deny'
+    : trustWs
+      ? 'trust_workspace'
+      : similarPrefix
+        ? 'allow_similar'
+        : editedCommand
+          ? 'allow_edited'
+          : 'allow_once';
+  return {
+    id: req.id,
+    approved,
+    remember,
+    editedCommand,
+    trustWs,
+    similarPrefix,
+    grantMode,
+  };
+}
+
+export interface ApproveSubmitGuard {
+  isSubmitting: () => boolean;
+  tryBegin: () => boolean;
+  end: () => void;
+  shouldHideWhenEmpty: () => boolean;
+}
+
+export function createApproveSubmitGuard(): ApproveSubmitGuard {
+  let busy = false;
+  return {
+    isSubmitting: () => busy,
+    tryBegin: () => {
+      if (busy) return false;
+      busy = true;
+      return true;
+    },
+    end: () => {
+      busy = false;
+    },
+    shouldHideWhenEmpty: () => !busy,
+  };
 }
 
 export function resolveCommandEdit(original: string | null | undefined, draft: string): string | null {
@@ -21,9 +154,15 @@ export function resolveApproveKeyAction(e: {
   shiftKey?: boolean;
   isComposing?: boolean;
   repeat?: boolean;
+  inEditable?: boolean;
+  targetTag?: string;
 }): 'allow' | 'deny' | null {
   if (e.isComposing || e.repeat) return null;
-  if (e.key === 'Escape') return 'deny';
+  if (e.key === 'Escape') {
+    const tag = (e.targetTag || '').toUpperCase();
+    if (e.inEditable || tag === 'TEXTAREA' || tag === 'INPUT') return null;
+    return 'deny';
+  }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === 'Enter') return 'allow';
   return null;
 }
@@ -85,22 +224,41 @@ export function formatFactsViewModel(req: ApprovalRequestPayload): FactsViewMode
 function initApproveUi(): void {
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
   const shell = $('approve-shell'), badge = $('risk-badge'), title = $('req-title');
+  const bodyEl = $('approve-body') ?? document.querySelector<HTMLElement>('.bd');
   const aiReasonEl = $('ai-reason-text'), factAction = $('fact-action'), factRisk = $('fact-risk');
   const factFilesWrap = $('fact-files-wrap'), factFilesList = $('fact-files-list'), factFilesMore = $('fact-files-more');
-  const techDetails = $<HTMLDetailsElement>('tech-details'), moreOptions = $<HTMLDetailsElement>('more-options');
+  const techDetails = $<HTMLDetailsElement>('tech-details');
   const meta = $('req-meta'), rChip = $('req-reason'), hint = $('req-hint'), detail = $('req-detail'), diffEl = $('req-diff');
   const editWrap = $('cmd-edit-wrap'), cmdEdit = $<HTMLTextAreaElement>('cmd-edit');
-  const grantWrap = $('session-grant-wrap'), chkGrant = $<HTMLInputElement>('chk-session-grant');
-  const btnAllow = $<HTMLButtonElement>('btn-allow'), btnTrust = $<HTMLButtonElement>('btn-trust');
-  if (!badge || !title || !aiReasonEl || !factAction || !factRisk || !detail || !diffEl || !grantWrap || !chkGrant) return;
+  const btnDeny = $<HTMLButtonElement>('btn-deny');
+  const btnAllow = $<HTMLButtonElement>('btn-allow');
+  const btnTrust = $<HTMLButtonElement>('btn-trust');
+  const btnSimilar = $<HTMLButtonElement>('btn-similar');
+  const btnClose = $<HTMLButtonElement>('btn-close');
+  if (!badge || !title || !aiReasonEl || !factAction || !factRisk || !detail || !diffEl) return;
 
   let cur: ApprovalRequestPayload | null = null;
-  const syncTheme = () => { void ipc.getAppState().then((s) => { document.documentElement.dataset.theme = s.theme === 'light' ? 'light' : 'dark'; }).catch(() => {}); };
+  const submitGuard = createApproveSubmitGuard();
+  const unlisteners: Array<() => void> = [];
+  const disposeGlisse = initGlisseGlass(document);
+
+  const setActionButtonsDisabled = (disabled: boolean) => {
+    for (const b of [btnDeny, btnAllow, btnTrust, btnSimilar, btnClose]) {
+      if (b) b.disabled = disabled;
+    }
+  };
+
+  const syncTheme = () => {
+    void ipc.getAppState().then((s) => {
+      applyAppearanceToDocument(s.config.appearance, s.theme, document);
+    }).catch(() => {});
+  };
 
   const resetFormState = () => {
-    chkGrant.checked = false;
     if (techDetails) techDetails.open = false;
-    if (moreOptions) moreOptions.open = false;
+    if (bodyEl) bodyEl.scrollTop = 0;
+    diffEl.scrollTop = 0;
+    if (cmdEdit) cmdEdit.scrollTop = 0;
   };
 
   const syncEdit = () => {
@@ -108,26 +266,53 @@ function initApproveUi(): void {
     const edited = resolveCommandEdit(cur.editable_command, cmdEdit?.value ?? '');
     btnAllow.textContent = edited ? '按修改后同意这一次' : '同意这一次';
     if (hint) hint.textContent = edited ? '已修改命令（仅本次有效）' : '可微调命令后单次放行';
-    const can = !edited && shouldAllowSessionCheckbox(cur.risk_level, cur.allow_session_grant);
-    grantWrap.hidden = !can;
-    chkGrant.disabled = !can;
-    if (!can) chkGrant.checked = false;
-    if (btnTrust) btnTrust.hidden = !can;
-    if (moreOptions) moreOptions.hidden = !can;
+    const btns = resolveApprovalActionButtons(cur, edited);
+    if (btnTrust) {
+      btnTrust.hidden = !btns.showTrustWorkspace;
+      btnTrust.title = btns.showTrustWorkspace ? '记住此文件夹内的普通文件写删与安全操作' : '';
+    }
+    if (btnSimilar) {
+      btnSimilar.hidden = !btns.showSimilarCommand;
+      btnSimilar.textContent = btns.similarLabel || '允许同类命令';
+      btnSimilar.title = btns.similarPrefix ? `允许同类安全命令（${btns.similarPrefix}）` : '';
+    }
   };
 
-  const submit = (ok: boolean, trust = false) => {
-    if (!cur) { if (!ok) void ipc.hideApproveWindow().catch(() => {}); return; }
+  const submit = (ok: boolean, grantChoice: 'none' | 'trust_workspace' | 'allow_similar' = 'none') => {
+    if (submitGuard.isSubmitting()) return;
+    if (!cur) {
+      if (!ok && submitGuard.shouldHideWhenEmpty()) {
+        if (!submitGuard.tryBegin()) return;
+        void ipc.hideApproveWindow().catch(() => {}).finally(() => {
+          submitGuard.end();
+        });
+      }
+      return;
+    }
+    if (!submitGuard.tryBegin()) return;
     const req = cur;
-    const edited = ok ? resolveCommandEdit(req.editable_command, cmdEdit?.value ?? '') : null;
-    const can = !edited && shouldAllowSessionCheckbox(req.risk_level, req.allow_session_grant);
-    const trustWs = ok && trust && can;
-    const remember = ok && can && (chkGrant.checked || trustWs);
+    const sub = resolveApproveSubmission(req, ok, grantChoice, cmdEdit?.value ?? '');
+
     cur = null;
+    setActionButtonsDisabled(true);
     resetFormState();
-    void ipc.resolveApproval(req.id, ok, remember, edited, trustWs).catch(() => {
-      cur = req;
-    });
+    void ipc.resolveApproval(
+      req.id,
+      sub.approved,
+      sub.remember,
+      sub.editedCommand,
+      sub.trustWs,
+      sub.similarPrefix,
+      sub.grantMode,
+    )
+      .catch(() => {
+        if (!cur) cur = req;
+      })
+      .finally(() => {
+        submitGuard.end();
+        setActionButtonsDisabled(false);
+        if (cur) syncEdit();
+      });
   };
 
   const render = (req: ApprovalRequestPayload) => {
@@ -135,6 +320,7 @@ function initApproveUi(): void {
     syncTheme();
     resetFormState();
     cur = req;
+    setActionButtonsDisabled(false);
 
     const vm = formatFactsViewModel(req);
     if (shell) shell.dataset.risk = vm.riskLevel;
@@ -161,7 +347,11 @@ function initApproveUi(): void {
 
     const rawCmd = req.editable_command ?? req.verified_facts?.raw_command ?? null;
     const hasCmd = Boolean(req.editable_command);
-    if (meta && rChip) { meta.hidden = !hasCmd; rChip.textContent = hasCmd ? vm.riskReason : ''; }
+    if (meta && rChip) {
+      meta.hidden = !hasCmd;
+      rChip.textContent = hasCmd ? vm.riskReason : '';
+      rChip.title = hasCmd ? vm.riskReason : '';
+    }
     detail.hidden = hasCmd || (!req.detail && !rawCmd);
     detail.textContent = hasCmd ? '' : (rawCmd || req.detail);
     if (editWrap && cmdEdit) { editWrap.hidden = !hasCmd; cmdEdit.value = req.editable_command ?? ''; }
@@ -181,22 +371,54 @@ function initApproveUi(): void {
   };
 
   cmdEdit?.addEventListener('input', syncEdit);
-  btnAllow?.addEventListener('click', () => submit(true));
-  btnTrust?.addEventListener('click', () => submit(true, true));
-  $('btn-deny')?.addEventListener('click', () => submit(false));
-  $('btn-close')?.addEventListener('click', () => submit(false));
-  addEventListener('keydown', (e) => {
+  btnAllow?.addEventListener('click', () => submit(true, 'none'));
+  btnTrust?.addEventListener('click', () => submit(true, 'trust_workspace'));
+  btnSimilar?.addEventListener('click', () => submit(true, 'allow_similar'));
+  btnDeny?.addEventListener('click', () => submit(false));
+  btnClose?.addEventListener('click', () => submit(false));
+
+  const onKeydown = (e: KeyboardEvent) => {
     if (!cur) return;
-    const act = resolveApproveKeyAction(e);
+    const active = document.activeElement;
+    const target = e.target as HTMLElement | null;
+    const inCmdEdit = active === cmdEdit || target === cmdEdit;
+    if (e.key === 'Escape' && inCmdEdit) {
+      e.preventDefault();
+      cmdEdit?.blur();
+      return;
+    }
+    const act = resolveApproveKeyAction({
+      key: e.key,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      isComposing: e.isComposing,
+      repeat: e.repeat,
+      inEditable: inCmdEdit || target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT',
+      targetTag: target?.tagName,
+    });
     if (act === 'deny') { e.preventDefault(); submit(false); }
-    else if (act === 'allow') { e.preventDefault(); submit(true); }
-  });
+    else if (act === 'allow') { e.preventDefault(); submit(true, 'none'); }
+  };
+  addEventListener('keydown', onKeydown);
+
   syncTheme();
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
-    document.documentElement.dataset.theme = p.theme === 'light' ? 'light' : 'dark';
-  });
-  void listenEvent<ApprovalRequestPayload>(TAURI_EVENTS.APPROVAL_REQUEST, render);
+    applyAppearanceToDocument(p.appearance, p.theme, document);
+  }).then((u) => unlisteners.push(u)).catch(() => {});
+  void listenEvent<ApprovalRequestPayload>(TAURI_EVENTS.APPROVAL_REQUEST, render)
+    .then((u) => unlisteners.push(u))
+    .catch(() => {});
   void ipc.getPendingApproval().then((r) => { if (r) render(r); }).catch(() => {});
+
+  addEventListener('beforeunload', () => {
+    removeEventListener('keydown', onKeydown);
+    disposeGlisse();
+    for (const u of unlisteners) {
+      try { u(); } catch {}
+    }
+  });
 }
 
 if (typeof document !== 'undefined') {

@@ -1,6 +1,6 @@
 //! 安卓手机 ADB 探测、同 Wi-Fi 无线调试连接与官方 Platform-Tools 按需下载。
 
-use super::exec::{find_adb_bin, find_in_path, run_cmd_timeout};
+use super::exec::{find_adb_bin, find_in_path, run_cmd_bytes_timeout, run_cmd_timeout};
 use super::{AdbDeviceInfo, HubActionResult, PhoneAdbStatus};
 use crate::config::ProxyMode;
 use crate::tunnel::net_diag::{build_http_client, proxy_candidates_for_url};
@@ -126,6 +126,26 @@ pub(crate) fn sanitize_host_port(raw: &str) -> Result<String, AppError> {
     Ok(s.to_string())
 }
 
+pub fn parse_adb_pair_result(stdout: &str, stderr: &str) -> Result<String, AppError> {
+    let combined = format!("{}\n{}", stdout, stderr);
+    if combined.to_ascii_lowercase().contains("successfully paired") {
+        let summary = if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Ok(format!("[OK] 无线配对成功：{}", summary));
+    }
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else {
+        "ADB 未返回 successfully paired 确认"
+    };
+    Err(AppError::Config(format!("无线配对失败：{}", detail)))
+}
+
 pub fn adb_connect_wireless(
     data_bin_dir: Option<&Path>,
     addr: &str,
@@ -141,10 +161,11 @@ pub fn adb_connect_wireless(
         }
         let out = run_cmd_timeout(&adb, &["pair", &clean_addr, code], Duration::from_secs(10))
             .map_err(|e| AppError::Config(format!("无线配对失败：{}", e)))?;
+        let message = parse_adb_pair_result(&out, "")?;
         super::invalidate_hub_env_cache();
         return Ok(HubActionResult {
             ok: true,
-            message: format!("无线配对已执行：{}", out.trim()),
+            message,
             url: None,
             detail: Some(out),
         });
@@ -157,7 +178,7 @@ pub fn adb_connect_wireless(
     Ok(HubActionResult {
         ok,
         message: if ok {
-            format!("✅ 手机已无线连通（{}）", clean_addr)
+            format!("[OK] 手机已无线连通（{}）", clean_addr)
         } else {
             format!("未能连上 {}：{}", clean_addr, out.trim())
         },
@@ -303,7 +324,7 @@ pub async fn download_official_adb(
         super::invalidate_hub_env_cache();
         return Ok(HubActionResult {
             ok: true,
-            message: "✅ 官方 macOS ADB 已按需装入数据目录，插上手机即可检测！".to_string(),
+            message: "[OK] 官方 macOS ADB 已按需装入数据目录，插上手机即可检测！".to_string(),
             url: None,
             detail: Some(adb_bin.display().to_string()),
         });
@@ -401,7 +422,7 @@ pub async fn download_official_adb(
         super::invalidate_hub_env_cache();
         Ok(HubActionResult {
             ok: true,
-            message: "✅ 官方 ADB 已按需装入数据目录，插上手机即可检测！".to_string(),
+            message: "[OK] 官方 ADB 已按需装入数据目录，插上手机即可检测！".to_string(),
             url: None,
             detail: Some(adb_exe.display().to_string()),
         })
@@ -499,7 +520,7 @@ pub fn usb_to_wireless_adb(data_bin_dir: Option<&Path>) -> Result<HubActionResul
     Ok(HubActionResult {
         ok,
         message: if ok {
-            format!("✅ 已切为 Wi-Fi 无线连接（{}），现在可以拔掉数据线了！", target)
+            format!("[OK] 已切为 Wi-Fi 无线连接（{}），现在可以拔掉数据线了！", target)
         } else {
             format!("已开启手机 5555 端口，但连接 {} 未成功：{}", target, conn.trim())
         },
@@ -692,20 +713,31 @@ pub fn phone_inspect_screen(
     let mut screenshot_base64 = None;
     let mut note = format!("已提取 {} 个屏幕可交互控件及坐标", ui_elements.len());
     if include_screenshot {
-        let mut cmd = super::exec::hidden_command(&adb);
-        cmd.args(["-s", &serial, "exec-out", "screencap", "-p"]);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() && !out.stdout.is_empty() {
-                if out.stdout.len() <= 40 * 1024 {
+        match run_cmd_bytes_timeout(
+            &adb,
+            &["-s", &serial, "exec-out", "screencap", "-p"],
+            Duration::from_secs(8),
+            2 * 1024 * 1024,
+        ) {
+            Ok(bytes) if !bytes.is_empty() => {
+                if bytes.len() <= 40 * 1024 {
                     use base64::Engine as _;
                     screenshot_base64 =
-                        Some(base64::engine::general_purpose::STANDARD.encode(&out.stdout));
+                        Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
                 } else {
                     note = format!(
                         "原图 {} KB 超出安全负载上限，已返回轻量结构化控件树（可直接按 center_x/center_y 点击）",
-                        out.stdout.len() / 1024
+                        bytes.len() / 1024
                     );
                 }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                note = format!(
+                    "已提取 {} 个屏幕可交互控件及坐标（截屏未成功：{}）",
+                    ui_elements.len(),
+                    e
+                );
             }
         }
     }
@@ -812,16 +844,36 @@ pub fn phone_execute_action(
                     .map_err(|e| AppError::Io(e))?;
                 Ok("已输入英文内容到当前手机焦点".to_string())
             } else {
-                // Non-ASCII / Chinese text: stage into Android clipboard then trigger PASTE (KEYCODE_PASTE = 279)
-                run_cmd_timeout(&adb, &arg_refs, Duration::from_secs(5))
+                // Non-ASCII / Chinese text: stage into Android clipboard, verify it succeeded, then trigger PASTE (KEYCODE_PASTE = 279)
+                let set_out = run_cmd_timeout(&adb, &arg_refs, Duration::from_secs(5))
                     .map_err(|e| AppError::Io(format!("写入手机剪贴板失败：{}", e)))?;
+                verify_adb_clipboard_set_output(&set_out)?;
+                if let Ok(got) = run_cmd_timeout(
+                    &adb,
+                    &["-s", &serial, "shell", "cmd", "clipboard", "get", "text"],
+                    Duration::from_secs(3),
+                ) {
+                    let got_trim = got.trim();
+                    let got_low = got_trim.to_ascii_lowercase();
+                    let readable = !got_trim.is_empty()
+                        && !got_low.contains("unknown")
+                        && !got_low.contains("no shell command")
+                        && !got_low.contains("exception")
+                        && !got_low.contains("error")
+                        && !got_low.contains("denied");
+                    if readable && got_trim != raw.trim() {
+                        return Err(AppError::Config(
+                            "手机剪贴板内容未更新为目标中文，已取消粘贴以防误贴旧内容".into(),
+                        ));
+                    }
+                }
                 let paste_res = run_cmd_timeout(
                     &adb,
                     &["-s", &serial, "shell", "input", "keyevent", "279"],
                     Duration::from_secs(4),
                 );
                 match paste_res {
-                    Ok(_) => Ok("已将中文内容写入手机剪贴板并尝试粘贴到当前输入框".to_string()),
+                    Ok(_) => Ok("已将中文内容写入手机剪贴板并粘贴到当前输入框".to_string()),
                     Err(e) => Err(AppError::Io(format!("手机粘贴中文失败：{}", e))),
                 }
             }
@@ -870,6 +922,31 @@ fn posix_shell_single_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+pub(crate) fn verify_adb_clipboard_set_output(out: &str) -> Result<(), AppError> {
+    let lower = out.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Ok(());
+    }
+    for kw in [
+        "unknown command",
+        "no shell command",
+        "exception",
+        "securityexception",
+        "error:",
+        "failed",
+        "not supported",
+        "denied",
+    ] {
+        if lower.contains(kw) {
+            return Err(AppError::Config(format!(
+                "当前手机系统不支持通过 ADB 静默写入中文剪贴板（{}），已取消粘贴以防误贴旧内容",
+                out.trim()
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn build_phone_input_adb_args(
@@ -943,5 +1020,25 @@ mod tests {
         assert!(build_phone_input_adb_args("SER1", "hi\rid").is_err());
         assert!(build_phone_input_adb_args("SER1", "hi\0id").is_err());
         assert!(build_phone_input_adb_args("SER1", "").is_err());
+    }
+
+    #[test]
+    fn parse_adb_pair_result_requires_successfully_paired() {
+        assert!(parse_adb_pair_result(
+            "Successfully paired to 192.168.1.5:37123 [guid=adb-123]",
+            ""
+        )
+        .is_ok());
+        assert!(parse_adb_pair_result("Failed: Wrong password", "").is_err());
+        assert!(parse_adb_pair_result("", "error: protocol fault").is_err());
+        assert!(parse_adb_pair_result("", "").is_err());
+    }
+
+    #[test]
+    fn verify_adb_clipboard_set_output_rejects_unsupported_rom_errors() {
+        assert!(verify_adb_clipboard_set_output("").is_ok());
+        assert!(verify_adb_clipboard_set_output("Unknown command: clipboard").is_err());
+        assert!(verify_adb_clipboard_set_output("No shell command implementation").is_err());
+        assert!(verify_adb_clipboard_set_output("SecurityException: Permission Denial").is_err());
     }
 }

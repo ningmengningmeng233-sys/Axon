@@ -4,20 +4,21 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智枢 试验版 · 安全审批</title>
+<link rel="stylesheet" href="/src/shared/glisse.css" />
 <link rel="stylesheet" href="/src/approve/approve.css" />
 </head>
 <body>
-<div id="approve-shell" class="sh" data-risk="Yellow">
+<div id="approve-shell" class="sh approve-shell lg-glass" data-risk="Yellow" data-glisse-backdrop>
 <header class="hd" data-tauri-drag-region>
 <div class="hl" data-tauri-drag-region><span class="rd"></span><strong id="req-title" class="tt">需要你点头确认</strong><span id="risk-badge" class="badge risk-yellow" data-risk="Yellow">需要确认</span></div>
-<div class="hr"><span class="wt">不限时 · 等你决定</span><button id="btn-close" class="xb" type="button" title="不同意并关闭">×</button></div>
+<div class="hr"><span class="wt">45 秒内有效 · 超时待决</span><button id="btn-close" class="xb approve-btn lg-interactive" type="button" title="不同意此项" aria-label="不同意此项"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg></button></div>
 </header>
-<div class="bd">
-<section class="card ai-card" aria-label="AI 说明的理由">
+<div id="approve-body" class="bd lg-scroll">
+<section class="card approve-card ai-card" aria-label="AI 说明的理由">
 <div class="sec-k">AI 自己说的（仅供参考）</div>
 <div id="ai-reason-text" class="ai-txt"></div>
 </section>
-<section class="card fact-card" aria-label="智枢核实的客观事实">
+<section class="card approve-card fact-card" aria-label="智枢核实的客观事实">
 <div class="sec-k fact-k">智枢核实的客观事实</div>
 <div class="fact-row"><span class="fk">操作类型</span><strong id="fact-action" class="fv"></strong></div>
 <div class="fact-row"><span class="fk">风险评估</span><span id="fact-risk" class="fv"></span></div>
@@ -33,20 +34,15 @@
 <div id="req-meta" class="mr" hidden><span id="req-reason" class="rc"></span><span id="req-hint" class="eh">可微调命令后单次放行</span></div>
 <div id="req-detail" class="db" hidden></div>
 <div id="cmd-edit-wrap" class="cw" hidden><textarea id="cmd-edit" class="ce" rows="3" spellcheck="false"></textarea></div>
-<div id="req-diff" class="dv" hidden></div>
-</div>
-</details>
-<details id="more-options" class="fd">
-<summary class="fs">更多</summary>
-<div class="fb more-fb">
-<label id="session-grant-wrap" class="gr"><input id="chk-session-grant" type="checkbox" /><span>记住这类操作（本次打开软件内，这个文件夹不再问）</span></label>
-<button id="btn-trust" class="pb b1" type="button">本次运行信任整个文件夹</button>
+<div id="req-diff" class="dv lg-scroll" hidden></div>
 </div>
 </details>
 </div>
 <footer class="ac">
-<button id="btn-deny" class="pb b0" type="button">不同意</button>
-<button id="btn-allow" class="pb b2" type="button">同意这一次</button>
+<button id="btn-deny" class="pb approve-btn lg-interactive b0" type="button">不同意</button>
+<button id="btn-trust" class="pb approve-btn lg-interactive b1" type="button" hidden>始终允许此文件夹</button>
+<button id="btn-similar" class="pb approve-btn lg-interactive b1" type="button" hidden>允许同类命令</button>
+<button id="btn-allow" class="pb approve-btn lg-interactive b2" type="button">同意这一次</button>
 </footer>
 </div>
 <script type="module" src="/src/approve/main.ts"></script>

@@ -1,4 +1,4 @@
-// 4x supersampled (256x256) 7-skin WebGL1 optical crystal orb engine.
+// 2x DPR-aware supersampled 7-skin WebGL1 optical crystal orb engine (OKLab palette mixing + Glisse 45-deg specular rim).
 // Flagship M=6 (prism): exact smoked obsidian project-icon chevron & luminous emerald diamond.
 // M=0..5: six MIT-licensed open-source procedural crystal skins (bridge/plasma/galaxy/glass/caustic/light).
 import type { BallVisualState } from './main.ts';
@@ -116,27 +116,80 @@ export function normalizeOrbSkin(raw: string | null | undefined): OrbSkinId {
   return 'prism';
 }
 
-const { max, min, round, log10, abs } = Math;
+const { max, min, round, log10, abs, cbrt } = Math;
 const clamp01 = (v: number) => max(0, min(1, v));
 const u = (h: number): Rgb => [(h >> 16) & 255, (h >> 8) & 255, h & 255];
 const p3 = (a: number, b: number, c: number): Pal3 => [u(a), u(b), u(c)];
-const mixRgb = (a: Rgb, b: Rgb, t: number): [number, number, number] => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 const rgbHex = (c: Rgb) => `#${c.map((n) => round(max(0, min(255, n))).toString(16).padStart(2, '0')).join('')}`;
+
+const srgbToLin = (v: number): number => {
+  const c = clamp01(v / 255);
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+};
+
+const linToSrgb = (c: number): number => {
+  const cl = clamp01(c);
+  const s = cl <= 0.0031308 ? 12.92 * cl : 1.055 * (cl ** (1 / 2.4)) - 0.055;
+  return clamp01(s) * 255;
+};
+
+const srgbToOklab = (rgb: Rgb): readonly [number, number, number] => {
+  const r = srgbToLin(rgb[0]);
+  const g = srgbToLin(rgb[1]);
+  const b = srgbToLin(rgb[2]);
+  const l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [
+    0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  ];
+};
+
+const oklabToSrgb = (lab: readonly [number, number, number]): [number, number, number] => {
+  const [L, a, b] = lab;
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  return [
+    linToSrgb(+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    linToSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    linToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
+  ];
+};
+
+// Perceptually uniform OKLab interpolation prevents desaturated grey-brown mud zones.
+export const mixOklab = (a: Rgb, b: Rgb, t: number): [number, number, number] => {
+  const k = clamp01(t);
+  if (k <= 0) return [a[0], a[1], a[2]];
+  if (k >= 1) return [b[0], b[1], b[2]];
+  const la = srgbToOklab(a);
+  const lb = srgbToOklab(b);
+  return oklabToSrgb([
+    la[0] + (lb[0] - la[0]) * k,
+    la[1] + (lb[1] - la[1]) * k,
+    la[2] + (lb[2] - la[2]) * k,
+  ]);
+};
 
 type Pal3 = readonly [Rgb, Rgb, Rgb];
 const P_OFF = p3(0x7c8ea8, 0x6366f1, 0xcbd5e1);
-const P_START = p3(0xd4a359, 0x38bdf8, 0xfef3c7);
-const P_RECON = p3(0xe08a4b, 0xeab308, 0xfef08a);
+const P_START = p3(0xf6bd60, 0x38bdf8, 0xfef3c7);
+const P_RECON = p3(0xf59e0b, 0xfbbf24, 0xfef08a);
 const P_ALERT = p3(0xe11d48, 0xfb7185, 0xfecdd3);
 const P_T0 = p3(0x10b981, 0x38bdf8, 0xa5f3fc);
 const P_T1 = p3(0x22d3ee, 0x3b82f6, 0xbae6fd);
 const P_T2 = p3(0x6366f1, 0xa855f7, 0xe9d5ff);
-const P_T3 = p3(0xf59e0b, 0xfb923c, 0xfde68a);
+const P_T3 = p3(0xffa928, 0xff7e47, 0xfff3b0);
 const P_T4 = p3(0xf97316, 0xf43f5e, 0xfecdd3);
-const mixPal = (a: Pal3, b: Pal3, t: number): Pal3 => [mixRgb(a[0], b[0], t), mixRgb(a[1], b[1], t), mixRgb(a[2], b[2], t)];
+const mixPal = (a: Pal3, b: Pal3, t: number): Pal3 => [mixOklab(a[0], b[0], t), mixOklab(a[1], b[1], t), mixOklab(a[2], b[2], t)];
 const P_U_CALM = p3(0x10b981, 0x38bdf8, 0xa5f3fc);
 const P_U_ACTIVE = p3(0x3b82f6, 0x8b5cf6, 0xe0e7ff);
-const P_U_WARM = p3(0xf59e0b, 0xfb923c, 0xfef08a);
+const P_U_WARM = p3(0xffa928, 0xff7e47, 0xfff3b0);
 const P_U_HOT = p3(0xf43f5e, 0xfb7185, 0xfecdd3);
 
 export function computeUsageColorPalette(ratio: number): { c1: Rgb; c2: Rgb; c3: Rgb; energy: number; speed: number } {
@@ -165,13 +218,13 @@ type ThemeOrbSpec = { off: Pal3; tiers: readonly [Pal3, Pal3, Pal3, Pal3, Pal3] 
 const DEFAULT_SPEC: ThemeOrbSpec = { off: P_OFF, tiers: [P_T0, P_T1, P_T2, P_T3, P_T4] };
 const THEME_ORB_SPECS: Readonly<Record<string, ThemeOrbSpec>> = {
   'warm-carbon': {
-    off: p3(0x8e7b6b, 0xc47a5a, 0xe8d5c4),
+    off: p3(0x9a8678, 0xd98a6c, 0xf2e4d8),
     tiers: [
-      p3(0xd97757, 0xf6bd60, 0xfde68a),
-      p3(0xe08256, 0xf59e0b, 0xfef08a),
-      p3(0xea733d, 0xfb923c, 0xfed7aa),
-      p3(0xea580c, 0xf97316, 0xfde68a),
-      p3(0xdc2626, 0xfb7185, 0xfecdd3),
+      p3(0xe8835c, 0xf6bd60, 0xfef3c7),
+      p3(0xef8f5e, 0xffa928, 0xfef08a),
+      p3(0xf27d42, 0xfb923c, 0xfed7aa),
+      p3(0xf97316, 0xff9f43, 0xfff3b0),
+      p3(0xe11d48, 0xfb7185, 0xfecdd3),
     ],
   },
   'obsidian-prism': {
@@ -180,7 +233,7 @@ const THEME_ORB_SPECS: Readonly<Record<string, ThemeOrbSpec>> = {
       p3(0x669df6, 0x9b72cb, 0xdbeafe),
       p3(0x4f8df7, 0x8b5cf6, 0xe0e7ff),
       p3(0x7c6df2, 0xa855f7, 0xf3e8ff),
-      p3(0xd97706, 0xf59e0b, 0xfef08a),
+      p3(0xffa928, 0xff7e47, 0xfff3b0),
       p3(0xf97316, 0xf43f5e, 0xfecdd3),
     ],
   },
@@ -190,17 +243,17 @@ const THEME_ORB_SPECS: Readonly<Record<string, ThemeOrbSpec>> = {
       p3(0x2563eb, 0x38bdf8, 0xe0f2fe),
       p3(0x0284c7, 0x06b6d4, 0xcffafe),
       p3(0x4f46e5, 0x7c3aed, 0xede9fe),
-      p3(0xd97706, 0xfb923c, 0xfef3c7),
+      p3(0xffa928, 0xfb923c, 0xfef3c7),
       p3(0xe11d48, 0xf43f5e, 0xffe4e6),
     ],
   },
   'smoked-glass': {
-    off: p3(0x7c8ea8, 0x73bdf5, 0xd6e4f0),
+    off: p3(0x7c8ea8, 0x73bdf5, 0xe2eef8),
     tiers: [
       p3(0x6ee7b7, 0x73bdf5, 0xeef5fb),
       p3(0x34d399, 0x38bdf8, 0xbae6fd),
       p3(0x6366f1, 0x818cf8, 0xe0e7ff),
-      p3(0xf59e0b, 0xfb923c, 0xfde68a),
+      p3(0xffa928, 0xff7e47, 0xfff3b0),
       p3(0xf97316, 0xf43f5e, 0xfecdd3),
     ],
   },
@@ -252,39 +305,41 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z cNet(vec2 p,Z t){p+=cW*sin(p.yx*1.31+vec2(t*.9,-t*.7));p+=cW*.6*sin(p.yx*2.17+vec2(-t*1.3,t*1.1));p+=cW*.35*sin(p.yx*3.73+vec2(t*1.9,t*1.6));vec2 l=pow(1.-abs(sin(p)),vec2(2.4));return (l.x+l.y+2.*l.x*l.y)*.25;}'
   + 'Z cTri(V sp,Z t){V w=sp*sp;w*=w;w/=(w.x+w.y+w.z);return w.x*cNet(sp.yz*8.2,t)+w.y*cNet(sp.zx*8.2,t)+w.z*cNet(sp.xy*8.2,t);}'
   + 'Z sdBladeL(vec2 q){Z dOut=dot(q-vec2(0.,.49),vec2(-.8539,.5204));Z dIn=dot(q-vec2(0.,.125),vec2(.8575,-.5145));return max(max(dOut,dIn),max(-.30-q.y,q.x));}'
-  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.94;Z sr=length(sp0),sAl=1.-S(.962,.996,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
-  + 'if(sAl>.001){if(M==0){vec2 q=sp0*1.04+G*K*.05;Z len=length(q);vec2 dir=len>1e-4?q/len:vec2(1.,0.);Z ang=atan(dir.y,dir.x),n0=sn3(V(q*.65,F*.45))*.5+.5,r0=X(.74,.82,n0),d0=abs(len-r0);'
+  + 'V liftVivid(V c){Z l=dot(c,V(.299,.587,.114));return clamp(X(V(l),c,1.24),0.,1.);}'
+  + 'void main(){vec2 p=(U-.5)*2.,sp0=p/.94;Z sr=length(sp0),sAl=1.-S(.955,.992,sr),bg=sqrt(max(1.-min(sr*sr,1.),0.));V col=V(0.);Z oa=sAl;'
+  + 'if(sAl>.001){'
+  + 'if(M==0){vec2 q=sp0*1.04+G*K*.05;Z len=length(q);vec2 dir=len>1e-4?q/len:vec2(1.,0.);Z ang=atan(dir.y,dir.x),n0=sn3(V(q*.65,F*.45))*.5+.5,r0=X(.74,.82,n0),d0=abs(len-r0);'
   + 'Z v0=1./(1.+d0*10./(1.+.45*O))*S(r0*1.08,r0,len)*S(r0*.76,r0*.95,len),bd=S(.56,.78,len),cl=cos(ang+F*1.2)*.5+.5,orb=-F*.95;'
   + 'vec2 hd=vec2(cos(orb),sin(orb));Z lag=atan(hd.x*dir.y-hd.y*dir.x,dot(dir,hd)),tr=S(0.,.35,lag)*exp(-max(lag,0.)*2.4),d=distance(q,hd*r0);'
   + 'Z v1=(1.6/(1.+d*d*5.)+tr*.7)*(1.+.4*O)/(1.+d0*50.),v2=S(1.02,X(.6,1.,n0*.5),len),ht=pow(clamp(v0*v2*bd/.82,0.,1.),3.),bl=1./(1.+max(len-r0,0.)*max(len-r0,0.)*140.)*S(.35,0.,len-r0)*step(r0,len);'
-  + 'V cb=X(A,B,cl),rc=X(V(.03,.05,.11),cb,v0);rc=(rc+v1)*v2*bd*(1.15+.3*O)+X(cb,V(1.),.3)*ht*.4+cb*bl*.16;'
-  + 'Z cm=1.-S(r0-.02,r0+.03,len);V core=V(.032,.046,.092)*(.7+.35*bg)+cb*.08*bg;col=clamp(core*cm*.90+rc,0.,1.);oa=clamp(max(max(col.r,max(col.g,col.b))*1.25,cm*.88),0.,1.)*sAl;}'
+  + 'V cb=liftVivid(X(A,B,cl)),rc=V(.045,.07,.14)+cb*v0*1.12;rc=(rc+cb*v1*.55+V(v1*.45))*v2*bd*(1.12+.28*O)+X(cb,V(1.),.42)*ht*.44+cb*bl*.2;'
+  + 'Z cm=1.-S(r0-.02,r0+.03,len);V core=V(.045,.068,.135)*(.72+.35*bg)+cb*.14*bg;col=clamp(core*cm*.88+rc,0.,1.);oa=clamp(max(max(col.r,max(col.g,col.b))*1.25,cm*.90),0.,1.)*sAl;}'
   + 'else if(M==1){Z t=F*.72,spn=F*.16,sh=4.*(1.-.25*O),wr=.9*(1.+.55*O),cg=1.6*(1.+.8*O),ek=11.*(1.-.28*O),rad=2.6,fls=6.+1.8*O;'
   + 'V ro=V(0.,0.,7.),rd=normalize(V(sp0*.90,-2.25));Z prj=dot(-ro,rd),b2=dot(ro,ro)-prj*prj,hf=sqrt(max(rad*rad-b2,0.)),zN=prj-hf,sl=2.*hf/32.;zN+=(h2(gl_FragCoord.xy)-.5)*sl;'
-  + 'V ac=V(0.),ci=X(C,A,.52),ca=X(B,A,.3);Z T=1.;for(int i=0;i<32;i++){V q0=ro+rd*(zN+(Z(i)+.5)*sl);q0.xz=r2(spn)*q0.xz;q0.yz=r2(.4+G.y*K*.25)*q0.yz;Z rl=length(q0),rr=rl/rad;V dr=q0/max(rl,1e-4),q=dr*fls;'
+  + 'V ac=V(0.),ci=liftVivid(X(C,A,.52)),ca=liftVivid(X(B,A,.3));Z T=1.;for(int i=0;i<32;i++){V q0=ro+rd*(zN+(Z(i)+.5)*sl);q0.xz=r2(spn)*q0.xz;q0.yz=r2(.4+G.y*K*.25)*q0.yz;Z rl=length(q0),rr=rl/rad;V dr=q0/max(rl,1e-4),q=dr*fls;'
   + 'q+=wr*S(0.,rad*.35,rl)*V(sin(rl*1.6-t*1.2+q.y*1.8),sin(rl*1.33+t+q.z*1.8),sin(rl*1.9-t*.7+q.x*1.8));'
   + 'Z f1=sin(q.x+t*.7)+sin(q.y*1.31-t*.5)+sin(q.z*1.13+t*.9),f2=sin(q.y*1.21+t*.6+1.7)+sin(q.z*1.43-t*.8+3.1)+sin(q.x*.87+t*.4+5.),g=1./((f1*f1+f2*f2)*sh+.06);'
   + 'g*=1.+(1.8+.6*O)*S(.55,.95,rr);V w=min((X(ci,ca,S(.1,.75,rr))+V(.009)*g)*g+ci*(cg/(rl*rl*8.+.05))+V(.02),V(40.))*sl;ac+=T*w;T*=exp(-dot(w,V(.299,.587,.114))*.012);if(T<.004)break;}'
-  + 'col=t3(ac/max(ek,.01));Z lm=dot(col,V(.299,.587,.114));col=X(V(lm),col,1.25)+ca*.34*pow(1.-bg,2.4)+V(.025,.03,.07)*(1.-clamp(lm*2.,0.,1.))*.82;oa=sAl;}'
+  + 'col=t3(ac/max(ek,.01));Z lm=dot(col,V(.299,.587,.114));col=X(V(lm),col,1.3)+ca*.34*pow(1.-bg,2.4)+V(.035,.05,.10)*(1.-clamp(lm*2.,0.,1.))*.8;oa=sAl;}'
   + 'else if(M==2){Z wv=.5+.5*cos(F*1.1);gD=15.*(1.+.28*O);gC=6.*(1.+.65*O)*(1.+.22*wv);gF=1.7/(1.+.22*O*wv);'
   + 'V ro=V(0.,0.,7.),rd=normalize(V(sp0*.90,-2.25));Z tl=.86+.36*O+G.y*K*.22,ct=cos(tl),st=sin(tl),cs=cos(F*.22),sn=sin(F*.22),z=4.27,dt=5.46/28.;z+=dt*h2(gl_FragCoord.xy*.37);'
-  + 'V ac=V(0.),T=V(1.),ab=V(.7,1.,1.5)*3.2,cc=X(C,V(1.,.96,.85),.55),ci=X(B,C,.25),co=X(A,B,.35);'
+  + 'V ac=V(0.),T=V(1.),ab=V(.7,1.,1.5)*3.2,cc=X(C,V(1.,.96,.85),.55),ci=liftVivid(X(B,C,.25)),co=liftVivid(X(A,B,.35));'
   + 'for(int i=0;i<28;i++){V q=ro+rd*z;Z ev=1.-S(2.39,2.6,length(q));if(ev>.001){V g=V(q.x,q.y*ct-q.z*st,q.y*st+q.z*ct);g=V(g.x*cs-g.z*sn,g.y,g.x*sn+g.z*cs);Z arm=0.,rh=0.,d=gal(g/2.6,F*.36,arm,rh)*ev;ac+=T*d*X(X(ci,co,S(.12,.6,rh)),cc,exp(-rh*rh*24.))*(.6+.6*arm)*dt;T*=exp(-d*ab*dt);}z+=dt;if(T.g<.004)break;}'
   + 'V N=V(0.,ct,st);Z dn=dot(N,rd);if(abs(dn)>1e-4){Z th=-dot(N,ro)/dn;V q=ro+rd*th;if(th>0.&&dot(q,q)<6.08){V g=V(q.x,q.y*ct-q.z*st,q.y*st+q.z*ct)/2.6;vec2 gp=vec2(g.x*cs-g.z*sn,g.x*sn+g.z*cs);Z rh=length(gp),ph=rh>1e-4?atan(gp.y,gp.x):0.,aw=.5+.5*cos(ph*2.-3.4*log(max(rh,.02)));ac+=V(1.,.97,.9)*stf(gp*34.,.55*(.3+.7*aw),F*1.2)*1.5*exp(-rh*1.5)*(.25+.75*T.g);}}'
-  + 'col=pow(clamp(t3(ac/.95),0.,1.),V(1.1));Z lm=dot(col,V(.299,.587,.114));col=X(V(lm),col,1.35)+V(.02,.025,.065)*.9+X(B,C,.5)*.42*pow(1.-bg,2.3);oa=sAl;}'
-  + 'else if(M==3){vec2 q=sp0/(1.+.02*O)+G*K*.05;Z fl=F*.85,spr=.28+.15*O+.04*sin(fl*.3),ms=.155+.05*O,fd=0.;V ac=V(0.),nm=normalize(V(sp0,bg));'
-  + 'for(int i=0;i<3;i++){Z fi=Z(i),ob=spr+.05*sin(fl*.37+fi*1.7);vec2 c=vec2(cos(fl*.52+fi*2.094),sin(fl*.44+fi*2.094))*ob;Z w=ms/(dot(q-c,q-c)+.034);fd+=w;ac+=w*(fi<.5?A:(fi<1.5?B:C));}'
-  + 'col=X(V(.03,.04,.075),ac/max(fd,1e-4),S(.80,2.10,fd)*.96)+X(B,V(.52,.84,1.),.45)*S(.70,.98,sr)*S(1.,.86,sr)*.68+V(1.)*pow(1.-bg,7.)*.18+V(1.)*pow(max(dot(nm,normalize(V(-.4,.6,.69))),0.),44.)*.52;oa=sAl;}'
+  + 'col=pow(clamp(t3(ac/.95),0.,1.),V(1.06));Z lm=dot(col,V(.299,.587,.114));col=X(V(lm),col,1.35)+V(.03,.045,.10)*.86+X(B,C,.5)*.42*pow(1.-bg,2.3);oa=sAl;}'
+  + 'else if(M==3){vec2 q=sp0/(1.+.02*O)+G*K*.05;Z fl=F*.85,spr=.28+.15*O+.04*sin(fl*.3),ms=.16+.05*O,fd=0.;V ac=V(0.),nm=normalize(V(sp0,bg));'
+  + 'for(int i=0;i<3;i++){Z fi=Z(i),ob=spr+.05*sin(fl*.37+fi*1.7);vec2 c=vec2(cos(fl*.52+fi*2.094),sin(fl*.44+fi*2.094))*ob;Z w=ms/(dot(q-c,q-c)+.032);fd+=w;ac+=w*liftVivid(fi<.5?A:(fi<1.5?B:C));}'
+  + 'V lens=V(.06,.10,.19)+V(.08,.12,.22)*(1.-bg);V blob=ac/max(fd,1e-4);Z mask=S(.72,2.05,fd);col=lens*(1.-mask*.38)+blob*mask*.92+X(B,V(.62,.90,1.),.5)*S(.70,.98,sr)*S(1.,.86,sr)*.62+V(1.)*pow(max(dot(nm,normalize(V(-.42,.64,.64))),0.),44.)*.52;oa=sAl;}'
   + 'else if(M==4){V nm=V(sp0,bg);Z cr=cos(F*.16+G.x*K*.3),s2=sin(F*.16+G.x*K*.3),t=F*.72;V sp=V(nm.x*cr-nm.z*s2,nm.y,nm.x*s2+nm.z*cr);cW=.82+.32*O;'
-  + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=X(A,B,.35)*.30+V(.02,.02,.04),sn=X(B,C,.65);'
-  + 'col=t3(pow(max(dp*(.35+.6*lm)+(sn*cL+(c-cL)*(.65+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.1)));oa=sAl;}'
+  + 'V c=V(cTri(sp,t+.08),cTri(sp,t),cTri(sp,t-.08));Z cL=dot(c,V(.3333)),lm=clamp(dot(nm,normalize(V(-.45,.55,.7))),0.,1.);V dp=V(.045,.08,.16)+liftVivid(X(A,B,.35))*.12,sn=liftVivid(X(B,C,.65));'
+  + 'col=t3(pow(max(dp*(.45+.55*lm)+(sn*cL+(c-cL)*(.7+.4*O))*(3.4+1.1*O)*(.55+.45*lm)+C*.62*pow(1.-bg,2.4),V(0.)),V(1.06)));oa=sAl;}'
   + 'else if(M==6){vec2 q=(sp0-G*K*.048)*(.96+.06*(1.-bg));V nm=normalize(V(sp0,bg));'
-  + 'V base=X(V(.032,.038,.054),V(.096,.110,.145),clamp(.48+.50*nm.y,0.,1.));'
-  + 'base+=X(A,B,.45)*pow(clamp(.52-.42*nm.y,0.,1.),1.9)*(.16+.34*O);'
+  + 'V base=X(V(.036,.044,.068),V(.11,.13,.18),clamp(.48+.50*nm.y,0.,1.));'
+  + 'base+=liftVivid(X(A,B,.45))*pow(clamp(.52-.42*nm.y,0.,1.),1.9)*(.18+.34*O);'
   + 'Z dL=sdBladeL(q),dR=sdBladeL(vec2(-q.x,q.y));'
   + 'Z wl=1.-S(-.009,.011,dL),wr=1.-S(-.009,.011,dR),wm=clamp(max(wl,wr),0.,1.);'
   + 'Z fy=clamp((q.y+.30)/.79,0.,1.);'
-  + 'V colL=V(.96,.98,1.)*(.91+.09*fy),colR=V(.64,.70,.78)*(.88+.12*fy);'
+  + 'V colL=V(.96,.98,1.)*(.91+.09*fy),colR=V(.66,.72,.82)*(.88+.12*fy);'
   + 'V wingCol=wl>=wr?colL:colR;'
   + 'Z wingHalo=exp(-max(min(dL,dR),0.)*14.)*.24;'
   + 'base+=X(A,B,.4)*wingHalo*(.35+.65*O);'
@@ -292,18 +347,15 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z dDia=(abs(q.x)/.176+abs(q.y+.280)/.196-1.)*.13;'
   + 'Z dm=1.-S(-.009,.011,dDia);'
   + 'Z pulse=.5+.5*sin(F*1.55);'
-  + 'V gemCore=X(A,B,.36),gemHi=X(C,V(1.),.42),gemDeep=A*.66;'
+  + 'V gemCore=liftVivid(X(A,B,.36)),gemHi=X(C,V(1.),.42),gemDeep=gemCore*.72;'
   + 'V diaShade=X(gemDeep,gemHi,clamp(.52+.38*(q.y+.280)/.196-.24*q.x/.176,0.,1.));'
-  + 'base+=X(gemCore,B,.45)*exp(-max(dDia,0.)*8.2)*(.36+.18*pulse+.44*O);'
+  + 'base+=X(gemCore,B,.45)*exp(-max(dDia,0.)*8.2)*(.38+.18*pulse+.44*O);'
   + 'base=X(base,diaShade,dm*.99);'
   + 'vec2 ld=normalize(X(vec2(cos(F*.56+.8),sin(F*.56+.8)),normalize(G+vec2(1e-4)),K*.85));'
   + 'Z da=atan(sp0.y*ld.x-sp0.x*ld.y,dot(sp0,ld));Z arc=exp(-da*da*1.75);'
   + 'V rimBase=X(A,B,.45),rimSweep=X(C,V(1.),.38);'
   + 'Z fres=pow(clamp(1.-bg,0.,1.),2.65),rimBand=S(.56,.99,sr);'
   + 'base+=rimBase*fres*rimBand*(.56+.46*O)+rimSweep*fres*rimBand*arc*(.55+.62*O);'
-  + 'V hVec=normalize(normalize(V(-.42,.66,.62))+V(0.,0.,1.));'
-  + 'Z spec=pow(max(dot(nm,hVec),0.),42.)*.28+pow(max(dot(nm,hVec),0.),10.)*S(.26,.72,sp0.y-sp0.x*.32)*.08;'
-  + 'base+=V(.94,.97,1.)*spec;'
   + 'col=clamp(base,0.,1.);oa=sAl;}'
   + 'else{Z at=F*.72,ct=cos(at*.5+G.x*K*.3),st=sin(at*.5+G.x*K*.3),tl=sin(at*.21+1.7)*.35,cx=cos(tl),sx=sin(tl),ft=F*.32,ps=.55*(.85+.42*O),rp=.5*(.7+.8*O),rdc=1.2*(1.25-.48*O);'
   + 'V sp=V(sp0,bg)*ps,pos=V(sp.x*ct-sp.z*st,sp.y,sp.x*st+sp.z*ct);pos=V(pos.x,pos.y*cx-pos.z*sx,pos.y*sx+pos.z*cx);'
@@ -311,8 +363,17 @@ const FS = 'precision highp float;\n#define S smoothstep\n#define V vec3\n#defin
   + 'Z rl=length(pos)+.001,th=acos(clamp(pos.y/rl,-1.,1.)),ph=atan(pos.z,pos.x),rh=max(2.*rl/2.5,1e-4),psi=pow(rh,rp)*exp(-rh/rdc)*pow(max(sin(th),0.),3.)*cos(ph+at*.2);'
   + 'Z pr=clamp(pow(max(psi*psi*(.85+.15*sin(ph*4.+th*2.5-at*2.))*(.65+.7*fb2(pos.xy*1.6+vec2(ft*.4,-ft*.3))),0.),.4*(1.3-.52*O))*3.2*(.75+.65*O),0.,1.);'
   + 'Z fr=pow(1.-bg,1.5),co=ph*2.+th*1.5+at*.3+pr*3.,cs=.22*(.65+.95*O);V rb=V(sin(co)*.5+.5,sin(co+cs)*.5+.5,sin(co+cs*2.)*.5+.5);rb=normalize(rb+.01)*length(rb);'
-  + 'Z bf=co*3.+fr*2.4;V cb=V(sin(bf)*.5+.5,sin(bf+2.094)*.5+.5,sin(bf+4.189)*.5+.5),gc=X(pow(X(rb,cb,.14),V(.8)),X(A,B,.5),.18+.22*O);'
-  + 'V mc=X(V(.04,.06,.12),X(V(.9,.92,.95),gc,.72),S(0.,1.,pr*.7+fr*.3));col=X(mc,gc,clamp(pow((.28+fr*.6+pr*.8)*(.95+.5*O),.7),0.,1.))+X(V(1.),gc,.55)*pow(max(dot(V(sp0,bg),normalize(V(1.,1.,2.))),0.),32.)*.48+A*fr*.22;oa=sAl;}}'
+  + 'Z bf=co*3.+fr*2.4;V cb=V(sin(bf)*.5+.5,sin(bf+2.094)*.5+.5,sin(bf+4.189)*.5+.5),gc=liftVivid(X(pow(X(rb,cb,.18),V(.78)),liftVivid(X(A,B,.5)),.24+.22*O));'
+  + 'V pearlBase=V(.11,.15,.25)+liftVivid(X(A,C,.5))*.18;V mc=X(pearlBase,X(V(.88,.93,.99),gc,.62),S(0.,1.,pr*.72+fr*.28));'
+  + 'col=X(mc,gc,clamp(pow((.24+fr*.55+pr*.8)*(.92+.45*O),.72),0.,1.))+X(V(1.),gc,.45)*pow(max(dot(V(sp0,bg),normalize(V(-.5,.7,1.8))),0.),32.)*.42+A*fr*.20;oa=sAl;}'
+  + 'V gNm=normalize(V(sp0,bg));'
+  + 'Z gFres=pow(clamp(1.-bg,0.,1.),2.6);'
+  + 'vec2 gDir=normalize(sp0+vec2(1e-4));'
+  + 'Z gArc=pow(max(dot(gDir,vec2(-0.7071,0.7071)),0.),2.1);'
+  + 'Z gBounce=pow(max(dot(gDir,vec2(0.7071,-0.7071)),0.),2.8)*.32;'
+  + 'Z gEdge=S(.82,.965,sr)*(.20+.58*gArc+gBounce);'
+  + 'Z gSpec=pow(max(dot(gNm,normalize(V(-.42,.66,.62))),0.),44.)*.26+pow(max(dot(gNm,normalize(V(-.42,.66,.62))),0.),12.)*S(.25,.72,sp0.y-sp0.x*.32)*.07;'
+  + 'col=clamp(col+V(.93,.97,1.)*(gEdge*.38+gFres*gArc*.16+gSpec),0.,1.);}'
   + 'gl_FragColor=vec4(clamp(col,0.,1.)*oa,oa);}';
 
 interface GlCtx { gl: WebGLRenderingContext; prog: WebGLProgram; buf: WebGLBuffer; u: Record<string, WebGLUniformLocation | null>; }
@@ -347,7 +408,7 @@ const SKIN_SNAPSHOT_PRESETS: Record<OrbSkinId, { flow: number; energy: number; p
   prism: { flow: 2.1, energy: 0.48, pal: P_U_CALM },
   bridge: { flow: 2.8, energy: 0.62, pal: P_U_CALM },
   plasma: { flow: 4.2, energy: 0.68, pal: P_U_ACTIVE },
-  galaxy: { flow: 2.6, energy: 0.6, pal: p3(0x8b5cf6, 0xf59e0b, 0xfef3c7) },
+  galaxy: { flow: 2.6, energy: 0.6, pal: p3(0x8b5cf6, 0xffa928, 0xfef3c7) },
   glass: { flow: 3.4, energy: 0.56, pal: p3(0x38bdf8, 0x8b5cf6, 0x34d399) },
   caustic: { flow: 3.1, energy: 0.64, pal: p3(0x0284c7, 0x22d3ee, 0xe0f2fe) },
   light: { flow: 2.9, energy: 0.66, pal: p3(0x6366f1, 0x38bdf8, 0xf472b6) },
@@ -447,9 +508,17 @@ export function createOrbCanvasController(
     return diff;
   };
 
+  const computeTargetPx = (): number => {
+    const cssSz = Math.max(24, Math.round(canvas.clientWidth || canvas.parentElement?.clientWidth || 42));
+    const dpr = Math.max(1, Math.min(3, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1));
+    return Math.max(64, Math.min(320, Math.round(cssSz * dpr * 2)));
+  };
+
   const draw = () => {
-    const sz = 256;
-    if (canvas.width !== sz) canvas.width = canvas.height = sz;
+    const sz = computeTargetPx();
+    if (canvas.width !== sz || canvas.height !== sz) {
+      canvas.width = canvas.height = sz;
+    }
     if (custom) { g ? (g.gl.clearColor(0, 0, 0, 0), g.gl.clear(g.gl.COLOR_BUFFER_BIT)) : c2?.clearRect(0, 0, sz, sz); return; }
     if (g) {
       const { gl, u } = g;
@@ -525,6 +594,8 @@ export function createOrbCanvasController(
   const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
   const onLost = (e: Event) => { e.preventDefault(); stop(); g = null; };
   const onRestored = () => { g = initWebGl(canvas); snap(); wake(1.6); };
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (!custom && visible) draw(); }) : null;
+  ro?.observe(canvas);
   const EV_V = 'visibilitychange', EV_L = 'webglcontextlost', EV_R = 'webglcontextrestored';
   document.addEventListener(EV_V, onVis);
   canvas.addEventListener(EV_L, onLost);
@@ -585,6 +656,7 @@ export function createOrbCanvasController(
     },
     dispose: () => {
       stop();
+      ro?.disconnect();
       document.removeEventListener(EV_V, onVis);
       canvas.removeEventListener(EV_L, onLost);
       canvas.removeEventListener(EV_R, onRestored);

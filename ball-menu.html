@@ -4,11 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>智枢 试验版 · 快捷菜单</title>
+  <link rel="stylesheet" href="/src/shared/glisse.css" />
   <link rel="stylesheet" href="/src/ball-menu/menu.css" />
 </head>
 <body>
-  <div id="menuRoot" class="bm-shell" role="menu" aria-label="智枢悬浮球快捷菜单">
-    <button class="bm-glance" id="bmGlance" data-action="open_dashboard" type="button" title="点击打开用量统计查看明细">
+  <div id="menuRoot" class="bm-shell lg-glass" role="menu" aria-label="智枢悬浮球快捷菜单" data-glisse-backdrop>
+    <button class="bm-glance lg-interactive" id="bmGlance" data-action="open_dashboard" type="button" title="点击打开用量统计查看明细">
       <div class="bm-glance-top">
         <span class="bm-glance-label" id="bmGlanceLabel">今日消耗</span>
         <span class="bm-rate-badge" id="bmRateBadge">待机</span>
@@ -42,7 +43,7 @@
       </div>
     </div>
 
-    <div class="bm-body" id="bmBody">
+    <div class="bm-body lg-scroll" id="bmBody">
       <div class="bm-tiles" id="bmShortcutsGrid"></div>
       <div class="bm-skin-grid" id="bmSkinGrid" hidden></div>
       <div class="bm-size-bar" id="bmSizeBar" hidden>
@@ -59,8 +60,8 @@
         <div class="bm-qr-box" id="bmQrBox"><span class="bm-qr-empty">正在生成二维码…</span></div>
         <div class="bm-qr-meta" id="bmQrMeta">选择服务生成离线二维码</div>
         <div class="bm-qr-actions">
-          <button class="bm-qr-act is-primary" id="bmQrCopyBtn" type="button">复制链接</button>
-          <button class="bm-qr-act" id="bmQrWizardBtn" type="button">连接向导</button>
+          <button class="bm-qr-act lg-interactive is-primary" id="bmQrCopyBtn" type="button">复制链接</button>
+          <button class="bm-qr-act lg-interactive" id="bmQrWizardBtn" type="button">连接向导</button>
         </div>
       </div>
 
@@ -70,9 +71,9 @@
           <span class="bm-drop-size" id="bmDropSize"></span>
         </div>
         <div class="bm-drop-actions">
-          <button class="bm-drop-btn is-primary" id="bmDropMuseBtn" type="button">发给 Muse / 云电脑</button>
-          <button class="bm-drop-btn" id="bmDropCmdcBtn" type="button">交给本机工具处理</button>
-          <button class="bm-drop-btn" id="bmDropSkinBtn" type="button" hidden>设为悬浮球皮肤</button>
+          <button class="bm-drop-btn lg-interactive is-primary" id="bmDropMuseBtn" type="button">发给 Muse / 云电脑</button>
+          <button class="bm-drop-btn lg-interactive" id="bmDropCmdcBtn" type="button">交给本机工具处理</button>
+          <button class="bm-drop-btn lg-interactive" id="bmDropSkinBtn" type="button" hidden>设为悬浮球皮肤</button>
         </div>
       </div>
     </div>
@@ -80,9 +81,9 @@
     <div class="bm-sep"></div>
 
     <div class="bm-footer">
-      <button class="bm-foot-btn" data-action="hide_ball" type="button" title="暂时藏起悬浮球（托盘可随时恢复）">隐藏球</button>
-      <button class="bm-foot-btn" data-action="open_settings" type="button" title="打开主面板设置">设置</button>
-      <button class="bm-foot-btn is-danger" data-action="quit" type="button" title="退出智枢">退出</button>
+      <button class="bm-foot-btn lg-interactive" data-action="hide_ball" type="button" title="暂时藏起悬浮球（托盘可随时恢复）">隐藏球</button>
+      <button class="bm-foot-btn lg-interactive" data-action="open_settings" type="button" title="打开主面板设置">设置</button>
+      <button class="bm-foot-btn lg-interactive is-danger" data-action="quit" type="button" title="退出智枢">退出</button>
     </div>
   </div>
   <script type="module" src="/src/ball-menu/main.ts"></script>

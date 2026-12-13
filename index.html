@@ -7,8 +7,8 @@
   <link rel="stylesheet" href="/src/panel/panel.css" />
 </head>
 <body>
-  <main id="app-shell" class="shell">
-    <!-- 1. 标题栏：灵桥标识 + 桥接状态胶囊 + 三态窗口按钮 ⇧ + 仪表板入口 + 设置 + 最小化/关闭 -->
+  <main id="app-shell" class="shell" data-glisse-backdrop>
+    <!-- 1. 标题栏：智枢标识 + 固定微扫描指示 + 桥接状态胶囊 + 三态窗口按钮 + 皮肤 + 设置 + 最小化/关闭 -->
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
         <svg class="brand-mark-svg" viewBox="0 0 128 128" width="18" height="18" aria-hidden="true">
@@ -23,24 +23,22 @@
           <polygon points="64,24 103,88 85,88 64,53" fill="#A4B1C4"/>
           <polygon points="64,71 78,88 64,102 50,88" fill="#86EACA"/>
         </svg>
-        <span class="brand-mark">智枢 · 试验版</span>
+        <span class="brand-mark">智枢</span>
+        <span id="title-scan-indicator" class="title-scan-indicator" hidden title="正在后台扫描本机 AI 工具与套餐额度…"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 20v-4h4"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 4v4h-4"/></svg></span>
         <span id="title-rate" class="title-rate" hidden></span>
         <span id="mini-status-chip" class="mini-status-chip" hidden>未连接</span>
       </div>
-      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="true" title="云电脑连接状态与快捷操作栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">云电脑：未连接</span></button>
+      <button id="btn-bridge-toggle" class="bridge-status-chip" type="button" aria-expanded="true" title="云电脑连接状态与快捷操作栏"><span id="live-dot" class="live-dot"></span><span id="bridge-chip-label">未连接</span></button>
       <div class="title-controls">
         <button id="btn-window-behavior" class="icon-btn" type="button" title="切换窗口形态（悬浮置顶 / 普通 / 贴桌面）" aria-label="切换窗口形态">▫</button>
         <div class="skin-picker-wrap">
           <button id="btn-skin-picker" class="icon-btn" type="button" title="切换皮肤" aria-label="切换皮肤" aria-expanded="false">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5"/><path d="M12 12v10"/><path d="M7.5 4.6 16.5 9.5"/></svg>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5"/><path d="M12 12v10"/><path d="M7.5 4.6 16.5 9.5"/></svg>
           </button>
           <div id="skin-picker-popover" class="glass-menu skin-menu" hidden></div>
         </div>
-        <button id="btn-open-dashboard" class="icon-btn" type="button" title="打开用量统计" aria-label="打开用量统计">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
-        </button>
         <button id="btn-settings-drawer" class="icon-btn" type="button" title="打开设置" aria-label="打开设置">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
         <button id="btn-min-panel" class="icon-btn" type="button" title="最小化" aria-label="最小化">−</button>
         <button id="btn-close-panel" class="icon-btn close-btn" type="button" title="隐藏面板" aria-label="隐藏面板">×</button>
@@ -55,7 +53,7 @@
       <span id="version-update-text" class="ver-banner-txt"></span>
       <div class="row-actions">
         <button id="btn-ver-upd-dl" class="mini-link ver-dl-btn" type="button">去下载</button>
-        <button id="btn-ver-upd-dismiss" class="ob-close ver-dl-btn" type="button" title="忽略此版本">✕</button>
+        <button id="btn-ver-upd-dismiss" class="ob-close ver-dl-btn" type="button" title="忽略此版本">×</button>
       </div>
     </div>
 
@@ -84,7 +82,7 @@
               </details>
             </div>
           </div>
-          <button id="btn-kill-switch" class="ctrl-btn ctrl-danger" type="button" title="急停 Ctrl+Shift+Alt+X">急停</button>
+          <button id="btn-kill-switch" class="ctrl-btn ctrl-danger" type="button" title="立刻断开云端连接 (Ctrl+Shift+Alt+X)">断开</button>
         </div>
       </div>
       <div class="bridge-ws-row">
@@ -103,9 +101,10 @@
           <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换「允许 AI 改文件 / 只让 AI 看」">允许 AI 改文件</button>
         </div>
       </div>
+      <div id="ws-exceptions-bar" class="ws-exceptions-bar" hidden></div>
       <div id="cloud-conn-banner" class="cloud-conn-banner" hidden></div>
       <div class="bridge-hub-row">
-        <button id="btn-open-hub-wizard" class="ctrl-btn ctrl-accent hub-launch-btn" type="button" title="手把手向导：连云电脑、连手机、手机扫码打开软件">连接向导（云电脑 · 手机 · 软件）</button>
+        <button id="btn-open-hub-wizard" class="ctrl-btn ctrl-accent hub-launch-btn" type="button" title="手把手向导：云电脑、微信、Gemini、手机与本机软件">连接向导（微信 · Gemini · 手机 · 云电脑）</button>
       </div>
     </section>
 
@@ -118,7 +117,7 @@
       <span>检测到云电脑用旧密码连入失败</span>
       <div class="row-actions">
         <button id="btn-401-copy-latest" class="mini-link" type="button">复制最新地址</button>
-        <button id="btn-401-dismiss" class="ob-close" type="button" title="忽略">✕</button>
+        <button id="btn-401-dismiss" class="ob-close" type="button" title="忽略">×</button>
       </div>
     </div>
     <div id="err-banner" class="err-banner" hidden></div>
@@ -209,7 +208,6 @@
           </div>
           <div class="module-head-actions">
             <button id="btn-heatmap-compare" class="mini-link" type="button">对比 ›</button>
-            <button id="btn-heatmap-dashboard" class="mini-link" type="button">用量统计 ↗</button>
           </div>
         </div>
         <div id="heatmap-wrap" class="heatmap-wrap" role="button" tabindex="0" title="点击打开用量统计查看全年 370 天热力图"></div>
@@ -273,9 +271,6 @@
       </div>
       <div class="footer-actions">
         <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开用量统计（全年热力图 / 波动图 / 账单导出）">用量统计 ↗</button>
-        <button id="btn-footer-settings" class="icon-btn footer-gear-btn" type="button" title="打开设置" aria-label="打开设置">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        </button>
       </div>
     </footer>
 
@@ -637,11 +632,11 @@
                 <label class="opt"><input type="radio" name="tunnel" value="tailscale" /><span><strong>Tailscale 加密线路</strong><small>本机零配置固定地址</small></span></label>
                 <label class="opt"><input type="radio" name="tunnel" value="custom" /><span><strong>自建中转线路（frpc / bore）</strong></span></label>
                 <div id="box-custom" class="sub-box" hidden>
-                  <input id="input-custom-url" type="text" placeholder="公网地址 https://..." />
+                  <input id="input-custom-url" type="text" placeholder="公网地址 https://…" />
                   <input id="input-custom-cfg" type="text" placeholder="frpc.toml（可选）" />
                   <button id="btn-save-custom" class="btn-pri" type="button">保存自建</button>
                 </div>
-                <label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机使用 (127.0.0.1)</strong></span></label>
+                <label class="opt"><input type="radio" name="tunnel" value="none" /><span><strong>仅本机使用（不联网）</strong></span></label>
               </div>
 
               <label class="ios-row settings-item" data-search-item="bridge" data-search-keywords="连接 启动 自动 线路">
@@ -678,7 +673,7 @@
                   <label class="field-label" for="rules-ignore-input">.lingo/ignore</label>
                   <textarea id="rules-ignore-input" rows="3" spellcheck="false" placeholder="每行一条，如 *.key"></textarea>
                   <label class="field-label" for="rules-md-input">.lingo/rules.md</label>
-                  <textarea id="rules-md-input" rows="4" spellcheck="false" placeholder="项目红线规矩..."></textarea>
+                  <textarea id="rules-md-input" rows="4" spellcheck="false" placeholder="项目红线规矩…"></textarea>
                   <button id="btn-save-rules" class="btn-pri" type="button">保存项目规矩</button>
                 </div>
               </details>
@@ -722,7 +717,7 @@
         </section>
 
         <div class="drawer-foot">
-          <span id="ver-label">智枢 试验版 v2.0.0</span>
+          <span id="ver-label">智枢 试验版 v2.1.0</span>
           <span class="foot-links">
             <a id="link-open-log" href="#">日志</a> ·
             <a id="link-reset-token" href="#">重置连接密码</a> ·
@@ -741,7 +736,7 @@
         </div>
         <div class="cc-head-actions">
           <button id="btn-reset-menu-shortcuts" class="micro-btn" type="button">恢复默认</button>
-          <button id="btn-close-menu-editor" class="icon-btn" type="button" title="关闭">✕</button>
+          <button id="btn-close-menu-editor" class="icon-btn" type="button" title="关闭">×</button>
         </div>
       </div>
       <div class="drawer-body cc-body">
@@ -789,7 +784,7 @@
             </div>
             <div class="cc-url-inputs">
               <input id="input-cc-url-label" type="text" maxlength="14" placeholder="简称（如 哔哩哔哩）" />
-              <input id="input-cc-url-href" type="text" placeholder="粘贴网址 https://..." />
+              <input id="input-cc-url-href" type="text" placeholder="粘贴网址 https://…" />
               <button id="btn-cc-save-url" class="ctrl-btn ctrl-accent" type="button">添加</button>
             </div>
           </div>
@@ -797,7 +792,7 @@
       </div>
     </aside>
 
-    <!-- 智枢大白话三任务向导弹窗 -->
+    <!-- 智枢大白话多生态连接向导弹窗 -->
     <aside id="hub-wizard-modal" class="menu-editor-modal hub-wizard-modal glass-panel" hidden aria-label="智枢连接向导">
       <div class="drawer-head row-between">
         <div class="cc-head-left">
@@ -806,7 +801,7 @@
         </div>
         <div class="cc-head-actions">
           <button id="btn-hub-refresh" class="micro-btn" type="button" title="重新检查电脑与手机连接状态">刷新</button>
-          <button id="btn-close-hub-wizard" class="icon-btn" type="button" title="关闭">✕</button>
+          <button id="btn-close-hub-wizard" class="icon-btn" type="button" title="关闭">×</button>
         </div>
       </div>
       <div id="hub-wizard-body" class="drawer-body hub-body"></div>

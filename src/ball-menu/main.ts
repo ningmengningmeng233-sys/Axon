@@ -10,6 +10,8 @@ import {
 } from '../ball/orb_canvas.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initGlisseGlass } from '../shared/glisse_glass.ts';
+import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import type {
   AppearanceUpdatedPayload,
   BallMenuShortcut,
@@ -41,9 +43,9 @@ function fmtMoney(costUsd: number, rate: number, currency: string): string {
 
 function fmtRate(ratePerMin: number): string {
   if (!Number.isFinite(ratePerMin) || ratePerMin <= 0) return '待机';
-  if (ratePerMin >= 1_000_000) return `● ${(ratePerMin / 1_000_000).toFixed(1)}M/分`;
-  if (ratePerMin >= 1_000) return `● ${(ratePerMin / 1_000).toFixed(1)}K/分`;
-  return `● ${Math.round(ratePerMin)}/分`;
+  if (ratePerMin >= 1_000_000) return `· ${(ratePerMin / 1_000_000).toFixed(1)}M/分`;
+  if (ratePerMin >= 1_000) return `· ${(ratePerMin / 1_000).toFixed(1)}K/分`;
+  return `· ${Math.round(ratePerMin)}/分`;
 }
 
 const ORB_SKIN_ITEMS: ReadonlyArray<readonly [OrbSkinId, string, string]> = [
@@ -60,6 +62,7 @@ type MenuViewMode = 'home' | 'skins' | 'qr' | 'drop';
 let viewMode: MenuViewMode = 'home';
 let skinGridBuilt = false;
 let lastModeSwitchAt = 0;
+let qrReqSeq = 0;
 let currentState: BallMenuState | null = null;
 let currentSkin: OrbSkinId = 'prism';
 let hoveredSkin: OrbSkinId | null = null;
@@ -70,11 +73,21 @@ let activeQrTargetId = 'muse-mcp';
 let activeQrUrl = '';
 let activeDroppedFile: DroppedFileItem | null = null;
 
+function setQrMeta(el: HTMLElement | null, icon: IconName | null, text: string): void {
+  if (!el) return;
+  if (!icon) {
+    el.textContent = text;
+    return;
+  }
+  const span = document.createElement('span');
+  span.textContent = text;
+  el.replaceChildren(renderIcon(icon, { size: 13 }), span);
+}
+
 function disposePreviewOrb(): void {
   if (!previewOrb) return;
   previewOrb.dispose();
   previewOrb = null;
-  // 释放 WebGL 上下文后替换为全新 <canvas>，避免 WebView2 复用已 loseContext 的画布出现白圆哭脸
   const oldCanvas = $('bmPreviewCanvas') as HTMLCanvasElement | null;
   if (oldCanvas?.parentElement) {
     const fresh = document.createElement('canvas');
@@ -136,52 +149,43 @@ function syncPreviewOrb(): void {
 }
 
 function iconMarkupFor(item: BallMenuShortcut, watchdogOn: boolean): string {
-  const wrap = (inner: string) =>
-    `<svg class="bm-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
-  if (item.kind === 'url') {
-    return wrap('<circle cx="8" cy="8" r="5.5"></circle><path d="M2.8 8h10.4"></path><path d="M8 2.5a8.5 8.5 0 0 1 0 11"></path><path d="M8 2.5a8.5 8.5 0 0 0 0 11"></path>');
-  }
-  if (item.kind === 'path') {
-    return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
-  }
-  if (item.kind === 'snippet') {
-    return wrap('<rect x="4.5" y="3" width="8.5" height="10.5" rx="1.4"></rect><path d="M3 5.2v7.3A1.4 1.4 0 0 0 4.4 14h6.2"></path>');
-  }
+  const icon = (name: IconName) => renderIconHtml(name, { size: 13, className: 'bm-svg' });
+  if (item.kind === 'url') return icon('globe');
+  if (item.kind === 'path') return icon('folder');
+  if (item.kind === 'snippet') return icon('copy');
   switch (item.target) {
     case 'open_dashboard':
-      return wrap('<rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect>');
+      return icon('chart');
     case 'open_fingerprint_tab':
-      return wrap('<path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path>');
+      return icon('shield');
     case 'open_orb_skin':
-      return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
+      return icon('sparkle');
     case 'toggle_watchdog':
-      return watchdogOn
-        ? wrap('<path d="M11.8 6.3a3.8 3.8 0 0 0-7.6 0c0 3.2-1.2 4.3-1.2 4.3h10s-1.2-1.1-1.2-4.3"></path><path d="M6.8 12.6a1.3 1.3 0 0 0 2.4 0"></path>')
-        : wrap('<path d="M11.6 6.3a3.6 3.6 0 0 0-6.2-2.5"></path><path d="M4.2 6.6c0 2.9-1.2 4-1.2 4h7.5"></path><line x1="2.3" y1="2.3" x2="13.7" y2="13.7"></line>');
+      return icon(watchdogOn ? 'info' : 'stop');
     case 'toggle_panel':
-      return wrap('<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.1"></rect><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"></line>');
+      return icon('apps');
     case 'open_workspace':
-      return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
+      return icon('folder');
     case 'copy_today_report':
-      return wrap('<rect x="4.5" y="2.5" width="8" height="10.5" rx="1.4"></rect><line x1="6.8" y1="6" x2="10.2" y2="6"></line><line x1="6.8" y1="8.8" x2="10.2" y2="8.8"></line>');
+      return icon('copy');
     case 'cycle_theme':
-      return wrap('<circle cx="8" cy="8" r="5.4"></circle><path d="M8 2.6v10.8"></path><path d="M8 8l3.8-3.8"></path>');
+      return icon('lightbulb');
     case 'toggle_currency':
-      return wrap('<circle cx="8" cy="8" r="5.5"></circle><path d="M6 6l2 2.2L10 6"></path><path d="M8 8.2v3.3"></path><path d="M6.2 9.8h3.6"></path>');
+      return icon('refresh');
     case 'refresh_stats':
-      return wrap('<path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"></path><polyline points="13.5 2.5 13.5 5.6 10.4 5.6"></polyline>');
+      return icon('refresh');
     case 'toggle_tunnel':
-      return wrap('<path d="M8.8 2L3.8 9h4l-.6 5 5-7h-4z"></path>');
+      return icon('bolt');
     case 'open_hub_wizard':
-      return wrap('<circle cx="4.5" cy="8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><line x1="6.3" y1="7" x2="9.7" y2="5.2"></line><line x1="6.3" y1="9" x2="9.7" y2="10.8"></line>');
+      return icon('tunnel');
     case 'open_qr_popup':
-      return wrap('<rect x="2.5" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="9.3" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="2.5" y="9.3" width="4.2" height="4.2" rx="0.6"></rect><path d="M9.5 9.5h1.8v1.8h-1.8zM12 11.8h1.5v1.7h-1.5zM9.5 12.2h1.5"></path>');
+      return icon('qr');
     case 'toggle_kill_switch':
-      return wrap('<circle cx="8" cy="8" r="5.5"></circle><rect x="5.6" y="5.6" width="4.8" height="4.8" rx="0.9"></rect>');
+      return icon('disconnect');
     case 'copy_bridge':
-      return wrap('<path d="M6.6 9.4l2.8-2.8"></path><path d="M5.2 10.8a2.6 2.6 0 0 1 0-3.7l1.2-1.2a2.6 2.6 0 0 1 3.7 0"></path><path d="M10.8 5.2a2.6 2.6 0 0 1 0 3.7l-1.2 1.2a2.6 2.6 0 0 1-3.7 0"></path>');
+      return icon('link');
     default:
-      return wrap('<circle cx="8" cy="8" r="4.8"></circle><circle cx="8" cy="8" r="1.4"></circle>');
+      return icon('status');
   }
 }
 
@@ -231,6 +235,7 @@ function renderDropPanel(file: DroppedFileItem | null): void {
 }
 
 async function renderQrPanel(): Promise<void> {
+  const reqSeq = ++qrReqSeq;
   const tabsEl = $('bmQrTabs');
   const boxEl = $('bmQrBox');
   const metaEl = $('bmQrMeta');
@@ -245,9 +250,11 @@ async function renderQrPanel(): Promise<void> {
   try {
     snap = await ipc.getHubSnapshot();
   } catch {
+    if (reqSeq !== qrReqSeq || viewMode !== 'qr') return;
     boxEl.innerHTML = '<span class="bm-qr-empty">读取服务状态失败</span>';
     return;
   }
+  if (reqSeq !== qrReqSeq || viewMode !== 'qr') return;
 
   const candidates = snap.services.filter((s) => s.profile.kind !== 'cli_tool');
   if (!candidates.some((c) => c.profile.id === activeQrTargetId) && candidates.length > 0) {
@@ -294,39 +301,51 @@ async function renderQrPanel(): Promise<void> {
         goBtn.disabled = true;
         goBtn.textContent = '自动处理中…';
         void ipc.hubOneClickConnect(picked.profile.id, false).then((res) => {
+          if (reqSeq !== qrReqSeq || viewMode !== 'qr') return;
           if (res.ok && res.qr_svg && res.url) {
             activeQrUrl = res.url;
             if (copyBtn) copyBtn.disabled = false;
             boxEl.innerHTML = res.qr_svg;
-            metaEl.textContent = res.is_public ? '🌐 公网可扫（切勿外泄）' : '🔒 仅限你自己的专属加密线路手机可扫';
+            setQrMeta(metaEl, res.is_public ? 'globe' : 'lock', res.is_public ? '公网可扫（切勿外泄）' : '仅限你自己的专属加密线路手机可扫');
           } else {
-            metaEl.textContent = res.message;
+            setQrMeta(metaEl, null, res.message);
             goBtn.disabled = false;
-            goBtn.textContent = '去连接向导搞定 ›';
+            goBtn.textContent = '去连接向导搞定';
             goBtn.onclick = () => void ipc.runBallMenuAction('open_hub_wizard');
           }
         }).catch(() => {
+          if (reqSeq !== qrReqSeq || viewMode !== 'qr') return;
           void ipc.runBallMenuAction('open_hub_wizard');
         });
       };
       wrap.append(document.createElement('br'), goBtn);
     }
     boxEl.appendChild(wrap);
-    metaEl.textContent = picked?.profile.kind === 'builtin_mcp'
-      ? '点右下角「连接向导」2 步连好'
-      : '点上面按钮可自动启动软件并生成二维码';
+    setQrMeta(
+      metaEl,
+      null,
+      picked?.profile.kind === 'builtin_mcp'
+        ? '点右下角「连接向导」2 步连好'
+        : '点上面按钮可自动启动软件并生成二维码',
+    );
     return;
   }
 
   activeQrUrl = url;
   if (copyBtn) copyBtn.disabled = false;
-  metaEl.textContent = picked?.tailscale_mode === 'serve'
-    ? '🔒 仅限你自己的专属加密线路设备扫码'
-    : '🌐 公网可扫（含连接密码，请勿外泄）';
+  setQrMeta(
+    metaEl,
+    picked?.tailscale_mode === 'serve' ? 'lock' : 'globe',
+    picked?.tailscale_mode === 'serve'
+      ? '仅限你自己的专属加密线路设备扫码'
+      : '公网可扫（含连接密码，请勿外泄）',
+  );
   try {
     const svg = await ipc.generateQrSvg(url);
+    if (reqSeq !== qrReqSeq || viewMode !== 'qr') return;
     boxEl.innerHTML = svg;
   } catch {
+    if (reqSeq !== qrReqSeq || viewMode !== 'qr') return;
     boxEl.innerHTML = '<span class="bm-qr-empty">二维码生成失败</span>';
   }
 }
@@ -334,6 +353,8 @@ async function renderQrPanel(): Promise<void> {
 function setViewMode(mode: MenuViewMode, notifyResize = true): void {
   const prev = viewMode;
   viewMode = mode;
+  if (mode !== 'qr') qrReqSeq += 1;
+
   const glance = $('bmGlance');
   const lights = $('bmServiceLights');
   const previewStudio = $('bmPreviewStudio');
@@ -344,7 +365,6 @@ function setViewMode(mode: MenuViewMode, notifyResize = true): void {
   const dropPanel = $('bmDropPanel');
   const titleEl = $('bmSectionTitle');
   const actBtn = $('bmSectionAction');
-  const qrBtn = $('bmQrOpenBtn');
   const body = $('bmBody');
 
   if (glance) glance.hidden = mode !== 'home';
@@ -355,7 +375,6 @@ function setViewMode(mode: MenuViewMode, notifyResize = true): void {
   if (sizeBar) sizeBar.hidden = mode !== 'skins';
   if (qrPanel) qrPanel.hidden = mode !== 'qr';
   if (dropPanel) dropPanel.hidden = mode !== 'drop';
-  if (qrBtn) qrBtn.hidden = mode !== 'home';
   if (body) body.scrollTop = 0;
 
   if (titleEl) {
@@ -459,7 +478,7 @@ function ensureSkinGridBuilt(): void {
   imgBtn.className = 'bm-skin-btn is-upload';
   imgBtn.type = 'button';
   imgBtn.title = '选择电脑里的图片作为悬浮球皮肤';
-  imgBtn.innerHTML = `<span class="bm-skin-thumb-wrap is-upload"><svg class="bm-skin-upload-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"></rect><circle cx="5.8" cy="6.4" r="1.1"></circle><path d="M13.5 10.5l-3.1-3-3.5 3.5-1.5-1.4-2.8 2.6"></path></svg></span><span class="bm-skin-lb">选图</span>`;
+  imgBtn.innerHTML = `<span class="bm-skin-thumb-wrap is-upload">${renderIconHtml('upload', { size: 13, className: 'bm-skin-upload-svg' })}</span><span class="bm-skin-lb">选图</span>`;
   imgBtn.addEventListener('click', () => {
     void ipc.runBallMenuAction('open_custom_skin_picker');
   });
@@ -475,13 +494,16 @@ function renderShortcuts(items: BallMenuShortcut[], watchdogOn: boolean, tunnelR
     const btn = document.createElement('button');
     const isWatchdog = item.kind === 'builtin' && item.target === 'toggle_watchdog';
     const isTunnel = item.kind === 'builtin' && item.target === 'toggle_tunnel';
-    btn.className = `bm-tile${isWatchdog && !watchdogOn ? ' is-muted' : ''}${isTunnel && tunnelRunning ? ' is-bridge-on' : ''}`;
+    const isKill = item.kind === 'builtin' && item.target === 'toggle_kill_switch';
+    btn.className = `bm-tile lg-interactive${isWatchdog && !watchdogOn ? ' is-muted' : ''}${isTunnel && tunnelRunning ? ' is-bridge-on' : ''}`;
     btn.type = 'button';
     const labelText = isWatchdog
       ? (watchdogOn ? '完工提醒' : '提醒已静音')
       : isTunnel
         ? (tunnelRunning ? '停止连接' : '开始连接')
-        : item.label;
+        : isKill
+          ? '一键断开'
+          : item.label;
     btn.title = item.kind === 'builtin' ? labelText : `${item.label}（${item.target}）`;
     btn.innerHTML = `${iconMarkupFor(item, watchdogOn)}<span class="bm-tile-lb"></span>`;
     const lb = btn.querySelector('.bm-tile-lb');
@@ -552,6 +574,9 @@ function renderState(st: BallMenuState): void {
 }
 
 function init(): void {
+  const unlisteners: Array<() => void> = [];
+  const disposeGlisse = initGlisseGlass(document);
+
   const tierBar = $('bmTierBar');
   if (tierBar) {
     tierBar.replaceChildren();
@@ -592,26 +617,24 @@ function init(): void {
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      viewMode = 'home';
-      hoveredSkin = null;
-      disposePreviewOrb();
+      setViewMode('home', false);
     }
   });
   window.addEventListener('blur', () => {
-    viewMode = 'home';
-    hoveredSkin = null;
-    disposePreviewOrb();
+    setViewMode('home', false);
   });
-  window.addEventListener('beforeunload', disposePreviewOrb);
 
-  $('bmQrOpenBtn')?.addEventListener('click', () => {
-    setViewMode('qr', true);
-  });
   $('bmQrCopyBtn')?.addEventListener('click', () => {
     if (!activeQrUrl) return;
     void ipc.copyTextClipboard(activeQrUrl).then((ok) => {
       const btn = $('bmQrCopyBtn');
-      if (btn) btn.textContent = ok ? '已复制 ✓' : '复制失败';
+      if (btn) {
+        if (ok) {
+          btn.replaceChildren(renderIcon('check', { size: 13 }), document.createTextNode('已复制'));
+        } else {
+          btn.textContent = '复制失败';
+        }
+      }
       window.setTimeout(() => {
         if (btn) btn.textContent = '复制链接';
       }, 1400);
@@ -666,9 +689,21 @@ function init(): void {
   });
   window.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  void listenEvent<BallMenuState>(TAURI_EVENTS.BALL_MENU_OPEN, renderState);
+  void listenEvent<BallMenuState>(TAURI_EVENTS.BALL_MENU_OPEN, renderState)
+    .then((u) => unlisteners.push(u))
+    .catch(() => {});
   void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
     applyAppearanceToDocument(p.appearance, p.theme, document);
+  })
+    .then((u) => unlisteners.push(u))
+    .catch(() => {});
+
+  window.addEventListener('beforeunload', () => {
+    disposePreviewOrb();
+    disposeGlisse();
+    for (const u of unlisteners) {
+      try { u(); } catch {}
+    }
   });
 
   void ipc.getBallMenuState().then(renderState).catch(() => {});

@@ -663,7 +663,8 @@ test('default appearance is obsidian-prism and both windows expose two-segment c
   }
 
   const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
-  assert.match(orbSrc, /const sz = 256/);
+  assert.match(orbSrc, /mixOklab/);
+  assert.match(orbSrc, /devicePixelRatio[\s\S]{0,160}dpr\s*\*\s*2|devicePixelRatio.*2|2.*devicePixelRatio/);
   assert.match(orbSrc, /uniform int M;/);
   assert.match(orbSrc, /sdBladeL/);
   assert.match(orbSrc, /M==6/);
@@ -733,6 +734,9 @@ test('brand icons resolve authentic vector marks for all primary AI tools and mo
   assert.notEqual(g1, g2, 'unique gradient IDs prevent multi-instance SVG defs collision');
 });
 
+import {
+  evaluateWechatAwayReadiness,
+} from './hub_wizard.ts';
 import { parseSmartRelayPaste } from '../dashboard/fingerprint_view.ts';
 
 test('dashboard exposes model fingerprint tab with always-visible URL+Key verifier, smart paste, saved relays and Dynamic Island', () => {
@@ -899,14 +903,15 @@ test('M3 approval window DOM, no-timeout, XSS safety, font sizes >= 12/13px, fir
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
 
-  // Approve HTML: no countdown, no pre-checked checkboxes, dual-layer cards + details + new button labels
+  // Approve HTML: no countdown, no pre-checked checkboxes, dual-layer cards + explicit 3-button layout
   assert.doesNotMatch(approveHtml, /countdown-label|countdown-bar/i);
   assert.doesNotMatch(approveHtml, /\bchecked\b/i);
   assert.match(approveHtml, /id="ai-reason-text"/);
   assert.match(approveHtml, /AI 自己说的（仅供参考）/);
   assert.match(approveHtml, /智枢核实的客观事实/);
   assert.match(approveHtml, /id="tech-details"/);
-  assert.match(approveHtml, /id="more-options"/);
+  assert.match(approveHtml, /id="btn-trust"/);
+  assert.match(approveHtml, /id="btn-similar"/);
   assert.match(approveHtml, /同意这一次/);
   assert.match(approveHtml, /不同意/);
 
@@ -1028,7 +1033,7 @@ test('M3 approval window DOM, no-timeout, XSS safety, font sizes >= 12/13px, fir
   assert.deepEqual(combinedDedup, { m5: 1, m15: 2 });
 });
 
-test('M4 quota defaults, privacy caption, unavailable channel fallback, and ball spend chip contracts', () => {
+test('M4 quota defaults, privacy caption, unavailable channel fallback, and ball spend chip removal contracts', () => {
   assert.equal(DEFAULT_MONITOR_CONFIG.allow_third_party_cred_scan, true);
 
   const root = new URL('../../', import.meta.url);
@@ -1038,7 +1043,7 @@ test('M4 quota defaults, privacy caption, unavailable channel fallback, and ball
   const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
 
   assert.match(indexHtml, /本机读取 DSH、Z Code 等配置查余额，绝不上传或保存任何账号密码/);
-  assert.match(ballHtml, /id="orb-spend-chip"/);
+  assert.doesNotMatch(ballHtml, /id="orb-spend-chip"/);
   assert.match(panelSrc, /这个渠道暂时查不到余额/);
   assert.match(dashSrc, /这个渠道暂时查不到余额/);
 });
@@ -1055,13 +1060,13 @@ test('M5 plain terminology, collapsed copy options, always-open bridge bar, Muse
   assert.match(indexHtml, /<details class="copy-adv">\s*<summary>高级连接方式<\/summary>/);
   assert.doesNotMatch(indexHtml, /MCP 省 0/);
 
-  assert.match(wizardSrc, /装 Tailscale/);
+  assert.match(wizardSrc, /登录 Tailscale/);
   assert.match(wizardSrc, /要注册，但最稳/);
   assert.match(wizardSrc, /免注册线路/);
   assert.match(wizardSrc, /10 秒就通，偶尔会断/);
   assert.match(wizardSrc, /我用的是别的云电脑/);
   assert.match(wizardSrc, /还没有？去下载/);
-  assert.match(wizardSrc, /下载地址暂未提供/);
+  assert.doesNotMatch(wizardSrc, /下载地址暂未提供/);
 
   assert.match(logicSrc, /'1月'.*'12月'/);
   assert.match(macSh, /macOS 15\+[\s\S]*完成[\s\S]*隐私与安全性[\s\S]*仍要打开/);
@@ -1100,7 +1105,7 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
   assert.doesNotMatch(dnsErr.message, /[A-Za-z]/);
 
   // 3. Positive latency / URL hints must not be falsely folded
-  const latencyOk = extractErrorParts('✅ 链路畅通（延迟 450ms），可以直接连接使用！');
+  const latencyOk = extractErrorParts('链路畅通（延迟 450ms），可以直接连接使用！');
   assert.equal(latencyOk.detail, null);
   assert.match(latencyOk.message, /450ms/);
 
@@ -1127,9 +1132,8 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
   const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
 
-  assert.doesNotMatch(ballSrc, /已熔断/);
-  assert.match(ballSrc, /is-spend-pill/);
-  assert.match(ballCss, /\.orb-shell\.is-expanded\s*\{\s*padding:\s*0 var\(--exp-pad-x\)/);
+  assert.doesNotMatch(ballSrc, /已熔断|is-spend-pill|急停/);
+  assert.match(ballCss, /\.orb-shell\.is-expanded\s*\{/);
 
   assert.doesNotMatch(panelSrc, /桥接任务会话|仪表板查看|接口 Base URL|MCP 地址尚未就绪|点「启动」|Cloudflare 已保存|PIN:/);
   assert.doesNotMatch(logicSrc, /OAuth Token|Auth Token|Session Token|GitHub Token|API Key/);
@@ -1153,8 +1157,9 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
   const libRs = readFileSync(new URL('src-tauri/src/lib.rs', root), 'utf8');
   const cfRs = readFileSync(new URL('src-tauri/src/tunnel/cloudflare.rs', root), 'utf8');
 
-  assert.doesNotMatch(panelSrc, /已急停 \(只读\)|'只读'|'读写'|粘贴 ngrok 连接密钥|ngrok 已保存|\?\?\s*'ngrok'|\['ngrok',\s*'ngrok'/);
-  assert.match(panelSrc, /'● 已急停 \(只让 AI 看\)'/);
+  assert.doesNotMatch(panelSrc, /已急停 \(只读\)|'只读'|'读写'|粘贴 ngrok 连接密钥|ngrok 已保存|\?\?\s*'ngrok'|\['ngrok',\s*'ngrok'|急停/);
+  assert.match(panelSrc, /已断开 · 点此恢复/);
+  assert.match(panelSrc, /立刻断开云端连接/);
   assert.match(panelSrc, /\['ngrok',\s*'固定域名'/);
   assert.doesNotMatch(wizardSrc, /安全读写/);
   assert.doesNotMatch(indexHtml, /只读导入文件夹|低危只读命令自动放行|ngrok 固定线路|粘贴 ngrok 连接密钥/);
@@ -1184,8 +1189,9 @@ test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal repl
   assert.match(ipcSrc, /export function askConfirm\(/);
   assert.doesNotMatch(ipcSrc, /\.innerHTML\s*=/);
   assert.doesNotMatch(dashSrc, /window\.confirm\(/);
-  const panelConfirms = [...panelSrc.matchAll(/window\.confirm\(/g)];
-  assert.equal(panelConfirms.length, 1, 'panel/main.ts should only retain synchronous confirmJobSwitch guard');
+  assert.doesNotMatch(panelSrc, /window\.confirm\(/);
+  const wizardSrcCheck = readFileSync(new URL('../panel/hub_wizard.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(wizardSrcCheck, /window\.prompt\(/);
 
   // Behavioral test for askConfirm with minimal DOM mock
   type MockEl = {
@@ -1291,4 +1297,100 @@ test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal repl
       (globalThis as { document?: unknown }).document = prevDoc;
     }
   }
+});
+
+test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe brand guard, zero 急停, zero structural Emoji, and 3 ecosystems', () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const analyticsViews = readFileSync(new URL('src/panel/analytics_views.ts', root), 'utf8');
+  const hubWizard = readFileSync(new URL('src/panel/hub_wizard.ts', root), 'utf8');
+
+  // 1. 14-day stacked bar black-block fix + zero-baseline
+  assert.match(panelCss, /\.spark-hit\s*\{[^}]*fill:\s*transparent/);
+  assert.match(panelCss, /\.spark-zero\s*\{[^}]*stroke:/);
+  assert.match(analyticsViews, /computeCacheHitRate/);
+  assert.match(analyticsViews, /middleEllipsisModel/);
+  assert.match(analyticsViews, /formatWorkspaceProjectName/);
+
+  // 2. Glisse + smoked glass 8px + card position: relative outside optical block + light contrast + unitless line-height
+  assert.match(panelCss, /@import\s+["']\.\.\/shared\/glisse\.css["']/);
+  assert.match(panelCss, /html\[data-surface-style="glass"\]\s+\.shell\s*\{[^}]*border-radius:\s*8px/);
+  assert.match(panelCss, /html\[data-surface-style="glass"\]\s+\.shell\s*\{[^}]*backdrop-filter:\s*none/);
+  assert.match(panelCss, /\.home-card\s*\{[^}]*position:\s*relative/);
+  assert.match(panelCss, /\.bridge-bar\s*\{[^}]*position:\s*relative/);
+  assert.match(panelCss, /\.limit-provider-card\s*\{[^}]*position:\s*relative/);
+  assert.match(panelCss, /\.cmp-card\s*\{[^}]*position:\s*relative/);
+  assert.match(panelCss, /\.trend-chart-card\s*\{[^}]*position:\s*relative/);
+  assert.doesNotMatch(panelCss, /html,\s*body\s*\{[^}]*user-select:\s*none/);
+  assert.doesNotMatch(panelCss, /\.bd-name\s*\{[^}]*line-height:\s*\d+px/);
+  assert.match(panelCss, /html\[data-theme="light"\][^}]*--red:/);
+
+  // 3. Anti-lockout brand guard: <title> keeps 智枢 · 试验版, topbar simplifies to 智枢, installBrandGuard checks ['智枢']
+  assert.match(indexHtml, /<title>智枢 · 试验版<\/title>/);
+  assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
+  assert.match(indexHtml, /data-glisse-backdrop/);
+  assert.match(indexHtml, /v2\.1\.0/);
+  assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
+  assert.match(panelMain, /initGlisseGlass/);
+  assert.match(panelMain, /revokeCommandPrefix/);
+  assert.match(panelMain, /scrollTop\s*=\s*0/);
+  assert.doesNotMatch(panelMain, /void listenEvent</);
+
+  // 4. Zero 急停 and zero structural Emoji across all Track 3B UI files
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+  for (const [label, src] of [
+    ['index.html', indexHtml],
+    ['panel.css', panelCss],
+    ['panel/main.ts', panelMain],
+    ['panel/analytics_views.ts', analyticsViews],
+    ['panel/hub_wizard.ts', hubWizard],
+  ] as const) {
+    assert.doesNotMatch(src, /急停/, `${label} must not contain 急停`);
+    assert.doesNotMatch(src, emojiRe, `${label} must not contain structural Emoji`);
+  }
+  assert.doesNotMatch(indexHtml, /127\.0\.0\.1/);
+
+  // 5. Three ecosystems contract checks (WeChat, Gemini, Pinky)
+  assert.match(hubWizard, /wechat-ilink-muse-bridge/);
+  assert.match(hubWizard, /腾讯官方/);
+  assert.match(hubWizard, /getAwayReadinessEnv/);
+  assert.match(hubWizard, /issueGeminiPathToken/);
+  assert.match(hubWizard, /revokeGeminiPathToken/);
+  assert.match(hubWizard, /registerGeminiExtensionHost/);
+  assert.match(hubWizard, /openGeminiExtensionFolder/);
+  assert.match(hubWizard, /getPinkyStatus/);
+  assert.match(hubWizard, /setPinkyBridgeEnabled/);
+  assert.match(hubWizard, /savePinkyAgentToken/);
+  assert.match(hubWizard, /launchPinkyApp/);
+  assert.match(hubWizard, /极简安卓直连（免装 Pinky，备用）/);
+
+  // 6. Behavioral tests for evaluateWechatAwayReadiness
+  const quickTunnelReport = evaluateWechatAwayReadiness(
+    {
+      kill_switched: false,
+      active_workspace_readonly: false,
+      workspace_trusted: true,
+      config: { auto_connect: true, auto_reconnect_tunnel: true, keep_awake_on_tunnel: true, cf_named_tunnel: false },
+    },
+    { active_mcp_endpoint: 'https://demo.trycloudflare.com/mcp/tok' },
+    { platform: 'windows', ac_sleep_timeout_mins: 30, power_plan_name: '平衡', oauth_min_remaining_days: 1 },
+  );
+  assert.equal(quickTunnelReport.items.find((i) => i.id === 'fixedUrl')?.status, 'warn');
+  assert.equal(quickTunnelReport.items.find((i) => i.id === 'acPowerAwake')?.status, 'warn');
+  assert.equal(quickTunnelReport.items.find((i) => i.id === 'authAndConnection')?.status, 'warn');
+  assert.equal(quickTunnelReport.allPassed, false);
+
+  const readyReport = evaluateWechatAwayReadiness(
+    {
+      kill_switched: false,
+      active_workspace_readonly: false,
+      workspace_trusted: true,
+      config: { auto_connect: true, auto_reconnect_tunnel: true, keep_awake_on_tunnel: true, cf_named_tunnel: false },
+    },
+    { active_mcp_endpoint: 'https://pc.tail123.ts.net/mcp/tok' },
+    { platform: 'windows', ac_sleep_timeout_mins: 0, power_plan_name: '高性能', oauth_min_remaining_days: 14 },
+  );
+  assert.equal(readyReport.allPassed, true);
 });

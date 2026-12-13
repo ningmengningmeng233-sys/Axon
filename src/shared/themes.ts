@@ -303,18 +303,36 @@ export function applyAppearanceToDocument(
   const surface = preset.surface;
 
   const rootStyle = doc.documentElement.style;
+  const isSwitching =
+    doc.documentElement.dataset.themePreset !== preset.id ||
+    doc.documentElement.dataset.theme !== dataTheme;
+  if (isSwitching && doc.documentElement.classList) {
+    doc.documentElement.classList.add('is-theme-switching');
+    void doc.documentElement.offsetWidth;
+  }
+
   doc.documentElement.dataset.theme = dataTheme;
   doc.documentElement.dataset.themePreset = preset.id;
   doc.documentElement.dataset.surfaceStyle = preset.surfaceStyle;
+
+  const isGlass = preset.surfaceStyle === 'glass';
+  const glassShellAlpha = isGlass
+    ? Math.min(0.35, resolved.glass_opacity / 100).toFixed(2)
+    : alpha;
+  const hasBgImage = Boolean(resolved.background_image_rev);
+  const adaptiveCardAlpha = hasBgImage
+    ? Math.max(0.52, 1 - resolved.background_opacity / 160).toFixed(2)
+    : '1.00';
 
   const vars: Record<string, string> = {
     'color-scheme': light ? 'light' : 'dark',
     '--glass-rgb': bgRgb,
     '--glass-alpha': alpha,
+    '--glass-shell-alpha': glassShellAlpha,
     '--glass-a': alpha,
-    '--glass-blur': `${resolved.glass_blur}px`,
-    '--glass-filter': blurFilter,
-    '--gl': `rgba(${bgRgb}, ${alpha})`,
+    '--glass-blur': isGlass ? '0px' : `${resolved.glass_blur}px`,
+    '--glass-filter': isGlass ? 'none' : blurFilter,
+    '--gl': `rgba(${bgRgb}, ${glassShellAlpha})`,
     '--accent': accent,
     '--ac': accent,
     '--accent-rgb': accentRgb,
@@ -340,8 +358,11 @@ export function applyAppearanceToDocument(
     '--or': light ? '21,122,79' : '183,234,212',
     '--ui-zoom': String(resolved.ui_zoom / 100),
     '--background-image-alpha': bgImgAlpha,
+    '--card-bg-opacity': adaptiveCardAlpha,
     '--surface-floor': surface.floor,
-    '--surface-card': surface.card,
+    '--surface-card': hasBgImage && !isGlass
+      ? `color-mix(in srgb, ${surface.card} ${Math.round(Number(adaptiveCardAlpha) * 100)}%, transparent)`
+      : surface.card,
     '--surface-elevated': surface.elevated,
     '--surface-popover': surface.popover,
     '--specular-top': surface.specularTop,
@@ -361,6 +382,22 @@ export function applyAppearanceToDocument(
     '--cb': surface.card,
     '--ch': surface.elevated,
     '--sn': light ? 'rgba(15, 23, 42, 0.06)' : 'rgba(4, 8, 13, 0.42)',
+    '--lg-fill': accent,
+    '--lg-on': light ? '#18794e' : '#30d158',
+    '--lg-off': light ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.18)',
+    '--lg-destructive': light ? '#dc2626' : '#f47788',
+    '--lg-foreground': preset.colors.text,
+    '--lg-glass': isGlass ? `rgba(${bgRgb}, ${glassShellAlpha})` : surface.card,
+    '--lg-blur': isGlass ? '0px' : `${resolved.glass_blur}px`,
+    '--lg-rim-shine': light ? '0.65' : '0.85',
+    '--lg-corner-shape': 'squircle',
+    '--shadow-border': light
+      ? '0 0 0 1px oklch(0 0 0 / 0.06), 0 1px 2px -1px oklch(0 0 0 / 0.06), 0 2px 4px 0 oklch(0 0 0 / 0.04)'
+      : '0 0 0 1px oklch(1 0 0 / 0.08)',
+    '--shadow-border-hover': light
+      ? '0 0 0 1px oklch(0 0 0 / 0.1), 0 2px 6px -1px oklch(0 0 0 / 0.08)'
+      : '0 0 0 1px oklch(1 0 0 / 0.13)',
+    '--image-outline': light ? 'oklch(0 0 0 / 0.1)' : 'oklch(1 0 0 / 0.1)',
   };
 
   for (const [k, v] of Object.entries(vars)) {
@@ -373,8 +410,17 @@ export function applyAppearanceToDocument(
     applyBgCssToDoc(doc, null);
   }
 
-  if (doc.body) {
-    doc.body.style.zoom = `${resolved.ui_zoom}%`;
+  // Native WebviewWindow::set_zoom handles ui_zoom in Rust; clear any legacy CSS zoom
+  doc.body?.style?.removeProperty?.('zoom');
+
+  if (isSwitching && doc.documentElement.classList) {
+    const cls = doc.documentElement.classList;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => cls.remove('is-theme-switching'));
+    } else if (typeof setTimeout === 'function') {
+      const t = setTimeout(() => cls.remove('is-theme-switching'), 0) as unknown as { unref?: () => void };
+      t.unref?.();
+    }
   }
   return resolved;
 }

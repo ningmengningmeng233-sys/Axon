@@ -15,6 +15,7 @@ import {
   computeToolTokenSplit,
   formatDeltaBadgeText,
   localTodayKey,
+  middleEllipsisModel,
 } from '../shared/analytics.ts';
 import {
   renderHomeTrendSpline,
@@ -29,6 +30,8 @@ import {
 } from './analytics_views.ts';
 import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initGlisseGlass } from '../shared/glisse_glass.ts';
+import { renderIcon } from '../shared/icons.ts';
 import {
   askConfirm,
   createEmptyMonitorSnapshot,
@@ -421,7 +424,9 @@ function initPanelUi(): void {
   let reconnectNextAtMs: number | null = null;
   let tunnelRefreshTimer: number | null = null;
   let activityRefreshTimer: number | null = null;
+  let dayRolloverTimer: number | null = null;
   let stateReqSeq = 0;
+  let currencyReqSeq = 0;
   let domainDirty = false;
   let cfUrlDirty = false;
   let customUrlDirty = false;
@@ -430,6 +435,10 @@ function initPanelUi(): void {
   let reauthNoticed = false;
   let dragActive = false;
   let hubWizard: HubWizardController | null = null;
+  let disposeGlisse: () => void = () => {};
+  let disposePrism: () => void = () => {};
+  let lastSettingsTriggerEl: HTMLElement | null = null;
+  let lastMenuEditorTriggerEl: HTMLElement | null = null;
   const unlisteners: Array<() => void> = [];
   const renderTechErrorBox = (host: HTMLElement, mainText: string, detailText: string | null) => {
     host.replaceChildren(mk('span', undefined, mainText));
@@ -665,11 +674,14 @@ function initPanelUi(): void {
   }
   window.addEventListener('beforeunload', () => {
     disposePreviewOrb();
+    disposeGlisse();
+    disposePrism();
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     if (appearanceSaveTimer !== null) window.clearTimeout(appearanceSaveTimer);
     if (reconnectTimer !== null) window.clearInterval(reconnectTimer);
     if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
     if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
+    if (dayRolloverTimer !== null) window.clearInterval(dayRolloverTimer);
     for (const fn of unlisteners) {
       try {
         fn();
@@ -781,7 +793,9 @@ function initPanelUi(): void {
         mk('span', 'skin-option-tagline', preset.tagline),
       );
 
-      item.append(swatch, text, mk('span', 'skin-option-check', '✓'));
+      const checkEl = mk('span', 'skin-option-check');
+      checkEl.appendChild(renderIcon('check', { size: 12 }));
+      item.append(swatch, text, checkEl);
       item.addEventListener('click', (ev) => {
         ev.stopPropagation();
         applyPreset(preset);
@@ -965,7 +979,8 @@ function initPanelUi(): void {
   };
 
   applyAndSyncAppearance(DEFAULT_APPEARANCE_CONFIG, 'obsidian');
-  installPrismPointerFx(document);
+  disposePrism = installPrismPointerFx(document);
+  disposeGlisse = initGlisseGlass(document);
 
   // 模块显隐与顺序渲染
   const applyHomeModulesLayout = (prefs: ReadonlyArray<HomeModulePref>) => {
@@ -1161,7 +1176,14 @@ function initPanelUi(): void {
     const bar = byId('monitor-status-bar');
     const retryBtn = buttonById('btn-monitor-retry');
     const refreshBtn = buttonById('btn-refresh-monitor');
+    const scanBadge = byId('title-scan-indicator');
     if (refreshBtn) refreshBtn.classList.toggle('is-refreshing', currentMonitor.loading);
+    if (scanBadge) {
+      scanBadge.hidden = !currentMonitor.loading;
+      scanBadge.title = currentMonitor.tokscale_available
+        ? '正在后台扫描本机 AI 工具与套餐额度…'
+        : '正在自动下载并校验全机 AI 扫描引擎，完成后立即开扫…';
+    }
     if (!bar) return;
 
     if (!isTauriRuntime()) {
@@ -1172,15 +1194,8 @@ function initPanelUi(): void {
       return;
     }
     if (currentMonitor.loading) {
-      bar.hidden = false;
-      bar.className = 'monitor-status-bar';
-      setTxt(
-        'monitor-status-text',
-        currentMonitor.tokscale_available
-          ? '正在后台扫描本机 AI 工具与套餐额度…'
-          : '正在自动下载并校验全机 AI 扫描引擎，完成后立即开扫…',
-      );
-      if (retryBtn) retryBtn.hidden = true;
+      // 扫描态收拢到标题栏固定徽标，避免顶部插条弹跳导致 35px CLS 抖动
+      if (!bar.classList.contains('is-offline')) bar.hidden = true;
       return;
     }
     const hasCachedLimit = currentMonitor.limits.some((l) => l.status === 'cached' || l.status === 'error');
@@ -1504,7 +1519,8 @@ function initPanelUi(): void {
         const mWrap = mk('div', 'tool-models-sublist');
         for (const model of client.models.slice(0, 8)) {
           const mRow = mk('div', 'model-sub-row');
-          const mName = mk('span', 'model-sub-name', model.model);
+          const mName = mk('span', 'model-sub-name', middleEllipsisModel(model.model, 24));
+          mName.title = model.model;
           mName.title = `${model.provider} / ${model.model} | 输入 ${formatHeroTokens(model.input_tokens)} · 输出 ${formatHeroTokens(model.output_tokens)} · 缓存 ${formatHeroTokens(model.cache_read_tokens)}`;
           const speedText = model.ms_per_1k_tokens ? ` · ${Math.round(model.ms_per_1k_tokens)}ms/1k` : '';
           mRow.append(
@@ -1736,7 +1752,12 @@ function initPanelUi(): void {
     if (sessionsStage && activePanelView === 'sessions') {
       sessionsStage.replaceChildren();
       const tb = mk('div', 'subview-toolbar');
-      const leftMeta = mk('span', 'micro-label', `云电脑干活记录 · ${groups.length} 组`);
+      const summaryText = groups.length > 0
+        ? `云电脑干活记录 · ${groups.length} 组`
+        : diskFallback.length > 0
+          ? `本机备份还原 · ${diskFallback.length} 条`
+          : '云电脑干活记录 · 0 组';
+      const leftMeta = mk('span', 'micro-label', summaryText);
       const acts = mk('div', 'card-toolbar-actions');
       for (const mins of [5, 15] as const) {
         const count = mins === 5 ? undo.m5 : undo.m15;
@@ -1745,10 +1766,6 @@ function initPanelUi(): void {
         b.addEventListener('click', () => runTimedUndo(mins));
         acts.appendChild(b);
       }
-      const wide = mk('button', 'ctrl-btn ctrl-accent', '用量统计查看 ↗');
-      wide.type = 'button';
-      wide.addEventListener('click', () => openDashboard('sessions'));
-      acts.appendChild(wide);
       tb.append(leftMeta, acts);
       const fullList = mk('div', 'sessions-list');
       populateSessionsList(fullList, 24);
@@ -1789,6 +1806,7 @@ function initPanelUi(): void {
       const active = btn.dataset.panelView === activePanelView;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
+      if (btn.classList.contains('quick-pill')) btn.hidden = active;
     });
 
     syncBridgeBarVisibility();
@@ -1877,10 +1895,33 @@ function initPanelUi(): void {
     }
   };
 
+  const openSettingsDrawer = () => {
+    if (!settingsDrawer) return;
+    if (settingsDrawer.hidden && document.activeElement instanceof HTMLElement) {
+      lastSettingsTriggerEl = document.activeElement;
+    }
+    settingsDrawer.hidden = false;
+    byId('btn-close-drawer')?.focus();
+  };
+
+  const closeSettingsDrawer = () => {
+    if (!settingsDrawer || settingsDrawer.hidden) return;
+    settingsDrawer.hidden = true;
+    if (lastSettingsTriggerEl?.isConnected) {
+      lastSettingsTriggerEl.focus();
+      lastSettingsTriggerEl = null;
+    }
+  };
+
   const switchPanelView = (view: ActivePanelView) => {
     activePanelView = view;
-    if (settingsDrawer && !settingsDrawer.hidden) settingsDrawer.hidden = true;
+    closeSettingsDrawer();
     renderActiveSubview();
+    const flow = document.querySelector<HTMLElement>('.modules-flow');
+    if (flow) flow.scrollTop = 0;
+    const stage = document.querySelector<HTMLElement>('.view-stage');
+    if (stage) stage.scrollTop = 0;
+    window.scrollTo?.(0, 0);
   };
 
   // 设置页：额度凭据列表
@@ -1920,11 +1961,15 @@ function initPanelUi(): void {
         const secretInput = mk('input');
         secretInput.type = 'password';
         secretInput.placeholder = item.placeholder;
+        const baseUrlStorageKey = `lingohub.v2.limitBaseUrl.${item.id}`;
         let baseUrlInput: HTMLInputElement | null = null;
         if (item.needsBaseUrl) {
           baseUrlInput = mk('input');
           baseUrlInput.type = 'text';
           baseUrlInput.placeholder = '接口网址（如 https://api.example.com）';
+          try {
+            baseUrlInput.value = localStorage.getItem(baseUrlStorageKey) ?? '';
+          } catch {}
           form.appendChild(baseUrlInput);
         }
         form.appendChild(secretInput);
@@ -1934,7 +1979,16 @@ function initPanelUi(): void {
         saveBtn.type = 'button';
         saveBtn.addEventListener('click', () => {
           const secret = secretInput.value.trim();
+          if (!secret) {
+            showToast('请先输入凭据密钥；如需删除请点击「清除」');
+            secretInput.focus();
+            return;
+          }
           const baseUrl = baseUrlInput?.value.trim() || null;
+          try {
+            if (baseUrl) localStorage.setItem(baseUrlStorageKey, baseUrl);
+            else localStorage.removeItem(baseUrlStorageKey);
+          } catch {}
           void ipc
             .setLimitCredential(item.id, secret, baseUrl)
             .then((limits) => {
@@ -1948,6 +2002,9 @@ function initPanelUi(): void {
         const clearBtn = mk('button', 'micro-btn', '清除');
         clearBtn.type = 'button';
         clearBtn.addEventListener('click', () => {
+          try {
+            localStorage.removeItem(baseUrlStorageKey);
+          } catch {}
           void ipc
             .setLimitCredential(item.id, '', null)
             .then((limits) => {
@@ -2015,7 +2072,13 @@ function initPanelUi(): void {
     );
     renderActiveSubview();
     if (isTauriRuntime()) {
-      void ipc.updateMonitorConfig({ currency: currentCurrency }).then(commitSnapshot).catch(fail);
+      const reqSeq = ++currencyReqSeq;
+      void ipc
+        .updateMonitorConfig({ currency: currentCurrency })
+        .then((snap) => {
+          if (reqSeq === currencyReqSeq) commitSnapshot(snap);
+        })
+        .catch(fail);
     }
   };
 
@@ -2049,7 +2112,7 @@ function initPanelUi(): void {
     const updateStatusText = () => {
       const countdown = reconnectNextAtMs !== null ? Math.max(0, Math.ceil((reconnectNextAtMs - Date.now()) / 1000)) : null;
       const statusText = kill
-        ? '● 已急停 (只让 AI 看)'
+        ? '● 已断开 (只让 AI 看)'
         : ph === 'Online'
           ? `● ${lbl} · ${st.latency_ms}ms`
           : ph === 'Starting'
@@ -2070,16 +2133,16 @@ function initPanelUi(): void {
 
       const wsLabel = basenameOf(snap?.config.active_workspace);
       const chipText = kill
-        ? '云电脑：已急停'
+        ? '已断开'
         : ph === 'Online'
-          ? '云电脑：已连接'
+          ? '已连接'
           : ph === 'Starting' || ph === 'Probing'
-            ? '云电脑：连接中'
+            ? '连接中'
             : ph === 'DegradedReconnecting'
-              ? `云电脑：重连#${st.attempt}`
+              ? `重连#${st.attempt}`
               : ph === 'Error'
-                ? '云电脑：出错'
-                : '云电脑：未连接';
+                ? '连接出错'
+                : '未连接';
       setTxt('bridge-chip-label', chipText);
       const chipBtn = buttonById('btn-bridge-toggle');
       if (chipBtn) chipBtn.title = `${lbl} · ${wsLabel} · 云电脑连接状态`;
@@ -2120,7 +2183,8 @@ function initPanelUi(): void {
     const bk = buttonById('btn-kill-switch');
     if (bk) {
       bk.classList.toggle('active', kill);
-      bk.textContent = kill ? '恢复' : '急停';
+      bk.textContent = kill ? '已断开 · 点此恢复' : '断开';
+      bk.title = kill ? '已断开 · 点此恢复云电脑连接 (Ctrl+Shift+Alt+X)' : '立刻断开云端连接 (Ctrl+Shift+Alt+X)';
     }
 
     const pendingCount = snap?.pending_approvals_count ?? 0;
@@ -2222,9 +2286,21 @@ function initPanelUi(): void {
     },
   });
 
-  const confirmJobSwitch = (activeJobs: number) =>
-    typeof window.confirm !== 'function' ||
-    window.confirm(`当前文件夹仍有 ${activeJobs} 个后台任务在运行，切换将终止这些任务，确定继续？`);
+  const completeSwitchWithConfirm = async (
+    res: Parameters<typeof completeWorkspaceSwitch>[0],
+    fallbackPath: string | null,
+  ): Promise<boolean> => {
+    if (!res) return false;
+    if (res.switched) return true;
+    if (!res.requires_job_confirm) return false;
+    const ok = await askConfirm(
+      `当前文件夹仍有 ${res.active_job_count} 个后台任务在运行，切换将终止这些任务，确定继续？`,
+      '确认切换',
+    );
+    if (!ok) return false;
+    const done = await completeWorkspaceSwitch(res, fallbackPath, ipc.switchWorkspace, () => true);
+    return Boolean(done);
+  };
 
   const renderSnapshot = (snap: AppStateSnapshot) => {
     currentSnap = snap;
@@ -2288,7 +2364,7 @@ function initPanelUi(): void {
         const top = mk('div', 'ws-menu-top');
         top.append(
           mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只让 AI 看' : ''}`),
-          mk('small', undefined, isCur ? '✓ 当前' : ''),
+          mk('small', undefined, isCur ? '当前' : ''),
         );
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
         btn.addEventListener('click', () => {
@@ -2297,7 +2373,7 @@ function initPanelUi(): void {
           void ipc
             .switchWorkspace(bm.path, false)
             .then(async (res) => {
-              if (await completeWorkspaceSwitch(res, bm.path, ipc.switchWorkspace, confirmJobSwitch)) {
+              if (await completeSwitchWithConfirm(res, bm.path)) {
                 showToast('已切换给 AI 的文件夹');
                 await refreshState();
               }
@@ -2315,7 +2391,54 @@ function initPanelUi(): void {
       wsSelectMenu.appendChild(addBtn);
     }
 
-    setHid('legacy-banner', snap.has_ngrok_token && snap.tunnel_state.phase === 'Online');
+    const wsExcBar = byId('ws-exceptions-bar');
+    if (wsExcBar) {
+      wsExcBar.replaceChildren();
+      const prefixes = cfg.workspace_policies?.[snap.active_workspace_id]?.allowed_command_prefixes ?? [];
+      const hasAnyExc = Boolean(snap.workspace_trusted) || prefixes.length > 0;
+      wsExcBar.hidden = !hasAnyExc;
+      if (snap.workspace_trusted) {
+        const chip = mk('span', 'ws-exc-chip');
+        const lbl = mk('span', undefined, '例外：始终允许此文件夹');
+        const revBtn = mk('button', 'ws-exc-revoke', '收回');
+        revBtn.type = 'button';
+        revBtn.addEventListener('click', () => {
+          void ipc
+            .setWorkspaceTrust(false)
+            .then(() => {
+              showToast('已收回「始终允许此文件夹」');
+              return refreshState();
+            })
+            .catch(fail);
+        });
+        chip.append(lbl, revBtn);
+        wsExcBar.appendChild(chip);
+      }
+      for (const prefix of prefixes) {
+        const chip = mk('span', 'ws-exc-chip');
+        const lbl = mk('span', undefined, `放行命令：${prefix}`);
+        lbl.title = prefix;
+        const revBtn = mk('button', 'ws-exc-revoke', '收回');
+        revBtn.type = 'button';
+        revBtn.addEventListener('click', () => {
+          void ipc
+            .revokeCommandPrefix(snap.active_workspace_id, prefix)
+            .then((ok) => {
+              showToast(ok ? `已收回「${prefix}」自动放行` : '未找到该放行规则');
+              return refreshState();
+            })
+            .catch(fail);
+        });
+        chip.append(lbl, revBtn);
+        wsExcBar.appendChild(chip);
+      }
+    }
+
+    let legacyImported = false;
+    try {
+      legacyImported = localStorage.getItem('lingohub.v2.legacyImported') === '1';
+    } catch {}
+    setHid('legacy-banner', snap.has_ngrok_token || snap.has_cf_token || legacyImported);
     document.querySelectorAll<HTMLInputElement>('input[name="tunnel"]').forEach((r) => {
       r.checked = r.value === cfg.tunnel_kind;
     });
@@ -2357,7 +2480,7 @@ function initPanelUi(): void {
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
 
-    setTxt('ver-label', snap.is_portable ? '智枢 试验版 v2.0.0（绿色便携）' : '智枢 试验版 v2.0.0');
+    setTxt('ver-label', snap.is_portable ? '智枢 试验版 v2.1.0（绿色便携）' : '智枢 试验版 v2.1.0');
 
     const oauthList = byId('oauth-client-list');
     if (oauthList) {
@@ -2519,7 +2642,12 @@ function initPanelUi(): void {
   const openSettingsGroup = (groupId: string) => {
     closeMenus();
     closeMenuEditorModal();
-    if (settingsDrawer) settingsDrawer.hidden = false;
+    hubWizard?.close();
+    if (settingsSearchInput && settingsSearchInput.value) {
+      settingsSearchInput.value = '';
+      applySettingsSearch('');
+    }
+    openSettingsDrawer();
     document.querySelectorAll('.settings-collapsible-group').forEach((g) => {
       if (g instanceof HTMLElement) {
         setGroupExpanded(g, g.dataset.settingsGroup === groupId);
@@ -2599,10 +2727,8 @@ function initPanelUi(): void {
     void ipc.openDashboardWindow(tab, modelHint ?? null).catch(failMsg('打开用量统计失败'));
   };
 
-  byId('btn-open-dashboard')?.addEventListener('click', () => openDashboard('overview'));
   byId('btn-clients-dashboard')?.addEventListener('click', () => switchPanelView('tools'));
   byId('btn-heatmap-compare')?.addEventListener('click', () => switchPanelView('trends'));
-  byId('btn-heatmap-dashboard')?.addEventListener('click', () => openDashboard('overview'));
   byId('btn-sessions-dashboard')?.addEventListener('click', () => {
     bridgeBarExpanded = true;
     syncBridgeBarVisibility();
@@ -2619,10 +2745,6 @@ function initPanelUi(): void {
       sessions: 'sessions',
     };
     openDashboard(tabMap[activePanelView]);
-  });
-  byId('btn-footer-settings')?.addEventListener('click', () => {
-    closeMenus();
-    if (settingsDrawer) settingsDrawer.hidden = !settingsDrawer.hidden;
   });
 
   byId('btn-view-cycle')?.addEventListener('click', () => {
@@ -2665,10 +2787,11 @@ function initPanelUi(): void {
     closeMenus();
     closeMenuEditorModal();
     hubWizard?.close();
-    if (settingsDrawer) settingsDrawer.hidden = !settingsDrawer.hidden;
+    if (settingsDrawer?.hidden) openSettingsDrawer();
+    else closeSettingsDrawer();
   });
   byId('btn-close-drawer')?.addEventListener('click', () => {
-    if (settingsDrawer) settingsDrawer.hidden = true;
+    closeSettingsDrawer();
   });
   byId('btn-min-panel')?.addEventListener('click', () => {
     closeMenus();
@@ -2805,19 +2928,24 @@ function initPanelUi(): void {
     });
   });
 
-  byId('btn-kill-switch')?.addEventListener('click', () => {
+  byId('btn-kill-switch')?.addEventListener('click', (ev) => {
+    const btn = ev.currentTarget instanceof HTMLButtonElement ? ev.currentTarget : null;
+    if (btn) btn.disabled = true;
     const killed = Boolean(currentSnap?.kill_switched);
     void (killed ? ipc.releaseKillSwitch() : ipc.triggerKillSwitch())
       .then(refreshState)
-      .then(() => showToast(killed ? '已恢复云电脑连接' : '已急停，AI 暂时无法操作电脑'))
-      .catch(fail);
+      .then(() => showToast(killed ? '已恢复云电脑连接' : '已断开，AI 暂时无法操作电脑'))
+      .catch(fail)
+      .finally(() => {
+        if (btn) btn.disabled = false;
+      });
   });
 
   byId('btn-pick-ws')?.addEventListener('click', () => {
     void ipc
       .pickWorkspaceFolder()
       .then(async (r) => {
-        if (await completeWorkspaceSwitch(r, null, ipc.switchWorkspace, confirmJobSwitch)) {
+        if (await completeSwitchWithConfirm(r, null)) {
           showToast('已切换给 AI 的文件夹');
           await refreshState();
         }
@@ -3035,8 +3163,12 @@ function initPanelUi(): void {
       reader.readAsDataURL(file);
     });
 
+  inputBgImage?.addEventListener('click', () => {
+    if (inputBgImage) inputBgImage.value = '';
+  });
   inputBgImage?.addEventListener('change', () => {
     const file = inputBgImage.files?.[0];
+    inputBgImage.value = '';
     if (!file) return;
     if (file.size > 12 * 1024 * 1024) {
       showToast('原图请控制在 12MB 以内');
@@ -3272,7 +3404,7 @@ function initPanelUi(): void {
     localStorage.removeItem(CUSTOM_SKIN_KEY);
     syncCustomSkinButton();
     syncActiveOrbSkinUi(currentSnap?.config.skin ?? 'prism');
-    void ipc.clearBallCustomSkin().catch(() => {});
+    void ipc.clearBallCustomSkin().catch(failMsg('清除自定义皮肤失败'));
     showToast('已恢复内置皮肤');
   });
   byId('btn-import-legacy')?.addEventListener('click', () => {
@@ -3280,6 +3412,9 @@ function initPanelUi(): void {
       .applyLegacyImport()
       .then((o) => {
         domainDirty = false;
+        try {
+          localStorage.setItem('lingohub.v2.legacyImported', '1');
+        } catch {}
         commitSnapshot(o.snapshot);
         const p = [o.workspace_applied && '文件夹', o.tunnel_applied && '连接线路', o.secrets_imported && '连接密码'].filter(Boolean);
         const msg = p.length ? `已导入：${p.join('、')}` : '未发现需覆盖项';
@@ -3381,7 +3516,7 @@ function initPanelUi(): void {
         void ipc
           .undoCheckpoint(cp.id)
           .then(() => {
-            showToast(`✅ 已还原「${cp.target_name}」`);
+            showToast(`已还原「${cp.target_name}」`);
             void loadCheckpoints();
             void refreshState();
           })
@@ -3408,7 +3543,7 @@ function initPanelUi(): void {
       .copyPortableToDesktop()
       .then((dest) => {
         setHid('temp-dir-banner', true);
-        showToast(`✅ 已复制到桌面文件夹：${dest}，下次从桌面启动即可保住配置`);
+        showToast(`已复制到桌面文件夹：${dest}，下次从桌面启动即可保住配置`);
       })
       .catch(failMsg('复制到桌面失败'));
   });
@@ -3449,7 +3584,7 @@ function initPanelUi(): void {
     { target: 'toggle_tunnel', label: '开始/停止连接', desc: '一键开始或断开云电脑连接' },
     { target: 'open_hub_wizard', label: '连接向导', desc: '云电脑/手机/本机软件' },
     { target: 'open_qr_popup', label: '手机扫码', desc: '离线生成直连二维码' },
-    { target: 'toggle_kill_switch', label: '一键急停', desc: '立即断开 AI 操控' },
+    { target: 'toggle_kill_switch', label: '一键断开', desc: '立刻断开云端连接' },
     { target: 'copy_bridge', label: '复制连接地址', desc: '一键复制给云电脑' },
     { target: 'open_dashboard', label: '用量统计', desc: '看趋势与明细' },
     { target: 'open_fingerprint_tab', label: '中转站验真', desc: '测 AI 是不是真货' },
@@ -3508,10 +3643,24 @@ function initPanelUi(): void {
   const openMenuEditorModal = () => {
     closeMenus();
     renderMenuShortcutsEditor();
-    if (menuEditorModal) menuEditorModal.hidden = false;
+    if (menuEditorModal) {
+      if (menuEditorModal.hidden && document.activeElement instanceof HTMLElement) {
+        lastMenuEditorTriggerEl = document.activeElement;
+      }
+      menuEditorModal.hidden = false;
+      byId('btn-close-menu-editor')?.focus();
+    }
   };
   const closeMenuEditorModal = () => {
-    if (menuEditorModal) menuEditorModal.hidden = true;
+    if (menuEditorModal && !menuEditorModal.hidden) {
+      menuEditorModal.hidden = true;
+      if (lastMenuEditorTriggerEl?.isConnected) {
+        lastMenuEditorTriggerEl.focus();
+        lastMenuEditorTriggerEl = null;
+      }
+    } else if (menuEditorModal) {
+      menuEditorModal.hidden = true;
+    }
     if (ccUrlDrawer) ccUrlDrawer.hidden = true;
     btnCcToggleUrl?.classList.remove('is-open');
   };
@@ -3587,7 +3736,8 @@ function initPanelUi(): void {
         ico.innerHTML = ccIconSvg({ kind: 'builtin', target: tool.target });
         const text = mk('span', 'cc-lib-text');
         text.append(mk('span', 'cc-lib-name', tool.label), mk('span', 'cc-lib-desc', tool.desc));
-        const badge = mk('span', 'cc-lib-badge', isSelected ? '✓' : '+');
+        const badge = mk('span', 'cc-lib-badge', isSelected ? undefined : '+');
+        if (isSelected) badge.appendChild(renderIcon('check', { size: 12 }));
         card.append(ico, text, badge);
         card.addEventListener('click', () => {
           if (isSelected) {
@@ -3742,7 +3892,7 @@ function initPanelUi(): void {
       return;
     }
     closeMenus();
-    if (settingsDrawer) settingsDrawer.hidden = true;
+    closeSettingsDrawer();
   });
   window.addEventListener('storage', (e) => {
     if (e.key === CUSTOM_SKIN_KEY) syncCustomSkinButton();
@@ -3817,12 +3967,13 @@ function initPanelUi(): void {
   hubWizard = initHubWizard({
     showToast,
     onRefreshMainState: refreshState,
+    getAppState: () => currentSnap,
     isCloudBlocked: () => Boolean(currentRemoteConfig?.force_blocked),
     getRemoteConfig: () => currentRemoteConfig,
     onOpen: () => {
       closeMenus();
       closeMenuEditorModal();
-      if (settingsDrawer) settingsDrawer.hidden = true;
+      closeSettingsDrawer();
     },
   });
 
@@ -3897,17 +4048,34 @@ function initPanelUi(): void {
     quiet(loadCheckpoints());
   }));
 
-  void listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
+  trackUnlisten(listenEvent<string>(TAURI_EVENTS.OPEN_SETTINGS, (target) => {
     closeMenus();
-    if (target === 'hub-wizard' || target === 'hub-services' || target === 'hub-qr') {
-      if (settingsDrawer) settingsDrawer.hidden = true;
+    if (
+      target === 'hub-wizard' ||
+      target === 'hub-services' ||
+      target === 'hub-qr' ||
+      target === 'hub-wechat' ||
+      target === 'hub-gemini' ||
+      target === 'hub-phone'
+    ) {
+      closeSettingsDrawer();
       closeMenuEditorModal();
-    hubWizard?.open(target === 'hub-services' ? 'apps' : target === 'hub-qr' ? 'apps' : 'home');
+      const tab =
+        target === 'hub-services' || target === 'hub-qr'
+          ? 'apps'
+          : target === 'hub-wechat'
+            ? 'wechat'
+            : target === 'hub-gemini'
+              ? 'gemini'
+              : target === 'hub-phone'
+                ? 'phone'
+                : 'home';
+      hubWizard?.open(tab);
       return;
     }
     hubWizard?.close();
     if (target === 'ball-menu-editor') {
-      if (settingsDrawer) settingsDrawer.hidden = true;
+      closeSettingsDrawer();
       openMenuEditorModal();
       return;
     }
@@ -3916,35 +4084,35 @@ function initPanelUi(): void {
       return;
     }
     closeMenuEditorModal();
-    if (settingsDrawer) settingsDrawer.hidden = false;
-  });
-  void listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
+    openSettingsDrawer();
+  }));
+  trackUnlisten(listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snap) => {
     if (document.hidden) {
       currentMonitor = snap;
       dirtyMonitor = true;
       return;
     }
     renderMonitorSnapshot(snap);
-  });
-  void listenEvent<BallPrefsPayload>(TAURI_EVENTS.BALL_PREFS_UPDATED, (p) => {
+  }));
+  trackUnlisten(listenEvent<BallPrefsPayload>(TAURI_EVENTS.BALL_PREFS_UPDATED, (p) => {
     if (p?.ball_size) {
       syncBallSizeUi(p.ball_size);
       if (currentSnap) currentSnap.config.ball_size = p.ball_size;
     }
-  });
-  void listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
+  }));
+  trackUnlisten(listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
     const show = Boolean(visible);
     setChk(optShowBall, show);
     syncSkinBallToggle(show);
     if (currentSnap) currentSnap.config.show_ball = show;
-  });
-  void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
+  }));
+  trackUnlisten(listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
     if (document.hidden) {
       pendingAppearance = payload;
       return;
     }
     applyAndSyncAppearance(payload.appearance, payload.theme);
-  });
+  }));
 
   // 初始渲染（支持无 Tauri 静态预览零报错）
   applyHomeModulesLayout(currentModulePrefs);
@@ -3972,7 +4140,7 @@ function initPanelUi(): void {
 
     let lastRenderedDayKey = localTodayKey();
     let lastVisibleRefreshMs = Date.now();
-    window.setInterval(() => {
+    dayRolloverTimer = window.setInterval(() => {
       if (document.hidden) return;
       const nowKey = localTodayKey();
       if (nowKey !== lastRenderedDayKey) {
@@ -4006,7 +4174,7 @@ function initPanelUi(): void {
 if (typeof document !== 'undefined') {
   const start = () => {
     initPanelUi();
-    installBrandGuard({ brandSelector: '.brand-mark', expectedTokens: ['智枢', '试验版'] });
+    installBrandGuard({ brandSelector: '.brand-mark', expectedTokens: ['智枢'] });
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();

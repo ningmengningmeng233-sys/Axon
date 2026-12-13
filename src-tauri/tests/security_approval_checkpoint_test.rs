@@ -22,16 +22,16 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
     let fp = ApprovalFingerprint {
         workspace_id: "ws1".into(),
         tool_name: "run_command".into(),
-        canonical_args_hash: "rm_rf_hash".into(),
+        canonical_args_hash: "yellow_cmd_hash".into(),
     };
     let decision = gate
         .request(
             ApprovalRequest {
                 id: "req-park".into(),
                 workspace_id: "ws1".into(),
-                kind: ApprovalKind::Command(RiskLevel::Red),
-                title: "red".into(),
-                detail: "rm -rf".into(),
+                kind: ApprovalKind::Command(RiskLevel::Yellow),
+                title: "yellow".into(),
+                detail: "npm run build".into(),
                 diff_preview: None,
                 allow_session_grant: false,
                 editable_command: None,
@@ -48,7 +48,7 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
     tokio::time::sleep(Duration::from_millis(70)).await;
     assert_eq!(reminders.load(Ordering::SeqCst), 1);
 
-    // Approve parked item -> issues 10-min single-use pass for same fingerprint
+    // Approve parked item -> issues 10-min single-use pass for same non-redline fingerprint
     assert!(gate.resolve("req-park", true, false));
     assert_eq!(gate.pending_count(), 0);
 
@@ -58,9 +58,9 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
             ApprovalRequest {
                 id: "req-park-retry".into(),
                 workspace_id: "ws1".into(),
-                kind: ApprovalKind::Command(RiskLevel::Red),
-                title: "red".into(),
-                detail: "rm -rf".into(),
+                kind: ApprovalKind::Command(RiskLevel::Yellow),
+                title: "yellow".into(),
+                detail: "npm run build".into(),
                 fingerprint: Some(fp.clone()),
                 ..Default::default()
             },
@@ -76,9 +76,9 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
             ApprovalRequest {
                 id: "req-diff-args".into(),
                 workspace_id: "ws1".into(),
-                kind: ApprovalKind::Command(RiskLevel::Red),
-                title: "red".into(),
-                detail: "rm -rf other".into(),
+                kind: ApprovalKind::Command(RiskLevel::Yellow),
+                title: "yellow".into(),
+                detail: "npm run test".into(),
                 fingerprint: Some(ApprovalFingerprint {
                     workspace_id: "ws1".into(),
                     tool_name: "run_command".into(),
@@ -92,6 +92,51 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
         )
         .await;
     assert_eq!(diff_dec, ApprovalDecision::Denied);
+
+    // Hard redline Command(Red) must NEVER grant one-time pass even after parked resolution
+    let red_fp = ApprovalFingerprint {
+        workspace_id: "ws1".into(),
+        tool_name: "run_command".into(),
+        canonical_args_hash: "rm_rf_hash".into(),
+    };
+    let red_parked = gate
+        .request(
+            ApprovalRequest {
+                id: "req-red-park".into(),
+                workspace_id: "ws1".into(),
+                kind: ApprovalKind::Command(RiskLevel::Red),
+                title: "red".into(),
+                detail: "rm -rf".into(),
+                fingerprint: Some(red_fp.clone()),
+                ..Default::default()
+            },
+            &|_| {},
+        )
+        .await;
+    assert!(matches!(red_parked, ApprovalDecision::ParkedRetry));
+    assert!(gate.resolve("req-red-park", true, false));
+    let g_red_retry = gate.clone();
+    let prompted_again = Arc::new(AtomicUsize::new(0));
+    let pa = Arc::clone(&prompted_again);
+    let red_retry = gate
+        .request(
+            ApprovalRequest {
+                id: "req-red-park-retry".into(),
+                workspace_id: "ws1".into(),
+                kind: ApprovalKind::Command(RiskLevel::Red),
+                title: "red".into(),
+                detail: "rm -rf".into(),
+                fingerprint: Some(red_fp),
+                ..Default::default()
+            },
+            &move |r| {
+                pa.fetch_add(1, Ordering::SeqCst);
+                assert!(g_red_retry.resolve(&r.id, false, false));
+            },
+        )
+        .await;
+    assert_eq!(prompted_again.load(Ordering::SeqCst), 1);
+    assert_eq!(red_retry, ApprovalDecision::Denied);
 
     let red_dec = gate
         .request(

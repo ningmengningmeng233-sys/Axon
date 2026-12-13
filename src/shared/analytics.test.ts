@@ -4,10 +4,15 @@ import {
   buildAreaSplineModel,
   buildRichTrendChartModel,
   buildSparkBarsModel,
+  computeCacheHitRate,
   computeComparisonMatrix,
   computePeriodComparison,
   computeToolTokenSplit,
+  decodeWorkspaceSlug,
   formatDeltaBadgeText,
+  formatWorkspaceProjectName,
+  isUnassignedWorkspace,
+  middleEllipsisModel,
 } from './analytics.ts';
 import type { DailyUsageBucket } from './ipc.ts';
 
@@ -149,4 +154,57 @@ test('buildRichTrendChartModel produces dense zero-filled points, curve, area, m
   assert.equal(cost.linePath.includes('NaN'), false);
   const shares = cost.points[5].segments.reduce((sum, seg) => sum + seg.share, 0);
   assert.ok(shares <= 1.0001 && shares > 0);
+});
+
+test('ma7 preserves sub-cent precision and formatDeltaBadgeText caps >999% spikes', () => {
+  const smallCostHistory = [
+    makeDay('2026-11-27', 1000, 0.004, 'codex'),
+    makeDay('2026-11-28', 1000, 0.001, 'codex'),
+  ];
+  const chart = buildRichTrendChartModel(smallCostHistory, {
+    days: 7,
+    metric: 'cost',
+    liveTodayTokens: 1000,
+    liveTodayCostUsd: 0.001,
+    todayKey: '2026-11-28',
+  });
+  const lastMa7 = chart.points[chart.points.length - 1].ma7;
+  assert.ok(lastMa7 > 0 && lastMa7 < 0.002, `expected unrounded small ma7, got ${lastMa7}`);
+  assert.ok(Math.abs(lastMa7 - 0.005 / 7) < 1e-9);
+
+  assert.equal(formatDeltaBadgeText(1987, '昨日').text, '较昨日 +>999%');
+  assert.equal(formatDeltaBadgeText(1000, '前 7 天').text, '较前 7 天 +>999%');
+  assert.equal(formatDeltaBadgeText(-1200, '昨日').text, '较昨日 ->999%');
+  assert.equal(formatDeltaBadgeText(999, '昨日').text, '较昨日 +999%');
+});
+
+test('middleEllipsisModel preserves tier suffixes, decodeWorkspaceSlug handles slugs & unassigned, and computeCacheHitRate includes cache_write_tokens', () => {
+  const high = middleEllipsisModel('gemini-4-hydrogen-high', 18);
+  const xhigh = middleEllipsisModel('gemini-4-hydrogen-xhigh', 18);
+  assert.ok(high.length <= 18 && high.includes('…'));
+  assert.ok(xhigh.length <= 18 && xhigh.includes('…'));
+  assert.ok(high.endsWith('high'));
+  assert.ok(xhigh.endsWith('xhigh'));
+  assert.notEqual(high, xhigh);
+  assert.equal(middleEllipsisModel('gpt-5.4', 18), 'gpt-5.4');
+
+  assert.equal(isUnassignedWorkspace('__unassigned_workspace__'), true);
+  assert.equal(isUnassignedWorkspace('Unknown Workspace'), true);
+  assert.equal(isUnassignedWorkspace('LingoBall-v2'), false);
+
+  assert.equal(decodeWorkspaceSlug('__unassigned_workspace__'), '未归类文件夹');
+  assert.equal(decodeWorkspaceSlug('c-users-dev-desktop-lingoball-v2'), 'lingoball-v2');
+  assert.equal(decodeWorkspaceSlug('C:\\Projects\\MyApp'), 'MyApp');
+
+  const unassignedProj = formatWorkspaceProjectName('__unassigned_workspace__', '__unassigned_workspace__', null);
+  assert.equal(unassignedProj.isUnassigned, true);
+  assert.equal(unassignedProj.label, '未归类文件夹');
+
+  // Cache hit rate must include cache_write_tokens in denominator
+  const hit = computeCacheHitRate({
+    input_tokens: 100,
+    cache_read_tokens: 300,
+    cache_write_tokens: 100,
+  });
+  assert.equal(hit, 60); // 300 / (100 + 300 + 100) = 60%
 });

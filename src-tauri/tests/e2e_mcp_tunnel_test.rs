@@ -88,12 +88,13 @@ async fn e2e_local_mcp_13_tools_sse_keepalive_and_manage_job() {
     let list_body = list_resp.text().await.unwrap();
     let list_json = extract_mcp_json(&list_ct, &list_body);
     let tools_arr = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_arr.len(), 19);
+    assert_eq!(tools_arr.len(), 20);
     assert!(tools_arr.iter().any(|t| t["name"] == "get_dropped_files"));
     assert!(tools_arr.iter().any(|t| t["name"] == "phone_adb_status"));
     assert!(tools_arr.iter().any(|t| t["name"] == "read_dropped_file"));
     assert!(tools_arr.iter().any(|t| t["name"] == "phone_screen"));
     assert!(tools_arr.iter().any(|t| t["name"] == "phone_control"));
+    assert!(tools_arr.iter().any(|t| t["name"] == "window_screenshot"));
 
     // 2b. tools/call get_dropped_files
     let drop_resp = client

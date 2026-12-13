@@ -297,6 +297,10 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .bm-qr-meta {
   font-size: 12px;
   color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -319,7 +323,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   color: var(--text);
   font-size: 13px;
   font-weight: 600;
-  transition: background 100ms ease, border-color 100ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  transition: background 120ms var(--lg-ease, ease), border-color 120ms var(--lg-ease, ease);
 }
 .bm-qr-act:hover,
 .bm-drop-btn:hover {
@@ -486,6 +494,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -734,4 +743,16 @@ html[data-theme="light"] .bm-foot-btn {
 html[data-theme="light"] .bm-glance:hover,
 html[data-theme="light"] .bm-tile:hover {
   background: rgba(var(--accent-rgb, 37, 99, 235), 0.09);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

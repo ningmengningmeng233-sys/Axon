@@ -522,6 +522,12 @@ export function formatDeltaBadgeText(deltaPercent: number | null, previousLabel:
   if (!previousLabel) return { text: '', direction: 'neutral' };
   if (deltaPercent === null) return { text: `${previousLabel}无记录`, direction: 'neutral' };
   if (Math.abs(deltaPercent) < 0.5) return { text: `较${previousLabel} 持平`, direction: 'flat' };
+  if (deltaPercent > 999) {
+    return { text: `较${previousLabel} +>999%`, direction: 'up' };
+  }
+  if (deltaPercent < -999) {
+    return { text: `较${previousLabel} ->999%`, direction: 'down' };
+  }
   const sign = deltaPercent > 0 ? '+' : '';
   const rounded = Math.abs(deltaPercent) >= 100 ? Math.round(deltaPercent) : Math.round(deltaPercent * 10) / 10;
   return {
@@ -802,7 +808,7 @@ export function buildRichTrendChartModel(
       value,
       tokens: row.tokens,
       costUsd: row.costUsd,
-      ma7: round2(ma7),
+      ma7,
       ma7Y: round2(ma7Y),
       topClientId: row.topClientId,
       topClientShare: row.topClientShare,
@@ -872,5 +878,117 @@ export function computeToolTokenSplit(client: Pick<ClientUsageItem, 'input_token
     outputTokens: safeNum(client.output_tokens),
     reasoningTokens: safeNum(client.reasoning_tokens),
     totalInputTokens,
+  };
+}
+
+/** Unified cache hit rate (%) across panel & dashboard: denominator always includes cache_write_tokens. */
+export function computeCacheHitRate(input: {
+  input_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+}): number {
+  const read = safeNum(input.cache_read_tokens);
+  const denom = safeNum(input.input_tokens) + read + safeNum(input.cache_write_tokens);
+  return denom > 0 ? (read / denom) * 100 : 0;
+}
+
+/** Smart middle ellipsis for long model names, preserving trailing tier suffix (e.g. -high / -xhigh / :32b). */
+export function middleEllipsisModel(name: string | null | undefined, maxLen = 22): string {
+  const clean = String(name ?? '').trim();
+  const limit = Math.max(8, Math.round(maxLen));
+  if (clean.length <= limit) return clean;
+
+  const sepIdx = Math.max(clean.lastIndexOf('-'), clean.lastIndexOf(':'), clean.lastIndexOf('_'));
+  let tailLen = sepIdx > 0 ? clean.length - sepIdx - 1 : 0;
+  if (tailLen < 3 || tailLen > Math.floor(limit * 0.45)) {
+    tailLen = Math.min(7, Math.max(4, Math.floor(limit * 0.32)));
+  }
+  const headLen = Math.max(3, limit - tailLen - 1);
+  return `${clean.slice(0, headLen)}…${clean.slice(clean.length - tailLen)}`;
+}
+
+export const UNASSIGNED_WORKSPACE_KEY = '__unassigned_workspace__';
+
+export function isUnassignedWorkspace(value: string | null | undefined): boolean {
+  const clean = String(value ?? '').trim().toLowerCase();
+  return (
+    !clean ||
+    clean === UNASSIGNED_WORKSPACE_KEY ||
+    clean === 'unknown' ||
+    clean === 'unknown workspace' ||
+    clean === '未归属文件夹' ||
+    clean === '未归类文件夹'
+  );
+}
+
+const SLUG_ANCHOR_SEGMENTS = new Set([
+  'desktop',
+  'documents',
+  'downloads',
+  'projects',
+  'workspaces',
+  'workspace',
+  'repos',
+  'src',
+  'work',
+  'code',
+  'dev',
+]);
+
+/** Decodes encoded workspace path slugs (e.g. c-users-name-desktop-proj) or Windows/POSIX paths into a readable folder name. */
+export function decodeWorkspaceSlug(raw: string | null | undefined): string {
+  const clean = String(raw ?? '').trim();
+  if (isUnassignedWorkspace(clean)) return '未归类文件夹';
+
+  if (clean.includes('/') || clean.includes('\\')) {
+    const trimmed = clean.replace(/[\\/]+$/, '');
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    const tail = parts[parts.length - 1];
+    return tail && !/^[a-z]:$/i.test(tail) ? tail : trimmed || '未归类文件夹';
+  }
+
+  // Handle Claude/Tokscale encoded slugs like "c-users-xxx-desktop-my-app" or "c--users-..."
+  const normalized = clean.replace(/--+/g, '-');
+  const slugMatch = /^([a-z])-(users|home|var|opt|mnt|work|projects|desktop|documents)-(.+)$/i.exec(normalized);
+  if (slugMatch) {
+    const parts = slugMatch[3].split('-').filter(Boolean);
+    let anchorIdx = -1;
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+      if (SLUG_ANCHOR_SEGMENTS.has(parts[i].toLowerCase()) && i < parts.length - 1) {
+        anchorIdx = i;
+        break;
+      }
+    }
+    if (anchorIdx >= 0) {
+      return parts.slice(anchorIdx + 1).join('-');
+    }
+    if (slugMatch[2].toLowerCase() === 'users' && parts.length >= 2) {
+      return parts.slice(1).join('-');
+    }
+    return parts.join('-') || clean;
+  }
+
+  return clean;
+}
+
+export function formatWorkspaceProjectName(
+  key: string | null | undefined,
+  label?: string | null,
+  fullPath?: string | null,
+): { label: string; fullPath: string; isUnassigned: boolean } {
+  if (isUnassignedWorkspace(key) || (label && isUnassignedWorkspace(label) && !fullPath)) {
+    return { label: '未归类文件夹', fullPath: '未归类文件夹', isUnassigned: true };
+  }
+  const sourcePath = (fullPath ?? '').trim() || (key ?? '').trim();
+  const decodedFromPath = sourcePath ? decodeWorkspaceSlug(sourcePath) : '';
+  const cleanLabel = (label ?? '').trim();
+  const displayLabel =
+    cleanLabel && !isUnassignedWorkspace(cleanLabel) && !/^[a-z]-(?:users|home|var|opt|mnt)-/i.test(cleanLabel)
+      ? cleanLabel
+      : decodedFromPath || cleanLabel || '未归类文件夹';
+  return {
+    label: displayLabel,
+    fullPath: sourcePath || displayLabel,
+    isUnassigned: false,
   };
 }

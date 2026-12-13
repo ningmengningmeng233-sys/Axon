@@ -1,4 +1,5 @@
 use crate::config::ProxyMode;
+use crate::log_vault::LogVault;
 use crate::platform::{ManagedChild, PlatformDriver};
 use crate::tunnel::TunnelProvider;
 use crate::AppError;
@@ -24,6 +25,7 @@ pub struct CloudflareProvider {
     proxy_mode: ProxyMode,
     driver: Arc<dyn PlatformDriver>,
     child: Option<ManagedChild>,
+    log_vault: Option<Arc<LogVault>>,
 }
 
 impl CloudflareProvider {
@@ -41,7 +43,13 @@ impl CloudflareProvider {
             proxy_mode,
             driver,
             child: None,
+            log_vault: None,
         }
+    }
+
+    pub fn with_log_vault(mut self, vault: Arc<LogVault>) -> Self {
+        self.log_vault = Some(vault);
+        self
     }
 
     /// Uses `--protocol auto` so cloudflared negotiates QUIC when available and seamlessly falls back
@@ -289,6 +297,11 @@ impl CloudflareProvider {
 
         let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let recent_lines: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recent_lines_thread = Arc::clone(&recent_lines);
+        let vault_opt = self.log_vault.clone();
         std::thread::spawn(move || {
             static URL_RE: OnceLock<Regex> = OnceLock::new();
             let re = URL_RE.get_or_init(|| {
@@ -297,7 +310,6 @@ impl CloudflareProvider {
             let reader = BufReader::new(stderr);
             let mut url_tx_opt = Some(url_tx);
             let mut ready_tx_opt = Some(ready_tx);
-            let mut last_lines = Vec::new();
             for line in reader.lines().map_while(Result::ok) {
                 if let Some(m) = re.find(&line) {
                     if let Some(sender) = url_tx_opt.take() {
@@ -309,17 +321,35 @@ impl CloudflareProvider {
                         let _ = sender.send(());
                     }
                 }
-                if last_lines.len() >= 10 {
-                    last_lines.remove(0);
+                if is_cloudflared_error_line(&line) {
+                    if let Some(ref vault) = vault_opt {
+                        let redacted = LogVault::redact(&line);
+                        vault.emit_log("WARN", "cloudflared", &redacted);
+                    }
                 }
-                last_lines.push(line);
+                let mut g = recent_lines_thread
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if g.len() >= 10 {
+                    g.remove(0);
+                }
+                g.push(line);
             }
             if let Some(sender) = url_tx_opt.take() {
+                let tail = recent_lines_thread
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .join(" | ");
+                let redacted_tail = LogVault::redact(&tail);
+                if let Some(ref vault) = vault_opt {
+                    vault.emit_log("ERROR", "cloudflared", &redacted_tail);
+                }
                 let _ = sender.send(Err(format!(
                     "cloudflared exited before emitting trycloudflare.com URL: {}",
-                    last_lines.join(" | ")
+                    redacted_tail
                 )));
             }
+            let _ = done_tx.send(());
         });
 
         self.child = Some(managed);
@@ -341,12 +371,75 @@ impl CloudflareProvider {
             }
             Err(_) => {
                 let _ = self.disconnect().await;
-                Err(AppError::Tunnel(
-                    "timed out waiting for Cloudflare Quick Tunnel URL".into(),
-                ))
+                let _ = tokio::time::timeout(Duration::from_millis(120), done_rx).await;
+                let tail = recent_lines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .join(" | ");
+                let redacted_tail = LogVault::redact(&tail);
+                let msg = if redacted_tail.is_empty() {
+                    "timed out waiting for Cloudflare Quick Tunnel URL".to_string()
+                } else {
+                    if let Some(ref vault) = self.log_vault {
+                        vault.emit_log("ERROR", "cloudflared", &redacted_tail);
+                    }
+                    format!(
+                        "timed out waiting for Cloudflare Quick Tunnel URL: {}",
+                        redacted_tail
+                    )
+                };
+                Err(AppError::Tunnel(msg))
             }
         }
     }
+
+    async fn connect_quick_tunnel_with_attempts(
+        &mut self,
+        bin: &Path,
+        args: &[String],
+        attempts: &[Option<String>],
+        per_attempt: Duration,
+    ) -> Result<String, AppError> {
+        let mut last_err = AppError::Tunnel("Cloudflare Quick Tunnel connect failed".into());
+        for (idx, px_opt) in attempts.iter().enumerate() {
+            match self
+                .spawn_quick_tunnel_once(bin, args, px_opt.as_deref(), per_attempt)
+                .await
+            {
+                Ok(url) => return Ok(url),
+                Err(e) => {
+                    let msg = e.to_string();
+                    last_err = e;
+                    if !should_fallback_to_proxy_after_direct_failure(
+                        px_opt.is_none(),
+                        idx + 1 < attempts.len(),
+                        &msg,
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+fn is_cloudflared_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("err")
+        || lower.contains("wrn")
+        || lower.contains("warn")
+        || lower.contains("fail")
+        || lower.contains("429")
+        || lower.contains("tunnelstore")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("tls")
+        || lower.contains("certificate")
+        || lower.contains("unable to")
 }
 
 #[async_trait]
@@ -415,29 +508,13 @@ impl TunnelProvider for CloudflareProvider {
             }
         };
 
-        let mut last_err = AppError::Tunnel("Cloudflare Quick Tunnel connect failed".into());
         let per_attempt = if attempts.len() > 1 {
             Duration::from_secs(16)
         } else {
             Duration::from_secs(28)
         };
-        for px_opt in attempts {
-            match self
-                .spawn_quick_tunnel_once(&bin, &args, px_opt.as_deref(), per_attempt)
-                .await
-            {
-                Ok(url) => return Ok(url),
-                Err(e) => {
-                    let lower = e.to_string().to_ascii_lowercase();
-                    last_err = e;
-                    // Stop immediately on Cloudflare 429 rate-limit instead of hammering a 2nd attempt
-                    if lower.contains("status 429") || lower.contains("tunnelstore request failed") {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_err)
+        self.connect_quick_tunnel_with_attempts(&bin, &args, &attempts, per_attempt)
+            .await
     }
 
     async fn disconnect(&mut self) -> Result<(), AppError> {
@@ -524,9 +601,241 @@ pub fn parse_sha256_for_asset(manifest: &str, asset_url: &str) -> Option<String>
     None
 }
 
+pub fn should_fallback_to_proxy_after_direct_failure(
+    was_direct: bool,
+    has_fallback_attempt: bool,
+    err_msg: &str,
+) -> bool {
+    if !was_direct || !has_fallback_attempt {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("named tunnel exited immediately") {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_fallback_to_proxy_after_direct_failure_allows_one_proxy_retry() {
+        assert!(should_fallback_to_proxy_after_direct_failure(
+            true,
+            true,
+            "cloudflared exited: failed to request quick Tunnel: status 429 Too Many Requests"
+        ));
+        assert!(should_fallback_to_proxy_after_direct_failure(
+            true,
+            true,
+            "cloudflared exited: tunnelstore request failed: dial tcp timeout"
+        ));
+        assert!(!should_fallback_to_proxy_after_direct_failure(
+            false,
+            false,
+            "status 429 Too Many Requests"
+        ));
+        assert!(!should_fallback_to_proxy_after_direct_failure(
+            true,
+            false,
+            "tunnelstore request failed: dial tcp timeout"
+        ));
+    }
+
+    #[tokio::test]
+    async fn quick_tunnel_logs_redacted_stderr_and_includes_last_lines_on_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedDriver {
+            calls: AtomicUsize,
+        }
+        impl PlatformDriver for ScriptedDriver {
+            fn spawn_managed_command(&self, _cmd: &mut Command) -> Result<ManagedChild, AppError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                #[cfg(windows)]
+                let child = Command::new("cmd")
+                    .args([
+                        "/C",
+                        "echo ERR tunnelstore request failed --token cf_secret_leak_999 1>&2 & ping -n 4 127.0.0.1 >nul 2>nul",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| AppError::Tunnel(e.to_string()))?;
+                #[cfg(not(windows))]
+                let child = Command::new("sh")
+                    .args([
+                        "-c",
+                        "echo 'ERR tunnelstore request failed --token cf_secret_leak_999' >&2; sleep 3",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| AppError::Tunnel(e.to_string()))?;
+
+                Ok(ManagedChild {
+                    child,
+                    #[cfg(windows)]
+                    job: None,
+                    #[cfg(unix)]
+                    pgid: None,
+                    killed: false,
+                })
+            }
+            fn is_fullscreen_active(&self, _: Option<isize>) -> bool { false }
+            fn set_capture_stealth(&self, _: &tauri::WebviewWindow, _: bool) -> Result<(), AppError> { Ok(()) }
+            fn set_no_activate(&self, _: &tauri::WebviewWindow, _: bool) -> Result<(), AppError> { Ok(()) }
+            fn apply_window_vibrancy(&self, _: &tauri::WebviewWindow) -> Result<(), AppError> { Ok(()) }
+            fn register_power_resume(&self, _: Arc<dyn Fn() + Send + Sync>) -> Result<(), AppError> { Ok(()) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(LogVault::new(&dir.path().join("logs"), 50).unwrap());
+        let mut prov = CloudflareProvider::new(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            ProxyMode::Direct,
+            Arc::new(ScriptedDriver {
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .with_log_vault(Arc::clone(&vault));
+
+        let fake_bin = dir.path().join(CLOUDFLARED_BIN_NAME);
+        let args = CloudflareProvider::build_args(3927, None);
+        let err = prov
+            .spawn_quick_tunnel_once(&fake_bin, &args, None, Duration::from_millis(1200))
+            .await
+            .expect_err("must time out before trycloudflare URL");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tunnelstore request failed"),
+            "timeout error must carry last_lines, got: {}",
+            msg
+        );
+        assert!(
+            !msg.contains("cf_secret_leak_999"),
+            "timeout error must redact secret tokens, got: {}",
+            msg
+        );
+
+        let logs = vault.recent_logs();
+        assert!(
+            logs.iter().any(|l| l.contains("tunnelstore request failed")),
+            "LogVault must record cloudflared stderr error lines, got: {:?}",
+            logs
+        );
+        assert!(
+            logs.iter().all(|l| !l.contains("cf_secret_leak_999")),
+            "LogVault must redact secret tokens, got: {:?}",
+            logs
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_quick_tunnel_with_attempts_retries_proxy_once_after_429_or_tunnelstore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FallbackDriver {
+            calls: AtomicUsize,
+            second_succeeds: bool,
+        }
+        impl PlatformDriver for FallbackDriver {
+            fn spawn_managed_command(&self, cmd: &mut Command) -> Result<ManagedChild, AppError> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let has_proxy = cmd
+                    .get_envs()
+                    .any(|(k, v)| k == "HTTPS_PROXY" && v.is_some());
+                let line = if idx == 0 {
+                    assert!(!has_proxy, "attempt 0 must run direct without proxy env");
+                    "ERR failed to request quick Tunnel: status 429 Too Many Requests"
+                } else if self.second_succeeds {
+                    assert!(has_proxy, "attempt 1 must run with fallback proxy env");
+                    "INF https://demo-fallback-ok.trycloudflare.com"
+                } else {
+                    assert!(has_proxy, "attempt 1 must run with fallback proxy env");
+                    "ERR tunnelstore request failed: dial tcp timeout"
+                };
+
+                #[cfg(windows)]
+                let child = Command::new("cmd")
+                    .args(["/C", &format!("echo {} 1>&2", line)])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| AppError::Tunnel(e.to_string()))?;
+                #[cfg(not(windows))]
+                let child = Command::new("sh")
+                    .args(["-c", &format!("echo '{}' >&2", line)])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| AppError::Tunnel(e.to_string()))?;
+
+                Ok(ManagedChild {
+                    child,
+                    #[cfg(windows)]
+                    job: None,
+                    #[cfg(unix)]
+                    pgid: None,
+                    killed: false,
+                })
+            }
+            fn is_fullscreen_active(&self, _: Option<isize>) -> bool { false }
+            fn set_capture_stealth(&self, _: &tauri::WebviewWindow, _: bool) -> Result<(), AppError> { Ok(()) }
+            fn set_no_activate(&self, _: &tauri::WebviewWindow, _: bool) -> Result<(), AppError> { Ok(()) }
+            fn apply_window_vibrancy(&self, _: &tauri::WebviewWindow) -> Result<(), AppError> { Ok(()) }
+            fn register_power_resume(&self, _: Arc<dyn Fn() + Send + Sync>) -> Result<(), AppError> { Ok(()) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join(CLOUDFLARED_BIN_NAME);
+        let args = CloudflareProvider::build_args(3927, None);
+        let attempts = vec![None, Some("http://127.0.0.1:7897".to_string())];
+
+        let driver_ok = Arc::new(FallbackDriver {
+            calls: AtomicUsize::new(0),
+            second_succeeds: true,
+        });
+        let mut prov_ok = CloudflareProvider::new(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            ProxyMode::Auto,
+            driver_ok.clone(),
+        );
+        let url = prov_ok
+            .connect_quick_tunnel_with_attempts(&fake_bin, &args, &attempts, Duration::from_secs(3))
+            .await
+            .expect("proxy fallback attempt should succeed");
+        assert_eq!(url, "https://demo-fallback-ok.trycloudflare.com");
+        assert_eq!(driver_ok.calls.load(Ordering::SeqCst), 2);
+
+        let driver_fail = Arc::new(FallbackDriver {
+            calls: AtomicUsize::new(0),
+            second_succeeds: false,
+        });
+        let mut prov_fail = CloudflareProvider::new(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            ProxyMode::Auto,
+            driver_fail.clone(),
+        );
+        let err = prov_fail
+            .connect_quick_tunnel_with_attempts(&fake_bin, &args, &attempts, Duration::from_secs(3))
+            .await
+            .expect_err("second failure should stop without extra loops");
+        assert!(err.to_string().contains("tunnelstore request failed"));
+        assert_eq!(driver_fail.calls.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn cloudflared_download_urls_prioritize_official_and_validate_binary_magic() {

@@ -3,6 +3,7 @@
 
 pub mod exec;
 pub mod phone;
+pub mod pinky;
 pub mod probe;
 pub mod proxy_gate;
 pub mod services;
@@ -20,6 +21,10 @@ pub use phone::{
     adb_connect_wireless, check_sensitive_phone_screen, download_official_adb, inspect_phone_adb,
     parse_adb_devices_output, phone_execute_action, phone_inspect_screen, usb_to_wireless_adb,
     PhoneScreenState, PhoneUiElement,
+};
+pub use pinky::{
+    fetch_pinky_token_via_cli, inspect_pinky_status, launch_pinky_app,
+    validate_pinky_one_time_token, PinkyStatus, PINKY_DEFAULT_HTTP_PORT,
 };
 pub use probe::{generate_qr_svg, probe_hub_url};
 pub use proxy_gate::{detect_lan_ipv4_addrs, GateInfo, LanGatekeeperManager};
@@ -451,10 +456,10 @@ fn match_existing_tailscale_route_result(
         ok: true,
         step: "ready".to_string(),
         message: if prefer_public {
-            format!("✅ 「{}」已开启公网连接，扫码或复制链接即可打开！", profile.name)
+            format!("[OK] 「{}」已开启公网连接，扫码或复制链接即可打开！", profile.name)
         } else {
             format!(
-                "✅ 「{}」已就绪！用登了同一个 Tailscale 的手机扫一下就能直接打开。",
+                "[OK] 「{}」已就绪！用登了同一个 Tailscale 的手机扫一下就能直接打开。",
                 profile.name
             )
         },
@@ -533,10 +538,10 @@ pub fn connect_service_tailscale_stage(
                 ok: true,
                 step: "ready".to_string(),
                 message: if prefer_public {
-                    format!("✅ 「{}」已开启公网连接，扫码或复制链接即可打开！", profile.name)
+                    format!("[OK] 「{}」已开启公网连接，扫码或复制链接即可打开！", profile.name)
                 } else {
                     format!(
-                        "✅ 「{}」已就绪！用登了同一个 Tailscale 的手机扫一下就能直接打开。",
+                        "[OK] 「{}」已就绪！用登了同一个 Tailscale 的手机扫一下就能直接打开。",
                         profile.name
                     )
                 },

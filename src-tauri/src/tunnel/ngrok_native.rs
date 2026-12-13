@@ -511,7 +511,7 @@ impl TunnelProvider for NgrokNativeProvider {
                 .map_err(|e| AppError::Tunnel(e.to_string()))?;
             builder.connector(self.connector.clone());
 
-            let mut session = tokio::time::timeout(SESSION_CONNECT_TIMEOUT, builder.connect())
+            let session = tokio::time::timeout(SESSION_CONNECT_TIMEOUT, builder.connect())
                 .await
                 .map_err(|_| {
                     AppError::Tunnel("ngrok session connect timed out across all routes".into())
@@ -523,7 +523,14 @@ impl TunnelProvider for NgrokNativeProvider {
                     ))
                 })?;
 
-            let mut ep = session.http_endpoint();
+            // Register active_session BEFORE listen_and_forward so any select! cancellation or drop cleans it up.
+            self.active_session = Some(session);
+
+            let mut ep = self
+                .active_session
+                .as_ref()
+                .expect("active_session just initialized")
+                .http_endpoint();
             if let Some(dom) = self
                 .custom_domain
                 .as_deref()
@@ -538,19 +545,22 @@ impl TunnelProvider for NgrokNativeProvider {
                     .map_err(|_| AppError::Tunnel("ngrok endpoint bind timed out".into()));
             match bind_res {
                 Err(e) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                    if let Some(mut sess) = self.active_session.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+                    }
                     return Err(e);
                 }
                 Ok(Ok(forwarder)) => {
                     let public_url = forwarder.url().to_string();
-                    self.active_session = Some(session);
                     self.active_forwarder = Some(forwarder);
                     return Ok(public_url);
                 }
                 Ok(Err(e)) => {
                     let msg = e.to_string();
                     // Always close session (bounded) on bind failure so v2 never leaks ghost endpoints
-                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                    if let Some(mut sess) = self.active_session.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+                    }
                     let is_334 = msg.to_ascii_lowercase().contains("err_ngrok_334")
                         || msg.to_ascii_lowercase().contains("already online");
                     if is_334 && attempt == 0 {
@@ -576,6 +586,27 @@ impl TunnelProvider for NgrokNativeProvider {
             let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
         }
         Ok(())
+    }
+}
+
+impl Drop for NgrokNativeProvider {
+    fn drop(&mut self) {
+        let fwd = self.active_forwarder.take();
+        let sess = self.active_session.take();
+        if fwd.is_none() && sess.is_none() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(mut f) = fwd {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), f.close()).await;
+                    f.join().abort();
+                }
+                if let Some(mut s) = sess {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), s.close()).await;
+                }
+            });
+        }
     }
 }
 

@@ -242,13 +242,33 @@ impl CheckpointStore {
         path: &CanonicalPath,
     ) -> Result<String, AppError> {
         let cp_id = self.snapshot_before_mutation(workspace_id, path, "delete", None)?;
-        trash::delete(path.as_path()).map_err(|e| {
-            AppError::Io(format!(
+        if let Err(e) = trash::delete(path.as_path()) {
+            let _ = self.discard_checkpoint(workspace_id, &cp_id);
+            return Err(AppError::Io(format!(
                 "移入系统回收站失败，请检查文件是否被其他程序占用\n[技术详情] failed to move path to system trash: {}",
                 e
-            ))
-        })?;
+            )));
+        }
         Ok(cp_id)
+    }
+
+    pub fn discard_checkpoint(
+        &self,
+        workspace_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, AppError> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut index = self.load_index(workspace_id)?;
+        let before = index.entries.len();
+        index
+            .entries
+            .retain(|e| !(e.id == checkpoint_id && e.workspace_id == workspace_id));
+        if index.entries.len() < before {
+            self.save_index(workspace_id, &index)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn restore_entry(&self, entry: &CheckpointEntry) -> Result<PathBuf, AppError> {
@@ -474,5 +494,26 @@ mod batch_undo_tests {
         let recent = store.list_recent_entries("ws_dir_del", 10);
         let item = recent.iter().find(|e| e.id == cp_id).unwrap();
         assert!(!item.undone, "failed dir undo must keep undone = false");
+    }
+
+    #[test]
+    fn discard_checkpoint_removes_failed_mutation_ghost_entry() {
+        let ws = tempfile::tempdir().unwrap();
+        let cp_dir = tempfile::tempdir().unwrap();
+        let file = ws.path().join("ghost.txt");
+        fs::write(&file, "content").unwrap();
+
+        let guard = PathGuard::new(ws.path()).unwrap();
+        let store = CheckpointStore::new(cp_dir.path(), 4 * 1024 * 1024).unwrap();
+        let canon = guard.validate_write("ghost.txt").unwrap();
+
+        let cp_id = store
+            .snapshot_before_mutation("ws_discard", &canon, "move", None)
+            .unwrap();
+        assert_eq!(store.list_recent_entries("ws_discard", 10).len(), 1);
+
+        assert!(store.discard_checkpoint("ws_discard", &cp_id).unwrap());
+        assert!(!store.discard_checkpoint("ws_discard", &cp_id).unwrap());
+        assert!(store.list_recent_entries("ws_discard", 10).is_empty());
     }
 }

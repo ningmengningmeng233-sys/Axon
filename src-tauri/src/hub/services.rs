@@ -357,18 +357,46 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
     if let Some(dir) = parent {
         cmd.current_dir(dir);
     }
-    cmd.stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| AppError::Io(format!("启动 {} 失败：{}", profile.name, e)))?;
 
     if profile.port > 0 {
-        for _ in 0..10 {
+        let mut port_ready = false;
+        for _ in 0..12 {
             if is_local_port_open(profile.port) {
+                port_ready = true;
                 break;
             }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(AppError::Io(format!(
+                    "「{}」启动后进程已退出（退出码 {:?}），端口 {} 未监听",
+                    profile.name,
+                    status.code(),
+                    profile.port
+                )));
+            }
             std::thread::sleep(Duration::from_millis(250));
+        }
+        if !port_ready && !is_local_port_open(profile.port) {
+            return Err(AppError::Io(format!(
+                "已拉起「{}」，但等待 3 秒后端口 {} 仍未开始监听",
+                profile.name, profile.port
+            )));
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                return Err(AppError::Io(format!(
+                    "「{}」启动后立即退出（退出码 {:?}）",
+                    profile.name,
+                    status.code()
+                )));
+            }
         }
     }
 
@@ -427,7 +455,7 @@ pub fn run_cmdc_quick_action(
                 .map_err(|e| AppError::Io(format!("重置冷却失败：{}", e)))?;
             Ok(HubActionResult {
                 ok: true,
-                message: "✅ 已一键重置 cmdc-pool 全部账号冷却状态".to_string(),
+                message: "[OK] 已一键重置 cmdc-pool 全部账号冷却状态".to_string(),
                 url: None,
                 detail: Some(out.trim().to_string()),
             })
@@ -560,5 +588,38 @@ mod tests {
             cmdc.guide_url.as_deref(),
             Some("https://example.com/cmdc-pool")
         );
+    }
+
+    #[test]
+    fn start_local_service_fails_when_process_exits_early_and_port_stays_closed() {
+        let unused_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        #[cfg(windows)]
+        let (bin, args) = (
+            r"C:\Windows\System32\cmd.exe".to_string(),
+            vec!["/C".to_string(), "exit".to_string(), "1".to_string()],
+        );
+        #[cfg(not(windows))]
+        let (bin, args) = (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), "exit 1".to_string()],
+        );
+        let prof = HubServiceProfile {
+            id: "test-early-exit".into(),
+            name: "测试早退服务".into(),
+            kind: "local_http".into(),
+            port: unused_port,
+            launch_path: Some(bin),
+            launch_args: args,
+            exposure: "serve".into(),
+            tailscale_port: 0,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        };
+        let res = start_local_service(&prof);
+        assert!(res.is_err(), "early-exiting process with closed port must error: {:?}", res);
     }
 }

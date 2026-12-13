@@ -1,5 +1,5 @@
-use crate::mcp::auth::{is_loopback_host, AuthContext, CorsDecision, OAuthError};
-use crate::mcp::tools::{LingoMcpService, REQUEST_READ_ONLY_SCOPE};
+use crate::mcp::auth::{is_loopback_host, AuthContext, AuthResult, CorsDecision, OAuthError};
+use crate::mcp::tools::LingoMcpService;
 use crate::AppError;
 use axum::{
     body::Body,
@@ -17,12 +17,106 @@ use rmcp::transport::streamable_http_server::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+const MAX_MCP_POST_BODY_BYTES: usize = 512 * 1024;
+const MAX_PINKY_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+const PINKY_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub struct PinkyProxyRuntime {
+    enabled: AtomicBool,
+    agent_token: RwLock<Option<String>>,
+    upstream_port: AtomicU16,
+    allowed_tunnel_host: RwLock<Option<String>>,
+}
+
+impl Default for PinkyProxyRuntime {
+    fn default() -> Self {
+        Self::new(false, None, crate::hub::PINKY_DEFAULT_HTTP_PORT)
+    }
+}
+
+impl PinkyProxyRuntime {
+    pub fn new(enabled: bool, agent_token: Option<String>, upstream_port: u16) -> Self {
+        let clean_tok = agent_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            enabled: AtomicBool::new(enabled),
+            agent_token: RwLock::new(clean_tok),
+            upstream_port: AtomicU16::new(upstream_port),
+            allowed_tunnel_host: RwLock::new(None),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn agent_token(&self) -> Option<String> {
+        self.agent_token
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_agent_token(&self, token: Option<String>) {
+        let clean = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.agent_token.write().unwrap_or_else(|p| p.into_inner()) = clean;
+    }
+
+    pub fn upstream_port(&self) -> u16 {
+        self.upstream_port.load(Ordering::SeqCst)
+    }
+
+    pub fn set_allowed_tunnel_host(&self, host_or_url: Option<&str>) {
+        let parsed = host_or_url.and_then(normalize_tunnel_host_authority);
+        *self
+            .allowed_tunnel_host
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = parsed;
+    }
+
+    pub fn allowed_tunnel_host(&self) -> Option<String> {
+        self.allowed_tunnel_host
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+fn normalize_tunnel_host_authority(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{}", trimmed)
+    };
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if is_loopback_host(&host) {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(p) => format!("{}:{}", host, p),
+        None => host,
+    })
+}
 
 pub struct McpServerHandle {
     pub bound_addr: SocketAddr,
@@ -44,9 +138,11 @@ impl McpServerHandle {
 #[derive(Clone)]
 struct ServerState {
     auth: Arc<AuthContext>,
-    streamable_sse: Arc<StreamableHttpService<LingoMcpService, NeverSessionManager>>,
-    streamable_json: Arc<StreamableHttpService<LingoMcpService, NeverSessionManager>>,
     service: Arc<LingoMcpService>,
+    sse_keepalive: Option<Duration>,
+    ct: CancellationToken,
+    pinky_proxy: Arc<PinkyProxyRuntime>,
+    http_client: reqwest::Client,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +176,8 @@ struct OAuthAuthorizeBody {
     state: Option<String>,
     #[serde(default)]
     read_only: Option<bool>,
+    #[serde(default)]
+    resource: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +187,8 @@ struct OAuthTokenBody {
     code_verifier: String,
     client_id: String,
     redirect_uri: String,
+    #[serde(default)]
+    resource: Option<String>,
 }
 
 pub async fn start_mcp_http_server(
@@ -96,6 +196,23 @@ pub async fn start_mcp_http_server(
     service: Arc<LingoMcpService>,
     auth: Arc<AuthContext>,
     sse_keepalive_secs: u64,
+) -> Result<McpServerHandle, AppError> {
+    start_mcp_http_server_with_pinky(
+        preferred_port,
+        service,
+        auth,
+        sse_keepalive_secs,
+        Arc::new(PinkyProxyRuntime::default()),
+    )
+    .await
+}
+
+pub async fn start_mcp_http_server_with_pinky(
+    preferred_port: u16,
+    service: Arc<LingoMcpService>,
+    auth: Arc<AuthContext>,
+    sse_keepalive_secs: u64,
+    pinky_proxy: Arc<PinkyProxyRuntime>,
 ) -> Result<McpServerHandle, AppError> {
     let listener = bind_with_fallback(preferred_port).await?;
     let bound_addr = listener
@@ -109,36 +226,19 @@ pub async fn start_mcp_http_server(
         Some(Duration::from_secs(sse_keepalive_secs))
     };
 
-    let config_sse = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_sse_keep_alive(keep_alive)
-        .with_cancellation_token(ct.clone())
-        .disable_allowed_hosts();
-    let config_json = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_sse_keep_alive(keep_alive)
-        .with_cancellation_token(ct.clone())
-        .disable_allowed_hosts();
-
-    let svc_for_sse = Arc::clone(&service);
-    let streamable_sse = Arc::new(StreamableHttpService::new(
-        move || Ok((*svc_for_sse).clone()),
-        Arc::new(NeverSessionManager::default()),
-        config_sse,
-    ));
-    let svc_for_json = Arc::clone(&service);
-    let streamable_json = Arc::new(StreamableHttpService::new(
-        move || Ok((*svc_for_json).clone()),
-        Arc::new(NeverSessionManager::default()),
-        config_json,
-    ));
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| AppError::Mcp(format!("build proxy http client failed: {}", e)))?;
 
     let state = ServerState {
         auth,
-        streamable_sse,
-        streamable_json,
         service,
+        sse_keepalive: keep_alive,
+        ct: ct.clone(),
+        pinky_proxy,
+        http_client,
     };
 
     let app = Router::new()
@@ -147,6 +247,17 @@ pub async fn start_mcp_http_server(
         .route("/mcp/", any(mcp_root_handler))
         .route("/mcp/{token}", any(mcp_token_handler))
         .route("/mcp/{token}/", any(mcp_token_handler))
+        .route("/pinky-mcp", any(pinky_mcp_root_handler))
+        .route("/pinky-mcp/", any(pinky_mcp_root_handler))
+        .route("/pinky-mcp/{token}", any(pinky_mcp_token_handler))
+        .route("/pinky-mcp/{token}/", any(pinky_mcp_token_handler))
+        .route("/pinky-mcp/{token}/{*rest}", any(pinky_mcp_token_subpath_handler))
+        .route("/upload", any(pinky_bad_ot_handler))
+        .route("/upload/", any(pinky_bad_ot_handler))
+        .route("/upload/{*rest}", any(pinky_upload_handler))
+        .route("/download", any(pinky_bad_ot_handler))
+        .route("/download/", any(pinky_bad_ot_handler))
+        .route("/download/{*rest}", any(pinky_download_handler))
         .route(
             "/.well-known/oauth-protected-resource",
             any(oauth_metadata_handler),
@@ -219,17 +330,37 @@ async fn mcp_token_handler(
     handle_mcp_dispatch(state, Some(token), req).await
 }
 
-async fn handle_mcp_dispatch(
-    state: ServerState,
-    path_token: Option<String>,
-    mut req: Request,
-) -> Response {
+struct GuardedRequest {
+    method: Method,
+    redacted_path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    req_cors_hdrs: Option<String>,
+    cors: CorsDecision,
+    auth_res: AuthResult,
+}
+
+fn attach_allowed_cors(resp: &mut Response, g: &GuardedRequest) {
+    if matches!(g.cors, CorsDecision::AllowTunnelCors)
+        || (matches!(g.cors, CorsDecision::AllowLocal) && g.origin.is_some())
+    {
+        apply_cors_headers(
+            resp.headers_mut(),
+            g.origin.as_deref(),
+            g.req_cors_hdrs.as_deref(),
+        );
+    }
+}
+
+fn guard_tunnel_request(
+    state: &ServerState,
+    req: &Request,
+    path_token: Option<&str>,
+    redacted_path: &str,
+    resource_path: &str,
+    require_auth: bool,
+) -> Result<GuardedRequest, Response> {
     let method = req.method().clone();
-    let redacted_path = if path_token.is_some() {
-        "/mcp/[REDACTED]"
-    } else {
-        "/mcp"
-    };
     if req.headers().get_all(header::HOST).iter().count() > 1 {
         let reason = "multiple Host headers rejected";
         state.service.inner().log_vault.emit_log(
@@ -237,7 +368,7 @@ async fn handle_mcp_dispatch(
             "mcp_http",
             &format!("403 {} {} blocked: {}", method, redacted_path, reason),
         );
-        return (StatusCode::FORBIDDEN, reason).into_response();
+        return Err((StatusCode::FORBIDDEN, reason).into_response());
     }
     let (host, origin, req_cors_hdrs, has_tunnel_fwd, auth_hdr, client_ip) = {
         let headers = req.headers();
@@ -252,16 +383,28 @@ async fn handle_mcp_dispatch(
             extract_client_ip(headers, &state.auth),
         )
     };
-    if method != Method::OPTIONS && state.auth.is_auth_rate_limited(&client_ip) {
-        return (
+    if require_auth && method != Method::OPTIONS && state.auth.is_auth_rate_limited(&client_ip) {
+        return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "too many unauthorized requests; please retry shortly",
         )
-            .into_response();
+            .into_response());
     }
-    let auth_res = state
-        .auth
-        .verify_bearer_or_path(path_token.as_deref(), auth_hdr.as_deref());
+
+    let auth_res = if require_auth {
+        state.auth.verify_bearer_or_path_for_resource(
+            path_token,
+            auth_hdr.as_deref(),
+            Some(resource_path),
+        )
+    } else {
+        AuthResult {
+            authorized: true,
+            read_only_scope: false,
+            client_id: None,
+            client_tag: None,
+        }
+    };
 
     let cors = state.auth.check_host_and_cors(
         host.as_deref(),
@@ -271,7 +414,7 @@ async fn handle_mcp_dispatch(
     );
 
     if method == Method::OPTIONS {
-        return match cors {
+        return Err(match cors {
             CorsDecision::RejectDnsRebinding(reason) => {
                 state.service.inner().log_vault.emit_log(
                     "WARN",
@@ -291,7 +434,7 @@ async fn handle_mcp_dispatch(
                 }
                 resp
             }
-        };
+        });
     }
 
     if let CorsDecision::RejectDnsRebinding(reason) = cors {
@@ -300,9 +443,38 @@ async fn handle_mcp_dispatch(
             "mcp_http",
             &format!("403 {} {} blocked: {}", method, redacted_path, reason),
         );
-        return (StatusCode::FORBIDDEN, reason.to_string()).into_response();
+        return Err((StatusCode::FORBIDDEN, reason.to_string()).into_response());
     }
-    if !auth_res.authorized {
+
+    if require_auth && !auth_res.authorized {
+        if state.auth.is_token_forbidden_for_resource(
+            path_token,
+            auth_hdr.as_deref(),
+            resource_path,
+        ) {
+            state.service.inner().log_vault.emit_log(
+                "WARN",
+                "mcp_http",
+                &format!(
+                    "403 {} {} blocked: token not permitted for resource {}",
+                    method, redacted_path, resource_path
+                ),
+            );
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                "token is not permitted for this endpoint",
+            )
+                .into_response();
+            if origin.is_some() {
+                apply_cors_headers(
+                    resp.headers_mut(),
+                    origin.as_deref(),
+                    req_cors_hdrs.as_deref(),
+                );
+            }
+            return Err(resp);
+        }
+
         let throttled = state.auth.record_auth_failure(&client_ip);
         state.auth.notify_unauthorized(redacted_path);
         state.service.inner().log_vault.emit_log(
@@ -322,10 +494,57 @@ async fn handle_mcp_dispatch(
         if origin.is_some() {
             apply_cors_headers(resp.headers_mut(), origin.as_deref(), req_cors_hdrs.as_deref());
         }
+        return Err(resp);
+    }
+
+    Ok(GuardedRequest {
+        method,
+        redacted_path: redacted_path.to_string(),
+        host,
+        origin,
+        req_cors_hdrs,
+        cors,
+        auth_res,
+    })
+}
+
+async fn handle_mcp_dispatch(
+    state: ServerState,
+    path_token: Option<String>,
+    mut req: Request,
+) -> Response {
+    let redacted_path = if path_token.is_some() {
+        "/mcp/[REDACTED]"
+    } else {
+        "/mcp"
+    };
+    let guarded = match guard_tunnel_request(
+        &state,
+        &req,
+        path_token.as_deref(),
+        redacted_path,
+        "/mcp",
+        true,
+    ) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+
+    let content_length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    if guarded.method == Method::POST && content_length.is_some_and(|n| n > MAX_MCP_POST_BODY_BYTES as u64) {
+        let mut resp = (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds 512KB limit").into_response();
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        attach_allowed_cors(&mut resp, &guarded);
         return resp;
     }
 
-    // Passive bridge peer fingerprinting: observe headers + best-effort JSON-RPC body peek.
+    // Passive bridge peer fingerprinting: observe headers + bounded JSON-RPC body peek.
     {
         let ua = header_str(req.headers(), header::USER_AGENT).map(ToString::to_string);
         let obs_origin = header_str(req.headers(), header::ORIGIN).map(ToString::to_string);
@@ -354,18 +573,11 @@ async fn handle_mcp_dispatch(
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
         let wants_sse_for_fp = accept_header_contains(req.headers(), "text/event-stream");
-        let content_length = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
 
         let engine = state.service.bridge_fp();
-        let should_peek =
-            method == Method::POST && content_length.map_or(true, |n| n <= 512 * 1024);
-        let changed = if should_peek {
+        let changed = if guarded.method == Method::POST {
             let (parts, body) = req.into_parts();
-            match axum::body::to_bytes(body, 512 * 1024).await {
+            match axum::body::to_bytes(body, MAX_MCP_POST_BODY_BYTES).await {
                 Ok(bytes) => {
                     let changed = engine.observe_mcp_http(
                         ua.as_deref(),
@@ -379,16 +591,15 @@ async fn handle_mcp_dispatch(
                     changed
                 }
                 Err(_) => {
-                    let changed = engine.observe_mcp_http(
-                        ua.as_deref(),
-                        obs_origin.as_deref(),
-                        remote_ip.as_deref(),
-                        mcp_proto_hdr.as_deref(),
-                        wants_sse_for_fp,
-                        None,
-                    );
-                    req = Request::from_parts(parts, Body::empty());
-                    changed
+                    let mut resp = (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request payload exceeds 512KB limit",
+                    )
+                        .into_response();
+                    resp.headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    attach_allowed_cors(&mut resp, &guarded);
+                    return resp;
                 }
             }
         } else {
@@ -410,7 +621,7 @@ async fn handle_mcp_dispatch(
     // rmcp requires POST Accept to include both application/json and text/event-stream;
     // normalize Accept when either is missing and reply with plain JSON unless client asked for SSE.
     let wants_sse = accept_header_contains(req.headers(), "text/event-stream");
-    if method == Method::POST {
+    if guarded.method == Method::POST {
         let has_json = accept_header_contains(req.headers(), "application/json");
         if !has_json || !wants_sse {
             req.headers_mut().insert(
@@ -420,14 +631,24 @@ async fn handle_mcp_dispatch(
         }
     }
 
-    let handler = if method == Method::POST && !wants_sse {
-        &state.streamable_json
-    } else {
-        &state.streamable_sse
-    };
-    let rmcp_resp = REQUEST_READ_ONLY_SCOPE
-        .scope(auth_res.read_only_scope, handler.handle(req))
-        .await;
+    let per_req_service = state.service.with_request_context(
+        guarded.auth_res.read_only_scope,
+        guarded.auth_res.client_tag.clone(),
+    );
+    let mut config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_sse_keep_alive(state.sse_keepalive)
+        .with_cancellation_token(state.ct.clone())
+        .disable_allowed_hosts();
+    if guarded.method == Method::POST && !wants_sse {
+        config = config.with_json_response(true);
+    }
+    let handler = StreamableHttpService::new(
+        move || Ok(per_req_service.clone()),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    );
+    let rmcp_resp = handler.handle(req).await;
 
     let (mut parts, boxed_body) = rmcp_resp.into_parts();
     if parts.status.is_client_error() || parts.status.is_server_error() {
@@ -437,8 +658,8 @@ async fn handle_mcp_dispatch(
             &format!(
                 "HTTP {} {} {}",
                 parts.status.as_u16(),
-                method,
-                redacted_path
+                guarded.method,
+                guarded.redacted_path
             ),
         );
     }
@@ -448,10 +669,14 @@ async fn handle_mcp_dispatch(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/event-stream"));
 
-    if matches!(cors, CorsDecision::AllowTunnelCors) {
-        apply_cors_headers(&mut parts.headers, origin.as_deref(), req_cors_hdrs.as_deref());
-    } else if matches!(cors, CorsDecision::AllowLocal) && origin.is_some() {
-        apply_cors_headers(&mut parts.headers, origin.as_deref(), req_cors_hdrs.as_deref());
+    if matches!(guarded.cors, CorsDecision::AllowTunnelCors)
+        || (matches!(guarded.cors, CorsDecision::AllowLocal) && guarded.origin.is_some())
+    {
+        apply_cors_headers(
+            &mut parts.headers,
+            guarded.origin.as_deref(),
+            guarded.req_cors_hdrs.as_deref(),
+        );
     }
 
     let body = if is_sse {
@@ -464,6 +689,454 @@ async fn handle_mcp_dispatch(
     };
 
     Response::from_parts(parts, body)
+}
+
+async fn pinky_mcp_root_handler(State(state): State<ServerState>, req: Request) -> Response {
+    handle_pinky_mcp(state, None, None, req).await
+}
+
+async fn pinky_mcp_token_handler(
+    State(state): State<ServerState>,
+    AxumPath(token): AxumPath<String>,
+    req: Request,
+) -> Response {
+    handle_pinky_mcp(state, Some(token), None, req).await
+}
+
+async fn pinky_mcp_token_subpath_handler(
+    State(state): State<ServerState>,
+    AxumPath((token, rest)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    handle_pinky_mcp(state, Some(token), Some(rest), req).await
+}
+
+async fn pinky_bad_ot_handler() -> Response {
+    (StatusCode::BAD_REQUEST, "invalid one-time token").into_response()
+}
+
+async fn pinky_upload_handler(
+    State(state): State<ServerState>,
+    AxumPath(rest): AxumPath<String>,
+    req: Request,
+) -> Response {
+    handle_pinky_transfer(state, rest, true, req).await
+}
+
+async fn pinky_download_handler(
+    State(state): State<ServerState>,
+    AxumPath(rest): AxumPath<String>,
+    req: Request,
+) -> Response {
+    handle_pinky_transfer(state, rest, false, req).await
+}
+
+fn has_pinky_subpath_traversal(raw_path: &str, decoded_subpath: Option<&str>) -> bool {
+    let raw_lower = raw_path.to_ascii_lowercase();
+    if raw_lower.contains("..")
+        || raw_lower.contains("%2e%2e")
+        || raw_lower.contains("%2e.")
+        || raw_lower.contains(".%2e")
+        || raw_lower.contains('\\')
+        || raw_lower.contains("%5c")
+        || raw_lower.contains("%00")
+    {
+        return true;
+    }
+    if let Some(sub) = decoded_subpath {
+        if sub.contains("..") || sub.contains('\\') || sub.contains('\0') {
+            return true;
+        }
+    }
+    false
+}
+
+async fn handle_pinky_mcp(
+    state: ServerState,
+    path_token: Option<String>,
+    subpath: Option<String>,
+    req: Request,
+) -> Response {
+    if has_pinky_subpath_traversal(req.uri().path(), subpath.as_deref()) {
+        return (StatusCode::BAD_REQUEST, "invalid Pinky subpath").into_response();
+    }
+    let redacted_path = if path_token.is_some() {
+        "/pinky-mcp/[REDACTED]"
+    } else {
+        "/pinky-mcp"
+    };
+    let guarded = match guard_tunnel_request(
+        &state,
+        &req,
+        path_token.as_deref(),
+        redacted_path,
+        "/pinky-mcp",
+        true,
+    ) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+
+    // Security redline: only the primary owner token (`client_tag == Some("default")`) may access Pinky.
+    // All `oauth:*` (even legacy tokens without `resource`) and `gemini` tokens are strictly 403 Forbidden.
+    if guarded.auth_res.client_tag.as_deref() != Some("default") {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            "only primary owner token may access Pinky bridge",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    }
+
+    if state.service.inner().approval_gate.is_kill_switched() {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pinky bridge blocked: disconnected",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    }
+
+    if !state.pinky_proxy.is_enabled() {
+        let mut resp = (StatusCode::FORBIDDEN, "Pinky bridge is disabled").into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    }
+
+    let ws_read_only = state
+        .service
+        .inner()
+        .workspace
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .read_only;
+    if guarded.auth_res.read_only_scope || ws_read_only {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            "Pinky device control is blocked in read-only mode",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    }
+
+    let Some(pinky_token) = state.pinky_proxy.agent_token() else {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pinky agent token is not configured",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    };
+
+    let port = state.pinky_proxy.upstream_port();
+    let upstream_url = format!("http://127.0.0.1:{}/mcp", port);
+    forward_to_pinky(&state, &guarded, &upstream_url, port, &pinky_token, req, 2 * 1024 * 1024).await
+}
+
+async fn handle_pinky_transfer(
+    state: ServerState,
+    decoded_rest: String,
+    is_upload: bool,
+    req: Request,
+) -> Response {
+    let prefix = if is_upload { "/upload/" } else { "/download/" };
+    let raw_tail = req
+        .uri()
+        .path()
+        .strip_prefix(prefix)
+        .unwrap_or("");
+    if raw_tail != decoded_rest
+        || !crate::hub::validate_pinky_one_time_token(raw_tail)
+        || !crate::hub::validate_pinky_one_time_token(&decoded_rest)
+    {
+        return (StatusCode::BAD_REQUEST, "invalid one-time token").into_response();
+    }
+
+    let redacted_path = if is_upload {
+        "/upload/[OT]"
+    } else {
+        "/download/[OT]"
+    };
+    let resource_path = if is_upload { "/upload" } else { "/download" };
+    let guarded = match guard_tunnel_request(
+        &state,
+        &req,
+        None,
+        redacted_path,
+        resource_path,
+        false,
+    ) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+
+    if state.service.inner().approval_gate.is_kill_switched() {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pinky transfer blocked: disconnected",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    }
+
+    if !state.pinky_proxy.is_enabled() {
+        let mut resp = (StatusCode::FORBIDDEN, "Pinky bridge is disabled").into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    }
+
+    if is_upload {
+        let ws_read_only = state
+            .service
+            .inner()
+            .workspace
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .read_only;
+        if ws_read_only {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                "Pinky upload is blocked in read-only mode",
+            )
+                .into_response();
+            attach_allowed_cors(&mut resp, &guarded);
+            return resp;
+        }
+    }
+
+    let Some(pinky_token) = state.pinky_proxy.agent_token() else {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pinky agent token is not configured",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, &guarded);
+        return resp;
+    };
+
+    let port = state.pinky_proxy.upstream_port();
+    let upstream_url = format!(
+        "http://127.0.0.1:{}/{}/{}",
+        port,
+        if is_upload { "upload" } else { "download" },
+        raw_tail
+    );
+    forward_to_pinky(
+        &state,
+        &guarded,
+        &upstream_url,
+        port,
+        &pinky_token,
+        req,
+        MAX_PINKY_UPLOAD_BYTES,
+    )
+    .await
+}
+
+fn is_hop_by_hop_header(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+async fn forward_to_pinky(
+    state: &ServerState,
+    guarded: &GuardedRequest,
+    upstream_url: &str,
+    upstream_port: u16,
+    pinky_token: &str,
+    req: Request,
+    max_req_body_bytes: usize,
+) -> Response {
+    let content_length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if content_length.is_some_and(|n| n > max_req_body_bytes as u64) {
+        let mut resp = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request payload exceeds limit",
+        )
+            .into_response();
+        attach_allowed_cors(&mut resp, guarded);
+        return resp;
+    }
+
+    let Ok(req_method) = reqwest::Method::from_bytes(guarded.method.as_str().as_bytes()) else {
+        return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response();
+    };
+
+    let (parts, body) = req.into_parts();
+    let mut connection_tokens: Vec<String> = Vec::new();
+    for val in parts.headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for item in s.split(',') {
+                let tok = item.trim().to_ascii_lowercase();
+                if !tok.is_empty() {
+                    connection_tokens.push(tok);
+                }
+            }
+        }
+    }
+
+    let mut req_builder = state.http_client.request(req_method, upstream_url);
+    for (name, value) in parts.headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower)
+            || connection_tokens.iter().any(|t| t == &lower)
+            || matches!(
+                lower.as_str(),
+                "authorization"
+                    | "x-lingo-token"
+                    | "cookie"
+                    | "host"
+                    | "content-length"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
+                    | "x-forwarded-for"
+                    | "forwarded"
+                    | "cf-connecting-ip"
+                    | "ngrok-forwarded-for"
+            )
+        {
+            continue;
+        }
+        if let (Ok(rn), Ok(rv)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            req_builder = req_builder.header(rn, rv);
+        }
+    }
+
+    req_builder = req_builder
+        .header(
+            reqwest::header::HOST,
+            format!("127.0.0.1:{}", upstream_port),
+        )
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", pinky_token),
+        );
+
+    let forwarded_host = state.pinky_proxy.allowed_tunnel_host().or_else(|| {
+        guarded
+            .host
+            .as_deref()
+            .filter(|h| state.auth.matches_active_tunnel_host(Some(h)))
+            .map(ToString::to_string)
+    });
+    if let Some(ref fhost) = forwarded_host {
+        req_builder = req_builder
+            .header("x-forwarded-host", fhost.as_str())
+            .header("x-forwarded-proto", "https");
+    } else {
+        req_builder = req_builder.header("x-forwarded-proto", "http");
+    }
+
+    if max_req_body_bytes <= 2 * 1024 * 1024 {
+        let bytes = match axum::body::to_bytes(body, max_req_body_bytes).await {
+            Ok(b) => b,
+            Err(_) => {
+                let mut resp = (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request payload exceeds limit",
+                )
+                    .into_response();
+                attach_allowed_cors(&mut resp, guarded);
+                return resp;
+            }
+        };
+        if !bytes.is_empty() {
+            req_builder = req_builder.body(bytes);
+        }
+    } else {
+        let byte_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&byte_count);
+        let limited_stream = body.into_data_stream().map(move |chunk_res| match chunk_res {
+            Ok(chunk) => {
+                let next = counter.fetch_add(chunk.len(), Ordering::SeqCst) + chunk.len();
+                if next > max_req_body_bytes {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "upload payload exceeds 100MB limit",
+                    ))
+                } else {
+                    Ok(chunk)
+                }
+            }
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        });
+        req_builder = req_builder.body(reqwest::Body::wrap_stream(limited_stream));
+    }
+
+    let upstream_resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("upload payload exceeds") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            let mut resp = (status, format!("Pinky local service error: {}", msg)).into_response();
+            attach_allowed_cors(&mut resp, guarded);
+            return resp;
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut out_headers = HeaderMap::new();
+    for (name, value) in upstream_resp.headers().iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower) || lower == "content-length" {
+            continue;
+        }
+        if let (Ok(an), Ok(av)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out_headers.append(an, av);
+        }
+    }
+    if matches!(guarded.cors, CorsDecision::AllowTunnelCors)
+        || (matches!(guarded.cors, CorsDecision::AllowLocal) && guarded.origin.is_some())
+    {
+        apply_cors_headers(
+            &mut out_headers,
+            guarded.origin.as_deref(),
+            guarded.req_cors_hdrs.as_deref(),
+        );
+    }
+
+    let stream = futures_util::stream::unfold(upstream_resp.bytes_stream(), |mut s| async move {
+        match tokio::time::timeout(PINKY_SSE_IDLE_TIMEOUT, s.next()).await {
+            Ok(Some(item)) => Some((
+                item.map_err(|e| std::io::Error::other(e.to_string())),
+                s,
+            )),
+            Ok(None) | Err(_) => None,
+        }
+    });
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = out_headers;
+    resp
 }
 
 fn normalize_sse_keepalive_chunk(chunk: Bytes) -> Bytes {
@@ -686,16 +1359,18 @@ async fn oauth_authorize_handler(
             .map(String::as_str)
             .unwrap_or("");
         let oauth_state = params.get("state").cloned().filter(|s| !s.is_empty());
+        let resource = params.get("resource").map(String::as_str);
 
         if response_type != "code" {
             return (StatusCode::BAD_REQUEST, "unsupported response_type").into_response();
         }
-        let mut resp = match state.auth.oauth().begin_authorize_tx(
+        let mut resp = match state.auth.oauth().begin_authorize_tx_with_resource(
             client_id,
             redirect_uri,
             code_challenge,
             code_challenge_method,
             oauth_state,
+            resource,
         ) {
             Ok((tx_id, client_name)) => {
                 let html = format!(
@@ -756,6 +1431,7 @@ async fn oauth_authorize_handler(
                 .filter(|s| !s.is_empty()),
             state: form.get("state").cloned().filter(|s| !s.is_empty()),
             read_only: form.get("read_only").map(|v| v != "false" && v != "0"),
+            resource: form.get("resource").cloned().filter(|s| !s.is_empty()),
         }
     };
 
@@ -783,9 +1459,7 @@ async fn oauth_authorize_handler(
             let req = crate::security::approval::ApprovalRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 workspace_id: ws,
-                kind: crate::security::approval::ApprovalKind::Command(
-                    crate::security::cmd_guard::RiskLevel::Yellow,
-                ),
+                kind: crate::security::approval::ApprovalKind::OAuthPairing,
                 title: format!("连接授权确认: {}", client_name_cb),
                 detail: format!(
                     "允许远程软件「{}」以「{}」权限连接电脑？",
@@ -794,8 +1468,19 @@ async fn oauth_authorize_handler(
                 ),
                 diff_preview: None,
                 allow_session_grant: false,
+                allow_similar_prefix: None,
                 editable_command: None,
-                ..Default::default()
+                ai_reason: None,
+                verified_facts: crate::security::approval::VerifiedApprovalFacts {
+                    action_label: "远程客户端 OAuth 配对授权".to_string(),
+                    files_preview: Vec::new(),
+                    total_files: 0,
+                    risk_level: crate::security::cmd_guard::RiskLevel::Red,
+                    risk_reason: "授权后该远程客户端将持有访问此电脑的独立凭证，仅限本人主动配对时确认。".to_string(),
+                    raw_command: None,
+                    raw_diff: None,
+                },
+                fingerprint: None,
             };
             matches!(
                 gate.request(req, sink.as_ref()).await,
@@ -827,7 +1512,7 @@ async fn oauth_authorize_handler(
         state
             .auth
             .oauth()
-            .issue_auth_code_direct(
+            .issue_auth_code_direct_with_resource(
                 cid,
                 ruri,
                 cc,
@@ -835,6 +1520,7 @@ async fn oauth_authorize_handler(
                 &body.pin,
                 read_only,
                 body.state.clone(),
+                body.resource.as_deref(),
                 confirm_fn,
             )
             .await
@@ -914,6 +1600,7 @@ async fn oauth_token_handler(State(state): State<ServerState>, req: Request) -> 
             code_verifier: form.get("code_verifier").cloned().unwrap_or_default(),
             client_id: form.get("client_id").cloned().unwrap_or_default(),
             redirect_uri: form.get("redirect_uri").cloned().unwrap_or_default(),
+            resource: form.get("resource").cloned().filter(|s| !s.is_empty()),
         }
     };
 
@@ -928,11 +1615,12 @@ async fn oauth_token_handler(State(state): State<ServerState>, req: Request) -> 
         )
             .into_response()
     } else {
-        match state.auth.oauth().exchange_auth_code(
+        match state.auth.oauth().exchange_auth_code_with_resource(
             &body.code,
             &body.client_id,
             &body.redirect_uri,
             &body.code_verifier,
+            body.resource.as_deref(),
         ) {
             Ok(issued) => {
                 let mut r = (

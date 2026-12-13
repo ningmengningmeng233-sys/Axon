@@ -1,5 +1,5 @@
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize } from '@tauri-apps/api/window';
+import '../shared/glisse.css';
 import {
   formatCompactTokens,
   formatExactTokens,
@@ -25,6 +25,7 @@ import type {
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initGlisseGlass } from '../shared/glisse_glass.ts';
 
 const COLLAPSED_WIDTH = 32;
 const COLLAPSED_HEIGHT = 224;
@@ -318,13 +319,7 @@ async function refreshAppState(): Promise<void> {
 async function openMainPanel(): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    const mainWin = await WebviewWindow.getByLabel('main');
-    if (mainWin) {
-      await mainWin.show();
-      await mainWin.setFocus();
-    } else {
-      await ipc.expandBallWindow(false, true);
-    }
+    await ipc.showMainPanel();
   } catch (err) {
     console.error('打开主面板失败:', formatIpcError(err));
   }
@@ -350,6 +345,20 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
+  const disposeGlisse = initGlisseGlass(document, {
+    rimSelector: '.edge-dock-shell, .edge-today-card, .edge-limit-item',
+    pressSelector: '.edge-action-btn',
+  });
+  const unlisteners: Array<() => void> = [];
+  window.addEventListener('beforeunload', () => {
+    window.clearTimeout(collapseTimer);
+    collapseTimer = 0;
+    disposeGlisse();
+    for (const u of unlisteners) {
+      try { u(); } catch {}
+    }
+  });
+
   applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
 
   if (!isTauriRuntime()) {
@@ -367,7 +376,7 @@ async function boot(): Promise<void> {
     renderDock();
   }
 
-  await Promise.all([
+  const subs = await Promise.all([
     listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
       state.snapshot = snapshot;
       renderDock();
@@ -383,6 +392,7 @@ async function boot(): Promise<void> {
       void refreshAppState();
     }),
   ]);
+  unlisteners.push(...subs);
 }
 
 installBrandGuard();

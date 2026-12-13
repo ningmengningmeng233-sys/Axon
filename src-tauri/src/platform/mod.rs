@@ -1,12 +1,131 @@
 use crate::AppError;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 use std::sync::Arc;
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(not(windows))]
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
 pub mod win;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
+
+pub fn ui_zoom_factor(ui_zoom: u8) -> f64 {
+    (ui_zoom as f64 / 100.0).clamp(0.75, 1.50)
+}
+
+pub fn apply_ui_zoom(window: &tauri::WebviewWindow, ui_zoom: u8) {
+    let _ = window.set_zoom(ui_zoom_factor(ui_zoom));
+}
+
+pub fn ball_size_tier_from_str(size: &str) -> u8 {
+    match size.trim().to_ascii_lowercase().as_str() {
+        "sm" | "small" => 0,
+        "lg" | "large" => 2,
+        _ => 1,
+    }
+}
+
+pub fn ball_size_dims(tier: u8) -> (f64, f64, f64) {
+    match tier {
+        0 => (50.0, 268.0, 50.0),
+        2 => (72.0, 320.0, 72.0),
+        _ => (58.0, 292.0, 58.0),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BallExpandGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub next_expanded: bool,
+    pub next_shifted_left: i32,
+}
+
+pub fn compute_ball_expand_geometry_for_tier(
+    cur_rect: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    scale: f64,
+    expanded: bool,
+    currently_expanded: bool,
+    prev_shifted_left: i32,
+    tier: u8,
+) -> BallExpandGeometry {
+    let eff_scale = if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    };
+    let (base_c, base_e, base_h) = ball_size_dims(tier);
+    let collapsed_w = (base_c * eff_scale).round() as i32;
+    let expanded_w = (base_e * eff_scale).round() as i32;
+    let h = (base_h * eff_scale).round() as i32;
+    let delta = (expanded_w - collapsed_w).max(0);
+    let target_w = if expanded { expanded_w } else { collapsed_w };
+    let target_y = cur_rect.1.clamp(work.1, (work.3 - h).max(work.1));
+
+    if expanded && !currently_expanded {
+        let center_x = (cur_rect.0 + cur_rect.2) / 2;
+        let work_center_x = (work.0 + work.2) / 2;
+        let right_docked = center_x >= work_center_x || (cur_rect.0 + expanded_w) > work.2;
+        let target_x = if right_docked {
+            (cur_rect.0 - delta).clamp(work.0, (work.2 - expanded_w).max(work.0))
+        } else {
+            cur_rect.0.clamp(work.0, (work.2 - expanded_w).max(work.0))
+        };
+        let next_shifted = (cur_rect.0 - target_x).max(0);
+        BallExpandGeometry {
+            x: target_x,
+            y: target_y,
+            width: expanded_w,
+            height: h,
+            next_expanded: true,
+            next_shifted_left: next_shifted,
+        }
+    } else if !expanded && currently_expanded {
+        let target_x = (cur_rect.0 + prev_shifted_left)
+            .clamp(work.0, (work.2 - collapsed_w).max(work.0));
+        BallExpandGeometry {
+            x: target_x,
+            y: target_y,
+            width: collapsed_w,
+            height: h,
+            next_expanded: false,
+            next_shifted_left: 0,
+        }
+    } else {
+        let target_x = cur_rect.0.clamp(work.0, (work.2 - target_w).max(work.0));
+        BallExpandGeometry {
+            x: target_x,
+            y: target_y,
+            width: target_w,
+            height: h,
+            next_expanded: expanded,
+            next_shifted_left: if expanded { prev_shifted_left } else { 0 },
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Default)]
+struct MacBallExpandState {
+    expanded: bool,
+    shifted_left_by: i32,
+}
+
+#[cfg(not(windows))]
+static MAC_BALL_EXPAND_STATE: OnceLock<Mutex<MacBallExpandState>> = OnceLock::new();
+#[cfg(not(windows))]
+static MAC_BALL_SIZE_TIER: AtomicU8 = AtomicU8::new(1);
+
+#[cfg(not(windows))]
+fn mac_ball_expand_slot() -> &'static Mutex<MacBallExpandState> {
+    MAC_BALL_EXPAND_STATE.get_or_init(|| Mutex::new(MacBallExpandState::default()))
+}
 
 pub struct ManagedChild {
     pub(crate) child: Child,
@@ -424,8 +543,53 @@ pub fn set_ball_expanded(window: &tauri::WebviewWindow, expanded: bool) {
     }
     #[cfg(not(windows))]
     {
-        let width = if expanded { 292.0 } else { 58.0 };
-        let _ = window.set_size(tauri::LogicalSize::new(width, 58.0));
+        let tier = MAC_BALL_SIZE_TIER.load(Ordering::Relaxed);
+        if let (Some(monitor), Ok(pos), Ok(size)) = (
+            current_or_primary_monitor(window),
+            window.outer_position(),
+            window.outer_size(),
+        ) {
+            let work = monitor.work_area();
+            let scale = monitor.scale_factor();
+            let cur_rect = (
+                pos.x,
+                pos.y,
+                pos.x + size.width as i32,
+                pos.y + size.height as i32,
+            );
+            let work_rect = (
+                work.position.x,
+                work.position.y,
+                work.position.x + work.size.width as i32,
+                work.position.y + work.size.height as i32,
+            );
+            let geom = {
+                let mut st = mac_ball_expand_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let g = compute_ball_expand_geometry_for_tier(
+                    cur_rect,
+                    work_rect,
+                    scale,
+                    expanded,
+                    st.expanded,
+                    st.shifted_left_by,
+                    tier,
+                );
+                st.expanded = g.next_expanded;
+                st.shifted_left_by = g.next_shifted_left;
+                g
+            };
+            let _ = window.set_position(tauri::PhysicalPosition::new(geom.x, geom.y));
+            let _ = window.set_size(tauri::PhysicalSize::new(
+                geom.width.max(1) as u32,
+                geom.height.max(1) as u32,
+            ));
+        } else {
+            let (base_c, base_e, base_h) = ball_size_dims(tier);
+            let width = if expanded { base_e } else { base_c };
+            let _ = window.set_size(tauri::LogicalSize::new(width, base_h));
+        }
     }
 }
 
@@ -447,12 +611,57 @@ pub fn set_ball_size_tier(window: &tauri::WebviewWindow, size: &str) {
     }
     #[cfg(not(windows))]
     {
-        let dim = match size.trim() {
-            "sm" => 50.0,
-            "lg" => 72.0,
-            _ => 58.0,
-        };
-        let _ = window.set_size(tauri::LogicalSize::new(dim, dim));
+        let tier = ball_size_tier_from_str(size);
+        MAC_BALL_SIZE_TIER.store(tier, Ordering::SeqCst);
+        let (base_c, base_e, base_h) = ball_size_dims(tier);
+        if let (Some(monitor), Ok(pos), Ok(cur_size)) = (
+            current_or_primary_monitor(window),
+            window.outer_position(),
+            window.outer_size(),
+        ) {
+            let work = monitor.work_area();
+            let scale = monitor.scale_factor();
+            let eff_scale = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
+            let collapsed_w = (base_c * eff_scale).round() as i32;
+            let expanded_w = (base_e * eff_scale).round() as i32;
+            let h = (base_h * eff_scale).round() as i32;
+            let work_left = work.position.x;
+            let work_right = work.position.x + work.size.width as i32;
+            let work_top = work.position.y;
+            let work_bottom = work.position.y + work.size.height as i32;
+            let cx = pos.x + cur_size.width as i32 / 2;
+            let cy = pos.y + cur_size.height as i32 / 2;
+            let right_docked = cx >= (work_left + work_right) / 2;
+            let (target_x, target_y, target_w) = {
+                let mut st = mac_ball_expand_slot()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let tw = if st.expanded { expanded_w } else { collapsed_w };
+                let tx = if right_docked {
+                    (pos.x + cur_size.width as i32 - tw).clamp(work_left, (work_right - tw).max(work_left))
+                } else {
+                    pos.x.clamp(work_left, (work_right - tw).max(work_left))
+                };
+                let ty = (cy - h / 2).clamp(work_top, (work_bottom - h).max(work_top));
+                if st.expanded {
+                    st.shifted_left_by = if right_docked {
+                        (expanded_w - collapsed_w).max(0)
+                    } else {
+                        0
+                    };
+                }
+                (tx, ty, tw)
+            };
+            let _ = window.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+            let _ = window.set_size(tauri::PhysicalSize::new(target_w.max(1) as u32, h.max(1) as u32));
+        } else {
+            let expanded = mac_ball_expand_slot()
+                .lock()
+                .map(|st| st.expanded)
+                .unwrap_or(false);
+            let width = if expanded { base_e } else { base_c };
+            let _ = window.set_size(tauri::LogicalSize::new(width, base_h));
+        }
     }
 }
 
@@ -463,7 +672,14 @@ pub fn adjust_ball_pos_for_save(x: i32) -> i32 {
     }
     #[cfg(not(windows))]
     {
-        x
+        let st = mac_ball_expand_slot()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if st.expanded {
+            x + st.shifted_left_by
+        } else {
+            x
+        }
     }
 }
 
@@ -599,16 +815,54 @@ pub fn present_panel_window_with_behavior(
     }
     #[cfg(not(windows))]
     {
-        let _ = (ball, behavior);
+        let mut restored_saved = false;
         if let Some([x, y, w, h]) = saved_bounds {
             if w >= 240 && h >= 140 {
-                let _ = panel.set_position(tauri::PhysicalPosition::new(x, y));
                 let _ = panel.set_size(tauri::PhysicalSize::new(w as u32, h as u32));
+                let _ = panel.set_position(tauri::PhysicalPosition::new(x, y));
+                clamp_window_inside_work_area(panel);
+                restored_saved = true;
+            }
+        }
+        if !restored_saved {
+            if let Some(b) = ball {
+                if b.is_visible().unwrap_or(false) {
+                    if let (Some(monitor), Ok(ball_pos), Ok(ball_size), Ok(panel_size)) = (
+                        current_or_primary_monitor(b),
+                        b.outer_position(),
+                        b.outer_size(),
+                        panel.outer_size(),
+                    ) {
+                        let work = monitor.work_area();
+                        let scale = monitor.scale_factor();
+                        let gap = (12.0 * scale).round() as i32;
+                        let margin = (8.0 * scale).round() as i32;
+                        let pw = panel_size.width as i32;
+                        let ph = panel_size.height as i32;
+                        let work_left = work.position.x;
+                        let work_right = work.position.x + work.size.width as i32;
+                        let work_top = work.position.y;
+                        let work_bottom = work.position.y + work.size.height as i32;
+                        let x = if ball_pos.x - gap - pw >= work_left {
+                            ball_pos.x - gap - pw
+                        } else if ball_pos.x + ball_size.width as i32 + gap + pw <= work_right {
+                            ball_pos.x + ball_size.width as i32 + gap
+                        } else {
+                            (work_right - pw - gap).max(work_left)
+                        };
+                        let y = (ball_pos.y + ball_size.height as i32 - ph)
+                            .clamp(work_top + margin, (work_bottom - ph - margin).max(work_top + margin));
+                        let _ = panel.set_position(tauri::PhysicalPosition::new(x, y));
+                    }
+                }
             }
         }
         let _ = panel.unminimize();
+        let _ = apply_window_behavior(panel, behavior);
         let _ = panel.show();
-        let _ = panel.set_focus();
+        if !matches!(behavior, crate::config::WindowBehavior::Desktop) {
+            let _ = panel.set_focus();
+        }
     }
 }
 
@@ -800,5 +1054,28 @@ mod tests {
 
         let spoofed_google = "Authority=Google-Evil Tools\n";
         assert!(!codesign_output_matches_vendor(spoofed_google, "Google"));
+    }
+
+    #[test]
+    fn ui_zoom_factor_clamps_to_themes_range() {
+        assert!((ui_zoom_factor(0) - 0.75).abs() < 1e-9);
+        assert!((ui_zoom_factor(75) - 0.75).abs() < 1e-9);
+        assert!((ui_zoom_factor(100) - 1.0).abs() < 1e-9);
+        assert!((ui_zoom_factor(125) - 1.25).abs() < 1e-9);
+        assert!((ui_zoom_factor(150) - 1.50).abs() < 1e-9);
+        assert!((ui_zoom_factor(250) - 1.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cross_platform_ball_expand_right_dock_shifts_left_inside_work_area() {
+        let work = (100, 50, 1540, 950);
+        let g = compute_ball_expand_geometry_for_tier((1470, 800, 1528, 858), work, 1.0, true, false, 0, 1);
+        assert_eq!(g.width, 292);
+        assert!(g.x < 1470);
+        assert!(g.x + g.width <= work.2);
+        assert_eq!(g.next_shifted_left, 1470 - g.x);
+        let c = compute_ball_expand_geometry_for_tier((g.x, g.y, g.x + g.width, g.y + g.height), work, 1.0, false, true, g.next_shifted_left, 1);
+        assert_eq!(c.width, 58);
+        assert_eq!(c.x, 1470);
     }
 }

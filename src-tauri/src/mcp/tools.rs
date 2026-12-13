@@ -36,13 +36,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 tokio::task_local! {
     pub static REQUEST_READ_ONLY_SCOPE: bool;
+    pub static REQUEST_CLIENT_TAG: Option<String>;
 }
 
 pub fn is_current_request_read_only() -> bool {
     REQUEST_READ_ONLY_SCOPE.try_with(|v| *v).unwrap_or(false)
 }
 
-pub const TOOL_NAMES: [&str; 19] = [
+pub fn current_request_client_tag() -> Option<String> {
+    REQUEST_CLIENT_TAG.try_with(|v| v.clone()).ok().flatten()
+}
+
+pub const TOOL_NAMES: [&str; 20] = [
     "workspace_info",
     "list_directory",
     "find_files",
@@ -62,6 +67,7 @@ pub const TOOL_NAMES: [&str; 19] = [
     "read_dropped_file",
     "phone_screen",
     "phone_control",
+    "window_screenshot",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +126,7 @@ pub struct McpToolsInner {
     pub mcp_connected_sink: RwLock<Option<McpConnectedSinkFn>>,
     pub dropped_files: RwLock<Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>>,
     pub data_bin_dir: RwLock<Option<PathBuf>>,
+    pub owner_notes: RwLock<Arc<crate::mcp::owner_notes::OwnerNotesQueue>>,
     pub token_stats: Arc<TokenStatsEngine>,
     pub checkpoints: CheckpointStore,
     pub jobs: JobManager,
@@ -338,9 +345,20 @@ pub struct PhoneControlArgs {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct WindowScreenshotArgs {
+    /// 要截取的 Windows 可见窗口完整标题
+    pub title: String,
+    /// 用一句中文说明你要做什么、为什么（会展示给桌面用户确认）
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 pub struct LingoMcpService {
     tool_router: ToolRouter<Self>,
     inner: Arc<McpToolsInner>,
+    request_read_only: Option<bool>,
+    request_client_tag: Option<Option<String>>,
 }
 
 impl Clone for LingoMcpService {
@@ -348,6 +366,8 @@ impl Clone for LingoMcpService {
         Self {
             tool_router: Self::build_tool_router(),
             inner: Arc::clone(&self.inner),
+            request_read_only: self.request_read_only,
+            request_client_tag: self.request_client_tag.clone(),
         }
     }
 }
@@ -407,6 +427,7 @@ impl LingoMcpService {
             mcp_connected_sink: RwLock::new(None),
             dropped_files: RwLock::new(Arc::new(Mutex::new(Vec::new()))),
             data_bin_dir: RwLock::new(None),
+            owner_notes: RwLock::new(Arc::new(crate::mcp::owner_notes::OwnerNotesQueue::new())),
             token_stats,
             checkpoints,
             jobs,
@@ -417,12 +438,35 @@ impl LingoMcpService {
         Ok(Self {
             tool_router: Self::build_tool_router(),
             inner,
+            request_read_only: None,
+            request_client_tag: None,
         })
+    }
+
+    pub fn with_request_context(&self, read_only: bool, client_tag: Option<String>) -> Self {
+        Self {
+            tool_router: Self::build_tool_router(),
+            inner: Arc::clone(&self.inner),
+            request_read_only: Some(read_only),
+            request_client_tag: Some(client_tag),
+        }
+    }
+
+    pub fn is_current_request_read_only(&self) -> bool {
+        self.request_read_only
+            .unwrap_or_else(is_current_request_read_only)
+    }
+
+    pub fn current_request_client_tag(&self) -> Option<String> {
+        match &self.request_client_tag {
+            Some(tag) => tag.clone(),
+            None => current_request_client_tag(),
+        }
     }
 
     fn build_tool_router() -> ToolRouter<Self> {
         let mut router = Self::tool_router();
-        const REASON_TOOLS: [&str; 7] = [
+        const REASON_TOOLS: [&str; 8] = [
             "write_file",
             "edit_file",
             "write_binary_file",
@@ -430,6 +474,7 @@ impl LingoMcpService {
             "move_path",
             "run_command",
             "phone_control",
+            "window_screenshot",
         ];
         const REASON_DESC: &str = "用一句中文说明你要做什么、为什么（会展示给桌面用户确认）";
         for name in REASON_TOOLS {
@@ -579,6 +624,24 @@ impl LingoMcpService {
             .mcp_connected_sink
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    pub fn set_owner_notes(&self, queue: Arc<crate::mcp::owner_notes::OwnerNotesQueue>) {
+        *self
+            .inner
+            .owner_notes
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = queue;
+    }
+
+    pub fn owner_notes(&self) -> Arc<crate::mcp::owner_notes::OwnerNotesQueue> {
+        Arc::clone(
+            &self
+                .inner
+                .owner_notes
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
     }
 
     fn notify_legal_tool_call(&self, ws: &WorkspaceRuntimeHandle, tool_name: &str) {
@@ -777,15 +840,30 @@ impl LingoMcpService {
     fn check_mutation_allowed(&self, ws: &WorkspaceRuntimeHandle) -> Result<(), AppError> {
         if self.inner.approval_gate.is_kill_switched() {
             return Err(AppError::Security(
-                "Kill Switch is active; all mutations and commands are blocked".into(),
+                "已开启断开保护，已拦截所有写入与命令执行".into(),
             ));
         }
-        if ws.read_only || is_current_request_read_only() {
+        if ws.read_only || self.is_current_request_read_only() {
             return Err(AppError::Security(
                 "workspace or OAuth token is in read-only mode".into(),
             ));
         }
         Ok(())
+    }
+
+    fn reverify_workspace_after_approval(
+        &self,
+        original_ws: &WorkspaceRuntimeHandle,
+    ) -> Result<(), AppError> {
+        let latest_ws = self.current_workspace();
+        if latest_ws.workspace_id != original_ws.workspace_id
+            || latest_ws.path_guard.canonical_root() != original_ws.path_guard.canonical_root()
+        {
+            return Err(AppError::Security(
+                "审批等待期间当前文件夹已切换，操作已自动取消".into(),
+            ));
+        }
+        self.check_mutation_allowed(&latest_ws)
     }
 
     async fn request_approval_inner(
@@ -810,6 +888,7 @@ impl LingoMcpService {
             detail,
             diff_preview,
             allow_session_grant,
+            allow_similar_prefix: None,
             editable_command,
             ai_reason,
             verified_facts,
@@ -888,6 +967,27 @@ impl LingoMcpService {
         }
     }
 
+    fn append_owner_notes_block(&self, mut result: CallToolResult) -> CallToolResult {
+        let queue = self.owner_notes();
+        let tag = self.current_request_client_tag();
+        let notes = queue.drain_for_client(tag.as_deref());
+        if !notes.is_empty() {
+            let payload = serde_json::json!({
+                "_owner_messages": notes,
+            });
+            if let Ok(json_str) = serde_json::to_string(&payload) {
+                result.content.push(ContentBlock::text(json_str));
+            }
+        }
+        result
+    }
+
+    fn tool_err_with_notes(&self, err: impl std::fmt::Display) -> Result<CallToolResult, ErrorData> {
+        Ok(self.append_owner_notes_block(CallToolResult::error(vec![ContentBlock::text(
+            err.to_string(),
+        )])))
+    }
+
     fn finish_json(
         &self,
         tool: &str,
@@ -916,7 +1016,7 @@ impl LingoMcpService {
                 saved_tokens,
             },
         );
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+        Ok(self.append_owner_notes_block(CallToolResult::success(vec![ContentBlock::text(text)])))
     }
 
     fn finish_err(
@@ -940,7 +1040,7 @@ impl LingoMcpService {
         if let Some(status) = activity_status {
             self.record_activity(ws, tool, format!("error: {}", msg), status, None, None);
         }
-        tool_err(msg)
+        self.tool_err_with_notes(msg)
     }
 
     fn finish_app_err(
@@ -952,7 +1052,9 @@ impl LingoMcpService {
         activity_status: Option<ActivityStatus>,
     ) -> Result<CallToolResult, ErrorData> {
         if let AppError::ApprovalParked(msg) = err {
-            return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+            return Ok(self.append_owner_notes_block(CallToolResult::success(vec![
+                ContentBlock::text(msg),
+            ])));
         }
         self.finish_err(ws, tool, args_tokens, err, activity_status)
     }
@@ -1115,6 +1217,7 @@ impl LingoMcpService {
                 Some(fp),
             )
             .await?;
+            self.reverify_workspace_after_approval(&ws)?;
         } else if !auto_write {
             let facts = VerifiedApprovalFacts {
                 action_label: "写入或覆盖文件内容".to_string(),
@@ -1139,6 +1242,7 @@ impl LingoMcpService {
                 Some(fp),
             )
             .await?;
+            self.reverify_workspace_after_approval(&ws)?;
         }
 
         let (encoding, line_ending) = if target.as_path().is_file() {
@@ -1153,14 +1257,22 @@ impl LingoMcpService {
             .inner
             .checkpoints
             .snapshot_before_mutation(&ws.workspace_id, &target, "write", None)?;
-        let new_etag = write_text_atomic_lossless(
+        let new_etag = match write_text_atomic_lossless(
             &target,
             &args.content,
             encoding,
             line_ending,
             args.expected_etag.as_deref(),
-        )
-        .map_err(|e| AppError::Io(e.to_string()))?;
+        ) {
+            Ok(etag) => etag,
+            Err(e) => {
+                let _ = self
+                    .inner
+                    .checkpoints
+                    .discard_checkpoint(&ws.workspace_id, &ckpt_id);
+                return Err(AppError::Io(e.to_string()));
+            }
+        };
 
         self.record_activity(
             &ws,
@@ -1225,6 +1337,7 @@ impl LingoMcpService {
                 format!("{} ({} bytes, append={append})", args.path, bytes.len()),
                 None, !protected, Some(target.as_path().to_path_buf()), None, ai_reason, facts, Some(fp),
             ).await?;
+            self.reverify_workspace_after_approval(&ws)?;
             if protected {
                 None
             } else if let ApprovalDecision::ApprovedSession { chunk_token } = decision {
@@ -1238,18 +1351,28 @@ impl LingoMcpService {
             .inner
             .checkpoints
             .snapshot_before_mutation(&ws.workspace_id, &target, "write_binary", None)?;
-        if let Some(parent) = target.as_path().parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if append {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(target.as_path())?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        } else {
-            fs::write(target.as_path(), &bytes)?;
+        let write_io = (|| -> Result<(), AppError> {
+            if let Some(parent) = target.as_path().parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if append {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(target.as_path())?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+            } else {
+                fs::write(target.as_path(), &bytes)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_io {
+            let _ = self
+                .inner
+                .checkpoints
+                .discard_checkpoint(&ws.workspace_id, &ckpt_id);
+            return Err(e);
         }
 
         self.record_activity(
@@ -1275,12 +1398,6 @@ impl LingoMcpService {
     }
 }
 
-fn tool_err(err: impl std::fmt::Display) -> Result<CallToolResult, ErrorData> {
-    Ok(CallToolResult::error(vec![ContentBlock::text(
-        err.to_string(),
-    )]))
-}
-
 #[tool_router]
 impl LingoMcpService {
     #[tool(
@@ -1300,7 +1417,7 @@ impl LingoMcpService {
         let val = serde_json::json!({
             "workspace_id": ws.workspace_id,
             "root": ws.path_guard.canonical_root().display().to_string(),
-            "read_only": ws.read_only || is_current_request_read_only(),
+            "read_only": ws.read_only || self.is_current_request_read_only(),
             "kill_switched": self.inner.approval_gate.is_kill_switched(),
             "shell": self.inner.shell_info,
             "active_jobs": self.inner.jobs.active_job_count(&ws.workspace_id),
@@ -1859,6 +1976,15 @@ impl LingoMcpService {
                     Some(ActivityStatus::Denied),
                 );
             }
+            if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+                return self.finish_app_err(
+                    &ws,
+                    "edit_file",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
         } else if !auto_write {
             let facts = VerifiedApprovalFacts {
                 action_label: "修改文件内容".to_string(),
@@ -1885,6 +2011,15 @@ impl LingoMcpService {
                 )
                 .await
             {
+                return self.finish_app_err(
+                    &ws,
+                    "edit_file",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+            if let Err(e) = self.reverify_workspace_after_approval(&ws) {
                 return self.finish_app_err(
                     &ws,
                     "edit_file",
@@ -1942,13 +2077,19 @@ impl LingoMcpService {
                     0,
                 )
             }
-            Err(e) => self.finish_err(
-                &ws,
-                "edit_file",
-                args_tokens,
-                e,
-                Some(ActivityStatus::Failed),
-            ),
+            Err(e) => {
+                let _ = self
+                    .inner
+                    .checkpoints
+                    .discard_checkpoint(&ws.workspace_id, &ckpt_id);
+                self.finish_err(
+                    &ws,
+                    "edit_file",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Failed),
+                )
+            }
         }
     }
 
@@ -2070,6 +2211,15 @@ impl LingoMcpService {
             )
             .await
         {
+            return self.finish_app_err(
+                &ws,
+                "delete_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
+        if let Err(e) = self.reverify_workspace_after_approval(&ws) {
             return self.finish_app_err(
                 &ws,
                 "delete_path",
@@ -2232,6 +2382,15 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
+        if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+            return self.finish_app_err(
+                &ws,
+                "move_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let ckpt_id = match self
             .inner
             .checkpoints
@@ -2250,6 +2409,10 @@ impl LingoMcpService {
         };
         if let Some(parent) = dst.as_path().parent() {
             if let Err(e) = fs::create_dir_all(parent) {
+                let _ = self
+                    .inner
+                    .checkpoints
+                    .discard_checkpoint(&ws.workspace_id, &ckpt_id);
                 return self.finish_err(
                     &ws,
                     "move_path",
@@ -2260,6 +2423,10 @@ impl LingoMcpService {
             }
         }
         if let Err(e) = fs::rename(src.as_path(), dst.as_path()) {
+            let _ = self
+                .inner
+                .checkpoints
+                .discard_checkpoint(&ws.workspace_id, &ckpt_id);
             return self.finish_err(
                 &ws,
                 "move_path",
@@ -2384,7 +2551,9 @@ impl LingoMcpService {
                 }
                 Ok(_) => {}
                 Err(AppError::ApprovalParked(msg)) => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+                    return Ok(self.append_owner_notes_block(CallToolResult::success(vec![
+                        ContentBlock::text(msg),
+                    ])));
                 }
                 Err(e) => {
                     self.record_activity(
@@ -2397,6 +2566,15 @@ impl LingoMcpService {
                     );
                     return self.finish_err(&ws, "run_command", args_tokens, e, None);
                 }
+            }
+            if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+                return self.finish_app_err(
+                    &ws,
+                    "run_command",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
             }
         }
 
@@ -2629,9 +2807,11 @@ impl LingoMcpService {
                 });
                 let text = serde_json::to_string(&payload)
                     .unwrap_or_else(|_| payload.to_string());
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                Ok(self.append_owner_notes_block(CallToolResult::success(vec![
+                    ContentBlock::text(text),
+                ])))
             }
-            Err(err) => tool_err(err),
+            Err(err) => self.tool_err_with_notes(err),
         }
     }
 
@@ -2720,17 +2900,17 @@ impl LingoMcpService {
             }
         };
         let Some(item) = item_opt else {
-            return tool_err("没有找到匹配的拖入文件记录，请先调用 get_dropped_files 查看");
+            return self.tool_err_with_notes("没有找到匹配的拖入文件记录，请先调用 get_dropped_files 查看");
         };
         let p = Path::new(&item.path);
         let Ok(meta) = fs::metadata(p) else {
-            return tool_err("该拖入文件已不存在或被移动");
+            return self.tool_err_with_notes("该拖入文件已不存在或被移动");
         };
         if meta.len() > 2 * 1024 * 1024 {
-            return tool_err("文件大于 2MB，暂不支持整文件查看，请换一个更小的文件夹或分段读取");
+            return self.tool_err_with_notes("文件大于 2MB，暂不支持整文件查看，请换一个更小的文件夹或分段读取");
         }
         let Ok(bytes) = fs::read(p) else {
-            return tool_err("读取拖入文件失败");
+            return self.tool_err_with_notes("读取拖入文件失败");
         };
         if item.is_image {
             if bytes.len() <= 42 * 1024 {
@@ -2806,8 +2986,8 @@ impl LingoMcpService {
                 let val = serde_json::to_value(&screen).unwrap_or_default();
                 self.finish_json("phone_screen", 0, val, false, 0)
             }
-            Ok(Err(e)) => tool_err(e.to_string()),
-            Err(e) => tool_err(e.to_string()),
+            Ok(Err(e)) => self.tool_err_with_notes(e.to_string()),
+            Err(e) => self.tool_err_with_notes(e.to_string()),
         }
     }
 
@@ -2822,11 +3002,11 @@ impl LingoMcpService {
         args.action = args.action.trim().to_ascii_lowercase();
         let ws = self.current_workspace();
         self.notify_legal_tool_call(&ws, "phone_control");
-        if is_current_request_read_only() {
-            return tool_err("当前客户端仅具备只读权限，禁止操控手机动作");
+        if self.is_current_request_read_only() {
+            return self.tool_err_with_notes("当前客户端仅具备只读权限，禁止操控手机动作");
         }
         if ws.read_only {
-            return tool_err("当前处于只读保护模式，禁止执行手机操控");
+            return self.tool_err_with_notes("当前处于只读保护模式，禁止执行手机操控");
         }
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
@@ -2862,9 +3042,14 @@ impl LingoMcpService {
                 .await
             {
                 if let AppError::ApprovalParked(msg) = e {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
+                    return Ok(self.append_owner_notes_block(CallToolResult::success(vec![
+                        ContentBlock::text(msg),
+                    ])));
                 }
-                return tool_err(e.to_string());
+                return self.tool_err_with_notes(e.to_string());
+            }
+            if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+                return self.tool_err_with_notes(e.to_string());
             }
         }
         let bin_dir = self
@@ -2905,8 +3090,127 @@ impl LingoMcpService {
                     0,
                 )
             }
-            Ok(Err(e)) => tool_err(e.to_string()),
-            Err(e) => tool_err(e.to_string()),
+            Ok(Err(e)) => self.tool_err_with_notes(e.to_string()),
+            Err(e) => self.tool_err_with_notes(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "window_screenshot",
+        description = "Capture a single visible, non-sensitive Windows application window into memory (max 1568px, max 1 MiB JPEG) after mandatory desktop user approval. Never writes temporary files or reveals local paths."
+    )]
+    async fn window_screenshot(
+        &self,
+        Parameters(args): Parameters<WindowScreenshotArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ws = self.current_workspace();
+        self.notify_legal_tool_call(&ws, "window_screenshot");
+        let args_tokens = estimate_tokens(&args.title);
+        if self.inner.approval_gate.is_kill_switched() {
+            return self.finish_err(
+                &ws,
+                "window_screenshot",
+                args_tokens,
+                "已开启断开保护，已拦截窗口截屏请求",
+                Some(ActivityStatus::Denied),
+            );
+        }
+        let locked = match crate::mcp::window_capture::find_and_lock_window(&args.title) {
+            Ok(id) => id,
+            Err(e) => {
+                let st = if matches!(e, AppError::Security(_)) {
+                    ActivityStatus::Denied
+                } else {
+                    ActivityStatus::Failed
+                };
+                return self.finish_err(&ws, "window_screenshot", args_tokens, e, Some(st));
+            }
+        };
+
+        let ai_reason = normalize_ai_reason(args.reason.as_deref());
+        let facts = VerifiedApprovalFacts {
+            action_label: "截取单个可见窗口画面".to_string(),
+            files_preview: vec![locked.process_name.clone()],
+            total_files: 1,
+            risk_level: RiskLevel::Red,
+            risk_reason: "截屏画面将发送给云端 AI，请确认该窗口中不含密码或隐私内容".to_string(),
+            raw_command: None,
+            raw_diff: None,
+        };
+        if let Err(e) = self
+            .request_approval_inner(
+                &ws,
+                ApprovalKind::WindowScreenshot,
+                format!("窗口截屏请求: {}", locked.actual_title),
+                format!(
+                    "窗口标题: {} | 进程: {}",
+                    locked.actual_title, locked.process_name
+                ),
+                None,
+                false,
+                None,
+                None,
+                ai_reason,
+                facts,
+                None,
+            )
+            .await
+        {
+            return self.finish_app_err(
+                &ws,
+                "window_screenshot",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
+        if self.inner.approval_gate.is_kill_switched() {
+            return self.finish_err(
+                &ws,
+                "window_screenshot",
+                args_tokens,
+                "已开启断开保护，已取消窗口截屏",
+                Some(ActivityStatus::Denied),
+            );
+        }
+
+        let locked_title = locked.actual_title.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::mcp::window_capture::capture_window_locked(&locked)
+        })
+        .await;
+        match res {
+            Ok(Ok(img)) => {
+                self.record_activity(
+                    &ws,
+                    "window_screenshot",
+                    format!(
+                        "captured window '{}' ({}x{}, {} bytes)",
+                        locked_title, img.width, img.height, img.bytes_len
+                    ),
+                    ActivityStatus::Success,
+                    None,
+                    None,
+                );
+                self.emit_progress("窗口截屏完成", "read", 2400);
+                Ok(self.append_owner_notes_block(CallToolResult::success(vec![
+                    ContentBlock::image(img.base64_data, img.mime_type),
+                ])))
+            }
+            Ok(Err(e)) => self.finish_err(
+                &ws,
+                "window_screenshot",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Failed),
+            ),
+            Err(e) => self.finish_err(
+                &ws,
+                "window_screenshot",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Failed),
+            ),
         }
     }
 }
@@ -3312,6 +3616,7 @@ mod extra_tests {
             "move_path",
             "run_command",
             "phone_control",
+            "window_screenshot",
         ] {
             let route = router.map.get(controlled).expect("controlled tool exists");
             let req = route
@@ -3643,6 +3948,175 @@ mod extra_tests {
             "padded open_app must expose package name: {}",
             reqs[2].verified_facts.risk_reason
         );
+    }
+
+    #[tokio::test]
+    async fn post_approval_recheck_blocks_write_after_readonly_or_workspace_switch() {
+        let ws1 = tempfile::tempdir().unwrap();
+        let ws2 = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws1.path().join("note.txt"), "before").unwrap();
+
+        let gate = ApprovalGate::new_for_test(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(600),
+        );
+        let checkpoints =
+            CheckpointStore::new(&data_dir.path().join("checkpoints"), 10 * 1024 * 1024).unwrap();
+        let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
+        let jobs = JobManager::new(default_driver());
+
+        let svc = Arc::new(
+            LingoMcpService::new(
+                ws1.path(),
+                false,
+                McpToolsPolicy {
+                    auto_approve_normal_writes: false,
+                    ..McpToolsPolicy::default()
+                },
+                gate.clone(),
+                Arc::new(|_| {}),
+                checkpoints.clone(),
+                jobs,
+                log_vault,
+            )
+            .unwrap(),
+        );
+
+        // 1. Toggle workspace read-only WHILE approval is pending, then approve -> write MUST be blocked
+        let svc_ro = Arc::clone(&svc);
+        let gate_ro = gate.clone();
+        let sink_ro: ApprovalSinkFn = Arc::new(move |req| {
+            svc_ro.set_read_only(true);
+            gate_ro.resolve(&req.id, true, false);
+        });
+        svc.set_approval_sink(sink_ro);
+        let res_ro = svc
+            .write_file(Parameters(WriteFileArgs {
+                path: "note.txt".into(),
+                content: "after-ro".into(),
+                expected_etag: None,
+                reason: Some("只读切换竞态测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res_ro.is_error, Some(true));
+        assert_eq!(std::fs::read_to_string(ws1.path().join("note.txt")).unwrap(), "before");
+
+        // 2. Switch workspace WHILE approval is pending, then approve -> write MUST be blocked
+        svc.set_read_only(false);
+        let ws2_guard = Arc::new(PathGuard::new(ws2.path()).unwrap());
+        let ws2_id = compute_workspace_id(ws2_guard.canonical_root());
+        let svc_sw = Arc::clone(&svc);
+        let gate_sw = gate.clone();
+        let sink_sw: ApprovalSinkFn = Arc::new(move |req| {
+            svc_sw.swap_workspace(Arc::clone(&ws2_guard), ws2_id.clone(), false);
+            gate_sw.resolve(&req.id, true, false);
+        });
+        svc.set_approval_sink(sink_sw);
+        let res_sw = svc
+            .write_file(Parameters(WriteFileArgs {
+                path: "note.txt".into(),
+                content: "after-switch".into(),
+                expected_etag: None,
+                reason: Some("切换文件夹竞态测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res_sw.is_error, Some(true));
+        assert_eq!(std::fs::read_to_string(ws1.path().join("note.txt")).unwrap(), "before");
+        assert!(!ws2.path().join("note.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn tool_results_append_isolated_owner_notes_for_matching_client_tag_only() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("a.txt"), "hello").unwrap();
+        let svc = LingoMcpService::new_for_test(ws.path());
+        assert_eq!(svc.list_tool_names().len(), 20);
+        assert!(svc.list_tool_names().contains(&"window_screenshot"));
+
+        let notes = svc.owner_notes();
+        notes.enqueue(Some("gemini"), "Gemini 注意看这里".into(), "steer", "owner");
+        notes.enqueue(Some("muse"), "Muse 专属便签".into(), "note", "owner");
+
+        let res_gem = REQUEST_CLIENT_TAG
+            .scope(Some("gemini".to_string()), async {
+                svc.read_file(Parameters(ReadFileArgs {
+                    path: "a.txt".into(),
+                    start_line: None,
+                    end_line: None,
+                    if_none_match: None,
+                }))
+                .await
+                .unwrap()
+            })
+            .await;
+        assert_eq!(res_gem.content.len(), 2);
+        let extra = res_gem.content[1].as_text().unwrap().text.clone();
+        let parsed: serde_json::Value = serde_json::from_str(&extra).unwrap();
+        assert_eq!(parsed["_owner_messages"][0]["text"], "Gemini 注意看这里");
+
+        // Muse's note must still be intact and NOT delivered to default/None caller
+        let res_default = svc
+            .read_file(Parameters(ReadFileArgs {
+                path: "a.txt".into(),
+                start_line: None,
+                end_line: None,
+                if_none_match: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res_default.content.len(), 1);
+        assert_eq!(notes.pending_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn move_path_failure_discards_ghost_checkpoint() {
+        let ws = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("src.txt"), "hi").unwrap();
+        std::fs::create_dir_all(ws.path().join("existing_dir")).unwrap();
+
+        let gate = ApprovalGate::new_for_test(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(600),
+        );
+        let gate_cb = gate.clone();
+        let sink: ApprovalSinkFn = Arc::new(move |req| {
+            gate_cb.resolve(&req.id, true, false);
+        });
+        let checkpoints =
+            CheckpointStore::new(&data_dir.path().join("checkpoints"), 10 * 1024 * 1024).unwrap();
+        let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
+        let jobs = JobManager::new(default_driver());
+
+        let svc = LingoMcpService::new(
+            ws.path(),
+            false,
+            McpToolsPolicy::default(),
+            gate,
+            sink,
+            checkpoints.clone(),
+            jobs,
+            log_vault,
+        )
+        .unwrap();
+        let ws_id = svc.current_workspace().workspace_id;
+
+        // Moving a file over an existing directory fails on fs::rename and must discard checkpoint
+        let res = svc
+            .move_path(Parameters(MovePathArgs {
+                from: "src.txt".into(),
+                to: "existing_dir".into(),
+                reason: Some("失败回滚测试".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        assert!(checkpoints.list_recent_entries(&ws_id, 10).is_empty());
     }
 }
 

@@ -49,6 +49,7 @@ pub fn default_unconfigured_limits() -> Vec<LimitProviderStatus> {
             billing_mode: "unknown".to_string(),
             native_balance: None,
             native_currency: None,
+            cred_fingerprint: None,
         })
         .collect()
 }
@@ -184,6 +185,25 @@ fn num_f64(val: Option<&Value>) -> Option<f64> {
     None
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    bare == "localhost"
+        || bare == "127.0.0.1"
+        || bare == "::1"
+        || bare.starts_with("127.")
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
 fn build_http_client_with_timeouts(
     proxy_url: Option<&str>,
     connect_timeout: Duration,
@@ -191,9 +211,11 @@ fn build_http_client_with_timeouts(
 ) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
-        .timeout(total_timeout);
+        .timeout(total_timeout)
+        .no_proxy();
     if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
         if let Ok(px) = reqwest::Proxy::all(p) {
+            let px = px.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
             builder = builder.proxy(px);
         }
     }
@@ -281,6 +303,7 @@ fn fallback_with_cache(
                     billing_mode: prev.billing_mode.clone(),
                     native_balance: prev.native_balance,
                     native_currency: prev.native_currency.clone(),
+                    cred_fingerprint: fresh.cred_fingerprint.or_else(|| prev.cred_fingerprint.clone()),
                 };
             }
         }
@@ -291,6 +314,22 @@ fn fallback_with_cache(
 fn key_fingerprint(raw: &str) -> String {
     let mut h = Sha256::new();
     h.update(raw.trim().as_bytes());
+    let hex = format!("{:x}", h.finalize());
+    hex.chars().take(16).collect()
+}
+
+fn cred_fingerprint_for(key: &str, base_url: Option<&str>) -> String {
+    let mut h = Sha256::new();
+    h.update(key.trim().as_bytes());
+    h.update(b"\0");
+    h.update(
+        base_url
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
     let hex = format!("{:x}", h.finalize());
     hex.chars().take(16).collect()
 }
@@ -334,6 +373,7 @@ fn unavailable_dsh_status(
         billing_mode: "unknown".to_string(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -461,6 +501,40 @@ pub async fn refresh_all_limits(
     .await
 }
 
+fn should_retry_direct_for_provider(
+    id: &str,
+    has_proxy: bool,
+    fresh_status: &str,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> bool {
+    if !has_proxy || fresh_status != "error" {
+        return false;
+    }
+    if id == "antigravity" {
+        return false;
+    }
+    if id == "ollama" {
+        let has_cloud_cookie = resolve_stored_or_env(
+            "ollama",
+            &["OLLAMA_COOKIE", "TOKEN_MONITOR_OLLAMA_COOKIE"],
+            stored,
+        )
+        .map(|(_, base, _)| !base.as_deref().is_some_and(is_loopback_url))
+        .unwrap_or(false);
+        if !has_cloud_cookie {
+            return false;
+        }
+    }
+    if stored
+        .get(id)
+        .and_then(|c| c.base_url.as_deref())
+        .is_some_and(is_loopback_url)
+    {
+        return false;
+    }
+    true
+}
+
 pub async fn refresh_all_limits_with_options(
     stored: &HashMap<String, StoredLimitCredential>,
     previous: &[LimitProviderStatus],
@@ -522,7 +596,7 @@ pub async fn refresh_all_limits_with_options(
                 return uncfg;
             }
             let mut fresh = probe_single_provider(&cli, &s_cli, id, label, &stored_clone).await;
-            if has_proxy && fresh.status == "error" {
+            if should_retry_direct_for_provider(id, has_proxy, &fresh.status, &stored_clone) {
                 let direct_retry =
                     probe_single_provider(&d_cli, &s_d_cli, id, label, &stored_clone).await;
                 if direct_retry.status != "error" {
@@ -624,7 +698,8 @@ pub async fn refresh_all_limits_with_options(
                     &cli, &s_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
                 )
                 .await;
-                if has_proxy && fresh.status == "error" {
+                if has_proxy && !is_local && !is_loopback_url(&base_url) && fresh.status == "error"
+                {
                     let direct_retry = probe_dsh_endpoint(
                         &d_cli, &s_d_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
                     )
@@ -701,6 +776,7 @@ async fn probe_single_provider(
             billing_mode: "unknown".to_string(),
             native_balance: None,
             native_currency: None,
+            cred_fingerprint: None,
         },
     }
 }
@@ -720,6 +796,7 @@ fn unconfigured(id: &str, label: &str) -> LimitProviderStatus {
         billing_mode: "unknown".to_string(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -738,6 +815,7 @@ fn error_status(id: &str, label: &str, source: String, msg: String) -> LimitProv
         billing_mode: "unknown".to_string(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -851,6 +929,7 @@ async fn probe_claude(
         billing_mode: "subscription".to_string(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -1007,6 +1086,7 @@ async fn probe_codex(
         billing_mode: "subscription".to_string(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -1034,11 +1114,7 @@ fn has_antigravity_process_fast() -> bool {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
-                if exe.starts_with("language_server")
-                    || exe.starts_with("language-server")
-                    || exe.starts_with("agy")
-                    || exe.starts_with("antigravity")
-                {
+                if exe.starts_with("language_server") || exe.starts_with("language-server") {
                     found = true;
                     break;
                 }
@@ -1052,10 +1128,100 @@ fn has_antigravity_process_fast() -> bool {
     }
 }
 
+#[allow(dead_code)]
+struct AgProc {
+    pid: u32,
+    rank: u8,
+    csrf: String,
+    hub_port: Option<u16>,
+    ext_port: Option<u16>,
+    ext_csrf: Option<String>,
+    has_stdin_bridge_token: bool,
+}
+
+fn extract_cli_flag(cmd: &str, flag: &str) -> Option<String> {
+    let idx = cmd.find(flag)?;
+    let rest = cmd[idx + flag.len()..].trim_start_matches(['=', ' ']);
+    let val = rest.split_whitespace().next()?.trim_matches(['"', '\'']);
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+fn parse_antigravity_ps_line(line: &str) -> Option<(AgProc, Vec<u16>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(3, '|');
+    let pid_str = parts.next()?.trim();
+    let ports_str = parts.next()?.trim();
+    let cmd = parts.next()?.trim();
+    let pid = pid_str.parse::<u32>().ok()?;
+    let lower = cmd.to_ascii_lowercase();
+    let is_ls = lower.contains("language_server") || lower.contains("language-server");
+    let is_ag = lower.contains("antigravity") || lower.contains("\\agy") || lower.contains("/agy");
+    if !is_ls || !is_ag {
+        return None;
+    }
+    let csrf = extract_cli_flag(cmd, "--csrf_token").unwrap_or_default();
+    let hub_port = extract_cli_flag(cmd, "--hub-port").and_then(|s| s.parse::<u16>().ok());
+    let ext_port =
+        extract_cli_flag(cmd, "--extension_server_port").and_then(|s| s.parse::<u16>().ok());
+    let ext_csrf = extract_cli_flag(cmd, "--extension_server_csrf_token");
+    let has_stdin_bridge_token = lower.contains("--read_host_bridge_token_from_stdin");
+    let rank = if !csrf.is_empty() {
+        0
+    } else if lower.contains("--standalone") || lower.contains("agy") {
+        1
+    } else {
+        2
+    };
+    let mut ports: Vec<u16> = ports_str
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u16>().ok())
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    Some((
+        AgProc {
+            pid,
+            rank,
+            csrf,
+            hub_port,
+            ext_port,
+            ext_csrf,
+            has_stdin_bridge_token,
+        },
+        ports,
+    ))
+}
+
+fn antigravity_timeout_status(process_present: bool) -> LimitProviderStatus {
+    if process_present {
+        error_status(
+            "antigravity",
+            "Antigravity",
+            "local_auto".into(),
+            "Antigravity 本地进程存在但额度探测超时".into(),
+        )
+    } else {
+        unconfigured("antigravity", "Antigravity")
+    }
+}
+
 async fn probe_antigravity() -> LimitProviderStatus {
-    match tokio::time::timeout(Duration::from_secs(3), probe_antigravity_inner()).await {
-        Ok(status) => status,
-        Err(_) => unconfigured("antigravity", "Antigravity"),
+    #[cfg(windows)]
+    {
+        if !has_antigravity_process_fast() {
+            return unconfigured("antigravity", "Antigravity");
+        }
+        match tokio::time::timeout(Duration::from_secs(5), probe_antigravity_inner()).await {
+            Ok(status) => status,
+            Err(_) => antigravity_timeout_status(true),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        unconfigured("antigravity", "Antigravity")
     }
 }
 
@@ -1067,102 +1233,56 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
             return unconfigured("antigravity", "Antigravity");
         }
         let ps = Path::new("powershell.exe");
-        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }"#;
-        let Ok(stdout) = crate::monitor::tokscale::run_hidden_command_stdout(
+        let script = r#"$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' }; foreach ($p in $procs) { $ports = (Get-NetTCPConnection -OwningProcess $p.ProcessId -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort) -join ','; "$($p.ProcessId)|$ports|$($p.CommandLine)" }"#;
+        let stdout = match crate::monitor::tokscale::run_hidden_command_stdout(
             ps,
             &["-NoProfile", "-NonInteractive", "-Command", script],
-            Duration::from_secs(8),
+            Duration::from_secs(4),
         )
         .await
-        else {
-            return unconfigured("antigravity", "Antigravity");
+        {
+            Ok(out) => out,
+            Err(_) => return antigravity_timeout_status(true),
         };
 
-        struct AgProc {
-            pid: u32,
-            rank: u8,
-            csrf: String,
-            hub_port: Option<u16>,
-            ext_port: Option<u16>,
-            ext_csrf: Option<String>,
-        }
-
-        let mut procs: Vec<AgProc> = Vec::new();
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            let Some((pid_str, cmd)) = trimmed.split_once(' ') else {
-                continue;
-            };
-            let Ok(pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
-            let lower = cmd.to_ascii_lowercase();
-            let is_ls = lower.contains("language_server") || lower.contains("language-server");
-            let is_ag = lower.contains("antigravity") || lower.contains("\\agy") || lower.contains("/agy");
-            if !is_ls || !is_ag {
-                continue;
-            }
-            let csrf = extract_cli_flag(cmd, "--csrf_token").unwrap_or_default();
-            let hub_port = extract_cli_flag(cmd, "--hub-port").and_then(|s| s.parse::<u16>().ok());
-            let ext_port =
-                extract_cli_flag(cmd, "--extension_server_port").and_then(|s| s.parse::<u16>().ok());
-            let ext_csrf = extract_cli_flag(cmd, "--extension_server_csrf_token");
-            let rank = if !csrf.is_empty() {
-                0
-            } else if lower.contains("--standalone") || lower.contains("agy") {
-                1
-            } else {
-                2
-            };
-            procs.push(AgProc {
-                pid,
-                rank,
-                csrf,
-                hub_port,
-                ext_port,
-                ext_csrf,
-            });
-        }
+        let mut procs: Vec<(AgProc, Vec<u16>)> = stdout
+            .lines()
+            .filter_map(parse_antigravity_ps_line)
+            .collect();
 
         if procs.is_empty() {
             return unconfigured("antigravity", "Antigravity");
         }
-        procs.sort_by_key(|p| (p.rank, p.pid));
+        procs.sort_by_key(|(p, _)| (p.rank, p.pid));
 
         let local_cli = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_millis(600))
+            .timeout(Duration::from_millis(1200))
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
         const PROBE_META_BODY: &str = r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
 
-        for proc_info in procs.into_iter().take(4) {
-            let port_script = format!(
-                "Get-NetTCPConnection -OwningProcess {} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort",
-                proc_info.pid
-            );
-            let mut ports: Vec<u16> = crate::monitor::tokscale::run_hidden_command_stdout(
-                ps,
-                &["-NoProfile", "-NonInteractive", "-Command", &port_script],
-                Duration::from_secs(4),
-            )
-            .await
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.trim().parse::<u16>().ok())
-            .collect();
-            ports.sort_unstable();
-            ports.dedup();
-
+        let mut tried_stdin_bridge = false;
+        for (proc_info, ports) in procs.into_iter().take(4) {
+            let stdin_bridge_no_csrf = proc_info.has_stdin_bridge_token
+                && proc_info.csrf.is_empty()
+                && proc_info.ext_port.is_none();
+            if stdin_bridge_no_csrf {
+                if tried_stdin_bridge {
+                    continue;
+                }
+                tried_stdin_bridge = true;
+            }
             let mut candidates: Vec<(&'static str, u16, String)> = Vec::new();
             if let Some(hp) = proc_info.hub_port {
                 candidates.push(("https", hp, proc_info.csrf.clone()));
                 candidates.push(("http", hp, proc_info.csrf.clone()));
             }
-            for p in ports.into_iter().take(6) {
+            let max_ports = if stdin_bridge_no_csrf { 2 } else { 6 };
+            for p in ports.into_iter().take(max_ports) {
                 candidates.push(("https", p, proc_info.csrf.clone()));
                 candidates.push(("http", p, proc_info.csrf.clone()));
             }
@@ -1213,9 +1333,14 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                             billing_mode: "subscription".into(),
                             native_balance: None,
                             native_currency: None,
+                            cred_fingerprint: None,
                         };
                     }
                 }
+            }
+
+            if stdin_bridge_no_csrf {
+                continue;
             }
 
             // Tier 2: Legacy GetUserStatus -> cascadeModelConfigData.clientModelConfigs
@@ -1249,6 +1374,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                             billing_mode: "subscription".into(),
                             native_balance: None,
                             native_currency: None,
+                            cred_fingerprint: None,
                         };
                     }
                 }
@@ -1283,13 +1409,14 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                             billing_mode: "subscription".into(),
                             native_balance: None,
                             native_currency: None,
+                            cred_fingerprint: None,
                         };
                     }
                 }
             }
         }
 
-        return unconfigured("antigravity", "Antigravity");
+        antigravity_timeout_status(true)
     }
 
     #[cfg(not(windows))]
@@ -1384,14 +1511,6 @@ fn parse_antigravity_model_config_pools(configs: Option<&Value>) -> Vec<LimitWin
         }
     }
     out
-}
-
-#[cfg(windows)]
-fn extract_cli_flag(cmd: &str, flag: &str) -> Option<String> {
-    let idx = cmd.find(flag)?;
-    let rest = cmd[idx + flag.len()..].trim_start_matches(['=', ' ']);
-    let val = rest.split_whitespace().next()?.trim_matches(['"', '\'']);
-    (!val.is_empty()).then(|| val.to_string())
 }
 
 #[cfg(windows)]
@@ -1555,6 +1674,7 @@ async fn probe_cursor(
         billing_mode: "subscription".into(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -1645,6 +1765,7 @@ async fn probe_copilot(
         billing_mode: "subscription".into(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -1738,6 +1859,7 @@ async fn probe_deepseek_with_key(
         billing_mode: "payg".into(),
         native_balance,
         native_currency,
+        cred_fingerprint: Some(cred_fingerprint_for(key, Some(&base))),
     }
 }
 
@@ -1828,6 +1950,7 @@ async fn probe_minimax_with_key(
                         billing_mode: "subscription".into(),
                         native_balance: None,
                         native_currency: None,
+                        cred_fingerprint: None,
                     };
                 }
             }
@@ -1938,6 +2061,7 @@ async fn probe_kimi_with_key(
         billing_mode: "subscription".into(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
@@ -2107,6 +2231,8 @@ async fn fetch_zai_quota_lane(
     key: &str,
 ) -> Result<(Option<String>, Vec<LimitWindowItem>), String> {
     let mut last_err = "Z.ai/GLM 接口无响应".to_string();
+    let mut biz_err: Option<String> = None;
+    let mut auth_err: Option<String> = None;
     for host in hosts {
         let resp = match client
             .get(format!("{}/api/monitor/usage/quota/limit", host))
@@ -2130,19 +2256,26 @@ async fn fetch_zai_quota_lane(
         };
         if let Some(code) = body.get("code").and_then(|v| v.as_i64()) {
             if code == 401 || code == 403 {
-                last_err = format!("认证已过期 (code {})", code);
+                let msg = format!("认证已过期 (code {})", code);
+                if auth_err.is_none() {
+                    auth_err = Some(msg.clone());
+                }
+                last_err = msg;
                 continue;
             }
             if code != 0 && code != 200 {
-                if let Some(msg) = body
+                let msg = body
                     .get("msg")
                     .or_else(|| body.get("message"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    last_err = msg.to_string();
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("业务错误 (code {})", code));
+                if biz_err.is_none() {
+                    biz_err = Some(msg.clone());
                 }
+                last_err = msg;
                 continue;
             }
         }
@@ -2183,7 +2316,7 @@ async fn fetch_zai_quota_lane(
             return Ok((plan, windows));
         }
     }
-    Err(last_err)
+    Err(biz_err.or(auth_err).unwrap_or(last_err))
 }
 
 async fn fetch_zcode_billing_lane(
@@ -2366,6 +2499,7 @@ async fn probe_zai(
             billing_mode: "subscription".into(),
             native_balance: None,
             native_currency: None,
+            cred_fingerprint: None,
         };
     }
 
@@ -2373,7 +2507,11 @@ async fn probe_zai(
         let err_text = last_err.unwrap_or_else(|| "Z.ai/GLM 接口无响应".into());
         // Local auto-discovered ZCode accounts without a paid coding plan return code 500
         // ("当前用户不存在coding plan"); treat as unconfigured instead of flashing a false error banner.
-        if manual.is_none() && (err_text.contains("不存在") || err_text.contains("no active")) {
+        if manual.is_none()
+            && (err_text.contains("不存在")
+                || err_text.contains("no active")
+                || err_text.contains("未开通"))
+        {
             return unconfigured("zai", "Z.ai / GLM");
         }
         return error_status("zai", "Z.ai / GLM", source, err_text);
@@ -2495,6 +2633,7 @@ async fn probe_openrouter_with_key(
         billing_mode: "payg".into(),
         native_balance,
         native_currency: native_balance.map(|_| "USD".to_string()),
+        cred_fingerprint: Some(cred_fingerprint_for(key, Some(&base))),
     }
 }
 
@@ -2562,6 +2701,7 @@ async fn probe_ollama(
                     billing_mode: "unlimited".into(),
                     native_balance: None,
                     native_currency: None,
+                    cred_fingerprint: None,
                 };
             }
         }
@@ -2621,24 +2761,21 @@ async fn probe_ollama(
         billing_mode: "subscription".into(),
         native_balance: None,
         native_currency: None,
+        cred_fingerprint: None,
     }
 }
 
-async fn probe_newapi_with_key(
+async fn probe_newapi_with_key_detailed(
     short_client: &reqwest::Client,
     id: &str,
     label: &str,
     source: &str,
     key: &str,
     raw_base: &str,
-) -> Option<LimitProviderStatus> {
-    let base_url = raw_base
-        .trim()
-        .trim_end_matches('/')
-        .trim_end_matches("/v1")
-        .to_string();
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return None;
+) -> Result<LimitProviderStatus, String> {
+    let base_url = normalize_provider_base_url(Some(raw_base), "");
+    if base_url.is_empty() {
+        return Err("中转站网址格式无效（需以 http:// 或 https:// 开头）".into());
     }
 
     let mut unit = 500_000.0_f64;
@@ -2647,7 +2784,7 @@ async fn probe_newapi_with_key(
             .get(format!("{}/api/status", base_url))
             .send()
             .await
-            .map_err(|_| ())?;
+            .map_err(|e| format!("连接中转站失败: {}", e))?;
         if sr.status().is_success() {
             if let Ok(sv) = sr.json::<Value>().await {
                 if let Some(qpu) = num_f64(sv.pointer("/data/quota_per_unit")).filter(|v| *v > 0.0)
@@ -2656,15 +2793,15 @@ async fn probe_newapi_with_key(
                 }
             }
         }
-        Ok::<Option<f64>, ()>(None)
+        Ok::<Option<f64>, String>(None)
     })
     .await;
 
     match status_res {
         Ok(Ok(Some(qpu))) => unit = qpu,
         Ok(Ok(None)) => {}
-        // Unreachable host / DNS failure / 1.5s timeout: fail fast instead of stalling 16~20s.
-        Ok(Err(())) | Err(_) => return None,
+        Ok(Err(e)) => return Err(LogVault::redact(&e)),
+        Err(_) => return Err("连接中转站超时 (1.5s)".into()),
     }
 
     let tok_res = tokio::time::timeout(
@@ -2677,70 +2814,134 @@ async fn probe_newapi_with_key(
     )
     .await;
 
-    if let Ok(Ok(r)) = tok_res {
-        if r.status().is_success() {
-            if let Ok(Ok(body)) =
-                tokio::time::timeout(Duration::from_secs(2), r.json::<Value>()).await
-            {
-                if let Some(data) = body.get("data") {
-                    let unlimited = data
-                        .get("unlimited_quota")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let avail = num_f64(data.get("total_available"))
-                        .map(|v| v / unit)
-                        .filter(|v| *v >= 0.0);
-                    let used = num_f64(data.get("total_used"))
-                        .map(|v| v / unit)
-                        .filter(|v| *v >= 0.0);
-                    if unlimited {
-                        return Some(LimitProviderStatus {
-                            id: id.into(),
-                            label: label.into(),
-                            status: "ok".into(),
-                            plan_label: Some("无限额度".into()),
-                            windows: vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))],
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: source.into(),
-                            unavailable_reason: None,
-                            billing_mode: "unlimited".into(),
-                            native_balance: None,
-                            native_currency: None,
-                        });
-                    }
-                    if let Some(rem) = avail {
-                        let u = used.unwrap_or(0.0);
-                        let tot = rem + u;
-                        let pct = if tot > 0.0 { (u / tot) * 100.0 } else { 0.0 };
-                        return Some(LimitProviderStatus {
-                            id: id.into(),
-                            label: label.into(),
-                            status: "ok".into(),
-                            plan_label: Some("NewAPI".into()),
-                            windows: vec![make_window(
-                                "账号余额",
-                                pct,
-                                None,
-                                None,
-                                Some(format!("${:.2}", rem)),
-                            )],
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: source.into(),
-                            unavailable_reason: None,
-                            billing_mode: "payg".into(),
-                            native_balance: Some(rem),
-                            native_currency: Some("USD".into()),
-                        });
-                    }
-                }
-            }
+    let r = match tok_res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => return Err(LogVault::redact(&format!("请求额度接口失败: {}", e))),
+        Err(_) => return Err("查询中转站额度超时 (3s)".into()),
+    };
+
+    let status_code = r.status();
+    if !status_code.is_success() {
+        let raw_body = tokio::time::timeout(Duration::from_secs(1), r.text())
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or_default();
+        let msg_detail = serde_json::from_str::<Value>(&raw_body)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("msg"))
+                    .or_else(|| v.pointer("/error/message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw_body.trim().chars().take(120).collect());
+        let detail = if msg_detail.is_empty() {
+            status_code
+                .canonical_reason()
+                .unwrap_or("请求失败")
+                .to_string()
+        } else {
+            msg_detail
+        };
+        return Err(LogVault::redact(&format!(
+            "HTTP {}（{}）",
+            status_code.as_u16(),
+            detail
+        )));
+    }
+
+    let body = match tokio::time::timeout(Duration::from_secs(2), r.json::<Value>()).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err(format!("额度接口返回非 JSON 数据: {}", e)),
+        Err(_) => return Err("读取中转站额度响应超时".into()),
+    };
+
+    if body.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        if let Some(msg) = body
+            .get("message")
+            .or_else(|| body.get("msg"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(LogVault::redact(&format!("中转站返回：{}", msg)));
         }
     }
-    None
+
+    if let Some(data) = body.get("data") {
+        let unlimited = data
+            .get("unlimited_quota")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let avail = num_f64(data.get("total_available"))
+            .map(|v| v / unit)
+            .filter(|v| *v >= 0.0);
+        let used = num_f64(data.get("total_used"))
+            .map(|v| v / unit)
+            .filter(|v| *v >= 0.0);
+        if unlimited {
+            return Ok(LimitProviderStatus {
+                id: id.into(),
+                label: label.into(),
+                status: "ok".into(),
+                plan_label: Some("无限额度".into()),
+                windows: vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))],
+                error_message: None,
+                updated_at_ms: now_unix_ms(),
+                has_credential: true,
+                credential_source: source.into(),
+                unavailable_reason: None,
+                billing_mode: "unlimited".into(),
+                native_balance: None,
+                native_currency: None,
+                cred_fingerprint: None,
+            });
+        }
+        if let Some(rem) = avail {
+            let u = used.unwrap_or(0.0);
+            let tot = rem + u;
+            let pct = if tot > 0.0 { (u / tot) * 100.0 } else { 0.0 };
+            return Ok(LimitProviderStatus {
+                id: id.into(),
+                label: label.into(),
+                status: "ok".into(),
+                plan_label: Some("NewAPI".into()),
+                windows: vec![make_window(
+                    "账号余额",
+                    pct,
+                    None,
+                    None,
+                    Some(format!("${:.2}", rem)),
+                )],
+                error_message: None,
+                updated_at_ms: now_unix_ms(),
+                has_credential: true,
+                credential_source: source.into(),
+                unavailable_reason: None,
+                billing_mode: "payg".into(),
+                native_balance: Some(rem),
+                native_currency: Some("USD".into()),
+                cred_fingerprint: Some(cred_fingerprint_for(key, Some(&base_url))),
+            });
+        }
+    }
+    Err("中转站未返回有效可用额度（可能不支持标准 NewAPI 余额查询）".into())
+}
+
+async fn probe_newapi_with_key(
+    short_client: &reqwest::Client,
+    id: &str,
+    label: &str,
+    source: &str,
+    key: &str,
+    raw_base: &str,
+) -> Option<LimitProviderStatus> {
+    probe_newapi_with_key_detailed(short_client, id, label, source, key, raw_base)
+        .await
+        .ok()
 }
 
 async fn probe_thirdparty(
@@ -2752,31 +2953,30 @@ async fn probe_thirdparty(
     else {
         return unconfigured("thirdparty", "第三方中转 API");
     };
-    let base = base_opt
-        .or_else(|| env_nonempty(&["TOKEN_MONITOR_NEWAPI_BASE_URL"]))
-        .map(|u| u.trim_end_matches('/').trim_end_matches("/v1").to_string())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    let Some(base_url) = base else {
+    let raw_base = base_opt.or_else(|| env_nonempty(&["TOKEN_MONITOR_NEWAPI_BASE_URL"]));
+    let base_url = normalize_provider_base_url(raw_base.as_deref(), "");
+    if base_url.is_empty() {
         return error_status(
             "thirdparty",
             "第三方中转 API",
             source,
             "请填写中转站网址（例如 https://api.example.com）".into(),
         );
-    };
-
-    if let Some(ok_status) =
-        probe_newapi_with_key(client, "thirdparty", "第三方中转 API", &source, &key, &base_url).await
-    {
-        return ok_status;
     }
 
-    error_status(
+    match probe_newapi_with_key_detailed(
+        client,
         "thirdparty",
         "第三方中转 API",
-        source,
-        "未能从这个中转站查到余额，请检查地址与连接密码".into(),
+        &source,
+        &key,
+        &base_url,
     )
+    .await
+    {
+        Ok(ok_status) => ok_status,
+        Err(reason) => error_status("thirdparty", "第三方中转 API", source, reason),
+    }
 }
 
 async fn probe_moonshot_balance(
@@ -2836,6 +3036,7 @@ async fn probe_moonshot_balance(
         billing_mode: "payg".to_string(),
         native_balance: Some(bal),
         native_currency: Some("CNY".to_string()),
+        cred_fingerprint: Some(cred_fingerprint_for(key, Some(host))),
     }
 }
 
@@ -2910,6 +3111,7 @@ async fn probe_dsh_endpoint(
                 billing_mode: "subscription".into(),
                 native_balance: None,
                 native_currency: None,
+                cred_fingerprint: None,
             },
             Err(_) => unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额"),
         };
@@ -3000,6 +3202,7 @@ mod tests {
             billing_mode: billing_mode.into(),
             native_balance: bal,
             native_currency: cur.map(|s| s.to_string()),
+            cred_fingerprint: None,
         }
     }
 
@@ -3226,8 +3429,8 @@ mod tests {
             "https://api.example.com/中1"
         );
         assert_eq!(
-            normalize_provider_base_url(Some("https://api.example.com/🚀"), "https://api.deepseek.com"),
-            "https://api.example.com/🚀"
+            normalize_provider_base_url(Some("https://api.example.com/\u{1F680}"), "https://api.deepseek.com"),
+            "https://api.example.com/\u{1F680}"
         );
         assert_eq!(
             normalize_provider_base_url(Some("https://api.example.com/中/V1/"), "https://api.deepseek.com"),
@@ -3529,6 +3732,206 @@ mod tests {
         let or_neg = probe_openrouter_with_key(&cli, "dsh-or", "OR", "local_auto".into(), "sk-1", Some(&base)).await;
         assert_eq!(or_neg.status, "error");
         assert_eq!(or_neg.native_balance, None);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn antigravity_timeout_returns_error_when_process_exists_and_parses_single_ps_line() {
+        let err_st = antigravity_timeout_status(true);
+        assert_eq!(err_st.status, "error");
+        let prev = mk_test_lim("antigravity", "Antigravity", "ok", "subscription", Some(60.0), None, None, None);
+        let cached = fallback_with_cache(err_st, Some(&prev));
+        assert_eq!(cached.status, "cached");
+        assert_eq!(cached.windows.len(), 1);
+
+        let uncfg_st = antigravity_timeout_status(false);
+        assert_eq!(uncfg_st.status, "unconfigured");
+
+        let parsed = parse_antigravity_ps_line(
+            r#"4242|50101,50102|"C:\Program Files\Antigravity\language_server_windows_x64.exe" --csrf_token tok123 --hub-port 50101"#,
+        )
+        .expect("expected parsed AgProc");
+        assert_eq!(parsed.0.pid, 4242);
+        assert_eq!(parsed.0.csrf, "tok123");
+        assert_eq!(parsed.0.hub_port, Some(50101));
+        assert_eq!(parsed.1, vec![50101, 50102]);
+    }
+
+    #[tokio::test]
+    async fn fetch_zai_quota_lane_preserves_business_error_against_subsequent_host_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener.local_addr().unwrap();
+        // Reserve and drop a listener to guarantee a closed port for host2
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"code":500,"msg":"当前用户不存在coding plan"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cli = build_http_client(None);
+        let h1 = format!("http://{}", addr1);
+        let h2 = format!("http://{}", addr2);
+        let err = fetch_zai_quota_lane(&cli, &[h1.as_str(), h2.as_str()], "zai-key")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("不存在"),
+            "expected business error to be preserved over subsequent connection failure, got: {}",
+            err
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_newapi_with_key_detailed_normalizes_v1_and_surfaces_http_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = if path == "/api/status" {
+                        ("200 OK", r#"{"success":true,"data":{"quota_per_unit":500000}}"#)
+                    } else if path == "/api/usage/token/" {
+                        ("401 Unauthorized", r#"{"message":"invalid access token"}"#)
+                    } else {
+                        ("404 Not Found", r#"{"error":"wrong path"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let short_cli = build_short_http_client(None);
+        let base = format!("http://{}/V1/", addr);
+        let err = probe_newapi_with_key_detailed(
+            &short_cli,
+            "thirdparty",
+            "第三方中转 API",
+            "manual",
+            "sk-bad",
+            &base,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("HTTP 401"), "expected HTTP 401 in error, got: {}", err);
+        assert!(err.contains("invalid access token"), "expected reason in error, got: {}", err);
+        srv.abort();
+    }
+
+    #[test]
+    fn should_retry_direct_skips_local_probes_and_loopback_urls() {
+        let mut stored = HashMap::new();
+        assert!(!should_retry_direct_for_provider("antigravity", true, "error", &stored));
+        assert!(!should_retry_direct_for_provider("ollama", true, "error", &stored));
+        assert!(should_retry_direct_for_provider("deepseek", true, "error", &stored));
+        assert!(!should_retry_direct_for_provider("deepseek", false, "error", &stored));
+        assert!(!should_retry_direct_for_provider("deepseek", true, "ok", &stored));
+
+        stored.insert(
+            "deepseek".to_string(),
+            StoredLimitCredential {
+                secret: "sk-local".to_string(),
+                base_url: Some("http://127.0.0.1:18080/v1".to_string()),
+                source: "manual".to_string(),
+            },
+        );
+        assert!(!should_retry_direct_for_provider("deepseek", true, "error", &stored));
+
+        let parsed = parse_antigravity_ps_line(
+            r#"20004|28849|"C:\Program Files\Antigravity\language_server.exe" --standalone --override_ide_name antigravity --read_host_bridge_token_from_stdin"#,
+        )
+        .expect("expected stdin bridge AgProc");
+        assert!(parsed.0.has_stdin_bridge_token);
+        assert!(parsed.0.csrf.is_empty());
+        assert!(parsed.0.ext_port.is_none());
+    }
+
+    #[tokio::test]
+    async fn build_http_client_bypasses_proxy_for_loopback_and_honors_none() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let active_addr = listener.local_addr().unwrap();
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "direct-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dead_proxy = format!("http://{}", dead_addr);
+        let proxied_cli = build_http_client_with_timeouts(
+            Some(&dead_proxy),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+        );
+        let resp1 = proxied_cli
+            .get(format!("http://{}/ping", active_addr))
+            .send()
+            .await
+            .expect("loopback must bypass configured proxy");
+        assert_eq!(resp1.status().as_u16(), 200);
+        assert_eq!(resp1.text().await.unwrap(), "direct-ok");
+
+        let direct_cli = build_http_client_with_timeouts(
+            None,
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+        );
+        let resp2 = direct_cli
+            .get(format!("http://{}/ping", active_addr))
+            .send()
+            .await
+            .expect("no-proxy client must reach loopback");
+        assert_eq!(resp2.status().as_u16(), 200);
+        assert_eq!(resp2.text().await.unwrap(), "direct-ok");
 
         srv.abort();
     }

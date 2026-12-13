@@ -194,6 +194,64 @@ pub fn inspect_tailscale_env() -> TailscaleEnvStatus {
     }
 }
 
+fn is_loopback_route_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("http://[::1]:")
+        || lower.starts_with("https://127.0.0.1:")
+        || lower.starts_with("https://localhost:")
+        || lower.starts_with("https://[::1]:")
+}
+
+pub fn reclaim_stale_funnel_routes<F, R>(
+    active_routes: &[TailscaleRouteInfo],
+    effective_port: u16,
+    is_listening: F,
+    mut run: R,
+) -> Vec<TailscaleRouteInfo>
+where
+    F: Fn(u16) -> bool,
+    R: FnMut(&[&str]) -> Result<String, String>,
+{
+    let mut stale_ports: HashSet<u16> = HashSet::new();
+    for port in TAILSCALE_FUNNEL_PORTS {
+        let matching: Vec<&TailscaleRouteInfo> = active_routes
+            .iter()
+            .filter(|r| r.https_port == port)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let all_stale_funnel = matching.iter().all(|r| {
+            r.funnel_public
+                && r.local_port != Some(effective_port)
+                && is_loopback_route_target(&r.target)
+                && r.local_port.is_some_and(|p| p != 0 && !is_listening(p))
+        });
+        if all_stale_funnel {
+            let flag = format!("--https={}", port);
+            if run(&["funnel", &flag, "off"]).is_ok() {
+                stale_ports.insert(port);
+            }
+        }
+    }
+    active_routes
+        .iter()
+        .filter(|r| !stale_ports.contains(&r.https_port))
+        .cloned()
+        .collect()
+}
+
+fn is_local_port_listening(port: u16) -> bool {
+    let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&v4, Duration::from_millis(120)).is_ok() {
+        return true;
+    }
+    let v6 = std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&v6, Duration::from_millis(120)).is_ok()
+}
+
 /// 智能分配 Tailscale 端口：内网 serve 自由用本机端口（不限数量），公网 funnel 从官方 443/8443/10000 自动避让冲突。
 pub fn choose_tailscale_port(
     profile: &HubServiceProfile,
@@ -283,8 +341,18 @@ pub fn expose_service_tailscale(
     } else {
         "serve"
     };
-    let ts_port = choose_tailscale_port(profile, effective_port, mode, &env.active_routes)?;
     let bin = PathBuf::from(bin_str);
+    let effective_routes = if mode == "funnel" {
+        reclaim_stale_funnel_routes(
+            &env.active_routes,
+            effective_port,
+            is_local_port_listening,
+            |args| run_cmd_timeout(&bin, args, Duration::from_secs(4)),
+        )
+    } else {
+        env.active_routes.clone()
+    };
+    let ts_port = choose_tailscale_port(profile, effective_port, mode, &effective_routes)?;
     let port_flag = format!("--https={}", ts_port);
     let target = format!("http://127.0.0.1:{}", effective_port);
 
@@ -401,6 +469,55 @@ fn revoke_routes(
 #[cfg(test)]
 mod revoke_tests {
     use super::*;
+
+    #[test]
+    fn reclaims_zombie_funnel_routes_pointing_to_unlistening_local_ports() {
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let routes = vec![
+            TailscaleRouteInfo {
+                https_port: 443,
+                local_port: Some(live_port),
+                target: format!("http://127.0.0.1:{}", live_port),
+                funnel_public: true,
+                url: "https://pc.tail123.ts.net".to_string(),
+            },
+            TailscaleRouteInfo {
+                https_port: 8443,
+                local_port: Some(dead_port),
+                target: format!("http://127.0.0.1:{}", dead_port),
+                funnel_public: true,
+                url: "https://pc.tail123.ts.net:8443".to_string(),
+            },
+            TailscaleRouteInfo {
+                https_port: 10000,
+                local_port: Some(live_port),
+                target: format!("http://127.0.0.1:{}", live_port),
+                funnel_public: true,
+                url: "https://pc.tail123.ts.net:10000".to_string(),
+            },
+        ];
+
+        let mut off_calls: Vec<Vec<String>> = Vec::new();
+        let remaining = reclaim_stale_funnel_routes(&routes, 19999, is_local_port_listening, |args| {
+            off_calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(String::new())
+        });
+
+        assert_eq!(off_calls, vec![vec!["funnel", "--https=8443", "off"]]);
+        assert_eq!(remaining.len(), 2);
+        assert!(!remaining.iter().any(|r| r.https_port == 8443));
+
+        let defaults = crate::config::default_hub_services();
+        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap();
+        let chosen = choose_tailscale_port(hark, 19999, "funnel", &remaining)
+            .expect("reclaimed 8443 should be available");
+        assert_eq!(chosen, 8443);
+    }
 
     #[test]
     fn confirms_removal_and_preserves_foreign_backends() {

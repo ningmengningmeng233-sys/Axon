@@ -182,6 +182,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
             auto_approve_normal_writes: false,
             trusted_auto_approve: false,
             first_connected_announced: false,
+            ..Default::default()
         },
     );
     init_cfg.set_workspace_policy(
@@ -192,6 +193,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
             auto_approve_normal_writes: true,
             trusted_auto_approve: false,
             first_connected_announced: false,
+            ..Default::default()
         },
     );
     paths.ensure_dirs().unwrap();

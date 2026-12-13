@@ -1,6 +1,6 @@
 [package]
 name = "lingoball-v2"
-version = "2.0.0"
+version = "2.1.0"
 description = "智枢 试验版 (LingoHub Experimental)：内部测试专用版，严禁反编译或二次改造分发"
 publish = false
 edition = "2021"
@@ -36,7 +36,7 @@ schemars = "1"
 ngrok = { version = "0.19", default-features = false, features = ["axum", "ring"] }
 futures-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
 tokio-socks = "0.5"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 
 grep-searcher = "0.1"
 grep-regex = "0.1"

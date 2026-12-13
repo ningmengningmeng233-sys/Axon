@@ -377,6 +377,14 @@ pub fn migrate_legacy_background_image(cfg: &mut AppConfig, paths: &AppDataPaths
     dirty
 }
 
+pub fn base_theme_for_preset(preset: &str) -> &'static str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "daylight-crystal" => "light",
+        "smoked-glass" => "dark",
+        _ => "obsidian",
+    }
+}
+
 impl AppearanceConfig {
     pub fn apply_patch(&mut self, patch: AppearancePatch) {
         if let Some(preset) = patch.theme_preset {
@@ -392,7 +400,7 @@ impl AppearanceConfig {
             self.glass_blur = blur.min(64);
         }
         if let Some(zoom) = patch.ui_zoom {
-            self.ui_zoom = zoom.clamp(70, 160);
+            self.ui_zoom = zoom.clamp(75, 150);
         }
         if let Some(backdrop) = patch.windows_backdrop {
             self.windows_backdrop = backdrop;
@@ -581,7 +589,7 @@ pub struct WorkspaceBookmark {
     pub last_used_unix: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceSafetyPolicy {
     pub read_only: bool,
@@ -591,6 +599,8 @@ pub struct WorkspaceSafetyPolicy {
     pub trusted_auto_approve: bool,
     #[serde(default)]
     pub first_connected_announced: bool,
+    #[serde(default)]
+    pub allowed_command_prefixes: Vec<String>,
 }
 
 impl Default for WorkspaceSafetyPolicy {
@@ -601,6 +611,7 @@ impl Default for WorkspaceSafetyPolicy {
             auto_approve_normal_writes: true,
             trusted_auto_approve: false,
             first_connected_announced: false,
+            allowed_command_prefixes: Vec::new(),
         }
     }
 }
@@ -690,6 +701,8 @@ pub struct AppConfig {
     pub remote_config_url: Option<String>,
     #[serde(default)]
     pub remote_config_fallback_url: Option<String>,
+    #[serde(default)]
+    pub pinky_bridge_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -913,6 +926,7 @@ impl Default for AppConfig {
             lan_gate_pin: None,
             remote_config_url: None,
             remote_config_fallback_url: None,
+            pinky_bridge_enabled: false,
         }
     }
 }
@@ -969,9 +983,17 @@ impl AppConfig {
         }
     }
 
+    pub fn apply_appearance_patch(&mut self, patch: AppearancePatch) {
+        let preset_updated = patch.theme_preset.is_some();
+        self.appearance.apply_patch(patch);
+        if preset_updated {
+            self.theme = base_theme_for_preset(&self.appearance.theme_preset).to_string();
+        }
+    }
+
     pub fn policy_for_workspace(&self, workspace_id: &str) -> WorkspaceSafetyPolicy {
         if let Some(pol) = self.workspace_policies.get(workspace_id) {
-            return *pol;
+            return pol.clone();
         }
         let read_only = self
             .recent_workspaces
@@ -985,17 +1007,19 @@ impl AppConfig {
             auto_approve_normal_writes: self.auto_approve_normal_writes,
             trusted_auto_approve: false,
             first_connected_announced: false,
+            allowed_command_prefixes: Vec::new(),
         }
     }
 
     pub fn set_workspace_policy(&mut self, workspace_id: &str, policy: WorkspaceSafetyPolicy) {
-        self.workspace_policies
-            .insert(workspace_id.to_string(), policy);
         self.auto_approve_readonly_cmds = policy.auto_approve_readonly_cmds;
         self.auto_approve_normal_writes = policy.auto_approve_normal_writes;
+        let read_only = policy.read_only;
+        self.workspace_policies
+            .insert(workspace_id.to_string(), policy);
         for bm in &mut self.recent_workspaces {
             if bm.workspace_id == workspace_id {
-                bm.read_only = policy.read_only;
+                bm.read_only = read_only;
             }
         }
     }
@@ -1036,6 +1060,10 @@ pub struct SecretsBundle {
     pub cloudflare_token: Option<String>,
     pub custom_token: Option<String>,
     pub oauth_clients: Vec<OAuthClientRecord>,
+    #[serde(default)]
+    pub gemini_token_hash: Option<String>,
+    #[serde(default)]
+    pub pinky_agent_token: Option<String>,
 }
 
 impl fmt::Debug for SecretsBundle {
@@ -1049,6 +1077,8 @@ impl fmt::Debug for SecretsBundle {
             .field("cloudflare_token", &redact_opt(&self.cloudflare_token))
             .field("custom_token", &redact_opt(&self.custom_token))
             .field("oauth_clients", &self.oauth_clients)
+            .field("gemini_token_hash", &redact_opt(&self.gemini_token_hash))
+            .field("pinky_agent_token", &redact_opt(&self.pinky_agent_token))
             .finish()
     }
 }
@@ -1236,10 +1266,7 @@ pub fn load_or_rotate_secrets(store: &dyn SecretsStore) -> Result<(SecretsBundle
             store.backup_unreadable();
             let bundle = SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
-                ngrok_authtoken: None,
-                cloudflare_token: None,
-                custom_token: None,
-                oauth_clients: Vec::new(),
+                ..Default::default()
             };
             store.save(&bundle)?;
             Ok((bundle, true))
@@ -1461,47 +1488,90 @@ impl SecretsStore for WindowsDpapiSecretsStore {
 }
 
 #[cfg(not(windows))]
-struct KeyringSecretsStore {
-    service: &'static str,
-    user: &'static str,
-}
+type KeyringSecretsStore = KeyringStoreWithBackend<OsKeyringBackend>;
 
 #[cfg(not(windows))]
 impl KeyringSecretsStore {
     fn new(service: &'static str, user: &'static str) -> Self {
-        Self { service, user }
-    }
-
-    fn load_envelope(&self) -> Result<SecretsEnvelope, SecretsLoadError> {
-        let entry = keyring::Entry::new(self.service, self.user)
-            .map_err(|e| SecretsLoadError::Io(e.to_string()))?;
-        match entry.get_password() {
-            Ok(raw) => serde_json::from_str::<SecretsEnvelope>(&raw).map_err(|_| {
-                SecretsLoadError::DecryptFailedReauthRequired("corrupted keyring payload".into())
-            }),
-            Err(keyring::Error::NoEntry) => Err(SecretsLoadError::NotFound),
-            Err(e) => Err(SecretsLoadError::DecryptFailedReauthRequired(e.to_string())),
+        Self {
+            backend: OsKeyringBackend { service, user },
         }
-    }
-
-    fn save_envelope(&self, env: &SecretsEnvelope) -> Result<(), AppError> {
-        let entry = keyring::Entry::new(self.service, self.user)
-            .map_err(|e| AppError::Config(format!("keyring entry error: {}", e)))?;
-        let raw = serde_json::to_string(env)?;
-        entry
-            .set_password(&raw)
-            .map_err(|e| AppError::Config(format!("keyring save error: {}", e)))
     }
 }
 
 #[cfg(not(windows))]
-impl SecretsStore for KeyringSecretsStore {
+struct OsKeyringBackend {
+    service: &'static str,
+    user: &'static str,
+}
+
+#[cfg(any(not(windows), test))]
+trait KeyringBackend: Send + Sync {
+    fn get_secret(&self) -> Result<String, SecretsLoadError>;
+    fn set_secret(&self, raw: &str) -> Result<(), AppError>;
+}
+
+#[cfg(not(windows))]
+impl KeyringBackend for OsKeyringBackend {
+    fn get_secret(&self) -> Result<String, SecretsLoadError> {
+        let entry = keyring::Entry::new(self.service, self.user)
+            .map_err(|e| SecretsLoadError::Io(e.to_string()))?;
+        match entry.get_password() {
+            Ok(raw) => Ok(raw),
+            Err(keyring::Error::NoEntry) => Err(SecretsLoadError::NotFound),
+            Err(e) => Err(SecretsLoadError::Io(e.to_string())),
+        }
+    }
+
+    fn set_secret(&self, raw: &str) -> Result<(), AppError> {
+        let entry = keyring::Entry::new(self.service, self.user)
+            .map_err(|e| AppError::Config(format!("keyring entry error: {}", e)))?;
+        entry
+            .set_password(raw)
+            .map_err(|e| AppError::Config(format!("keyring save error: {}", e)))
+    }
+}
+
+#[cfg(any(not(windows), test))]
+struct KeyringStoreWithBackend<B: KeyringBackend> {
+    backend: B,
+}
+
+#[cfg(any(not(windows), test))]
+impl<B: KeyringBackend> KeyringStoreWithBackend<B> {
+    fn load_envelope(&self) -> Result<SecretsEnvelope, SecretsLoadError> {
+        let raw = self.backend.get_secret()?;
+        serde_json::from_str::<SecretsEnvelope>(&raw).map_err(|_| {
+            SecretsLoadError::DecryptFailedReauthRequired("corrupted keyring payload".into())
+        })
+    }
+
+    fn save_envelope(&self, env: &SecretsEnvelope) -> Result<(), AppError> {
+        let raw = serde_json::to_string(env)?;
+        self.backend.set_secret(&raw)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+impl<B: KeyringBackend> SecretsStore for KeyringStoreWithBackend<B> {
     fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         Ok(self.load_envelope()?.bundle)
     }
 
     fn save(&self, bundle: &SecretsBundle) -> Result<(), AppError> {
-        let prev = self.load_envelope().ok();
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = match self.load_envelope() {
+            Ok(env) => Some(env),
+            Err(SecretsLoadError::NotFound) => None,
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => {
+                return Err(AppError::Config(format!(
+                    "refusing to overwrite unreadable keyring secrets: {}",
+                    msg
+                )));
+            }
+            Err(SecretsLoadError::Io(e)) => return Err(AppError::Io(e)),
+        };
         let existing_limits = prev
             .as_ref()
             .map(|e| e.limit_credentials.clone())
@@ -1515,11 +1585,11 @@ impl SecretsStore for KeyringSecretsStore {
     }
 
     fn load_limit_credentials(&self) -> Result<HashMap<String, StoredLimitCredential>, AppError> {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         match self.load_envelope() {
             Ok(env) => Ok(env.limit_credentials),
-            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
-                Ok(HashMap::new())
-            }
+            Err(SecretsLoadError::NotFound) => Ok(HashMap::new()),
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => Err(AppError::Config(msg)),
             Err(SecretsLoadError::Io(e)) => Err(AppError::Io(e)),
         }
     }
@@ -1528,7 +1598,18 @@ impl SecretsStore for KeyringSecretsStore {
         &self,
         creds: &HashMap<String, StoredLimitCredential>,
     ) -> Result<(), AppError> {
-        let prev = self.load_envelope().ok();
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = match self.load_envelope() {
+            Ok(env) => Some(env),
+            Err(SecretsLoadError::NotFound) => None,
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => {
+                return Err(AppError::Config(format!(
+                    "refusing to overwrite unreadable keyring secrets: {}",
+                    msg
+                )));
+            }
+            Err(SecretsLoadError::Io(e)) => return Err(AppError::Io(e)),
+        };
         let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
             SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
@@ -1544,17 +1625,28 @@ impl SecretsStore for KeyringSecretsStore {
     }
 
     fn load_saved_relays(&self) -> Result<Vec<SavedRelayRecord>, AppError> {
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         match self.load_envelope() {
             Ok(env) => Ok(env.saved_relays),
-            Err(SecretsLoadError::NotFound | SecretsLoadError::DecryptFailedReauthRequired(_)) => {
-                Ok(Vec::new())
-            }
+            Err(SecretsLoadError::NotFound) => Ok(Vec::new()),
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => Err(AppError::Config(msg)),
             Err(SecretsLoadError::Io(e)) => Err(AppError::Io(e)),
         }
     }
 
     fn save_saved_relays(&self, relays: &[SavedRelayRecord]) -> Result<(), AppError> {
-        let prev = self.load_envelope().ok();
+        let _io_guard = SECRETS_IO_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = match self.load_envelope() {
+            Ok(env) => Some(env),
+            Err(SecretsLoadError::NotFound) => None,
+            Err(SecretsLoadError::DecryptFailedReauthRequired(msg)) => {
+                return Err(AppError::Config(format!(
+                    "refusing to overwrite unreadable keyring secrets: {}",
+                    msg
+                )));
+            }
+            Err(SecretsLoadError::Io(e)) => return Err(AppError::Io(e)),
+        };
         let bundle = prev.as_ref().map(|e| e.bundle.clone()).unwrap_or_else(|| {
             SecretsBundle {
                 mcp_token: generate_mcp_token_192bit(),
@@ -1760,7 +1852,23 @@ mod merge_config_tests {
         app.apply_patch(patch);
         assert_eq!(app.glass_opacity, 100);
         assert_eq!(app.glass_blur, 64);
-        assert_eq!(app.ui_zoom, 70);
+        assert_eq!(app.ui_zoom, 75);
+
+        let zoom_high: AppearancePatch = serde_json::from_str(r#"{"ui_zoom": 220}"#).unwrap();
+        app.apply_patch(zoom_high);
+        assert_eq!(app.ui_zoom, 150);
+
+        let mut cfg_sync = AppConfig::default();
+        cfg_sync.apply_appearance_patch(AppearancePatch {
+            theme_preset: Some("daylight-crystal".into()),
+            ..Default::default()
+        });
+        assert_eq!(cfg_sync.normalized_theme(), "light");
+        cfg_sync.apply_appearance_patch(AppearancePatch {
+            theme_preset: Some("smoked-glass".into()),
+            ..Default::default()
+        });
+        assert_eq!(cfg_sync.normalized_theme(), "dark");
         assert_eq!(app.accent_color.as_deref(), Some("#ff8800"));
         assert_eq!(
             app.background_image_rev.as_deref(),
@@ -1962,5 +2070,82 @@ mod merge_config_tests {
         assert_eq!(legacy[0].target, "toggle_tunnel");
         assert_eq!(legacy[0].label, "开始/停止连接");
         assert!(!legacy.iter().any(|x| x.target == "capture_screenshot"));
+    }
+
+    #[test]
+    fn keyring_store_fails_closed_on_non_not_found_read_errors_without_overwriting() {
+        use std::sync::Mutex as StdMutex;
+
+        struct MockBackend {
+            payload: StdMutex<Result<String, SecretsLoadError>>,
+            writes: StdMutex<usize>,
+        }
+
+        impl KeyringBackend for MockBackend {
+            fn get_secret(&self) -> Result<String, SecretsLoadError> {
+                self.payload.lock().unwrap().clone()
+            }
+
+            fn set_secret(&self, raw: &str) -> Result<(), AppError> {
+                *self.writes.lock().unwrap() += 1;
+                *self.payload.lock().unwrap() = Ok(raw.to_string());
+                Ok(())
+            }
+        }
+
+        let initial_bundle = SecretsBundle {
+            mcp_token: "existing_192bit_token_keep_safe".into(),
+            gemini_token_hash: Some("hash_abc".into()),
+            pinky_agent_token: Some("pinky_secret".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{:?}", initial_bundle);
+        assert!(!dbg.contains("hash_abc"));
+        assert!(!dbg.contains("pinky_secret"));
+
+        // Transient Io read failure must fail closed and NEVER overwrite keyring
+        let store = KeyringStoreWithBackend {
+            backend: MockBackend {
+                payload: StdMutex::new(Err(SecretsLoadError::Io("keychain temporarily locked".into()))),
+                writes: StdMutex::new(0),
+            },
+        };
+        assert!(store.save(&initial_bundle).is_err());
+        assert!(store.save_limit_credentials(&HashMap::new()).is_err());
+        assert!(store.save_saved_relays(&[]).is_err());
+        assert_eq!(*store.backend.writes.lock().unwrap(), 0);
+
+        // Corrupt JSON payload must also fail closed on save/save_limit_credentials/save_saved_relays
+        *store.backend.payload.lock().unwrap() =
+            Err(SecretsLoadError::DecryptFailedReauthRequired("corrupted".into()));
+        assert!(store.save(&initial_bundle).is_err());
+        assert!(store.save_limit_credentials(&HashMap::new()).is_err());
+        assert!(store.save_saved_relays(&[]).is_err());
+        assert_eq!(*store.backend.writes.lock().unwrap(), 0);
+
+        // NotFound initializes cleanly and preserves bundle across subsequent save
+        *store.backend.payload.lock().unwrap() = Err(SecretsLoadError::NotFound);
+        store.save(&initial_bundle).unwrap();
+        assert_eq!(*store.backend.writes.lock().unwrap(), 1);
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.mcp_token, "existing_192bit_token_keep_safe");
+        assert_eq!(loaded.gemini_token_hash.as_deref(), Some("hash_abc"));
+    }
+
+    #[test]
+    fn workspace_safety_policy_supports_allowed_command_prefixes_and_pinky_default() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.pinky_bridge_enabled);
+        let pol = cfg.policy_for_workspace("ws_new");
+        assert!(pol.allowed_command_prefixes.is_empty());
+
+        let mut cfg2 = AppConfig::default();
+        let mut pol2 = WorkspaceSafetyPolicy::default();
+        pol2.allowed_command_prefixes = vec!["npm test".into(), "cargo test".into()];
+        cfg2.set_workspace_policy("ws_a", pol2);
+        assert_eq!(
+            cfg2.policy_for_workspace("ws_a").allowed_command_prefixes,
+            vec!["npm test", "cargo test"]
+        );
     }
 }
