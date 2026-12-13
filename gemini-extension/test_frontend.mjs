@@ -3312,6 +3312,8 @@ function makeDoc(...cards) {
   assert.equal(i18n.t("action.window_screenshot"), "截取 Windows 窗口");
   assert.equal(formatAction("window_screenshot"), "截取 Windows 窗口");
   i18n.setLangPref("auto", { persistLocal: false, silent: true });
+  // 恢复显式 zh-CN，避免英文操作系统/CI runner 上后续中文文案断言受 navigator.language 影响
+  i18n.setLangPref("zh-CN", { persistLocal: false, silent: true });
 }
 
 // ============================================================
