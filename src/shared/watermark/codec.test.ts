@@ -1,0 +1,416 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+  INTEGRITY_KEY,
+  decodeFromImageData,
+  packPayload,
+  renderTile,
+  unpackPayload,
+  type WatermarkPayload,
+} from './codec.ts';
+
+// Standard JPEG Annex K.1 luminance quantization table (50% base)
+const JPEG_LUMA_Q50 = [
+  16, 11, 10, 16, 24, 40, 51, 61,
+  12, 12, 14, 19, 26, 58, 60, 55,
+  14, 13, 16, 24, 40, 57, 69, 56,
+  14, 17, 22, 29, 51, 87, 80, 62,
+  18, 22, 37, 56, 68, 109, 103, 77,
+  24, 35, 55, 64, 81, 104, 113, 92,
+  49, 64, 78, 87, 103, 121, 120, 101,
+  72, 92, 95, 98, 112, 100, 103, 99,
+];
+
+const JPEG_CHROMA_Q50 = [
+  17, 18, 24, 47, 99, 99, 99, 99,
+  18, 21, 26, 66, 99, 99, 99, 99,
+  24, 26, 56, 99, 99, 99, 99, 99,
+  47, 66, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+];
+
+function buildQuantTable(base: ReadonlyArray<number>, quality: number): Int32Array {
+  const q = Math.max(1, Math.min(100, quality));
+  const scale = q < 50 ? Math.floor(5000 / q) : 200 - q * 2;
+  const out = new Int32Array(64);
+  for (let i = 0; i < 64; i++) {
+    const val = Math.floor((base[i] * scale + 50) / 100);
+    out[i] = Math.max(1, Math.min(255, val));
+  }
+  return out;
+}
+
+const COS_TABLE: Float64Array = (() => {
+  const t = new Float64Array(64);
+  for (let x = 0; x < 8; x++) {
+    for (let u = 0; u < 8; u++) {
+      t[u * 8 + x] = Math.cos(((2 * x + 1) * u * Math.PI) / 16);
+    }
+  }
+  return t;
+})();
+
+function quantizeChannelJpeg(
+  plane: Float64Array,
+  width: number,
+  height: number,
+  qTable: Int32Array,
+): Float64Array {
+  const out = new Float64Array(width * height);
+  const dct = new Float64Array(64);
+  const invSqrt2 = 1 / Math.sqrt(2);
+
+  for (let by = 0; by < height; by += 8) {
+    for (let bx = 0; bx < width; bx += 8) {
+      for (let v = 0; v < 8; v++) {
+        const cv = v === 0 ? invSqrt2 : 1;
+        for (let u = 0; u < 8; u++) {
+          const cu = u === 0 ? invSqrt2 : 1;
+          let sum = 0;
+          for (let ly = 0; ly < 8; ly++) {
+            const sy = Math.min(height - 1, by + ly);
+            const cy = COS_TABLE[v * 8 + ly];
+            for (let lx = 0; lx < 8; lx++) {
+              const sx = Math.min(width - 1, bx + lx);
+              sum += (plane[sy * width + sx] - 128) * COS_TABLE[u * 8 + lx] * cy;
+            }
+          }
+          const qStep = qTable[v * 8 + u];
+          const c = 0.25 * cu * cv * sum;
+          dct[v * 8 + u] = Math.round(c / qStep) * qStep;
+        }
+      }
+
+      for (let ly = 0; ly < 8; ly++) {
+        const sy = by + ly;
+        if (sy >= height) continue;
+        for (let lx = 0; lx < 8; lx++) {
+          const sx = bx + lx;
+          if (sx >= width) continue;
+          let sum = 0;
+          for (let v = 0; v < 8; v++) {
+            const cv = v === 0 ? invSqrt2 : 1;
+            const cy = COS_TABLE[v * 8 + ly];
+            for (let u = 0; u < 8; u++) {
+              const cu = u === 0 ? invSqrt2 : 1;
+              sum += cu * cv * dct[v * 8 + u] * COS_TABLE[u * 8 + lx] * cy;
+            }
+          }
+          out[sy * width + sx] = 128 + 0.25 * sum;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function simulateJpegQuality(
+  img: { width: number; height: number; data: Uint8ClampedArray },
+  quality: number,
+): { width: number; height: number; data: Uint8ClampedArray } {
+  const { width, height, data } = img;
+  const n = width * height;
+  const yPlane = new Float64Array(n);
+  const cbPlane = new Float64Array(n);
+  const crPlane = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const p = i * 4;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    yPlane[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    cbPlane[i] = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    crPlane[i] = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  }
+
+  const qLuma = buildQuantTable(JPEG_LUMA_Q50, quality);
+  const qChroma = buildQuantTable(JPEG_CHROMA_Q50, quality);
+  const yQ = quantizeChannelJpeg(yPlane, width, height, qLuma);
+  const cbQ = quantizeChannelJpeg(cbPlane, width, height, qChroma);
+  const crQ = quantizeChannelJpeg(crPlane, width, height, qChroma);
+
+  const out = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) {
+    const y = yQ[i];
+    const cb = cbQ[i] - 128;
+    const cr = crQ[i] - 128;
+    const p = i * 4;
+    out[p] = Math.round(y + 1.402 * cr);
+    out[p + 1] = Math.round(y - 0.344136 * cb - 0.714136 * cr);
+    out[p + 2] = Math.round(y + 1.772 * cb);
+    out[p + 3] = data[p + 3];
+  }
+  return { width, height, data: out };
+}
+
+function bilinearScale(
+  img: { width: number; height: number; data: Uint8ClampedArray },
+  scale: number,
+): { width: number; height: number; data: Uint8ClampedArray } {
+  const dstW = Math.round(img.width * scale);
+  const dstH = Math.round(img.height * scale);
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const { width, height, data } = img;
+
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(height - 1, (y + 0.5) / scale - 0.5);
+    const y0 = Math.max(0, Math.floor(sy));
+    const y1 = Math.min(height - 1, y0 + 1);
+    const ty = Math.max(0, sy - y0);
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(width - 1, (x + 0.5) / scale - 0.5);
+      const x0 = Math.max(0, Math.floor(sx));
+      const x1 = Math.min(width - 1, x0 + 1);
+      const tx = Math.max(0, sx - x0);
+
+      const p00 = (y0 * width + x0) * 4;
+      const p10 = (y0 * width + x1) * 4;
+      const p01 = (y1 * width + x0) * 4;
+      const p11 = (y1 * width + x1) * 4;
+      const dst = (y * dstW + x) * 4;
+
+      for (let c = 0; c < 4; c++) {
+        const v =
+          data[p00 + c] * (1 - tx) * (1 - ty) +
+          data[p10 + c] * tx * (1 - ty) +
+          data[p01 + c] * (1 - tx) * ty +
+          data[p11 + c] * tx * ty;
+        out[dst + c] = Math.round(v);
+      }
+    }
+  }
+  return { width: dstW, height: dstH, data: out };
+}
+
+function makeUiScene(
+  width: number,
+  height: number,
+  theme: 'dark' | 'light',
+): { width: number; height: number; data: Uint8ClampedArray } {
+  const data = new Uint8ClampedArray(width * height * 4);
+  const bg: [number, number, number] = theme === 'dark' ? [14, 17, 22] : [233, 239, 247];
+  const card: [number, number, number] = theme === 'dark' ? [24, 30, 40] : [248, 250, 253];
+  const ink: [number, number, number] = theme === 'dark' ? [232, 238, 248] : [20, 28, 42];
+  const accent: [number, number, number] = theme === 'dark' ? [90, 152, 240] : [36, 98, 214];
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let rgb = bg;
+      const inCard1 = x >= 24 && x < width - 24 && y >= 24 && y < 180;
+      const inCard2 = x >= 24 && x < width - 24 && y >= 200 && y < height - 28;
+      if (inCard1 || inCard2) {
+        rgb = card;
+      }
+      // Simulated UI typography bars & button inside cards
+      if (
+        (x >= 44 && x < 210 && y >= 48 && y < 60) ||
+        (x >= 44 && x < 310 && y >= 80 && y < 104) ||
+        (x >= 44 && x < 260 && y >= 224 && y < 240)
+      ) {
+        rgb = ink;
+      }
+      if (x >= width - 160 && x < width - 44 && y >= 46 && y < 78) {
+        rgb = accent;
+      }
+      const p = (y * width + x) * 4;
+      data[p] = rgb[0];
+      data[p + 1] = rgb[1];
+      data[p + 2] = rgb[2];
+      data[p + 3] = 255;
+    }
+  }
+  return { width, height, data };
+}
+
+function applyTileWatermark(
+  img: { width: number; height: number; data: Uint8ClampedArray },
+  tile: Float32Array,
+  phaseX = 0,
+  phaseY = 0,
+): { width: number; height: number; data: Uint8ClampedArray } {
+  const out = new Uint8ClampedArray(img.data);
+  const { width, height } = img;
+  for (let y = 0; y < height; y++) {
+    const ty = (((y - phaseY) % 256) + 256) % 256;
+    for (let x = 0; x < width; x++) {
+      const tx = (((x - phaseX) % 256) + 256) % 256;
+      const delta = tile[ty * 256 + tx] * 255;
+      const p = (y * width + x) * 4;
+      out[p] = Math.round(img.data[p] + delta);
+      out[p + 1] = Math.round(img.data[p + 1] + delta);
+      out[p + 2] = Math.round(img.data[p + 2] + delta);
+    }
+  }
+  return { width, height, data: out };
+}
+
+test('pack/unpack roundtrip with mac', async () => {
+  const payload: WatermarkPayload = {
+    minuteEpoch: 29_954_123,
+    deviceId: 0xa3b4c5,
+    page: 'trends',
+    values: [1_234_567, 4285, 0.25],
+  };
+  const packed = await packPayload(payload, INTEGRITY_KEY);
+  assert.equal(packed.length, 20);
+
+  const unpacked = await unpackPayload(packed, INTEGRITY_KEY);
+  assert.ok(unpacked !== null);
+  assert.equal(unpacked.macOk, true);
+  assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+  assert.equal(unpacked.payload.deviceId, payload.deviceId);
+  assert.equal(unpacked.payload.page, payload.page);
+
+  for (let i = 0; i < 3; i++) {
+    const orig = payload.values[i];
+    const dec = unpacked.payload.values[i];
+    const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
+    assert.ok(relErr < 0.003, `value[${i}] relative error too large: orig=${orig} dec=${dec}`);
+  }
+});
+
+test('tampered value fails mac', async () => {
+  const payload: WatermarkPayload = {
+    minuteEpoch: 29_954_500,
+    deviceId: 0x112233,
+    page: 'home',
+    values: [85000, 1299, 640000],
+  };
+  const packed = await packPayload(payload, INTEGRITY_KEY);
+  const tampered = new Uint8Array(packed);
+  tampered[9] ^= 0x01; // flip 1 bit in values[0]
+
+  const unpacked = await unpackPayload(tampered, INTEGRITY_KEY);
+  assert.ok(unpacked !== null);
+  assert.equal(unpacked.macOk, false);
+});
+
+test('max per-pixel luminance offset <= 3/255', async () => {
+  const packed = await packPayload(
+    {
+      minuteEpoch: 29_954_800,
+      deviceId: 0x778899,
+      page: 'dash',
+      values: [12000, 99000, 450000],
+    },
+    INTEGRITY_KEY,
+  );
+  const tile = renderTile(packed, 256, 3 / 255);
+  assert.equal(tile.length, 256 * 256);
+
+  let maxAbs = 0;
+  for (let i = 0; i < tile.length; i++) {
+    const a = Math.abs(tile[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  assert.ok(maxAbs > 0.005, `expected non-trivial tile signal, got maxAbs=${maxAbs}`);
+  assert.ok(maxAbs <= 3 / 255 + 1e-6, `offset exceeded 3/255: ${maxAbs}`);
+
+  // Even when passed a larger amplitude argument, renderTile strictly caps at 3/255
+  const clampedTile = renderTile(packed, 256, 1.0);
+  for (let i = 0; i < clampedTile.length; i++) {
+    assert.ok(Math.abs(clampedTile[i]) <= 3 / 255 + 1e-6);
+  }
+});
+
+test('decode survives jpeg quality 75 and 0.8x scale on dark and light backgrounds', async () => {
+  const payload: WatermarkPayload = {
+    minuteEpoch: 29_955_001,
+    deviceId: 0x55aa77,
+    page: 'verify',
+    values: [98, 412, 0x3f9a],
+  };
+  const packed = await packPayload(payload, INTEGRITY_KEY);
+  const tile = renderTile(packed, 256, 3 / 255);
+
+  const scenarios: Array<{ theme: 'dark' | 'light'; phaseX: number; phaseY: number; order: 'jpeg-then-scale' | 'scale-then-jpeg' }> = [
+    { theme: 'dark', phaseX: 37, phaseY: 91, order: 'jpeg-then-scale' },
+    { theme: 'light', phaseX: 113, phaseY: 47, order: 'jpeg-then-scale' },
+    { theme: 'dark', phaseX: 19, phaseY: 163, order: 'scale-then-jpeg' },
+    { theme: 'light', phaseX: 201, phaseY: 29, order: 'scale-then-jpeg' },
+  ];
+
+  for (const sc of scenarios) {
+    const base = makeUiScene(640, 512, sc.theme);
+    const marked = applyTileWatermark(base, tile, sc.phaseX, sc.phaseY);
+    const degraded =
+      sc.order === 'jpeg-then-scale'
+        ? bilinearScale(simulateJpegQuality(marked, 75), 0.8)
+        : simulateJpegQuality(bilinearScale(marked, 0.8), 75);
+
+    const decoded = decodeFromImageData(degraded);
+    assert.ok(decoded !== null, `failed to decode (${sc.theme}, ${sc.order})`);
+    const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+    assert.ok(unpacked !== null);
+    assert.equal(unpacked.macOk, true, `mac failed (${sc.theme}, ${sc.order})`);
+    assert.equal(unpacked.payload.page, payload.page);
+    assert.equal(unpacked.payload.deviceId, payload.deviceId);
+    assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+    for (let i = 0; i < 3; i++) {
+      const orig = payload.values[i];
+      const dec = unpacked.payload.values[i];
+      const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
+      assert.ok(relErr < 0.003, `value[${i}] mismatch (${sc.theme}, ${sc.order}): orig=${orig} dec=${dec}`);
+    }
+  }
+});
+
+test('decode survives 0.6x and 1.25x scale plus flat dark and light backgrounds', async () => {
+  const payload: WatermarkPayload = {
+    minuteEpoch: 29_955_222,
+    deviceId: 0x334455,
+    page: 'home',
+    values: [1200, 345, 78900],
+  };
+  const packed = await packPayload(payload, INTEGRITY_KEY);
+  const tile = renderTile(packed, 256, 3 / 255);
+
+  const flatDark = new Uint8ClampedArray(512 * 512 * 4);
+  const flatLight = new Uint8ClampedArray(512 * 512 * 4);
+  for (let i = 0; i < 512 * 512; i++) {
+    const p = i * 4;
+    flatDark[p] = 14;
+    flatDark[p + 1] = 17;
+    flatDark[p + 2] = 22;
+    flatDark[p + 3] = 255;
+    flatLight[p] = 233;
+    flatLight[p + 1] = 239;
+    flatLight[p + 2] = 247;
+    flatLight[p + 3] = 255;
+  }
+
+  const cases = [
+    bilinearScale(simulateJpegQuality(applyTileWatermark({ width: 512, height: 512, data: flatDark }, tile, 41, 73), 75), 0.8),
+    bilinearScale(simulateJpegQuality(applyTileWatermark({ width: 512, height: 512, data: flatLight }, tile, 89, 17), 75), 0.8),
+    bilinearScale(simulateJpegQuality(applyTileWatermark(makeUiScene(640, 512, 'dark'), tile, 15, 22), 75), 0.6),
+    bilinearScale(simulateJpegQuality(applyTileWatermark(makeUiScene(512, 512, 'light'), tile, 55, 66), 75), 1.25),
+  ];
+
+  for (let idx = 0; idx < cases.length; idx++) {
+    const decoded = decodeFromImageData(cases[idx]);
+    assert.ok(decoded !== null, `failed on extra case ${idx}`);
+    const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+    assert.ok(unpacked !== null && unpacked.macOk, `mac failed on extra case ${idx}`);
+    assert.deepEqual(unpacked.payload.values, [1200, 345, 78900]);
+  }
+});
+
+test('decode returns null on image without watermark', () => {
+  const darkClean = makeUiScene(640, 512, 'dark');
+  const lightClean = makeUiScene(640, 512, 'light');
+  assert.equal(decodeFromImageData(darkClean), null);
+  assert.equal(decodeFromImageData(lightClean), null);
+});
+
+test('codec files contain zero forbidden substring', () => {
+  const forbidden = '\u6c34\u5370';
+  const codecSrc = fs.readFileSync(new URL('./codec.ts', import.meta.url), 'utf8');
+  const testSrc = fs.readFileSync(new URL('./codec.test.ts', import.meta.url), 'utf8');
+  assert.equal(codecSrc.includes(forbidden), false);
+  assert.equal(testSrc.includes(forbidden), false);
+});
