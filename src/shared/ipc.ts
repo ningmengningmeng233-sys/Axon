@@ -907,6 +907,7 @@ export interface BallServiceLight {
 
 export interface BallMenuState {
   tunnel_running: boolean;
+  tunnel_phase?: string;
   kill_switched?: boolean;
   skin: string;
   task_watchdog_enabled: boolean;
@@ -1765,6 +1766,12 @@ export const ipc = {
   listOwnerNotes: (): Promise<OwnerNoteItem[]> =>
     isTauriRuntime() ? c<OwnerNoteItem[]>('list_owner_notes') : Promise.resolve([]),
   cancelOwnerNote: (id: string) => c<boolean>('cancel_owner_note', { id }),
+  enqueueOwnerNote: (message: string, clientTag?: string | null, mode?: 'note' | 'steer') =>
+    c<OwnerNoteItem>('enqueue_owner_note', {
+      clientTag: clientTag ?? null,
+      message,
+      mode: mode ?? null,
+    }),
   getWebQuotaStatus: (): Promise<WebQuotaStatus> =>
     isTauriRuntime() ? c<WebQuotaStatus>('get_webquota_status') : Promise.resolve(createEmptyWebQuotaStatus()),
   webquotaEnable: (enabled: boolean) => c<WebQuotaStatus>('webquota_enable', { enabled }),

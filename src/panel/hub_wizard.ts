@@ -28,6 +28,25 @@ export function readyCloudEndpoint(
   return endpoint?.startsWith(`${url}/mcp/`) && endpoint.length > url.length + 5 ? endpoint : null;
 }
 
+export function isCloudEndpointPublic(
+  mcpUrl: string,
+  snap?: Pick<HubSnapshot, 'services'> | null,
+): boolean {
+  const trimmed = mcpUrl.trim();
+  if (!trimmed || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(trimmed)) {
+    return false;
+  }
+  const mcpSvc = snap?.services?.find(
+    (s) => s.profile.id === 'muse-mcp' || s.profile.kind === 'builtin_mcp',
+  );
+  if (mcpSvc?.tailscale_mode === 'serve') {
+    if (trimmed.includes('.ts.net')) return false;
+    const tsUrl = mcpSvc.tailscale_url?.replace(/\/+$/, '');
+    if (tsUrl && trimmed.startsWith(tsUrl)) return false;
+  }
+  return true;
+}
+
 export type HubViewId = 'home' | 'cloud' | 'wechat' | 'gemini' | 'phone' | 'apps';
 export type HubTabId = HubViewId | 'wizard' | 'services' | 'qr';
 
@@ -819,7 +838,9 @@ export function initHubWizard(opts: {
       );
       const bQr = el('button', 'ctrl-btn', '弹二维码手机扫');
       bQr.type = 'button';
-      bQr.addEventListener('click', () => void showDirectQr('Muse 云电脑连接', mcpUrl, true));
+      bQr.addEventListener('click', () =>
+        void showDirectQr('Muse 云电脑连接', mcpUrl, isCloudEndpointPublic(mcpUrl, snap)),
+      );
       subRow.append(bTest, bQr);
 
       readyCard.append(bCopy, subRow);
@@ -1307,7 +1328,13 @@ export function initHubWizard(opts: {
       });
       const bQrPinky = el('button', 'ctrl-btn', '弹二维码手机扫');
       bQrPinky.type = 'button';
-      bQrPinky.addEventListener('click', () => void showDirectQr('Pinky 控手机连接', pinky.remote_mcp_url!, true));
+      bQrPinky.addEventListener('click', () =>
+        void showDirectQr(
+          'Pinky 控手机连接',
+          pinky.remote_mcp_url!,
+          isCloudEndpointPublic(pinky.remote_mcp_url!, snap),
+        ),
+      );
       urlActs.append(bCopyPinky, bQrPinky);
       pinkyCard.appendChild(urlActs);
     } else if (pinky.bridge_enabled) {

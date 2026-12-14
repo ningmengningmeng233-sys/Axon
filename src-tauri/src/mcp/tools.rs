@@ -3072,11 +3072,8 @@ impl LingoMcpService {
         args.action = args.action.trim().to_ascii_lowercase();
         let ws = self.current_workspace();
         self.notify_legal_tool_call(&ws, "phone_control");
-        if self.is_current_request_read_only() {
-            return self.tool_err_with_notes("当前客户端仅具备只读权限，禁止操控手机动作");
-        }
-        if ws.read_only {
-            return self.tool_err_with_notes("当前处于只读保护模式，禁止执行手机操控");
+        if let Err(e) = self.check_mutation_allowed(&ws) {
+            return self.tool_err_with_notes(e.to_string());
         }
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),

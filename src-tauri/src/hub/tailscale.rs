@@ -620,23 +620,72 @@ mod revoke_tests {
     }
 }
 
+/// 查找 Windows Tailscale 托盘程序 `tailscale-ipn.exe`（支持 ProgramFiles / ProgramFiles(x86) 与 CLI 同级目录回退）。
+pub fn find_tailscale_ipn_exe(cli_bin: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(cli) = cli_bin {
+            if let Some(dir) = cli.parent() {
+                candidates.push(dir.join("tailscale-ipn.exe"));
+            }
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let trimmed = pf.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join(r"Tailscale\tailscale-ipn.exe"));
+            }
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            let trimmed = pf86.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join(r"Tailscale\tailscale-ipn.exe"));
+            }
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale-ipn.exe"));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cli_bin;
+        None
+    }
+}
+
 // Called only from an explicit user action, never during a health check.
-// No preferences are supplied. A rejected reconnect is left for the tray UI.
-#[cfg(any(windows, test))]
-fn resume_stopped_client(mut run: impl FnMut(&[&str]) -> Result<String, String>) -> String {
+// No preferences or `--reset` flags are supplied. A rejected reconnect retains its
+// diagnostic detail and guides the user to the tray UI.
+pub fn resume_stopped_client_detailed(
+    mut run: impl FnMut(&[&str]) -> Result<String, String>,
+) -> (String, Option<String>) {
     let state = |text: String| {
-        serde_json::from_str::<serde_json::Value>(&text).ok()
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
             .and_then(|v| v["BackendState"].as_str().map(str::to_owned))
             .unwrap_or_default()
     };
     let before = run(&["status", "--json"]).map(state).unwrap_or_default();
     if before != "Stopped" {
-        return before;
+        return (before, None);
     }
-    if run(&["up"]).is_err() {
-        return before;
+    if let Err(err) = run(&["up"]) {
+        let detail = err.trim().to_string();
+        return (
+            before,
+            if detail.is_empty() {
+                Some("tailscale up 返回非零退出码".to_string())
+            } else {
+                Some(detail)
+            },
+        );
     }
-    run(&["status", "--json"]).map(state).unwrap_or_default()
+    (run(&["status", "--json"]).map(state).unwrap_or_default(), None)
+}
+
+#[cfg(test)]
+fn resume_stopped_client(run: impl FnMut(&[&str]) -> Result<String, String>) -> String {
+    resume_stopped_client_detailed(run).0
 }
 
 #[test]
@@ -699,16 +748,31 @@ pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, 
                 );
             }
 
-            let ipn = PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
-            let opened = ipn.is_file() && Command::new(&ipn).spawn().is_ok();
-            if let Some(ts) = find_tailscale_bin() {
-                let status = resume_stopped_client(|args| {
+            let ts_opt = find_tailscale_bin();
+            let opened = find_tailscale_ipn_exe(ts_opt.as_deref())
+                .is_some_and(|ipn| Command::new(ipn).spawn().is_ok());
+            if let Some(ts) = ts_opt {
+                let (status, up_err) = resume_stopped_client_detailed(|args| {
                     run_cmd_timeout(&ts, args, Duration::from_secs(5))
                 });
                 super::invalidate_hub_env_cache();
+                let mut detail: Option<String> = None;
                 let message = match status.as_str() {
                     "Running" => "Tailscale 已连接，右下角托盘可查看状态。请返回智枢刷新。",
-                    "Stopped" => "开关仍关闭。请点右下角托盘（含隐藏图标）的 Tailscale，打开连接后刷新。",
+                    "Stopped" => {
+                        if let Some(ref err) = up_err {
+                            detail = Some(format!(
+                                "tailscale up 未能直接拉起（{}）。请点右下角系统托盘（含 ^ 隐藏图标）里的 Tailscale 图标打开连接开关。",
+                                err
+                            ));
+                        } else if opened {
+                            detail = Some(
+                                "已打开 Tailscale 托盘程序，请在右下角托盘菜单中手动打开连接开关。"
+                                    .to_string(),
+                            );
+                        }
+                        "开关仍关闭。请点击右下角系统托盘（含 ^ 隐藏图标）里的 Tailscale，打开连接后再回智枢刷新。"
+                    }
                     "NeedsLogin" if opened => "请从右下角托盘打开 Tailscale，完成登录后刷新。",
                     "NeedsLogin" => {
                         hidden_command(&ts).arg("up").spawn()
@@ -723,7 +787,7 @@ pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, 
                     ok: status != "Stopped",
                     message: message.into(),
                     url: None,
-                    detail: None,
+                    detail,
                 });
             }
             if opened {

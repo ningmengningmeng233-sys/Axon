@@ -1330,6 +1330,7 @@ fn compute_local_sources_fingerprint() -> u64 {
         roots.push(home.join(".dsh").join("storages").join("session_projcache"));
         roots.push(home.join(".commandcode"));
         roots.push(home.join(".muse"));
+        roots.push(home.join(".muse-code"));
         roots.push(home.join(".qoder"));
         roots.push(home.join(".config").join("opencode"));
         roots.push(home.join(".local").join("share").join("opencode"));

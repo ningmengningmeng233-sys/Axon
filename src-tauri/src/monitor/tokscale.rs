@@ -758,6 +758,8 @@ pub fn normalize_client_id(raw: &str) -> String {
                 "cherrystudio".into()
             } else if lower.contains("lmstudio") || lower.contains("lm_studio") {
                 "lmstudio".into()
+            } else if lower.contains("muse") {
+                "muse".into()
             } else {
                 lower
             }

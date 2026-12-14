@@ -439,22 +439,55 @@ impl BridgeFingerprintEngine {
             .and_then(|o| o.method.as_deref())
             == Some("initialize");
 
+        let user_agent = user_agent.map(str::trim).filter(|s| !s.is_empty());
+        let origin = origin.map(str::trim).filter(|s| !s.is_empty());
+        let remote_ip = remote_ip.map(str::trim).filter(|s| !s.is_empty());
+
         let mut store = self.peers.lock().unwrap_or_else(|p| p.into_inner());
 
-        let mut found_idx = None;
-        for (i, e) in store.entries.iter().enumerate() {
-            let same_ip_ua = (remote_ip.is_some() || user_agent.is_some())
-                && e.profile.remote_ip.as_deref() == remote_ip
-                && e.profile.user_agent.as_deref() == user_agent;
-            let same_client = match (&e.profile.client_name, &client_name) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        let has_client_conflict = |existing: &Option<String>, incoming: &Option<String>| -> bool {
+            match (existing, incoming) {
+                (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
                 _ => false,
-            };
-            if same_ip_ua || same_client {
-                found_idx = Some(i);
-                break;
             }
-        }
+        };
+
+        let found_idx = store
+            .entries
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| match (&e.profile.client_name, &client_name) {
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => Some(i),
+                _ => None,
+            })
+            .or_else(|| {
+                if remote_ip.is_some() || user_agent.is_some() {
+                    store
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            !has_client_conflict(&e.profile.client_name, &client_name)
+                                && e.profile.remote_ip.as_deref() == remote_ip
+                                && e.profile.user_agent.as_deref() == user_agent
+                        })
+                        .max_by_key(|(_, e)| e.profile.last_seen_ms)
+                        .map(|(i, _)| i)
+                } else {
+                    store
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            !has_client_conflict(&e.profile.client_name, &client_name)
+                                && e.profile.remote_ip.is_none()
+                                && e.profile.user_agent.is_none()
+                                && e.profile.origin.as_deref() == origin
+                        })
+                        .max_by_key(|(_, e)| e.profile.last_seen_ms)
+                        .map(|(i, _)| i)
+                }
+            });
 
         let mut is_new = false;
         let idx = match found_idx {

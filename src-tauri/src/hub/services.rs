@@ -238,15 +238,17 @@ pub fn build_fast_service_lights(
                         _ => prof.name.chars().take(4).collect(),
                     };
                     if prof.kind == "builtin_mcp" {
+                        let mcp_ready = tunnel_running
+                            && active_mcp_endpoint.is_some_and(|u| !u.trim().is_empty());
                         BallServiceLight {
                             id: prof.id.clone(),
                             short_name,
-                            state: if tunnel_running {
+                            state: if mcp_ready {
                                 "exposed".to_string()
                             } else {
                                 "offline".to_string()
                             },
-                            title: if tunnel_running {
+                            title: if mcp_ready {
                                 "云电脑已连上（点此查看连接方式或复制地址）".to_string()
                             } else {
                                 format!(
@@ -254,7 +256,11 @@ pub fn build_fast_service_lights(
                                     mcp_port
                                 )
                             },
-                            copy_url: active_mcp_endpoint.map(ToString::to_string),
+                            copy_url: if mcp_ready {
+                                active_mcp_endpoint.map(ToString::to_string)
+                            } else {
+                                None
+                            },
                         }
                     } else if prof.kind == "cli_tool" {
                         let ok = auto_detect_service_path(prof).is_some();

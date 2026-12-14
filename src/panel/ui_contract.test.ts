@@ -1,4 +1,4 @@
-import { readyCloudEndpoint } from './hub_wizard.ts';
+import { isCloudEndpointPublic, readyCloudEndpoint } from './hub_wizard.ts';
 import { tunnelRetryDelaySeconds } from './logic.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -76,11 +76,14 @@ import {
   getQuotaRemainingGradient,
   getRateHeatColor,
   getUsageIntensityGradient,
+  getVendorColor,
+  getVendorLabel,
   HOME_MODULE_META,
   normalizeHomeModules,
   reorderHomeModules,
   resolveVerticalDrag,
   resolveWorkspaceLabel,
+  VENDOR_COLORS,
   VENDOR_LABELS,
 } from '../shared/format.ts';
 import {
@@ -2551,4 +2554,122 @@ test('m3, m4, m5, m6 contracts: single hero number, collapsed webquota, 6 usage 
   const tierRule = panelCss.match(/\.orb-tier-btn\s*\{[^}]*\}/)?.[0] ?? '';
   assert.doesNotMatch(tierRule, /overflow:\s*hidden/);
   assert.match(panelCss, /\.orb-usage-demo\s*\{[^}]*auto-fit/);
+});
+
+test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, panel shortcuts, and muse brand/format', () => {
+  const wizardSrc = readFileSync(new URL('./hub_wizard.ts', import.meta.url), 'utf8');
+  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const ipcSrc = readFileSync(new URL('../shared/ipc.ts', import.meta.url), 'utf8');
+
+  // 1. readyCloudEndpoint rejects non-Online, kill-switched, and mismatched URLs
+  assert.equal(
+    readyCloudEndpoint(
+      { kill_switched: false, tunnel_state: { phase: 'Starting' } },
+      { active_mcp_public_url: 'https://demo.ts.net', active_mcp_endpoint: 'https://demo.ts.net/mcp/tok_123456' },
+    ),
+    null,
+  );
+  assert.equal(
+    readyCloudEndpoint(
+      { kill_switched: true, tunnel_state: { phase: 'Online', public_url: 'https://demo.ts.net', latency_ms: 20 } },
+      { active_mcp_public_url: 'https://demo.ts.net', active_mcp_endpoint: 'https://demo.ts.net/mcp/tok_123456' },
+    ),
+    null,
+  );
+  assert.equal(
+    readyCloudEndpoint(
+      { kill_switched: false, tunnel_state: { phase: 'Online', public_url: 'https://demo.ts.net', latency_ms: 20 } },
+      { active_mcp_public_url: 'https://demo.ts.net', active_mcp_endpoint: 'https://demo.ts.net/mcp/tok_123456' },
+    ),
+    'https://demo.ts.net/mcp/tok_123456',
+  );
+
+  // 2. isCloudEndpointPublic distinguishes private Tailscale serve vs public funnel/trycloudflare
+  const serveSnap = {
+    services: [
+      {
+        profile: { id: 'muse-mcp', name: 'Muse', kind: 'builtin_mcp' as const, port: 3927, launch_path: null, launch_args: [], exposure: 'serve' as const, tailscale_port: 443, description: '', guide_url: null, pinned_in_menu: true },
+        effective_port: 3927,
+        local_online: true,
+        detected_path: null,
+        tailscale_exposed: true,
+        tailscale_mode: 'serve',
+        tailscale_port: 443,
+        tailscale_url: 'https://pc.tail123.ts.net/mcp/tok_123456',
+        local_url: 'http://127.0.0.1:3927/mcp/tok_123456',
+      },
+    ],
+  };
+  assert.equal(isCloudEndpointPublic('https://pc.tail123.ts.net/mcp/tok_123456', serveSnap), false);
+  assert.equal(isCloudEndpointPublic('http://127.0.0.1:3927/mcp/tok_123456', serveSnap), false);
+  assert.equal(isCloudEndpointPublic('https://demo.trycloudflare.com/mcp/tok_123456', serveSnap), true);
+  assert.match(wizardSrc, /showDirectQr\('Muse 云电脑连接',\s*mcpUrl,\s*isCloudEndpointPublic\(mcpUrl,\s*snap\)\)/);
+
+  // 3. WeChat 6-item away readiness + action alignment
+  const warnReport = evaluateWechatAwayReadiness(
+    {
+      kill_switched: true,
+      active_workspace_readonly: true,
+      workspace_trusted: false,
+      config: { auto_connect: false, auto_reconnect_tunnel: false, keep_awake_on_tunnel: false },
+    },
+    { active_mcp_endpoint: 'https://tmp.trycloudflare.com/mcp/tok_123456' },
+    { platform: 'windows', ac_sleep_timeout_mins: 15, power_plan_name: '平衡', oauth_min_remaining_days: 1 },
+  );
+  assert.equal(warnReport.items.length, 6);
+  assert.equal(warnReport.allPassed, false);
+  assert.equal(warnReport.items.find((i) => i.id === 'fixedUrl')?.actionId, 'go_cloud');
+  assert.equal(warnReport.items.find((i) => i.id === 'workspaceAccess')?.actionId, 'enable_write');
+  assert.equal(warnReport.items.find((i) => i.id === 'autoReconnect')?.actionId, 'enable_reconnect');
+  assert.equal(warnReport.items.find((i) => i.id === 'acPowerAwake')?.actionId, 'copy_powercfg');
+  assert.equal(warnReport.items.find((i) => i.id === 'authAndConnection')?.actionId, 'release_kill');
+
+  const okReport = evaluateWechatAwayReadiness(
+    {
+      kill_switched: false,
+      active_workspace_readonly: false,
+      workspace_trusted: true,
+      config: { auto_connect: true, auto_reconnect_tunnel: true, keep_awake_on_tunnel: true },
+    },
+    { active_mcp_endpoint: 'https://pc.tail123.ts.net/mcp/tok_123456' },
+    { platform: 'windows', ac_sleep_timeout_mins: 0, power_plan_name: '高性能', oauth_min_remaining_days: 30 },
+  );
+  assert.equal(okReport.items.length, 6);
+  assert.equal(okReport.allPassed, true);
+
+  // 4. Wizard & panel IPC alignment
+  assert.match(wizardSrc, /hubServiceAction\('muse-mcp',\s*'start_local'\)/);
+  assert.match(wizardSrc, /hubServiceAction\('muse-mcp',\s*'start_cloudflare'\)/);
+  assert.match(wizardSrc, /hubServiceAction\('muse-mcp',\s*'unexpose'\)/);
+  assert.match(wizardSrc, /hubHelperAction\('tailscale_winget'\)/);
+  assert.match(wizardSrc, /hubHelperAction\('tailscale_launch_gui'\)/);
+  assert.match(wizardSrc, /hubHelperAction\('cloudflared_download'\)/);
+  assert.match(wizardSrc, /hubHelperAction\('adb_download'\)/);
+
+  assert.equal(typeof ipc.enqueueOwnerNote, 'function');
+  assert.equal(typeof ipc.listOwnerNotes, 'function');
+  assert.equal(typeof ipc.cancelOwnerNote, 'function');
+  assert.match(ipcSrc, /enqueue_owner_note/);
+
+  for (const needle of [
+    'btn-copy-mcp',
+    'btn-quick-oauth',
+    'btn-tunnel-toggle',
+    'btn-kill-switch',
+    'btn-ws-full-auto',
+    'open_hub_wizard',
+    'copy_bridge',
+    'open_qr_popup',
+  ]) {
+    assert.ok(panelMain.includes(needle), `panel/main.ts missing Muse bridge entry: ${needle}`);
+  }
+
+  // 5. muse / muse-code brand icon & label/color alignment
+  for (const variant of ['muse', 'muse-code', 'muse_code', 'muse-cli', 'muse-agent']) {
+    assert.equal(resolveBrandIconKey(variant), 'muse');
+  }
+  assert.equal(VENDOR_LABELS.muse, 'Muse');
+  assert.equal(VENDOR_COLORS.muse, '#0866ff');
+  assert.equal(getVendorLabel('muse'), 'Muse');
+  assert.equal(getVendorColor('muse'), '#0866ff');
 });

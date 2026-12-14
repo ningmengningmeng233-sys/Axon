@@ -200,14 +200,24 @@ function renderServiceLights(lights: BallServiceLight[]): void {
   const wrap = $('bmServiceLights');
   if (!wrap) return;
   wrap.replaceChildren();
-  const bridgeOn = Boolean(currentState?.tunnel_running);
+  const phase = currentState?.tunnel_phase ?? '';
+  const museLight = lights.find((l) => l.id === 'muse-mcp');
+  const bridgeOn = museLight
+    ? museLight.state === 'exposed' && Boolean(museLight.copy_url)
+    : Boolean(currentState?.tunnel_running) && (!phase || phase === 'Online');
+  const bridgeConnecting =
+    !bridgeOn && (phase === 'Starting' || phase === 'Probing' || phase === 'DegradedReconnecting');
   const anyAppAlive = lights.some((l) => (l.id === 'cmdc-pak' || l.id === 'hark-gateway') && (l.state === 'online' || l.state === 'exposed'));
 
   const wizardBtn = document.createElement('button');
   wizardBtn.type = 'button';
-  wizardBtn.className = `bm-light-pill ${bridgeOn ? 'is-exposed' : ''}`;
-  wizardBtn.title = '打开傻瓜式连接向导：连云电脑、连手机或本机软件';
-  wizardBtn.innerHTML = `<span class="bm-light-dot"></span><span>${bridgeOn ? '云电脑已连' : '连云电脑·手机'}</span>`;
+  wizardBtn.className = `bm-light-pill${bridgeOn ? ' is-exposed' : ''}`;
+  wizardBtn.title = bridgeConnecting
+    ? '云电脑连接中，请稍候（点此打开连接向导）'
+    : '打开傻瓜式连接向导：连云电脑、连手机或本机软件';
+  wizardBtn.innerHTML = `<span class="bm-light-dot"></span><span>${
+    bridgeOn ? '云电脑已连' : bridgeConnecting ? '连接中…' : '连云电脑·手机'
+  }</span>`;
   wizardBtn.addEventListener('click', () => {
     void ipc.runBallMenuAction('open_hub_wizard');
   });
@@ -570,7 +580,15 @@ function renderState(st: BallMenuState): void {
   } else if (!(viewMode !== 'home' && Date.now() - lastModeSwitchAt < 450)) {
     setViewMode('home', false);
   }
-  renderShortcuts(st.ball_menu_shortcuts ?? [], Boolean(st.task_watchdog_enabled), Boolean(st.tunnel_running));
+  const isConnectingPhase =
+    st.tunnel_phase === 'Starting'
+    || st.tunnel_phase === 'Probing'
+    || st.tunnel_phase === 'DegradedReconnecting';
+  renderShortcuts(
+    st.ball_menu_shortcuts ?? [],
+    Boolean(st.task_watchdog_enabled),
+    Boolean(st.tunnel_running) || isConnectingPhase,
+  );
 }
 
 function init(): void {
@@ -675,7 +693,17 @@ function init(): void {
   $('bmSectionAction')?.addEventListener('click', () => {
     if (viewMode !== 'home') {
       setViewMode('home', true);
-      if (currentState) renderShortcuts(currentState.ball_menu_shortcuts ?? [], Boolean(currentState.task_watchdog_enabled), Boolean(currentState.tunnel_running));
+      if (currentState) {
+        const isConn =
+          currentState.tunnel_phase === 'Starting'
+          || currentState.tunnel_phase === 'Probing'
+          || currentState.tunnel_phase === 'DegradedReconnecting';
+        renderShortcuts(
+          currentState.ball_menu_shortcuts ?? [],
+          Boolean(currentState.task_watchdog_enabled),
+          Boolean(currentState.tunnel_running) || isConn,
+        );
+      }
     } else {
       void ipc.runBallMenuAction('open_menu_editor');
     }

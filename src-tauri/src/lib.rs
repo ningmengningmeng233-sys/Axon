@@ -346,6 +346,8 @@ pub struct BallPrefsPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BallMenuState {
     pub tunnel_running: bool,
+    #[serde(default)]
+    pub tunnel_phase: String,
     pub kill_switched: bool,
     pub skin: String,
     pub task_watchdog_enabled: bool,
@@ -1057,7 +1059,7 @@ impl AppRuntimeState {
         }
     }
 
-    pub(crate) fn apply_workspace_full_auto(
+    pub fn apply_workspace_full_auto(
         &self,
         workspace_id: Option<&str>,
         enabled: bool,
@@ -1089,6 +1091,34 @@ impl AppRuntimeState {
         self.persist_config();
         let now_full_auto = self.approval_gate.is_workspace_full_auto(&ws_id);
         Ok((ws_id, now_full_auto))
+    }
+
+    pub fn owner_notes(&self) -> &Arc<OwnerNotesQueue> {
+        &self.owner_notes
+    }
+
+    pub fn dropped_files(&self) -> &Arc<Mutex<Vec<crate::hub::DroppedFileItem>>> {
+        &self.dropped_files
+    }
+
+    pub fn bridge_fp(&self) -> &Arc<BridgeFingerprintEngine> {
+        &self.bridge_fp
+    }
+
+    pub fn enqueue_owner_note(
+        &self,
+        client_tag: Option<&str>,
+        message: String,
+        mode: Option<&str>,
+    ) -> Result<crate::mcp::owner_notes::OwnerNoteItem, AppError> {
+        if message.trim().is_empty() {
+            return Err(AppError::Config("留言内容不能为空".into()));
+        }
+        let clean_tag = client_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mode_str = mode.unwrap_or("note");
+        Ok(self.owner_notes.enqueue(clean_tag, message, mode_str, "owner"))
     }
 
     fn persist_config(&self) {
@@ -2314,6 +2344,140 @@ pub(crate) fn validate_external_http_url(raw: &str) -> Result<String, AppError> 
     Ok(parsed.to_string())
 }
 
+pub fn prepare_drop_send_muse(
+    state: &AppRuntimeState,
+    path_str: &str,
+    clipboard_ok: bool,
+) -> String {
+    let p = path_str.trim();
+    let path_obj = Path::new(p);
+    let name = path_obj
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("文件")
+        .to_string();
+    if !p.is_empty() {
+        let mut guard = state
+            .dropped_files
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let existing = guard.iter().position(|x| x.path == p);
+        if let Some(idx) = existing {
+            if idx > 0 {
+                let item = guard.remove(idx);
+                guard.insert(0, item);
+            }
+        } else if path_obj.is_file() {
+            let ext = path_obj
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+            let size_bytes = std::fs::metadata(path_obj).map(|m| m.len()).unwrap_or(0);
+            guard.insert(
+                0,
+                crate::hub::DroppedFileItem {
+                    path: p.to_string(),
+                    name: name.clone(),
+                    is_image,
+                    size_bytes,
+                    dropped_at_ms: crate::monitor::limits::now_unix_ms(),
+                },
+            );
+            guard.truncate(10);
+        }
+    }
+    state.owner_notes.enqueue(
+        None,
+        format!(
+            "用户刚刚拖入了文件「{}」（{}），请调用 get_dropped_files 与 read_dropped_file 查看处理。",
+            name, p
+        ),
+        "note",
+        "drop_box",
+    );
+    if clipboard_ok {
+        format!("已备好 {}，已通知云电脑收件箱并复制提示", name)
+    } else {
+        format!("已入云电脑收件箱并留言通知：{}", name)
+    }
+}
+
+pub fn build_ball_menu_state_from_tunnel(
+    state: &AppRuntimeState,
+    ts: &TunnelState,
+) -> BallMenuState {
+    let phase = ts.phase_name();
+    let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+    let active_mcp_ep = match ts {
+        TunnelState::Online { public_url, .. } => {
+            let clean = public_url.trim().trim_end_matches('/');
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!("{}/mcp/{}", clean, state.auth.mcp_token()))
+            }
+        }
+        _ => None,
+    };
+    let tunnel_running = phase == "Online" && active_mcp_ep.is_some();
+    let mon = state.monitor.get_snapshot();
+    let lb_rate = state.token_stats.snapshot().rate_tok_per_min.round().max(0.0) as u64;
+    let wd_rate = state.task_watchdog.live_rate_tok_per_min();
+    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+    let today = mon.periods.get("today");
+    let last7d_total = mon.periods.get("last7d").map(|p| p.total_tokens).unwrap_or(0);
+    let active_7d_days = mon
+        .daily_history
+        .iter()
+        .rev()
+        .take(7)
+        .filter(|d| d.total_tokens > 0)
+        .count()
+        .max(1) as u64;
+    let avg_7d_tokens = last7d_total / active_7d_days;
+    let mut shortcuts = cfg.ball_menu_shortcuts.clone();
+    crate::config::migrate_ball_menu_shortcuts(&mut shortcuts);
+    let service_lights = crate::hub::build_fast_service_lights(
+        &cfg.hub_services,
+        tunnel_running,
+        mcp_port,
+        active_mcp_ep.as_deref(),
+    );
+    let last_dropped_file = state
+        .dropped_files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .first()
+        .cloned();
+    BallMenuState {
+        tunnel_running,
+        tunnel_phase: phase.to_string(),
+        kill_switched: state.approval_gate.is_kill_switched(),
+        skin: cfg.skin.clone(),
+        task_watchdog_enabled: cfg.task_watchdog_enabled,
+        daily_budget_amount: cfg.daily_budget_amount,
+        daily_budget_currency: cfg.daily_budget_currency.clone(),
+        ball_size: cfg.ball_size.clone(),
+        today_tokens: today.map(|p| p.total_tokens).unwrap_or(0),
+        today_cost_usd: today.map(|p| p.cost_usd).unwrap_or(0.0),
+        avg_7d_tokens,
+        usd_to_cny: mon.usd_to_cny,
+        currency: match cfg.monitor.currency {
+            crate::config::CurrencyCode::USD => "USD".to_string(),
+            crate::config::CurrencyCode::CNY => "CNY".to_string(),
+        },
+        live_rate_tok_per_min: lb_rate.max(wd_rate),
+        ball_menu_shortcuts: shortcuts,
+        service_lights,
+        last_dropped_file,
+        mode_hint: "home".to_string(),
+        appearance: cfg.appearance.clone(),
+        theme: cfg.normalized_theme(),
+    }
+}
+
 mod commands {
     use super::*;
     use tauri::State;
@@ -3217,65 +3381,7 @@ mod commands {
 
     fn build_ball_menu_state(state: &AppRuntimeState) -> BallMenuState {
         let ts = state.tunnel_manager.state();
-        let phase = ts.phase_name();
-        let tunnel_running = phase != "Off" && phase != "Error";
-        let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
-        let active_mcp_ep = ts
-            .public_url()
-            .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()));
-        let mon = state.monitor.get_snapshot();
-        let lb_rate = state.token_stats.snapshot().rate_tok_per_min.round().max(0.0) as u64;
-        let wd_rate = state.task_watchdog.live_rate_tok_per_min();
-        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-        let today = mon.periods.get("today");
-        let last7d_total = mon.periods.get("last7d").map(|p| p.total_tokens).unwrap_or(0);
-        let active_7d_days = mon
-            .daily_history
-            .iter()
-            .rev()
-            .take(7)
-            .filter(|d| d.total_tokens > 0)
-            .count()
-            .max(1) as u64;
-        let avg_7d_tokens = last7d_total / active_7d_days;
-        let mut shortcuts = cfg.ball_menu_shortcuts.clone();
-        crate::config::migrate_ball_menu_shortcuts(&mut shortcuts);
-        let service_lights = crate::hub::build_fast_service_lights(
-            &cfg.hub_services,
-            tunnel_running,
-            mcp_port,
-            active_mcp_ep.as_deref(),
-        );
-        let last_dropped_file = state
-            .dropped_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .first()
-            .cloned();
-        BallMenuState {
-            tunnel_running,
-            kill_switched: state.approval_gate.is_kill_switched(),
-            skin: cfg.skin.clone(),
-            task_watchdog_enabled: cfg.task_watchdog_enabled,
-            daily_budget_amount: cfg.daily_budget_amount,
-            daily_budget_currency: cfg.daily_budget_currency.clone(),
-            ball_size: cfg.ball_size.clone(),
-            today_tokens: today.map(|p| p.total_tokens).unwrap_or(0),
-            today_cost_usd: today.map(|p| p.cost_usd).unwrap_or(0.0),
-            avg_7d_tokens,
-            usd_to_cny: mon.usd_to_cny,
-            currency: match cfg.monitor.currency {
-                crate::config::CurrencyCode::USD => "USD".to_string(),
-                crate::config::CurrencyCode::CNY => "CNY".to_string(),
-            },
-            live_rate_tok_per_min: lb_rate.max(wd_rate),
-            ball_menu_shortcuts: shortcuts,
-            service_lights,
-            last_dropped_file,
-            mode_hint: "home".to_string(),
-            appearance: cfg.appearance.clone(),
-            theme: cfg.normalized_theme(),
-        }
+        build_ball_menu_state_from_tunnel(state, &ts)
     }
 
     #[tauri::command]
@@ -3410,32 +3516,51 @@ mod commands {
             }
             "copy_bridge" => {
                 let ts = state.tunnel_manager.state();
-                if let Some(ep) = ts
-                    .public_url()
-                    .map(|u| format!("{}/mcp/{}", u.trim_end_matches('/'), state.auth.mcp_token()))
-                {
-                    let ok = copy_text_to_clipboard_hidden(&ep);
-                    let _ = app.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: if ok {
-                                "已复制连接地址".to_string()
-                            } else {
-                                "复制连接地址失败".to_string()
+                match ts {
+                    TunnelState::Online { public_url, .. }
+                        if !public_url.trim().is_empty() =>
+                    {
+                        let ep = format!(
+                            "{}/mcp/{}",
+                            public_url.trim().trim_end_matches('/'),
+                            state.auth.mcp_token()
+                        );
+                        let ok = copy_text_to_clipboard_hidden(&ep);
+                        let _ = app.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: if ok {
+                                    "已复制连接地址".to_string()
+                                } else {
+                                    "复制连接地址失败".to_string()
+                                },
+                                kind: if ok { "done" } else { "warn" }.to_string(),
+                                ttl_ms: 2400,
                             },
-                            kind: if ok { "done" } else { "warn" }.to_string(),
-                            ttl_ms: 2400,
-                        },
-                    );
-                } else {
-                    let _ = app.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "尚未开始连接".to_string(),
-                            kind: "warn".to_string(),
-                            ttl_ms: 2400,
-                        },
-                    );
+                        );
+                    }
+                    TunnelState::Starting
+                    | TunnelState::Probing { .. }
+                    | TunnelState::DegradedReconnecting { .. } => {
+                        let _ = app.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: "云电脑正在连接中，请稍候再复制".to_string(),
+                                kind: "warn".to_string(),
+                                ttl_ms: 2400,
+                            },
+                        );
+                    }
+                    _ => {
+                        let _ = app.emit(
+                            EVENT_BALL_PROGRESS,
+                            BallProgressPayload {
+                                label: "尚未开始连接".to_string(),
+                                kind: "warn".to_string(),
+                                ttl_ms: 2400,
+                            },
+                        );
+                    }
                 }
             }
             "toggle_watchdog" => {
@@ -3785,20 +3910,13 @@ mod commands {
                 }
                 if let Some(path_str) = other.strip_prefix("drop_send_muse:") {
                     let p = path_str.trim();
-                    let name = Path::new(p)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("文件");
                     let prompt = format!("请查看并处理我刚拖给智枢的文件：{}", p);
                     let ok = copy_text_to_clipboard_hidden(&prompt);
+                    let label = prepare_drop_send_muse(state.inner(), p, ok);
                     let _ = app.emit(
                         EVENT_BALL_PROGRESS,
                         BallProgressPayload {
-                            label: if ok {
-                                format!("已备好 {}，去云电脑粘贴或读收件箱", name)
-                            } else {
-                                format!("已入云电脑收件箱：{}", name)
-                            },
+                            label,
                             kind: "done".to_string(),
                             ttl_ms: 2800,
                         },
@@ -6019,6 +6137,16 @@ mod commands {
         state.owner_notes.cancel(&id)
     }
 
+    #[tauri::command]
+    pub fn enqueue_owner_note(
+        state: State<'_, Arc<AppRuntimeState>>,
+        client_tag: Option<String>,
+        message: String,
+        mode: Option<String>,
+    ) -> Result<crate::mcp::owner_notes::OwnerNoteItem, AppError> {
+        state.enqueue_owner_note(client_tag.as_deref(), message, mode.as_deref())
+    }
+
     fn ensure_webquota_secrets_in_state(
         state: &AppRuntimeState,
     ) -> Result<crate::webquota::WebQuotaSecrets, AppError> {
@@ -6536,6 +6664,7 @@ pub fn run() {
             commands::launch_pinky_app,
             commands::list_owner_notes,
             commands::cancel_owner_note,
+            commands::enqueue_owner_note,
             commands::get_webquota_status,
             commands::webquota_enable,
             commands::webquota_copy_key,

@@ -2,10 +2,27 @@
 
 use super::HubProbeResult;
 use crate::config::ProxyMode;
+use crate::log_vault::LogVault;
 use crate::tunnel::net_diag::{build_http_client, is_loopback_url, proxy_candidates_for_url};
 use crate::AppError;
 use qrcode::{Color, EcLevel, QrCode};
+use regex::Regex;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+pub fn redact_probe_detail(raw: &str) -> String {
+    static TICKET_RE: OnceLock<Regex> = OnceLock::new();
+    static SHORT_MCP_RE: OnceLock<Regex> = OnceLock::new();
+    let base = LogVault::redact(raw);
+    let ticket_re = TICKET_RE.get_or_init(|| {
+        Regex::new(r#"(?i)([?&]ticket=)[^&\s"'\)\]]+"#).expect("valid ticket regex")
+    });
+    let step1 = ticket_re.replace_all(&base, "${1}[REDACTED]");
+    let mcp_re = SHORT_MCP_RE.get_or_init(|| {
+        Regex::new(r"(/mcp/)[^/\s?#&)]+").expect("valid mcp path regex")
+    });
+    mcp_re.replace_all(&step1, "${1}[REDACTED]").into_owned()
+}
 
 /// 离线生成单路径矢量二维码 SVG（0 外部网络请求、绝不泄露密钥/链接）。
 pub fn generate_qr_svg(content: &str) -> Result<String, AppError> {
@@ -106,7 +123,7 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
                     break;
                 }
                 Err(e) => {
-                    last_err_raw = Some(e.to_string());
+                    last_err_raw = Some(redact_probe_detail(&e.to_string()));
                     break;
                 }
             }
@@ -126,12 +143,13 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
     }
 
     let ms = t_all.elapsed().as_millis() as u64;
-    let raw = last_err_raw.unwrap_or_else(|| "连接失败".to_string());
-    let diagnosis = if raw.contains("dns") || raw.contains("resolve") {
+    let raw = redact_probe_detail(last_err_raw.as_deref().unwrap_or("连接失败"));
+    let lower = raw.to_ascii_lowercase();
+    let diagnosis = if lower.contains("dns") || lower.contains("resolve") {
         "[ERR] 域名无法解析：请检查网络或代理规则是否拦住了该域名。".to_string()
-    } else if raw.contains("refused") {
+    } else if lower.contains("refused") {
         "[ERR] 目标端口拒绝连接：请先确认本机对应的软件已经点过「开始连接」。".to_string()
-    } else if raw.contains("timed out") || raw.contains("timeout") {
+    } else if lower.contains("timed out") || lower.contains("timeout") {
         "[ERR] 连接超时：如果是 Tailscale 请确认已在网页后台打开权限；如果是免注册线路请稍后重试或换条线路。".to_string()
     } else {
         format!("[ERR] 测速未通过，请检查网络后重试\n[技术详情] {}", raw)
