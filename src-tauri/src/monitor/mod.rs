@@ -26,7 +26,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 const SELF_SYNC_THROTTLE_MS: u64 = 600_000;
@@ -281,6 +281,7 @@ pub struct MonitorEngine {
     last_lingoball_today_tokens: AtomicU64,
     first_scan_done: AtomicBool,
     pending_force_rescan: AtomicBool,
+    webquota_usage: RwLock<Option<Arc<crate::webquota::usage::WebQuotaUsageStore>>>,
 }
 
 impl MonitorEngine {
@@ -352,7 +353,24 @@ impl MonitorEngine {
             last_lingoball_today_tokens: AtomicU64::new(initial_lb_tokens),
             first_scan_done: AtomicBool::new(false),
             pending_force_rescan: AtomicBool::new(false),
+            webquota_usage: RwLock::new(None),
         }
+    }
+
+    pub fn set_webquota_usage(&self, store: Arc<crate::webquota::usage::WebQuotaUsageStore>) {
+        *self
+            .webquota_usage
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(store);
+    }
+
+    fn webquota_daily_records(&self) -> Vec<DailyClientModelRecord> {
+        self.webquota_usage
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|s| s.to_daily_records())
+            .unwrap_or_default()
     }
 
     pub fn new_in_memory(currency: CurrencyCode) -> Self {
@@ -421,7 +439,9 @@ impl MonitorEngine {
         let lb_today_tokens = lingoball_stats.today.total_tokens;
         self.sync_lingoball_today_tokens(lb_today_tokens);
 
-        if !self.first_scan_done.load(Ordering::Acquire) {
+        let webquota_records = self.webquota_daily_records();
+        let first_scan_done = self.first_scan_done.load(Ordering::Acquire);
+        if !first_scan_done && webquota_records.is_empty() {
             let snap = {
                 let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
                 g.currency = cfg.monitor.currency;
@@ -438,11 +458,12 @@ impl MonitorEngine {
             return snap;
         }
 
-        let live = self
+        let mut live = self
             .last_live_records
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        live.extend(webquota_records);
         let today_samples = self
             .last_today_samples
             .read()
@@ -495,7 +516,9 @@ impl MonitorEngine {
             g.daily_spend = ds;
             g.clone()
         };
-        self.persist_cache(&snap);
+        if first_scan_done {
+            self.persist_cache(&snap);
+        }
         snap
     }
 
@@ -942,7 +965,7 @@ impl MonitorEngine {
                 .unwrap_or_else(|p| p.into_inner()) = window_entries.clone();
         }
 
-        let effective_live = if (ran_graph && scan_ok) || !live_records.is_empty() {
+        let mut effective_live = if (ran_graph && scan_ok) || !live_records.is_empty() {
             live_records
         } else {
             self.last_live_records
@@ -950,6 +973,8 @@ impl MonitorEngine {
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
         };
+        let tokscale_live_empty = effective_live.is_empty();
+        effective_live.extend(self.webquota_daily_records());
         let effective_samples = if scan_ok || !today_samples.is_empty() {
             today_samples
         } else {
@@ -999,7 +1024,7 @@ impl MonitorEngine {
         let (snap, preserved_cache, scan_ok) = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
             let preserve_cache =
-                should_preserve_cached_snapshot(&g, effective_live.is_empty(), scan_err.is_some());
+                should_preserve_cached_snapshot(&g, tokscale_live_empty, scan_err.is_some());
             g.loading = false;
             g.tokscale_available = tokscale_available;
             if tokscale_version.is_some() {
@@ -1028,7 +1053,7 @@ impl MonitorEngine {
             g.daily_spend = ds;
             (g.clone(), preserve_cache, scan_ok)
         };
-        if scan_ok || !effective_live.is_empty() {
+        if scan_ok || !tokscale_live_empty {
             self.first_scan_done.store(true, Ordering::Release);
         }
 
@@ -1437,7 +1462,7 @@ pub fn aggregate_projects_for_entries(
                 .clients
                 .into_iter()
                 .map(|(id, (tok, cost))| ProjectClientShare {
-                    label: client_display_label(&id),
+                    label: monitor_client_label(&id),
                     id,
                     total_tokens: tok,
                     cost_usd: cost,
@@ -1603,10 +1628,18 @@ fn parse_windows_output_strict(
     parse_tokscale_windowed_models_json(&raw)
 }
 
+fn monitor_client_label(id: &str) -> String {
+    if id == "webquota" {
+        "网页额度".to_string()
+    } else {
+        client_display_label(id)
+    }
+}
+
 fn is_free_local_engine(client_id: &str, provider: &str) -> bool {
     let cid = client_id.trim().to_ascii_lowercase();
     let prov = provider.trim().to_ascii_lowercase();
-    matches!(cid.as_str(), "ollama" | "lmstudio" | "local")
+    matches!(cid.as_str(), "ollama" | "lmstudio" | "local" | "webquota")
         || matches!(prov.as_str(), "ollama" | "lmstudio" | "local")
 }
 
@@ -1985,7 +2018,7 @@ fn build_period_stats(
                 }
             });
             ClientUsageItem {
-                label: client_display_label(&id),
+                label: monitor_client_label(&id),
                 id,
                 input_tokens: acc.input,
                 output_tokens: acc.output,
@@ -2806,6 +2839,29 @@ fn main() {{
         let snap: MonitorSnapshot = serde_json::from_value(legacy).unwrap();
         assert!(!snap.fast_scan_active);
         assert!(snap.scan_fallback_note.is_none());
+    }
+
+    #[test]
+    fn monitor_merges_webquota_records() {
+        let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
+        let store = Arc::new(crate::webquota::usage::WebQuotaUsageStore::load_or_init(None));
+        store.record("gemini-4-neon", 1200, 300);
+        engine.set_webquota_usage(Arc::clone(&store));
+
+        let cfg = AppConfig::default();
+        let lb_snap = TokenStatsEngine::new_in_memory().snapshot();
+        // Even before first_scan_done == true, webquota records must render
+        let snap = engine.rebuild_from_cached_sources(&cfg, &lb_snap);
+        let today = snap.periods.get("today").expect("today period");
+        let wq = today
+            .clients
+            .iter()
+            .find(|c| c.id == "webquota")
+            .expect("webquota client must appear in periods.today");
+        assert_eq!(wq.label, "网页额度");
+        assert_eq!(wq.total_tokens, 1500);
+        assert_eq!(wq.cost_usd, 0.0);
+        assert_eq!(wq.source, "lingoball");
     }
 }
 
