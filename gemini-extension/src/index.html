@@ -117,6 +117,41 @@
 
     <div id="global-banner" class="banner" hidden role="alert"></div>
 
+    <section id="webquota-sync-card" class="desktop-bar" aria-label="网页额度同步" data-collapsed="false">
+      <div class="desktop-collapse-head">
+        <button id="webquota-sync-collapse" class="desktop-collapse-trigger" type="button" aria-expanded="true" aria-controls="webquota-sync-body">
+          <svg class="desktop-collapse-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+          <span class="desktop-collapse-title" id="webquota-sync-title">网页额度同步</span>
+          <span id="webquota-sync-summary" class="desktop-collapse-summary" data-state="stopped">已关闭</span>
+        </button>
+        <div class="desktop-collapse-actions">
+          <button id="webquota-sync-quick" class="desktop-chip-btn desktop-quick-copy" type="button" hidden>立即同步</button>
+          <span id="webquota-sync-collapse-label" class="desktop-collapse-hint" aria-hidden="true">收起</span>
+        </div>
+      </div>
+      <div id="webquota-sync-body" class="desktop-bar-body">
+        <label class="desktop-check">
+          <input id="webquota-sync-toggle" type="checkbox">
+          <span id="webquota-sync-toggle-label">开启网页额度同步（默认关闭，仅同步至本机智枢）</span>
+        </label>
+        <div id="webquota-sync-details" class="desktop-adv-grid" hidden>
+          <div class="prefix-bar" style="padding:0;" aria-label="同步账号序号">
+            <span class="prefix-label" id="webquota-accounts-label">账号序号：</span>
+            <div id="webquota-accounts-list" style="display:inline-flex;flex-wrap:wrap;gap:5px;"></div>
+          </div>
+          <form id="webquota-account-form" class="desktop-row" autocomplete="off">
+            <input id="webquota-authuser-input" class="desktop-input" type="number" min="1" max="20" placeholder="添加额外账号序号（如 1、2）" aria-label="额外账号序号">
+            <button id="webquota-authuser-add" class="desktop-btn" type="submit">添加</button>
+            <button id="webquota-sync-now" class="desktop-btn primary" type="button">立即同步</button>
+          </form>
+          <div id="webquota-sync-status" class="section-sub" style="margin:0;">尚未同步</div>
+          <div id="webquota-sync-hint" class="desktop-hint" hidden></div>
+        </div>
+      </div>
+    </section>
+
     <div class="tabbar-wrap">
       <nav class="tabbar" role="tablist" aria-label="控制台分区" data-i18n-aria-label="nav.aria">
         <button id="tab-approvals" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-approvals" data-tab="approvals">

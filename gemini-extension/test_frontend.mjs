@@ -3329,7 +3329,11 @@ function makeDoc(...cards) {
   for (const manifestName of ["manifest.chromium.json", "manifest.firefox.json"]) {
     const m = JSON.parse(fs.readFileSync(path.join(extDir, manifestName), "utf8"));
     assert.equal("externally_connectable" in m, false, `${manifestName} 严禁配置 externally_connectable`);
-    assert.deepEqual(m.host_permissions, ["https://gemini.google.com/*"], `${manifestName} host_permissions 必须最小化`);
+    assert.deepEqual(
+      m.host_permissions,
+      ["https://gemini.google.com/*", "https://*.google.com/*"],
+      `${manifestName} host_permissions 必须最小化`
+    );
     assert.ok(m.name.includes("智枢"), `${manifestName} name 必须包含智枢品牌名`);
     assert.ok(!/gemini[\s-]?bridge/i.test(JSON.stringify(m)), `${manifestName} 不得残留 Gemini-Bridge 旧名`);
   }

@@ -153,3 +153,88 @@ export async function startDesktopService() { return { ok: false, error: "unsupp
 export async function stopDesktopService() { return { ok: false, error: "unsupported" }; }
 export async function restartDesktopService() { return { ok: false, error: "unsupported" }; }
 export async function rotateSecretUrl() { return { ok: false, error: "unsupported" }; }
+
+const BG_CHANNEL = "lingohub-gemini-v1";
+let previewSyncState = {
+  enabled: false,
+  accounts: [0],
+  syncing: false,
+  ok: null,
+  lastSyncAt: null,
+  reason: null,
+  error: null,
+  warning: null,
+  items: [],
+};
+
+async function sendBackgroundSyncOp(op, fields = {}) {
+  const payload = { channel: BG_CHANNEL, op, ...fields };
+  let reply;
+  if (globalThis.browser?.runtime?.sendMessage) {
+    reply = await globalThis.browser.runtime.sendMessage(payload);
+  } else if (globalThis.chrome?.runtime?.sendMessage) {
+    reply = await new Promise((resolve, reject) => {
+      try {
+        globalThis.chrome.runtime.sendMessage(payload, (resp) => {
+          const lastErr = globalThis.chrome?.runtime?.lastError;
+          if (lastErr) {
+            reject(Object.assign(new Error(lastErr.message || "扩展后台通信失败"), { code: "transport" }));
+            return;
+          }
+          resolve(resp);
+        });
+      } catch (err) {
+        reject(err);
+      }
+    });
+  } else {
+    throw Object.assign(new Error("当前环境不支持扩展后台通信"), { code: "unavailable" });
+  }
+  if (!reply?.ok) {
+    throw Object.assign(new Error(reply?.error?.message ?? "扩展后台操作失败"), {
+      code: reply?.error?.code ?? "transport",
+    });
+  }
+  return reply.data;
+}
+
+export async function getWebQuotaSyncState() {
+  if (!IS_LIVE) return structuredClone(previewSyncState);
+  return sendBackgroundSyncOp("webquota.sync_get_state");
+}
+
+export async function setWebQuotaSyncConfig(patch = {}) {
+  if (!IS_LIVE) {
+    if (Object.prototype.hasOwnProperty.call(patch, "enabled")) {
+      previewSyncState.enabled = Boolean(patch.enabled);
+    }
+    if (Array.isArray(patch.accounts)) {
+      const cleaned = [...new Set(patch.accounts.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 99))];
+      previewSyncState.accounts = cleaned.length > 0 ? cleaned : [0];
+    }
+    return structuredClone(previewSyncState);
+  }
+  return sendBackgroundSyncOp("webquota.sync_set_config", patch);
+}
+
+export async function syncWebQuotaNow() {
+  if (!IS_LIVE) {
+    previewSyncState = {
+      ...previewSyncState,
+      ok: true,
+      lastSyncAt: Date.now(),
+      reason: "manual",
+      error: null,
+      warning: null,
+      items: previewSyncState.accounts.map((authuser) => ({
+        authuser,
+        label: authuser === 0 ? "默认账号" : `账号 ${authuser}`,
+        ok: true,
+        action: "updated",
+        message: "预览模式已模拟同步",
+      })),
+    };
+    return structuredClone(previewSyncState);
+  }
+  return sendBackgroundSyncOp("webquota.sync_now");
+}

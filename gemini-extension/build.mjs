@@ -28,6 +28,7 @@ const RUNTIME_FILES = [
   "index.html",
   "panel.js",
   "renderers.js",
+  "session_sync.js",
   "style.css",
   "icons/icon.svg",
   "icons/icon-16.png",

@@ -11,6 +11,7 @@ export const ALLOWED_NATIVE_OPS = new Set([
   "calls.stop",
   "notes.enqueue",
   "notes.cancel",
+  "webquota.sync_session",
 ]);
 
 function unsupportedOpError(op) {
@@ -116,6 +117,16 @@ export const enqueueNote = (text, mode = "note", cid = "*", options = {}) =>
   });
 
 export const cancelNote = (id) => request("notes.cancel", { id });
+
+export const syncWebQuotaSession = (payload = {}) =>
+  request("webquota.sync_session", {
+    authuser:
+      Number.isInteger(Number(payload?.authuser)) && Number(payload.authuser) >= 0
+        ? Number(payload.authuser)
+        : 0,
+    label: typeof payload?.label === "string" ? payload.label : String(payload?.label ?? ""),
+    cookies: Array.isArray(payload?.cookies) ? payload.cookies : [],
+  });
 
 // 以下远程写策略/增删目录/路径定位/会话与语言修改接口在智枢首版强制收口为 unsupported
 export const saveProjectPolicy = () => Promise.reject(unsupportedOpError("policy.save"));

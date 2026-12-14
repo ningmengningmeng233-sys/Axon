@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
 // 跨浏览器 MV3 后台代理（Firefox background.scripts 与 Chrome/Edge service_worker 通用）
-// 安全边界：严格校验消息来自本扩展在 https://gemini.google.com 顶层帧内的内容脚本，仅白名单转发 6 项核心安全 op 与侧栏打开操作。
+// 安全边界：
+// 1. 内容脚本消息严格校验来自本扩展在 https://gemini.google.com 顶层帧；
+// 2. 网页额度同步内部控制消息仅允许本扩展自身 UI 页面调用。
 
 import {
   cancelNote,
@@ -10,18 +12,36 @@ import {
   listApprovals,
   stopCall,
 } from "./api.js";
+import { initSessionSync, triggerManualSync } from "./session_sync.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
 const CHANNEL = "lingohub-gemini-v1";
 const ALLOWED_ORIGIN = "https://gemini.google.com";
+const INTERNAL_SYNC_OPS = new Set([
+  "webquota.sync_get_state",
+  "webquota.sync_set_config",
+  "webquota.sync_now",
+]);
+
+const defaultSessionSync = initSessionSync(ext);
 
 // Chrome / Edge：点击工具栏扩展图标时直接打开侧栏面板
 try {
   ext?.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true })?.catch?.(() => {});
 } catch {}
 
-function isAllowedSender(sender) {
-  if (!sender || sender.id !== ext?.runtime?.id) return false;
+function isInternalExtensionSender(sender, runtime = ext?.runtime) {
+  if (!sender || !runtime?.id || sender.id !== runtime.id) return false;
+  if (typeof sender.url !== "string" || typeof runtime.getURL !== "function") return false;
+  const baseUrl = runtime.getURL("");
+  return Boolean(baseUrl) && sender.url.startsWith(baseUrl);
+}
+
+export function isAllowedSender(sender, message, runtime = ext?.runtime) {
+  if (INTERNAL_SYNC_OPS.has(message?.op)) {
+    return isInternalExtensionSender(sender, runtime);
+  }
+  if (!sender || sender.id !== runtime?.id) return false;
   if (sender.frameId !== 0) return false;
   if (typeof sender.url !== "string") return false;
   try {
@@ -31,7 +51,7 @@ function isAllowedSender(sender) {
   }
 }
 
-export async function handleOperation(message, sender) {
+export async function handleOperation(message, sender, syncController = defaultSessionSync) {
   const op = message?.op;
   switch (op) {
     case "dashboard.get":
@@ -60,31 +80,49 @@ export async function handleOperation(message, sender) {
         return { opened: true };
       }
       return { opened: false };
+    case "webquota.sync_get_state":
+      return syncController.getState();
+    case "webquota.sync_set_config": {
+      const patch = {};
+      if (Object.prototype.hasOwnProperty.call(message ?? {}, "enabled")) {
+        patch.enabled = Boolean(message.enabled);
+      }
+      if (Object.prototype.hasOwnProperty.call(message ?? {}, "accounts")) {
+        patch.accounts = message.accounts;
+      }
+      return syncController.setConfig(patch);
+    }
+    case "webquota.sync_now":
+      return triggerManualSync(syncController);
     default:
       throw Object.assign(new Error(`当前版本暂不支持此操作：${String(op)}`), { code: "unsupported" });
   }
 }
 
-ext?.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
-  if (!message || message.channel !== CHANNEL) return false;
-  if (!isAllowedSender(sender)) {
-    sendResponse({
-      ok: false,
-      error: { code: "forbidden_origin", message: "仅允许在 Gemini 网页上下文调用智枢伴侣。" },
-    });
-    return false;
-  }
-
-  handleOperation(message, sender)
-    .then((data) => sendResponse({ ok: true, data }))
-    .catch((err) =>
+export function createMessageHandler(customExt = ext, syncController = defaultSessionSync) {
+  return (message, sender, sendResponse) => {
+    if (!message || message.channel !== CHANNEL) return false;
+    if (!isAllowedSender(sender, message, customExt?.runtime)) {
       sendResponse({
         ok: false,
-        error: {
-          code: err?.code ?? "unknown",
-          message: err?.message ?? String(err),
-        },
-      })
-    );
-  return true;
-});
+        error: { code: "forbidden_origin", message: "仅允许在 Gemini 网页上下文调用智枢伴侣。" },
+      });
+      return false;
+    }
+
+    handleOperation(message, sender, syncController)
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: {
+            code: err?.code ?? "unknown",
+            message: err?.message ?? String(err),
+          },
+        })
+      );
+    return true;
+  };
+}
+
+ext?.runtime?.onMessage?.addListener(createMessageHandler(ext, defaultSessionSync));
