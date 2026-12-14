@@ -319,14 +319,21 @@ impl WebQuotaManager {
                     .await;
                 self.starting.store(false, Ordering::SeqCst);
 
-                if let Err(err) = start_res {
-                    self.set_last_error(Some(err));
-                    return self.build_status(cfg, tunnel_url);
-                }
+                let initial_start_failed = match start_res {
+                    Ok(()) => false,
+                    Err(err) => {
+                        // Initial launch entered supervisor backoff loop; keep last_error for UI
+                        // while still wiring the local relay so watchdog recovery works seamlessly.
+                        self.set_last_error(Some(err));
+                        true
+                    }
+                };
 
                 let gw_base = format!("http://127.0.0.1:{}", gateway_port);
-                if let Err(err) = apply_runtime_config(&gw_base, &secrets.admin_token).await {
-                    self.set_last_error(Some(err));
+                if !initial_start_failed {
+                    if let Err(err) = apply_runtime_config(&gw_base, &secrets.admin_token).await {
+                        self.set_last_error(Some(err));
+                    }
                 }
 
                 match RelayRuntime::new(
@@ -349,8 +356,13 @@ impl WebQuotaManager {
                                 self.remote_gate.set_relay(Some(rt));
                                 *self.plan.write().unwrap_or_else(|p| p.into_inner()) =
                                     Some(stack_plan.clone());
-                                self.refresh_metadata_inner(&secrets.local_key, &secrets.admin_token)
+                                if !initial_start_failed {
+                                    self.refresh_metadata_inner(
+                                        &secrets.local_key,
+                                        &secrets.admin_token,
+                                    )
                                     .await;
+                                }
                             }
                             Err(err) => {
                                 self.set_last_error(Some(err));
@@ -450,6 +462,9 @@ impl WebQuotaManager {
                 .await
             {
                 if resp.status().is_success() {
+                    if matches!(self.supervisor.status(), GatewayStatus::Running { .. }) {
+                        self.set_last_error(None);
+                    }
                     if let Ok(val) = resp.json::<Value>().await {
                         if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                             let mut models = Vec::new();

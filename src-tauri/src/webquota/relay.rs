@@ -27,8 +27,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// 入口读取上限：允许中继从本地客户端读取并尝试规范化裁剪的最大原始请求体字节数（7.6 MB）。
+/// 与最终转发硬上限 `MAX_INLINE_PROMPT_BYTES`（3,800,000 字节）严格区分。
 pub const MAX_RELAY_BODY_BYTES: usize = MAX_INLINE_PROMPT_BYTES * 2;
 const DEFAULT_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(1500);
+
+fn is_safe_idempotent_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
 
 pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
     !a.is_empty()
@@ -319,7 +325,6 @@ impl RelayRuntime {
         } else {
             None
         };
-        let prompt_bytes = body.len();
 
         let forward_body = if method == Method::POST && !body.is_empty() {
             normalize_chat_request_body(&path_and_query, &body, MAX_INLINE_PROMPT_BYTES)
@@ -328,6 +333,24 @@ impl RelayRuntime {
         } else {
             body
         };
+
+        if forward_body.len() > MAX_INLINE_PROMPT_BYTES {
+            return json_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "prompt_too_large",
+                        "message": format!(
+                            "请求体规范化裁剪后仍为 {} 字节，超过最终转发上限 {} 字节（3.8 MB）。请缩短单轮文本、精简工具输出或减少附件后重试。",
+                            forward_body.len(),
+                            MAX_INLINE_PROMPT_BYTES
+                        )
+                    }
+                }),
+            );
+        }
+        let prompt_bytes = forward_body.len();
 
         let target_url = if path_and_query.starts_with('/') {
             format!("{}{}", self.upstream, path_and_query)
@@ -356,7 +379,7 @@ impl RelayRuntime {
             let err_headers = copy_upstream_headers(first_resp.headers(), false);
             let err_body = first_resp.bytes().await.unwrap_or_default();
 
-            let should_retry = if is_proxy_unavailable_error(502, &err_body) {
+            if is_proxy_unavailable_error(502, &err_body) {
                 if let Some((ref phost, pport)) = self.proxy_host_port {
                     let probe_host = if phost.eq_ignore_ascii_case("localhost") {
                         "127.0.0.1"
@@ -382,17 +405,25 @@ impl RelayRuntime {
                 if !self.admin_token.is_empty() {
                     let _ = reset_cooled_proxies(&self.upstream, &self.admin_token).await;
                 }
-                true
+            } else if !is_safe_idempotent_method(&method) {
+                // Non-idempotent requests (e.g. POST /v1/chat/completions, POST /v1/images/generations)
+                // have already transmitted their body and lack guaranteed upstream deduplication;
+                // never auto-retry on 502 to prevent duplicate generation or double billing.
+                return json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    json!({
+                        "error": {
+                            "type": "generation_status_unknown",
+                            "code": "generation_status_unknown",
+                            "message": "提交状态未知：请求已发往上游但返回 502，请勿自动重试以免重复生成。请先核实上次结果后再手动决定是否重发。"
+                        }
+                    }),
+                );
             } else if is_transient_502_error(502, &err_body) {
                 if !self.transient_retry_delay.is_zero() {
                     tokio::time::sleep(self.transient_retry_delay).await;
                 }
-                true
             } else {
-                false
-            };
-
-            if !should_retry {
                 return build_buffered_response(StatusCode::BAD_GATEWAY, err_headers, err_body);
             }
 
@@ -1086,11 +1117,12 @@ mod tests {
 
     #[tokio::test]
     async fn transient_502_retried_once() {
+        // Safe idempotent read operation (GET /v1/models) may retry once on transient 502.
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
         let upstream_app = Router::new().route(
-            "/v1/chat/completions",
-            post(move || {
+            "/v1/models",
+            get(move || {
                 let h = Arc::clone(&hits_clone);
                 async move {
                     let n = h.fetch_add(1, AtomicOrdering::SeqCst);
@@ -1104,10 +1136,8 @@ mod tests {
                         (
                             StatusCode::OK,
                             Json(json!({
-                                "id": "ok-after-retry",
-                                "model": "gemini-4-neon",
-                                "choices": [{"message": {"role": "assistant", "content": "OK"}}],
-                                "usage": {"prompt_tokens": 8, "completion_tokens": 2}
+                                "object": "list",
+                                "data": [{"id": "gemini-4-neon", "object": "model"}]
                             })),
                         )
                             .into_response()
@@ -1128,7 +1158,7 @@ mod tests {
                 "gw-key".into(),
                 "adm".into(),
                 "local-retry-key".into(),
-                Arc::clone(&usage),
+                usage,
                 None,
                 Duration::from_millis(20),
             )
@@ -1138,20 +1168,173 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let resp = client
-            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .get(format!("http://{}/v1/models", handle.bound_addr))
             .header(reqwest::header::AUTHORIZATION, "Bearer local-retry-key")
-            .json(&json!({
-                "model": "gemini-4-neon",
-                "messages": [{"role": "user", "content": "hi"}]
-            }))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body: Value = resp.json().await.unwrap();
-        assert_eq!(body["id"], "ok-after-retry");
+        assert_eq!(body["data"][0]["id"], "gemini-4-neon");
         assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
-        assert_eq!(usage.today_tokens(), 10);
+
+        handle.shutdown().await;
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn post_generation_502_never_retried_and_returns_generation_status_unknown() {
+        let chat_hits = Arc::new(AtomicUsize::new(0));
+        let chat_hits_clone = Arc::clone(&chat_hits);
+        let img_hits = Arc::new(AtomicUsize::new(0));
+        let img_hits_clone = Arc::clone(&img_hits);
+
+        let upstream_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let h = Arc::clone(&chat_hits_clone);
+                    async move {
+                        h.fetch_add(1, AtomicOrdering::SeqCst);
+                        (StatusCode::BAD_GATEWAY, "stream error: unexpected EOF").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/images/generations",
+                post(move || {
+                    let h = Arc::clone(&img_hits_clone);
+                    async move {
+                        h.fetch_add(1, AtomicOrdering::SeqCst);
+                        (StatusCode::BAD_GATEWAY, "no content frame").into_response()
+                    }
+                }),
+            );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new_with_retry_delay(
+                format!("http://{}", up_addr),
+                "gw-key".into(),
+                "adm".into(),
+                "local-no-retry-key".into(),
+                usage,
+                None,
+                Duration::from_millis(10),
+            )
+            .unwrap(),
+        );
+        let handle = start_local_relay(rt, 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let chat_resp = client
+            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-no-retry-key")
+            .json(&json!({
+                "model": "gemini-4-neon",
+                "messages": [{"role": "user", "content": "generate once"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let chat_err: Value = chat_resp.json().await.unwrap();
+        assert_eq!(chat_err["error"]["type"], "generation_status_unknown");
+        assert!(chat_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("提交状态未知"));
+        assert_eq!(
+            chat_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "POST /v1/chat/completions must hit upstream strictly once on 502"
+        );
+
+        let img_resp = client
+            .post(format!("http://{}/v1/images/generations", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-no-retry-key")
+            .json(&json!({"model": "imagen-3", "prompt": "a cat"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(img_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let img_err: Value = img_resp.json().await.unwrap();
+        assert_eq!(img_err["error"]["type"], "generation_status_unknown");
+        assert_eq!(
+            img_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "POST /v1/images/generations must hit upstream strictly once on 502"
+        );
+
+        handle.shutdown().await;
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_mid_stream_disconnect_never_replayed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = up_listener.accept().await {
+                hits_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let partial_http = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n38\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n\r\n";
+                let _ = sock.write_all(partial_http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_addr),
+                "gw-key".into(),
+                "adm".into(),
+                "local-mid-stream-key".into(),
+                usage,
+                None,
+            )
+            .unwrap(),
+        );
+        let handle = start_local_relay(rt, 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let mut resp = client
+            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-mid-stream-key")
+            .json(&json!({
+                "model": "gemini-4-neon",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let mut received = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            received.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&received);
+        assert_eq!(text.matches("chunk1").count(), 1);
+        assert_eq!(
+            hits.load(AtomicOrdering::SeqCst),
+            1,
+            "mid-stream drop must never trigger upstream replay"
+        );
 
         handle.shutdown().await;
         up_task.abort();
@@ -1315,6 +1498,162 @@ mod tests {
             0,
             "external relay reuse must never fire /admin/api/* without admin_token"
         );
+
+        handle.shutdown().await;
+        up_task.abort();
+    }
+
+    fn build_exact_single_turn_json(target_bytes: usize) -> Vec<u8> {
+        let mut val = json!({
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "中文PAD"}]
+        });
+        let base_len = serde_json::to_vec(&val).unwrap().len();
+        let pad_len = target_bytes
+            .checked_sub(base_len - 3)
+            .expect("target_bytes must exceed template size");
+        val["messages"][0]["content"] = Value::String(format!("中文{}", "a".repeat(pad_len)));
+        let raw = serde_json::to_vec(&val).unwrap();
+        assert_eq!(raw.len(), target_bytes);
+        raw
+    }
+
+    #[tokio::test]
+    async fn relay_forwarding_budget_hard_check_3800000_boundaries() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_chat = Arc::clone(&hits);
+        let hits_img = Arc::clone(&hits);
+        let last_len = Arc::new(AtomicUsize::new(0));
+        let last_len_chat = Arc::clone(&last_len);
+        let last_len_img = Arc::clone(&last_len);
+
+        let upstream_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let h = Arc::clone(&hits_chat);
+                    let l = Arc::clone(&last_len_chat);
+                    async move {
+                        h.fetch_add(1, AtomicOrdering::SeqCst);
+                        l.store(body.len(), AtomicOrdering::SeqCst);
+                        Json(json!({
+                            "model": "gemini-4-neon",
+                            "choices": [{"message": {"role": "assistant", "content": "OK"}}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/images/generations",
+                post(move |body: Bytes| {
+                    let h = Arc::clone(&hits_img);
+                    let l = Arc::clone(&last_len_img);
+                    async move {
+                        h.fetch_add(1, AtomicOrdering::SeqCst);
+                        l.store(body.len(), AtomicOrdering::SeqCst);
+                        Json(json!({"data": []}))
+                    }
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024));
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_addr),
+                "gw-key".into(),
+                "adm".into(),
+                "local-budget-key".into(),
+                usage,
+                None,
+            )
+            .unwrap(),
+        );
+        let handle = start_local_relay(rt, 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let chat_url = format!("http://{}/v1/chat/completions", handle.bound_addr);
+
+        // 1) 3,799,999 bytes -> allowed and forwarded
+        let resp_under = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-budget-key")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(build_exact_single_turn_json(3_799_999))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_under.status(), reqwest::StatusCode::OK);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(last_len.load(AtomicOrdering::SeqCst), 3_799_999);
+
+        // 2) 3,800,000 bytes -> exact limit allowed and forwarded
+        let resp_exact = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-budget-key")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(build_exact_single_turn_json(3_800_000))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_exact.status(), reqwest::StatusCode::OK);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(last_len.load(AtomicOrdering::SeqCst), 3_800_000);
+
+        // 3) 3,800,001 bytes single untrimmable turn -> hard blocked with 413, never sent to upstream
+        let resp_over = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-budget-key")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(build_exact_single_turn_json(3_800_001))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_over.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let err_json: Value = resp_over.json().await.unwrap();
+        assert_eq!(err_json["error"]["code"], "prompt_too_large");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+
+        // 4) Non-chat POST > 3,800,000 bytes -> hard blocked with 413, never sent to upstream
+        let resp_img_over = client
+            .post(format!("http://{}/v1/images/generations", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-budget-key")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(build_exact_single_turn_json(3_800_001))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_img_over.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+
+        // 5) Multi-turn 4,500,000 bytes (< 7,600,000 ingress limit) trims old turn down to <= 3,800,000
+        let multi_turn = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "messages": [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "a".repeat(2_500_000)},
+                {"role": "assistant", "content": "b".repeat(1_500_000)},
+                {"role": "user", "content": "最新中文问题"}
+            ]
+        }))
+        .unwrap();
+        assert!(multi_turn.len() > MAX_INLINE_PROMPT_BYTES && multi_turn.len() < MAX_RELAY_BODY_BYTES);
+        let resp_trimmed = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-budget-key")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(multi_turn)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_trimmed.status(), reqwest::StatusCode::OK);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+        assert!(last_len.load(AtomicOrdering::SeqCst) <= MAX_INLINE_PROMPT_BYTES);
 
         handle.shutdown().await;
         up_task.abort();

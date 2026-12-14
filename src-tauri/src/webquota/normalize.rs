@@ -1,7 +1,9 @@
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const DEFAULT_CONTEXT_LENGTH: u64 = 1_000_000;
+/// 最终转发预算：规范化与裁剪后允许发往上游网关的最终 JSON 序列化字节硬上限（3.8 MB）。
+/// 与 `relay.rs` 中的入口读取上限 `MAX_RELAY_BODY_BYTES`（7,600,000 字节）严格区分。
 pub const MAX_INLINE_PROMPT_BYTES: usize = 3_800_000;
 pub const MAX_TOOL_DESC_CHARS: usize = 320;
 pub const MAX_PROP_DESC_CHARS: usize = 160;
@@ -227,6 +229,7 @@ fn estimate_message_text_bytes(msg: &Value) -> usize {
     total
 }
 
+#[cfg(test)]
 fn estimate_messages_text_bytes(messages: &[Value]) -> usize {
     messages.iter().map(estimate_message_text_bytes).sum()
 }
@@ -258,78 +261,149 @@ fn group_atomic_turns(msgs: Vec<Value>) -> Vec<Vec<Value>> {
     groups
 }
 
+fn image_url_excess_bytes_in_message(msg: &Value) -> usize {
+    let Some(arr) = msg.get("content").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let mut excess = 0usize;
+    for part in arr {
+        if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+            if let Some(url) = part
+                .get("image_url")
+                .and_then(|v| v.get("url"))
+                .and_then(|v| v.as_str())
+            {
+                let json_len = serde_json::to_vec(url)
+                    .map(|v| v.len().saturating_sub(2))
+                    .unwrap_or(url.len());
+                excess = excess.saturating_add(json_len.saturating_sub(64));
+            }
+        }
+    }
+    excess
+}
+
+/// 计算用于上下文裁剪预算判定的最终序列化字节数：
+/// 以 `serde_json::to_vec(payload)` 的精确字节数为准（含多字节 UTF-8、JSON 转义与结构开销），
+/// 仅将内联 `image_url` 数据按 64 字节计价以避免大图误删文本历史（图片最终仍受 `relay.rs` 硬上限约束）。
+fn effective_payload_serialized_bytes(payload: &Value) -> usize {
+    let total = serde_json::to_vec(payload).map(|v| v.len()).unwrap_or(0);
+    let image_excess: usize = payload
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|msgs| msgs.iter().map(image_url_excess_bytes_in_message).sum())
+        .unwrap_or(0);
+    total.saturating_sub(image_excess)
+}
+
+fn build_trimmed_messages(
+    sys_msgs: &[Value],
+    kept_groups: &VecDeque<Vec<Value>>,
+    dropped_count: usize,
+) -> Vec<Value> {
+    let kept_count: usize = kept_groups.iter().map(Vec::len).sum();
+    let mut new_messages =
+        Vec::with_capacity(sys_msgs.len() + usize::from(dropped_count > 0) + kept_count);
+    new_messages.extend(sys_msgs.iter().cloned());
+    if dropped_count > 0 {
+        new_messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "[上下文窗口保护：已省略较早的 {dropped_count} 条历史消息，保留系统指令与最近完整对话及工具调用上下文]"
+            ),
+        }));
+    }
+    for grp in kept_groups {
+        new_messages.extend(grp.iter().cloned());
+    }
+    new_messages
+}
+
 pub fn fit_messages_within_budget(payload: &mut Value, max_prompt_bytes: usize) -> bool {
     if max_prompt_bytes == 0 {
         return false;
     }
-    let Some(obj) = payload.as_object_mut() else {
+    let has_messages = payload
+        .as_object()
+        .and_then(|obj| obj.get("messages"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|m| !m.is_empty());
+    if !has_messages {
         return false;
-    };
-    let tools_bytes = obj
-        .get("tools")
+    }
+    if effective_payload_serialized_bytes(payload) <= max_prompt_bytes {
+        return false;
+    }
+
+    let mut changed = false;
+    if let Some(messages) = payload
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("messages"))
+        .and_then(|v| v.as_array_mut())
+    {
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+            .map(|i| i as isize)
+            .unwrap_or(-1);
+        let protect_from = last_user_idx.max(messages.len() as isize - 3);
+
+        // Stage 1: slim oversized historical role=="tool" outputs before dropping any turns
+        for (idx, msg) in messages.iter_mut().enumerate() {
+            if (idx as isize) >= protect_from {
+                continue;
+            }
+            let Some(msg_obj) = msg.as_object_mut() else {
+                continue;
+            };
+            if msg_obj.get("role").and_then(|v| v.as_str()) != Some("tool") {
+                continue;
+            }
+            let Some(content) = msg_obj.get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let char_len = content.chars().count();
+            if char_len > OLD_TOOL_RESULT_MAX_CHARS {
+                let omitted = char_len - 1100;
+                let head: String = content.chars().take(700).collect();
+                let tail: String = content.chars().skip(char_len - 400).collect();
+                let slim = format!("{head}\n…[已精简旧工具输出中间 {omitted} 字符]…\n{tail}");
+                msg_obj.insert("content".to_string(), Value::String(slim));
+                changed = true;
+            }
+        }
+    }
+
+    if effective_payload_serialized_bytes(payload) <= max_prompt_bytes {
+        return changed;
+    }
+
+    // Stage 2: keep leading system messages + newest intact atomic turns within budget
+    let tools_bytes = payload
+        .as_object()
+        .and_then(|obj| obj.get("tools"))
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty())
         .and_then(|a| serde_json::to_string(a).ok())
         .map(|s| s.len())
         .unwrap_or(0);
-    let Some(messages) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) else {
-        return false;
-    };
-    if messages.is_empty() {
-        return false;
-    }
-    if estimate_messages_text_bytes(messages) + tools_bytes <= max_prompt_bytes {
-        return false;
-    }
 
-    let mut changed = false;
-    let last_user_idx = messages
-        .iter()
-        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
-        .map(|i| i as isize)
-        .unwrap_or(-1);
-    let protect_from = last_user_idx.max(messages.len() as isize - 3);
-
-    // Stage 1: slim oversized historical role=="tool" outputs before dropping any turns
-    for (idx, msg) in messages.iter_mut().enumerate() {
-        if (idx as isize) >= protect_from {
-            continue;
-        }
-        let Some(msg_obj) = msg.as_object_mut() else {
-            continue;
-        };
-        if msg_obj.get("role").and_then(|v| v.as_str()) != Some("tool") {
-            continue;
-        }
-        let Some(content) = msg_obj.get("content").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let char_len = content.chars().count();
-        if char_len > OLD_TOOL_RESULT_MAX_CHARS {
-            let omitted = char_len - 1100;
-            let head: String = content.chars().take(700).collect();
-            let tail: String = content.chars().skip(char_len - 400).collect();
-            let slim = format!("{head}\n…[已精简旧工具输出中间 {omitted} 字符]…\n{tail}");
-            msg_obj.insert("content".to_string(), Value::String(slim));
-            changed = true;
-        }
-    }
-
-    if estimate_messages_text_bytes(messages) + tools_bytes <= max_prompt_bytes {
-        return changed;
-    }
-
-    // Stage 2: keep leading system messages + newest intact atomic turns within budget
     let mut sys_msgs = Vec::new();
     let mut rest = Vec::new();
-    for msg in messages.iter() {
-        if !msg.is_object() {
-            continue;
-        }
-        if rest.is_empty() && msg.get("role").and_then(|v| v.as_str()) == Some("system") {
-            sys_msgs.push(msg.clone());
-        } else {
-            rest.push(msg.clone());
+    if let Some(messages) = payload
+        .as_object()
+        .and_then(|obj| obj.get("messages"))
+        .and_then(|v| v.as_array())
+    {
+        for msg in messages {
+            if !msg.is_object() {
+                continue;
+            }
+            if rest.is_empty() && msg.get("role").and_then(|v| v.as_str()) == Some("system") {
+                sys_msgs.push(msg.clone());
+            } else {
+                rest.push(msg.clone());
+            }
         }
     }
 
@@ -344,33 +418,40 @@ pub fn fit_messages_within_budget(payload: &mut Value, max_prompt_bytes: usize) 
     let remaining: isize =
         (max_prompt_bytes as isize) - (tools_bytes as isize) - (sys_bytes as isize) - marker_reserve;
 
-    let mut kept_groups: Vec<Vec<Value>> = Vec::new();
+    let mut kept_groups: VecDeque<Vec<Value>> = VecDeque::new();
     let mut used: isize = 0;
     for grp in groups.into_iter().rev() {
         let gbytes: isize = grp.iter().map(estimate_message_text_bytes).sum::<usize>() as isize;
         if !kept_groups.is_empty() && (used + gbytes) > remaining {
             break;
         }
-        kept_groups.push(grp);
+        kept_groups.push_front(grp);
         used += gbytes;
     }
-    kept_groups.reverse();
 
-    let kept_count: usize = kept_groups.iter().map(Vec::len).sum();
-    let dropped_count = total_rest_count.saturating_sub(kept_count);
-    if dropped_count > 0 {
-        let marker = json!({
-            "role": "user",
-            "content": format!("[上下文窗口保护：已省略较早的 {dropped_count} 条历史消息，保留系统指令与最近完整对话及工具调用上下文]"),
-        });
-        let mut new_messages = Vec::with_capacity(sys_msgs.len() + 1 + kept_count);
-        new_messages.extend(sys_msgs);
-        new_messages.push(marker);
-        for grp in kept_groups {
-            new_messages.extend(grp);
+    // Post-trim exact serialized byte verification loop:
+    // Ensures multi-byte UTF-8, JSON escaping, and envelope overhead never exceed budget
+    // whenever at least one older atomic turn can still be dropped.
+    loop {
+        let kept_count: usize = kept_groups.iter().map(Vec::len).sum();
+        let dropped_count = total_rest_count.saturating_sub(kept_count);
+        if dropped_count > 0 {
+            let new_messages = build_trimmed_messages(&sys_msgs, &kept_groups, dropped_count);
+            if let Some(arr) = payload
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("messages"))
+                .and_then(|v| v.as_array_mut())
+            {
+                *arr = new_messages;
+            }
+            changed = true;
         }
-        *messages = new_messages;
-        changed = true;
+
+        if kept_groups.len() <= 1 || effective_payload_serialized_bytes(payload) <= max_prompt_bytes
+        {
+            break;
+        }
+        kept_groups.pop_front();
     }
 
     changed
@@ -855,5 +936,131 @@ mod tests {
         ));
         assert!(!is_transient_502_error(500, b"TLS handshake timeout"));
         assert!(!is_transient_502_error(502, b"invalid api key"));
+    }
+
+    fn build_exact_chat_payload(
+        target_bytes: usize,
+        include_old_turn: bool,
+        chinese_tail: &str,
+    ) -> Vec<u8> {
+        let mut messages = vec![json!({"role": "system", "content": "系统提示词"})];
+        if include_old_turn {
+            messages.push(json!({"role": "user", "content": "较早的中文对话轮次".repeat(20)}));
+            messages.push(json!({"role": "assistant", "content": "较早的助手回复".repeat(20)}));
+        }
+        messages.push(json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_cn_1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"中文路径.txt\"}"}
+            }]
+        }));
+        let tool_idx = messages.len();
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_cn_1",
+            "name": "read_file",
+            "content": format!("{}PAD", chinese_tail)
+        }));
+
+        let mut val = json!({
+            "model": "gemini-4-neon",
+            "messages": messages
+        });
+        let base_len = serde_json::to_vec(&val).unwrap().len();
+        let pad_len = target_bytes
+            .checked_sub(base_len - 3)
+            .expect("target_bytes must exceed template size");
+        let padded = format!("{}{}", chinese_tail, "a".repeat(pad_len));
+        val["messages"][tool_idx]["content"] = Value::String(padded);
+        let raw = serde_json::to_vec(&val).unwrap();
+        assert_eq!(raw.len(), target_bytes);
+        raw
+    }
+
+    #[test]
+    fn normalize_budget_exact_3799999_3800000_3800001_boundaries_with_chinese_and_tools() {
+        let chinese_sample = "中文多字节上下文测试，包含工具调用与结果。";
+        let raw_under = build_exact_chat_payload(3_799_999, false, chinese_sample);
+        assert!(
+            normalize_chat_request_body("/v1/chat/completions", &raw_under, MAX_INLINE_PROMPT_BYTES)
+                .is_none(),
+            "3,799,999 bytes must not trigger trimming"
+        );
+
+        let raw_exact = build_exact_chat_payload(3_800_000, false, chinese_sample);
+        assert!(
+            normalize_chat_request_body("/v1/chat/completions", &raw_exact, MAX_INLINE_PROMPT_BYTES)
+                .is_none(),
+            "3,800,000 bytes must fit exact budget without trimming"
+        );
+
+        let raw_over = build_exact_chat_payload(3_800_001, true, chinese_sample);
+        let trimmed = normalize_chat_request_body(
+            "/v1/chat/completions",
+            &raw_over,
+            MAX_INLINE_PROMPT_BYTES,
+        )
+        .expect("3,800,001 bytes with older turns must trigger trimming");
+        assert!(
+            trimmed.len() <= MAX_INLINE_PROMPT_BYTES,
+            "trimmed serialized bytes {} exceeded {}",
+            trimmed.len(),
+            MAX_INLINE_PROMPT_BYTES
+        );
+        let parsed: Value = serde_json::from_slice(&trimmed).unwrap();
+        let msgs = parsed["messages"].as_array().unwrap();
+        let n = msgs.len();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[n - 2]["role"], "assistant");
+        assert_eq!(msgs[n - 2]["tool_calls"][0]["id"], "call_cn_1");
+        assert_eq!(msgs[n - 1]["role"], "tool");
+        assert!(msgs[n - 1]["content"].as_str().unwrap().contains("中文多字节上下文测试"));
+    }
+
+    #[test]
+    fn fit_messages_within_budget_rechecks_final_serialized_bytes_with_escaping() {
+        let escaped_text = "\"\\\n".repeat(150);
+        let mut payload = json!({
+            "model": "gemini-4-neon",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": format!("第一轮中文{}", escaped_text)},
+                {"role": "assistant", "content": "第一轮回复"},
+                {"role": "user", "content": "第二轮"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "c_keep",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"q\":\"中文\"}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "c_keep", "name": "search", "content": "结果中文"}
+            ]
+        });
+        let raw_before = serde_json::to_vec(&payload).unwrap().len();
+        // Choose a budget slightly below actual serialized bytes so escaping + overhead triggers
+        // serialized re-check trimming even when raw char estimate looks small.
+        let budget = raw_before - 10;
+        let changed = fit_messages_within_budget(&mut payload, budget);
+        assert!(changed);
+        let raw_after = serde_json::to_vec(&payload).unwrap().len();
+        assert!(
+            raw_after <= budget,
+            "final serialized bytes {} must not exceed budget {}",
+            raw_after,
+            budget
+        );
+        let msgs = payload["messages"].as_array().unwrap();
+        let n = msgs.len();
+        assert_eq!(msgs[n - 2]["role"], "assistant");
+        assert_eq!(msgs[n - 2]["tool_calls"][0]["id"], "c_keep");
+        assert_eq!(msgs[n - 1]["role"], "tool");
+        assert_eq!(msgs[n - 1]["content"], "结果中文");
     }
 }

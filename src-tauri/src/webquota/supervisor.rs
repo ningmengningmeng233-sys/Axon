@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use crate::config::ProxyMode;
 use crate::tunnel::net_diag::{normalize_proxy_entry, resolve_proxy_url};
 pub use crate::webquota::GatewayStatus;
@@ -6,10 +7,12 @@ use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::process::Child;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
@@ -23,6 +26,9 @@ const COMMON_PROXY_ADDRS: [&str; 4] = [
 ];
 
 const RESET_DEBOUNCE: Duration = Duration::from_secs(3);
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const STABILITY_WINDOW: Duration = Duration::from_secs(30);
+const STOP_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct LaunchSpec {
@@ -33,10 +39,94 @@ struct LaunchSpec {
     proxy_url: Option<String>,
 }
 
+#[async_trait]
+trait ManagedProcess: Send + Sync {
+    fn pid(&self) -> u32;
+    async fn check_healthy(&mut self, gateway_port: u16) -> Result<(), String>;
+    async fn kill_and_wait(&mut self);
+}
+
+#[async_trait]
+trait GatewayDriver: Send + Sync {
+    async fn spawn_and_wait_ready(
+        &self,
+        spec: &LaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn ManagedProcess>, String>;
+
+    async fn on_restarted(&self, spec: &LaunchSpec);
+}
+
+struct RealManagedProcess(Option<Child>);
+
+#[async_trait]
+impl ManagedProcess for RealManagedProcess {
+    fn pid(&self) -> u32 {
+        self.0.as_ref().and_then(|c| c.id()).unwrap_or(0)
+    }
+
+    async fn check_healthy(&mut self, gateway_port: u16) -> Result<(), String> {
+        let Some(child) = self.0.as_mut() else {
+            return Err("网关进程未运行".to_string());
+        };
+        match child.try_wait() {
+            Ok(None) => {
+                let addr = format!("127.0.0.1:{}", gateway_port);
+                if tcp_probe_addr(&addr) {
+                    Ok(())
+                } else {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    self.0 = None;
+                    Err("网关端口无响应".to_string())
+                }
+            }
+            Ok(Some(exit_status)) => {
+                self.0 = None;
+                Err(format!("网关进程已退出 ({})", exit_status))
+            }
+            Err(e) => {
+                self.0 = None;
+                Err(format!("网关状态检测失败: {}", e))
+            }
+        }
+    }
+
+    async fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+struct RealGatewayDriver;
+
+#[async_trait]
+impl GatewayDriver for RealGatewayDriver {
+    async fn spawn_and_wait_ready(
+        &self,
+        spec: &LaunchSpec,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn ManagedProcess>, String> {
+        let child = spawn_and_wait_ready(spec, cancel).await?;
+        Ok(Box::new(RealManagedProcess(Some(child))))
+    }
+
+    async fn on_restarted(&self, spec: &LaunchSpec) {
+        let base = format!("http://127.0.0.1:{}", spec.gateway_port);
+        let _ = apply_runtime_config(&base, &spec.secrets.admin_token).await;
+    }
+}
+
 pub struct GatewaySupervisor {
-    child: Arc<AsyncMutex<Option<Child>>>,
+    child: Arc<AsyncMutex<Option<Box<dyn ManagedProcess>>>>,
     status: Arc<StdRwLock<GatewayStatus>>,
-    watchdog_cancel: StdMutex<Option<CancellationToken>>,
+    generation: Arc<AtomicU64>,
+    active_cancel: Arc<StdMutex<Option<CancellationToken>>>,
+    task_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    op_lock: AsyncMutex<()>,
+    driver: Arc<dyn GatewayDriver>,
 }
 
 impl Default for GatewaySupervisor {
@@ -47,10 +137,18 @@ impl Default for GatewaySupervisor {
 
 impl GatewaySupervisor {
     pub fn new() -> Self {
+        Self::with_driver(Arc::new(RealGatewayDriver))
+    }
+
+    fn with_driver(driver: Arc<dyn GatewayDriver>) -> Self {
         Self {
             child: Arc::new(AsyncMutex::new(None)),
             status: Arc::new(StdRwLock::new(GatewayStatus::Stopped)),
-            watchdog_cancel: StdMutex::new(None),
+            generation: Arc::new(AtomicU64::new(0)),
+            active_cancel: Arc::new(StdMutex::new(None)),
+            task_handle: AsyncMutex::new(None),
+            op_lock: AsyncMutex::new(()),
+            driver,
         }
     }
 
@@ -69,12 +167,6 @@ impl GatewaySupervisor {
         secrets: &WebQuotaSecrets,
         proxy_url: Option<String>,
     ) -> Result<(), String> {
-        self.stop().await;
-
-        if let Ok(mut g) = self.status.write() {
-            *g = GatewayStatus::Starting;
-        }
-
         let spec = LaunchSpec {
             bin: bin.to_path_buf(),
             gateway_port,
@@ -83,170 +175,276 @@ impl GatewaySupervisor {
             proxy_url: proxy_url.filter(|s| !s.trim().is_empty()),
         };
 
-        match spawn_and_wait_ready(&spec).await {
-            Ok(child) => {
-                let pid = child.id().unwrap_or(0);
-                {
-                    let mut guard = self.child.lock().await;
-                    *guard = Some(child);
-                }
-                if let Ok(mut g) = self.status.write() {
-                    *g = GatewayStatus::Running {
-                        pid,
-                        port: gateway_port,
-                    };
-                }
-                self.spawn_watchdog(spec);
-                Ok(())
+        let (cancel, ready_rx) = {
+            let _op = self.op_lock.lock().await;
+            self.stop_locked().await;
+
+            let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Ok(mut g) = self.status.write() {
+                *g = GatewayStatus::Starting;
             }
-            Err(err) => {
-                if let Ok(mut g) = self.status.write() {
-                    *g = GatewayStatus::Backoff {
-                        retry_in_secs: next_backoff(0).as_secs(),
-                        last_error: err.clone(),
-                    };
-                }
-                Err(err)
+
+            let cancel = CancellationToken::new();
+            if let Ok(mut guard) = self.active_cancel.lock() {
+                *guard = Some(cancel.clone());
+            }
+
+            let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+            let child_arc = Arc::clone(&self.child);
+            let status_arc = Arc::clone(&self.status);
+            let gen_arc = Arc::clone(&self.generation);
+            let driver = Arc::clone(&self.driver);
+            let cancel_bg = cancel.clone();
+
+            let jh = tokio::spawn(async move {
+                run_lifecycle_loop(
+                    my_gen,
+                    cancel_bg,
+                    spec,
+                    driver,
+                    child_arc,
+                    status_arc,
+                    gen_arc,
+                    ready_tx,
+                )
+                .await;
+            });
+            *self.task_handle.lock().await = Some(jh);
+            (cancel, ready_rx)
+        };
+
+        tokio::select! {
+            _ = cancel.cancelled() => Err("网关启动已取消".to_string()),
+            res = ready_rx => match res {
+                Ok(inner) => inner,
+                Err(_) => Err("网关启动任务已退出".to_string()),
             }
         }
     }
 
     pub async fn stop(&self) {
-        if let Ok(mut guard) = self.watchdog_cancel.lock() {
+        let _op = self.op_lock.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_cancel.lock() {
             if let Some(tok) = guard.take() {
                 tok.cancel();
             }
         }
-        let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        if let Some(mut jh) = self.task_handle.lock().await.take() {
+            if tokio::time::timeout(STOP_TASK_TIMEOUT, &mut jh)
+                .await
+                .is_err()
+            {
+                jh.abort();
+                let _ = jh.await;
+            }
+        }
+        let proc_opt = self.child.lock().await.take();
+        if let Some(mut proc) = proc_opt {
+            proc.kill_and_wait().await;
         }
         if let Ok(mut g) = self.status.write() {
             *g = GatewayStatus::Stopped;
         }
     }
+}
 
-    fn spawn_watchdog(&self, spec: LaunchSpec) {
-        let cancel = CancellationToken::new();
-        if let Ok(mut guard) = self.watchdog_cancel.lock() {
-            if let Some(prev) = guard.take() {
-                prev.cancel();
+impl Drop for GatewaySupervisor {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            if let Some(tok) = guard.take() {
+                tok.cancel();
             }
-            *guard = Some(cancel.clone());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lifecycle_loop(
+    my_gen: u64,
+    cancel: CancellationToken,
+    spec: LaunchSpec,
+    driver: Arc<dyn GatewayDriver>,
+    child_arc: Arc<AsyncMutex<Option<Box<dyn ManagedProcess>>>>,
+    status_arc: Arc<StdRwLock<GatewayStatus>>,
+    gen_arc: Arc<AtomicU64>,
+    ready_tx: oneshot::Sender<Result<(), String>>,
+) {
+    let mut ready_tx = Some(ready_tx);
+    let mut consecutive_failures: u32 = 0;
+    let mut running_since: Option<tokio::time::Instant> = None;
+
+    let is_stale = || cancel.is_cancelled() || gen_arc.load(Ordering::SeqCst) != my_gen;
+
+    let initial_err: Option<String> = match driver.spawn_and_wait_ready(&spec, &cancel).await {
+        Ok(mut proc) => {
+            let pid = proc.pid();
+            let mut guard = child_arc.lock().await;
+            if is_stale() {
+                drop(guard);
+                proc.kill_and_wait().await;
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err("网关启动已取消".to_string()));
+                }
+                return;
+            }
+            *guard = Some(proc);
+            if let Ok(mut g) = status_arc.write() {
+                *g = GatewayStatus::Running {
+                    pid,
+                    port: spec.gateway_port,
+                };
+            }
+            drop(guard);
+            running_since = Some(tokio::time::Instant::now());
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
+            None
+        }
+        Err(err) => {
+            if is_stale() {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(err));
+                }
+                return;
+            }
+            Some(err)
+        }
+    };
+
+    let mut pending_backoff_error = initial_err;
+
+    loop {
+        if is_stale() {
+            return;
         }
 
-        let child_arc = Arc::clone(&self.child);
-        let status_arc = Arc::clone(&self.status);
-
-        tokio::spawn(async move {
-            let mut consecutive_failures: u32 = 0;
+        if let Some(mut last_error) = pending_backoff_error.take() {
             loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                if is_stale() {
+                    return;
                 }
-                if cancel.is_cancelled() {
-                    break;
-                }
-
-                let dead_reason: Option<String> = {
-                    let mut guard = child_arc.lock().await;
-                    match guard.as_mut() {
-                        Some(child) => match child.try_wait() {
-                            Ok(None) => {
-                                let addr = format!("127.0.0.1:{}", spec.gateway_port);
-                                if tcp_probe_addr(&addr) {
-                                    None
-                                } else {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    *guard = None;
-                                    Some("网关端口无响应".to_string())
-                                }
-                            }
-                            Ok(Some(exit_status)) => {
-                                *guard = None;
-                                Some(format!("网关进程已退出 ({})", exit_status))
-                            }
-                            Err(e) => {
-                                *guard = None;
-                                Some(format!("网关状态检测失败: {}", e))
-                            }
-                        },
-                        None => Some("网关进程未运行".to_string()),
-                    }
-                };
-
-                let Some(mut last_error) = dead_reason else {
-                    consecutive_failures = 0;
-                    continue;
-                };
-
-                loop {
-                    if cancel.is_cancelled() {
+                let delay = next_backoff(consecutive_failures);
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                {
+                    let _guard = child_arc.lock().await;
+                    if is_stale() {
                         return;
                     }
-                    let delay = next_backoff(consecutive_failures);
-                    consecutive_failures = consecutive_failures.saturating_add(1);
                     if let Ok(mut g) = status_arc.write() {
                         *g = GatewayStatus::Backoff {
                             retry_in_secs: delay.as_secs(),
                             last_error: last_error.clone(),
                         };
                     }
+                }
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(last_error.clone()));
+                }
 
-                    tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                    if cancel.is_cancelled() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if is_stale() {
+                    return;
+                }
+
+                {
+                    let _guard = child_arc.lock().await;
+                    if is_stale() {
                         return;
                     }
-
                     if let Ok(mut g) = status_arc.write() {
                         *g = GatewayStatus::Starting;
                     }
+                }
 
-                    match spawn_and_wait_ready(&spec).await {
-                        Ok(new_child) => {
-                            let pid = new_child.id().unwrap_or(0);
-                            {
-                                let mut guard = child_arc.lock().await;
-                                *guard = Some(new_child);
-                            }
-                            if let Ok(mut g) = status_arc.write() {
-                                *g = GatewayStatus::Running {
-                                    pid,
-                                    port: spec.gateway_port,
-                                };
-                            }
-                            let base = format!("http://127.0.0.1:{}", spec.gateway_port);
-                            let _ = apply_runtime_config(&base, &spec.secrets.admin_token).await;
-                            consecutive_failures = 0;
-                            break;
+                match driver.spawn_and_wait_ready(&spec, &cancel).await {
+                    Ok(mut new_proc) => {
+                        let pid = new_proc.pid();
+                        let mut guard = child_arc.lock().await;
+                        if is_stale() {
+                            drop(guard);
+                            new_proc.kill_and_wait().await;
+                            return;
                         }
-                        Err(err) => {
-                            last_error = err;
+                        *guard = Some(new_proc);
+                        if let Ok(mut g) = status_arc.write() {
+                            *g = GatewayStatus::Running {
+                                pid,
+                                port: spec.gateway_port,
+                            };
                         }
+                        drop(guard);
+                        running_since = Some(tokio::time::Instant::now());
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = driver.on_restarted(&spec) => {}
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if is_stale() {
+                            return;
+                        }
+                        last_error = err;
                     }
                 }
             }
-        });
-    }
-}
+        }
 
-impl Drop for GatewaySupervisor {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.watchdog_cancel.lock() {
-            if let Some(tok) = guard.take() {
-                tok.cancel();
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(HEALTH_POLL_INTERVAL) => {}
+        }
+        if is_stale() {
+            return;
+        }
+
+        let dead_reason: Option<String> = {
+            let mut guard = child_arc.lock().await;
+            if is_stale() {
+                return;
             }
+            match guard.as_mut() {
+                Some(proc) => match proc.check_healthy(spec.gateway_port).await {
+                    Ok(()) => None,
+                    Err(reason) => {
+                        let mut old = guard.take();
+                        drop(guard);
+                        if let Some(ref mut p) = old {
+                            p.kill_and_wait().await;
+                        }
+                        Some(reason)
+                    }
+                },
+                None => Some("网关进程未运行".to_string()),
+            }
+        };
+
+        if let Some(reason) = dead_reason {
+            running_since = None;
+            pending_backoff_error = Some(reason);
+        } else if running_since.is_some_and(|t| t.elapsed() >= STABILITY_WINDOW) {
+            consecutive_failures = 0;
         }
     }
 }
 
-async fn spawn_and_wait_ready(spec: &LaunchSpec) -> Result<Child, String> {
+async fn spawn_and_wait_ready(
+    spec: &LaunchSpec,
+    cancel: &CancellationToken,
+) -> Result<Child, String> {
+    if cancel.is_cancelled() {
+        return Err("网关启动已取消".to_string());
+    }
     if !spec.bin.is_file() {
         return Err(format!("网关可执行文件不存在: {}", spec.bin.display()));
     }
@@ -298,18 +496,29 @@ async fn spawn_and_wait_ready(spec: &LaunchSpec) -> Result<Child, String> {
 
     let models_url = format!("http://127.0.0.1:{}/v1/models", spec.gateway_port);
     let auth_header = format!("Bearer {}", spec.secrets.gateway_api_key);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
 
     loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("网关启动已取消".to_string());
+        }
         if let Ok(Some(exit_status)) = child.try_wait() {
             return Err(format!("网关启动后立即退出 ({})", exit_status));
         }
-        if let Ok(resp) = client
-            .get(&models_url)
-            .header(reqwest::header::AUTHORIZATION, &auth_header)
-            .send()
-            .await
-        {
+        let probe_res = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("网关启动已取消".to_string());
+            }
+            res = client
+                .get(&models_url)
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .send() => res,
+        };
+        if let Ok(resp) = probe_res {
             if resp.status().is_success() {
                 if db_path.is_file() {
                     restrict_file_perms(&db_path);
@@ -317,12 +526,19 @@ async fn spawn_and_wait_ready(spec: &LaunchSpec) -> Result<Child, String> {
                 return Ok(child);
             }
         }
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err("等待网关就绪超时（15 秒）".to_string());
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("网关启动已取消".to_string());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
     }
 }
 
@@ -451,8 +667,8 @@ fn extract_enabled_proxy_ids(payload: &serde_json::Value) -> Vec<String> {
     ids
 }
 
-fn reset_debounce_map() -> &'static StdMutex<HashMap<String, Instant>> {
-    static MAP: OnceLock<StdMutex<HashMap<String, Instant>>> = OnceLock::new();
+fn reset_debounce_map() -> &'static StdMutex<HashMap<String, std::time::Instant>> {
+    static MAP: OnceLock<StdMutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
@@ -462,7 +678,7 @@ pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<S
         let mut guard = reset_debounce_map()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
+        let now = std::time::Instant::now();
         if let Some(last) = guard.get(&clean_base) {
             if now.duration_since(*last) < RESET_DEBOUNCE {
                 return Ok(Vec::new());
@@ -514,7 +730,7 @@ pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<S
     }
 
     if let Ok(mut guard) = reset_debounce_map().lock() {
-        guard.insert(clean_base, Instant::now());
+        guard.insert(clean_base, std::time::Instant::now());
     }
 
     Ok(reset_ids)
@@ -721,5 +937,365 @@ mod tests {
         assert!(second.is_empty());
         assert_eq!(hits.reset_calls.lock().unwrap().len(), 2);
         srv.abort();
+    }
+
+    struct MockProcess {
+        pid: u32,
+        live_count: Arc<std::sync::atomic::AtomicUsize>,
+        healthy: Arc<std::sync::atomic::AtomicBool>,
+        killed: bool,
+    }
+
+    impl Drop for MockProcess {
+        fn drop(&mut self) {
+            if !self.killed {
+                self.live_count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ManagedProcess for MockProcess {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        async fn check_healthy(&mut self, _gateway_port: u16) -> Result<(), String> {
+            if self.healthy.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("mock gateway exited".to_string())
+            }
+        }
+
+        async fn kill_and_wait(&mut self) {
+            if !self.killed {
+                self.killed = true;
+                self.live_count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    enum MockLaunchStep {
+        Fail(String),
+        Succeed {
+            delay: Duration,
+            healthy: Arc<std::sync::atomic::AtomicBool>,
+            ignore_cancel: bool,
+        },
+    }
+
+    struct MockGatewayDriver {
+        steps: StdMutex<std::collections::VecDeque<MockLaunchStep>>,
+        live_count: Arc<std::sync::atomic::AtomicUsize>,
+        spawn_calls: Arc<std::sync::atomic::AtomicUsize>,
+        next_pid: AtomicU64,
+        on_spawn_notify: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl MockGatewayDriver {
+        fn new(steps: Vec<MockLaunchStep>) -> Self {
+            Self {
+                steps: StdMutex::new(steps.into()),
+                live_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                spawn_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                next_pid: AtomicU64::new(1000),
+                on_spawn_notify: None,
+            }
+        }
+
+        fn with_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+            self.on_spawn_notify = Some(notify);
+            self
+        }
+    }
+
+    #[async_trait]
+    impl GatewayDriver for MockGatewayDriver {
+        async fn spawn_and_wait_ready(
+            &self,
+            _spec: &LaunchSpec,
+            cancel: &CancellationToken,
+        ) -> Result<Box<dyn ManagedProcess>, String> {
+            self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref notify) = self.on_spawn_notify {
+                notify.notify_waiters();
+            }
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| MockLaunchStep::Fail("no more steps".to_string()));
+            match step {
+                MockLaunchStep::Fail(msg) => Err(msg),
+                MockLaunchStep::Succeed {
+                    delay,
+                    healthy,
+                    ignore_cancel,
+                } => {
+                    if !delay.is_zero() {
+                        if ignore_cancel {
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err("网关启动已取消".to_string()),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                    }
+                    let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
+                    self.live_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(MockProcess {
+                        pid,
+                        live_count: Arc::clone(&self.live_count),
+                        healthy,
+                        killed: false,
+                    }))
+                }
+            }
+        }
+
+        async fn on_restarted(&self, _spec: &LaunchSpec) {}
+    }
+
+    async fn pump_virtual_clock(secs: u64) {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Advance 2ms past the nominal second boundary to cross Tokio's 1ms timer-wheel rounding
+        // when tokio::time::pause() is invoked after runtime startup.
+        tokio::time::advance(Duration::from_secs(secs) + Duration::from_millis(2)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_first_start_failure_enters_backoff_and_recovers() {
+        tokio::time::pause();
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let driver = Arc::new(MockGatewayDriver::new(vec![
+            MockLaunchStep::Fail("initial fail 1".to_string()),
+            MockLaunchStep::Fail("retry fail 2".to_string()),
+            MockLaunchStep::Succeed {
+                delay: Duration::ZERO,
+                healthy: Arc::clone(&healthy),
+                ignore_cancel: false,
+            },
+        ]));
+        let sup = GatewaySupervisor::with_driver(driver.clone());
+        let res = sup
+            .start(
+                Path::new("fake-gw"),
+                18083,
+                Path::new("."),
+                &WebQuotaSecrets::default(),
+                None,
+            )
+            .await;
+        assert!(res.is_err());
+        assert_eq!(
+            sup.status(),
+            GatewayStatus::Backoff {
+                retry_in_secs: 10,
+                last_error: "initial fail 1".to_string(),
+            }
+        );
+        assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 1);
+
+        // Advance 10s -> 2nd attempt fails -> enters 30s backoff
+        pump_virtual_clock(10).await;
+        assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sup.status(),
+            GatewayStatus::Backoff {
+                retry_in_secs: 30,
+                last_error: "retry fail 2".to_string(),
+            }
+        );
+
+        // Advance 30s -> 3rd attempt succeeds -> Running
+        pump_virtual_clock(30).await;
+        assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 3);
+        assert!(matches!(sup.status(), GatewayStatus::Running { port: 18083, .. }));
+        assert_eq!(driver.live_count.load(Ordering::SeqCst), 1);
+
+        sup.stop().await;
+        assert_eq!(sup.status(), GatewayStatus::Stopped);
+        assert_eq!(driver.live_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn supervisor_short_lived_exits_escalate_10_30_60_120_and_reset_after_stability_window() {
+        tokio::time::pause();
+        let h1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h3 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h4 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h5 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let driver = Arc::new(MockGatewayDriver::new(vec![
+            MockLaunchStep::Succeed {
+                delay: Duration::ZERO,
+                healthy: Arc::clone(&h1),
+                ignore_cancel: false,
+            },
+            MockLaunchStep::Succeed {
+                delay: Duration::ZERO,
+                healthy: Arc::clone(&h2),
+                ignore_cancel: false,
+            },
+            MockLaunchStep::Succeed {
+                delay: Duration::ZERO,
+                healthy: Arc::clone(&h3),
+                ignore_cancel: false,
+            },
+            MockLaunchStep::Succeed {
+                delay: Duration::ZERO,
+                healthy: Arc::clone(&h4),
+                ignore_cancel: false,
+            },
+            MockLaunchStep::Succeed {
+                delay: Duration::ZERO,
+                healthy: Arc::clone(&h5),
+                ignore_cancel: false,
+            },
+        ]));
+        let sup = GatewaySupervisor::with_driver(driver.clone());
+        sup.start(
+            Path::new("fake-gw"),
+            18083,
+            Path::new("."),
+            &WebQuotaSecrets::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sup.status(), GatewayStatus::Running { .. }));
+
+        // 1st poll at +10s: immediate death -> Backoff 10s
+        pump_virtual_clock(10).await;
+        assert!(matches!(
+            sup.status(),
+            GatewayStatus::Backoff { retry_in_secs: 10, .. }
+        ));
+
+        // +10s restart succeeds, +10s poll dies (< 30s stability window) -> Backoff 30s
+        pump_virtual_clock(10).await;
+        assert!(matches!(sup.status(), GatewayStatus::Running { .. }));
+        pump_virtual_clock(10).await;
+        assert!(matches!(
+            sup.status(),
+            GatewayStatus::Backoff { retry_in_secs: 30, .. }
+        ));
+
+        // +30s restart succeeds, +10s poll dies -> Backoff 60s
+        pump_virtual_clock(30).await;
+        assert!(matches!(sup.status(), GatewayStatus::Running { .. }));
+        pump_virtual_clock(10).await;
+        assert!(matches!(
+            sup.status(),
+            GatewayStatus::Backoff { retry_in_secs: 60, .. }
+        ));
+
+        // +60s restart succeeds, +10s poll dies -> Backoff 120s
+        pump_virtual_clock(60).await;
+        assert!(matches!(sup.status(), GatewayStatus::Running { .. }));
+        pump_virtual_clock(10).await;
+        assert!(matches!(
+            sup.status(),
+            GatewayStatus::Backoff { retry_in_secs: 120, .. }
+        ));
+
+        // +120s restart succeeds and stays healthy past 30s stability window (3 polls of 10s)
+        pump_virtual_clock(120).await;
+        assert!(matches!(sup.status(), GatewayStatus::Running { .. }));
+        pump_virtual_clock(10).await;
+        pump_virtual_clock(10).await;
+        pump_virtual_clock(10).await;
+        assert!(matches!(sup.status(), GatewayStatus::Running { .. }));
+
+        // Now crash after stability window -> consecutive_failures must have reset to 0 (Backoff 10s)
+        h5.store(false, Ordering::SeqCst);
+        pump_virtual_clock(10).await;
+        assert!(matches!(
+            sup.status(),
+            GatewayStatus::Backoff { retry_in_secs: 10, .. }
+        ));
+
+        sup.stop().await;
+        assert_eq!(driver.live_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn supervisor_stop_during_restart_readiness_has_no_late_registration_or_leak() {
+        tokio::time::pause();
+        let h1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h2 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let restart_notify = Arc::new(tokio::sync::Notify::new());
+
+        let driver = Arc::new(
+            MockGatewayDriver::new(vec![
+                MockLaunchStep::Succeed {
+                    delay: Duration::ZERO,
+                    healthy: Arc::clone(&h1),
+                    ignore_cancel: false,
+                },
+                // Simulate a driver spawn that does not observe cancel until after 2s,
+                // verifying generation/cancel check in the registration critical section kills it.
+                MockLaunchStep::Succeed {
+                    delay: Duration::from_secs(2),
+                    healthy: Arc::clone(&h2),
+                    ignore_cancel: true,
+                },
+            ])
+            .with_notify(Arc::clone(&restart_notify)),
+        );
+        let sup = Arc::new(GatewaySupervisor::with_driver(driver.clone()));
+        sup.start(
+            Path::new("fake-gw"),
+            18083,
+            Path::new("."),
+            &WebQuotaSecrets::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Trigger crash -> 10s backoff -> start 2nd readiness wait (2s)
+        pump_virtual_clock(10).await;
+        assert!(matches!(
+            sup.status(),
+            GatewayStatus::Backoff { retry_in_secs: 10, .. }
+        ));
+        pump_virtual_clock(10).await;
+        assert_eq!(sup.status(), GatewayStatus::Starting);
+        assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 2);
+
+        // Call stop() while 2nd spawn is still in-flight (waiting 2s).
+        let sup_stop = Arc::clone(&sup);
+        let stop_fut = tokio::spawn(async move {
+            sup_stop.stop().await;
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        // Advance past the 2s in-flight readiness delay so stop() awaits task completion.
+        pump_virtual_clock(2).await;
+        stop_fut.await.unwrap();
+
+        assert_eq!(sup.status(), GatewayStatus::Stopped);
+        assert_eq!(
+            driver.live_count.load(Ordering::SeqCst),
+            0,
+            "stale spawned process must be killed and reaped immediately"
+        );
+
+        // Advance more time: status must remain Stopped and no extra spawns occur.
+        pump_virtual_clock(60).await;
+        assert_eq!(sup.status(), GatewayStatus::Stopped);
+        assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(driver.live_count.load(Ordering::SeqCst), 0);
     }
 }
