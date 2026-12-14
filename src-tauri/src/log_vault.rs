@@ -200,6 +200,22 @@ fn redaction_rules() -> &'static Vec<RedactionRule> {
                 "/mcp/[REDACTED]",
             ),
             RedactionRule::Replace(
+                Regex::new(r"/webquota/[A-Za-z0-9_-]{8,}").expect("valid redaction regex"),
+                "/webquota/[REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(r"(?i)\b(Set-Cookie|Cookie)\s*:\s*[^\r\n]+")
+                    .expect("valid redaction regex"),
+                "${1}: [REDACTED]",
+            ),
+            RedactionRule::Replace(
+                Regex::new(
+                    r#"(?i)\b(__Secure-1PSIDTS|__Secure-1PSIDCC|__Secure-1PSID|__Secure-3PSID|SAPISID|APISID|OSID|HSID|SSID|SID)\s*=\s*[^;\s\r\n"']+"#,
+                )
+                .expect("valid redaction regex"),
+                "${1}=[REDACTED]",
+            ),
+            RedactionRule::Replace(
                 Regex::new(
                     r#"(?i)((?:Authorization|x-api-key|x-goog-api-key|x-device-mid)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token)\s+)?)[A-Za-z0-9._~+/=-]+"#,
                 )
@@ -217,18 +233,18 @@ fn redaction_rules() -> &'static Vec<RedactionRule> {
                 "${1}[REDACTED]",
             ),
             RedactionRule::Replace(
-                Regex::new(r#"(?i)((?:--token|-t)(?:\s+|=)["']?)[A-Za-z0-9._~+/=-]+"#)
+                Regex::new(r#"(?i)((?:--admin-token|--api-key|--token|-t)(?:\s+|=)["']?)[A-Za-z0-9._~+/=-]+"#)
                     .expect("valid redaction regex"),
                 "${1}[REDACTED]",
             ),
             RedactionRule::Replace(
-                Regex::new(r#"(?i)([?&](?:token|access_token|auth|key)=)[^&\s"']+"#)
+                Regex::new(r#"(?i)([?&](?:token|access_token|auth|key|admin_token|webquota_local_key|webquota_remote_key|webquota_gateway_api_key|webquota_admin_token)=)[^&\s"']+"#)
                     .expect("valid redaction regex"),
                 "${1}[REDACTED]",
             ),
             RedactionRule::Replace(
                 Regex::new(
-                    r#"(?i)((?:ngrok_authtoken|cf_tunnel_token|cloudflare_token|tunnel_token|custom_token|access_token|mcp_token|authtoken|x[-_]?api[-_]?key|x[-_]?goog[-_]?api[-_]?key|x[-_]?device[-_]?mid|api[-_]?key|billing_?jwt|credential_?token|session_?token|zcodejwttoken|device_?mid|secret)["']?\s*[=:]\s*["']?)[A-Za-z0-9._~+/=-]+"#,
+                    r#"(?i)((?:ngrok_authtoken|cf_tunnel_token|cloudflare_token|tunnel_token|custom_token|access_token|mcp_token|authtoken|webquota_local_key|webquota_remote_key|webquota_gateway_api_key|webquota_admin_token|admin_token|x[-_]?api[-_]?key|x[-_]?goog[-_]?api[-_]?key|x[-_]?device[-_]?mid|api[-_]?key|billing_?jwt|credential_?token|session_?token|zcodejwttoken|device_?mid|secret)["']?\s*[=:]\s*["']?)[A-Za-z0-9._~+/=-]+"#,
                 )
                 .expect("valid redaction regex"),
                 "${1}[REDACTED]",
@@ -633,5 +649,58 @@ mod tests {
         assert_eq!(sessions[1].failed_steps, 0);
         assert_eq!(sessions[1].checkpoint_ids, vec!["cp_1".to_string()]);
         assert_eq!(sessions[1].files_touched, vec!["src/main.rs".to_string()]);
+    }
+
+    #[test]
+    fn redact_strips_webquota_paths_cookies_and_secrets() {
+        let path_line = "POST /webquota/wq_remote_secret_123456/v1/chat/completions 200";
+        let path_out = LogVault::redact(path_line);
+        assert!(!path_out.contains("wq_remote_secret_123456"));
+        assert!(path_out.contains("/webquota/[REDACTED]/v1/chat/completions"));
+
+        let header_line =
+            "Cookie: __Secure-1PSID=sec_psid_111; SID=sec_sid_222\nSet-Cookie: OSID=sec_osid_333; Path=/; HttpOnly";
+        let header_out = LogVault::redact(header_line);
+        assert!(!header_out.contains("sec_psid_111"));
+        assert!(!header_out.contains("sec_sid_222"));
+        assert!(!header_out.contains("sec_osid_333"));
+        assert!(header_out.contains("Cookie: [REDACTED]"));
+        assert!(header_out.contains("Set-Cookie: [REDACTED]"));
+
+        let all_cookie_names = [
+            "__Secure-1PSID",
+            "__Secure-1PSIDTS",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSID",
+            "OSID",
+            "SAPISID",
+            "APISID",
+            "HSID",
+            "SSID",
+            "SID",
+        ];
+        for (idx, name) in all_cookie_names.iter().enumerate() {
+            let secret = format!("val_secret_{}_{}", idx, name.replace('-', "_"));
+            let sample = format!("{}={}; Path=/", name, secret);
+            let out = LogVault::redact(&sample);
+            assert!(!out.contains(&secret), "leaked {} in {}", secret, out);
+            assert!(out.contains(&format!("{}=[REDACTED]", name)), "missing redacted label for {} in {}", name, out);
+        }
+
+        let kv_samples = [
+            (r#"{"admin_token":"adm_secret_001"}"#, "adm_secret_001"),
+            (r#"{"webquota_local_key":"wq_loc_002"}"#, "wq_loc_002"),
+            (r#"{"webquota_remote_key":"wq_rem_003"}"#, "wq_rem_003"),
+            (r#"{"webquota_gateway_api_key":"wq_gw_004"}"#, "wq_gw_004"),
+            (r#"{"webquota_admin_token":"wq_adm_005"}"#, "wq_adm_005"),
+            ("GET /admin?admin_token=adm_q_006&webquota_local_key=wq_q_007", "adm_q_006"),
+            ("GET /admin?admin_token=adm_q_006&webquota_local_key=wq_q_007", "wq_q_007"),
+            ("gateway --admin-token adm_cli_008 --api-key gw_cli_009", "adm_cli_008"),
+            ("gateway --admin-token adm_cli_008 --api-key gw_cli_009", "gw_cli_009"),
+        ];
+        for (raw, sec) in kv_samples {
+            let out = LogVault::redact(raw);
+            assert!(!out.contains(sec), "leaked {} in {}", sec, out);
+        }
     }
 }

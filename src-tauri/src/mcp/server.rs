@@ -1,5 +1,6 @@
 use crate::mcp::auth::{is_loopback_host, AuthContext, AuthResult, CorsDecision, OAuthError};
 use crate::mcp::tools::LingoMcpService;
+use crate::webquota::relay::{WebQuotaRemoteGate, MAX_RELAY_BODY_BYTES};
 use crate::AppError;
 use axum::{
     body::Body,
@@ -142,6 +143,7 @@ struct ServerState {
     sse_keepalive: Option<Duration>,
     ct: CancellationToken,
     pinky_proxy: Arc<PinkyProxyRuntime>,
+    webquota_remote: Arc<WebQuotaRemoteGate>,
     http_client: reqwest::Client,
 }
 
@@ -214,6 +216,25 @@ pub async fn start_mcp_http_server_with_pinky(
     sse_keepalive_secs: u64,
     pinky_proxy: Arc<PinkyProxyRuntime>,
 ) -> Result<McpServerHandle, AppError> {
+    start_mcp_http_server_with_runtimes(
+        preferred_port,
+        service,
+        auth,
+        sse_keepalive_secs,
+        pinky_proxy,
+        Arc::new(WebQuotaRemoteGate::default()),
+    )
+    .await
+}
+
+pub async fn start_mcp_http_server_with_runtimes(
+    preferred_port: u16,
+    service: Arc<LingoMcpService>,
+    auth: Arc<AuthContext>,
+    sse_keepalive_secs: u64,
+    pinky_proxy: Arc<PinkyProxyRuntime>,
+    webquota_remote: Arc<WebQuotaRemoteGate>,
+) -> Result<McpServerHandle, AppError> {
     let listener = bind_with_fallback(preferred_port).await?;
     let bound_addr = listener
         .local_addr()
@@ -238,6 +259,7 @@ pub async fn start_mcp_http_server_with_pinky(
         sse_keepalive: keep_alive,
         ct: ct.clone(),
         pinky_proxy,
+        webquota_remote,
         http_client,
     };
 
@@ -252,6 +274,8 @@ pub async fn start_mcp_http_server_with_pinky(
         .route("/pinky-mcp/{token}", any(pinky_mcp_token_handler))
         .route("/pinky-mcp/{token}/", any(pinky_mcp_token_handler))
         .route("/pinky-mcp/{token}/{*rest}", any(pinky_mcp_token_subpath_handler))
+        .route("/webquota/{key}", any(webquota_remote_root_handler))
+        .route("/webquota/{key}/{*rest}", any(webquota_remote_subpath_handler))
         .route("/upload", any(pinky_bad_ot_handler))
         .route("/upload/", any(pinky_bad_ot_handler))
         .route("/upload/{*rest}", any(pinky_upload_handler))
@@ -1810,9 +1834,377 @@ fn apply_cors_headers(
             )
         });
     headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
-    headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Mcp-Session-Id, MCP-Protocol-Version"),
-    );
+    headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("Mcp-Session-Id, MCP-Protocol-Version"));
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+}
+
+async fn webquota_remote_root_handler(
+    State(state): State<ServerState>,
+    AxumPath(key): AxumPath<String>,
+    req: Request,
+) -> Response {
+    handle_webquota_remote(state, key, None, req).await
+}
+
+async fn webquota_remote_subpath_handler(
+    State(state): State<ServerState>,
+    AxumPath((key, rest)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    handle_webquota_remote(state, key, Some(rest), req).await
+}
+
+fn webquota_404() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn handle_webquota_remote(
+    state: ServerState,
+    path_key: String,
+    subpath: Option<String>,
+    req: Request,
+) -> Response {
+    let redacted_path = if subpath.is_some() {
+        "/webquota/[REDACTED]/..."
+    } else {
+        "/webquota/[REDACTED]"
+    };
+
+    // 1. Duplicate Host / DNS Rebinding protection
+    if req.headers().get_all(header::HOST).iter().count() > 1 {
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {} blocked: multiple Host headers", req.method(), redacted_path),
+        );
+        return webquota_404();
+    }
+
+    let (host, origin, req_cors_hdrs, has_tunnel_fwd, client_ip) = {
+        let headers = req.headers();
+        (
+            header_str(headers, header::HOST).map(ToString::to_string),
+            header_str(headers, header::ORIGIN).map(ToString::to_string),
+            header_str(headers, header::ACCESS_CONTROL_REQUEST_HEADERS).map(ToString::to_string),
+            has_tunnel_forward_headers(headers),
+            extract_client_ip(headers, &state.auth),
+        )
+    };
+
+    let cors = state.auth.check_host_and_cors(
+        host.as_deref(),
+        origin.as_deref(),
+        has_tunnel_fwd,
+        true,
+    );
+    if let CorsDecision::RejectDnsRebinding(reason) = cors {
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {} blocked: {}", req.method(), redacted_path, reason),
+        );
+        return webquota_404();
+    }
+
+    // 2. Kill switch
+    if state.service.inner().approval_gate.is_kill_switched() {
+        return webquota_404();
+    }
+
+    // 3. Reject Cloudflare quick-tunnel / Cf-Connecting-Ip anonymous tunnel requests
+    if req.headers().contains_key("cf-connecting-ip") || state.webquota_remote.is_cloudflare_only()
+    {
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {} blocked: cloudflare tunnel rejected", req.method(), redacted_path),
+        );
+        return webquota_404();
+    }
+
+    // 4. Rate limit
+    if state.auth.is_auth_rate_limited(&client_ip) {
+        return webquota_404();
+    }
+
+    // 5. Gate enabled + relay present + constant-time key verification
+    let enabled = state.webquota_remote.is_enabled();
+    let relay_opt = state.webquota_remote.relay();
+    let key_ok = state.webquota_remote.matches_key(&path_key);
+    let Some(relay) = relay_opt.filter(|_| enabled && key_ok) else {
+        state.auth.record_auth_failure(&client_ip);
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {}", req.method(), redacted_path),
+        );
+        return webquota_404();
+    };
+
+    if *req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if origin.is_some() {
+            apply_cors_headers(
+                resp.headers_mut(),
+                origin.as_deref(),
+                req_cors_hdrs.as_deref(),
+            );
+        }
+        return resp;
+    }
+
+    let content_length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if content_length.is_some_and(|n| n > MAX_RELAY_BODY_BYTES as u64) {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds limit").into_response();
+    }
+
+    let base_sub = match subpath {
+        Some(rest) if !rest.is_empty() => format!("/{}", rest.trim_start_matches('/')),
+        _ => "/".to_string(),
+    };
+    let forward_path = match req.uri().query() {
+        Some(q) if !q.is_empty() => format!("{}?{}", base_sub, q),
+        _ => base_sub,
+    };
+
+    let (parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, MAX_RELAY_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds limit").into_response();
+        }
+    };
+
+    let mut resp = relay
+        .forward_authorized(parts.method, forward_path, parts.headers, body_bytes)
+        .await;
+    if matches!(cors, CorsDecision::AllowTunnelCors)
+        || (matches!(cors, CorsDecision::AllowLocal) && origin.is_some())
+    {
+        apply_cors_headers(
+            resp.headers_mut(),
+            origin.as_deref(),
+            req_cors_hdrs.as_deref(),
+        );
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log_vault::LogVault;
+    use crate::security::approval::{ApprovalGate, ApprovalRequest};
+    use crate::security::checkpoint::CheckpointStore;
+    use crate::webquota::relay::RelayRuntime;
+    use crate::webquota::usage::WebQuotaUsageStore;
+    use std::sync::Mutex as StdMutex;
+
+    fn test_mcp_service(root: &std::path::Path) -> (Arc<LingoMcpService>, Arc<AuthContext>, LogVault) {
+        let gate = ApprovalGate::new_default();
+        let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(|_| {});
+        let lv = LogVault::new(&root.join("logs"), 100).unwrap();
+        let cp = CheckpointStore::new(&root.join("cp"), 1024 * 1024).unwrap();
+        let drv = crate::platform::default_driver();
+        let jobs = crate::fs_ops::jobs::JobManager::new(drv);
+        let svc = Arc::new(
+            LingoMcpService::new(
+                root,
+                false,
+                crate::mcp::tools::McpToolsPolicy::default(),
+                gate,
+                sink,
+                cp,
+                jobs,
+                lv.clone(),
+            )
+            .unwrap(),
+        );
+        let auth = Arc::new(AuthContext::new_for_test("master-mcp-token-xyz"));
+        (svc, auth, lv)
+    }
+
+    #[tokio::test]
+    async fn remote_route_404_when_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (svc, auth, _lv) = test_mcp_service(tmp.path());
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new(
+                "http://127.0.0.1:1".into(),
+                "gw-secret".into(),
+                "adm".into(),
+                "local-k".into(),
+                usage,
+                None,
+            )
+            .unwrap(),
+        );
+        let remote_gate = Arc::new(WebQuotaRemoteGate::new(false, "remote-secret-123".into()));
+        remote_gate.set_relay(Some(rt));
+
+        let srv = start_mcp_http_server_with_runtimes(
+            0,
+            Arc::clone(&svc),
+            Arc::clone(&auth),
+            1,
+            Arc::new(PinkyProxyRuntime::default()),
+            Arc::clone(&remote_gate),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Disabled -> 404
+        let disabled_resp = client
+            .get(format!("http://{}/webquota/remote-secret-123/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Enabled but wrong key -> identical 404
+        remote_gate.set_enabled(true);
+        let wrong_key_resp = client
+            .get(format!("http://{}/webquota/wrong-secret-key/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_key_resp.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(
+            disabled_resp.status(),
+            wrong_key_resp.status(),
+            "disabled and wrong key must return identical 404"
+        );
+
+        // Cloudflare Cf-Connecting-Ip -> 404
+        let cf_hdr_resp = client
+            .get(format!("http://{}/webquota/remote-secret-123/v1/models", srv.bound_addr))
+            .header("Cf-Connecting-Ip", "1.2.3.4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cf_hdr_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Cloudflare-only mode -> 404
+        remote_gate.set_cloudflare_only(true);
+        let cf_mode_resp = client
+            .get(format!("http://{}/webquota/remote-secret-123/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cf_mode_resp.status(), reqwest::StatusCode::NOT_FOUND);
+        remote_gate.set_cloudflare_only(false);
+
+        // Kill switch -> 404
+        svc.inner().approval_gate.trigger_kill_switch();
+        let ks_resp = client
+            .get(format!("http://{}/webquota/remote-secret-123/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ks_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_route_forwards_with_valid_key() {
+        #[derive(Clone, Default)]
+        struct UpstreamSeen {
+            auth: Arc<StdMutex<Option<String>>>,
+        }
+        let seen = UpstreamSeen::default();
+        let up_app = Router::new()
+            .route(
+                "/v1/models",
+                get(|State(s): State<UpstreamSeen>, headers: HeaderMap| async move {
+                    *s.auth.lock().unwrap() = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "gemini-4-neon", "object": "model"}]
+                    }))
+                }),
+            )
+            .with_state(seen.clone());
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (svc, auth, lv) = test_mcp_service(tmp.path());
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_addr),
+                "gw-upstream-secret-999".into(),
+                "adm".into(),
+                "local-secret-unused".into(),
+                usage,
+                None,
+            )
+            .unwrap(),
+        );
+        let remote_gate = Arc::new(WebQuotaRemoteGate::new(true, "remote-valid-key-abc".into()));
+        remote_gate.set_relay(Some(rt));
+
+        let srv = start_mcp_http_server_with_runtimes(
+            0,
+            Arc::clone(&svc),
+            Arc::clone(&auth),
+            1,
+            Arc::new(PinkyProxyRuntime::default()),
+            Arc::clone(&remote_gate),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{}/webquota/remote-valid-key-abc/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["data"][0]["context_length"], 1_000_000);
+        assert_eq!(
+            seen.auth.lock().unwrap().as_deref(),
+            Some("Bearer gw-upstream-secret-999")
+        );
+
+        // Hot-swap remote key invalidates old key immediately
+        remote_gate.set_key("remote-valid-key-rotated".into());
+        let old_resp = client
+            .get(format!("http://{}/webquota/remote-valid-key-abc/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Logs must never contain the raw remote key
+        for line in lv.recent_logs() {
+            assert!(!line.contains("remote-valid-key-abc"));
+            assert!(!line.contains("remote-valid-key-rotated"));
+        }
+
+        let new_resp = client
+            .get(format!("http://{}/webquota/remote-valid-key-rotated/v1/models", srv.bound_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(new_resp.status(), reqwest::StatusCode::OK);
+
+        srv.shutdown().await;
+        up_task.abort();
+    }
 }

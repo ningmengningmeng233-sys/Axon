@@ -15,7 +15,7 @@ pub mod tunnel;
 pub mod webquota;
 
 use crate::config::{
-    compute_workspace_id, default_secrets_store, generate_mcp_token_192bit,
+    compute_workspace_id, default_secrets_store, ensure_webquota_secrets, generate_mcp_token_192bit,
     load_or_rotate_secrets, AppConfig, AppDataPaths, AppearanceConfig, AppearancePatch,
     BackgroundImagePayload, CurrencyCode, LegacyImportPreview, MonitorConfigPatch, ProxyMode,
     SecretsBundle, SecretsStore, StealthConfig, StoredLimitCredential, TunnelKind, UsagePeriodKey,
@@ -27,7 +27,9 @@ use crate::mcp::{
     auth::AuthContext,
     bridge_fingerprint::{BridgeFingerprintEngine, BridgePeerProfile, BridgeQuizReport},
     owner_notes::OwnerNotesQueue,
-    server::{start_mcp_http_server_with_pinky, McpServerHandle, PinkyProxyRuntime},
+    server::{
+        start_mcp_http_server_with_runtimes, McpServerHandle, PinkyProxyRuntime,
+    },
     tools::{LingoMcpService, McpToolsPolicy},
 };
 pub use crate::mcp::tools::BallProgressPayload;
@@ -394,6 +396,8 @@ pub struct AppRuntimeState {
     last_pinky_status: RwLock<Option<crate::hub::pinky::PinkyStatus>>,
     native_control_port: Arc<AtomicU16>,
     native_control: AsyncMutex<Option<NativeControlHandle>>,
+    webquota_remote: Arc<crate::webquota::relay::WebQuotaRemoteGate>,
+    webquota: Arc<crate::webquota::WebQuotaManager>,
 }
 
 static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
@@ -494,6 +498,14 @@ impl AppRuntimeState {
         let owner_notes = Arc::new(OwnerNotesQueue::new());
         mcp_service.set_owner_notes(Arc::clone(&owner_notes));
         let pinky_proxy = Arc::new(PinkyProxyRuntime::default());
+        let webquota_remote = Arc::new(crate::webquota::relay::WebQuotaRemoteGate::default());
+        let webquota = Arc::new(crate::webquota::WebQuotaManager::new(
+            None,
+            None,
+            Arc::clone(&webquota_remote),
+        ));
+        let monitor = Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY));
+        monitor.set_webquota_usage(webquota.usage_store());
 
         let mut cfg = AppConfig::default();
         cfg.active_workspace = Some(guard.canonical_root().to_path_buf());
@@ -529,7 +541,7 @@ impl AppRuntimeState {
             lan_gate: crate::hub::LanGatekeeperManager::default(),
             tunnel_manager: TunnelManager::new(),
             token_stats,
-            monitor: Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY)),
+            monitor,
             task_watchdog: Arc::new(crate::monitor::task_watchdog::TaskWatchdog::new(false, false)),
             remote_config: Arc::new(crate::remote_config::RemoteConfigManager::new_in_memory()),
             last_mcp_connected: RwLock::new(None),
@@ -539,6 +551,8 @@ impl AppRuntimeState {
             last_pinky_status: RwLock::new(None),
             native_control_port: Arc::new(AtomicU16::new(0)),
             native_control: AsyncMutex::new(None),
+            webquota_remote,
+            webquota,
         }
     }
 
@@ -557,7 +571,10 @@ impl AppRuntimeState {
             paths.token_stats_file.clone(),
         )));
         let secrets_store = default_secrets_store(&paths);
-        let (bundle, needs_reauth) = load_or_rotate_secrets(secrets_store.as_ref())?;
+        let (mut bundle, needs_reauth) = load_or_rotate_secrets(secrets_store.as_ref())?;
+        if ensure_webquota_secrets(&mut bundle) {
+            let _ = secrets_store.save(&bundle);
+        }
         let loaded_limit_creds = secrets_store
             .load_limit_credentials()
             .unwrap_or_default();
@@ -565,18 +582,29 @@ impl AppRuntimeState {
         let oauth_clients = bundle.oauth_clients.clone();
         let gemini_token_hash = bundle.gemini_token_hash.clone();
         let pinky_agent_token = bundle.pinky_agent_token.clone();
+        let webquota_remote_key = bundle.webquota_remote_key.clone().unwrap_or_default();
         let secrets = Arc::new(Mutex::new(bundle));
         let limit_credentials = Arc::new(Mutex::new(loaded_limit_creds));
 
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
+        let webquota_remote = Arc::new(crate::webquota::relay::WebQuotaRemoteGate::new(
+            cfg.webquota.remote_enabled,
+            webquota_remote_key,
+        ));
+        let webquota = Arc::new(crate::webquota::WebQuotaManager::new(
+            exe_dir.clone(),
+            Some(paths.root.clone()),
+            Arc::clone(&webquota_remote),
+        ));
         let monitor = Arc::new(MonitorEngine::new(
             exe_dir,
             Some(paths.root.clone()),
             Some(paths.monitor_cache_file()),
             cfg.monitor.currency,
         ));
+        monitor.set_webquota_usage(webquota.usage_store());
         monitor.sync_lingoball_today_tokens(token_stats.snapshot().today.total_tokens);
         let tunnel_manager = TunnelManager::new();
         tunnel_manager.set_auto_reconnect(cfg.auto_reconnect_tunnel);
@@ -692,6 +720,8 @@ impl AppRuntimeState {
             last_pinky_status: RwLock::new(None),
             native_control_port: Arc::new(AtomicU16::new(0)),
             native_control: AsyncMutex::new(None),
+            webquota_remote,
+            webquota,
         })
     }
 
@@ -1059,12 +1089,13 @@ impl AppRuntimeState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .port;
-        let handle = start_mcp_http_server_with_pinky(
+        let handle = start_mcp_http_server_with_runtimes(
             preferred,
             Arc::clone(&self.mcp_service),
             Arc::clone(&self.auth),
             15,
             Arc::clone(&self.pinky_proxy),
+            Arc::clone(&self.webquota_remote),
         )
         .await?;
         let bound_port = handle.bound_addr.port();
@@ -1484,6 +1515,12 @@ fn online_log_follows_route_and_recovery_not_latency() {
 fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelState) {
     state.auth.set_allowed_tunnel_host(ts.public_url());
     state.pinky_proxy.set_allowed_tunnel_host(ts.public_url());
+    let cf_only = ts.public_url().is_some_and(|u| {
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        u.contains("trycloudflare.com")
+            || (cfg.tunnel_kind == TunnelKind::Cloudflare && !cfg.cf_named_tunnel)
+    });
+    state.webquota_remote.set_cloudflare_only(cf_only);
     let log_online = {
         let mut last = state.last_logged_online.lock().unwrap_or_else(|p| p.into_inner());
         online_log_transition(&mut last, ts)
@@ -1772,6 +1809,7 @@ fn request_graceful_exit(app: &AppHandle) {
                 if let Some(nc) = st.native_control.lock().await.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(1), nc.shutdown()).await;
                 }
+                let _ = tokio::time::timeout(Duration::from_secs(2), st.webquota.shutdown()).await;
                 let _ = st.token_stats.flush_if_dirty();
             })
             .await;
@@ -5144,6 +5182,7 @@ mod commands {
                 if is_builtin_mcp && res.ok {
                     state.auth.set_allowed_tunnel_host(res.url.as_deref());
                     state.pinky_proxy.set_allowed_tunnel_host(res.url.as_deref());
+                    state.webquota_remote.set_cloudflare_only(false);
                 }
                 Ok(res)
             }
@@ -5175,6 +5214,7 @@ mod commands {
                 if is_builtin_mcp && res.ok {
                     state.auth.set_allowed_tunnel_host(None);
                     state.pinky_proxy.set_allowed_tunnel_host(None);
+                    state.webquota_remote.set_cloudflare_only(false);
                     {
                         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
                         cfg.last_active_tunnel_kind = None;
@@ -5466,6 +5506,7 @@ mod commands {
         if is_builtin_mcp && res.ok {
             state.auth.set_allowed_tunnel_host(res.url.as_deref());
             state.pinky_proxy.set_allowed_tunnel_host(res.url.as_deref());
+            state.webquota_remote.set_cloudflare_only(false);
         }
         Ok(res)
     }
@@ -5871,6 +5912,191 @@ mod commands {
     pub fn cancel_owner_note(state: State<'_, Arc<AppRuntimeState>>, id: String) -> bool {
         state.owner_notes.cancel(&id)
     }
+
+    fn ensure_webquota_secrets_in_state(
+        state: &AppRuntimeState,
+    ) -> Result<crate::webquota::WebQuotaSecrets, AppError> {
+        let (wq_secrets, changed) = {
+            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
+            let changed = crate::config::ensure_webquota_secrets(&mut sec);
+            (crate::webquota::WebQuotaSecrets::from_bundle(&sec), changed)
+        };
+        if changed {
+            state.persist_secrets()?;
+        }
+        Ok(wq_secrets)
+    }
+
+    fn current_webquota_tunnel_context(state: &AppRuntimeState) -> (Option<String>, bool) {
+        let ts = state.tunnel_manager.state();
+        let public_url = ts.public_url().map(str::to_string);
+        let cf_only = public_url.as_deref().is_some_and(|u| {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            u.contains("trycloudflare.com")
+                || (cfg.tunnel_kind == TunnelKind::Cloudflare && !cfg.cf_named_tunnel)
+        });
+        (public_url, cf_only)
+    }
+
+    #[tauri::command]
+    pub async fn get_webquota_status(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+        state.webquota_remote.set_cloudflare_only(cf_only);
+        state
+            .webquota
+            .refresh_metadata_if_due(&wq_secrets.local_key, &wq_secrets.admin_token)
+            .await;
+        Ok(state
+            .webquota
+            .build_status(&wq_cfg, tunnel_url.as_deref()))
+    }
+
+    #[tauri::command]
+    pub async fn webquota_enable(
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+    ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let wq_cfg = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.webquota.enabled = enabled;
+            cfg.webquota.clone()
+        };
+        state.persist_config();
+        let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+        state.webquota_remote.set_cloudflare_only(cf_only);
+        let status = if enabled {
+            state
+                .webquota
+                .enable(&wq_cfg, &wq_secrets, tunnel_url.as_deref())
+                .await
+        } else {
+            state
+                .webquota
+                .disable(&wq_cfg, tunnel_url.as_deref())
+                .await
+        };
+        Ok(status)
+    }
+
+    #[tauri::command]
+    pub fn webquota_copy_key(
+        state: State<'_, Arc<AppRuntimeState>>,
+        kind: String,
+    ) -> Result<bool, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let key_val = match kind.trim().to_ascii_lowercase().as_str() {
+            "local" => wq_secrets.local_key,
+            "remote" => wq_secrets.remote_key,
+            _ => return Err(AppError::Config("不支持的密钥类型，仅支持 local 或 remote".into())),
+        };
+        if key_val.trim().is_empty() {
+            return Ok(false);
+        }
+        Ok(copy_text_to_clipboard_hidden(&key_val))
+    }
+
+    #[tauri::command]
+    pub fn webquota_rotate_key(
+        state: State<'_, Arc<AppRuntimeState>>,
+        kind: String,
+    ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
+        {
+            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = crate::config::ensure_webquota_secrets(&mut sec);
+            state
+                .webquota
+                .rotate_key(&kind, &mut sec)
+                .map_err(AppError::Config)?;
+        }
+        state.persist_secrets()?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+        state.webquota_remote.set_cloudflare_only(cf_only);
+        Ok(state
+            .webquota
+            .build_status(&wq_cfg, tunnel_url.as_deref()))
+    }
+
+    #[tauri::command]
+    pub fn webquota_set_remote(
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+    ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let wq_cfg = {
+            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            cfg.webquota.remote_enabled = enabled;
+            cfg.webquota.clone()
+        };
+        state.persist_config();
+        let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+        state
+            .webquota
+            .set_remote(enabled, Some(&wq_secrets.remote_key), cf_only);
+        Ok(state
+            .webquota
+            .build_status(&wq_cfg, tunnel_url.as_deref()))
+    }
+
+    #[tauri::command]
+    pub async fn webquota_test_prompt(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::webquota::WebQuotaTestPromptResult, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        state
+            .webquota
+            .test_prompt(&wq_secrets.local_key)
+            .await
+            .map_err(AppError::State)
+    }
+
+    #[tauri::command]
+    pub fn webquota_connect_antigravity(
+        state: State<'_, Arc<AppRuntimeState>>,
+        target: String,
+    ) -> Result<crate::webquota::connect::WebQuotaConnectResult, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let relay_port = state.webquota.current_relay_port(&wq_cfg);
+        let base_v1 = format!("http://127.0.0.1:{}/v1", relay_port);
+        let models = state.webquota.cached_models();
+        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
+            .map_err(AppError::Config)?;
+        crate::webquota::connect::connect_antigravity_at(
+            &path,
+            &base_v1,
+            &wq_secrets.local_key,
+            &models,
+        )
+        .map_err(AppError::Io)
+    }
+
+    #[tauri::command]
+    pub fn webquota_revert_antigravity(target: String) -> Result<bool, AppError> {
+        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
+            .map_err(AppError::Config)?;
+        crate::webquota::connect::revert_antigravity_at(&path).map_err(AppError::Io)
+    }
 }
 
 struct LingoNativeBackend {
@@ -5974,6 +6200,39 @@ impl NativeControlBackend for LingoNativeBackend {
 
     fn cancel_note(&self, id: &str) -> bool {
         self.state.owner_notes.cancel(id)
+    }
+
+    fn sync_webquota_session(
+        &self,
+        payload: crate::webquota::session::WebQuotaSessionPayload,
+    ) -> Result<serde_json::Value, String> {
+        let disabled = self
+            .state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .disabled_accounts
+            .clone();
+        let admin_token = self
+            .state
+            .secrets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota_admin_token
+            .clone()
+            .unwrap_or_default();
+        let webquota = Arc::clone(&self.state.webquota);
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("创建同步运行时失败: {}", e))?;
+            rt.block_on(webquota.sync_session(payload, &disabled, &admin_token))
+        });
+        handle
+            .join()
+            .map_err(|_| "网页额度会话同步线程异常退出".to_string())?
     }
 }
 
@@ -6145,6 +6404,14 @@ pub fn run() {
             commands::launch_pinky_app,
             commands::list_owner_notes,
             commands::cancel_owner_note,
+            commands::get_webquota_status,
+            commands::webquota_enable,
+            commands::webquota_copy_key,
+            commands::webquota_rotate_key,
+            commands::webquota_set_remote,
+            commands::webquota_test_prompt,
+            commands::webquota_connect_antigravity,
+            commands::webquota_revert_antigravity,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
@@ -6448,6 +6715,39 @@ pub fn run() {
             }
             if edge_dock_enabled {
                 show_or_create_window_bg(handle.clone(), "edge-dock", false, None);
+            }
+
+            {
+                let st_wq = Arc::clone(&state_for_setup);
+                tauri::async_runtime::spawn(async move {
+                    let (wq_cfg, cf_only) = {
+                        let cfg = st_wq.config.read().unwrap_or_else(|p| p.into_inner());
+                        (
+                            cfg.webquota.clone(),
+                            cfg.tunnel_kind == TunnelKind::Cloudflare && !cfg.cf_named_tunnel,
+                        )
+                    };
+                    if wq_cfg.enabled {
+                        let (wq_secrets, changed) = {
+                            let mut sec = st_wq.secrets.lock().unwrap_or_else(|p| p.into_inner());
+                            let changed = crate::config::ensure_webquota_secrets(&mut sec);
+                            (crate::webquota::WebQuotaSecrets::from_bundle(&sec), changed)
+                        };
+                        if changed {
+                            let _ = st_wq.persist_secrets();
+                        }
+                        st_wq.webquota_remote.set_cloudflare_only(cf_only);
+                        let tunnel_url = st_wq
+                            .tunnel_manager
+                            .state()
+                            .public_url()
+                            .map(str::to_string);
+                        let _ = st_wq
+                            .webquota
+                            .enable(&wq_cfg, &wq_secrets, tunnel_url.as_deref())
+                            .await;
+                    }
+                });
             }
 
             {
@@ -7085,6 +7385,7 @@ pub fn run() {
                                     if let Some(nc) = st.native_control.lock().await.take() {
                                         nc.shutdown().await;
                                     }
+                                    st.webquota.shutdown().await;
                                 })
                                 .await;
                             });
