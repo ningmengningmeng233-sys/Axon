@@ -291,7 +291,16 @@ pub(crate) async fn download_verified_binary(
             return Err(format!("写入引擎失败: {}", e));
         }
     }
-    file.flush().ok();
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("刷新临时引擎缓冲失败: {}", e));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("同步临时引擎落盘失败: {}", e));
+    }
     drop(file);
 
     let actual_sha256 = hex::encode(hasher.finalize());
@@ -320,13 +329,59 @@ pub(crate) async fn download_verified_binary(
             .output();
     }
 
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
+    commit_staged_binary_with(&tmp_path, dest, |src, dst| std::fs::rename(src, dst))
+}
+
+pub(crate) fn commit_staged_binary_with<F>(
+    tmp_path: &Path,
+    dest: &Path,
+    promote_fn: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "目标路径缺少父目录".to_string())?;
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("binary");
+
+    let old_backup = if std::fs::symlink_metadata(dest).is_ok() {
+        let old_path = parent.join(format!("{}.old", file_name));
+        if std::fs::symlink_metadata(&old_path).is_ok() {
+            if let Err(e) = std::fs::remove_file(&old_path) {
+                let _ = std::fs::remove_file(tmp_path);
+                return Err(format!("清理残留旧版备份失败: {}", e));
+            }
+        }
+        if let Err(e) = std::fs::rename(dest, &old_path) {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(format!("备份旧版引擎失败: {}", e));
+        }
+        Some(old_path)
+    } else {
+        None
+    };
+
+    if let Err(e) = promote_fn(tmp_path, dest) {
+        let _ = std::fs::remove_file(tmp_path);
+        if let Some(ref old_path) = old_backup {
+            if let Err(rb_err) = std::fs::rename(old_path, dest) {
+                return Err(format!(
+                    "安装引擎失败（{}），且回滚旧版失败: {}",
+                    e, rb_err
+                ));
+            }
+            return Err(format!("安装引擎失败（已恢复旧版）: {}", e));
+        }
+        return Err(format!("安装引擎失败: {}", e));
     }
-    std::fs::rename(&tmp_path, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("安装引擎失败: {}", e)
-    })?;
+
+    if let Some(old_path) = old_backup {
+        let _ = std::fs::remove_file(&old_path);
+    }
     Ok(dest.to_path_buf())
 }
 
@@ -485,39 +540,113 @@ pub fn tokscale_cache_candidate_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Clears cached shard files/subdirectories inside the provided tokscale cache roots.
-/// Preserves credential json files (e.g. `cursor-credentials.json`) if ever co-located.
-pub fn clear_tokscale_cache_in_roots(roots: &[PathBuf]) -> usize {
-    let mut removed: usize = 0;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokscaleCacheClearFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokscaleCacheClearReport {
+    pub removed_count: usize,
+    pub removed_paths: Vec<String>,
+    pub failed_paths: Vec<TokscaleCacheClearFailure>,
+}
+
+fn is_whitelisted_tokscale_cache_entry(name_lower: &str, is_dir: bool) -> bool {
+    if name_lower.contains("credential")
+        || name_lower.contains("secret")
+        || name_lower.contains("auth")
+        || name_lower.contains("token")
+        || name_lower.contains("key")
+        || name_lower.contains("config")
+    {
+        return false;
+    }
+    if is_dir {
+        name_lower == "cache"
+            || name_lower == "antigravity-cache"
+            || name_lower.starts_with("source-message-cache")
+            || name_lower.ends_with(".cache")
+    } else {
+        name_lower == "pricing-cache.json"
+            || name_lower == "models-cache.json"
+            || name_lower == "graph-cache.json"
+            || name_lower.starts_with("source-message-cache")
+            || name_lower.ends_with(".cache")
+            || name_lower.ends_with(".idx")
+    }
+}
+
+/// Clears ONLY strictly whitelisted regenerable cache directories and index files inside
+/// the provided tokscale cache roots. Preserves all unknown business subdirectories and ordinary files.
+pub fn clear_tokscale_cache_in_roots(roots: &[PathBuf]) -> TokscaleCacheClearReport {
+    let mut report = TokscaleCacheClearReport::default();
     for root in roots {
         if !root.is_dir() {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.contains("credential") || name.contains("secret") || name.contains("auth") {
+        let entries = match std::fs::read_dir(root) {
+            Ok(rd) => rd,
+            Err(e) => {
+                report.failed_paths.push(TokscaleCacheClearFailure {
+                    path: root.to_string_lossy().into_owned(),
+                    error: e.to_string(),
+                });
                 continue;
             }
-            if path.is_dir() {
-                if std::fs::remove_dir_all(&path).is_ok() {
-                    removed += 1;
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    report.failed_paths.push(TokscaleCacheClearFailure {
+                        path: root.to_string_lossy().into_owned(),
+                        error: e.to_string(),
+                    });
+                    continue;
                 }
-            } else if path.is_file() {
-                if std::fs::remove_file(&path).is_ok() {
-                    removed += 1;
+            };
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let is_dir = file_type.is_dir();
+            let is_file = file_type.is_file();
+            if !is_dir && !is_file {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !is_whitelisted_tokscale_cache_entry(&name, is_dir) {
+                continue;
+            }
+            let res = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match res {
+                Ok(()) => {
+                    report.removed_count += 1;
+                    report.removed_paths.push(path.to_string_lossy().into_owned());
+                }
+                Err(e) => {
+                    report.failed_paths.push(TokscaleCacheClearFailure {
+                        path: path.to_string_lossy().into_owned(),
+                        error: e.to_string(),
+                    });
                 }
             }
         }
     }
-    removed
+    report
 }
 
 /// Clears tokscale cache shards across `~/.cache/tokscale` and `%LOCALAPPDATA%\tokscale`.
-pub fn clear_tokscale_cache_dirs() -> usize {
+pub fn clear_tokscale_cache_dirs() -> TokscaleCacheClearReport {
     let roots = tokscale_cache_candidate_roots();
     clear_tokscale_cache_in_roots(&roots)
 }
@@ -1055,19 +1184,88 @@ mod tests {
     }
 
     #[test]
-    fn clear_tokscale_cache_removes_shards_but_keeps_credentials() {
+    fn clear_tokscale_cache_whitelist_removes_only_known_caches_and_preserves_unknown_items() {
         let tmp = tempfile::tempdir().unwrap();
         let cache_root = tmp.path().join("tokscale");
         let shards = cache_root.join("cache").join("source-message-cache-v2");
+        let msg_cache_dir = cache_root.join("source-message-cache-v3");
+        let custom_dir = cache_root.join("custom-business-exports");
         std::fs::create_dir_all(&shards).unwrap();
-        std::fs::write(shards.join("shard-1.bin"), b"corrupt").unwrap();
-        std::fs::write(cache_root.join("pricing-cache.json"), b"{}").unwrap();
-        std::fs::write(cache_root.join("cursor-credentials.json"), b"secret").unwrap();
+        std::fs::create_dir_all(&msg_cache_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
 
-        let removed = clear_tokscale_cache_in_roots(&[cache_root.clone()]);
-        assert_eq!(removed, 2);
+        std::fs::write(shards.join("shard-1.bin"), b"corrupt").unwrap();
+        std::fs::write(msg_cache_dir.join("part.bin"), b"corrupt-2").unwrap();
+        std::fs::write(cache_root.join("pricing-cache.json"), b"{}").unwrap();
+        std::fs::write(cache_root.join("session.idx"), b"idx").unwrap();
+        std::fs::write(cache_root.join("temp.cache"), b"cache").unwrap();
+        std::fs::write(cache_root.join("cursor-credentials.json"), b"secret").unwrap();
+        std::fs::write(cache_root.join("user-notes.txt"), b"keep-ordinary-file").unwrap();
+        std::fs::write(custom_dir.join("report.json"), b"{\"keep\":true}").unwrap();
+
+        let report = clear_tokscale_cache_in_roots(&[cache_root.clone()]);
+        assert_eq!(report.removed_count, 5);
+        assert!(report.failed_paths.is_empty());
         assert!(!shards.exists());
+        assert!(!msg_cache_dir.exists());
         assert!(!cache_root.join("pricing-cache.json").exists());
+        assert!(!cache_root.join("session.idx").exists());
+        assert!(!cache_root.join("temp.cache").exists());
+
+        // Unknown directories, ordinary files, and credentials must remain untouched
         assert!(cache_root.join("cursor-credentials.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(cache_root.join("user-notes.txt")).unwrap(),
+            "keep-ordinary-file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(custom_dir.join("report.json")).unwrap(),
+            "{\"keep\":true}"
+        );
+    }
+
+    #[test]
+    fn commit_staged_binary_rolls_back_to_old_on_final_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let dest = bin_dir.join("tokscale.exe");
+        let tmp_part = bin_dir.join("tokscale.exe.part");
+        let old_bak = bin_dir.join("tokscale.exe.old");
+
+        std::fs::write(&dest, b"old-working-binary-v1").unwrap();
+        std::fs::write(&tmp_part, b"new-staged-binary-v2").unwrap();
+
+        let err = commit_staged_binary_with(&tmp_part, &dest, |_src, _dst| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated final rename failure",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("已恢复旧版"), "unexpected error: {}", err);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old-working-binary-v1");
+        assert!(!tmp_part.exists(), ".part must be cleaned up on failure");
+        assert!(!old_bak.exists(), ".old must be restored to dest");
+    }
+
+    #[test]
+    fn commit_staged_binary_replaces_existing_and_removes_old_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let dest = bin_dir.join("tokscale.exe");
+        let tmp_part = bin_dir.join("tokscale.exe.part");
+        let old_bak = bin_dir.join("tokscale.exe.old");
+
+        std::fs::write(&dest, b"old-working-binary-v1").unwrap();
+        std::fs::write(&tmp_part, b"new-staged-binary-v2").unwrap();
+
+        let out = commit_staged_binary_with(&tmp_part, &dest, |src, dst| std::fs::rename(src, dst))
+            .unwrap();
+        assert_eq!(out, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-staged-binary-v2");
+        assert!(!tmp_part.exists());
+        assert!(!old_bak.exists());
     }
 }

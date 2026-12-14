@@ -10,6 +10,7 @@ import {
   type WebQuotaAntigravityTarget,
   type WebQuotaConnectResult,
   type WebQuotaKeyKind,
+  type WebQuotaRevertPlan,
   type WebQuotaStatus,
   type WebQuotaTestPromptResult,
 } from '../shared/ipc.ts';
@@ -394,6 +395,9 @@ export function createWebQuotaView(
   let testError: string | null = null;
   let connectResult: WebQuotaConnectResult | null = null;
   let connectTargetLabel = '';
+  let revertPreview: { target: WebQuotaAntigravityTarget; label: string; plan: WebQuotaRevertPlan } | null = null;
+  let selectedConflictIds: Set<string> = new Set();
+  let legacyRestoreArmed = false;
   let holdCleanups: Array<() => void> = [];
 
   const toast = (msg: string) => {
@@ -905,22 +909,31 @@ export function createWebQuotaView(
         const res = await ipc.webquotaConnectAntigravity(target);
         connectResult = res;
         connectTargetLabel = label;
+        if (revertPreview?.target === target) {
+          revertPreview = null;
+          selectedConflictIds = new Set();
+          legacyRestoreArmed = false;
+        }
         toast(`已接入 ${label}（写入 ${res.models_written.length} 个模型并创建备份）`);
       });
     };
-    const handleRevert = (target: WebQuotaAntigravityTarget, label: string) => {
+    const handlePreviewRevert = (target: WebQuotaAntigravityTarget, label: string) => {
       if (!isTauriRuntime()) {
-        toast('请在桌面端执行还原');
+        toast('请在桌面端执行移除本次接入');
         return;
       }
-      void runBusy(`revert-${target}`, async () => {
-        const ok = await ipc.webquotaRevertAntigravity(target);
-        if (ok) {
-          connectResult = null;
-          toast(`已将 ${label} 还原为接入前备份`);
-        } else {
-          toast(`未找到 ${label} 的可用备份`);
+      void runBusy(`preview-revert-${target}`, async () => {
+        const plan = await ipc.webquotaPreviewRevertAntigravity(target);
+        if (!plan.can_revert && !plan.legacy_backup_only) {
+          revertPreview = null;
+          selectedConflictIds = new Set();
+          legacyRestoreArmed = false;
+          toast(`${label} 当前无可移除的本次接入条目（已保留 ${plan.to_keep_user_count} 项配置）`);
+          return;
         }
+        revertPreview = { target, label, plan };
+        selectedConflictIds = new Set();
+        legacyRestoreArmed = false;
       });
     };
 
@@ -933,10 +946,10 @@ export function createWebQuotaView(
       connBtn.disabled = Boolean(busyAction) || !cur.enabled;
       connBtn.addEventListener('click', () => handleConnect(target, title));
 
-      const revBtn = mk('button', 'ctrl-btn', '还原备份');
+      const revBtn = mk('button', 'ctrl-btn', '移除本次接入');
       revBtn.type = 'button';
       revBtn.disabled = Boolean(busyAction);
-      revBtn.addEventListener('click', () => handleRevert(target, title));
+      revBtn.addEventListener('click', () => handlePreviewRevert(target, title));
       row.append(connBtn, revBtn);
       box.appendChild(row);
       return box;
@@ -944,13 +957,165 @@ export function createWebQuotaView(
 
     agyGrid.append(
       mkTargetCard('lab', 'AGY Lab', '自动写入 1M 上下文与识图标记，保留现有其他模型。', true),
-      mkTargetCard('original', 'Antigravity 原版', '写入原版配置文件，随时可一键还原最近备份。', false),
+      mkTargetCard('original', 'Antigravity 原版', '写入原版配置文件，随时可安全移除本次接入。', false),
     );
     card.appendChild(agyGrid);
 
+    if (revertPreview) {
+      const { target, label, plan } = revertPreview;
+      if (plan.legacy_backup_only) {
+        const legacyBox = mk('div', 'wq-error-banner is-general');
+        legacyBox.setAttribute('role', 'region');
+        legacyBox.setAttribute('aria-label', `${label} 旧版备份恢复确认`);
+        const legacyHead = mk('div', 'wq-error-head');
+        legacyHead.append(
+          createIconBadge('warning', 15, 'wq-inline-ico'),
+          mk('span', 'wq-error-title', `${label} 仅检测到旧版整份备份`),
+        );
+        legacyBox.append(
+          legacyHead,
+          mk(
+            'p',
+            'wq-error-desc',
+            '该配置缺少本次接入清单元数据，无法做安全差量移除。继续「整份恢复旧备份」将直接覆盖接入后新增或修改的全部模型，默认已禁用自动覆盖。',
+          ),
+        );
+
+        const armLabel = mk('label', 'wq-switch-label');
+        const armCheck = mk('input');
+        armCheck.type = 'checkbox';
+        armCheck.checked = legacyRestoreArmed;
+        armCheck.disabled = Boolean(busyAction);
+        armCheck.addEventListener('change', () => {
+          legacyRestoreArmed = armCheck.checked;
+          render();
+        });
+        armLabel.append(armCheck, mk('span', 'wq-guide-step', '我已知晓会整份覆盖当前模型配置，仍要恢复旧备份'));
+        legacyBox.appendChild(armLabel);
+
+        const legacyActions = mk('div', 'wq-btn-row');
+        const restoreBtn = mk('button', 'ctrl-btn wq-btn-danger', '整份恢复旧备份');
+        restoreBtn.type = 'button';
+        restoreBtn.disabled = Boolean(busyAction) || !legacyRestoreArmed;
+        restoreBtn.addEventListener('click', () => {
+          void runBusy(`legacy-restore-${target}`, async () => {
+            const ok = await ipc.webquotaRestoreLegacyBackup(target);
+            revertPreview = null;
+            legacyRestoreArmed = false;
+            if (ok) {
+              connectResult = null;
+              toast(`已按你的显式确认将 ${label} 整份恢复为旧版备份`);
+            } else {
+              toast(`未找到 ${label} 的可用旧版备份`);
+            }
+          });
+        });
+
+        const cancelLegacyBtn = mk('button', 'ctrl-btn', '取消');
+        cancelLegacyBtn.type = 'button';
+        cancelLegacyBtn.disabled = Boolean(busyAction);
+        cancelLegacyBtn.addEventListener('click', () => {
+          revertPreview = null;
+          legacyRestoreArmed = false;
+          render();
+        });
+        legacyActions.append(restoreBtn, cancelLegacyBtn);
+        legacyBox.appendChild(legacyActions);
+        card.appendChild(legacyBox);
+      } else {
+        const previewBox = mk('div', 'wq-test-result is-warn');
+        previewBox.setAttribute('role', 'region');
+        previewBox.setAttribute('aria-label', `${label} 移除本次接入预览`);
+
+        const summaryText = `将移除 ${plan.to_remove.length} 项，保留 ${plan.to_keep_user_count} 项，${plan.conflicts.length} 项需要确认`;
+        previewBox.append(
+          mk('div', 'wq-step-title', `${label} · 移除本次接入预览`),
+          mk('div', 'wq-test-reply', summaryText),
+        );
+
+        if (plan.to_remove.length > 0) {
+          previewBox.append(mk('div', 'wq-test-meta', `将安全移除：${plan.to_remove.join('、')}`));
+        }
+        if (plan.unknown_fields_preserved) {
+          previewBox.append(mk('div', 'wq-test-meta', '用户新增模型与自定义字段将原样保留。'));
+        }
+
+        if (plan.conflicts.length > 0) {
+          previewBox.append(
+            mk('div', 'wq-guide-step', '以下受管条目在接入后被手工修改过，默认保留不覆盖；如需一并移除或还原，请勾选确认：'),
+          );
+          for (const conflict of plan.conflicts) {
+            const row = mk('label', 'wq-switch-label');
+            const cb = mk('input');
+            cb.type = 'checkbox';
+            cb.checked = selectedConflictIds.has(conflict.id);
+            cb.disabled = Boolean(busyAction);
+            cb.addEventListener('change', () => {
+              if (cb.checked) selectedConflictIds.add(conflict.id);
+              else selectedConflictIds.delete(conflict.id);
+              render();
+            });
+            const labelText = conflict.model
+              ? `${conflict.id}（${conflict.model}：${conflict.reason}）`
+              : `${conflict.id}（${conflict.reason}）`;
+            row.append(cb, mk('span', 'wq-guide-step', labelText));
+            previewBox.appendChild(row);
+          }
+        }
+
+        const previewActions = mk('div', 'wq-btn-row');
+        const hasPendingChange = plan.to_remove.length > 0 || selectedConflictIds.size > 0;
+        const confirmBtn = mk(
+          'button',
+          selectedConflictIds.size > 0 ? 'ctrl-btn wq-btn-danger' : 'ctrl-btn wq-btn-primary',
+          '确认移除本次接入',
+        );
+        confirmBtn.type = 'button';
+        confirmBtn.disabled = Boolean(busyAction) || !hasPendingChange;
+        confirmBtn.addEventListener('click', () => {
+          void runBusy(`revert-${target}`, async () => {
+            const confirmed = Array.from(selectedConflictIds);
+            const res = await ipc.webquotaRevertAntigravity(
+              target,
+              confirmed,
+              plan.snapshot_token,
+            );
+            revertPreview = null;
+            selectedConflictIds = new Set();
+            if (res.legacy_backup_only) {
+              toast(`${label} 仅存在旧版备份，未执行自动覆盖`);
+            } else if (res.unchanged || !res.applied) {
+              toast(`${label} 配置未发生变更（已保留冲突或无待移除项）`);
+            } else {
+              connectResult = null;
+              const conflictNote =
+                res.preserved_conflicts.length > 0
+                  ? `，保留 ${res.preserved_conflicts.length} 项已修改冲突`
+                  : '';
+              toast(
+                `已安全移除 ${label} 的 ${res.removed.length} 项接入（保留 ${res.kept_user_count} 项用户配置${conflictNote}）`,
+              );
+            }
+          });
+        });
+
+        const cancelBtn = mk('button', 'ctrl-btn', '取消');
+        cancelBtn.type = 'button';
+        cancelBtn.disabled = Boolean(busyAction);
+        cancelBtn.addEventListener('click', () => {
+          revertPreview = null;
+          selectedConflictIds = new Set();
+          render();
+        });
+        previewActions.append(confirmBtn, cancelBtn);
+        previewBox.appendChild(previewActions);
+        card.appendChild(previewBox);
+      }
+    }
+
     if (connectResult) {
       const note = mk('div', 'wq-connect-ok');
-      note.textContent = `最近已写入 ${connectTargetLabel}：${connectResult.models_written.join('、') || '默认模型'}（已自动备份）`;
+      note.textContent = `最近已写入 ${connectTargetLabel}：${connectResult.models_written.join('、') || '默认模型'}（已自动备份并记录接入清单）`;
       card.appendChild(note);
     }
 

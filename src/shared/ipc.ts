@@ -825,6 +825,32 @@ export interface WebQuotaConnectResult {
   models_written: string[];
 }
 
+export interface WebQuotaRevertConflict {
+  id: string;
+  model: string;
+  reason: string;
+  action: string;
+}
+
+export interface WebQuotaRevertPlan {
+  can_revert: boolean;
+  legacy_backup_only: boolean;
+  to_remove: string[];
+  to_keep_user_count: number;
+  conflicts: WebQuotaRevertConflict[];
+  unknown_fields_preserved: boolean;
+  snapshot_token: string;
+}
+
+export interface WebQuotaRevertResult {
+  applied: boolean;
+  removed: string[];
+  kept_user_count: number;
+  preserved_conflicts: string[];
+  legacy_backup_only: boolean;
+  unchanged: boolean;
+}
+
 export interface HubSnapshot {
   tailscale: TailscaleEnvStatus;
   cloudflared_installed: boolean;
@@ -1727,6 +1753,18 @@ export const ipc = {
   webquotaTestPrompt: z<WebQuotaTestPromptResult>('webquota_test_prompt'),
   webquotaConnectAntigravity: (target: WebQuotaAntigravityTarget) =>
     c<WebQuotaConnectResult>('webquota_connect_antigravity', { target }),
-  webquotaRevertAntigravity: (target: WebQuotaAntigravityTarget) =>
-    c<boolean>('webquota_revert_antigravity', { target }),
+  webquotaPreviewRevertAntigravity: (target: WebQuotaAntigravityTarget) =>
+    c<WebQuotaRevertPlan>('webquota_preview_revert_antigravity', { target }),
+  webquotaRevertAntigravity: (
+    target: WebQuotaAntigravityTarget,
+    confirmConflicts?: string[],
+    expectedSnapshotToken?: string,
+  ) =>
+    c<WebQuotaRevertResult>('webquota_revert_antigravity', {
+      target,
+      confirmConflicts: confirmConflicts ?? null,
+      expectedSnapshotToken: expectedSnapshotToken ?? null,
+    }),
+  webquotaRestoreLegacyBackup: (target: WebQuotaAntigravityTarget) =>
+    c<boolean>('webquota_restore_legacy_backup', { target }),
 };

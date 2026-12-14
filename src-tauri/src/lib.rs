@@ -6198,10 +6198,35 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn webquota_revert_antigravity(target: String) -> Result<bool, AppError> {
+    pub fn webquota_preview_revert_antigravity(
+        target: String,
+    ) -> Result<crate::webquota::connect::WebQuotaRevertPlan, AppError> {
         let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
             .map_err(AppError::Config)?;
-        crate::webquota::connect::revert_antigravity_at(&path).map_err(AppError::Io)
+        crate::webquota::connect::preview_revert_antigravity_at(&path).map_err(AppError::Io)
+    }
+
+    #[tauri::command]
+    pub fn webquota_revert_antigravity(
+        target: String,
+        confirm_conflicts: Option<Vec<String>>,
+        expected_snapshot_token: Option<String>,
+    ) -> Result<crate::webquota::connect::WebQuotaRevertResult, AppError> {
+        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
+            .map_err(AppError::Config)?;
+        crate::webquota::connect::revert_antigravity_with_options_at(
+            &path,
+            confirm_conflicts.as_deref(),
+            expected_snapshot_token.as_deref(),
+        )
+        .map_err(AppError::Io)
+    }
+
+    #[tauri::command]
+    pub fn webquota_restore_legacy_backup(target: String) -> Result<bool, AppError> {
+        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
+            .map_err(AppError::Config)?;
+        crate::webquota::connect::restore_legacy_backup_at(&path).map_err(AppError::Io)
     }
 }
 
@@ -6518,7 +6543,9 @@ pub fn run() {
             commands::webquota_set_remote,
             commands::webquota_test_prompt,
             commands::webquota_connect_antigravity,
+            commands::webquota_preview_revert_antigravity,
             commands::webquota_revert_antigravity,
+            commands::webquota_restore_legacy_backup,
         ])
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());

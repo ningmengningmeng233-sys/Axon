@@ -255,6 +255,34 @@ impl MonitorSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordCoverageRange {
+    pub min_date: Option<String>,
+    pub max_date: Option<String>,
+    pub full_history_covered: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedMonitorRecords {
+    version: u32,
+    live_records: Vec<DailyClientModelRecord>,
+    coverage_by_source: HashMap<String, RecordCoverageRange>,
+}
+
+fn records_cache_path_for(cache_path: &Path) -> PathBuf {
+    let file_name = cache_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("monitor_cache.json");
+    match cache_path.parent() {
+        Some(parent) => parent.join(format!("{}.records.json", file_name)),
+        None => PathBuf::from(format!("{}.records.json", file_name)),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RateState {
     usd_to_cny: f64,
@@ -265,11 +293,13 @@ struct RateState {
 pub struct MonitorEngine {
     snapshot: RwLock<MonitorSnapshot>,
     last_live_records: RwLock<Vec<DailyClientModelRecord>>,
+    record_coverage: RwLock<HashMap<String, RecordCoverageRange>>,
     last_today_samples: RwLock<Vec<ModelThroughputSample>>,
     last_window_entries: RwLock<HashMap<String, Vec<WindowedModelEntry>>>,
     exe_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     cache_path: Option<PathBuf>,
+    records_path: Option<PathBuf>,
     refresh_lock: tokio::sync::Mutex<()>,
     last_self_sync_ms: AtomicU64,
     last_sources_fp: AtomicU64,
@@ -334,14 +364,29 @@ impl MonitorEngine {
         initial_snap.daily_spend =
             tracker.snapshot_for_date(&today_date, today_cost_usd, initial_rate.usd_to_cny);
 
+        let records_path = cache_path.as_ref().map(|p| records_cache_path_for(p));
+        let persisted_records = records_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<PersistedMonitorRecords>(&raw).ok())
+            .unwrap_or_default();
+        let initial_live_records: Vec<DailyClientModelRecord> = persisted_records
+            .live_records
+            .into_iter()
+            .filter(|r| r.client_id != "lingoball" && r.client_id != "webquota")
+            .collect();
+
         Self {
             snapshot: RwLock::new(initial_snap),
-            last_live_records: RwLock::new(Vec::new()),
+            last_live_records: RwLock::new(initial_live_records),
+            record_coverage: RwLock::new(persisted_records.coverage_by_source),
             last_today_samples: RwLock::new(Vec::new()),
             last_window_entries: RwLock::new(HashMap::new()),
             exe_dir,
             data_dir,
             cache_path,
+            records_path,
             refresh_lock: tokio::sync::Mutex::new(()),
             last_self_sync_ms: AtomicU64::new(0),
             last_sources_fp: AtomicU64::new(0),
@@ -638,17 +683,32 @@ impl MonitorEngine {
 
         let (tokscale_res, runtimes, rate_res) = tokio::join!(
             async {
+                struct TokscaleRunOutcome {
+                    version: Option<String>,
+                    records: Vec<DailyClientModelRecord>,
+                    samples: Vec<ModelThroughputSample>,
+                    window_map: HashMap<String, Vec<WindowedModelEntry>>,
+                    err_msg: Option<String>,
+                    ran_graph: bool,
+                    fast_scan_active: bool,
+                    timeout_fallback_triggered: bool,
+                    fallback_ok: bool,
+                    cache_clear_failed_count: usize,
+                }
+
                 let Some(ref bin) = bin_opt else {
-                    return (
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        HashMap::new(),
-                        bootstrap_err.clone(),
-                        false,
-                        fast_scan_configured,
-                        None,
-                    );
+                    return TokscaleRunOutcome {
+                        version: None,
+                        records: Vec::new(),
+                        samples: Vec::new(),
+                        window_map: HashMap::new(),
+                        err_msg: bootstrap_err.clone(),
+                        ran_graph: false,
+                        fast_scan_active: fast_scan_configured,
+                        timeout_fallback_triggered: false,
+                        fallback_ok: false,
+                        cache_clear_failed_count: 0,
+                    };
                 };
                 if should_self_sync && current_sources_fp != 0 {
                     self.last_self_sync_ms
@@ -686,7 +746,9 @@ impl MonitorEngine {
                 let win_fast_refs: Vec<&str> = win_fast_owned.iter().map(String::as_str).collect();
 
                 let mut fast_scan_active = fast_scan_configured;
-                let mut fallback_note: Option<String> = None;
+                let mut timeout_fallback_triggered = false;
+                let mut fallback_ok = false;
+                let mut cache_clear_failed_count: usize = 0;
                 let ran_graph = graph_due;
 
                 let (mut graph_out, mut windows_out) = if fast_scan_configured {
@@ -807,7 +869,11 @@ impl MonitorEngine {
                     .err()
                     .is_some_and(|e| is_tokscale_timeout_error(e));
                 if !fast_scan_configured && (graph_timed_out || win_timed_out) {
-                    let _ = tokio::task::spawn_blocking(clear_tokscale_cache_dirs).await;
+                    timeout_fallback_triggered = true;
+                    let clear_report = tokio::task::spawn_blocking(clear_tokscale_cache_dirs)
+                        .await
+                        .unwrap_or_default();
+                    cache_clear_failed_count = clear_report.failed_paths.len();
                     fast_scan_active = true;
                     if ran_graph && graph_timed_out {
                         graph_out = run_hidden_command_stdout_with_proxy(
@@ -827,14 +893,7 @@ impl MonitorEngine {
                         )
                         .await;
                     }
-                    let fallback_ok = (!ran_graph || graph_out.is_ok()) && windows_out.is_ok();
-                    fallback_note = Some(if fallback_ok {
-                        "全量扫描超时，已自动清理异常缓存并切换近 30 天极速扫描（历史数据已保留）"
-                            .to_string()
-                    } else {
-                        "本地日志量较大导致扫描超时，已保留本地缓存；可点击一键清理缓存或开启「极速扫描（近 30 天）」"
-                            .to_string()
-                    });
+                    fallback_ok = (!ran_graph || graph_out.is_ok()) && windows_out.is_ok();
                 }
 
                 let mut err_msg: Option<String> = None;
@@ -878,42 +937,75 @@ impl MonitorEngine {
                     .or_else(|| window_map.get("last7d"))
                     .map(|entries| entries.iter().map(WindowedModelEntry::to_throughput_sample).collect())
                     .unwrap_or_default();
-                (
-                    ver,
+                TokscaleRunOutcome {
+                    version: ver,
                     records,
                     samples,
                     window_map,
                     err_msg,
                     ran_graph,
                     fast_scan_active,
-                    fallback_note,
-                )
+                    timeout_fallback_triggered,
+                    fallback_ok,
+                    cache_clear_failed_count,
+                }
             },
             scan_local_runtimes(),
             self.fetch_exchange_rate_if_stale(proxy_url.as_deref()),
         );
 
-        let (
-            tokscale_version,
-            raw_live_records,
-            today_samples,
-            window_entries,
-            scan_err,
-            ran_graph,
-            fast_scan_active,
-            scan_fallback_note,
-        ) = tokscale_res;
+        let tokscale_version = tokscale_res.version;
+        let raw_live_records = tokscale_res.records;
+        let today_samples = tokscale_res.samples;
+        let window_entries = tokscale_res.window_map;
+        let scan_err = tokscale_res.err_msg;
+        let ran_graph = tokscale_res.ran_graph;
+        let fast_scan_active = tokscale_res.fast_scan_active;
+        let timeout_fallback_triggered = tokscale_res.timeout_fallback_triggered;
+        let fallback_ok = tokscale_res.fallback_ok;
+        let cache_clear_failed_count = tokscale_res.cache_clear_failed_count;
+
         let today_iso = epoch_days_to_iso(stamp_for_cmd.epoch_days);
         let scan_ok = scan_err.is_none();
+        let prev_live_before = self
+            .last_live_records
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let had_older_records_before = prev_live_before
+            .iter()
+            .any(|r| r.date.as_str() < recent_since_iso.as_str());
+        let had_older_snap_before = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .daily_history
+            .iter()
+            .any(|b| b.date.as_str() < recent_since_iso.as_str() && b.total_tokens > 0);
+
         let live_records = if ran_graph && fast_scan_active && !raw_live_records.is_empty() {
-            let prev = self
-                .last_live_records
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            merge_recent_records_with_history(&prev, &raw_live_records, &recent_since_iso)
+            let prev_for_merge = if prev_live_before.is_empty() && had_older_snap_before {
+                let snap_hist = self
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .daily_history
+                    .clone();
+                synthesize_legacy_history_records_before(
+                    &snap_hist,
+                    &recent_since_iso,
+                    cfg.monitor.relay_price_percent,
+                )
+            } else {
+                prev_live_before.clone()
+            };
+            merge_recent_records_with_history(
+                &prev_for_merge,
+                &raw_live_records,
+                &recent_since_iso,
+            )
         } else {
-            raw_live_records
+            raw_live_records.clone()
         };
         if ran_graph && scan_ok {
             *self
@@ -965,6 +1057,8 @@ impl MonitorEngine {
                 .unwrap_or_else(|p| p.into_inner()) = window_entries.clone();
         }
 
+        let has_fresh_scan_data =
+            (ran_graph && scan_ok) || !raw_live_records.is_empty() || (!ran_graph && scan_ok);
         let mut effective_live = if (ran_graph && scan_ok) || !live_records.is_empty() {
             live_records
         } else {
@@ -974,6 +1068,67 @@ impl MonitorEngine {
                 .clone()
         };
         let tokscale_live_empty = effective_live.is_empty();
+        let has_older_history_now = effective_live
+            .iter()
+            .any(|r| r.date.as_str() < recent_since_iso.as_str());
+
+        if has_fresh_scan_data {
+            let mut cov = self
+                .record_coverage
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev_full = cov
+                .get("tokscale")
+                .map(|c| c.full_history_covered)
+                .unwrap_or(false);
+            let min_date = effective_live.iter().map(|r| r.date.clone()).min();
+            let max_date = effective_live.iter().map(|r| r.date.clone()).max();
+            cov.insert(
+                "tokscale".to_string(),
+                RecordCoverageRange {
+                    min_date,
+                    max_date,
+                    full_history_covered: (ran_graph && !fast_scan_active && scan_ok)
+                        || (prev_full && has_older_history_now)
+                        || has_older_history_now,
+                    updated_at_ms: now_unix_ms(),
+                },
+            );
+        }
+
+        let scan_fallback_note = if timeout_fallback_triggered {
+            let clear_warn = if cache_clear_failed_count > 0 {
+                format!("；{} 项缓存清理失败", cache_clear_failed_count)
+            } else {
+                String::new()
+            };
+            Some(if fallback_ok {
+                if (had_older_records_before || had_older_snap_before) && has_older_history_now {
+                    format!(
+                        "全量扫描超时，已自动清理异常缓存并切换近 30 天极速扫描（历史数据已保留{}）",
+                        clear_warn
+                    )
+                } else if !had_older_records_before && !had_older_snap_before {
+                    format!(
+                        "全量扫描超时，已自动清理异常缓存并切换近 30 天极速扫描{}",
+                        clear_warn
+                    )
+                } else {
+                    format!(
+                        "全量扫描超时，已自动清理异常缓存并切换近 30 天极速扫描（未验证旧历史覆盖范围{}）",
+                        clear_warn
+                    )
+                }
+            } else {
+                format!(
+                    "本地日志量较大导致扫描超时，已保留本地缓存；可点击一键清理缓存或开启「极速扫描（近 30 天）」{}",
+                    clear_warn
+                )
+            })
+        } else {
+            None
+        };
+
         effective_live.extend(self.webquota_daily_records());
         let effective_samples = if scan_ok || !today_samples.is_empty() {
             today_samples
@@ -1023,8 +1178,11 @@ impl MonitorEngine {
 
         let (snap, preserved_cache, scan_ok) = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
-            let preserve_cache =
-                should_preserve_cached_snapshot(&g, tokscale_live_empty, scan_err.is_some());
+            let preserve_cache = should_preserve_cached_snapshot(
+                &g,
+                tokscale_live_empty || !has_fresh_scan_data,
+                scan_err.is_some(),
+            );
             g.loading = false;
             g.tokscale_available = tokscale_available;
             if tokscale_version.is_some() {
@@ -1131,6 +1289,28 @@ impl MonitorEngine {
         if let Some(ref p) = self.cache_path {
             if let Ok(bytes) = serde_json::to_vec(snap) {
                 let _ = crate::config::atomic_write_bytes(p, &bytes);
+            }
+        }
+        if let Some(ref rp) = self.records_path {
+            let live_records = self
+                .last_live_records
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if self.first_scan_done.load(Ordering::Acquire) || !live_records.is_empty() {
+                let coverage_by_source = self
+                    .record_coverage
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let disk = PersistedMonitorRecords {
+                    version: 1,
+                    live_records,
+                    coverage_by_source,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&disk) {
+                    let _ = crate::config::atomic_write_bytes(rp, &bytes);
+                }
             }
         }
     }
@@ -2863,6 +3043,362 @@ fn main() {{
         assert_eq!(wq.cost_usd, 0.0);
         assert_eq!(wq.source, "lingoball");
     }
+
+    fn compile_mock_tokscale_history(dir: &Path) -> PathBuf {
+        let bin_name = if cfg!(windows) {
+            "tokscale.exe"
+        } else {
+            "tokscale"
+        };
+        let bin_path = dir.join(bin_name);
+        let src_path = dir.join("mock_tokscale_hist.rs");
+        let src = r###"
+use std::env;
+use std::fs;
+use std::process;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("tokscale 0.1.0-mock");
+        return;
+    }
+    if args.iter().any(|a| a == "sync") {
+        return;
+    }
+    let exe = env::current_exe().unwrap();
+    let base = exe.parent().unwrap();
+    let mode = fs::read_to_string(base.join("mock_mode.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let has_since = args.iter().any(|a| a == "--since");
+
+    if mode == "timeout_full_ok_30d" && !has_since {
+        eprintln!("tokscale timed out after 60s");
+        process::exit(1);
+    }
+
+    if args.iter().any(|a| a == "graph") {
+        let file = if has_since {
+            "mock_recent_graph.json"
+        } else {
+            "mock_full_graph.json"
+        };
+        let body = fs::read_to_string(base.join(file)).unwrap();
+        println!("{}", body);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--window") {
+        let body = fs::read_to_string(base.join("mock_windows.json")).unwrap();
+        println!("{}", body);
+        return;
+    }
+}
+"###;
+        fs::write(&src_path, src).unwrap();
+        let rustc = option_env!("RUSTC").unwrap_or("rustc");
+        let mut cmd = std::process::Command::new(rustc);
+        cmd.arg(&src_path).arg("-o").arg(&bin_path);
+        if let Ok(linker) = std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER") {
+            if !linker.trim().is_empty() {
+                cmd.arg("-C").arg(format!("linker={}", linker.trim()));
+            }
+        }
+        let status = cmd.status().expect("invoke rustc for mock tokscale hist");
+        assert!(status.success(), "rustc failed compiling mock tokscale hist");
+        bin_path
+    }
+
+    #[tokio::test]
+    async fn cold_start_timeout_fallback_preserves_90d_history_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let today_epoch = current_local_stamp().epoch_days;
+        let today_iso = epoch_days_to_iso(today_epoch);
+        let yesterday_iso = epoch_days_to_iso(today_epoch - 1);
+        let _bin = compile_mock_tokscale_history(tmp.path());
+        let cache_path = tmp.path().join("monitor_cache.json");
+
+        let mut full_contribs = Vec::new();
+        let mut recent_contribs = Vec::new();
+        for offset in (0..90i64).rev() {
+            let day_iso = epoch_days_to_iso(today_epoch - offset);
+            let idx = (89 - offset) as u64;
+            let input = 1_000 + idx * 100;
+            let output = 500 + idx * 50;
+            let cost = 0.10 + (idx as f64) * 0.01;
+            let item = serde_json::json!({
+                "date": day_iso,
+                "clients": [{
+                    "client": "claude",
+                    "modelId": "claude-sonnet-4-5",
+                    "tokens": {
+                        "input": input,
+                        "output": output,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "reasoning": 0
+                    },
+                    "cost": cost,
+                    "messages": 2
+                }]
+            });
+            full_contribs.push(item.clone());
+            if offset <= 29 {
+                recent_contribs.push(item);
+            }
+        }
+
+        fs::write(
+            tmp.path().join("mock_full_graph.json"),
+            serde_json::to_vec(&serde_json::json!({ "contributions": full_contribs })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("mock_recent_graph.json"),
+            serde_json::to_vec(&serde_json::json!({ "contributions": recent_contribs })).unwrap(),
+        )
+        .unwrap();
+        let today_input = 1_000 + 89 * 100;
+        let today_output = 500 + 89 * 50;
+        let today_cost = 0.10 + 89.0 * 0.01;
+        fs::write(
+            tmp.path().join("mock_windows.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "windows": {
+                    "today": { "entries": [{
+                        "client": "claude",
+                        "workspaceKey": "D:/proj/demo",
+                        "workspaceLabel": "demo",
+                        "sessionId": "s1",
+                        "model": "claude-sonnet-4-5",
+                        "provider": "anthropic",
+                        "input": today_input,
+                        "output": today_output,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "reasoning": 0,
+                        "messageCount": 2,
+                        "cost": today_cost
+                    }]},
+                    "all": { "entries": [] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("mock_mode.txt"), "full").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = crate::config::ProxyMode::Direct;
+        cfg.monitor.relay_price_percent = 150;
+        let lb_snap = TokenStatsEngine::new_in_memory().snapshot();
+
+        // 1. Cold start 1: full 90-day scan succeeds and persists snapshot + raw records
+        let engine1 = MonitorEngine::new(
+            Some(tmp.path().to_path_buf()),
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::USD,
+        );
+        {
+            let mut rs = engine1.rate_state.write().unwrap();
+            rs.fetched_at_ms = now_unix_ms();
+        }
+        let snap1 = engine1.refresh_usage(true, &cfg, &lb_snap).await;
+        assert!(snap1.last_error.is_none());
+        assert_eq!(snap1.daily_history.len(), 90);
+        let first1 = snap1.daily_history.first().unwrap().clone();
+        let last1 = snap1.daily_history.last().unwrap().clone();
+        let yest1 = snap1
+            .daily_history
+            .iter()
+            .find(|d| d.date == yesterday_iso)
+            .unwrap()
+            .clone();
+        let all1 = snap1.periods.get("all").unwrap().clone();
+        let today1 = snap1.periods.get("today").unwrap().clone();
+        assert_eq!(last1.date, today_iso);
+
+        // 2. Restart -> full scan times out -> 30-day fallback returns non-empty
+        fs::write(tmp.path().join("mock_mode.txt"), "timeout_full_ok_30d").unwrap();
+        let engine2 = MonitorEngine::new(
+            Some(tmp.path().to_path_buf()),
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::USD,
+        );
+        {
+            let mut rs = engine2.rate_state.write().unwrap();
+            rs.fetched_at_ms = now_unix_ms();
+        }
+        let snap2 = engine2.refresh_usage(true, &cfg, &lb_snap).await;
+        assert!(snap2.last_error.is_none());
+        assert!(snap2.fast_scan_active);
+        assert!(
+            snap2
+                .scan_fallback_note
+                .as_deref()
+                .is_some_and(|n| n.contains("历史数据已保留")),
+            "expected preserved-history note, got {:?}",
+            snap2.scan_fallback_note
+        );
+        let assert_bucket_eq = |actual: &DailyUsageBucket, expected: &DailyUsageBucket| {
+            assert_eq!(actual.date, expected.date);
+            assert_eq!(actual.weekday, expected.weekday);
+            assert_eq!(actual.total_tokens, expected.total_tokens);
+            assert_eq!(actual.input_tokens, expected.input_tokens);
+            assert_eq!(actual.output_tokens, expected.output_tokens);
+            assert_eq!(actual.cache_read_tokens, expected.cache_read_tokens);
+            assert_eq!(actual.message_count, expected.message_count);
+            assert_eq!(actual.by_client, expected.by_client);
+            assert!(
+                (actual.cost_usd - expected.cost_usd).abs() < 1e-9,
+                "cost_usd mismatch for {}: {} vs {}",
+                actual.date,
+                actual.cost_usd,
+                expected.cost_usd
+            );
+            assert_eq!(actual.by_client_cost.len(), expected.by_client_cost.len());
+            for (k, exp_v) in &expected.by_client_cost {
+                let act_v = actual
+                    .by_client_cost
+                    .get(k)
+                    .copied()
+                    .expect("missing client cost key");
+                assert!(
+                    (act_v - exp_v).abs() < 1e-9,
+                    "by_client_cost[{}] mismatch for {}: {} vs {}",
+                    k,
+                    actual.date,
+                    act_v,
+                    exp_v
+                );
+            }
+        };
+
+        assert_eq!(snap2.daily_history.len(), 90);
+        assert_bucket_eq(snap2.daily_history.first().unwrap(), &first1);
+        assert_bucket_eq(snap2.daily_history.last().unwrap(), &last1);
+        assert_bucket_eq(
+            snap2.daily_history.iter().find(|d| d.date == yesterday_iso).unwrap(),
+            &yest1,
+        );
+        let all2 = snap2.periods.get("all").unwrap();
+        let today2 = snap2.periods.get("today").unwrap();
+        assert_eq!(all2.total_tokens, all1.total_tokens);
+        assert!((all2.cost_usd - all1.cost_usd).abs() < 1e-6);
+        assert_eq!(today2.total_tokens, today1.total_tokens);
+        assert!((today2.cost_usd - today1.cost_usd).abs() < 1e-6);
+
+        // 3. Restart again -> cold snapshot and rebuild_from_cached_sources remain 100% consistent
+        let engine3 = MonitorEngine::new(
+            Some(tmp.path().to_path_buf()),
+            Some(tmp.path().to_path_buf()),
+            Some(cache_path.clone()),
+            CurrencyCode::USD,
+        );
+        let snap3_disk = engine3.get_snapshot();
+        assert_eq!(snap3_disk.daily_history.len(), 90);
+        assert_bucket_eq(snap3_disk.daily_history.first().unwrap(), &first1);
+        assert_bucket_eq(snap3_disk.daily_history.last().unwrap(), &last1);
+        assert_bucket_eq(
+            snap3_disk
+                .daily_history
+                .iter()
+                .find(|d| d.date == yesterday_iso)
+                .unwrap(),
+            &yest1,
+        );
+        assert_eq!(
+            snap3_disk.periods.get("all").unwrap().total_tokens,
+            all1.total_tokens
+        );
+        assert!(
+            (snap3_disk.periods.get("all").unwrap().cost_usd - all1.cost_usd).abs() < 1e-6
+        );
+        assert_eq!(
+            snap3_disk.periods.get("today").unwrap().total_tokens,
+            today1.total_tokens
+        );
+
+        let snap3_rebuilt = engine3.rebuild_from_cached_sources(&cfg, &lb_snap);
+        assert_eq!(snap3_rebuilt.daily_history.len(), 90);
+        assert_bucket_eq(snap3_rebuilt.daily_history.first().unwrap(), &first1);
+        assert_bucket_eq(snap3_rebuilt.daily_history.last().unwrap(), &last1);
+        assert_bucket_eq(
+            snap3_rebuilt
+                .daily_history
+                .iter()
+                .find(|d| d.date == yesterday_iso)
+                .unwrap(),
+            &yest1,
+        );
+        assert_eq!(
+            snap3_rebuilt.periods.get("all").unwrap().total_tokens,
+            all1.total_tokens
+        );
+        assert!(
+            (snap3_rebuilt.periods.get("all").unwrap().cost_usd - all1.cost_usd).abs() < 1e-6
+        );
+        assert_eq!(
+            snap3_rebuilt.periods.get("today").unwrap().total_tokens,
+            today1.total_tokens
+        );
+    }
+
+    #[test]
+    fn merge_recent_records_replaces_only_covered_source_and_dates() {
+        let base_rec = DailyClientModelRecord {
+            date: "2026-10-01".into(),
+            client_id: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
+            provider: "anthropic".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 150,
+            cost_usd: 0.01,
+            message_count: 1,
+            source: "tokscale".into(),
+        };
+        let other_source_recent = DailyClientModelRecord {
+            date: "2026-12-10".into(),
+            source: "imported".into(),
+            total_tokens: 300,
+            ..base_rec.clone()
+        };
+        let tokscale_recent_old = DailyClientModelRecord {
+            date: "2026-12-10".into(),
+            total_tokens: 200,
+            ..base_rec.clone()
+        };
+        let tokscale_recent_new = DailyClientModelRecord {
+            date: "2026-12-10".into(),
+            total_tokens: 500,
+            ..base_rec.clone()
+        };
+
+        let merged = merge_recent_records_with_history(
+            &[base_rec.clone(), other_source_recent, tokscale_recent_old],
+            &[tokscale_recent_new],
+            "2026-11-15",
+        );
+        assert_eq!(merged.len(), 3);
+        assert!(merged
+            .iter()
+            .any(|r| r.date == "2026-10-01" && r.source == "tokscale" && r.total_tokens == 150));
+        assert!(merged
+            .iter()
+            .any(|r| r.date == "2026-12-10" && r.source == "imported" && r.total_tokens == 300));
+        assert!(merged
+            .iter()
+            .any(|r| r.date == "2026-12-10" && r.source == "tokscale" && r.total_tokens == 500));
+    }
 }
 
 pub(crate) fn build_tokscale_graph_args(offline: bool, since: Option<&str>) -> Vec<String> {
@@ -2917,14 +3453,108 @@ pub(crate) fn build_tokscale_window_args(
     args
 }
 
+fn synthesize_legacy_history_records_before(
+    daily_history: &[DailyUsageBucket],
+    cutoff_iso: &str,
+    relay_price_percent: u32,
+) -> Vec<DailyClientModelRecord> {
+    let mult = (relay_price_percent.clamp(5, 500) as f64) / 100.0;
+    let mut out = Vec::new();
+    for bucket in daily_history {
+        if bucket.date.as_str() >= cutoff_iso || bucket.total_tokens == 0 {
+            continue;
+        }
+        if bucket.by_client.is_empty() {
+            out.push(DailyClientModelRecord {
+                date: bucket.date.clone(),
+                client_id: "unknown".to_string(),
+                model: "cached-history".to_string(),
+                provider: "other".to_string(),
+                input_tokens: bucket.input_tokens,
+                output_tokens: bucket.output_tokens,
+                cache_read_tokens: bucket.cache_read_tokens,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: bucket.total_tokens,
+                cost_usd: if mult > 0.0 {
+                    bucket.cost_usd / mult
+                } else {
+                    bucket.cost_usd
+                },
+                message_count: bucket.message_count,
+                source: "tokscale".to_string(),
+            });
+            continue;
+        }
+        let non_internal_sum: u64 = bucket
+            .by_client
+            .iter()
+            .filter(|(cid, _)| cid.as_str() != "lingoball" && cid.as_str() != "webquota")
+            .map(|(_, v)| *v)
+            .sum();
+        for (cid, &tokens) in &bucket.by_client {
+            if cid == "lingoball" || cid == "webquota" || tokens == 0 {
+                continue;
+            }
+            let share = if non_internal_sum > 0 {
+                tokens as f64 / non_internal_sum as f64
+            } else {
+                0.0
+            };
+            let adjusted_cost = bucket.by_client_cost.get(cid).copied().unwrap_or(0.0);
+            let unadjusted_cost = if is_free_local_engine(cid, "") {
+                0.0
+            } else if mult > 0.0 {
+                adjusted_cost / mult
+            } else {
+                adjusted_cost
+            };
+            out.push(DailyClientModelRecord {
+                date: bucket.date.clone(),
+                client_id: cid.clone(),
+                model: "cached-history".to_string(),
+                provider: tokscale::infer_provider_from_model("cached-history", cid),
+                input_tokens: ((bucket.input_tokens as f64) * share).round() as u64,
+                output_tokens: ((bucket.output_tokens as f64) * share).round() as u64,
+                cache_read_tokens: ((bucket.cache_read_tokens as f64) * share).round() as u64,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: tokens,
+                cost_usd: unadjusted_cost,
+                message_count: ((bucket.message_count as f64) * share).round() as u64,
+                source: "tokscale".to_string(),
+            });
+        }
+    }
+    out
+}
+
 pub(crate) fn merge_recent_records_with_history(
     prev_history: &[DailyClientModelRecord],
     recent_records: &[DailyClientModelRecord],
     recent_since_iso: &str,
 ) -> Vec<DailyClientModelRecord> {
+    if recent_records.is_empty() {
+        return prev_history.to_vec();
+    }
+    let covered_sources: HashSet<&str> = recent_records
+        .iter()
+        .map(|r| r.source.as_str())
+        .collect();
+    let covered_source_dates: HashSet<(&str, &str)> = recent_records
+        .iter()
+        .map(|r| (r.source.as_str(), r.date.as_str()))
+        .collect();
+
     let mut merged: Vec<DailyClientModelRecord> = prev_history
         .iter()
-        .filter(|r| r.date.as_str() < recent_since_iso)
+        .filter(|r| {
+            if !covered_sources.contains(r.source.as_str()) {
+                return true;
+            }
+            r.date.as_str() < recent_since_iso
+                && !covered_source_dates.contains(&(r.source.as_str(), r.date.as_str()))
+        })
         .cloned()
         .collect();
     merged.extend(recent_records.iter().cloned());

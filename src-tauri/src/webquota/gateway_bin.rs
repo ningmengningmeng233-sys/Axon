@@ -235,4 +235,77 @@ mod tests {
             Some(exe_bin)
         );
     }
+
+    #[tokio::test]
+    async fn gateway_download_preserves_existing_binary_on_checksum_mismatch_and_replaces_safely_on_match() {
+        let new_payload = b"gateway-v4.34.1-new-binary";
+        let new_sha = hex::encode(Sha256::digest(new_payload));
+        let app = Router::new()
+            .route("/bad-bin", get(|| async { b"corrupted-download".to_vec() }))
+            .route("/good-bin", get(move || async move { new_payload.to_vec() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("bin").join(gateway_binary_name());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"gateway-v4.33.0-existing").unwrap();
+        let part = tmp
+            .path()
+            .join("bin")
+            .join(format!("{}.part", gateway_binary_name()));
+        let old_bak = tmp
+            .path()
+            .join("bin")
+            .join(format!("{}.old", gateway_binary_name()));
+
+        // Mismatch must leave existing binary completely intact
+        let bad_url = format!("http://{}/bad-bin", addr);
+        let err = download_verified_binary(&bad_url, &new_sha, &dest, None)
+            .await
+            .expect_err("mismatch must fail");
+        assert!(err.contains("SHA-256"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"gateway-v4.33.0-existing");
+        assert!(!part.exists());
+        assert!(!old_bak.exists());
+
+        // Matching download replaces existing binary cleanly without leaving .part or .old
+        let good_url = format!("http://{}/good-bin", addr);
+        let replaced = download_verified_binary(&good_url, &new_sha, &dest, None)
+            .await
+            .expect("valid download must replace existing");
+        assert_eq!(replaced, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), new_payload);
+        assert!(!part.exists());
+        assert!(!old_bak.exists());
+        srv.abort();
+    }
+
+    #[test]
+    fn gateway_binary_rollback_keeps_existing_when_final_rename_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let dest = bin_dir.join(gateway_binary_name());
+        let part = bin_dir.join(format!("{}.part", gateway_binary_name()));
+        let old_bak = bin_dir.join(format!("{}.old", gateway_binary_name()));
+
+        std::fs::write(&dest, b"gateway-old-v1").unwrap();
+        std::fs::write(&part, b"gateway-new-v2").unwrap();
+
+        let err = crate::monitor::tokscale::commit_staged_binary_with(&part, &dest, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "simulated rename failure",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("已恢复旧版"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"gateway-old-v1");
+        assert!(!part.exists());
+        assert!(!old_bak.exists());
+    }
 }
