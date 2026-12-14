@@ -305,7 +305,7 @@ impl ApprovalGate {
             let now = Instant::now();
             guard.one_time_passes.retain(|_, p| p.expires_at > now);
 
-            if !hard_redline {
+            if !hard_redline && !abs_redline {
                 if let Some(ref fp) = req.fingerprint {
                     if let Some(pass) = guard.one_time_passes.remove(fp) {
                         if let Some(edited) = pass.edited_command {
@@ -345,13 +345,16 @@ impl ApprovalGate {
 
             let blocked_by_interpreter = is_interpreter_or_high_risk_launcher(&req);
             let ws_trusted = !hard_redline
+                && !abs_redline
                 && !blocked_by_interpreter
                 && guard.trusted_workspaces.contains(&req.workspace_id);
             let kind_granted = !hard_redline
+                && !abs_redline
                 && !blocked_by_interpreter
                 && Self::session_grant_key(&req.workspace_id, &req.kind)
                     .is_some_and(|k| guard.session_grants.contains(&k));
             let prefix_granted = !hard_redline
+                && !abs_redline
                 && matches!(req.kind, ApprovalKind::Command(RiskLevel::Yellow))
                 && req.allow_similar_prefix.as_ref().is_some_and(|pfx| {
                     guard
@@ -516,7 +519,12 @@ impl ApprovalGate {
         let cleaned_edit = edited_command
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref());
+        let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
+            || Self::is_absolute_redline(
+                &entry.kind,
+                entry.target_path.as_deref(),
+                &entry.request.verified_facts,
+            );
 
         let mut cascade_ws: Option<String> = None;
         let decision = if !approved {
@@ -829,15 +837,15 @@ impl ApprovalGate {
                 if entry.workspace_id != workspace_id {
                     return None;
                 }
+                let abs_redline = Self::is_absolute_redline(
+                    &entry.kind,
+                    entry.target_path.as_deref(),
+                    &entry.request.verified_facts,
+                );
                 if ws_full_auto {
-                    let abs_redline = Self::is_absolute_redline(
-                        &entry.kind,
-                        entry.target_path.as_deref(),
-                        &entry.request.verified_facts,
-                    );
                     return (!abs_redline).then(|| id.clone());
                 }
-                if Self::is_hard_redline(&entry.kind, entry.target_path.as_deref()) {
+                if abs_redline || Self::is_hard_redline(&entry.kind, entry.target_path.as_deref()) {
                     return None;
                 }
                 let blocked_by_interpreter = is_interpreter_or_high_risk_launcher(&entry.request);
@@ -1067,19 +1075,17 @@ impl ApprovalGate {
     pub(crate) fn protected_binary_path(path: &Path) -> bool {
         use crate::security::path_guard::PathGuard;
         PathGuard::is_executable_script_or_hook(path)
-            || path
-                .ancestors()
-                .filter_map(Path::file_name)
-                .any(|part| PathGuard::is_lingo_config(Path::new(part)))
+            || PathGuard::lexical_segments(path)
+                .iter()
+                .any(|part| part == ".lingo")
     }
 
     pub(crate) fn is_lingo_or_git_hook_path(path: &Path) -> bool {
         use crate::security::path_guard::PathGuard;
         PathGuard::is_git_hook(path)
-            || path
-                .ancestors()
-                .filter_map(Path::file_name)
-                .any(|part| PathGuard::is_lingo_config(Path::new(part)))
+            || PathGuard::lexical_segments(path)
+                .iter()
+                .any(|part| part == ".lingo")
     }
 
     pub fn is_absolute_redline(
@@ -4524,5 +4530,71 @@ mod tests {
         gate.sync_workspace_policies(&policies);
         assert!(gate.is_workspace_full_auto(ws));
         assert!(gate.is_workspace_trusted(ws));
+
+        // 6. FileWrite / Delete / Move targeting .lingo, .git/hooks (including `..` traversal), or RiskLevel::Red
+        // MUST NEVER fall back to `ws_trusted` / `kind_granted` under full_auto or trusted_workspace!
+        for (idx, (kind, tpath, risk)) in [
+            (
+                ApprovalKind::FileWrite,
+                Some(PathBuf::from("C:/proj/.git/sub/../hooks/post-checkout")),
+                RiskLevel::Yellow,
+            ),
+            (
+                ApprovalKind::Delete,
+                Some(PathBuf::from("C:/proj/.lingo/sub/../ignore")),
+                RiskLevel::Yellow,
+            ),
+            (
+                ApprovalKind::Move,
+                Some(PathBuf::from(r"C:\proj\sub\..\.lingo\rules.md")),
+                RiskLevel::Yellow,
+            ),
+            (
+                ApprovalKind::FileWrite,
+                Some(PathBuf::from("C:/proj/normal.txt")),
+                RiskLevel::Red,
+            ),
+            (
+                ApprovalKind::Delete,
+                Some(PathBuf::from("C:/proj/normal.txt")),
+                RiskLevel::Red,
+            ),
+            (
+                ApprovalKind::Move,
+                Some(PathBuf::from("C:/proj/normal.txt")),
+                RiskLevel::Red,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prompted = Arc::new(AtomicBool::new(false));
+            let pf = Arc::clone(&prompted);
+            let dec = gate
+                .request_with_target(
+                    ApprovalRequest {
+                        id: format!("abs-noncmd-{idx}"),
+                        workspace_id: ws.into(),
+                        kind,
+                        allow_session_grant: true,
+                        verified_facts: VerifiedApprovalFacts {
+                            risk_level: risk,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    tpath,
+                    &move |_| {
+                        pf.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await;
+            assert!(
+                prompted.load(Ordering::SeqCst),
+                "non-Command absolute redline case #{idx} must prompt even with full_auto + trusted"
+            );
+            assert_eq!(dec, ApprovalDecision::ParkedRetry);
+        }
+        gate.deny_all_and_clear_passes();
     }
 }

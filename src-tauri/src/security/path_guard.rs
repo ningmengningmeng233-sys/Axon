@@ -403,27 +403,40 @@ impl PathGuard {
         Ok(cp)
     }
 
+    pub(crate) fn lexical_segments(rel: &Path) -> Vec<String> {
+        let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let mut stack: Vec<String> = Vec::new();
+        for raw_seg in norm_raw.split('/') {
+            if raw_seg.is_empty() || raw_seg == "." {
+                continue;
+            }
+            if raw_seg == ".." {
+                let keep_drive = stack.len() == 1 && {
+                    let b = stack[0].as_bytes();
+                    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+                };
+                if !keep_drive {
+                    stack.pop();
+                }
+                continue;
+            }
+            let cleaned = normalize_win_segment(raw_seg);
+            if !cleaned.is_empty() {
+                stack.push(cleaned.to_string());
+            }
+        }
+        stack
+    }
+
     pub fn is_ignored(&self, rel: &Path) -> bool {
         if let Some(ref data) = self.protected {
             if path_starts_with_ci(&self.display_root.join(rel), data) { return true; }
         }
-        let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let mut norm = norm_raw.as_str();
-        while let Some(stripped) = norm.strip_prefix("./") {
-            norm = stripped;
-        }
-        norm = norm.trim_matches('/');
-        if norm.is_empty() || norm == "." {
+        let segments_owned = Self::lexical_segments(rel);
+        if segments_owned.is_empty() {
             return false;
         }
-        let segments: Vec<&str> = norm
-            .split('/')
-            .map(normalize_win_segment)
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        if segments.is_empty() {
-            return false;
-        }
+        let segments: Vec<&str> = segments_owned.iter().map(String::as_str).collect();
         let clean_norm = segments.join("/");
         if eval_rules(&self.default_rules, &clean_norm, &segments) {
             return true;
@@ -432,21 +445,12 @@ impl PathGuard {
     }
 
     pub fn is_lingo_config(rel: &Path) -> bool {
-        let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let mut segments = norm_raw
-            .split('/')
-            .map(normalize_win_segment)
-            .filter(|s| !s.is_empty() && *s != ".");
-        matches!(segments.next(), Some(".lingo"))
+        let segments = Self::lexical_segments(rel);
+        matches!(segments.first().map(String::as_str), Some(".lingo"))
     }
 
     pub fn is_git_hook(rel: &Path) -> bool {
-        let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let segments: Vec<&str> = norm_raw
-            .split('/')
-            .map(normalize_win_segment)
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
+        let segments = Self::lexical_segments(rel);
         if segments.is_empty() {
             return false;
         }
@@ -461,12 +465,7 @@ impl PathGuard {
         if Self::is_git_hook(rel) {
             return true;
         }
-        let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let segments: Vec<&str> = norm_raw
-            .split('/')
-            .map(normalize_win_segment)
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
+        let segments = Self::lexical_segments(rel);
         if segments.is_empty() {
             return false;
         }

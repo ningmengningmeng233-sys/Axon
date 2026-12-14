@@ -2375,10 +2375,12 @@ impl LingoMcpService {
         };
         let src_rel = src.rel_to(ws.path_guard.canonical_root());
         let dst_rel = dst.rel_to(ws.path_guard.canonical_root());
-        let is_script_or_lingo = PathGuard::is_executable_script_or_hook(&dst_rel)
+        let is_script_or_lingo = PathGuard::is_executable_script_or_hook(&src_rel)
+            || PathGuard::is_executable_script_or_hook(&dst_rel)
             || PathGuard::is_lingo_config(&src_rel)
             || PathGuard::is_lingo_config(&dst_rel);
-        let is_hard_move = PathGuard::is_git_hook(&dst_rel)
+        let is_hard_move = PathGuard::is_git_hook(&src_rel)
+            || PathGuard::is_git_hook(&dst_rel)
             || PathGuard::is_lingo_config(&src_rel)
             || PathGuard::is_lingo_config(&dst_rel);
         let (files_preview, total_files) = collect_target_files_summary(
@@ -2397,7 +2399,7 @@ impl LingoMcpService {
             risk_reason: if is_hard_move {
                 "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
             } else if is_script_or_lingo {
-                "目标位置涉及可执行脚本文件，请确认是否允许移动".to_string()
+                "源路径或目标位置涉及可执行脚本文件，请确认是否允许移动".to_string()
             } else {
                 format!("将 {} 移动或改名为 {}", args.from, args.to)
             },

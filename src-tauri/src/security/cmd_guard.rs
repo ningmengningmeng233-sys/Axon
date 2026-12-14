@@ -334,25 +334,9 @@ impl CmdGuard {
             }
         }
 
-        // Check if any token or compound/quoted subtoken references a .lingoignore sensitive file or .git/hooks
-        for sub_tok in extract_guard_subtokens(trimmed) {
-            let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
-            if PathGuard::is_git_hook(Path::new(candidate)) {
-                return CmdClassification {
-                    level: RiskLevel::Red,
-                    reason: format!("references sensitive .git/hooks path: {}", sub_tok),
-                    allow_session_whitelist: false,
-                };
-            }
-            if path_guard.is_ignored(Path::new(candidate))
-                && !is_generic_keyword_only_token(candidate, path_guard)
-            {
-                return CmdClassification {
-                    level: RiskLevel::Red,
-                    reason: format!("references sensitive .lingoignore path: {}", sub_tok),
-                    allow_session_whitelist: false,
-                };
-            }
+        // Check if any token or compound/quoted subtoken references a .lingoignore sensitive file, .lingo config, or .git/hooks
+        if let Some(red) = classify_sensitive_subtokens(trimmed, path_guard) {
+            return red;
         }
 
         // 2. Check Green strict read-only whitelist (also block PowerShell/cmd expansion & call metacharacters)
@@ -427,24 +411,8 @@ impl CmdGuard {
                 allow_session_whitelist: false,
             };
         }
-        for sub_tok in extract_guard_subtokens(trimmed) {
-            let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
-            if PathGuard::is_git_hook(Path::new(candidate)) {
-                return CmdClassification {
-                    level: RiskLevel::Red,
-                    reason: format!("references sensitive .git/hooks path: {}", sub_tok),
-                    allow_session_whitelist: false,
-                };
-            }
-            if path_guard.is_ignored(Path::new(candidate))
-                && !is_generic_keyword_only_token(candidate, path_guard)
-            {
-                return CmdClassification {
-                    level: RiskLevel::Red,
-                    reason: format!("references sensitive .lingoignore path: {}", sub_tok),
-                    allow_session_whitelist: false,
-                };
-            }
+        if let Some(red) = classify_sensitive_subtokens(trimmed, path_guard) {
+            return red;
         }
         CmdClassification {
             level: RiskLevel::Yellow,
@@ -452,6 +420,41 @@ impl CmdGuard {
             allow_session_whitelist: true,
         }
     }
+}
+
+fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option<CmdClassification> {
+    for sub_tok in extract_guard_subtokens(trimmed) {
+        let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
+        let collapsed_segs = PathGuard::lexical_segments(Path::new(candidate));
+        let collapsed_str = collapsed_segs.join("/");
+        let collapsed_path = Path::new(&collapsed_str);
+        if PathGuard::is_git_hook(collapsed_path) {
+            return Some(CmdClassification {
+                level: RiskLevel::Red,
+                reason: format!("references sensitive .git/hooks path: {}", sub_tok),
+                allow_session_whitelist: false,
+            });
+        }
+        if PathGuard::is_lingo_config(collapsed_path)
+            || collapsed_segs.iter().any(|seg| seg == ".lingo")
+        {
+            return Some(CmdClassification {
+                level: RiskLevel::Red,
+                reason: format!("references sensitive .lingo config path: {}", sub_tok),
+                allow_session_whitelist: false,
+            });
+        }
+        if path_guard.is_ignored(collapsed_path)
+            && !is_generic_keyword_only_token(&collapsed_str, path_guard)
+        {
+            return Some(CmdClassification {
+                level: RiskLevel::Red,
+                reason: format!("references sensitive .lingoignore path: {}", sub_tok),
+                allow_session_whitelist: false,
+            });
+        }
+    }
+    None
 }
 
 fn extract_guard_subtokens(cmd: &str) -> Vec<String> {

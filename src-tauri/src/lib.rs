@@ -2364,12 +2364,16 @@ mod commands {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             let mut pol = cfg.policy_for_workspace(&ws_id);
             pol.read_only = read_only;
+            if read_only {
+                pol.full_auto = false;
+            }
             cfg.set_workspace_policy(&ws_id, pol);
             state
                 .approval_gate
                 .sync_workspace_policies(&cfg.workspace_policies);
         }
         state.persist_config();
+        let _ = app.emit(EVENT_WORKSPACE_CHANGED, &ws_id);
         emit_ball_state(&app, state.inner(), "");
         read_only
     }
