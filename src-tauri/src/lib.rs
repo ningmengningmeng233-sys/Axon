@@ -12,6 +12,7 @@ pub mod remote_config;
 pub mod security;
 pub mod token_stats;
 pub mod tunnel;
+pub mod webquota;
 
 use crate::config::{
     compute_workspace_id, default_secrets_store, generate_mcp_token_192bit,

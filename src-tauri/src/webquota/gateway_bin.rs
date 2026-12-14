@@ -1,0 +1,213 @@
+use crate::monitor::tokscale::download_verified_binary;
+use std::path::{Path, PathBuf};
+
+pub fn gateway_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "gemini-web2api-go.exe"
+    } else {
+        "gemini-web2api-go"
+    }
+}
+
+/// Pinned MIT release assets for `zexadev/gemini-web2api-go` (`v4.34.1`).
+pub fn gateway_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
+    const TAG: &str = "v4.34.1";
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    return Some((
+        TAG,
+        "gemini-web2api-go_v4.34.1_windows_amd64.exe",
+        "4bffb4a0a8cca4d99a57e1dc518dda2440f75c1dd1a342fe49219869a3730602",
+    ));
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    return Some((
+        TAG,
+        "gemini-web2api-go_v4.34.1_windows_arm64.exe",
+        "0286ec8e4791034be23bedd67b1007664ea3134871ed10f4f4509075c17bf9fa",
+    ));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return Some((
+        TAG,
+        "gemini-web2api-go_v4.34.1_darwin_arm64",
+        "28d3f47d3d1241efc35221d235595c0f22a7e4cd1875161181c85a85a2543aab",
+    ));
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    return Some((
+        TAG,
+        "gemini-web2api-go_v4.34.1_darwin_amd64",
+        "043c201082eef8b1f363f42b8f3f6e18438def652377f0ee5636e7aa456b228e",
+    ));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return Some((
+        TAG,
+        "gemini-web2api-go_v4.34.1_linux_amd64",
+        "256bf327f83737294856275b3fbb6f3dcfa92d5e47cd3f80160a7aa9f4b62c04",
+    ));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return Some((
+        TAG,
+        "gemini-web2api-go_v4.34.1_linux_arm64",
+        "07571510fb7e46e4ccc71d7a45b6ba224baa8043a8995490870a1ae38fb61c4c",
+    ));
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Locates `gemini-web2api-go` in:
+/// 1. `<exe_dir>/bin/<binary>`
+/// 2. `<data_dir>/bin/<binary>`
+/// 3. `$PATH`
+pub fn locate_gateway_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    let bin_name = gateway_binary_name();
+
+    if let Some(dir) = exe_dir {
+        let in_bin = dir.join("bin").join(bin_name);
+        if in_bin.is_file() {
+            return Some(in_bin);
+        }
+    }
+
+    if let Some(dir) = data_dir {
+        let in_data_bin = dir.join("bin").join(bin_name);
+        if in_data_bin.is_file() {
+            return Some(in_data_bin);
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Ensures `gemini-web2api-go` is available locally: returns an existing binary
+/// or downloads & SHA-256 verifies the pinned v4.34.1 release into `<data_dir>/bin/`.
+pub async fn ensure_gateway_binary(
+    exe_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(found) = locate_gateway_binary(exe_dir, data_dir) {
+        return Ok(found);
+    }
+
+    let Some(data_root) = data_dir else {
+        return Err("缺少数据目录，无法自动下载网页额度网关".into());
+    };
+    let Some((tag, asset, expected_sha256)) = gateway_release_asset() else {
+        return Err("当前平台暂无预编译网页额度网关".into());
+    };
+
+    let dest = data_root.join("bin").join(gateway_binary_name());
+    if dest.is_file() {
+        return Ok(dest);
+    }
+
+    let url = format!(
+        "https://github.com/zexadev/gemini-web2api-go/releases/download/{}/{}",
+        tag, asset
+    );
+    download_verified_binary(&url, expected_sha256, &dest, proxy_url).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Router};
+    use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn gateway_download_mismatch_cleans_partial_and_reports() {
+        let app = Router::new().route("/bad-bin", get(|| async { b"not-the-right-binary".to_vec() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("bin").join(gateway_binary_name());
+        let part = tmp
+            .path()
+            .join("bin")
+            .join(format!("{}.part", gateway_binary_name()));
+        let wrong_sha = "0".repeat(64);
+        let url = format!("http://{}/bad-bin", addr);
+
+        let err = download_verified_binary(&url, &wrong_sha, &dest, None)
+            .await
+            .expect_err("checksum mismatch must fail");
+        assert!(err.contains("SHA-256"), "unexpected error: {}", err);
+        assert!(!dest.exists(), "destination must not exist on mismatch");
+        assert!(!part.exists(), ".part file must be deleted on mismatch");
+        srv.abort();
+    }
+
+    #[test]
+    fn gateway_asset_table_covers_desktop_platforms() {
+        let (tag, asset, sha256) = gateway_release_asset().expect("desktop platform asset");
+        assert_eq!(tag, "v4.34.1");
+        assert!(!asset.is_empty());
+        assert_eq!(sha256.len(), 64);
+        assert!(sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[tokio::test]
+    async fn tokscale_download_still_uses_shared_helper() {
+        let payload = b"valid-tokscale-binary-payload-v1";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let app = Router::new().route("/ok-bin", get(move || async move { payload.to_vec() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("bin").join("tokscale.exe");
+        let part = tmp.path().join("bin").join("tokscale.exe.part");
+        let url = format!("http://{}/ok-bin", addr);
+
+        let installed = download_verified_binary(&url, &expected_sha, &dest, None)
+            .await
+            .expect("matching sha256 should succeed");
+        assert_eq!(installed, dest);
+        assert!(dest.is_file());
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(crate::monitor::tokscale::tokscale_release_asset().is_some());
+        srv.abort();
+    }
+
+    #[test]
+    fn locate_gateway_binary_prefers_exe_dir_then_data_dir() {
+        let exe_root = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let bin_name = gateway_binary_name();
+
+        let data_bin = data_root.path().join("bin").join(bin_name);
+        std::fs::create_dir_all(data_bin.parent().unwrap()).unwrap();
+        std::fs::write(&data_bin, b"data-bin").unwrap();
+
+        assert_eq!(
+            locate_gateway_binary(Some(exe_root.path()), Some(data_root.path())),
+            Some(data_bin.clone())
+        );
+
+        let exe_bin = exe_root.path().join("bin").join(bin_name);
+        std::fs::create_dir_all(exe_bin.parent().unwrap()).unwrap();
+        std::fs::write(&exe_bin, b"exe-bin").unwrap();
+
+        assert_eq!(
+            locate_gateway_binary(Some(exe_root.path()), Some(data_root.path())),
+            Some(exe_bin)
+        );
+    }
+}

@@ -208,6 +208,128 @@ pub fn tokscale_release_asset() -> Option<(&'static str, &'static str, &'static 
     None
 }
 
+pub(crate) async fn download_verified_binary(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "目标路径缺少父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建引擎目录失败: {}", e))?;
+
+    let mut clients: Vec<reqwest::Client> = Vec::new();
+    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        if let Ok(px) = reqwest::Proxy::all(p.trim()) {
+            if let Ok(c) = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+                .user_agent("LingoHub/2.0")
+                .proxy(px)
+                .build()
+            {
+                clients.push(c);
+            }
+        }
+    }
+    clients.push(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .user_agent("LingoHub/2.0")
+            .no_proxy()
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {}", e))?,
+    );
+
+    let mut resp_opt = None;
+    let mut last_dl_err = String::new();
+    for client in &clients {
+        match client.get(url).send().await {
+            Ok(r) if r.status().is_success() => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) => {
+                last_dl_err = format!("HTTP {}", r.status().as_u16());
+            }
+            Err(e) => {
+                last_dl_err = e.to_string();
+            }
+        }
+    }
+    let resp = resp_opt
+        .ok_or_else(|| format!("自动下载引擎失败（请检查网络/代理）: {}", last_dl_err))?;
+
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("binary");
+    let tmp_path = parent.join(format!("{}.part", file_name));
+    let mut file =
+        std::fs::File::create(&tmp_path).map_err(|e| format!("写入临时引擎失败: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("下载引擎中断: {}", e));
+            }
+        };
+        hasher.update(&chunk);
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入引擎失败: {}", e));
+        }
+    }
+    file.flush().ok();
+    drop(file);
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    let expected_clean = expected_sha256.trim();
+    if !actual_sha256.eq_ignore_ascii_case(expected_clean) {
+        let _ = std::fs::remove_file(&tmp_path);
+        let exp_preview = &expected_clean[..expected_clean.len().min(12)];
+        let act_preview = &actual_sha256[..actual_sha256.len().min(12)];
+        return Err(format!(
+            "引擎 SHA-256 校验不匹配（期望 {}，实际 {}）",
+            exp_preview, act_preview
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&tmp_path)
+            .output();
+    }
+
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&tmp_path, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("安装引擎失败: {}", e)
+    })?;
+    Ok(dest.to_path_buf())
+}
+
 /// Ensures `tokscale` exists on a brand-new machine: returns an existing binary or
 /// downloads & SHA-256 verifies the pinned MIT fork release into `<data_dir>/bin/`.
 pub async fn ensure_tokscale_binary(
@@ -241,97 +363,7 @@ pub async fn ensure_tokscale_binary(
         "https://github.com/Javis603/tokscale/releases/download/{}/{}",
         tag, asset
     );
-    let mut clients: Vec<reqwest::Client> = Vec::new();
-    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(px) = reqwest::Proxy::all(p) {
-            if let Ok(c) = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(120))
-                .user_agent("LingoHub/2.0")
-                .proxy(px)
-                .build()
-            {
-                clients.push(c);
-            }
-        }
-    }
-    clients.push(
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .user_agent("LingoHub/2.0")
-            .no_proxy()
-            .build()
-            .map_err(|e| format!("初始化下载客户端失败: {}", e))?,
-    );
-
-    let mut resp_opt = None;
-    let mut last_dl_err = String::new();
-    for client in &clients {
-        match client.get(&url).send().await {
-            Ok(r) if r.status().is_success() => {
-                resp_opt = Some(r);
-                break;
-            }
-            Ok(r) => {
-                last_dl_err = format!("HTTP {}", r.status().as_u16());
-            }
-            Err(e) => {
-                last_dl_err = e.to_string();
-            }
-        }
-    }
-    let resp = resp_opt.ok_or_else(|| {
-        format!("自动下载扫描引擎失败（请检查网络/代理）: {}", last_dl_err)
-    })?;
-
-    use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-
-    let tmp_path = bin_dir.join(format!("{}.part", bin_name));
-    let mut file =
-        std::fs::File::create(&tmp_path).map_err(|e| format!("写入临时扫描引擎失败: {}", e))?;
-    let mut hasher = Sha256::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("下载扫描引擎中断: {}", e)
-        })?;
-        hasher.update(&chunk);
-        file.write_all(&chunk).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("写入扫描引擎失败: {}", e)
-        })?;
-    }
-    file.flush().ok();
-    drop(file);
-
-    let actual_sha256 = hex::encode(hasher.finalize());
-    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "扫描引擎 SHA-256 校验不匹配（期望 {}，实际 {}）",
-            &expected_sha256[..12],
-            &actual_sha256[..12]
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
-    }
-
-    if dest.exists() {
-        let _ = std::fs::remove_file(&dest);
-    }
-    std::fs::rename(&tmp_path, &dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("安装扫描引擎失败: {}", e)
-    })?;
-    Ok(dest)
+    download_verified_binary(&url, expected_sha256, &dest, proxy_url).await
 }
 
 pub async fn run_hidden_command_stdout(
