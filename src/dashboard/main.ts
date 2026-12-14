@@ -74,7 +74,6 @@ import {
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
-import { mountWatermark, type SurfaceGrainHandle } from '../shared/watermark/overlay.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   addDaysUTC,
@@ -217,7 +216,6 @@ let currentShowBall = true;
 const fpCtrl = createFingerprintController((msg) => showToast(msg));
 const bridgeFpCtrl = createBridgeFingerprintController((msg) => showToast(msg));
 let bridgeFpPending = false;
-let dashSurfaceGrain: SurfaceGrainHandle | null = null;
 
 function byId(id: string): HTMLElement | null {
   return document.getElementById(id);
@@ -1974,13 +1972,9 @@ function renderAll(): void {
     emptyEl.hidden = !showEmpty;
   }
 
-  dashSurfaceGrain?.setVisible(state.tab === 'overview');
-  fpCtrl.setSurfaceVisible?.(state.tab === 'fingerprint');
+  fpCtrl.setViewActive?.(state.tab === 'fingerprint');
 
-  if (state.tab === 'overview') {
-    renderOverview();
-    dashSurfaceGrain?.update();
-  }
+  if (state.tab === 'overview') renderOverview();
   else if (state.tab === 'trends') renderTrends();
   else if (state.tab === 'clients') renderClients();
   else if (state.tab === 'projects') renderProjects();
@@ -2127,8 +2121,6 @@ function disposeAllDashboard(): void {
     try { dispose(); } catch {}
   }
   uiMomentDisposers = [];
-  dashSurfaceGrain?.dispose();
-  dashSurfaceGrain = null;
   fpCtrl.dispose?.();
 }
 
@@ -2595,17 +2587,6 @@ async function boot(): Promise<void> {
   renderDashSkinMenu();
   const disposeGlisse = initGlisseGlass(document);
   const disposePrism = installPrismPointerFx(document);
-  const overviewPane = byId('overviewPane');
-  if (overviewPane) {
-    dashSurfaceGrain = mountWatermark(overviewPane, () => ({
-      page: 'dash',
-      values: [
-        state.snapshot.periods.today?.total_tokens ?? 0,
-        state.snapshot.periods.week?.total_tokens ?? 0,
-        state.snapshot.periods.month?.total_tokens ?? 0,
-      ],
-    }));
-  }
 
   if (!isTauriRuntime()) {
     renderAll();

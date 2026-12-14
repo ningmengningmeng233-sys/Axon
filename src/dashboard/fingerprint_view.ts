@@ -16,14 +16,13 @@ import type {
   SpeedWindowPoint,
 } from '../shared/ipc.ts';
 import { flashCopySuccess } from '../shared/ui_moments.ts';
-import { mountWatermark, type SurfaceGrainHandle } from '../shared/watermark/overlay.ts';
 import { escapeXml as x } from './charts.ts';
 
 export interface FingerprintController {
   render: (snapshot: MonitorSnapshot) => void;
   prefillModel: (model: string, providerHint?: string) => void;
   ensureLoaded: () => Promise<void>;
-  setSurfaceVisible?: (visible: boolean) => void;
+  setViewActive?: (visible: boolean) => void;
   dispose?: () => void;
   debugGetActiveSavedRelayId?: () => string;
   debugSetActiveSavedRelayId?: (id: string) => void;
@@ -414,23 +413,6 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   // Live elapsed timer state (0 CPU when idle)
   const timers = { probe: { id: 0, start: 0 }, speed: { id: 0, start: 0 } };
   let speedResizeObserver: ResizeObserver | null = null;
-  let verifySurfaceGrain: SurfaceGrainHandle | null = null;
-
-  const ensureSurfaceGrain = () => {
-    if (verifySurfaceGrain || typeof document === 'undefined') return;
-    const pane = $('fingerprintPane');
-    if (!pane) return;
-    verifySurfaceGrain = mountWatermark(pane, () => ({
-      page: 'verify',
-      values: report
-        ? [
-            report.confidence_score,
-            report.total_requests,
-            parseInt(report.digest.replace(/[^0-9a-f]/gi, '').slice(0, 4), 16) || 0,
-          ]
-        : [0, 0, 0],
-    }));
-  };
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
 
@@ -992,7 +974,6 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const paintReport = () => {
-    verifySurfaceGrain?.update();
     const host = $('fpReportHost');
     if (!host) return;
     const closeBtn = `<span class="fp-cact">${B('id="fpCloseReportBtn"', '收起')}</span>`;
@@ -1456,7 +1437,6 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const bind = () => {
-    ensureSurfaceGrain();
     if (bound) return;
     bound = true;
 
@@ -1772,16 +1752,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     stopSpeedTimer();
     speedResizeObserver?.disconnect();
     speedResizeObserver = null;
-    verifySurfaceGrain?.dispose();
-    verifySurfaceGrain = null;
   };
 
   return {
     render: (s) => {
       snap = s;
       bind();
-      verifySurfaceGrain?.setVisible(true);
-      verifySurfaceGrain?.update();
       if (!loaded) void ensureLoaded();
       else paintAll();
     },
@@ -1790,9 +1766,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       pickModel(m, p ?? f?.provider, f?.client_id);
     },
     ensureLoaded,
-    setSurfaceVisible: (visible: boolean) => {
-      if (visible) ensureSurfaceGrain();
-      verifySurfaceGrain?.setVisible(visible);
+    setViewActive: (visible: boolean) => {
+      void visible;
     },
     dispose,
     debugGetActiveSavedRelayId: () => activeSavedRelayId,

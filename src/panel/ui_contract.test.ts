@@ -1812,30 +1812,74 @@ test('status object never rendered with key fields', () => {
   assert.doesNotMatch(wqCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'new .wq-* CSS must use only CSS variables, zero hardcoded hex/rgb');
 });
 
-test('watermark mounted on four pages', () => {
+test('release packaging scripts forbid wm-verify, runtime DBs, and gemini-web2api-go in lite', () => {
   const root = new URL('../../', import.meta.url);
+
+  const winPkg = readFileSync(new URL('scripts/package_release.mjs', root), 'utf8');
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*wm-verify/);
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*gemini\\\.db/);
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*webquota_usage\\\.json/);
+  assert.match(winPkg, /LITE_ONLY_FORBIDDEN_PATTERNS[\s\S]*gemini-web2api-go/);
+
+  const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
+  assert.match(macPkg, /wm-verify/);
+  assert.match(macPkg, /gemini-web2api-go/);
+  assert.match(macPkg, /webquota_usage\\\.json/);
+  assert.match(macPkg, /\\\.db\$/);
+});
+
+test('watermark runtime, codec, storage key, and wm-verify toolchain are completely removed across all four pages', () => {
+  const root = new URL('../../', import.meta.url);
+  const removedPaths = [
+    'src/shared/watermark/codec.ts',
+    'src/shared/watermark/overlay.ts',
+    'src/shared/watermark/codec.test.ts',
+    'tools/wm-verify/index.html',
+    'tools/wm-verify/main.ts',
+    'tools/wm-verify/verify.test.ts',
+    'tools/wm-verify/dist/index.html',
+    'scripts/build_wm_verify.mjs',
+  ];
+  for (const rel of removedPaths) {
+    assert.throws(() => readFileSync(new URL(rel, root), 'utf8'), /ENOENT/, `${rel} must be deleted`);
+  }
+
+  const pkgJson = readFileSync(new URL('package.json', root), 'utf8');
+  assert.doesNotMatch(pkgJson, /build:wm-verify/);
+  assert.doesNotMatch(pkgJson, /wm-verify/);
+  assert.doesNotMatch(pkgJson, /shared\/watermark/);
+
+  const macWorkflow = readFileSync(new URL('.github/workflows/build-mac.yml', root), 'utf8');
+  assert.doesNotMatch(macWorkflow, /build:wm-verify/);
+  assert.doesNotMatch(macWorkflow, /wm-verify/);
+
+  const gitignore = readFileSync(new URL('.gitignore', root), 'utf8');
+  assert.doesNotMatch(gitignore, /tools\/wm-verify\/dist/);
+
   const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
   const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
   const fpView = readFileSync(new URL('src/dashboard/fingerprint_view.ts', root), 'utf8');
 
-  assert.match(panelMain, /mountWatermark\(/);
-  assert.match(panelMain, /page:\s*'home'/);
-  assert.match(panelMain, /page:\s*'trends'/);
-  assert.match(dashMain, /mountWatermark\(/);
-  assert.match(dashMain, /page:\s*'dash'/);
-  assert.match(fpView, /mountWatermark\(/);
-  assert.match(fpView, /page:\s*'verify'/);
+  for (const [label, src] of [
+    ['src/panel/main.ts', panelMain],
+    ['src/dashboard/main.ts', dashMain],
+    ['src/dashboard/fingerprint_view.ts', fpView],
+  ] as const) {
+    assert.doesNotMatch(src, /mountWatermark/, `${label} must not call or import mountWatermark`);
+    assert.doesNotMatch(src, /SurfaceGrainHandle/, `${label} must not reference SurfaceGrainHandle`);
+    assert.doesNotMatch(src, /watermark\/overlay|watermark\/codec/, `${label} must not import watermark module`);
+    assert.doesNotMatch(src, /homeSurfaceGrain|trendsSurfaceGrain|dashSurfaceGrain|verifySurfaceGrain|ensureSurfaceGrain|syncSurfaceGrains/, `${label} must not retain surface grain handles`);
+    assert.doesNotMatch(src, /lh-surface-grain/, `${label} must not reference lh-surface-grain`);
+    assert.doesNotMatch(src, /lingohub\.wm\.d/, `${label} must not read or write lingohub.wm.d`);
+    assert.doesNotMatch(src, /2147483646/, `${label} must not mount a fullscreen overlay layer`);
+  }
+
+  assert.match(fpView, /setViewActive\s*:/);
+  assert.match(dashMain, /fpCtrl\.setViewActive\?\.\(state\.tab === 'fingerprint'\)/);
 });
 
-test('watermark layer is pointer-events none and not labeled', () => {
+test('frontend sources and built dist contain zero watermark terms, surface grain classes, or storage keys', () => {
   const root = new URL('../../', import.meta.url);
-  const overlaySrc = readFileSync(new URL('src/shared/watermark/overlay.ts', root), 'utf8');
-
-  assert.ok(
-    overlaySrc.includes("pointerEvents = 'none'") || overlaySrc.includes('pointer-events: none'),
-    'overlay.ts must set pointer-events none',
-  );
-
   const forbidden = '\u6c34\u5370';
   const relPaths = [
     'index.html',
@@ -1877,22 +1921,57 @@ test('watermark layer is pointer-events none and not labeled', () => {
     'src/shared/prism_fx.ts',
     'src/shared/themes.ts',
     'src/shared/ui_moments.ts',
-    'src/shared/watermark/codec.ts',
-    'src/shared/watermark/overlay.ts',
   ];
   for (const rel of relPaths) {
     const content = readFileSync(new URL(rel, root), 'utf8');
     assert.equal(content.includes(forbidden), false, `forbidden term found in ${rel}`);
+    if (rel !== 'src/panel/ui_contract.test.ts') {
+      assert.equal(content.includes('lh-surface-grain'), false, `lh-surface-grain found in ${rel}`);
+      assert.equal(content.includes('lingohub.wm.d'), false, `lingohub.wm.d found in ${rel}`);
+      assert.equal(content.includes('mountWatermark'), false, `mountWatermark found in ${rel}`);
+      assert.equal(content.includes('SurfaceGrainHandle'), false, `SurfaceGrainHandle found in ${rel}`);
+    }
   }
-});
 
-test('watermark redraw only on update or resize', () => {
-  const root = new URL('../../', import.meta.url);
-  const overlaySrc = readFileSync(new URL('src/shared/watermark/overlay.ts', root), 'utf8');
+  let hasBuiltDist = true;
+  try {
+    readFileSync(new URL('dist/index.html', root), 'utf8');
+  } catch {
+    hasBuiltDist = false;
+  }
 
-  assert.equal(overlaySrc.includes('requestAnimationFrame'), false, 'overlay.ts must not use requestAnimationFrame');
-  assert.equal(overlaySrc.includes('setInterval'), false, 'overlay.ts must not use setInterval');
-  assert.match(overlaySrc, /ResizeObserver/);
+  if (hasBuiltDist) {
+    const visited = new Set<string>();
+    const queue = [
+      'dist/index.html',
+      'dist/dashboard.html',
+      'dist/approve.html',
+      'dist/ball.html',
+      'dist/ball-menu.html',
+      'dist/edge-dock.html',
+    ];
+    while (queue.length > 0) {
+      const rel = queue.pop();
+      if (!rel || visited.has(rel)) continue;
+      visited.add(rel);
+      const txt = readFileSync(new URL(rel, root), 'utf8');
+      assert.equal(txt.includes('lh-surface-grain'), false, `lh-surface-grain leaked into ${rel}`);
+      assert.equal(txt.includes('lingohub.wm.d'), false, `lingohub.wm.d leaked into ${rel}`);
+      assert.equal(txt.includes(forbidden), false, `forbidden term leaked into ${rel}`);
+      assert.equal(txt.includes('2147483646'), false, `overlay z-index leaked into ${rel}`);
+
+      if (rel.endsWith('.html')) {
+        for (const m of txt.matchAll(/(?:src|href)=["']\/?(assets\/[^"']+\.(?:js|css))["']/g)) {
+          queue.push(`dist/${m[1]}`);
+        }
+      } else if (rel.endsWith('.js')) {
+        for (const m of txt.matchAll(/(?:from|import\s*\()\s*["']\.\/([^"']+\.js)["']/g)) {
+          queue.push(`dist/assets/${m[1]}`);
+        }
+      }
+    }
+    assert.ok(visited.size >= 6, 'dist scan should cover all built HTML pages and bundles');
+  }
 });
 
 test('panel workspace bar exposes full_auto Glisse toggle and respects readonly guard', () => {

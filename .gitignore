@@ -1,6 +1,5 @@
 node_modules/
 dist/
-tools/wm-verify/dist/
 data/
 release-portable/
 release-dist/

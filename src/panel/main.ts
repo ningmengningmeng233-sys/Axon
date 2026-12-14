@@ -11,9 +11,7 @@ import {
   type OrbSkinId,
 } from '../ball/orb_canvas.ts';
 import {
-  buildRichTrendChartModel,
   computePeriodComparison,
-  computeRangeWindowComparison,
   computeToolTokenSplit,
   formatDeltaBadgeText,
   localTodayKey,
@@ -89,7 +87,6 @@ import {
   flashCopySuccess,
 } from '../shared/ui_moments.ts';
 import {
-  convertUsd,
   createVerticalDragSnapshot,
   edgeScrollDelta,
   formatCompactTokens,
@@ -119,7 +116,6 @@ import {
 } from '../shared/themes.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
-import { mountWatermark, type SurfaceGrainHandle } from '../shared/watermark/overlay.ts';
 import {
   buildHeatmapModel,
   buildMcpConfigSnippet,
@@ -505,8 +501,6 @@ function initPanelUi(): void {
   let reauthNoticed = false;
   let dragActive = false;
   let hubWizard: HubWizardController | null = null;
-  let homeSurfaceGrain: SurfaceGrainHandle | null = null;
-  let trendsSurfaceGrain: SurfaceGrainHandle | null = null;
   let disposeGlisse: () => void = () => {};
   let disposePrism: () => void = () => {};
   let lastSettingsTriggerEl: HTMLElement | null = null;
@@ -756,10 +750,6 @@ function initPanelUi(): void {
     if (dayRolloverTimer !== null) window.clearInterval(dayRolloverTimer);
     if (webquotaPollTimer !== null) window.clearInterval(webquotaPollTimer);
     webQuotaView?.dispose();
-    homeSurfaceGrain?.dispose();
-    homeSurfaceGrain = null;
-    trendsSurfaceGrain?.dispose();
-    trendsSurfaceGrain = null;
     for (const fn of unlisteners) {
       try {
         fn();
@@ -1059,64 +1049,6 @@ function initPanelUi(): void {
   applyAndSyncAppearance(DEFAULT_APPEARANCE_CONFIG, 'obsidian');
   disposePrism = installPrismPointerFx(document);
   disposeGlisse = initGlisseGlass(document);
-
-  const getHomeSurfaceValues = (): [number, number, number] => {
-    const todayStats = currentMonitor.periods.today;
-    const todayTokens = todayStats?.total_tokens || currentTokenStats?.today?.total_tokens || 0;
-    const todayCostCents = Math.round(
-      convertUsd(todayStats?.cost_usd ?? 0, currentCurrency, currentMonitor.usd_to_cny) * 100,
-    );
-    const last7dTokens = currentMonitor.periods.last7d?.total_tokens ?? 0;
-    return [todayTokens, todayCostCents, last7dTokens];
-  };
-
-  const getTrendsSurfaceValues = (): [number, number, number] => {
-    const todayStats = currentMonitor.periods.today;
-    const todayTok = todayStats?.total_tokens ?? 0;
-    const todayCostUsd = todayStats?.cost_usd ?? 0;
-    const todayKey = localTodayKey();
-    const cmp = computeRangeWindowComparison(
-      currentMonitor.daily_history,
-      trendsViewState.days,
-      todayTok,
-      todayCostUsd,
-      todayKey,
-    );
-    const periodCostCents = Math.round(
-      convertUsd(cmp.currentCostUsd, currentCurrency, currentMonitor.usd_to_cny) * 100,
-    );
-    const model = buildRichTrendChartModel(currentMonitor.daily_history, {
-      days: trendsViewState.days,
-      metric: 'tokens',
-      liveTodayTokens: todayTok,
-      liveTodayCostUsd: todayCostUsd,
-      todayKey,
-    });
-    const peakDayTokens = model.points.reduce((best, pt) => Math.max(best, pt.value), 0);
-    return [cmp.currentTokens, periodCostCents, peakDayTokens];
-  };
-
-  const syncSurfaceGrains = (): void => {
-    const drawerOpen = Boolean(settingsDrawer && !settingsDrawer.hidden);
-    const showHome = !drawerOpen && activePanelView === 'home';
-    const showTrends = !drawerOpen && activePanelView === 'trends';
-    homeSurfaceGrain?.setVisible(showHome);
-    trendsSurfaceGrain?.setVisible(showTrends);
-    if (showHome) homeSurfaceGrain?.update();
-    else if (showTrends) trendsSurfaceGrain?.update();
-  };
-
-  homeSurfaceGrain = mountWatermark(modulesFlow, () => ({
-    page: 'home',
-    values: getHomeSurfaceValues(),
-  }));
-  const trendsStage = byId('panel-trends-view');
-  if (trendsStage) {
-    trendsSurfaceGrain = mountWatermark(trendsStage, () => ({
-      page: 'trends',
-      values: getTrendsSurfaceValues(),
-    }));
-  }
 
   // 模块显隐与顺序渲染
   const applyHomeModulesLayout = (prefs: ReadonlyArray<HomeModulePref>) => {
@@ -1536,7 +1468,6 @@ function initPanelUi(): void {
     document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.period === currentPeriod);
     });
-    if (activePanelView === 'home') homeSurfaceGrain?.update();
   };
 
   const renderLimitsCard = () => {
@@ -2189,7 +2120,6 @@ function initPanelUi(): void {
     } else if (activePanelView === 'sessions') {
       renderSessionsCard();
     }
-    syncSurfaceGrains();
   };
 
   const openSettingsDrawer = () => {
@@ -2199,14 +2129,12 @@ function initPanelUi(): void {
     }
     settingsDrawer.hidden = false;
     syncSettingsSplitState(activeSettingsGroup);
-    syncSurfaceGrains();
     byId('btn-close-drawer')?.focus();
   };
 
   const closeSettingsDrawer = () => {
     if (!settingsDrawer || settingsDrawer.hidden) return;
     settingsDrawer.hidden = true;
-    syncSurfaceGrains();
     if (lastSettingsTriggerEl?.isConnected) {
       lastSettingsTriggerEl.focus();
       lastSettingsTriggerEl = null;

@@ -67,7 +67,6 @@ jobs:
           node --test gemini-extension/tests/session_sync.test.mjs
           node gemini-extension/build.mjs
           node gemini-extension/test_frontend.mjs
-          npm run build:wm-verify
           npm run build
           node scripts/check_release_bundle.mjs
 
