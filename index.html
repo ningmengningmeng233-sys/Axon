@@ -96,11 +96,13 @@
         </div>
         <div class="ws-actions">
           <button id="btn-pick-ws" class="micro-btn" type="button" title="选择给 AI 的文件夹">选文件夹</button>
+          <button id="btn-add-ws" class="micro-btn" type="button" title="再添加一个可同时让 AI 访问的文件夹（支持跨盘，不改连接地址）">+ 加目录</button>
           <button id="btn-open-ws" class="micro-btn" type="button" title="在资源管理器打开">打开</button>
           <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换「改文件前先问我 / 不问直接改」">改文件前先问我</button>
           <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换「允许 AI 改文件 / 只让 AI 看」">允许 AI 改文件</button>
         </div>
       </div>
+      <div id="ws-extra-bar" class="ws-extra-bar" hidden></div>
       <div id="ws-exceptions-bar" class="ws-exceptions-bar" hidden></div>
       <div id="cloud-conn-banner" class="cloud-conn-banner" hidden></div>
       <div class="bridge-hub-row">

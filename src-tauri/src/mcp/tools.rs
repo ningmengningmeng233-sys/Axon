@@ -99,6 +99,17 @@ pub struct WorkspaceRuntimeHandle {
     pub read_only: bool,
 }
 
+impl WorkspaceRuntimeHandle {
+    fn for_path(&self, raw: &str) -> Self {
+        let Some(guard) = self.path_guard.extra_for(raw) else { return self.clone(); };
+        Self {
+            workspace_id: compute_workspace_id(guard.canonical_root()),
+            read_only: self.read_only || guard.read_only,
+            path_guard: guard,
+        }
+    }
+}
+
 pub struct McpToolsPolicy {
     pub auto_approve_readonly_cmds: bool,
     pub auto_approve_normal_writes: bool,
@@ -158,6 +169,9 @@ pub struct ListDirectoryArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindFilesArgs {
+    /// Absolute root listed by workspace_info. Omit for primary.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
     pub pattern: String,
     #[serde(default)]
     pub limit: Option<usize>,
@@ -165,6 +179,9 @@ pub struct FindFilesArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchTextArgs {
+    /// Absolute root listed by workspace_info. Omit for primary.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
     pub query: String,
     #[serde(default)]
     pub is_regex: Option<bool>,
@@ -286,6 +303,9 @@ pub struct RunCommandArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ManageJobArgs {
+    /// Absolute root listed by workspace_info. Omit for primary.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
     pub action: String,
     #[serde(default)]
     pub job_id: Option<String>,
@@ -759,6 +779,7 @@ impl LingoMcpService {
             "LingoHub (智枢) Secure Local Workspace Bridge.\n\
              Workspace Root: {}\n\
              Preferred Shell: {} ({})\n\
+             workspace_info checks all granted roots automatically. Use absolute paths or cwd for extra roots, workspace_root for searches and jobs. Relative paths use the primary root.\n\
              Guidelines: Respect .lingoignore boundaries, prefer edit_file with expected_etag over full rewrites, and use manage_job for long-running commands (>25s auto-background).",
             ws.path_guard.canonical_root().display(),
             self.inner.shell_info.display_name,
@@ -856,8 +877,8 @@ impl LingoMcpService {
         original_ws: &WorkspaceRuntimeHandle,
     ) -> Result<(), AppError> {
         let latest_ws = self.current_workspace();
-        if latest_ws.workspace_id != original_ws.workspace_id
-            || latest_ws.path_guard.canonical_root() != original_ws.path_guard.canonical_root()
+        self.check_mutation_allowed(original_ws)?;
+        if !latest_ws.path_guard.same_grants(&original_ws.path_guard)
         {
             return Err(AppError::Security(
                 "审批等待期间当前文件夹已切换，操作已自动取消".into(),
@@ -885,7 +906,7 @@ impl LingoMcpService {
             workspace_id: ws.workspace_id.clone(),
             kind,
             title,
-            detail,
+            detail: format!("{}\n{}", ws.path_guard.canonical_root().display(), detail),
             diff_preview,
             allow_session_grant,
             allow_similar_prefix: None,
@@ -1064,7 +1085,7 @@ impl LingoMcpService {
         path: &str,
         if_none_match: Option<&str>,
     ) -> Result<ReadFileTestResult, AppError> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(path);
         let args_tokens = estimate_tokens(path)
             + if_none_match.map(estimate_tokens).unwrap_or(0);
         let target = ws
@@ -1149,7 +1170,7 @@ impl LingoMcpService {
     }
 
     async fn exec_write_file(&self, args: WriteFileArgs) -> Result<serde_json::Value, AppError> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
         let target = ws
             .path_guard
@@ -1165,7 +1186,7 @@ impl LingoMcpService {
             .policy
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .auto_approve_normal_writes;
+            .auto_approve_normal_writes && ws.path_guard.auto_writes;
 
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
@@ -1253,6 +1274,7 @@ impl LingoMcpService {
             (TextEncodingKind::Utf8, LineEnding::Lf)
         };
 
+        self.reverify_workspace_after_approval(&ws)?;
         let ckpt_id = self
             .inner
             .checkpoints
@@ -1294,7 +1316,7 @@ impl LingoMcpService {
         &self,
         args: WriteBinaryFileArgs,
     ) -> Result<serde_json::Value, AppError> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
         let target = ws
             .path_guard
@@ -1347,6 +1369,7 @@ impl LingoMcpService {
             }
         };
 
+        self.reverify_workspace_after_approval(&ws)?;
         let ckpt_id = self
             .inner
             .checkpoints
@@ -1414,7 +1437,21 @@ impl LingoMcpService {
         let rules_preview = truncate_utf8_bytes(&rules_text, 2048);
         let ignore_patterns = ws.path_guard.ignore_patterns();
         let git_summary = probe_workspace_git_summary(ws.path_guard.canonical_root()).await;
+        let roots: Vec<_> = ws.path_guard.roots().map(|g| {
+            let id = compute_workspace_id(g.canonical_root());
+            let checks = g.project_checks();
+            serde_json::json!({
+                "root": g.canonical_root(),
+                "workspace_id": id,
+                "read_only": ws.read_only || g.read_only || self.is_current_request_read_only(),
+                "active_jobs": self.inner.jobs.active_job_count(&id),
+                "checks": checks,
+            })
+        }).collect();
         let val = serde_json::json!({
+            "primary_root": ws.path_guard.canonical_root(),
+            "extra_workspaces": ws.path_guard.roots().skip(1).map(|g| g.canonical_root()).collect::<Vec<_>>(),
+            "workspaces": roots,
             "workspace_id": ws.workspace_id,
             "root": ws.path_guard.canonical_root().display().to_string(),
             "read_only": ws.read_only || self.is_current_request_read_only(),
@@ -1445,7 +1482,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ListDirectoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(args.path.as_deref().unwrap_or("."));
         self.notify_legal_tool_call(&ws, "list_directory");
         let rel = args.path.as_deref().unwrap_or(".");
         let args_tokens = estimate_tokens(rel);
@@ -1496,7 +1533,12 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<FindFilesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(args.workspace_root.as_deref().unwrap_or("."));
+        if let Some(root) = args.workspace_root.as_deref() {
+            if !ws.path_guard.matches_root(root) || ws.path_guard.validate_read(root).is_err() {
+                return self.finish_err(&ws, "find_files", 0, "请选择 workspace_info 中已授权的工作区根目录", None);
+            }
+        }
         self.notify_legal_tool_call(&ws, "find_files");
         let args_tokens = estimate_tokens(&args.pattern);
         let limit = args.limit.unwrap_or(200).clamp(1, 2000);
@@ -1542,7 +1584,12 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<SearchTextArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(args.workspace_root.as_deref().unwrap_or("."));
+        if let Some(root) = args.workspace_root.as_deref() {
+            if !ws.path_guard.matches_root(root) || ws.path_guard.validate_read(root).is_err() {
+                return self.finish_err(&ws, "search_text", 0, "请选择 workspace_info 中已授权的工作区根目录", None);
+            }
+        }
         self.notify_legal_tool_call(&ws, "search_text");
         let args_tokens = estimate_tokens(&args.query)
             + args.glob.as_deref().map(estimate_tokens).unwrap_or(0);
@@ -1598,7 +1645,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ReadFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "read_file");
         let args_tokens = estimate_tokens(&args.path)
             + args
@@ -1773,7 +1820,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<WriteFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "write_file");
         let args_tokens = estimate_tokens(&args.path)
             + estimate_tokens(&args.content)
@@ -1803,7 +1850,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<EditFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "edit_file");
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
@@ -1920,7 +1967,7 @@ impl LingoMcpService {
             .policy
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .auto_approve_normal_writes;
+            .auto_approve_normal_writes && ws.path_guard.auto_writes;
 
         let (files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
@@ -2030,6 +2077,9 @@ impl LingoMcpService {
             }
         }
 
+        if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+            return self.finish_app_err(&ws, "edit_file", args_tokens, e, Some(ActivityStatus::Denied));
+        }
         let ckpt_id = match self
             .inner
             .checkpoints
@@ -2101,7 +2151,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<WriteBinaryFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "write_binary_file");
         let args_tokens = estimate_tokens(&args.path)
             + estimate_tokens(&args.base64_data)
@@ -2131,7 +2181,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<DeletePathArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "delete_path");
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
@@ -2277,7 +2327,11 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<MovePathArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let primary = self.current_workspace();
+        let ws = primary.for_path(&args.from);
+        if ws.workspace_id != primary.for_path(&args.to).workspace_id {
+            return self.finish_err(&ws, "move_path", 0, "不支持跨工作区移动，请分别执行复制和删除", None);
+        }
         self.notify_legal_tool_call(&ws, "move_path");
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
@@ -2465,7 +2519,7 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<RunCommandArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(args.cwd.as_deref().unwrap_or("."));
         self.notify_legal_tool_call(&ws, "run_command");
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
@@ -2504,7 +2558,7 @@ impl LingoMcpService {
             .policy
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .auto_approve_readonly_cmds;
+            .auto_approve_readonly_cmds && ws.path_guard.auto_checks;
 
         let needs_approval = match class.level {
             RiskLevel::Green => !auto_ro,
@@ -2516,7 +2570,7 @@ impl LingoMcpService {
 
         if needs_approval {
             let facts = VerifiedApprovalFacts {
-                action_label: "在你的电脑上运行命令".to_string(),
+                action_label: format!("执行命令 · {}", cwd.as_path().display()),
                 files_preview: if cwd_rel != "." {
                     vec![cwd_rel.to_string()]
                 } else {
@@ -2578,6 +2632,9 @@ impl LingoMcpService {
             }
         }
 
+        if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+            return self.finish_app_err(&ws, "run_command", args_tokens, e, Some(ActivityStatus::Denied));
+        }
         let background = args.background.unwrap_or(false);
         match self
             .inner
@@ -2664,7 +2721,12 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ManageJobArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace();
+        let ws = self.current_workspace().for_path(args.workspace_root.as_deref().unwrap_or("."));
+        if let Some(root) = args.workspace_root.as_deref() {
+            if !ws.path_guard.matches_root(root) || ws.path_guard.validate_read(root).is_err() {
+                return self.finish_err(&ws, "manage_job", 0, "请选择 workspace_info 中已授权的工作区根目录", None);
+            }
+        }
         self.notify_legal_tool_call(&ws, "manage_job");
         let args_tokens = estimate_tokens(&args.action)
             + args.job_id.as_deref().map(estimate_tokens).unwrap_or(0);
@@ -3244,7 +3306,8 @@ fn collect_dir_entries(
         }
         let path = entry.path();
         let rel_path = path.strip_prefix(guard.canonical_root()).unwrap_or(&path);
-        if guard.is_ignored(rel_path) {
+        if guard.is_ignored(rel_path) || entry.file_type().map_or(true, |t| t.is_symlink())
+            || guard.validate_read(&path.to_string_lossy()).is_err() {
             continue;
         }
         let rel = rel_path.to_string_lossy().replace('\\', "/");

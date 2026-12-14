@@ -289,6 +289,55 @@ function basenameOf(p: string | null | undefined): string {
   return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
 }
 
+export function bindExtraWorkspaces(
+  addButton: HTMLButtonElement | null,
+  bar: HTMLElement | null,
+  refreshState: () => Promise<void>,
+  showToast: (msg: string) => void,
+  failMsg: (prefix: string) => (err: unknown) => void,
+) {
+  const change = async (button: HTMLButtonElement, path?: string) => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      if (path === undefined) {
+        if (!(await ipc.addWorkspaceFolder())) return;
+        showToast('已添加同时授权目录（连接地址不变）');
+      } else {
+        await ipc.removeWorkspaceFolder(path);
+        showToast('已移除授权目录');
+      }
+      await refreshState().catch(failMsg('刷新目录失败'));
+    } catch (err) {
+      failMsg(path === undefined ? '添加目录失败' : '移除目录失败')(err);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  addButton?.addEventListener('click', () => change(addButton));
+
+  // 后台状态刷新时保留原按钮的焦点和操作中的禁用状态。
+  let displayed: readonly string[] = [];
+  return (paths: readonly string[] = []) => {
+    if (!bar || (paths.length === displayed.length && paths.every((p, i) => p === displayed[i]))) return;
+    displayed = paths;
+    bar.hidden = paths.length === 0;
+    bar.replaceChildren();
+    if (bar.hidden) return;
+    bar.append(mk('span', 'ws-extra-label', '同时授权：'));
+    for (const path of paths) {
+      const chip = mk('span', 'ws-exc-chip');
+      chip.title = path;
+      const remove = mk('button', 'ws-exc-revoke', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `移除授权目录 ${path}`);
+      remove.addEventListener('click', () => change(remove, path));
+      chip.append(mk('span', 'ws-exc-text', basenameOf(path)), remove);
+      bar.append(chip);
+    }
+  };
+}
+
 function isTunnelKind(value: string | undefined): value is TunnelKind {
   return value === 'ngrok' || value === 'cloudflare' || value === 'tailscale' || value === 'custom' || value === 'none';
 }
@@ -2383,6 +2432,10 @@ function initPanelUi(): void {
     return Boolean(done);
   };
 
+  const renderExtraWorkspaces = bindExtraWorkspaces(
+    buttonById('btn-add-ws'), byId('ws-extra-bar'), () => refreshState(), showToast, failMsg,
+  );
+
   const renderSnapshot = (snap: AppStateSnapshot) => {
     currentSnap = snap;
     const cfg = snap.config;
@@ -2436,6 +2489,8 @@ function initPanelUi(): void {
     setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
     setPill(btnWsReadonly, snap.active_workspace_readonly, '只让 AI 看', '允许 AI 改文件', 'is-ro');
 
+    const extras = cfg.extra_workspaces ?? [];
+    renderExtraWorkspaces(extras);
     if (wsSelectMenu) {
       wsSelectMenu.replaceChildren();
       for (const bm of cfg.recent_workspaces) {
@@ -2445,7 +2500,7 @@ function initPanelUi(): void {
         const top = mk('div', 'ws-menu-top');
         top.append(
           mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只让 AI 看' : ''}`),
-          mk('small', undefined, isCur ? '当前' : ''),
+          mk('small', undefined, isCur ? '当前' : extras.includes(bm.path) ? '同时授权中' : ''),
         );
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
         btn.addEventListener('click', () => {

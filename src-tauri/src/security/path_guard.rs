@@ -1,5 +1,6 @@
 use crate::AppError;
 use std::fs;
+use std::sync::Arc;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,12 @@ pub struct PathGuard {
     display_root: PathBuf,
     default_rules: Vec<IgnoreRule>,
     custom_rules: Vec<IgnoreRule>,
+    extras: Vec<Arc<PathGuard>>,
+    generation: Arc<()>,
+    protected: Option<PathBuf>,
+    pub read_only: bool,
+    pub auto_writes: bool,
+    pub auto_checks: bool,
 }
 
 const RESERVED_WIN_NAMES: &[&str] = &[
@@ -165,6 +172,8 @@ fn default_ignore_rules() -> Vec<IgnoreRule> {
         "!.env.example",
         "!.env.sample",
         "!.env.template",
+        "*.enc",
+        "release-portable/data",
         "*.pem",
         "*.key",
         "*.p12",
@@ -244,7 +253,12 @@ impl PathGuard {
         let mut custom_rules = Vec::new();
 
         let custom_ignore = canonical.join(".lingo").join("ignore");
-        if let Ok(content) = fs::read_to_string(&custom_ignore) {
+        if custom_ignore.exists() {
+            let resolved = fs::canonicalize(&custom_ignore)?;
+            if !path_starts_with_ci(&resolved, &canonical) {
+                return Err(AppError::Security("忽略规则文件位于授权目录外".into()));
+            }
+            let content = fs::read_to_string(&resolved)?;
             for line in content.lines() {
                 if let Some(rule) = parse_ignore_rule(line) {
                     custom_rules.push(rule);
@@ -257,7 +271,85 @@ impl PathGuard {
             display_root,
             default_rules,
             custom_rules,
+            extras: Vec::new(),
+            generation: Arc::new(()),
+            protected: None,
+            read_only: false,
+            auto_writes: true,
+            auto_checks: true,
         })
+    }
+
+    /// Fixed metadata checks, never evaluates repository scripts or opens a shell.
+    pub fn project_checks(&self) -> serde_json::Value {
+        let files: Vec<_> = ["package.json", "Cargo.toml", "src-tauri/Cargo.toml",
+            "pyproject.toml", "go.mod", "pom.xml", "tsconfig.json", "tests", "src"]
+            .into_iter().filter(|name| self.validate_read(name)
+                .is_ok_and(|p| p.as_path().exists())).collect();
+        let ready = self.validate_read(".").is_ok_and(|p| p.as_path().is_dir());
+        serde_json::json!({"available": ready, "detected": files, "custom_rules": self.custom_rules.len()})
+    }
+
+    pub fn protect_data(&mut self, path: &Path) {
+        self.protected = Some(strip_verbatim(&fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())));
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = &PathGuard> {
+        std::iter::once(self).chain(self.extras.iter().map(Arc::as_ref))
+    }
+
+    pub fn same_grants(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation)
+    }
+
+    pub fn add_root(&mut self, path: &Path, read_only: bool, writes: bool, checks: bool) -> Result<(), AppError> {
+        let raw = path.to_string_lossy();
+        if !path.is_absolute() || raw.starts_with(r"\\") || raw.starts_with("//") {
+            return Err(AppError::Security("请选择本机项目的绝对路径".into()));
+        }
+        let mut next = Self::new(path)?;
+        let p = next.canonical_root();
+        Self::check_project_root(p)?;
+        if self.protected.as_ref().is_some_and(|data| path_starts_with_ci(p, data)) {
+            return Err(AppError::Security("不能授权运行数据目录".into()));
+        }
+        if self.roots().any(|g| path_starts_with_ci(p, g.canonical_root()) || path_starts_with_ci(g.canonical_root(), p)) {
+            return Err(AppError::Security("目录已授权，或与已授权目录存在包含关系。请选择独立的项目目录".into()));
+        }
+        next.read_only = read_only;
+        next.auto_writes = writes;
+        next.auto_checks = checks;
+        next.protected = self.protected.clone();
+        next.generation = Arc::clone(&self.generation);
+        self.extras.push(Arc::new(next));
+        Ok(())
+    }
+
+    pub fn check_project_root(p: &Path) -> Result<(), AppError> {
+        let system = if cfg!(windows) {
+            ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter()
+                .filter_map(std::env::var_os)
+                .any(|dir| path_starts_with_ci(p, Path::new(&dir)))
+        } else {
+            ["/etc", "/private/etc", "/usr", "/System", "/bin", "/sbin", "/proc", "/sys", "/dev"].iter()
+                .any(|dir| path_starts_with_ci(p, Path::new(dir)))
+        };
+        if p.parent().is_none() || system || p.to_string_lossy().starts_with(r"\\") {
+            return Err(AppError::Security("不能授权整个磁盘、网络共享或系统目录".into()));
+        }
+        Ok(())
+    }
+
+    pub fn extra_for(&self, raw: &str) -> Option<Arc<Self>> {
+        let p = Path::new(raw.trim());
+        if !p.is_absolute() { return None; }
+        self.extras.iter().find(|g| path_starts_with_ci(p, g.canonical_root())).cloned()
+    }
+
+    pub fn matches_root(&self, raw: &str) -> bool {
+        let path = Path::new(raw.trim());
+        path.is_absolute() && paths_equal_ci(path, self.canonical_root())
+            && !raw.trim().starts_with(r"\\") && !raw.trim().starts_with("//")
     }
 
     pub fn canonical_root(&self) -> &Path {
@@ -279,6 +371,7 @@ impl PathGuard {
     }
 
     pub fn validate_read(&self, raw: &str) -> Result<CanonicalPath, PathGuardError> {
+        if let Some(extra) = self.extra_for(raw) { return extra.validate_read(raw); }
         let cp = self.resolve_checked(raw, false)?;
         let rel = cp.rel_to(&self.canonical_root);
         if self.is_ignored(&rel) {
@@ -288,6 +381,7 @@ impl PathGuard {
     }
 
     pub fn validate_write(&self, raw: &str) -> Result<CanonicalPath, PathGuardError> {
+        if let Some(extra) = self.extra_for(raw) { return extra.validate_write(raw); }
         let cp = self.resolve_checked(raw, true)?;
         let rel = cp.rel_to(&self.canonical_root);
         if self.is_ignored(&rel) {
@@ -297,6 +391,7 @@ impl PathGuard {
     }
 
     pub fn validate_delete(&self, raw: &str) -> Result<CanonicalPath, PathGuardError> {
+        if let Some(extra) = self.extra_for(raw) { return extra.validate_delete(raw); }
         let cp = self.resolve_checked(raw, false)?;
         if paths_equal_ci(cp.as_path(), &self.canonical_root) {
             return Err(PathGuardError::RootDeleteForbidden);
@@ -309,6 +404,9 @@ impl PathGuard {
     }
 
     pub fn is_ignored(&self, rel: &Path) -> bool {
+        if let Some(ref data) = self.protected {
+            if path_starts_with_ci(&self.display_root.join(rel), data) { return true; }
+        }
         let norm_raw = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         let mut norm = norm_raw.as_str();
         while let Some(stripped) = norm.strip_prefix("./") {
@@ -407,6 +505,9 @@ impl PathGuard {
         let mut cursor = lexical_candidate.clone();
         let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
         while !cursor.exists() {
+            if fs::symlink_metadata(&cursor).is_ok() {
+                return Err(PathGuardError::SymlinkEscape(raw_input.to_string()));
+            }
             if !allow_missing_tail && missing_tail.is_empty() {
                 // Still check parent chain for symlink escapes even on non-existent reads
             }

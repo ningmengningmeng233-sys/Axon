@@ -395,7 +395,53 @@ pub struct AppRuntimeState {
     native_control: AsyncMutex<Option<NativeControlHandle>>,
 }
 
+static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
+static ROOT_CHANGE_LOCK: Mutex<()> = Mutex::new(());
+
+fn build_guard(root: &Path, cfg: &AppConfig, data: Option<&Path>, startup: bool) -> Result<Arc<PathGuard>, AppError> {
+    let mut guard = PathGuard::new(root)?;
+    if let Some(path) = data { guard.protect_data(path); }
+    for p in &cfg.extra_workspaces {
+        let pol = cfg.policy_for_workspace(&compute_workspace_id(p));
+        if let Err(e) = guard.add_root(p, pol.read_only, pol.auto_approve_normal_writes, pol.auto_approve_readonly_cmds) {
+            // An unplugged drive must not prevent startup or widen access.
+            if !startup { return Err(e); }
+        }
+    }
+    Ok(Arc::new(guard))
+}
+
 impl AppRuntimeState {
+    fn change_extra(&self, path: PathBuf, add: bool) -> Result<(), AppError> {
+        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _persist = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut config = self.config.write().unwrap_or_else(|p| p.into_inner());
+        let mut next = config.clone();
+        if add {
+            if !path.is_absolute() {
+                return Err(AppError::Security("请选择本机项目目录".into()));
+            }
+            next.extra_workspaces.push(PathGuard::new(&path)?.canonical_root().to_owned());
+        } else {
+            let Some((idx, path)) = next.extra_workspaces.iter().enumerate().find(|&(_, p)| p == &path || compute_workspace_id(p) == compute_workspace_id(&path)) else {
+                return Err(AppError::Security("目录未授权".into()));
+            };
+            if self.jobs.active_job_count(&compute_workspace_id(&path)) > 0 {
+                return Err(AppError::Security("目录中仍有任务运行，请先停止任务或等待完成".into()));
+            }
+            next.extra_workspaces.remove(idx);
+        }
+        let guard = build_guard(self.path_guard().canonical_root(), &next,
+            self.paths.as_ref().map(|p| p.root.as_path()), false)?;
+        if let Some(paths) = &self.paths { next.save(&paths.config_file)?; }
+        *config = next;
+        *self.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&guard);
+        self.mcp_service.hot_swap_path_guard(guard);
+        self.approval_gate.deny_all_and_clear_passes();
+        self.approval_gate.clear_session_whitelist();
+        Ok(())
+    }
+
     pub fn new_for_test(initial_root: &Path) -> Self {
         Self::new_for_test_with_approval(initial_root, ApprovalGate::new_default())
     }
@@ -547,9 +593,8 @@ impl AppRuntimeState {
             .unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| paths.root.clone())
             });
-        let guard = Arc::new(
-            PathGuard::new(&initial_ws).map_err(|e| AppError::Security(e.to_string()))?,
-        );
+        let guard = build_guard(&initial_ws, &cfg, Some(&paths.root), true)?;
+        cfg.extra_workspaces = guard.roots().skip(1).map(|g| g.canonical_root().to_owned()).collect();
         let ws_id = compute_workspace_id(guard.canonical_root());
         let ws_policy = cfg.policy_for_workspace(&ws_id);
         let read_only = ws_policy.read_only;
@@ -593,6 +638,7 @@ impl AppRuntimeState {
             Arc::clone(&token_stats),
         )?);
 
+        mcp_service.hot_swap_path_guard(Arc::clone(&guard));
         let bridge_fp = Arc::new(BridgeFingerprintEngine::new(Some(paths.root.clone())));
         mcp_service.set_bridge_fp(Arc::clone(&bridge_fp));
         let dropped_files = Arc::new(Mutex::new(Vec::new()));
@@ -785,12 +831,14 @@ impl AppRuntimeState {
         ignore_text: &str,
         rules_text: &str,
     ) -> Result<WorkspaceRulesPayload, AppError> {
+        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let guard = self.path_guard();
         let root = guard.canonical_root().to_path_buf();
         let lingo_dir = root.join(".lingo");
         std::fs::create_dir_all(&lingo_dir)?;
         crate::config::atomic_write_bytes(&lingo_dir.join("ignore"), ignore_text.as_bytes())?;
-        let new_guard = Arc::new(PathGuard::new(&root)?);
+        let new_guard = build_guard(&root, &self.config.read().unwrap_or_else(|p| p.into_inner()),
+            self.paths.as_ref().map(|p| p.root.as_path()), false)?;
         *self.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_guard);
         self.mcp_service.hot_swap_path_guard(new_guard);
 
@@ -973,7 +1021,6 @@ impl AppRuntimeState {
     }
 
     fn persist_config(&self) {
-        static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
         let _guard = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ref paths) = self.paths {
             let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1099,8 +1146,12 @@ pub async fn switch_workspace(
     new_root: &Path,
     terminate_old_jobs: bool,
 ) -> Result<SwitchWorkspaceOutcome, AppError> {
-    let new_guard =
-        Arc::new(PathGuard::new(new_root).map_err(|e| AppError::Security(e.to_string()))?);
+    let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let canonical = PathGuard::new(new_root)?.canonical_root().to_owned();
+    PathGuard::check_project_root(&canonical)?;
+    let mut settings = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+    settings.extra_workspaces.retain(|p| compute_workspace_id(p) != compute_workspace_id(&canonical));
+    let new_guard = build_guard(&canonical, &settings, state.paths.as_ref().map(|p| p.root.as_path()), false)?;
     let new_ws_id = compute_workspace_id(new_guard.canonical_root());
     let old_ws_id = state.active_workspace_id();
 
@@ -1122,7 +1173,7 @@ pub async fn switch_workspace(
     }
 
     // Always clear session whitelist & deny pending approvals in old workspace on switch; preserve tunnel & MCP token!
-    state.approval_gate.deny_pending_for_workspace(&old_ws_id);
+    state.approval_gate.deny_all_and_clear_passes();
     state.approval_gate.clear_session_whitelist();
     *state
         .last_mcp_connected
@@ -1132,6 +1183,7 @@ pub async fn switch_workspace(
     let (ws_policy, all_policies) = {
         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
         let pol = cfg.policy_for_workspace(&new_ws_id);
+        cfg.extra_workspaces = settings.extra_workspaces;
         cfg.active_workspace = Some(new_guard.canonical_root().to_path_buf());
         cfg.set_workspace_policy(&new_ws_id, pol.clone());
         cfg.record_workspace(WorkspaceBookmark {
@@ -2222,7 +2274,7 @@ mod commands {
         state.mcp_service.set_read_only(read_only);
         let ws_id = state.active_workspace_id();
         if read_only {
-            let denied = state.approval_gate.deny_pending_for_workspace(&ws_id);
+            let denied = state.approval_gate.deny_all_and_clear_passes();
             if denied > 0 && state.approval_gate.next_pending_request().is_none() {
                 if let Some(win) = app.get_webview_window("approve") {
                     let _ = win.destroy();
@@ -2779,11 +2831,7 @@ mod commands {
         if let Some(next_req) = state.approval_gate.next_pending_request() {
             let payload = approval_payload_from_request(&next_req);
             let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
-            if let Some(win) = app.get_webview_window("approve") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            // Keep the same webview and keyboard focus as the queue advances.
         } else {
             if let Some(win) = app.get_webview_window("approve") {
                 let _ = win.destroy();
@@ -2892,13 +2940,26 @@ mod commands {
         checkpoint_id: Option<String>,
         recent_minutes: Option<u64>,
     ) -> Result<Vec<String>, AppError> {
-        let ws_id = state.active_workspace_id();
-        if let Some(id) = checkpoint_id {
-            let restored = state.checkpoints.undo_single(&ws_id, &id)?;
-            return Ok(vec![restored.display().to_string()]);
+        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        if *state.active_workspace_readonly.read().unwrap_or_else(|p| p.into_inner()) {
+            return Err(AppError::Security("只读模式下无法恢复快照".into()));
         }
+        let guard = state.path_guard();
+        let store = state.checkpoints.scoped(Arc::clone(&guard));
         let mins = recent_minutes.unwrap_or(5).clamp(1, 1440);
-        let restored_count = state.checkpoints.undo_recent_minutes(&ws_id, mins)?;
+        let mut restored_count = 0;
+        for g in guard.roots().filter(|g| !g.read_only) {
+            let ws_id = compute_workspace_id(g.canonical_root());
+            if let Some(id) = &checkpoint_id {
+                if store.contains_id(&ws_id, id) {
+                    let restored = store.undo_single(&ws_id, id)?;
+                    return Ok(vec![restored.display().to_string()]);
+                }
+            } else {
+                restored_count += store.undo_recent_minutes(&ws_id, mins)?;
+            }
+        }
+        if checkpoint_id.is_some() { return Err(AppError::Security("快照不在可写工作区".into())); }
         Ok((0..restored_count)
             .map(|i| format!("restored_item_{}", i + 1))
             .collect())
@@ -3737,6 +3798,39 @@ mod commands {
             }
         }
         Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn add_workspace_folder(
+        app: AppHandle, state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<bool, AppError> {
+        use tauri_plugin_dialog::DialogExt;
+        let dialog = app.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            dialog.dialog().file().set_title("添加授权目录").blocking_pick_folder()
+        }).await.map_err(|e| AppError::Platform(e.to_string()))?;
+        let Some(path) = picked else { return Ok(false); };
+        let path = path.into_path().map_err(|e| AppError::Platform(e.to_string()))?;
+        state.change_extra(path, true)?;
+        let _ = app.emit(EVENT_WORKSPACE_CHANGED, state.active_workspace_id());
+        Ok(true)
+    }
+
+    #[tauri::command]
+    pub fn remove_workspace_folder(
+        app: AppHandle, state: State<'_, Arc<AppRuntimeState>>, path: PathBuf,
+    ) -> Result<(), AppError> {
+        state.change_extra(path, false)?;
+        let _ = app.emit(EVENT_WORKSPACE_CHANGED, state.active_workspace_id());
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn workspace_checks(state: State<'_, Arc<AppRuntimeState>>) -> Result<Vec<serde_json::Value>, AppError> {
+        let guard = state.path_guard();
+        tokio::task::spawn_blocking(move || guard.roots().map(|g| serde_json::json!({
+            "path": g.canonical_root(), "read_only": g.read_only, "checks": g.project_checks()
+        })).collect::<Vec<_>>()).await.map_err(|e| AppError::Platform(e.to_string()))
     }
 
     #[tauri::command]
@@ -4617,8 +4711,22 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         checkpoint_ids: Vec<String>,
     ) -> RollbackSessionResult {
-        let ws_id = state.active_workspace_id();
-        let (restored, errors) = state.checkpoints.undo_batch(&ws_id, &checkpoint_ids);
+        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = state.path_guard();
+        let store = state.checkpoints.scoped(Arc::clone(&guard));
+        let (mut restored, mut errors) = (0, Vec::new());
+        let mut pending = checkpoint_ids;
+        if !*state.active_workspace_readonly.read().unwrap_or_else(|p| p.into_inner()) {
+            for g in guard.roots().filter(|g| !g.read_only) {
+                let ws = compute_workspace_id(g.canonical_root());
+                let (found, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|id| store.contains_id(&ws, id));
+                pending = rest;
+                let (n, errs) = store.undo_batch(&ws, &found);
+                restored += n;
+                errors.extend(errs);
+            }
+        }
+        if !pending.is_empty() { errors.push("部分快照不在可写工作区".to_string()); }
         RollbackSessionResult { restored, errors }
     }
 
@@ -5274,10 +5382,12 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         limit: Option<usize>,
     ) -> Vec<crate::security::checkpoint::CheckpointSummary> {
-        let ws_id = state.active_workspace_id();
-        state
-            .checkpoints
-            .list_recent_entries(&ws_id, limit.unwrap_or(20))
+        let cap = limit.unwrap_or(20).clamp(1, 50);
+        let mut entries = state.path_guard().roots().flat_map(|g| state.checkpoints
+            .list_recent_entries(&compute_workspace_id(g.canonical_root()), cap)).collect::<Vec<_>>();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.ts_unix_secs));
+        entries.truncate(cap);
+        entries
     }
 
     #[tauri::command]
@@ -5849,6 +5959,9 @@ pub fn run() {
             commands::end_ball_drag,
             commands::show_ball_context_menu,
             commands::pick_workspace_folder,
+            commands::add_workspace_folder,
+            commands::remove_workspace_folder,
+            commands::workspace_checks,
             commands::open_path_in_explorer,
             commands::apply_legacy_import,
             commands::reset_mcp_token,
@@ -6387,7 +6500,9 @@ pub fn run() {
                     if is_head {
                         let _ = app_ap.emit(EVENT_APPROVAL_REQUEST, payload.clone());
                     }
-                    emit_ball_state(&app_ap, &st_ap, "等你点头确认");
+                    emit_ball_state(&app_ap, &st_ap, "待审批");
+                    // Queue arrivals must not refocus the current dialog or disrupt editing.
+                    if !is_head { return; }
                     let st_ready = Arc::clone(&st_ap);
                     show_or_create_window_bg(
                         app_ap.clone(),
@@ -7903,5 +8018,33 @@ mod bundle_integrity_tests {
         assert!(warm.installed);
         assert!(warm.running_http);
         assert_eq!(warm.exe_path.as_deref(), Some("C:\\bin\\pinky.exe"));
+    }
+}
+
+#[cfg(test)]
+mod multi_root_tests {
+    use super::*;
+    #[test]
+    fn legacy_config_and_hot_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("proj_a");
+        let b = dir.path().join("proj_b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("extra_workspaces");
+        assert!(serde_json::from_value::<AppConfig>(old).unwrap().extra_workspaces.is_empty());
+        let state = AppRuntimeState::new_for_test(&a);
+        let id = state.active_workspace_id();
+        state.change_extra(b.clone(), true).unwrap();
+        let cfg = state.config.read().unwrap().clone();
+        let decoded: AppConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(decoded.extra_workspaces.len(), 1);
+        let canonical = decoded.extra_workspaces[0].clone();
+        assert!(state.path_guard().validate_read(&canonical.to_string_lossy()).is_ok());
+        assert!(state.change_extra(b, true).is_err());
+        state.change_extra(canonical.clone(), false).unwrap();
+        assert!(state.path_guard().validate_read(&canonical.to_string_lossy()).is_err());
+        assert_eq!(id, state.active_workspace_id());
     }
 }

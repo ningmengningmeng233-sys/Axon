@@ -636,6 +636,8 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct AppConfig {
     pub active_workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_workspaces: Vec<PathBuf>,
     pub recent_workspaces: Vec<WorkspaceBookmark>,
     pub tunnel_kind: TunnelKind,
     pub proxy_mode: ProxyMode,
@@ -884,6 +886,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             active_workspace: None,
+            extra_workspaces: Vec::new(),
             recent_workspaces: Vec::new(),
             tunnel_kind: TunnelKind::Cloudflare,
             proxy_mode: ProxyMode::Auto,

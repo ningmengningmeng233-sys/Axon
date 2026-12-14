@@ -39,6 +39,7 @@ struct WorkspaceIndex {
 
 #[derive(Clone)]
 pub struct CheckpointStore {
+    guard: Option<Arc<crate::security::path_guard::PathGuard>>,
     blobs_dir: PathBuf,
     workspaces_dir: PathBuf,
     max_bytes: u64,
@@ -52,6 +53,7 @@ impl CheckpointStore {
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&workspaces_dir)?;
         Ok(Self {
+            guard: None,
             blobs_dir,
             workspaces_dir,
             max_bytes: max_bytes.max(1),
@@ -271,7 +273,28 @@ impl CheckpointStore {
         }
     }
 
+    pub fn scoped(&self, guard: Arc<crate::security::path_guard::PathGuard>) -> Self {
+        Self { guard: Some(guard), ..self.clone() }
+    }
+
+    pub fn contains_id(&self, ws: &str, id: &str) -> bool {
+        let _lock = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.load_index(ws).is_ok_and(|index| index.entries.iter()
+            .any(|entry| entry.workspace_id == ws && entry.id == id))
+    }
+
     fn restore_entry(&self, entry: &CheckpointEntry) -> Result<PathBuf, AppError> {
+        if let Some(guard) = &self.guard {
+            for target in std::iter::once(&entry.target_path).chain(entry.moved_from.iter()) {
+                let raw = target.to_string_lossy();
+                let scoped = guard.extra_for(&raw).unwrap_or_else(|| Arc::clone(guard));
+                let checked = scoped.validate_delete(&raw).map_err(|e| AppError::Security(e.to_string()))?;
+                if scoped.read_only || checked.as_path() != target || !target.is_absolute()
+                    || crate::config::compute_workspace_id(scoped.canonical_root()) != entry.workspace_id {
+                    return Err(AppError::Security("目标已更改或不在可写工作区".into()));
+                }
+            }
+        }
         if let Some(ref orig) = entry.moved_from {
             if entry.target_path.exists() {
                 if let Some(parent) = orig.parent() {
@@ -298,11 +321,11 @@ impl CheckpointStore {
                         "这个被删文件夹当时已直接移入系统回收站，请打开电脑「回收站」右键还原\n[技术详情] whole-directory delete has no file blob; target was moved to OS trash".into(),
                     ));
                 }
-                return Err(AppError::Io("这份后悔药的备份内容已缺失，无法还原\n[技术详情] checkpoint blob missing for file restore".into()));
+                return Err(AppError::Io("快照内容缺失，无法还原\n[技术详情] checkpoint blob missing for file restore".into()));
             };
             let blob_path = self.blobs_dir.join(sha);
             if !blob_path.exists() {
-                return Err(AppError::Io(format!("这份后悔药的备份已被清理，无法还原\n[技术详情] checkpoint blob {} was evicted", sha)));
+                return Err(AppError::Io(format!("快照已被清理，无法还原\n[技术详情] checkpoint blob {} was evicted", sha)));
             }
             let data = fs::read(&blob_path)?;
             if let Some(parent) = entry.target_path.parent() {

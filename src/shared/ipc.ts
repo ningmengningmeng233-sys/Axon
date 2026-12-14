@@ -28,6 +28,12 @@ export interface WorkspaceBookmark {
   last_used_unix: number;
 }
 
+export interface WorkspaceCheckItem {
+  path: string;
+  read_only: boolean;
+  checks: { available: boolean; detected: string[]; custom_rules: number };
+}
+
 export interface WorkspaceSafetyPolicy {
   read_only: boolean;
   auto_approve_readonly_cmds: boolean;
@@ -100,6 +106,7 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
 
 export interface AppConfig {
   active_workspace: string | null;
+  extra_workspaces?: string[];
   recent_workspaces: WorkspaceBookmark[];
   tunnel_kind: TunnelKind;
   proxy_mode: ProxyMode;
@@ -1294,6 +1301,9 @@ export const ipc = {
   getBallMenuState: z<BallMenuState>('get_ball_menu_state'),
   runBallMenuAction: (action: string) => c<void>('run_ball_menu_action', { action }),
   pickWorkspaceFolder: z<SwitchWorkspaceOutcome | null>('pick_workspace_folder'),
+  addWorkspaceFolder: z<boolean>('add_workspace_folder'),
+  removeWorkspaceFolder: (path: string) => c<void>('remove_workspace_folder', { path }),
+  workspaceChecks: z<WorkspaceCheckItem[]>('workspace_checks'),
   openPathInExplorer: (target: 'workspace' | 'logs') => c<void>('open_path_in_explorer', { target }),
   applyLegacyImport: (legacyPath?: string) => c<LegacyImportApplyOutcome>('apply_legacy_import', { legacyPath: legacyPath ?? null }),
   resetMcpToken: z<AppStateSnapshot>('reset_mcp_token'),

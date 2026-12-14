@@ -227,3 +227,46 @@ fn path_guard_blocks_trailing_dots_spaces_and_protects_default_rules_from_negati
     assert!(PathGuard::is_executable_script_or_hook(std::path::Path::new(".git/hooks.")));
     assert!(PathGuard::is_executable_script_or_hook(std::path::Path::new("sub/.git/hooks")));
 }
+
+#[test]
+fn additional_roots_route_independently_and_preserve_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("alpha");
+    let project = dir.path().join("beta");
+    let other = dir.path().join("beta-copy");
+    for d in [&main, &project, &other] {
+        std::fs::create_dir_all(d.join(".lingo")).unwrap();
+    }
+    std::fs::write(project.join(".lingo/ignore"), "internal.log\n").unwrap();
+    std::fs::write(project.join("package.json"), "{}").unwrap();
+    let mut g = PathGuard::new(&main).unwrap();
+    let raw = |name: &str| project.join(name).to_string_lossy().to_string();
+    assert!(g.add_root(&main, false, true, true).is_err());
+    assert!(g.add_root(std::path::Path::new(""), false, true, true).is_err());
+    g.add_root(&project, true, false, false).unwrap();
+    assert!(g.add_root(&project, false, true, true).is_err());
+    let child = g.extra_for(&raw("package.json")).unwrap();
+    assert!(child.read_only && g.same_grants(&child));
+    assert_eq!(child.project_checks()["detected"][0], "package.json");
+    assert!(g.validate_read(&raw("package.json")).unwrap().as_path().is_file());
+    assert!(g.validate_write(&raw("src/new.ts")).is_ok());
+    assert!(g.validate_read("internal.log").is_ok());
+    assert!(g.validate_read("../beta/package.json").is_err());
+    assert!(matches!(g.validate_read(&other.to_string_lossy()), Err(PathGuardError::OutsideWorkspace(_))));
+    for blocked in [".env", ".env.local", "secret.txt", "key.enc", "internal.log", "release-portable/data/settings.json"] {
+        assert!(matches!(g.validate_read(&raw(blocked)), Err(PathGuardError::LingoIgnored(_))), "{}", blocked);
+    }
+    for p in [&main, &project] {
+        assert_eq!(g.validate_delete(&p.to_string_lossy()), Err(PathGuardError::RootDeleteForbidden));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, project.join("out")).unwrap();
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_dir(&other, project.join("out"));
+    if project.join("out").exists() {
+        assert!(matches!(g.validate_write(&raw("out/new.ts")), Err(PathGuardError::SymlinkEscape(_))));
+    }
+    let removed = PathGuard::new(&main).unwrap();
+    assert!(!removed.same_grants(&child));
+    assert!(removed.validate_read(&raw("package.json")).is_err());
+}

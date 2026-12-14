@@ -234,6 +234,7 @@ html[data-surface-style="glass"] .shell {
   flex-wrap: wrap;
   min-width: 0;
 }
+.ws-extra-bar,
 .ws-exceptions-bar {
   display: flex;
   align-items: center;
@@ -269,6 +270,26 @@ html[data-surface-style="glass"] .shell {
   padding: 0 2px;
 }
 .ws-exc-revoke:hover { text-decoration: underline; }
+.ws-extra-bar {
+  max-height: 64px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-block: 2px;
+}
+.ws-extra-label { font-size: 12px; }
+.ws-extra-bar .ws-exc-chip { padding: 1px 2px 1px 8px; gap: 2px; }
+.ws-extra-bar .ws-exc-revoke {
+  flex: 0 0 24px;
+  height: 24px;
+  border-radius: 50%;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--text);
+}
+.ws-extra-bar .ws-exc-revoke:hover { background: var(--as); text-decoration: none; }
+.ws-extra-bar .ws-exc-revoke:focus-visible { outline-offset: -2px; }
+#btn-add-ws { color: var(--text); }
+.ws-menu-top small { flex-shrink: 0; }
 
 .cloud-conn-banner {
   font-size: 12px;
@@ -2410,6 +2431,7 @@ label.opt small { display: block; font-size: 12px; color: var(--muted); }
 .shell.is-mini-card #btn-min-panel,
 .shell.is-mini-card .title-rate,
 .shell.is-mini-card .bridge-ws-row,
+.shell.is-mini-card #ws-extra-bar,
 .shell.is-mini-card .monitor-status-bar,
 .shell.is-mini-card .panel-footer,
 .shell.is-mini-card .subview-stage,
@@ -2439,6 +2461,7 @@ label.opt small { display: block; font-size: 12px; color: var(--muted); }
   #btn-min-panel,
   .title-rate,
   .bridge-ws-row,
+  #ws-extra-bar,
   .monitor-status-bar,
   .panel-footer,
   .subview-stage,

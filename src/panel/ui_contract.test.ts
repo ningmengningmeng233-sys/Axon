@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
+  bindExtraWorkspaces,
   buildHeatmapModel,
   buildMcpConfigSnippet,
   buildMiniCardViewModel,
@@ -227,6 +228,107 @@ test('TAURI_EVENTS exposes workspace://changed and merge events for panel/backen
   assert.equal(TAURI_EVENTS.MONITOR_UPDATED, 'lingoball://monitor-updated');
   assert.equal(TAURI_EVENTS.APPEARANCE_UPDATED, 'lingoball://appearance-updated');
   assert.equal(TAURI_EVENTS.DASHBOARD_TAB, 'lingoball://dashboard-tab');
+});
+
+test('workspace grants connect the panel to IPC and stay hidden in both mini layouts', () => {
+  const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
+  const panel = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const shared = readFileSync(new URL('../shared/ipc.ts', import.meta.url), 'utf8');
+  assert.match(html, /class="ws-actions"[^]*?<button id="btn-add-ws"/);
+  assert.match(html, /id="ws-extra-bar"[^>]*hidden><\/div>\s*<div id="ws-exceptions-bar"/);
+  assert.match(shared, /extra_workspaces\?: string\[\]/);
+  assert.match(panel, /cfg\.extra_workspaces \?\? \[\]/);
+  assert.match(panel, /isCur \? '当前' : extras\.includes\(bm\.path\) \? '同时授权中'/);
+  assert.match(css, /\.shell\.is-mini-card #ws-extra-bar[^{]*\{[^}]*display:\s*none/);
+  assert.match(css, /@media \(max-width: 300px\), \(max-height: 250px\)\s*\{[^@]*?#ws-extra-bar[^{]*\{[^}]*display:\s*none/);
+});
+
+test('workspace grants handle cancellation, repeated clicks, same-name folders and blocked removal', async () => {
+  class ElementStub {
+    hidden = true;
+    disabled = false;
+    title = '';
+    textContent = '';
+    attrs: Record<string, string> = {};
+    children: ElementStub[] = [];
+    click = async () => {};
+    addEventListener(_event: string, fn: () => Promise<void>) { this.click = fn; }
+    setAttribute(key: string, value: string) { this.attrs[key] = value; }
+    append(...nodes: ElementStub[]) { this.children.push(...nodes); }
+    replaceChildren() { this.children = []; }
+  }
+
+  const add = new ElementStub();
+  const bar = new ElementStub();
+  const paths = ['one/project', 'two/project'];
+  const calls: string[] = [];
+  const messages: string[] = [];
+  let refreshes = 0;
+  let picked = false;
+  let busy = true;
+  const invoke = async (cmd: string, args: { path?: string }) => {
+    calls.push(cmd);
+    if (cmd === 'workspace_checks') return [];
+    if (cmd === 'add_workspace_folder') return picked;
+    assert.equal(cmd, 'remove_workspace_folder');
+    assert.deepEqual(args, { path: paths[1] });
+    if (busy) throw new Error('目录中仍有任务运行');
+  };
+  const globals = globalThis as { document?: unknown; window?: unknown };
+  const { document: doc, window: win } = globals;
+  try {
+    globals.document = { createElement: () => new ElementStub() };
+    globals.window = { __TAURI_INTERNALS__: { invoke } };
+    const render = bindExtraWorkspaces(
+      add as unknown as HTMLButtonElement, bar as unknown as HTMLElement,
+      async () => { refreshes++; }, (msg) => messages.push(msg),
+      (prefix) => (err) => messages.push(prefix + formatIpcError(err)),
+    );
+    assert.deepEqual(await ipc.workspaceChecks(), []);
+    render();
+    assert.equal(bar.hidden, true);
+    await Promise.all([add.click(), add.click()]);
+    assert.deepEqual(calls, ['workspace_checks', 'add_workspace_folder']);
+    assert.deepEqual(messages, []);
+    assert.equal(refreshes, 0);
+    assert.equal(add.disabled, false);
+
+    picked = true;
+    await add.click();
+    assert.equal(refreshes, 1);
+    assert.match(messages[0], /已添加.*连接地址不变/);
+    render(paths);
+    assert.equal(bar.hidden, false);
+    assert.equal(bar.children.length, 3);
+    const chip = bar.children[2];
+    assert.equal(chip.title, paths[1]);
+    assert.equal(chip.children[0].textContent, 'project');
+    const remove = chip.children[1];
+    assert.match(remove.attrs['aria-label'], /移除.*two\/project/);
+    const pending = remove.click();
+    assert.equal(remove.disabled, true);
+    render([...paths]);
+    assert.equal(bar.children[2], chip);
+    await Promise.all([pending, remove.click()]);
+    assert.equal(calls.filter((cmd) => cmd === 'remove_workspace_folder').length, 1);
+    assert.match(messages[1], /移除目录失败.*目录中仍有任务运行/);
+    assert.equal(remove.disabled, false);
+    assert.equal(refreshes, 1);
+
+    busy = false;
+    await remove.click();
+    assert.equal(refreshes, 2);
+    assert.equal(messages[2], '已移除授权目录');
+    render([]);
+    assert.equal(bar.hidden, true);
+    assert.equal(bar.children.length, 0);
+  } finally {
+    if (doc === undefined) delete globals.document;
+    else globals.document = doc;
+    if (win === undefined) delete globals.window;
+    else globals.window = win;
+  }
 });
 
 test('completeWorkspaceSwitch uses target_path on requires_job_confirm, respects cancel, and rejects missing target', async () => {
