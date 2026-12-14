@@ -149,47 +149,49 @@ function isRootVisible(root: HTMLElement, doc: Document): boolean {
   return true;
 }
 
-function fillCompensatedTileRgba(tile: Float32Array, bgLum: number, rgba: Uint8ClampedArray): void {
-  const len = TILE_DIM * TILE_DIM;
-  for (let i = 0; i < len; i++) {
-    const t255 = tile[i] * 255;
-    const p = i * 4;
-    if (bgLum < 0.35) {
-      if (t255 > 0.15) {
+const BAYER4: ReadonlyArray<number> = [
+  0.5 / 16, 8.5 / 16, 2.5 / 16, 10.5 / 16,
+  12.5 / 16, 4.5 / 16, 14.5 / 16, 6.5 / 16,
+  3.5 / 16, 11.5 / 16, 1.5 / 16, 9.5 / 16,
+  15.5 / 16, 7.5 / 16, 13.5 / 16, 5.5 / 16,
+];
+
+function ditherAlpha3(target: number, dither: number): number {
+  const clamped = Math.max(0, Math.min(3, target));
+  return Math.min(3, Math.max(0, Math.floor(clamped + dither)));
+}
+
+export function fillCompensatedTileRgba(tile: Float32Array, bgLum: number, rgba: Uint8ClampedArray): void {
+  for (let y = 0; y < TILE_DIM; y++) {
+    const rowOff = y * TILE_DIM;
+    const bRow = (y & 3) << 2;
+    for (let x = 0; x < TILE_DIM; x++) {
+      const i = rowOff + x;
+      const t255 = tile[i] * 255;
+      const p = i * 4;
+      const dither = BAYER4[bRow | (x & 3)];
+
+      if (bgLum < 0.35) {
+        const target = ((t255 + 3) * 0.5) / Math.max(0.5, 1 - bgLum);
         rgba[p] = 255;
         rgba[p + 1] = 255;
         rgba[p + 2] = 255;
-        rgba[p + 3] = Math.min(3, Math.ceil(t255 / Math.max(0.5, 1 - bgLum)));
+        rgba[p + 3] = ditherAlpha3(target, dither);
+      } else if (bgLum > 0.65) {
+        const target = ((3 - t255) * 0.5) / Math.max(0.5, bgLum);
+        rgba[p] = 0;
+        rgba[p + 1] = 0;
+        rgba[p + 2] = 0;
+        rgba[p + 3] = ditherAlpha3(target, dither);
       } else {
-        rgba[p] = 0;
-        rgba[p + 1] = 0;
-        rgba[p + 2] = 0;
-        rgba[p + 3] = 0;
+        const fg = t255 >= 0 ? 255 : 0;
+        const headroom = fg === 255 ? 1 - bgLum : bgLum;
+        const target = Math.abs(t255) / Math.max(0.35, headroom);
+        rgba[p] = fg;
+        rgba[p + 1] = fg;
+        rgba[p + 2] = fg;
+        rgba[p + 3] = ditherAlpha3(target, dither);
       }
-    } else if (bgLum > 0.65) {
-      if (t255 < -0.15) {
-        rgba[p] = 0;
-        rgba[p + 1] = 0;
-        rgba[p + 2] = 0;
-        rgba[p + 3] = Math.min(3, Math.ceil(-t255 / Math.max(0.5, bgLum)));
-      } else {
-        rgba[p] = 0;
-        rgba[p + 1] = 0;
-        rgba[p + 2] = 0;
-        rgba[p + 3] = 0;
-      }
-    } else if (Math.abs(t255) > 0.15) {
-      const fg = t255 >= 0 ? 255 : 0;
-      const headroom = fg === 255 ? 1 - bgLum : bgLum;
-      rgba[p] = fg;
-      rgba[p + 1] = fg;
-      rgba[p + 2] = fg;
-      rgba[p + 3] = Math.min(3, Math.ceil(Math.abs(t255) / Math.max(0.35, headroom)));
-    } else {
-      rgba[p] = 0;
-      rgba[p + 1] = 0;
-      rgba[p + 2] = 0;
-      rgba[p + 3] = 0;
     }
   }
 }

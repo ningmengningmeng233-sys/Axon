@@ -9,6 +9,7 @@ import {
   unpackPayload,
   type WatermarkPayload,
 } from './codec.ts';
+import { fillCompensatedTileRgba } from './overlay.ts';
 
 // Standard JPEG Annex K.1 luminance quantization table (50% base)
 const JPEG_LUMA_Q50 = [
@@ -405,6 +406,126 @@ test('decode returns null on image without watermark', () => {
   const lightClean = makeUiScene(640, 512, 'light');
   assert.equal(decodeFromImageData(darkClean), null);
   assert.equal(decodeFromImageData(lightClean), null);
+});
+
+test('decode survives overlay fillCompensatedTileRgba + 8-bit alpha composite across 4 skins, non-8px phases, 4 text rows, and both q75/0.8x orders', async () => {
+  const payload: WatermarkPayload = {
+    minuteEpoch: 29_955_600,
+    deviceId: 0x654321,
+    page: 'home',
+    values: [42500, 1890, 210000],
+  };
+  const packed = await packPayload(payload, INTEGRITY_KEY);
+  const tile = renderTile(packed, 256, 3 / 255);
+
+  const skins: ReadonlyArray<{
+    name: string;
+    bg: readonly [number, number, number];
+    card: readonly [number, number, number];
+    ink: readonly [number, number, number];
+    accent: readonly [number, number, number];
+  }> = [
+    { name: 'smoked-glass', bg: [9, 11, 15], card: [21, 26, 35], ink: [238, 244, 252], accent: [102, 157, 246] },
+    { name: 'obsidian-prism', bg: [20, 20, 24], card: [32, 34, 42], ink: [242, 244, 248], accent: [102, 157, 246] },
+    { name: 'warm-carbon', bg: [30, 28, 26], card: [44, 41, 38], ink: [245, 240, 232], accent: [216, 158, 92] },
+    { name: 'daylight-crystal', bg: [233, 239, 247], card: [250, 252, 255], ink: [20, 28, 42], accent: [36, 98, 214] },
+  ];
+
+  const phases: ReadonlyArray<readonly [number, number]> = [
+    [0, 0],
+    [23, 41],
+    [37, 91],
+  ];
+
+  const makeFourRowUiScene = (skin: (typeof skins)[number]): { width: number; height: number; data: Uint8ClampedArray } => {
+    const width = 640;
+    const height = 512;
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        let rgb = skin.bg;
+        const inCard1 = x >= 20 && x < width - 20 && y >= 20 && y < 220;
+        const inCard2 = x >= 20 && x < width - 20 && y >= 240 && y < height - 20;
+        if (inCard1 || inCard2) {
+          rgb = skin.card;
+        }
+        if (
+          (x >= 40 && x < 280 && y >= 48 && y < 62) ||
+          (x >= 40 && x < 340 && y >= 84 && y < 100) ||
+          (x >= 40 && x < 240 && y >= 120 && y < 134) ||
+          (x >= 40 && x < 300 && y >= 270 && y < 286)
+        ) {
+          rgb = skin.ink;
+        }
+        if (x >= width - 160 && x < width - 40 && y >= 46 && y < 78) {
+          rgb = skin.accent;
+        }
+        const p = (y * width + x) * 4;
+        data[p] = rgb[0];
+        data[p + 1] = rgb[1];
+        data[p + 2] = rgb[2];
+        data[p + 3] = 255;
+      }
+    }
+    return { width, height, data };
+  };
+
+  for (const skin of skins) {
+    const clean = makeFourRowUiScene(skin);
+    assert.equal(decodeFromImageData(clean), null, `clean ${skin.name} scene must return null`);
+
+    const bgLum = (0.299 * skin.bg[0] + 0.587 * skin.bg[1] + 0.114 * skin.bg[2]) / 255;
+    const rgba = new Uint8ClampedArray(256 * 256 * 4);
+    fillCompensatedTileRgba(tile, bgLum, rgba);
+
+    for (const [phaseX, phaseY] of phases) {
+      const compData = new Uint8ClampedArray(clean.data);
+      let maxLumDiff255 = 0;
+      for (let y = 0; y < clean.height; y++) {
+        const ty = (((y - phaseY) % 256) + 256) % 256;
+        for (let x = 0; x < clean.width; x++) {
+          const tx = (((x - phaseX) % 256) + 256) % 256;
+          const sp = (ty * 256 + tx) * 4;
+          const alphaByte = rgba[sp + 3];
+          assert.ok(alphaByte <= 3, `alphaByte must stay <= 3, got ${alphaByte}`);
+          if (alphaByte === 0) continue;
+          const a = alphaByte / 255;
+          const dp = (y * clean.width + x) * 4;
+          const rNew = Math.round(rgba[sp] * a + clean.data[dp] * (1 - a));
+          const gNew = Math.round(rgba[sp + 1] * a + clean.data[dp + 1] * (1 - a));
+          const bNew = Math.round(rgba[sp + 2] * a + clean.data[dp + 2] * (1 - a));
+          compData[dp] = rNew;
+          compData[dp + 1] = gNew;
+          compData[dp + 2] = bNew;
+          const oldLum = 0.299 * clean.data[dp] + 0.587 * clean.data[dp + 1] + 0.114 * clean.data[dp + 2];
+          const newLum = 0.299 * rNew + 0.587 * gNew + 0.114 * bNew;
+          const diff = Math.abs(newLum - oldLum);
+          if (diff > maxLumDiff255) maxLumDiff255 = diff;
+        }
+      }
+      assert.ok(maxLumDiff255 <= 3.0001, `${skin.name} max luminance shift exceeded 3/255: ${maxLumDiff255}`);
+
+      const composited = { width: clean.width, height: clean.height, data: compData };
+      const q75ThenScale = bilinearScale(simulateJpegQuality(composited, 75), 0.8);
+      const scaleThenQ75 = simulateJpegQuality(bilinearScale(composited, 0.8), 75);
+
+      const variants: Array<[string, { width: number; height: number; data: Uint8ClampedArray }]> = [
+        ['q75->0.8x', q75ThenScale],
+        ['0.8x->q75', scaleThenQ75],
+      ];
+
+      for (const [label, img] of variants) {
+        const decoded = decodeFromImageData(img);
+        assert.ok(decoded !== null, `${skin.name} phase=(${phaseX},${phaseY}) ${label} returned null`);
+        const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+        assert.ok(unpacked !== null && unpacked.macOk, `${skin.name} phase=(${phaseX},${phaseY}) ${label} MAC failed`);
+        assert.equal(unpacked.payload.page, payload.page);
+        assert.equal(unpacked.payload.deviceId, payload.deviceId);
+        assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+        assert.deepEqual(unpacked.payload.values, payload.values);
+      }
+    }
+  }
 });
 
 test('codec files contain zero forbidden substring', () => {

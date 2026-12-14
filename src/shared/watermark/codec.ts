@@ -19,16 +19,16 @@ const PAYLOAD_BYTES = 20;
 const BODY_BYTES = 14;
 const MAC_BYTES = 6;
 const TILE_DIM = 256;
-const BLOCK_DIM = 8;
-const BLOCKS_PER_SIDE = TILE_DIM / BLOCK_DIM;
-const TOTAL_BLOCKS = BLOCKS_PER_SIDE * BLOCKS_PER_SIDE;
+const MACRO_DIM = 16;
+const MACROS_PER_SIDE = TILE_DIM / MACRO_DIM;
+const TOTAL_MACROS = MACROS_PER_SIDE * MACROS_PER_SIDE;
 const MAX_NORM_OFFSET = 3 / 255;
 
-const RS_N = 32;
+const RS_N = 28;
 const RS_K = 20;
 const RS_PARITY = RS_N - RS_K;
 const RS_DATA_BITS = RS_N * 8;
-const BLOCK_REPS = 3;
+const PILOT_MACROS = TOTAL_MACROS - RS_DATA_BITS; // 32 dedicated 16x16 pilot blocks
 
 const PAGE_TO_CODE: Record<WatermarkPage, number> = {
   home: 0,
@@ -38,17 +38,6 @@ const PAGE_TO_CODE: Record<WatermarkPage, number> = {
 };
 
 const CODE_TO_PAGE: ReadonlyArray<WatermarkPage> = ['home', 'trends', 'dash', 'verify'];
-
-const PILOT_FREQS: ReadonlyArray<readonly [number, number, number]> = [
-  [9, 7, 0.25],
-  [-9, 7, 1.45],
-  [5, 11, 2.65],
-  [-5, 11, 0.85],
-  [13, 10, 2.05],
-  [-13, 10, 3.10],
-  [8, 15, 1.15],
-  [-8, 15, 2.35],
-];
 
 // --- 16-bit scientific value encoding: sign(1b) | exp(4b, 10^(exp-4)) | mantissa(11b, 0..2047) ---
 
@@ -289,17 +278,16 @@ function rsDecode(received: Uint8Array): { data: Uint8Array; corrected: number }
           newLoc[k] = gfMul(oldLoc[k], delta);
         }
         const invDelta = gfInv(delta);
+        const nextOld = new Array<number>(errLoc.length);
         for (let k = 0; k < errLoc.length; k++) {
-          oldLoc[k] = gfMul(errLoc[k], invDelta);
+          nextOld[k] = gfMul(errLoc[k], invDelta);
         }
         errLoc = newLoc;
-      } else {
-        oldLoc = oldLoc.slice();
+        oldLoc = nextOld;
       }
-      const scale = delta;
       for (let k = 0; k < oldLoc.length; k++) {
         if (k < errLoc.length) {
-          errLoc[k] ^= gfMul(scale, oldLoc[k]);
+          errLoc[k] ^= gfMul(delta, oldLoc[k]);
         }
       }
     }
@@ -359,7 +347,7 @@ function rsDecode(received: Uint8Array): { data: Uint8Array; corrected: number }
       return null;
     }
 
-    const mag = gfDiv(num, den);
+    const mag = gfMul(gfPow(2, power), gfDiv(num, den));
     msg[pos] ^= mag;
   }
 
@@ -373,11 +361,11 @@ function rsDecode(received: Uint8Array): { data: Uint8Array; corrected: number }
   return { data: msg.subarray(0, RS_K), corrected: errCount };
 }
 
-// --- Tile Geometry, Pilot & 8x8 DCT Data Basis ---
+// --- Tile Geometry: 32 Dedicated 16x16 Pilot Blocks + 224 RS(28,20) Data Macro-Blocks ---
 
-const PILOT_BLOCK_MASK = new Uint8Array(TOTAL_BLOCKS);
-const DATA_BLOCK_INDICES: number[] = [];
-const BLOCK_SIGN = new Int8Array(TOTAL_BLOCKS);
+const DATA_MACRO_INDICES: number[] = [];
+const PILOT_MACRO_INDICES: number[] = [];
+const MACRO_SIGN = new Int8Array(TOTAL_MACROS);
 
 (() => {
   let seed = 0x9e3779b9;
@@ -388,48 +376,52 @@ const BLOCK_SIGN = new Int8Array(TOTAL_BLOCKS);
     return seed >>> 0;
   };
 
-  for (let by = 0; by < BLOCKS_PER_SIDE; by++) {
-    for (let bx = 0; bx < BLOCKS_PER_SIDE; bx++) {
-      const idx = by * BLOCKS_PER_SIDE + bx;
-      BLOCK_SIGN[idx] = (nextRand() & 1) === 0 ? 1 : -1;
-      if ((bx & 1) === 0 && (by & 1) === 0) {
-        PILOT_BLOCK_MASK[idx] = 1;
-      } else {
-        DATA_BLOCK_INDICES.push(idx);
+  const used = new Uint8Array(TOTAL_MACROS);
+
+  // Lattice A (10 blocks): reinforces (16, 16) cycles/256px
+  for (let my = 0; my < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 10; my++) {
+    for (let mx = 0; mx < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 10; mx++) {
+      if (((mx + my) & 7) === 0 && ((mx - my + 16) & 7) !== 0) {
+        const mIdx = my * MACROS_PER_SIDE + mx;
+        used[mIdx] = 1;
+        PILOT_MACRO_INDICES.push(mIdx);
+        MACRO_SIGN[mIdx] = ((mx + my) & 15) === 0 ? 1 : -1;
       }
     }
   }
 
-  // Deterministic Fisher-Yates shuffle of DATA_BLOCK_INDICES
-  for (let i = DATA_BLOCK_INDICES.length - 1; i > 0; i--) {
-    const j = nextRand() % (i + 1);
-    const tmp = DATA_BLOCK_INDICES[i];
-    DATA_BLOCK_INDICES[i] = DATA_BLOCK_INDICES[j];
-    DATA_BLOCK_INDICES[j] = tmp;
-  }
-})();
-
-// Precompute 8x8 differential DCT basis: D(1,2) - D(2,1)
-const BASIS_DIFF = new Float32Array(BLOCK_DIM * BLOCK_DIM);
-const BASIS_12 = new Float32Array(BLOCK_DIM * BLOCK_DIM);
-const BASIS_21 = new Float32Array(BLOCK_DIM * BLOCK_DIM);
-let BASIS_DIFF_PEAK = 0;
-
-(() => {
-  const c1 = (x: number, u: number): number => Math.cos(((2 * x + 1) * u * Math.PI) / 16);
-  for (let ly = 0; ly < BLOCK_DIM; ly++) {
-    for (let lx = 0; lx < BLOCK_DIM; lx++) {
-      const b12 = 0.25 * c1(lx, 1) * c1(ly, 2);
-      const b21 = 0.25 * c1(lx, 2) * c1(ly, 1);
-      const diff = b12 - b21;
-      const idx = ly * BLOCK_DIM + lx;
-      BASIS_12[idx] = b12;
-      BASIS_21[idx] = b21;
-      BASIS_DIFF[idx] = diff;
-      const absDiff = Math.abs(diff);
-      if (absDiff > BASIS_DIFF_PEAK) {
-        BASIS_DIFF_PEAK = absDiff;
+  // Lattice B (10 blocks): reinforces (16, -16) cycles/256px
+  for (let my = 0; my < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 20; my++) {
+    for (let mx = 0; mx < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 20; mx++) {
+      const mIdx = my * MACROS_PER_SIDE + mx;
+      if (used[mIdx] === 0 && ((mx - my + 16) & 7) === 0) {
+        used[mIdx] = 1;
+        PILOT_MACRO_INDICES.push(mIdx);
+        MACRO_SIGN[mIdx] = ((mx - my + 16) & 15) === 0 ? 1 : -1;
       }
+    }
+  }
+
+  const remaining: number[] = [];
+  for (let i = 0; i < TOTAL_MACROS; i++) {
+    if (used[i] === 0) remaining.push(i);
+  }
+  for (let i = remaining.length - 1; i > 0; i--) {
+    const j = nextRand() % (i + 1);
+    const tmp = remaining[i];
+    remaining[i] = remaining[j];
+    remaining[j] = tmp;
+  }
+
+  // 12 symmetry-breaking PN pilot blocks (unique global phase) + 224 data blocks
+  for (let i = 0; i < remaining.length; i++) {
+    const mIdx = remaining[i];
+    if (PILOT_MACRO_INDICES.length < PILOT_MACROS) {
+      PILOT_MACRO_INDICES.push(mIdx);
+      MACRO_SIGN[mIdx] = (i & 1) === 0 ? 1 : -1;
+    } else {
+      DATA_MACRO_INDICES.push(mIdx);
+      MACRO_SIGN[mIdx] = (nextRand() & 1) === 0 ? 1 : -1;
     }
   }
 })();
@@ -437,27 +429,19 @@ let BASIS_DIFF_PEAK = 0;
 const PILOT_TEMPLATE_256 = new Float32Array(TILE_DIM * TILE_DIM);
 
 (() => {
-  let maxAbs = 0;
-  const raw = new Float32Array(TILE_DIM * TILE_DIM);
-  for (let y = 0; y < TILE_DIM; y++) {
-    const by = y >> 3;
-    for (let x = 0; x < TILE_DIM; x++) {
-      const bx = x >> 3;
-      const bIdx = by * BLOCKS_PER_SIDE + bx;
-      if (PILOT_BLOCK_MASK[bIdx] === 0) continue;
-      let sum = 0;
-      for (let k = 0; k < PILOT_FREQS.length; k++) {
-        const [fx, fy, phase] = PILOT_FREQS[k];
-        sum += Math.cos((2 * Math.PI * (fx * x + fy * y)) / TILE_DIM + phase);
+  for (let p = 0; p < PILOT_MACRO_INDICES.length; p++) {
+    const mIdx = PILOT_MACRO_INDICES[p];
+    const mx = mIdx & (MACROS_PER_SIDE - 1);
+    const my = mIdx >> 4;
+    const sign = MACRO_SIGN[mIdx];
+    const baseX = mx * MACRO_DIM;
+    const baseY = my * MACRO_DIM;
+    for (let ly = 0; ly < MACRO_DIM; ly++) {
+      const rowOff = (baseY + ly) * TILE_DIM + baseX;
+      for (let lx = 0; lx < MACRO_DIM; lx++) {
+        PILOT_TEMPLATE_256[rowOff + lx] = sign;
       }
-      raw[y * TILE_DIM + x] = sum;
-      const a = Math.abs(sum);
-      if (a > maxAbs) maxAbs = a;
     }
-  }
-  const norm = maxAbs > 0 ? 1 / maxAbs : 1;
-  for (let i = 0; i < raw.length; i++) {
-    PILOT_TEMPLATE_256[i] = raw[i] * norm;
   }
 })();
 
@@ -476,44 +460,33 @@ export function renderTile(bits: Uint8Array, tileSize: 256, amplitude: number): 
   for (let i = 0; i < out.length; i++) {
     const p = PILOT_TEMPLATE_256[i];
     if (p !== 0) {
-      out[i] = clampOffset(p * maxOffset, maxOffset);
+      out[i] = p * maxOffset;
     }
   }
 
-  // Data blocks: 768 blocks = 3 reps * 256 bits
-  const dataScale = maxOffset / BASIS_DIFF_PEAK;
-  const totalDataSlots = RS_DATA_BITS * BLOCK_REPS;
-  for (let slot = 0; slot < totalDataSlots; slot++) {
-    const bitIdx = slot % RS_DATA_BITS;
+  // Data blocks get full [-maxOffset, +maxOffset]
+  for (let bitIdx = 0; bitIdx < RS_DATA_BITS; bitIdx++) {
     const byteIdx = bitIdx >> 3;
     const bitInByte = 7 - (bitIdx & 7);
     const bitVal = (encoded[byteIdx] >>> bitInByte) & 1;
     const bitSign = bitVal === 1 ? 1 : -1;
 
-    const bIdx = DATA_BLOCK_INDICES[slot];
-    const bx = bIdx & (BLOCKS_PER_SIDE - 1);
-    const by = bIdx >> 5;
-    const blockSign = BLOCK_SIGN[bIdx];
-    const amp = bitSign * blockSign * dataScale;
+    const mIdx = DATA_MACRO_INDICES[bitIdx];
+    const mx = mIdx & (MACROS_PER_SIDE - 1);
+    const my = mIdx >> 4;
+    const delta = bitSign * MACRO_SIGN[mIdx] * maxOffset;
 
-    const baseX = bx * BLOCK_DIM;
-    const baseY = by * BLOCK_DIM;
-    for (let ly = 0; ly < BLOCK_DIM; ly++) {
+    const baseX = mx * MACRO_DIM;
+    const baseY = my * MACRO_DIM;
+    for (let ly = 0; ly < MACRO_DIM; ly++) {
       const rowOff = (baseY + ly) * TILE_DIM + baseX;
-      const bOff = ly * BLOCK_DIM;
-      for (let lx = 0; lx < BLOCK_DIM; lx++) {
-        out[rowOff + lx] = clampOffset(amp * BASIS_DIFF[bOff + lx], maxOffset);
+      for (let lx = 0; lx < MACRO_DIM; lx++) {
+        out[rowOff + lx] = delta;
       }
     }
   }
 
   return out;
-}
-
-function clampOffset(val: number, maxOffset: number): number {
-  if (val > maxOffset) return maxOffset;
-  if (val < -maxOffset) return -maxOffset;
-  return val;
 }
 
 // --- Fast Radix-2 1D & 2D FFT ---
@@ -602,10 +575,32 @@ function fft2d(re: Float32Array, im: Float32Array, n: number, inverse: boolean):
 
 const PILOT_FFT_RE = new Float32Array(TILE_DIM * TILE_DIM);
 const PILOT_FFT_IM = new Float32Array(TILE_DIM * TILE_DIM);
+const PILOT_SPECTRAL_PEAKS: Array<{ fx: number; fy: number; weight: number }> = [];
 
 (() => {
   PILOT_FFT_RE.set(PILOT_TEMPLATE_256);
   fft2d(PILOT_FFT_RE, PILOT_FFT_IM, TILE_DIM, false);
+
+  const cands: Array<{ fx: number; fy: number; power: number }> = [];
+  for (let ky = 5; ky <= 22; ky++) {
+    for (let kx = -22; kx <= 22; kx++) {
+      if (Math.abs(kx) < 5) continue;
+      if (kx * kx + ky * ky > 24 * 24) continue;
+      const ux = ((kx % TILE_DIM) + TILE_DIM) % TILE_DIM;
+      const idx = ky * TILE_DIM + ux;
+      const p = PILOT_FFT_RE[idx] * PILOT_FFT_RE[idx] + PILOT_FFT_IM[idx] * PILOT_FFT_IM[idx];
+      cands.push({ fx: kx, fy: ky, power: p });
+    }
+  }
+  cands.sort((a, b) => b.power - a.power);
+  const maxP = cands.length > 0 ? cands[0].power : 1;
+  for (let i = 0; i < Math.min(16, cands.length); i++) {
+    PILOT_SPECTRAL_PEAKS.push({
+      fx: cands[i].fx,
+      fy: cands[i].fy,
+      weight: cands[i].power / maxP,
+    });
+  }
 })();
 
 // --- Decoding Pipeline ---
@@ -614,7 +609,7 @@ function computeCleanResidual(
   data: Uint8ClampedArray,
   width: number,
   height: number,
-): Float32Array {
+): { residual: Float32Array; weights: Float32Array } {
   const n = width * height;
   const lum = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -622,58 +617,93 @@ function computeCleanResidual(
     lum[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
   }
 
-  // Separable 15x15 box mean (radius = 7)
-  const rad = 7;
+  // Edge-stop separable bilateral mean (radius = 14, stride = 2) so UI card borders
+  // and text strokes never bleed halos into adjacent watermarked backgrounds.
+  const rad = 14;
+  const step = 2;
+  const edgeThresh = 7.5;
   const tmp = new Float32Array(n);
+
   for (let y = 0; y < height; y++) {
     const row = y * width;
-    let sum = 0;
-    let count = 0;
-    const initEnd = Math.min(width - 1, rad);
-    for (let x = 0; x <= initEnd; x++) {
-      sum += lum[row + x];
-      count++;
-    }
     for (let x = 0; x < width; x++) {
-      if (x > rad) {
-        sum -= lum[row + x - rad - 1];
-        count--;
+      const center = lum[row + x];
+      let sum = center;
+      let count = 1;
+      const xMin = Math.max(0, x - rad);
+      const xMax = Math.min(width - 1, x + rad);
+      for (let nx = x - step; nx >= xMin; nx -= step) {
+        const v = lum[row + nx];
+        if (Math.abs(v - center) <= edgeThresh) {
+          sum += v;
+          count++;
+        }
       }
-      if (x > 0 && x + rad < width) {
-        sum += lum[row + x + rad];
-        count++;
+      for (let nx = x + step; nx <= xMax; nx += step) {
+        const v = lum[row + nx];
+        if (Math.abs(v - center) <= edgeThresh) {
+          sum += v;
+          count++;
+        }
       }
       tmp[row + x] = sum / count;
     }
   }
 
-  const out = new Float32Array(n);
-  for (let x = 0; x < width; x++) {
-    let sum = 0;
-    let count = 0;
-    const initEnd = Math.min(height - 1, rad);
-    for (let y = 0; y <= initEnd; y++) {
-      sum += tmp[y * width + x];
-      count++;
-    }
-    for (let y = 0; y < height; y++) {
-      if (y > rad) {
-        sum -= tmp[(y - rad - 1) * width + x];
-        count--;
+  const residual = new Float32Array(n);
+  const weights = new Float32Array(n);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const yMin = Math.max(0, y - rad);
+    const yMax = Math.min(height - 1, y + rad);
+    const ryMin = Math.max(0, y - 2);
+    const ryMax = Math.min(height - 1, y + 2);
+
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      const centerTmp = tmp[idx];
+      let sum = centerTmp;
+      let count = 1;
+      for (let ny = y - step; ny >= yMin; ny -= step) {
+        const v = tmp[ny * width + x];
+        if (Math.abs(v - centerTmp) <= edgeThresh) {
+          sum += v;
+          count++;
+        }
       }
-      if (y > 0 && y + rad < height) {
-        sum += tmp[(y + rad) * width + x];
-        count++;
+      for (let ny = y + step; ny <= yMax; ny += step) {
+        const v = tmp[ny * width + x];
+        if (Math.abs(v - centerTmp) <= edgeThresh) {
+          sum += v;
+          count++;
+        }
       }
-      const idx = y * width + x;
+
       const diff = lum[idx] - sum / count;
-      // Soft-gate strong UI edges & text strokes (> ~12 levels) while keeping +/-3 intact
-      const weight = Math.exp(-(diff * diff) / 144);
-      out[idx] = diff * weight;
+
+      // 5x5 local range check: suppress pixels directly on sharp UI borders/text strokes
+      let minV = lum[idx];
+      let maxV = minV;
+      const rxMin = Math.max(0, x - 2);
+      const rxMax = Math.min(width - 1, x + 2);
+      for (let ry = ryMin; ry <= ryMax; ry++) {
+        const rRow = ry * width;
+        for (let rx = rxMin; rx <= rxMax; rx++) {
+          const lv = lum[rRow + rx];
+          if (lv < minV) minV = lv;
+          if (lv > maxV) maxV = lv;
+        }
+      }
+      const range = maxV - minV;
+      const excess = Math.max(0, range - 6);
+      const w = Math.exp(-(excess * excess) / 16) * Math.exp(-(diff * diff) / 100);
+      weights[idx] = w;
+      residual[idx] = diff * w;
     }
   }
 
-  return out;
+  return { residual, weights };
 }
 
 function estimateScaleCandidates(
@@ -690,12 +720,18 @@ function estimateScaleCandidates(
   const startX = width > fftN ? (width - fftN) >> 1 : 0;
   const startY = height > fftN ? (height - fftN) >> 1 : 0;
 
+  const taper = (idx: number, len: number): number => {
+    const d = Math.min(idx, len - 1 - idx);
+    if (d >= 16) return 1;
+    return 0.5 * (1 - Math.cos((Math.PI * (d + 0.5)) / 16));
+  };
+
   for (let y = 0; y < copyH; y++) {
+    const wy = taper(y, copyH);
     const srcOff = (startY + y) * width + startX;
     const dstOff = y * fftN;
     for (let x = 0; x < copyW; x++) {
-      // Mild edge taper only when cropping inside larger image
-      re[dstOff + x] = residual[srcOff + x];
+      re[dstOff + x] = residual[srcOff + x] * wy * taper(x, copyW);
     }
   }
 
@@ -727,26 +763,33 @@ function estimateScaleCandidates(
     );
   };
 
+  let bandSum = 0;
+  let bandCount = 0;
+  for (let ky = 16; ky <= 64; ky += 4) {
+    for (let kx = 16; kx <= 64; kx += 4) {
+      bandSum += power[ky * fftN + kx] + power[ky * fftN + (fftN - kx)];
+      bandCount += 2;
+    }
+  }
+  const noiseFloor = 0.2 * (bandSum / Math.max(1, bandCount)) + 1e-6;
+
   const scoreScale = (s: number): number => {
     const factor = fftN / (TILE_DIM * s);
-    let signal = 0;
-    let noise = 0;
-    for (let k = 0; k < PILOT_FREQS.length; k++) {
-      const [fx, fy] = PILOT_FREQS[k];
-      const px = fx * factor;
-      const py = fy * factor;
+    let score = 0;
+    for (let k = 0; k < PILOT_SPECTRAL_PEAKS.length; k++) {
+      const peak = PILOT_SPECTRAL_PEAKS[k];
+      const px = peak.fx * factor;
+      const py = peak.fy * factor;
       const p = samplePower(px, py);
-      signal += p;
-      // Local background ring (+/-3 bins away)
       const bg =
         0.25 *
         (samplePower(px + 3, py) +
           samplePower(px - 3, py) +
           samplePower(px, py + 3) +
           samplePower(px, py - 3));
-      noise += bg;
+      score += peak.weight * Math.log1p(p / (bg + noiseFloor));
     }
-    return signal / (noise + 1e-6);
+    return score;
   };
 
   // Coarse sweep 0.50 .. 1.50
@@ -758,11 +801,11 @@ function estimateScaleCandidates(
   scores.sort((a, b) => b.score - a.score);
 
   const refined: number[] = [];
-  for (let c = 0; c < Math.min(4, scores.length); c++) {
+  for (let c = 0; c < scores.length; c++) {
     const center = scores[c].s;
     let duplicate = false;
     for (let r = 0; r < refined.length; r++) {
-      if (Math.abs(refined[r] - center) < 0.015) {
+      if (Math.abs(refined[r] - center) < 0.025) {
         duplicate = true;
         break;
       }
@@ -781,7 +824,7 @@ function estimateScaleCandidates(
       }
     }
     refined.push(bestS);
-    if (refined.length >= 3) break;
+    if (refined.length >= 6) break;
   }
 
   return refined;
@@ -789,12 +832,13 @@ function estimateScaleCandidates(
 
 function foldResampledResidual(
   residual: Float32Array,
+  weights: Float32Array,
   width: number,
   height: number,
   scale: number,
 ): Float32Array {
   const out = new Float32Array(TILE_DIM * TILE_DIM);
-  const counts = new Float32Array(TILE_DIM * TILE_DIM);
+  const wSum = new Float32Array(TILE_DIM * TILE_DIM);
 
   const dstW = Math.floor((width - 1) / scale);
   const dstH = Math.floor((height - 1) / scale);
@@ -817,26 +861,39 @@ function foldResampledResidual(
       const x0 = Math.floor(sx);
       const tx = sx - x0;
       const x1 = x0 + 1 < width ? x0 + 1 : x0;
+      const k00 = (1 - tx) * (1 - ty);
+      const k10 = tx * (1 - ty);
+      const k01 = (1 - tx) * ty;
+      const k11 = tx * ty;
       const val =
-        residual[row0 + x0] * (1 - tx) * (1 - ty) +
-        residual[row0 + x1] * tx * (1 - ty) +
-        residual[row1 + x0] * (1 - tx) * ty +
-        residual[row1 + x1] * tx * ty;
+        residual[row0 + x0] * k00 +
+        residual[row0 + x1] * k10 +
+        residual[row1 + x0] * k01 +
+        residual[row1 + x1] * k11;
+      const w =
+        weights[row0 + x0] * k00 +
+        weights[row0 + x1] * k10 +
+        weights[row1 + x0] * k01 +
+        weights[row1 + x1] * k11;
       const dstIdx = dstRow + (ux & (TILE_DIM - 1));
       out[dstIdx] += val;
-      counts[dstIdx] += 1;
+      wSum[dstIdx] += w;
     }
   }
 
   for (let i = 0; i < out.length; i++) {
-    if (counts[i] > 0) {
-      out[i] /= counts[i];
+    if (wSum[i] > 1e-4) {
+      out[i] /= wSum[i];
+    } else {
+      out[i] = 0;
     }
   }
   return out;
 }
 
-function findTilePhase(folded: Float32Array): { dx: number; dy: number; zScore: number } {
+function findTilePhaseCandidates(
+  folded: Float32Array,
+): Array<{ dx: number; dy: number; zScore: number }> {
   const n = TILE_DIM * TILE_DIM;
   const re = new Float32Array(n);
   const im = new Float32Array(n);
@@ -869,14 +926,34 @@ function findTilePhase(folded: Float32Array): { dx: number; dy: number; zScore: 
     }
   }
   const mean = sum / n;
-  const variance = Math.max(1e-12, sumSq / n - mean * mean);
-  const zScore = (maxVal - mean) / Math.sqrt(variance);
+  const std = Math.sqrt(Math.max(1e-12, sumSq / n - mean * mean));
+  const dx0 = bestIdx & (TILE_DIM - 1);
+  const dy0 = bestIdx >> 8;
+  const z0 = (maxVal - mean) / std;
+  const out: Array<{ dx: number; dy: number; zScore: number }> = [{ dx: dx0, dy: dy0, zScore: z0 }];
 
-  return {
-    dx: bestIdx & (TILE_DIM - 1),
-    dy: bestIdx >> 8,
-    zScore,
-  };
+  // Second well-separated peak in case a lattice sidelobe competes
+  let secondVal = -Infinity;
+  let secondIdx = -1;
+  for (let i = 0; i < n; i++) {
+    const v = re[i];
+    if (v <= secondVal) continue;
+    const x = i & (TILE_DIM - 1);
+    const y = i >> 8;
+    const adx = Math.min(Math.abs(x - dx0), TILE_DIM - Math.abs(x - dx0));
+    const ady = Math.min(Math.abs(y - dy0), TILE_DIM - Math.abs(y - dy0));
+    if (adx < 6 && ady < 6) continue;
+    secondVal = v;
+    secondIdx = i;
+  }
+  if (secondIdx >= 0) {
+    const z1 = (secondVal - mean) / std;
+    if (z1 >= 3.0) {
+      out.push({ dx: secondIdx & (TILE_DIM - 1), dy: secondIdx >> 8, zScore: z1 });
+    }
+  }
+
+  return out;
 }
 
 function extractPayloadFromAlignedTile(
@@ -885,33 +962,24 @@ function extractPayloadFromAlignedTile(
   dy: number,
 ): Uint8Array | null {
   const llrs = new Float32Array(RS_DATA_BITS);
-  const totalDataSlots = RS_DATA_BITS * BLOCK_REPS;
+  for (let bitIdx = 0; bitIdx < RS_DATA_BITS; bitIdx++) {
+    const mIdx = DATA_MACRO_INDICES[bitIdx];
+    const mx = mIdx & (MACROS_PER_SIDE - 1);
+    const my = mIdx >> 4;
+    const baseX = mx * MACRO_DIM;
+    const baseY = my * MACRO_DIM;
 
-  for (let slot = 0; slot < totalDataSlots; slot++) {
-    const bIdx = DATA_BLOCK_INDICES[slot];
-    const bx = bIdx & (BLOCKS_PER_SIDE - 1);
-    const by = bIdx >> 5;
-    const baseX = bx * BLOCK_DIM;
-    const baseY = by * BLOCK_DIM;
-
-    let c12 = 0;
-    let c21 = 0;
-    for (let ly = 0; ly < BLOCK_DIM; ly++) {
+    // Integrate inner 12x12 core of each 16x16 macro-block to avoid 0.8x boundary blur
+    let sum = 0;
+    for (let ly = 2; ly < MACRO_DIM - 2; ly++) {
       const sy = (baseY + ly + dy) & (TILE_DIM - 1);
       const rowOff = sy * TILE_DIM;
-      const bOff = ly * BLOCK_DIM;
-      for (let lx = 0; lx < BLOCK_DIM; lx++) {
+      for (let lx = 2; lx < MACRO_DIM - 2; lx++) {
         const sx = (baseX + lx + dx) & (TILE_DIM - 1);
-        const px = folded[rowOff + sx];
-        const bIdxPix = bOff + lx;
-        c12 += px * BASIS_12[bIdxPix];
-        c21 += px * BASIS_21[bIdxPix];
+        sum += folded[rowOff + sx];
       }
     }
-
-    const diff = (c12 - c21) * BLOCK_SIGN[bIdx];
-    const bitIdx = slot % RS_DATA_BITS;
-    llrs[bitIdx] += diff;
+    llrs[bitIdx] = sum * MACRO_SIGN[mIdx];
   }
 
   const hardBytes = new Uint8Array(RS_N);
@@ -926,20 +994,22 @@ function extractPayloadFromAlignedTile(
     return new Uint8Array(direct.data);
   }
 
-  // Chase-style soft-decision retry on up to 3 weakest bits
+  // Chase-style soft-decision retry on up to 4 weakest bits
   const weakOrder = Array.from({ length: RS_DATA_BITS }, (_, idx) => idx).sort(
     (a, b) => Math.abs(llrs[a]) - Math.abs(llrs[b]),
   );
   const w0 = weakOrder[0];
   const w1 = weakOrder[1];
   const w2 = weakOrder[2];
-  for (let mask = 1; mask < 8; mask++) {
+  const w3 = weakOrder[3];
+  for (let mask = 1; mask < 16; mask++) {
     const candidate = new Uint8Array(hardBytes);
     if (mask & 1) candidate[w0 >> 3] ^= 1 << (7 - (w0 & 7));
     if (mask & 2) candidate[w1 >> 3] ^= 1 << (7 - (w1 & 7));
     if (mask & 4) candidate[w2 >> 3] ^= 1 << (7 - (w2 & 7));
+    if (mask & 8) candidate[w3 >> 3] ^= 1 << (7 - (w3 & 7));
     const decoded = rsDecode(candidate);
-    if (decoded !== null && decoded.corrected <= 5) {
+    if (decoded !== null && decoded.corrected <= 3) {
       return new Uint8Array(decoded.data);
     }
   }
@@ -957,7 +1027,7 @@ export function decodeFromImageData(img: {
     return null;
   }
 
-  const residual = computeCleanResidual(data, width, height);
+  const { residual, weights } = computeCleanResidual(data, width, height);
   const scaleCandidates = estimateScaleCandidates(residual, width, height);
 
   for (let c = 0; c < scaleCandidates.length; c++) {
@@ -966,13 +1036,16 @@ export function decodeFromImageData(img: {
     for (let t = 0; t < offsets.length; t++) {
       const s = baseScale + offsets[t];
       if (s < 0.48 || s > 1.52) continue;
-      const folded = foldResampledResidual(residual, width, height, s);
-      const { dx, dy, zScore } = findTilePhase(folded);
-      if (zScore < 5.0) continue;
+      const folded = foldResampledResidual(residual, weights, width, height, s);
+      const phases = findTilePhaseCandidates(folded);
+      for (let p = 0; p < phases.length; p++) {
+        const { dx, dy, zScore } = phases[p];
+        if (zScore < 3.0) continue;
 
-      const decoded = extractPayloadFromAlignedTile(folded, dx, dy);
-      if (decoded !== null) {
-        return decoded;
+        const decoded = extractPayloadFromAlignedTile(folded, dx, dy);
+        if (decoded !== null) {
+          return decoded;
+        }
       }
     }
   }
