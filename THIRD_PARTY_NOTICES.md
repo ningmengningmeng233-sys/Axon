@@ -168,3 +168,35 @@ SOFTWARE.
 
 - **Paper**: *One Token Is Enough: Fingerprinting Large Language Models via Single-Token Output Distributions*
 - **Usage in LingoHub**: Behavioral single-token output distribution sampling methodology (orthogonal multi-prompt single-token probes with Jensen-Shannon divergence comparison against local baselines) adapted into `src-tauri/src/fingerprint.rs`.
+
+---
+
+## 7. gemini-web2api-go (`zexadev/gemini-web2api-go`)
+
+- **Repository**: https://github.com/zexadev/gemini-web2api-go
+- **License**: MIT License
+- **Usage in LingoHub**: Pinned upstream local Gemini Web-to-API gateway binary (`v4.34.1`, SHA-256 verified on demand into `<app_data>/bin/`), plus OpenAI-compatible normalization, tool schema compaction, 1M context budgeting, and proxy cooldown reset patterns adapted into `src-tauri/src/webquota/`.
+
+```text
+MIT License
+
+Copyright (c) zexadev/gemini-web2api-go contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

@@ -204,3 +204,20 @@ test('build:wm-verify outputs self-contained offline HTML without forbidden term
     assert.equal(content.includes(forbidden), false, `${rel} must not contain forbidden term`);
   }
 });
+
+test('release packaging scripts forbid wm-verify, runtime DBs, and gemini-web2api-go in lite', () => {
+  const here = decodeURIComponent(new URL('.', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const root = path.resolve(here, '..', '..');
+
+  const winPkg = fs.readFileSync(path.join(root, 'scripts', 'package_release.mjs'), 'utf8');
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*wm-verify/);
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*gemini\\\.db/);
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*webquota_usage\\\.json/);
+  assert.match(winPkg, /LITE_ONLY_FORBIDDEN_PATTERNS[\s\S]*gemini-web2api-go/);
+
+  const macPkg = fs.readFileSync(path.join(root, 'scripts', 'package_release_mac.sh'), 'utf8');
+  assert.match(macPkg, /wm-verify/);
+  assert.match(macPkg, /gemini-web2api-go/);
+  assert.match(macPkg, /webquota_usage\\\.json/);
+  assert.match(macPkg, /\\\.db\$/);
+});

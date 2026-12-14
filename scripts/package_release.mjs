@@ -111,8 +111,11 @@ const thirdPartyPath = path.join(root, 'THIRD_PARTY_NOTICES.md');
 assert.ok(fs.existsSync(thirdPartyPath), `Missing required ${thirdPartyPath}`);
 const thirdPartyText = fs.readFileSync(thirdPartyPath, 'utf8');
 assert.ok(
-  /MIT License/.test(thirdPartyText) && /0kzh\/glisse/.test(thirdPartyText) && /Sword-New-New\/Gemini-Bridge/.test(thirdPartyText),
-  'THIRD_PARTY_NOTICES.md must preserve MIT license notices for 0kzh/glisse and Sword-New-New/Gemini-Bridge',
+  /MIT License/.test(thirdPartyText)
+    && /0kzh\/glisse/.test(thirdPartyText)
+    && /Sword-New-New\/Gemini-Bridge/.test(thirdPartyText)
+    && /zexadev\/gemini-web2api-go/.test(thirdPartyText),
+  'THIRD_PARTY_NOTICES.md must preserve MIT license notices for 0kzh/glisse, Sword-New-New/Gemini-Bridge, and zexadev/gemini-web2api-go',
 );
 
 const outDir = path.join(root, 'release-dist');
@@ -184,6 +187,9 @@ const FORBIDDEN_PATTERNS = [
   { name: 'checkpoints', re: /checkpoints/i },
   { name: 'webview2', re: /webview2/i },
   { name: 'e2e_test_hooks', re: /e2e-test-hooks/i },
+  { name: 'wm_verify', re: /(?:^|\/)wm-verify(?:$|\/)/i },
+  { name: 'gemini_db', re: /(?:^|\/)gemini\.db(?:\.[^/]*)?$/i },
+  { name: 'webquota_usage.json', re: /(?:^|\/)webquota_usage\.json(?:\.[^/]*)?$/i },
 ];
 
 const LITE_ONLY_FORBIDDEN_PATTERNS = [
@@ -191,6 +197,7 @@ const LITE_ONLY_FORBIDDEN_PATTERNS = [
   { name: 'gemini_ext_in_lite', re: /(?:gemini-extension|智枢-Gemini网页伴侣扩展|lingohub-gemini|bridge_overlay\.js|manifest\.(?:chromium|firefox)\.json)/i },
   { name: 'react_in_lite', re: /(?:^|\/)react(?:-dom)?(?:\.min|\.production)?\.js$/i },
   { name: 'webp_encoder_in_lite', re: /(?:cwebp|dwebp|libwebp|webp[-_]?enc)/i },
+  { name: 'gemini_web2api_go_in_lite', re: /(?:^|\/)gemini-web2api-go(?:\.exe|$|\/)/i },
 ];
 
 function copyDirRecursive(srcDir, dstDir) {
@@ -415,6 +422,11 @@ const cfCandidates = [
   path.join(root, 'release-portable', 'data', 'bin', 'cloudflared.exe'),
 ];
 const cfBin = cfCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024);
+const wqCandidates = [
+  path.join(outDir, '_cache', 'gemini-web2api-go.exe'),
+  path.join(root, 'release-portable', 'bin', 'gemini-web2api-go.exe'),
+];
+const wqBin = wqCandidates.find((p) => fs.existsSync(p) && fs.statSync(p).size > 5 * 1024 * 1024);
 if (cfBin) {
   const fullStage = path.join(stageRoot, 'full');
   const fullAppDir = path.join(fullStage, APP_FOLDER_NAME);
@@ -427,17 +439,25 @@ if (cfBin) {
   copyTutorials(fullAppDir);
   stageGeminiExtensionFolder(fullAppDir);
   fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
+  if (wqBin) {
+    const appBinDir = path.join(fullAppDir, 'bin');
+    fs.mkdirSync(appBinDir, { recursive: true });
+    fs.copyFileSync(wqBin, path.join(appBinDir, 'gemini-web2api-go.exe'));
+  }
   const fullZipName = `智枢试验版-v${version}-Windows开箱即用版.zip`;
   const fullZip = path.join(outDir, fullZipName);
   zipDir(fullStage, fullZip);
   const fullEntries = assertCleanZip(fullZip, { allowCloudflaredBin: true, allowExtensionDir: true });
   assert.ok(fullEntries.some((e) => e.replace(/\\/g, '/').endsWith('data/bin/cloudflared.exe')), 'full zip missing cloudflared.exe');
+  if (wqBin) {
+    assert.ok(fullEntries.some((e) => e.replace(/\\/g, '/').endsWith('bin/gemini-web2api-go.exe')), 'full zip missing bin/gemini-web2api-go.exe');
+  }
   assert.ok(
     fullEntries.some((e) => e.replace(/\\/g, '/').endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)),
     'full zip missing 智枢-Gemini网页伴侣扩展/chromium/manifest.json',
   );
   sums.push(writePerArtifactSha256(fullZip));
-  console.log(`PACKAGED FULL: ${fullZipName} (${(fs.statSync(fullZip).size / 1048576).toFixed(2)} MB, ${fullEntries.length} files)`);
+  console.log(`PACKAGED FULL: ${fullZipName} (${(fs.statSync(fullZip).size / 1048576).toFixed(2)} MB, ${fullEntries.length} files, webquota_bin=${Boolean(wqBin)})`);
 } else {
   console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');
 }

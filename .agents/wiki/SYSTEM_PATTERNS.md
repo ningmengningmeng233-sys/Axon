@@ -6,7 +6,7 @@
 
 - **技术底座**：
   - 后端：Rust + Tauri v2 (`src-tauri/`)，管理 Windows 底层材质、全局快捷键、进程隔离、加密凭据、`tokscale` 监控聚合引擎与通道自动重连。
-  - 前端：Vite 6 + TypeScript 5.8+（原生 ESM，零前端重量框架运行时），体积门禁严控在 300 KB (`dist < 307,200 bytes`)。
+  - 前端：Vite 6 + TypeScript 5.8+（原生 ESM，零前端重量框架运行时），前端 `dist/` 体积门禁为 **840 KiB**（`dist <= 860,160 bytes`，见 `scripts/check_release_bundle.mjs`），Windows 轻量精简版 ZIP 门禁为 **5 MB**（`<= 5,242,880 bytes`）。
   - 核心共享层：`src/shared/`（所有多窗口共用的类型定义、IPC 封装、格式化工具、主题引擎、Diff 解析器）。
 - **多窗口架构（5 大 Entry Points）**：
   1. `main` (`index.html` + `src/panel/`)：一屏整合流主面板，包含快捷桥接条、模块化用量流（拖拽排序/显隐）与设置页。
@@ -43,4 +43,22 @@
 
 1. **类型零容忍**：全仓严禁使用 `any`、`@ts-ignore`、裸 `as` 强转；若涉及 Node 原生环境单测，必须在 `src/shared/node-builtins.d.ts` 提供零 `any` 的环境声明。
 2. **零留白与未完成代码**：严禁提交包含 `TODO`、`FIXME`、`unimplemented!()` 或 `todo!()` 的代码进仓库。
-3. **体积与安全红线**：严禁将二进制文件（如 `tokscale.exe`）提交进 git；严禁明文存储凭据，所有敏感 Token 必须走 DPAPI / `secrets.enc` 加密。
+3. **体积与安全红线**：严禁将二进制文件（如 `tokscale.exe`、`gemini-web2api-go.exe`）或 `tools/wm-verify/dist/` 产物提交进 git 或塞入轻量精简版 ZIP；严禁明文存储凭据，所有敏感 Token 必须走 DPAPI / macOS Keychain 加密，Cookie 与四把 `webquota_*` 密钥禁止写入日志与诊断摘要。
+
+## 5. `webquota` 网页额度中继约定
+
+- **分层结构**（`src-tauri/src/webquota/`）：
+  - `gateway_bin.rs`：复用 `monitor/tokscale.rs::download_verified_binary`（`.part` 流式下载 + SHA-256 校验 + Unix `0o755` + macOS `xattr -d com.apple.quarantine`），按 `<exe_dir>/bin/` → `<data_dir>/bin/` → `$PATH` 定位。
+  - `discovery.rs`：启用 `reuse_existing` 时先探测 `http://127.0.0.1:8084/_relay/health`（`ok == true`），健康则走 `StackPlan::ReuseExternalRelay`（兼容中继另分配非 `8083/8084` 空闲端口，且跳过无 `admin_token` 的 `/admin/api/*` 请求）；否则走 `StackPlan::OwnGateway`。
+  - `supervisor.rs`：管理子进程生命周期（Windows `CREATE_NO_WINDOW`，`kill_on_drop(true)`，Unix `webquota/` `0o700` 与 `gemini.db` `0o600`），启动后 `GET /admin/api/config` 仅修改 4 个字段并整份 `PUT` 回写；看门狗按 `10s -> 30s -> 60s -> 120s` 指数退避；代理重置具备 3s 去抖。
+  - `relay.rs` & `normalize.rs`：本地监听严格绑定 `127.0.0.1` 并拒绝携带转发头的请求（401）；远程路径 `/webquota/{key}[/{*rest}]` 默认关闭，受 `check_host_and_cors`、`is_kill_switched`、Cloudflare 匿名隧道拒止与速率限制保护，未启用/受阻/密钥不匹配统一返回 `404`。
+  - `session.rs` & `usage.rs` & `connect.rs`：仅保留 `google.com` 域且校验 `__Secure-1PSID`；用量按 `日期 + 模型` 5s 节流落盘 `webquota_usage.json` 并合并进 `MonitorEngine`（`client_id = "webquota"`, `cost_usd = 0.0`）；一键接入 AGY Lab / 原版 Antigravity 前必须原子创建 `.bak-lingohub-*` 备份并保留非 webquota 条目。
+
+## 6. `full_auto` 一键全自动审批约定
+
+- **配置与开关互斥**（`src-tauri/src/config.rs`, `security/approval.rs`, `lib.rs`）：
+  - `WorkspaceSafetyPolicy.full_auto` 默认 `false`（`#[serde(default)]`）；当 `pol.read_only == true` 时禁止开启 `full_auto`；关闭 `trusted_auto_approve`（`revoke_workspace_trust`）必须联动清除 `full_auto`。
+- **绝对红线不可豁免**（`ApprovalGate::is_absolute_redline`）：
+  - 仅 `Command(RiskLevel::Red)`、`OAuthPairing`、`PhoneSensitive`、`WindowScreenshot` 以及 `RiskLevel::Red` / `.lingo` / `.git/hooks` 目标路径属于绝对红线，在 `full_auto` 下仍强制弹窗；其余常规文件写删移、工作区脚本与 `Yellow`/`Green` 命令静默放行并立即排空待审队列。
+- **审批窗视觉秩序**（`approve.html`, `src/approve/main.ts`）：
+  - `#btn-full-auto`（「以后全自动（别再问我）」）使用次级玻璃样式 `.b1`，严格保留 `.b2`（「同意这一次」）作为唯一实心主按钮，仅在非编辑命令且非绝对红线时显示。

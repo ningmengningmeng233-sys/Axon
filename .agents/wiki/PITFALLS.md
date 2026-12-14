@@ -21,3 +21,19 @@
 5. **[TypeScript] 无 Node 类型环境下内置模块单测类型声明规范**：
    - 禁止：为了绕过 `node:test` / `node:assert/strict` 缺少 `@types/node` 而引入 `any` 或 `@ts-ignore`。
    - 必须：在 `src/shared/node-builtins.d.ts` 提供精确的最小化声明，保证全仓 `npx tsc --noEmit` 零报错、零 `any`、零忽略。
+
+6. **[WebQuota/Security] 密钥、Cookie 脱敏与本地/远程鉴权解耦**：
+   - 禁止：在日志、`Debug` 输出、诊断摘要、`WebQuotaStatus` JSON 或浏览器扩展 `storage` / `console` 中留存 Google Cookie 值或四把 `webquota_*` 密钥；禁止本地端口信任 `X-Forwarded-For` / `Forwarded` / `Tailscale-Funnel-Request` / `Cf-Connecting-Ip` 转发头，或复用外部 `8084` 中继时向外部发空 `Bearer ` 管理请求。
+   - 必须：`RelayRuntime.local_key` 使用 `RwLock<String>` 支持热轮换，`log_vault.rs` 脱敏 `/webquota/<key>` 路径、Cookie 头及密钥字段，远程路径仅返回统一 `404`。
+
+7. **[WebQuota/macOS] 跨平台路径、权限与隔离属性**：
+   - 禁止：仅在 Windows 测试发布或把 `gateway_bin` / `connect` 路径写成 `#[cfg]` 死分支导致跨平台测试盲区，或下载 macOS 网关二进制后遗漏执行权限与隔离属性清理。
+   - 必须：`webquota/` 目录与 `gemini.db` 在 Unix 设 `0o700` / `0o600`；网关二进制设 `0o755` 并对 macOS 执行 `xattr -d com.apple.quarantine`；Antigravity 配置路径在 macOS 指向 `~/Library/Application Support/`。
+
+8. **[Approval/full_auto] 只读互斥、信任级联与绝对红线边界**：
+   - 禁止：在 `read_only` 工作区开启 `full_auto`，或在取消工作区信任（`set_workspace_trust(false)`）后残留 `full_auto` 状态；禁止将 `#btn-full-auto` 做成第二个实心主按钮（`.b2`）。
+   - 必须：`revoke_workspace_trust` 同步清除 `full_auto_workspaces`，`ApprovalGate::is_absolute_redline` 严守红线，`#btn-full-auto` 固定使用次级玻璃样式 `.b1`。
+
+9. **[Release/Packaging] 840 KiB 前端门禁与 5 MB 轻量包边界**：
+   - 禁止：将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入 Windows 轻量精简版 / macOS 压缩包；开箱即用版预置网关时禁止放入 `data/`（应放在 `<app>/bin/`）。
+   - 必须：保持 `dist/` ≤ `860,160` 字节（840 KiB）、轻量精简版 ZIP ≤ `5,242,880` 字节（5 MB），并由 `tools/wm-verify/verify.test.ts` 与打包脚本双层拦截。
