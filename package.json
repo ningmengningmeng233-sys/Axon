@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:wm-verify": "node scripts/build_wm_verify.mjs",
     "preview": "vite preview",
-    "test": "node --test src/approve/approve.test.ts src/ball/ball_state.test.ts src/ball-menu/ball_menu.test.ts src/panel/ui_contract.test.ts src/shared/analytics.test.ts src/shared/glisse_glass.test.ts src/dashboard/charts.test.ts"
+    "test": "node --test src/approve/approve.test.ts src/ball/ball_state.test.ts src/ball-menu/ball_menu.test.ts src/panel/ui_contract.test.ts src/shared/analytics.test.ts src/shared/glisse_glass.test.ts src/dashboard/charts.test.ts src/shared/watermark/codec.test.ts tools/wm-verify/verify.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0"
