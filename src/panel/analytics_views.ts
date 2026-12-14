@@ -41,6 +41,66 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const splineDisposers = new WeakMap<HTMLElement, () => void>();
 const trendDisposers = new WeakMap<HTMLElement, () => void>();
 
+export interface UsageViewStateInfo {
+  kind: 'uncollected' | 'loading' | 'empty_zero' | 'ready' | 'error_with_snapshot' | 'error_no_snapshot';
+  hasSnapshot: boolean;
+  totalTokens: number;
+  costUsd: number;
+  lastScanMs: number;
+}
+
+export function resolveUsageViewState(
+  monitor: MonitorSnapshot,
+  period: UsagePeriodKey,
+): UsageViewStateInfo {
+  const stats = monitor.periods[period] ?? monitor.periods.today;
+  const totalTokens = Math.max(0, stats?.total_tokens ?? 0);
+  const costUsd = Math.max(0, stats?.cost_usd ?? 0);
+  const messageCount = Math.max(0, stats?.message_count ?? 0);
+  const allStats = monitor.periods.all;
+  const hasHistory = monitor.daily_history.some(
+    (d) => (d.total_tokens ?? 0) > 0 || (d.cost_usd ?? 0) > 0 || (d.message_count ?? 0) > 0,
+  );
+  const hasSnapshot =
+    monitor.last_scan_ms > 0 ||
+    hasHistory ||
+    totalTokens > 0 ||
+    costUsd > 0 ||
+    messageCount > 0 ||
+    (allStats?.total_tokens ?? 0) > 0 ||
+    (allStats?.message_count ?? 0) > 0;
+
+  if (monitor.loading) {
+    return { kind: 'loading', hasSnapshot, totalTokens, costUsd, lastScanMs: monitor.last_scan_ms };
+  }
+  if (monitor.last_error) {
+    return {
+      kind: hasSnapshot ? 'error_with_snapshot' : 'error_no_snapshot',
+      hasSnapshot,
+      totalTokens,
+      costUsd,
+      lastScanMs: monitor.last_scan_ms,
+    };
+  }
+  if (!hasSnapshot) {
+    return { kind: 'uncollected', hasSnapshot: false, totalTokens: 0, costUsd: 0, lastScanMs: 0 };
+  }
+  if (totalTokens === 0 && costUsd === 0) {
+    return { kind: 'empty_zero', hasSnapshot: true, totalTokens: 0, costUsd: 0, lastScanMs: monitor.last_scan_ms };
+  }
+  return { kind: 'ready', hasSnapshot: true, totalTokens, costUsd, lastScanMs: monitor.last_scan_ms };
+}
+
+function formatSnapshotStamp(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '上次快照';
+  const d = new Date(ms);
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${mo}/${day} ${hh}:${mm}`;
+}
+
 export interface TrendsViewState {
   days: 7 | 14 | 30 | 90;
   metric: TrendMetric;
@@ -165,14 +225,42 @@ function mkPillGroup<T extends string | number>(
   items: ReadonlyArray<{ id: T; label: string }>,
   active: T,
   onSelect: (id: T) => void,
+  ariaLabel = '选项切换',
 ): HTMLElement {
   const seg = mk('div', 'period-pills');
+  seg.setAttribute('role', 'group');
+  seg.setAttribute('aria-label', ariaLabel);
+  const buttons: HTMLButtonElement[] = [];
   for (const it of items) {
-    const b = mk('button', `period-pill${active === it.id ? ' active' : ''}`, it.label);
+    const isAct = active === it.id;
+    const b = mk('button', `period-pill${isAct ? ' active' : ''}`, it.label);
     b.type = 'button';
+    b.setAttribute('aria-pressed', String(isAct));
     b.addEventListener('click', () => onSelect(it.id));
     seg.appendChild(b);
+    buttons.push(b);
   }
+  seg.addEventListener('keydown', (ev) => {
+    const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
+    if (!target) return;
+    const idx = buttons.indexOf(target);
+    if (idx < 0 || buttons.length === 0) return;
+    const n = buttons.length;
+    const nextIdx =
+      ev.key === 'ArrowLeft'
+        ? (idx + n - 1) % n
+        : ev.key === 'ArrowRight'
+          ? (idx + 1) % n
+          : ev.key === 'Home'
+            ? 0
+            : ev.key === 'End'
+              ? n - 1
+              : -1;
+    if (nextIdx < 0) return;
+    ev.preventDefault();
+    buttons[nextIdx].focus();
+    buttons[nextIdx].click();
+  });
   return seg;
 }
 
@@ -400,12 +488,49 @@ export function renderHomeTrendSpline(
   bindDebouncedResize(plotHost, splineDisposers, 8, 90, measureW, curW, renderInner);
 }
 
+function buildObservedDateSet(
+  monitor: MonitorSnapshot,
+  todayKey: string,
+): Set<string> {
+  const set = new Set<string>();
+  for (const row of monitor.daily_history) {
+    const key = String(row.date || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key)) set.add(key);
+  }
+  const todayStats = monitor.periods.today;
+  if (
+    monitor.last_scan_ms > 0 ||
+    (todayStats?.total_tokens ?? 0) > 0 ||
+    (todayStats?.cost_usd ?? 0) > 0 ||
+    (todayStats?.message_count ?? 0) > 0
+  ) {
+    set.add(todayKey);
+  }
+  return set;
+}
+
+function countObservedBetween(observed: ReadonlySet<string>, startKey: string, endKey: string): number {
+  let count = 0;
+  for (const d of observed) {
+    if (d >= startKey && d <= endKey) count += 1;
+  }
+  return count;
+}
+
+function shiftIsoDate(dateKey: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey);
+  if (!m) return dateKey;
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) + deltaDays * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
 function buildCompareCard(
   title: string,
   cmp: PeriodComparison,
   currency: CurrencyCode,
   usdToCny: number,
   extraFooter?: string,
+  observedDays?: number,
 ): HTMLElement {
   const card = mk('div', 'cmp-card');
 
@@ -450,7 +575,11 @@ function buildCompareCard(
 
   const foot = mk('div', 'cmp-foot');
   const diffCostText = `费用差 ${formatSignedCostDiff(cmp.deltaCostUsd, currency, usdToCny)}`;
-  let rightFoot = `日均 ${formatCompactTokens(cmp.dailyAvgTokens)} (${formatReadableMoneyFromUsd(cmp.dailyAvgCostUsd, currency, usdToCny)})`;
+  const validObs = observedDays !== undefined ? observedDays : cmp.activeDays;
+  let rightFoot =
+    validObs > 0
+      ? `日均 ${formatCompactTokens(cmp.currentTokens / validObs)} (${formatReadableMoneyFromUsd(cmp.currentCostUsd / validObs, currency, usdToCny)})`
+      : '暂无有效观测';
   if (cmp.period === 'today') {
     if (cmp.previousTokens > 0) {
       const ratioPct = Math.round((cmp.currentTokens / cmp.previousTokens) * 100);
@@ -467,12 +596,6 @@ function buildCompareCard(
   return card;
 }
 
-/**
- * Renders the upgraded in-panel "趋势" view:
- * - Dual-mode interactive chart ("曲线均线" Area+MA7+Crosshair vs "软件堆叠" multi-vendor stacked bars)
- * - Breathable high-contrast period comparison cards with thousand-separated currency
- * - Clean 2-row Peak Top 5 leaderboard
- */
 export function renderTrendsCompareView(
   host: HTMLElement | null,
   monitor: MonitorSnapshot,
@@ -484,6 +607,7 @@ export function renderTrendsCompareView(
     onChangeChartMode: (mode: 'area' | 'stacked') => void;
     onOpenWideDashboard: () => void;
     onForceScan: () => void;
+    workspaceLabel?: string;
   },
 ): void {
   if (!host) return;
@@ -496,12 +620,15 @@ export function renderTrendsCompareView(
   const todayTok = todayStats?.total_tokens ?? 0;
   const todayCost = todayStats?.cost_usd ?? 0;
   const todayKey = localTodayKey();
+  const usageState = resolveUsageViewState(monitor, 'all');
+  const observedSet = buildObservedDateSet(monitor, todayKey);
 
   const toolbar = mk('div', 'subview-toolbar trend-single-toolbar');
   const rangeSeg = mkPillGroup(
     ([7, 14, 30, 90] as const).map((days) => ({ id: days, label: `${days}天` })),
     viewState.days,
     callbacks.onChangeDays,
+    '趋势周期',
   );
   const controlsRight = mk('div', 'trend-toolbar-controls');
   const modeSeg = mkPillGroup(
@@ -511,6 +638,7 @@ export function renderTrendsCompareView(
     ],
     viewState.chartMode,
     callbacks.onChangeChartMode,
+    '图表样式',
   );
   const metricSeg = mkPillGroup(
     [
@@ -519,6 +647,7 @@ export function renderTrendsCompareView(
     ],
     viewState.metric,
     callbacks.onChangeMetric,
+    '查看指标',
   );
   controlsRight.append(modeSeg, metricSeg);
   toolbar.append(rangeSeg, controlsRight);
@@ -528,6 +657,49 @@ export function renderTrendsCompareView(
     attachSlidingIndicator(modeSeg, '.period-pill', 'active'),
     attachSlidingIndicator(metricSeg, '.period-pill', 'active'),
   );
+  trendDisposers.set(host, () => {
+    for (const d of localDisposers) d();
+  });
+
+  if (callbacks.workspaceLabel) {
+    host.appendChild(mk('div', 'subview-meta-strip', `当前工作区：${callbacks.workspaceLabel} · 近 ${viewState.days} 天`));
+  }
+
+  if (usageState.kind === 'loading' && !usageState.hasSnapshot) {
+    const waitCard = mk('div', 'empty-card');
+    waitCard.append(mk('span', undefined, '正在扫描本机 AI 用量，请稍候…'));
+    host.appendChild(waitCard);
+    return;
+  }
+
+  if (usageState.kind === 'uncollected' || usageState.kind === 'error_no_snapshot') {
+    const empty = mk('div', 'empty-card');
+    empty.append(
+      mk(
+        'span',
+        undefined,
+        usageState.kind === 'error_no_snapshot'
+          ? '本次扫描未完成，暂无可用的趋势历史快照'
+          : '尚未采集本机 AI 用量，首次扫描后可查看走势、对比与峰值',
+      ),
+    );
+    const scanBtn = mk('button', 'ctrl-btn ctrl-accent', usageState.kind === 'error_no_snapshot' ? '重试' : '立即扫描');
+    scanBtn.type = 'button';
+    scanBtn.addEventListener('click', () => callbacks.onForceScan());
+    empty.appendChild(scanBtn);
+    host.appendChild(empty);
+    return;
+  }
+
+  if (usageState.kind === 'error_with_snapshot') {
+    const notice = mk('div', 'monitor-status-bar is-offline');
+    notice.append(mk('span', 'monitor-status-text', `上次采集于 ${formatSnapshotStamp(monitor.last_scan_ms)} · 本次刷新失败`));
+    const retryBtn = mk('button', 'mini-link', '重新扫描');
+    retryBtn.type = 'button';
+    retryBtn.addEventListener('click', () => callbacks.onForceScan());
+    notice.appendChild(retryBtn);
+    host.appendChild(notice);
+  }
 
   // Rich Trend Chart Card
   const rangeCmp = computeRangeWindowComparison(
@@ -544,7 +716,7 @@ export function renderTrendsCompareView(
     const cardInnerW = Math.max(280 + plotLeftOffset + rightPad, Math.round(rawHostW - 24));
     return Math.max(280, cardInnerW - plotLeftOffset - rightPad);
   };
-  let renderedPlotWidth = measurePlotWidth();
+  const renderedPlotWidth = measurePlotWidth();
 
   const chartCard = mk('section', 'trend-chart-card');
 
@@ -586,8 +758,12 @@ export function renderTrendsCompareView(
     if (pt.topClientId) {
       const icon = createBrandIconElement(pt.topClientId, { size: 14 });
       rSub.append(icon, mk('span', undefined, `${getVendorLabel(pt.topClientId)} ${Math.round(pt.topClientShare * 100)}%`));
+    } else if (pt.value > 0) {
+      rSub.append(mk('span', undefined, '当日活跃'));
+    } else if (observedSet.has(pt.date)) {
+      rSub.append(mk('span', undefined, '已完成采集 · 无调用'));
     } else {
-      rSub.append(mk('span', undefined, pt.value > 0 ? '当日活跃' : '无消耗记录'));
+      rSub.append(mk('span', undefined, '该日无采集记录'));
     }
 
     const ma7Diff =
@@ -611,6 +787,7 @@ export function renderTrendsCompareView(
 
   const drawTrendPlot = (plotModelWidth: number) => {
     chartSlot.replaceChildren();
+    setDefaultReadout();
     const svgTotalWidth = plotLeftOffset + plotModelWidth + rightPad;
     const chartModel = buildRichTrendChartModel(monitor.daily_history, {
       days: viewState.days,
@@ -622,14 +799,45 @@ export function renderTrendsCompareView(
       todayKey,
     });
 
+    const padTop = 14;
+    const baselineY = chartModel.height - 4;
+    const midY = (padTop + baselineY) / 2;
+
     if (chartModel.maxValue <= 0) {
-      const empty = mk('div', 'empty-card');
-      empty.append(mk('span', undefined, `近 ${viewState.days} 天暂无消耗记录`));
-      const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
-      scanBtn.type = 'button';
-      scanBtn.addEventListener('click', () => callbacks.onForceScan());
-      empty.appendChild(scanBtn);
-      chartSlot.appendChild(empty);
+      const zeroSvg = mkSvg('svg', {
+        class: 'trend-svg',
+        viewBox: `0 0 ${svgTotalWidth} ${chartModel.height + 6}`,
+        width: '100%',
+        height: '142',
+        'aria-label': `近 ${viewState.days} 天零用量时间轴`,
+      });
+      zeroSvg.appendChild(
+        mkSvg('line', {
+          class: 'trend-grid-line',
+          x1: plotLeftOffset + 2,
+          y1: baselineY.toFixed(1),
+          x2: svgTotalWidth - rightPad,
+          y2: baselineY.toFixed(1),
+        }),
+      );
+      const zeroTick = mkSvg('text', {
+        class: 'trend-axis-tick',
+        x: plotLeftOffset - 4,
+        y: (baselineY + 3).toFixed(1),
+        'text-anchor': 'end',
+      });
+      zeroTick.textContent = '0';
+      zeroSvg.appendChild(zeroTick);
+      const datesAxis = mk('div', 'trend-axis-dates');
+      datesAxis.style.paddingLeft = `${plotLeftOffset}px`;
+      datesAxis.style.paddingRight = `${rightPad}px`;
+      datesAxis.append(
+        mk('span', undefined, chartModel.axisStart),
+        mk('span', undefined, chartModel.axisMid),
+        mk('span', undefined, chartModel.axisEnd),
+      );
+      const note = mk('div', 'empty-quiet', `已完成采集 · 近 ${viewState.days} 天暂无调用`);
+      chartSlot.append(zeroSvg, datesAxis, note);
       return;
     }
 
@@ -638,6 +846,11 @@ export function renderTrendsCompareView(
       viewBox: `0 0 ${svgTotalWidth} ${chartModel.height + 6}`,
       width: '100%',
       height: '142',
+      tabindex: '0',
+      role: 'slider',
+      'aria-label': `近 ${viewState.days} 天趋势图，用左右方向键、Home 和 End 查看每日明细`,
+      'aria-valuemin': '0',
+      'aria-valuemax': String(Math.max(0, chartModel.points.length - 1)),
     });
 
     const formatTick = (v: number): string => {
@@ -647,9 +860,6 @@ export function renderTrendsCompareView(
         : formatCompactTokens(v);
     };
 
-    const padTop = 14;
-    const baselineY = chartModel.height - 4;
-    const midY = (padTop + baselineY) / 2;
     const gridRows: Array<{ y: number; label: string }> = [
       { y: padTop, label: formatTick(chartModel.yTicks[0]) },
       { y: midY, label: formatTick(chartModel.yTicks[1]) },
@@ -679,6 +889,20 @@ export function renderTrendsCompareView(
 
     const plotGroup = mkSvg('g', { transform: `translate(${plotLeftOffset}, 0)` });
     svg.appendChild(plotGroup);
+
+    const crosshair = mkSvg('line', {
+      class: 'trend-crosshair',
+      x1: -20,
+      y1: padTop,
+      x2: -20,
+      y2: baselineY,
+    });
+    const hoverDot = mkSvg('circle', {
+      class: 'trend-hover-dot',
+      cx: -20,
+      cy: -20,
+      r: 4,
+    });
 
     if (viewState.chartMode === 'area') {
       const cPal = getThemeChartPalette(isLightSurface());
@@ -714,15 +938,48 @@ export function renderTrendsCompareView(
       defs.append(fillGrad, lineGrad);
       svg.appendChild(defs);
 
-      if (chartModel.areaPath) {
-        plotGroup.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath, fill: 'url(#lb-trend-area-grad)' }));
+      const hasUnobservedGaps = chartModel.points.some((pt) => !observedSet.has(pt.date));
+      if (!hasUnobservedGaps) {
+        if (chartModel.areaPath) {
+          plotGroup.appendChild(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath, fill: 'url(#lb-trend-area-grad)' }));
+        }
+        if (chartModel.ma7Path) {
+          plotGroup.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
+        }
+        if (chartModel.linePath) {
+          plotGroup.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath, stroke: 'url(#lb-trend-stroke-grad)' }));
+        }
+      } else {
+        let segPts: RichTrendPoint[] = [];
+        const flushSegment = () => {
+          if (segPts.length === 0) return;
+          if (segPts.length === 1) {
+            plotGroup.appendChild(
+              mkSvg('circle', {
+                cx: segPts[0].x.toFixed(1),
+                cy: segPts[0].y.toFixed(1),
+                r: 2.6,
+                fill: cPal.midHigh,
+              }),
+            );
+          } else {
+            const lineD = segPts.map((p, k) => `${k === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+            const areaD = `${lineD} L${segPts[segPts.length - 1].x.toFixed(1)},${baselineY.toFixed(1)} L${segPts[0].x.toFixed(1)},${baselineY.toFixed(1)} Z`;
+            plotGroup.appendChild(mkSvg('path', { class: 'trend-area-fill', d: areaD, fill: 'url(#lb-trend-area-grad)' }));
+            plotGroup.appendChild(mkSvg('path', { class: 'trend-stroke', d: lineD, stroke: 'url(#lb-trend-stroke-grad)' }));
+          }
+          segPts = [];
+        };
+        for (const pt of chartModel.points) {
+          if (observedSet.has(pt.date) || pt.value > 0) segPts.push(pt);
+          else flushSegment();
+        }
+        flushSegment();
+        if (chartModel.ma7Path) {
+          plotGroup.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
+        }
       }
-      if (chartModel.ma7Path) {
-        plotGroup.appendChild(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
-      }
-      if (chartModel.linePath) {
-        plotGroup.appendChild(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath, stroke: 'url(#lb-trend-stroke-grad)' }));
-      }
+
       if (chartModel.peakPoint) {
         plotGroup.appendChild(
           mkSvg('circle', {
@@ -735,44 +992,7 @@ export function renderTrendsCompareView(
         );
       }
 
-      const crosshair = mkSvg('line', {
-        class: 'trend-crosshair',
-        x1: -20,
-        y1: padTop,
-        x2: -20,
-        y2: baselineY,
-      });
-      const hoverDot = mkSvg('circle', {
-        class: 'trend-hover-dot',
-        cx: -20,
-        cy: -20,
-        r: 4,
-      });
       plotGroup.append(crosshair, hoverDot);
-
-      svg.addEventListener('mousemove', (ev) => {
-        const rect = svg.getBoundingClientRect();
-        if (rect.width <= 0 || chartModel.points.length === 0) return;
-        const svgX = ((ev.clientX - rect.left) / rect.width) * svgTotalWidth;
-        const innerSpan = Math.max(1, plotModelWidth - 8);
-        const ratio = Math.max(0, Math.min(1, (svgX - plotLeftOffset - 4) / innerSpan));
-        const idx = Math.round(ratio * (chartModel.points.length - 1));
-        const pt = chartModel.points[idx];
-        if (!pt) return;
-        crosshair.setAttribute('x1', String(pt.x));
-        crosshair.setAttribute('x2', String(pt.x));
-        crosshair.classList.add('is-active');
-        hoverDot.setAttribute('cx', String(pt.x));
-        hoverDot.setAttribute('cy', String(pt.y));
-        hoverDot.classList.add('is-active');
-        setHoverReadout(pt);
-      });
-      svg.addEventListener('mouseleave', () => {
-        crosshair.classList.remove('is-active');
-        hoverDot.classList.remove('is-active');
-        setDefaultReadout();
-      });
-      svg.addEventListener('click', () => callbacks.onOpenWideDashboard());
     } else {
       const count = Math.max(1, chartModel.points.length);
       const padX = 4;
@@ -788,15 +1008,17 @@ export function renderTrendsCompareView(
         const totalH = chartModel.maxValue > 0 ? (pt.value / chartModel.maxValue) * innerH : 0;
 
         if (totalH <= 0.5) {
-          plotGroup.appendChild(
-            mkSvg('line', {
-              class: `spark-zero${i === count - 1 ? ' is-last' : ''}`,
-              x1: x.toFixed(1),
-              y1: baselineY,
-              x2: (x + barW).toFixed(1),
-              y2: baselineY,
-            }),
-          );
+          if (observedSet.has(pt.date)) {
+            plotGroup.appendChild(
+              mkSvg('line', {
+                class: `spark-zero${i === count - 1 ? ' is-last' : ''}`,
+                x1: x.toFixed(1),
+                y1: baselineY,
+                x2: (x + barW).toFixed(1),
+                y2: baselineY,
+              }),
+            );
+          }
         } else if (pt.segments.length === 0) {
           plotGroup.appendChild(
             mkSvg('rect', {
@@ -839,12 +1061,75 @@ export function renderTrendsCompareView(
           width: slotW.toFixed(1),
           height: innerH,
         });
-        hit.addEventListener('mouseenter', () => setHoverReadout(pt));
+        hit.addEventListener('mouseenter', () => showPointAt(i));
         hit.addEventListener('click', () => callbacks.onOpenWideDashboard());
         plotGroup.appendChild(hit);
       }
-      svg.addEventListener('mouseleave', () => setDefaultReadout());
+      plotGroup.append(crosshair, hoverDot);
     }
+
+    let activeIdx = -1;
+    const clearHover = () => {
+      activeIdx = -1;
+      crosshair.classList.remove('is-active');
+      hoverDot.classList.remove('is-active');
+      svg.removeAttribute('aria-valuenow');
+      svg.removeAttribute('aria-valuetext');
+      setDefaultReadout();
+    };
+    const showPointAt = (idx: number) => {
+      if (chartModel.points.length === 0) return;
+      const clampedIdx = Math.max(0, Math.min(chartModel.points.length - 1, idx));
+      const pt = chartModel.points[clampedIdx];
+      if (!pt) return;
+      activeIdx = clampedIdx;
+      crosshair.setAttribute('x1', String(pt.x));
+      crosshair.setAttribute('x2', String(pt.x));
+      crosshair.classList.add('is-active');
+      if (viewState.chartMode === 'area') {
+        hoverDot.setAttribute('cx', String(pt.x));
+        hoverDot.setAttribute('cy', String(pt.y));
+        hoverDot.classList.add('is-active');
+      }
+      setHoverReadout(pt);
+      svg.setAttribute('aria-valuenow', String(clampedIdx));
+      svg.setAttribute('aria-valuetext', `${pt.date} ${rTokens.textContent ?? ''}`);
+    };
+
+    if (viewState.chartMode === 'area') {
+      svg.addEventListener('mousemove', (ev) => {
+        const rect = svg.getBoundingClientRect();
+        if (rect.width <= 0 || chartModel.points.length === 0) return;
+        const svgX = ((ev.clientX - rect.left) / rect.width) * svgTotalWidth;
+        const innerSpan = Math.max(1, plotModelWidth - 8);
+        const ratio = Math.max(0, Math.min(1, (svgX - plotLeftOffset - 4) / innerSpan));
+        showPointAt(Math.round(ratio * (chartModel.points.length - 1)));
+      });
+      svg.addEventListener('click', () => callbacks.onOpenWideDashboard());
+    }
+    svg.addEventListener('mouseleave', clearHover);
+    svg.addEventListener('blur', clearHover);
+    svg.addEventListener('keydown', (ev) => {
+      const last = chartModel.points.length - 1;
+      if (last < 0) return;
+      if (ev.key === 'Escape') {
+        clearHover();
+        return;
+      }
+      const nextIdx =
+        ev.key === 'Home'
+          ? 0
+          : ev.key === 'End'
+            ? last
+            : ev.key === 'ArrowLeft'
+              ? (activeIdx < 0 ? last : Math.max(0, activeIdx - 1))
+              : ev.key === 'ArrowRight'
+                ? (activeIdx < 0 ? 0 : Math.min(last, activeIdx + 1))
+                : -1;
+      if (nextIdx < 0) return;
+      ev.preventDefault();
+      showPointAt(nextIdx);
+    });
 
     const datesAxis = mk('div', 'trend-axis-dates');
     datesAxis.style.paddingLeft = `${plotLeftOffset}px`;
@@ -899,23 +1184,40 @@ export function renderTrendsCompareView(
   host.appendChild(chartCard);
   bindDebouncedResize(host, trendDisposers, 6, 75, measurePlotWidth, renderedPlotWidth, drawTrendPlot, localDisposers);
 
-  // 3 Breathable Period Comparison Cards
+  // 3 Breathable Period Comparison Cards & Peak TOP 5 (only when real comparison/peak data exists)
   const matrix = computeComparisonMatrix(monitor.daily_history, todayTok, todayCost, todayKey);
+  const hasComparisonData =
+    matrix.topPeakDays.length > 0 ||
+    matrix.todayVsYesterday.currentTokens > 0 ||
+    matrix.todayVsYesterday.previousTokens > 0 ||
+    matrix.last7VsPrev7.currentTokens > 0 ||
+    matrix.last7VsPrev7.previousTokens > 0 ||
+    matrix.monthVsLastMonth.currentTokens > 0 ||
+    matrix.monthVsLastMonth.previousTokens > 0;
+
+  if (!hasComparisonData) return;
+
+  const obsToday = countObservedBetween(observedSet, todayKey, todayKey);
+  const obsLast7 = countObservedBetween(observedSet, shiftIsoDate(todayKey, -6), todayKey);
+  const obsMonth = countObservedBetween(observedSet, `${todayKey.slice(0, 7)}-01`, todayKey);
+
   const cmpGrid = mk('div', 'cmp-stack');
   cmpGrid.appendChild(
-    buildCompareCard('今日 vs 昨日', matrix.todayVsYesterday, currency, monitor.usd_to_cny),
+    buildCompareCard('今日 vs 昨日', matrix.todayVsYesterday, currency, monitor.usd_to_cny, undefined, obsToday),
   );
   cmpGrid.appendChild(
-    buildCompareCard('近 7 天 vs 前 7 天', matrix.last7VsPrev7, currency, monitor.usd_to_cny),
+    buildCompareCard('近 7 天 vs 前 7 天', matrix.last7VsPrev7, currency, monitor.usd_to_cny, undefined, obsLast7),
   );
   const projText =
     matrix.monthVsLastMonth.projectedMonthCostUsd !== null
       ? `月底预估 ${formatReadableMoneyFromUsd(matrix.monthVsLastMonth.projectedMonthCostUsd, currency, monitor.usd_to_cny)}`
       : undefined;
   cmpGrid.appendChild(
-    buildCompareCard('本月 vs 上月', matrix.monthVsLastMonth, currency, monitor.usd_to_cny, projText),
+    buildCompareCard('本月 vs 上月', matrix.monthVsLastMonth, currency, monitor.usd_to_cny, projText, obsMonth),
   );
   host.appendChild(cmpGrid);
+
+  if (matrix.topPeakDays.length === 0) return;
 
   // Breathable 2-Row Peak Days TOP 5
   const peakCard = mk('section', 'cmp-card');
@@ -926,39 +1228,35 @@ export function renderTrendsCompareView(
   );
   peakCard.appendChild(peakHead);
 
-  if (matrix.topPeakDays.length === 0) {
-    peakCard.appendChild(mk('div', 'empty-quiet', '近 30 天暂无单日峰值数据'));
-  } else {
-    const peakMax = Math.max(1, matrix.topPeakDays[0].tokens);
-    const peakList = mk('div', 'peak-list');
-    matrix.topPeakDays.forEach((day, idx) => {
-      const row = mk('div', 'peak-row');
+  const peakMax = Math.max(1, matrix.topPeakDays[0].tokens);
+  const peakList = mk('div', 'peak-list');
+  matrix.topPeakDays.forEach((day, idx) => {
+    const row = mk('div', 'peak-row');
 
-      const top = mk('div', 'peak-top');
-      const left = mk('div', 'bd-name');
-      const clientTag = mk('span', 'peak-client');
-      const cIcon = createBrandIconElement(day.topClientId, { label: day.topClientLabel, size: 14 });
-      clientTag.append(cIcon, mk('span', undefined, `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`));
-      left.append(mk('span', 'peak-rank', `#${idx + 1}`), mk('span', 'peak-date', day.date), clientTag);
-      top.append(left, mk('span', 'peak-val', formatCompactTokens(day.tokens)));
+    const top = mk('div', 'peak-top');
+    const left = mk('div', 'bd-name');
+    const clientTag = mk('span', 'peak-client');
+    const cIcon = createBrandIconElement(day.topClientId, { label: day.topClientLabel, size: 14 });
+    clientTag.append(cIcon, mk('span', undefined, `${day.topClientLabel} ${Math.round(day.topClientShare * 100)}%`));
+    left.append(mk('span', 'peak-rank', `#${idx + 1}`), mk('span', 'peak-date', day.date), clientTag);
+    top.append(left, mk('span', 'peak-val', formatCompactTokens(day.tokens)));
 
-      const bottom = mk('div', 'peak-bottom');
-      const track = mk('div', 'peak-bar');
-      const fill = mk('div', 'peak-bar-fill');
-      const peakRatio = day.tokens / peakMax;
-      fill.style.width = `${Math.max(5, Math.round(peakRatio * 100))}%`;
-      fill.style.background = getUsageIntensityGradient(peakRatio, isLightSurface(), day.tokens, 'today');
-      track.appendChild(fill);
-      bottom.append(
-        track,
-        mk('span', 'peak-cost', formatReadableMoneyFromUsd(day.costUsd, currency, monitor.usd_to_cny)),
-      );
+    const bottom = mk('div', 'peak-bottom');
+    const track = mk('div', 'peak-bar');
+    const fill = mk('div', 'peak-bar-fill');
+    const peakRatio = day.tokens / peakMax;
+    fill.style.width = `${Math.max(5, Math.round(peakRatio * 100))}%`;
+    fill.style.background = getUsageIntensityGradient(peakRatio, isLightSurface(), day.tokens, 'today');
+    track.appendChild(fill);
+    bottom.append(
+      track,
+      mk('span', 'peak-cost', formatReadableMoneyFromUsd(day.costUsd, currency, monitor.usd_to_cny)),
+    );
 
-      row.append(top, bottom);
-      peakList.appendChild(row);
-    });
-    peakCard.appendChild(peakList);
-  }
+    row.append(top, bottom);
+    peakList.appendChild(row);
+  });
+  peakCard.appendChild(peakList);
   host.appendChild(peakCard);
 }
 

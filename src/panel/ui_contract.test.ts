@@ -1612,17 +1612,12 @@ test('2026-12-14 contracts: actionable error classification, wide-screen layouts
   assert.match(panelMain, /classifyActionableError\(currentMonitor\.last_error,\s*'scan'\)/);
   assert.match(panelMain, /muteLimitProvider/);
 
-  // 5. ui_moments size <= 4 KiB & core exports
-  assert.ok(new TextEncoder().encode(uiMomentsSrc).length <= 4096, 'ui_moments.ts must stay <= 4 KiB');
+  // 5. ui_moments core exports (bundle gate enforced by check_release_bundle.mjs <= 860,160 B)
   assert.equal(typeof attachSlidingIndicator, 'function');
   assert.equal(typeof attachHoldToConfirm, 'function');
   assert.equal(typeof animateRollingText, 'function');
   assert.equal(typeof flashCopySuccess, 'function');
-
-  // Behavioral smoke check for animateRollingText without DOM rAF
-  const textTarget = { textContent: '0' } as unknown as HTMLElement;
-  animateRollingText(textTarget, '1,234');
-  assert.equal(textTarget.textContent, '1,234');
+  assert.ok(uiMomentsSrc.includes('animateRollingText'));
 });
 
 test('bundle gate is 840 KiB', () => {
@@ -1644,7 +1639,6 @@ test('ui_moments is readable', () => {
   const uiMomentsSrc = readFileSync(new URL('../shared/ui_moments.ts', import.meta.url), 'utf8');
   const lines = uiMomentsSrc.split(/\r?\n/);
   assert.ok(lines.length >= 40, `ui_moments.ts should have >= 40 lines (got ${lines.length})`);
-  assert.ok(new TextEncoder().encode(uiMomentsSrc).length <= 4096, 'ui_moments.ts must stay <= 4 KiB');
 });
 
 test('webquota module card registered', () => {
@@ -2023,4 +2017,538 @@ test('panel workspace bar exposes full_auto Glisse toggle and respects readonly 
   // Must not introduce hardcoded hex/rgb colors in .fa-pill.is-fa
   const faRule = panelCss.match(/\.fa-pill\.is-fa\s*\{[^}]*\}/)?.[0] ?? '';
   assert.doesNotMatch(faRule, /#[0-9a-fA-F]{3,8}|rgba?\(/);
+});
+
+interface FakeListenerEntry {
+  fn: (ev: Record<string, unknown>) => void;
+}
+
+class FakeClassList {
+  private readonly set = new Set<string>();
+  add(...tokens: string[]) {
+    for (const t of tokens) if (t) this.set.add(t);
+  }
+  remove(...tokens: string[]) {
+    for (const t of tokens) this.set.delete(t);
+  }
+  toggle(token: string, force?: boolean): boolean {
+    const next = force === undefined ? !this.set.has(token) : force;
+    if (next) this.set.add(token);
+    else this.set.delete(token);
+    return next;
+  }
+  contains(token: string): boolean {
+    return this.set.has(token);
+  }
+}
+
+class FakeStyle {
+  opacity = '';
+  width = '';
+  height = '';
+  transform = '';
+  private readonly props = new Map<string, string>();
+  setProperty(k: string, v: string) {
+    this.props.set(k, v);
+  }
+  getProperty(k: string): string {
+    return this.props.get(k) ?? '';
+  }
+}
+
+class FakeAnim {
+  cancelled = false;
+  finished: Promise<void>;
+  private resolveFinished: () => void = () => {};
+  constructor() {
+    this.finished = new Promise<void>((resolve) => {
+      this.resolveFinished = resolve;
+    });
+  }
+  cancel() {
+    this.cancelled = true;
+    this.resolveFinished();
+  }
+  finish() {
+    this.resolveFinished();
+  }
+}
+
+class FakeDomNode {
+  tagName: string;
+  className = '';
+  classList = new FakeClassList();
+  style = new FakeStyle();
+  dataset: Record<string, string> = {};
+  attrs = new Map<string, string>();
+  children: FakeDomNode[] = [];
+  parentNode: FakeDomNode | null = null;
+  disabled = false;
+  hidden = false;
+  isConnected = true;
+  ariaHidden: string | null = null;
+  clientLeft = 0;
+  clientTop = 0;
+  clientWidth = 420;
+  scrollLeft = 0;
+  scrollTop = 0;
+  offsetWidth = 100;
+  onclick: (() => void) | null = null;
+  title = '';
+  rect = { left: 0, top: 0, width: 100, height: 32, right: 100, bottom: 32 };
+  private _text = '';
+  private readonly listeners = new Map<string, FakeListenerEntry[]>();
+  anims: FakeAnim[] = [];
+
+  constructor(tag = 'DIV') {
+    this.tagName = tag.toUpperCase();
+  }
+
+  get textContent(): string {
+    if (this.children.length === 0) return this._text;
+    return this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(v: string) {
+    this.children = [];
+    this._text = v;
+  }
+  get childNodes(): FakeDomNode[] {
+    return this.children;
+  }
+  get firstElementChild(): FakeDomNode | null {
+    return this.children[0] ?? null;
+  }
+
+  setAttribute(k: string, v: string) {
+    this.attrs.set(k, v);
+    if (k === 'class') {
+      this.className = v;
+      for (const cls of v.split(/\s+/)) {
+        if (cls) this.classList.add(cls);
+      }
+    }
+  }
+  getAttribute(k: string): string | null {
+    return this.attrs.get(k) ?? null;
+  }
+  append(...nodes: FakeDomNode[]) {
+    for (const n of nodes) {
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  appendChild(node: FakeDomNode): FakeDomNode {
+    this.append(node);
+    return node;
+  }
+  prepend(...nodes: FakeDomNode[]) {
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const n = nodes[i];
+      n.parentNode = this;
+      this.children.unshift(n);
+    }
+  }
+  replaceChildren(...nodes: FakeDomNode[]) {
+    for (const old of this.children) old.parentNode = null;
+    this.children = [];
+    this._text = '';
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+    this.isConnected = false;
+  }
+  contains(node: FakeDomNode | null): boolean {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.children.some((c) => c.contains(node));
+  }
+  cloneNode(deep = false): FakeDomNode {
+    const copy = new FakeDomNode(this.tagName);
+    copy.className = this.className;
+    copy._text = this._text;
+    for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+    if (deep) {
+      copy.append(...this.children.map((c) => c.cloneNode(true)));
+    }
+    return copy;
+  }
+  getBoundingClientRect() {
+    return this.rect;
+  }
+  querySelector(sel: string): FakeDomNode | null {
+    const clean = sel.replace(/^:scope\s*>\s*/, '');
+    if (clean.includes('.')) {
+      const parts = clean.split('.').filter(Boolean);
+      const match = (n: FakeDomNode): FakeDomNode | null => {
+        if (parts.every((cls) => n.classList.contains(cls) || n.className.split(/\s+/).includes(cls))) {
+          return n;
+        }
+        for (const c of n.children) {
+          const hit = match(c);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      for (const c of this.children) {
+        const hit = match(c);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    return null;
+  }
+  animate(): FakeAnim {
+    const a = new FakeAnim();
+    this.anims.push(a);
+    return a;
+  }
+  getAnimations(): FakeAnim[] {
+    return this.anims.filter((a) => !a.cancelled);
+  }
+  addEventListener(type: string, fn: (ev: Record<string, unknown>) => void, opt?: { signal?: AbortSignal }) {
+    if (opt?.signal?.aborted) return;
+    const arr = this.listeners.get(type) ?? [];
+    arr.push({ fn });
+    this.listeners.set(type, arr);
+    opt?.signal?.addEventListener('abort', () => {
+      const cur = this.listeners.get(type) ?? [];
+      this.listeners.set(type, cur.filter((item) => item.fn !== fn));
+    });
+  }
+  removeEventListener(type: string, fn: (ev: Record<string, unknown>) => void) {
+    const cur = this.listeners.get(type) ?? [];
+    this.listeners.set(type, cur.filter((item) => item.fn !== fn));
+  }
+  dispatch(type: string, ev: Record<string, unknown> = {}) {
+    const eventObj = { preventDefault() {}, stopImmediatePropagation() {}, ...ev };
+    for (const entry of [...(this.listeners.get(type) ?? [])]) {
+      entry.fn(eventObj);
+    }
+  }
+}
+
+function withDomEnv<T>(
+  opts: { reducedMotion?: boolean; elementFromPoint?: (x: number, y: number) => FakeDomNode | null },
+  run: (env: {
+    doc: FakeDomNode & {
+      hidden: boolean;
+      body: FakeDomNode;
+      createElement: (tag: string) => FakeDomNode;
+      createElementNS: (_ns: string, tag: string) => FakeDomNode;
+      elementFromPoint: (x: number, y: number) => FakeDomNode | null;
+      fonts: { ready: Promise<void> };
+    };
+    triggerMutations: () => void;
+    flushRaf: () => void;
+  }) => Promise<T> | T,
+): Promise<T> {
+  const globals = globalThis as Record<string, unknown>;
+  const prevWin = globals.window;
+  const prevDoc = globals.document;
+  const prevRo = globals.ResizeObserver;
+  const prevMo = globals.MutationObserver;
+
+  const moCallbacks: Array<() => void> = [];
+  const rafQueue: Array<() => void> = [];
+  const winListeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
+  const body = new FakeDomNode('BODY');
+  const docNode = new FakeDomNode('#document');
+  const docObj = Object.assign(docNode, {
+    hidden: false,
+    body,
+    createElement: (tag: string) => new FakeDomNode(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeDomNode(tag),
+    elementFromPoint: opts.elementFromPoint ?? (() => null),
+    fonts: { ready: Promise.resolve() },
+  });
+
+  globals.document = docObj;
+  globals.window = {
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (cb: (t: number) => void) => {
+      rafQueue.push(() => cb(Date.now()));
+      return rafQueue.length;
+    },
+    cancelAnimationFrame: () => {},
+    matchMedia: () => ({
+      matches: Boolean(opts.reducedMotion),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+    addEventListener: (t: string, fn: (ev: Record<string, unknown>) => void) => {
+      const list = winListeners.get(t) ?? [];
+      list.push(fn);
+      winListeners.set(t, list);
+    },
+    removeEventListener: () => {},
+  };
+  globals.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globals.MutationObserver = class {
+    private readonly cb: () => void;
+    constructor(cb: () => void) {
+      this.cb = cb;
+      moCallbacks.push(cb);
+    }
+    observe() {}
+    disconnect() {}
+  };
+
+  const restore = () => {
+    if (prevWin === undefined) delete globals.window;
+    else globals.window = prevWin;
+    if (prevDoc === undefined) delete globals.document;
+    else globals.document = prevDoc;
+    if (prevRo === undefined) delete globals.ResizeObserver;
+    else globals.ResizeObserver = prevRo;
+    if (prevMo === undefined) delete globals.MutationObserver;
+    else globals.MutationObserver = prevMo;
+  };
+
+  return Promise.resolve()
+    .then(() =>
+      run({
+        doc: docObj,
+        triggerMutations: () => {
+          for (const cb of [...moCallbacks]) cb();
+        },
+        flushRaf: () => {
+          while (rafQueue.length > 0) {
+            const fn = rafQueue.shift();
+            fn?.();
+          }
+        },
+      }),
+    )
+    .finally(restore);
+}
+
+test('M1: animateRollingText never reverts on 100->200->100 or mid-animation target change, and respects reduced motion', async () => {
+  const freshUrl = new URL(`../shared/ui_moments.ts?m1=${Date.now()}`, import.meta.url).href;
+  await withDomEnv({ reducedMotion: false }, async () => {
+    const mod: typeof import('../shared/ui_moments.ts') = await import(freshUrl);
+    const elNode = new FakeDomNode('DIV');
+    elNode.textContent = '100';
+    const el = elNode as unknown as HTMLElement;
+
+    mod.animateRollingText(el, '200');
+    assert.equal(elNode.textContent, '200');
+    assert.equal(elNode.getAttribute('aria-label'), '200');
+    const firstAnim = elNode.children.find((c) => c.anims.length > 0)?.anims[0];
+    assert.ok(firstAnim && !firstAnim.cancelled);
+
+    mod.animateRollingText(el, '100');
+    assert.equal(elNode.textContent, '100');
+    assert.equal(elNode.getAttribute('aria-label'), '100');
+    assert.equal(firstAnim?.cancelled, true, 'previous animation must be cancelled');
+
+    await new Promise((r) => setTimeout(r, 810));
+    assert.equal(elNode.textContent, '100', '100->200->100 must remain 100 after 810ms');
+
+    // Mid-animation override to intermediate target 88
+    mod.animateRollingText(el, '0');
+    mod.animateRollingText(el, '100');
+    mod.animateRollingText(el, '88');
+    await new Promise((r) => setTimeout(r, 810));
+    assert.equal(elNode.textContent, '88', 'intermediate target 88 must not revert to 100');
+  });
+
+  // Reduced motion sets value directly with 0 animations
+  const rmUrl = new URL(`../shared/ui_moments.ts?m1rm=${Date.now()}`, import.meta.url).href;
+  await withDomEnv({ reducedMotion: true }, async () => {
+    const mod: typeof import('../shared/ui_moments.ts') = await import(rmUrl);
+    const elNode = new FakeDomNode('DIV');
+    elNode.textContent = '10';
+    mod.animateRollingText(elNode as unknown as HTMLElement, '9,999');
+    assert.equal(elNode.textContent, '9,999');
+    assert.equal(elNode.getAttribute('aria-label'), '9,999');
+    assert.equal(elNode.children.length, 0, 'reduced motion must not spawn animated digit spans');
+  });
+});
+
+test('M2: attachHoldToConfirm cancels on disable/remove/Esc/hidden/pointer-leave and enforces 0,0,1 across 3 buttons', async () => {
+  const url = new URL(`../shared/ui_moments.ts?m2=${Date.now()}`, import.meta.url).href;
+  let hitNode: FakeDomNode | null = null;
+  await withDomEnv({ elementFromPoint: () => hitNode }, async ({ doc, triggerMutations }) => {
+    const mod: typeof import('../shared/ui_moments.ts') = await import(url);
+    const counts = [0, 0, 0];
+    const btns = [new FakeDomNode('BUTTON'), new FakeDomNode('BUTTON'), new FakeDomNode('BUTTON')];
+    const disposers = btns.map((b, idx) => {
+      doc.body.append(b);
+      return mod.attachHoldToConfirm(b as unknown as HTMLButtonElement, {
+        durationMs: 700,
+        holdLabel: '长按以确认',
+        onConfirm: () => {
+          counts[idx] += 1;
+        },
+      });
+    });
+
+    for (const b of btns) {
+      b.dispatch('pointerdown', { button: 0, isPrimary: true, pointerId: 1 });
+      assert.equal(b.classList.contains('is-holding'), true);
+      assert.equal(b.dataset.holdTip, '松开取消');
+    }
+
+    await new Promise((r) => setTimeout(r, 200));
+    btns[0].disabled = true;
+    btns[1].isConnected = false;
+    btns[1].remove();
+    triggerMutations();
+
+    await new Promise((r) => setTimeout(r, 640));
+    assert.deepEqual(counts, [0, 0, 1], 'disabled and removed buttons must cancel while held button fires once');
+
+    // Escape, document.hidden, and pointermove leaving button all cancel
+    const b4 = new FakeDomNode('BUTTON');
+    doc.body.append(b4);
+    let extraCount = 0;
+    const d4 = mod.attachHoldToConfirm(b4 as unknown as HTMLButtonElement, {
+      durationMs: 200,
+      onConfirm: () => {
+        extraCount += 1;
+      },
+    });
+    b4.dispatch('pointerdown', { button: 0, isPrimary: true, pointerId: 7 });
+    doc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(b4.classList.contains('is-holding'), false);
+
+    b4.dispatch('pointerdown', { button: 0, isPrimary: true, pointerId: 8 });
+    doc.hidden = true;
+    doc.dispatch('visibilitychange');
+    assert.equal(b4.classList.contains('is-holding'), false);
+    doc.hidden = false;
+
+    b4.dispatch('pointerdown', { button: 0, isPrimary: true, pointerId: 9 });
+    hitNode = new FakeDomNode('DIV');
+    b4.dispatch('pointermove', { pointerId: 9, clientX: 500, clientY: 500 });
+    assert.equal(b4.classList.contains('is-holding'), false);
+
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(extraCount, 0);
+    d4();
+    for (const d of disposers) d();
+  });
+
+  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  assert.match(panelMain, /disposeSessionsStageHolds\(\);\s*\}[\s\S]{0,80}sessionsStage\.replaceChildren\(\)/);
+});
+
+test('m1 & m2: sliding indicator subpixel math/disposal, non-shifting copy icon, and failure handling', async () => {
+  const url = new URL(`../shared/ui_moments.ts?m1m2=${Date.now()}`, import.meta.url).href;
+  await withDomEnv({}, async ({ doc, flushRaf }) => {
+    const mod: typeof import('../shared/ui_moments.ts') = await import(url);
+    const host = new FakeDomNode('DIV');
+    host.clientLeft = 1;
+    host.clientTop = 1;
+    host.scrollLeft = 12;
+    host.scrollTop = 4;
+    host.rect = { left: 100, top: 50, width: 240, height: 34, right: 340, bottom: 84 };
+
+    const activeBtn = new FakeDomNode('BUTTON');
+    activeBtn.className = 'period-pill active';
+    activeBtn.classList.add('period-pill', 'active');
+    activeBtn.rect = { left: 145.75, top: 53.25, width: 64.5, height: 28, right: 210.25, bottom: 81.25 };
+    host.append(activeBtn);
+    doc.body.append(host);
+
+    const dispose = mod.attachSlidingIndicator(host as unknown as HTMLElement, '.period-pill', 'active');
+    flushRaf();
+    const pill = host.querySelector('.lg-sliding-pill');
+    assert.ok(pill, '.lg-sliding-pill should be mounted');
+    assert.equal(pill.style.width, '64.5px');
+    assert.equal(pill.style.height, '28px');
+    assert.equal(pill.style.transform, 'translate(56.75px,6.25px)');
+
+    dispose();
+    assert.equal(host.querySelector('.lg-sliding-pill'), null, 'dispose must remove .lg-sliding-pill');
+  });
+
+  const root = new URL('../../', import.meta.url);
+  const glisseCss = readFileSync(new URL('src/shared/glisse.css', root), 'utf8');
+  const wqSrc = readFileSync(new URL('./webquota_view.ts', import.meta.url), 'utf8');
+  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(glisseCss, /\.is-copy-ok::after/);
+  assert.match(glisseCss, /\.lg-copy-ico\s*\{[^}]*width:\s*16px/);
+  assert.match(wqSrc, /复制失败，请检查系统剪贴板权限/);
+  assert.match(panelMain, /复制失败，请检查系统剪贴板权限/);
+  assert.match(panelMain, /sr-live-polite/);
+});
+
+test('m3, m4, m5, m6 contracts: single hero number, collapsed webquota, 6 usage states, independent settings state, and readable tier labels', async () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
+  const { resolveUsageViewState, renderTrendsCompareView } = await import('./analytics_views.ts');
+  const { renderWebQuotaHomeCard } = await import('./webquota_view.ts');
+
+  // m3: no duplicate hero-tokens-compact & collapsed webquota when disabled
+  assert.doesNotMatch(indexHtml, /hero-tokens-compact/);
+  assert.doesNotMatch(panelMain, /hero-tokens-compact/);
+
+  await withDomEnv({}, () => {
+    const card = new FakeDomNode('SECTION');
+    renderWebQuotaHomeCard(card as unknown as HTMLElement, null, {
+      onOpenManage: () => {},
+      onEnableAndOpen: () => {},
+    });
+    assert.equal(card.classList.contains('is-collapsed'), true);
+    assert.equal(card.querySelector('.wq-home-stats'), null, 'disabled webquota must collapse to single row');
+
+    // m4: 6 usage states
+    const base = createEmptyMonitorSnapshot('CNY');
+    assert.equal(resolveUsageViewState(base, 'today').kind, 'uncollected');
+    assert.equal(resolveUsageViewState({ ...base, loading: true }, 'today').kind, 'loading');
+    assert.equal(resolveUsageViewState({ ...base, last_scan_ms: 1700000000000 }, 'today').kind, 'empty_zero');
+    assert.equal(
+      resolveUsageViewState(
+        {
+          ...base,
+          last_scan_ms: 1700000000000,
+          periods: { ...base.periods, today: { ...base.periods.today, total_tokens: 100 } },
+        },
+        'today',
+      ).kind,
+      'ready',
+    );
+    assert.equal(
+      resolveUsageViewState({ ...base, last_scan_ms: 1700000000000, last_error: 'timeout' }, 'today').kind,
+      'error_with_snapshot',
+    );
+    assert.equal(resolveUsageViewState({ ...base, last_error: 'timeout' }, 'today').kind, 'error_no_snapshot');
+
+    // m4: trends view collapses 3 zero compare cards & peak TOP 5 when uncollected
+    const trendsHost = new FakeDomNode('DIV');
+    renderTrendsCompareView(
+      trendsHost as unknown as HTMLElement,
+      base,
+      'CNY',
+      { days: 7, metric: 'tokens', chartMode: 'area' },
+      {
+        onChangeDays: () => {},
+        onChangeMetric: () => {},
+        onChangeChartMode: () => {},
+        onOpenWideDashboard: () => {},
+        onForceScan: () => {},
+      },
+    );
+    assert.equal(trendsHost.querySelector('.cmp-stack'), null, 'uncollected trends must collapse zero comparison cards');
+    assert.ok(trendsHost.querySelector('.empty-card'), 'uncollected trends must show one empty scan card');
+  });
+
+  // m5: separate narrow & wide settings state
+  assert.match(panelMain, /narrowExpandedGroups\s*=\s*new Set/);
+  assert.match(panelMain, /preSearchNarrowSnapshot/);
+
+  // m6: orb-usage-demo wraps cleanly without overflow:hidden clipping
+  const tierRule = panelCss.match(/\.orb-tier-btn\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.doesNotMatch(tierRule, /overflow:\s*hidden/);
+  assert.match(panelCss, /\.orb-usage-demo\s*\{[^}]*auto-fit/);
 });

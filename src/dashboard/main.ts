@@ -1033,6 +1033,7 @@ function renderTrends(): void {
   const legendEl = byId('dashLegend');
   const rangeEl = byId('rangeSelect');
   if (!chartEl || !legendEl || !rangeEl) return;
+  hideTooltip();
 
   // Keep the focused range button when live statistics refresh.
   if (!rangeEl.querySelector('.range-btn')) {
@@ -1097,6 +1098,23 @@ function renderTrends(): void {
       (best, row) => (row.tokens > best.tokens ? row : best),
       { date: '', tokens: 0, cost: 0 },
     );
+    const obsRangeCount = (() => {
+      const startDate =
+        state.range === 'all'
+          ? ''
+          : addDaysUTC(todayKey, -(Math.max(1, rangeDays) - 1));
+      const obsDates = new Set<string>();
+      for (const b of snap.daily_history) {
+        const k = String(b.date || '').slice(0, 10);
+        if (k && (!startDate || (k >= startDate && k <= todayKey))) obsDates.add(k);
+      }
+      if ((snap.last_scan_ms > 0 || todayTok > 0 || todayCost > 0) && todayKey >= startDate) {
+        obsDates.add(todayKey);
+      }
+      return obsDates.size;
+    })();
+    const avgTokens = obsRangeCount > 0 ? cmp.currentTokens / obsRangeCount : 0;
+    const avgCost = obsRangeCount > 0 ? cmp.currentCostUsd / obsRangeCount : 0;
     const tiles = [
       {
         label: state.range === 'all' ? '累计总消耗' : `近 ${rangeDays} 天消耗`,
@@ -1114,8 +1132,8 @@ function renderTrends(): void {
       },
       {
         label: '区间日均',
-        value: formatCompactTokens(cmp.dailyAvgTokens),
-        sub: `${formatCost(cmp.dailyAvgCostUsd)} / 天`,
+        value: obsRangeCount > 0 ? formatCompactTokens(avgTokens) : '—',
+        sub: obsRangeCount > 0 ? `${formatCost(avgCost)} / 观测日` : '暂无有效观测',
         dir: 'neutral',
       },
       {
@@ -1275,58 +1293,131 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
   const crosshair = svg.querySelector('.chart-crosshair');
   const vLine = svg.querySelector('.crosshair-v');
   const hLine = svg.querySelector('.crosshair-h');
+  const hits = Array.from(svg.querySelectorAll('.bar-hover'));
+  let hoverIndex = -1;
 
-  const onMove = (ev: MouseEvent): void => {
-    const hit = ev.target instanceof Element ? ev.target.closest('.bar-hover') : null;
-    if (!hit || !state.chartModel) {
-      if (crosshair instanceof SVGElement) crosshair.setAttribute('hidden', '');
-      hideTooltip();
-      return;
-    }
+  if (!chartEl.hasAttribute('tabindex')) chartEl.tabIndex = 0;
+  chartEl.setAttribute('role', 'slider');
+  chartEl.setAttribute('aria-label', '趋势图表，用左右方向键、Home 和 End 查看明细');
+  chartEl.setAttribute('aria-valuemin', '0');
+  chartEl.setAttribute('aria-valuemax', String(Math.max(0, hits.length - 1)));
+  chartEl.removeAttribute('aria-valuenow');
+  chartEl.removeAttribute('aria-valuetext');
+
+  const clearFocus = (): void => {
+    hoverIndex = -1;
+    if (crosshair instanceof SVGElement) crosshair.setAttribute('hidden', '');
+    chartEl.removeAttribute('aria-valuenow');
+    chartEl.removeAttribute('aria-valuetext');
+    hideTooltip();
+  };
+
+  const focusAt = (idx: number, pointerEv?: { clientX: number; clientY: number }): void => {
+    if (!state.chartModel || hits.length === 0) return;
+    const clamped = Math.max(0, Math.min(hits.length - 1, idx));
+    const hit = hits[clamped];
+    if (!hit) return;
+    hoverIndex = clamped;
+
     const rect = svg.getBoundingClientRect();
     const view = svg.viewBox.baseVal;
-    const svgY = Math.max(
-      state.chartModel.plot.y,
-      Math.min(
-        state.chartModel.plot.y + state.chartModel.plot.h,
-        view.y + ((ev.clientY - rect.top) * view.height) / Math.max(1, rect.height),
-      ),
-    );
-    const cx = hit.getAttribute('data-cx') ?? '0';
+    const cxStr = hit.getAttribute('data-cx') ?? '0';
+    const cxNum = Number(cxStr) || 0;
+    const plotMidY = state.chartModel.plot.y + state.chartModel.plot.h * 0.45;
+    const svgY = pointerEv && rect.height > 0 && view.height > 0
+      ? Math.max(
+          state.chartModel.plot.y,
+          Math.min(
+            state.chartModel.plot.y + state.chartModel.plot.h,
+            view.y + ((pointerEv.clientY - rect.top) * view.height) / Math.max(1, rect.height),
+          ),
+        )
+      : plotMidY;
+
     if (crosshair instanceof SVGElement && vLine && hLine) {
       crosshair.removeAttribute('hidden');
-      vLine.setAttribute('x1', cx);
-      vLine.setAttribute('x2', cx);
+      vLine.setAttribute('x1', cxStr);
+      vLine.setAttribute('x2', cxStr);
       hLine.setAttribute('y1', String(Math.round(svgY * 10) / 10));
       hLine.setAttribute('y2', String(Math.round(svgY * 10) / 10));
     }
 
-    const idx = Number(hit.getAttribute('data-i'));
+    const clientPt = pointerEv ?? {
+      clientX: rect.left + ((cxNum - view.x) / Math.max(1, view.width)) * rect.width,
+      clientY: rect.top + ((svgY - view.y) / Math.max(1, view.height)) * rect.height,
+    };
+
+    const dataIdx = Number(hit.getAttribute('data-i'));
+    let labelText = '';
     if (state.chartKind === 'candle' && 'candles' in state.chartModel) {
-      const candle = state.chartModel.candles[idx];
-      if (candle) showCandleTooltip(candle, ev);
-      else hideTooltip();
+      const candle = state.chartModel.candles[dataIdx];
+      if (candle) {
+        showCandleTooltip(candle, clientPt);
+        labelText = candle.key;
+      } else {
+        hideTooltip();
+      }
     } else if ('maPoints' in state.chartModel) {
-      const point = state.chartModel.points[idx];
-      if (point) showAreaTooltip(point, idx, ev);
-      else hideTooltip();
+      const point = state.chartModel.points[dataIdx];
+      if (point) {
+        showAreaTooltip(point, dataIdx, clientPt);
+        labelText = `${point.label} ${formatMetricVal(point.value, state.trendMetric)}`;
+      } else {
+        hideTooltip();
+      }
     } else if ('bars' in state.chartModel) {
-      const bar = state.chartModel.bars[idx];
-      if (bar) showBarTooltip(bar, ev);
-      else hideTooltip();
+      const bar = state.chartModel.bars[dataIdx];
+      if (bar) {
+        showBarTooltip(bar, clientPt);
+        labelText = `${bar.label} ${formatMetricVal(bar.total, state.trendMetric)}`;
+      } else {
+        hideTooltip();
+      }
     }
+    chartEl.setAttribute('aria-valuenow', String(clamped));
+    if (labelText) chartEl.setAttribute('aria-valuetext', labelText);
   };
 
-  const onLeave = (): void => {
-    if (crosshair instanceof SVGElement) crosshair.setAttribute('hidden', '');
-    hideTooltip();
+  const onMove = (ev: MouseEvent): void => {
+    const hit = ev.target instanceof Element ? ev.target.closest('.bar-hover') : null;
+    if (!hit || !state.chartModel) {
+      clearFocus();
+      return;
+    }
+    const pos = hits.indexOf(hit);
+    if (pos >= 0) focusAt(pos, ev);
+  };
+
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (hits.length === 0) return;
+    if (ev.key === 'Escape') {
+      clearFocus();
+      return;
+    }
+    const nextIdx =
+      ev.key === 'Home'
+        ? 0
+        : ev.key === 'End'
+          ? hits.length - 1
+          : ev.key === 'ArrowLeft'
+            ? (hoverIndex < 0 ? hits.length - 1 : Math.max(0, hoverIndex - 1))
+            : ev.key === 'ArrowRight'
+              ? (hoverIndex < 0 ? 0 : Math.min(hits.length - 1, hoverIndex + 1))
+              : -1;
+    if (nextIdx < 0) return;
+    ev.preventDefault();
+    focusAt(nextIdx);
   };
 
   svg.addEventListener('mousemove', onMove);
-  svg.addEventListener('mouseleave', onLeave);
+  svg.addEventListener('mouseleave', clearFocus);
+  chartEl.addEventListener('keydown', onKeyDown);
+  chartEl.addEventListener('blur', clearFocus);
   chartHoverCleanup = () => {
     svg.removeEventListener('mousemove', onMove);
-    svg.removeEventListener('mouseleave', onLeave);
+    svg.removeEventListener('mouseleave', clearFocus);
+    chartEl.removeEventListener('keydown', onKeyDown);
+    chartEl.removeEventListener('blur', clearFocus);
   };
 }
 
@@ -1840,7 +1931,7 @@ function hideTooltip(): void {
   byId('dashTooltip')?.classList.add('hidden');
 }
 
-function positionTooltip(ev: MouseEvent): void {
+function positionTooltip(ev: { clientX: number; clientY: number }): void {
   const tt = byId('dashTooltip');
   if (!tt) return;
   tt.classList.remove('hidden');
@@ -1866,7 +1957,7 @@ function showHeatTooltip(date: string, day: { tokens: number; cost: number } | u
   positionTooltip(ev);
 }
 
-function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: MouseEvent): void {
+function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: { clientX: number; clientY: number }): void {
   const tt = byId('dashTooltip');
   if (!tt) return;
   const segs = bar.segments.filter((s) => s.value > 0).sort((a, b) => b.value - a.value);
@@ -1889,7 +1980,7 @@ function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: MouseEvent
   positionTooltip(ev);
 }
 
-function showCandleTooltip(c: CandleChartModel['candles'][number], ev: MouseEvent): void {
+function showCandleTooltip(c: CandleChartModel['candles'][number], ev: { clientX: number; clientY: number }): void {
   const tt = byId('dashTooltip');
   if (!tt) return;
   const short = (key: string): string => (state.trendBucket === 'day' ? shortDate(key) : formatBucketShort(key));
@@ -1911,7 +2002,7 @@ function showCandleTooltip(c: CandleChartModel['candles'][number], ev: MouseEven
   positionTooltip(ev);
 }
 
-function showAreaTooltip(point: AreaPoint, index: number, ev: MouseEvent): void {
+function showAreaTooltip(point: AreaPoint, index: number, ev: { clientX: number; clientY: number }): void {
   const tt = byId('dashTooltip');
   if (!tt) return;
   const model = state.chartModel;
@@ -2384,7 +2475,11 @@ function bindEvents(): void {
     if (state.trendMode === mode) return;
     state.trendMode = mode;
     for (const item of document.querySelectorAll('[data-control="mode"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.mode === mode);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.mode === mode;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderTrends();
   });
@@ -2396,7 +2491,11 @@ function bindEvents(): void {
     if (state.trendMetric === metric) return;
     state.trendMetric = metric;
     for (const item of document.querySelectorAll('[data-control="metric"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.metric === metric);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.metric === metric;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderTrends();
   });
@@ -2408,7 +2507,11 @@ function bindEvents(): void {
     if (state.stackBy === stackBy) return;
     state.stackBy = stackBy;
     for (const item of document.querySelectorAll('[data-control="stack"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.stack === stackBy);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.stack === stackBy;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderTrends();
   });
@@ -2446,7 +2549,11 @@ function bindEvents(): void {
     if (!isUsagePeriod(period) || state.clientsPeriod === period) return;
     state.clientsPeriod = period;
     for (const item of document.querySelectorAll('[data-control="clientsPeriod"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.period === period);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.period === period;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderClients();
   });
@@ -2458,7 +2565,11 @@ function bindEvents(): void {
     if (!isClientSort(sort) || state.clientsSort === sort) return;
     state.clientsSort = sort;
     for (const item of document.querySelectorAll('[data-control="clientsSort"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.sort === sort);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.sort === sort;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderClients();
   });
@@ -2483,7 +2594,11 @@ function bindEvents(): void {
     if (!isUsagePeriod(period) || state.projectsPeriod === period) return;
     state.projectsPeriod = period;
     for (const item of document.querySelectorAll('[data-control="projectsPeriod"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.period === period);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.period === period;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderProjects();
   });
@@ -2495,7 +2610,11 @@ function bindEvents(): void {
     if (!isProjectSort(sort) || state.projectsSort === sort) return;
     state.projectsSort = sort;
     for (const item of document.querySelectorAll('[data-control="projectsSort"] .seg-btn')) {
-      if (item instanceof HTMLElement) item.classList.toggle('active', item.dataset.sort === sort);
+      if (item instanceof HTMLElement) {
+        const on = item.dataset.sort === sort;
+        item.classList.toggle('active', on);
+        item.setAttribute('aria-pressed', String(on));
+      }
     }
     renderProjects();
   });
@@ -2582,6 +2701,36 @@ async function boot(): Promise<void> {
       attachSlidingIndicator(seg, '.seg-btn', 'active'),
     ),
   ];
+  const bindDashGroupKeyNav = (host: Element | null, selector: string): void => {
+    host?.addEventListener('keydown', (ev) => {
+      if (!(ev instanceof KeyboardEvent)) return;
+      const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
+      if (!target) return;
+      const items = Array.from(host.querySelectorAll<HTMLButtonElement>(selector)).filter((b) => !b.hidden && !b.disabled);
+      const idx = items.indexOf(target);
+      if (idx < 0 || items.length === 0) return;
+      const n = items.length;
+      const nextIdx =
+        ev.key === 'Home'
+          ? 0
+          : ev.key === 'End'
+            ? n - 1
+            : ev.key === 'ArrowLeft'
+              ? (idx + n - 1) % n
+              : ev.key === 'ArrowRight'
+                ? (idx + 1) % n
+                : -1;
+      if (nextIdx < 0) return;
+      ev.preventDefault();
+      items[nextIdx].focus();
+      items[nextIdx].click();
+    });
+  };
+  bindDashGroupKeyNav(document.querySelector('.dash-tabs'), '.dash-tab');
+  bindDashGroupKeyNav(byId('rangeSelect'), '.range-btn');
+  for (const seg of document.querySelectorAll('.seg')) {
+    bindDashGroupKeyNav(seg, '.seg-btn');
+  }
   currentAppearance = {};
   applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
   renderDashSkinMenu();

@@ -25,6 +25,7 @@ import {
   renderProjectsDeepView,
   renderToolsDeepView,
   renderTrendsCompareView,
+  resolveUsageViewState,
   type ModelsViewState,
   type ProjectsViewState,
   type ToolsViewState,
@@ -394,6 +395,8 @@ function initPanelUi(): void {
   const wsSelectTrigger = buttonById('ws-select-trigger');
   const viewSwitcherMenu = byId('view-switcher-menu');
   const btnViewMenu = buttonById('btn-view-menu');
+  const wsMoreMenu = byId('ws-more-menu');
+  const btnWsMore = buttonById('btn-ws-more');
   const skinPickerPopover = byId('skin-picker-popover');
   const btnSkinPicker = buttonById('btn-skin-picker');
   const settingsDrawer = byId('settings-drawer');
@@ -493,6 +496,19 @@ function initPanelUi(): void {
   let webQuotaView: WebQuotaController | null = null;
   let stateReqSeq = 0;
   let currencyReqSeq = 0;
+  let monitorReqSeq = 0;
+  let monitorScanInFlight = false;
+  let sessionsReqSeq = 0;
+  let limitsReqSeq = 0;
+  let webquotaReqSeq = 0;
+  let copyOpSeq = 0;
+  let sessionsStageHoldDisposers: Array<() => void> = [];
+  const disposeSessionsStageHolds = () => {
+    for (const fn of sessionsStageHoldDisposers) {
+      try { fn(); } catch {}
+    }
+    sessionsStageHoldDisposers = [];
+  };
   let domainDirty = false;
   let cfUrlDirty = false;
   let customUrlDirty = false;
@@ -531,21 +547,35 @@ function initPanelUi(): void {
   const fail = (err: unknown) => showToast(formatIpcError(err));
 
   const closeMenus = () => {
-    for (const m of [chQuickMenu, copyPresetMenu, wsSelectMenu, viewSwitcherMenu, skinPickerPopover]) {
+    for (const m of [chQuickMenu, copyPresetMenu, wsSelectMenu, wsMoreMenu, viewSwitcherMenu, skinPickerPopover]) {
       if (m) m.hidden = true;
     }
-    for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger, btnViewMenu, btnSkinPicker]) {
+    for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger, btnWsMore, btnViewMenu, btnSkinPicker]) {
       b?.setAttribute('aria-expanded', 'false');
     }
     btnViewMenu?.classList.remove('is-open');
   };
 
   const syncMiniCardMode = () => {
-    const mini = isMiniCardViewport(window.innerWidth, window.innerHeight);
+    const w = shell.clientWidth || window.innerWidth;
+    const h = shell.clientHeight || window.innerHeight;
+    const mini = isMiniCardViewport(w, h);
     shell.classList.toggle('is-mini-card', mini);
+    shell.dataset.bp = w < 400 ? 'xs' : w < 570 ? 'sm' : w < 760 ? 'md' : w < 900 ? 'lg' : 'xl';
+    shell.classList.toggle('is-narrow-panel', w < 760);
+    shell.classList.toggle('is-wide-panel', w >= 760);
+    shell.classList.toggle('is-xl-panel', w >= 900);
   };
   syncMiniCardMode();
   window.addEventListener('resize', syncMiniCardMode);
+  if (typeof ResizeObserver !== 'undefined') {
+    const shellRo = new ResizeObserver(() => {
+      syncMiniCardMode();
+      syncSettingsSplitState(activeSettingsGroup);
+    });
+    shellRo.observe(shell);
+    unlisteners.push(() => shellRo.disconnect());
+  }
 
   // 初始化 4 套精品皮肤：设置页 2×2 大卡片 + 标题栏快捷浮层
   const applyPreset = (preset: ThemePreset) => {
@@ -700,15 +730,19 @@ function initPanelUi(): void {
 
   const syncOrbUsageDemoButtons = (): void => {
     orbUsageDemoWrap?.querySelectorAll<HTMLButtonElement>('.orb-tier-btn').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.tier === previewDemoTier);
+      const on = btn.dataset.tier === previewDemoTier;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
     });
   };
 
   if (orbUsageDemoWrap) {
     for (const tier of ORB_USAGE_TIERS) {
-      const btn = mk('button', `orb-tier-btn${tier.id === previewDemoTier ? ' active' : ''}`);
+      const on = tier.id === previewDemoTier;
+      const btn = mk('button', `orb-tier-btn${on ? ' active' : ''}`);
       btn.type = 'button';
       btn.dataset.tier = tier.id;
+      btn.setAttribute('aria-pressed', String(on));
       btn.style.setProperty('--tier-dot', tier.dotColor);
       btn.title = `预览今日用量达到 ${tier.range} 时的灵珠变色效果`;
       const dot = mk('span', 'orb-tier-dot');
@@ -749,6 +783,7 @@ function initPanelUi(): void {
     if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
     if (dayRolloverTimer !== null) window.clearInterval(dayRolloverTimer);
     if (webquotaPollTimer !== null) window.clearInterval(webquotaPollTimer);
+    disposeSessionsStageHolds();
     webQuotaView?.dispose();
     for (const fn of unlisteners) {
       try {
@@ -760,7 +795,9 @@ function initPanelUi(): void {
   const syncBallSizeUi = (raw?: string | null): void => {
     currentBallSize = normalizeOrbSize(raw);
     document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.ballSize === currentBallSize);
+      const on = btn.dataset.ballSize === currentBallSize;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
     });
   };
   document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
@@ -1398,75 +1435,153 @@ function initPanelUi(): void {
   };
 
   const renderOverviewCard = () => {
+    const viewState = resolveUsageViewState(currentMonitor, currentPeriod);
     const stats = currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today;
     const mcpScope = currentTokenStats?.today;
-    const totalTokens = stats.total_tokens > 0 ? stats.total_tokens : (mcpScope?.total_tokens ?? 0);
+    const totalTokens =
+      viewState.kind === 'ready' || viewState.kind === 'error_with_snapshot' || viewState.kind === 'loading'
+        ? (stats.total_tokens > 0 ? stats.total_tokens : (currentPeriod === 'today' ? (mcpScope?.total_tokens ?? 0) : 0))
+        : 0;
     const savedTokens = currentMonitor.kpis.lingoball_saved_tokens || (mcpScope?.saved_tokens ?? 0);
     const mcpCalls = currentMonitor.kpis.lingoball_calls || (mcpScope?.call_count ?? 0);
     const rate = Math.round(currentTokenStats?.rate_tok_per_min ?? 0);
 
-    const heroText = formatHeroTokens(totalTokens);
-    animateRollingText(heroTokens, heroText);
-    heroTokens.title = `${heroText} 字数单位`;
-    heroTokens.classList.toggle('is-long', heroText.length >= 10 && heroText.length < 13);
-    heroTokens.classList.toggle('is-xl', heroText.length >= 13);
-    animateRollingText(byId('hero-tokens-compact'), formatCompactTokens(totalTokens));
-    const heroCost = formatReadableMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny);
-    animateRollingText(byId('hero-cost'), heroCost);
+    const refreshBtn = buttonById('btn-refresh-monitor');
+    if (refreshBtn) refreshBtn.disabled = currentMonitor.loading;
 
-    const deltaBtn = buttonById('hero-delta-badge');
-    if (deltaBtn) {
-      const todayStats = currentMonitor.periods.today;
-      const cmp = computePeriodComparison(
-        currentMonitor.daily_history,
-        currentPeriod,
-        todayStats?.total_tokens ?? 0,
-        todayStats?.cost_usd ?? 0,
-        localTodayKey(),
-      );
-      if (currentPeriod === 'all') {
-        deltaBtn.hidden = cmp.activeDays <= 0;
-        deltaBtn.className = 'delta-badge is-neutral';
-        deltaBtn.textContent = `日均 ${formatCompactTokens(cmp.dailyAvgTokens)}`;
-        deltaBtn.title = `全量日均 ${formatMoneyFromUsd(cmp.dailyAvgCostUsd, currentCurrency, currentMonitor.usd_to_cny)} · 点击进入趋势对比`;
+    const mainRow = byId('overview-main-row');
+    const subMeta = byId('hero-sub-meta');
+    const emptyBox = byId('overview-empty-state');
+    const snapTimeEl = byId('hero-snapshot-time');
+
+    if (snapTimeEl) {
+      snapTimeEl.replaceChildren();
+      if (viewState.kind === 'error_with_snapshot') {
+        snapTimeEl.hidden = false;
+        snapTimeEl.className = 'hero-snapshot-time is-stale';
+        const d = new Date(viewState.lastScanMs);
+        const stamp = viewState.lastScanMs > 0
+          ? `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+          : '上次快照';
+        snapTimeEl.append(mk('span', undefined, `上次采集于 ${stamp} · 本次刷新失败`));
+        const rescanBtn = mk('button', 'mini-link', '重新扫描');
+        rescanBtn.type = 'button';
+        rescanBtn.addEventListener('click', () => triggerForceScan());
+        snapTimeEl.appendChild(rescanBtn);
+      } else if (viewState.kind === 'loading' && viewState.hasSnapshot) {
+        snapTimeEl.hidden = false;
+        snapTimeEl.className = 'hero-snapshot-time is-updating';
+        snapTimeEl.textContent = '数据更新中…';
       } else {
-        const badge = formatDeltaBadgeText(cmp.deltaPercent, cmp.previousLabel);
-        deltaBtn.hidden = !badge.text;
-        deltaBtn.className = `delta-badge is-${badge.direction}`;
-        deltaBtn.textContent = badge.text;
-        deltaBtn.title = `${cmp.previousLabel}：${formatCompactTokens(cmp.previousTokens)} (${formatMoneyFromUsd(cmp.previousCostUsd, currentCurrency, currentMonitor.usd_to_cny)}) · 点击查看详细对比`;
+        snapTimeEl.hidden = true;
       }
     }
-    const rateSourceText = currentMonitor.rate_source === 'live' ? '实时汇率' : currentMonitor.rate_source === 'cached' ? '缓存汇率' : '参考汇率';
-    setTxt('hero-rate-badge', currentCurrency === 'CNY' ? `${rateSourceText} 1$=${currentMonitor.usd_to_cny.toFixed(2)}¥` : 'USD 计价');
-    const rateColor = getRateHeatColor(rate, document.documentElement.dataset.theme === 'light');
-    const heroRateEl = byId('hero-rate');
-    if (heroRateEl) {
-      heroRateEl.textContent = `${formatCompactTokens(rate)} 字/分`;
-      heroRateEl.style.color = rate > 0 ? rateColor : '';
+
+    const showEmptyOnly =
+      viewState.kind === 'uncollected' ||
+      viewState.kind === 'error_no_snapshot' ||
+      (viewState.kind === 'loading' && !viewState.hasSnapshot);
+
+    if (mainRow) mainRow.hidden = showEmptyOnly;
+    if (subMeta) subMeta.hidden = showEmptyOnly;
+
+    if (emptyBox) {
+      emptyBox.replaceChildren();
+      emptyBox.hidden = !showEmptyOnly;
+      if (viewState.kind === 'uncollected') {
+        emptyBox.append(mk('span', 'overview-empty-msg', '尚未采集本机 AI 用量，首次扫描后将展示各应用用量与费用'));
+        const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
+        scanBtn.type = 'button';
+        scanBtn.addEventListener('click', () => triggerForceScan());
+        emptyBox.appendChild(scanBtn);
+      } else if (viewState.kind === 'loading' && !viewState.hasSnapshot) {
+        emptyBox.append(
+          mk('span', 'overview-empty-msg', '正在扫描本机 AI 工具与历史记录…'),
+          mk('div', 'skeleton-line'),
+        );
+      } else if (viewState.kind === 'error_no_snapshot') {
+        const hint = classifyActionableError(currentMonitor.last_error ?? '', 'scan');
+        emptyBox.append(mk('span', 'overview-empty-msg', hint.title || '暂时无法读取用量，且无历史快照'));
+        const acts = mk('div', 'ctrl-actions');
+        const retryBtn = mk('button', 'ctrl-btn ctrl-accent', '重试');
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', () => triggerForceScan());
+        const detailBtn = mk('button', 'mini-link', '查看详情');
+        detailBtn.type = 'button';
+        detailBtn.addEventListener('click', () => openSettingsGroup('monitor'));
+        acts.append(retryBtn, detailBtn);
+        emptyBox.appendChild(acts);
+      }
     }
+
+    if (!showEmptyOnly) {
+      const heroText = formatHeroTokens(totalTokens);
+      animateRollingText(heroTokens, heroText);
+      heroTokens.title = `${heroText} Tokens`;
+      heroTokens.classList.toggle('is-long', heroText.length >= 10 && heroText.length < 13);
+      heroTokens.classList.toggle('is-xl', heroText.length >= 13);
+      const heroCost = formatReadableMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny);
+      animateRollingText(byId('hero-cost'), heroCost);
+
+      const deltaBtn = buttonById('hero-delta-badge');
+      if (deltaBtn) {
+        const todayStats = currentMonitor.periods.today;
+        const cmp = computePeriodComparison(
+          currentMonitor.daily_history,
+          currentPeriod,
+          todayStats?.total_tokens ?? 0,
+          todayStats?.cost_usd ?? 0,
+          localTodayKey(),
+        );
+        if (currentPeriod === 'all') {
+          deltaBtn.hidden = cmp.activeDays <= 0;
+          deltaBtn.className = 'delta-badge is-neutral';
+          deltaBtn.textContent = `日均 ${formatCompactTokens(cmp.dailyAvgTokens)}`;
+          deltaBtn.title = `全量日均 ${formatMoneyFromUsd(cmp.dailyAvgCostUsd, currentCurrency, currentMonitor.usd_to_cny)} · 点击进入趋势对比`;
+        } else {
+          const badge = formatDeltaBadgeText(cmp.deltaPercent, cmp.previousLabel);
+          deltaBtn.hidden = !badge.text;
+          deltaBtn.className = `delta-badge is-${badge.direction}`;
+          deltaBtn.textContent = badge.text;
+          deltaBtn.title = `${cmp.previousLabel}：${formatCompactTokens(cmp.previousTokens)} (${formatMoneyFromUsd(cmp.previousCostUsd, currentCurrency, currentMonitor.usd_to_cny)}) · 点击查看详细对比`;
+        }
+      }
+      const rateSourceText = currentMonitor.rate_source === 'live' ? '实时汇率' : currentMonitor.rate_source === 'cached' ? '缓存汇率' : '参考汇率';
+      setTxt('hero-rate-badge', currentCurrency === 'CNY' ? `${rateSourceText} 1$=${currentMonitor.usd_to_cny.toFixed(2)}¥` : 'USD 计价');
+      const rateColor = getRateHeatColor(rate, document.documentElement.dataset.theme === 'light');
+      const heroRateEl = byId('hero-rate');
+      if (heroRateEl) {
+        heroRateEl.textContent = `${formatCompactTokens(rate)} 字/分`;
+        heroRateEl.style.color = rate > 0 ? rateColor : '';
+      }
+      const savedBadge = byId('etag-saved-badge');
+      if (savedBadge) {
+        savedBadge.hidden = savedTokens <= 0;
+        savedBadge.textContent = savedTokens > 0 ? `智枢帮你省了 ${formatCompactTokens(savedTokens)} 字数` : '';
+      }
+
+      const hitPct = Math.round(Math.max(0, Math.min(1, stats.cache_hit_ratio)) * 100);
+      setTxt(
+        'hero-sub-meta',
+        viewState.kind === 'empty_zero'
+          ? `${getUsagePeriodLabel(currentPeriod)} · 已完成采集，本周期暂无调用 · 可切换周期查看`
+          : `${getUsagePeriodLabel(currentPeriod)} · ${stats.message_count} 次调用 · 缓存命中 ${hitPct}% · 智枢 ${mcpCalls} 次`,
+      );
+    }
+
     const tr = byId('title-rate');
     if (tr) {
       tr.hidden = rate <= 0;
       tr.textContent = `${formatCompactTokens(rate)}/分`;
-      tr.style.color = rate > 0 ? rateColor : '';
+      tr.style.color = rate > 0 ? getRateHeatColor(rate, document.documentElement.dataset.theme === 'light') : '';
     }
-    const savedBadge = byId('etag-saved-badge');
-    if (savedBadge) {
-      savedBadge.hidden = savedTokens <= 0;
-      savedBadge.textContent = savedTokens > 0 ? `智枢帮你省了 ${formatCompactTokens(savedTokens)} 字数` : '';
-    }
-
-    const hitPct = Math.round(Math.max(0, Math.min(1, stats.cache_hit_ratio)) * 100);
-    setTxt(
-      'hero-sub-meta',
-      `${getUsagePeriodLabel(currentPeriod)} · ${stats.message_count} 次调用 · 缓存命中 ${hitPct}% · 智枢 ${mcpCalls} 次`,
-    );
 
     syncCurrencyToggle();
 
     document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.period === currentPeriod);
+      const on = btn.dataset.period === currentPeriod;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
     });
   };
 
@@ -1916,6 +2031,9 @@ function initPanelUi(): void {
     populateSessionsList(byId('sessions-list'), 6);
 
     const sessionsStage = byId('panel-sessions-view');
+    if (sessionsStage) {
+      disposeSessionsStageHolds();
+    }
     if (sessionsStage && activePanelView === 'sessions') {
       sessionsStage.replaceChildren();
       const tb = mk('div', 'subview-toolbar');
@@ -1931,11 +2049,13 @@ function initPanelUi(): void {
         const b = mk('button', 'micro-btn', count ? `撤回 ${mins}m (${count})` : `撤回 ${mins}m`);
         b.type = 'button';
         b.dataset.holdBypass = count <= 0 ? '1' : '0';
-        attachHoldToConfirm(b, {
-          durationMs: 700,
-          holdLabel: '长按以撤回',
-          onConfirm: () => executeTimedUndo(mins, true),
-        });
+        sessionsStageHoldDisposers.push(
+          attachHoldToConfirm(b, {
+            durationMs: 700,
+            holdLabel: '长按以撤回',
+            onConfirm: () => executeTimedUndo(mins, true),
+          }),
+        );
         acts.appendChild(b);
       }
       tb.append(leftMeta, acts);
@@ -1976,8 +2096,11 @@ function initPanelUi(): void {
   };
 
   const refreshHomeWebQuota = async () => {
+    const seq = ++webquotaReqSeq;
     try {
-      currentWebQuota = await ipc.getWebQuotaStatus();
+      const next = await ipc.getWebQuotaStatus();
+      if (seq !== webquotaReqSeq) return;
+      currentWebQuota = next;
       renderHomeWebQuotaCard();
     } catch {
       // Ignore transient startup status check errors
@@ -2001,6 +2124,23 @@ function initPanelUi(): void {
         }
       }, 5000);
     }
+  };
+
+  const openTrendsWithContext = () => {
+    const days: 7 | 14 | 30 | 90 =
+      currentPeriod === 'last30d' || currentPeriod === 'month'
+        ? 30
+        : currentPeriod === 'all'
+          ? 90
+          : 7;
+    trendsViewState = { ...trendsViewState, days };
+    switchPanelView('trends');
+  };
+
+  const currentWorkspaceMetaLabel = () => {
+    const wsPath = currentSnap?.config.active_workspace;
+    if (!wsPath) return '未选工作区';
+    return `${basenameOf(wsPath)}${currentSnap?.active_workspace_readonly ? ' · 只读' : ''}`;
   };
 
   const renderActiveSubview = () => {
@@ -2054,6 +2194,7 @@ function initPanelUi(): void {
         },
         onOpenWideDashboard: () => openDashboard('trends'),
         onForceScan: () => triggerForceScan(),
+        workspaceLabel: currentWorkspaceMetaLabel(),
       });
     } else if (activePanelView === 'tools') {
       renderToolsDeepView(byId('panel-tools-view'), currentMonitor, currentPeriod, currentCurrency, toolsViewState, {
@@ -2270,7 +2411,7 @@ function initPanelUi(): void {
       byId('home-trend-dates'),
       currentMonitor,
       currentCurrency,
-      () => switchPanelView('trends'),
+      openTrendsWithContext,
     );
     renderLimitCredsList();
     renderActiveSubview();
@@ -2301,7 +2442,7 @@ function initPanelUi(): void {
       byId('home-trend-dates'),
       currentMonitor,
       currentCurrency,
-      () => switchPanelView('trends'),
+      openTrendsWithContext,
     );
     renderActiveSubview();
     if (isTauriRuntime()) {
@@ -2537,7 +2678,9 @@ function initPanelUi(): void {
     }
     setTxt('summary-window', meta.label);
     document.querySelectorAll<HTMLButtonElement>('[data-win-behavior]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.winBehavior === behavior);
+      const on = b.dataset.winBehavior === behavior;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
     });
   };
 
@@ -2638,6 +2781,15 @@ function initPanelUi(): void {
       wsPathEl.textContent = cfg.active_workspace ?? '未选给 AI 的文件夹';
       wsPathEl.title = cfg.active_workspace ?? '';
     }
+    const bridgeBarEl = byId('bridge-bar');
+    if (bridgeBarEl) {
+      bridgeBarEl.classList.toggle('is-no-workspace', !cfg.active_workspace);
+      bridgeBarEl.classList.toggle('is-disconnected', snap.tunnel_state.phase !== 'Online' && cfg.tunnel_kind !== 'none');
+    }
+    const pickWsBtn = buttonById('btn-pick-ws');
+    if (pickWsBtn) pickWsBtn.classList.toggle('ctrl-accent', !cfg.active_workspace);
+    const openWsBtn = buttonById('btn-open-ws');
+    if (openWsBtn) openWsBtn.disabled = !cfg.active_workspace;
 
     const setPill = (el: HTMLElement | null, on: boolean, onLabel: string, offLabel: string, cls: string) => {
       if (!el) return;
@@ -2870,11 +3022,15 @@ function initPanelUi(): void {
 
   const refreshSessions = async () => {
     if (!isTauriRuntime()) return;
+    const reqSeq = ++sessionsReqSeq;
+    const reqWsId = currentSnap?.active_workspace_id ?? '';
     try {
       const [sessRes, cpRes] = await Promise.allSettled([
         ipc.getActivitySessions(20),
         ipc.listRecentCheckpoints(20),
       ]);
+      if (reqSeq !== sessionsReqSeq) return;
+      if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
       if (sessRes.status === 'fulfilled') currentSessions = sessRes.value;
       if (cpRes.status === 'fulfilled') {
         currentCheckpoints = cpRes.value;
@@ -2882,25 +3038,38 @@ function initPanelUi(): void {
       }
       renderSessionsCard();
     } catch {
-      renderSessionsCard();
+      if (reqSeq === sessionsReqSeq) renderSessionsCard();
     }
   };
 
   const refreshMonitor = async (force = false) => {
     if (!isTauriRuntime()) return;
+    if (force && monitorScanInFlight) return;
+    const reqSeq = ++monitorReqSeq;
+    const reqWsId = currentSnap?.active_workspace_id ?? '';
+    if (force) monitorScanInFlight = true;
     try {
       if (force) {
         currentMonitor = { ...currentMonitor, loading: true };
         renderMonitorStatusBar();
+        renderOverviewCard();
         const snap = await ipc.refreshMonitorUsage(true);
+        if (reqSeq !== monitorReqSeq) return;
+        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
         renderMonitorSnapshot(snap);
       } else {
         const snap = await ipc.getMonitorSnapshot();
+        if (reqSeq !== monitorReqSeq) return;
+        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
         renderMonitorSnapshot(snap);
       }
     } catch (err) {
+      if (reqSeq !== monitorReqSeq) return;
       currentMonitor = { ...currentMonitor, loading: false, last_error: formatIpcError(err) };
       renderMonitorStatusBar();
+      renderOverviewCard();
+    } finally {
+      if (force) monitorScanInFlight = false;
     }
   };
 
@@ -2909,10 +3078,15 @@ function initPanelUi(): void {
       showToast('浏览器预览模式无法执行本机扫描');
       return;
     }
+    if (monitorScanInFlight) return;
     void refreshMonitor(true);
+    const limSeq = ++limitsReqSeq;
+    const reqWsId = currentSnap?.active_workspace_id ?? '';
     void ipc
       .refreshLimits(null)
       .then((limits) => {
+        if (limSeq !== limitsReqSeq) return;
+        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
         currentMonitor = { ...currentMonitor, limits };
         renderLimitsCard();
         renderLimitCredsList();
@@ -2949,22 +3123,42 @@ function initPanelUi(): void {
     }
     return false;
   };
+  const announceCopyStatus = (msg: string) => {
+    const live = byId('sr-live-polite');
+    if (live) live.textContent = msg;
+    showToast(msg);
+  };
   const copyTextWithToast = (text: string, okMsg: string, warnLocal = true, btn?: HTMLElement | null) => {
-    if (!text) return showToast('连接地址尚未就绪');
+    if (!text) return announceCopyStatus('连接地址尚未就绪');
+    const seq = ++copyOpSeq;
     const suffix = warnLocal && isLocalFallbackState(currentSnap) ? '（本机地址，点「开始连接」才有公网）' : '';
     void writeClipboard(text)
       .then((ok) => {
-        if (ok && btn) flashCopySuccess(btn);
-        showToast(ok ? `${okMsg}${suffix}` : '剪贴板写入失败');
+        if (seq !== copyOpSeq) return;
+        if (ok) {
+          if (btn) flashCopySuccess(btn);
+          announceCopyStatus(`${okMsg}${suffix}`);
+        } else {
+          btn?.classList.remove('is-copy-ok');
+          announceCopyStatus('复制失败，请检查系统剪贴板权限');
+        }
       })
-      .catch(() => showToast('剪贴板写入失败'));
+      .catch(() => {
+        if (seq !== copyOpSeq) return;
+        btn?.classList.remove('is-copy-ok');
+        announceCopyStatus('复制失败，请检查系统剪贴板权限');
+      });
   };
 
-  // 设置手风琴与桌面左右分栏 + 搜索
+  // 设置手风琴与桌面左右分栏 + 搜索（窄屏展开集合与宽屏选中组独立维护）
   let activeSettingsGroup = 'general';
-  const isDesktopSettingsSplit = () =>
-    typeof window !== 'undefined' &&
-    (typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 760px)').matches : window.innerWidth >= 760);
+  const narrowExpandedGroups = new Set<string>(['general']);
+  let preSearchNarrowSnapshot: Set<string> | null = null;
+  let lastSearchWasActive = false;
+  const isDesktopSettingsSplit = () => {
+    const w = shell.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0);
+    return w >= 760;
+  };
 
   const setGroupExpanded = (groupEl: Element, expanded: boolean) => {
     groupEl.classList.toggle('expanded', expanded);
@@ -2982,14 +3176,14 @@ function initPanelUi(): void {
       nav.setAttribute('aria-current', on ? 'page' : 'false');
     });
     const isSearching = Boolean(settingsDrawer?.classList.contains('is-searching'));
+    if (isSearching) return;
+    const wide = isDesktopSettingsSplit();
     document.querySelectorAll<HTMLElement>('.settings-collapsible-group').forEach((group) => {
       const gid = group.dataset.settingsGroup ?? '';
       const active = gid === groupId;
       group.classList.toggle('is-nav-active', active);
-      if (isDesktopSettingsSplit() && !isSearching) {
-        group.hidden = false;
-        setGroupExpanded(group, active);
-      }
+      group.hidden = false;
+      setGroupExpanded(group, wide ? active : narrowExpandedGroups.has(gid));
     });
   };
   syncSettingsSplitState(activeSettingsGroup);
@@ -3016,34 +3210,48 @@ function initPanelUi(): void {
       settingsSearchInput.value = '';
       applySettingsSearch('');
     }
+    narrowExpandedGroups.add(groupId);
     openSettingsDrawer();
     syncSettingsSplitState(groupId);
-    document.querySelectorAll('.settings-collapsible-group').forEach((g) => {
-      if (g instanceof HTMLElement) {
-        setGroupExpanded(g, g.dataset.settingsGroup === groupId);
-      }
-    });
     const target = document.querySelector(`.settings-collapsible-group[data-settings-group="${groupId}"]`);
     if (target instanceof HTMLElement) target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
   document.querySelectorAll('.settings-collapsible-group .settings-section-toggle').forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (isDesktopSettingsSplit() && !settingsDrawer?.classList.contains('is-searching')) return;
+      const isSearching = Boolean(settingsDrawer?.classList.contains('is-searching'));
+      if (isDesktopSettingsSplit() && !isSearching) return;
       const group = btn.closest('.settings-collapsible-group');
-      if (!group) return;
+      if (!(group instanceof HTMLElement)) return;
       const expanded = !group.classList.contains('expanded');
       setGroupExpanded(group, expanded);
+      if (!isSearching) {
+        const gid = group.dataset.settingsGroup ?? '';
+        if (gid) {
+          if (expanded) narrowExpandedGroups.add(gid);
+          else narrowExpandedGroups.delete(gid);
+        }
+      }
     });
   });
 
   const applySettingsSearch = (rawQuery: string) => {
+    const drawerBody = byId('settings-drawer-body');
+    const prevScrollTop = drawerBody?.scrollTop ?? 0;
+    const keepSearchFocus = document.activeElement === settingsSearchInput;
+
     const items = Array.from(document.querySelectorAll<HTMLElement>('[data-search-item]'));
     const searchItems: SettingsSearchItem[] = items.map((el) => ({
       groupId: el.dataset.searchItem ?? '',
       keywords: `${el.dataset.searchKeywords ?? ''} ${el.textContent ?? ''}`,
     }));
     const res = computeSettingsSearchVisibility(rawQuery, searchItems);
+
+    if (res.hasQuery && !lastSearchWasActive) {
+      preSearchNarrowSnapshot = new Set(narrowExpandedGroups);
+      lastSearchWasActive = true;
+    }
+
     if (btnClearSearch) btnClearSearch.hidden = !res.hasQuery;
     settingsDrawer?.classList.toggle('is-searching', res.hasQuery);
 
@@ -3058,8 +3266,22 @@ function initPanelUi(): void {
       group.hidden = !matched;
       if (res.hasQuery && matched) setGroupExpanded(group, true);
     });
-    if (!res.hasQuery) syncSettingsSplitState(activeSettingsGroup);
+    if (!res.hasQuery) {
+      if (lastSearchWasActive) {
+        if (preSearchNarrowSnapshot) {
+          narrowExpandedGroups.clear();
+          for (const gid of preSearchNarrowSnapshot) narrowExpandedGroups.add(gid);
+          preSearchNarrowSnapshot = null;
+        }
+        lastSearchWasActive = false;
+      }
+      syncSettingsSplitState(activeSettingsGroup);
+    }
     setHid('settings-search-empty', res.matchedGroups.size > 0);
+    if (drawerBody) drawerBody.scrollTop = prevScrollTop;
+    if (keepSearchFocus && settingsSearchInput && document.activeElement !== settingsSearchInput) {
+      settingsSearchInput.focus({ preventScroll: true });
+    }
   };
 
   window.addEventListener('resize', () => syncSettingsSplitState(activeSettingsGroup));
@@ -3068,7 +3290,7 @@ function initPanelUi(): void {
   btnClearSearch?.addEventListener('click', () => {
     if (settingsSearchInput) settingsSearchInput.value = '';
     applySettingsSearch('');
-    settingsSearchInput?.focus();
+    settingsSearchInput?.focus({ preventScroll: true });
   });
 
   // 标题栏与桥接条事件绑定
@@ -3105,13 +3327,13 @@ function initPanelUi(): void {
   };
 
   byId('btn-clients-dashboard')?.addEventListener('click', () => switchPanelView('tools'));
-  byId('btn-heatmap-compare')?.addEventListener('click', () => switchPanelView('trends'));
+  byId('btn-heatmap-compare')?.addEventListener('click', openTrendsWithContext);
   byId('btn-sessions-dashboard')?.addEventListener('click', () => {
     bridgeBarExpanded = true;
     syncBridgeBarVisibility();
     switchPanelView('sessions');
   });
-  byId('hero-delta-badge')?.addEventListener('click', () => switchPanelView('trends'));
+  byId('hero-delta-badge')?.addEventListener('click', openTrendsWithContext);
   byId('btn-footer-dashboard')?.addEventListener('click', () => {
     const tabMap: Record<ActivePanelView, 'overview' | 'trends' | 'clients' | 'projects' | 'sessions'> = {
       home: 'overview',
@@ -3198,6 +3420,7 @@ function initPanelUi(): void {
   bindMenu('status-latency-pill', chQuickMenu, statusPillBtn);
   bindMenu('btn-copy-menu', copyPresetMenu, btnCopyMenu);
   bindMenu('ws-select-trigger', wsSelectMenu, wsSelectTrigger, true);
+  bindMenu('btn-ws-more', wsMoreMenu, btnWsMore);
 
   byId('btn-copy-mcp')?.addEventListener('click', () =>
     copyTextWithToast(activeMcpUrl(), '已复制完整连接地址', true, byId('btn-copy-mcp')),
@@ -3349,6 +3572,9 @@ function initPanelUi(): void {
       .pickWorkspaceFolder()
       .then(async (r) => {
         if (await completeSwitchWithConfirm(r, null)) {
+          monitorReqSeq += 1;
+          sessionsReqSeq += 1;
+          limitsReqSeq += 1;
           showToast('已切换给 AI 的文件夹');
           await refreshState();
         }
@@ -3397,9 +3623,13 @@ function initPanelUi(): void {
 
   byId('btn-refresh-limits')?.addEventListener('click', () => {
     if (!isTauriRuntime()) return;
+    const limSeq = ++limitsReqSeq;
+    const reqWsId = currentSnap?.active_workspace_id ?? '';
     void ipc
       .refreshLimits(null)
       .then((limits) => {
+        if (limSeq !== limitsReqSeq) return;
+        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
         currentMonitor = { ...currentMonitor, limits };
         renderLimitsCard();
         renderLimitCredsList();
@@ -3449,6 +3679,39 @@ function initPanelUi(): void {
     attachSlidingIndicator(byId('seg-ball-size'), '.seg-btn', 'active'),
     attachSlidingIndicator(byId('settings-nav-list'), '.settings-nav-item', 'active'),
   );
+
+  const bindGroupKeyNav = (host: HTMLElement | null, selector: string, vertical = false) => {
+    host?.addEventListener('keydown', (ev) => {
+      const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
+      if (!target) return;
+      const items = Array.from(host.querySelectorAll<HTMLButtonElement>(selector)).filter((b) => !b.hidden && !b.disabled);
+      const idx = items.indexOf(target);
+      if (idx < 0 || items.length === 0) return;
+      const prevKey = vertical ? 'ArrowUp' : 'ArrowLeft';
+      const nextKey = vertical ? 'ArrowDown' : 'ArrowRight';
+      const n = items.length;
+      const nextIdx =
+        ev.key === 'Home'
+          ? 0
+          : ev.key === 'End'
+            ? n - 1
+            : ev.key === prevKey
+              ? (idx + n - 1) % n
+              : ev.key === nextKey
+                ? (idx + 1) % n
+                : -1;
+      if (nextIdx < 0) return;
+      ev.preventDefault();
+      items[nextIdx].focus();
+      items[nextIdx].click();
+    });
+  };
+  bindGroupKeyNav(byId('period-tabs'), '.period-pill');
+  bindGroupKeyNav(byId('btn-toggle-currency'), '.currency-seg-btn');
+  bindGroupKeyNav(byId('window-behavior-seg'), '.seg-btn');
+  bindGroupKeyNav(byId('seg-ball-size'), '.seg-btn');
+  bindGroupKeyNav(byId('orb-usage-demo'), '.orb-tier-btn');
+  bindGroupKeyNav(byId('settings-nav-list'), '.settings-nav-item', true);
 
   // 设置项绑定
   byId('btn-save-shortcut')?.addEventListener('click', () => {
@@ -4460,6 +4723,9 @@ function initPanelUi(): void {
     scheduleActivityRefresh(true);
   }));
   trackUnlisten(listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, (wsId) => {
+    monitorReqSeq += 1;
+    sessionsReqSeq += 1;
+    limitsReqSeq += 1;
     if (wsId && cloudConnWsId && wsId !== cloudConnWsId) {
       cloudConnWsId = null;
       cloudConnWsName = null;

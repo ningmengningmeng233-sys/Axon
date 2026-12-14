@@ -259,6 +259,43 @@ function getStageBadgeInfo(status: WebQuotaStatus | null): { text: string; tone:
   }
 }
 
+function mkCopyButton(cls: string, label: string): HTMLButtonElement {
+  const btn = mk('button', `${cls} lg-copy-btn`);
+  btn.type = 'button';
+  const ico = mk('span', 'lg-copy-ico');
+  ico.setAttribute('aria-hidden', 'true');
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const rect = document.createElementNS(ns, 'rect');
+  rect.setAttribute('x', '5');
+  rect.setAttribute('y', '5');
+  rect.setAttribute('width', '9');
+  rect.setAttribute('height', '9');
+  rect.setAttribute('rx', '2');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M10 3Q10 2 8 2H4Q2 2 2 4V8Q2 10 3 10');
+  svg.append(rect, path);
+  ico.appendChild(svg);
+  btn.append(ico, mk('span', undefined, label));
+  return btn;
+}
+
+function announcePolite(msg: string, showToast?: (message: string) => void): void {
+  if (typeof document !== 'undefined') {
+    const live = document.getElementById('sr-live-polite');
+    if (live) live.textContent = msg;
+  }
+  showToast?.(msg);
+}
+
 export function renderWebQuotaHomeCard(
   card: HTMLElement | null,
   status: WebQuotaStatus | null,
@@ -271,6 +308,8 @@ export function renderWebQuotaHomeCard(
   const badgeInfo = getStageBadgeInfo(status);
   const activeAccounts = effective.accounts.filter((acc) => acc.health !== 'disabled').length;
   const isOnline = effective.stage === 'running' || effective.stage === 'reusing_external';
+  const isCollapsed = !effective.enabled && !isOnline && !effective.last_error;
+  card.classList.toggle('is-collapsed', isCollapsed);
 
   const head = mk('div', 'module-head');
   const titleLeft = mk('div', 'module-title-left');
@@ -279,8 +318,25 @@ export function renderWebQuotaHomeCard(
     mk('span', 'micro-label', '网页额度'),
     mk('span', `wq-status-pill is-${badgeInfo.tone}`, badgeInfo.text),
   );
+  if (isCollapsed) {
+    titleLeft.append(mk('span', 'module-meta', '未开启，不计入上方用量'));
+  }
 
   const headActions = mk('div', 'module-head-actions');
+  if (isCollapsed) {
+    const enableBtn = mk('button', 'mini-link', '开启 ›');
+    enableBtn.type = 'button';
+    enableBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      options.onEnableAndOpen();
+    });
+    headActions.appendChild(enableBtn);
+    head.append(titleLeft, headActions);
+    card.append(head);
+    card.onclick = () => options.onOpenManage();
+    return;
+  }
+
   const manageBtn = mk('button', 'mini-link', '管理 ›');
   manageBtn.type = 'button';
   manageBtn.addEventListener('click', (ev) => {
@@ -306,12 +362,11 @@ export function renderWebQuotaHomeCard(
 
   const actionRow = mk('div', 'wq-home-actions');
   if (isOnline && effective.local_base_url) {
-    const copyUrlBtn = mk('button', 'ctrl-btn wq-btn-primary', '复制接入地址');
-    copyUrlBtn.type = 'button';
+    const copyUrlBtn = mkCopyButton('ctrl-btn wq-btn-primary', '复制接入地址');
     copyUrlBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (!isTauriRuntime()) {
-        options.showToast?.('预览模式下暂不支持剪贴板写入');
+        announcePolite('预览模式下暂不支持剪贴板写入', options.showToast);
         return;
       }
       void ipc
@@ -319,20 +374,23 @@ export function renderWebQuotaHomeCard(
         .then((ok) => {
           if (ok) {
             flashCopySuccess(copyUrlBtn);
-            options.showToast?.('已复制本地接入地址，进入管理页可一键复制密钥或接入软件');
+            announcePolite('已复制本地接入地址，进入管理页可一键复制密钥或接入软件', options.showToast);
+          } else {
+            copyUrlBtn.classList.remove('is-copy-ok');
+            announcePolite('复制失败，请检查系统剪贴板权限', options.showToast);
           }
         })
         .catch((err: unknown) => {
-          options.showToast?.(formatIpcError(err));
+          copyUrlBtn.classList.remove('is-copy-ok');
+          announcePolite(formatIpcError(err), options.showToast);
         });
     });
 
-    const copyKeyBtn = mk('button', 'ctrl-btn', '复制密钥');
-    copyKeyBtn.type = 'button';
+    const copyKeyBtn = mkCopyButton('ctrl-btn', '复制密钥');
     copyKeyBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (!isTauriRuntime()) {
-        options.showToast?.('预览模式下暂不支持复制密钥');
+        announcePolite('预览模式下暂不支持复制密钥', options.showToast);
         return;
       }
       void ipc
@@ -340,11 +398,15 @@ export function renderWebQuotaHomeCard(
         .then((ok) => {
           if (ok) {
             flashCopySuccess(copyKeyBtn);
-            options.showToast?.('本地接入密钥已复制到剪贴板');
+            announcePolite('本地接入密钥已复制到剪贴板', options.showToast);
+          } else {
+            copyKeyBtn.classList.remove('is-copy-ok');
+            announcePolite('密钥暂不可用，请先启用网页额度', options.showToast);
           }
         })
         .catch((err: unknown) => {
-          options.showToast?.(formatIpcError(err));
+          copyKeyBtn.classList.remove('is-copy-ok');
+          announcePolite(formatIpcError(err), options.showToast);
         });
     });
 
@@ -399,9 +461,10 @@ export function createWebQuotaView(
   let selectedConflictIds: Set<string> = new Set();
   let legacyRestoreArmed = false;
   let holdCleanups: Array<() => void> = [];
+  let copyReqSeq = 0;
 
   const toast = (msg: string) => {
-    options.showToast?.(msg);
+    announcePolite(msg, options.showToast);
   };
 
   const cleanupHoldHandlers = () => {
@@ -422,35 +485,47 @@ export function createWebQuotaView(
   };
 
   const copyPlainText = async (text: string, btn: HTMLElement, successMsg: string) => {
+    const seq = ++copyReqSeq;
     if (!isTauriRuntime()) {
       toast('预览模式暂不支持剪贴板写入');
       return;
     }
     try {
       const ok = await ipc.copyTextClipboard(text);
+      if (seq !== copyReqSeq || disposed) return;
       if (ok) {
         flashCopySuccess(btn);
         toast(successMsg);
+      } else {
+        btn.classList.remove('is-copy-ok');
+        toast('复制失败，请检查系统剪贴板权限');
       }
     } catch (err) {
+      if (seq !== copyReqSeq || disposed) return;
+      btn.classList.remove('is-copy-ok');
       toast(formatIpcError(err));
     }
   };
 
   const copySecretKey = async (kind: WebQuotaKeyKind, btn: HTMLElement) => {
+    const seq = ++copyReqSeq;
     if (!isTauriRuntime()) {
       toast('预览模式暂不支持复制密钥');
       return;
     }
     try {
       const ok = await ipc.webquotaCopyKey(kind);
+      if (seq !== copyReqSeq || disposed) return;
       if (ok) {
         flashCopySuccess(btn);
         toast(kind === 'local' ? '本地密钥已复制到剪贴板' : '远程专用密钥已复制到剪贴板');
       } else {
+        btn.classList.remove('is-copy-ok');
         toast('密钥暂不可用，请先启用网页额度');
       }
     } catch (err) {
+      if (seq !== copyReqSeq || disposed) return;
+      btn.classList.remove('is-copy-ok');
       toast(formatIpcError(err));
     }
   };
@@ -795,15 +870,13 @@ export function createWebQuotaView(
     const addrText = mk('code', 'wq-code-inline', cur.local_base_url || '尚未启动本机监听地址');
     const addrActions = mk('div', 'wq-btn-row');
 
-    const copyAddrBtn = mk('button', 'ctrl-btn wq-btn-primary', '复制接入地址');
-    copyAddrBtn.type = 'button';
+    const copyAddrBtn = mkCopyButton('ctrl-btn wq-btn-primary', '复制接入地址');
     copyAddrBtn.disabled = !cur.local_base_url;
     copyAddrBtn.addEventListener('click', () => {
       if (cur.local_base_url) void copyPlainText(cur.local_base_url, copyAddrBtn, '已复制本机接入地址');
     });
 
-    const copyLocalKeyBtn = mk('button', 'ctrl-btn', '复制本地密钥');
-    copyLocalKeyBtn.type = 'button';
+    const copyLocalKeyBtn = mkCopyButton('ctrl-btn', '复制本地密钥');
     copyLocalKeyBtn.disabled = !isOnline && !cur.enabled;
     copyLocalKeyBtn.addEventListener('click', () => void copySecretKey('local', copyLocalKeyBtn));
 
@@ -882,7 +955,7 @@ export function createWebQuotaView(
         const chip = mk('button', 'wq-model-chip', model);
         chip.type = 'button';
         chip.title = `点击复制模型名 ${model}`;
-        chip.addEventListener('click', () => void copyPlainText(model, chip, `已复制模型名：${model}`));
+        chip.addEventListener('click', () => void copyPlainText(model, chip, '已复制所选模型名称'));
         chips.appendChild(chip);
       }
       modelsWrap.appendChild(chips);
@@ -1165,13 +1238,11 @@ export function createWebQuotaView(
       const snippet = buildWebQuotaClientSnippet(g.id, cur.local_base_url, firstModel);
       const pre = mk('pre', 'code-box wq-snippet-box', snippet);
       const copyRow = mk('div', 'wq-btn-row');
-      const copyCfgBtn = mk('button', 'ctrl-btn', '一键复制配置');
-      copyCfgBtn.type = 'button';
+      const copyCfgBtn = mkCopyButton('ctrl-btn', '一键复制配置');
       copyCfgBtn.addEventListener('click', () =>
         void copyPlainText(snippet, copyCfgBtn, `已复制 ${g.title.replace('接入教程', '')} 配置片段，请顺手点「复制本地密钥」替换占位符`),
       );
-      const copyOnlyKeyBtn = mk('button', 'micro-btn', '复制本地密钥');
-      copyOnlyKeyBtn.type = 'button';
+      const copyOnlyKeyBtn = mkCopyButton('micro-btn', '复制本地密钥');
       copyOnlyKeyBtn.addEventListener('click', () => void copySecretKey('local', copyOnlyKeyBtn));
       copyRow.append(copyCfgBtn, copyOnlyKeyBtn);
       body.append(pre, copyRow);
@@ -1228,8 +1299,7 @@ export function createWebQuotaView(
       if (visibleRemoteUrl) {
         const urlBox = mk('div', 'wq-endpoint-box');
         urlBox.appendChild(mk('code', 'wq-code-inline', visibleRemoteUrl));
-        const copyRemoteBtn = mk('button', 'ctrl-btn wq-btn-primary', '复制远程地址');
-        copyRemoteBtn.type = 'button';
+        const copyRemoteBtn = mkCopyButton('ctrl-btn wq-btn-primary', '复制远程地址');
         copyRemoteBtn.addEventListener('click', () =>
           void copyPlainText(visibleRemoteUrl, copyRemoteBtn, '远程接入地址已复制到剪贴板'),
         );
@@ -1242,8 +1312,7 @@ export function createWebQuotaView(
       }
 
       const keyActions = mk('div', 'wq-btn-row');
-      const copyRemoteKeyBtn = mk('button', 'ctrl-btn', '复制专用密钥');
-      copyRemoteKeyBtn.type = 'button';
+      const copyRemoteKeyBtn = mkCopyButton('ctrl-btn', '复制专用密钥');
       copyRemoteKeyBtn.addEventListener('click', () => void copySecretKey('remote', copyRemoteKeyBtn));
 
       const rotateRemoteBtn = mk('button', 'ctrl-btn wq-btn-danger', '作废并重新生成');
