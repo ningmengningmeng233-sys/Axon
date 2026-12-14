@@ -52,6 +52,33 @@ for (const [rel, anchor] of brandAnchors) {
   assert.ok(txt.includes(anchor), `missing brand integrity anchor "${anchor}" in ${rel}`);
 }
 
+assert.ok(
+  !fs.existsSync(path.join(root, 'tools', 'wm-verify')),
+  'removed tools/wm-verify directory must not exist',
+);
+
+const forbiddenTerm = '\u6c34\u5370';
+const forbiddenMarkers = [forbiddenTerm, 'wm-verify', 'lh-surface-grain', 'lingohub.wm.d'];
+const distFiles = scanFiles(path.join(root, 'dist'), ['.html', '.js', '.css']);
+assert.ok(distFiles.length > 0, 'dist/ must contain built frontend assets');
+for (const file of distFiles) {
+  const txt = fs.readFileSync(file, 'utf8');
+  for (const marker of forbiddenMarkers) {
+    assert.ok(!txt.includes(marker), `forbidden marker "${marker}" leaked into ${file}`);
+  }
+}
+
+const htmlEntryFiles = ['index.html', 'dashboard.html', 'approve.html', 'ball.html', 'ball-menu.html', 'edge-dock.html']
+  .map((rel) => path.join(root, rel))
+  .filter((p) => fs.existsSync(p));
+const nonTestSrcFiles = scanFiles(path.join(root, 'src'), ['.ts', '.css']).filter((f) => !f.endsWith('.test.ts'));
+for (const file of [...htmlEntryFiles, ...nonTestSrcFiles]) {
+  const txt = fs.readFileSync(file, 'utf8');
+  for (const marker of forbiddenMarkers) {
+    assert.ok(!txt.includes(marker), `forbidden marker "${marker}" found in ${file}`);
+  }
+}
+
 const codeFiles = [
   ...scanFiles(path.join(root, 'src'), ['.ts', '.css']),
   ...scanFiles(path.join(root, 'src-tauri/src'), ['.rs']),
@@ -61,4 +88,6 @@ for (const file of codeFiles) {
   assert.doesNotMatch(txt, /\/\/\s*(TODO|FIXME)\b|unimplemented!\(\)/, `placeholder found in ${file}`);
 }
 
-console.log(`check_release_bundle OK: dist=${distBytes} bytes, scanned=${codeFiles.length} files`);
+console.log(
+  `check_release_bundle OK: dist=${distBytes} bytes (${(distBytes / 1024).toFixed(2)} KiB <= 840 KiB [860160 B]), distFiles=${distFiles.length}, scanned=${codeFiles.length} files`,
+);

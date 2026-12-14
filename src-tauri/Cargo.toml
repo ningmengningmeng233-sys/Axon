@@ -1,6 +1,6 @@
 [package]
 name = "lingoball-v2"
-version = "2.1.0"
+version = "2.2.0"
 description = "智枢 试验版 (LingoHub Experimental)：内部测试专用版，严禁反编译或二次改造分发"
 publish = false
 edition = "2021"

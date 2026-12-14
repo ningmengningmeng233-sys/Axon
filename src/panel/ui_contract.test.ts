@@ -1448,7 +1448,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(indexHtml, /<title>智枢 · 试验版<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
-  assert.match(indexHtml, /v2\.1\.0/);
+  assert.match(indexHtml, /v2\.2\.0/);
   assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
   assert.match(panelMain, /initGlisseGlass/);
   assert.match(panelMain, /revokeCommandPrefix/);
@@ -2672,4 +2672,43 @@ test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, pan
   assert.equal(VENDOR_COLORS.muse, '#0866ff');
   assert.equal(getVendorLabel('muse'), 'Muse');
   assert.equal(getVendorColor('muse'), '#0866ff');
+});
+
+test('M-REL / n1 contracts: v2.2.0 version alignment, MiB size units, and release bundle hygiene', () => {
+  const root = new URL('../../', import.meta.url);
+  const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
+  const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
+  const cargoToml = readFileSync(new URL('src-tauri/Cargo.toml', root), 'utf8');
+  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const winPkg = readFileSync(new URL('scripts/package_release.mjs', root), 'utf8');
+  const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
+  const bundleGate = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
+
+  assert.match(pkgRaw, /"version"\s*:\s*"2\.2\.0"/);
+  assert.match(tauriConfRaw, /"version"\s*:\s*"2\.2\.0"/);
+  assert.match(cargoToml, /^version\s*=\s*"2\.2\.0"/m);
+  assert.match(panelMain, /智枢 试验版 v2\.2\.0/);
+  assert.doesNotMatch(panelMain, /v2\.1\.0/);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 试验版 v2\.2\.0</);
+  assert.match(indexHtml, /id="ver-label">智枢 试验版 v2\.2\.0</);
+  assert.doesNotMatch(indexHtml, /v2\.1\.0/);
+
+  assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*5\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(winPkg, /5 MiB/);
+  assert.doesNotMatch(winPkg, /\b5\s*MB\b/);
+  assert.doesNotMatch(winPkg, /toFixed\(\d+\)\s*MB\b/);
+  assert.match(winPkg, /commit=\$\{gitCommit\}/);
+  assert.match(winPkg, /platform=\$\{releasePlatform\}/);
+  assert.match(winPkg, /FORBIDDEN_PATTERNS[\s\S]*wm-verify/);
+
+  assert.match(macPkg, /MiB/);
+  assert.doesNotMatch(macPkg, /\b5\s*MB\b/);
+  assert.match(macPkg, /commit=\$\{GIT_COMMIT\}/);
+  assert.match(macPkg, /platform=macos-\$\{TARGET_MODE\}/);
+  assert.match(macPkg, /wm-verify/);
+
+  assert.match(bundleGate, /860160/);
+  assert.match(bundleGate, /wm-verify/);
+  assert.match(bundleGate, /\\u6c34\\u5370/);
 });

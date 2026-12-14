@@ -2957,7 +2957,7 @@ function initPanelUi(): void {
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
 
-    const verText = snap.is_portable ? '智枢 试验版 v2.1.0（绿色便携）' : '智枢 试验版 v2.1.0';
+    const verText = snap.is_portable ? '智枢 试验版 v2.2.0（绿色便携）' : '智枢 试验版 v2.2.0';
     setTxt('ver-label', verText);
     setTxt('sidebar-ver-label', verText);
 

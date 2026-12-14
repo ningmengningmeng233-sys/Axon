@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.1.0'")}"
+VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.2.0'")}"
 TARGET_MODE="${TARGET_MODE:-universal}"
 
 if [[ -n "${APP_BUNDLE_PATH:-}" ]]; then
@@ -298,7 +298,13 @@ rm -rf "${STAGE_DIR}" "${ZIP_STAGE}" "${DMG_STAGE}" "${EXT_STAGE}"
   shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" "${EXT_ZIP_NAME}" > SHA256SUMS-mac.txt
 )
 
-echo "==> Packaged macOS release artifacts:"
+GIT_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "==> Packaged macOS release artifacts (v${VERSION}, commit=${GIT_COMMIT}, platform=macos-${TARGET_MODE}):"
+for artifact in "${DMG_NAME}" "${ZIP_NAME}" "${EXT_ZIP_NAME}"; do
+  ARTIFACT_BYTES="$(wc -c < "${OUT_DIR}/${artifact}" | tr -d ' ')"
+  ARTIFACT_MIB="$(node -e "process.stdout.write((${ARTIFACT_BYTES} / 1048576).toFixed(3))")"
+  echo "    ${artifact}: ${ARTIFACT_BYTES} bytes / ${ARTIFACT_MIB} MiB"
+done
 ls -lh "${OUT_DIR}"
 cat "${OUT_DIR}/SHA256SUMS-mac.txt"
-echo "PACKAGE_MAC_OK"
+echo "PACKAGE_MAC_OK (v${VERSION}, commit=${GIT_COMMIT}, platform=macos-${TARGET_MODE})"

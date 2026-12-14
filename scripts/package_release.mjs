@@ -7,7 +7,15 @@ import { execFileSync } from 'node:child_process';
 
 const root = process.cwd();
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-const version = process.env.RELEASE_VERSION || (pkg.version && pkg.version !== '2.0.0' ? pkg.version : '2.1.0');
+const version = process.env.RELEASE_VERSION || (pkg.version && pkg.version !== '2.0.0' ? pkg.version : '2.2.0');
+const releasePlatform = 'win-x64';
+const gitCommit = (() => {
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root }).toString('utf8').trim() || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
 
 function buildDynamicRemapFlags() {
   const candidates = [
@@ -131,7 +139,7 @@ for (const entry of fs.readdirSync(outDir)) {
 
 const APP_FOLDER_NAME = '智枢试验版';
 const EXT_FOLDER_NAME = '智枢-Gemini网页伴侣扩展';
-const MAX_LITE_ZIP_BYTES = 5 * 1024 * 1024; // 5,242,880 bytes
+const MAX_LITE_ZIP_BYTES = 5 * 1024 * 1024; // 5,242,880 bytes (5 MiB)
 const TUTORIAL_SRC_DIR = path.join(root, 'docs', '新手教程');
 const TUTORIAL_ALLOWED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.txt']);
 
@@ -362,7 +370,7 @@ function stageGeminiExtensionFolder(destParentDir) {
     `智枢 Gemini 网页伴侣扩展（v${version} · 独立附件包）`,
     '====================================================',
     '',
-    '本扩展与 5 MB 轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
+    '本扩展与 5 MiB 轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
     '',
     '【安装步骤】',
     '1. 打开浏览器扩展管理页面（Chrome: chrome://extensions / Edge: edge://extensions），开启右上角「开发者模式」。',
@@ -375,7 +383,7 @@ function stageGeminiExtensionFolder(destParentDir) {
   return destExtDir;
 }
 
-// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory, <= 5 MB, no Pinky/Gemini ext/React/WebP encoder)
+// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory, <= 5 MiB / 5,242,880 bytes, no Pinky/Gemini ext/React/WebP encoder)
 const liteStage = path.join(stageRoot, 'lite');
 const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
 fs.mkdirSync(liteAppDir, { recursive: true });
@@ -391,7 +399,7 @@ const liteEntries = assertCleanZip(liteZip, { allowCloudflaredBin: false, allowE
 const liteZipBytes = fs.statSync(liteZip).size;
 assert.ok(
   liteZipBytes > 0 && liteZipBytes <= MAX_LITE_ZIP_BYTES,
-  `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (> ${MAX_LITE_ZIP_BYTES} bytes / 5 MB limit)`,
+  `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (> ${MAX_LITE_ZIP_BYTES} bytes / 5 MiB limit)`,
 );
 
 const sums = [
@@ -399,7 +407,7 @@ const sums = [
   writePerArtifactSha256(liteZip),
 ];
 console.log(
-  `PACKAGED LITE: ${liteZipName} (${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(2)} MB, ${liteEntries.length} entries, ${liteTutCopied.length} tutorial files)`,
+  `PACKAGED LITE: ${liteZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(3)} MiB <= 5 MiB [${MAX_LITE_ZIP_BYTES} B], ${liteEntries.length} entries, ${liteTutCopied.length} tutorial files)`,
 );
 
 // 2. Build standalone Gemini companion extension ZIP (智枢-Gemini网页伴侣扩展.zip)
@@ -418,7 +426,10 @@ for (const entry of extEntries) {
   }
 }
 sums.push(writePerArtifactSha256(extZip));
-console.log(`PACKAGED EXT: ${extZipName} (${(fs.statSync(extZip).size / 1024).toFixed(1)} KiB, ${extEntries.length} entries)`);
+const extZipBytes = fs.statSync(extZip).size;
+console.log(
+  `PACKAGED EXT: ${extZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${extZipBytes} bytes / ${(extZipBytes / 1024).toFixed(1)} KiB, ${extEntries.length} entries)`,
+);
 
 // 3. Build FULL clean portable zip (with official cloudflared.exe + standalone Gemini extension folder)
 const cfCandidates = [
@@ -466,11 +477,13 @@ if (cfBin) {
   );
   sums.push(writePerArtifactSha256(fullZip));
   const fullZipBytes = fs.statSync(fullZip).size;
-  console.log(`PACKAGED FULL: ${fullZipName} (${fullZipBytes} bytes / ${(fullZipBytes / 1048576).toFixed(2)} MB, ${fullEntries.length} files, webquota_bin=${Boolean(wqBin)})`);
+  console.log(
+    `PACKAGED FULL: ${fullZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${fullZipBytes} bytes / ${(fullZipBytes / 1048576).toFixed(3)} MiB, ${fullEntries.length} files, webquota_bin=${Boolean(wqBin)})`,
+  );
 } else {
   console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');
 }
 
 fs.writeFileSync(path.join(outDir, 'SHA256SUMS.txt'), `${sums.join('\r\n')}\r\n`, 'utf8');
 fs.rmSync(stageRoot, { recursive: true, force: true });
-console.log('PACKAGE_RELEASE_OK');
+console.log(`PACKAGE_RELEASE_OK (v${version}, commit=${gitCommit}, platform=${releasePlatform})`);
