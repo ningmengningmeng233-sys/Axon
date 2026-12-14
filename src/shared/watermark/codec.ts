@@ -434,8 +434,21 @@ const WHITENING_MASK = new Uint8Array(RS_N);
 })();
 
 const PILOT_TEMPLATE_256 = new Float32Array(TILE_DIM * TILE_DIM);
+const MACRO_WIN = new Float32Array(MACRO_DIM * MACRO_DIM);
 
 (() => {
+  const taper1d = (i: number): number => {
+    const edge = Math.min(i, MACRO_DIM - 1 - i);
+    if (edge >= 3) return 1;
+    // Smooth cosine feather across 3px border to eliminate hard 16x16 grid edges while preserving JPEG q75 core energy
+    return 0.5 * (1 - Math.cos((Math.PI * (edge + 0.5)) / 3.2));
+  };
+  for (let ly = 0; ly < MACRO_DIM; ly++) {
+    const wy = taper1d(ly);
+    for (let lx = 0; lx < MACRO_DIM; lx++) {
+      MACRO_WIN[ly * MACRO_DIM + lx] = taper1d(lx) * wy;
+    }
+  }
   for (let p = 0; p < PILOT_MACRO_INDICES.length; p++) {
     const mIdx = PILOT_MACRO_INDICES[p];
     const mx = mIdx & (MACROS_PER_SIDE - 1);
@@ -445,8 +458,9 @@ const PILOT_TEMPLATE_256 = new Float32Array(TILE_DIM * TILE_DIM);
     const baseY = my * MACRO_DIM;
     for (let ly = 0; ly < MACRO_DIM; ly++) {
       const rowOff = (baseY + ly) * TILE_DIM + baseX;
+      const wRow = ly * MACRO_DIM;
       for (let lx = 0; lx < MACRO_DIM; lx++) {
-        PILOT_TEMPLATE_256[rowOff + lx] = sign;
+        PILOT_TEMPLATE_256[rowOff + lx] = sign * MACRO_WIN[wRow + lx];
       }
     }
   }
@@ -490,8 +504,9 @@ export function renderTile(bits: Uint8Array, tileSize: 256, amplitude: number): 
     const baseY = my * MACRO_DIM;
     for (let ly = 0; ly < MACRO_DIM; ly++) {
       const rowOff = (baseY + ly) * TILE_DIM + baseX;
+      const wRow = ly * MACRO_DIM;
       for (let lx = 0; lx < MACRO_DIM; lx++) {
-        out[rowOff + lx] = delta;
+        out[rowOff + lx] = delta * MACRO_WIN[wRow + lx];
       }
     }
   }
@@ -982,15 +997,17 @@ function extractPayloadFromAlignedTile(
     const baseX = mx * MACRO_DIM;
     const baseY = my * MACRO_DIM;
 
-    // Integrate inner 12x12 core of each 16x16 macro-block with soft per-pixel clamp to resist UI edges
+    // Matched-filter integration over inner 12x12 core of each 16x16 macro-block
     let sum = 0;
     for (let ly = 2; ly < MACRO_DIM - 2; ly++) {
       const sy = (baseY + ly + dy) & (TILE_DIM - 1);
       const rowOff = sy * TILE_DIM;
+      const wRow = ly * MACRO_DIM;
       for (let lx = 2; lx < MACRO_DIM - 2; lx++) {
         const sx = (baseX + lx + dx) & (TILE_DIM - 1);
         const v = folded[rowOff + sx];
-        sum += v > 4 ? 4 : v < -4 ? -4 : v;
+        const clamped = v > 4 ? 4 : v < -4 ? -4 : v;
+        sum += clamped * MACRO_WIN[wRow + lx];
       }
     }
     llrs[bitIdx] = sum * MACRO_SIGN[mIdx];

@@ -162,6 +162,10 @@ function ditherAlpha3(target: number, dither: number): number {
 }
 
 export function fillCompensatedTileRgba(tile: Float32Array, bgLum: number, rgba: Uint8ClampedArray): void {
+  // Perceptually balanced gain: feathered dark-glass modulation avoids checkerboard artifacts while keeping q75+0.8x decode margin
+  const darkPeak = 2.25;
+  const lightPeak = 2.4;
+  const midScale = 0.78;
   for (let y = 0; y < TILE_DIM; y++) {
     const rowOff = y * TILE_DIM;
     const bRow = (y & 3) << 2;
@@ -172,21 +176,24 @@ export function fillCompensatedTileRgba(tile: Float32Array, bgLum: number, rgba:
       const dither = BAYER4[bRow | (x & 3)];
 
       if (bgLum < 0.35) {
-        const target = ((t255 + 3) * 0.5) / Math.max(0.5, 1 - bgLum);
+        const scaled = (t255 / 3) * darkPeak;
+        const target = ((scaled + darkPeak) * 0.5) / Math.max(0.55, 1 - bgLum);
         rgba[p] = 255;
         rgba[p + 1] = 255;
         rgba[p + 2] = 255;
         rgba[p + 3] = ditherAlpha3(target, dither);
       } else if (bgLum > 0.65) {
-        const target = ((3 - t255) * 0.5) / Math.max(0.5, bgLum);
+        const scaled = (t255 / 3) * lightPeak;
+        const target = ((lightPeak - scaled) * 0.5) / Math.max(0.55, bgLum);
         rgba[p] = 0;
         rgba[p + 1] = 0;
         rgba[p + 2] = 0;
         rgba[p + 3] = ditherAlpha3(target, dither);
       } else {
-        const fg = t255 >= 0 ? 255 : 0;
+        const scaled = t255 * midScale;
+        const fg = scaled >= 0 ? 255 : 0;
         const headroom = fg === 255 ? 1 - bgLum : bgLum;
-        const target = Math.abs(t255) / Math.max(0.35, headroom);
+        const target = Math.abs(scaled) / Math.max(0.4, headroom);
         rgba[p] = fg;
         rgba[p + 1] = fg;
         rgba[p + 2] = fg;

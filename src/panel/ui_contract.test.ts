@@ -1903,7 +1903,7 @@ test('panel workspace bar exposes full_auto Glisse toggle and respects readonly 
   const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
 
   assert.match(indexHtml, /id="btn-ws-full-auto"[^>]*class="[^"]*\bmicro-btn\b[^"]*\bfa-pill\b/);
-  assert.match(indexHtml, /先问我/);
+  assert.match(indexHtml, /开启全自动/);
   assert.match(ipcSrc, /workspace_full_auto\?:\s*boolean/);
   assert.match(ipcSrc, /setWorkspaceFullAuto:\s*\(enabled:\s*boolean,\s*workspaceId\?:\s*string\)/);
   assert.match(panelMain, /btn-ws-full-auto/);

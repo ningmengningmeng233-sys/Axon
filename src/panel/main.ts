@@ -1097,8 +1097,9 @@ function initPanelUi(): void {
   };
 
   const syncSurfaceGrains = (): void => {
-    const showHome = activePanelView === 'home';
-    const showTrends = activePanelView === 'trends';
+    const drawerOpen = Boolean(settingsDrawer && !settingsDrawer.hidden);
+    const showHome = !drawerOpen && activePanelView === 'home';
+    const showTrends = !drawerOpen && activePanelView === 'trends';
     homeSurfaceGrain?.setVisible(showHome);
     trendsSurfaceGrain?.setVisible(showTrends);
     if (showHome) homeSurfaceGrain?.update();
@@ -1419,8 +1420,10 @@ function initPanelUi(): void {
       if (!bar.classList.contains('is-offline')) bar.hidden = true;
       return;
     }
-    // 仅当用量扫描真实失败或引擎不可用时才显示全局告警，绝不因单个套餐额度超时或汇率缓存劫持黄条
-    if (currentMonitor.last_error || !currentMonitor.tokscale_available) {
+    // 仅当用量扫描真实失败或引擎不可用（排除首次启动尚在载入缓存的短暂状态）时才显示全局告警
+    const hasCachedTotals = Boolean(currentMonitor.periods?.today?.total_tokens || currentMonitor.daily_history?.length);
+    const engineMissingAfterBoot = !currentMonitor.tokscale_available && (!hasCachedTotals || currentMonitor.last_scan_ms > 0);
+    if (currentMonitor.last_error || engineMissingAfterBoot) {
       bar.hidden = false;
       bar.className = 'monitor-status-bar is-offline';
       const txtEl = byId('monitor-status-text');
@@ -2196,12 +2199,14 @@ function initPanelUi(): void {
     }
     settingsDrawer.hidden = false;
     syncSettingsSplitState(activeSettingsGroup);
+    syncSurfaceGrains();
     byId('btn-close-drawer')?.focus();
   };
 
   const closeSettingsDrawer = () => {
     if (!settingsDrawer || settingsDrawer.hidden) return;
     settingsDrawer.hidden = true;
+    syncSurfaceGrains();
     if (lastSettingsTriggerEl?.isConnected) {
       lastSettingsTriggerEl.focus();
       lastSettingsTriggerEl = null;
@@ -2714,7 +2719,7 @@ function initPanelUi(): void {
     };
     setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
     const isFullAuto = Boolean(snap.workspace_full_auto) && !snap.active_workspace_readonly;
-    setPill(btnWsFullAuto, isFullAuto, '全自动放行', '先问我', 'is-fa');
+    setPill(btnWsFullAuto, isFullAuto, '全自动放行', '开启全自动', 'is-fa');
     if (btnWsFullAuto) {
       btnWsFullAuto.disabled = Boolean(snap.active_workspace_readonly);
       btnWsFullAuto.title = snap.active_workspace_readonly
