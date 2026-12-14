@@ -49,15 +49,24 @@ fn delete_red_patterns() -> &'static Vec<(Regex, &'static str)> {
 fn encoded_cmd_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:^|\s)-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+['"]?([A-Za-z0-9+/=]{4,})['"]?"#).unwrap()
+        Regex::new(r#"(?i)(?:^|[\s;|&(])['"]?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)['"]?(?:\s+|[:=]\s*)['"]?([A-Za-z0-9+/=]{4,})['"]?"#).unwrap()
     })
 }
 
 fn ps_encoded_flag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b").unwrap()
+        Regex::new(r#"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b.*(?:^|[\s;|&(])['"]?-(?:ec|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:['"]?(?:\s|[:=]|$))"#).unwrap()
     })
+}
+
+fn quote_concat_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"['"](?:\s*\+\s*)?['"]"#).unwrap())
+}
+
+fn strip_obfuscation_escapes(raw: &str) -> String {
+    raw.chars().filter(|&c| c != '`' && c != '^').collect()
 }
 
 fn decode_ps_encoded_command(b64: &str) -> Option<String> {
@@ -315,17 +324,32 @@ impl CmdGuard {
             }
         }
 
-        // 1c. PowerShell -EncodedCommand: inspect decoded UTF-16LE script instead of blind-blocking UTF-8 Chinese commands
-        if ps_encoded_flag_regex().is_match(trimmed) || encoded_cmd_regex().is_match(trimmed) {
-            let decoded_safe = encoded_cmd_regex()
-                .captures(trimmed)
-                .and_then(|caps| caps.get(1))
-                .and_then(|m| decode_ps_encoded_command(m.as_str()))
-                .filter(|decoded| {
-                    let inner = Self::classify_without_encoded_recursion(decoded, path_guard);
-                    inner.level != RiskLevel::Red
-                });
-            if decoded_safe.is_none() {
+        // 1c. PowerShell -EncodedCommand / -ec: inspect ALL decoded UTF-16LE segments across original & deobfuscated command
+        let deobf = strip_obfuscation_escapes(trimmed);
+        if ps_encoded_flag_regex().is_match(trimmed)
+            || ps_encoded_flag_regex().is_match(&deobf)
+            || encoded_cmd_regex().is_match(trimmed)
+            || encoded_cmd_regex().is_match(&deobf)
+        {
+            let mut decoded_count = 0usize;
+            let mut all_safe = true;
+            for caps in encoded_cmd_regex().captures_iter(&deobf) {
+                let Some(b64) = caps.get(1).map(|m| m.as_str()) else {
+                    all_safe = false;
+                    break;
+                };
+                let Some(decoded) = decode_ps_encoded_command(b64) else {
+                    all_safe = false;
+                    break;
+                };
+                decoded_count += 1;
+                let inner = Self::classify_without_encoded_recursion(&decoded, path_guard);
+                if inner.level == RiskLevel::Red {
+                    all_safe = false;
+                    break;
+                }
+            }
+            if decoded_count == 0 || !all_safe {
                 return CmdClassification {
                     level: RiskLevel::Red,
                     reason: "obfuscated or dangerous PowerShell -EncodedCommand".into(),
@@ -404,7 +428,12 @@ impl CmdGuard {
                 };
             }
         }
-        if ps_encoded_flag_regex().is_match(trimmed) || encoded_cmd_regex().is_match(trimmed) {
+        let deobf = strip_obfuscation_escapes(trimmed);
+        if ps_encoded_flag_regex().is_match(trimmed)
+            || ps_encoded_flag_regex().is_match(&deobf)
+            || encoded_cmd_regex().is_match(trimmed)
+            || encoded_cmd_regex().is_match(&deobf)
+        {
             return CmdClassification {
                 level: RiskLevel::Red,
                 reason: "nested PowerShell -EncodedCommand".into(),
@@ -422,7 +451,70 @@ impl CmdGuard {
     }
 }
 
+fn has_git_dir_mutation_intent(deobf: &str) -> bool {
+    if deobf.contains('>') {
+        return true;
+    }
+    const MUTATION_VERBS: &[&str] = &[
+        "mv",
+        "move",
+        "ren",
+        "rename",
+        "del",
+        "erase",
+        "rm",
+        "rmdir",
+        "rd",
+        "cp",
+        "copy",
+        "xcopy",
+        "robocopy",
+        "move-item",
+        "remove-item",
+        "copy-item",
+        "rename-item",
+        "new-item",
+        "set-content",
+        "add-content",
+        "out-file",
+        "tee",
+        "tee-object",
+        "chmod",
+        "chown",
+        "attrib",
+        "icacls",
+        "ln",
+        "mklink",
+        "mi",
+        "ri",
+        "cpi",
+        "rni",
+        "ni",
+        "sc",
+        "ac",
+    ];
+    for tok in deobf.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ';' | '&' | '|' | '(' | ')' | '"' | '\'' | '\n' | '\r'
+            )
+    }) {
+        let lower = tok.trim().to_ascii_lowercase();
+        let norm = lower
+            .strip_suffix(".exe")
+            .or_else(|| lower.strip_suffix(".cmd"))
+            .unwrap_or(&lower);
+        if MUTATION_VERBS.contains(&norm) {
+            return true;
+        }
+    }
+    false
+}
+
 fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option<CmdClassification> {
+    let deobf = strip_obfuscation_escapes(trimmed);
+    let git_dir_mutation = has_git_dir_mutation_intent(&deobf);
     for sub_tok in extract_guard_subtokens(trimmed) {
         let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
         let collapsed_segs = PathGuard::lexical_segments(Path::new(candidate));
@@ -444,6 +536,13 @@ fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option
                 allow_session_whitelist: false,
             });
         }
+        if git_dir_mutation && PathGuard::is_git_dir_or_subpath(collapsed_path) {
+            return Some(CmdClassification {
+                level: RiskLevel::Red,
+                reason: format!("mutates sensitive .git directory path: {}", sub_tok),
+                allow_session_whitelist: false,
+            });
+        }
         if path_guard.is_ignored(collapsed_path)
             && !is_generic_keyword_only_token(&collapsed_str, path_guard)
         {
@@ -457,21 +556,48 @@ fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option
     None
 }
 
-fn extract_guard_subtokens(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw_tok in split_shell_tokens(cmd) {
+fn collect_subtokens_from_str(src: &str, out: &mut Vec<String>) {
+    for raw_tok in split_shell_tokens(src) {
         for part in raw_tok.split(|ch: char| {
             ch.is_whitespace()
                 || matches!(
                     ch,
-                    '"' | '\'' | ';' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '&' | '<' | '>' | '=' | '`'
+                    '"' | '\'' | ';' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '&' | '<' | '>' | '='
                 )
         }) {
             let cleaned = part.trim();
-            if !cleaned.is_empty() && !cleaned.starts_with('-') {
+            if cleaned.is_empty() {
+                continue;
+            }
+            if !cleaned.starts_with('-') {
                 out.push(cleaned.to_string());
+            } else {
+                if let Some((_, val)) = cleaned.split_once(':') {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        out.push(v.to_string());
+                    }
+                }
+                if !cleaned.starts_with("--") && cleaned.len() > 2 {
+                    let rest = cleaned[2..].trim();
+                    if !rest.is_empty()
+                        && (rest.starts_with('.') || rest.contains('/') || rest.contains('\\'))
+                    {
+                        out.push(rest.to_string());
+                    }
+                }
             }
         }
+    }
+}
+
+fn extract_guard_subtokens(cmd: &str) -> Vec<String> {
+    let deobf = strip_obfuscation_escapes(cmd);
+    let deobf_concat = quote_concat_regex().replace_all(&deobf, "").into_owned();
+    let mut out = Vec::new();
+    collect_subtokens_from_str(&deobf, &mut out);
+    if deobf_concat != deobf {
+        collect_subtokens_from_str(&deobf_concat, &mut out);
     }
     out
 }

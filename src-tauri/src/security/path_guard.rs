@@ -461,6 +461,12 @@ impl PathGuard {
             || clean_norm.contains("/.git/hooks/")
     }
 
+    pub fn is_git_dir_or_subpath(rel: &Path) -> bool {
+        Self::lexical_segments(rel)
+            .iter()
+            .any(|seg| seg == ".git")
+    }
+
     pub fn is_executable_script_or_hook(rel: &Path) -> bool {
         if Self::is_git_hook(rel) {
             return true;

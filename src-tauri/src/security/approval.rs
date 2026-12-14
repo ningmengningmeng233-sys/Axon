@@ -1083,6 +1083,7 @@ impl ApprovalGate {
     pub(crate) fn is_lingo_or_git_hook_path(path: &Path) -> bool {
         use crate::security::path_guard::PathGuard;
         PathGuard::is_git_hook(path)
+            || PathGuard::is_git_dir_or_subpath(path)
             || PathGuard::lexical_segments(path)
                 .iter()
                 .any(|part| part == ".lingo")

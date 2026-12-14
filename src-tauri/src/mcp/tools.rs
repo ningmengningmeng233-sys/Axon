@@ -1178,9 +1178,10 @@ impl LingoMcpService {
             .map_err(|e| AppError::Security(e.to_string()))?;
 
         let rel = target.rel_to(ws.path_guard.canonical_root());
-        let is_script = PathGuard::is_executable_script_or_hook(&rel);
         let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
-        let is_hard_script = is_lingo_cfg || PathGuard::is_git_hook(&rel);
+        let is_git_sensitive = PathGuard::is_git_dir_or_subpath(&rel);
+        let is_script = PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive;
+        let is_hard_script = is_lingo_cfg || is_git_sensitive;
         let auto_write = self
             .inner
             .policy
@@ -1336,7 +1337,10 @@ impl LingoMcpService {
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
 
         let append = args.append.unwrap_or(false);
-        let protected = ApprovalGate::protected_binary_path(target.as_path());
+        let rel_bin = target.rel_to(ws.path_guard.canonical_root());
+        let is_git_or_lingo_bin =
+            PathGuard::is_lingo_config(&rel_bin) || PathGuard::is_git_dir_or_subpath(&rel_bin);
+        let protected = ApprovalGate::protected_binary_path(target.as_path()) || is_git_or_lingo_bin;
         let valid_chunk = !protected && append && args.chunk_token.as_deref().is_some_and(|token| {
             self.inner.approval_gate.verify_and_consume_binary_chunk(&ws.workspace_id, target.as_path(), token)
         });
@@ -1348,7 +1352,7 @@ impl LingoMcpService {
                 action_label: format!("{}二进制文件（{} 字节）", if append { "追加" } else { "写入" }, bytes.len()),
                 files_preview,
                 total_files,
-                risk_level: if PathGuard::is_lingo_config(&rel) || PathGuard::is_git_hook(&rel) { RiskLevel::Red } else { RiskLevel::Yellow },
+                risk_level: if PathGuard::is_lingo_config(&rel) || PathGuard::is_git_dir_or_subpath(&rel) { RiskLevel::Red } else { RiskLevel::Yellow },
                 risk_reason: "二进制文件内容无法直接用文本对比预览，请确认是否允许写入".to_string(),
                 raw_command: None,
                 raw_diff: None,
@@ -1959,9 +1963,10 @@ impl LingoMcpService {
         };
 
         let rel = target.rel_to(ws.path_guard.canonical_root());
-        let is_script = PathGuard::is_executable_script_or_hook(&rel);
         let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
-        let is_hard_script = is_lingo_cfg || PathGuard::is_git_hook(&rel);
+        let is_git_sensitive = PathGuard::is_git_dir_or_subpath(&rel);
+        let is_script = PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive;
+        let is_hard_script = is_lingo_cfg || is_git_sensitive;
         let auto_write = self
             .inner
             .policy
@@ -2212,10 +2217,11 @@ impl LingoMcpService {
             }
         };
         let del_rel = target.rel_to(ws.path_guard.canonical_root());
-        let is_protected = PathGuard::is_lingo_config(&del_rel)
-            || PathGuard::is_executable_script_or_hook(&del_rel);
-        let is_hard_protected =
-            PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_hook(&del_rel);
+        let is_git_or_lingo =
+            PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_dir_or_subpath(&del_rel);
+        let is_protected =
+            is_git_or_lingo || PathGuard::is_executable_script_or_hook(&del_rel);
+        let is_hard_protected = is_git_or_lingo;
         let (files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
         let facts = VerifiedApprovalFacts {
@@ -2375,14 +2381,14 @@ impl LingoMcpService {
         };
         let src_rel = src.rel_to(ws.path_guard.canonical_root());
         let dst_rel = dst.rel_to(ws.path_guard.canonical_root());
-        let is_script_or_lingo = PathGuard::is_executable_script_or_hook(&src_rel)
-            || PathGuard::is_executable_script_or_hook(&dst_rel)
-            || PathGuard::is_lingo_config(&src_rel)
-            || PathGuard::is_lingo_config(&dst_rel);
-        let is_hard_move = PathGuard::is_git_hook(&src_rel)
-            || PathGuard::is_git_hook(&dst_rel)
-            || PathGuard::is_lingo_config(&src_rel)
-            || PathGuard::is_lingo_config(&dst_rel);
+        let is_git_or_lingo = PathGuard::is_lingo_config(&src_rel)
+            || PathGuard::is_lingo_config(&dst_rel)
+            || PathGuard::is_git_dir_or_subpath(&src_rel)
+            || PathGuard::is_git_dir_or_subpath(&dst_rel);
+        let is_script_or_lingo = is_git_or_lingo
+            || PathGuard::is_executable_script_or_hook(&src_rel)
+            || PathGuard::is_executable_script_or_hook(&dst_rel);
+        let is_hard_move = is_git_or_lingo;
         let (files_preview, total_files) = collect_target_files_summary(
             ws.path_guard.canonical_root(),
             &[src.as_path(), dst.as_path()],
