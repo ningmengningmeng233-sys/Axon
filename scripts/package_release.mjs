@@ -210,7 +210,7 @@ function copyDirRecursive(srcDir, dstDir) {
   }
 }
 
-function copyTutorials(destAppDir) {
+function copyTutorials(destAppDir, { includeImages = true } = {}) {
   assert.ok(
     fs.existsSync(TUTORIAL_SRC_DIR) && fs.statSync(TUTORIAL_SRC_DIR).isDirectory(),
     `Missing required tutorials directory: ${TUTORIAL_SRC_DIR}`,
@@ -226,7 +226,6 @@ function copyTutorials(destAppDir) {
       const srcPath = path.join(srcDir, ent.name);
       const relPath = relBase ? path.posix.join(relBase, ent.name) : ent.name;
       if (ent.isDirectory()) {
-        fs.mkdirSync(path.join(destTutDir, relPath), { recursive: true });
         walkCopy(srcPath, relPath);
       } else if (ent.isFile()) {
         const ext = path.extname(ent.name).toLowerCase();
@@ -235,7 +234,12 @@ function copyTutorials(destAppDir) {
           `Disallowed file extension in docs/新手教程/: '${relPath}' (only images and .txt are allowed)`,
         );
         assert.ok(fs.statSync(srcPath).size > 0, `Empty tutorial file not allowed: ${relPath}`);
-        fs.copyFileSync(srcPath, path.join(destTutDir, relPath));
+        if (!includeImages && ext !== '.txt') {
+          continue;
+        }
+        const outPath = path.join(destTutDir, relPath);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.copyFileSync(srcPath, outPath);
         copied.push(relPath);
       } else {
         throw new Error(`Unsupported special entry in docs/新手教程/: ${relPath}`);
@@ -379,7 +383,7 @@ fs.copyFileSync(exePath, path.join(liteAppDir, 'LingoHub.exe'));
 fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
 fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
 fs.copyFileSync(thirdPartyPath, path.join(liteAppDir, 'THIRD_PARTY_NOTICES.md'));
-const liteTutCopied = copyTutorials(liteAppDir);
+const liteTutCopied = copyTutorials(liteAppDir, { includeImages: false });
 const liteZipName = `智枢试验版-v${version}-Windows轻量精简版.zip`;
 const liteZip = path.join(outDir, liteZipName);
 zipDir(liteStage, liteZip);
@@ -436,7 +440,7 @@ if (cfBin) {
   fs.writeFileSync(path.join(fullAppDir, 'portable.flag'), '');
   fs.writeFileSync(path.join(fullAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
   fs.copyFileSync(thirdPartyPath, path.join(fullAppDir, 'THIRD_PARTY_NOTICES.md'));
-  copyTutorials(fullAppDir);
+  copyTutorials(fullAppDir, { includeImages: true });
   stageGeminiExtensionFolder(fullAppDir);
   fs.copyFileSync(cfBin, path.join(fullBinDir, 'cloudflared.exe'));
   if (wqBin) {
@@ -456,8 +460,13 @@ if (cfBin) {
     fullEntries.some((e) => e.replace(/\\/g, '/').endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)),
     'full zip missing 智枢-Gemini网页伴侣扩展/chromium/manifest.json',
   );
+  assert.ok(
+    fullEntries.some((e) => e.replace(/\\/g, '/').startsWith(`${APP_FOLDER_NAME}/docs/新手教程/`) && /\.webp$/i.test(e)),
+    'full zip missing .webp tutorial screenshots in docs/新手教程/',
+  );
   sums.push(writePerArtifactSha256(fullZip));
-  console.log(`PACKAGED FULL: ${fullZipName} (${(fs.statSync(fullZip).size / 1048576).toFixed(2)} MB, ${fullEntries.length} files, webquota_bin=${Boolean(wqBin)})`);
+  const fullZipBytes = fs.statSync(fullZip).size;
+  console.log(`PACKAGED FULL: ${fullZipName} (${fullZipBytes} bytes / ${(fullZipBytes / 1048576).toFixed(2)} MB, ${fullEntries.length} files, webquota_bin=${Boolean(wqBin)})`);
 } else {
   console.log('SKIPPED FULL ZIP: no verified cloudflared.exe found in release-dist/_cache/ or release-portable/data/bin/');
 }
