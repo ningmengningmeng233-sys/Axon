@@ -388,6 +388,20 @@ export function speedTimelineSvg(
   );
 }
 
+export async function copyClipboardText(text: string): Promise<boolean> {
+  try {
+    if (isTauriRuntime() && (await ipc.copyTextClipboard(text)) === true) {
+      return true;
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 const HIDDEN_STORE_KEY = 'lingohub.fp.hiddenEndpoints';
 const DEAD_STATUSES = ['disabled_in_app', 'auth_failed', 'quota_exhausted', 'unreachable', 'offline_local'];
 const AUTH_FAIL_RE = /401|403|invalid_api_key|invalid api key|authentication|unauthorized|expired|revoked|密钥无效|未授权|授权\s*token/i;
@@ -445,31 +459,36 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   let speedHistory: SpeedTestReport[] = [];
 
   // Live elapsed timer state (0 CPU when idle, paused when off-tab)
-  const timers = { probe: { id: 0, start: 0 }, speed: { id: 0, start: 0 } };
+  const timers: Record<'probe' | 'speed', { id: ReturnType<typeof setInterval> | null; start: number }> = {
+    probe: { id: null, start: 0 },
+    speed: { id: null, start: 0 },
+  };
   let viewActive = true;
   let dirtyWhileHidden = false;
-  let speedResizeTimer = 0;
+  let speedResizeTimer: ReturnType<typeof setTimeout> | null = null;
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
   let speedResizeObserver: ResizeObserver | null = null;
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
 
   const copyWithFeedback = (btnId: string, text: string, okMsg: string) => {
     void (async () => {
-      try {
-        if (!(isTauriRuntime() && (await ipc.copyTextClipboard(text)))) {
-          await navigator.clipboard?.writeText(text);
-        }
-        flashCopySuccess($(btnId));
-        showToast(okMsg);
-      } catch {
+      const ok = await copyClipboardText(text);
+      if (!ok) {
         showToast('复制失败');
+        return;
       }
+      flashCopySuccess($(btnId));
+      showToast(okMsg);
     })();
   };
 
   const pauseTimer = (kind: 'probe' | 'speed') => {
     const t = timers[kind];
-    if (t.id) { clearInterval(t.id); t.id = 0; }
+    if (t.id !== null) {
+      clearInterval(t.id);
+      t.id = null;
+    }
   };
   const stopTimer = (kind: 'probe' | 'speed') => {
     pauseTimer(kind);
@@ -489,7 +508,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     syncTimerText(kind, elId);
     t.id = setInterval(() => {
       syncTimerText(kind, elId);
-    }, 500) as unknown as number;
+    }, 500);
   };
   const startTimer = (kind: 'probe' | 'speed', elId: string) => {
     timers[kind].start = Date.now();
@@ -670,12 +689,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (manual) {
       scrollTopTo('fpWorkbench');
       const target = ($<HTMLInputElement>('fpBaseUrl')?.value.trim()) ? 'fpApiKey' : 'fpBaseUrl';
-      const sched = typeof window !== 'undefined' && typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : setTimeout;
-      const t = sched(() => {
+      if (focusTimer !== null) clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => {
+        focusTimer = null;
         if (!viewActive) return;
         $<HTMLInputElement>(target)?.focus();
-      }, 200) as unknown as { unref?: () => void };
-      t?.unref?.();
+      }, 200);
     }
   };
 
@@ -1664,10 +1683,11 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (speedHostEl && typeof ResizeObserver !== 'undefined') {
       speedResizeObserver = new ResizeObserver(() => {
         if (!viewActive || (!activeSpeedReport && !speedHistory.length)) return;
-        clearTimeout(speedResizeTimer);
+        if (speedResizeTimer !== null) clearTimeout(speedResizeTimer);
         speedResizeTimer = setTimeout(() => {
+          speedResizeTimer = null;
           if (viewActive) paintSpeedReport();
-        }, 120) as unknown as number;
+        }, 120);
       });
       speedResizeObserver.observe(speedHostEl);
     }
@@ -2023,9 +2043,13 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   const dispose = () => {
     stopProbeTimer();
     stopSpeedTimer();
-    if (speedResizeTimer) {
+    if (focusTimer !== null) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+    if (speedResizeTimer !== null) {
       clearTimeout(speedResizeTimer);
-      speedResizeTimer = 0;
+      speedResizeTimer = null;
     }
     speedResizeObserver?.disconnect();
     speedResizeObserver = null;
@@ -2048,9 +2072,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         viewActive = false;
         pauseTimer('probe');
         pauseTimer('speed');
-        if (speedResizeTimer) {
+        if (speedResizeTimer !== null) {
           clearTimeout(speedResizeTimer);
-          speedResizeTimer = 0;
+          speedResizeTimer = null;
         }
         return;
       }

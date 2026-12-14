@@ -26,6 +26,7 @@ import type { DailyChartEntry } from './charts.ts';
 import { createEmptyMonitorSnapshot, type FingerprintReport, type LimitProviderStatus, type SpeedTestReport, type BridgeQuizReport } from '../shared/ipc.ts';
 import {
   buildStructuredVerifyChecks,
+  copyClipboardText,
   createFingerprintController,
   formatSpeedComparisonMarkdown,
   isRankableSpeedReport,
@@ -527,6 +528,8 @@ test('Track 2D dashboard contracts: Glisse, zero Emoji, units, range=all, cache 
 
   assert.match(fpSrc, /computeCacheHitRate\(/);
   assert.match(bfpSrc, /renderIconHtml\(/);
+  assert.doesNotMatch(fpSrc, /as unknown as/);
+  assert.match(bfpSrc, /if \(!ok\) \{\s*showToast/);
 
   // Verify fingerprint_view clears activeSavedRelayId on openOauthRelay, pickModel, fpModel input, and empty fpApiKey
   assert.match(fpSrc, /openOauthRelay[\s\S]{0,400}activeSavedRelayId\s*=\s*''/);
@@ -636,6 +639,7 @@ test('fingerprint controller clears active saved relay id across manual model/ke
     ctrl.debugSetActiveSavedRelayId?.('relay-3');
     ctrl.prefillModel('claude-sonnet-4-5', 'anthropic');
     assert.equal(ctrl.debugGetActiveSavedRelayId?.(), '');
+    ctrl.dispose?.();
   } finally {
     (globalThis as { document?: unknown }).document = prevDoc;
   }
@@ -1101,6 +1105,9 @@ test('M4 & m7: speed test blocks non-rankable promotion/overwrite and pauses/res
     await new Promise((r) => setTimeout(r, 15));
     ctrl.dispose?.();
     assert.equal(activeTimers.size, 0);
+
+    // 5. copyClipboardText must strictly return false when Tauri clipboard returns false and navigator.clipboard is undefined
+    assert.equal(await copyClipboardText('hello'), false);
   } finally {
     Date.now = prevNow;
     globalThis.setInterval = prevSetInterval;

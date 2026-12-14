@@ -248,8 +248,14 @@ export function createBridgeFingerprintController(
     }
     try {
       const prompt = await ipc.getBridgeQuizPrompt(target);
-      if (!(await ipc.copyTextClipboard(prompt)) && navigator.clipboard?.writeText) {
+      let ok = (await ipc.copyTextClipboard(prompt)) === true;
+      if (!ok && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(prompt);
+        ok = true;
+      }
+      if (!ok) {
+        showToast('复制动态评测题失败：剪贴板不可用');
+        return;
       }
       flashCopySuccess($('bfpCopyPromptBtn'));
       showToast(`已复制「${target}」动态评测题，发送给对方后可自动交卷或粘回回复研判`);
@@ -322,8 +328,14 @@ export function createBridgeFingerprintController(
       const text = formatBridgeReportText(rep);
       void (async () => {
         try {
-          if (!(isTauriRuntime() && (await ipc.copyTextClipboard(text)))) {
-            await navigator.clipboard?.writeText(text);
+          let ok = isTauriRuntime() && (await ipc.copyTextClipboard(text)) === true;
+          if (!ok && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          }
+          if (!ok) {
+            showToast('复制失败，请手动选中文本复制');
+            return;
           }
           flashCopySuccess(btn);
           showToast('已复制远端能力评估报告');

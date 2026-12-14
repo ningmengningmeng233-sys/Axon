@@ -1412,9 +1412,15 @@ mod tests {
             handle.bound_addr, body_len
         );
         stream.write_all(head.as_bytes()).await.unwrap();
-        let _ = stream.write_all(&vec![b'a'; 64 * 1024]).await;
+        stream.flush().await.unwrap();
         let mut resp_buf = Vec::new();
-        let _ = stream.read_to_end(&mut resp_buf).await;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stream.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            resp_buf.extend_from_slice(&chunk[..n]);
+        }
         let resp_text = String::from_utf8_lossy(&resp_buf);
         assert!(
             resp_text.starts_with("HTTP/1.1 413"),
