@@ -41,7 +41,7 @@ if [[ ! -f "${THIRD_PARTY_FILE}" ]]; then
   echo "ERROR: Missing ${THIRD_PARTY_FILE}" >&2
   exit 1
 fi
-if ! grep -q "MIT License" "${THIRD_PARTY_FILE}" || ! grep -q "0kzh/glisse" "${THIRD_PARTY_FILE}" || ! grep -q "Sword-New-New/Gemini-Bridge" "${THIRD_PARTY_FILE}"; then
+if ! grep -q "MIT License" "${THIRD_PARTY_FILE}" || ! grep -q "0kzh/glisse" "${THIRD_PARTY_FILE}" || ! grep -q "Sword-New-New/Gemini-Bridge" "${THIRD_PARTY_FILE}" || ! grep -q "zexadev/gemini-web2api-go" "${THIRD_PARTY_FILE}"; then
   echo "ERROR: THIRD_PARTY_NOTICES.md missing required MIT notices" >&2
   exit 1
 fi
@@ -241,6 +241,10 @@ cat > "${EXT_STAGE}/${EXT_FOLDER_NAME}/扩展安装说明.txt" << EOF
 3. 复制浏览器显示的扩展 ID，打开智枢主面板「连接向导 -> Gemini 网页版 / 官方桌面端」，粘贴扩展 ID 点「一键注册本机通信」。
 EOF
 ditto -c -k --sequesterRsrc --keepParent "${EXT_STAGE}/${EXT_FOLDER_NAME}" "${OUT_DIR}/${EXT_ZIP_NAME}"
+if unzip -Z1 "${OUT_DIR}/${EXT_ZIP_NAME}" | grep -qiE "(wm-verify|gemini\.db|\.db$|webquota_usage\.json|config\.json|secrets\.enc|e2e-test-hooks)"; then
+  echo "ERROR: forbidden artifact leaked into ${EXT_ZIP_NAME}!" >&2
+  exit 1
+fi
 
 echo "==> Building portable ZIP: ${ZIP_NAME}"
 ZIP_STAGE="${OUT_DIR}/_zip_stage"
@@ -257,7 +261,7 @@ fi
 ditto -c -k --sequesterRsrc --keepParent "${ZIP_STAGE}/${APP_DISPLAY_NAME}" "${OUT_DIR}/${ZIP_NAME}"
 
 # Privacy & lightweight-boundary cleanliness check on zip
-if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-Gemini网页伴侣扩展|pinky)"; then
+if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json)"; then
   echo "ERROR: privacy file or disallowed component leaked into ${ZIP_NAME}!" >&2
   exit 1
 fi

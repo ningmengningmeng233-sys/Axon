@@ -313,18 +313,56 @@ mod tests {
 
     #[test]
     fn connect_paths_resolve_per_platform() {
-        let base = Path::new("/mock/app-support");
-        let lab = resolve_antigravity_config_path_with_base("lab", base).unwrap();
-        let orig = resolve_antigravity_config_path_with_base("original", base).unwrap();
-        assert!(lab.ends_with(Path::new("AGY Lab").join("model-connections.json")));
-        assert!(orig.ends_with(Path::new("Antigravity").join("model-connections.json")));
-        assert!(resolve_antigravity_config_path_with_base("unknown", base).is_err());
+        let win_base = Path::new("D:\\MockAppData\\Roaming");
+        let win_lab = resolve_antigravity_config_path_with_base("lab", win_base).unwrap();
+        let win_orig = resolve_antigravity_config_path_with_base("original", win_base).unwrap();
+        assert!(win_lab.ends_with(Path::new("AGY Lab").join("model-connections.json")));
+        assert!(win_orig.ends_with(Path::new("Antigravity").join("model-connections.json")));
 
-        #[cfg(target_os = "macos")]
-        {
-            let mac_lab = resolve_antigravity_config_path("lab").unwrap();
-            let s = mac_lab.to_string_lossy();
-            assert!(s.contains("Library/Application Support/AGY Lab/model-connections.json"));
-        }
+        let mac_base = Path::new("/Users/example/Library/Application Support");
+        let mac_lab = resolve_antigravity_config_path_with_base("lab", mac_base).unwrap();
+        let mac_orig = resolve_antigravity_config_path_with_base("original", mac_base).unwrap();
+        assert_eq!(
+            mac_lab,
+            mac_base.join("AGY Lab").join("model-connections.json")
+        );
+        assert_eq!(
+            mac_orig,
+            mac_base.join("Antigravity").join("model-connections.json")
+        );
+
+        let linux_base = Path::new("/home/example/.config");
+        let linux_lab = resolve_antigravity_config_path_with_base("lab", linux_base).unwrap();
+        assert_eq!(
+            linux_lab,
+            linux_base.join("AGY Lab").join("model-connections.json")
+        );
+
+        assert!(resolve_antigravity_config_path_with_base("unknown", mac_base).is_err());
+
+        // Host resolution must succeed cleanly for both lab and original targets.
+        let host_lab = resolve_antigravity_config_path("lab").unwrap();
+        let host_orig = resolve_antigravity_config_path("original").unwrap();
+        assert!(host_lab.ends_with(Path::new("AGY Lab").join("model-connections.json")));
+        assert!(host_orig.ends_with(Path::new("Antigravity").join("model-connections.json")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lab_config_path_macos() {
+        let mac_lab = resolve_antigravity_config_path("lab").unwrap();
+        let s = mac_lab.to_string_lossy();
+        assert!(
+            s.ends_with("Library/Application Support/AGY Lab/model-connections.json"),
+            "unexpected macOS lab path: {}",
+            s
+        );
+        let mac_orig = resolve_antigravity_config_path("original").unwrap();
+        let so = mac_orig.to_string_lossy();
+        assert!(
+            so.ends_with("Library/Application Support/Antigravity/model-connections.json"),
+            "unexpected macOS original path: {}",
+            so
+        );
     }
 }

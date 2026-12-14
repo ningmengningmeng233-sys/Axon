@@ -58,13 +58,16 @@ jobs:
           npm ci || npm install
           npm install --no-save --no-package-lock @tauri-apps/api@2.12 @tauri-apps/cli@2.12
 
-      - name: Frontend typecheck, unit tests, Gemini extension & 720 KiB bundle audit
+      - name: Frontend typecheck, unit tests, Gemini extension & 840 KiB bundle audit
         run: |
           npx tsc --noEmit
           npm test
+          node --experimental-strip-types --test src/approve/approve.test.ts
           node --test src/shared/glisse_glass.test.ts src/approve/approve.test.ts src/ball-menu/ball_menu.test.ts
+          node --test gemini-extension/tests/session_sync.test.mjs
           node gemini-extension/build.mjs
           node gemini-extension/test_frontend.mjs
+          npm run build:wm-verify
           npm run build
           node scripts/check_release_bundle.mjs
 

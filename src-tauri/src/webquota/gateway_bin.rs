@@ -10,46 +10,49 @@ pub fn gateway_binary_name() -> &'static str {
 }
 
 /// Pinned MIT release assets for `zexadev/gemini-web2api-go` (`v4.34.1`).
-pub fn gateway_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
+pub fn gateway_release_asset_for(
+    os: &str,
+    arch: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
     const TAG: &str = "v4.34.1";
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return Some((
-        TAG,
-        "gemini-web2api-go_v4.34.1_windows_amd64.exe",
-        "4bffb4a0a8cca4d99a57e1dc518dda2440f75c1dd1a342fe49219869a3730602",
-    ));
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    return Some((
-        TAG,
-        "gemini-web2api-go_v4.34.1_windows_arm64.exe",
-        "0286ec8e4791034be23bedd67b1007664ea3134871ed10f4f4509075c17bf9fa",
-    ));
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return Some((
-        TAG,
-        "gemini-web2api-go_v4.34.1_darwin_arm64",
-        "28d3f47d3d1241efc35221d235595c0f22a7e4cd1875161181c85a85a2543aab",
-    ));
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return Some((
-        TAG,
-        "gemini-web2api-go_v4.34.1_darwin_amd64",
-        "043c201082eef8b1f363f42b8f3f6e18438def652377f0ee5636e7aa456b228e",
-    ));
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Some((
-        TAG,
-        "gemini-web2api-go_v4.34.1_linux_amd64",
-        "256bf327f83737294856275b3fbb6f3dcfa92d5e47cd3f80160a7aa9f4b62c04",
-    ));
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return Some((
-        TAG,
-        "gemini-web2api-go_v4.34.1_linux_arm64",
-        "07571510fb7e46e4ccc71d7a45b6ba224baa8043a8995490870a1ae38fb61c4c",
-    ));
-    #[allow(unreachable_code)]
-    None
+    match (os, arch) {
+        ("windows", "x86_64") => Some((
+            TAG,
+            "gemini-web2api-go_v4.34.1_windows_amd64.exe",
+            "4bffb4a0a8cca4d99a57e1dc518dda2440f75c1dd1a342fe49219869a3730602",
+        )),
+        ("windows", "aarch64") => Some((
+            TAG,
+            "gemini-web2api-go_v4.34.1_windows_arm64.exe",
+            "0286ec8e4791034be23bedd67b1007664ea3134871ed10f4f4509075c17bf9fa",
+        )),
+        ("macos", "aarch64") => Some((
+            TAG,
+            "gemini-web2api-go_v4.34.1_darwin_arm64",
+            "28d3f47d3d1241efc35221d235595c0f22a7e4cd1875161181c85a85a2543aab",
+        )),
+        ("macos", "x86_64") => Some((
+            TAG,
+            "gemini-web2api-go_v4.34.1_darwin_amd64",
+            "043c201082eef8b1f363f42b8f3f6e18438def652377f0ee5636e7aa456b228e",
+        )),
+        ("linux", "x86_64") => Some((
+            TAG,
+            "gemini-web2api-go_v4.34.1_linux_amd64",
+            "256bf327f83737294856275b3fbb6f3dcfa92d5e47cd3f80160a7aa9f4b62c04",
+        )),
+        ("linux", "aarch64") => Some((
+            TAG,
+            "gemini-web2api-go_v4.34.1_linux_arm64",
+            "07571510fb7e46e4ccc71d7a45b6ba224baa8043a8995490870a1ae38fb61c4c",
+        )),
+        _ => None,
+    }
+}
+
+/// Pinned MIT release assets for `zexadev/gemini-web2api-go` (`v4.34.1`).
+pub fn gateway_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
+    gateway_release_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Locates `gemini-web2api-go` in:
@@ -157,6 +160,28 @@ mod tests {
         assert!(sha256
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn gateway_asset_macos_arm64_and_x64() {
+        let (tag_arm, asset_arm, sha_arm) =
+            gateway_release_asset_for("macos", "aarch64").expect("macos arm64 asset");
+        assert_eq!(tag_arm, "v4.34.1");
+        assert_eq!(asset_arm, "gemini-web2api-go_v4.34.1_darwin_arm64");
+        assert_eq!(sha_arm.len(), 64);
+        assert!(sha_arm
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let (tag_x64, asset_x64, sha_x64) =
+            gateway_release_asset_for("macos", "x86_64").expect("macos x86_64 asset");
+        assert_eq!(tag_x64, "v4.34.1");
+        assert_eq!(asset_x64, "gemini-web2api-go_v4.34.1_darwin_amd64");
+        assert_eq!(sha_x64.len(), 64);
+        assert!(sha_x64
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(sha_arm, sha_x64);
     }
 
     #[tokio::test]

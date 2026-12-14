@@ -104,11 +104,7 @@ pub async fn plan_stack_with_health_url(cfg: &WebQuotaConfig, health_url: &str) 
         cfg.gateway_port
     };
     let gateway_port = allocate_free_port(gw_start, &[]).unwrap_or_else(|| {
-        if gw_start == 8083 || gw_start == 8084 {
-            18083
-        } else {
-            gw_start
-        }
+        allocate_free_port(18083, &[]).unwrap_or_else(|| allocate_compat_relay_port(18083))
     });
 
     let relay_start = if cfg.relay_port == 0 {
@@ -117,15 +113,14 @@ pub async fn plan_stack_with_health_url(cfg: &WebQuotaConfig, health_url: &str) 
         cfg.relay_port
     };
     let relay_port = allocate_free_port(relay_start, &[gateway_port]).unwrap_or_else(|| {
-        if relay_start == 8083 || relay_start == 8084 || relay_start == gateway_port {
-            if gateway_port < u16::MAX && gateway_port + 1 != 8083 && gateway_port + 1 != 8084 {
-                gateway_port + 1
+        allocate_free_port(18084, &[gateway_port]).unwrap_or_else(|| {
+            let p = allocate_compat_relay_port(18085);
+            if p == gateway_port {
+                allocate_compat_relay_port(p.saturating_add(1))
             } else {
-                18085
+                p
             }
-        } else {
-            relay_start
-        }
+        })
     });
 
     StackPlan::OwnGateway {
@@ -201,8 +196,15 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_skips_occupied_ports() {
-        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_port = occupied.local_addr().unwrap().port();
+        let mut listeners = Vec::new();
+        let base_port = loop {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = l.local_addr().unwrap().port();
+            listeners.push(l);
+            if (p < 65000 && p != 8083 && p != 8084) || listeners.len() >= 8 {
+                break p;
+            }
+        };
 
         let cfg = WebQuotaConfig {
             reuse_existing: false,
@@ -211,6 +213,7 @@ mod tests {
             ..Default::default()
         };
         let plan = plan_stack(&cfg).await;
+        drop(listeners);
         match plan {
             StackPlan::OwnGateway {
                 gateway_port,
