@@ -398,6 +398,7 @@ html[data-surface-style="glass"] .shell {
 .ws-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; flex-wrap: wrap; max-width: 100%; }
 .ro-pill.is-ro { background: rgba(241, 217, 115, 0.16); border-color: rgba(241, 217, 115, 0.42); color: var(--yellow); }
 .tr-pill.is-tr { background: rgba(var(--success-rgb), 0.16); border-color: rgba(var(--success-rgb), 0.42); color: var(--success); }
+.fa-pill.is-fa { background: color-mix(in srgb, var(--lg-fill, var(--accent)) 16%, transparent); border-color: color-mix(in srgb, var(--lg-fill, var(--accent)) 42%, transparent); color: var(--lg-fill, var(--accent)); }
 
 /* 引导条与状态横幅 */
 .err-banner {
@@ -1415,7 +1416,7 @@ html[data-theme="light"] .orb-preview-studio {
 .bridge-top-row .ctrl-btn, .bridge-top-row .ctrl-status { min-height: 28px; }
 .status-split { min-width: 74px; }
 .ctrl-actions { margin-inline-start: auto; }
-.ws-actions .micro-btn:not(.is-tr, .is-ro, :hover) { border-color: transparent; background: var(--sn); }
+.ws-actions .micro-btn:not(.is-tr, .is-ro, .is-fa, :hover) { border-color: transparent; background: var(--sn); }
 #btn-tunnel-toggle:not([data-busy="1"]):enabled,
 .err-banner-actions .err-act-primary:enabled {
   color: var(--lg-accent-ink, var(--text));

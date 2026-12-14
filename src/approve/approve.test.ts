@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   createApproveSubmitGuard,
+  isAbsoluteRedlineApproval,
   resolveApprovalActionButtons,
   resolveApproveKeyAction,
   resolveApproveSubmission,
@@ -180,4 +181,69 @@ test('resolveApproveSubmission sets remember=false for allow_similar and remembe
   assert.equal(denySub.approved, false);
   assert.equal(denySub.remember, false);
   assert.equal(denySub.grantMode, 'deny');
+});
+
+test('showFullAuto exposes #btn-full-auto for Yellow commands/interpreters/workspace scripts and blocks absolute redlines', () => {
+  const html = readFileSync(new URL('../../approve.html', import.meta.url), 'utf8');
+  assert.match(html, /id="btn-full-auto"[^>]*class="[^"]*\bb1\b/);
+  assert.match(html, /以后全自动（别再问我）/);
+
+  // Yellow interpreter command (even with allow_session_grant=false) shows full-auto button
+  const pyReq = makeReq({
+    id: 'py-1',
+    kind: { Command: 'Yellow' },
+    risk_level: 'Yellow',
+    allow_session_grant: false,
+    allow_similar_prefix: null,
+    editable_command: 'python a.py',
+  });
+  const pyBtns = resolveApprovalActionButtons(pyReq, null);
+  assert.equal(pyBtns.showFullAuto, true);
+  assert.equal(pyBtns.mode, 'none');
+
+  const pySub = resolveApproveSubmission(pyReq, true, 'full_auto', 'python a.py');
+  assert.equal(pySub.approved, true);
+  assert.equal(pySub.grantMode, 'full_auto');
+  assert.equal(pySub.editedCommand, null);
+
+  // Edited command hides full-auto and submits allow_edited
+  const editedBtns = resolveApprovalActionButtons(pyReq, 'python b.py');
+  assert.equal(editedBtns.showFullAuto, false);
+  const editedSub = resolveApproveSubmission(pyReq, true, 'full_auto', 'python b.py');
+  assert.equal(editedSub.grantMode, 'allow_edited');
+
+  // Workspace ScriptWrite (Yellow) allows full-auto
+  const scriptReq = makeReq({
+    id: 'sh-1',
+    kind: 'ScriptWrite',
+    risk_level: 'Yellow',
+    allow_session_grant: true,
+  });
+  assert.equal(isAbsoluteRedlineApproval(scriptReq), false);
+  assert.equal(resolveApprovalActionButtons(scriptReq, null).showFullAuto, true);
+
+  // Absolute redlines MUST hide full-auto and reject full_auto grantChoice
+  for (const redReq of [
+    makeReq({ kind: { Command: 'Red' }, risk_level: 'Red', allow_session_grant: false }),
+    makeReq({ kind: 'OAuthPairing', risk_level: 'Yellow', allow_session_grant: false }),
+    makeReq({ kind: { PhoneSensitive: 'sms' }, risk_level: 'Yellow', allow_session_grant: false }),
+    makeReq({ kind: 'WindowScreenshot', risk_level: 'Yellow', allow_session_grant: false }),
+    makeReq({ kind: 'ScriptWrite', risk_level: 'Red', allow_session_grant: false }),
+    makeReq({
+      kind: 'Delete',
+      risk_level: 'Yellow',
+      verified_facts: {
+        action_label: '删除',
+        files_preview: ['.lingo/rules.md'],
+        total_files: 1,
+        risk_level: 'Red',
+        risk_reason: '规则文件',
+      },
+    }),
+  ]) {
+    assert.equal(isAbsoluteRedlineApproval(redReq), true);
+    assert.equal(resolveApprovalActionButtons(redReq, null).showFullAuto, false);
+    const sub = resolveApproveSubmission(redReq, true, 'full_auto');
+    assert.notEqual(sub.grantMode, 'full_auto');
+  }
 });

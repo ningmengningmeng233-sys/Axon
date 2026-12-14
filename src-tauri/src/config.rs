@@ -627,6 +627,8 @@ pub struct WorkspaceSafetyPolicy {
     #[serde(default)]
     pub trusted_auto_approve: bool,
     #[serde(default)]
+    pub full_auto: bool,
+    #[serde(default)]
     pub first_connected_announced: bool,
     #[serde(default)]
     pub allowed_command_prefixes: Vec<String>,
@@ -639,6 +641,7 @@ impl Default for WorkspaceSafetyPolicy {
             auto_approve_readonly_cmds: true,
             auto_approve_normal_writes: true,
             trusted_auto_approve: false,
+            full_auto: false,
             first_connected_announced: false,
             allowed_command_prefixes: Vec::new(),
         }
@@ -1083,6 +1086,7 @@ impl AppConfig {
             auto_approve_readonly_cmds: self.auto_approve_readonly_cmds,
             auto_approve_normal_writes: self.auto_approve_normal_writes,
             trusted_auto_approve: false,
+            full_auto: false,
             first_connected_announced: false,
             allowed_command_prefixes: Vec::new(),
         }

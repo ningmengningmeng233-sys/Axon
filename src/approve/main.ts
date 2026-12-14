@@ -18,6 +18,18 @@ export function isHardRedlineApproval(req: Pick<ApprovalRequestPayload, 'kind' |
   return false;
 }
 
+export function isAbsoluteRedlineApproval(
+  req: Pick<ApprovalRequestPayload, 'kind' | 'risk_level' | 'verified_facts'>,
+): boolean {
+  const k: ApprovalKind = req.kind;
+  if (k === 'OAuthPairing' || k === 'WindowScreenshot') return true;
+  if (typeof k === 'object' && k !== null && 'PhoneSensitive' in k) return true;
+  if (typeof k === 'object' && k !== null && 'Command' in k) {
+    return k.Command === 'Red' || req.risk_level === 'Red';
+  }
+  return req.risk_level === 'Red' || req.verified_facts?.risk_level === 'Red';
+}
+
 export function isCommandApproval(req: Pick<ApprovalRequestPayload, 'kind' | 'editable_command' | 'verified_facts'>): boolean {
   const k = req.kind;
   if (typeof k === 'object' && k !== null && 'Command' in k) return true;
@@ -31,6 +43,7 @@ export interface ApprovalActionButtonsModel {
   mode: ApprovalActionMode;
   showTrustWorkspace: boolean;
   showSimilarCommand: boolean;
+  showFullAuto: boolean;
   similarPrefix: string | null;
   similarLabel: string;
 }
@@ -39,10 +52,12 @@ export function resolveApprovalActionButtons(
   req: ApprovalRequestPayload,
   editedCommand: string | null,
 ): ApprovalActionButtonsModel {
+  const showFullAuto = !editedCommand && !isAbsoluteRedlineApproval(req);
   const none: ApprovalActionButtonsModel = {
     mode: 'none',
     showTrustWorkspace: false,
     showSimilarCommand: false,
+    showFullAuto,
     similarPrefix: null,
     similarLabel: '',
   };
@@ -59,6 +74,7 @@ export function resolveApprovalActionButtons(
       mode: 'allow_similar',
       showTrustWorkspace: false,
       showSimilarCommand: true,
+      showFullAuto,
       similarPrefix: prefix,
       similarLabel: `允许同类命令（${prefix}）`,
     };
@@ -67,12 +83,13 @@ export function resolveApprovalActionButtons(
     mode: 'trust_workspace',
     showTrustWorkspace: true,
     showSimilarCommand: false,
+    showFullAuto,
     similarPrefix: null,
     similarLabel: '',
   };
 }
 
-export type ApproveGrantChoice = 'none' | 'trust_workspace' | 'allow_similar';
+export type ApproveGrantChoice = 'none' | 'trust_workspace' | 'allow_similar' | 'full_auto';
 
 export interface ApproveSubmissionPayload {
   id: string;
@@ -81,7 +98,7 @@ export interface ApproveSubmissionPayload {
   editedCommand: string | null;
   trustWs: boolean;
   similarPrefix: string | null;
-  grantMode: 'deny' | 'trust_workspace' | 'allow_similar' | 'allow_edited' | 'allow_once';
+  grantMode: 'deny' | 'trust_workspace' | 'allow_similar' | 'full_auto' | 'allow_edited' | 'allow_once';
 }
 
 export function resolveApproveSubmission(
@@ -92,6 +109,7 @@ export function resolveApproveSubmission(
 ): ApproveSubmissionPayload {
   const editedCommand = approved ? resolveCommandEdit(req.editable_command, rawDraft) : null;
   const btns = resolveApprovalActionButtons(req, editedCommand);
+  const fullAuto = approved && grantChoice === 'full_auto' && btns.showFullAuto;
   const trustWs = approved && grantChoice === 'trust_workspace' && btns.showTrustWorkspace;
   const similarPrefix =
     approved && grantChoice === 'allow_similar' && btns.showSimilarCommand ? btns.similarPrefix : null;
@@ -99,13 +117,15 @@ export function resolveApproveSubmission(
   const remember = Boolean(trustWs);
   const grantMode = !approved
     ? 'deny'
-    : trustWs
-      ? 'trust_workspace'
-      : similarPrefix
-        ? 'allow_similar'
-        : editedCommand
-          ? 'allow_edited'
-          : 'allow_once';
+    : fullAuto
+      ? 'full_auto'
+      : trustWs
+        ? 'trust_workspace'
+        : similarPrefix
+          ? 'allow_similar'
+          : editedCommand
+            ? 'allow_edited'
+            : 'allow_once';
   return {
     id: req.id,
     approved,
@@ -234,6 +254,7 @@ function initApproveUi(): void {
   const btnAllow = $<HTMLButtonElement>('btn-allow');
   const btnTrust = $<HTMLButtonElement>('btn-trust');
   const btnSimilar = $<HTMLButtonElement>('btn-similar');
+  const btnFullAuto = $<HTMLButtonElement>('btn-full-auto');
   const btnClose = $<HTMLButtonElement>('btn-close');
   if (!badge || !title || !aiReasonEl || !factAction || !factRisk || !detail || !diffEl) return;
 
@@ -243,7 +264,7 @@ function initApproveUi(): void {
   const disposeGlisse = initGlisseGlass(document);
 
   const setActionButtonsDisabled = (disabled: boolean) => {
-    for (const b of [btnDeny, btnAllow, btnTrust, btnSimilar, btnClose]) {
+    for (const b of [btnDeny, btnAllow, btnTrust, btnSimilar, btnFullAuto, btnClose]) {
       if (b) b.disabled = disabled;
     }
   };
@@ -276,9 +297,13 @@ function initApproveUi(): void {
       btnSimilar.textContent = btns.similarLabel || '允许同类命令';
       btnSimilar.title = btns.similarPrefix ? `允许同类安全命令（${btns.similarPrefix}）` : '';
     }
+    if (btnFullAuto) {
+      btnFullAuto.hidden = !btns.showFullAuto;
+      btnFullAuto.title = btns.showFullAuto ? '本文件夹常规文件、脚本与开发命令自动放行，高危红线仍会弹窗' : '';
+    }
   };
 
-  const submit = (ok: boolean, grantChoice: 'none' | 'trust_workspace' | 'allow_similar' = 'none') => {
+  const submit = (ok: boolean, grantChoice: ApproveGrantChoice = 'none') => {
     if (submitGuard.isSubmitting()) return;
     if (!cur) {
       if (!ok && submitGuard.shouldHideWhenEmpty()) {
@@ -374,6 +399,7 @@ function initApproveUi(): void {
   btnAllow?.addEventListener('click', () => submit(true, 'none'));
   btnTrust?.addEventListener('click', () => submit(true, 'trust_workspace'));
   btnSimilar?.addEventListener('click', () => submit(true, 'allow_similar'));
+  btnFullAuto?.addEventListener('click', () => submit(true, 'full_auto'));
   btnDeny?.addEventListener('click', () => submit(false));
   btnClose?.addEventListener('click', () => submit(false));
 

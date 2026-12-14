@@ -171,6 +171,8 @@ pub struct AppStateSnapshot {
     pub active_workspace_id: String,
     pub active_workspace_readonly: bool,
     pub workspace_trusted: bool,
+    #[serde(default)]
+    pub workspace_full_auto: bool,
     pub mcp_local_url: String,
     pub mcp_endpoint_url: String,
     pub mcp_token_masked: String,
@@ -233,6 +235,8 @@ pub struct BallStatePayload {
     pub latency_ms: Option<u64>,
     pub rate_tok_per_min: u64,
     pub workspace_trusted: bool,
+    #[serde(default)]
+    pub workspace_full_auto: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -980,6 +984,7 @@ impl AppRuntimeState {
             active_workspace_id: ws_id.clone(),
             active_workspace_readonly: ro,
             workspace_trusted: self.approval_gate.is_workspace_trusted(&ws_id),
+            workspace_full_auto: self.approval_gate.is_workspace_full_auto(&ws_id),
             mcp_local_url,
             mcp_endpoint_url,
             mcp_token_masked: masked,
@@ -1048,7 +1053,42 @@ impl AppRuntimeState {
             latency_ms,
             rate_tok_per_min,
             workspace_trusted: self.approval_gate.is_workspace_trusted(&ws_id),
+            workspace_full_auto: self.approval_gate.is_workspace_full_auto(&ws_id),
         }
+    }
+
+    pub(crate) fn apply_workspace_full_auto(
+        &self,
+        workspace_id: Option<&str>,
+        enabled: bool,
+    ) -> Result<(String, bool), String> {
+        let active_ws = self.active_workspace_id();
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| active_ws.clone());
+        let is_active_ro = ws_id == active_ws
+            && *self
+                .active_workspace_readonly
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut pol = cfg.policy_for_workspace(&ws_id);
+            if enabled && (pol.read_only || is_active_ro) {
+                return Err("当前工作区为只读模式，无法开启全自动审批".to_string());
+            }
+            pol.full_auto = enabled;
+            if enabled {
+                pol.trusted_auto_approve = true;
+            }
+            cfg.set_workspace_policy(&ws_id, pol);
+        }
+        self.approval_gate.set_workspace_full_auto(&ws_id, enabled);
+        self.persist_config();
+        let now_full_auto = self.approval_gate.is_workspace_full_auto(&ws_id);
+        Ok((ws_id, now_full_auto))
     }
 
     fn persist_config(&self) {
@@ -2805,6 +2845,7 @@ mod commands {
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
+        let full_auto_req = approved && mode == "full_auto" && !was_edited;
         let has_similar_req = allow_similar_prefix
             .as_deref()
             .map(str::trim)
@@ -2833,15 +2874,40 @@ mod commands {
             .map(|r| r.workspace_id)
             .unwrap_or_else(|| state.active_workspace_id());
 
-        let ok = state.approval_gate.resolve_with_prefix(
-            &id,
-            approved,
-            eff_remember,
-            trust_ws,
-            eff_prefix.clone(),
-            edited_command,
-        );
+        let ok = if full_auto_req {
+            let is_ro = {
+                let active_ws = state.active_workspace_id();
+                let active_ro = *state
+                    .active_workspace_readonly
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+                cfg.policy_for_workspace(&target_ws_id).read_only
+                    || (target_ws_id == active_ws && active_ro)
+            };
+            if is_ro {
+                return false;
+            }
+            let resolved = state.approval_gate.resolve_with_full_auto(&id, true);
+            if !resolved {
+                return false;
+            }
+            resolved
+        } else {
+            state.approval_gate.resolve_with_prefix(
+                &id,
+                approved,
+                eff_remember,
+                trust_ws,
+                eff_prefix.clone(),
+                edited_command,
+            )
+        };
 
+        let now_full_auto = approved
+            && !was_edited
+            && full_auto_req
+            && state.approval_gate.is_workspace_full_auto(&target_ws_id);
         let now_trusted =
             approved && !was_edited && state.approval_gate.is_workspace_trusted(&target_ws_id);
         let latest_prefixes = state
@@ -2851,6 +2917,16 @@ mod commands {
         {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             let mut pol = cfg.policy_for_workspace(&target_ws_id);
+            if now_full_auto {
+                if !pol.full_auto {
+                    pol.full_auto = true;
+                    policy_dirty = true;
+                }
+                if !pol.trusted_auto_approve {
+                    pol.trusted_auto_approve = true;
+                    policy_dirty = true;
+                }
+            }
             if now_trusted && !pol.trusted_auto_approve {
                 pol.trusted_auto_approve = true;
                 policy_dirty = true;
@@ -2883,6 +2959,8 @@ mod commands {
                         "已拒绝"
                     } else if was_edited {
                         "已修改并放行"
+                    } else if now_full_auto {
+                        "已开启全自动放行"
                     } else if trust_ws {
                         "已信任本文件夹"
                     } else if eff_prefix.is_some() {
@@ -2957,12 +3035,36 @@ mod commands {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             let mut pol = cfg.policy_for_workspace(&ws_id);
             pol.trusted_auto_approve = now_trusted;
+            if !trusted {
+                pol.full_auto = false;
+            }
             cfg.set_workspace_policy(&ws_id, pol);
         }
         state.persist_config();
         let _ = app.emit(EVENT_WORKSPACE_CHANGED, ws_id);
         emit_ball_state(&app, state.inner(), "");
         now_trusted
+    }
+
+    #[tauri::command]
+    pub fn set_workspace_full_auto(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+        workspace_id: Option<String>,
+    ) -> Result<bool, String> {
+        let (ws_id, now_full_auto) = state
+            .apply_workspace_full_auto(workspace_id.as_deref(), enabled)?;
+        if enabled {
+            if let Some(next_req) = state.approval_gate.next_pending_request() {
+                let _ = app.emit(EVENT_APPROVAL_REQUEST, approval_payload_from_request(&next_req));
+            } else if let Some(win) = app.get_webview_window("approve") {
+                let _ = win.destroy();
+            }
+        }
+        let _ = app.emit(EVENT_WORKSPACE_CHANGED, &ws_id);
+        emit_ball_state(&app, state.inner(), "");
+        Ok(now_full_auto)
     }
 
     #[tauri::command]
@@ -6311,6 +6413,7 @@ pub fn run() {
             commands::pick_shortcut_target,
             commands::resolve_approval,
             commands::set_workspace_trust,
+            commands::set_workspace_full_auto,
             commands::focus_approval_window,
             commands::undo_checkpoint,
             commands::set_ball_stealth_options,
@@ -8425,6 +8528,32 @@ mod bundle_integrity_tests {
         assert!(warm.installed);
         assert!(warm.running_http);
         assert_eq!(warm.exe_path.as_deref(), Some("C:\\bin\\pinky.exe"));
+    }
+
+    #[test]
+    fn workspace_full_auto_persists_and_rejects_readonly() {
+        let ws = tempfile::tempdir().unwrap();
+        let st = AppRuntimeState::new_for_test(ws.path());
+        let ws_id = st.active_workspace_id();
+        assert!(!st.snapshot().workspace_full_auto);
+
+        let (_, enabled) = st.apply_workspace_full_auto(None, true).unwrap();
+        assert!(enabled);
+        assert!(st.snapshot().workspace_full_auto);
+        assert!(st.snapshot().workspace_trusted);
+        assert!(st.config.read().unwrap().policy_for_workspace(&ws_id).full_auto);
+
+        // Disabling full_auto clears pol.full_auto and snapshot.workspace_full_auto
+        let (_, disabled) = st.apply_workspace_full_auto(None, false).unwrap();
+        assert!(!disabled);
+        assert!(!st.snapshot().workspace_full_auto);
+        assert!(!st.config.read().unwrap().policy_for_workspace(&ws_id).full_auto);
+
+        // Read-only workspace rejects enabling full_auto
+        *st.active_workspace_readonly.write().unwrap() = true;
+        let err = st.apply_workspace_full_auto(None, true).unwrap_err();
+        assert!(err.contains("只读"));
+        assert!(!st.snapshot().workspace_full_auto);
     }
 }
 

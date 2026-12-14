@@ -703,6 +703,7 @@ fn relay_key_guard_ui_zoom_and_kill_switch_policy_sync() {
             auto_approve_readonly_cmds: true,
             auto_approve_normal_writes: true,
             trusted_auto_approve: true,
+            full_auto: false,
             first_connected_announced: true,
             allowed_command_prefixes: vec!["cargo test".to_string()],
         },

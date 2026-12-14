@@ -404,6 +404,7 @@ function initPanelUi(): void {
   const toastBar = byId('toast-bar');
   const btnTunnelToggle = buttonById('btn-tunnel-toggle');
   const btnWsTrust = buttonById('btn-ws-trust');
+  const btnWsFullAuto = buttonById('btn-ws-full-auto');
   const btnWsReadonly = buttonById('btn-ws-readonly');
   const heatmapWrap = byId('heatmap-wrap');
   const heatmapTip = byId('heatmap-tip');
@@ -2712,6 +2713,16 @@ function initPanelUi(): void {
       el.classList.toggle(cls, on);
     };
     setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
+    const isFullAuto = Boolean(snap.workspace_full_auto) && !snap.active_workspace_readonly;
+    setPill(btnWsFullAuto, isFullAuto, '全自动放行', '先问我', 'is-fa');
+    if (btnWsFullAuto) {
+      btnWsFullAuto.disabled = Boolean(snap.active_workspace_readonly);
+      btnWsFullAuto.title = snap.active_workspace_readonly
+        ? '只读模式下不可开启全自动放行'
+        : isFullAuto
+          ? '已开启全自动放行（点击切回「先问我」）'
+          : '切换「先问我 / 全自动放行」（高危红线仍会弹窗）';
+    }
     setPill(btnWsReadonly, snap.active_workspace_readonly, '只让 AI 看', '允许 AI 改文件', 'is-ro');
 
     const extras = cfg.extra_workspaces ?? [];
@@ -2756,8 +2767,28 @@ function initPanelUi(): void {
     if (wsExcBar) {
       wsExcBar.replaceChildren();
       const prefixes = cfg.workspace_policies?.[snap.active_workspace_id]?.allowed_command_prefixes ?? [];
-      const hasAnyExc = Boolean(snap.workspace_trusted) || prefixes.length > 0;
+      const hasAnyExc =
+        Boolean(snap.workspace_trusted) ||
+        Boolean(snap.workspace_full_auto) ||
+        prefixes.length > 0;
       wsExcBar.hidden = !hasAnyExc;
+      if (snap.workspace_full_auto) {
+        const chip = mk('span', 'ws-exc-chip');
+        const lbl = mk('span', undefined, '例外：全自动放行（高危红线仍拦截）');
+        const revBtn = mk('button', 'ws-exc-revoke', '切回先问我');
+        revBtn.type = 'button';
+        revBtn.addEventListener('click', () => {
+          void ipc
+            .setWorkspaceFullAuto(false)
+            .then(() => {
+              showToast('已切回「先问我」');
+              return refreshState();
+            })
+            .catch(fail);
+        });
+        chip.append(lbl, revBtn);
+        wsExcBar.appendChild(chip);
+      }
       if (snap.workspace_trusted) {
         const chip = mk('span', 'ws-exc-chip');
         const lbl = mk('span', undefined, '例外：始终允许此文件夹');
@@ -3397,6 +3428,20 @@ function initPanelUi(): void {
       .setWorkspaceTrust(!(currentSnap?.workspace_trusted ?? false))
       .then((ok) => {
         showToast(ok ? '已切为「不问直接改」（高危红线仍弹窗）' : '已切为「改文件前先问我」');
+        return refreshState();
+      })
+      .catch(fail);
+  });
+  btnWsFullAuto?.addEventListener('click', () => {
+    if (currentSnap?.active_workspace_readonly) {
+      showToast('只读模式下不可开启全自动放行');
+      return;
+    }
+    const next = !(currentSnap?.workspace_full_auto ?? false);
+    void ipc
+      .setWorkspaceFullAuto(next)
+      .then((ok) => {
+        showToast(ok ? '已开启「全自动放行」（高危红线仍弹窗）' : '已切回「先问我」');
         return refreshState();
       })
       .catch(fail);
@@ -4388,11 +4433,13 @@ function initPanelUi(): void {
       currentSnap &&
       (currentSnap.kill_switched !== ev.kill_switched ||
         currentSnap.config.skin !== ev.skin ||
-        (ev.workspace_trusted !== undefined && Boolean(currentSnap.workspace_trusted) !== ev.workspace_trusted))
+        (ev.workspace_trusted !== undefined && Boolean(currentSnap.workspace_trusted) !== ev.workspace_trusted) ||
+        (ev.workspace_full_auto !== undefined && Boolean(currentSnap.workspace_full_auto) !== ev.workspace_full_auto))
     ) {
       currentSnap.kill_switched = ev.kill_switched;
       currentSnap.config.skin = ev.skin;
       if (ev.workspace_trusted !== undefined) currentSnap.workspace_trusted = ev.workspace_trusted;
+      if (ev.workspace_full_auto !== undefined) currentSnap.workspace_full_auto = ev.workspace_full_auto;
       if (document.hidden) {
         dirtyState = true;
         return;

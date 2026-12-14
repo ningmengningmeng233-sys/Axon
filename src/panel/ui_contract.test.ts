@@ -1894,3 +1894,25 @@ test('watermark redraw only on update or resize', () => {
   assert.equal(overlaySrc.includes('setInterval'), false, 'overlay.ts must not use setInterval');
   assert.match(overlaySrc, /ResizeObserver/);
 });
+
+test('panel workspace bar exposes full_auto Glisse toggle and respects readonly guard', () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+
+  assert.match(indexHtml, /id="btn-ws-full-auto"[^>]*class="[^"]*\bmicro-btn\b[^"]*\bfa-pill\b/);
+  assert.match(indexHtml, /先问我/);
+  assert.match(ipcSrc, /workspace_full_auto\?:\s*boolean/);
+  assert.match(ipcSrc, /setWorkspaceFullAuto:\s*\(enabled:\s*boolean,\s*workspaceId\?:\s*string\)/);
+  assert.match(panelMain, /btn-ws-full-auto/);
+  assert.match(panelMain, /setWorkspaceFullAuto/);
+  assert.match(panelMain, /全自动放行/);
+  assert.match(panelMain, /切回先问我/);
+  assert.match(panelMain, /btnWsFullAuto\.disabled\s*=\s*Boolean\(snap\.active_workspace_readonly\)/);
+  assert.match(panelCss, /\.fa-pill\.is-fa\s*\{[^}]*var\(--lg-fill/);
+  // Must not introduce hardcoded hex/rgb colors in .fa-pill.is-fa
+  const faRule = panelCss.match(/\.fa-pill\.is-fa\s*\{[^}]*\}/)?.[0] ?? '';
+  assert.doesNotMatch(faRule, /#[0-9a-fA-F]{3,8}|rgba?\(/);
+});

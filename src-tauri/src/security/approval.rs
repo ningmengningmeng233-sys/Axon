@@ -131,6 +131,7 @@ struct GateInner {
     pending_order: VecDeque<String>,
     session_grants: HashSet<SessionGrantKey>,
     trusted_workspaces: HashSet<String>,
+    full_auto_workspaces: HashSet<String>,
     allowed_command_prefixes: HashMap<String, HashSet<String>>,
     // (workspace_id, normalized_target_path) -> valid chunk_token
     binary_chunks: HashMap<(String, String), String>,
@@ -186,6 +187,7 @@ impl ApprovalGate {
                 pending_order: VecDeque::new(),
                 session_grants: HashSet::new(),
                 trusted_workspaces: HashSet::new(),
+                full_auto_workspaces: HashSet::new(),
                 allowed_command_prefixes: HashMap::new(),
                 binary_chunks: HashMap::new(),
                 one_time_passes: HashMap::new(),
@@ -271,6 +273,11 @@ impl ApprovalGate {
         }
 
         let hard_redline = Self::is_hard_redline(&req.kind, target_path.as_deref());
+        let abs_redline = Self::is_absolute_redline(
+            &req.kind,
+            target_path.as_deref(),
+            &req.verified_facts,
+        );
         let no_park = force_no_park || matches!(req.kind, ApprovalKind::OAuthPairing);
         if hard_redline {
             req.allow_session_grant = false;
@@ -319,6 +326,21 @@ impl ApprovalGate {
                         return ApprovalDecision::ApprovedOnce;
                     }
                 }
+            }
+
+            let ws_full_auto = !abs_redline && guard.full_auto_workspaces.contains(&req.workspace_id);
+            if ws_full_auto {
+                let chunk_token = if matches!(req.kind, ApprovalKind::BinaryWrite { .. }) {
+                    let tok = generate_mcp_token_192bit();
+                    if let Some(ref p) = target_path {
+                        let key = (req.workspace_id.clone(), normalize_key_path(p));
+                        guard.binary_chunks.insert(key, tok.clone());
+                    }
+                    Some(tok)
+                } else {
+                    None
+                };
+                return ApprovalDecision::ApprovedSession { chunk_token };
             }
 
             let blocked_by_interpreter = is_interpreter_or_high_risk_launcher(&req);
@@ -607,6 +629,99 @@ impl ApprovalGate {
         true
     }
 
+    /// Resolves a pending approval with one-click workspace `full_auto` grant,
+    /// enabling silent auto-approval for all non-absolute-redline requests in that workspace
+    /// and draining queued non-redline items. Rejects absolute redlines cleanly.
+    pub fn resolve_with_full_auto(&self, id: &str, approved: bool) -> bool {
+        if !approved {
+            return self.resolve_with_prefix(id, false, false, false, None, None);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry_ref) = guard.pending.get(id) else {
+            return false;
+        };
+        if Self::is_absolute_redline(
+            &entry_ref.kind,
+            entry_ref.target_path.as_deref(),
+            &entry_ref.request.verified_facts,
+        ) {
+            return false;
+        }
+        guard.pending_order.retain(|item| item != id);
+        let Some(mut entry) = guard.pending.remove(id) else {
+            return false;
+        };
+
+        if self.kill_switched.load(Ordering::SeqCst) {
+            for tx in entry.txs.drain(..) {
+                let _ = tx.send(ApprovalDecision::KillSwitched);
+            }
+            return true;
+        }
+
+        let ws_id = entry.workspace_id.clone();
+        guard.full_auto_workspaces.insert(ws_id.clone());
+        guard.trusted_workspaces.insert(ws_id.clone());
+
+        let chunk_token = if matches!(entry.kind, ApprovalKind::BinaryWrite { .. }) {
+            let tok = generate_mcp_token_192bit();
+            if let Some(ref p) = entry.target_path {
+                let key = (ws_id.clone(), normalize_key_path(p));
+                guard.binary_chunks.insert(key, tok.clone());
+            }
+            Some(tok)
+        } else {
+            None
+        };
+        let decision = ApprovalDecision::ApprovedSession { chunk_token };
+        let mut delivered_any = false;
+        for tx in entry.txs.drain(..) {
+            if tx.send(decision.clone()).is_ok() {
+                delivered_any = true;
+            }
+        }
+        if entry.parked || !delivered_any {
+            if let Some(fp) = entry.request.fingerprint.clone() {
+                guard.one_time_passes.insert(
+                    fp,
+                    OneTimePass {
+                        expires_at: Instant::now() + self.pass_ttl,
+                        edited_command: None,
+                    },
+                );
+            }
+        }
+
+        Self::drain_auto_approved_pending(&mut guard, &ws_id);
+        true
+    }
+
+    pub fn set_workspace_full_auto(&self, workspace_id: &str, enabled: bool) {
+        if workspace_id.is_empty() {
+            return;
+        }
+        if enabled {
+            if self.kill_switched.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.full_auto_workspaces.insert(workspace_id.to_string());
+            guard.trusted_workspaces.insert(workspace_id.to_string());
+            Self::drain_auto_approved_pending(&mut guard, workspace_id);
+        } else {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.full_auto_workspaces.remove(workspace_id);
+        }
+    }
+
+    pub fn is_workspace_full_auto(&self, workspace_id: &str) -> bool {
+        if self.kill_switched.load(Ordering::SeqCst) {
+            return false;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.full_auto_workspaces.contains(workspace_id)
+    }
+
     pub fn trust_workspace(&self, workspace_id: &str) {
         if self.kill_switched.load(Ordering::SeqCst) || workspace_id.is_empty() {
             return;
@@ -619,6 +734,7 @@ impl ApprovalGate {
     pub fn revoke_workspace_trust(&self, workspace_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.trusted_workspaces.remove(workspace_id);
+        guard.full_auto_workspaces.remove(workspace_id);
         guard.session_grants.retain(|k| match k {
             SessionGrantKey::FileWrite(ws)
             | SessionGrantKey::Move(ws)
@@ -642,6 +758,7 @@ impl ApprovalGate {
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.trusted_workspaces.clear();
+        guard.full_auto_workspaces.clear();
         guard.allowed_command_prefixes.clear();
         if self.kill_switched.load(Ordering::SeqCst) {
             return;
@@ -651,7 +768,11 @@ impl ApprovalGate {
             if pol.read_only {
                 continue;
             }
-            if pol.trusted_auto_approve {
+            if pol.full_auto {
+                guard.full_auto_workspaces.insert(ws_id.clone());
+                guard.trusted_workspaces.insert(ws_id.clone());
+                changed_ws.push(ws_id.clone());
+            } else if pol.trusted_auto_approve {
                 guard.trusted_workspaces.insert(ws_id.clone());
                 changed_ws.push(ws_id.clone());
             }
@@ -699,14 +820,24 @@ impl ApprovalGate {
     }
 
     fn drain_auto_approved_pending(guard: &mut GateInner, workspace_id: &str) {
+        let ws_full_auto = guard.full_auto_workspaces.contains(workspace_id);
         let ws_trusted = guard.trusted_workspaces.contains(workspace_id);
         let ready_ids: Vec<String> = guard
             .pending
             .iter()
             .filter_map(|(id, entry)| {
-                if entry.workspace_id != workspace_id
-                    || Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
-                {
+                if entry.workspace_id != workspace_id {
+                    return None;
+                }
+                if ws_full_auto {
+                    let abs_redline = Self::is_absolute_redline(
+                        &entry.kind,
+                        entry.target_path.as_deref(),
+                        &entry.request.verified_facts,
+                    );
+                    return (!abs_redline).then(|| id.clone());
+                }
+                if Self::is_hard_redline(&entry.kind, entry.target_path.as_deref()) {
                     return None;
                 }
                 let blocked_by_interpreter = is_interpreter_or_high_risk_launcher(&entry.request);
@@ -787,6 +918,7 @@ impl ApprovalGate {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.session_grants.clear();
         guard.trusted_workspaces.clear();
+        guard.full_auto_workspaces.clear();
         guard.allowed_command_prefixes.clear();
         guard.binary_chunks.clear();
         guard.one_time_passes.clear();
@@ -797,6 +929,7 @@ impl ApprovalGate {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.session_grants.clear();
         guard.trusted_workspaces.clear();
+        guard.full_auto_workspaces.clear();
         guard.allowed_command_prefixes.clear();
         guard.binary_chunks.clear();
         guard.one_time_passes.clear();
@@ -938,6 +1071,52 @@ impl ApprovalGate {
                 .ancestors()
                 .filter_map(Path::file_name)
                 .any(|part| PathGuard::is_lingo_config(Path::new(part)))
+    }
+
+    pub(crate) fn is_lingo_or_git_hook_path(path: &Path) -> bool {
+        use crate::security::path_guard::PathGuard;
+        PathGuard::is_git_hook(path)
+            || path
+                .ancestors()
+                .filter_map(Path::file_name)
+                .any(|part| PathGuard::is_lingo_config(Path::new(part)))
+    }
+
+    pub fn is_absolute_redline(
+        kind: &ApprovalKind,
+        target_path: Option<&Path>,
+        verified_facts: &VerifiedApprovalFacts,
+    ) -> bool {
+        match kind {
+            ApprovalKind::Command(RiskLevel::Red)
+            | ApprovalKind::OAuthPairing
+            | ApprovalKind::PhoneSensitive(_)
+            | ApprovalKind::WindowScreenshot => true,
+            ApprovalKind::Command(_) => false,
+            ApprovalKind::FileWrite
+            | ApprovalKind::Delete
+            | ApprovalKind::Move
+            | ApprovalKind::ScriptWrite
+            | ApprovalKind::BinaryWrite { .. } => {
+                verified_facts.risk_level == RiskLevel::Red
+                    || target_path.is_some_and(Self::is_lingo_or_git_hook_path)
+                    || verified_facts
+                        .files_preview
+                        .iter()
+                        .any(|f| Self::is_lingo_or_git_hook_path(Path::new(f)))
+            }
+        }
+    }
+
+    pub fn is_absolute_redline_request(req: &ApprovalRequest) -> bool {
+        let detail_hit = req
+            .detail
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|l| Self::is_lingo_or_git_hook_path(Path::new(l)));
+        Self::is_absolute_redline(&req.kind, None, &req.verified_facts)
+            || (!matches!(req.kind, ApprovalKind::Command(_)) && detail_hit)
     }
 
     fn is_hard_redline(kind: &ApprovalKind, target_path: Option<&Path>) -> bool {
@@ -2912,6 +3091,7 @@ mod tests {
                 auto_approve_readonly_cmds: true,
                 auto_approve_normal_writes: true,
                 trusted_auto_approve: true,
+                full_auto: false,
                 first_connected_announced: false,
                 allowed_command_prefixes: vec!["npm test".into(), "python evil.py".into()],
             },
@@ -3975,5 +4155,374 @@ mod tests {
         }
 
         gate.deny_all_and_clear_passes();
+    }
+
+    #[tokio::test]
+    async fn full_auto_drains_queued_interpreters_and_scripts_and_blocks_absolute_redlines() {
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_millis(25),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let ws = "ws-full-auto";
+
+        // 1. Before full_auto, queued Command(Yellow) (node/python/powershell) & workspace ScriptWrite stay pending.
+        let gate_q1 = gate.clone();
+        let h_node = tokio::spawn(async move {
+            gate_q1
+                .request(
+                    ApprovalRequest {
+                        id: "q-node".into(),
+                        workspace_id: ws.into(),
+                        kind: ApprovalKind::Command(RiskLevel::Yellow),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some("node index.js".into()),
+                            risk_level: RiskLevel::Yellow,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+        let gate_q2 = gate.clone();
+        let h_py = tokio::spawn(async move {
+            gate_q2
+                .request(
+                    ApprovalRequest {
+                        id: "q-py".into(),
+                        workspace_id: ws.into(),
+                        kind: ApprovalKind::Command(RiskLevel::Yellow),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some("python script.py".into()),
+                            risk_level: RiskLevel::Yellow,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+        let gate_q3 = gate.clone();
+        let h_script = tokio::spawn(async move {
+            gate_q3
+                .request_with_target(
+                    ApprovalRequest {
+                        id: "q-script".into(),
+                        workspace_id: ws.into(),
+                        kind: ApprovalKind::ScriptWrite,
+                        allow_session_grant: true,
+                        verified_facts: VerifiedApprovalFacts {
+                            risk_level: RiskLevel::Yellow,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    Some(PathBuf::from("C:/proj/scripts/build.sh")),
+                    &|_| {},
+                )
+                .await
+        });
+
+        // Also queue an absolute redline (Command(Red)) in the same workspace; it must NOT be drained.
+        let gate_red = gate.clone();
+        let h_red_q = tokio::spawn(async move {
+            gate_red
+                .request(
+                    ApprovalRequest {
+                        id: "q-red".into(),
+                        workspace_id: ws.into(),
+                        kind: ApprovalKind::Command(RiskLevel::Red),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some("rm -rf /".into()),
+                            risk_level: RiskLevel::Red,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+
+        // Wait briefly until all 4 are queued in pending
+        for _ in 0..40 {
+            if gate.pending_count() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.pending_count(), 4);
+
+        // Resolving an absolute redline via resolve_with_full_auto MUST be rejected.
+        assert!(!gate.resolve_with_full_auto("q-red", true));
+        assert!(!gate.is_workspace_full_auto(ws));
+        assert_eq!(gate.pending_count(), 4);
+
+        // Resolving q-node via resolve_with_full_auto enables full_auto and drains q-py & q-script, leaving q-red.
+        assert!(gate.resolve_with_full_auto("q-node", true));
+        assert!(gate.is_workspace_full_auto(ws));
+        assert!(gate.is_workspace_trusted(ws));
+        assert_eq!(gate.pending_count(), 1);
+        assert_eq!(
+            gate.next_pending_request().map(|r| r.id),
+            Some("q-red".to_string())
+        );
+
+        assert!(matches!(
+            h_node.await.unwrap(),
+            ApprovalDecision::ApprovedSession { .. }
+        ));
+        assert!(matches!(
+            h_py.await.unwrap(),
+            ApprovalDecision::ApprovedSession { .. }
+        ));
+        assert!(matches!(
+            h_script.await.unwrap(),
+            ApprovalDecision::ApprovedSession { .. }
+        ));
+        // Parked/pending red command resolves to ParkedRetry after 25ms
+        assert_eq!(h_red_q.await.unwrap(), ApprovalDecision::ParkedRetry);
+        gate.deny_pending_for_workspace(ws);
+
+        // 2. Subsequent Yellow commands (node/python/powershell/cmd/bash/git/npm/cargo), ScriptWrite, FileWrite, BinaryWrite auto-approve with ZERO sink calls.
+        use std::sync::atomic::AtomicUsize;
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        for (idx, cmd) in [
+            "node -e \"console.log(1)\"",
+            "python -c \"print(1)\"",
+            "powershell -Command Get-Date",
+            "cmd /c dir",
+            "bash ./dev.sh",
+            "git status",
+            "npm run build",
+            "cargo test",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sc = Arc::clone(&sink_calls);
+            let dec = gate
+                .request(
+                    ApprovalRequest {
+                        id: format!("fa-cmd-{idx}"),
+                        workspace_id: ws.into(),
+                        kind: ApprovalKind::Command(RiskLevel::Yellow),
+                        allow_session_grant: false,
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some((*cmd).into()),
+                            risk_level: RiskLevel::Yellow,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &move |_| {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await;
+            assert!(
+                matches!(dec, ApprovalDecision::ApprovedSession { .. }),
+                "full_auto must auto-approve `{cmd}`"
+            );
+        }
+
+        let sc_script = Arc::clone(&sink_calls);
+        let dec_script = gate
+            .request_with_target(
+                ApprovalRequest {
+                    id: "fa-script".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::ScriptWrite,
+                    allow_session_grant: true,
+                    verified_facts: VerifiedApprovalFacts {
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(PathBuf::from("C:/proj/dev.ps1")),
+                &move |_| {
+                    sc_script.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(matches!(dec_script, ApprovalDecision::ApprovedSession { .. }));
+
+        let sc_bin = Arc::clone(&sink_calls);
+        let dec_bin = gate
+            .request_with_target(
+                ApprovalRequest {
+                    id: "fa-bin".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::BinaryWrite { chunk_token: None },
+                    verified_facts: VerifiedApprovalFacts {
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(PathBuf::from("C:/proj/assets/logo.png")),
+                &move |_| {
+                    sc_bin.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(matches!(
+            dec_bin,
+            ApprovalDecision::ApprovedSession {
+                chunk_token: Some(_)
+            }
+        ));
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Absolute redlines STILL prompt and are NEVER auto-approved under full_auto.
+        let red_cases: Vec<(ApprovalRequest, Option<PathBuf>, &str)> = vec![
+            (
+                ApprovalRequest {
+                    id: "red-cmd".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::Command(RiskLevel::Red),
+                    verified_facts: VerifiedApprovalFacts {
+                        raw_command: Some("format C:".into()),
+                        risk_level: RiskLevel::Red,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+                "Command(Red)",
+            ),
+            (
+                ApprovalRequest {
+                    id: "red-oauth".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::OAuthPairing,
+                    ..Default::default()
+                },
+                None,
+                "OAuthPairing",
+            ),
+            (
+                ApprovalRequest {
+                    id: "red-phone".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::PhoneSensitive("sms".into()),
+                    ..Default::default()
+                },
+                None,
+                "PhoneSensitive",
+            ),
+            (
+                ApprovalRequest {
+                    id: "red-shot".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::WindowScreenshot,
+                    ..Default::default()
+                },
+                None,
+                "WindowScreenshot",
+            ),
+            (
+                ApprovalRequest {
+                    id: "red-lingo".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::ScriptWrite,
+                    verified_facts: VerifiedApprovalFacts {
+                        risk_level: RiskLevel::Red,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(PathBuf::from("C:/proj/.lingo/rules.md")),
+                "PathGuard::is_lingo_config",
+            ),
+            (
+                ApprovalRequest {
+                    id: "red-hook".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::ScriptWrite,
+                    verified_facts: VerifiedApprovalFacts {
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(PathBuf::from("C:/proj/.git/hooks/pre-commit")),
+                ".git/hooks",
+            ),
+        ];
+
+        for (req, tpath, label) in red_cases {
+            let prompted = Arc::new(AtomicBool::new(false));
+            let pf = Arc::clone(&prompted);
+            let dec = gate
+                .request_with_target(req, tpath, &move |_| {
+                    pf.store(true, Ordering::SeqCst);
+                })
+                .await;
+            assert!(prompted.load(Ordering::SeqCst), "{label} must prompt even in full_auto");
+            assert_ne!(
+                dec,
+                ApprovalDecision::ApprovedOnce,
+                "{label} must NOT auto-approve in full_auto"
+            );
+            assert!(
+                !matches!(dec, ApprovalDecision::ApprovedSession { .. }),
+                "{label} must NOT session-approve in full_auto"
+            );
+        }
+        gate.deny_pending_for_workspace(ws);
+
+        // 4. revoke_workspace_trust MUST also clear full_auto.
+        gate.revoke_workspace_trust(ws);
+        assert!(!gate.is_workspace_full_auto(ws));
+        assert!(!gate.is_workspace_trusted(ws));
+
+        let prompted_after_revoke = Arc::new(AtomicBool::new(false));
+        let par = Arc::clone(&prompted_after_revoke);
+        let dec_after_revoke = gate
+            .request(
+                ApprovalRequest {
+                    id: "after-revoke".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    verified_facts: VerifiedApprovalFacts {
+                        raw_command: Some("node -v".into()),
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &move |_| {
+                    par.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert!(prompted_after_revoke.load(Ordering::SeqCst));
+        assert_eq!(dec_after_revoke, ApprovalDecision::ParkedRetry);
+        gate.deny_all_and_clear_passes();
+
+        // 5. sync_workspace_policies respects read_only (blocks full_auto) and restores full_auto when writable.
+        let mut policies = HashMap::new();
+        policies.insert(
+            ws.to_string(),
+            crate::config::WorkspaceSafetyPolicy {
+                read_only: true,
+                full_auto: true,
+                trusted_auto_approve: true,
+                ..Default::default()
+            },
+        );
+        gate.sync_workspace_policies(&policies);
+        assert!(!gate.is_workspace_full_auto(ws));
+        assert!(!gate.is_workspace_trusted(ws));
+
+        policies.get_mut(ws).unwrap().read_only = false;
+        gate.sync_workspace_policies(&policies);
+        assert!(gate.is_workspace_full_auto(ws));
+        assert!(gate.is_workspace_trusted(ws));
     }
 }

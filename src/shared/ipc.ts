@@ -202,6 +202,7 @@ export interface AppStateSnapshot {
   active_workspace_id: string;
   active_workspace_readonly: boolean;
   workspace_trusted?: boolean;
+  workspace_full_auto?: boolean;
   mcp_local_url: string;
   mcp_endpoint_url: string;
   mcp_token_masked: string;
@@ -542,6 +543,7 @@ export interface BallStateEvent {
   latency_ms?: number | null;
   rate_tok_per_min?: number;
   workspace_trusted?: boolean;
+  workspace_full_auto?: boolean;
 }
 
 export type BallProgressKind = 'read' | 'write' | 'done' | 'approval' | 'warn';
@@ -1552,6 +1554,8 @@ export const ipc = {
     c<boolean>('revoke_command_prefix', { workspaceId, prefix }),
   showMainPanel: z<void>('show_main_panel'),
   setWorkspaceTrust: (trusted: boolean) => c<boolean>('set_workspace_trust', { trusted }),
+  setWorkspaceFullAuto: (enabled: boolean, workspaceId?: string) =>
+    c<boolean>('set_workspace_full_auto', { enabled, workspaceId: workspaceId ?? null }),
   focusApprovalWindow: z<boolean>('focus_approval_window'),
   undoCheckpoint: (checkpointId?: string, recentMinutes?: number) =>
     c<string[]>('undo_checkpoint', { checkpointId: checkpointId ?? null, recentMinutes: recentMinutes ?? null }),
