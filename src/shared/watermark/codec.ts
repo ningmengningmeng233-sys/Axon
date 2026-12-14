@@ -379,53 +379,30 @@ const WHITENING_MASK = new Uint8Array(RS_N);
 
   const used = new Uint8Array(TOTAL_MACROS);
 
-  // Lattice A (10 blocks): reinforces off-8px-grid (9, 11) cycles/256px
-  const scoreA: Array<{ mIdx: number; val: number }> = [];
+  // Standing-wave pilot lattice (24 blocks): reinforces symmetric off-8px-grid (+/-9, +/-11)
+  const scoreWave: Array<{ mIdx: number; val: number }> = [];
   for (let my = 0; my < MACROS_PER_SIDE; my++) {
     for (let mx = 0; mx < MACROS_PER_SIDE; mx++) {
       const mIdx = my * MACROS_PER_SIDE + mx;
-      const v = Math.cos((2 * Math.PI * (9 * mx + 11 * my)) / MACROS_PER_SIDE);
-      scoreA.push({ mIdx, val: v });
+      const v =
+        Math.cos((2 * Math.PI * 9 * mx) / MACROS_PER_SIDE) *
+        Math.cos((2 * Math.PI * 11 * my) / MACROS_PER_SIDE);
+      scoreWave.push({ mIdx, val: v });
     }
   }
-  scoreA.sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
-  let posA = 0;
-  let negA = 0;
-  for (let i = 0; i < scoreA.length && PILOT_MACRO_INDICES.length < 10; i++) {
-    const { mIdx, val } = scoreA[i];
+  scoreWave.sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
+  let posW = 0;
+  let negW = 0;
+  for (let i = 0; i < scoreWave.length && PILOT_MACRO_INDICES.length < 24; i++) {
+    const { mIdx, val } = scoreWave[i];
     const s = val >= 0 ? 1 : -1;
-    if (s > 0 && posA >= 5) continue;
-    if (s < 0 && negA >= 5) continue;
+    if (s > 0 && posW >= 12) continue;
+    if (s < 0 && negW >= 12) continue;
     used[mIdx] = 1;
     PILOT_MACRO_INDICES.push(mIdx);
     MACRO_SIGN[mIdx] = s;
-    if (s > 0) posA++;
-    else negA++;
-  }
-
-  // Lattice B (10 blocks): reinforces off-8px-grid (-9, 11) cycles/256px
-  const scoreB: Array<{ mIdx: number; val: number }> = [];
-  for (let my = 0; my < MACROS_PER_SIDE; my++) {
-    for (let mx = 0; mx < MACROS_PER_SIDE; mx++) {
-      const mIdx = my * MACROS_PER_SIDE + mx;
-      if (used[mIdx]) continue;
-      const v = Math.cos((2 * Math.PI * (-9 * mx + 11 * my)) / MACROS_PER_SIDE);
-      scoreB.push({ mIdx, val: v });
-    }
-  }
-  scoreB.sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
-  let posB = 0;
-  let negB = 0;
-  for (let i = 0; i < scoreB.length && PILOT_MACRO_INDICES.length < 20; i++) {
-    const { mIdx, val } = scoreB[i];
-    const s = val >= 0 ? 1 : -1;
-    if (s > 0 && posB >= 5) continue;
-    if (s < 0 && negB >= 5) continue;
-    used[mIdx] = 1;
-    PILOT_MACRO_INDICES.push(mIdx);
-    MACRO_SIGN[mIdx] = s;
-    if (s > 0) posB++;
-    else negB++;
+    if (s > 0) posW++;
+    else negW++;
   }
 
   const remaining: number[] = [];
@@ -860,7 +837,7 @@ function estimateScaleCandidates(
       }
     }
     refined.push(bestS);
-    if (refined.length >= 6) break;
+    if (refined.length >= 12) break;
   }
 
   return refined;

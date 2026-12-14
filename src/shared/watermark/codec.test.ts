@@ -561,36 +561,107 @@ test('decode survives overlay fillCompensatedTileRgba + 8-bit alpha composite ac
     }
   }
 
-  // Adversarial 20-payload sweep across skins and both q75/0.8x orders
+  // Adversarial SEQ_20 sweep on smoked-glass (#090b0f) phase=(23,41) in BOTH q75->0.8x and 0.8x->q75
+  const smokedGlass = skins[0];
+  const smokedClean = makeFourRowUiScene(smokedGlass);
+  const smokedLum = (0.299 * smokedGlass.bg[0] + 0.587 * smokedGlass.bg[1] + 0.114 * smokedGlass.bg[2]) / 255;
   for (let i = 0; i < 20; i++) {
     const payload: WatermarkPayload = {
-      minuteEpoch: 29_955_600 + i,
-      deviceId: 0x654321,
+      minuteEpoch: 29_955_400 + i,
+      deviceId: 0x42cafe + i,
       page: 'home',
       values: [128500 + i * 1000, 432 + i, 987654 - i * 1000],
     };
     const packed = await packPayload(payload, INTEGRITY_KEY);
     const tile = renderTile(packed, 256, 3 / 255);
-    const skin = skins[i % skins.length];
+    const rgba = new Uint8ClampedArray(256 * 256 * 4);
+    fillCompensatedTileRgba(tile, smokedLum, rgba);
+    const composited = compositeOverlay(smokedClean, rgba, 23, 41, smokedGlass.name);
+
+    const seqVariants: Array<[string, { width: number; height: number; data: Uint8ClampedArray }]> = [
+      ['q75->0.8x', bilinearScale(simulateJpegQuality(composited, 75), 0.8)],
+      ['0.8x->q75', simulateJpegQuality(bilinearScale(composited, 0.8), 75)],
+    ];
+    for (const [label, img] of seqVariants) {
+      const decoded = decodeFromImageData(img);
+      assert.ok(decoded !== null, `SEQ_20 i=${i} ${label} returned null`);
+      const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+      assert.ok(unpacked !== null && unpacked.macOk, `SEQ_20 i=${i} ${label} MAC failed`);
+      assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+      assert.equal(unpacked.payload.deviceId, payload.deviceId);
+      for (let k = 0; k < 3; k++) {
+        const orig = payload.values[k];
+        const dec = unpacked.payload.values[k];
+        const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
+        assert.ok(relErr < 0.003, `SEQ_20 i=${i} ${label} value[${k}] mismatch: orig=${orig} dec=${dec}`);
+      }
+    }
+  }
+
+  // Adversarial DIVERSE_16 sweep across all 4 skins, pages, boundary phases, and [777, 8888, 99999]
+  const diverseValues: ReadonlyArray<[number, number, number]> = [
+    [0, 0, 0],
+    [1, 2, 3],
+    [777, 8888, 99999],
+    [1_000_000, 50_000, 2_500_000],
+    [999_999_999, 123456, 42],
+    [0.25, 19.99, 1200],
+    [5000, 5000, 5000],
+    [123, 456, 789],
+    [65535, 32768, 16384],
+    [1024, 2048, 4096],
+    [888888, 777777, 666666],
+    [13, 37, 42],
+    [314159, 271828, 141421],
+    [54321, 9876, 1234567],
+    [900, 80, 7],
+    [2047, 2048, 2049],
+  ];
+  const diversePages: ReadonlyArray<WatermarkPayload['page']> = ['home', 'trends', 'dash', 'verify'];
+  for (let k = 0; k < diverseValues.length; k++) {
+    const skin = k === 2 ? skins[2] : skins[k % skins.length]; // k=2 tests [777, 8888, 99999] on warm-carbon
+    const phaseX = k === 2 ? 0 : 23;
+    const phaseY = k === 2 ? 0 : 41;
+    const payload: WatermarkPayload = {
+      minuteEpoch: 29_955_400 + k * 7,
+      deviceId: 0x42cafe + k * 13,
+      page: diversePages[k % diversePages.length],
+      values: diverseValues[k],
+    };
+    const packed = await packPayload(payload, INTEGRITY_KEY);
+    const tile = renderTile(packed, 256, 3 / 255);
     const clean = makeFourRowUiScene(skin);
     const bgLum = (0.299 * skin.bg[0] + 0.587 * skin.bg[1] + 0.114 * skin.bg[2]) / 255;
     const rgba = new Uint8ClampedArray(256 * 256 * 4);
     fillCompensatedTileRgba(tile, bgLum, rgba);
-    const composited = compositeOverlay(clean, rgba, 23, 41, skin.name);
-    const img =
-      i % 2 === 0
-        ? simulateJpegQuality(bilinearScale(composited, 0.8), 75)
-        : bilinearScale(simulateJpegQuality(composited, 75), 0.8);
-    const decoded = decodeFromImageData(img);
-    assert.ok(decoded !== null, `20-sweep i=${i} (${skin.name}) returned null`);
-    const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
-    assert.ok(unpacked !== null && unpacked.macOk, `20-sweep i=${i} MAC failed`);
-    assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
-    for (let k = 0; k < 3; k++) {
-      const orig = payload.values[k];
-      const dec = unpacked.payload.values[k];
-      const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
-      assert.ok(relErr < 0.003, `20-sweep i=${i} value[${k}] mismatch: orig=${orig} dec=${dec}`);
+    const composited = compositeOverlay(clean, rgba, phaseX, phaseY, skin.name);
+
+    const divVariants: Array<[string, { width: number; height: number; data: Uint8ClampedArray }]> =
+      k === 2
+        ? [
+            ['0.8x->q75', simulateJpegQuality(bilinearScale(composited, 0.8), 75)],
+            ['q75->0.8x', bilinearScale(simulateJpegQuality(composited, 75), 0.8)],
+          ]
+        : [
+            k % 2 === 0
+              ? ['0.8x->q75', simulateJpegQuality(bilinearScale(composited, 0.8), 75)]
+              : ['q75->0.8x', bilinearScale(simulateJpegQuality(composited, 75), 0.8)],
+          ];
+
+    for (const [label, img] of divVariants) {
+      const decoded = decodeFromImageData(img);
+      assert.ok(decoded !== null, `DIVERSE_16 k=${k} (${skin.name}) ${label} returned null`);
+      const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+      assert.ok(unpacked !== null && unpacked.macOk, `DIVERSE_16 k=${k} ${label} MAC failed`);
+      assert.equal(unpacked.payload.page, payload.page);
+      assert.equal(unpacked.payload.deviceId, payload.deviceId);
+      assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+      for (let j = 0; j < 3; j++) {
+        const orig = payload.values[j];
+        const dec = unpacked.payload.values[j];
+        const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
+        assert.ok(relErr < 0.003, `DIVERSE_16 k=${k} value[${j}] mismatch: orig=${orig} dec=${dec}`);
+      }
     }
   }
 });
