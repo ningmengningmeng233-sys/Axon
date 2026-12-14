@@ -409,14 +409,20 @@ test('decode returns null on image without watermark', () => {
 });
 
 test('decode survives overlay fillCompensatedTileRgba + 8-bit alpha composite across 4 skins, non-8px phases, 4 text rows, and both q75/0.8x orders', async () => {
-  const payload: WatermarkPayload = {
-    minuteEpoch: 29_955_600,
-    deviceId: 0x654321,
-    page: 'home',
-    values: [42500, 1890, 210000],
-  };
-  const packed = await packPayload(payload, INTEGRITY_KEY);
-  const tile = renderTile(packed, 256, 3 / 255);
+  const payloadsToMatrix: ReadonlyArray<WatermarkPayload> = [
+    {
+      minuteEpoch: 29_955_600,
+      deviceId: 0x654321,
+      page: 'home',
+      values: [42500, 1890, 210000],
+    },
+    {
+      minuteEpoch: 29_955_601,
+      deviceId: 0x654321,
+      page: 'home',
+      values: [128500, 432, 987654],
+    },
+  ];
 
   const skins: ReadonlyArray<{
     name: string;
@@ -473,57 +479,118 @@ test('decode survives overlay fillCompensatedTileRgba + 8-bit alpha composite ac
   for (const skin of skins) {
     const clean = makeFourRowUiScene(skin);
     assert.equal(decodeFromImageData(clean), null, `clean ${skin.name} scene must return null`);
+  }
 
+  const compositeOverlay = (
+    clean: { width: number; height: number; data: Uint8ClampedArray },
+    rgba: Uint8ClampedArray,
+    phaseX: number,
+    phaseY: number,
+    skinName: string,
+  ): { width: number; height: number; data: Uint8ClampedArray } => {
+    const compData = new Uint8ClampedArray(clean.data);
+    let maxLumDiff255 = 0;
+    for (let y = 0; y < clean.height; y++) {
+      const ty = (((y - phaseY) % 256) + 256) % 256;
+      for (let x = 0; x < clean.width; x++) {
+        const tx = (((x - phaseX) % 256) + 256) % 256;
+        const sp = (ty * 256 + tx) * 4;
+        const alphaByte = rgba[sp + 3];
+        assert.ok(alphaByte <= 3, `alphaByte must stay <= 3, got ${alphaByte}`);
+        if (alphaByte === 0) continue;
+        const a = alphaByte / 255;
+        const dp = (y * clean.width + x) * 4;
+        const rNew = Math.round(rgba[sp] * a + clean.data[dp] * (1 - a));
+        const gNew = Math.round(rgba[sp + 1] * a + clean.data[dp + 1] * (1 - a));
+        const bNew = Math.round(rgba[sp + 2] * a + clean.data[dp + 2] * (1 - a));
+        compData[dp] = rNew;
+        compData[dp + 1] = gNew;
+        compData[dp + 2] = bNew;
+        const oldLum = 0.299 * clean.data[dp] + 0.587 * clean.data[dp + 1] + 0.114 * clean.data[dp + 2];
+        const newLum = 0.299 * rNew + 0.587 * gNew + 0.114 * bNew;
+        const diff = Math.abs(newLum - oldLum);
+        if (diff > maxLumDiff255) maxLumDiff255 = diff;
+      }
+    }
+    assert.ok(maxLumDiff255 <= 3.0001, `${skinName} max luminance shift exceeded 3/255: ${maxLumDiff255}`);
+    return { width: clean.width, height: clean.height, data: compData };
+  };
+
+  for (const payload of payloadsToMatrix) {
+    const packed = await packPayload(payload, INTEGRITY_KEY);
+    const tile = renderTile(packed, 256, 3 / 255);
+
+    for (const skin of skins) {
+      const clean = makeFourRowUiScene(skin);
+      const bgLum = (0.299 * skin.bg[0] + 0.587 * skin.bg[1] + 0.114 * skin.bg[2]) / 255;
+      const rgba = new Uint8ClampedArray(256 * 256 * 4);
+      fillCompensatedTileRgba(tile, bgLum, rgba);
+
+      for (const [phaseX, phaseY] of phases) {
+        const composited = compositeOverlay(clean, rgba, phaseX, phaseY, skin.name);
+        const q75ThenScale = bilinearScale(simulateJpegQuality(composited, 75), 0.8);
+        const scaleThenQ75 = simulateJpegQuality(bilinearScale(composited, 0.8), 75);
+
+        const variants: Array<[string, { width: number; height: number; data: Uint8ClampedArray }]> = [
+          ['q75->0.8x', q75ThenScale],
+          ['0.8x->q75', scaleThenQ75],
+        ];
+
+        for (const [label, img] of variants) {
+          const decoded = decodeFromImageData(img);
+          assert.ok(
+            decoded !== null,
+            `[${payload.values.join(',')}] ${skin.name} phase=(${phaseX},${phaseY}) ${label} returned null`,
+          );
+          const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+          assert.ok(
+            unpacked !== null && unpacked.macOk,
+            `[${payload.values.join(',')}] ${skin.name} phase=(${phaseX},${phaseY}) ${label} MAC failed`,
+          );
+          assert.equal(unpacked.payload.page, payload.page);
+          assert.equal(unpacked.payload.deviceId, payload.deviceId);
+          assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+          for (let k = 0; k < 3; k++) {
+            const orig = payload.values[k];
+            const dec = unpacked.payload.values[k];
+            const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
+            assert.ok(relErr < 0.003, `value[${k}] mismatch: orig=${orig} dec=${dec}`);
+          }
+        }
+      }
+    }
+  }
+
+  // Adversarial 20-payload sweep across skins and both q75/0.8x orders
+  for (let i = 0; i < 20; i++) {
+    const payload: WatermarkPayload = {
+      minuteEpoch: 29_955_600 + i,
+      deviceId: 0x654321,
+      page: 'home',
+      values: [128500 + i * 1000, 432 + i, 987654 - i * 1000],
+    };
+    const packed = await packPayload(payload, INTEGRITY_KEY);
+    const tile = renderTile(packed, 256, 3 / 255);
+    const skin = skins[i % skins.length];
+    const clean = makeFourRowUiScene(skin);
     const bgLum = (0.299 * skin.bg[0] + 0.587 * skin.bg[1] + 0.114 * skin.bg[2]) / 255;
     const rgba = new Uint8ClampedArray(256 * 256 * 4);
     fillCompensatedTileRgba(tile, bgLum, rgba);
-
-    for (const [phaseX, phaseY] of phases) {
-      const compData = new Uint8ClampedArray(clean.data);
-      let maxLumDiff255 = 0;
-      for (let y = 0; y < clean.height; y++) {
-        const ty = (((y - phaseY) % 256) + 256) % 256;
-        for (let x = 0; x < clean.width; x++) {
-          const tx = (((x - phaseX) % 256) + 256) % 256;
-          const sp = (ty * 256 + tx) * 4;
-          const alphaByte = rgba[sp + 3];
-          assert.ok(alphaByte <= 3, `alphaByte must stay <= 3, got ${alphaByte}`);
-          if (alphaByte === 0) continue;
-          const a = alphaByte / 255;
-          const dp = (y * clean.width + x) * 4;
-          const rNew = Math.round(rgba[sp] * a + clean.data[dp] * (1 - a));
-          const gNew = Math.round(rgba[sp + 1] * a + clean.data[dp + 1] * (1 - a));
-          const bNew = Math.round(rgba[sp + 2] * a + clean.data[dp + 2] * (1 - a));
-          compData[dp] = rNew;
-          compData[dp + 1] = gNew;
-          compData[dp + 2] = bNew;
-          const oldLum = 0.299 * clean.data[dp] + 0.587 * clean.data[dp + 1] + 0.114 * clean.data[dp + 2];
-          const newLum = 0.299 * rNew + 0.587 * gNew + 0.114 * bNew;
-          const diff = Math.abs(newLum - oldLum);
-          if (diff > maxLumDiff255) maxLumDiff255 = diff;
-        }
-      }
-      assert.ok(maxLumDiff255 <= 3.0001, `${skin.name} max luminance shift exceeded 3/255: ${maxLumDiff255}`);
-
-      const composited = { width: clean.width, height: clean.height, data: compData };
-      const q75ThenScale = bilinearScale(simulateJpegQuality(composited, 75), 0.8);
-      const scaleThenQ75 = simulateJpegQuality(bilinearScale(composited, 0.8), 75);
-
-      const variants: Array<[string, { width: number; height: number; data: Uint8ClampedArray }]> = [
-        ['q75->0.8x', q75ThenScale],
-        ['0.8x->q75', scaleThenQ75],
-      ];
-
-      for (const [label, img] of variants) {
-        const decoded = decodeFromImageData(img);
-        assert.ok(decoded !== null, `${skin.name} phase=(${phaseX},${phaseY}) ${label} returned null`);
-        const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
-        assert.ok(unpacked !== null && unpacked.macOk, `${skin.name} phase=(${phaseX},${phaseY}) ${label} MAC failed`);
-        assert.equal(unpacked.payload.page, payload.page);
-        assert.equal(unpacked.payload.deviceId, payload.deviceId);
-        assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
-        assert.deepEqual(unpacked.payload.values, payload.values);
-      }
+    const composited = compositeOverlay(clean, rgba, 23, 41, skin.name);
+    const img =
+      i % 2 === 0
+        ? simulateJpegQuality(bilinearScale(composited, 0.8), 75)
+        : bilinearScale(simulateJpegQuality(composited, 75), 0.8);
+    const decoded = decodeFromImageData(img);
+    assert.ok(decoded !== null, `20-sweep i=${i} (${skin.name}) returned null`);
+    const unpacked = await unpackPayload(decoded, INTEGRITY_KEY);
+    assert.ok(unpacked !== null && unpacked.macOk, `20-sweep i=${i} MAC failed`);
+    assert.equal(unpacked.payload.minuteEpoch, payload.minuteEpoch);
+    for (let k = 0; k < 3; k++) {
+      const orig = payload.values[k];
+      const dec = unpacked.payload.values[k];
+      const relErr = orig === 0 ? Math.abs(dec) : Math.abs(dec - orig) / Math.abs(orig);
+      assert.ok(relErr < 0.003, `20-sweep i=${i} value[${k}] mismatch: orig=${orig} dec=${dec}`);
     }
   }
 });

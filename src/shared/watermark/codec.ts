@@ -366,6 +366,7 @@ function rsDecode(received: Uint8Array): { data: Uint8Array; corrected: number }
 const DATA_MACRO_INDICES: number[] = [];
 const PILOT_MACRO_INDICES: number[] = [];
 const MACRO_SIGN = new Int8Array(TOTAL_MACROS);
+const WHITENING_MASK = new Uint8Array(RS_N);
 
 (() => {
   let seed = 0x9e3779b9;
@@ -378,28 +379,53 @@ const MACRO_SIGN = new Int8Array(TOTAL_MACROS);
 
   const used = new Uint8Array(TOTAL_MACROS);
 
-  // Lattice A (10 blocks): reinforces (16, 16) cycles/256px
-  for (let my = 0; my < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 10; my++) {
-    for (let mx = 0; mx < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 10; mx++) {
-      if (((mx + my) & 7) === 0 && ((mx - my + 16) & 7) !== 0) {
-        const mIdx = my * MACROS_PER_SIDE + mx;
-        used[mIdx] = 1;
-        PILOT_MACRO_INDICES.push(mIdx);
-        MACRO_SIGN[mIdx] = ((mx + my) & 15) === 0 ? 1 : -1;
-      }
+  // Lattice A (10 blocks): reinforces off-8px-grid (9, 11) cycles/256px
+  const scoreA: Array<{ mIdx: number; val: number }> = [];
+  for (let my = 0; my < MACROS_PER_SIDE; my++) {
+    for (let mx = 0; mx < MACROS_PER_SIDE; mx++) {
+      const mIdx = my * MACROS_PER_SIDE + mx;
+      const v = Math.cos((2 * Math.PI * (9 * mx + 11 * my)) / MACROS_PER_SIDE);
+      scoreA.push({ mIdx, val: v });
     }
   }
+  scoreA.sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
+  let posA = 0;
+  let negA = 0;
+  for (let i = 0; i < scoreA.length && PILOT_MACRO_INDICES.length < 10; i++) {
+    const { mIdx, val } = scoreA[i];
+    const s = val >= 0 ? 1 : -1;
+    if (s > 0 && posA >= 5) continue;
+    if (s < 0 && negA >= 5) continue;
+    used[mIdx] = 1;
+    PILOT_MACRO_INDICES.push(mIdx);
+    MACRO_SIGN[mIdx] = s;
+    if (s > 0) posA++;
+    else negA++;
+  }
 
-  // Lattice B (10 blocks): reinforces (16, -16) cycles/256px
-  for (let my = 0; my < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 20; my++) {
-    for (let mx = 0; mx < MACROS_PER_SIDE && PILOT_MACRO_INDICES.length < 20; mx++) {
+  // Lattice B (10 blocks): reinforces off-8px-grid (-9, 11) cycles/256px
+  const scoreB: Array<{ mIdx: number; val: number }> = [];
+  for (let my = 0; my < MACROS_PER_SIDE; my++) {
+    for (let mx = 0; mx < MACROS_PER_SIDE; mx++) {
       const mIdx = my * MACROS_PER_SIDE + mx;
-      if (used[mIdx] === 0 && ((mx - my + 16) & 7) === 0) {
-        used[mIdx] = 1;
-        PILOT_MACRO_INDICES.push(mIdx);
-        MACRO_SIGN[mIdx] = ((mx - my + 16) & 15) === 0 ? 1 : -1;
-      }
+      if (used[mIdx]) continue;
+      const v = Math.cos((2 * Math.PI * (-9 * mx + 11 * my)) / MACROS_PER_SIDE);
+      scoreB.push({ mIdx, val: v });
     }
+  }
+  scoreB.sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
+  let posB = 0;
+  let negB = 0;
+  for (let i = 0; i < scoreB.length && PILOT_MACRO_INDICES.length < 20; i++) {
+    const { mIdx, val } = scoreB[i];
+    const s = val >= 0 ? 1 : -1;
+    if (s > 0 && posB >= 5) continue;
+    if (s < 0 && negB >= 5) continue;
+    used[mIdx] = 1;
+    PILOT_MACRO_INDICES.push(mIdx);
+    MACRO_SIGN[mIdx] = s;
+    if (s > 0) posB++;
+    else negB++;
   }
 
   const remaining: number[] = [];
@@ -423,6 +449,10 @@ const MACRO_SIGN = new Int8Array(TOTAL_MACROS);
       DATA_MACRO_INDICES.push(mIdx);
       MACRO_SIGN[mIdx] = (nextRand() & 1) === 0 ? 1 : -1;
     }
+  }
+
+  for (let i = 0; i < RS_N; i++) {
+    WHITENING_MASK[i] = nextRand() & 0xff;
   }
 })();
 
@@ -455,6 +485,9 @@ export function renderTile(bits: Uint8Array, tileSize: 256, amplitude: number): 
   const payloadBytes = new Uint8Array(RS_K);
   payloadBytes.set(bits.subarray(0, Math.min(bits.length, RS_K)), 0);
   const encoded = rsEncode(payloadBytes);
+  for (let i = 0; i < RS_N; i++) {
+    encoded[i] ^= WHITENING_MASK[i];
+  }
 
   // Pilot blocks get full [-maxOffset, +maxOffset]
   for (let i = 0; i < out.length; i++) {
@@ -583,8 +616,9 @@ const PILOT_SPECTRAL_PEAKS: Array<{ fx: number; fy: number; weight: number }> = 
 
   const cands: Array<{ fx: number; fy: number; power: number }> = [];
   for (let ky = 5; ky <= 22; ky++) {
+    if ((ky & 7) === 0) continue;
     for (let kx = -22; kx <= 22; kx++) {
-      if (Math.abs(kx) < 5) continue;
+      if (Math.abs(kx) < 5 || (Math.abs(kx) & 7) === 0) continue;
       if (kx * kx + ky * ky > 24 * 24) continue;
       const ux = ((kx % TILE_DIM) + TILE_DIM) % TILE_DIM;
       const idx = ky * TILE_DIM + ux;
@@ -594,7 +628,7 @@ const PILOT_SPECTRAL_PEAKS: Array<{ fx: number; fy: number; weight: number }> = 
   }
   cands.sort((a, b) => b.power - a.power);
   const maxP = cands.length > 0 ? cands[0].power : 1;
-  for (let i = 0; i < Math.min(16, cands.length); i++) {
+  for (let i = 0; i < Math.min(8, cands.length); i++) {
     PILOT_SPECTRAL_PEAKS.push({
       fx: cands[i].fx,
       fy: cands[i].fy,
@@ -763,16 +797,6 @@ function estimateScaleCandidates(
     );
   };
 
-  let bandSum = 0;
-  let bandCount = 0;
-  for (let ky = 16; ky <= 64; ky += 4) {
-    for (let kx = 16; kx <= 64; kx += 4) {
-      bandSum += power[ky * fftN + kx] + power[ky * fftN + (fftN - kx)];
-      bandCount += 2;
-    }
-  }
-  const noiseFloor = 0.2 * (bandSum / Math.max(1, bandCount)) + 1e-6;
-
   const scoreScale = (s: number): number => {
     const factor = fftN / (TILE_DIM * s);
     let score = 0;
@@ -782,21 +806,33 @@ function estimateScaleCandidates(
       const py = peak.fy * factor;
       const p = samplePower(px, py);
       const bg =
-        0.25 *
-        (samplePower(px + 3, py) +
-          samplePower(px - 3, py) +
-          samplePower(px, py + 3) +
-          samplePower(px, py - 3));
-      score += peak.weight * Math.log1p(p / (bg + noiseFloor));
+        0.125 *
+        (samplePower(px + 4, py) +
+          samplePower(px - 4, py) +
+          samplePower(px, py + 4) +
+          samplePower(px, py - 4) +
+          samplePower(px + 3, py + 3) +
+          samplePower(px - 3, py + 3) +
+          samplePower(px + 3, py - 3) +
+          samplePower(px - 3, py - 3));
+      const ratio = p / (bg + 1e-6);
+      score += peak.weight * Math.log1p(Math.max(0, ratio - 1.2));
     }
     return score;
   };
 
-  // Coarse sweep 0.50 .. 1.50
+  // Coarse sweep 0.50 .. 1.50 and extract true local maxima
+  const rawScores = new Float64Array(201);
+  for (let i = 0; i <= 200; i++) {
+    rawScores[i] = scoreScale(0.5 + i * 0.005);
+  }
   const scores: Array<{ s: number; score: number }> = [];
   for (let i = 0; i <= 200; i++) {
-    const s = 0.5 + i * 0.005;
-    scores.push({ s, score: scoreScale(s) });
+    const prev = i > 0 ? rawScores[i - 1] : -Infinity;
+    const next = i < 200 ? rawScores[i + 1] : -Infinity;
+    if (rawScores[i] >= prev && rawScores[i] >= next) {
+      scores.push({ s: 0.5 + i * 0.005, score: rawScores[i] });
+    }
   }
   scores.sort((a, b) => b.score - a.score);
 
@@ -805,7 +841,7 @@ function estimateScaleCandidates(
     const center = scores[c].s;
     let duplicate = false;
     for (let r = 0; r < refined.length; r++) {
-      if (Math.abs(refined[r] - center) < 0.025) {
+      if (Math.abs(refined[r] - center) < 0.05) {
         duplicate = true;
         break;
       }
@@ -882,8 +918,8 @@ function foldResampledResidual(
   }
 
   for (let i = 0; i < out.length; i++) {
-    if (wSum[i] > 1e-4) {
-      out[i] /= wSum[i];
+    if (wSum[i] > 0.05) {
+      out[i] /= Math.max(wSum[i], 0.25);
     } else {
       out[i] = 0;
     }
@@ -969,14 +1005,15 @@ function extractPayloadFromAlignedTile(
     const baseX = mx * MACRO_DIM;
     const baseY = my * MACRO_DIM;
 
-    // Integrate inner 12x12 core of each 16x16 macro-block to avoid 0.8x boundary blur
+    // Integrate inner 12x12 core of each 16x16 macro-block with soft per-pixel clamp to resist UI edges
     let sum = 0;
     for (let ly = 2; ly < MACRO_DIM - 2; ly++) {
       const sy = (baseY + ly + dy) & (TILE_DIM - 1);
       const rowOff = sy * TILE_DIM;
       for (let lx = 2; lx < MACRO_DIM - 2; lx++) {
         const sx = (baseX + lx + dx) & (TILE_DIM - 1);
-        sum += folded[rowOff + sx];
+        const v = folded[rowOff + sx];
+        sum += v > 4 ? 4 : v < -4 ? -4 : v;
       }
     }
     llrs[bitIdx] = sum * MACRO_SIGN[mIdx];
@@ -987,6 +1024,9 @@ function extractPayloadFromAlignedTile(
     if (llrs[bitIdx] > 0) {
       hardBytes[bitIdx >> 3] |= 1 << (7 - (bitIdx & 7));
     }
+  }
+  for (let i = 0; i < RS_N; i++) {
+    hardBytes[i] ^= WHITENING_MASK[i];
   }
 
   const direct = rsDecode(hardBytes);
@@ -1030,21 +1070,61 @@ export function decodeFromImageData(img: {
   const { residual, weights } = computeCleanResidual(data, width, height);
   const scaleCandidates = estimateScaleCandidates(residual, width, height);
 
+  const tryScale = (s: number): { decoded: Uint8Array | null; bestZ: number } => {
+    if (s < 0.48 || s > 1.52) return { decoded: null, bestZ: 0 };
+    const folded = foldResampledResidual(residual, weights, width, height, s);
+    const phases = findTilePhaseCandidates(folded);
+    let bestZ = 0;
+    for (let p = 0; p < phases.length; p++) {
+      const { dx, dy, zScore } = phases[p];
+      if (zScore > bestZ) bestZ = zScore;
+      if (zScore < 3.0) continue;
+      const decoded = extractPayloadFromAlignedTile(folded, dx, dy);
+      if (decoded !== null) {
+        return { decoded, bestZ };
+      }
+    }
+    return { decoded: null, bestZ };
+  };
+
   for (let c = 0; c < scaleCandidates.length; c++) {
     const baseScale = scaleCandidates[c];
     const offsets = [0, -0.001, 0.001, -0.002, 0.002, -0.004, 0.004];
+    let bestAnchor = baseScale;
+    let bestAnchorZ = 0;
+
     for (let t = 0; t < offsets.length; t++) {
       const s = baseScale + offsets[t];
-      if (s < 0.48 || s > 1.52) continue;
-      const folded = foldResampledResidual(residual, weights, width, height, s);
-      const phases = findTilePhaseCandidates(folded);
-      for (let p = 0; p < phases.length; p++) {
-        const { dx, dy, zScore } = phases[p];
-        if (zScore < 3.0) continue;
+      const res = tryScale(s);
+      if (res.decoded !== null) {
+        return res.decoded;
+      }
+      if (res.bestZ > bestAnchorZ) {
+        bestAnchorZ = res.bestZ;
+        bestAnchor = s;
+      }
+    }
 
-        const decoded = extractPayloadFromAlignedTile(folded, dx, dy);
-        if (decoded !== null) {
-          return decoded;
+    // If a strong pilot pull (z >= 3.6) was detected slightly off-center (e.g. +/-0.04),
+    // hill-climb the scale using pilot cross-correlation z-score until locked.
+    if (bestAnchorZ >= 3.6) {
+      let curS = bestAnchor;
+      let curZ = bestAnchorZ;
+      for (const step of [0.012, 0.006, 0.003, 0.001]) {
+        for (const dir of [-1, 1]) {
+          for (let iter = 0; iter < 5; iter++) {
+            const candS = curS + dir * step;
+            const res = tryScale(candS);
+            if (res.decoded !== null) {
+              return res.decoded;
+            }
+            if (res.bestZ > curZ + 0.05) {
+              curZ = res.bestZ;
+              curS = candS;
+            } else {
+              break;
+            }
+          }
         }
       }
     }
