@@ -770,6 +770,59 @@ export interface OwnerNoteItem {
   created_at_ms: number;
 }
 
+export type GatewayStatus =
+  | { state: 'stopped' }
+  | { state: 'starting' }
+  | { state: 'running'; pid: number; port: number }
+  | { state: 'backoff'; retry_in_secs: number; last_error: string };
+
+export interface WebQuotaAccountStatus {
+  label: string;
+  authuser: number;
+  health: string;
+}
+
+export type WebQuotaStage =
+  | 'not_installed'
+  | 'downloading'
+  | 'starting'
+  | 'running'
+  | 'reusing_external'
+  | 'backoff'
+  | 'error';
+
+export type WebQuotaKeyKind = 'local' | 'remote';
+export type WebQuotaAntigravityTarget = 'lab' | 'original';
+
+export interface WebQuotaStatus {
+  enabled: boolean;
+  stage: WebQuotaStage | (string & {});
+  gateway: GatewayStatus;
+  relay_port: number;
+  local_base_url: string;
+  remote_enabled: boolean;
+  remote_url: string | null;
+  accounts: WebQuotaAccountStatus[];
+  models: string[];
+  today_tokens: number;
+  last_error: string | null;
+  proxy_ok: boolean;
+  extension_last_sync_ms: number | null;
+}
+
+export interface WebQuotaTestPromptResult {
+  ok: boolean;
+  model: string;
+  latency_ms: number;
+  reply_preview: string;
+}
+
+export interface WebQuotaConnectResult {
+  path: string;
+  backup_path: string;
+  models_written: string[];
+}
+
 export interface HubSnapshot {
   tailscale: TailscaleEnvStatus;
   cloudflared_installed: boolean;
@@ -1443,6 +1496,24 @@ export function createEmptyMonitorSnapshot(currency: CurrencyCode = 'CNY'): Moni
   };
 }
 
+export function createEmptyWebQuotaStatus(): WebQuotaStatus {
+  return {
+    enabled: false,
+    stage: 'not_installed',
+    gateway: { state: 'stopped' },
+    relay_port: 18084,
+    local_base_url: '',
+    remote_enabled: false,
+    remote_url: null,
+    accounts: [],
+    models: [],
+    today_tokens: 0,
+    last_error: null,
+    proxy_ok: true,
+    extension_last_sync_ms: null,
+  };
+}
+
 export const ipc = {
   getAppState: z<AppStateSnapshot>('get_app_state'),
   switchWorkspace: (newRoot: string, terminateOldJobs: boolean) => c<SwitchWorkspaceOutcome>('switch_workspace', { newRoot, terminateOldJobs }),
@@ -1643,4 +1714,15 @@ export const ipc = {
   listOwnerNotes: (): Promise<OwnerNoteItem[]> =>
     isTauriRuntime() ? c<OwnerNoteItem[]>('list_owner_notes') : Promise.resolve([]),
   cancelOwnerNote: (id: string) => c<boolean>('cancel_owner_note', { id }),
+  getWebQuotaStatus: (): Promise<WebQuotaStatus> =>
+    isTauriRuntime() ? c<WebQuotaStatus>('get_webquota_status') : Promise.resolve(createEmptyWebQuotaStatus()),
+  webquotaEnable: (enabled: boolean) => c<WebQuotaStatus>('webquota_enable', { enabled }),
+  webquotaCopyKey: (kind: WebQuotaKeyKind) => c<boolean>('webquota_copy_key', { kind }),
+  webquotaRotateKey: (kind: WebQuotaKeyKind) => c<WebQuotaStatus>('webquota_rotate_key', { kind }),
+  webquotaSetRemote: (enabled: boolean) => c<WebQuotaStatus>('webquota_set_remote', { enabled }),
+  webquotaTestPrompt: z<WebQuotaTestPromptResult>('webquota_test_prompt'),
+  webquotaConnectAntigravity: (target: WebQuotaAntigravityTarget) =>
+    c<WebQuotaConnectResult>('webquota_connect_antigravity', { target }),
+  webquotaRevertAntigravity: (target: WebQuotaAntigravityTarget) =>
+    c<boolean>('webquota_revert_antigravity', { target }),
 };

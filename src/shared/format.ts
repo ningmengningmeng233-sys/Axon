@@ -262,6 +262,7 @@ export const VENDOR_LABELS: Readonly<Record<string, string>> = {
   ollama: 'Ollama (本地)',
   lmstudio: 'LM Studio (本地)',
   lingoball: '智枢连接',
+  webquota: '网页额度',
   deepseek: 'DeepSeek',
   dsh: 'DSH',
   minimax: 'MiniMax',

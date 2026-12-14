@@ -31,6 +31,11 @@ import {
   type TrendsViewState,
 } from './analytics_views.ts';
 import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
+import {
+  createWebQuotaView,
+  renderWebQuotaHomeCard,
+  type WebQuotaController,
+} from './webquota_view.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import { renderIcon } from '../shared/icons.ts';
@@ -70,6 +75,7 @@ import {
   type TunnelKind,
   type TunnelState,
   type UsagePeriodKey,
+  type WebQuotaStatus,
   type WindowBehavior,
   type WindowsBackdrop,
   type WorkspaceRulesPayload,
@@ -217,7 +223,7 @@ const CH_META: ReadonlyArray<readonly [TunnelKind, string, string]> = [
   ['none', '本机', '仅本机使用'],
 ];
 
-type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions';
+type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions' | 'webquota';
 
 const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
   'home',
@@ -226,6 +232,7 @@ const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
   'models',
   'trends',
   'sessions',
+  'webquota',
 ];
 
 const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
@@ -235,6 +242,7 @@ const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
   models: '模型',
   trends: '趋势',
   sessions: '记录',
+  webquota: '网页额度',
 };
 
 function isActivePanelView(value: string | undefined): value is ActivePanelView {
@@ -244,7 +252,8 @@ function isActivePanelView(value: string | undefined): value is ActivePanelView 
     value === 'projects' ||
     value === 'models' ||
     value === 'trends' ||
-    value === 'sessions'
+    value === 'sessions' ||
+    value === 'webquota'
   );
 }
 
@@ -478,6 +487,9 @@ function initPanelUi(): void {
   let tunnelRefreshTimer: number | null = null;
   let activityRefreshTimer: number | null = null;
   let dayRolloverTimer: number | null = null;
+  let webquotaPollTimer: number | null = null;
+  let currentWebQuota: WebQuotaStatus | null = null;
+  let webQuotaView: WebQuotaController | null = null;
   let stateReqSeq = 0;
   let currencyReqSeq = 0;
   let domainDirty = false;
@@ -735,6 +747,8 @@ function initPanelUi(): void {
     if (tunnelRefreshTimer !== null) window.clearTimeout(tunnelRefreshTimer);
     if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
     if (dayRolloverTimer !== null) window.clearInterval(dayRolloverTimer);
+    if (webquotaPollTimer !== null) window.clearInterval(webquotaPollTimer);
+    webQuotaView?.dispose();
     for (const fn of unlisteners) {
       try {
         fn();
@@ -1045,6 +1059,18 @@ function initPanelUi(): void {
       if (!card) continue;
       card.hidden = !pref.visible;
       modulesFlow.appendChild(card);
+    }
+    const webquotaCard = modulesFlow.querySelector<HTMLElement>('.home-card[data-module-id="webquota"]');
+    if (webquotaCard) {
+      webquotaCard.hidden = false;
+      const limitsCard = modulesFlow.querySelector<HTMLElement>('.home-card[data-module-id="limits"]');
+      if (limitsCard && limitsCard.nextSibling) {
+        modulesFlow.insertBefore(webquotaCard, limitsCard.nextSibling);
+      } else if (limitsCard) {
+        modulesFlow.appendChild(webquotaCard);
+      } else {
+        modulesFlow.prepend(webquotaCard);
+      }
     }
   };
 
@@ -1926,6 +1952,54 @@ function initPanelUi(): void {
     }
   };
 
+  const renderHomeWebQuotaCard = () => {
+    renderWebQuotaHomeCard(byId('card-webquota'), currentWebQuota, {
+      onOpenManage: () => switchPanelView('webquota'),
+      onEnableAndOpen: () => {
+        switchPanelView('webquota');
+        if (isTauriRuntime()) {
+          void ipc
+            .webquotaEnable(true)
+            .then((next) => {
+              currentWebQuota = next;
+              renderHomeWebQuotaCard();
+              void webQuotaView?.refresh();
+            })
+            .catch(failMsg('开启网页额度失败'));
+        }
+      },
+      showToast,
+    });
+  };
+
+  const refreshHomeWebQuota = async () => {
+    try {
+      currentWebQuota = await ipc.getWebQuotaStatus();
+      renderHomeWebQuotaCard();
+    } catch {
+      // Ignore transient startup status check errors
+    }
+  };
+
+  const syncWebQuotaPolling = () => {
+    const shouldPoll =
+      isTauriRuntime() && !document.hidden && activePanelView === 'webquota';
+    if (!shouldPoll) {
+      if (webquotaPollTimer !== null) {
+        window.clearInterval(webquotaPollTimer);
+        webquotaPollTimer = null;
+      }
+      return;
+    }
+    if (webquotaPollTimer === null) {
+      webquotaPollTimer = window.setInterval(() => {
+        if (!document.hidden && activePanelView === 'webquota') {
+          void webQuotaView?.refresh();
+        }
+      }, 5000);
+    }
+  };
+
   const renderActiveSubview = () => {
     const stages: Array<[string, ActivePanelView]> = [
       ['panel-tools-view', 'tools'],
@@ -1933,6 +2007,7 @@ function initPanelUi(): void {
       ['panel-models-view', 'models'],
       ['panel-trends-view', 'trends'],
       ['panel-sessions-view', 'sessions'],
+      ['panel-webquota-view', 'webquota'],
     ];
 
     modulesFlow.hidden = activePanelView !== 'home';
@@ -2067,6 +2142,10 @@ function initPanelUi(): void {
     activePanelView = view;
     closeSettingsDrawer();
     renderActiveSubview();
+    syncWebQuotaPolling();
+    if (view === 'webquota') {
+      void webQuotaView?.refresh();
+    }
     const flow = document.querySelector<HTMLElement>('.modules-flow');
     if (flow) flow.scrollTop = 0;
     const stage = document.querySelector<HTMLElement>('.view-stage');
@@ -3008,6 +3087,7 @@ function initPanelUi(): void {
       models: 'clients',
       trends: 'trends',
       sessions: 'sessions',
+      webquota: 'overview',
     };
     openDashboard(tabMap[activePanelView]);
   });
@@ -4411,10 +4491,24 @@ function initPanelUi(): void {
     applyAndSyncAppearance(payload.appearance, payload.theme);
   }));
 
+  const webquotaStage = byId('panel-webquota-view');
+  if (webquotaStage) {
+    webQuotaView = createWebQuotaView(webquotaStage, {
+      showToast,
+      onStatusChange: (next) => {
+        currentWebQuota = next;
+        renderHomeWebQuotaCard();
+      },
+      onOpenNetDiag: () => openSettingsGroup('bridge'),
+      onOpenGeminiWizard: () => hubWizard?.open('gemini'),
+    });
+  }
+
   // 初始渲染（支持无 Tauri 静态预览零报错）
   applyHomeModulesLayout(currentModulePrefs);
   renderModulePrefsList();
   renderMonitorSnapshot(currentMonitor);
+  renderHomeWebQuotaCard();
   renderSessionsCard();
   syncWindowBehaviorUi(currentWindowBehavior);
 
@@ -4422,6 +4516,7 @@ function initPanelUi(): void {
     void Promise.allSettled([
       refreshState(),
       refreshMonitor(false),
+      refreshHomeWebQuota(),
       refreshSessions(),
       loadCheckpoints(),
       ipc.getTokenStats().then((stats) => {
@@ -4446,10 +4541,14 @@ function initPanelUi(): void {
       }
     }, 60_000);
     document.addEventListener('visibilitychange', () => {
+      syncWebQuotaPolling();
       if (document.visibilityState !== 'visible') {
         if (reconnectTimer !== null) window.clearInterval(reconnectTimer);
         reconnectTimer = null;
         return;
+      }
+      if (activePanelView === 'webquota') {
+        void webQuotaView?.refresh();
       }
       if (currentSnap?.tunnel_state.phase === 'DegradedReconnecting') {
         renderTunnelStatus(currentSnap.tunnel_state, currentSnap.kill_switched, currentSnap);

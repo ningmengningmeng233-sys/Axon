@@ -189,6 +189,9 @@
         <div id="limits-list" class="limits-list"></div>
       </section>
 
+      <!-- 卡 2b: 网页额度状态卡（锚定于套餐额度之后，不改变 5 模块排序白名单） -->
+      <section id="card-webquota" class="home-card wq-home-card" data-module-id="webquota" aria-label="网页额度"></section>
+
       <!-- 卡 3: 各 AI 工具与本地模型可展开拆解 -->
       <section class="home-card" data-module-id="clients">
         <div class="module-head">
@@ -249,8 +252,9 @@
     <div id="panel-projects-view" class="view-stage subview-stage" hidden aria-label="项目用量细拆"></div>
     <div id="panel-models-view" class="view-stage subview-stage" hidden aria-label="模型排行细拆"></div>
     <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="远端会话与评估"></div>
+    <div id="panel-webquota-view" class="view-stage subview-stage" hidden aria-label="网页额度管理"></div>
 
-    <!-- 4c. 底部常驻栏：6 模式切换器 + 高频快捷入口 + 仪表板与设置 -->
+    <!-- 4c. 底部常驻栏：模式切换器 + 高频快捷入口 + 仪表板与设置 -->
     <footer id="panel-footer" class="panel-footer" aria-label="主视图切换">
       <div class="view-switcher-wrap">
         <div class="view-switcher-pill">
@@ -267,6 +271,7 @@
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
           <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="webquota"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5c1.2 5.2 4.3 8.3 9.5 9.5-5.2 1.2-8.3 4.3-9.5 9.5-1.2-5.2-4.3-8.3-9.5-9.5 5.2-1.2 8.3-4.3 9.5-9.5Z"/></svg><span>网页额度</span></button>
         </div>
       </div>
       <div class="footer-quick-pills">

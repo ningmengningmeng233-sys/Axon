@@ -81,6 +81,7 @@ import {
   reorderHomeModules,
   resolveVerticalDrag,
   resolveWorkspaceLabel,
+  VENDOR_LABELS,
 } from '../shared/format.ts';
 import {
   applyAppearanceToDocument,
@@ -1644,4 +1645,169 @@ test('ui_moments is readable', () => {
   const lines = uiMomentsSrc.split(/\r?\n/);
   assert.ok(lines.length >= 40, `ui_moments.ts should have >= 40 lines (got ${lines.length})`);
   assert.ok(new TextEncoder().encode(uiMomentsSrc).length <= 4096, 'ui_moments.ts must stay <= 4 KiB');
+});
+
+test('webquota module card registered', () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+
+  assert.match(indexHtml, /<section[^>]*class="[^"]*home-card[^"]*"[^>]*data-module-id="webquota"/);
+  assert.match(indexHtml, /id="panel-webquota-view"/);
+  assert.match(indexHtml, /id="view-switcher-menu"[\s\S]*data-panel-view="webquota"/);
+  assert.doesNotMatch(indexHtml, /127\.0\.0\.1/);
+
+  assert.equal(VENDOR_LABELS.webquota, '网页额度');
+  assert.equal(normalizeHomeModules([]).length, 5);
+
+  assert.match(panelMain, /'webquota'\s*:\s*'网页额度'|webquota:\s*'网页额度'/);
+  assert.match(panelMain, /createWebQuotaView/);
+  assert.match(panelMain, /renderWebQuotaHomeCard/);
+  assert.match(panelMain, /data-module-id="webquota"/);
+  assert.match(panelMain, /activePanelView\s*===\s*'webquota'/);
+
+  for (const fn of [
+    ipc.getWebQuotaStatus,
+    ipc.webquotaEnable,
+    ipc.webquotaCopyKey,
+    ipc.webquotaRotateKey,
+    ipc.webquotaSetRemote,
+    ipc.webquotaTestPrompt,
+    ipc.webquotaConnectAntigravity,
+    ipc.webquotaRevertAntigravity,
+  ]) {
+    assert.equal(typeof fn, 'function');
+  }
+});
+
+test('webquota view has four states', async () => {
+  const webquotaPath = new URL('./webquota_view.ts', import.meta.url);
+  const src = readFileSync(webquotaPath, 'utf8');
+
+  assert.match(src, /export function createWebQuotaView\(/);
+  assert.match(src, /'loading'/);
+  assert.match(src, /'empty'/);
+  assert.match(src, /'error'/);
+  assert.match(src, /'normal'/);
+  assert.match(src, /需要能访问 gemini\.google\.com 的网络环境/);
+  assert.match(src, /extension_last_sync_ms/);
+  assert.match(src, /webquotaTestPrompt/);
+  assert.match(src, /webquotaConnectAntigravity/);
+  assert.match(src, /webquotaRevertAntigravity/);
+  assert.match(src, /Cherry Studio/);
+  assert.match(src, /Chatbox/);
+
+  const mod = await import('./webquota_view.ts');
+  assert.equal(typeof mod.createWebQuotaView, 'function');
+  assert.equal(typeof mod.resolveWebQuotaUiState, 'function');
+  assert.equal(mod.resolveWebQuotaUiState(null, true, null), 'loading');
+  assert.equal(mod.resolveWebQuotaUiState(null, false, 'boom'), 'error');
+  assert.equal(
+    mod.resolveWebQuotaUiState(
+      {
+        enabled: false,
+        stage: 'not_installed',
+        gateway: { state: 'stopped' },
+        relay_port: 18084,
+        local_base_url: '',
+        remote_enabled: false,
+        remote_url: null,
+        accounts: [],
+        models: [],
+        today_tokens: 0,
+        last_error: null,
+        proxy_ok: true,
+        extension_last_sync_ms: null,
+      },
+      false,
+      null,
+    ),
+    'empty',
+  );
+  assert.equal(
+    mod.resolveWebQuotaUiState(
+      {
+        enabled: true,
+        stage: 'running',
+        gateway: { state: 'running', pid: 100, port: 18083 },
+        relay_port: 18084,
+        local_base_url: 'http://127.0.0.1:18084/v1',
+        remote_enabled: false,
+        remote_url: null,
+        accounts: [{ label: '主账号', authuser: 0, health: 'ok' }],
+        models: ['gemini-2.5-pro'],
+        today_tokens: 1234,
+        last_error: null,
+        proxy_ok: true,
+        extension_last_sync_ms: 1700000000000,
+      },
+      false,
+      null,
+    ),
+    'normal',
+  );
+});
+
+test('webquota remote url hidden when disabled', async () => {
+  const src = readFileSync(new URL('./webquota_view.ts', import.meta.url), 'utf8');
+  assert.match(src, /remote_enabled/);
+  assert.match(src, /remote_url/);
+
+  const mod = await import('./webquota_view.ts');
+  assert.equal(typeof mod.getVisibleRemoteUrl, 'function');
+  assert.equal(
+    mod.getVisibleRemoteUrl({
+      remote_enabled: false,
+      remote_url: 'https://pc.tailnet.ts.net/webquota/secret',
+    }),
+    null,
+  );
+  assert.equal(
+    mod.getVisibleRemoteUrl({
+      remote_enabled: true,
+      remote_url: 'https://pc.tailnet.ts.net/webquota/secret',
+    }),
+    'https://pc.tailnet.ts.net/webquota/secret',
+  );
+  assert.equal(mod.getVisibleRemoteUrl({ remote_enabled: true, remote_url: null }), null);
+});
+
+test('webquota copy uses flashCopySuccess and rotate uses hold-to-confirm', () => {
+  const src = readFileSync(new URL('./webquota_view.ts', import.meta.url), 'utf8');
+  assert.match(src, /flashCopySuccess/);
+  assert.match(src, /attachHoldToConfirm/);
+  assert.match(src, /webquotaRotateKey/);
+  assert.match(src, /webquotaCopyKey/);
+});
+
+test('status object never rendered with key fields', () => {
+  const root = new URL('../../', import.meta.url);
+  const src = readFileSync(new URL('./webquota_view.ts', import.meta.url), 'utf8');
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+
+  const keyFieldRe = new RegExp('local' + '_key|remote' + '_key|gateway' + '_api_key|admin' + '_token');
+  assert.doesNotMatch(src, keyFieldRe, 'webquota_view.ts must never reference or render raw key fields');
+
+  const wmTerm = '\u6c34\u5370';
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+  for (const [label, text] of [
+    ['webquota_view.ts', src],
+    ['index.html', indexHtml],
+    ['panel.css', panelCss],
+    ['panel/main.ts', panelMain],
+  ] as const) {
+    assert.doesNotMatch(text, new RegExp(wmTerm), `${label} must not contain forbidden watermark term`);
+    assert.doesNotMatch(text, emojiRe, `${label} must not contain Emoji`);
+  }
+
+  assert.doesNotMatch(src, /\bany\b|@ts-ignore/);
+  const smallFonts = [...panelCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].filter((m) => Number(m[1]) < 12);
+  assert.equal(smallFonts.length, 0, 'panel.css must keep all font-size >= 12px');
+
+  const wqCssIdx = panelCss.indexOf('.wq-home-card');
+  assert.ok(wqCssIdx >= 0, 'panel.css must define .wq-home-card');
+  const wqCss = panelCss.slice(wqCssIdx);
+  assert.doesNotMatch(wqCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'new .wq-* CSS must use only CSS variables, zero hardcoded hex/rgb');
 });
