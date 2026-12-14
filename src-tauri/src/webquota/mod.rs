@@ -1,6 +1,9 @@
 pub mod discovery;
 pub mod gateway_bin;
+pub mod normalize;
+pub mod session;
 pub mod supervisor;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
