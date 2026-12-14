@@ -102,7 +102,7 @@ import type {
   UsageMetricValue,
 } from './charts.ts';
 
-type TrendRange = '7' | '30' | '90' | '365' | 'all';
+type TrendRange = '7' | '14' | '30' | '90' | '365' | 'all';
 type TrendMode = 'bars' | 'kline' | 'area';
 type TrendBucket = 'day' | 'week' | 'month';
 
@@ -150,6 +150,7 @@ interface DashboardState {
 
 const RANGE_OPTIONS: ReadonlyArray<{ key: TrendRange; label: string }> = [
   { key: '7', label: '7天' },
+  { key: '14', label: '14天' },
   { key: '30', label: '30天' },
   { key: '90', label: '90天' },
   { key: '365', label: '1年' },
@@ -328,7 +329,7 @@ function isDashboardTab(value: string | undefined): value is DashboardTab {
 }
 
 function isTrendRange(value: string | undefined): value is TrendRange {
-  return value === '7' || value === '30' || value === '90' || value === '365' || value === 'all';
+  return RANGE_OPTIONS.some((item) => item.key === value);
 }
 
 function isUsagePeriod(value: string | undefined): value is UsagePeriodKey {
@@ -938,10 +939,27 @@ function renderTrends(): void {
   const rangeEl = byId('rangeSelect');
   if (!chartEl || !legendEl || !rangeEl) return;
 
-  rangeEl.innerHTML = RANGE_OPTIONS.map(
-    (r) =>
-      `<button class="range-btn${r.key === state.range ? ' active' : ''}" data-range="${r.key}" type="button">${r.label}</button>`,
-  ).join('');
+  // Keep the focused range button when live statistics refresh.
+  if (!rangeEl.querySelector('.range-btn')) {
+    for (const range of RANGE_OPTIONS) {
+      const button = document.createElement('button');
+      button.className = 'range-btn';
+      button.type = 'button';
+      button.dataset.range = range.key;
+      button.textContent = range.label;
+      rangeEl.appendChild(button);
+    }
+  }
+  for (const button of rangeEl.querySelectorAll<HTMLButtonElement>('.range-btn')) {
+    const selected = button.dataset.range === state.range;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  }
+  for (const item of document.querySelectorAll<HTMLElement>('[data-control="trendBucket"] .seg-btn')) {
+    const selected = item.dataset.bucket === state.trendBucket;
+    item.classList.toggle('active', selected);
+    item.setAttribute('aria-pressed', String(selected));
+  }
 
   const stackGroup = document.querySelector('[data-control="stack"]');
   if (stackGroup instanceof HTMLElement) {
@@ -1822,6 +1840,7 @@ function renderAll(): void {
   for (const tabBtn of document.querySelectorAll('.dash-tab')) {
     if (tabBtn instanceof HTMLElement) {
       tabBtn.classList.toggle('active', tabBtn.dataset.tab === state.tab);
+      tabBtn.setAttribute('aria-pressed', String(tabBtn.dataset.tab === state.tab));
     }
   }
 
@@ -1900,7 +1919,7 @@ async function applyCurrency(nextCurrency: CurrencyCode): Promise<void> {
 }
 
 function resolveExportPeriod(): UsagePeriodKey {
-  if (state.tab === 'overview') return 'all';
+  if (state.tab === 'overview') return state.overviewPeriod;
   if (state.tab === 'trends') {
     if (state.range === '7') return 'last7d';
     if (state.range === '30') return 'last30d';
@@ -1959,7 +1978,24 @@ function bindEvents(): void {
   exportBtn?.addEventListener('click', (ev) => {
     ev.stopPropagation();
     state.exportMenuOpen = !state.exportMenuOpen;
-    if (exportMenu) exportMenu.hidden = !state.exportMenuOpen;
+    if (exportMenu) {
+      exportMenu.hidden = !state.exportMenuOpen;
+      if (state.exportMenuOpen) {
+        let note = exportMenu.querySelector('.dash-export-period');
+        if (!note) {
+          note = document.createElement('span');
+          note.className = 'dash-export-period';
+          exportMenu.prepend(note);
+        }
+        const period = resolveExportPeriod();
+        note.textContent = state.tab === 'trends' && period === 'all' && state.range !== 'all'
+          ? '此区间仅供看图，以下导出全部记录'
+          : '导出范围 · ' + getUsagePeriodLabel(period);
+        const skin = byId('dashSkinMenu');
+        if (skin) skin.hidden = true;
+        byId('dashSkinBtn')?.setAttribute('aria-expanded', 'false');
+      }
+    }
     exportBtn.setAttribute('aria-expanded', String(state.exportMenuOpen));
   });
 
@@ -2102,15 +2138,8 @@ function bindEvents(): void {
     const next: TrendBucket = raw === 'week' ? 'week' : raw === 'month' ? 'month' : 'day';
     if (state.trendBucket === next) return;
     state.trendBucket = next;
-    if (next === 'month' && (state.range === '7' || state.range === '30')) state.range = '365';
+    if (next === 'month' && (state.range === '7' || state.range === '14' || state.range === '30')) state.range = '365';
     else if (next === 'week' && state.range === '7') state.range = '90';
-    for (const item of document.querySelectorAll('[data-control="trendBucket"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const active = item.dataset.bucket === next;
-        item.classList.toggle('active', active);
-        item.setAttribute('aria-pressed', String(active));
-      }
-    }
     renderTrends();
   });
 
@@ -2158,6 +2187,10 @@ function bindEvents(): void {
     const range = btn.dataset.range;
     if (!isTrendRange(range) || state.range === range) return;
     state.range = range;
+    if ((state.trendBucket === 'month' && ['7', '14', '30'].includes(range))
+        || (state.trendBucket === 'week' && range === '7')) {
+      state.trendBucket = 'day';
+    }
     renderTrends();
   });
 

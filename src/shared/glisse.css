@@ -138,6 +138,18 @@ html[data-glisse-refraction="off"] [data-glisse-rim]::before {
   }
 }
 
+/* A press follows the pointer only while it is down. Use individual transform
+   properties to preserve layout and the component's own hover transform. */
+@media (prefers-reduced-motion: no-preference) {
+  :where(.ctrl-btn, .micro-btn, .period-pill, .currency-seg-btn, .skin-card, .hub-task-card, .hub-big-btn, .dash-mini-btn, .fp-rb):not(.lg-interactive)[style*="--lg-press-scale"] {
+    translate: var(--lg-press-tx, 0px) var(--lg-press-ty, 0px);
+    scale: var(--lg-press-scale, 1);
+  }
+  :where(.ctrl-btn, .micro-btn, .period-pill, .currency-seg-btn, .hub-big-btn, .dash-mini-btn):enabled:active {
+    background-image: radial-gradient(ellipse at var(--lg-x, 50%) var(--lg-y, 50%), rgba(var(--accent-rgb), .2), transparent 76%);
+  }
+}
+
 /* Optical button padding trim & icon cross-fade */
 .lg-icon-btn-opt {
   padding-inline-start: 8px;

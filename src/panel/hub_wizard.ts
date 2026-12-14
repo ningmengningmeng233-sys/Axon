@@ -16,6 +16,18 @@ import {
 } from '../shared/ipc.ts';
 import { renderIcon, type IconName } from '../shared/icons.ts';
 
+// Never display a previous route while the next one is still being checked.
+export function readyCloudEndpoint(
+  state: Pick<AppStateSnapshot, 'tunnel_state' | 'kill_switched'> | null | undefined,
+  snapshot: Pick<HubSnapshot, 'active_mcp_endpoint' | 'active_mcp_public_url'>,
+): string | null {
+  if (state?.kill_switched || state?.tunnel_state.phase !== 'Online') return null;
+  const url = state.tunnel_state.public_url.replace(/\/+$/, '');
+  if (!url || url !== snapshot.active_mcp_public_url?.replace(/\/+$/, '')) return null;
+  const endpoint = snapshot.active_mcp_endpoint;
+  return endpoint?.startsWith(`${url}/mcp/`) && endpoint.length > url.length + 5 ? endpoint : null;
+}
+
 export type HubViewId = 'home' | 'cloud' | 'wechat' | 'gemini' | 'phone' | 'apps';
 export type HubTabId = HubViewId | 'wizard' | 'services' | 'qr';
 
@@ -406,6 +418,10 @@ export function initHubWizard(opts: {
   let pinkyStatus: PinkyStatus | null = null;
   let selectedGemBrowser: 'chromium' | 'firefox' = 'chromium';
   let busyKey = '';
+  let refreshSequence = 0;
+  let openSequence = 0;
+  let routeRevision = 0;
+  let snapshotFailed = false;
   let probeText = '';
   let cmdcOut = '';
   let activeQrName = '';
@@ -420,11 +436,11 @@ export function initHubWizard(opts: {
   const syncHeader = () => {
     const map: Record<HubViewId, string> = {
       home: '你想做什么？',
-      cloud: '让云电脑连上我电脑',
-      wechat: '把 Muse 接进微信（官方通道）',
-      gemini: 'Gemini 网页版 / 官方桌面端',
-      phone: '把手机连上来给云电脑控',
-      apps: '用手机打开电脑软件',
+      cloud: '连接云电脑',
+      wechat: '用微信联系 Muse',
+      gemini: '连接 Gemini',
+      phone: '用云电脑操作手机',
+      apps: '用手机打开电脑应用',
     };
     if (titleEl) titleEl.textContent = map[view];
     if (backBtn) backBtn.hidden = view === 'home';
@@ -440,7 +456,7 @@ export function initHubWizard(opts: {
       opts.showToast(formatIpcError(e));
     } finally {
       busyKey = '';
-      await refresh(true);
+      if (!await refresh(false, true) && modal && !modal.hidden) renderBody();
     }
   };
 
@@ -489,10 +505,10 @@ export function initHubWizard(opts: {
   };
 
   const renderHomeView = (snap: HubSnapshot, root: HTMLElement) => {
-    root.appendChild(el('p', 'hub-lead', '挑一件你现在想做的事，每一步只按亮着的大按钮就行：'));
+    root.appendChild(el('p', 'hub-lead', '选择要连接的设备或应用，按步骤完成设置。'));
 
     const tsReady = snap.tailscale.installed && snap.tailscale.logged_in;
-    const bridgeOn = Boolean(snap.active_mcp_endpoint);
+    const bridgeOn = Boolean(readyCloudEndpoint(opts.getAppState?.(), snap));
     const gem = geminiStatus ?? snap.gemini_bridge;
     const pinky = pinkyStatus ?? snap.pinky;
     const onlinePhones = snap.phone.devices.filter((d) => d.state === 'device').length;
@@ -545,40 +561,40 @@ export function initHubWizard(opts: {
     root.append(
       mkTaskCard(
         'cloud',
-        '让云电脑连上我电脑',
-        '推荐配合 Muse 云电脑，安全查看或修改你选好的文件夹',
-        bridgeOn ? (tsReady ? '已稳连' : '已连上 · 可换更稳') : '选线路连接',
+        '连接云电脑',
+        '让 Muse 访问你选定的文件夹，按授权查看或修改文件。',
+        bridgeOn ? '已连接' : '选线路连接',
         bridgeOn ? 'is-ok' : 'is-warn',
         'cloud',
       ),
       mkTaskCard(
         'wechat',
-        '把 Muse 接进微信（官方通道）',
-        '腾讯官方 iLink 独立机器人，附出门防卡住 6 项自检',
+        '用微信联系 Muse',
+        '通过微信 iLink 接入，出门前检查连接和审批状态。',
         wechatReady.allPassed ? '出门就绪' : `${wechatReady.readyCount}/${wechatReady.totalCount} 就绪`,
         wechatReady.allPassed ? 'is-ok' : 'is-warn',
         'wechat',
       ),
       mkTaskCard(
         'gemini',
-        '连接 Gemini 网页版 / 官方桌面端',
-        '独立私密直连网址 + 伴侣扩展本机通信一键注册',
-        gemConfigured ? '已配好' : '免 Python 接入',
+        '连接 Gemini',
+        '为网页版或桌面端设置连接地址和伴侣扩展。',
+        gemConfigured ? '已配置' : '未配置',
         gemConfigured ? 'is-ok' : '',
         'gemini',
       ),
       mkTaskCard(
         'pinky',
-        '把手机连上来给云电脑控',
-        '主推 Pinky 控 iPhone / 安卓，底部保留极简安卓直连备用',
+        '用云电脑操作手机',
+        '通过 Pinky 连接 iPhone 或安卓手机，安卓也可直连。',
         phoneBadge,
         pinky?.bridge_enabled || onlinePhones > 0 ? 'is-ok' : '',
         'phone',
       ),
       mkTaskCard(
         'apps',
-        '用手机打开电脑里的软件',
-        '一键打开电脑里的常用工具（含作者推荐工具）',
+        '用手机打开电脑应用',
+        '选择电脑上的应用，查看运行状态和手机访问方式。',
         runningApps.length > 0 ? `${runningApps.length} 个运行中` : '一键打开',
         runningApps.length > 0 ? 'is-ok' : '',
         'apps',
@@ -598,9 +614,9 @@ export function initHubWizard(opts: {
         'span',
         undefined,
         tsReady
-          ? 'Tailscale 稳定线路已登录在线，电脑休眠唤醒后也能自动稳连。'
+          ? 'Tailscale 客户端已在线。进入云电脑向导可查看当前线路。'
           : snap.tailscale.installed
-            ? '你电脑已装 Tailscale 但还没登录——点上面卡片就能一键打开它。'
+            ? snap.tailscale.hint || 'Tailscale 尚未就绪，请打开客户端检查连接。'
             : '智枢安装包小巧轻便，需要什么工具时再按需下载，不往电脑塞多余软件。',
       ),
     );
@@ -610,7 +626,8 @@ export function initHubWizard(opts: {
   const renderCloudView = (snap: HubSnapshot, root: HTMLElement) => {
     const ts = snap.tailscale;
     const tsReady = ts.installed && ts.logged_in;
-    const mcpUrl = snap.active_mcp_endpoint;
+    const mcpUrl = readyCloudEndpoint(opts.getAppState?.(), snap);
+    const tsStopped = ts.backend_state === 'Stopped';
     const isTsBridge = Boolean(mcpUrl && mcpUrl.includes('.ts.net'));
     const isCfBridge = Boolean(mcpUrl && mcpUrl.includes('.trycloudflare.com'));
 
@@ -646,15 +663,15 @@ export function initHubWizard(opts: {
     // Card 1: Dynamic Tailscale title (never hardcode "装 Tailscale" when already installed)
     const tsCard = el('section', `hub-card hub-choice-card${isTsBridge ? ' is-active' : ''}`);
     const tsHead = el('div', 'hub-card-head');
-    const tsTitle = tsReady ? 'Tailscale 稳连' : ts.installed ? '登录 Tailscale' : '装 Tailscale';
+    const tsTitle = tsReady ? 'Tailscale 稳连' : tsStopped ? 'Tailscale 已关闭' : ts.installed ? '登录 Tailscale' : '装 Tailscale';
     tsHead.append(
       el('span', 'hub-card-title', tsTitle),
-      el('span', `hub-badge ${isTsBridge ? 'is-ok' : tsReady ? 'is-ok' : ''}`, isTsBridge ? '连接中' : tsReady ? '已就绪' : '推荐'),
+      el('span', `hub-badge ${isTsBridge ? 'is-ok' : tsReady ? 'is-ok' : ''}`, isTsBridge ? '已连接' : tsReady ? '已就绪' : tsStopped ? '待开启' : '推荐'),
     );
     tsCard.append(
       tsHead,
-      el('p', 'hub-choice-sub', '要注册，但最稳'),
-      el('p', 'hub-hint', '连上后几乎不掉线，电脑休眠唤醒也能自动恢复。'),
+      el('p', 'hub-choice-sub', '固定地址 · 需要账号'),
+      el('p', 'hub-hint', tsStopped ? '无需重新登录。请开启连接开关，再刷新状态。' : '适合经常从其他设备连接这台电脑。'),
     );
     const tsAct = el(
       'button',
@@ -662,13 +679,13 @@ export function initHubWizard(opts: {
       !ts.installed
         ? (busyKey === 'ts-win' ? '正在打开安装…' : '一键安装 Tailscale')
         : !tsReady
-          ? '打开并登录 Tailscale'
+          ? busyKey === 'ts-gui' ? '正在打开…' : tsStopped ? '打开并连接 Tailscale' : '打开并登录 Tailscale'
           : isTsBridge
             ? '正在使用此线路'
             : (busyKey === 'ts-start' ? '正在切换…' : '开始连接（稳连）'),
     );
     tsAct.type = 'button';
-    tsAct.disabled = isTsBridge || (tsReady && Boolean(opts.isCloudBlocked?.()));
+    tsAct.disabled = Boolean(busyKey) || isTsBridge || (tsReady && Boolean(opts.isCloudBlocked?.()));
     tsAct.addEventListener('click', () => {
       if (!ts.installed) {
         void runBusy('ts-win', async () => {
@@ -696,9 +713,9 @@ export function initHubWizard(opts: {
       bWeb.addEventListener('click', () => void ipc.hubHelperAction('tailscale_open_download').then((r) => opts.showToast(r.message)));
       tsCard.appendChild(bWeb);
     } else if (!tsReady) {
-      const bRef = el('button', 'micro-btn', '登录好了，点此刷新');
+      const bRef = el('button', 'micro-btn', '重新检查状态');
       bRef.type = 'button';
-      bRef.addEventListener('click', () => void refresh(false).then(() => opts.showToast('已重新检查 Tailscale 状态')));
+      bRef.addEventListener('click', () => void refresh(false, true).then((ok) => { if (ok) opts.showToast('已重新检查 Tailscale 状态'); }));
       tsCard.appendChild(bRef);
     }
 
@@ -707,20 +724,20 @@ export function initHubWizard(opts: {
     const cfHead = el('div', 'hub-card-head');
     cfHead.append(
       el('span', 'hub-card-title', '免注册线路'),
-      el('span', `hub-badge ${isCfBridge ? 'is-ok' : ''}`, isCfBridge ? '连接中' : '免账号'),
+      el('span', `hub-badge ${isCfBridge ? 'is-ok' : ''}`, isCfBridge ? '已连接' : '免账号'),
     );
     cfCard.append(
       cfHead,
-      el('p', 'hub-choice-sub', '10 秒就通，偶尔会断'),
-      el('p', 'hub-hint', '不用注册任何账号，点一下等几秒就能把地址粘给 Muse。'),
+      el('p', 'hub-choice-sub', '临时地址 · 无需账号'),
+      el('p', 'hub-hint', '适合临时连接。重连后地址可能变化。'),
     );
     const cfAct = el(
       'button',
       'hub-big-btn',
-      isCfBridge ? '正在使用此线路' : (busyKey === 'cf-go' ? '正在连接…' : '10 秒开始连接'),
+      isCfBridge ? '正在使用此线路' : (busyKey === 'cf-go' ? '正在连接…' : '连接免注册线路'),
     );
     cfAct.type = 'button';
-    cfAct.disabled = isCfBridge || Boolean(opts.isCloudBlocked?.());
+    cfAct.disabled = Boolean(busyKey) || isCfBridge || Boolean(opts.isCloudBlocked?.());
     cfAct.addEventListener('click', () => {
       if (guardCloudConnect()) return;
       void runBusy('cf-go', async () => {
@@ -778,15 +795,15 @@ export function initHubWizard(opts: {
         ),
         el('span', 'hub-badge is-ok', '已连接'),
       );
-      readyCard.append(head, el('div', 'hub-url-box', mcpUrl));
+      readyCard.append(head, el('div', 'hub-url-box', mcpUrl.replace(/\/mcp\/.+$/, '/mcp/••••••')));
 
       const bCopy = el('button', 'hub-big-btn', '一键复制连接地址给 Muse');
       bCopy.type = 'button';
       bCopy.addEventListener('click', () =>
         void ipc.copyTextClipboard(mcpUrl).then((ok) => {
-          recent401Alert = false;
-          opts.showToast(ok ? '已复制！打开 Muse 粘贴进去就会看到“已连上”' : '复制失败');
-        }),
+          if (ok) recent401Alert = false;
+          opts.showToast(ok ? '已复制完整地址，请粘贴到 Muse 的连接设置中' : '复制失败，请重试');
+        }).catch((e) => opts.showToast(formatIpcError(e))),
       );
 
       const subRow = el('div', 'hub-btn-row');
@@ -1832,9 +1849,23 @@ export function initHubWizard(opts: {
 
   const renderBody = () => {
     if (!body) return;
+    body.setAttribute('aria-busy', String(Boolean(busyKey)));
     body.replaceChildren();
     if (!latestSnap) {
-      body.appendChild(el('p', 'hub-hint', '正在检查你的电脑和手机状态，请稍等 1 秒…'));
+      const preview = !isTauriRuntime();
+      body.setAttribute('aria-busy', String(!preview && !snapshotFailed));
+      const text = preview ? '当前是浏览器预览。请在桌面端打开连接向导，检查本机和手机状态。'
+        : snapshotFailed ? '暂时读不到连接状态，请确认智枢正在运行后重试。'
+        : '正在检查电脑和手机的连接状态…';
+      const hint = el('p', 'hub-hint', text);
+      hint.setAttribute('role', 'status');
+      body.appendChild(hint);
+      if (snapshotFailed && !preview) {
+        const retry = el('button', 'hub-big-btn is-primary', '重新检查');
+        retry.type = 'button';
+        retry.addEventListener('click', () => void refresh(false, true));
+        body.appendChild(retry);
+      }
       return;
     }
     if (view === 'home') renderHomeView(latestSnap, body);
@@ -1850,6 +1881,10 @@ export function initHubWizard(opts: {
     if (refreshInFlight && !force) {
       return refreshInFlight;
     }
+    const sequence = ++refreshSequence;
+    const revision = routeRevision;
+    snapshotFailed = false;
+    if (!latestSnap && modal && !modal.hidden) renderBody();
     let run: Promise<boolean> | null = null;
     run = (async () => {
       try {
@@ -1859,15 +1894,22 @@ export function initHubWizard(opts: {
           ipc.getGeminiBridgeStatus(),
           ipc.getPinkyStatus(),
         ]);
-        if (snapRes.status === 'fulfilled') latestSnap = snapRes.value;
-        else throw snapRes.reason;
+        if (sequence !== refreshSequence) return false;
+        if (snapRes.status !== 'fulfilled') throw snapRes.reason;
+        latestSnap = revision === routeRevision ? snapRes.value
+          : { ...snapRes.value, active_mcp_public_url: null, active_mcp_endpoint: null };
         if (awayRes.status === 'fulfilled') awayEnv = awayRes.value;
         if (gemRes.status === 'fulfilled') geminiStatus = gemRes.value;
         if (pinkyRes.status === 'fulfilled') pinkyStatus = pinkyRes.value;
         if (modal && !modal.hidden) renderBody();
         return true;
       } catch (e) {
-        if (!silent) opts.showToast(`检查失败：${formatIpcError(e)}`);
+        if (sequence !== refreshSequence) return false;
+        if (!latestSnap) {
+          snapshotFailed = true;
+          if (modal && !modal.hidden) renderBody();
+        }
+        if (!silent && latestSnap && modal && !modal.hidden) opts.showToast(`检查失败：${formatIpcError(e)}`);
         return false;
       } finally {
         if (refreshInFlight === run) refreshInFlight = null;
@@ -1878,38 +1920,23 @@ export function initHubWizard(opts: {
   };
 
   const onTunnelState = (st: TunnelState) => {
+    // A latency sample must not destroy form edits, focus or an open disclosure.
+    if (st.phase === 'Online' && latestSnap?.active_mcp_public_url === st.public_url
+        && latestSnap.active_mcp_endpoint) return;
+    // In-flight scans may still populate unrelated tabs, but never restore a stale address.
+    routeRevision += 1;
     if (latestSnap) {
-      if (st.phase === 'Online' || st.phase === 'Probing') {
-        const prevPub = latestSnap.active_mcp_public_url;
-        if (prevPub !== st.public_url) {
-          const tokPart = latestSnap.active_mcp_endpoint?.match(/\/mcp\/[^/?#]+$/)?.[0] ?? '';
-          latestSnap = {
-            ...latestSnap,
-            active_mcp_public_url: st.public_url,
-            active_mcp_endpoint: tokPart ? `${st.public_url.replace(/\/+$/, '')}${tokPart}` : latestSnap.active_mcp_endpoint,
-          };
-          probeText = '';
-          if (modal && !modal.hidden) renderBody();
-        }
-      } else if (st.phase === 'Off' || st.phase === 'Error') {
-        if (latestSnap.active_mcp_public_url || latestSnap.active_mcp_endpoint) {
-          latestSnap = {
-            ...latestSnap,
-            active_mcp_public_url: null,
-            active_mcp_endpoint: null,
-          };
-          probeText = '';
-        }
-      }
-      if (modal && !modal.hidden && view === 'cloud') renderBody();
+      latestSnap = { ...latestSnap, active_mcp_public_url: null, active_mcp_endpoint: null };
+      probeText = '';
+      if (view === 'cloud') activeQrRes = null;
     }
-    if (modal && !modal.hidden) {
-      if (tunnelSyncTimer !== null) window.clearTimeout(tunnelSyncTimer);
-      tunnelSyncTimer = window.setTimeout(() => {
-        tunnelSyncTimer = null;
-        void refresh(true, false);
-      }, 260);
-    }
+    if (!modal || modal.hidden) return;
+    if (view === 'cloud' || view === 'home') renderBody();
+    if (tunnelSyncTimer !== null) window.clearTimeout(tunnelSyncTimer);
+    tunnelSyncTimer = window.setTimeout(() => {
+      tunnelSyncTimer = null;
+      if (!modal.hidden && (view === 'home' || view === 'cloud')) void refresh(true, true);
+    }, 260);
   };
 
   const open = (target?: HubTabId, autoServiceId?: string) => {
@@ -1924,8 +1951,10 @@ export function initHubWizard(opts: {
       document.getElementById('btn-close-hub-wizard')?.focus();
     }
     renderBody();
-    void refresh(false).then(() => {
-      if (autoServiceId && latestSnap) {
+    const opened = ++openSequence;
+    const initialView = view;
+    void refresh(false).then((ok) => {
+      if (ok && opened === openSequence && modal && !modal.hidden && view === initialView && autoServiceId && latestSnap) {
         const svc = latestSnap.services.find((s) => s.profile.id === autoServiceId);
         if (svc) void triggerOneClickService(svc.profile.id, svc.profile.name, false);
       }
@@ -1935,6 +1964,9 @@ export function initHubWizard(opts: {
   const close = () => {
     if (modal && !modal.hidden) {
       modal.hidden = true;
+      openSequence += 1;
+      if (tunnelSyncTimer !== null) window.clearTimeout(tunnelSyncTimer);
+      tunnelSyncTimer = null;
       opts.onClose?.();
       lastTriggerEl?.focus();
       lastTriggerEl = null;

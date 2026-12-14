@@ -373,6 +373,7 @@ pub struct AppRuntimeState {
     checkpoints: CheckpointStore,
     jobs: JobManager,
     log_vault: LogVault,
+    last_logged_online: Mutex<Option<String>>,
     auth: Arc<AuthContext>,
     mcp_service: Arc<LingoMcpService>,
     bridge_fp: Arc<BridgeFingerprintEngine>,
@@ -471,6 +472,7 @@ impl AppRuntimeState {
             checkpoints,
             jobs,
             log_vault,
+            last_logged_online: Mutex::new(None),
             auth,
             mcp_service,
             bridge_fp,
@@ -623,6 +625,7 @@ impl AppRuntimeState {
             checkpoints,
             jobs,
             log_vault,
+            last_logged_online: Mutex::new(None),
             auth,
             mcp_service,
             bridge_fp,
@@ -1394,18 +1397,50 @@ fn sync_keep_awake(state: &AppRuntimeState) {
     crate::platform::set_keep_awake(keep_pref && (tunnel_active || jobs_active));
 }
 
+// Keep the log edge-triggered, but still publish every latency update to the UI.
+fn online_log_transition(last: &mut Option<String>, state: &TunnelState) -> bool {
+    match state {
+        TunnelState::Online { public_url, .. } if last.as_ref() == Some(public_url) => false,
+        TunnelState::Online { public_url, .. } => {
+            *last = Some(public_url.clone());
+            true
+        }
+        _ => {
+            *last = None;
+            false
+        }
+    }
+}
+
+#[test]
+fn online_log_follows_route_and_recovery_not_latency() {
+    let mut last = None;
+    let online = |url: &str, latency_ms| TunnelState::Online {
+        public_url: url.to_owned(),
+        latency_ms,
+    };
+    assert!(online_log_transition(&mut last, &online("a", 23)));
+    assert!(!online_log_transition(&mut last, &online("a", 800)));
+    assert!(online_log_transition(&mut last, &online("b", 800)));
+    assert!(!online_log_transition(&mut last, &TunnelState::Starting));
+    assert!(online_log_transition(&mut last, &online("b", 100)));
+    assert!(!online_log_transition(&mut last, &TunnelState::Off));
+    assert!(online_log_transition(&mut last, &online("b", 100)));
+}
+
 fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelState) {
     state.auth.set_allowed_tunnel_host(ts.public_url());
     state.pinky_proxy.set_allowed_tunnel_host(ts.public_url());
+    let log_online = {
+        let mut last = state.last_logged_online.lock().unwrap_or_else(|p| p.into_inner());
+        online_log_transition(&mut last, ts)
+    };
     match ts {
-        TunnelState::Online {
-            public_url,
-            latency_ms,
-        } => {
+        TunnelState::Online { latency_ms, .. } if log_online => {
             state.log_vault.emit_log(
                 "INFO",
                 "tunnel",
-                &LogVault::redact(&format!("Tunnel Online: {} ({}ms)", public_url, latency_ms)),
+                &format!("Tunnel Online ({}ms)", latency_ms),
             );
         }
         TunnelState::DegradedReconnecting { attempt, reason } => {
@@ -4715,11 +4750,11 @@ mod commands {
         crate::hub::services::apply_remote_tools_metadata(&mut profiles, &remote_tools);
         let mcp_port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
         let mcp_token = state.auth.mcp_token().to_string();
-        let active_mcp_public_url = state
-            .tunnel_manager
-            .state()
-            .public_url()
-            .map(ToString::to_string);
+        // A candidate address may still fail its first health check.
+        let active_mcp_public_url = match state.tunnel_manager.state() {
+            TunnelState::Online { public_url, .. } => Some(public_url),
+            _ => None,
+        };
         let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
         let active_gates = state.lan_gate.list_gates().await;
         let snap = tokio::task::spawn_blocking(move || {

@@ -218,17 +218,22 @@ export function attachGlissePress(
     el.style.setProperty('--lg-press-ty', `${s.ty.toFixed(2)}px`);
   };
 
+  const resetSpring = (el: HTMLElement, s: SpringState): void => {
+    stopSpring(el, s);
+    s.pressed = false;
+    s.scale = s.target = 1;
+    s.vel = s.tx = s.ty = s.targetTx = s.targetTy = 0;
+    for (const key of ['--lg-press-scale', '--lg-press-tx', '--lg-press-ty', '--lg-x', '--lg-y']) {
+      el.style.removeProperty(key);
+    }
+  };
+
   const step = (el: HTMLElement, s: SpringState, now: number): void => {
     const dt = Math.min(0.032, Math.max(0.004, (now - s.lastTs) / 1000));
     s.lastTs = now;
 
-    if (isReducedMotion()) {
-      s.scale = 1;
-      s.vel = 0;
-      s.tx = 0;
-      s.ty = 0;
-      applyVars(el, s);
-      stopSpring(el, s);
+    if (isReducedMotion() || !el.isConnected) {
+      resetSpring(el, s);
       return;
     }
 
@@ -239,25 +244,27 @@ export function attachGlissePress(
     s.tx += (s.targetTx - s.tx) * lerp;
     s.ty += (s.targetTy - s.ty) * lerp;
 
-    applyVars(el, s);
-
+    // Settle while held as well. A new pointer position restarts the spring.
     const settled =
-      !s.pressed &&
       Math.abs(s.scale - s.target) < 0.0008 &&
       Math.abs(s.vel) < 0.002 &&
-      Math.abs(s.tx) < 0.05 &&
-      Math.abs(s.ty) < 0.05;
+      Math.abs(s.tx - s.targetTx) < 0.05 &&
+      Math.abs(s.ty - s.targetTy) < 0.05;
 
     if (settled) {
       s.scale = s.target;
       s.vel = 0;
-      s.tx = 0;
-      s.ty = 0;
-      applyVars(el, s);
-      stopSpring(el, s);
+      s.tx = s.targetTx;
+      s.ty = s.targetTy;
+      if (s.pressed) {
+        applyVars(el, s);
+        stopSpring(el, s);
+      } else {
+        resetSpring(el, s);
+      }
       return;
     }
-
+    applyVars(el, s);
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
       s.rafId = window.requestAnimationFrame((ts) => step(el, s, ts));
     }
@@ -265,6 +272,7 @@ export function attachGlissePress(
 
   const startSpring = (el: HTMLElement, s: SpringState): void => {
     if (isReducedMotion() || typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      resetSpring(el, s);
       return;
     }
     activeEls.add(el);
@@ -283,10 +291,12 @@ export function attachGlissePress(
   };
 
   let currentEl: HTMLElement | null = null;
+  let pointerId: number | undefined;
 
   const onPointerDown = (ev: Event): void => {
     const pe = ev as PointerEvent;
-    if (pe.button !== 0 && pe.pointerType === 'mouse') return;
+    if (pe.isPrimary === false || pe.button !== 0) return;
+    releaseCurrent();
     const el = findTarget(pe.target);
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -316,12 +326,14 @@ export function attachGlissePress(
     el.style.setProperty('--lg-y', `${ry.toFixed(1)}%`);
     springs.set(el, s);
     currentEl = el;
+    pointerId = pe.pointerId;
     startSpring(el, s);
   };
 
   const onPointerMove = (ev: Event): void => {
     const pe = ev as PointerEvent;
-    const el = currentEl ?? findTarget(pe.target);
+    if (pe.pointerId !== pointerId) return;
+    const el = currentEl;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -337,12 +349,14 @@ export function attachGlissePress(
       if (!stretchDisabled) {
         s.targetTx = Math.max(-2, Math.min(2, (rx - 50) * 0.03));
         s.targetTy = Math.max(-2, Math.min(2, (ry - 50) * 0.03));
+        if (!s.rafId) startSpring(el, s);
       }
     }
   };
 
-  const releaseCurrent = (): void => {
-    if (!currentEl) return;
+  const releaseCurrent = (event?: Event): void => {
+    if (!currentEl || (event && 'pointerId' in event && event.pointerId !== pointerId)) return;
+    pointerId = undefined;
     const el = currentEl;
     currentEl = null;
     const s = springs.get(el);
@@ -372,9 +386,10 @@ export function attachGlissePress(
     if (typeof window !== 'undefined') {
       window.removeEventListener('blur', releaseCurrent);
     }
+    releaseCurrent();
     for (const el of activeEls) {
       const s = springs.get(el);
-      if (s) stopSpring(el, s);
+      if (s) resetSpring(el, s);
     }
     activeEls.clear();
   };

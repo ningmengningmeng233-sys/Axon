@@ -176,6 +176,17 @@ export function renderHomeTrendSpline(
   if (!plotHost) return;
   plotHost.replaceChildren();
   datesEl?.replaceChildren();
+  // A fresh snapshot can be empty. Do not keep handlers pointing at the previous SVG.
+  plotHost.onmousemove = plotHost.onmouseleave = plotHost.onblur = null;
+  plotHost.onclick = () => onOpenTrends();
+  const activate = (ev: KeyboardEvent) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    ev.preventDefault();
+    if (!ev.repeat) onOpenTrends();
+  };
+  plotHost.onkeydown = activate;
+  plotHost.setAttribute('aria-label', '打开趋势对比');
+  if (metaEl) metaEl.removeAttribute('title');
 
   const todayStats = monitor.periods.today;
   const model = buildAreaSplineModel(monitor.daily_history, {
@@ -247,14 +258,13 @@ export function renderHomeTrendSpline(
     }
   }
 
-  const onMove = (ev: MouseEvent) => {
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0 || model.points.length === 0) return;
-    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    const idx = Math.round(ratio * (model.points.length - 1));
+  let selected = -1;
+  const plotLabel = '近 45 天走势，用左右方向键查看每日明细，回车打开趋势对比';
+  plotHost.setAttribute('aria-label', plotLabel);
+  const showDay = (idx: number) => {
     const pt = model.points[idx];
-    if (!pt) return;
-
+    if (!pt || idx === selected) return;
+    selected = idx;
     hoverLine.setAttribute('x1', String(pt.x));
     hoverLine.setAttribute('x2', String(pt.x));
     hoverLine.setAttribute('opacity', '1');
@@ -266,10 +276,14 @@ export function renderHomeTrendSpline(
     const toolHint = pt.topClientId ? ` · ${getVendorLabel(pt.topClientId)}` : '';
     readout.textContent = `${pt.date} · ${formatCompactTokens(pt.tokens)} · ${money}${toolHint}`;
     readout.classList.add('is-active');
+    plotHost.setAttribute('aria-label', readout.textContent + '，回车打开趋势对比');
     if (metaEl) metaEl.textContent = `${shortDateMd(pt.date)} ${formatCompactTokens(pt.tokens)}`;
   };
 
   const onLeave = () => {
+    if (selected < 0) return;
+    selected = -1;
+    plotHost.setAttribute('aria-label', plotLabel);
     hoverLine.setAttribute('opacity', '0');
     hoverDot.setAttribute('opacity', '0');
     readout.textContent = '悬停查看每日明细 · 点击进入趋势视图';
@@ -277,9 +291,24 @@ export function renderHomeTrendSpline(
     if (metaEl) metaEl.textContent = defaultMetaText;
   };
 
-  plotHost.onmousemove = onMove;
+  plotHost.onmousemove = (ev) => {
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    showDay(Math.round(ratio * (model.points.length - 1)));
+  };
+  plotHost.onkeydown = (ev) => {
+    const last = model.points.length - 1;
+    if (ev.key === 'Escape') return onLeave();
+    if (ev.key === 'Home') showDay(0);
+    else if (ev.key === 'End') showDay(last);
+    else if (ev.key === 'ArrowLeft') showDay(selected < 0 ? last : Math.max(0, selected - 1));
+    else if (ev.key === 'ArrowRight') showDay(Math.min(last, selected + 1));
+    else return activate(ev);
+    ev.preventDefault();
+  };
   plotHost.onmouseleave = onLeave;
-  plotHost.onclick = () => onOpenTrends();
+  plotHost.onblur = onLeave;
 }
 
 function buildCompareCard(

@@ -622,3 +622,18 @@ test('fingerprint controller clears active saved relay id across manual model/ke
     (globalThis as { document?: unknown }).document = prevDoc;
   }
 });
+
+test('calendar windows ignore impossible dates, stale peaks and Sunday padding', () => {
+  const daily = [
+    { date: '2024-02-18', cost: 2000, tokens: 9000 },
+    { date: '2024-02-29', cost: 3, tokens: 90 },
+    { date: '2024-02-30', cost: 8000, tokens: 80000 },
+    { date: '2024-13-01', cost: 5000, tokens: 50000 },
+  ];
+  const heat = rollingYearHeatmap(daily, { endDate: '2024-03-01', daysWindow: 10 });
+  assert.equal(heat.cells[0].date, '2024-02-18');
+  assert.equal(heat.cells[0].cost, 0);
+  assert.equal(heat.cells.find((cell) => cell.date === '2024-02-29')?.intensity, 4);
+  assert.deepEqual(clampDaily(daily, 14).map((d) => d.date), ['2024-02-18', '2024-02-29']);
+  assert.equal(contribHeatmap(computeHeatmapIntensities(daily.slice(2))).cells.length, 0);
+});

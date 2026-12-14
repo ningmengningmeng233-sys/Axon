@@ -93,7 +93,7 @@ pub async fn run_net_diag(proxy_mode: &ProxyMode) -> NetDiagReport {
     .join("\n");
 
     NetDiagReport {
-        system_proxy,
+        system_proxy: system_proxy.as_deref().map(proxy_display_address),
         clash_fake_ip_detected: fake_ip_hit,
         dns_samples,
         tcp_443_direct_ms,
@@ -108,7 +108,7 @@ async fn probe_via_proxy_ms(proxy_url: &str, target_url: &str) -> Option<u64> {
     let res = tokio::time::timeout(Duration::from_secs(4), client.head(target_url).send()).await;
     match res {
         Ok(Ok(_)) => Some(start.elapsed().as_millis() as u64),
-        _ => extract_host_port(proxy_url).and_then(|_| None),
+        _ => None,
     }
 }
 
@@ -121,19 +121,22 @@ async fn probe_tcp_ms(addr: &str) -> Option<u64> {
     }
 }
 
-fn extract_host_port(raw: &str) -> Option<String> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_start_matches("socks5://")
-        .split('/')
-        .next()?
-        .trim();
-    if cleaned.contains(':') {
-        Some(cleaned.to_string())
-    } else {
-        None
+// The diagnostic report is displayed and may be copied. Omit user info,
+// paths, query strings and fragments even if a proxy URI contains them.
+fn proxy_display_address(raw: &str) -> String {
+    let hidden = || "已配置（地址已隐藏）".to_string();
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return hidden();
+    };
+    let Some(host) = url.host_str() else {
+        return hidden();
+    };
+    if !matches!(url.scheme(), "http" | "https" | "socks4" | "socks5" | "socks5h") {
+        return hidden();
+    }
+    match url.port() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
     }
 }
 
@@ -142,7 +145,10 @@ pub fn normalize_proxy_entry(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let selected = if trimmed.contains('=') {
+    let is_url = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    let selected = if !is_url && trimmed.contains('=') {
         let mut https_val = None;
         let mut http_val = None;
         let mut socks_val = None;
@@ -333,7 +339,7 @@ pub fn build_http_client(
         .tcp_keepalive(Duration::from_secs(30));
     if let Some(px_str) = proxy_url {
         let px = reqwest::Proxy::all(px_str)
-            .map_err(|e| AppError::Tunnel(format!("invalid proxy url {}: {}", px_str, e)))?;
+            .map_err(|_| AppError::Tunnel("代理地址格式不正确，请检查代理协议、主机名和端口".into()))?;
         builder = builder.proxy(px);
     } else {
         builder = builder.no_proxy();
@@ -421,6 +427,18 @@ pub fn derive_mixed_socks5_fallback(proxy_url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_proxy_label_only_includes_the_network_address() {
+        let raw = "http://sample:demo@localhost:7890/p?q=test#frag";
+        assert_eq!(normalize_proxy_entry(raw).as_deref(), Some(raw));
+        assert_eq!(proxy_display_address(raw), "http://localhost:7890");
+        assert_eq!(proxy_display_address("socks5://[::1]:1080"), "socks5://[::1]:1080");
+        assert_eq!(proxy_display_address("invalid address"), "已配置（地址已隐藏）");
+        let err = build_http_client(Some("http://sample:demo@[x"), Duration::ZERO, Duration::ZERO)
+            .expect_err("invalid URI");
+        assert!(!err.to_string().contains("demo"));
+    }
 
     #[test]
     fn scutil_proxy_prefers_https_then_http_then_socks() {

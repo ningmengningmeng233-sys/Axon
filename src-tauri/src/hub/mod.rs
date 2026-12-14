@@ -449,7 +449,7 @@ fn match_existing_tailscale_route_result(
 ) -> Option<HubOneClickConnectResult> {
     let existing = active_routes
         .iter()
-        .find(|r| r.local_port == Some(expose_port) && r.funnel_public == prefer_public)?;
+        .find(|r| tailscale::exact_local_root(r, expose_port) && r.funnel_public == prefer_public)?;
     let url = existing.url.clone();
     let qr_svg = generate_qr_svg(&url).ok();
     Some(HubOneClickConnectResult {

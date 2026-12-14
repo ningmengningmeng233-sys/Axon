@@ -181,7 +181,9 @@ export function parseDateKeyUtcMs(dateKey: string): number | null {
   const mo = Number(m[2]);
   const d = Number(m[3]);
   if (!Number.isInteger(y) || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
-  return Date.UTC(y, mo - 1, d);
+  const ms = Date.UTC(y, mo - 1, d);
+  // Date.UTC normalizes impossible calendar days into the following month.
+  return new Date(ms).toISOString().slice(0, 10) === m[0] ? ms : null;
 }
 
 export function shiftDateKey(dateKey: string, deltaDays: number): string {

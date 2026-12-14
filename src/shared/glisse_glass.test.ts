@@ -9,6 +9,7 @@ import {
 } from './glisse_glass.ts';
 import { renderIcon, renderIconHtml, type IconName } from './icons.ts';
 import {
+  accentInk,
   applyAppearanceToDocument,
   normalizeAppearance,
   THEME_PRESETS,
@@ -228,4 +229,12 @@ test('glisse.css, prism_fx.ts, THIRD_PARTY_NOTICES.md and ipc.ts satisfy Glisse 
   const dispose = initGlisseGlass(null as unknown as Document);
   assert.equal(typeof dispose, 'function');
   dispose();
+});
+
+test('accent buttons preserve readable foregrounds across the four themes and custom colours', () => {
+  assert.deepEqual(THEME_PRESETS.map((p) => accentInk(p.colors.accent)), ['#000000', '#000000', '#ffffff', '#000000']);
+  assert.equal(accentInk('#000000'), '#ffffff');
+  assert.equal(accentInk('#ffff00'), '#000000');
+  assert.equal(accentInk('#757575'), '#ffffff');
+  assert.equal(accentInk('#767676'), '#000000');
 });

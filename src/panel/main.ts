@@ -116,6 +116,7 @@ import {
   formatCloudConnectedBanner,
   formatHeroTokens,
   formatTunnelRetryStatus,
+  tunnelRetryDelaySeconds,
   formatVersionBlockText,
   formatVersionUpdateText,
   getWindowBehaviorMeta,
@@ -316,7 +317,7 @@ function initPanelUi(): void {
 
   const setTxt = (id: string, value: string) => {
     const el = byId(id);
-    if (el) el.textContent = value;
+    if (el && el.textContent !== value) el.textContent = value;
   };
   const setHid = (id: string, hidden: boolean) => {
     const el = byId(id);
@@ -422,6 +423,8 @@ function initPanelUi(): void {
   let appearanceSaveTimer: number | null = null;
   let reconnectTimer: number | null = null;
   let reconnectNextAtMs: number | null = null;
+  let reconnectKey = '';
+  let bannerKey = '';
   let tunnelRefreshTimer: number | null = null;
   let activityRefreshTimer: number | null = null;
   let dayRolloverTimer: number | null = null;
@@ -1130,7 +1133,14 @@ function initPanelUi(): void {
     const source = currentMonitor.daily_history.length > 0
       ? currentMonitor.daily_history
       : (currentTokenStats?.heatmap ?? []);
-    const model = buildHeatmapModel(source, cols);
+    const today = currentMonitor.periods.today;
+    const model = buildHeatmapModel(source, cols, {
+      date: localTodayKey(),
+      tokens: today?.total_tokens ?? 0,
+      costUsd: today?.cost_usd ?? 0,
+      calls: today?.message_count ?? 0,
+    });
+    if (heatmapTip) heatmapTip.hidden = true;
     setTxt('heatmap-meta', model.activeDays > 0 ? `近 22 周 · ${model.activeDays} 天活跃` : '近 22 周 · 暂无活跃');
 
     const rects = model.cells
@@ -1160,10 +1170,11 @@ function initPanelUi(): void {
     const calls = Number(target.dataset.calls || 0);
     const moneyText = cost > 0 ? ` · ${formatMoneyFromUsd(cost, currentCurrency, currentMonitor.usd_to_cny)}` : '';
     heatmapTip.textContent =
-      tok > 0 ? `${date} · ${formatCompactTokens(tok)} 字数${moneyText} · ${calls}次` : `${date} · 无用量`;
+      tok > 0 || calls > 0 || cost > 0 ? `${date} · ${formatCompactTokens(tok)} 字数${moneyText} · ${calls}次` : `${date} · 无用量`;
     heatmapTip.hidden = false;
-    const x = Math.min(window.innerWidth - heatmapTip.offsetWidth - 10, Math.max(10, ev.clientX - heatmapTip.offsetWidth / 2));
-    const y = Math.max(10, ev.clientY - 34);
+    const { offsetWidth: w, offsetHeight: h } = heatmapTip;
+    const x = Math.max(10, Math.min(window.innerWidth - w - 10, ev.clientX - w / 2));
+    const y = ev.clientY > h + 18 ? ev.clientY - h - 8 : Math.max(8, Math.min(ev.clientY + 12, window.innerHeight - h - 8));
     heatmapTip.style.left = `${x}px`;
     heatmapTip.style.top = `${y}px`;
   });
@@ -2053,6 +2064,7 @@ function initPanelUi(): void {
     renderOverviewCard();
     renderLimitsCard();
     renderClientsCard();
+    renderHeatmap();
     renderActiveSubview();
   };
 
@@ -2088,14 +2100,6 @@ function initPanelUi(): void {
       window.clearInterval(reconnectTimer);
       reconnectTimer = null;
     }
-    if (st.phase === 'DegradedReconnecting') {
-      if (reconnectNextAtMs === null) {
-        reconnectNextAtMs = Date.now() + Math.min(30, Math.pow(2, Math.min(5, st.attempt))) * 1000;
-      }
-    } else {
-      reconnectNextAtMs = null;
-    }
-
     const ph = st.phase;
     const busy = ph === 'Online' || ph === 'Starting' || ph === 'Probing' || ph === 'DegradedReconnecting';
     const netCls = ph === 'Online' ? (st.latency_ms >= 1200 ? ' net-slow' : st.latency_ms >= 350 ? ' net-mid' : '') : '';
@@ -2109,8 +2113,96 @@ function initPanelUi(): void {
     const runK = busy && snap?.active_tunnel_kind ? snap.active_tunnel_kind : cfgK;
     const lbl = CH_META.find((m) => m[0] === runK)?.[1] ?? '固定域名';
 
+    // A heartbeat or a background refresh can replay the same retry. Keep its
+    // deadline, the disclosure's open state and the user's target under the pointer.
+    const rec = ph === 'DegradedReconnecting' && !kill;
+    const retryKey = rec ? `${runK}/${st.attempt}` : '';
+    if (reconnectKey !== retryKey) {
+      reconnectKey = retryKey;
+      reconnectNextAtMs = rec ? Date.now() + tunnelRetryDelaySeconds(st.attempt) * 1000 : null;
+    }
+    const remainingSeconds = () => reconnectNextAtMs === null ? null
+      : Math.max(0, Math.ceil((reconnectNextAtMs - Date.now()) / 1000));
+    const err = byId('err-banner');
+    const isError = ph === 'Error' && !kill;
+    const issue = rec ? st.reason : isError ? st.message : '';
+    const parts = extractErrorParts(issue);
+    const retryText = (seconds: number | null) => rec
+      ? formatTunnelRetryStatus({ ...st, reason: parts.message }, seconds)
+      : '';
+    const nextBannerKey = rec || isError
+      ? JSON.stringify([ph, runK, issue, isError ? st.suggestion : '', Boolean(snap?.has_ngrok_token)])
+      : '';
+    if (err && bannerKey !== nextBannerKey) {
+      bannerKey = nextBannerKey;
+      err.hidden = !nextBannerKey;
+      err.className = rec ? 'err-banner warn' : 'err-banner';
+      if (!nextBannerKey) {
+        err.replaceChildren();
+      } else {
+        const message = isError
+          ? `${parts.message}${st.suggestion ? `：${st.suggestion}` : ''}`
+          : retryText(remainingSeconds());
+        renderTechErrorBox(err, message, parts.detail);
+        const actRow = mk('div', 'err-banner-actions');
+        const addBtn = (text: string, primary: boolean, onClick: () => void | Promise<unknown>) => {
+          const b = mk('button', primary ? 'mini-link err-act-primary' : 'mini-link', text);
+          b.type = 'button';
+          b.addEventListener('click', async () => {
+            if (actRow.getAttribute('aria-busy') === 'true') return;
+            actRow.setAttribute('aria-busy', 'true');
+            const buttons = actRow.querySelectorAll('button');
+            buttons.forEach((btn) => { btn.disabled = true; });
+            try {
+              await onClick();
+            } finally {
+              actRow.removeAttribute('aria-busy');
+              buttons.forEach((btn) => { btn.disabled = false; });
+            }
+          });
+          actRow.appendChild(b);
+        };
+        const switchAndConnect = (nextKind: TunnelKind, labelText: string) => {
+          if (currentRemoteConfig?.force_blocked) {
+            showToast('当前版本过旧，已暂停开启新的云电脑连接');
+            return;
+          }
+          showToast(`正在切换至${labelText}并连接…`);
+          return ipc
+            .startTunnel(nextKind)
+            .then(async (nextSt) => {
+              await refreshState();
+              if (nextSt.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已连上${labelText}并复制地址`, false);
+            })
+            .catch(failMsg('连接失败'));
+        };
+        if (runK === 'tailscale') {
+          addBtn('打开并连接 Tailscale', true, () => {
+            return ipc
+              .hubHelperAction('tailscale_launch_gui')
+              .then((r) => showToast(r.message))
+              .catch(failMsg('启动 Tailscale 失败'));
+          });
+          addBtn('改用免注册线路并连接', false, () => switchAndConnect('cloudflare', '免注册线路'));
+        } else if (runK === 'cloudflare') {
+          if (snap?.has_ngrok_token) {
+            addBtn('改用固定域名连接', true, () => switchAndConnect('ngrok', '固定域名'));
+          }
+          addBtn('改用 Tailscale 连接', !snap?.has_ngrok_token, () => switchAndConnect('tailscale', 'Tailscale'));
+          addBtn('网络自诊', false, () => openSettingsGroup('bridge'));
+        } else if (runK === 'ngrok') {
+          addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
+          addBtn('网络自诊', false, () => openSettingsGroup('bridge'));
+        } else {
+          addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
+        }
+        if (actRow.childElementCount > 0) err.appendChild(actRow);
+      }
+    }
+
+    const retryCaption = rec ? err?.firstElementChild : null;
     const updateStatusText = () => {
-      const countdown = reconnectNextAtMs !== null ? Math.max(0, Math.ceil((reconnectNextAtMs - Date.now()) / 1000)) : null;
+      const countdown = remainingSeconds();
       const statusText = kill
         ? '● 已断开 (只让 AI 看)'
         : ph === 'Online'
@@ -2127,96 +2219,40 @@ function initPanelUi(): void {
 
       if (statusPillBtn) {
         statusPillBtn.className = kill ? 'ctrl-status killed' : ph === 'Online' ? `ctrl-status online${netCls}` : 'ctrl-status';
-        statusPillBtn.textContent = `${statusText} ▾`;
+        const caption = `${statusText} ▾`;
+        if (statusPillBtn.textContent !== caption) statusPillBtn.textContent = caption;
       }
       setTxt('mini-status-chip', statusText.replace(/^●\s*/, ''));
 
-      const wsLabel = basenameOf(snap?.config.active_workspace);
-      const chipText = kill
-        ? '已断开'
-        : ph === 'Online'
-          ? '已连接'
-          : ph === 'Starting' || ph === 'Probing'
-            ? '连接中'
-            : ph === 'DegradedReconnecting'
-              ? `重连#${st.attempt}`
-              : ph === 'Error'
-                ? '连接出错'
-                : '未连接';
-      setTxt('bridge-chip-label', chipText);
-      const chipBtn = buttonById('btn-bridge-toggle');
-      if (chipBtn) chipBtn.title = `${lbl} · ${wsLabel} · 云电脑连接状态`;
-
-      const err = byId('err-banner');
-      if (err) {
-        const rec = ph === 'DegradedReconnecting';
-        err.hidden = ph !== 'Error' && !rec;
-        err.className = rec ? 'err-banner warn' : 'err-banner';
-        if (ph === 'Error') {
-          const parts = extractErrorParts(st.message);
-          const msg = `${parts.message}${st.suggestion ? `：${st.suggestion}` : ''}`;
-          renderTechErrorBox(err, msg, parts.detail);
-        } else if (rec) {
-          const retryRaw = formatTunnelRetryStatus(st, countdown);
-          const parts = extractErrorParts(st.reason || '');
-          const cleanRetry = st.reason && parts.detail
-            ? `断线重连 #${st.attempt}${countdown ? ` · ${countdown}s 后重试` : ''}：${parts.message}`
-            : retryRaw;
-          renderTechErrorBox(err, cleanRetry, parts.detail);
-        } else {
-          err.textContent = '';
-        }
-        if (ph === 'Error' || rec) {
-          const actRow = mk('div', 'err-banner-actions');
-          const addBtn = (text: string, primary: boolean, onClick: () => void) => {
-            const b = mk('button', primary ? 'mini-link err-act-primary' : 'mini-link', text);
-            b.type = 'button';
-            b.addEventListener('click', onClick);
-            actRow.appendChild(b);
-          };
-          const switchAndConnect = (nextKind: TunnelKind, labelText: string) => {
-            if (currentRemoteConfig?.force_blocked) {
-              showToast('当前版本过旧，已暂停开启新的云电脑连接');
-              return;
-            }
-            showToast(`正在切换至${labelText}并连接…`);
-            void ipc
-              .startTunnel(nextKind)
-              .then(async (nextSt) => {
-                await refreshState();
-                if (nextSt.phase === 'Online') copyTextWithToast(activeMcpUrl(), `已连上${labelText}并复制地址`, false);
-              })
-              .catch(failMsg('连接失败'));
-          };
-          if (runK === 'tailscale') {
-            addBtn('打开 Tailscale', true, () => {
-              void ipc
-                .hubHelperAction('tailscale_launch_gui')
-                .then((r) => showToast(r.message))
-                .catch(failMsg('启动 Tailscale 失败'));
-            });
-            addBtn('改用免注册线路并连接', false, () => switchAndConnect('cloudflare', '免注册线路'));
-          } else if (runK === 'cloudflare') {
-            if (snap?.has_ngrok_token) {
-              addBtn('改用固定域名连接', true, () => switchAndConnect('ngrok', '固定域名'));
-            }
-            addBtn('改用 Tailscale 连接', !snap?.has_ngrok_token, () => switchAndConnect('tailscale', 'Tailscale'));
-            addBtn('网络自诊', false, () => openSettingsGroup('bridge'));
-          } else if (runK === 'ngrok') {
-            addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
-            addBtn('网络自诊', false, () => openSettingsGroup('bridge'));
-          } else {
-            addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
-          }
-          if (actRow.childElementCount > 0) err.appendChild(actRow);
-        }
+      if (retryCaption) {
+        const text = retryText(countdown);
+        if (retryCaption.textContent !== text) retryCaption.textContent = text;
+      }
+      if (!countdown && reconnectTimer !== null) {
+        window.clearInterval(reconnectTimer);
+        reconnectTimer = null;
       }
     };
-
     updateStatusText();
-    if (ph === 'DegradedReconnecting') {
+    if (rec && remainingSeconds() && !document.hidden) {
       reconnectTimer = window.setInterval(updateStatusText, 1000);
     }
+
+    const wsLabel = basenameOf(snap?.config.active_workspace);
+    const chipText = kill
+      ? '已断开'
+      : ph === 'Online'
+        ? '已连接'
+        : ph === 'Starting' || ph === 'Probing'
+          ? '连接中'
+          : ph === 'DegradedReconnecting'
+            ? `重连#${st.attempt}`
+            : ph === 'Error'
+              ? '连接出错'
+              : '未连接';
+    setTxt('bridge-chip-label', chipText);
+    const chipBtn = buttonById('btn-bridge-toggle');
+    if (chipBtn) chipBtn.title = `${lbl} · ${wsLabel} · 云电脑连接状态`;
 
     if (btnTunnelToggle) {
       const blocked = Boolean(currentRemoteConfig?.force_blocked) && !busy;
@@ -4209,7 +4245,14 @@ function initPanelUi(): void {
       }
     }, 60_000);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible') {
+        if (reconnectTimer !== null) window.clearInterval(reconnectTimer);
+        reconnectTimer = null;
+        return;
+      }
+      if (currentSnap?.tunnel_state.phase === 'DegradedReconnecting') {
+        renderTunnelStatus(currentSnap.tunnel_state, currentSnap.kill_switched, currentSnap);
+      }
       const hadDirtyState = dirtyState;
       flushDeferredPanelUpdates();
       const nowMs = Date.now();

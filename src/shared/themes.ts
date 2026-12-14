@@ -161,6 +161,16 @@ export function hexToRgbTriplet(hex: string): string {
   return `${r}, ${g}, ${b}`;
 }
 
+/** Select the higher contrast foreground for any preset or user accent. */
+export function accentInk(hex: string): string {
+  const linear = [1, 3, 5].map((i) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+  return (luminance + 0.05) ** 2 >= 0.0525 ? '#000000' : '#ffffff';
+}
+
 export function isLightHex(hex: string | null | undefined): boolean {
   if (!isValidHex(hex)) return false;
   const clean = hex.replace('#', '');
@@ -334,6 +344,7 @@ export function applyAppearanceToDocument(
     '--glass-filter': isGlass ? 'none' : blurFilter,
     '--gl': `rgba(${bgRgb}, ${glassShellAlpha})`,
     '--accent': accent,
+    '--lg-accent-ink': accentInk(accent),
     '--ac': accent,
     '--accent-rgb': accentRgb,
     '--ar': accentRgb,

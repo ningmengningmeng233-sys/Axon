@@ -1,3 +1,5 @@
+import { readyCloudEndpoint } from './hub_wizard.ts';
+import { tunnelRetryDelaySeconds } from './logic.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -1061,9 +1063,10 @@ test('M5 plain terminology, collapsed copy options, always-open bridge bar, Muse
   assert.doesNotMatch(indexHtml, /MCP 省 0/);
 
   assert.match(wizardSrc, /登录 Tailscale/);
-  assert.match(wizardSrc, /要注册，但最稳/);
+  assert.match(wizardSrc, /固定地址 · 需要账号/);
   assert.match(wizardSrc, /免注册线路/);
-  assert.match(wizardSrc, /10 秒就通，偶尔会断/);
+  assert.match(wizardSrc, /临时地址 · 无需账号/);
+  assert.doesNotMatch(wizardSrc, /10 秒就通|几乎不掉线/);
   assert.match(wizardSrc, /我用的是别的云电脑/);
   assert.match(wizardSrc, /还没有？去下载/);
   assert.doesNotMatch(wizardSrc, /下载地址暂未提供/);
@@ -1393,4 +1396,42 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
     { platform: 'windows', ac_sleep_timeout_mins: 0, power_plan_name: '高性能', oauth_min_remaining_days: 14 },
   );
   assert.equal(readyReport.allPassed, true);
+});
+
+test('reconnect uses the watchdog schedule and never rebuilds controls in its timer', () => {
+  assert.deepEqual([1, 2, 3, 4, 20].map(tunnelRetryDelaySeconds), [2, 5, 10, 30, 30]);
+  const src = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const tick = src.slice(src.indexOf('const updateStatusText ='), src.indexOf('window.setInterval(updateStatusText'));
+  assert.match(tick, /retryCaption\.textContent/);
+  assert.doesNotMatch(tick, /replaceChildren|renderTechErrorBox|appendChild|addEventListener/);
+  assert.match(src, /bannerKey !== nextBannerKey/);
+});
+
+test('cloud wizard publishes only the verified matching endpoint and respects disconnect', () => {
+  const public_url = 'https://demo.example.com';
+  const active_mcp_endpoint = public_url + '/mcp/example';
+  const snap = { active_mcp_public_url: public_url, active_mcp_endpoint };
+  const online = { phase: 'Online' as const, public_url, latency_ms: 33 };
+  assert.equal(readyCloudEndpoint({ tunnel_state: online, kill_switched: false }, snap), active_mcp_endpoint);
+  assert.equal(readyCloudEndpoint({ tunnel_state: online, kill_switched: true }, snap), null);
+  assert.equal(readyCloudEndpoint({ tunnel_state: { phase: 'Probing', public_url }, kill_switched: false }, snap), null);
+  assert.equal(readyCloudEndpoint({ tunnel_state: { ...online, public_url: 'https://other.example.com' }, kill_switched: false }, snap), null);
+  assert.equal(readyCloudEndpoint(null, snap), null);
+});
+
+test('home heatmap reconciles live totals without doubles and keeps calls-only activity', () => {
+  const day = { date: '2024-02-29', tokens: 80, saved_tokens: 4, calls: 1, weekday: 4 };
+  const days = [day, { ...day, tokens: 20 }, { ...day, date: '2024-02-30' },
+    { ...day, date: '2024-03-10' }, { ...day, date: '2024-02-28', tokens: -5 }];
+  const live = { date: '2024-02-29', tokens: 90, calls: 4, costUsd: 1.25 };
+  const model = buildHeatmapModel(days, 2, live);
+  const today = model.cells[13];
+  assert.equal(model.activeDays, 2);
+  assert.equal(today.tokens, 100);
+  assert.equal(today.calls, 4);
+  assert.equal(today.costUsd, 1.25);
+  assert.equal(model.cells[12].tokens, 0);
+  assert.equal(model.cells[12].level, 1);
+  assert.equal(buildHeatmapModel(days, 2, { ...live, tokens: 500 }).cells[13].tokens, 500);
+  assert.equal(buildHeatmapModel(days.slice(0, 3), 2).cells[13].date, day.date);
 });

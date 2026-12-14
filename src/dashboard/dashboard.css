@@ -1684,3 +1684,33 @@ html[data-theme="light"] .bfp-drift.is-warn{color:#be123c}
 .dash-warn-line{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
 .tech-details summary{cursor:pointer;font-size:12px;color:var(--muted);user-select:none}
 .tech-details pre{margin:4px 0 0;padding:6px 8px;border-radius:6px;background:rgba(var(--sunken-rgb),.55);border:1px solid var(--line);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:110px;overflow:auto;overscroll-behavior:contain;user-select:text}
+
+/* Keep the native navigation and window controls reachable at the 780px minimum. */
+.dash-title { min-width: 0; text-overflow: ellipsis; overflow: hidden; }
+.dash-export-period {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--line);
+}
+html[data-theme="light"] :is(.dash-cmp-sub, .tt-badge).is-up { color: #9a3412; }
+html[data-theme="light"] .range-btn.active { background: var(--as, rgba(37,99,235,.12)); color: #1e40af; }
+@media (max-width: 1140px) {
+  .dash-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 7px 12px;
+    padding: 8px 12px;
+  }
+  .dash-header-actions { grid-column: 2; grid-row: 1; }
+  .dash-tabs { grid-column: 1 / -1; grid-row: 2; min-width: 0; overflow-x: auto; }
+  .dash-tab { flex: 1 0 auto; padding: 4px 8px; }
+  .dash-tabs .dash-tab:focus-visible { outline-offset: -2px; }
+}
+@media (max-width: 900px) {
+  .dash-header-actions { gap: 4px; }
+  .dash-title { font-size: 13px; }
+  .dash-range-group { gap: 2px; }
+  .range-btn { padding-inline: 8px; }
+}

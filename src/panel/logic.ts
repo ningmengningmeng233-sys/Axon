@@ -1,3 +1,4 @@
+import { parseDateKeyUtcMs } from '../shared/analytics.ts';
 import {
   DEFAULT_HOME_MODULE_PREFS,
   type ActivityEvent,
@@ -180,17 +181,20 @@ export interface HeatmapModel {
 export function buildHeatmapModel(
   days: ReadonlyArray<TokenHeatmapDay | DailyUsageBucket>,
   cols = 22,
+  today?: { date: string; tokens: number; costUsd: number; calls: number },
 ): HeatmapModel {
   const totalSlots = cols * 7;
   const byDate = new Map<string, { tokens: number; costUsd: number; saved: number; calls: number }>();
   let latestDateKey = '';
 
+  const liveDate = today && today.date.length === 10 && parseDateKeyUtcMs(today.date) !== null ? today.date : '';
+  const nonnegative = (v: unknown) => Math.max(0, finiteNumber(v, 0));
   for (const raw of days) {
-    if (!raw?.date || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)) continue;
-    const tokens = finiteNumber('total_tokens' in raw ? raw.total_tokens : raw.tokens, 0);
-    const costUsd = finiteNumber('cost_usd' in raw ? raw.cost_usd : 0, 0);
-    const saved = finiteNumber('saved_tokens' in raw ? raw.saved_tokens : 0, 0);
-    const calls = finiteNumber('message_count' in raw ? raw.message_count : raw.calls, 0);
+    if (raw?.date?.length !== 10 || parseDateKeyUtcMs(raw.date) === null || (liveDate && raw.date > liveDate)) continue;
+    const tokens = nonnegative('total_tokens' in raw ? raw.total_tokens : raw.tokens);
+    const costUsd = nonnegative('cost_usd' in raw ? raw.cost_usd : 0);
+    const saved = nonnegative('saved_tokens' in raw ? raw.saved_tokens : 0);
+    const calls = nonnegative('message_count' in raw ? raw.message_count : raw.calls);
     const prev = byDate.get(raw.date);
     if (prev) {
       prev.tokens += tokens;
@@ -203,6 +207,17 @@ export function buildHeatmapModel(
     if (!latestDateKey || raw.date > latestDateKey) latestDateKey = raw.date;
   }
 
+  // Today's snapshot overlaps the daily scan. Never add the two totals together.
+  if (today && liveDate) {
+    const existing = byDate.get(liveDate);
+    byDate.set(liveDate, {
+      tokens: Math.max(existing?.tokens ?? 0, nonnegative(today.tokens)),
+      costUsd: Math.max(existing?.costUsd ?? 0, nonnegative(today.costUsd)),
+      calls: Math.max(existing?.calls ?? 0, nonnegative(today.calls)),
+      saved: existing?.saved ?? 0,
+    });
+    latestDateKey = liveDate;
+  }
   let anchor = new Date();
   if (latestDateKey) {
     const [yy, mm, dd] = latestDateKey.split('-').map(Number);
@@ -227,7 +242,7 @@ export function buildHeatmapModel(
   let activeDays = 0;
   for (const d of normalizedDays) {
     const t = d.tokens > 0 ? d.tokens : 0;
-    if (t > 0) activeDays += 1;
+    if (t > 0 || d.calls > 0 || d.costUsd > 0) activeDays += 1;
     if (t > maxTok) maxTok = t;
   }
 
@@ -241,7 +256,7 @@ export function buildHeatmapModel(
     const d = normalizedDays[idx];
     const tok = d.tokens > 0 ? d.tokens : 0;
     const ratio = maxTok > 0 ? tok / maxTok : 0;
-    const level: 0 | 1 | 2 | 3 | 4 = tok <= 0 ? 0 : ratio >= 0.72 ? 4 : ratio >= 0.42 ? 3 : ratio >= 0.16 ? 2 : 1;
+    const level: 0 | 1 | 2 | 3 | 4 = tok <= 0 ? (d.calls > 0 || d.costUsd > 0 ? 1 : 0) : ratio >= 0.72 ? 4 : ratio >= 0.42 ? 3 : ratio >= 0.16 ? 2 : 1;
     cells.push({
       col,
       row,
@@ -457,6 +472,11 @@ export function getWindowBehaviorMeta(mode: WindowBehavior) {
 
 export function isMiniCardViewport(width: number, height: number): boolean {
   return (Number.isFinite(width) && width > 0 && width <= 300) || (Number.isFinite(height) && height > 0 && height <= 250);
+}
+
+/** Rust backoff_delay_secs counts completed retries. The UI counts from one. */
+export function tunnelRetryDelaySeconds(attempt: number): number {
+  return [2, 5, 10][attempt - 1] ?? 30;
 }
 
 export function formatTunnelRetryStatus(state: TunnelState, countdownSec: number | null): string {

@@ -7,6 +7,7 @@ import {
   computeCacheHitRate,
   computeComparisonMatrix,
   computePeriodComparison,
+  computeRangeWindowComparison,
   computeToolTokenSplit,
   decodeWorkspaceSlug,
   formatDeltaBadgeText,
@@ -207,4 +208,25 @@ test('middleEllipsisModel preserves tier suffixes, decodeWorkspaceSlug handles s
     cache_write_tokens: 100,
   });
   assert.equal(hit, 60); // 300 / (100 + 300 + 100) = 60%
+});
+
+test('14-day comparison crosses the leap day and excludes the day before each window', () => {
+  const data = [
+    makeDay('2024-02-02', 10000, 500),
+    makeDay('2024-02-03', 10, 1),
+    makeDay('2024-02-16', 20, 2),
+    makeDay('2024-02-17', 30, 3),
+    makeDay('2024-02-29', 40, 4),
+    makeDay('2024-02-30', 8000, 400),
+    makeDay('2024-03-01', 10, 1),
+    makeDay('2024-03-02', 9000, 450),
+  ];
+  const cmp = computeRangeWindowComparison(data, 14, 70, 7, '2024-03-01');
+  assert.equal(cmp.windowDays, 14);
+  assert.equal(cmp.currentTokens, 140);
+  assert.equal(cmp.currentCostUsd, 14);
+  assert.equal(cmp.dailyAvgTokens, 10);
+  assert.equal(cmp.activeDays, 3);
+  assert.equal(cmp.previousTokens, 30);
+  assert.equal(cmp.previousCostUsd, 3);
 });

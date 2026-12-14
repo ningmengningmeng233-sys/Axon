@@ -478,7 +478,8 @@ export function createOrbCanvasController(
   let raf: number | null = null, idleTimer: ReturnType<typeof setTimeout> | null = null, last = 0, lastPulseAt = 0;
   let flow = 2.4, cOut = 0, cSpd = 0.72, cCoast = 1, idleLeft = 3.2;
   const cur: [[number, number, number], [number, number, number], [number, number, number]] = [[...P_T0[0]], [...P_T0[1]], [...P_T0[2]]];
-  const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  const motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let reduced = Boolean(motion?.matches);
   const isStreamingState = () => state === 'working';
   const isSlowActiveState = () => state === 'starting' || state === 'reconnecting' || state === 'approval';
 
@@ -536,7 +537,9 @@ export function createOrbCanvasController(
   };
   const scheduleNext = (keepAlive: boolean) => {
     if (reduced || custom || document.hidden || dragging || !visible) return;
-    const throttleFlow = keepAlive && !hover && burst <= 0.005 && (rate > 0 || isStreamingState());
+    // Once the pointer has settled the orb only needs a gentle flow.
+    const steadyHover = hover && abs(ptr - 1) < 0.02;
+    const throttleFlow = keepAlive && burst <= 0.005 && (steadyHover || (!hover && (rate > 0 || isStreamingState())));
     if (throttleFlow) {
       if (idleTimer === null) {
         idleTimer = setTimeout(() => {
@@ -591,12 +594,20 @@ export function createOrbCanvasController(
     if (raf === null) { last = 0; raf = requestAnimationFrame(tick); }
   };
   const wake = (sec = 3.2) => { if (!visible) return; idleLeft = max(idleLeft, sec); if (!custom) reduced ? snap() : start(); };
+  const onMotion = () => {
+    reduced = Boolean(motion?.matches);
+    stop();
+    if (!visible || custom || dragging || document.hidden) return;
+    if (reduced) snap();
+    else wake(0.8);
+  };
   const onVis = () => (document.hidden ? stop() : (draw(), wake(1.2)));
   const onLost = (e: Event) => { e.preventDefault(); stop(); g = null; };
   const onRestored = () => { g = initWebGl(canvas); snap(); wake(1.6); };
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (!custom && visible) draw(); }) : null;
   ro?.observe(canvas);
   const EV_V = 'visibilitychange', EV_L = 'webglcontextlost', EV_R = 'webglcontextrestored';
+  motion?.addEventListener?.('change', onMotion);
   document.addEventListener(EV_V, onVis);
   canvas.addEventListener(EV_L, onLost);
   canvas.addEventListener(EV_R, onRestored);
@@ -657,6 +668,7 @@ export function createOrbCanvasController(
     dispose: () => {
       stop();
       ro?.disconnect();
+      motion?.removeEventListener?.('change', onMotion);
       document.removeEventListener(EV_V, onVis);
       canvas.removeEventListener(EV_L, onLost);
       canvas.removeEventListener(EV_R, onRestored);

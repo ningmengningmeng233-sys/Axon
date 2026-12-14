@@ -89,6 +89,18 @@ pub fn classify_tunnel_error(raw: &str) -> (String, String) {
         );
     }
     if lower.contains("tailscale") || lower.contains("tailscaled") {
+        if lower.contains("tailscale 443") {
+            return (
+                cleaned.to_owned(),
+                "请在 Tailscale 核对 443 端口的原服务，或改用其他线路。智枢没有覆盖它。".into(),
+            );
+        }
+        if lower.contains("开关已关闭") || lower.contains("状态：stopped") {
+            return (
+                "Tailscale 开关已关闭".into(),
+                "点击「打开并连接 Tailscale」，连接后再试。".into(),
+            );
+        }
         if lower.contains("后台服务未启动")
             || lower.contains("failed to connect to local tailscaled")
             || lower.contains("tailscaled")
@@ -219,6 +231,8 @@ pub fn is_fatal_tunnel_error(raw: &str) -> bool {
         || lower.contains("requires a public_url")
         || lower.contains("config not found")
         || lower.contains("binary '")
+        || lower.contains("tailscale 443")
+        || lower.contains("tailscale 开关已关闭")
         || lower.contains("未检测到 tailscale")
         || lower.contains("tailscale 后台服务未启动")
         || lower.contains("failed to connect to local tailscaled")
@@ -557,7 +571,6 @@ impl TunnelManager {
 
         let mut initial_online_url: Option<String> = None;
         let mut initial_probe_client: Option<reqwest::Client> = None;
-        let mut initial_attempt: u32 = 0;
         let last_known_url: Option<String>;
         match initial_url_res {
             Ok(public_url) => {
@@ -595,8 +608,17 @@ impl TunnelManager {
                             self.cleanup_cancelled_provider().await;
                             return self.state();
                         }
-                        initial_attempt = 1;
-                        let (short_reason, _) = classify_tunnel_error(&e.to_string());
+                        let (short_reason, suggestion) = classify_tunnel_error(&e.to_string());
+                        if !self.auto_reconnect_enabled() {
+                            *self.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                            self.set_state_if_gen(
+                                gen,
+                                TunnelState::Error { message: short_reason, suggestion },
+                                &on_change,
+                            );
+                            self.cleanup_cancelled_provider().await;
+                            return self.state();
+                        }
                         self.set_state_if_gen(
                             gen,
                             TunnelState::DegradedReconnecting {
@@ -633,7 +655,6 @@ impl TunnelManager {
                 }
                 // Transient network/TLS/proxy error: enter self-healing auto-reconnect instead of dead-end Error
                 last_known_url = None;
-                initial_attempt = 1;
                 self.set_state_if_gen(
                     gen,
                     TunnelState::DegradedReconnecting {
@@ -655,7 +676,8 @@ impl TunnelManager {
             let mut current_url = initial_online_url;
             let mut warm_client = initial_probe_client;
             let mut fallback_url = last_known_url;
-            let mut attempt: u32 = initial_attempt;
+            // Count completed retries only, whether the failure is at startup or during a heartbeat.
+            let mut attempt: u32 = 0;
 
             loop {
                 if ct_loop.is_cancelled() || !mgr.is_current_gen(gen) {
@@ -743,7 +765,7 @@ impl TunnelManager {
                             if !mgr.set_state_if_gen(
                                 gen,
                                 TunnelState::DegradedReconnecting {
-                                    attempt: attempt + 1,
+                                    attempt: attempt.saturating_add(1),
                                     reason: short_reason,
                                 },
                                 &cb_loop,
@@ -772,6 +794,22 @@ impl TunnelManager {
                     break;
                 }
 
+                // The preference can change during the wait. Do not launch another provider.
+                if !mgr.auto_reconnect_enabled() {
+                    *mgr.active_kind.write().unwrap_or_else(|p| p.into_inner()) = None;
+                    mgr.set_state_if_gen(
+                        gen,
+                        TunnelState::Error {
+                            message: "连接已中断，自动重连已关闭".into(),
+                            suggestion: "需要时请手动连接。".into(),
+                        },
+                        &cb_loop,
+                    );
+                    if let Some(mut p) = mgr.provider.lock().await.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), p.disconnect()).await;
+                    }
+                    break;
+                }
                 let cur_proxy = mgr.current_proxy_mode();
                 // Re-probe existing URL once before tearing down a healthy tunnel after a brief network blip
                 if let Some(ref existing_url) = fallback_url {
@@ -851,7 +889,7 @@ impl TunnelManager {
                                 mgr.set_state_if_gen(
                                     gen,
                                     TunnelState::DegradedReconnecting {
-                                        attempt,
+                                        attempt: attempt.saturating_add(1),
                                         reason: short_reason,
                                     },
                                     &cb_loop,
@@ -882,7 +920,7 @@ impl TunnelManager {
                         mgr.set_state_if_gen(
                             gen,
                             TunnelState::DegradedReconnecting {
-                                attempt,
+                                attempt: attempt.saturating_add(1),
                                 reason: format!("{}（{}）", message, suggestion),
                             },
                             &cb_loop,
@@ -955,6 +993,15 @@ impl TunnelManager {
 #[cfg(test)]
 mod error_hint_tests {
     use super::*;
+
+    #[test]
+    fn retry_schedule_and_actionable_tailscale_failures() {
+        assert_eq!([0, 1, 2, 3, 30].map(backoff_delay_secs), [2, 5, 10, 30, 30]);
+        for text in ["Tailscale 开关已关闭", "Tailscale 443 端口已有其他服务"] {
+            assert!(is_fatal_tunnel_error(text));
+            assert!(classify_tunnel_error(text).0.contains(text));
+        }
+    }
 
     struct SlowCancelProvider;
 
@@ -1055,7 +1102,7 @@ mod error_hint_tests {
             "transient TLS failure must enter DegradedReconnecting, got {:?}",
             st
         );
-        // Trigger immediate retry without waiting full 5s backoff
+        // Simulate resume while a reconnect is pending
         mgr.trigger_power_resume_check().await;
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
@@ -1166,7 +1213,9 @@ mod error_hint_tests {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("build reqwest client");
-        let _ = client.get("http://example.com/health").send().await;
+        // This test checks the local SOCKS handshake only. A hostname makes it
+        // depend on external DNS before reqwest even reaches the test listener.
+        let _ = client.get("http://192.0.2.1/health").send().await;
         let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
 
         assert!(

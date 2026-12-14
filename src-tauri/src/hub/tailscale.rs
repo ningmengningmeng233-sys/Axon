@@ -163,7 +163,9 @@ pub fn inspect_tailscale_env() -> TailscaleEnvStatus {
         Vec::new()
     };
 
-    let hint = if !logged_in {
+    let hint = if backend_state == "Stopped" {
+        "Tailscale 开关已关闭。点「打开并连接 Tailscale」后刷新状态。".to_string()
+    } else if !logged_in {
         format!(
             "Tailscale 后台已跑起来，但还没完成登录（当前状态：{}）。点「打开 Tailscale 登录」后刷新即可。",
             backend_state
@@ -194,14 +196,55 @@ pub fn inspect_tailscale_env() -> TailscaleEnvStatus {
     }
 }
 
-fn is_loopback_route_target(target: &str) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://[::1]:")
-        || lower.starts_with("https://127.0.0.1:")
-        || lower.starts_with("https://localhost:")
-        || lower.starts_with("https://[::1]:")
+pub(super) fn exact_local_root(route: &TailscaleRouteInfo, port: u16) -> bool {
+    port != 0
+        && route.local_port == Some(port)
+        && route.url.strip_prefix("https://").is_some_and(|host| !host.trim_end_matches('/').contains('/'))
+        && ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+            route.target.strip_suffix('/').unwrap_or(&route.target) == format!("http://{host}:{port}")
+        })
+}
+
+// The UI lists HTTP proxies. For allocation also reserve every static, mounted,
+// foreground and raw TCP binding so an absent proxy never means "available".
+fn allocation_routes(raw: &str) -> Result<Vec<TailscaleRouteInfo>, AppError> {
+    let invalid = || AppError::Tunnel("无法确认现有 Tailscale 映射，已保留原配置，请刷新后重试".into());
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let config = value.as_object().ok_or_else(invalid)?;
+    let mut routes = parse_tailscale_serve_routes(raw, None);
+    let mut reserved = HashSet::new();
+    let mut views = vec![config];
+    if let Some(foreground) = config.get("Foreground").filter(|v| !v.is_null()) {
+        for view in foreground.as_object().ok_or_else(invalid)?.values() {
+            views.push(view.as_object().ok_or_else(invalid)?);
+        }
+    }
+    for (i, view) in views.into_iter().enumerate() {
+        for section in ["Web", "TCP", "AllowFunnel"] {
+            let Some(map) = view.get(section).filter(|v| !v.is_null()) else { continue };
+            for (addr, entry) in map.as_object().ok_or_else(invalid)? {
+                let port = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).ok_or_else(invalid)?;
+                let backed = routes.iter().any(|r| r.https_port == port);
+                let occupied = match section {
+                    "Web" => {
+                        let handlers = entry.get("Handlers").and_then(|v| v.as_object()).ok_or_else(invalid)?;
+                        handlers.len() != 1 || !handlers.contains_key("/") || !backed
+                            || entry.pointer("/Handlers/~1/Proxy").and_then(|v| v.as_str()).is_none()
+                    }
+                    "TCP" => !backed || entry.get("TCPForward").is_some()
+                        || entry.get("HTTPS").and_then(|v| v.as_bool()) != Some(true),
+                    _ => entry.as_bool().ok_or_else(invalid)? && view.get("Web").and_then(|v| v.get(addr)).is_none(),
+                };
+                if i > 0 || occupied { reserved.insert(port); }
+            }
+        }
+    }
+    for https_port in reserved {
+        routes.push(TailscaleRouteInfo {
+            https_port, local_port: None, target: String::new(), funnel_public: false, url: String::new(),
+        });
+    }
+    Ok(routes)
 }
 
 pub fn reclaim_stale_funnel_routes<F, R>(
@@ -220,14 +263,13 @@ where
             .iter()
             .filter(|r| r.https_port == port)
             .collect();
-        if matching.is_empty() {
+        if matching.len() != 1 {
             continue;
         }
         let all_stale_funnel = matching.iter().all(|r| {
             r.funnel_public
                 && r.local_port != Some(effective_port)
-                && is_loopback_route_target(&r.target)
-                && r.local_port.is_some_and(|p| p != 0 && !is_listening(p))
+                && r.local_port.is_some_and(|p| exact_local_root(r, p) && !is_listening(p))
         });
         if all_stale_funnel {
             let flag = format!("--https={}", port);
@@ -269,18 +311,22 @@ pub fn choose_tailscale_port(
         } else {
             8443
         };
+        if active_routes.iter().any(|r| r.https_port == p && (r.funnel_public || !exact_local_root(r, effective_port))) {
+            return Err(AppError::Tunnel(format!("Tailscale 的 {p} 端口已有其他映射，请选择空闲端口")));
+        }
         return Ok(p);
     }
 
     if let Some(existing) = active_routes.iter().find(|r| {
-        r.local_port == Some(effective_port) && TAILSCALE_FUNNEL_PORTS.contains(&r.https_port)
+        r.funnel_public && exact_local_root(r, effective_port)
+            && TAILSCALE_FUNNEL_PORTS.contains(&r.https_port)
+            && active_routes.iter().filter(|other| other.https_port == r.https_port).count() == 1
     }) {
         return Ok(existing.https_port);
     }
 
     let occupied: HashSet<u16> = active_routes
         .iter()
-        .filter(|r| r.local_port != Some(effective_port))
         .map(|r| r.https_port)
         .collect();
 
@@ -342,17 +388,31 @@ pub fn expose_service_tailscale(
         "serve"
     };
     let bin = PathBuf::from(bin_str);
-    let effective_routes = if mode == "funnel" {
-        reclaim_stale_funnel_routes(
-            &env.active_routes,
-            effective_port,
-            is_local_port_listening,
-            |args| run_cmd_timeout(&bin, args, Duration::from_secs(4)),
-        )
-    } else {
-        env.active_routes.clone()
+    let read_routes = || {
+        let raw = run_cmd_timeout(&bin, &["serve", "status", "--json"], Duration::from_secs(3))
+            .map_err(|_| AppError::Tunnel("暂时读不到 Tailscale 映射，未更改端口，请稍后重试".into()))?;
+        allocation_routes(&raw)
     };
-    let ts_port = choose_tailscale_port(profile, effective_port, mode, &effective_routes)?;
+    let routes = read_routes()?;
+    let ts_port = match choose_tailscale_port(profile, effective_port, mode, &routes) {
+        Ok(port) => port,
+        // Reclaim only the selected service's previous direct binding when
+        // moving it behind a gate and all public slots are already occupied.
+        Err(err) if mode == "funnel" && profile.port != 0 && profile.port != effective_port => {
+            let prior: Vec<_> = routes.iter().filter(|r| r.https_port == profile.tailscale_port)
+                .cloned().collect();
+            if prior.len() != 1 || !exact_local_root(&prior[0], profile.port) {
+                return Err(err);
+            }
+            let remaining = reclaim_stale_funnel_routes(
+                &prior, effective_port, is_local_port_listening,
+                |args| run_cmd_timeout(&bin, args, Duration::from_secs(4)),
+            );
+            if !remaining.is_empty() { return Err(err); }
+            choose_tailscale_port(profile, effective_port, mode, &read_routes()?)?
+        }
+        Err(err) => return Err(err),
+    };
     let port_flag = format!("--https={}", ts_port);
     let target = format!("http://127.0.0.1:{}", effective_port);
 
@@ -520,6 +580,26 @@ mod revoke_tests {
     }
 
     #[test]
+    fn allocation_avoids_shared_static_private_tcp_and_foreground_bindings() {
+        let profile = crate::config::default_hub_services().remove(0);
+        let raw = r#"{"Web":{
+            "host:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3010"}}},
+            "host:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3010"},"/docs":{"Path":"docs"}}}
+        },"AllowFunnel":{"host:8443":true},"TCP":{"3010":{"TCPForward":"localhost:9000"}}}"#;
+        let routes = allocation_routes(raw).unwrap();
+        assert_eq!(choose_tailscale_port(&profile, 3010, "funnel", &routes).unwrap(), 10000);
+        assert!(choose_tailscale_port(&profile, 3010, "serve", &routes).is_err());
+        let mut busy = routes.clone();
+        busy.extend(allocation_routes(r#"{"Foreground":{"app":{"TCP":{"10000":{"HTTPS":true}}}}}"#).unwrap());
+        assert!(choose_tailscale_port(&profile, 3010, "funnel", &busy).is_err());
+        let remaining = reclaim_stale_funnel_routes(&busy, 4000, |_| false, |_| panic!("shared or private"));
+        assert_eq!(remaining.len(), busy.len());
+        assert!(allocation_routes(r#"{"Web":[]}"#).is_err());
+        assert!(allocation_routes("not json").is_err());
+        assert!(allocation_routes("{}").unwrap().is_empty());
+    }
+
+    #[test]
     fn confirms_removal_and_preserves_foreign_backends() {
         let profile = crate::config::default_hub_services().remove(0);
         for scenario in ["failure", "residual", "foreign", "removed"] {
@@ -538,6 +618,49 @@ mod revoke_tests {
             assert_eq!(closes, usize::from(scenario != "foreign"));
         }
     }
+}
+
+// Called only from an explicit user action, never during a health check.
+// No preferences are supplied. A rejected reconnect is left for the tray UI.
+#[cfg(any(windows, test))]
+fn resume_stopped_client(mut run: impl FnMut(&[&str]) -> Result<String, String>) -> String {
+    let state = |text: String| {
+        serde_json::from_str::<serde_json::Value>(&text).ok()
+            .and_then(|v| v["BackendState"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let before = run(&["status", "--json"]).map(state).unwrap_or_default();
+    if before != "Stopped" {
+        return before;
+    }
+    if run(&["up"]).is_err() {
+        return before;
+    }
+    run(&["status", "--json"]).map(state).unwrap_or_default()
+}
+
+#[test]
+fn resume_only_stopped_and_verify_after_up() {
+    for before in ["Stopped", "Running", "NeedsLogin", "Starting", "Unknown"] {
+        let mut attempts = 0;
+        let result = resume_stopped_client(|args| {
+            if args == ["up"] {
+                attempts += 1;
+                return Ok(String::new());
+            }
+            assert_eq!(args, ["status", "--json"]);
+            let status = if attempts == 0 { before } else { "Running" };
+            Ok(serde_json::json!({"BackendState":status}).to_string())
+        });
+        assert_eq!(attempts, usize::from(before == "Stopped"));
+        assert_eq!(result, if before == "Stopped" { "Running" } else { before });
+    }
+    let stayed_off = resume_stopped_client(|args| match args {
+        ["status", "--json"] => Ok(r#"{"BackendState":"Stopped"}"#.to_owned()),
+        ["up"] => Err("not allowed".into()),
+        _ => panic!("unexpected parameters"),
+    });
+    assert_eq!(stayed_off, "Stopped");
 }
 
 pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, AppError> {
@@ -577,24 +700,36 @@ pub fn launch_tailscale_gui_or_install(action: &str) -> Result<HubActionResult, 
             }
 
             let ipn = PathBuf::from(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
-            if ipn.is_file() {
-                let _ = Command::new(&ipn).spawn();
+            let opened = ipn.is_file() && Command::new(&ipn).spawn().is_ok();
+            if let Some(ts) = find_tailscale_bin() {
+                let status = resume_stopped_client(|args| {
+                    run_cmd_timeout(&ts, args, Duration::from_secs(5))
+                });
+                super::invalidate_hub_env_cache();
+                let message = match status.as_str() {
+                    "Running" => "Tailscale 已连接，右下角托盘可查看状态。请返回智枢刷新。",
+                    "Stopped" => "开关仍关闭。请点右下角托盘（含隐藏图标）的 Tailscale，打开连接后刷新。",
+                    "NeedsLogin" if opened => "请从右下角托盘打开 Tailscale，完成登录后刷新。",
+                    "NeedsLogin" => {
+                        hidden_command(&ts).arg("up").spawn()
+                            .map_err(|_| AppError::Io("无法打开登录，请从开始菜单启动 Tailscale。".into()))?;
+                        "请在浏览器登录 Tailscale，完成后回智枢刷新。"
+                    }
+                    "Starting" => "Tailscale 正在连接，请稍后在右下角托盘查看状态。",
+                    _ if opened => "请查看右下角托盘中的 Tailscale 图标，确认服务和连接开关后刷新。",
+                    _ => return Err(AppError::Config("未能启动 Tailscale，请从开始菜单打开并检查后台服务。".into())),
+                };
                 return Ok(HubActionResult {
-                    ok: true,
-                    message: if svc_stopped {
-                        "已拉起 Tailscale 后台服务与客户端（若弹出系统授权请点「是」），登录好回来点「刷新」即可。".to_string()
-                    } else {
-                        "已打开 Tailscale 客户端（看右下角托盘图标登录/连接即可）。".to_string()
-                    },
+                    ok: status != "Stopped",
+                    message: message.into(),
                     url: None,
                     detail: None,
                 });
             }
-            if let Some(ts) = find_tailscale_bin() {
-                let _ = hidden_command(&ts).arg("up").spawn();
+            if opened {
                 return Ok(HubActionResult {
                     ok: true,
-                    message: "已发送 Tailscale 启动指令，请留意弹出的登录页。".to_string(),
+                    message: "请在右下角托盘（含隐藏图标）打开 Tailscale，登录并连接后刷新。".into(),
                     url: None,
                     detail: None,
                 });

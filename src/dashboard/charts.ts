@@ -4,6 +4,7 @@
  * unit-tested directly under `node --test`.
  */
 
+import { parseDateKeyUtcMs } from '../shared/analytics.ts';
 import type { ModelUsageItem, MonitorSnapshot } from '../shared/ipc.ts';
 
 export type ChartMetric = 'tokens' | 'cost';
@@ -469,6 +470,11 @@ export function candleChart(
   };
 }
 
+function calendarKey(value: unknown): string | null {
+  const key = String(value ?? '').trim().slice(0, 10);
+  return parseDateKeyUtcMs(key) === null ? null : key;
+}
+
 export function contribHeatmap(
   daily: readonly HeatmapIntensityEntry[],
   options: HeatmapOptions = {},
@@ -479,12 +485,14 @@ export function contribHeatmap(
 
   const intensities = new Map<string, number>();
   const values = new Map<string, UsageMetricValue>();
-  let minDate = options.startDate ? String(options.startDate).slice(0, 10) : null;
-  let maxDate = options.endDate ? String(options.endDate).slice(0, 10) : null;
+  const first = calendarKey(options.startDate);
+  const last = calendarKey(options.endDate);
+  let minDate = first;
+  let maxDate = last;
 
   for (const d of Array.isArray(daily) ? daily : []) {
-    const key = String(d.date).slice(0, 10);
-    if (!key) continue;
+    const key = calendarKey(d?.date);
+    if (!key || (first && key < first) || (last && key > last)) continue;
     const rawIntensity =
       intensityKey === 'costIntensity'
         ? d.costIntensity
@@ -493,11 +501,11 @@ export function contribHeatmap(
           : d.intensity;
     intensities.set(key, n(rawIntensity));
     values.set(key, { tokens: n(d.tokens), cost: n(d.cost) });
-    if (!options.startDate && (!minDate || key < minDate)) minDate = key;
-    if (!options.endDate && (!maxDate || key > maxDate)) maxDate = key;
+    if (!first && (!minDate || key < minDate)) minDate = key;
+    if (!last && (!maxDate || key > maxDate)) maxDate = key;
   }
 
-  if (!minDate || !maxDate) {
+  if (!minDate || !maxDate || minDate > maxDate) {
     return { cells: [], width: 0, height: 0, weeks: 0, monthLabels: [], cell, gap };
   }
 
@@ -546,12 +554,17 @@ export function rollingYearHeatmap(
   daily: readonly DailyChartEntry[],
   options: RollingYearHeatmapOptions = {},
 ): HeatmapModel {
-  const endDate = String(options.endDate ?? localDayKey()).slice(0, 10);
+  const endDate = calendarKey(options.endDate) ?? localDayKey();
   const cell = options.cell ?? 11;
   const gap = options.gap ?? 3;
-  const daysWindow = Math.max(7, Math.round(options.daysWindow ?? 370));
+  const daysWindow = Number.isFinite(options.daysWindow) ? Math.max(7, Math.round(options.daysWindow ?? 370)) : 370;
   const startDate = addDaysUTC(endDate, -(daysWindow - 1));
-  const enriched = computeHeatmapIntensities(daily);
+  // Older peaks and calendar padding must not distort the visible colour scale.
+  const visible = daily.filter((row) => {
+    const key = calendarKey(row?.date);
+    return key && key >= startDate && key <= endDate;
+  });
+  const enriched = computeHeatmapIntensities(visible);
   return contribHeatmap(enriched, {
     cell,
     gap,
@@ -1027,9 +1040,9 @@ export function fillCalendarDailyEntries(
   startDate: string,
   endDate: string,
 ): DailyChartEntry[] {
-  const start = String(startDate ?? '').slice(0, 10);
-  const end = String(endDate ?? '').slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || end < start) {
+  const start = calendarKey(startDate);
+  const end = calendarKey(endDate);
+  if (!start || !end || end < start) {
     return [...entries];
   }
   const span = daysBetweenKeys(start, end);
@@ -1058,16 +1071,11 @@ export function clampDaily<T extends { date?: unknown }>(
   if (!Number.isFinite(num) || num <= 0) return arr;
   const days = Math.max(1, Math.round(num));
 
-  const explicitEnd =
-    typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(endDate.trim())
-      ? endDate.trim().slice(0, 10)
-      : null;
-
-  let maxDate: string | null = explicitEnd;
+  let maxDate = calendarKey(endDate);
   if (!maxDate) {
     for (const item of arr) {
-      const k = String(item?.date ?? '').slice(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(k) && (!maxDate || k > maxDate)) {
+      const k = calendarKey(item?.date);
+      if (k && (!maxDate || k > maxDate)) {
         maxDate = k;
       }
     }
@@ -1076,8 +1084,8 @@ export function clampDaily<T extends { date?: unknown }>(
 
   const startKey = addDaysUTC(maxDate, -(days - 1));
   return arr.filter((item) => {
-    const k = String(item?.date ?? '').slice(0, 10);
-    return /^\d{4}-\d{2}-\d{2}$/.test(k) && k >= startKey && k <= maxDate;
+    const k = calendarKey(item?.date);
+    return !!k && k >= startKey && k <= maxDate;
   });
 }
 
