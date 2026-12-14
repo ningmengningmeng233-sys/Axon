@@ -1811,3 +1811,86 @@ test('status object never rendered with key fields', () => {
   const wqCss = panelCss.slice(wqCssIdx);
   assert.doesNotMatch(wqCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'new .wq-* CSS must use only CSS variables, zero hardcoded hex/rgb');
 });
+
+test('watermark mounted on four pages', () => {
+  const root = new URL('../../', import.meta.url);
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const fpView = readFileSync(new URL('src/dashboard/fingerprint_view.ts', root), 'utf8');
+
+  assert.match(panelMain, /mountWatermark\(/);
+  assert.match(panelMain, /page:\s*'home'/);
+  assert.match(panelMain, /page:\s*'trends'/);
+  assert.match(dashMain, /mountWatermark\(/);
+  assert.match(dashMain, /page:\s*'dash'/);
+  assert.match(fpView, /mountWatermark\(/);
+  assert.match(fpView, /page:\s*'verify'/);
+});
+
+test('watermark layer is pointer-events none and not labeled', () => {
+  const root = new URL('../../', import.meta.url);
+  const overlaySrc = readFileSync(new URL('src/shared/watermark/overlay.ts', root), 'utf8');
+
+  assert.ok(
+    overlaySrc.includes("pointerEvents = 'none'") || overlaySrc.includes('pointer-events: none'),
+    'overlay.ts must set pointer-events none',
+  );
+
+  const forbidden = '\u6c34\u5370';
+  const relPaths = [
+    'index.html',
+    'dashboard.html',
+    'approve.html',
+    'ball.html',
+    'ball-menu.html',
+    'edge-dock.html',
+    'src/approve/approve.css',
+    'src/approve/main.ts',
+    'src/ball-menu/main.ts',
+    'src/ball-menu/menu.css',
+    'src/ball/ball.css',
+    'src/ball/main.ts',
+    'src/ball/orb_canvas.ts',
+    'src/dashboard/bridge_fp_view.ts',
+    'src/dashboard/charts.ts',
+    'src/dashboard/dashboard.css',
+    'src/dashboard/fingerprint_view.ts',
+    'src/dashboard/main.ts',
+    'src/edge-dock/dock.css',
+    'src/edge-dock/main.ts',
+    'src/panel/analytics_views.ts',
+    'src/panel/hub_wizard.ts',
+    'src/panel/logic.ts',
+    'src/panel/main.ts',
+    'src/panel/panel.css',
+    'src/panel/ui_contract.test.ts',
+    'src/panel/webquota_view.ts',
+    'src/shared/analytics.ts',
+    'src/shared/brand_guard.ts',
+    'src/shared/brand_icons.ts',
+    'src/shared/diff.ts',
+    'src/shared/format.ts',
+    'src/shared/glisse.css',
+    'src/shared/glisse_glass.ts',
+    'src/shared/icons.ts',
+    'src/shared/ipc.ts',
+    'src/shared/prism_fx.ts',
+    'src/shared/themes.ts',
+    'src/shared/ui_moments.ts',
+    'src/shared/watermark/codec.ts',
+    'src/shared/watermark/overlay.ts',
+  ];
+  for (const rel of relPaths) {
+    const content = readFileSync(new URL(rel, root), 'utf8');
+    assert.equal(content.includes(forbidden), false, `forbidden term found in ${rel}`);
+  }
+});
+
+test('watermark redraw only on update or resize', () => {
+  const root = new URL('../../', import.meta.url);
+  const overlaySrc = readFileSync(new URL('src/shared/watermark/overlay.ts', root), 'utf8');
+
+  assert.equal(overlaySrc.includes('requestAnimationFrame'), false, 'overlay.ts must not use requestAnimationFrame');
+  assert.equal(overlaySrc.includes('setInterval'), false, 'overlay.ts must not use setInterval');
+  assert.match(overlaySrc, /ResizeObserver/);
+});
