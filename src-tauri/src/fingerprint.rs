@@ -5693,18 +5693,43 @@ pub struct SpeedWindowPoint {
     pub tps: f64,
 }
 
+fn default_legacy_sample_kind() -> String {
+    String::new()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeedRoundResult {
     pub round: u32,
-    pub ttft_ms: u64,
+    #[serde(default = "default_legacy_sample_kind")]
+    pub sample_kind: String, // "complete_stream" | "non_stream" | "partial_stream" | "timeout" | "failed"
+    #[serde(default)]
+    pub protocol_eof_observed: bool,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default)]
+    pub ttft_ms: Option<u64>,
     pub total_ms: u64,
-    pub decode_ms: u64,
+    #[serde(default)]
+    pub decode_ms: Option<u64>,
     pub output_tokens: u32,
-    pub decode_tps: f64,
-    pub peak_tps: f64,
-    pub tpot_ms: f64,
-    pub itl_jitter_ms: f64,
-    pub max_stutter_ms: u64,
+    #[serde(default)]
+    pub decode_tps: Option<f64>,
+    #[serde(default)]
+    pub peak_tps: Option<f64>,
+    #[serde(default)]
+    pub tpot_ms: Option<f64>,
+    #[serde(default)]
+    pub itl_jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub max_stutter_ms: Option<u64>,
+    #[serde(default)]
+    pub overall_tps: Option<f64>,
+    #[serde(default)]
+    pub grade: Option<String>,
+    #[serde(default)]
+    pub unrated_reason: Option<String>,
+    #[serde(default)]
+    pub rankable: bool,
     pub timeline: Vec<SpeedWindowPoint>,
     pub error: Option<String>,
 }
@@ -5716,14 +5741,36 @@ pub struct SpeedTestReport {
     pub model: String,
     pub rounds_requested: u32,
     pub rounds_succeeded: u32,
-    pub ttft_p50_ms: u64,
-    pub ttft_p95_ms: u64,
-    pub decode_tps_avg: f64,
-    pub peak_tps: f64,
-    pub tpot_avg_ms: f64,
-    pub itl_jitter_ms: f64,
-    pub max_stutter_ms: u64,
-    pub smoothness_grade: String, // "丝滑" | "平稳" | "轻微抖动" | "明显卡顿"
+    #[serde(default = "default_legacy_sample_kind")]
+    pub sample_kind: String,
+    #[serde(default)]
+    pub rankable: bool,
+    #[serde(default)]
+    pub protocol_eof_observed: bool,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default)]
+    pub total_ms: Option<u64>,
+    #[serde(default)]
+    pub ttft_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub ttft_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub decode_tps_avg: Option<f64>,
+    #[serde(default)]
+    pub peak_tps: Option<f64>,
+    #[serde(default)]
+    pub tpot_avg_ms: Option<f64>,
+    #[serde(default)]
+    pub itl_jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub max_stutter_ms: Option<u64>,
+    #[serde(default)]
+    pub overall_tps: Option<f64>,
+    #[serde(default)]
+    pub smoothness_grade: Option<String>, // "丝滑" | "平稳" | "轻微抖动" | "明显卡顿"
+    #[serde(default)]
+    pub unrated_reason: Option<String>,
     pub timeline: Vec<SpeedWindowPoint>,
     pub rounds: Vec<SpeedRoundResult>,
     pub tested_at_ms: u64,
@@ -5797,6 +5844,14 @@ pub fn percentile_u64(sorted: &[u64], pct: f64) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoundCompletionStatus {
+    CompleteStream,
+    NonStream,
+    PartialStream { reason: Option<String> },
+    Timeout,
+}
+
 /// Computes single-round streaming speed metrics strictly deducting TTFT from decode time.
 /// `chunk_events`: list of `(elapsed_ms_since_request_start, estimated_tokens)` for each non-empty content delta.
 pub fn compute_round_speed_metrics(
@@ -5805,45 +5860,246 @@ pub fn compute_round_speed_metrics(
     chunk_events: &[(u64, u32)],
     reported_output_tokens: Option<u32>,
 ) -> SpeedRoundResult {
+    let status = if chunk_events.is_empty() {
+        RoundCompletionStatus::NonStream
+    } else {
+        RoundCompletionStatus::CompleteStream
+    };
+    compute_round_speed_metrics_with_status(
+        round,
+        total_ms,
+        chunk_events,
+        reported_output_tokens,
+        status,
+    )
+}
+
+pub fn compute_round_speed_metrics_with_status(
+    round: u32,
+    total_ms: u64,
+    chunk_events: &[(u64, u32)],
+    reported_output_tokens: Option<u32>,
+    status: RoundCompletionStatus,
+) -> SpeedRoundResult {
+    match status {
+        RoundCompletionStatus::NonStream => {
+            let tokens = reported_output_tokens.unwrap_or(0);
+            let safe_total = total_ms.max(1);
+            if tokens == 0 {
+                let msg = "接口未返回可计量的输出内容".to_string();
+                return SpeedRoundResult {
+                    round,
+                    sample_kind: "failed".into(),
+                    protocol_eof_observed: false,
+                    sample_count: 0,
+                    ttft_ms: None,
+                    total_ms: safe_total,
+                    decode_ms: None,
+                    output_tokens: 0,
+                    decode_tps: None,
+                    peak_tps: None,
+                    tpot_ms: None,
+                    itl_jitter_ms: None,
+                    max_stutter_ms: None,
+                    overall_tps: None,
+                    grade: None,
+                    unrated_reason: Some(msg.clone()),
+                    rankable: false,
+                    timeline: Vec::new(),
+                    error: Some(msg),
+                };
+            }
+            let overall_tps = round1(tokens as f64 / (safe_total as f64 / 1000.0));
+            return SpeedRoundResult {
+                round,
+                sample_kind: "non_stream".into(),
+                protocol_eof_observed: true,
+                sample_count: 0,
+                ttft_ms: None,
+                total_ms: safe_total,
+                decode_ms: None,
+                output_tokens: tokens,
+                decode_tps: None,
+                peak_tps: None,
+                tpot_ms: None,
+                itl_jitter_ms: None,
+                max_stutter_ms: None,
+                overall_tps: Some(overall_tps),
+                grade: None,
+                unrated_reason: Some(
+                    "服务端返回非流式整包响应，无分块时间戳（未测 TTFT 与停顿，不参与排行）".into(),
+                ),
+                rankable: false,
+                timeline: Vec::new(),
+                error: None,
+            };
+        }
+        RoundCompletionStatus::Timeout => {
+            let sample_count = chunk_events.len();
+            let raw_est_sum: u32 = chunk_events.iter().map(|(_, t)| (*t).max(1)).sum();
+            let output_tokens = reported_output_tokens.filter(|&n| n > 0).unwrap_or({
+                if sample_count > 0 {
+                    raw_est_sum.max(sample_count as u32)
+                } else {
+                    0
+                }
+            });
+            let first_ms = chunk_events.first().map(|e| e.0);
+            let last_ms = chunk_events.last().map(|e| e.0).unwrap_or(0);
+            let safe_total = total_ms.max(last_ms).max(1);
+            let reason = if sample_count > 0 {
+                format!(
+                    "流式响应超时中断（20s 无后续数据，已保留 {} 个输出块，不参与排行）",
+                    sample_count
+                )
+            } else {
+                "流式响应超时（20s 未收到有效输出块）".to_string()
+            };
+            let overall_tps = (output_tokens > 0)
+                .then(|| round1(output_tokens as f64 / (safe_total as f64 / 1000.0)));
+            return SpeedRoundResult {
+                round,
+                sample_kind: "timeout".into(),
+                protocol_eof_observed: false,
+                sample_count,
+                ttft_ms: first_ms,
+                total_ms: safe_total,
+                decode_ms: None,
+                output_tokens,
+                decode_tps: None,
+                peak_tps: None,
+                tpot_ms: None,
+                itl_jitter_ms: None,
+                max_stutter_ms: None,
+                overall_tps,
+                grade: None,
+                unrated_reason: Some(reason.clone()),
+                rankable: false,
+                timeline: Vec::new(),
+                error: if sample_count == 0 && output_tokens == 0 {
+                    Some(reason)
+                } else {
+                    None
+                },
+            };
+        }
+        RoundCompletionStatus::PartialStream { reason } => {
+            let sample_count = chunk_events.len();
+            let raw_est_sum: u32 = chunk_events.iter().map(|(_, t)| (*t).max(1)).sum();
+            let output_tokens = reported_output_tokens.filter(|&n| n > 0).unwrap_or({
+                if sample_count > 0 {
+                    raw_est_sum.max(sample_count as u32)
+                } else {
+                    0
+                }
+            });
+            let first_ms = chunk_events.first().map(|e| e.0);
+            let last_ms = chunk_events.last().map(|e| e.0).unwrap_or(0);
+            let safe_total = total_ms.max(last_ms).max(1);
+            let reason_text = reason.unwrap_or_else(|| {
+                if sample_count > 0 {
+                    format!(
+                        "流式响应提前中断，未观察到协议结束信号（已保留 {} 个输出块，不参与排行）",
+                        sample_count
+                    )
+                } else {
+                    "流式读取中断，未收到有效输出".to_string()
+                }
+            });
+            let overall_tps = (output_tokens > 0)
+                .then(|| round1(output_tokens as f64 / (safe_total as f64 / 1000.0)));
+            let is_empty_fail = sample_count == 0 && output_tokens == 0;
+            return SpeedRoundResult {
+                round,
+                sample_kind: if is_empty_fail {
+                    "failed".into()
+                } else {
+                    "partial_stream".into()
+                },
+                protocol_eof_observed: false,
+                sample_count,
+                ttft_ms: first_ms,
+                total_ms: safe_total,
+                decode_ms: None,
+                output_tokens,
+                decode_tps: None,
+                peak_tps: None,
+                tpot_ms: None,
+                itl_jitter_ms: None,
+                max_stutter_ms: None,
+                overall_tps,
+                grade: None,
+                unrated_reason: Some(reason_text.clone()),
+                rankable: false,
+                timeline: Vec::new(),
+                error: if is_empty_fail {
+                    Some(reason_text)
+                } else {
+                    None
+                },
+            };
+        }
+        RoundCompletionStatus::CompleteStream => {}
+    }
+
     if chunk_events.is_empty() {
         let tokens = reported_output_tokens.unwrap_or(0);
         let safe_total = total_ms.max(1);
-        let tps = if tokens > 0 {
-            round1(tokens as f64 / (safe_total as f64 / 1000.0))
-        } else {
-            0.0
-        };
-        let tpot = if tokens > 0 {
-            round1(safe_total as f64 / tokens as f64)
-        } else {
-            0.0
-        };
-        let timeline = if tokens > 0 {
-            let end_sec = round2(safe_total as f64 / 1000.0).max(0.1);
-            vec![
-                SpeedWindowPoint { sec: 0.0, tps },
-                SpeedWindowPoint { sec: end_sec, tps },
-            ]
-        } else {
-            Vec::new()
-        };
+        let msg = "流式接口未返回任何输出块".to_string();
         return SpeedRoundResult {
             round,
-            ttft_ms: safe_total,
+            sample_kind: "failed".into(),
+            protocol_eof_observed: true,
+            sample_count: 0,
+            ttft_ms: None,
             total_ms: safe_total,
-            decode_ms: safe_total,
+            decode_ms: None,
             output_tokens: tokens,
-            decode_tps: tps,
-            peak_tps: tps,
-            tpot_ms: tpot,
-            itl_jitter_ms: 0.0,
-            max_stutter_ms: 0,
-            timeline,
-            error: if tokens == 0 {
-                Some("接口未返回可计量的输出内容".into())
-            } else {
-                None
-            },
+            decode_tps: None,
+            peak_tps: None,
+            tpot_ms: None,
+            itl_jitter_ms: None,
+            max_stutter_ms: None,
+            overall_tps: (tokens > 0)
+                .then(|| round1(tokens as f64 / (safe_total as f64 / 1000.0))),
+            grade: None,
+            unrated_reason: Some(msg.clone()),
+            rankable: false,
+            timeline: Vec::new(),
+            error: Some(msg),
+        };
+    }
+
+    if chunk_events.len() == 1 {
+        let first_ms = chunk_events[0].0;
+        let safe_total = total_ms.max(first_ms).max(1);
+        let raw_est = chunk_events[0].1.max(1);
+        let output_tokens = reported_output_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or(raw_est);
+        let overall_tps = round1(output_tokens as f64 / (safe_total as f64 / 1000.0));
+        return SpeedRoundResult {
+            round,
+            sample_kind: "partial_stream".into(),
+            protocol_eof_observed: true,
+            sample_count: 1,
+            ttft_ms: Some(first_ms),
+            total_ms: safe_total,
+            decode_ms: None,
+            output_tokens,
+            decode_tps: None,
+            peak_tps: None,
+            tpot_ms: None,
+            itl_jitter_ms: None,
+            max_stutter_ms: None,
+            overall_tps: Some(overall_tps),
+            grade: None,
+            unrated_reason: Some(
+                "仅收到 1 个输出块，样本不足，无法估算 ITL 抖动与纯生成速度（不参与排行）".into(),
+            ),
+            rankable: false,
+            timeline: Vec::new(),
+            error: None,
         };
     }
 
@@ -5856,6 +6112,7 @@ pub fn compute_round_speed_metrics(
     let output_tokens = reported_output_tokens
         .filter(|&n| n > 0)
         .unwrap_or(raw_est_sum.max(chunk_events.len() as u32));
+    let overall_tps = Some(round1(output_tokens as f64 / (safe_total as f64 / 1000.0)));
 
     // Scale each chunk's token weight proportionally to match reported_output_tokens.
     let scale = if raw_est_sum > 0 {
@@ -5875,15 +6132,15 @@ pub fn compute_round_speed_metrics(
     let (decode_tps, tpot_ms) = if decode_ms > 0 && output_tokens > 1 {
         let decode_tokens = (output_tokens - 1) as f64;
         let decode_sec = decode_ms as f64 / 1000.0;
-        (round1(decode_tokens / decode_sec), round1(decode_ms as f64 / decode_tokens))
-    } else if output_tokens > 0 {
-        let sec = safe_total as f64 / 1000.0;
-        (round1(output_tokens as f64 / sec), round1(safe_total as f64 / output_tokens as f64))
+        (
+            Some(round1(decode_tokens / decode_sec)),
+            Some(round1(decode_ms as f64 / decode_tokens)),
+        )
     } else {
-        (0.0, 0.0)
+        (None, None)
     };
 
-    // Inter-Token/Chunk Latency (ITL) standard deviation and max stutter.
+    // Inter-Chunk Latency (ITL) sample standard deviation and max stutter.
     let mut itls: Vec<f64> = Vec::with_capacity(chunk_events.len().saturating_sub(1));
     let mut max_stutter_ms: u64 = 0;
     for pair in chunk_events.windows(2) {
@@ -5903,71 +6160,98 @@ pub fn compute_round_speed_metrics(
             })
             .sum::<f64>()
             / (itls.len() - 1) as f64;
-        round1(var.sqrt())
+        Some(round1(var.sqrt()))
     } else {
-        0.0
+        None
     };
 
-    // 1-second sliding window TPS timeline across the decode span.
-    let total_decode_sec = (decode_ms as f64 / 1000.0).max(0.2);
-    let step = if total_decode_sec <= 5.0 {
-        0.25
-    } else if total_decode_sec <= 15.0 {
-        0.5
+    let (timeline, peak_tps) = if let Some(dtps) = decode_tps {
+        let total_decode_sec = (decode_ms as f64 / 1000.0).max(0.2);
+        let step = if total_decode_sec <= 5.0 {
+            0.25
+        } else if total_decode_sec <= 15.0 {
+            0.5
+        } else {
+            (total_decode_sec / 32.0).max(0.5)
+        };
+        let mut pts: Vec<SpeedWindowPoint> = Vec::new();
+        let mut peak = dtps;
+        let mut cursor = step.min(total_decode_sec);
+        let mut guard = 0usize;
+        while cursor <= total_decode_sec + 1e-6 && guard < 48 {
+            guard += 1;
+            let win_end = cursor.min(total_decode_sec);
+            let win_start = (win_end - 1.0).max(0.0);
+            let win_width = (win_end - win_start).max(0.2);
+            let win_tokens: f64 = scaled_events
+                .iter()
+                .filter(|(t, _)| *t >= win_start && *t <= win_end + 1e-6)
+                .map(|(_, tok)| *tok)
+                .sum();
+            let tps = round1(win_tokens / win_width);
+            if tps > peak {
+                peak = tps;
+            }
+            pts.push(SpeedWindowPoint {
+                sec: round2(win_end),
+                tps,
+            });
+            if (win_end - total_decode_sec).abs() < 1e-6 {
+                break;
+            }
+            cursor = (cursor + step).min(total_decode_sec);
+        }
+        if pts.is_empty() {
+            pts.push(SpeedWindowPoint {
+                sec: round2(total_decode_sec),
+                tps: dtps,
+            });
+        }
+        (pts, Some(round1(peak)))
     } else {
-        (total_decode_sec / 32.0).max(0.5)
+        (Vec::new(), None)
     };
-    let mut timeline: Vec<SpeedWindowPoint> = Vec::new();
-    let mut peak_tps = decode_tps;
-    let mut cursor = step.min(total_decode_sec);
-    let mut guard = 0usize;
-    while cursor <= total_decode_sec + 1e-6 && guard < 48 {
-        guard += 1;
-        let win_end = cursor.min(total_decode_sec);
-        let win_start = (win_end - 1.0).max(0.0);
-        let win_width = (win_end - win_start).max(0.2);
-        let win_tokens: f64 = scaled_events
-            .iter()
-            .filter(|(t, _)| *t >= win_start && *t <= win_end + 1e-6)
-            .map(|(_, tok)| *tok)
-            .sum();
-        let tps = round1(win_tokens / win_width);
-        if tps > peak_tps {
-            peak_tps = tps;
-        }
-        timeline.push(SpeedWindowPoint {
-            sec: round2(win_end),
-            tps,
-        });
-        if (win_end - total_decode_sec).abs() < 1e-6 {
-            break;
-        }
-        cursor = (cursor + step).min(total_decode_sec);
-    }
-    if timeline.is_empty() {
-        timeline.push(SpeedWindowPoint {
-            sec: round2(total_decode_sec),
-            tps: decode_tps,
-        });
-    }
+
+    let rankable = decode_tps.is_some();
+    let grade = if rankable {
+        Some(classify_smoothness_grade(max_stutter_ms, itl_jitter_ms.unwrap_or(0.0)).to_string())
+    } else {
+        None
+    };
 
     SpeedRoundResult {
         round,
-        ttft_ms: first_ms,
+        sample_kind: if rankable {
+            "complete_stream".into()
+        } else {
+            "partial_stream".into()
+        },
+        protocol_eof_observed: true,
+        sample_count: chunk_events.len(),
+        ttft_ms: Some(first_ms),
         total_ms: safe_total,
-        decode_ms,
+        decode_ms: Some(decode_ms),
         output_tokens,
         decode_tps,
-        peak_tps: round1(peak_tps),
+        peak_tps,
         tpot_ms,
         itl_jitter_ms,
-        max_stutter_ms,
+        max_stutter_ms: Some(max_stutter_ms),
+        overall_tps,
+        grade,
+        unrated_reason: if rankable {
+            None
+        } else {
+            Some("输出块在同一毫秒到达，无法扣除首字等待测算纯生成速度（不参与排行）".into())
+        },
+        rankable,
         timeline,
         error: None,
     }
 }
 
 /// Aggregates multiple speed test rounds into P50/P95 summary and smoothness grade.
+/// Only complete, multi-chunk, rankable streaming rounds contribute to leaderboard ranking & grade.
 pub fn aggregate_speed_test_report(
     protocol: String,
     host_hint: String,
@@ -5975,59 +6259,154 @@ pub fn aggregate_speed_test_report(
     rounds_requested: u32,
     rounds: Vec<SpeedRoundResult>,
 ) -> SpeedTestReport {
-    let ok_rounds: Vec<&SpeedRoundResult> = rounds
+    let rankable_rounds: Vec<&SpeedRoundResult> = rounds
         .iter()
-        .filter(|r| r.error.is_none() && r.output_tokens > 0)
+        .filter(|r| {
+            r.rankable
+                && r.sample_kind == "complete_stream"
+                && r.error.is_none()
+                && r.output_tokens > 0
+                && r.decode_tps.is_some()
+                && r.ttft_ms.is_some()
+        })
         .collect();
-    let rounds_succeeded = ok_rounds.len() as u32;
+    let rounds_succeeded = rankable_rounds.len() as u32;
 
-    if ok_rounds.is_empty() {
+    if rankable_rounds.is_empty() {
+        let has_non_stream = rounds.iter().any(|r| r.sample_kind == "non_stream");
+        let has_timeout = rounds.iter().any(|r| r.sample_kind == "timeout");
+        let has_partial = rounds.iter().any(|r| r.sample_kind == "partial_stream");
+        let sample_kind = if has_non_stream {
+            "non_stream"
+        } else if has_timeout {
+            "timeout"
+        } else if has_partial {
+            "partial_stream"
+        } else {
+            "failed"
+        }
+        .to_string();
+        let protocol_eof_observed = rounds.iter().any(|r| r.protocol_eof_observed);
+        let sample_count: usize = rounds.iter().map(|r| r.sample_count).sum();
+        let usable: Vec<&SpeedRoundResult> = rounds
+            .iter()
+            .filter(|r| r.error.is_none() && (r.sample_count > 0 || r.output_tokens > 0))
+            .collect();
+        let total_ms = if usable.is_empty() {
+            rounds
+                .iter()
+                .filter(|r| r.total_ms > 0)
+                .map(|r| r.total_ms)
+                .next()
+        } else {
+            let sum_ms: u64 = usable.iter().map(|r| r.total_ms).sum();
+            Some((sum_ms as f64 / usable.len() as f64).round() as u64)
+        };
+        let mut ttfts: Vec<u64> = usable.iter().filter_map(|r| r.ttft_ms).collect();
+        ttfts.sort_unstable();
+        let (ttft_p50_ms, ttft_p95_ms) = if ttfts.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(percentile_u64(&ttfts, 50.0)),
+                Some(percentile_u64(&ttfts, 95.0)),
+            )
+        };
+        let overall_vals: Vec<f64> = usable.iter().filter_map(|r| r.overall_tps).collect();
+        let overall_tps = if overall_vals.is_empty() {
+            None
+        } else {
+            Some(round1(
+                overall_vals.iter().sum::<f64>() / overall_vals.len() as f64,
+            ))
+        };
+        let unrated_reason = rounds
+            .iter()
+            .find_map(|r| r.unrated_reason.clone().or_else(|| r.error.clone()));
+
         return SpeedTestReport {
             protocol,
             host_hint,
             model,
             rounds_requested,
             rounds_succeeded: 0,
-            ttft_p50_ms: 0,
-            ttft_p95_ms: 0,
-            decode_tps_avg: 0.0,
-            peak_tps: 0.0,
-            tpot_avg_ms: 0.0,
-            itl_jitter_ms: 0.0,
-            max_stutter_ms: 0,
-            smoothness_grade: "明显卡顿".to_string(),
+            sample_kind,
+            rankable: false,
+            protocol_eof_observed,
+            sample_count,
+            total_ms,
+            ttft_p50_ms,
+            ttft_p95_ms,
+            decode_tps_avg: None,
+            peak_tps: None,
+            tpot_avg_ms: None,
+            itl_jitter_ms: None,
+            max_stutter_ms: None,
+            overall_tps,
+            smoothness_grade: None,
+            unrated_reason,
             timeline: Vec::new(),
             rounds,
             tested_at_ms: now_unix_ms(),
         };
     }
 
-    let mut ttfts: Vec<u64> = ok_rounds.iter().map(|r| r.ttft_ms).collect();
+    let mut ttfts: Vec<u64> = rankable_rounds.iter().filter_map(|r| r.ttft_ms).collect();
     ttfts.sort_unstable();
-    let ttft_p50_ms = percentile_u64(&ttfts, 50.0);
-    let ttft_p95_ms = percentile_u64(&ttfts, 95.0);
+    let ttft_p50_ms = Some(percentile_u64(&ttfts, 50.0));
+    let ttft_p95_ms = Some(percentile_u64(&ttfts, 95.0));
 
-    let n = ok_rounds.len() as f64;
-    let decode_tps_avg = round1(ok_rounds.iter().map(|r| r.decode_tps).sum::<f64>() / n);
-    let peak_tps = round1(
-        ok_rounds
+    let n = rankable_rounds.len() as f64;
+    let total_ms = Some(
+        (rankable_rounds.iter().map(|r| r.total_ms).sum::<u64>() as f64 / n).round() as u64,
+    );
+    let decode_tps_avg = round1(
+        rankable_rounds
             .iter()
-            .map(|r| r.peak_tps)
+            .filter_map(|r| r.decode_tps)
+            .sum::<f64>()
+            / n,
+    );
+    let peak_tps = round1(
+        rankable_rounds
+            .iter()
+            .filter_map(|r| r.peak_tps)
             .fold(0.0_f64, f64::max),
     );
-    let tpot_avg_ms = round1(ok_rounds.iter().map(|r| r.tpot_ms).sum::<f64>() / n);
-    let itl_jitter_ms = round1(ok_rounds.iter().map(|r| r.itl_jitter_ms).sum::<f64>() / n);
-    let max_stutter_ms = ok_rounds
+    let tpot_vals: Vec<f64> = rankable_rounds.iter().filter_map(|r| r.tpot_ms).collect();
+    let tpot_avg_ms = (!tpot_vals.is_empty())
+        .then(|| round1(tpot_vals.iter().sum::<f64>() / tpot_vals.len() as f64));
+    let jitter_vals: Vec<f64> = rankable_rounds
         .iter()
-        .map(|r| r.max_stutter_ms)
-        .max()
-        .unwrap_or(0);
-    let smoothness_grade = classify_smoothness_grade(max_stutter_ms, itl_jitter_ms).to_string();
+        .filter_map(|r| r.itl_jitter_ms)
+        .collect();
+    let itl_jitter_ms = (!jitter_vals.is_empty())
+        .then(|| round1(jitter_vals.iter().sum::<f64>() / jitter_vals.len() as f64));
+    let max_stutter_ms = rankable_rounds
+        .iter()
+        .filter_map(|r| r.max_stutter_ms)
+        .max();
+    let overall_vals: Vec<f64> = rankable_rounds
+        .iter()
+        .filter_map(|r| r.overall_tps)
+        .collect();
+    let overall_tps = (!overall_vals.is_empty())
+        .then(|| round1(overall_vals.iter().sum::<f64>() / overall_vals.len() as f64));
 
-    // Pick the median-TPS successful round's timeline as the representative curve.
-    let mut by_tps: Vec<&SpeedRoundResult> = ok_rounds.clone();
-    by_tps.sort_by(|a, b| a.decode_tps.total_cmp(&b.decode_tps));
+    let smoothness_grade = Some(
+        classify_smoothness_grade(max_stutter_ms.unwrap_or(0), itl_jitter_ms.unwrap_or(0.0))
+            .to_string(),
+    );
+
+    // Pick the median-TPS rankable round's timeline as the representative curve.
+    let mut by_tps: Vec<&SpeedRoundResult> = rankable_rounds.clone();
+    by_tps.sort_by(|a, b| {
+        a.decode_tps
+            .unwrap_or(0.0)
+            .total_cmp(&b.decode_tps.unwrap_or(0.0))
+    });
     let timeline = by_tps[by_tps.len() / 2].timeline.clone();
+    let sample_count: usize = rankable_rounds.iter().map(|r| r.sample_count).sum();
 
     SpeedTestReport {
         protocol,
@@ -6035,31 +6414,122 @@ pub fn aggregate_speed_test_report(
         model,
         rounds_requested,
         rounds_succeeded,
+        sample_kind: "complete_stream".into(),
+        rankable: true,
+        protocol_eof_observed: true,
+        sample_count,
+        total_ms,
         ttft_p50_ms,
         ttft_p95_ms,
-        decode_tps_avg,
-        peak_tps,
+        decode_tps_avg: Some(decode_tps_avg),
+        peak_tps: Some(peak_tps),
         tpot_avg_ms,
         itl_jitter_ms,
         max_stutter_ms,
+        overall_tps,
         smoothness_grade,
+        unrated_reason: None,
         timeline,
         rounds,
         tested_at_ms: now_unix_ms(),
     }
 }
 
-/// Extracts incremental text content and optional final output token count from a single SSE `data:` JSON payload.
-pub(crate) fn parse_sse_delta_payload(
+#[derive(Debug, Default)]
+pub(crate) struct IncrementalSseDecoder {
+    buf: Vec<u8>,
+}
+
+impl IncrementalSseDecoder {
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let raw = &self.buf[..nl_pos];
+            let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let line = match std::str::from_utf8(trimmed) {
+                Ok(s) => s.to_string(),
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        std::str::from_utf8(&trimmed[..valid])
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            lines.push(line);
+            self.buf.drain(..=nl_pos);
+        }
+        lines
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let trimmed = self.buf.strip_suffix(b"\r").unwrap_or(&self.buf);
+        let out = match std::str::from_utf8(trimmed) {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    std::str::from_utf8(&trimmed[..valid])
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        self.buf.clear();
+        if out.trim().is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SseEventInfo {
+    pub(crate) text: Option<String>,
+    pub(crate) usage: Option<u32>,
+    pub(crate) protocol_eof: bool,
+    pub(crate) terminal_frame: bool,
+}
+
+pub(crate) fn parse_sse_event(
     protocol: &str,
+    event_name: Option<&str>,
     data_str: &str,
-) -> (Option<String>, Option<u32>) {
+) -> SseEventInfo {
     let trimmed = data_str.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
-        return (None, None);
+    if trimmed == "[DONE]" {
+        return SseEventInfo {
+            text: None,
+            usage: None,
+            protocol_eof: true,
+            terminal_frame: true,
+        };
+    }
+    if trimmed.is_empty() {
+        let is_anthropic_stop = protocol == "anthropic" && event_name == Some("message_stop");
+        return SseEventInfo {
+            text: None,
+            usage: None,
+            protocol_eof: is_anthropic_stop,
+            terminal_frame: is_anthropic_stop,
+        };
     }
     let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-        return (None, None);
+        return SseEventInfo::default();
     };
     match protocol {
         "anthropic" => {
@@ -6075,14 +6545,14 @@ pub(crate) fn parse_sse_delta_payload(
                 .or_else(|| v.pointer("/message/usage/output_tokens"))
                 .and_then(|n| n.as_u64())
                 .map(|n| n as u32);
-            (
-                if text_out.is_empty() {
-                    None
-                } else {
-                    Some(text_out)
-                },
+            let is_msg_stop = event_name == Some("message_stop")
+                || v.get("type").and_then(|s| s.as_str()) == Some("message_stop");
+            SseEventInfo {
+                text: (!text_out.is_empty()).then_some(text_out),
                 usage,
-            )
+                protocol_eof: is_msg_stop,
+                terminal_frame: is_msg_stop,
+            }
         }
         "gemini" => {
             let mut text_out = String::new();
@@ -6109,14 +6579,16 @@ pub(crate) fn parse_sse_delta_payload(
             } else {
                 None
             };
-            (
-                if text_out.is_empty() {
-                    None
-                } else {
-                    Some(text_out)
-                },
+            let finish_reason = v
+                .pointer("/candidates/0/finishReason")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.is_empty() && s != "FINISH_REASON_UNSPECIFIED");
+            SseEventInfo {
+                text: (!text_out.is_empty()).then_some(text_out),
                 usage,
-            )
+                protocol_eof: finish_reason,
+                terminal_frame: false,
+            }
         }
         _ => {
             let mut text_out = String::new();
@@ -6138,17 +6610,20 @@ pub(crate) fn parse_sse_delta_payload(
                 .pointer("/usage/completion_tokens")
                 .and_then(|n| n.as_u64())
                 .map(|n| n as u32);
-            (
-                if text_out.is_empty() {
-                    None
-                } else {
-                    Some(text_out)
-                },
+            let finish_reason = v
+                .pointer("/choices/0/finish_reason")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.is_empty());
+            SseEventInfo {
+                text: (!text_out.is_empty()).then_some(text_out),
                 usage,
-            )
+                protocol_eof: finish_reason,
+                terminal_frame: false,
+            }
         }
     }
 }
+
 
 fn build_speed_stream_request(
     client: &reqwest::Client,
@@ -6265,6 +6740,29 @@ async fn run_single_speed_round(
     max_tokens: u32,
     round: u32,
 ) -> SpeedRoundResult {
+    run_single_speed_round_with_timeout(
+        client,
+        protocol,
+        base_url,
+        api_key,
+        model,
+        max_tokens,
+        round,
+        Duration::from_secs(20),
+    )
+    .await
+}
+
+async fn run_single_speed_round_with_timeout(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    max_tokens: u32,
+    round: u32,
+    chunk_idle_timeout: Duration,
+) -> SpeedRoundResult {
     use futures_util::StreamExt;
 
     let mut include_stream_options = protocol == "openai";
@@ -6338,67 +6836,161 @@ async fn run_single_speed_round(
                     let est = estimate_chunk_tokens(&text);
                     (est > 0).then_some(est)
                 });
-                return compute_round_speed_metrics(round, total_ms, &[], tokens);
+                return compute_round_speed_metrics_with_status(
+                    round,
+                    total_ms,
+                    &[],
+                    tokens,
+                    RoundCompletionStatus::NonStream,
+                );
             }
             last_err = Some("stream_empty".into());
             break;
         }
 
-        // Parse real SSE stream chunks with arrival timestamps.
+        // Parse real SSE stream chunks with incremental UTF-8 line decoder and arrival timestamps.
         let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
+        let mut decoder = IncrementalSseDecoder::new();
         let mut events: Vec<(u64, u32)> = Vec::new();
         let mut reported_tokens: Option<u32> = None;
+        let mut protocol_eof_observed = false;
+        let mut timed_out = false;
+        let mut stream_read_error: Option<String> = None;
+        let mut current_event: Option<String> = None;
 
-        while let Ok(Some(item)) =
-            tokio::time::timeout(Duration::from_secs(20), stream.next()).await
-        {
-            let Ok(bytes) = item else {
-                break;
-            };
-            let now_ms = started.elapsed().as_millis() as u64;
-            line_buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl_pos) = line_buf.find('\n') {
-                let raw_line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
-                line_buf.drain(..=nl_pos);
-                let trimmed = raw_line.trim();
-                let payload_str = if let Some(rest) = trimmed.strip_prefix("data:") {
-                    rest.trim()
-                } else if trimmed.starts_with('{') {
-                    trimmed
-                } else {
-                    continue;
-                };
-                let (delta_text, usage_opt) = parse_sse_delta_payload(protocol, payload_str);
-                if let Some(u) = usage_opt {
-                    reported_tokens = Some(reported_tokens.map_or(u, |prev| prev.max(u)));
+        'sse_loop: loop {
+            match tokio::time::timeout(chunk_idle_timeout, stream.next()).await {
+                Err(_) => {
+                    timed_out = true;
+                    break 'sse_loop;
                 }
-                if let Some(txt) = delta_text {
-                    if !txt.is_empty() {
-                        events.push((now_ms.max(1), estimate_chunk_tokens(&txt)));
+                Ok(None) => break 'sse_loop,
+                Ok(Some(Err(e))) => {
+                    stream_read_error = Some(crate::log_vault::LogVault::redact(&e.to_string()));
+                    break 'sse_loop;
+                }
+                Ok(Some(Ok(bytes))) => {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    for raw_line in decoder.push_bytes(&bytes) {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() {
+                            if protocol == "anthropic"
+                                && current_event.as_deref() == Some("message_stop")
+                            {
+                                protocol_eof_observed = true;
+                                break 'sse_loop;
+                            }
+                            current_event = None;
+                            continue;
+                        }
+                        if let Some(ev_name) = trimmed.strip_prefix("event:") {
+                            current_event = Some(ev_name.trim().to_string());
+                            continue;
+                        }
+                        let payload_str = if let Some(rest) = trimmed.strip_prefix("data:") {
+                            rest.trim()
+                        } else if trimmed.starts_with('{') {
+                            trimmed
+                        } else {
+                            continue;
+                        };
+                        let ev_info =
+                            parse_sse_event(protocol, current_event.as_deref(), payload_str);
+                        if ev_info.protocol_eof {
+                            protocol_eof_observed = true;
+                        }
+                        if let Some(u) = ev_info.usage {
+                            reported_tokens = Some(reported_tokens.map_or(u, |prev| prev.max(u)));
+                        }
+                        if let Some(txt) = ev_info.text {
+                            if !txt.is_empty() {
+                                events.push((now_ms.max(1), estimate_chunk_tokens(&txt)));
+                            }
+                        }
+                        if ev_info.terminal_frame {
+                            break 'sse_loop;
+                        }
                     }
                 }
             }
         }
-        // Flush any remaining partial buffer.
-        let rem = line_buf.trim();
-        if !rem.is_empty() {
-            let payload_str = rem.strip_prefix("data:").map(str::trim).unwrap_or(rem);
-            let (delta_text, usage_opt) = parse_sse_delta_payload(protocol, payload_str);
-            if let Some(u) = usage_opt {
-                reported_tokens = Some(reported_tokens.map_or(u, |prev| prev.max(u)));
-            }
-            if let Some(txt) = delta_text {
-                if !txt.is_empty() {
-                    let now_ms = started.elapsed().as_millis() as u64;
-                    events.push((now_ms.max(1), estimate_chunk_tokens(&txt)));
+
+        // Flush any trailing partial buffer only when stream ended normally without error/timeout.
+        if !timed_out && stream_read_error.is_none() {
+            if let Some(rem) = decoder.finish() {
+                let trimmed = rem.trim();
+                if protocol == "anthropic" && current_event.as_deref() == Some("message_stop") {
+                    protocol_eof_observed = true;
+                } else {
+                    let payload_str = trimmed
+                        .strip_prefix("data:")
+                        .map(str::trim)
+                        .unwrap_or(trimmed);
+                    let ev_info =
+                        parse_sse_event(protocol, current_event.as_deref(), payload_str);
+                    if ev_info.protocol_eof {
+                        protocol_eof_observed = true;
+                    }
+                    if let Some(u) = ev_info.usage {
+                        reported_tokens = Some(reported_tokens.map_or(u, |prev| prev.max(u)));
+                    }
+                    if let Some(txt) = ev_info.text {
+                        if !txt.is_empty() {
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            events.push((now_ms.max(1), estimate_chunk_tokens(&txt)));
+                        }
+                    }
                 }
             }
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
-        if !events.is_empty() || reported_tokens.unwrap_or(0) > 0 {
-            return compute_round_speed_metrics(round, total_ms, &events, reported_tokens);
+        if timed_out {
+            return compute_round_speed_metrics_with_status(
+                round,
+                total_ms,
+                &events,
+                reported_tokens,
+                RoundCompletionStatus::Timeout,
+            );
+        }
+        if let Some(read_err) = stream_read_error {
+            return compute_round_speed_metrics_with_status(
+                round,
+                total_ms,
+                &events,
+                reported_tokens,
+                RoundCompletionStatus::PartialStream {
+                    reason: Some(if events.is_empty() {
+                        format!("流式读取中断：{}", read_err)
+                    } else {
+                        format!(
+                            "流式读取中断（已接收 {} 个输出块，不参与排行）：{}",
+                            events.len(),
+                            read_err
+                        )
+                    }),
+                },
+            );
+        }
+        if !events.is_empty() || reported_tokens.unwrap_or(0) > 0 || protocol_eof_observed {
+            let status = if protocol_eof_observed {
+                RoundCompletionStatus::CompleteStream
+            } else {
+                RoundCompletionStatus::PartialStream {
+                    reason: Some(format!(
+                        "流式连接已关闭但未观察到协议结束信号（已接收 {} 个输出块，不参与排行）",
+                        events.len()
+                    )),
+                }
+            };
+            return compute_round_speed_metrics_with_status(
+                round,
+                total_ms,
+                &events,
+                reported_tokens,
+                status,
+            );
         }
         last_err = Some("stream_empty".into());
         break;
@@ -6431,23 +7023,37 @@ async fn run_single_speed_round(
                     let est = estimate_chunk_tokens(&outcome.text);
                     (est > 0).then_some(est)
                 });
-            return compute_round_speed_metrics(round, outcome.latency_ms, &[], tokens);
+            return compute_round_speed_metrics_with_status(
+                round,
+                outcome.latency_ms,
+                &[],
+                tokens,
+                RoundCompletionStatus::NonStream,
+            );
         }
     }
 
+    let err_msg = last_err.unwrap_or_else(|| "测速请求失败".into());
     SpeedRoundResult {
         round,
-        ttft_ms: 0,
+        sample_kind: "failed".into(),
+        protocol_eof_observed: false,
+        sample_count: 0,
+        ttft_ms: None,
         total_ms: 0,
-        decode_ms: 0,
+        decode_ms: None,
         output_tokens: 0,
-        decode_tps: 0.0,
-        peak_tps: 0.0,
-        tpot_ms: 0.0,
-        itl_jitter_ms: 0.0,
-        max_stutter_ms: 0,
+        decode_tps: None,
+        peak_tps: None,
+        tpot_ms: None,
+        itl_jitter_ms: None,
+        max_stutter_ms: None,
+        overall_tps: None,
+        grade: None,
+        unrated_reason: Some(err_msg.clone()),
+        rankable: false,
         timeline: Vec::new(),
-        error: Some(last_err.unwrap_or_else(|| "测速请求失败".into())),
+        error: Some(err_msg),
     }
 }
 
@@ -6663,11 +7269,18 @@ pub async fn run_speed_test(req: SpeedTestRequest) -> Result<SpeedTestReport, Ap
         rounds_requested,
         rounds,
     );
-    if report.rounds_succeeded == 0 {
+    let has_usable_result = report.rounds.iter().any(|r| {
+        r.error.is_none()
+            && (r.rankable
+                || r.sample_kind == "non_stream"
+                || r.sample_count > 0
+                || r.output_tokens > 0)
+    });
+    if !has_usable_result {
         let first_err = report
             .rounds
             .first()
-            .and_then(|r| r.error.clone())
+            .and_then(|r| r.error.clone().or_else(|| r.unrated_reason.clone()))
             .unwrap_or_else(|| "测速请求全部失败".into());
         return Err(AppError::Io(format!("流式测速失败：{}", first_err)));
     }
@@ -7752,22 +8365,26 @@ providers:
         // Request starts at t=0; TTFT = 500ms; 10 chunks arrive every 100ms up to 1400ms (decode = 900ms)
         let events: Vec<(u64, u32)> = (0..10).map(|i| (500 + i * 100, 10)).collect();
         let r1 = compute_round_speed_metrics(1, 1450, &events, Some(100));
-        assert_eq!(r1.ttft_ms, 500);
-        assert_eq!(r1.decode_ms, 900);
+        assert_eq!(r1.sample_kind, "complete_stream");
+        assert!(r1.rankable);
+        assert!(r1.protocol_eof_observed);
+        assert_eq!(r1.sample_count, 10);
+        assert_eq!(r1.ttft_ms, Some(500));
+        assert_eq!(r1.decode_ms, Some(900));
         assert_eq!(r1.output_tokens, 100);
         // Decode TPS strictly deducts TTFT: 99 tokens / 0.9s = 110.0 tok/s (not 100 / 1.45s = 69.0)
-        assert!((r1.decode_tps - 110.0).abs() < 0.2, "got {}", r1.decode_tps);
-        assert!((r1.tpot_ms - 9.1).abs() < 0.2, "got {}", r1.tpot_ms);
-        assert_eq!(r1.max_stutter_ms, 100);
-        assert!(r1.itl_jitter_ms < 0.1);
+        assert!((r1.decode_tps.unwrap() - 110.0).abs() < 0.2, "got {:?}", r1.decode_tps);
+        assert!((r1.tpot_ms.unwrap() - 9.1).abs() < 0.2, "got {:?}", r1.tpot_ms);
+        assert_eq!(r1.max_stutter_ms, Some(100));
+        assert!(r1.itl_jitter_ms.unwrap() < 0.1);
         assert!(!r1.timeline.is_empty());
-        assert!(r1.peak_tps >= r1.decode_tps);
+        assert!(r1.peak_tps.unwrap() >= r1.decode_tps.unwrap());
 
         // Round 2 with a 900ms stutter spike
         let stutter_events = vec![(800, 5), (850, 5), (1750, 5), (1800, 5)];
         let r2 = compute_round_speed_metrics(2, 1850, &stutter_events, Some(20));
-        assert_eq!(r2.max_stutter_ms, 900);
-        assert!(r2.itl_jitter_ms > 300.0);
+        assert_eq!(r2.max_stutter_ms, Some(900));
+        assert!(r2.itl_jitter_ms.unwrap() > 300.0);
 
         let report = aggregate_speed_test_report(
             "openai".into(),
@@ -7776,14 +8393,118 @@ providers:
             2,
             vec![r1, r2],
         );
+        assert!(report.rankable);
+        assert_eq!(report.sample_kind, "complete_stream");
         assert_eq!(report.rounds_succeeded, 2);
-        assert_eq!(report.ttft_p50_ms, 650);
-        assert_eq!(report.ttft_p95_ms, 785);
-        assert_eq!(report.max_stutter_ms, 900);
-        assert_eq!(report.smoothness_grade, "轻微抖动");
+        assert_eq!(report.ttft_p50_ms, Some(650));
+        assert_eq!(report.ttft_p95_ms, Some(785));
+        assert_eq!(report.max_stutter_ms, Some(900));
+        assert_eq!(report.smoothness_grade.as_deref(), Some("轻微抖动"));
         assert_eq!(classify_smoothness_grade(120, 20.0), "丝滑");
         assert_eq!(classify_smoothness_grade(500, 90.0), "平稳");
         assert_eq!(classify_smoothness_grade(1800, 420.0), "明显卡顿");
+    }
+
+    #[test]
+    fn speed_test_m4_acceptance_vector_single_chunk_and_non_stream() {
+        // Multi-chunk acceptance vector: [2000, 2050, 2100, 2500] ms, 1 token each
+        let events = vec![(2000, 1), (2050, 1), (2100, 1), (2500, 1)];
+        let r = compute_round_speed_metrics(1, 2500, &events, Some(4));
+        assert_eq!(r.sample_kind, "complete_stream");
+        assert!(r.rankable);
+        assert_eq!(r.sample_count, 4);
+        assert_eq!(r.ttft_ms, Some(2000));
+        assert_eq!(r.decode_tps, Some(6.0));
+        assert_eq!(r.max_stutter_ms, Some(400));
+        assert_eq!(r.itl_jitter_ms, Some(202.1));
+
+        // Single-chunk stream: no ITL jitter or stutter estimation, not rankable
+        let single = compute_round_speed_metrics(1, 1200, &[(1200, 12)], Some(12));
+        assert_eq!(single.sample_kind, "partial_stream");
+        assert!(!single.rankable);
+        assert_eq!(single.sample_count, 1);
+        assert_eq!(single.ttft_ms, Some(1200));
+        assert_eq!(single.decode_tps, None);
+        assert_eq!(single.tpot_ms, None);
+        assert_eq!(single.itl_jitter_ms, None);
+        assert_eq!(single.max_stutter_ms, None);
+        assert_eq!(single.grade, None);
+        assert!(single.unrated_reason.is_some());
+
+        // Non-stream fallback: 5s, 100 tokens -> overall_tps = 20.0, all stream metrics None, never "丝滑"
+        let non_stream = compute_round_speed_metrics_with_status(
+            1,
+            5000,
+            &[],
+            Some(100),
+            RoundCompletionStatus::NonStream,
+        );
+        assert_eq!(non_stream.sample_kind, "non_stream");
+        assert!(!non_stream.rankable);
+        assert_eq!(non_stream.total_ms, 5000);
+        assert_eq!(non_stream.overall_tps, Some(20.0));
+        assert_eq!(non_stream.ttft_ms, None);
+        assert_eq!(non_stream.decode_tps, None);
+        assert_eq!(non_stream.tpot_ms, None);
+        assert_eq!(non_stream.itl_jitter_ms, None);
+        assert_eq!(non_stream.max_stutter_ms, None);
+        assert_eq!(non_stream.grade, None);
+
+        let non_stream_report = aggregate_speed_test_report(
+            "openai".into(),
+            "nonstream.example".into(),
+            "gpt-5".into(),
+            1,
+            vec![non_stream],
+        );
+        assert!(!non_stream_report.rankable);
+        assert_eq!(non_stream_report.sample_kind, "non_stream");
+        assert_eq!(non_stream_report.overall_tps, Some(20.0));
+        assert_eq!(non_stream_report.ttft_p50_ms, None);
+        assert_eq!(non_stream_report.decode_tps_avg, None);
+        assert_eq!(non_stream_report.smoothness_grade, None);
+        assert!(non_stream_report.timeline.is_empty());
+
+        // Legacy SpeedTestReport JSON deserialization compatibility
+        let legacy_json = r#"{
+            "protocol":"openai",
+            "host_hint":"legacy.relay",
+            "model":"gpt-4o",
+            "rounds_requested":1,
+            "rounds_succeeded":1,
+            "ttft_p50_ms":320,
+            "ttft_p95_ms":320,
+            "decode_tps_avg":45.0,
+            "peak_tps":52.0,
+            "tpot_avg_ms":22.2,
+            "itl_jitter_ms":12.0,
+            "max_stutter_ms":80,
+            "smoothness_grade":"丝滑",
+            "timeline":[],
+            "rounds":[],
+            "tested_at_ms":1700000000000
+        }"#;
+        let legacy: SpeedTestReport = serde_json::from_str(legacy_json).expect("legacy deserialize");
+        assert_eq!(legacy.sample_kind, "");
+        assert!(!legacy.rankable);
+        assert_eq!(legacy.ttft_p50_ms, Some(320));
+    }
+
+    #[test]
+    fn incremental_sse_decoder_preserves_split_chinese_utf8_across_chunks() {
+        let mut decoder = IncrementalSseDecoder::new();
+        let full_line = "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界，中文分块不乱码\"}}]}\n\n";
+        let bytes = full_line.as_bytes();
+        // Split right inside the 3-byte UTF-8 sequence of '好'
+        let split_at = full_line.find('好').unwrap() + 1;
+        let out1 = decoder.push_bytes(&bytes[..split_at]);
+        assert!(out1.is_empty(), "incomplete line must stay buffered");
+        let out2 = decoder.push_bytes(&bytes[split_at..]);
+        assert_eq!(out2.len(), 2);
+        assert!(!out2[0].contains('\u{FFFD}'));
+        assert!(out2[0].contains("你好世界，中文分块不乱码"));
+        let parsed = parse_sse_event("openai", None, out2[0].strip_prefix("data:").unwrap().trim());
+        assert_eq!(parsed.text.as_deref(), Some("你好世界，中文分块不乱码"));
     }
 
     #[tokio::test]
@@ -7826,11 +8547,217 @@ providers:
         .await
         .expect("sse speed test");
 
+        assert!(report.rankable);
+        assert_eq!(report.sample_kind, "complete_stream");
+        assert!(report.protocol_eof_observed);
         assert_eq!(report.rounds_succeeded, 1);
         assert_eq!(report.rounds[0].output_tokens, 25);
-        assert!(report.ttft_p50_ms >= 20);
-        assert!(report.decode_tps_avg > 0.0);
+        assert!(report.ttft_p50_ms.unwrap() >= 20);
+        assert!(report.decode_tps_avg.unwrap() > 0.0);
         assert!(!report.timeline.is_empty());
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn run_speed_test_supports_anthropic_gemini_split_utf8_and_classifies_partial_timeout_nonstream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Anthropic complete SSE stream with message_stop and split Chinese UTF-8
+        let listener_ant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ant = listener_ant.local_addr().unwrap();
+        let srv_ant = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_ant.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let p1 = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你好";
+                let p2 = "世界\"}}\n\n";
+                let _ = sock.write_all(p1.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = sock.write_all(p2.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let p3 = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"测试\"},\"usage\":{\"output_tokens\":8}}\n\n";
+                let _ = sock.write_all(p3.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                let _ = sock.write_all(stop.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let rep_ant = run_speed_test(SpeedTestRequest {
+            protocol: "anthropic".into(),
+            base_url: format!("http://{}", addr_ant),
+            api_key: Some("sk-ant-test".into()),
+            endpoint_id: None,
+            model: "claude-sonnet-4-5".into(),
+            rounds: Some(1),
+            max_tokens: Some(64),
+            proxy_mode: Some(crate::config::ProxyMode::Direct),
+        })
+        .await
+        .expect("anthropic sse");
+        assert!(rep_ant.rankable);
+        assert_eq!(rep_ant.sample_kind, "complete_stream");
+        assert!(rep_ant.protocol_eof_observed);
+        assert_eq!(rep_ant.sample_count, 2);
+        assert!(rep_ant.smoothness_grade.is_some());
+        srv_ant.abort();
+
+        // 2. Gemini complete SSE stream with finishReason
+        let listener_gem = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_gem = listener_gem.local_addr().unwrap();
+        let srv_gem = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_gem.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let c1 = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"一二\"}]}}]}\n\n";
+                let c2 = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"三四\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":6}}\n\n";
+                let _ = sock.write_all(c1.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = sock.write_all(c2.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let rep_gem = run_speed_test(SpeedTestRequest {
+            protocol: "gemini".into(),
+            base_url: format!("http://{}", addr_gem),
+            api_key: Some("AIzaTest".into()),
+            endpoint_id: None,
+            model: "gemini-2.5-pro".into(),
+            rounds: Some(1),
+            max_tokens: Some(64),
+            proxy_mode: Some(crate::config::ProxyMode::Direct),
+        })
+        .await
+        .expect("gemini sse");
+        assert!(rep_gem.rankable);
+        assert_eq!(rep_gem.sample_kind, "complete_stream");
+        assert!(rep_gem.protocol_eof_observed);
+        assert_eq!(rep_gem.rounds[0].output_tokens, 6);
+        srv_gem.abort();
+
+        // 3. Premature EOF without protocol completion signal -> partial_stream, not rankable
+        let listener_part = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_part = listener_part.local_addr().unwrap();
+        let srv_part = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_part.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                for c in [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"chunk2\"}}]}\n\n",
+                ] {
+                    let _ = sock.write_all(c.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // Close without [DONE] or finish_reason
+            }
+        });
+        let rep_part = run_speed_test(SpeedTestRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{}/v1", addr_part),
+            api_key: Some("sk-part".into()),
+            endpoint_id: None,
+            model: "gpt-5".into(),
+            rounds: Some(1),
+            max_tokens: Some(64),
+            proxy_mode: Some(crate::config::ProxyMode::Direct),
+        })
+        .await
+        .expect("partial stream returns honest non-rankable report");
+        assert!(!rep_part.rankable);
+        assert_eq!(rep_part.sample_kind, "partial_stream");
+        assert!(!rep_part.protocol_eof_observed);
+        assert_eq!(rep_part.sample_count, 2);
+        assert_eq!(rep_part.decode_tps_avg, None);
+        assert_eq!(rep_part.smoothness_grade, None);
+        srv_part.abort();
+
+        // 4. Non-stream JSON response -> non_stream, overall_tps only, no TTFT/grade
+        let listener_ns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ns = listener_ns.local_addr().unwrap();
+        let srv_ns = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_ns.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let body = r#"{"id":"cmpl-1","choices":[{"message":{"content":"hello world"}}],"usage":{"completion_tokens":50}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let rep_ns = run_speed_test(SpeedTestRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{}/v1", addr_ns),
+            api_key: Some("sk-ns".into()),
+            endpoint_id: None,
+            model: "gpt-5".into(),
+            rounds: Some(1),
+            max_tokens: Some(64),
+            proxy_mode: Some(crate::config::ProxyMode::Direct),
+        })
+        .await
+        .expect("non-stream response");
+        assert!(!rep_ns.rankable);
+        assert_eq!(rep_ns.sample_kind, "non_stream");
+        assert!(rep_ns.overall_tps.unwrap_or(0.0) > 0.0);
+        assert_eq!(rep_ns.ttft_p50_ms, None);
+        assert_eq!(rep_ns.decode_tps_avg, None);
+        assert_eq!(rep_ns.smoothness_grade, None);
+        srv_ns.abort();
+
+        // 5. Idle stream timeout after partial chunks -> timeout, preserves chunk count, not rankable
+        let listener_to = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_to = listener_to.local_addr().unwrap();
+        let srv_to = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_to.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
+                let _ = sock.write_all(c1.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+        let cli_to = build_probe_client_with_proxy(
+            "openai",
+            &format!("http://{}/v1", addr_to),
+            Duration::from_secs(5),
+            Some(&crate::config::ProxyMode::Direct),
+        )
+        .unwrap();
+        let round_to = run_single_speed_round_with_timeout(
+            &cli_to,
+            "openai",
+            &format!("http://{}/v1", addr_to),
+            "sk-to",
+            "gpt-5",
+            64,
+            1,
+            Duration::from_millis(60),
+        )
+        .await;
+        assert_eq!(round_to.sample_kind, "timeout");
+        assert!(!round_to.rankable);
+        assert_eq!(round_to.sample_count, 1);
+        assert_eq!(round_to.grade, None);
+        assert_eq!(round_to.decode_tps, None);
+        srv_to.abort();
     }
 }

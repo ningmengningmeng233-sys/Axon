@@ -257,17 +257,21 @@
         <div id="fpWorkbench" class="fp-mc">
           <div class="dash-section-head fp-wb-head">
             <div class="fp-hero-title">
-              <span class="dash-section-title">手动测试任意中转站（验真 / 专项测速）</span>
+              <span class="dash-section-title">手动测试任意中转站</span>
               <span class="fp-hero-tip">支持直接粘贴整段配置自动拆分 · 默认仅内存检测，点「加密收藏」可存入本机加密保险库</span>
             </div>
             <div class="fp-mode-group">
-              <div class="seg seg--sm" data-control="fpMode" title="验真探测深度与预估耗时">
-                <button class="seg-btn active" data-mode="quick" type="button">快速 (5~15s)</button>
-                <button class="seg-btn" data-mode="deep" type="button">深度 (15~35s)</button>
+              <div class="seg seg--sm fp-task-seg" data-control="fpTask" role="group" aria-label="模型评估任务类型">
+                <button class="seg-btn active" data-task="verify" type="button" aria-pressed="true">模型验真</button>
+                <button class="seg-btn" data-task="speed" type="button" aria-pressed="false">流式测速</button>
               </div>
-              <div class="seg seg--sm" data-control="fpSpeedRounds" title="流式测速轮数（3 轮可统计 P50/P95 延迟稳定性）">
-                <button class="seg-btn active" data-rounds="1" type="button">测速 1 轮</button>
-                <button class="seg-btn" data-rounds="3" type="button">测速 3 轮</button>
+              <div class="seg seg--sm" data-control="fpMode" role="group" aria-label="验真探测深度" title="验真探测深度与预估耗时">
+                <button class="seg-btn active" data-mode="quick" type="button" aria-pressed="true">快速 (5~15s)</button>
+                <button class="seg-btn" data-mode="deep" type="button" aria-pressed="false">深度 (15~35s)</button>
+              </div>
+              <div class="seg seg--sm hidden" data-control="fpSpeedRounds" role="group" aria-label="流式测速轮数" title="流式测速轮数（3 轮可统计 P50/P95 延迟稳定性）" hidden>
+                <button class="seg-btn active" data-rounds="1" type="button" aria-pressed="true">测速 1 轮</button>
+                <button class="seg-btn" data-rounds="3" type="button" aria-pressed="false">测速 3 轮</button>
               </div>
             </div>
           </div>
@@ -287,9 +291,10 @@
               <datalist id="fpModelList"></datalist>
               <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型</button>
               <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.2 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.6l6-.9L12 3.2Z"/></svg><span>加密收藏</span></button>
-              <button id="fpSpeedBtn" class="dash-mini-btn fp-speed-btn" type="button" title="流式 SSE 测速：TTFT、纯 Decode TPS、ITL 抖动与速率曲线"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg><span>专项测速</span></button>
-              <button id="fpRunBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>一键验真</span></button>
+              <button id="fpSpeedBtn" class="fp-rb hidden" type="button" hidden title="流式 SSE 测速：TTFT、按输出块统计 Decode TPS、ITL 抖动与速率曲线"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg><span>开始测速</span></button>
+              <button id="fpRunBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>开始验真</span></button>
             </div>
+            <div id="fpTaskHint" class="fp-task-hint">行为采样与协议核验无法直接证明底层精确型号，未覆盖项将单独列出。</div>
             <div id="fpModelChips" class="fp-chips-bar hidden"></div>
           </div>
           <div id="fpSavedRelaysBar" class="fp-relays-bar hidden"></div>

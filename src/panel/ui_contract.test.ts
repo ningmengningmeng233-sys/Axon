@@ -1878,6 +1878,35 @@ test('watermark runtime, codec, storage key, and wm-verify toolchain are complet
   assert.match(dashMain, /fpCtrl\.setViewActive\?\.\(state\.tab === 'fingerprint'\)/);
 });
 
+test('M4 & m7 contracts: segmented verify/speed controls, rankable probe gate, legacy fallback, and timer pause', () => {
+  const root = new URL('../../', import.meta.url);
+  const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const fpView = readFileSync(new URL('src/dashboard/fingerprint_view.ts', root), 'utf8');
+
+  // Segmented task switcher with role="group" and aria-pressed
+  assert.match(dashHtml, /data-control="fpTask"[^>]*role="group"/);
+  assert.match(dashHtml, /data-task="verify"[^>]*aria-pressed="true">模型验真</);
+  assert.match(dashHtml, /data-task="speed"[^>]*aria-pressed="false">流式测速</);
+  // Only verify options & primary button visible initially; speed rounds & speed button hidden
+  assert.match(dashHtml, /data-control="fpMode"[^>]*role="group"/);
+  assert.match(dashHtml, /class="seg seg--sm hidden"[^>]*data-control="fpSpeedRounds"[^>]*hidden/);
+  assert.match(dashHtml, /id="fpSpeedBtn"[^>]*hidden/);
+  assert.match(dashHtml, /id="fpRunBtn" class="fp-rb"/);
+
+  // Honest display, rankable gate & legacy handling
+  assert.match(fpView, /shouldPromoteSpeedResult/);
+  assert.match(fpView, /isRankableSpeedReport/);
+  assert.match(fpView, /历史记录，指标不完整/);
+  assert.match(fpView, /按输出块统计/);
+
+  // m7 off-tab timer pause/resume & visibility linkage
+  assert.match(fpView, /pauseTimer\('probe'\)/);
+  assert.match(fpView, /pauseTimer\('speed'\)/);
+  assert.match(fpView, /dirtyWhileHidden/);
+  assert.match(dashMain, /if \(document\.hidden\)[\s\S]{0,60}fpCtrl\.setViewActive\?\.\(false\)/);
+});
+
 test('frontend sources and built dist contain zero watermark terms, surface grain classes, or storage keys', () => {
   const root = new URL('../../', import.meta.url);
   const forbidden = '\u6c34\u5370';

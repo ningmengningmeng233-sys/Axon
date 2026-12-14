@@ -2727,7 +2727,12 @@ async function boot(): Promise<void> {
     }
   }, 60_000);
   const onVisibilityChange = () => {
+    if (document.hidden) {
+      fpCtrl.setViewActive?.(false);
+      return;
+    }
     if (document.visibilityState === 'visible') {
+      fpCtrl.setViewActive?.(state.tab === 'fingerprint');
       if (dirtyDash) {
         dirtyDash = false;
         renderDashSkinMenu();

@@ -1046,17 +1046,31 @@ export interface SpeedWindowPoint {
   tps: number;
 }
 
+export type SpeedSampleKind =
+  | 'complete_stream'
+  | 'non_stream'
+  | 'partial_stream'
+  | 'timeout'
+  | 'failed';
+
 export interface SpeedRoundResult {
   round: number;
-  ttft_ms: number;
+  sample_kind?: SpeedSampleKind | string;
+  protocol_eof_observed?: boolean;
+  sample_count?: number;
+  ttft_ms: number | null;
   total_ms: number;
-  decode_ms: number;
+  decode_ms: number | null;
   output_tokens: number;
-  decode_tps: number;
-  peak_tps: number;
-  tpot_ms: number;
-  itl_jitter_ms: number;
-  max_stutter_ms: number;
+  decode_tps: number | null;
+  peak_tps: number | null;
+  tpot_ms: number | null;
+  itl_jitter_ms: number | null;
+  max_stutter_ms: number | null;
+  overall_tps?: number | null;
+  grade?: string | null;
+  unrated_reason?: string | null;
+  rankable?: boolean;
   timeline: SpeedWindowPoint[];
   error?: string | null;
 }
@@ -1067,14 +1081,21 @@ export interface SpeedTestReport {
   model: string;
   rounds_requested: number;
   rounds_succeeded: number;
-  ttft_p50_ms: number;
-  ttft_p95_ms: number;
-  decode_tps_avg: number;
-  peak_tps: number;
-  tpot_avg_ms: number;
-  itl_jitter_ms: number;
-  max_stutter_ms: number;
-  smoothness_grade: '丝滑' | '平稳' | '轻微抖动' | '明显卡顿' | string;
+  sample_kind?: SpeedSampleKind | string;
+  rankable?: boolean;
+  protocol_eof_observed?: boolean;
+  sample_count?: number;
+  total_ms?: number | null;
+  ttft_p50_ms: number | null;
+  ttft_p95_ms: number | null;
+  decode_tps_avg: number | null;
+  peak_tps: number | null;
+  tpot_avg_ms: number | null;
+  itl_jitter_ms: number | null;
+  max_stutter_ms: number | null;
+  overall_tps?: number | null;
+  smoothness_grade: '丝滑' | '平稳' | '轻微抖动' | '明显卡顿' | string | null;
+  unrated_reason?: string | null;
   timeline: SpeedWindowPoint[];
   rounds: SpeedRoundResult[];
   tested_at_ms: number;

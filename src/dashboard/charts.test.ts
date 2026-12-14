@@ -28,8 +28,10 @@ import {
   buildStructuredVerifyChecks,
   createFingerprintController,
   formatSpeedComparisonMarkdown,
+  isRankableSpeedReport,
   rankSpeedTestReports,
   renderStructuredChecksHtml,
+  shouldPromoteSpeedResult,
   speedTimelineSvg,
 } from './fingerprint_view.ts';
 import {
@@ -756,6 +758,11 @@ test('speedTimelineSvg renders responsive SVG curve and rankSpeedTestReports sor
     model: 'gpt-5',
     rounds_requested: 3,
     rounds_succeeded: 3,
+    sample_kind: 'complete_stream',
+    rankable: true,
+    protocol_eof_observed: true,
+    sample_count: 12,
+    total_ms: ttft + 1000,
     ttft_p50_ms: ttft,
     ttft_p95_ms: ttft + 80,
     decode_tps_avg: tps,
@@ -763,7 +770,9 @@ test('speedTimelineSvg renders responsive SVG curve and rankSpeedTestReports sor
     tpot_avg_ms: 1000 / tps,
     itl_jitter_ms: 14.5,
     max_stutter_ms: stutter,
+    overall_tps: Math.max(1, tps - 5),
     smoothness_grade: '丝滑',
+    unrated_reason: null,
     timeline: [],
     rounds: [],
     tested_at_ms: 1700000000000,
@@ -772,15 +781,333 @@ test('speedTimelineSvg renders responsive SVG curve and rankSpeedTestReports sor
   const sSlow = makeSpeed('slow.relay', 35.0, 200);
   const sFastLowTtft = makeSpeed('fast-a.relay', 82.0, 190);
   const sFastHighTtft = makeSpeed('fast-b.relay', 82.0, 410);
-  const ranked = rankSpeedTestReports([sSlow, sFastHighTtft, sFastLowTtft]);
+  const sNonStream: SpeedTestReport = {
+    protocol: 'openai',
+    host_hint: 'nonstream.relay',
+    model: 'gpt-5',
+    rounds_requested: 1,
+    rounds_succeeded: 0,
+    sample_kind: 'non_stream',
+    rankable: false,
+    protocol_eof_observed: true,
+    sample_count: 0,
+    total_ms: 5000,
+    ttft_p50_ms: null,
+    ttft_p95_ms: null,
+    decode_tps_avg: null,
+    peak_tps: null,
+    tpot_avg_ms: null,
+    itl_jitter_ms: null,
+    max_stutter_ms: null,
+    overall_tps: 20.0,
+    smoothness_grade: null,
+    unrated_reason: '非流式响应，不参与排行',
+    timeline: [],
+    rounds: [],
+    tested_at_ms: 1700000000001,
+  };
+  const sPartial: SpeedTestReport = {
+    ...sNonStream,
+    host_hint: 'partial.relay',
+    sample_kind: 'partial_stream',
+    protocol_eof_observed: false,
+    sample_count: 2,
+    ttft_p50_ms: 210,
+    ttft_p95_ms: 210,
+    overall_tps: 12.0,
+    unrated_reason: '未观察到协议结束信号',
+  };
+  const sSingleChunk: SpeedTestReport = {
+    ...sNonStream,
+    host_hint: 'single.relay',
+    sample_kind: 'partial_stream',
+    sample_count: 1,
+    ttft_p50_ms: 180,
+    ttft_p95_ms: 180,
+  };
+  const sLegacyIncomplete: SpeedTestReport = {
+    protocol: 'openai',
+    host_hint: 'legacy.relay',
+    model: 'gpt-4o',
+    rounds_requested: 1,
+    rounds_succeeded: 1,
+    ttft_p50_ms: 100,
+    ttft_p95_ms: 100,
+    decode_tps_avg: 120.0,
+    peak_tps: 130.0,
+    tpot_avg_ms: 8.3,
+    itl_jitter_ms: 5.0,
+    max_stutter_ms: 50,
+    smoothness_grade: '丝滑',
+    timeline: [],
+    rounds: [],
+    tested_at_ms: 1700000000002,
+  };
+
+  assert.equal(isRankableSpeedReport(sFastLowTtft), true);
+  assert.equal(isRankableSpeedReport(sNonStream), false);
+  assert.equal(isRankableSpeedReport(sPartial), false);
+  assert.equal(isRankableSpeedReport(sSingleChunk), false);
+  assert.equal(isRankableSpeedReport(sLegacyIncomplete), false);
+
+  assert.equal(shouldPromoteSpeedResult(sFastLowTtft), true);
+  assert.equal(shouldPromoteSpeedResult(sNonStream), false);
+  assert.equal(shouldPromoteSpeedResult(sPartial), false);
+  assert.equal(shouldPromoteSpeedResult(sLegacyIncomplete), false);
+
+  const ranked = rankSpeedTestReports([
+    sNonStream,
+    sSlow,
+    sPartial,
+    sFastHighTtft,
+    sSingleChunk,
+    sLegacyIncomplete,
+    sFastLowTtft,
+  ]);
   assert.deepEqual(
     ranked.map((r) => r.host_hint),
     ['fast-a.relay', 'fast-b.relay', 'slow.relay'],
   );
 
-  const md = formatSpeedComparisonMarkdown(ranked);
+  const md = formatSpeedComparisonMarkdown([sNonStream, ...ranked]);
+  assert.match(md, /按输出块统计/);
   assert.match(md, /#1 \| fast-a\.relay/);
   assert.match(md, /#3 \| slow\.relay/);
+  assert.doesNotMatch(md, /nonstream\.relay/);
+});
+
+test('M4 & m7: speed test blocks non-rankable promotion/overwrite and pauses/resumes timers off-tab', async () => {
+  type Listener = (ev: Record<string, unknown>) => void;
+  const makeNode = (id: string) => {
+    const listeners = new Map<string, Listener[]>();
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const node = {
+      id,
+      value: '',
+      placeholder: '',
+      innerHTML: '',
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      clientWidth: 720,
+      dataset: {} as Record<string, string>,
+      classList: {
+        add: (c: string) => classes.add(c),
+        remove: (c: string) => classes.delete(c),
+        toggle: (c: string, force?: boolean) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : force ? classes.add(c) : classes.delete(c)),
+        contains: (c: string) => classes.has(c),
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      addEventListener: (type: string, fn: Listener) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      dispatch: (type: string, ev: Record<string, unknown> = {}) => {
+        for (const fn of listeners.get(type) ?? []) fn({ target: node, ...ev });
+      },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      scrollIntoView: () => {
+        scrollCalls += 1;
+      },
+      focus: () => {},
+    };
+    return node;
+  };
+
+  let scrollCalls = 0;
+  const ids = [
+    'fpAutoAllBtn', 'fpManualToggle', 'fpProtocol', 'fpBaseUrl', 'fpApiKey',
+    'fpModel', 'fpModelList', 'fpFetchModelsBtn', 'fpSaveRelayBtn', 'fpSpeedBtn',
+    'fpRunBtn', 'fpTaskHint', 'fpModelChips', 'fpSavedRelaysBar', 'fpRediscoverBtn',
+    'fpChannelsBar', 'fpReportHost', 'fpSpeedHost', 'fpArchiveFilter', 'fpArchiveGrid',
+    'fpBaselinesList', 'fpWorkbench', 'fpAutoSummary', 'fpSpeedElapsed',
+  ];
+  const map = new Map(ids.map((id) => [id, makeNode(id)]));
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const prevNow = Date.now;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+
+  let nowMs = 10_000;
+  let nextTimerId = 1;
+  const activeTimers = new Map<number, () => void>();
+  let resolvePendingSpeed: (val: SpeedTestReport) => void = () => {};
+  let speedCallIdx = 0;
+
+  const completeReport: SpeedTestReport = {
+    protocol: 'openai',
+    host_hint: 'ok.relay',
+    model: 'gpt-5',
+    rounds_requested: 1,
+    rounds_succeeded: 1,
+    sample_kind: 'complete_stream',
+    rankable: true,
+    protocol_eof_observed: true,
+    sample_count: 4,
+    total_ms: 2500,
+    ttft_p50_ms: 2000,
+    ttft_p95_ms: 2000,
+    decode_tps_avg: 6.0,
+    peak_tps: 6.0,
+    tpot_avg_ms: 166.7,
+    itl_jitter_ms: 202.1,
+    max_stutter_ms: 400,
+    overall_tps: 1.6,
+    smoothness_grade: '平稳',
+    unrated_reason: null,
+    timeline: [{ sec: 0.5, tps: 6.0 }],
+    rounds: [],
+    tested_at_ms: 10_000,
+  };
+  const nonStreamReport: SpeedTestReport = {
+    protocol: 'openai',
+    host_hint: 'ok.relay',
+    model: 'gpt-5',
+    rounds_requested: 1,
+    rounds_succeeded: 0,
+    sample_kind: 'non_stream',
+    rankable: false,
+    protocol_eof_observed: true,
+    sample_count: 0,
+    total_ms: 5000,
+    ttft_p50_ms: null,
+    ttft_p95_ms: null,
+    decode_tps_avg: null,
+    peak_tps: null,
+    tpot_avg_ms: null,
+    itl_jitter_ms: null,
+    max_stutter_ms: null,
+    overall_tps: 20.0,
+    smoothness_grade: null,
+    unrated_reason: '服务端返回非流式整包响应，无分块时间戳',
+    timeline: [],
+    rounds: [],
+    tested_at_ms: 20_000,
+  };
+
+  Date.now = () => nowMs;
+  globalThis.setInterval = ((fn: () => void) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, fn);
+    return id as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    activeTimers.delete(id as unknown as number);
+  }) as typeof clearInterval;
+
+  (globalThis as { document?: unknown }).document = {
+    getElementById: (id: string) => map.get(id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  (globalThis as { window?: unknown }).window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd: string) => {
+        if (cmd === 'discover_fingerprint_endpoints') {
+          return [{
+            id: 'ep-dead-1',
+            label: 'Test Relay',
+            protocol: 'openai',
+            base_url: 'https://ok.relay/v1',
+            model_hint: 'gpt-5',
+            has_key: true,
+            key_masked: 'sk-***',
+            source_label: '中转',
+            available_models: ['gpt-5'],
+            is_local: false,
+            auth_header_mode: 'bearer',
+            health_status: 'unreachable',
+          }];
+        }
+        if (cmd === 'list_fingerprint_baselines') return [];
+        if (cmd === 'list_saved_relays') return [];
+        if (cmd === 'check_fingerprint_endpoints_health') return [];
+        if (cmd === 'run_model_speed_test') {
+          speedCallIdx += 1;
+          if (speedCallIdx === 1) return completeReport;
+          return await new Promise<SpeedTestReport>((resolve) => {
+            resolvePendingSpeed = resolve;
+          });
+        }
+        return null;
+      },
+    },
+  };
+
+  try {
+    const ctrl = createFingerprintController(() => {});
+    const snap = createEmptyMonitorSnapshot('CNY');
+    ctrl.render(snap);
+    await ctrl.ensureLoaded();
+    ctrl.debugSetTask?.('speed');
+
+    map.get('fpBaseUrl')!.value = 'https://ok.relay/v1';
+    map.get('fpModel')!.value = 'gpt-5';
+
+    // 1. Run valid complete_stream speed test -> populates leaderboard
+    map.get('fpSpeedBtn')!.dispatch('click');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(map.get('fpSpeedHost')!.innerHTML, /6\.0 tok\/s/);
+    assert.match(map.get('fpSpeedHost')!.innerHTML, /按输出块统计/);
+    assert.match(map.get('fpSpeedHost')!.innerHTML, /多站测速横向对比榜/);
+
+    // 2. Start 2nd speed test (non_stream pending), then switch off-tab (setViewActive(false))
+    map.get('fpSpeedBtn')!.dispatch('click');
+    assert.equal(activeTimers.size, 1, 'timer starts while view is active');
+    const scrollBeforeHide = scrollCalls;
+
+    ctrl.setViewActive?.(false);
+    assert.equal(activeTimers.size, 0, 'm7: timer must pause immediately on setViewActive(false)');
+
+    // Advance clock 6s while off-tab and resolve non-stream response while hidden
+    nowMs += 6_000;
+    const htmlBeforeHiddenResolve = map.get('fpSpeedHost')!.innerHTML;
+    resolvePendingSpeed(nonStreamReport);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(map.get('fpSpeedHost')!.innerHTML, htmlBeforeHiddenResolve, 'm7: hidden completion must not mutate DOM');
+    assert.equal(scrollCalls, scrollBeforeHide, 'm7: hidden completion must not scrollIntoView');
+
+    // 3. Switch back to fingerprint tab -> flushes latest non-stream result honestly
+    ctrl.setViewActive?.(true);
+    const flushedHtml = map.get('fpSpeedHost')!.innerHTML;
+    assert.match(flushedHtml, /非流式响应/);
+    assert.match(flushedHtml, /20\.0 tok\/s/);
+    assert.match(flushedHtml, /未测/);
+    assert.match(flushedHtml, /不参与排行/);
+    // Previous valid leaderboard entry must NOT be overwritten by non_stream
+    assert.match(flushedHtml, /多站测速横向对比榜/);
+    assert.match(flushedHtml, /ok\.relay/);
+
+    // 4. Test active timer resume preserving original start timestamp across pause/resume
+    speedCallIdx = 1; // Next call stays pending
+    nowMs = 30_000;
+    map.get('fpSpeedBtn')!.dispatch('click');
+    assert.equal(activeTimers.size, 1);
+    assert.equal(map.get('fpSpeedElapsed')!.textContent, '0');
+    ctrl.setViewActive?.(false);
+    assert.equal(activeTimers.size, 0);
+    nowMs = 36_400; // 6.4s elapsed while hidden
+    ctrl.setViewActive?.(true);
+    assert.equal(activeTimers.size, 1, 'm7: timer must resume on setViewActive(true)');
+    assert.equal(map.get('fpSpeedElapsed')!.textContent, '6', 'm7: resumed elapsed must reflect original startMs');
+
+    resolvePendingSpeed(nonStreamReport);
+    await new Promise((r) => setTimeout(r, 15));
+    ctrl.dispose?.();
+    assert.equal(activeTimers.size, 0);
+  } finally {
+    Date.now = prevNow;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+    (globalThis as { document?: unknown }).document = prevDoc;
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
 });
 
 test('honest bridge evaluation rendering, restrained naming, and no-leakage contracts', () => {
