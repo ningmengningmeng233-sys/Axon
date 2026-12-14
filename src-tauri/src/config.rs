@@ -107,6 +107,14 @@ impl AppDataPaths {
     pub fn daily_spend_file(&self) -> PathBuf {
         self.root.join("daily_spend.json")
     }
+
+    pub fn webquota_dir(&self) -> PathBuf {
+        self.root.join("webquota")
+    }
+
+    pub fn webquota_usage_file(&self) -> PathBuf {
+        self.root.join("webquota_usage.json")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -653,6 +661,48 @@ fn default_true() -> bool {
     true
 }
 
+fn default_webquota_gateway_port() -> u16 {
+    18083
+}
+
+fn default_webquota_relay_port() -> u16 {
+    18084
+}
+
+fn default_webquota_proxy_url() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebQuotaConfig {
+    pub enabled: bool,
+    pub remote_enabled: bool,
+    #[serde(default = "default_webquota_gateway_port")]
+    pub gateway_port: u16,
+    #[serde(default = "default_webquota_relay_port")]
+    pub relay_port: u16,
+    #[serde(default = "default_webquota_proxy_url")]
+    pub proxy_url: String,
+    pub disabled_accounts: Vec<String>,
+    #[serde(default = "default_true")]
+    pub reuse_existing: bool,
+}
+
+impl Default for WebQuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            remote_enabled: false,
+            gateway_port: default_webquota_gateway_port(),
+            relay_port: default_webquota_relay_port(),
+            proxy_url: default_webquota_proxy_url(),
+            disabled_accounts: Vec::new(),
+            reuse_existing: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -726,6 +776,8 @@ pub struct AppConfig {
     pub remote_config_fallback_url: Option<String>,
     #[serde(default)]
     pub pinky_bridge_enabled: bool,
+    #[serde(default)]
+    pub webquota: WebQuotaConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -951,6 +1003,7 @@ impl Default for AppConfig {
             remote_config_url: None,
             remote_config_fallback_url: None,
             pinky_bridge_enabled: false,
+            webquota: WebQuotaConfig::default(),
         }
     }
 }
@@ -1088,6 +1141,14 @@ pub struct SecretsBundle {
     pub gemini_token_hash: Option<String>,
     #[serde(default)]
     pub pinky_agent_token: Option<String>,
+    #[serde(default)]
+    pub webquota_local_key: Option<String>,
+    #[serde(default)]
+    pub webquota_remote_key: Option<String>,
+    #[serde(default)]
+    pub webquota_gateway_api_key: Option<String>,
+    #[serde(default)]
+    pub webquota_admin_token: Option<String>,
 }
 
 impl fmt::Debug for SecretsBundle {
@@ -1103,8 +1164,44 @@ impl fmt::Debug for SecretsBundle {
             .field("oauth_clients", &self.oauth_clients)
             .field("gemini_token_hash", &redact_opt(&self.gemini_token_hash))
             .field("pinky_agent_token", &redact_opt(&self.pinky_agent_token))
+            .field("webquota_local_key", &redact_opt(&self.webquota_local_key))
+            .field("webquota_remote_key", &redact_opt(&self.webquota_remote_key))
+            .field(
+                "webquota_gateway_api_key",
+                &redact_opt(&self.webquota_gateway_api_key),
+            )
+            .field(
+                "webquota_admin_token",
+                &redact_opt(&self.webquota_admin_token),
+            )
             .finish()
     }
+}
+
+pub fn ensure_webquota_secrets(bundle: &mut SecretsBundle) -> bool {
+    fn gen_hex_256bit() -> String {
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        hex::encode(bytes)
+    }
+
+    let mut changed = false;
+    for slot in [
+        &mut bundle.webquota_local_key,
+        &mut bundle.webquota_remote_key,
+        &mut bundle.webquota_gateway_api_key,
+        &mut bundle.webquota_admin_token,
+    ] {
+        let missing = slot
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing {
+            *slot = Some(gen_hex_256bit());
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2193,5 +2290,74 @@ mod merge_config_tests {
         });
         assert!(cfg.fast_scan_recent_only);
         assert_eq!(cfg.muted_limit_providers, vec!["antigravity", "claude"]);
+    }
+
+    #[test]
+    fn webquota_config_defaults_and_legacy_compat() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"port": 4000}"#).unwrap();
+        assert!(!cfg.webquota.enabled);
+        assert!(!cfg.webquota.remote_enabled);
+        assert_eq!(cfg.webquota.gateway_port, 18083);
+        assert_eq!(cfg.webquota.relay_port, 18084);
+        assert_eq!(cfg.webquota.proxy_url, "auto");
+        assert!(cfg.webquota.disabled_accounts.is_empty());
+        assert!(cfg.webquota.reuse_existing);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(dir.path()).unwrap();
+        assert_eq!(paths.webquota_dir(), paths.root.join("webquota"));
+        assert_eq!(
+            paths.webquota_usage_file(),
+            paths.root.join("webquota_usage.json")
+        );
+    }
+
+    #[test]
+    fn ensure_webquota_secrets_fills_missing_only() {
+        let mut bundle = SecretsBundle {
+            mcp_token: "mcp_tok".into(),
+            webquota_local_key: Some("existing-local-key-keep-me".into()),
+            webquota_remote_key: None,
+            webquota_gateway_api_key: Some("   ".into()),
+            webquota_admin_token: None,
+            ..Default::default()
+        };
+        assert!(ensure_webquota_secrets(&mut bundle));
+        assert_eq!(
+            bundle.webquota_local_key.as_deref(),
+            Some("existing-local-key-keep-me")
+        );
+        for generated in [
+            bundle.webquota_remote_key.as_deref(),
+            bundle.webquota_gateway_api_key.as_deref(),
+            bundle.webquota_admin_token.as_deref(),
+        ] {
+            let val = generated.expect("secret generated");
+            assert_eq!(val.len(), 64);
+            assert!(val.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+        // Calling a second time when all keys exist must be a no-op returning false.
+        let snapshot = bundle.clone();
+        assert!(!ensure_webquota_secrets(&mut bundle));
+        assert_eq!(bundle, snapshot);
+    }
+
+    #[test]
+    fn secrets_debug_redacts_webquota_keys() {
+        let bundle = SecretsBundle {
+            mcp_token: "secret-mcp-val".into(),
+            webquota_local_key: Some("secret-wq-local-9981".into()),
+            webquota_remote_key: Some("secret-wq-remote-9982".into()),
+            webquota_gateway_api_key: Some("secret-wq-gw-9983".into()),
+            webquota_admin_token: Some("secret-wq-admin-9984".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{:?}", bundle);
+        assert!(!dbg.contains("secret-wq-local-9981"));
+        assert!(!dbg.contains("secret-wq-remote-9982"));
+        assert!(!dbg.contains("secret-wq-gw-9983"));
+        assert!(!dbg.contains("secret-wq-admin-9984"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }
