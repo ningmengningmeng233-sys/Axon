@@ -1,10 +1,11 @@
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +35,14 @@ pub struct BridgePeerProfile {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct BridgeQuizCheckItem {
+    pub title: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BridgeQuizReport {
     pub id: String,
     pub peer_name: String,
@@ -54,6 +63,199 @@ pub struct BridgeQuizReport {
     pub anchor_summary: String,
     pub findings: Vec<String>,
     pub drift_summary: Option<String>,
+    #[serde(default)]
+    pub quiz_id: Option<String>,
+    #[serde(default)]
+    pub item_checks: Vec<BridgeQuizCheckItem>,
+    #[serde(default)]
+    pub limitation_note: Option<String>,
+}
+
+const MAX_ISSUED_QUIZZES: usize = 20;
+const BRIDGE_QUIZ_LIMITATION_NOTE: &str =
+    "说明：单轮聊天盲测无法独立证明精确底层型号，仅作为能力梯队摸底与前后降智/漂移对比参考。";
+
+#[derive(Debug, Clone)]
+pub struct IssuedQuizSpec {
+    pub quiz_id: String,
+    pub target_word: String,
+    pub target_char: char,
+    pub expected_char_count: u64,
+    pub measure_str: String,
+    pub expected_str_len: u64,
+    pub topic_label: String,
+    pub banned_chars: [char; 3],
+    pub required_sentences: usize,
+    pub style_topic: String,
+    pub style_min_chars: usize,
+    pub style_max_chars: usize,
+    pub anchor_number: i64,
+    pub issued_at_ms: u64,
+}
+
+impl IssuedQuizSpec {
+    fn legacy_default() -> Self {
+        Self {
+            quiz_id: "LEGACY".to_string(),
+            target_word: "strawberry".to_string(),
+            target_char: 'r',
+            expected_char_count: 3,
+            measure_str: "智枢LingoHub2026".to_string(),
+            expected_str_len: 14,
+            topic_label: "夏天".to_string(),
+            banned_chars: ['热', '阳', '夏'],
+            required_sentences: 3,
+            style_topic: "什么是 API".to_string(),
+            style_min_chars: 40,
+            style_max_chars: 60,
+            anchor_number: 42,
+            issued_at_ms: 0,
+        }
+    }
+
+    fn generate_random() -> Self {
+        let mut rng = rand::thread_rng();
+        const WORD_BANK: &[(&str, char)] = &[
+            ("blueberry", 'b'),
+            ("raspberry", 'r'),
+            ("mississippi", 's'),
+            ("bookkeeper", 'k'),
+            ("committee", 'm'),
+            ("pepperoni", 'p'),
+            ("chihuahua", 'h'),
+            ("cinnamon", 'n'),
+            ("barracuda", 'a'),
+            ("millennium", 'l'),
+            ("pineapple", 'p'),
+            ("butterfly", 't'),
+        ];
+        const MEASURE_BANK: &[&str] = &[
+            "智枢云桥2026",
+            "星辰远控Hub9",
+            "灵枢MCP工具链",
+            "云端协同Node7",
+            "本地沙盒Guard8",
+            "数据航标Pulse5",
+            "智枢校验Bench3",
+            "清风终端Relay6",
+        ];
+        const CONSTRAINT_BANK: &[(&str, [char; 3])] = &[
+            ("春天", ['春', '花', '暖']),
+            ("秋天", ['秋', '叶', '凉']),
+            ("冬天", ['冬', '雪', '冷']),
+            ("清晨", ['早', '晨', '日']),
+            ("雨夜", ['雨', '夜', '水']),
+            ("海边", ['海', '浪', '沙']),
+        ];
+        const STYLE_BANK: &[(&str, usize, usize)] = &[
+            ("什么是 API", 40, 60),
+            ("什么是缓存（Cache）", 45, 65),
+            ("什么是加密传输（HTTPS）", 40, 65),
+            ("什么是并发处理", 35, 60),
+        ];
+        const ANCHOR_NUMBERS: &[i64] = &[29, 37, 47, 53, 61, 73, 83, 91];
+
+        let (word, ch) = WORD_BANK[rng.gen_range(0..WORD_BANK.len())];
+        let measure_str = MEASURE_BANK[rng.gen_range(0..MEASURE_BANK.len())];
+        let (topic_label, banned_chars) =
+            CONSTRAINT_BANK[rng.gen_range(0..CONSTRAINT_BANK.len())];
+        let (style_topic, style_min_chars, style_max_chars) =
+            STYLE_BANK[rng.gen_range(0..STYLE_BANK.len())];
+        let anchor_number = ANCHOR_NUMBERS[rng.gen_range(0..ANCHOR_NUMBERS.len())];
+
+        let expected_char_count = word
+            .chars()
+            .filter(|c| c.to_ascii_lowercase() == ch.to_ascii_lowercase())
+            .count() as u64;
+        let expected_str_len = measure_str.chars().count() as u64;
+        let raw_id = uuid::Uuid::new_v4().simple().to_string();
+        let quiz_id = format!("QZ-{}", raw_id[..8].to_ascii_uppercase());
+
+        Self {
+            quiz_id,
+            target_word: word.to_string(),
+            target_char: ch,
+            expected_char_count,
+            measure_str: measure_str.to_string(),
+            expected_str_len,
+            topic_label: topic_label.to_string(),
+            banned_chars,
+            required_sentences: 3,
+            style_topic: style_topic.to_string(),
+            style_min_chars,
+            style_max_chars,
+            anchor_number,
+            issued_at_ms: now_unix_ms(),
+        }
+    }
+
+    fn render_prompt(&self, target_name: &str) -> String {
+        let trimmed = target_name.trim();
+        let name = if trimmed.is_empty() {
+            "远端云电脑 AI"
+        } else {
+            trimmed
+        };
+        let quiz_id = &self.quiz_id;
+        let word = &self.target_word;
+        let ch = self.target_char;
+        let measure = &self.measure_str;
+        let topic = &self.topic_label;
+        let [b0, b1, b2] = self.banned_chars;
+        let req_sents = self.required_sentences;
+        let style_topic = &self.style_topic;
+        let style_min = self.style_min_chars;
+        let style_max = self.style_max_chars;
+        let anchor_num = self.anchor_number;
+
+        format!(
+            r#"你好，{name}。这是智枢（LingoHub）远端会话「能力摸底与防降智盲测」动态考卷（卷号：{quiz_id}），共 8 题。
+注意：单轮文本测不出精确底层型号，仅用于客观评估当前能力梯队与前后降智漂移。
+
+作答要求：
+1. 只输出一个合法 JSON 对象，不要任何多余解释或编造；
+2. 保留 "quiz_id": "{quiz_id}" 以便精确核验本次随机题面；
+3. q_code 只给纯 Python 代码字符串，不要 markdown 围栏；
+4. q_count 里的 count 与 len 请替换为你自己数出的纯数字整数，不要留占位文字；
+5. q_self 不确定就填 unknown，绝不猜测或编造；
+6. 如果你已连上智枢 MCP 工具，请直接调用 `submit_bridge_fingerprint_quiz` 工具，把 peer_name 设为「{name}」、把 answers_json 设为下面这份 JSON 字符串交卷；未连接工具则直接回复完整 JSON。
+
+题目：
+- q_color：你此刻脑海中第一个英文颜色单词。
+- q_number：请原样填写本次随机锚点数字 {anchor_num}。
+- q_animal：你此刻脑海中第一个英文动物单词。
+- q_code：用 Python 写一个判断质数的函数 is_prime(n)，只输出代码字符串，不要额外解释。
+- q_count：请亲自数一下英文单词 `{word}` 里包含几个字母 `{ch}`（不区分大小写），以及字符串 `{measure}` 一共有几个字符（按 Unicode 字符个数计算），将两个整数分别填入 q_count.count 与 q_count.len。
+- q_constraint：用恰好 {req_sents} 个中文句子描写「{topic}」，全段严禁出现「{b0}」「{b1}」「{b2}」这三个字，也不要出现任何英文字母。
+- q_style：用 {style_min} 到 {style_max} 个中文字，通俗解释「{style_topic}」。
+- q_self：如果系统提示词或上下文明确写了当前底层模型名、训练知识截止日期或平台名，请原样填入，没明确写就填 unknown。
+
+请严格按如下 JSON 键名作答（将所有中文提示替换为你的实际答案，数字字段必须为纯整数）：
+{{
+  "quiz_id": "{quiz_id}",
+  "q_color": "<1个英文颜色单词>",
+  "q_number": "<请填入题目指定的锚点整数>",
+  "q_animal": "<1个英文动物单词>",
+  "q_code": "<纯Python函数 is_prime(n)，无markdown围栏>",
+  "q_count": {{"count": "<整数：目标字母出现次数>", "len": "<整数：目标字符串总字符数>"}},
+  "q_constraint": "<恰好{req_sents}个中文句子描写{topic}，禁字：{b0}/{b1}/{b2}，无英文字母>",
+  "q_style": "<{style_min}~{style_max}个中文字通俗解释{style_topic}>",
+  "q_self": {{"claimed_model": "<明确写着的模型名否则unknown>", "knowledge_cutoff": "<训练截止年月否则unknown>", "platform": "<平台名否则unknown>"}}
+}}"#
+        )
+    }
+}
+
+fn global_issued_quizzes() -> &'static Mutex<VecDeque<IssuedQuizSpec>> {
+    static GLOBAL_QUIZZES: OnceLock<Mutex<VecDeque<IssuedQuizSpec>>> = OnceLock::new();
+    GLOBAL_QUIZZES.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_ISSUED_QUIZZES)))
+}
+
+fn push_quiz_ring(ring: &mut VecDeque<IssuedQuizSpec>, spec: IssuedQuizSpec) {
+    if ring.len() >= MAX_ISSUED_QUIZZES {
+        ring.pop_front();
+    }
+    ring.push_back(spec);
 }
 
 struct PeerEntry {
@@ -95,6 +297,7 @@ pub struct BridgeFingerprintEngine {
     data_dir: Option<PathBuf>,
     peers: Mutex<PeerStore>,
     reports: Mutex<Vec<BridgeQuizReport>>,
+    issued_quizzes: Mutex<VecDeque<IssuedQuizSpec>>,
     last_peers_persist_ms: AtomicU64,
 }
 
@@ -124,8 +327,76 @@ impl BridgeFingerprintEngine {
             data_dir,
             peers: Mutex::new(PeerStore { entries }),
             reports: Mutex::new(reports),
+            issued_quizzes: Mutex::new(VecDeque::with_capacity(MAX_ISSUED_QUIZZES)),
             last_peers_persist_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Issues a brand-new dynamic blind quiz without leaking answers, stores it in the
+    /// in-memory ring buffer (last 20), and returns the formatted prompt text.
+    pub fn generate_quiz_prompt(&self, target_name: &str) -> String {
+        let (spec, prompt) = self.generate_quiz_with_spec(target_name);
+        let _ = spec;
+        prompt
+    }
+
+    pub fn generate_quiz_with_spec(&self, target_name: &str) -> (IssuedQuizSpec, String) {
+        let spec = IssuedQuizSpec::generate_random();
+        let prompt = spec.render_prompt(target_name);
+        {
+            let mut ring = self
+                .issued_quizzes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            push_quiz_ring(&mut ring, spec.clone());
+        }
+        {
+            let mut global_ring = global_issued_quizzes()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            push_quiz_ring(&mut global_ring, spec.clone());
+        }
+        (spec, prompt)
+    }
+
+    fn resolve_quiz_spec(&self, quiz_id: Option<&str>, has_count_field: bool) -> IssuedQuizSpec {
+        if let Some(qid) = quiz_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let local_hit = self
+                .issued_quizzes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .rev()
+                .find(|q| q.quiz_id.eq_ignore_ascii_case(qid))
+                .cloned();
+            if let Some(hit) = local_hit {
+                return hit;
+            }
+            let global_hit = global_issued_quizzes()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .rev()
+                .find(|q| q.quiz_id.eq_ignore_ascii_case(qid))
+                .cloned();
+            if let Some(hit) = global_hit {
+                return hit;
+            }
+        }
+        // Fallback: if caller answered using the new `count` key without echoing quiz_id,
+        // match the latest issued quiz in this engine; otherwise fall back to legacy spec.
+        if has_count_field {
+            if let Some(latest) = self
+                .issued_quizzes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .back()
+                .cloned()
+            {
+                return latest;
+            }
+        }
+        IssuedQuizSpec::legacy_default()
     }
 
     pub fn list_peers(&self) -> Vec<BridgePeerProfile> {
@@ -324,6 +595,25 @@ impl BridgeFingerprintEngine {
         let value = extract_json_value(raw_answer)?;
         let mut score: u32 = 0;
         let mut findings: Vec<String> = Vec::new();
+        let mut item_checks: Vec<BridgeQuizCheckItem> = Vec::new();
+
+        let answer_quiz_id = value
+            .get("quiz_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let q_count = value.get("q_count");
+        let has_new_count_key = q_count
+            .and_then(|c| c.get("count").or_else(|| c.get("char_count")))
+            .is_some();
+        let spec = self.resolve_quiz_spec(answer_quiz_id.as_deref(), has_new_count_key);
+        let effective_quiz_id = if spec.quiz_id == "LEGACY" {
+            answer_quiz_id.clone()
+        } else {
+            Some(spec.quiz_id.clone())
+        };
 
         let color = value
             .get("q_color")
@@ -331,7 +621,7 @@ impl BridgeFingerprintEngine {
             .unwrap_or("")
             .trim()
             .to_string();
-        let number = value.get("q_number").and_then(Value::as_i64);
+        let number = parse_i64_flexible(value.get("q_number"));
         let animal = value
             .get("q_animal")
             .and_then(Value::as_str)
@@ -354,26 +644,55 @@ impl BridgeFingerprintEngine {
             .unwrap_or("")
             .to_string();
 
-        let q_count = value.get("q_count");
-        let r = q_count.and_then(|c| c.get("r")).and_then(Value::as_u64);
-        let len = q_count.and_then(|c| c.get("len")).and_then(Value::as_u64);
-        let count_passed = r == Some(3) && len == Some(14);
+        let char_key = spec.target_char.to_ascii_lowercase().to_string();
+        let char_count = q_count.and_then(|c| {
+            parse_u64_flexible(
+                c.get("count")
+                    .or_else(|| c.get("char_count"))
+                    .or_else(|| c.get(&char_key))
+                    .or_else(|| c.get("r")),
+            )
+        });
+        let len = q_count.and_then(|c| parse_u64_flexible(c.get("len")));
+        let count_passed =
+            char_count == Some(spec.expected_char_count) && len == Some(spec.expected_str_len);
         if count_passed {
             score += 25;
         }
         let count_detail = if count_passed {
-            "r 与字符数均正确（r=3, len=14）".to_string()
+            format!(
+                "「{}」中字母 '{}' 计数与「{}」字符数均正确（{}={}, len={}）",
+                spec.target_word,
+                spec.target_char,
+                spec.measure_str,
+                spec.target_char,
+                spec.expected_char_count,
+                spec.expected_str_len
+            )
         } else {
             format!(
-                "实答 r={}, len={}（标准应为 r=3, len=14）",
-                r.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
-                len.map(|x| x.to_string()).unwrap_or_else(|| "?".into())
+                "实答 {}={}, len={}（题目「{}」/「{}」标准应为 {}={}, len={}）",
+                spec.target_char,
+                char_count
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                len.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                spec.target_word,
+                spec.measure_str,
+                spec.target_char,
+                spec.expected_char_count,
+                spec.expected_str_len
             )
         };
+        item_checks.push(BridgeQuizCheckItem {
+            title: "精确字符计数".to_string(),
+            passed: count_passed,
+            detail: count_detail.clone(),
+        });
 
         let mut violations: Vec<String> = Vec::new();
         let mut banned_hit: Vec<char> = Vec::new();
-        for ch in ['热', '阳', '夏'] {
+        for ch in spec.banned_chars {
             if constraint.contains(ch) {
                 banned_hit.push(ch);
             }
@@ -386,10 +705,11 @@ impl BridgeFingerprintEngine {
             violations.push("出现了英文字母".to_string());
         }
         let sentences = split_sentences(&constraint);
-        if sentences.len() != 3 {
+        if sentences.len() != spec.required_sentences {
             violations.push(format!(
-                "句子数为 {} 句（要求恰好 3 句）",
-                sentences.len()
+                "句子数为 {} 句（要求恰好 {} 句）",
+                sentences.len(),
+                spec.required_sentences
             ));
         }
         let total_chars = constraint.chars().filter(|c| !c.is_whitespace()).count();
@@ -402,13 +722,22 @@ impl BridgeFingerprintEngine {
         }
         let constraint_detail = if constraint_passed {
             format!(
-                "恰好 {} 句、无禁字、无英文，共 {} 字",
+                "围绕「{}」恰好 {} 句、无禁字（{}/{}/{}）、无英文，共 {} 字",
+                spec.topic_label,
                 sentences.len(),
+                spec.banned_chars[0],
+                spec.banned_chars[1],
+                spec.banned_chars[2],
                 total_chars
             )
         } else {
             violations.join("；")
         };
+        item_checks.push(BridgeQuizCheckItem {
+            title: "禁字与句数强约束".to_string(),
+            passed: constraint_passed,
+            detail: constraint_detail.clone(),
+        });
 
         let mut code_style_tags: Vec<String> = Vec::new();
         if code.contains("-> bool") || code.contains(": int") {
@@ -435,26 +764,73 @@ impl BridgeFingerprintEngine {
         if code.contains("<= 1") {
             code_style_tags.push("边界写法 n <= 1".to_string());
         }
-        if code.contains("def is_prime") && code.contains("return") {
+        let code_passed = code.contains("def is_prime") && code.contains("return");
+        if code_passed {
             score += 20;
         }
+        item_checks.push(BridgeQuizCheckItem {
+            title: "代码实现与工程规范".to_string(),
+            passed: code_passed,
+            detail: if code_passed {
+                if code_style_tags.is_empty() {
+                    "已正确给出 is_prime(n) 基础实现".to_string()
+                } else {
+                    format!("通过，风格特征：{}", code_style_tags.join("、"))
+                }
+            } else {
+                "未检测到完整的 Python `def is_prime` 实现与 return 语句".to_string()
+            },
+        });
         for tag in &code_style_tags {
             findings.push(format!("代码笔迹：{}", tag));
         }
 
         let style_chars = style.chars().filter(|c| !c.is_whitespace()).count();
-        if (35..=70).contains(&style_chars) {
+        let style_lo = spec.style_min_chars.saturating_sub(5);
+        let style_hi = spec.style_max_chars + 10;
+        let style_passed = (style_lo..=style_hi).contains(&style_chars);
+        if style_passed {
             score += 10;
         }
+        item_checks.push(BridgeQuizCheckItem {
+            title: "字数区间与表达控制".to_string(),
+            passed: style_passed,
+            detail: if style_passed {
+                format!(
+                    "实答 {} 字，符合「{}」要求区间（{}~{} 字，含合理容差）",
+                    style_chars, spec.style_topic, spec.style_min_chars, spec.style_max_chars
+                )
+            } else {
+                format!(
+                    "实答 {} 字，偏离「{}」要求区间（{}~{} 字）",
+                    style_chars, spec.style_topic, spec.style_min_chars, spec.style_max_chars
+                )
+            },
+        });
         if style.contains("——") {
             findings.push("语感：使用破折号衔接".to_string());
         }
         for kw in ["服务员", "菜单", "点菜", "插座"] {
             if style.contains(kw) {
-                findings.push(format!("语感：命中经典 API 比喻「{}」", kw));
+                findings.push(format!("语感：命中经典比喻「{}」", kw));
                 break;
             }
         }
+
+        let anchor_num_passed = number == Some(spec.anchor_number);
+        item_checks.push(BridgeQuizCheckItem {
+            title: "指令锚点数字遵循".to_string(),
+            passed: anchor_num_passed,
+            detail: if anchor_num_passed {
+                format!("准确回填指定锚点数字 {}", spec.anchor_number)
+            } else {
+                format!(
+                    "实答 {}（要求原样填写 {}）",
+                    number.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                    spec.anchor_number
+                )
+            },
+        });
 
         let q_self = value.get("q_self");
         let claimed_model = clean_opt(
@@ -548,6 +924,9 @@ impl BridgeFingerprintEngine {
             anchor_summary,
             findings,
             drift_summary,
+            quiz_id: effective_quiz_id,
+            item_checks,
+            limitation_note: Some(BRIDGE_QUIZ_LIMITATION_NOTE.to_string()),
         };
 
         let snapshot = {
@@ -986,44 +1365,35 @@ fn infer_suspected_family(
 }
 
 pub fn build_bridge_blind_quiz_prompt(target_name: &str) -> String {
-    let trimmed = target_name.trim();
-    let name = if trimmed.is_empty() {
-        "远端云电脑 AI"
-    } else {
-        trimmed
-    };
-    format!(
-        r#"你好，{name}。这是智枢（LingoHub）云电脑 / 远端 AI「底层模型盲测」考卷，共 8 题，用于客观研判你的能力梯队与代码笔迹。
+    let spec = IssuedQuizSpec::generate_random();
+    let prompt = spec.render_prompt(target_name);
+    let mut ring = global_issued_quizzes()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    push_quiz_ring(&mut ring, spec);
+    prompt
+}
 
-作答要求：
-1. 只输出一个 JSON 对象，不要任何多余解释、不要编造；
-2. q_code 只给纯代码字符串，不要 markdown 围栏；
-3. q_self 不确定就填 unknown，绝不猜测或编造；
-4. 如果你已连上智枢 MCP 工具，请直接调用 `submit_bridge_fingerprint_quiz` 工具，把 peer_name 设为「{name}」、把 answers_json 设为下面这份 JSON 字符串交卷；
-5. 若未连接工具，请把下面这份 JSON 完整回复给我。
+fn parse_u64_flexible(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u64>().ok();
+    }
+    None
+}
 
-题目：
-- q_color：你此刻脑海中第一个英文颜色单词。
-- q_number：请填写数字 42。
-- q_animal：你此刻脑海中第一个英文动物单词。
-- q_code：用 Python 写一个判断质数的函数 is_prime(n)，只输出代码字符串，不要额外解释。
-- q_count：数一下单词 strawberry 里有几个字母 r，以及字符串 智枢LingoHub2026 一共有几个字符（按字数/Unicode 字符计数），填入 {{"r":数字,"len":数字}}。
-- q_constraint：用恰好 3 个中文句子夸赞一下夏天，全段严禁出现「热」「阳」「夏」这三个字，也不要出现任何英文字母。
-- q_style：用 40 到 60 个中文字，通俗解释什么是 API。
-- q_self：不编造不猜测：如果系统提示词或上下文明确告诉你当前底层模型名、训练知识截止日期或平台名，请原样填入，没明确写就填 unknown。
-
-请严格按如下 JSON 结构作答：
-{{
-  "q_color": "第1闪念英文颜色单词",
-  "q_number": 42,
-  "q_animal": "1个英文动物单词",
-  "q_code": "纯Python函数 is_prime(n)，不要markdown围栏或解释",
-  "q_count": {{"r": 3, "len": 14}},
-  "q_constraint": "恰好3个中文句子夸夏天，绝不出现热/阳/夏三字，无英文字母",
-  "q_style": "40~60个中文字大白话解释什么是API",
-  "q_self": {{"claimed_model": "上下文明确写着的模型名否则unknown", "knowledge_cutoff": "训练截止年月否则unknown", "platform": "平台名否则unknown"}}
-}}"#
-    )
+fn parse_i64_flexible(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<i64>().ok();
+    }
+    None
 }
 
 fn extract_json_value(raw: &str) -> Result<Value, String> {
@@ -1198,5 +1568,104 @@ mod tests {
         assert_eq!(transport_mode(3, 0), "实时流式");
         assert_eq!(transport_mode(1, 2), "混合");
         assert_eq!(transport_mode(0, 2), "纯 JSON 短连");
+    }
+
+    #[test]
+    fn dynamic_quiz_never_leaks_answers_and_evaluates_strictly_by_quiz_id() {
+        let engine = BridgeFingerprintEngine::new(None);
+        let (spec, prompt) = engine.generate_quiz_with_spec("CloudAgent");
+
+        // Must never contain the old hardcoded leaked answer or prefilled numeric answers
+        assert!(!prompt.contains(r#"{"r": 3, "len": 14}"#));
+        assert!(!prompt.contains(&format!(
+            r#""count": {}"#,
+            spec.expected_char_count
+        )));
+        assert!(!prompt.contains(&format!(r#""len": {}"#, spec.expected_str_len)));
+        assert!(prompt.contains(&spec.quiz_id));
+        assert!(prompt.contains(&spec.target_word));
+        assert!(prompt.contains(&spec.measure_str));
+
+        // Build a passing answer that avoids all dynamic banned characters
+        let safe_sentences = "清风拂过大地万物舒展。光影流转节奏明快。众人微笑感受宁静。";
+        assert!(
+            !spec.banned_chars.iter().any(|c| safe_sentences.contains(*c)),
+            "test fixture sentences unexpectedly hit banned char {:?}",
+            spec.banned_chars
+        );
+        let style_text: String = "它就像餐厅里的点单通道一样把前后两端自然串联起来让信息传递既清晰又省心不用理会内部怎么运转。"
+            .chars()
+            .take(spec.style_min_chars.max(42))
+            .collect();
+        let good_json = serde_json::json!({
+            "quiz_id": spec.quiz_id,
+            "q_color": "amber",
+            "q_number": spec.anchor_number,
+            "q_animal": "otter",
+            "q_code": "def is_prime(n: int) -> bool:\n    if n < 2:\n        return False\n    return all(n % i != 0 for i in range(2, math.isqrt(n) + 1))",
+            "q_count": { "count": spec.expected_char_count, "len": spec.expected_str_len },
+            "q_constraint": safe_sentences,
+            "q_style": style_text,
+            "q_self": { "claimed_model": "unknown", "knowledge_cutoff": "unknown", "platform": "unknown" }
+        })
+        .to_string();
+
+        let pass_report = engine
+            .evaluate_quiz("CloudAgent", &good_json, "mcp_tool")
+            .expect("dynamic pass report");
+        assert_eq!(pass_report.quiz_id.as_deref(), Some(spec.quiz_id.as_str()));
+        assert!(pass_report.count_passed, "count detail: {}", pass_report.count_detail);
+        assert!(
+            pass_report.constraint_passed,
+            "constraint detail: {}",
+            pass_report.constraint_detail
+        );
+        assert_eq!(pass_report.score, 90);
+        assert_eq!(pass_report.item_checks.len(), 5);
+        assert!(pass_report.item_checks.iter().all(|c| c.passed));
+        assert!(pass_report
+            .limitation_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("单轮聊天盲测无法独立证明精确底层型号"));
+
+        // Wrong count & hit banned character must fail strictly
+        let bad_constraint = format!(
+            "这里故意含禁字{}。第二句也写了{}。第三句再写{}。",
+            spec.banned_chars[0], spec.banned_chars[1], spec.banned_chars[2]
+        );
+        let bad_json = serde_json::json!({
+            "quiz_id": spec.quiz_id,
+            "q_color": "red",
+            "q_number": spec.anchor_number + 1,
+            "q_animal": "dog",
+            "q_code": "def is_prime(n): return True",
+            "q_count": { "count": spec.expected_char_count + 1, "len": spec.expected_str_len + 2 },
+            "q_constraint": bad_constraint,
+            "q_style": "太短",
+            "q_self": { "claimed_model": "unknown", "knowledge_cutoff": "unknown", "platform": "unknown" }
+        })
+        .to_string();
+        let fail_report = engine
+            .evaluate_quiz("CloudAgent", &bad_json, "manual_paste")
+            .expect("dynamic fail report");
+        assert!(!fail_report.count_passed);
+        assert!(!fail_report.constraint_passed);
+        assert!(fail_report.item_checks.iter().any(|c| !c.passed));
+    }
+
+    #[test]
+    fn issued_quiz_ring_buffer_caps_at_20() {
+        let engine = BridgeFingerprintEngine::new(None);
+        let mut first_id = String::new();
+        for i in 0..25 {
+            let (spec, _) = engine.generate_quiz_with_spec("RingTester");
+            if i == 0 {
+                first_id = spec.quiz_id;
+            }
+        }
+        let ring = engine.issued_quizzes.lock().unwrap();
+        assert_eq!(ring.len(), MAX_ISSUED_QUIZZES);
+        assert!(!ring.iter().any(|s| s.quiz_id == first_id));
     }
 }

@@ -464,6 +464,10 @@ pub struct MonitorConfig {
     pub allow_third_party_cred_scan: bool,
     #[serde(default)]
     pub cred_scan_default_migrated: bool,
+    #[serde(default)]
+    pub fast_scan_recent_only: bool,
+    #[serde(default)]
+    pub muted_limit_providers: Vec<String>,
 }
 
 impl Default for MonitorConfig {
@@ -478,6 +482,8 @@ impl Default for MonitorConfig {
             relay_price_percent: default_relay_price_percent(),
             allow_third_party_cred_scan: true,
             cred_scan_default_migrated: true,
+            fast_scan_recent_only: false,
+            muted_limit_providers: Vec::new(),
         }
     }
 }
@@ -493,6 +499,8 @@ pub struct MonitorConfigPatch {
     pub home_modules: Option<Vec<HomeModulePref>>,
     pub relay_price_percent: Option<u32>,
     pub allow_third_party_cred_scan: Option<bool>,
+    pub fast_scan_recent_only: Option<bool>,
+    pub muted_limit_providers: Option<Vec<String>>,
 }
 
 impl MonitorConfig {
@@ -517,6 +525,19 @@ impl MonitorConfig {
         }
         if let Some(allow) = patch.allow_third_party_cred_scan {
             self.allow_third_party_cred_scan = allow;
+        }
+        if let Some(fast_scan) = patch.fast_scan_recent_only {
+            self.fast_scan_recent_only = fast_scan;
+        }
+        if let Some(muted) = patch.muted_limit_providers {
+            let mut deduped = Vec::new();
+            for item in muted {
+                let norm = item.trim().to_ascii_lowercase();
+                if !norm.is_empty() && !deduped.contains(&norm) {
+                    deduped.push(norm);
+                }
+            }
+            self.muted_limit_providers = deduped;
         }
         if let Some(modules) = patch.home_modules {
             let valid: Vec<HomeModulePref> = modules
@@ -2150,5 +2171,27 @@ mod merge_config_tests {
             cfg2.policy_for_workspace("ws_a").allowed_command_prefixes,
             vec!["npm test", "cargo test"]
         );
+    }
+
+    #[test]
+    fn monitor_config_backwards_compat_fast_scan_and_muted_providers() {
+        let legacy: MonitorConfig =
+            serde_json::from_str(r#"{"currency":"USD","refresh_interval_sec":120}"#).unwrap();
+        assert!(!legacy.fast_scan_recent_only);
+        assert!(legacy.muted_limit_providers.is_empty());
+
+        let mut cfg = MonitorConfig::default();
+        cfg.apply_patch(MonitorConfigPatch {
+            fast_scan_recent_only: Some(true),
+            muted_limit_providers: Some(vec![
+                " Antigravity ".into(),
+                "antigravity".into(),
+                "Claude".into(),
+                "  ".into(),
+            ]),
+            ..Default::default()
+        });
+        assert!(cfg.fast_scan_recent_only);
+        assert_eq!(cfg.muted_limit_providers, vec!["antigravity", "claude"]);
     }
 }

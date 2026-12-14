@@ -426,6 +426,70 @@ fn heal_corrupted_tokscale_shards(stderr: &str) {
     }
 }
 
+/// Returns true when a tokscale execution failure indicates a local scan timeout.
+pub fn is_tokscale_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout") || lower.contains("超时")
+}
+
+/// Collects standard tokscale cache directories (`~/.cache/tokscale` and `%LOCALAPPDATA%\tokscale`),
+/// deliberately excluding `~/.config/tokscale` where credentials live.
+pub fn tokscale_cache_candidate_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.iter().any(|existing| existing == &p) {
+            roots.push(p);
+        }
+    };
+    if let Some(home) = dirs::home_dir() {
+        push_unique(home.join(".cache").join("tokscale"));
+    }
+    if let Some(cache_dir) = dirs::cache_dir() {
+        push_unique(cache_dir.join("tokscale"));
+    }
+    if let Some(local_data) = dirs::data_local_dir() {
+        push_unique(local_data.join("tokscale"));
+    }
+    roots
+}
+
+/// Clears cached shard files/subdirectories inside the provided tokscale cache roots.
+/// Preserves credential json files (e.g. `cursor-credentials.json`) if ever co-located.
+pub fn clear_tokscale_cache_in_roots(roots: &[PathBuf]) -> usize {
+    let mut removed: usize = 0;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("credential") || name.contains("secret") || name.contains("auth") {
+                continue;
+            }
+            if path.is_dir() {
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    removed += 1;
+                }
+            } else if path.is_file() {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Clears tokscale cache shards across `~/.cache/tokscale` and `%LOCALAPPDATA%\tokscale`.
+pub fn clear_tokscale_cache_dirs() -> usize {
+    let roots = tokscale_cache_candidate_roots();
+    clear_tokscale_cache_in_roots(&roots)
+}
+
 /// Runs Token-Monitor's pre-scan self-sync hooks (`tokscale antigravity sync`, `tokscale cursor sync`)
 /// whenever local client stores exist, so fresh usage is captured without relying on any external app.
 pub async fn run_pre_scan_self_syncs(bin: &Path, proxy_url: Option<&str>) {
@@ -944,4 +1008,34 @@ pub fn parse_tokscale_windowed_models_json(
         map.insert("today".to_string(), parse_window_entries_array(entries));
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_error_detection_matches_local_scan_timeouts() {
+        assert!(is_tokscale_timeout_error("tokscale.exe timed out after 60s"));
+        assert!(is_tokscale_timeout_error("command TIMEOUT waiting"));
+        assert!(is_tokscale_timeout_error("本地扫描超时"));
+        assert!(!is_tokscale_timeout_error("exited with code 1: invalid json"));
+    }
+
+    #[test]
+    fn clear_tokscale_cache_removes_shards_but_keeps_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("tokscale");
+        let shards = cache_root.join("cache").join("source-message-cache-v2");
+        std::fs::create_dir_all(&shards).unwrap();
+        std::fs::write(shards.join("shard-1.bin"), b"corrupt").unwrap();
+        std::fs::write(cache_root.join("pricing-cache.json"), b"{}").unwrap();
+        std::fs::write(cache_root.join("cursor-credentials.json"), b"secret").unwrap();
+
+        let removed = clear_tokscale_cache_in_roots(&[cache_root.clone()]);
+        assert_eq!(removed, 2);
+        assert!(!shards.exists());
+        assert!(!cache_root.join("pricing-cache.json").exists());
+        assert!(cache_root.join("cursor-credentials.json").is_file());
+    }
 }

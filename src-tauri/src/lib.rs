@@ -4071,6 +4071,77 @@ mod commands {
     }
 
     #[tauri::command]
+    pub async fn clear_tokscale_cache(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<MonitorSnapshot, AppError> {
+        let _ = tokio::task::spawn_blocking(crate::monitor::tokscale::clear_tokscale_cache_dirs)
+            .await;
+        state.monitor.reset_scan_cache_state();
+        let cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let lb_stats = state.token_stats.snapshot();
+        let snap = state.monitor.refresh_usage(true, &cfg, &lb_stats).await;
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(snap)
+    }
+
+    #[tauri::command]
+    pub async fn set_monitor_fast_scan_mode(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        enabled: bool,
+    ) -> Result<MonitorSnapshot, AppError> {
+        let cfg = {
+            let mut g = state.config.write().unwrap_or_else(|p| p.into_inner());
+            g.monitor.fast_scan_recent_only = enabled;
+            g.clone()
+        };
+        let st_persist = Arc::clone(state.inner());
+        let _ = tauri::async_runtime::spawn_blocking(move || st_persist.persist_config()).await;
+        state.monitor.reset_scan_cache_state();
+        let lb_stats = state.token_stats.snapshot();
+        let snap = state.monitor.refresh_usage(true, &cfg, &lb_stats).await;
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(snap)
+    }
+
+    #[tauri::command]
+    pub async fn mute_limit_provider(
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        provider_id: String,
+        muted: bool,
+    ) -> Result<MonitorSnapshot, AppError> {
+        let pid = provider_id.trim().to_ascii_lowercase();
+        if pid.is_empty() {
+            return Err(AppError::Config("providerId 不能为空".into()));
+        }
+        let cfg = {
+            let mut g = state.config.write().unwrap_or_else(|p| p.into_inner());
+            if muted {
+                if !g.monitor.muted_limit_providers.contains(&pid) {
+                    g.monitor.muted_limit_providers.push(pid);
+                }
+            } else {
+                g.monitor.muted_limit_providers.retain(|p| p != &pid);
+            }
+            g.clone()
+        };
+        let st_persist = Arc::clone(state.inner());
+        let _ = tauri::async_runtime::spawn_blocking(move || st_persist.persist_config()).await;
+        let lb_stats = state.token_stats.snapshot();
+        let snap = state
+            .monitor
+            .rebuild_from_cached_sources(&cfg, &lb_stats);
+        let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        Ok(snap)
+    }
+
+    #[tauri::command]
     pub async fn refresh_limits(
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
@@ -4487,6 +4558,33 @@ mod commands {
     }
 
     #[tauri::command]
+    pub async fn run_model_speed_test(
+        state: State<'_, Arc<AppRuntimeState>>,
+        mut req: crate::fingerprint::SpeedTestRequest,
+    ) -> Result<crate::fingerprint::SpeedTestReport, String> {
+        inject_saved_relay_if_needed(
+            state.inner(),
+            &req.endpoint_id,
+            &mut req.protocol,
+            &mut req.base_url,
+            &mut req.api_key,
+        );
+        if req.proxy_mode.is_none() {
+            req.proxy_mode = Some(
+                state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proxy_mode
+                    .clone(),
+            );
+        }
+        crate::fingerprint::run_speed_test(req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
     pub fn list_saved_relays(
         state: State<'_, Arc<AppRuntimeState>>,
     ) -> Vec<crate::config::SavedRelayInfo> {
@@ -4808,13 +4906,16 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn get_bridge_quiz_prompt(target_name: Option<String>) -> String {
+    pub fn get_bridge_quiz_prompt(
+        state: State<'_, Arc<AppRuntimeState>>,
+        target_name: Option<String>,
+    ) -> String {
         let name = target_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("远端云电脑 AI");
-        crate::mcp::bridge_fingerprint::build_bridge_blind_quiz_prompt(name)
+        state.bridge_fp.generate_quiz_prompt(name)
     }
 
     #[tauri::command]
@@ -5974,6 +6075,9 @@ pub fn run() {
             commands::quit_app,
             commands::get_monitor_snapshot,
             commands::refresh_monitor_usage,
+            commands::clear_tokscale_cache,
+            commands::set_monitor_fast_scan_mode,
+            commands::mute_limit_provider,
             commands::refresh_limits,
             commands::set_limit_credential,
             commands::set_window_behavior,
@@ -5988,6 +6092,7 @@ pub fn run() {
             commands::list_fingerprint_models,
             commands::list_fingerprint_baselines,
             commands::run_model_fingerprint,
+            commands::run_model_speed_test,
             commands::save_fingerprint_baseline,
             commands::delete_fingerprint_baseline,
             commands::check_fingerprint_endpoints_health,

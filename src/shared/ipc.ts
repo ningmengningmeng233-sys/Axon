@@ -72,6 +72,8 @@ export interface MonitorConfig {
   home_modules: HomeModulePref[];
   relay_price_percent?: number;
   allow_third_party_cred_scan?: boolean;
+  fast_scan_recent_only?: boolean;
+  muted_limit_providers?: string[];
 }
 
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
@@ -102,6 +104,8 @@ export const DEFAULT_MONITOR_CONFIG: MonitorConfig = {
   home_modules: DEFAULT_HOME_MODULE_PREFS.map((item) => ({ ...item })),
   relay_price_percent: 100,
   allow_third_party_cred_scan: true,
+  fast_scan_recent_only: false,
+  muted_limit_providers: [],
 };
 
 export interface AppConfig {
@@ -424,6 +428,8 @@ export interface MonitorSnapshot {
   last_scan_ms: number;
   last_error: string | null;
   daily_spend?: DailySpendSnapshot;
+  fast_scan_active?: boolean;
+  scan_fallback_note?: string | null;
 }
 
 export interface ActivitySessionGroup {
@@ -934,6 +940,65 @@ export interface FingerprintBehavioralCell {
   jsd_vs_baseline: number | null;
 }
 
+export interface FingerprintCheckItem {
+  id: string;
+  group: 'pass' | 'issue' | 'uncovered' | string;
+  title: string;
+  expected: string;
+  actual: string;
+  impact?: string | null;
+  detail: string;
+}
+
+export interface SpeedTestRequest {
+  protocol: 'auto' | 'openai' | 'anthropic' | 'gemini' | string;
+  base_url: string;
+  api_key?: string | null;
+  endpoint_id?: string | null;
+  model: string;
+  rounds?: number | null;
+  max_tokens?: number | null;
+}
+
+export interface SpeedWindowPoint {
+  sec: number;
+  tps: number;
+}
+
+export interface SpeedRoundResult {
+  round: number;
+  ttft_ms: number;
+  total_ms: number;
+  decode_ms: number;
+  output_tokens: number;
+  decode_tps: number;
+  peak_tps: number;
+  tpot_ms: number;
+  itl_jitter_ms: number;
+  max_stutter_ms: number;
+  timeline: SpeedWindowPoint[];
+  error?: string | null;
+}
+
+export interface SpeedTestReport {
+  protocol: string;
+  host_hint: string;
+  model: string;
+  rounds_requested: number;
+  rounds_succeeded: number;
+  ttft_p50_ms: number;
+  ttft_p95_ms: number;
+  decode_tps_avg: number;
+  peak_tps: number;
+  tpot_avg_ms: number;
+  itl_jitter_ms: number;
+  max_stutter_ms: number;
+  smoothness_grade: '丝滑' | '平稳' | '轻微抖动' | '明显卡顿' | string;
+  timeline: SpeedWindowPoint[];
+  rounds: SpeedRoundResult[];
+  tested_at_ms: number;
+}
+
 export interface FingerprintReport {
   digest: string;
   probed_at_ms: number;
@@ -946,6 +1011,8 @@ export interface FingerprintReport {
   confidence_score: number;
   headline: string;
   findings: string[];
+  elapsed_ms?: number;
+  checks?: FingerprintCheckItem[];
   metadata: {
     requested_model: string;
     returned_model: string | null;
@@ -1028,6 +1095,12 @@ export interface BridgePeerProfile {
   path_style: string;
 }
 
+export interface BridgeQuizCheckItem {
+  title: string;
+  passed: boolean;
+  detail: string;
+}
+
 export interface BridgeQuizReport {
   id: string;
   peer_name: string;
@@ -1048,6 +1121,9 @@ export interface BridgeQuizReport {
   anchor_summary: string;
   findings: string[];
   drift_summary: string | null;
+  quiz_id?: string | null;
+  item_checks?: BridgeQuizCheckItem[];
+  limitation_note?: string | null;
 }
 
 export const TAURI_EVENTS = {
@@ -1082,6 +1158,7 @@ export function isTauriRuntime(): boolean {
 }
 
 const ERR_MAP: ReadonlyArray<readonly [RegExp, string]> = [
+  [/tokscale[\s\S]*(?:timed out|timeout)|(?:本地|历史|用量)?扫描[\s\S]*(?:timed out|timeout)/i, '本机 AI 历史扫描超时（日志体量较大），与网络无关'],
   [/econnrefused|10061|connection refused/i, '连不上目标软件，请先确认程序已打开'],
   [/getaddrinfo|eai_again|enotfound/i, '域名解析失败，请检查网络连接或代理设置'],
   [/econnreset|connection reset/i, '网络半路断开了，请稍后重试'],
@@ -1134,6 +1211,119 @@ export function extractErrorParts(e: unknown): { message: string; detail: string
 
 export function formatIpcError(e: unknown): string {
   return extractErrorParts(e).message;
+}
+
+export type RecoveryActionKind =
+  | 'fast_scan_30d'
+  | 'clear_scan_cache'
+  | 'retry_scan'
+  | 'retry_limit'
+  | 'mute_limit_provider'
+  | 'open_hub_wizard'
+  | 'open_limit_config'
+  | 'open_net_diag'
+  | 'retry_request';
+
+export type ActionableErrorCategory =
+  | 'local_scan_timeout'
+  | 'limit_probe_failed'
+  | 'tunnel_error'
+  | 'auth_failed'
+  | 'quota_exhausted'
+  | 'network_timeout'
+  | 'unknown';
+
+export interface RecoveryActionItem {
+  kind: RecoveryActionKind;
+  label: string;
+  primary?: boolean;
+}
+
+export interface ActionableErrorHint {
+  category: ActionableErrorCategory;
+  title: string;
+  detail: string | null;
+  isNetworkIssue: boolean;
+  actions: RecoveryActionItem[];
+}
+
+const ACT_FAST: RecoveryActionItem = { kind: 'fast_scan_30d', label: '极速近30天扫描', primary: true };
+const ACT_CLEAR: RecoveryActionItem = { kind: 'clear_scan_cache', label: '清理扫描缓存' };
+const ACT_RETRY_SCAN: RecoveryActionItem = { kind: 'retry_scan', label: '重试' };
+const ACT_RETRY_LIMIT: RecoveryActionItem = { kind: 'retry_limit', label: '重测额度', primary: true };
+const ACT_MUTE_LIMIT: RecoveryActionItem = { kind: 'mute_limit_provider', label: '暂不提醒' };
+const ACT_WIZARD: RecoveryActionItem = { kind: 'open_hub_wizard', label: '打开连接向导', primary: true };
+const ACT_DIAG: RecoveryActionItem = { kind: 'open_net_diag', label: '网络自诊' };
+const ACT_RETRY: RecoveryActionItem = { kind: 'retry_request', label: '重试', primary: true };
+
+export function classifyActionableError(
+  raw: unknown,
+  context?: 'scan' | 'limits' | 'tunnel' | 'fingerprint',
+): ActionableErrorHint {
+  const rawText = unwrapErrorText(raw).trim();
+  const parts = extractErrorParts(raw);
+  const mk = (
+    category: ActionableErrorCategory,
+    title: string,
+    isNetworkIssue: boolean,
+    actions: RecoveryActionItem[],
+    detail: string | null = parts.detail,
+  ): ActionableErrorHint => ({ category, title, detail, isNetworkIssue, actions });
+
+  if (
+    (/tokscale/i.test(rawText) && /timed out|timeout|超时/i.test(rawText)) ||
+    (context === 'scan' && /timed out|timeout|超时|日志体量|扫描超时/i.test(rawText))
+  ) {
+    const rawDetail =
+      parts.detail && parts.detail !== rawText ? `${parts.detail}；${rawText}` : (parts.detail || rawText);
+    const cleanedDetail = rawDetail.replace(/网络或代理/g, '本地扫描');
+    return mk(
+      'local_scan_timeout',
+      '本机 AI 历史扫描超时（日志体量较大），与网络无关',
+      false,
+      [ACT_FAST, ACT_CLEAR, ACT_RETRY_SCAN],
+      '本机 AI 历史记录体积很大（例如 Antigravity 会话目录过大），完整扫描超过 60 秒，与网络无关' +
+        (cleanedDetail ? `（原始信息：${cleanedDetail}）` : ''),
+    );
+  }
+  if (/\b429\b|rate limit|too many requests|insufficient_quota|quota.*exceeded|额度不足|余额不足|限流/i.test(rawText)) {
+    return mk('quota_exhausted', parts.message || '请求过于频繁或当前余额/额度不足，请稍后再试', false, [
+      { kind: 'retry_request', label: '稍后重试', primary: true },
+    ]);
+  }
+  if (/\b401\b|\b403\b|unauthorized|forbidden|invalid.*key|连接密码|凭据无效|鉴权|认证失败/i.test(rawText)) {
+    const acts =
+      context === 'limits'
+        ? [{ kind: 'open_limit_config' as const, label: '配置凭据', primary: true }, { kind: 'retry_limit' as const, label: '重测额度' }, ACT_MUTE_LIMIT]
+        : context === 'tunnel'
+          ? [ACT_WIZARD]
+          : [ACT_RETRY];
+    return mk('auth_failed', parts.message || '连接密码或登录凭据无效，请更新后重试', false, acts);
+  }
+  if (context === 'limits') {
+    const isTo = /timed out|timeout|超时/i.test(rawText);
+    return mk(
+      'limit_probe_failed',
+      isTo ? '该套餐额度探测超时（接口响应较慢），不影响本机用量统计' : parts.message || '该套餐额度暂时探测失败，不影响本机用量统计',
+      isTo || /econn|dns|enotfound|eai_again|socket|50[023]/i.test(rawText),
+      [ACT_RETRY_LIMIT, ACT_MUTE_LIMIT],
+    );
+  }
+  if (context === 'tunnel' || /tunnel|ngrok|cloudflare|cloudflared|tailscale|frpc|bore|隧道/i.test(rawText)) {
+    return mk('tunnel_error', parts.message || '远端连接线路异常，建议打开连接向导或切换线路', true, [ACT_WIZARD, ACT_DIAG]);
+  }
+  if (/timed out|timeout|econnrefused|econnreset|getaddrinfo|eai_again|enotfound|socket|tls|ssl|\b50[0234]\b/i.test(rawText)) {
+    return mk('network_timeout', parts.message || '网络连接超时或目标服务未响应，请检查网络或代理设置', true, [
+      { kind: 'open_net_diag', label: '网络自诊', primary: true },
+      { kind: 'retry_request', label: '重试' },
+    ]);
+  }
+  return mk(
+    'unknown',
+    parts.message || '操作没有成功，请重试',
+    false,
+    context === 'scan' ? [{ kind: 'retry_scan', label: '重试', primary: true }, ACT_CLEAR] : [ACT_RETRY],
+  );
 }
 
 async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -1248,6 +1438,8 @@ export function createEmptyMonitorSnapshot(currency: CurrencyCode = 'CNY'): Moni
     local_runtimes: [],
     last_scan_ms: 0,
     last_error: null,
+    fast_scan_active: false,
+    scan_fallback_note: null,
   };
 }
 
@@ -1341,6 +1533,10 @@ export const ipc = {
     c<EndpointModelsResponse>('list_fingerprint_models', { request }),
   listFingerprintBaselines: z<FingerprintBaseline[]>('list_fingerprint_baselines'),
   runModelFingerprint: (request: FingerprintProbeRequest) => c<FingerprintReport>('run_model_fingerprint', { request }),
+  runModelSpeedTest: (req: SpeedTestRequest) => c<SpeedTestReport>('run_model_speed_test', { req }),
+  clearTokscaleCache: z<MonitorSnapshot>('clear_tokscale_cache'),
+  setMonitorFastScanMode: (enabled: boolean) => c<MonitorSnapshot>('set_monitor_fast_scan_mode', { enabled }),
+  muteLimitProvider: (providerId: string, muted: boolean) => c<MonitorSnapshot>('mute_limit_provider', { providerId, muted }),
   saveFingerprintBaseline: (name: string, report: FingerprintReport) =>
     c<FingerprintBaseline>('save_fingerprint_baseline', { name, report }),
   deleteFingerprintBaseline: (baselineId: string) =>

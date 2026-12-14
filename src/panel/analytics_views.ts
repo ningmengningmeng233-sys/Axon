@@ -5,6 +5,7 @@
 
 import type {
   CurrencyCode,
+  ModelUsageItem,
   MonitorSnapshot,
   UsagePeriodKey,
 } from '../shared/ipc.ts';
@@ -18,6 +19,7 @@ import {
   getVendorLabel,
 } from '../shared/format.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
+import { attachSlidingIndicator } from '../shared/ui_moments.ts';
 import {
   buildAreaSplineModel,
   buildRichTrendChartModel,
@@ -36,6 +38,8 @@ import {
 } from '../shared/analytics.ts';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const splineDisposers = new WeakMap<HTMLElement, () => void>();
+const trendDisposers = new WeakMap<HTMLElement, () => void>();
 
 export interface TrendsViewState {
   days: 7 | 14 | 30 | 90;
@@ -100,7 +104,7 @@ function isLightSurface(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
 }
 
-function appendTokenSplitRail(
+export function appendTokenSplitRail(
   container: HTMLElement,
   color: string,
   split: {
@@ -131,6 +135,85 @@ function appendTokenSplitRail(
   container.appendChild(rail);
 }
 
+export function renderModelSubRows(
+  container: HTMLElement,
+  models: ReadonlyArray<ModelUsageItem>,
+  currency: CurrencyCode,
+  usdToCny: number,
+  limit: number,
+  makeTitle: (m: ModelUsageItem) => string,
+  withSpeed = false,
+): void {
+  if (models.length === 0) return;
+  const wrap = mk('div', 'tool-models-sublist');
+  for (const m of models.slice(0, limit)) {
+    const row = mk('div', 'model-sub-row');
+    const name = mk('span', 'model-sub-name', middleEllipsisModel(m.model, 24));
+    name.title = makeTitle(m);
+    const speed = withSpeed && m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
+    row.append(
+      name,
+      mk('span', 'model-sub-meta', `${formatCompactTokens(m.total_tokens)}${speed}`),
+      mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(m.cost_usd, currency, usdToCny)),
+    );
+    wrap.appendChild(row);
+  }
+  container.appendChild(wrap);
+}
+
+function mkPillGroup<T extends string | number>(
+  items: ReadonlyArray<{ id: T; label: string }>,
+  active: T,
+  onSelect: (id: T) => void,
+): HTMLElement {
+  const seg = mk('div', 'period-pills');
+  for (const it of items) {
+    const b = mk('button', `period-pill${active === it.id ? ' active' : ''}`, it.label);
+    b.type = 'button';
+    b.addEventListener('click', () => onSelect(it.id));
+    seg.appendChild(b);
+  }
+  return seg;
+}
+
+function bindDebouncedResize(
+  el: HTMLElement,
+  store: WeakMap<HTMLElement, () => void>,
+  minDelta: number,
+  delayMs: number,
+  measure: () => number,
+  initialW: number,
+  onResize: (nextW: number) => void,
+  extraDisposers: Array<() => void> = [],
+): void {
+  let curW = initialW;
+  let timer = 0;
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = 0;
+        if (!el.isConnected || el.clientWidth <= 0) return;
+        const nextW = measure();
+        if (Math.abs(nextW - curW) >= minDelta) {
+          curW = nextW;
+          onResize(curW);
+        }
+      }, delayMs);
+    });
+    ro.observe(el);
+    extraDisposers.push(() => {
+      if (timer) window.clearTimeout(timer);
+      ro.disconnect();
+    });
+  }
+  if (extraDisposers.length > 0) {
+    store.set(el, () => {
+      for (const d of extraDisposers) d();
+    });
+  }
+}
+
 function buildQuickPeriodToolbar(
   period: UsagePeriodKey,
   sortBy: 'tokens' | 'cost',
@@ -139,14 +222,11 @@ function buildQuickPeriodToolbar(
   onOpenWideDashboard: () => void,
 ): HTMLElement {
   const bar = mk('div', 'subview-toolbar');
-  const pSeg = mk('div', 'period-pills');
-  for (const qp of QUICK_PERIODS) {
-    const b = mk('button', `period-pill${period === qp.key ? ' active' : ''}`, qp.label);
-    b.type = 'button';
-    b.addEventListener('click', () => onChangePeriod(qp.key));
-    pSeg.appendChild(b);
-  }
-
+  const pSeg = mkPillGroup(
+    QUICK_PERIODS.map((q) => ({ id: q.key, label: q.label })),
+    period,
+    onChangePeriod,
+  );
   const right = mk('div', 'card-toolbar-actions');
   const sortBtn = mk('button', 'micro-btn', sortBy === 'tokens' ? '按用量 ↓' : '按费用 ↓');
   sortBtn.type = 'button';
@@ -174,141 +254,150 @@ export function renderHomeTrendSpline(
   onOpenTrends: () => void,
 ): void {
   if (!plotHost) return;
-  plotHost.replaceChildren();
-  datesEl?.replaceChildren();
-  // A fresh snapshot can be empty. Do not keep handlers pointing at the previous SVG.
-  plotHost.onmousemove = plotHost.onmouseleave = plotHost.onblur = null;
-  plotHost.onclick = () => onOpenTrends();
-  const activate = (ev: KeyboardEvent) => {
-    if (ev.key !== 'Enter' && ev.key !== ' ') return;
-    ev.preventDefault();
-    if (!ev.repeat) onOpenTrends();
-  };
-  plotHost.onkeydown = activate;
-  plotHost.setAttribute('aria-label', '打开趋势对比');
-  if (metaEl) metaEl.removeAttribute('title');
+  splineDisposers.get(plotHost)?.();
+  splineDisposers.delete(plotHost);
 
-  const todayStats = monitor.periods.today;
-  const model = buildAreaSplineModel(monitor.daily_history, {
-    days: 45,
-    width: 316,
-    height: 70,
-    metric: 'tokens',
-    liveTodayTokens: todayStats?.total_tokens ?? 0,
-    liveTodayCostUsd: todayStats?.cost_usd ?? 0,
-    todayKey: localTodayKey(),
-  });
+  const renderInner = (renderedWidth: number) => {
+    plotHost.replaceChildren();
+    datesEl?.replaceChildren();
+    // A fresh snapshot can be empty. Do not keep handlers pointing at the previous SVG.
+    plotHost.onmousemove = plotHost.onmouseleave = plotHost.onblur = null;
+    plotHost.onclick = () => onOpenTrends();
+    const activate = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      ev.preventDefault();
+      if (!ev.repeat) onOpenTrends();
+    };
+    plotHost.onkeydown = activate;
+    plotHost.setAttribute('aria-label', '打开趋势对比');
+    if (metaEl) metaEl.removeAttribute('title');
 
-  if (model.maxValue <= 0 || !model.linePath) {
-    if (metaEl) metaEl.textContent = '暂无走势';
-    plotHost.appendChild(mk('div', 'empty-quiet', '等待本机 AI 活跃数据生成近期走势曲线'));
-    return;
-  }
+    const todayStats = monitor.periods.today;
+    const model = buildAreaSplineModel(monitor.daily_history, {
+      days: 45,
+      width: renderedWidth,
+      height: 70,
+      metric: 'tokens',
+      liveTodayTokens: todayStats?.total_tokens ?? 0,
+      liveTodayCostUsd: todayStats?.cost_usd ?? 0,
+      todayKey: localTodayKey(),
+    });
 
-  const defaultMetaText = `峰值 ${formatCompactTokens(model.peakTokens)}`;
-  if (metaEl) {
-    metaEl.textContent = defaultMetaText;
-    metaEl.title = model.peakDate ? `近 45 天单日峰值：${model.peakDate} (${formatExactNum(model.peakTokens)})` : '';
-  }
-
-  const svg = mkSvg('svg', {
-    class: 'home-spline-svg',
-    viewBox: `-4 0 ${model.width + 8} ${model.height + 4}`,
-    preserveAspectRatio: 'none',
-    width: '100%',
-    height: '70',
-    'aria-hidden': 'true',
-  });
-
-  const defs = mkSvg('defs', {});
-  const grad = mkSvg('linearGradient', { id: 'lb-home-spline-grad', x1: '0', y1: '0', x2: '0', y2: '1' });
-  grad.append(
-    mkSvg('stop', { class: 'spline-grad-top', offset: '0' }),
-    mkSvg('stop', { class: 'spline-grad-bottom', offset: '1' }),
-  );
-  defs.appendChild(grad);
-  svg.appendChild(defs);
-
-  svg.appendChild(mkSvg('path', { class: 'home-spline-area', d: model.areaPath }));
-  svg.appendChild(mkSvg('path', { class: 'home-spline-stroke', d: model.linePath }));
-
-  const hoverLine = mkSvg('line', {
-    class: 'home-spline-cursor',
-    x1: -20,
-    y1: 2,
-    x2: -20,
-    y2: model.baselineY,
-    opacity: '0',
-  });
-  const hoverDot = mkSvg('circle', {
-    class: 'home-spline-dot',
-    cx: -20,
-    cy: -20,
-    r: 3.2,
-    opacity: '0',
-  });
-  svg.append(hoverLine, hoverDot);
-
-  const readout = mk('div', 'spline-scrub-readout', '悬停查看每日明细 · 点击进入趋势视图');
-  plotHost.append(svg, readout);
-
-  if (datesEl && model.axisDates.length === 3) {
-    for (const d of model.axisDates) {
-      datesEl.appendChild(mk('span', 'home-trend-date', d));
+    if (model.maxValue <= 0 || !model.linePath) {
+      if (metaEl) metaEl.textContent = '暂无走势';
+      plotHost.appendChild(mk('div', 'empty-quiet', '等待本机 AI 活跃数据生成近期走势曲线'));
+      return;
     }
-  }
 
-  let selected = -1;
-  const plotLabel = '近 45 天走势，用左右方向键查看每日明细，回车打开趋势对比';
-  plotHost.setAttribute('aria-label', plotLabel);
-  const showDay = (idx: number) => {
-    const pt = model.points[idx];
-    if (!pt || idx === selected) return;
-    selected = idx;
-    hoverLine.setAttribute('x1', String(pt.x));
-    hoverLine.setAttribute('x2', String(pt.x));
-    hoverLine.setAttribute('opacity', '1');
-    hoverDot.setAttribute('cx', String(pt.x));
-    hoverDot.setAttribute('cy', String(pt.y));
-    hoverDot.setAttribute('opacity', '1');
+    const defaultMetaText = `峰值 ${formatCompactTokens(model.peakTokens)}`;
+    if (metaEl) {
+      metaEl.textContent = defaultMetaText;
+      metaEl.title = model.peakDate ? `近 45 天单日峰值：${model.peakDate} (${formatExactNum(model.peakTokens)})` : '';
+    }
 
-    const money = formatReadableMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny);
-    const toolHint = pt.topClientId ? ` · ${getVendorLabel(pt.topClientId)}` : '';
-    readout.textContent = `${pt.date} · ${formatCompactTokens(pt.tokens)} · ${money}${toolHint}`;
-    readout.classList.add('is-active');
-    plotHost.setAttribute('aria-label', readout.textContent + '，回车打开趋势对比');
-    if (metaEl) metaEl.textContent = `${shortDateMd(pt.date)} ${formatCompactTokens(pt.tokens)}`;
-  };
+    const svg = mkSvg('svg', {
+      class: 'home-spline-svg',
+      viewBox: `-4 0 ${model.width + 8} ${model.height + 4}`,
+      width: '100%',
+      height: '70',
+      'aria-hidden': 'true',
+    });
 
-  const onLeave = () => {
-    if (selected < 0) return;
-    selected = -1;
+    const defs = mkSvg('defs', {});
+    const grad = mkSvg('linearGradient', { id: 'lb-home-spline-grad', x1: '0', y1: '0', x2: '0', y2: '1' });
+    grad.append(
+      mkSvg('stop', { class: 'spline-grad-top', offset: '0' }),
+      mkSvg('stop', { class: 'spline-grad-bottom', offset: '1' }),
+    );
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+
+    svg.appendChild(mkSvg('path', { class: 'home-spline-area', d: model.areaPath }));
+    svg.appendChild(mkSvg('path', { class: 'home-spline-stroke', d: model.linePath }));
+
+    const hoverLine = mkSvg('line', {
+      class: 'home-spline-cursor',
+      x1: -20,
+      y1: 2,
+      x2: -20,
+      y2: model.baselineY,
+      opacity: '0',
+    });
+    const hoverDot = mkSvg('circle', {
+      class: 'home-spline-dot',
+      cx: -20,
+      cy: -20,
+      r: 3.2,
+      opacity: '0',
+    });
+    svg.append(hoverLine, hoverDot);
+
+    const readout = mk('div', 'spline-scrub-readout', '悬停查看每日明细 · 点击进入趋势视图');
+    plotHost.append(svg, readout);
+
+    if (datesEl && model.axisDates.length === 3) {
+      for (const d of model.axisDates) {
+        datesEl.appendChild(mk('span', 'home-trend-date', d));
+      }
+    }
+
+    let selected = -1;
+    const plotLabel = '近 45 天走势，用左右方向键查看每日明细，回车打开趋势对比';
     plotHost.setAttribute('aria-label', plotLabel);
-    hoverLine.setAttribute('opacity', '0');
-    hoverDot.setAttribute('opacity', '0');
-    readout.textContent = '悬停查看每日明细 · 点击进入趋势视图';
-    readout.classList.remove('is-active');
-    if (metaEl) metaEl.textContent = defaultMetaText;
+    const showDay = (idx: number) => {
+      const pt = model.points[idx];
+      if (!pt || idx === selected) return;
+      selected = idx;
+      hoverLine.setAttribute('x1', String(pt.x));
+      hoverLine.setAttribute('x2', String(pt.x));
+      hoverLine.setAttribute('opacity', '1');
+      hoverDot.setAttribute('cx', String(pt.x));
+      hoverDot.setAttribute('cy', String(pt.y));
+      hoverDot.setAttribute('opacity', '1');
+
+      const money = formatReadableMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny);
+      const toolHint = pt.topClientId ? ` · ${getVendorLabel(pt.topClientId)}` : '';
+      readout.textContent = `${pt.date} · ${formatCompactTokens(pt.tokens)} · ${money}${toolHint}`;
+      readout.classList.add('is-active');
+      plotHost.setAttribute('aria-label', readout.textContent + '，回车打开趋势对比');
+      if (metaEl) metaEl.textContent = `${shortDateMd(pt.date)} ${formatCompactTokens(pt.tokens)}`;
+    };
+
+    const onLeave = () => {
+      if (selected < 0) return;
+      selected = -1;
+      plotHost.setAttribute('aria-label', plotLabel);
+      hoverLine.setAttribute('opacity', '0');
+      hoverDot.setAttribute('opacity', '0');
+      readout.textContent = '悬停查看每日明细 · 点击进入趋势视图';
+      readout.classList.remove('is-active');
+      if (metaEl) metaEl.textContent = defaultMetaText;
+    };
+
+    plotHost.onmousemove = (ev) => {
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      showDay(Math.round(ratio * (model.points.length - 1)));
+    };
+    plotHost.onkeydown = (ev) => {
+      const last = model.points.length - 1;
+      if (ev.key === 'Escape') return onLeave();
+      if (ev.key === 'Home') showDay(0);
+      else if (ev.key === 'End') showDay(last);
+      else if (ev.key === 'ArrowLeft') showDay(selected < 0 ? last : Math.max(0, selected - 1));
+      else if (ev.key === 'ArrowRight') showDay(Math.min(last, selected + 1));
+      else return activate(ev);
+      ev.preventDefault();
+    };
+    plotHost.onmouseleave = onLeave;
+    plotHost.onblur = onLeave;
   };
 
-  plotHost.onmousemove = (ev) => {
-    const rect = svg.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    showDay(Math.round(ratio * (model.points.length - 1)));
-  };
-  plotHost.onkeydown = (ev) => {
-    const last = model.points.length - 1;
-    if (ev.key === 'Escape') return onLeave();
-    if (ev.key === 'Home') showDay(0);
-    else if (ev.key === 'End') showDay(last);
-    else if (ev.key === 'ArrowLeft') showDay(selected < 0 ? last : Math.max(0, selected - 1));
-    else if (ev.key === 'ArrowRight') showDay(Math.min(last, selected + 1));
-    else return activate(ev);
-    ev.preventDefault();
-  };
-  plotHost.onmouseleave = onLeave;
-  plotHost.onblur = onLeave;
+  const measureW = () => Math.max(280, Math.round((plotHost.clientWidth || 332) - 16));
+  const curW = measureW();
+  renderInner(curW);
+  bindDebouncedResize(plotHost, splineDisposers, 8, 90, measureW, curW, renderInner);
 }
 
 function buildCompareCard(
@@ -345,9 +434,7 @@ function buildCompareCard(
   for (const r of rows) {
     const row = mk('div', 'cmp-bar-row');
     const top = mk('div', 'cmp-bar-top');
-    const valStr = r.isCurrent
-      ? formatCompactTokens(r.tokens)
-      : `${formatCompactTokens(r.tokens)} · ${formatReadableMoneyFromUsd(r.cost, currency, usdToCny)}`;
+    const valStr = `${formatCompactTokens(r.tokens)} · ${formatReadableMoneyFromUsd(r.cost, currency, usdToCny)}`;
     top.append(
       mk('span', r.isCurrent ? 'cmp-row-lbl is-cur' : 'cmp-row-lbl', r.label),
       mk('span', 'cmp-row-val', valStr),
@@ -367,7 +454,7 @@ function buildCompareCard(
   if (cmp.period === 'today') {
     if (cmp.previousTokens > 0) {
       const ratioPct = Math.round((cmp.currentTokens / cmp.previousTokens) * 100);
-      rightFoot = `相当于昨日 ${ratioPct}%`;
+      rightFoot = ratioPct > 999 ? '相当于昨日 >10倍' : `相当于昨日 ${ratioPct}%`;
     } else {
       rightFoot = '昨日无记录';
     }
@@ -400,57 +487,47 @@ export function renderTrendsCompareView(
   },
 ): void {
   if (!host) return;
+  trendDisposers.get(host)?.();
+  trendDisposers.delete(host);
   host.replaceChildren();
 
+  const localDisposers: Array<() => void> = [];
   const todayStats = monitor.periods.today;
   const todayTok = todayStats?.total_tokens ?? 0;
   const todayCost = todayStats?.cost_usd ?? 0;
   const todayKey = localTodayKey();
 
-  // Row 1: Range pills + prominent Dashboard button
-  const toolbar1 = mk('div', 'subview-toolbar');
-  const rangeSeg = mk('div', 'period-pills');
-  for (const r of [
-    { days: 7 as const, label: '7天' },
-    { days: 14 as const, label: '14天' },
-    { days: 30 as const, label: '30天' },
-    { days: 90 as const, label: '90天' },
-  ]) {
-    const b = mk('button', `period-pill${viewState.days === r.days ? ' active' : ''}`, r.label);
-    b.type = 'button';
-    b.addEventListener('click', () => callbacks.onChangeDays(r.days));
-    rangeSeg.appendChild(b);
-  }
-  const dashBtn = mk('button', 'ctrl-btn ctrl-accent', '用量统计 ↗');
-  dashBtn.type = 'button';
-  dashBtn.addEventListener('click', () => callbacks.onOpenWideDashboard());
-  toolbar1.append(rangeSeg, dashBtn);
-  host.appendChild(toolbar1);
-
-  // Row 2: Chart mode (Area+MA7 vs Stacked Clients) + Metric toggle (Tokens vs Cost)
-  const toolbar2 = mk('div', 'subview-toolbar');
-  const modeSeg = mk('div', 'period-pills');
-  for (const m of [
-    { id: 'area' as const, label: '曲线均线' },
-    { id: 'stacked' as const, label: '软件堆叠' },
-  ]) {
-    const b = mk('button', `period-pill${viewState.chartMode === m.id ? ' active' : ''}`, m.label);
-    b.type = 'button';
-    b.addEventListener('click', () => callbacks.onChangeChartMode(m.id));
-    modeSeg.appendChild(b);
-  }
-  const metricSeg = mk('div', 'period-pills');
-  for (const mt of [
-    { id: 'tokens' as const, label: '用量' },
-    { id: 'cost' as const, label: currency === 'CNY' ? '费用 ¥' : '费用 $' },
-  ]) {
-    const b = mk('button', `period-pill${viewState.metric === mt.id ? ' active' : ''}`, mt.label);
-    b.type = 'button';
-    b.addEventListener('click', () => callbacks.onChangeMetric(mt.id));
-    metricSeg.appendChild(b);
-  }
-  toolbar2.append(modeSeg, metricSeg);
-  host.appendChild(toolbar2);
+  const toolbar = mk('div', 'subview-toolbar trend-single-toolbar');
+  const rangeSeg = mkPillGroup(
+    ([7, 14, 30, 90] as const).map((days) => ({ id: days, label: `${days}天` })),
+    viewState.days,
+    callbacks.onChangeDays,
+  );
+  const controlsRight = mk('div', 'trend-toolbar-controls');
+  const modeSeg = mkPillGroup(
+    [
+      { id: 'area' as const, label: '曲线均线' },
+      { id: 'stacked' as const, label: '软件堆叠' },
+    ],
+    viewState.chartMode,
+    callbacks.onChangeChartMode,
+  );
+  const metricSeg = mkPillGroup(
+    [
+      { id: 'tokens' as const, label: '用量' },
+      { id: 'cost' as const, label: currency === 'CNY' ? '费用 ¥' : '费用 $' },
+    ],
+    viewState.metric,
+    callbacks.onChangeMetric,
+  );
+  controlsRight.append(modeSeg, metricSeg);
+  toolbar.append(rangeSeg, controlsRight);
+  host.appendChild(toolbar);
+  localDisposers.push(
+    attachSlidingIndicator(rangeSeg, '.period-pill', 'active'),
+    attachSlidingIndicator(modeSeg, '.period-pill', 'active'),
+    attachSlidingIndicator(metricSeg, '.period-pill', 'active'),
+  );
 
   // Rich Trend Chart Card
   const rangeCmp = computeRangeWindowComparison(
@@ -461,17 +538,13 @@ export function renderTrendsCompareView(
     todayKey,
   );
   const plotLeftOffset = 38;
-  const plotModelWidth = 280;
-  const svgTotalWidth = 326;
-  const chartModel = buildRichTrendChartModel(monitor.daily_history, {
-    days: viewState.days,
-    metric: viewState.metric,
-    width: plotModelWidth,
-    height: 136,
-    liveTodayTokens: todayTok,
-    liveTodayCostUsd: todayCost,
-    todayKey,
-  });
+  const rightPad = 8;
+  const measurePlotWidth = () => {
+    const rawHostW = host.clientWidth || host.parentElement?.clientWidth || 350;
+    const cardInnerW = Math.max(280 + plotLeftOffset + rightPad, Math.round(rawHostW - 24));
+    return Math.max(280, cardInnerW - plotLeftOffset - rightPad);
+  };
+  let renderedPlotWidth = measurePlotWidth();
 
   const chartCard = mk('section', 'trend-chart-card');
 
@@ -533,16 +606,33 @@ export function renderTrendsCompareView(
 
   setDefaultReadout();
   chartCard.appendChild(readoutBar);
+  const chartSlot = mk('div', 'trend-chart-slot');
+  chartCard.appendChild(chartSlot);
 
-  if (chartModel.maxValue <= 0) {
-    const empty = mk('div', 'empty-card');
-    empty.append(mk('span', undefined, `近 ${viewState.days} 天暂无消耗记录`));
-    const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
-    scanBtn.type = 'button';
-    scanBtn.addEventListener('click', () => callbacks.onForceScan());
-    empty.appendChild(scanBtn);
-    chartCard.appendChild(empty);
-  } else {
+  const drawTrendPlot = (plotModelWidth: number) => {
+    chartSlot.replaceChildren();
+    const svgTotalWidth = plotLeftOffset + plotModelWidth + rightPad;
+    const chartModel = buildRichTrendChartModel(monitor.daily_history, {
+      days: viewState.days,
+      metric: viewState.metric,
+      width: plotModelWidth,
+      height: 136,
+      liveTodayTokens: todayTok,
+      liveTodayCostUsd: todayCost,
+      todayKey,
+    });
+
+    if (chartModel.maxValue <= 0) {
+      const empty = mk('div', 'empty-card');
+      empty.append(mk('span', undefined, `近 ${viewState.days} 天暂无消耗记录`));
+      const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
+      scanBtn.type = 'button';
+      scanBtn.addEventListener('click', () => callbacks.onForceScan());
+      empty.appendChild(scanBtn);
+      chartSlot.appendChild(empty);
+      return;
+    }
+
     const svg = mkSvg('svg', {
       class: 'trend-svg',
       viewBox: `0 0 ${svgTotalWidth} ${chartModel.height + 6}`,
@@ -557,7 +647,6 @@ export function renderTrendsCompareView(
         : formatCompactTokens(v);
     };
 
-    // 3 dashed horizontal reference gridlines (top, mid, baseline) with dedicated left Y-axis column
     const padTop = 14;
     const baselineY = chartModel.height - 4;
     const midY = (padTop + baselineY) / 2;
@@ -572,14 +661,14 @@ export function renderTrendsCompareView(
           class: 'trend-grid-line',
           x1: plotLeftOffset + 2,
           y1: gr.y.toFixed(1),
-          x2: svgTotalWidth - 6,
+          x2: svgTotalWidth - rightPad,
           y2: gr.y.toFixed(1),
         }),
       );
       if (gr.label) {
         const tick = mkSvg('text', {
           class: 'trend-axis-tick',
-          x: plotLeftOffset - 3,
+          x: plotLeftOffset - 4,
           y: (gr.y + 4).toFixed(1),
           'text-anchor': 'end',
         });
@@ -685,13 +774,12 @@ export function renderTrendsCompareView(
       });
       svg.addEventListener('click', () => callbacks.onOpenWideDashboard());
     } else {
-      // Multi-vendor true-color stacked bars mode
       const count = Math.max(1, chartModel.points.length);
       const padX = 4;
       const innerW = chartModel.width - padX * 2;
       const innerH = baselineY - padTop;
       const slotW = innerW / count;
-      const barW = Math.max(2, Math.min(18, slotW * 0.72));
+      const barW = Math.max(2, Math.min(36, slotW * 0.68));
       const offsetX = (slotW - barW) / 2;
 
       for (let i = 0; i < chartModel.points.length; i += 1) {
@@ -759,6 +847,8 @@ export function renderTrendsCompareView(
     }
 
     const datesAxis = mk('div', 'trend-axis-dates');
+    datesAxis.style.paddingLeft = `${plotLeftOffset}px`;
+    datesAxis.style.paddingRight = `${rightPad}px`;
     datesAxis.append(
       mk('span', undefined, chartModel.axisStart),
       mk('span', undefined, chartModel.axisMid),
@@ -802,9 +892,12 @@ export function renderTrendsCompareView(
       legendRow.appendChild(lGrp);
     }
 
-    chartCard.append(svg, datesAxis, legendRow);
-  }
+    chartSlot.append(svg, datesAxis, legendRow);
+  };
+
+  drawTrendPlot(renderedPlotWidth);
   host.appendChild(chartCard);
+  bindDebouncedResize(host, trendDisposers, 6, 75, measurePlotWidth, renderedPlotWidth, drawTrendPlot, localDisposers);
 
   // 3 Breathable Period Comparison Cards
   const matrix = computeComparisonMatrix(monitor.daily_history, todayTok, todayCost, todayKey);
@@ -957,23 +1050,15 @@ export function renderToolsDeepView(
     const content = mk('div', 'acc-content');
 
     appendTokenSplitRail(content, color, computeToolTokenSplit(client));
-
-    if (client.models.length > 0) {
-      const mWrap = mk('div', 'tool-models-sublist');
-      for (const m of client.models.slice(0, 10)) {
-        const mRow = mk('div', 'model-sub-row');
-        const mName = mk('span', 'model-sub-name', middleEllipsisModel(m.model, 24));
-        mName.title = `${m.provider} / ${m.model} (${m.message_count} 次调用)`;
-        const speed = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
-        mRow.append(
-          mName,
-          mk('span', 'model-sub-meta', `${formatCompactTokens(m.total_tokens)}${speed}`),
-          mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)),
-        );
-        mWrap.appendChild(mRow);
-      }
-      content.appendChild(mWrap);
-    }
+    renderModelSubRows(
+      content,
+      client.models,
+      currency,
+      monitor.usd_to_cny,
+      10,
+      (m) => `${m.provider} / ${m.model} (${m.message_count} 次调用)`,
+      true,
+    );
 
     inner.appendChild(content);
     acc.appendChild(inner);
@@ -1108,22 +1193,14 @@ export function renderProjectsDeepView(
     }
 
     appendTokenSplitRail(content, primaryColor, computeToolTokenSplit(project));
-
-    if (project.models.length > 0) {
-      const mWrap = mk('div', 'tool-models-sublist');
-      for (const m of project.models.slice(0, 8)) {
-        const mRow = mk('div', 'model-sub-row');
-        const mName = mk('span', 'model-sub-name', middleEllipsisModel(m.model, 24));
-        mName.title = `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}`;
-        mRow.append(
-          mName,
-          mk('span', 'model-sub-meta', formatCompactTokens(m.total_tokens)),
-          mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(m.cost_usd, currency, monitor.usd_to_cny)),
-        );
-        mWrap.appendChild(mRow);
-      }
-      content.appendChild(mWrap);
-    }
+    renderModelSubRows(
+      content,
+      project.models,
+      currency,
+      monitor.usd_to_cny,
+      8,
+      (m) => `${getVendorLabel(m.client_id)} · ${m.provider}/${m.model}`,
+    );
 
     inner.appendChild(content);
     acc.appendChild(inner);
@@ -1219,9 +1296,9 @@ export function renderModelsDeepView(
     const subMeta = mk('div', 'model-rank-sub');
     subMeta.appendChild(mk('span', undefined, `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`));
     if (callbacks.onOpenFingerprint) {
-      const fpBtn = mk('button', 'model-fp-btn', '验真假 ↗');
+      const fpBtn = mk('button', 'model-fp-btn', '模型验真 ↗');
       fpBtn.type = 'button';
-      fpBtn.title = `前往用量统计检测「${m.model}」是不是真货`;
+      fpBtn.title = `前往用量统计对「${m.model}」进行模型验真`;
       fpBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         callbacks.onOpenFingerprint?.(m.model, m.provider);

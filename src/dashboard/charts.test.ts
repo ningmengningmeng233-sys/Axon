@@ -23,8 +23,24 @@ import {
   statCardColumnWidths,
 } from './charts.ts';
 import type { DailyChartEntry } from './charts.ts';
-import { createEmptyMonitorSnapshot } from '../shared/ipc.ts';
-import { createFingerprintController } from './fingerprint_view.ts';
+import { createEmptyMonitorSnapshot, type FingerprintReport, type LimitProviderStatus, type SpeedTestReport, type BridgeQuizReport } from '../shared/ipc.ts';
+import {
+  buildStructuredVerifyChecks,
+  createFingerprintController,
+  formatSpeedComparisonMarkdown,
+  rankSpeedTestReports,
+  renderStructuredChecksHtml,
+  speedTimelineSvg,
+} from './fingerprint_view.ts';
+import {
+  buildBridgeItemChecks,
+  renderBridgeReportCard,
+  resolveBridgeLimitationNote,
+} from './bridge_fp_view.ts';
+import {
+  buildDashboardErrorBannerModel,
+  buildLimitCardErrorHint,
+} from './main.ts';
 
 const SAMPLE_SERIES: DailyChartEntry[] = [
   {
@@ -636,4 +652,248 @@ test('calendar windows ignore impossible dates, stale peaks and Sunday padding',
   assert.equal(heat.cells.find((cell) => cell.date === '2024-02-29')?.intensity, 4);
   assert.deepEqual(clampDaily(daily, 14).map((d) => d.date), ['2024-02-18', '2024-02-29']);
   assert.equal(contribHeatmap(computeHeatmapIntensities(daily.slice(2))).cells.length, 0);
+});
+
+test('structured verification checks render 3 columns (pass/issue/uncovered) and gracefully fall back', () => {
+  const baseReport: FingerprintReport = {
+    digest: 'fp-test-1234',
+    probed_at_ms: 1700000000000,
+    protocol: 'anthropic',
+    host_hint: 'api.example.com',
+    mode: 'quick',
+    total_requests: 12,
+    failed_requests: 0,
+    verdict: 'drift',
+    confidence_score: 78,
+    headline: '回显一致但存在能力差异',
+    findings: ['Tool Use 正常', 'Thinking 缺少加密签名'],
+    elapsed_ms: 6420,
+    metadata: {
+      requested_model: 'claude-sonnet-4-5',
+      returned_model: 'claude-sonnet-4-5',
+      model_echo_match: true,
+      system_fingerprint: null,
+      response_id: 'msg_1',
+      channel_hint: '中转代理',
+      is_relay_suspected: true,
+      ttft_ms: 320,
+      avg_latency_ms: 610,
+      tok_per_sec: 55,
+      has_cache_usage: false,
+      has_reasoning_usage: true,
+      headers_observed: [],
+      prompt_injection_suspected: false,
+    },
+    tokenizer: {
+      hi_prompt_tokens: 11,
+      calibration_prompt_tokens: 46,
+      pure_delta_tokens: 35,
+      family_hint: 'Claude 切词特征吻合',
+    },
+    capabilities: {
+      tool_use: { status: 'pass', detail: '原生工具调用通过' },
+      thinking: { status: 'present_unsigned', detail: '有思考输出但无加密签名' },
+      prompt_cache: { status: 'not_applicable', detail: '快速模式未测缓存' },
+    },
+    behavioral: [],
+    comparison: null,
+  };
+
+  // Fallback path (no explicit checks)
+  const fallback = buildStructuredVerifyChecks(baseReport);
+  assert.ok(fallback.pass.some((c) => c.id === 'model-echo'));
+  assert.ok(fallback.issue.some((c) => c.id === 'cap-thinking'));
+  assert.ok(fallback.uncovered.some((c) => c.id === 'baseline-cmp'));
+  assert.ok(fallback.uncovered.some((c) => c.id === 'deep-coverage'));
+
+  const htmlFallback = renderStructuredChecksHtml(baseReport);
+  assert.match(htmlFallback, /fp-checks-grid/);
+  assert.match(htmlFallback, /通过项（核验一致）/);
+  assert.match(htmlFallback, /异常与扣分项（存在偏差）/);
+  assert.match(htmlFallback, /未覆盖边界（诚实声明）/);
+
+  // Explicit checks path
+  const withChecks: FingerprintReport = {
+    ...baseReport,
+    checks: [
+      { id: 'c1', group: 'pass', title: '显式通过项', expected: 'A', actual: 'A', impact: null, detail: '完全一致' },
+      { id: 'c2', group: 'issue', title: '显式扣分项', expected: 'B', actual: 'C', impact: '-15分', detail: '签名缺失' },
+      { id: 'c3', group: 'uncovered', title: '显式未测边界', expected: 'D', actual: '未测', impact: null, detail: '无官方基线' },
+    ],
+  };
+  const explicitHtml = renderStructuredChecksHtml(withChecks);
+  assert.match(explicitHtml, /显式通过项/);
+  assert.match(explicitHtml, /-15分/);
+  assert.match(explicitHtml, /显式未测边界/);
+});
+
+test('speedTimelineSvg renders responsive SVG curve and rankSpeedTestReports sorts by Decode TPS then TTFT', () => {
+  const emptySvg = speedTimelineSvg([], { width: 520 });
+  assert.match(emptySvg, /fp-speed-svg--empty/);
+  assert.doesNotMatch(emptySvg, /NaN/);
+
+  const singleSvg = speedTimelineSvg([{ sec: 0.5, tps: 42.5 }], { width: 520, avgTps: 42.5, peakTps: 42.5 });
+  assert.match(singleSvg, /fp-speed-svg/);
+  assert.doesNotMatch(singleSvg, /NaN/);
+
+  const svg = speedTimelineSvg(
+    [
+      { sec: 0.5, tps: 38.2 },
+      { sec: 1.0, tps: 64.5 },
+      { sec: 1.5, tps: 72.1 },
+      { sec: 2.0, tps: 58.0 },
+    ],
+    { width: 640, avgTps: 58.2, peakTps: 72.1 },
+  );
+  assert.match(svg, /class="fp-speed-line"/);
+  assert.match(svg, /class="fp-speed-avg-line"/);
+  assert.match(svg, /is-peak/);
+  assert.match(svg, /1s 滑窗/);
+
+  const makeSpeed = (host: string, tps: number, ttft: number, stutter = 120): SpeedTestReport => ({
+    protocol: 'openai',
+    host_hint: host,
+    model: 'gpt-5',
+    rounds_requested: 3,
+    rounds_succeeded: 3,
+    ttft_p50_ms: ttft,
+    ttft_p95_ms: ttft + 80,
+    decode_tps_avg: tps,
+    peak_tps: tps + 12,
+    tpot_avg_ms: 1000 / tps,
+    itl_jitter_ms: 14.5,
+    max_stutter_ms: stutter,
+    smoothness_grade: '丝滑',
+    timeline: [],
+    rounds: [],
+    tested_at_ms: 1700000000000,
+  });
+
+  const sSlow = makeSpeed('slow.relay', 35.0, 200);
+  const sFastLowTtft = makeSpeed('fast-a.relay', 82.0, 190);
+  const sFastHighTtft = makeSpeed('fast-b.relay', 82.0, 410);
+  const ranked = rankSpeedTestReports([sSlow, sFastHighTtft, sFastLowTtft]);
+  assert.deepEqual(
+    ranked.map((r) => r.host_hint),
+    ['fast-a.relay', 'fast-b.relay', 'slow.relay'],
+  );
+
+  const md = formatSpeedComparisonMarkdown(ranked);
+  assert.match(md, /#1 \| fast-a\.relay/);
+  assert.match(md, /#3 \| slow\.relay/);
+});
+
+test('honest bridge evaluation rendering, restrained naming, and no-leakage contracts', () => {
+  const root = new URL('../../', import.meta.url);
+  const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const bfpSrc = readFileSync(new URL('src/dashboard/bridge_fp_view.ts', root), 'utf8');
+
+  assert.match(dashHtml, /data-tab="fingerprint"[^>]*>模型验真</);
+  assert.match(dashHtml, /data-tab="sessions"[^>]*>远端会话与评估</);
+  assert.match(dashHtml, /快速 \(5~15s\)/);
+  assert.match(dashHtml, /深度 \(15~35s\)/);
+  assert.doesNotMatch(dashHtml, /~1s|~5s/);
+  assert.match(dashHtml, /class="dash-guide-card"/);
+  assert.match(dashHtml, /来访客户端识别（零消耗）/);
+  assert.match(dashHtml, /远端 AI 能力摸底与防降智对比/);
+  assert.match(dashHtml, /远程任务操作审计与撤回/);
+  assert.match(dashHtml, /id="dashErrorBar"/);
+  for (const [name, src] of [
+    ['dashboard.html', dashHtml],
+    ['dashboard/main.ts', dashMain],
+    ['bridge_fp_view.ts', bfpSrc],
+  ] as const) {
+    assert.doesNotMatch(src, /是不是真货|后悔药|翻车|破功|抓身份证/, `${name} must avoid overly colloquial terms`);
+  }
+
+  const report: BridgeQuizReport = {
+    id: 'rep-1',
+    peer_name: 'remote-claude',
+    evaluated_at_ms: 1700000000000,
+    digest: 'abc123',
+    source: 'mcp',
+    capability_tier: '旗舰梯队',
+    suspected_family: '高阶推理风格',
+    confidence_pct: 72,
+    score: 91,
+    count_passed: true,
+    count_detail: '计数准确',
+    constraint_passed: true,
+    constraint_detail: '严格遵守 3 句及禁字约束',
+    cutoff_observed: '2025-03',
+    claimed_model: null,
+    code_style_tags: ['TypeScript', '早期返回'],
+    anchor_summary: '完成随机题核验',
+    findings: ['未见明显降智漂移'],
+    drift_summary: '与上次评估能力梯队一致（91 vs 90）',
+    quiz_id: 'quiz-nonce-42',
+    item_checks: [
+      { title: '动态字符计数', passed: true, detail: '目标字母次数统计完全一致' },
+      { title: '禁字约束检查', passed: false, detail: '第 2 句包含禁用词' },
+    ],
+    limitation_note: '诚实声明：单轮盲测题仅反映能力梯队与前后一致性，不构成精确底层型号证明。',
+  };
+
+  assert.equal(buildBridgeItemChecks(report).length, 2);
+  assert.match(resolveBridgeLimitationNote(report), /不构成精确底层型号证明/);
+  const html = renderBridgeReportCard(report);
+  assert.match(html, /动态字符计数/);
+  assert.match(html, /bfp-check-row is-fail/);
+  assert.match(html, /bfp-limit-note/);
+});
+
+test('dashboard error bar avoids false-positive network/offline alerts for tokscale and limit timeouts', () => {
+  const snap = createEmptyMonitorSnapshot('CNY');
+  snap.last_scan_ms = 1700000000000;
+  snap.rate_source = 'cached';
+
+  // 1) Individual limit provider timeout must NOT trigger global #dashErrorBar
+  const limitTimeoutProvider: LimitProviderStatus = {
+    id: 'antigravity',
+    label: 'Antigravity',
+    status: 'error',
+    plan_label: null,
+    windows: [],
+    error_message: 'antigravity quota probe timed out after 10s',
+    updated_at_ms: 1700000000000,
+    has_credential: true,
+    credential_source: 'local_auto',
+  };
+  snap.limits = [limitTimeoutProvider];
+
+  const bannerForLimitOnly = buildDashboardErrorBannerModel(snap, {
+    dailyBudgetAmount: 0,
+    dailyBudgetCurrency: 'CNY',
+  });
+  assert.equal(bannerForLimitOnly.visible, false);
+
+  const cardHint = buildLimitCardErrorHint(limitTimeoutProvider);
+  assert.ok(cardHint);
+  assert.equal(cardHint.category, 'limit_probe_failed');
+  assert.ok(cardHint.actions.some((a) => a.kind === 'retry_limit'));
+  assert.ok(cardHint.actions.some((a) => a.kind === 'mute_limit_provider'));
+
+  // 2) tokscale.exe timeout must classify as local_scan_timeout (not network) with one-click recovery
+  snap.last_error = 'tokscale.exe timed out after 60s';
+  const scanBanner = buildDashboardErrorBannerModel(snap, {
+    dailyBudgetAmount: 0,
+    dailyBudgetCurrency: 'CNY',
+  });
+  assert.equal(scanBanner.visible, true);
+  assert.match(scanBanner.message, /历史扫描超时.*与网络无关/);
+  assert.doesNotMatch(scanBanner.message, /检查网络或代理设置/);
+  assert.ok(scanBanner.actions.some((a) => a.kind === 'fast_scan_30d'));
+  assert.ok(scanBanner.actions.some((a) => a.kind === 'clear_scan_cache'));
+
+  // 3) Background fallback note displays soft dismissible notice
+  snap.last_error = null;
+  snap.scan_fallback_note = '全量日志扫描超时，已自动切换为近 30 天极速扫描并保留历史缓存';
+  const softBanner = buildDashboardErrorBannerModel(snap, {
+    dailyBudgetAmount: 0,
+    dailyBudgetCurrency: 'CNY',
+  });
+  assert.equal(softBanner.visible, true);
+  assert.equal(softBanner.tone, 'soft');
+  assert.equal(softBanner.dismissible, true);
 });

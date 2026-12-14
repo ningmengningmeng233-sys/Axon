@@ -51,6 +51,7 @@ import {
 } from '../approve/main.ts';
 import {
   askConfirm,
+  classifyActionableError,
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_MONITOR_CONFIG,
@@ -63,12 +64,19 @@ import {
   type WorkspaceRulesPayload,
 } from '../shared/ipc.ts';
 import {
+  animateRollingText,
+  attachHoldToConfirm,
+  attachSlidingIndicator,
+  flashCopySuccess,
+} from '../shared/ui_moments.ts';
+import {
   createVerticalDragSnapshot,
   formatMoneyFromUsd,
   formatResetCountdown,
   getQuotaRemainingGradient,
   getRateHeatColor,
   getUsageIntensityGradient,
+  HOME_MODULE_META,
   normalizeHomeModules,
   reorderHomeModules,
   resolveVerticalDrag,
@@ -1536,4 +1544,104 @@ test('home heatmap reconciles live totals without doubles and keeps calls-only a
   assert.equal(model.cells[12].level, 1);
   assert.equal(buildHeatmapModel(days, 2, { ...live, tokens: 500 }).cells[13].tokens, 500);
   assert.equal(buildHeatmapModel(days.slice(0, 3), 2).cells[13].date, day.date);
+});
+
+test('2026-12-14 contracts: actionable error classification, wide-screen layouts, ios-row fix, yellow-bar de-noising, and ui_moments', () => {
+  // 1. tokscale local scan timeout must never misclassify as network timeout
+  const tokErr = formatIpcError('tokscale.exe timed out after 60s');
+  assert.match(tokErr, /本机 AI 历史扫描超时.*与网络无关/);
+  assert.doesNotMatch(tokErr, /网络或代理/);
+
+  const scanHint = classifyActionableError('tokscale.exe timed out after 60s', 'scan');
+  assert.equal(scanHint.category, 'local_scan_timeout');
+  assert.equal(scanHint.isNetworkIssue, false);
+  assert.deepEqual(
+    scanHint.actions.map((a) => a.kind),
+    ['fast_scan_30d', 'clear_scan_cache', 'retry_scan'],
+  );
+
+  const limitHint = classifyActionableError('Antigravity timed out after 10s', 'limits');
+  assert.equal(limitHint.category, 'limit_probe_failed');
+  assert.deepEqual(
+    limitHint.actions.map((a) => a.kind),
+    ['retry_limit', 'mute_limit_provider'],
+  );
+
+  const tunnelHint = classifyActionableError('tunnel exited unexpectedly', 'tunnel');
+  assert.equal(tunnelHint.category, 'tunnel_error');
+  assert.ok(tunnelHint.actions.some((a) => a.kind === 'open_hub_wizard'));
+
+  assert.equal(classifyActionableError('HTTP 401 Unauthorized').category, 'auth_failed');
+  assert.equal(classifyActionableError('429 Too Many Requests').category, 'quota_exhausted');
+  assert.equal(classifyActionableError('ECONNRESET').category, 'network_timeout');
+
+  // 2. New IPC methods & updated session label
+  for (const fn of [
+    ipc.runModelSpeedTest,
+    ipc.clearTokscaleCache,
+    ipc.setMonitorFastScanMode,
+    ipc.muteLimitProvider,
+  ]) {
+    assert.equal(typeof fn, 'function');
+  }
+  assert.equal(HOME_MODULE_META.find((m) => m.id === 'sessions')?.label, '远端会话与评估');
+
+  // 3. CSS & HTML layout contracts: .ios-row horizontal, 760px settings 2-col split, 900px 3-col .cmp-stack
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const analyticsViews = readFileSync(new URL('src/panel/analytics_views.ts', root), 'utf8');
+  const uiMomentsSrc = readFileSync(new URL('../shared/ui_moments.ts', import.meta.url), 'utf8');
+
+  assert.match(panelCss, /\.ios-row,\s*\.ios-row\.settings-item\s*\{[^}]*flex-direction:\s*row/);
+  assert.match(panelCss, /@media\s*\(min-width:\s*760px\)[^@]*\.settings-split-layout\s*\{[^}]*grid-template-columns:/);
+  assert.match(panelCss, /@media\s*\(min-width:\s*760px\)[^@]*\.settings-collapsible-group\s*\{[^}]*max-width:\s*720px/);
+  assert.match(panelCss, /@media\s*\(min-width:\s*900px\)\s*\{[^}]*\.cmp-stack\s*\{[^}]*repeat\(3,/);
+  assert.match(indexHtml, /id="settings-nav-list"/);
+  assert.match(indexHtml, /远端会话与评估/);
+  assert.doesNotMatch(indexHtml, /云电脑干活记录/);
+
+  // 4. Responsive trend chart & yellow-bar false-positive removal
+  assert.doesNotMatch(analyticsViews, /const svgTotalWidth\s*=\s*326/);
+  assert.match(analyticsViews, /ResizeObserver/);
+  assert.match(analyticsViews, /host\.clientWidth/);
+  assert.match(analyticsViews, /ratioPct\s*>\s*999/);
+  assert.doesNotMatch(panelMain, /hasCachedLimit/);
+  assert.match(panelMain, /classifyActionableError\(currentMonitor\.last_error,\s*'scan'\)/);
+  assert.match(panelMain, /muteLimitProvider/);
+
+  // 5. ui_moments size <= 4 KiB & core exports
+  assert.ok(new TextEncoder().encode(uiMomentsSrc).length <= 4096, 'ui_moments.ts must stay <= 4 KiB');
+  assert.equal(typeof attachSlidingIndicator, 'function');
+  assert.equal(typeof attachHoldToConfirm, 'function');
+  assert.equal(typeof animateRollingText, 'function');
+  assert.equal(typeof flashCopySuccess, 'function');
+
+  // Behavioral smoke check for animateRollingText without DOM rAF
+  const textTarget = { textContent: '0' } as unknown as HTMLElement;
+  animateRollingText(textTarget, '1,234');
+  assert.equal(textTarget.textContent, '1,234');
+});
+
+test('bundle gate is 840 KiB', () => {
+  const root = new URL('../../', import.meta.url);
+  const gateSrc = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
+  assert.ok(gateSrc.includes('860160'), 'check_release_bundle.mjs should use 860160 byte gate');
+  assert.ok(gateSrc.includes('840 KiB'), 'check_release_bundle.mjs should display 840 KiB');
+});
+
+test('scan timeout hint names local history size', () => {
+  const hint = classifyActionableError('tokscale.exe timed out after 60s', 'scan');
+  assert.equal(hint.category, 'local_scan_timeout');
+  assert.equal(hint.isNetworkIssue, false);
+  assert.ok(hint.detail?.includes('本机 AI 历史'), 'detail must mention 本机 AI 历史');
+  assert.ok(!hint.detail?.includes('网络或代理'), 'detail must not mention 网络或代理');
+});
+
+test('ui_moments is readable', () => {
+  const uiMomentsSrc = readFileSync(new URL('../shared/ui_moments.ts', import.meta.url), 'utf8');
+  const lines = uiMomentsSrc.split(/\r?\n/);
+  assert.ok(lines.length >= 40, `ui_moments.ts should have >= 40 lines (got ${lines.length})`);
+  assert.ok(new TextEncoder().encode(uiMomentsSrc).length <= 4096, 'ui_moments.ts must stay <= 4 KiB');
 });

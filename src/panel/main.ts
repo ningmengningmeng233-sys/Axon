@@ -18,8 +18,10 @@ import {
   middleEllipsisModel,
 } from '../shared/analytics.ts';
 import {
+  appendTokenSplitRail,
   renderHomeTrendSpline,
   renderModelsDeepView,
+  renderModelSubRows,
   renderProjectsDeepView,
   renderToolsDeepView,
   renderTrendsCompareView,
@@ -34,6 +36,7 @@ import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import { renderIcon } from '../shared/icons.ts';
 import {
   askConfirm,
+  classifyActionableError,
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_HOME_MODULE_PREFS,
@@ -60,6 +63,7 @@ import {
   type McpClientConnectedEvent,
   type MonitorConfig,
   type MonitorSnapshot,
+  type RecoveryActionKind,
   type RemoteConfigState,
   type SwitchWorkspaceOutcome,
   type TokenStatsSnapshot,
@@ -70,6 +74,12 @@ import {
   type WindowsBackdrop,
   type WorkspaceRulesPayload,
 } from '../shared/ipc.ts';
+import {
+  animateRollingText,
+  attachHoldToConfirm,
+  attachSlidingIndicator,
+  flashCopySuccess,
+} from '../shared/ui_moments.ts';
 import {
   createVerticalDragSnapshot,
   edgeScrollDelta,
@@ -225,15 +235,6 @@ const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
   models: '模型',
   trends: '趋势',
   sessions: '记录',
-};
-
-const PANEL_VIEW_ICONS: Readonly<Record<ActivePanelView, string>> = {
-  home: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>',
-  tools: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg>',
-  projects: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
-  models: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>',
-  trends: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M4 15l5-5 4 3 7-8"/></svg>',
-  sessions: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg>',
 };
 
 function isActivePanelView(value: string | undefined): value is ActivePanelView {
@@ -1231,10 +1232,72 @@ function initPanelUi(): void {
     if (heatmapTip) heatmapTip.hidden = true;
   });
 
+  const mkBusyBtn = (label: string, primary: boolean, onClick: () => unknown, row?: HTMLElement): HTMLButtonElement => {
+    const b = mk('button', primary ? 'mini-link err-act-primary' : 'mini-link', label);
+    b.type = 'button';
+    b.addEventListener('click', async () => {
+      if (row?.getAttribute('aria-busy') === 'true') return;
+      row?.setAttribute('aria-busy', 'true');
+      const btns = row ? Array.from(row.querySelectorAll('button')) : [b];
+      btns.forEach((btn) => { btn.disabled = true; });
+      try {
+        await onClick();
+      } finally {
+        row?.removeAttribute('aria-busy');
+        btns.forEach((btn) => { btn.disabled = false; });
+      }
+    });
+    return b;
+  };
+
   // 渲染 4 态监控提示栏 & 5 张首页卡
+  const executeRecoveryAction = async (kind: RecoveryActionKind, providerId?: string) => {
+    if (!isTauriRuntime()) {
+      showToast('预览模式暂不支持该修复操作');
+      return;
+    }
+    const handlers: Partial<Record<RecoveryActionKind, () => Promise<void> | void>> = {
+      fast_scan_30d: async () => {
+        renderMonitorSnapshot(await ipc.setMonitorFastScanMode(true));
+        showToast('已开启极速近 30 天扫描模式');
+      },
+      clear_scan_cache: async () => {
+        renderMonitorSnapshot(await ipc.clearTokscaleCache());
+        showToast('已清理扫描缓存并完成重扫');
+      },
+      retry_scan: () => triggerForceScan(),
+      retry_request: () => triggerForceScan(),
+      retry_limit: async () => {
+        currentMonitor = { ...currentMonitor, limits: await ipc.refreshLimits(providerId ?? null) };
+        renderLimitsCard();
+        renderLimitCredsList();
+        showToast('已完成套餐额度重测');
+      },
+      mute_limit_provider: async () => {
+        if (!providerId) return;
+        const snap = await ipc.muteLimitProvider(providerId, true);
+        if (currentSnap?.config.monitor) {
+          const prev = currentSnap.config.monitor.muted_limit_providers ?? [];
+          if (!prev.includes(providerId)) currentSnap.config.monitor.muted_limit_providers = [...prev, providerId];
+        }
+        renderMonitorSnapshot(snap);
+        showToast('已暂不提醒该套餐额度告警');
+      },
+      open_hub_wizard: () => hubWizard?.open('home'),
+      open_limit_config: () => openSettingsGroup('monitor'),
+      open_net_diag: () => openSettingsGroup('bridge'),
+    };
+    try {
+      await handlers[kind]?.();
+    } catch (err) {
+      failMsg('执行修复操作失败')(err);
+    }
+  };
+
   const renderMonitorStatusBar = () => {
     const bar = byId('monitor-status-bar');
     const retryBtn = buttonById('btn-monitor-retry');
+    const actEl = byId('monitor-status-actions');
     const refreshBtn = buttonById('btn-refresh-monitor');
     const scanBadge = byId('title-scan-indicator');
     if (refreshBtn) refreshBtn.classList.toggle('is-refreshing', currentMonitor.loading);
@@ -1245,6 +1308,10 @@ function initPanelUi(): void {
         : '正在自动下载并校验全机 AI 扫描引擎，完成后立即开扫…';
     }
     if (!bar) return;
+    if (actEl) {
+      actEl.replaceChildren();
+      actEl.hidden = true;
+    }
 
     if (!isTauriRuntime()) {
       bar.hidden = false;
@@ -1258,18 +1325,32 @@ function initPanelUi(): void {
       if (!bar.classList.contains('is-offline')) bar.hidden = true;
       return;
     }
-    const hasCachedLimit = currentMonitor.limits.some((l) => l.status === 'cached' || l.status === 'error');
-    if (currentMonitor.last_error || currentMonitor.rate_source !== 'live' || hasCachedLimit) {
+    // 仅当用量扫描真实失败或引擎不可用时才显示全局告警，绝不因单个套餐额度超时或汇率缓存劫持黄条
+    if (currentMonitor.last_error || !currentMonitor.tokscale_available) {
       bar.hidden = false;
       bar.className = 'monitor-status-bar is-offline';
       const txtEl = byId('monitor-status-text');
       if (currentMonitor.last_error) {
-        const parts = extractErrorParts(currentMonitor.last_error);
-        if (txtEl) renderTechErrorBox(txtEl, `离线缓存：${parts.message}`, parts.detail);
-      } else if (txtEl) {
-        txtEl.textContent = `离线缓存 · 更新于 ${formatRelativeTime(currentMonitor.last_scan_ms)}`;
+        const hint = classifyActionableError(currentMonitor.last_error, 'scan');
+        if (txtEl) renderTechErrorBox(txtEl, hint.title, hint.detail);
+        if (actEl && hint.actions.length > 0) {
+          actEl.hidden = false;
+          for (const act of hint.actions) {
+            actEl.appendChild(mkBusyBtn(act.label, Boolean(act.primary), () => executeRecoveryAction(act.kind), actEl));
+          }
+        }
+        if (retryBtn) retryBtn.hidden = true;
+      } else {
+        if (txtEl) txtEl.textContent = '本机 AI 扫描引擎尚未就绪，请点击右侧重试';
+        if (retryBtn) retryBtn.hidden = false;
       }
-      if (retryBtn) retryBtn.hidden = false;
+      return;
+    }
+    if (currentMonitor.scan_fallback_note) {
+      bar.hidden = false;
+      bar.className = 'monitor-status-bar is-fallback-note';
+      setTxt('monitor-status-text', currentMonitor.scan_fallback_note);
+      if (retryBtn) retryBtn.hidden = true;
       return;
     }
     bar.hidden = true;
@@ -1296,13 +1377,13 @@ function initPanelUi(): void {
     const rate = Math.round(currentTokenStats?.rate_tok_per_min ?? 0);
 
     const heroText = formatHeroTokens(totalTokens);
-    heroTokens.textContent = heroText;
+    animateRollingText(heroTokens, heroText);
     heroTokens.title = `${heroText} 字数单位`;
     heroTokens.classList.toggle('is-long', heroText.length >= 10 && heroText.length < 13);
     heroTokens.classList.toggle('is-xl', heroText.length >= 13);
-    setTxt('hero-tokens-compact', formatCompactTokens(totalTokens));
+    animateRollingText(byId('hero-tokens-compact'), formatCompactTokens(totalTokens));
     const heroCost = formatReadableMoneyFromUsd(stats.cost_usd, currentCurrency, currentMonitor.usd_to_cny);
-    setTxt('hero-cost', heroCost);
+    animateRollingText(byId('hero-cost'), heroCost);
 
     const deltaBtn = buttonById('hero-delta-badge');
     if (deltaBtn) {
@@ -1372,8 +1453,11 @@ function initPanelUi(): void {
     }
 
     const cardEl = byId('card-limits');
+    const mutedIds = new Set(currentSnap?.config.monitor?.muted_limit_providers ?? []);
     const activeLimits = currentMonitor.limits.filter(
-      (p) => p.status !== 'unconfigured' || p.windows.length > 0 || Boolean(p.unavailable_reason),
+      (p) =>
+        !(mutedIds.has(p.id) && p.status !== 'ok') &&
+        (p.status !== 'unconfigured' || p.windows.length > 0 || Boolean(p.unavailable_reason)),
     );
     setTxt('limits-meta', activeLimits.length > 0 ? `${activeLimits.length} 家已接入 · 按最快用完排序` : '未配置');
     if (cardEl) cardEl.classList.toggle('is-compact-empty', activeLimits.length === 0);
@@ -1438,16 +1522,23 @@ function initPanelUi(): void {
       card.appendChild(head);
 
       if (provider.windows.length === 0 && (isUnavail || provider.error_message)) {
-        if (isUnavail) {
-          const note = provider.unavailable_reason || '这个渠道暂时查不到余额';
-          const errLine = mk('div', 'small muted', note);
-          errLine.title = note;
-          card.appendChild(errLine);
+        const rawErr = provider.error_message || provider.unavailable_reason || '这个渠道暂时查不到余额';
+        const hint = classifyActionableError(rawErr, 'limits');
+        const box = mk('div', 'small muted');
+        if (isUnavail && !provider.error_message) {
+          box.textContent = rawErr;
+          box.title = rawErr;
         } else {
-          const parts = extractErrorParts(provider.error_message || '这个渠道暂时查不到余额');
-          const box = mk('div', 'small');
-          renderTechErrorBox(box, parts.message, parts.detail);
-          card.appendChild(box);
+          renderTechErrorBox(box, hint.title, hint.detail);
+        }
+        card.appendChild(box);
+        if (isTauriRuntime()) {
+          const inlineActs = mk('div', 'limit-inline-actions');
+          inlineActs.append(
+            mkBusyBtn('重测', false, () => executeRecoveryAction('retry_limit', provider.id), inlineActs),
+            mkBusyBtn('暂不提醒', false, () => executeRecoveryAction('mute_limit_provider', provider.id), inlineActs),
+          );
+          card.appendChild(inlineActs);
         }
       } else {
         for (const win of provider.windows) {
@@ -1558,40 +1649,17 @@ function initPanelUi(): void {
       const inner = mk('div', 'row-accordion-inner');
       const content = mk('div', 'acc-content');
 
-      const split = computeToolTokenSplit(client);
-      const rail = mk('div', 'token-split-rail');
-      rail.style.setProperty('--rail-color', color);
-      const addSplitLine = (lbl: string, pctHint: string, val: number) => {
-        const line = mk('div', 'token-split-row');
-        const lWrap = mk('span', 'token-split-lbl');
-        lWrap.append(mk('span', undefined, lbl));
-        if (pctHint) lWrap.append(mk('span', 'token-split-pct', pctHint));
-        line.append(lWrap, mk('span', 'token-split-val', formatHeroTokens(val)));
-        rail.appendChild(line);
-      };
-      addSplitLine('输入（已缓存）', `${split.cacheHitPct}%`, split.cacheReadTokens);
-      addSplitLine('输入（新读取）', `${split.cacheMissPct}%`, split.cacheMissTokens);
-      addSplitLine('AI 回答', '', split.outputTokens);
-      if (split.reasoningTokens > 0) addSplitLine('深度思考', '', split.reasoningTokens);
-      content.appendChild(rail);
-
-      if (client.models.length > 0) {
-        const mWrap = mk('div', 'tool-models-sublist');
-        for (const model of client.models.slice(0, 8)) {
-          const mRow = mk('div', 'model-sub-row');
-          const mName = mk('span', 'model-sub-name', middleEllipsisModel(model.model, 24));
-          mName.title = model.model;
-          mName.title = `${model.provider} / ${model.model} | 输入 ${formatHeroTokens(model.input_tokens)} · 输出 ${formatHeroTokens(model.output_tokens)} · 缓存 ${formatHeroTokens(model.cache_read_tokens)}`;
-          const speedText = model.ms_per_1k_tokens ? ` · ${Math.round(model.ms_per_1k_tokens)}ms/1k` : '';
-          mRow.append(
-            mName,
-            mk('span', 'model-sub-meta', `${formatCompactTokens(model.total_tokens)}${speedText}`),
-            mk('span', 'model-sub-meta', formatReadableMoneyFromUsd(model.cost_usd, currentCurrency, currentMonitor.usd_to_cny)),
-          );
-          mWrap.appendChild(mRow);
-        }
-        content.appendChild(mWrap);
-      }
+      appendTokenSplitRail(content, color, computeToolTokenSplit(client));
+      renderModelSubRows(
+        content,
+        client.models,
+        currentCurrency,
+        currentMonitor.usd_to_cny,
+        8,
+        (model) =>
+          `${model.provider} / ${model.model} | 输入 ${formatHeroTokens(model.input_tokens)} · 输出 ${formatHeroTokens(model.output_tokens)} · 缓存 ${formatHeroTokens(model.cache_read_tokens)}`,
+        true,
+      );
 
       inner.appendChild(content);
       acc.appendChild(inner);
@@ -1623,6 +1691,28 @@ function initPanelUi(): void {
     }
   };
 
+  const executeTimedUndo = async (mins: 5 | 15, skipConfirm = false) => {
+    const undo = countCombinedUndoableCheckpoints(currentSnap?.recent_activities ?? [], currentCheckpoints);
+    const cnt = mins === 5 ? undo.m5 : undo.m15;
+    if (cnt <= 0) {
+      showToast(`最近 ${mins} 分钟内没有可恢复的改动`);
+      return;
+    }
+    if (
+      !skipConfirm &&
+      !(await askConfirm(`确定要撤回最近 ${mins} 分钟内的全部 AI 改动吗？当前文件里的新改动会被恢复为修改前版本。`, '确认撤回'))
+    ) {
+      return;
+    }
+    try {
+      const restored = await ipc.undoCheckpoint(undefined, mins);
+      showToast(`已撤回 ${restored.length} 项改动`);
+      await Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
+    } catch (err) {
+      fail(err);
+    }
+  };
+
   const renderSessionsCard = () => {
     const rawEvents = currentSnap?.recent_activities ?? [];
     const groups = currentSessions.length > 0
@@ -1646,28 +1736,16 @@ function initPanelUi(): void {
     );
     setTxt('btn-undo-5m', undo.m5 ? `撤回 5m (${undo.m5})` : '撤回 5m');
     setTxt('btn-undo-15m', undo.m15 ? `15m (${undo.m15})` : '15m');
-
-    const runTimedUndo = async (mins: 5 | 15) => {
-      const cnt = mins === 5 ? undo.m5 : undo.m15;
-      if (cnt <= 0) {
-        showToast(`最近 ${mins} 分钟内没有可恢复的改动`);
-        return;
-      }
-      if (!(await askConfirm(`确定要撤回最近 ${mins} 分钟内的全部 AI 改动吗？当前文件里的新改动会被恢复为修改前版本。`, '确认撤回'))) return;
-      void ipc
-        .undoCheckpoint(undefined, mins)
-        .then((restored) => {
-          showToast(`已撤回 ${restored.length} 项改动`);
-          return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
-        })
-        .catch(fail);
-    };
+    const b5 = buttonById('btn-undo-5m');
+    const b15 = buttonById('btn-undo-15m');
+    if (b5) b5.dataset.holdBypass = undo.m5 <= 0 ? '1' : '0';
+    if (b15) b15.dataset.holdBypass = undo.m15 <= 0 ? '1' : '0';
 
     const populateSessionsList = (list: HTMLElement | null, maxGroups: number) => {
       if (!list) return;
       list.replaceChildren();
       if (groups.length === 0 && diskFallback.length === 0) {
-        list.appendChild(mk('div', 'empty-quiet', '暂无云电脑干活记录 · 连上 AI 后自动按任务归组'));
+        list.appendChild(mk('div', 'empty-quiet', '暂无远端会话记录 · 连上 AI 后自动按任务归组'));
         return;
       }
 
@@ -1813,17 +1891,22 @@ function initPanelUi(): void {
       sessionsStage.replaceChildren();
       const tb = mk('div', 'subview-toolbar');
       const summaryText = groups.length > 0
-        ? `云电脑干活记录 · ${groups.length} 组`
+        ? `远端会话与评估 · ${groups.length} 组`
         : diskFallback.length > 0
           ? `本机备份还原 · ${diskFallback.length} 条`
-          : '云电脑干活记录 · 0 组';
+          : '远端会话与评估 · 0 组';
       const leftMeta = mk('span', 'micro-label', summaryText);
       const acts = mk('div', 'card-toolbar-actions');
       for (const mins of [5, 15] as const) {
         const count = mins === 5 ? undo.m5 : undo.m15;
         const b = mk('button', 'micro-btn', count ? `撤回 ${mins}m (${count})` : `撤回 ${mins}m`);
         b.type = 'button';
-        b.addEventListener('click', () => runTimedUndo(mins));
+        b.dataset.holdBypass = count <= 0 ? '1' : '0';
+        attachHoldToConfirm(b, {
+          durationMs: 700,
+          holdLabel: '长按以撤回',
+          onConfirm: () => executeTimedUndo(mins, true),
+        });
         acts.appendChild(b);
       }
       tb.append(leftMeta, acts);
@@ -1860,7 +1943,13 @@ function initPanelUi(): void {
 
     setTxt('view-cycle-label', PANEL_VIEW_LABELS[activePanelView]);
     const cycleIcon = byId('view-cycle-icon');
-    if (cycleIcon) cycleIcon.innerHTML = PANEL_VIEW_ICONS[activePanelView];
+    const srcSvg = viewSwitcherMenu?.querySelector(`[data-panel-view="${activePanelView}"] svg`);
+    if (cycleIcon && srcSvg) {
+      const cloned = srcSvg.cloneNode(true) as SVGElement;
+      cloned.setAttribute('width', '12');
+      cloned.setAttribute('height', '12');
+      cycleIcon.replaceChildren(cloned);
+    }
 
     document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
       const active = btn.dataset.panelView === activePanelView;
@@ -1961,6 +2050,7 @@ function initPanelUi(): void {
       lastSettingsTriggerEl = document.activeElement;
     }
     settingsDrawer.hidden = false;
+    syncSettingsSplitState(activeSettingsGroup);
     byId('btn-close-drawer')?.focus();
   };
 
@@ -2194,23 +2284,8 @@ function initPanelUi(): void {
           : retryText(remainingSeconds());
         renderTechErrorBox(err, message, parts.detail);
         const actRow = mk('div', 'err-banner-actions');
-        const addBtn = (text: string, primary: boolean, onClick: () => void | Promise<unknown>) => {
-          const b = mk('button', primary ? 'mini-link err-act-primary' : 'mini-link', text);
-          b.type = 'button';
-          b.addEventListener('click', async () => {
-            if (actRow.getAttribute('aria-busy') === 'true') return;
-            actRow.setAttribute('aria-busy', 'true');
-            const buttons = actRow.querySelectorAll('button');
-            buttons.forEach((btn) => { btn.disabled = true; });
-            try {
-              await onClick();
-            } finally {
-              actRow.removeAttribute('aria-busy');
-              buttons.forEach((btn) => { btn.disabled = false; });
-            }
-          });
-          actRow.appendChild(b);
-        };
+        const addBtn = (text: string, primary: boolean, onClick: () => void | Promise<unknown>) =>
+          actRow.appendChild(mkBusyBtn(text, primary, onClick, actRow));
         const switchAndConnect = (nextKind: TunnelKind, labelText: string) => {
           if (currentRemoteConfig?.force_blocked) {
             showToast('当前版本过旧，已暂停开启新的云电脑连接');
@@ -2245,6 +2320,7 @@ function initPanelUi(): void {
         } else {
           addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
         }
+        addBtn('打开连接向导', false, () => hubWizard?.open('home'));
         if (actRow.childElementCount > 0) err.appendChild(actRow);
       }
     }
@@ -2313,8 +2389,9 @@ function initPanelUi(): void {
     const bk = buttonById('btn-kill-switch');
     if (bk) {
       bk.classList.toggle('active', kill);
+      bk.dataset.holdBypass = kill ? '1' : '0';
       bk.textContent = kill ? '已断开 · 点此恢复' : '断开';
-      bk.title = kill ? '已断开 · 点此恢复云电脑连接 (Ctrl+Shift+Alt+X)' : '立刻断开云端连接 (Ctrl+Shift+Alt+X)';
+      bk.title = kill ? '已断开 · 点此恢复云电脑连接 (Ctrl+Shift+Alt+X)' : '长按立刻断开云端连接 (Ctrl+Shift+Alt+X)';
     }
 
     const pendingCount = snap?.pending_approvals_count ?? 0;
@@ -2616,7 +2693,9 @@ function initPanelUi(): void {
     setChk(optHideFs, cfg.stealth.hide_fullscreen);
     setChk(optStealth, cfg.stealth.capture_stealth);
 
-    setTxt('ver-label', snap.is_portable ? '智枢 试验版 v2.1.0（绿色便携）' : '智枢 试验版 v2.1.0');
+    const verText = snap.is_portable ? '智枢 试验版 v2.1.0（绿色便携）' : '智枢 试验版 v2.1.0';
+    setTxt('ver-label', verText);
+    setTxt('sidebar-ver-label', verText);
 
     const oauthList = byId('oauth-client-list');
     if (oauthList) {
@@ -2758,15 +2837,23 @@ function initPanelUi(): void {
     }
     return false;
   };
-  const copyTextWithToast = (text: string, okMsg: string, warnLocal = true) => {
+  const copyTextWithToast = (text: string, okMsg: string, warnLocal = true, btn?: HTMLElement | null) => {
     if (!text) return showToast('连接地址尚未就绪');
     const suffix = warnLocal && isLocalFallbackState(currentSnap) ? '（本机地址，点「开始连接」才有公网）' : '';
     void writeClipboard(text)
-      .then((ok) => showToast(ok ? `${okMsg}${suffix}` : '剪贴板写入失败'))
+      .then((ok) => {
+        if (ok && btn) flashCopySuccess(btn);
+        showToast(ok ? `${okMsg}${suffix}` : '剪贴板写入失败');
+      })
       .catch(() => showToast('剪贴板写入失败'));
   };
 
-  // 设置手风琴与搜索
+  // 设置手风琴与桌面左右分栏 + 搜索
+  let activeSettingsGroup = 'general';
+  const isDesktopSettingsSplit = () =>
+    typeof window !== 'undefined' &&
+    (typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 760px)').matches : window.innerWidth >= 760);
+
   const setGroupExpanded = (groupEl: Element, expanded: boolean) => {
     groupEl.classList.toggle('expanded', expanded);
     const btn = groupEl.querySelector('.settings-section-toggle');
@@ -2774,6 +2861,40 @@ function initPanelUi(): void {
     const body = groupEl.querySelector('.accordion-animated-container');
     body?.classList.toggle('hidden', !expanded);
   };
+
+  const syncSettingsSplitState = (groupId: string) => {
+    activeSettingsGroup = groupId;
+    document.querySelectorAll<HTMLButtonElement>('.settings-nav-item[data-settings-nav]').forEach((nav) => {
+      const on = nav.dataset.settingsNav === groupId;
+      nav.classList.toggle('active', on);
+      nav.setAttribute('aria-current', on ? 'page' : 'false');
+    });
+    const isSearching = Boolean(settingsDrawer?.classList.contains('is-searching'));
+    document.querySelectorAll<HTMLElement>('.settings-collapsible-group').forEach((group) => {
+      const gid = group.dataset.settingsGroup ?? '';
+      const active = gid === groupId;
+      group.classList.toggle('is-nav-active', active);
+      if (isDesktopSettingsSplit() && !isSearching) {
+        group.hidden = false;
+        setGroupExpanded(group, active);
+      }
+    });
+  };
+  syncSettingsSplitState(activeSettingsGroup);
+
+  document.querySelectorAll<HTMLButtonElement>('.settings-nav-item[data-settings-nav]').forEach((nav) => {
+    nav.addEventListener('click', () => {
+      const gid = nav.dataset.settingsNav;
+      if (!gid) return;
+      if (settingsSearchInput && settingsSearchInput.value) {
+        settingsSearchInput.value = '';
+        applySettingsSearch('');
+      }
+      syncSettingsSplitState(gid);
+      const body = byId('settings-drawer-body');
+      if (body) body.scrollTop = 0;
+    });
+  });
 
   const openSettingsGroup = (groupId: string) => {
     closeMenus();
@@ -2784,6 +2905,7 @@ function initPanelUi(): void {
       applySettingsSearch('');
     }
     openSettingsDrawer();
+    syncSettingsSplitState(groupId);
     document.querySelectorAll('.settings-collapsible-group').forEach((g) => {
       if (g instanceof HTMLElement) {
         setGroupExpanded(g, g.dataset.settingsGroup === groupId);
@@ -2795,6 +2917,7 @@ function initPanelUi(): void {
 
   document.querySelectorAll('.settings-collapsible-group .settings-section-toggle').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (isDesktopSettingsSplit() && !settingsDrawer?.classList.contains('is-searching')) return;
       const group = btn.closest('.settings-collapsible-group');
       if (!group) return;
       const expanded = !group.classList.contains('expanded');
@@ -2810,9 +2933,12 @@ function initPanelUi(): void {
     }));
     const res = computeSettingsSearchVisibility(rawQuery, searchItems);
     if (btnClearSearch) btnClearSearch.hidden = !res.hasQuery;
+    settingsDrawer?.classList.toggle('is-searching', res.hasQuery);
 
     items.forEach((el, idx) => {
-      el.hidden = !res.itemMatches[idx];
+      const hit = res.itemMatches[idx];
+      el.hidden = !hit;
+      el.classList.toggle('is-search-hit', res.hasQuery && hit);
     });
     document.querySelectorAll<HTMLElement>('.settings-collapsible-group').forEach((group) => {
       const gid = group.dataset.settingsGroup ?? '';
@@ -2820,8 +2946,11 @@ function initPanelUi(): void {
       group.hidden = !matched;
       if (res.hasQuery && matched) setGroupExpanded(group, true);
     });
+    if (!res.hasQuery) syncSettingsSplitState(activeSettingsGroup);
     setHid('settings-search-empty', res.matchedGroups.size > 0);
   };
+
+  window.addEventListener('resize', () => syncSettingsSplitState(activeSettingsGroup));
 
   settingsSearchInput?.addEventListener('input', () => applySettingsSearch(settingsSearchInput.value));
   btnClearSearch?.addEventListener('click', () => {
@@ -2957,7 +3086,9 @@ function initPanelUi(): void {
   bindMenu('btn-copy-menu', copyPresetMenu, btnCopyMenu);
   bindMenu('ws-select-trigger', wsSelectMenu, wsSelectTrigger, true);
 
-  byId('btn-copy-mcp')?.addEventListener('click', () => copyTextWithToast(activeMcpUrl(), '已复制完整连接地址'));
+  byId('btn-copy-mcp')?.addEventListener('click', () =>
+    copyTextWithToast(activeMcpUrl(), '已复制完整连接地址', true, byId('btn-copy-mcp')),
+  );
 
   document.querySelectorAll<HTMLButtonElement>('.copy-preset-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3079,18 +3210,26 @@ function initPanelUi(): void {
       });
   });
 
-  byId('btn-kill-switch')?.addEventListener('click', (ev) => {
-    const btn = ev.currentTarget instanceof HTMLButtonElement ? ev.currentTarget : null;
-    if (btn) btn.disabled = true;
-    const killed = Boolean(currentSnap?.kill_switched);
-    void (killed ? ipc.releaseKillSwitch() : ipc.triggerKillSwitch())
-      .then(refreshState)
-      .then(() => showToast(killed ? '已恢复云电脑连接' : '已断开，AI 暂时无法操作电脑'))
-      .catch(fail)
-      .finally(() => {
-        if (btn) btn.disabled = false;
-      });
-  });
+  const killBtn = buttonById('btn-kill-switch');
+  if (killBtn) {
+    unlisteners.push(
+      attachHoldToConfirm(killBtn, {
+        durationMs: 700,
+        holdLabel: '长按以断开',
+        onConfirm: () => {
+          killBtn.disabled = true;
+          const killed = Boolean(currentSnap?.kill_switched);
+          return (killed ? ipc.releaseKillSwitch() : ipc.triggerKillSwitch())
+            .then(refreshState)
+            .then(() => showToast(killed ? '已恢复云电脑连接' : '已断开，AI 暂时无法操作电脑'))
+            .catch(fail)
+            .finally(() => {
+              killBtn.disabled = false;
+            });
+        },
+      }),
+    );
+  }
 
   byId('btn-pick-ws')?.addEventListener('click', () => {
     void ipc
@@ -3164,24 +3303,25 @@ function initPanelUi(): void {
   });
 
   for (const mins of [5, 15] as const) {
-    byId(`btn-undo-${mins}m`)?.addEventListener('click', async () => {
-      const rawEvents = currentSnap?.recent_activities ?? [];
-      const undo = countCombinedUndoableCheckpoints(rawEvents, currentCheckpoints);
-      const cnt = mins === 5 ? undo.m5 : undo.m15;
-      if (cnt <= 0) {
-        showToast(`最近 ${mins} 分钟内没有可恢复的改动`);
-        return;
-      }
-      if (!(await askConfirm(`确定要撤回最近 ${mins} 分钟内的全部 AI 改动吗？当前文件里的新改动会被恢复为修改前版本。`, '确认撤回'))) return;
-      void ipc
-        .undoCheckpoint(undefined, mins)
-        .then((restored) => {
-          showToast(`已撤回 ${restored.length} 项改动`);
-          return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
-        })
-        .catch(fail);
-    });
+    const undoBtn = buttonById(`btn-undo-${mins}m`);
+    if (undoBtn) {
+      unlisteners.push(
+        attachHoldToConfirm(undoBtn, {
+          durationMs: 700,
+          holdLabel: '长按以撤回',
+          onConfirm: () => executeTimedUndo(mins, true),
+        }),
+      );
+    }
   }
+
+  unlisteners.push(
+    attachSlidingIndicator(byId('period-tabs'), '.period-pill', 'active'),
+    attachSlidingIndicator(byId('btn-toggle-currency'), '.currency-seg-btn', 'active'),
+    attachSlidingIndicator(byId('window-behavior-seg'), '.seg-btn', 'active'),
+    attachSlidingIndicator(byId('seg-ball-size'), '.seg-btn', 'active'),
+    attachSlidingIndicator(byId('settings-nav-list'), '.settings-nav-item', 'active'),
+  );
 
   // 设置项绑定
   byId('btn-save-shortcut')?.addEventListener('click', () => {
@@ -3607,7 +3747,7 @@ function initPanelUi(): void {
       .catch(fail);
   });
   byId('btn-copy-clash')?.addEventListener('click', () => {
-    if (lastClashRules) copyTextWithToast(lastClashRules, '已复制代理直连规则', false);
+    if (lastClashRules) copyTextWithToast(lastClashRules, '已复制代理直连规则', false, byId('btn-copy-clash'));
   });
 
   byId('log-details')?.addEventListener('toggle', (ev) => {
@@ -3620,7 +3760,7 @@ function initPanelUi(): void {
     if (!isTauriRuntime()) return showToast('仅桌面端支持导出诊断摘要');
     void ipc
       .exportRedactedDiagnostics(diagOutput?.textContent || null)
-      .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false))
+      .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false, byId('btn-copy-diag')))
       .catch(failMsg('生成诊断摘要失败'));
   });
   byId('btn-check-update')?.addEventListener('click', () => {
@@ -3738,7 +3878,7 @@ function initPanelUi(): void {
     { target: 'toggle_kill_switch', label: '一键断开', desc: '立刻断开云端连接' },
     { target: 'copy_bridge', label: '复制连接地址', desc: '一键复制给云电脑' },
     { target: 'open_dashboard', label: '用量统计', desc: '看趋势与明细' },
-    { target: 'open_fingerprint_tab', label: '中转站验真', desc: '测 AI 是不是真货' },
+    { target: 'open_fingerprint_tab', label: '模型验真', desc: '检测模型接口真伪与速率' },
     { target: 'open_orb_skin', label: '换球皮肤', desc: '右键直选 7 款球与大小' },
     { target: 'toggle_watchdog', label: '完工提醒', desc: '一键静音或开启' },
     { target: 'toggle_panel', label: '打开主面板', desc: '呼出智枢主窗' },
@@ -4008,23 +4148,29 @@ function initPanelUi(): void {
       })
       .catch(fail);
   });
-  byId('link-open-log')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    void ipc.openPathInExplorer('logs').catch(fail);
-  });
-  byId('link-reset-token')?.addEventListener('click', async (e) => {
-    e.preventDefault();
-    if (await askConfirm('重置后旧连接地址立刻失效，确定继续？', '确认重置')) {
-      void ipc.resetMcpToken().then((s) => {
-        commitSnapshot(s);
-        showToast('连接密码已重置');
-      }).catch(fail);
-    }
-  });
-  byId('link-quit')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    void ipc.quitApp();
-  });
+  for (const id of ['link-open-log', 'sidebar-link-open-log']) {
+    byId(id)?.addEventListener('click', (e) => {
+      e.preventDefault();
+      void ipc.openPathInExplorer('logs').catch(fail);
+    });
+  }
+  for (const id of ['link-reset-token', 'sidebar-link-reset-token']) {
+    byId(id)?.addEventListener('click', async (e) => {
+      e.preventDefault();
+      if (await askConfirm('重置后旧连接地址立刻失效，确定继续？', '确认重置')) {
+        void ipc.resetMcpToken().then((s) => {
+          commitSnapshot(s);
+          showToast('连接密码已重置');
+        }).catch(fail);
+      }
+    });
+  }
+  for (const id of ['link-quit', 'sidebar-link-quit']) {
+    byId(id)?.addEventListener('click', (e) => {
+      e.preventDefault();
+      void ipc.quitApp();
+    });
+  }
 
   document.addEventListener('click', closeMenus);
   window.addEventListener('blur', closeMenus);

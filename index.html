@@ -126,7 +126,10 @@
 
     <!-- 离线缓存 / 静态预览 / 刷新状态提示条 -->
     <div id="monitor-status-bar" class="monitor-status-bar" hidden>
-      <span id="monitor-status-text" class="monitor-status-text"></span>
+      <div class="monitor-status-main">
+        <span id="monitor-status-text" class="monitor-status-text"></span>
+        <div id="monitor-status-actions" class="err-banner-actions" hidden></div>
+      </div>
       <button id="btn-monitor-retry" class="mini-link" type="button" hidden>立即刷新</button>
     </div>
 
@@ -223,11 +226,11 @@
         </div>
       </section>
 
-      <!-- 卡 5: 按任务分组的云电脑干活记录展开看每步对比与一键撤回 -->
+      <!-- 卡 5: 按任务分组的远端会话与评估展开看每步对比与一键撤回 -->
       <section class="home-card module-recent" data-module-id="sessions">
         <div class="module-head">
           <div class="module-title-left">
-            <span class="micro-label">云电脑干活记录</span>
+            <span class="micro-label">远端会话与评估</span>
             <span id="sessions-meta" class="module-meta">0 组</span>
           </div>
           <div class="module-head-actions">
@@ -245,14 +248,14 @@
     <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具细拆"></div>
     <div id="panel-projects-view" class="view-stage subview-stage" hidden aria-label="项目用量细拆"></div>
     <div id="panel-models-view" class="view-stage subview-stage" hidden aria-label="模型排行细拆"></div>
-    <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="云电脑干活记录"></div>
+    <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="远端会话与评估"></div>
 
     <!-- 4c. 底部常驻栏：6 模式切换器 + 高频快捷入口 + 仪表板与设置 -->
     <footer id="panel-footer" class="panel-footer" aria-label="主视图切换">
       <div class="view-switcher-wrap">
         <div class="view-switcher-pill">
           <button id="btn-view-cycle" class="view-cycle-btn" type="button" title="循环切换下一个视图">
-            <span id="view-cycle-icon" class="view-cycle-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg></span>
+            <span id="view-cycle-icon" class="view-cycle-icon" aria-hidden="true"></span>
             <span id="view-cycle-label">主页</span>
           </button>
           <button id="btn-view-menu" class="view-menu-btn" type="button" aria-expanded="false" aria-label="展开视图菜单">▾</button>
@@ -276,17 +279,36 @@
       </div>
     </footer>
 
-    <!-- 5. 带搜索框的折叠手风琴设置页（6 大分组） -->
+    <!-- 5. 带搜索框的设置页（窄窗手风琴 / >=760px 桌面左右分栏，6 大分组） -->
     <aside id="settings-drawer" class="settings-drawer" hidden aria-label="设置面板">
       <div class="drawer-head">
         <span class="drawer-title">设置与高级管理</span>
         <button id="btn-close-drawer" class="icon-btn drawer-close" type="button" title="关闭设置">×</button>
       </div>
-      <div class="settings-search-bar">
-        <input id="settings-search-input" type="text" placeholder="搜索设置：快捷键、透明度、额度、侧边条、导出…" autocomplete="off" />
-        <button id="btn-clear-search" class="micro-btn" type="button" hidden>清空</button>
-      </div>
-      <div id="settings-drawer-body" class="drawer-body">
+      <div class="settings-split-layout">
+        <nav class="settings-sidebar" aria-label="设置分组导航">
+          <div class="settings-search-bar">
+            <input id="settings-search-input" type="text" placeholder="搜索设置：快捷键、透明度、额度、侧边条、导出…" autocomplete="off" />
+            <button id="btn-clear-search" class="micro-btn" type="button" hidden>清空</button>
+          </div>
+          <div id="settings-nav-list" class="settings-nav-list">
+            <button class="settings-nav-item active" type="button" data-settings-nav="general">常规与快捷键</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="window">窗口与灵珠</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="appearance">外观与玻璃</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="modules">首页模块</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="monitor">监控与额度</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="bridge">连接与导出</button>
+          </div>
+          <div class="settings-sidebar-foot">
+            <span id="sidebar-ver-label" class="sidebar-ver-label">智枢 试验版 v2.1.0</span>
+            <span class="foot-links">
+              <a id="sidebar-link-open-log" href="#">日志</a> ·
+              <a id="sidebar-link-reset-token" href="#">重置连接密码</a> ·
+              <a id="sidebar-link-quit" href="#">退出</a>
+            </span>
+          </div>
+        </nav>
+        <div id="settings-drawer-body" class="drawer-body">
         <div id="settings-search-empty" class="empty-quiet" hidden>未找到匹配的设置项，换个关键词试试</div>
 
         <!-- 分组 1: 常规与快捷键 -->
@@ -725,6 +747,7 @@
             <a id="link-reset-token" href="#">重置连接密码</a> ·
             <a id="link-quit" href="#">退出</a>
           </span>
+        </div>
         </div>
       </div>
     </aside>

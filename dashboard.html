@@ -31,8 +31,8 @@
         <button class="dash-tab" data-tab="trends" type="button">趋势</button>
         <button class="dash-tab" data-tab="clients" type="button">软件与模型</button>
         <button class="dash-tab" data-tab="projects" type="button">项目</button>
-        <button class="dash-tab" data-tab="fingerprint" type="button">检测 AI 是不是真货</button>
-        <button class="dash-tab" data-tab="sessions" type="button">云电脑干活记录</button>
+        <button class="dash-tab" data-tab="fingerprint" type="button">模型验真</button>
+        <button class="dash-tab" data-tab="sessions" type="button">远端会话与评估</button>
       </nav>
 
       <div class="dash-header-actions">
@@ -60,7 +60,7 @@
     </header>
 
     <div id="dashLoadingBar" class="dash-loading-bar" hidden></div>
-    <div id="dashWarningBanner" class="dash-warning-banner" hidden></div>
+    <div id="dashErrorBar" class="dash-warning-banner" hidden></div>
 
     <main class="dash-body" data-glisse-backdrop>
       <div id="dashEmpty" class="dash-empty" hidden>
@@ -208,30 +208,67 @@
         <div id="projectsList" class="dash-project-list"></div>
       </section>
 
-      <!-- 5. 模型指纹 -->
+      <!-- 5. 模型验真与测速 -->
       <section id="fingerprintPane" class="dash-pane hidden">
+        <details class="dash-guide-card">
+          <summary><span class="dash-guide-title">检测原理与使用步骤</span><span class="dash-guide-sub">4 层验真 · SSE 流式测速 · 3 步流程</span></summary>
+          <div class="dash-guide-grid">
+            <div class="dash-guide-col">
+              <h4>模型验真（4 层核验）</h4>
+              <ul>
+                <li><strong>隐藏注入排查</strong>：极简 "Hi" 探针核对输入开销与响应头。</li>
+                <li><strong>分词器校准</strong>：扣除模板开销，比对纯 Token 增量特征。</li>
+                <li><strong>工具与思考签名</strong>：实测 Tool Use、Thinking 签名与缓存。</li>
+                <li><strong>6 组单 Token 采样</strong>：低熵分布与基线计算 JSD 差异。</li>
+              </ul>
+            </div>
+            <div class="dash-guide-col">
+              <h4>流式测速（真实 SSE）</h4>
+              <ul>
+                <li><strong>TTFT</strong>：首字延迟及多轮 P50 / P95 分布。</li>
+                <li><strong>Decode TPS</strong>：扣除 TTFT 的纯生成速度与峰值、TPOT。</li>
+                <li><strong>ITL 与 Stutter</strong>：块间隔抖动、最大停顿与 1s 滑窗曲线。</li>
+              </ul>
+            </div>
+            <div class="dash-guide-col">
+              <h4>3 步用法</h4>
+              <ol>
+                <li>选本机渠道/收藏站，或在验真台贴入 URL 与密钥。</li>
+                <li>选「快速 (5~15s)」/「深度 (15~35s)」，点「一键验真」看三栏报告。</li>
+                <li>点「专项测速」（1 轮或 3 轮），自动汇总多站对比榜。</li>
+              </ol>
+            </div>
+          </div>
+        </details>
+
         <div class="fp-hd">
           <div class="fp-hdt">
-            <span class="dash-section-title">中转站验真 &amp; 防降智体检</span>
-            <span id="fpAutoSummary" class="fp-kh">贴入任意中转站 URL + 密钥即可一键验真（支持自动识别协议与思考签名/缓存核验）</span>
+            <span class="dash-section-title">API 模型验真 &amp; 流式专项测速</span>
+            <span id="fpAutoSummary" class="fp-kh">贴入任意中转站 URL + 密钥即可一键验真与测速（支持自动识别协议与思考签名/缓存核验）</span>
           </div>
           <div class="fp-hda">
             <button id="fpAutoAllBtn" class="dash-mini-btn" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>一键体检本机渠道</span></button>
             <button id="fpManualToggle" class="dash-mini-btn" type="button">收起验真台 ▴</button>
             <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫本机</button>
-            <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">测云电脑 / 远端 AI ↗</button>
+            <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">远端会话与评估 ↗</button>
           </div>
         </div>
 
         <div id="fpWorkbench" class="fp-mc">
-          <div class="dash-section-head">
+          <div class="dash-section-head fp-wb-head">
             <div class="fp-hero-title">
-              <span class="dash-section-title">直接测任意中转站（贴 URL + 密钥即测）</span>
-              <span class="fp-hero-tip">支持直接粘贴整段配置自动拆分 · 默认仅内存检测，点「加密收藏」可存入本机加密保险库防降智</span>
+              <span class="dash-section-title">手动测试任意中转站（验真 / 专项测速）</span>
+              <span class="fp-hero-tip">支持直接粘贴整段配置自动拆分 · 默认仅内存检测，点「加密收藏」可存入本机加密保险库</span>
             </div>
-            <div class="seg seg--sm" data-control="fpMode">
-              <button class="seg-btn active" data-mode="quick" type="button">快速 (~1s)</button>
-              <button class="seg-btn" data-mode="deep" type="button">深度 (~5s)</button>
+            <div class="fp-mode-group">
+              <div class="seg seg--sm" data-control="fpMode" title="验真探测深度与预估耗时">
+                <button class="seg-btn active" data-mode="quick" type="button">快速 (5~15s)</button>
+                <button class="seg-btn" data-mode="deep" type="button">深度 (15~35s)</button>
+              </div>
+              <div class="seg seg--sm" data-control="fpSpeedRounds" title="流式测速轮数（3 轮可统计 P50/P95 延迟稳定性）">
+                <button class="seg-btn active" data-rounds="1" type="button">测速 1 轮</button>
+                <button class="seg-btn" data-rounds="3" type="button">测速 3 轮</button>
+              </div>
             </div>
           </div>
           <div class="fp-fm">
@@ -250,6 +287,7 @@
               <datalist id="fpModelList"></datalist>
               <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型</button>
               <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.2 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.6l6-.9L12 3.2Z"/></svg><span>加密收藏</span></button>
+              <button id="fpSpeedBtn" class="dash-mini-btn fp-speed-btn" type="button" title="流式 SSE 测速：TTFT、纯 Decode TPS、ITL 抖动与速率曲线"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg><span>专项测速</span></button>
               <button id="fpRunBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>一键验真</span></button>
             </div>
             <div id="fpModelChips" class="fp-chips-bar hidden"></div>
@@ -258,6 +296,7 @@
         </div>
 
         <div id="fpReportHost" class="fp-rh"></div>
+        <div id="fpSpeedHost" class="fp-rh hidden"></div>
 
         <div id="fpChannelsBar" class="fp-chb"></div>
 
@@ -270,36 +309,57 @@
         </div>
 
         <details class="fp-det">
-          <summary>历史参考档案（首次体检自动留档，用于防降智对比）</summary>
+          <summary>历史基准档案（首次通过自动留档，用于前后防降智比对）</summary>
           <div id="fpBaselinesList" class="fp-bl"></div>
         </details>
       </section>
 
-      <!-- 6. 桥接会话 -->
+      <!-- 6. 远端会话与评估 -->
       <section id="sessionsPane" class="dash-pane hidden">
+        <details class="dash-guide-card">
+          <summary><span class="dash-guide-title">检测原理与使用步骤</span><span class="dash-guide-sub">被动握手识别（零消耗） · 动态能力摸底 · 两种用法</span></summary>
+          <div class="dash-guide-grid">
+            <div class="dash-guide-col">
+              <h4>被动握手识别（零消耗）</h4>
+              <p>外部客户端经 MCP 接入后，自动记录客户端名称、版本、协议版本、传输方式、并发突发路数与轮询间隔，不消耗额度。</p>
+            </div>
+            <div class="dash-guide-col">
+              <h4>动态能力摸底与边界</h4>
+              <p>每次随机生成无答案的计数与禁字约束题，评估能力梯队与前后降智漂移。单轮纯文本问答无法证明精确底层型号。</p>
+            </div>
+            <div class="dash-guide-col">
+              <h4>2 种用法</h4>
+              <ol>
+                <li><strong>已接 MCP</strong>：复制评测题发给远端 AI，自动调用工具交卷。</li>
+                <li><strong>未接 MCP</strong>：发给网页或远端 AI，粘回完整回复即可研判。</li>
+              </ol>
+            </div>
+          </div>
+        </details>
+
         <div id="bridgeFpSection" class="bfp-wrap">
           <div class="bfp-top">
             <div class="bfp-panel bfp-peers-card">
               <div class="dash-section-head">
-                <span class="dash-section-title">云电脑来访记录（自动识别 · 零消耗）</span>
+                <span class="dash-section-title">来访客户端识别（零消耗）</span>
                 <button id="bfpRefreshPeersBtn" class="dash-mini-btn" type="button">刷新</button>
               </div>
               <div id="bfpPeersList" class="bfp-peers-list"></div>
             </div>
             <div class="bfp-panel bfp-quiz-card">
               <div class="dash-section-head">
-                <span class="dash-section-title">云电脑 / 远端 AI 底层模型盲测</span>
-                <span class="bfp-hint">支持自动提交答卷或粘贴回复研判</span>
+                <span class="dash-section-title">远端 AI 能力摸底与防降智对比</span>
+                <span class="bfp-hint">动态随机出题 · 支持自动交卷或粘贴回复研判</span>
               </div>
               <div class="bfp-quiz-bar">
-                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（留空自动填）" />
-                <button id="bfpCopyPromptBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>一键复制盲测题</span></button>
+                <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（留空自动识别）" />
+                <button id="bfpCopyPromptBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>复制动态评测题</span></button>
                 <button id="bfpTogglePasteBtn" class="dash-mini-btn" type="button">粘贴答卷研判 ▾</button>
               </div>
               <div id="bfpPasteBox" class="bfp-paste hidden">
-                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="把任意云电脑或网页 AI 的回复直接粘贴到这里（自动提取结果并研判）…"></textarea>
+                <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="将任意远端 AI 或网页端 AI 的完整回复粘贴到这里（自动提取结果并逐项核验）…"></textarea>
                 <div class="bfp-paste-act">
-                  <span class="bfp-hint">已连上智枢的 AI 可直接自动提交答卷；未连接时把对方回复粘到上面点研判即可</span>
+                  <span class="bfp-hint">已连接智枢 MCP 的 AI 可自动交卷；未连接时将对方回复粘贴到上方点研判即可</span>
                   <button id="bfpEvalBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-4.2-4.2"/></svg><span>立即研判</span></button>
                 </div>
               </div>
@@ -310,7 +370,7 @@
         <div class="dash-sessions-layout">
           <aside class="dash-sessions-list-pane">
             <div class="dash-section-head">
-              <span class="dash-section-title">云电脑干活记录</span>
+              <span class="dash-section-title">远程任务操作审计与撤回</span>
               <button id="refreshSessionsBtn" class="dash-mini-btn" type="button">刷新</button>
             </div>
             <div id="sessionsList" class="dash-sessions-list"></div>

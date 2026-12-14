@@ -393,7 +393,7 @@ export const HOME_MODULE_META: ReadonlyArray<{ id: HomeModuleId; label: string; 
   { id: 'limits', label: '套餐剩余额度', desc: '各家窗口余量进度与重置倒计时' },
   { id: 'clients', label: 'AI 工具与本地模型', desc: '全机客户端与 Ollama/LM Studio 拆解' },
   { id: 'heatmap', label: '22 周活跃热力图', desc: '近 22 周使用强度，点一下看全年' },
-  { id: 'sessions', label: '云电脑干活记录', desc: '按任务分组、改动对比与一键撤回' },
+  { id: 'sessions', label: '远端会话与评估', desc: '按任务分组、改动对比与一键撤回' },
 ];
 
 const KNOWN_HOME_MODULE_IDS = new Set<HomeModuleId>(['overview', 'limits', 'clients', 'heatmap', 'sessions']);

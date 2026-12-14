@@ -11,8 +11,9 @@ pub use crate::monitor::daily_spend::{
 };
 use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms, sort_limits_soonest_first};
 use crate::monitor::tokscale::{
-    client_display_label, ensure_tokscale_binary, normalize_project_identity,
-    parse_tokscale_graph_json, parse_tokscale_windowed_models_json, query_tokscale_version,
+    clear_tokscale_cache_dirs, client_display_label, ensure_tokscale_binary,
+    is_tokscale_timeout_error, normalize_project_identity, parse_tokscale_graph_json,
+    parse_tokscale_windowed_models_json, query_tokscale_version,
     run_hidden_command_stdout_with_proxy, run_pre_scan_self_syncs, DailyClientModelRecord,
     ModelThroughputSample, WindowedModelEntry,
 };
@@ -221,6 +222,10 @@ pub struct MonitorSnapshot {
     pub last_error: Option<String>,
     #[serde(default)]
     pub daily_spend: DailySpendSnapshot,
+    #[serde(default)]
+    pub fast_scan_active: bool,
+    #[serde(default)]
+    pub scan_fallback_note: Option<String>,
 }
 
 impl MonitorSnapshot {
@@ -244,6 +249,8 @@ impl MonitorSnapshot {
             last_scan_ms: 0,
             last_error: None,
             daily_spend: DailySpendSnapshot::default(),
+            fast_scan_active: false,
+            scan_fallback_note: None,
         }
     }
 }
@@ -372,6 +379,13 @@ impl MonitorEngine {
     pub fn sync_lingoball_today_tokens(&self, today_tokens: u64) {
         self.last_lingoball_today_tokens
             .store(today_tokens, Ordering::Relaxed);
+    }
+
+    pub fn reset_scan_cache_state(&self) {
+        self.last_sources_fp.store(0, Ordering::Relaxed);
+        self.last_full_graph_ms.store(0, Ordering::Relaxed);
+        self.last_graph_day.store(-1, Ordering::Relaxed);
+        self.last_self_sync_ms.store(0, Ordering::Relaxed);
     }
 
     pub fn update_limits(&self, mut limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
@@ -581,6 +595,10 @@ impl MonitorEngine {
                 g.rate_source = rate_source;
                 g.local_runtimes = runtimes;
                 g.last_error = None;
+                g.fast_scan_active = cfg.monitor.fast_scan_recent_only;
+                if cfg.monitor.fast_scan_recent_only {
+                    g.scan_fallback_note = None;
+                }
                 g.last_scan_ms = now_ms;
                 g.loading = false;
             }
@@ -592,11 +610,22 @@ impl MonitorEngine {
         let should_self_sync = effective_force
             || last_sync == 0
             || now_before_sync.saturating_sub(last_sync) >= SELF_SYNC_THROTTLE_MS;
+        let fast_scan_configured = cfg.monitor.fast_scan_recent_only;
+        let recent_since_iso = epoch_days_to_iso(stamp_for_cmd.epoch_days - 29);
 
         let (tokscale_res, runtimes, rate_res) = tokio::join!(
             async {
                 let Some(ref bin) = bin_opt else {
-                    return (None, Vec::new(), Vec::new(), HashMap::new(), bootstrap_err.clone(), false);
+                    return (
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        HashMap::new(),
+                        bootstrap_err.clone(),
+                        false,
+                        fast_scan_configured,
+                        None,
+                    );
                 };
                 if should_self_sync && current_sources_fp != 0 {
                     self.last_self_sync_ms
@@ -622,48 +651,100 @@ impl MonitorEngine {
                         queried
                     }
                 };
-                let graph_online = ["graph", "--no-spinner"];
-                let graph_offline = ["graph", "--offline", "--no-spinner"];
 
-                let mut win_online_owned: Vec<String> = vec!["--json".into()];
-                let mut win_offline_owned: Vec<String> = vec!["--json".into(), "--offline".into()];
-                for pkey in UsagePeriodKey::ALL_KEYS {
-                    let spec = match period_start_epoch_day(pkey, stamp_for_cmd.epoch_days) {
-                        Some(start) => format!("{}:{}:", pkey.as_str(), epoch_days_to_iso(start)),
-                        None => format!("{}::", pkey.as_str()),
-                    };
-                    win_online_owned.push("--window".into());
-                    win_online_owned.push(spec.clone());
-                    win_offline_owned.push("--window".into());
-                    win_offline_owned.push(spec);
-                }
-                for tail in [
-                    "--group-by",
-                    "client,workspace,session,model",
-                    "--merge-worktrees",
-                    "--no-spinner",
-                ] {
-                    win_online_owned.push(tail.into());
-                    win_offline_owned.push(tail.into());
-                }
-                let win_online_refs: Vec<&str> = win_online_owned.iter().map(String::as_str).collect();
-                let win_offline_refs: Vec<&str> = win_offline_owned.iter().map(String::as_str).collect();
-
-                // Run full 370-day graph scan only when due (startup / force / day rollover / every 15m).
-                // On intermediate updates when files changed, only run the single windowed scan (50%+ less disk I/O).
-                // Bound initial online pricing fetch to 8s and fall back immediately to --offline on timeout/error,
-                // or skip online fetch altogether when no local AI session directory exists (current_sources_fp == 0).
                 const TOKSCALE_ONLINE_TIMEOUT: Duration = Duration::from_secs(8);
                 const TOKSCALE_OFFLINE_TIMEOUT: Duration = Duration::from_secs(60);
-                let has_local_sources = current_sources_fp != 0;
-                let mut online_failed = false;
-                let mut ran_graph = false;
-                let graph_out = if graph_due {
-                    ran_graph = true;
-                    if should_try_tokscale_online(has_local_sources, online_failed) {
+                const TOKSCALE_FAST_TIMEOUT: Duration = Duration::from_secs(30);
+
+                let graph_fast_owned = build_tokscale_graph_args(true, Some(&recent_since_iso));
+                let graph_fast_refs: Vec<&str> = graph_fast_owned.iter().map(String::as_str).collect();
+                let win_fast_owned =
+                    build_tokscale_window_args(true, stamp_for_cmd.epoch_days, true);
+                let win_fast_refs: Vec<&str> = win_fast_owned.iter().map(String::as_str).collect();
+
+                let mut fast_scan_active = fast_scan_configured;
+                let mut fallback_note: Option<String> = None;
+                let ran_graph = graph_due;
+
+                let (mut graph_out, mut windows_out) = if fast_scan_configured {
+                    let g_out = if ran_graph {
+                        run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &graph_fast_refs,
+                            TOKSCALE_FAST_TIMEOUT,
+                            None,
+                        )
+                        .await
+                    } else {
+                        Ok(String::new())
+                    };
+                    let w_out = run_hidden_command_stdout_with_proxy(
+                        bin,
+                        &win_fast_refs,
+                        TOKSCALE_FAST_TIMEOUT,
+                        None,
+                    )
+                    .await;
+                    (g_out, w_out)
+                } else {
+                    let graph_online_owned = build_tokscale_graph_args(false, None);
+                    let graph_offline_owned = build_tokscale_graph_args(true, None);
+                    let graph_online_refs: Vec<&str> =
+                        graph_online_owned.iter().map(String::as_str).collect();
+                    let graph_offline_refs: Vec<&str> =
+                        graph_offline_owned.iter().map(String::as_str).collect();
+
+                    let win_online_owned =
+                        build_tokscale_window_args(false, stamp_for_cmd.epoch_days, false);
+                    let win_offline_owned =
+                        build_tokscale_window_args(true, stamp_for_cmd.epoch_days, false);
+                    let win_online_refs: Vec<&str> =
+                        win_online_owned.iter().map(String::as_str).collect();
+                    let win_offline_refs: Vec<&str> =
+                        win_offline_owned.iter().map(String::as_str).collect();
+
+                    // Run full 370-day graph scan only when due (startup / force / day rollover / every 15m).
+                    // Bound initial online pricing fetch to 8s and fall back immediately to --offline on timeout/error.
+                    let has_local_sources = current_sources_fp != 0;
+                    let mut online_failed = false;
+                    let g_out = if ran_graph {
+                        if should_try_tokscale_online(has_local_sources, online_failed) {
+                            match run_hidden_command_stdout_with_proxy(
+                                bin,
+                                &graph_online_refs,
+                                TOKSCALE_ONLINE_TIMEOUT,
+                                proxy_url.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(s) => Ok(s),
+                                Err(_) => {
+                                    online_failed = true;
+                                    run_hidden_command_stdout_with_proxy(
+                                        bin,
+                                        &graph_offline_refs,
+                                        TOKSCALE_OFFLINE_TIMEOUT,
+                                        None,
+                                    )
+                                    .await
+                                }
+                            }
+                        } else {
+                            run_hidden_command_stdout_with_proxy(
+                                bin,
+                                &graph_offline_refs,
+                                TOKSCALE_OFFLINE_TIMEOUT,
+                                None,
+                            )
+                            .await
+                        }
+                    } else {
+                        Ok(String::new())
+                    };
+                    let w_out = if should_try_tokscale_online(has_local_sources, online_failed) {
                         match run_hidden_command_stdout_with_proxy(
                             bin,
-                            &graph_online,
+                            &win_online_refs,
                             TOKSCALE_ONLINE_TIMEOUT,
                             proxy_url.as_deref(),
                         )
@@ -671,10 +752,9 @@ impl MonitorEngine {
                         {
                             Ok(s) => Ok(s),
                             Err(_) => {
-                                online_failed = true;
                                 run_hidden_command_stdout_with_proxy(
                                     bin,
-                                    &graph_offline,
+                                    &win_offline_refs,
                                     TOKSCALE_OFFLINE_TIMEOUT,
                                     None,
                                 )
@@ -684,44 +764,56 @@ impl MonitorEngine {
                     } else {
                         run_hidden_command_stdout_with_proxy(
                             bin,
-                            &graph_offline,
+                            &win_offline_refs,
                             TOKSCALE_OFFLINE_TIMEOUT,
                             None,
                         )
                         .await
-                    }
-                } else {
-                    Ok(String::new())
+                    };
+                    (g_out, w_out)
                 };
-                let windows_out = if should_try_tokscale_online(has_local_sources, online_failed) {
-                    match run_hidden_command_stdout_with_proxy(
-                        bin,
-                        &win_online_refs,
-                        TOKSCALE_ONLINE_TIMEOUT,
-                        proxy_url.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(s) => Ok(s),
-                        Err(_) => {
-                            run_hidden_command_stdout_with_proxy(
-                                bin,
-                                &win_offline_refs,
-                                TOKSCALE_OFFLINE_TIMEOUT,
-                                None,
-                            )
-                            .await
-                        }
+
+                // Silent self-healing on full-scan timeout: clear corrupted cache shards and
+                // immediately retry a fast recent-30-day --offline scan instead of surfacing a 60s error.
+                let graph_timed_out = graph_out
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| is_tokscale_timeout_error(e));
+                let win_timed_out = windows_out
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| is_tokscale_timeout_error(e));
+                if !fast_scan_configured && (graph_timed_out || win_timed_out) {
+                    let _ = tokio::task::spawn_blocking(clear_tokscale_cache_dirs).await;
+                    fast_scan_active = true;
+                    if ran_graph && graph_timed_out {
+                        graph_out = run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &graph_fast_refs,
+                            TOKSCALE_FAST_TIMEOUT,
+                            None,
+                        )
+                        .await;
                     }
-                } else {
-                    run_hidden_command_stdout_with_proxy(
-                        bin,
-                        &win_offline_refs,
-                        TOKSCALE_OFFLINE_TIMEOUT,
-                        None,
-                    )
-                    .await
-                };
+                    if win_timed_out {
+                        windows_out = run_hidden_command_stdout_with_proxy(
+                            bin,
+                            &win_fast_refs,
+                            TOKSCALE_FAST_TIMEOUT,
+                            None,
+                        )
+                        .await;
+                    }
+                    let fallback_ok = (!ran_graph || graph_out.is_ok()) && windows_out.is_ok();
+                    fallback_note = Some(if fallback_ok {
+                        "全量扫描超时，已自动清理异常缓存并切换近 30 天极速扫描（历史数据已保留）"
+                            .to_string()
+                    } else {
+                        "本地日志量较大导致扫描超时，已保留本地缓存；可点击一键清理缓存或开启「极速扫描（近 30 天）」"
+                            .to_string()
+                    });
+                }
+
                 let mut err_msg: Option<String> = None;
                 let records = if ran_graph {
                     match graph_out {
@@ -733,7 +825,11 @@ impl MonitorEngine {
                             }
                         },
                         Err(e) => {
-                            err_msg = Some(e);
+                            err_msg = Some(if is_tokscale_timeout_error(&e) {
+                                format!("local_scan_timeout: {}", e)
+                            } else {
+                                e
+                            });
                             Vec::new()
                         }
                     }
@@ -744,7 +840,11 @@ impl MonitorEngine {
                     Ok(map) => map,
                     Err(e) => {
                         if err_msg.is_none() {
-                            err_msg = Some(e);
+                            err_msg = Some(if is_tokscale_timeout_error(&e) {
+                                format!("local_scan_timeout: {}", e)
+                            } else {
+                                e
+                            });
                         }
                         HashMap::new()
                     }
@@ -755,15 +855,43 @@ impl MonitorEngine {
                     .or_else(|| window_map.get("last7d"))
                     .map(|entries| entries.iter().map(WindowedModelEntry::to_throughput_sample).collect())
                     .unwrap_or_default();
-                (ver, records, samples, window_map, err_msg, ran_graph)
+                (
+                    ver,
+                    records,
+                    samples,
+                    window_map,
+                    err_msg,
+                    ran_graph,
+                    fast_scan_active,
+                    fallback_note,
+                )
             },
             scan_local_runtimes(),
             self.fetch_exchange_rate_if_stale(proxy_url.as_deref()),
         );
 
-        let (tokscale_version, live_records, today_samples, window_entries, scan_err, ran_graph) = tokscale_res;
+        let (
+            tokscale_version,
+            raw_live_records,
+            today_samples,
+            window_entries,
+            scan_err,
+            ran_graph,
+            fast_scan_active,
+            scan_fallback_note,
+        ) = tokscale_res;
         let today_iso = epoch_days_to_iso(stamp_for_cmd.epoch_days);
         let scan_ok = scan_err.is_none();
+        let live_records = if ran_graph && fast_scan_active && !raw_live_records.is_empty() {
+            let prev = self
+                .last_live_records
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            merge_recent_records_with_history(&prev, &raw_live_records, &recent_since_iso)
+        } else {
+            raw_live_records
+        };
         if ran_graph && scan_ok {
             *self
                 .last_live_records
@@ -889,6 +1017,8 @@ impl MonitorEngine {
             g.last_scan_ms = now_ms;
             let scan_ok = scan_err.is_none();
             g.last_error = scan_err;
+            g.fast_scan_active = fast_scan_active;
+            g.scan_fallback_note = scan_fallback_note;
             let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
             let ds = {
                 let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
@@ -2594,6 +2724,155 @@ fn main() {{
         assert!(!all2.projects.is_empty());
         assert!(!snap2.daily_history.is_empty());
     }
+
+    #[test]
+    fn fast_scan_args_attach_since_and_offline_and_preserve_history() {
+        let today = days_from_civil(2026, 12, 14);
+        let since_iso = epoch_days_to_iso(today - 29);
+
+        let graph_args = build_tokscale_graph_args(true, Some(&since_iso));
+        assert!(graph_args.contains(&"--since".to_string()));
+        assert!(graph_args.contains(&since_iso));
+        assert!(graph_args.contains(&"--offline".to_string()));
+
+        let win_args = build_tokscale_window_args(true, today, true);
+        assert!(win_args.contains(&"--since".to_string()));
+        assert!(win_args.contains(&"--offline".to_string()));
+        assert!(win_args.contains(&format!("all:{}:", since_iso)));
+
+        let old_rec = DailyClientModelRecord {
+            date: "2026-10-01".into(),
+            client_id: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
+            provider: "anthropic".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 150,
+            cost_usd: 0.01,
+            message_count: 1,
+            source: "tokscale".into(),
+        };
+        let recent_old = DailyClientModelRecord {
+            date: "2026-12-10".into(),
+            total_tokens: 200,
+            ..old_rec.clone()
+        };
+        let recent_new = DailyClientModelRecord {
+            date: "2026-12-10".into(),
+            total_tokens: 500,
+            ..old_rec.clone()
+        };
+        let merged = merge_recent_records_with_history(
+            &[old_rec.clone(), recent_old],
+            &[recent_new],
+            &since_iso,
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|r| r.date == "2026-10-01" && r.total_tokens == 150));
+        assert!(merged.iter().any(|r| r.date == "2026-12-10" && r.total_tokens == 500));
+    }
+
+    #[test]
+    fn monitor_snapshot_deserializes_legacy_json_without_fast_scan_fields() {
+        let legacy = serde_json::json!({
+            "loading": false,
+            "tokscale_available": true,
+            "tokscale_version": "0.1.0",
+            "currency": "CNY",
+            "usd_to_cny": 7.2,
+            "rate_source": "cached",
+            "periods": {},
+            "daily_history": [],
+            "limits": [],
+            "kpis": {
+                "active_days": 0,
+                "current_streak": 0,
+                "longest_streak": 0,
+                "peak_day_date": null,
+                "peak_day_tokens": 0,
+                "top_client_id": null,
+                "top_client_label": null,
+                "top_model": null,
+                "lingoball_saved_tokens": 0,
+                "lingoball_calls": 0
+            },
+            "local_runtimes": [],
+            "last_scan_ms": 0,
+            "last_error": null
+        });
+        let snap: MonitorSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(!snap.fast_scan_active);
+        assert!(snap.scan_fallback_note.is_none());
+    }
+}
+
+pub(crate) fn build_tokscale_graph_args(offline: bool, since: Option<&str>) -> Vec<String> {
+    let mut args = vec!["graph".to_string()];
+    if let Some(s) = since.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--since".to_string());
+        args.push(s.to_string());
+    }
+    if offline {
+        args.push("--offline".to_string());
+    }
+    args.push("--no-spinner".to_string());
+    args
+}
+
+pub(crate) fn build_tokscale_window_args(
+    offline: bool,
+    today_epoch: i64,
+    recent_only: bool,
+) -> Vec<String> {
+    let mut args = vec!["--json".to_string()];
+    let recent_floor = today_epoch - 29;
+    if recent_only {
+        args.push("--since".to_string());
+        args.push(epoch_days_to_iso(recent_floor));
+    }
+    if offline {
+        args.push("--offline".to_string());
+    }
+    for pkey in UsagePeriodKey::ALL_KEYS {
+        let start_opt = period_start_epoch_day(pkey, today_epoch);
+        let effective_start = if recent_only {
+            Some(start_opt.map(|d| d.max(recent_floor)).unwrap_or(recent_floor))
+        } else {
+            start_opt
+        };
+        let spec = match effective_start {
+            Some(start) => format!("{}:{}:", pkey.as_str(), epoch_days_to_iso(start)),
+            None => format!("{}::", pkey.as_str()),
+        };
+        args.push("--window".to_string());
+        args.push(spec);
+    }
+    for tail in [
+        "--group-by",
+        "client,workspace,session,model",
+        "--merge-worktrees",
+        "--no-spinner",
+    ] {
+        args.push(tail.to_string());
+    }
+    args
+}
+
+pub(crate) fn merge_recent_records_with_history(
+    prev_history: &[DailyClientModelRecord],
+    recent_records: &[DailyClientModelRecord],
+    recent_since_iso: &str,
+) -> Vec<DailyClientModelRecord> {
+    let mut merged: Vec<DailyClientModelRecord> = prev_history
+        .iter()
+        .filter(|r| r.date.as_str() < recent_since_iso)
+        .cloned()
+        .collect();
+    merged.extend(recent_records.iter().cloned());
+    merged
 }
 
 pub(crate) fn should_try_tokscale_online(

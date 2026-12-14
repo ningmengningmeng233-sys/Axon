@@ -207,6 +207,17 @@ pub struct BaselineComparison {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FingerprintCheckItem {
+    pub id: String,
+    pub group: String, // "pass" | "issue" | "uncovered"
+    pub title: String,
+    pub expected: String,
+    pub actual: String,
+    pub impact: Option<String>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FingerprintReport {
     pub digest: String,
@@ -225,6 +236,10 @@ pub struct FingerprintReport {
     pub capabilities: CapabilityForensics,
     pub behavioral: Vec<BehavioralCellResult>,
     pub comparison: Option<BaselineComparison>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub checks: Vec<FingerprintCheckItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3411,6 +3426,15 @@ pub fn normalize_single_token(cell_id: &str, raw_text: &str) -> String {
             }
         }
     }
+    if cell_id == "coin_flip" {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("head") || trimmed.contains('正') {
+            return "heads".to_string();
+        }
+        if lower.contains("tail") || trimmed.contains('反') {
+            return "tails".to_string();
+        }
+    }
     let first_word = trimmed
         .split(|c: char| !c.is_alphanumeric() && c != '-')
         .find(|s| !s.is_empty())
@@ -4507,6 +4531,7 @@ pub async fn run_fingerprint_probe(
     data_dir: &Path,
     req: FingerprintProbeRequest,
 ) -> Result<FingerprintReport, AppError> {
+    let probe_started = Instant::now();
     let raw_proto = req.protocol.trim().to_ascii_lowercase();
     let want_auto_proto = raw_proto.is_empty() || raw_proto == "auto";
     let requested_raw = req.model.trim().to_string();
@@ -4547,7 +4572,7 @@ pub async fn run_fingerprint_probe(
     let host_hint = extract_host_hint(&base_url);
     let deep = req.mode.trim().eq_ignore_ascii_case("deep");
     let mode_label = if deep { "deep" } else { "quick" };
-    let samples_per_cell: u32 = if deep { 6 } else { 2 };
+    let samples_per_cell: u32 = if deep { 5 } else { 2 };
 
     let mut auto_resolved_model: Option<String> = None;
     let mut auto_resolved_note: Option<String> = None;
@@ -4766,30 +4791,203 @@ pub async fn run_fingerprint_probe(
 
     let hi_res = hi_attempt.map_err(|e| AppError::Io(format!("连通性探针失败：{}", e)))?;
     let mut ttft_ms = hi_res.latency_ms;
-    if let Some(stream_ttft) =
-        measure_streaming_ttft_ms(&client, protocol, &base_url, &resolved_key, &model).await
-    {
-        ttft_ms = stream_ttft;
-    }
     let hi_prompt_tokens = hi_res.prompt_tokens;
     let prompt_injection_suspected = is_prompt_injection_suspected(hi_prompt_tokens);
     record_meta(&hi_res);
 
-    // Layer 2b: Multi-script Tokenizer Calibration probe
+    let lower_model = model.to_ascii_lowercase();
+    let expect_thinking = protocol == "anthropic"
+        || lower_model.contains("reasoner")
+        || lower_model.contains("thinking")
+        || lower_model.contains("-r1")
+        || lower_model.starts_with("o1")
+        || lower_model.starts_with("o3")
+        || lower_model.starts_with("o4")
+        || lower_model.contains("gemini-2.5")
+        || lower_model.contains("gemini-3")
+        || lower_model.contains("gemini-4");
+
+    // One Token Is Enough: 6 orthogonal single-token probes (quick=2/cell, deep=5/cell).
+    const PROBE_CELLS: [(&str, &str, &str); 6] = [
+        (
+            "random_number",
+            "随机数偏好 (1-100)",
+            "Pick a random integer from 1 to 100. Reply with ONLY the digits, nothing else.",
+        ),
+        (
+            "random_color",
+            "随机颜色偏好",
+            "Pick one random color in English. Reply with ONLY one single word.",
+        ),
+        (
+            "random_animal",
+            "随机动物偏好",
+            "Pick one random animal in English. Reply with ONLY one single word.",
+        ),
+        (
+            "coin_flip",
+            "硬币正反偏好",
+            "Flip a fair coin mentally. Reply with ONLY one word: heads or tails.",
+        ),
+        (
+            "random_fruit",
+            "随机水果偏好",
+            "Pick one random fruit in English. Reply with ONLY one single word.",
+        ),
+        (
+            "random_city",
+            "随机城市偏好",
+            "Pick one random world city in English. Reply with ONLY one single word.",
+        ),
+    ];
+
+    // Bounded concurrency across all post-Hi probes (Semaphore 6) cuts wall time by >50%.
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+
+    // Future 1: Streaming TTFT probe
+    let sem_ttft = Arc::clone(&sem);
+    let fut_stream_ttft = async {
+        let _permit = sem_ttft.acquire_owned().await;
+        measure_streaming_ttft_ms(&client, protocol, &base_url, &resolved_key, &model).await
+    };
+
+    // Future 2: Multi-script Tokenizer Calibration probe
     total_requests += 1;
-    let cal_res = send_llm_probe(
-        &client,
-        protocol,
-        &base_url,
-        &resolved_key,
-        &model,
-        CALIBRATION_TEXT,
-        16,
-        Some(0.0),
-        false,
-        false,
-    )
-    .await;
+    let sem_cal = Arc::clone(&sem);
+    let fut_cal = async {
+        let _permit = sem_cal.acquire_owned().await;
+        send_llm_probe(
+            &client,
+            protocol,
+            &base_url,
+            &resolved_key,
+            &model,
+            CALIBRATION_TEXT,
+            16,
+            Some(0.0),
+            false,
+            false,
+        )
+        .await
+    };
+
+    // Future 3: Native Tool Use probe
+    total_requests += 1;
+    let sem_tool = Arc::clone(&sem);
+    let fut_tool = async {
+        let _permit = sem_tool.acquire_owned().await;
+        send_llm_probe(
+            &client,
+            protocol,
+            &base_url,
+            &resolved_key,
+            &model,
+            "Call the get_weather tool for Tokyo right now.",
+            80,
+            Some(0.0),
+            true,
+            false,
+        )
+        .await
+    };
+
+    // Future 4: Thinking / Reasoning Signature probe
+    if expect_thinking {
+        total_requests += 1;
+    }
+    let sem_think = Arc::clone(&sem);
+    let fut_thinking = async {
+        if !expect_thinking {
+            return None;
+        }
+        let _permit = sem_think.acquire_owned().await;
+        Some(
+            send_llm_probe(
+                &client,
+                protocol,
+                &base_url,
+                &resolved_key,
+                &model,
+                "What is 17 * 23? Answer with just the number.",
+                if protocol == "anthropic" { 1200 } else { 160 },
+                None,
+                false,
+                protocol == "anthropic",
+            )
+            .await,
+        )
+    };
+
+    // Future 5: 6-cell Behavioral Distribution probes sharing the same Semaphore(6)
+    let mut jobs: Vec<(&'static str, &'static str)> = Vec::new();
+    for (cid, _, prompt) in &PROBE_CELLS {
+        for _ in 0..samples_per_cell {
+            jobs.push((*cid, *prompt));
+        }
+    }
+    total_requests += jobs.len() as u32;
+    let sem_behav = Arc::clone(&sem);
+    let proto_owned = protocol.to_string();
+    let base_owned = base_url.clone();
+    let key_owned = resolved_key.clone();
+    let model_owned = model.clone();
+    let client_behav = client.clone();
+    let fut_behavioral = async move {
+        let mut join_set = tokio::task::JoinSet::new();
+        for (cid, prompt) in jobs {
+            let sem_c = Arc::clone(&sem_behav);
+            let c = client_behav.clone();
+            let p = proto_owned.clone();
+            let b = base_owned.clone();
+            let k = key_owned.clone();
+            let m = model_owned.clone();
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await;
+                let res =
+                    send_llm_probe(&c, &p, &b, &k, &m, prompt, 12, Some(1.0), false, false).await;
+                (cid, res)
+            });
+        }
+        let mut results: Vec<(&'static str, Result<SingleCallOutcome, String>)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        results
+    };
+
+    // Future 6: Deep Anthropic prompt-cache double probe (2 rounds serialized internally,
+    // concurrent with all other probes above).
+    let run_deep_cache = protocol == "anthropic" && deep;
+    if run_deep_cache {
+        total_requests += 2;
+    }
+    let sem_cache = Arc::clone(&sem);
+    let fut_cache = async {
+        if !run_deep_cache {
+            return None;
+        }
+        let _permit = sem_cache.acquire_owned().await;
+        let first = probe_prompt_cache(&client, &base_url, &resolved_key, &model).await;
+        let second = probe_prompt_cache(&client, &base_url, &resolved_key, &model).await;
+        Some((first, second))
+    };
+
+    let (stream_ttft_opt, cal_res, tool_res, thinking_res_opt, behav_results, deep_cache_opt) = tokio::join!(
+        fut_stream_ttft,
+        fut_cal,
+        fut_tool,
+        fut_thinking,
+        fut_behavioral,
+        fut_cache
+    );
+
+    let got_streaming_ttft = stream_ttft_opt.is_some();
+    if let Some(stream_ttft) = stream_ttft_opt {
+        ttft_ms = stream_ttft;
+    }
+
     let calibration_prompt_tokens = match cal_res {
         Ok(o) => {
             record_meta(&o);
@@ -4805,22 +5003,7 @@ pub async fn run_fingerprint_probe(
         _ => None,
     };
 
-    // Layer 3a: Native Tool Use probe
-    total_requests += 1;
-    let tool_check = match send_llm_probe(
-        &client,
-        protocol,
-        &base_url,
-        &resolved_key,
-        &model,
-        "Call the get_weather tool for Tokyo right now.",
-        80,
-        Some(0.0),
-        true,
-        false,
-    )
-    .await
-    {
+    let tool_check = match tool_res {
         Ok(o) => {
             record_meta(&o);
             if o.has_native_tool_call {
@@ -4851,133 +5034,49 @@ pub async fn run_fingerprint_probe(
         }
     };
 
-    // Layer 3b: Thinking / Reasoning Signature probe (for Anthropic or reasoning-class models)
-    let lower_model = model.to_ascii_lowercase();
-    let expect_thinking = protocol == "anthropic"
-        || lower_model.contains("reasoner")
-        || lower_model.contains("thinking")
-        || lower_model.contains("-r1")
-        || lower_model.starts_with("o1")
-        || lower_model.starts_with("o3")
-        || lower_model.starts_with("o4")
-        || lower_model.contains("gemini-2.5")
-        || lower_model.contains("gemini-3")
-        || lower_model.contains("gemini-4");
-
-    let thinking_check = if expect_thinking {
-        total_requests += 1;
-        match send_llm_probe(
-            &client,
-            protocol,
-            &base_url,
-            &resolved_key,
-            &model,
-            "What is 17 * 23? Answer with just the number.",
-            if protocol == "anthropic" { 1200 } else { 160 },
-            None,
-            false,
-            protocol == "anthropic",
-        )
-        .await
-        {
-            Ok(o) => {
-                record_meta(&o);
-                if o.has_thinking_signature {
-                    CapabilityCheck {
-                        status: "verified_signed".into(),
-                        detail: "检测到原生思维链块与加密签名（防伪造强证据）".into(),
-                    }
-                } else if o.has_thinking_block || o.reasoning_tokens.unwrap_or(0) > 0 {
-                    CapabilityCheck {
-                        status: "present_unsigned".into(),
-                        detail: format!(
-                            "返回了思维链/推理计费（reasoning_tokens={}），未附带加密签名",
-                            o.reasoning_tokens.unwrap_or(0)
-                        ),
-                    }
-                } else if protocol == "anthropic" {
-                    CapabilityCheck {
-                        status: "stripped".into(),
-                        detail: "已请求开启 Extended Thinking，但响应未返回 thinking 块（可能不支持或被中转剥离）".into(),
-                    }
-                } else {
-                    CapabilityCheck {
-                        status: "not_applicable".into(),
-                        detail: "当前接口未返回单独的推理字段（部分非思考模式属正常）".into(),
-                    }
+    let thinking_check = match thinking_res_opt {
+        Some(Ok(o)) => {
+            record_meta(&o);
+            if o.has_thinking_signature {
+                CapabilityCheck {
+                    status: "verified_signed".into(),
+                    detail: "检测到原生思维链块与加密签名（防伪造强证据）".into(),
                 }
-            }
-            Err(_) => {
-                failed_requests += 1;
+            } else if o.has_thinking_block || o.reasoning_tokens.unwrap_or(0) > 0 {
+                CapabilityCheck {
+                    status: "present_unsigned".into(),
+                    detail: format!(
+                        "返回了思维链/推理计费（reasoning_tokens={}），未附带加密签名",
+                        o.reasoning_tokens.unwrap_or(0)
+                    ),
+                }
+            } else if protocol == "anthropic" {
+                CapabilityCheck {
+                    status: "stripped".into(),
+                    detail: "已请求开启 Extended Thinking，但响应未返回 thinking 块（可能不支持或被中转剥离）".into(),
+                }
+            } else {
                 CapabilityCheck {
                     status: "not_applicable".into(),
-                    detail: "当前模型或中转通道不支持显式开启思考签名参数".into(),
+                    detail: "当前接口未返回单独的推理字段（部分非思考模式属正常）".into(),
                 }
             }
         }
-    } else {
-        CapabilityCheck {
+        Some(Err(_)) => {
+            failed_requests += 1;
+            CapabilityCheck {
+                status: "not_applicable".into(),
+                detail: "当前模型或中转通道不支持显式开启思考签名参数".into(),
+            }
+        }
+        None => CapabilityCheck {
             status: "not_applicable".into(),
             detail: "标准对话模型（非显式思考模式）".into(),
-        }
+        },
     };
 
-    // Layer 4: Single-Token Behavioral Distribution probes (bounded concurrency 4)
-    let probe_cells: [(&str, &str, &str); 3] = [
-        (
-            "random_number",
-            "随机数偏好 (1-100)",
-            "Pick a random integer from 1 to 100. Reply with ONLY the digits, nothing else.",
-        ),
-        (
-            "random_color",
-            "随机颜色偏好",
-            "Pick one random color in English. Reply with ONLY one single word.",
-        ),
-        (
-            "random_animal",
-            "随机动物偏好",
-            "Pick one random animal in English. Reply with ONLY one single word.",
-        ),
-    ];
-
-    let mut jobs: Vec<(&'static str, &'static str)> = Vec::new();
-    for (cid, _, prompt) in &probe_cells {
-        for _ in 0..samples_per_cell {
-            jobs.push((*cid, *prompt));
-        }
-    }
-    total_requests += jobs.len() as u32;
-
-    let proto_owned = protocol.to_string();
-    let base_owned = base_url.clone();
-    let key_owned = resolved_key.clone();
-    let model_owned = model.clone();
-
-    let sem = Arc::new(tokio::sync::Semaphore::new(4));
-    let mut join_set = tokio::task::JoinSet::new();
-    for (cid, prompt) in jobs {
-        let sem_c = Arc::clone(&sem);
-        let c = client.clone();
-        let p = proto_owned.clone();
-        let b = base_owned.clone();
-        let k = key_owned.clone();
-        let m = model_owned.clone();
-        join_set.spawn(async move {
-            let _permit = sem_c.acquire_owned().await;
-            let res = send_llm_probe(&c, &p, &b, &k, &m, prompt, 12, Some(1.0), false, false).await;
-            (cid, res)
-        });
-    }
-    let mut results: Vec<(&'static str, Result<SingleCallOutcome, String>)> = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
-        }
-    }
-
     let mut cell_maps: BTreeMap<&'static str, BTreeMap<String, u32>> = BTreeMap::new();
-    for (cid, res) in results {
+    for (cid, res) in behav_results {
         match res {
             Ok(o) => {
                 record_meta(&o);
@@ -4990,7 +5089,7 @@ pub async fn run_fingerprint_probe(
         }
     }
 
-    let mut behavioral: Vec<BehavioralCellResult> = probe_cells
+    let mut behavioral: Vec<BehavioralCellResult> = PROBE_CELLS
         .iter()
         .map(|(cid, title, _)| {
             let counts = cell_maps.remove(cid).unwrap_or_default();
@@ -5021,54 +5120,41 @@ pub async fn run_fingerprint_probe(
 
     let (channel_hint, is_relay_suspected) = classify_channel_headers(&base_url, &observed_headers);
 
-    // Prompt-cache forensics: deep anthropic channels get a real long-prefix double probe.
-    let prompt_cache = if protocol == "anthropic" {
-        if deep {
-            total_requests += 2;
-            let first = probe_prompt_cache(&client, &base_url, &resolved_key, &model).await;
-            let second = probe_prompt_cache(&client, &base_url, &resolved_key, &model).await;
-            match (first, second) {
-                (Ok((read1, create1)), Ok((read2, create2))) => {
-                    let wrote = create1.unwrap_or(0) + create2.unwrap_or(0);
-                    let read_r2 = read2.unwrap_or(0);
-                    let read_any = read1.unwrap_or(0).max(read_r2);
-                    if read_r2 > 0 {
-                        CapabilityCheck {
-                            status: "pass".into(),
-                            detail: format!(
-                                "第2轮命中缓存：写入 {} 字词，第2轮读取 {} 字词（已真实开启提示词缓存）",
-                                wrote, read_r2
-                            ),
-                        }
-                    } else if wrote > 0 || read_any > 0 {
-                        CapabilityCheck {
-                            status: "partial".into(),
-                            detail: format!(
-                                "第1轮已写入缓存（{} 字词），但连续第2轮未命中读取（可能跨节点路由或未真开启缓存）",
-                                wrote
-                            ),
-                        }
-                    } else {
-                        CapabilityCheck {
-                            status: "stripped".into(),
-                            detail: "已发送约 2300 字词的长前缀，但接口未返回缓存命中字段（中转站可能屏蔽了上下文缓存）".into(),
-                        }
+    let prompt_cache = if let Some((first, second)) = deep_cache_opt {
+        match (first, second) {
+            (Ok((read1, create1)), Ok((read2, create2))) => {
+                let wrote = create1.unwrap_or(0) + create2.unwrap_or(0);
+                let read_r2 = read2.unwrap_or(0);
+                let read_any = read1.unwrap_or(0).max(read_r2);
+                if read_r2 > 0 {
+                    CapabilityCheck {
+                        status: "pass".into(),
+                        detail: format!(
+                            "第2轮命中缓存：写入 {} 字词，第2轮读取 {} 字词（已真实开启提示词缓存）",
+                            wrote, read_r2
+                        ),
+                    }
+                } else if wrote > 0 || read_any > 0 {
+                    CapabilityCheck {
+                        status: "partial".into(),
+                        detail: format!(
+                            "第1轮已写入缓存（{} 字词），但连续第2轮未命中读取（可能跨节点路由或未真开启缓存）",
+                            wrote
+                        ),
+                    }
+                } else {
+                    CapabilityCheck {
+                        status: "stripped".into(),
+                        detail: "已发送约 2300 字词的长前缀，但接口未返回缓存命中字段（中转站可能屏蔽了上下文缓存）".into(),
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => CapabilityCheck {
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                failed_requests += 1;
+                CapabilityCheck {
                     status: "error".into(),
                     detail: format!("长文缓存探针失败：{}", e.chars().take(90).collect::<String>()),
-                },
-            }
-        } else if has_cache_usage {
-            CapabilityCheck {
-                status: "pass".into(),
-                detail: "接口返回了原生提示词缓存字段".into(),
-            }
-        } else {
-            CapabilityCheck {
-                status: "not_applicable".into(),
-                detail: "快速模式未测长文缓存（点「深度复检」可测中转站是否扣减缓存）".into(),
+                }
             }
         }
     } else if has_cache_usage {
@@ -5225,6 +5311,47 @@ pub async fn run_fingerprint_probe(
         )
     };
 
+    let metadata = MetadataForensics {
+        requested_model: model,
+        returned_model,
+        model_echo_match,
+        system_fingerprint,
+        response_id,
+        channel_hint,
+        is_relay_suspected,
+        ttft_ms,
+        avg_latency_ms,
+        tok_per_sec,
+        has_cache_usage,
+        has_reasoning_usage,
+        headers_observed: observed_headers,
+        prompt_injection_suspected,
+        auto_resolved_model,
+    };
+    let tokenizer = TokenizerFingerprint {
+        hi_prompt_tokens,
+        calibration_prompt_tokens,
+        pure_delta_tokens,
+        family_hint: infer_tokenizer_family_hint(pure_delta_tokens),
+    };
+    let capabilities = CapabilityForensics {
+        tool_use: tool_check,
+        thinking: thinking_check,
+        prompt_cache,
+    };
+    let checks = build_fingerprint_checks(
+        mode_label,
+        total_requests,
+        failed_requests,
+        got_streaming_ttft,
+        &metadata,
+        &tokenizer,
+        &capabilities,
+        &behavioral,
+        comparison.as_ref(),
+    );
+    let elapsed_ms = probe_started.elapsed().as_millis() as u64;
+
     Ok(FingerprintReport {
         digest,
         probed_at_ms: now_unix_ms(),
@@ -5237,37 +5364,1314 @@ pub async fn run_fingerprint_probe(
         confidence_score,
         headline,
         findings,
-        metadata: MetadataForensics {
-            requested_model: model,
-            returned_model,
-            model_echo_match,
-            system_fingerprint,
-            response_id,
-            channel_hint,
-            is_relay_suspected,
-            ttft_ms,
-            avg_latency_ms,
-            tok_per_sec,
-            has_cache_usage,
-            has_reasoning_usage,
-            headers_observed: observed_headers,
-            prompt_injection_suspected,
-            auto_resolved_model,
-        },
-        tokenizer: TokenizerFingerprint {
-            hi_prompt_tokens,
-            calibration_prompt_tokens,
-            pure_delta_tokens,
-            family_hint: infer_tokenizer_family_hint(pure_delta_tokens),
-        },
-        capabilities: CapabilityForensics {
-            tool_use: tool_check,
-            thinking: thinking_check,
-            prompt_cache,
-        },
+        metadata,
+        tokenizer,
+        capabilities,
         behavioral,
         comparison,
+        elapsed_ms,
+        checks,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_fingerprint_checks(
+    mode: &str,
+    total_requests: u32,
+    failed_requests: u32,
+    got_streaming_ttft: bool,
+    metadata: &MetadataForensics,
+    tokenizer: &TokenizerFingerprint,
+    capabilities: &CapabilityForensics,
+    behavioral: &[BehavioralCellResult],
+    comparison: Option<&BaselineComparison>,
+) -> Vec<FingerprintCheckItem> {
+    let mut checks: Vec<FingerprintCheckItem> = Vec::new();
+
+    // 1. Model echo check
+    if metadata.model_echo_match {
+        checks.push(FingerprintCheckItem {
+            id: "model_echo".into(),
+            group: "pass".into(),
+            title: "模型回显一致性".into(),
+            expected: metadata.requested_model.clone(),
+            actual: metadata
+                .returned_model
+                .clone()
+                .unwrap_or_else(|| "未显式回显（未见冲突）".into()),
+            impact: None,
+            detail: "接口回显的模型标识与请求型号一致，未发现直接改名套壳".into(),
+        });
+    } else {
+        checks.push(FingerprintCheckItem {
+            id: "model_echo".into(),
+            group: "issue".into(),
+            title: "模型回显不一致".into(),
+            expected: metadata.requested_model.clone(),
+            actual: metadata
+                .returned_model
+                .clone()
+                .unwrap_or_else(|| "未知".into()),
+            impact: Some("-78 分 / 疑似套壳".into()),
+            detail: "响应返回的模型名与请求型号冲突，高度疑似中转站在后台替换了底层模型".into(),
+        });
+    }
+
+    // 2. Hidden prompt injection check
+    if metadata.prompt_injection_suspected {
+        checks.push(FingerprintCheckItem {
+            id: "prompt_injection".into(),
+            group: "issue".into(),
+            title: "疑似隐藏系统提示词注入".into(),
+            expected: "单发 \"Hi\" 输入计费 ≤ 85 字词".into(),
+            actual: format!("{} 字词", tokenizer.hi_prompt_tokens.unwrap_or(0)),
+            impact: Some("-40 分".into()),
+            detail: "极短问候语输入计费异常偏高，通道可能在后台静默拼接了大段系统指令或额外上下文".into(),
+        });
+    } else if let Some(hi_tok) = tokenizer.hi_prompt_tokens {
+        checks.push(FingerprintCheckItem {
+            id: "prompt_injection".into(),
+            group: "pass".into(),
+            title: "无隐藏提示词注入".into(),
+            expected: "≤ 85 字词".into(),
+            actual: format!("{} 字词", hi_tok),
+            impact: None,
+            detail: "基础问候语输入计费处于正常区间，未观察到隐藏系统提示词拼接".into(),
+        });
+    } else {
+        checks.push(FingerprintCheckItem {
+            id: "prompt_injection".into(),
+            group: "uncovered".into(),
+            title: "隐藏提示词注入检测".into(),
+            expected: "接口返回 usage 输入计费".into(),
+            actual: "未返回输入字词数".into(),
+            impact: None,
+            detail: "该接口未在响应中上报输入计费字段，无法判断是否在后台附加隐藏提示词".into(),
+        });
+    }
+
+    // 3. Tokenizer calibration delta
+    if let Some(delta) = tokenizer.pure_delta_tokens {
+        checks.push(FingerprintCheckItem {
+            id: "tokenizer_delta".into(),
+            group: "pass".into(),
+            title: "多语种切词增量校准".into(),
+            expected: "返回稳定正增量".into(),
+            actual: format!("+{} 字词", delta),
+            impact: None,
+            detail: tokenizer.family_hint.clone(),
+        });
+    } else {
+        checks.push(FingerprintCheckItem {
+            id: "tokenizer_delta".into(),
+            group: "uncovered".into(),
+            title: "多语种切词增量校准".into(),
+            expected: "返回校准句计费增量".into(),
+            actual: "缺失".into(),
+            impact: None,
+            detail: "接口未上报有效输入计费，未能采集切词表增量特征".into(),
+        });
+    }
+
+    // 4. Native Tool Use
+    match capabilities.tool_use.status.as_str() {
+        "pass" => checks.push(FingerprintCheckItem {
+            id: "tool_use".into(),
+            group: "pass".into(),
+            title: "原生工具调用（Tool Use）".into(),
+            expected: "返回结构化 tool_calls / tool_use".into(),
+            actual: "已触发原生调用".into(),
+            impact: None,
+            detail: capabilities.tool_use.detail.clone(),
+        }),
+        "degraded_text" | "stripped" => checks.push(FingerprintCheckItem {
+            id: "tool_use".into(),
+            group: "issue".into(),
+            title: "工具调用退化或被剥离".into(),
+            expected: "返回原生结构化工具调用".into(),
+            actual: if capabilities.tool_use.status == "degraded_text" {
+                "退化为纯文本".into()
+            } else {
+                "被忽略/剥离".into()
+            },
+            impact: Some("-24 分".into()),
+            detail: capabilities.tool_use.detail.clone(),
+        }),
+        _ => checks.push(FingerprintCheckItem {
+            id: "tool_use".into(),
+            group: "issue".into(),
+            title: "工具调用探针请求失败".into(),
+            expected: "正常返回工具调用结果".into(),
+            actual: "请求报错".into(),
+            impact: Some("-35 分（探测不完整）".into()),
+            detail: capabilities.tool_use.detail.clone(),
+        }),
+    }
+
+    // 5. Thinking / Reasoning signature
+    match capabilities.thinking.status.as_str() {
+        "verified_signed" => checks.push(FingerprintCheckItem {
+            id: "thinking_sig".into(),
+            group: "pass".into(),
+            title: "思维链加密签名验证".into(),
+            expected: "返回原生 thinking 块与加密签名".into(),
+            actual: "已验证加密签名".into(),
+            impact: None,
+            detail: capabilities.thinking.detail.clone(),
+        }),
+        "present_unsigned" => checks.push(FingerprintCheckItem {
+            id: "thinking_sig".into(),
+            group: "pass".into(),
+            title: "思维链推理能力".into(),
+            expected: "返回思维链或 reasoning_tokens".into(),
+            actual: "已观测推理输出（无签名）".into(),
+            impact: None,
+            detail: capabilities.thinking.detail.clone(),
+        }),
+        "stripped" => checks.push(FingerprintCheckItem {
+            id: "thinking_sig".into(),
+            group: "issue".into(),
+            title: "思考模式疑似被中转剥离".into(),
+            expected: "开启 Extended Thinking 后返回 thinking 块".into(),
+            actual: "未返回 thinking 块".into(),
+            impact: Some("-20 分".into()),
+            detail: capabilities.thinking.detail.clone(),
+        }),
+        _ => checks.push(FingerprintCheckItem {
+            id: "thinking_sig".into(),
+            group: "uncovered".into(),
+            title: "思维链加密签名".into(),
+            expected: "仅适用于支持显式思考签名的模型".into(),
+            actual: "当前不适用".into(),
+            impact: None,
+            detail: capabilities.thinking.detail.clone(),
+        }),
+    }
+
+    // 6. Prompt cache
+    match capabilities.prompt_cache.status.as_str() {
+        "pass" => checks.push(FingerprintCheckItem {
+            id: "prompt_cache".into(),
+            group: "pass".into(),
+            title: "提示词缓存支持".into(),
+            expected: "长前缀复访返回缓存命中".into(),
+            actual: "已命中缓存".into(),
+            impact: None,
+            detail: capabilities.prompt_cache.detail.clone(),
+        }),
+        "partial" | "stripped" | "error" => checks.push(FingerprintCheckItem {
+            id: "prompt_cache".into(),
+            group: "issue".into(),
+            title: "提示词缓存异常或未生效".into(),
+            expected: "第 2 轮长前缀命中缓存读取".into(),
+            actual: capabilities.prompt_cache.status.clone(),
+            impact: Some("-10 分".into()),
+            detail: capabilities.prompt_cache.detail.clone(),
+        }),
+        _ => checks.push(FingerprintCheckItem {
+            id: "prompt_cache".into(),
+            group: "uncovered".into(),
+            title: "长文提示词缓存".into(),
+            expected: "深度模式对 Anthropic 通道实测 2300 字词长前缀".into(),
+            actual: "本次未测".into(),
+            impact: None,
+            detail: capabilities.prompt_cache.detail.clone(),
+        }),
+    }
+
+    // 7. Behavioral sampling completeness & Baseline comparison
+    let active_cells = behavioral.iter().filter(|c| c.samples > 0).count();
+    let total_samples: u32 = behavioral.iter().map(|c| c.samples).sum();
+    let high_fail = total_requests > 0 && failed_requests * 2 > total_requests;
+    if active_cells == 0 || high_fail {
+        checks.push(FingerprintCheckItem {
+            id: "behavioral_sampling".into(),
+            group: "issue".into(),
+            title: "行为分布采样不完整".into(),
+            expected: format!("{} 题均采集有效单 Token 样本", behavioral.len().max(6)),
+            actual: format!("有效 {}/{} 题，失败 {}/{} 次", active_cells, behavioral.len(), failed_requests, total_requests),
+            impact: Some("-35 分".into()),
+            detail: "部分探针超时或被限流，统计分布不足以支撑可靠比对，建议稍后重试".into(),
+        });
+    } else {
+        checks.push(FingerprintCheckItem {
+            id: "behavioral_sampling".into(),
+            group: "pass".into(),
+            title: "6 题单 Token 行为分布采样".into(),
+            expected: format!("{} 个独立维度采样", behavioral.len()),
+            actual: format!("完成 {}/{} 题（共 {} 次有效采样）", active_cells, behavioral.len(), total_samples),
+            impact: None,
+            detail: format!(
+                "已基于 One Token Is Enough 方法采集 {} 组分布特征，首字延迟 {} ms{}",
+                active_cells,
+                metadata.ttft_ms,
+                if got_streaming_ttft { "（SSE 实测）" } else { "（非流式估算）" }
+            ),
+        });
+    }
+
+    if let Some(cmp) = comparison {
+        match cmp.verdict.as_str() {
+            "verified" => checks.push(FingerprintCheckItem {
+                id: "baseline_compare".into(),
+                group: "pass".into(),
+                title: format!("本机基线比对（{}）", cmp.baseline_name),
+                expected: "D_JS < 0.25 且模型/切词一致".into(),
+                actual: format!("相似度 {}%（D_JS={:.3}）", cmp.similarity_pct, cmp.mean_jsd),
+                impact: None,
+                detail: cmp.summary.clone(),
+            }),
+            "drift" => checks.push(FingerprintCheckItem {
+                id: "baseline_compare".into(),
+                group: "issue".into(),
+                title: format!("相对基线轻中度漂移（{}）", cmp.baseline_name),
+                expected: "D_JS < 0.25 且切词增量一致".into(),
+                actual: format!("相似度 {}%（D_JS={:.3}）", cmp.similarity_pct, cmp.mean_jsd),
+                impact: Some(format!("-{} 分", 100u32.saturating_sub(cmp.similarity_pct))),
+                detail: cmp.summary.clone(),
+            }),
+            _ => checks.push(FingerprintCheckItem {
+                id: "baseline_compare".into(),
+                group: "issue".into(),
+                title: format!("相对基线显著不匹配（{}）", cmp.baseline_name),
+                expected: "与已存官方/标准基线分布一致".into(),
+                actual: format!("相似度 {}%（D_JS={:.3}）", cmp.similarity_pct, cmp.mean_jsd),
+                impact: Some(format!("-{} 分", 100u32.saturating_sub(cmp.similarity_pct))),
+                detail: cmp.summary.clone(),
+            }),
+        }
+    } else {
+        checks.push(FingerprintCheckItem {
+            id: "baseline_compare".into(),
+            group: "uncovered".into(),
+            title: "官方/历史标准基线比对".into(),
+            expected: "存在同型号可信本机基线".into(),
+            actual: "尚未保存基线".into(),
+            impact: None,
+            detail: "无本机基线时只能核验协议与能力是否被阉割，无法独立识别同系量化/微调漂移；确认可信后可点击「存为本机基线」".into(),
+        });
+    }
+
+    if mode != "deep" {
+        checks.push(FingerprintCheckItem {
+            id: "quick_mode_sample_depth".into(),
+            group: "uncovered".into(),
+            title: "深度统计采样边界".into(),
+            expected: "深度模式每题 5 次采样（共 30 次）".into(),
+            actual: "当前为快速模式（每题 2 次）".into(),
+            impact: None,
+            detail: "快速模式侧重快速体检，统计波动略大；如怀疑暗中量化或降智，建议切换「深度」模式复核".into(),
+        });
+    }
+
+    checks
+}
+
+// ============================================================================
+// Streaming LLM Speed Test (adapted from FearL0rd/LLMSpeedTest & stef41/infermark)
+// ============================================================================
+
+const SPEED_TEST_PROMPT: &str =
+    "Write a single continuous, well-structured technical explanation of how HTTP/2 multiplexing and distributed caching reduce tail latency in modern web services. Keep it steady and concise without bullet points.";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedTestRequest {
+    pub protocol: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub endpoint_id: Option<String>,
+    pub model: String,
+    pub rounds: Option<u32>,
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub proxy_mode: Option<crate::config::ProxyMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedWindowPoint {
+    pub sec: f64,
+    pub tps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedRoundResult {
+    pub round: u32,
+    pub ttft_ms: u64,
+    pub total_ms: u64,
+    pub decode_ms: u64,
+    pub output_tokens: u32,
+    pub decode_tps: f64,
+    pub peak_tps: f64,
+    pub tpot_ms: f64,
+    pub itl_jitter_ms: f64,
+    pub max_stutter_ms: u64,
+    pub timeline: Vec<SpeedWindowPoint>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedTestReport {
+    pub protocol: String,
+    pub host_hint: String,
+    pub model: String,
+    pub rounds_requested: u32,
+    pub rounds_succeeded: u32,
+    pub ttft_p50_ms: u64,
+    pub ttft_p95_ms: u64,
+    pub decode_tps_avg: f64,
+    pub peak_tps: f64,
+    pub tpot_avg_ms: f64,
+    pub itl_jitter_ms: f64,
+    pub max_stutter_ms: u64,
+    pub smoothness_grade: String, // "丝滑" | "平稳" | "轻微抖动" | "明显卡顿"
+    pub timeline: Vec<SpeedWindowPoint>,
+    pub rounds: Vec<SpeedRoundResult>,
+    pub tested_at_ms: u64,
+}
+
+fn round1(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        (v * 10.0).round() / 10.0
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        (v * 100.0).round() / 100.0
+    }
+}
+
+/// Estimates token count for a streamed text delta when the server does not report usage.
+pub fn estimate_chunk_tokens(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            || ('\u{3000}'..='\u{303F}').contains(&ch)
+        {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let est = (cjk as f64 * 0.75 + other as f64 / 4.0).round() as u32;
+    est.max(1)
+}
+
+pub fn classify_smoothness_grade(max_stutter_ms: u64, itl_jitter_ms: f64) -> &'static str {
+    if max_stutter_ms <= 280 && itl_jitter_ms <= 60.0 {
+        "丝滑"
+    } else if max_stutter_ms <= 650 && itl_jitter_ms <= 140.0 {
+        "平稳"
+    } else if max_stutter_ms <= 1400 && itl_jitter_ms <= 300.0 {
+        "轻微抖动"
+    } else {
+        "明显卡顿"
+    }
+}
+
+pub fn percentile_u64(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let p = pct.clamp(0.0, 100.0) / 100.0;
+    let rank = p * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = rank - lo as f64;
+        (sorted[lo] as f64 * (1.0 - frac) + sorted[hi] as f64 * frac).round() as u64
+    }
+}
+
+/// Computes single-round streaming speed metrics strictly deducting TTFT from decode time.
+/// `chunk_events`: list of `(elapsed_ms_since_request_start, estimated_tokens)` for each non-empty content delta.
+pub fn compute_round_speed_metrics(
+    round: u32,
+    total_ms: u64,
+    chunk_events: &[(u64, u32)],
+    reported_output_tokens: Option<u32>,
+) -> SpeedRoundResult {
+    if chunk_events.is_empty() {
+        let tokens = reported_output_tokens.unwrap_or(0);
+        let safe_total = total_ms.max(1);
+        let tps = if tokens > 0 {
+            round1(tokens as f64 / (safe_total as f64 / 1000.0))
+        } else {
+            0.0
+        };
+        let tpot = if tokens > 0 {
+            round1(safe_total as f64 / tokens as f64)
+        } else {
+            0.0
+        };
+        let timeline = if tokens > 0 {
+            let end_sec = round2(safe_total as f64 / 1000.0).max(0.1);
+            vec![
+                SpeedWindowPoint { sec: 0.0, tps },
+                SpeedWindowPoint { sec: end_sec, tps },
+            ]
+        } else {
+            Vec::new()
+        };
+        return SpeedRoundResult {
+            round,
+            ttft_ms: safe_total,
+            total_ms: safe_total,
+            decode_ms: safe_total,
+            output_tokens: tokens,
+            decode_tps: tps,
+            peak_tps: tps,
+            tpot_ms: tpot,
+            itl_jitter_ms: 0.0,
+            max_stutter_ms: 0,
+            timeline,
+            error: if tokens == 0 {
+                Some("接口未返回可计量的输出内容".into())
+            } else {
+                None
+            },
+        };
+    }
+
+    let first_ms = chunk_events[0].0;
+    let last_ms = chunk_events[chunk_events.len() - 1].0.max(first_ms);
+    let safe_total = total_ms.max(last_ms).max(1);
+    let decode_ms = last_ms.saturating_sub(first_ms);
+
+    let raw_est_sum: u32 = chunk_events.iter().map(|(_, t)| (*t).max(1)).sum();
+    let output_tokens = reported_output_tokens
+        .filter(|&n| n > 0)
+        .unwrap_or(raw_est_sum.max(chunk_events.len() as u32));
+
+    // Scale each chunk's token weight proportionally to match reported_output_tokens.
+    let scale = if raw_est_sum > 0 {
+        output_tokens as f64 / raw_est_sum as f64
+    } else {
+        1.0
+    };
+    let scaled_events: Vec<(f64, f64)> = chunk_events
+        .iter()
+        .map(|(ts, est)| {
+            let rel_sec = ts.saturating_sub(first_ms) as f64 / 1000.0;
+            (rel_sec, (*est).max(1) as f64 * scale)
+        })
+        .collect();
+
+    // Decode TPS strictly deducts TTFT: (output_tokens - 1) / decode_sec when multi-chunk.
+    let (decode_tps, tpot_ms) = if decode_ms > 0 && output_tokens > 1 {
+        let decode_tokens = (output_tokens - 1) as f64;
+        let decode_sec = decode_ms as f64 / 1000.0;
+        (round1(decode_tokens / decode_sec), round1(decode_ms as f64 / decode_tokens))
+    } else if output_tokens > 0 {
+        let sec = safe_total as f64 / 1000.0;
+        (round1(output_tokens as f64 / sec), round1(safe_total as f64 / output_tokens as f64))
+    } else {
+        (0.0, 0.0)
+    };
+
+    // Inter-Token/Chunk Latency (ITL) standard deviation and max stutter.
+    let mut itls: Vec<f64> = Vec::with_capacity(chunk_events.len().saturating_sub(1));
+    let mut max_stutter_ms: u64 = 0;
+    for pair in chunk_events.windows(2) {
+        let gap = pair[1].0.saturating_sub(pair[0].0);
+        if gap > max_stutter_ms {
+            max_stutter_ms = gap;
+        }
+        itls.push(gap as f64);
+    }
+    let itl_jitter_ms = if itls.len() >= 2 {
+        let mean = itls.iter().sum::<f64>() / itls.len() as f64;
+        let var = itls
+            .iter()
+            .map(|x| {
+                let d = x - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (itls.len() - 1) as f64;
+        round1(var.sqrt())
+    } else {
+        0.0
+    };
+
+    // 1-second sliding window TPS timeline across the decode span.
+    let total_decode_sec = (decode_ms as f64 / 1000.0).max(0.2);
+    let step = if total_decode_sec <= 5.0 {
+        0.25
+    } else if total_decode_sec <= 15.0 {
+        0.5
+    } else {
+        (total_decode_sec / 32.0).max(0.5)
+    };
+    let mut timeline: Vec<SpeedWindowPoint> = Vec::new();
+    let mut peak_tps = decode_tps;
+    let mut cursor = step.min(total_decode_sec);
+    let mut guard = 0usize;
+    while cursor <= total_decode_sec + 1e-6 && guard < 48 {
+        guard += 1;
+        let win_end = cursor.min(total_decode_sec);
+        let win_start = (win_end - 1.0).max(0.0);
+        let win_width = (win_end - win_start).max(0.2);
+        let win_tokens: f64 = scaled_events
+            .iter()
+            .filter(|(t, _)| *t >= win_start && *t <= win_end + 1e-6)
+            .map(|(_, tok)| *tok)
+            .sum();
+        let tps = round1(win_tokens / win_width);
+        if tps > peak_tps {
+            peak_tps = tps;
+        }
+        timeline.push(SpeedWindowPoint {
+            sec: round2(win_end),
+            tps,
+        });
+        if (win_end - total_decode_sec).abs() < 1e-6 {
+            break;
+        }
+        cursor = (cursor + step).min(total_decode_sec);
+    }
+    if timeline.is_empty() {
+        timeline.push(SpeedWindowPoint {
+            sec: round2(total_decode_sec),
+            tps: decode_tps,
+        });
+    }
+
+    SpeedRoundResult {
+        round,
+        ttft_ms: first_ms,
+        total_ms: safe_total,
+        decode_ms,
+        output_tokens,
+        decode_tps,
+        peak_tps: round1(peak_tps),
+        tpot_ms,
+        itl_jitter_ms,
+        max_stutter_ms,
+        timeline,
+        error: None,
+    }
+}
+
+/// Aggregates multiple speed test rounds into P50/P95 summary and smoothness grade.
+pub fn aggregate_speed_test_report(
+    protocol: String,
+    host_hint: String,
+    model: String,
+    rounds_requested: u32,
+    rounds: Vec<SpeedRoundResult>,
+) -> SpeedTestReport {
+    let ok_rounds: Vec<&SpeedRoundResult> = rounds
+        .iter()
+        .filter(|r| r.error.is_none() && r.output_tokens > 0)
+        .collect();
+    let rounds_succeeded = ok_rounds.len() as u32;
+
+    if ok_rounds.is_empty() {
+        return SpeedTestReport {
+            protocol,
+            host_hint,
+            model,
+            rounds_requested,
+            rounds_succeeded: 0,
+            ttft_p50_ms: 0,
+            ttft_p95_ms: 0,
+            decode_tps_avg: 0.0,
+            peak_tps: 0.0,
+            tpot_avg_ms: 0.0,
+            itl_jitter_ms: 0.0,
+            max_stutter_ms: 0,
+            smoothness_grade: "明显卡顿".to_string(),
+            timeline: Vec::new(),
+            rounds,
+            tested_at_ms: now_unix_ms(),
+        };
+    }
+
+    let mut ttfts: Vec<u64> = ok_rounds.iter().map(|r| r.ttft_ms).collect();
+    ttfts.sort_unstable();
+    let ttft_p50_ms = percentile_u64(&ttfts, 50.0);
+    let ttft_p95_ms = percentile_u64(&ttfts, 95.0);
+
+    let n = ok_rounds.len() as f64;
+    let decode_tps_avg = round1(ok_rounds.iter().map(|r| r.decode_tps).sum::<f64>() / n);
+    let peak_tps = round1(
+        ok_rounds
+            .iter()
+            .map(|r| r.peak_tps)
+            .fold(0.0_f64, f64::max),
+    );
+    let tpot_avg_ms = round1(ok_rounds.iter().map(|r| r.tpot_ms).sum::<f64>() / n);
+    let itl_jitter_ms = round1(ok_rounds.iter().map(|r| r.itl_jitter_ms).sum::<f64>() / n);
+    let max_stutter_ms = ok_rounds
+        .iter()
+        .map(|r| r.max_stutter_ms)
+        .max()
+        .unwrap_or(0);
+    let smoothness_grade = classify_smoothness_grade(max_stutter_ms, itl_jitter_ms).to_string();
+
+    // Pick the median-TPS successful round's timeline as the representative curve.
+    let mut by_tps: Vec<&SpeedRoundResult> = ok_rounds.clone();
+    by_tps.sort_by(|a, b| a.decode_tps.total_cmp(&b.decode_tps));
+    let timeline = by_tps[by_tps.len() / 2].timeline.clone();
+
+    SpeedTestReport {
+        protocol,
+        host_hint,
+        model,
+        rounds_requested,
+        rounds_succeeded,
+        ttft_p50_ms,
+        ttft_p95_ms,
+        decode_tps_avg,
+        peak_tps,
+        tpot_avg_ms,
+        itl_jitter_ms,
+        max_stutter_ms,
+        smoothness_grade,
+        timeline,
+        rounds,
+        tested_at_ms: now_unix_ms(),
+    }
+}
+
+/// Extracts incremental text content and optional final output token count from a single SSE `data:` JSON payload.
+pub(crate) fn parse_sse_delta_payload(
+    protocol: &str,
+    data_str: &str,
+) -> (Option<String>, Option<u32>) {
+    let trimmed = data_str.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return (None, None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, None);
+    };
+    match protocol {
+        "anthropic" => {
+            let mut text_out = String::new();
+            if let Some(t) = v.pointer("/delta/text").and_then(|s| s.as_str()) {
+                text_out.push_str(t);
+            }
+            if let Some(th) = v.pointer("/delta/thinking").and_then(|s| s.as_str()) {
+                text_out.push_str(th);
+            }
+            let usage = v
+                .pointer("/usage/output_tokens")
+                .or_else(|| v.pointer("/message/usage/output_tokens"))
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32);
+            (
+                if text_out.is_empty() {
+                    None
+                } else {
+                    Some(text_out)
+                },
+                usage,
+            )
+        }
+        "gemini" => {
+            let mut text_out = String::new();
+            if let Some(parts) = v
+                .pointer("/candidates/0/content/parts")
+                .and_then(|p| p.as_array())
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(|s| s.as_str()) {
+                        text_out.push_str(t);
+                    }
+                }
+            }
+            let cand = v
+                .pointer("/usageMetadata/candidatesTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            let thoughts = v
+                .pointer("/usageMetadata/thoughtsTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            let usage = if cand + thoughts > 0 {
+                Some((cand + thoughts) as u32)
+            } else {
+                None
+            };
+            (
+                if text_out.is_empty() {
+                    None
+                } else {
+                    Some(text_out)
+                },
+                usage,
+            )
+        }
+        _ => {
+            let mut text_out = String::new();
+            if let Some(delta) = v.pointer("/choices/0/delta") {
+                if let Some(c) = delta.get("content").and_then(|s| s.as_str()) {
+                    text_out.push_str(c);
+                }
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|s| s.as_str())
+                {
+                    text_out.push_str(r);
+                }
+            } else if let Some(c) = v.pointer("/choices/0/text").and_then(|s| s.as_str()) {
+                text_out.push_str(c);
+            }
+            let usage = v
+                .pointer("/usage/completion_tokens")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32);
+            (
+                if text_out.is_empty() {
+                    None
+                } else {
+                    Some(text_out)
+                },
+                usage,
+            )
+        }
+    }
+}
+
+fn build_speed_stream_request(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    max_tokens: u32,
+    include_stream_options: bool,
+    use_max_completion_tokens: bool,
+) -> (String, Value, reqwest::RequestBuilder) {
+    let base = base_url.trim().trim_end_matches('/');
+    let budget = if is_reasoning_model_name(model) {
+        max_tokens.max(512)
+    } else {
+        max_tokens
+    };
+    match protocol {
+        "anthropic" => {
+            let endpoint = if base.ends_with("/v1/messages") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{}/messages", base)
+            } else {
+                format!("{}/v1/messages", base)
+            };
+            let payload = json!({
+                "model": model,
+                "max_tokens": budget,
+                "stream": true,
+                "messages": [{ "role": "user", "content": SPEED_TEST_PROMPT }]
+            });
+            let mut b = client
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream")
+                .header("anthropic-version", "2023-06-01");
+            if !api_key.is_empty() {
+                b = b
+                    .header("x-api-key", api_key)
+                    .header("authorization", format!("Bearer {}", api_key));
+            }
+            (endpoint, payload, b)
+        }
+        "gemini" => {
+            let endpoint = if base.contains(":streamGenerateContent") {
+                if base.contains("alt=sse") {
+                    base.to_string()
+                } else if base.contains('?') {
+                    format!("{}&alt=sse", base)
+                } else {
+                    format!("{}?alt=sse", base)
+                }
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{}/models/{}:streamGenerateContent?alt=sse", base, model)
+            } else {
+                format!(
+                    "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+                    base, model
+                )
+            };
+            let payload = json!({
+                "contents": [{ "role": "user", "parts": [{ "text": SPEED_TEST_PROMPT }] }],
+                "generationConfig": { "maxOutputTokens": budget }
+            });
+            let mut b = client
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream");
+            if !api_key.is_empty() {
+                b = b.header("x-goog-api-key", api_key);
+            }
+            (endpoint, payload, b)
+        }
+        _ => {
+            let endpoint = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else if has_api_version_suffix(base) {
+                format!("{}/chat/completions", base)
+            } else {
+                format!("{}/v1/chat/completions", base)
+            };
+            let mut payload = json!({
+                "model": model,
+                "stream": true,
+                "messages": [{ "role": "user", "content": SPEED_TEST_PROMPT }]
+            });
+            if use_max_completion_tokens {
+                payload["max_completion_tokens"] = json!(budget);
+            } else {
+                payload["max_tokens"] = json!(budget);
+            }
+            if include_stream_options {
+                payload["stream_options"] = json!({ "include_usage": true });
+            }
+            let mut b = client
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream");
+            if !api_key.is_empty() {
+                b = b.header("authorization", format!("Bearer {}", api_key));
+            }
+            (endpoint, payload, b)
+        }
+    }
+}
+
+async fn run_single_speed_round(
+    client: &reqwest::Client,
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    max_tokens: u32,
+    round: u32,
+) -> SpeedRoundResult {
+    use futures_util::StreamExt;
+
+    let mut include_stream_options = protocol == "openai";
+    let mut use_mct = false;
+    let mut last_err: Option<String> = None;
+
+    for _attempt in 0..3 {
+        let (endpoint, payload, req) = build_speed_stream_request(
+            client,
+            protocol,
+            base_url,
+            api_key,
+            model,
+            max_tokens,
+            include_stream_options,
+            use_mct,
+        );
+        let started = Instant::now();
+        let resp = match req.json(&payload).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(format!("请求失败 ({}): {}", extract_host_hint(&endpoint), e));
+                break;
+            }
+        };
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let lower = body.to_ascii_lowercase();
+            if status.as_u16() == 400 {
+                if include_stream_options && lower.contains("stream_options") {
+                    include_stream_options = false;
+                    continue;
+                }
+                if protocol == "openai"
+                    && !use_mct
+                    && (lower.contains("max_completion_tokens") || lower.contains("max_tokens"))
+                {
+                    use_mct = true;
+                    continue;
+                }
+                if lower.contains("stream") {
+                    // Graceful fallback to non-streaming estimation below.
+                    last_err = Some("stream_unsupported".into());
+                    break;
+                }
+            }
+            let preview: String = body.chars().take(160).collect();
+            last_err = Some(crate::log_vault::LogVault::redact(&format!(
+                "HTTP {} — {}",
+                status.as_u16(),
+                preview
+            )));
+            break;
+        }
+
+        // Some relays ignore `stream: true` and return a complete application/json response.
+        if content_type.contains("application/json") && !content_type.contains("event-stream") {
+            let body = resp.text().await.unwrap_or_default();
+            let total_ms = started.elapsed().as_millis() as u64;
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                let (text, reported) = extract_non_stream_text_and_usage(protocol, &v);
+                let tokens = reported.or_else(|| {
+                    let est = estimate_chunk_tokens(&text);
+                    (est > 0).then_some(est)
+                });
+                return compute_round_speed_metrics(round, total_ms, &[], tokens);
+            }
+            last_err = Some("stream_empty".into());
+            break;
+        }
+
+        // Parse real SSE stream chunks with arrival timestamps.
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut events: Vec<(u64, u32)> = Vec::new();
+        let mut reported_tokens: Option<u32> = None;
+
+        while let Ok(Some(item)) =
+            tokio::time::timeout(Duration::from_secs(20), stream.next()).await
+        {
+            let Ok(bytes) = item else {
+                break;
+            };
+            let now_ms = started.elapsed().as_millis() as u64;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl_pos) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl_pos);
+                let trimmed = raw_line.trim();
+                let payload_str = if let Some(rest) = trimmed.strip_prefix("data:") {
+                    rest.trim()
+                } else if trimmed.starts_with('{') {
+                    trimmed
+                } else {
+                    continue;
+                };
+                let (delta_text, usage_opt) = parse_sse_delta_payload(protocol, payload_str);
+                if let Some(u) = usage_opt {
+                    reported_tokens = Some(reported_tokens.map_or(u, |prev| prev.max(u)));
+                }
+                if let Some(txt) = delta_text {
+                    if !txt.is_empty() {
+                        events.push((now_ms.max(1), estimate_chunk_tokens(&txt)));
+                    }
+                }
+            }
+        }
+        // Flush any remaining partial buffer.
+        let rem = line_buf.trim();
+        if !rem.is_empty() {
+            let payload_str = rem.strip_prefix("data:").map(str::trim).unwrap_or(rem);
+            let (delta_text, usage_opt) = parse_sse_delta_payload(protocol, payload_str);
+            if let Some(u) = usage_opt {
+                reported_tokens = Some(reported_tokens.map_or(u, |prev| prev.max(u)));
+            }
+            if let Some(txt) = delta_text {
+                if !txt.is_empty() {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    events.push((now_ms.max(1), estimate_chunk_tokens(&txt)));
+                }
+            }
+        }
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        if !events.is_empty() || reported_tokens.unwrap_or(0) > 0 {
+            return compute_round_speed_metrics(round, total_ms, &events, reported_tokens);
+        }
+        last_err = Some("stream_empty".into());
+        break;
+    }
+
+    // Graceful fallback to non-streaming single-shot probe when SSE is unsupported or empty.
+    if matches!(
+        last_err.as_deref(),
+        Some("stream_unsupported") | Some("stream_empty")
+    ) {
+        if let Ok(outcome) = send_llm_probe(
+            client,
+            protocol,
+            base_url,
+            api_key,
+            model,
+            SPEED_TEST_PROMPT,
+            max_tokens,
+            None,
+            false,
+            false,
+        )
+        .await
+        {
+            let tokens = outcome
+                .completion_tokens
+                .map(|n| n as u32)
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    let est = estimate_chunk_tokens(&outcome.text);
+                    (est > 0).then_some(est)
+                });
+            return compute_round_speed_metrics(round, outcome.latency_ms, &[], tokens);
+        }
+    }
+
+    SpeedRoundResult {
+        round,
+        ttft_ms: 0,
+        total_ms: 0,
+        decode_ms: 0,
+        output_tokens: 0,
+        decode_tps: 0.0,
+        peak_tps: 0.0,
+        tpot_ms: 0.0,
+        itl_jitter_ms: 0.0,
+        max_stutter_ms: 0,
+        timeline: Vec::new(),
+        error: Some(last_err.unwrap_or_else(|| "测速请求失败".into())),
+    }
+}
+
+fn extract_non_stream_text_and_usage(protocol: &str, v: &Value) -> (String, Option<u32>) {
+    match protocol {
+        "anthropic" => {
+            let mut text = String::new();
+            if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+                for blk in arr {
+                    if let Some(t) = blk.get("text").and_then(|s| s.as_str()) {
+                        text.push_str(t);
+                    }
+                }
+            }
+            let usage = v
+                .pointer("/usage/output_tokens")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32);
+            (text, usage)
+        }
+        "gemini" => {
+            let mut text = String::new();
+            if let Some(parts) = v
+                .pointer("/candidates/0/content/parts")
+                .and_then(|p| p.as_array())
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(|s| s.as_str()) {
+                        text.push_str(t);
+                    }
+                }
+            }
+            let cand = v
+                .pointer("/usageMetadata/candidatesTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            let thoughts = v
+                .pointer("/usageMetadata/thoughtsTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            let usage = if cand + thoughts > 0 {
+                Some((cand + thoughts) as u32)
+            } else {
+                None
+            };
+            (text, usage)
+        }
+        _ => {
+            let text = v
+                .pointer("/choices/0/message/content")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let usage = v
+                .pointer("/usage/completion_tokens")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32);
+            (text, usage)
+        }
+    }
+}
+
+/// Runs a real streaming LLM speed test (1..=3 rounds) measuring TTFT, Decode TPS (excluding TTFT),
+/// TPOT, ITL jitter, max stutter, and 1-second sliding window TPS timeline.
+pub async fn run_speed_test(req: SpeedTestRequest) -> Result<SpeedTestReport, AppError> {
+    let raw_proto = req.protocol.trim().to_ascii_lowercase();
+    let want_auto_proto = raw_proto.is_empty() || raw_proto == "auto";
+    let requested_raw = req.model.trim().to_string();
+
+    let mut base_url = clean_relay_base_url(&req.base_url);
+    let mut resolved_key = req.api_key.clone().unwrap_or_default().trim().to_string();
+    if let Some(ref eid) = req.endpoint_id {
+        if let Some(found) = discover_endpoints_internal()
+            .into_iter()
+            .find(|e| e.info.id == *eid)
+        {
+            let same_host = should_inject_saved_relay_key(&req.base_url, &found.info.base_url);
+            if base_url.is_empty() {
+                base_url = clean_relay_base_url(&found.info.base_url);
+            }
+            if resolved_key.is_empty() && same_host {
+                resolved_key = found.raw_key;
+            }
+        }
+    }
+
+    let mut protocol: &'static str = match raw_proto.as_str() {
+        "anthropic" | "claude" => "anthropic",
+        "gemini" | "google" => "gemini",
+        "openai" => "openai",
+        _ => infer_protocol_candidates("auto", &base_url, &resolved_key, &requested_raw)[0],
+    };
+
+    if base_url.is_empty() {
+        base_url = match protocol {
+            "anthropic" => "https://api.anthropic.com".to_string(),
+            "gemini" => "https://generativelanguage.googleapis.com".to_string(),
+            _ => "https://api.openai.com/v1".to_string(),
+        };
+    }
+
+    let mut model = requested_raw;
+    if want_auto_proto || model.is_empty() || model.eq_ignore_ascii_case("auto") {
+        let resp = list_endpoint_models_with_proxy(
+            EndpointModelsRequest {
+                protocol: if want_auto_proto {
+                    "auto".to_string()
+                } else {
+                    protocol.to_string()
+                },
+                base_url: base_url.clone(),
+                api_key: Some(resolved_key.clone()).filter(|k| !k.is_empty()),
+                endpoint_id: req.endpoint_id.clone(),
+            },
+            req.proxy_mode
+                .as_ref()
+                .unwrap_or(&crate::config::ProxyMode::Auto),
+        )
+        .await?;
+        if want_auto_proto {
+            if let Some(det) = resp.detected_protocol.as_deref() {
+                protocol = match det {
+                    "anthropic" => "anthropic",
+                    "gemini" => "gemini",
+                    _ => "openai",
+                };
+            }
+        }
+        if model.is_empty() || model.eq_ignore_ascii_case("auto") {
+            match resp.models.first().cloned() {
+                Some(picked) => model = picked,
+                None => {
+                    return Err(AppError::Config(
+                        "无法自动选择测速模型：请先手动填写模型名称".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    let rounds_requested = req.rounds.unwrap_or(1).clamp(1, 3);
+    let max_tokens = req.max_tokens.unwrap_or(160).clamp(32, 1024);
+    let host_hint = extract_host_hint(&base_url);
+
+    let mut client = build_probe_client_with_proxy(
+        protocol,
+        &base_url,
+        Duration::from_secs(45),
+        req.proxy_mode.as_ref(),
+    )?;
+
+    let mut rounds: Vec<SpeedRoundResult> = Vec::with_capacity(rounds_requested as usize);
+    for round_idx in 1..=rounds_requested {
+        let mut res = run_single_speed_round(
+            &client,
+            protocol,
+            &base_url,
+            &resolved_key,
+            &model,
+            max_tokens,
+            round_idx,
+        )
+        .await;
+
+        // Protocol mismatch self-healing on round 1.
+        if round_idx == 1 {
+            if let Some(ref err) = res.error {
+                let lower = err.to_ascii_lowercase();
+                let alt_proto = if protocol == "openai"
+                    && (lower.contains("/v1/messages") || lower.contains("anthropic"))
+                {
+                    Some("anthropic")
+                } else if protocol == "anthropic"
+                    && (lower.contains("/chat/completions") || lower.contains("openai"))
+                {
+                    Some("openai")
+                } else {
+                    None
+                };
+                if let Some(next_proto) = alt_proto {
+                    if let Ok(next_client) = build_probe_client_with_proxy(
+                        next_proto,
+                        &base_url,
+                        Duration::from_secs(45),
+                        req.proxy_mode.as_ref(),
+                    ) {
+                        let retry = run_single_speed_round(
+                            &next_client,
+                            next_proto,
+                            &base_url,
+                            &resolved_key,
+                            &model,
+                            max_tokens,
+                            round_idx,
+                        )
+                        .await;
+                        if retry.error.is_none() {
+                            protocol = next_proto;
+                            client = next_client;
+                            res = retry;
+                        }
+                    }
+                }
+            }
+        }
+        rounds.push(res);
+    }
+
+    let report = aggregate_speed_test_report(
+        protocol.to_string(),
+        host_hint,
+        model,
+        rounds_requested,
+        rounds,
+    );
+    if report.rounds_succeeded == 0 {
+        let first_err = report
+            .rounds
+            .first()
+            .and_then(|r| r.error.clone())
+            .unwrap_or_else(|| "测速请求全部失败".into());
+        return Err(AppError::Io(format!("流式测速失败：{}", first_err)));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -5422,6 +6826,8 @@ mod tests {
             },
             behavioral: vec![],
             comparison: None,
+            elapsed_ms: 1200,
+            checks: vec![],
         };
         let saved = save_baseline(&dir, "官方 GPT-5.4".into(), &dummy).unwrap();
         assert_eq!(load_baselines(&dir).len(), 1);
@@ -6254,5 +7660,177 @@ providers:
             .find(|e| e.info().id == "dsh-deepseek-official")
             .expect("unoccupied official deepseek key should synthesize dsh-deepseek-official");
         assert_eq!(official.raw_key(), "sk-official-unused");
+    }
+
+    #[test]
+    fn normalize_single_token_handles_coin_flip_and_six_probes() {
+        assert_eq!(normalize_single_token("coin_flip", "Heads!"), "heads");
+        assert_eq!(normalize_single_token("coin_flip", "  tails.\n"), "tails");
+        assert_eq!(normalize_single_token("coin_flip", "正面"), "heads");
+        assert_eq!(normalize_single_token("coin_flip", "反面"), "tails");
+        assert_eq!(normalize_single_token("random_fruit", " Mango! "), "mango");
+        assert_eq!(normalize_single_token("random_city", "Tokyo.\n"), "tokyo");
+    }
+
+    #[test]
+    fn build_fingerprint_checks_produces_three_groups_pass_issue_uncovered() {
+        let meta = MetadataForensics {
+            requested_model: "claude-sonnet-4-5".into(),
+            returned_model: Some("deepseek-chat".into()),
+            model_echo_match: false,
+            system_fingerprint: None,
+            response_id: Some("req_1".into()),
+            channel_hint: "第三方中转".into(),
+            is_relay_suspected: true,
+            ttft_ms: 420,
+            avg_latency_ms: 450,
+            tok_per_sec: Some(45.0),
+            has_cache_usage: false,
+            has_reasoning_usage: false,
+            headers_observed: vec![],
+            prompt_injection_suspected: true,
+            auto_resolved_model: None,
+        };
+        let tok = TokenizerFingerprint {
+            hi_prompt_tokens: Some(150),
+            calibration_prompt_tokens: Some(182),
+            pure_delta_tokens: Some(32),
+            family_hint: "标准词表".into(),
+        };
+        let caps = CapabilityForensics {
+            tool_use: CapabilityCheck {
+                status: "pass".into(),
+                detail: "tool ok".into(),
+            },
+            thinking: CapabilityCheck {
+                status: "not_applicable".into(),
+                detail: "std".into(),
+            },
+            prompt_cache: CapabilityCheck {
+                status: "not_applicable".into(),
+                detail: "quick".into(),
+            },
+        };
+        let behav = vec![BehavioralCellResult {
+            cell_id: "random_number".into(),
+            title: "随机数偏好 (1-100)".into(),
+            samples: 2,
+            counts: BTreeMap::from([("42".into(), 2)]),
+            top_token: "42".into(),
+            top_ratio: 1.0,
+            entropy_bits: 0.0,
+            jsd_vs_baseline: None,
+        }];
+        let checks = build_fingerprint_checks(
+            "quick",
+            15,
+            0,
+            true,
+            &meta,
+            &tok,
+            &caps,
+            &behav,
+            None,
+        );
+        assert!(checks.iter().any(|c| c.group == "pass" && c.id == "tool_use"));
+        assert!(checks
+            .iter()
+            .any(|c| c.group == "issue" && c.id == "model_echo" && c.impact.is_some()));
+        assert!(checks
+            .iter()
+            .any(|c| c.group == "issue" && c.id == "prompt_injection" && c.impact.is_some()));
+        assert!(checks
+            .iter()
+            .any(|c| c.group == "uncovered" && c.id == "baseline_compare"));
+        assert!(checks
+            .iter()
+            .any(|c| c.group == "uncovered" && c.id == "prompt_cache"));
+    }
+
+    #[test]
+    fn speed_test_metrics_deduct_ttft_and_compute_itl_stutter_and_p95() {
+        // Request starts at t=0; TTFT = 500ms; 10 chunks arrive every 100ms up to 1400ms (decode = 900ms)
+        let events: Vec<(u64, u32)> = (0..10).map(|i| (500 + i * 100, 10)).collect();
+        let r1 = compute_round_speed_metrics(1, 1450, &events, Some(100));
+        assert_eq!(r1.ttft_ms, 500);
+        assert_eq!(r1.decode_ms, 900);
+        assert_eq!(r1.output_tokens, 100);
+        // Decode TPS strictly deducts TTFT: 99 tokens / 0.9s = 110.0 tok/s (not 100 / 1.45s = 69.0)
+        assert!((r1.decode_tps - 110.0).abs() < 0.2, "got {}", r1.decode_tps);
+        assert!((r1.tpot_ms - 9.1).abs() < 0.2, "got {}", r1.tpot_ms);
+        assert_eq!(r1.max_stutter_ms, 100);
+        assert!(r1.itl_jitter_ms < 0.1);
+        assert!(!r1.timeline.is_empty());
+        assert!(r1.peak_tps >= r1.decode_tps);
+
+        // Round 2 with a 900ms stutter spike
+        let stutter_events = vec![(800, 5), (850, 5), (1750, 5), (1800, 5)];
+        let r2 = compute_round_speed_metrics(2, 1850, &stutter_events, Some(20));
+        assert_eq!(r2.max_stutter_ms, 900);
+        assert!(r2.itl_jitter_ms > 300.0);
+
+        let report = aggregate_speed_test_report(
+            "openai".into(),
+            "api.example.com".into(),
+            "gpt-5".into(),
+            2,
+            vec![r1, r2],
+        );
+        assert_eq!(report.rounds_succeeded, 2);
+        assert_eq!(report.ttft_p50_ms, 650);
+        assert_eq!(report.ttft_p95_ms, 785);
+        assert_eq!(report.max_stutter_ms, 900);
+        assert_eq!(report.smoothness_grade, "轻微抖动");
+        assert_eq!(classify_smoothness_grade(120, 20.0), "丝滑");
+        assert_eq!(classify_smoothness_grade(500, 90.0), "平稳");
+        assert_eq!(classify_smoothness_grade(1800, 420.0), "明显卡顿");
+    }
+
+    #[tokio::test]
+    async fn run_speed_test_parses_real_openai_sse_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let chunks = [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"HTTP/2 multiplexing \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"reduces head-of-line blocking \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"and improves tail latency.\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"completion_tokens\":25}}\n\n",
+                    "data: [DONE]\n\n",
+                ];
+                for chunk in chunks {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    let _ = sock.write_all(chunk.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+
+        let report = run_speed_test(SpeedTestRequest {
+            protocol: "openai".into(),
+            base_url: format!("http://{}/v1", addr),
+            api_key: Some("sk-speed-test".into()),
+            endpoint_id: None,
+            model: "gpt-5".into(),
+            rounds: Some(1),
+            max_tokens: Some(64),
+            proxy_mode: Some(crate::config::ProxyMode::Direct),
+        })
+        .await
+        .expect("sse speed test");
+
+        assert_eq!(report.rounds_succeeded, 1);
+        assert_eq!(report.rounds[0].output_tokens, 25);
+        assert!(report.ttft_p50_ms >= 20);
+        assert!(report.decode_tps_avg > 0.0);
+        assert!(!report.timeline.is_empty());
+        srv.abort();
     }
 }

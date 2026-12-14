@@ -273,3 +273,104 @@ pre {
     --shadow-border-hover: 0 0 0 2px currentColor;
   }
 }
+
+/* ui-moments: sliding pill indicator, hold-to-confirm, copy morph checkmark */
+.lg-sliding-host {
+  position: relative;
+}
+.lg-sliding-host > :not(.lg-sliding-pill) {
+  position: relative;
+  z-index: 1;
+}
+.lg-sliding-host > .active {
+  background-color: transparent !important;
+  border-color: transparent !important;
+}
+.lg-sliding-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 6px;
+  background: var(--as, rgba(102, 157, 246, 0.16));
+  border: 1px solid rgba(var(--accent-rgb, 102, 157, 246), 0.34);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width;
+  transition: none;
+}
+.lg-sliding-pill.is-ready {
+  transition:
+    transform 280ms cubic-bezier(0.22, 1.15, 0.36, 1),
+    width 240ms cubic-bezier(0.22, 1.15, 0.36, 1),
+    height 240ms cubic-bezier(0.22, 1.15, 0.36, 1),
+    opacity 140ms ease;
+}
+
+.lg-hold-btn {
+  position: relative;
+}
+.lg-hold-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(244, 119, 136, 0.22), rgba(244, 119, 136, 0.44));
+  clip-path: inset(0 100% 0 0);
+  transition: clip-path 120ms ease-out;
+}
+.lg-hold-btn.is-holding::after {
+  clip-path: inset(0 0 0 0);
+  transition: clip-path var(--lg-hold-ms, 700ms) linear;
+}
+.lg-hold-btn[data-hold-tip]::before {
+  content: attr(data-hold-tip);
+  position: absolute;
+  bottom: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 95;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--surface-popover, rgba(var(--panel-rgb, 16, 21, 30), 0.94));
+  border: 1px solid var(--ls, rgba(255, 255, 255, 0.2));
+  color: var(--text, #eef5fb);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.32);
+}
+.lg-hold-btn.is-hold-confirmed {
+  animation: lg-copy-pop 260ms var(--lg-ease) both;
+}
+
+.is-copy-ok {
+  color: var(--lg-on, #30d158) !important;
+  border-color: rgba(48, 209, 88, 0.48) !important;
+  background: rgba(48, 209, 88, 0.14) !important;
+  animation: lg-copy-pop 260ms var(--lg-ease) both;
+}
+.is-copy-ok::after {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 9px;
+  margin-left: 5px;
+  border-right: 1.8px solid currentColor;
+  border-bottom: 1.8px solid currentColor;
+  transform: rotate(40deg) translateY(-1px);
+  vertical-align: middle;
+}
+@keyframes lg-copy-pop {
+  0% { transform: scale(0.94); }
+  45% { transform: scale(1.04); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lg-sliding-pill {
+    transition: none !important;
+  }
+}

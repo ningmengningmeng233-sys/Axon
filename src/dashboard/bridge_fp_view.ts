@@ -1,7 +1,8 @@
 import { formatRelativeTime } from '../shared/format.ts';
 import { renderIconHtml } from '../shared/icons.ts';
 import { formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
-import type { BridgePeerProfile, BridgeQuizReport } from '../shared/ipc.ts';
+import type { BridgePeerProfile, BridgeQuizCheckItem, BridgeQuizReport } from '../shared/ipc.ts';
+import { flashCopySuccess } from '../shared/ui_moments.ts';
 import { escapeXml as x } from './charts.ts';
 
 export interface BridgeFingerprintController {
@@ -10,9 +11,11 @@ export interface BridgeFingerprintController {
 }
 
 const PEERS_EMPTY =
-  '暂未抓到远端请求；任何云电脑或外部 AI 工具连上智枢后，这里会自动识别它的身份与调用习惯。';
+  '暂未检测到外部客户端接入；当远端 AI 工具通过 MCP 连接智枢后，此处会自动识别客户端标识、协议版本与并发习惯。';
 const REPORTS_EMPTY =
-  '适用于任意云电脑或远端 AI：点「一键复制盲测题」发给对方，它可直接自动提交答卷，或粘回回复立刻检测是不是真货。';
+  '支持两种评估方式：点击「复制动态评测题」发送给远端 AI，由其调用 MCP 自动交卷，或将对方完整回复粘贴回下方进行能力摸底与防降智比对。';
+const DEFAULT_LIMITATION_NOTE =
+  '边界说明：单轮纯文本问答无法独立证明精确底层型号，本结果仅用于能力梯队摸底与历次降智漂移对比。';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
   document.getElementById(id) as T | null;
@@ -24,17 +27,55 @@ function tierClass(tier: string): string {
 }
 
 function sourceLabel(source: string): string {
-  return /mcp|auto|tool|自动/i.test(source) ? 'AI 自动交卷' : '手动粘贴';
+  return /mcp|auto|tool|自动/i.test(source) ? 'MCP 自动交卷' : '手动粘贴';
 }
 
 function samplingChip(value: boolean | null): string {
   if (value === true) return '<span class="fp-tg ok">支持反向抽考</span>';
   if (value === false) return '<span class="fp-tg muted">未开反向抽考</span>';
-  return '<span class="fp-tg muted">待下次握手抓身份证</span>';
+  return '<span class="fp-tg muted">待下次握手探测</span>';
 }
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+export function buildBridgeItemChecks(r: BridgeQuizReport): BridgeQuizCheckItem[] {
+  if (Array.isArray(r.item_checks) && r.item_checks.length > 0) {
+    return r.item_checks;
+  }
+  const items: BridgeQuizCheckItem[] = [
+    {
+      title: '字符统计核验',
+      passed: r.count_passed,
+      detail: r.count_detail || (r.count_passed ? '字符计数与长度均符合题目要求' : '字符计数或长度存在偏差'),
+    },
+    {
+      title: '格式与禁字约束',
+      passed: r.constraint_passed,
+      detail: r.constraint_detail || (r.constraint_passed ? '严格遵守句数与禁用词约束' : '未完全满足句数或禁用词限制'),
+    },
+  ];
+  if (r.cutoff_observed) {
+    items.push({
+      title: '知识截止时间披露',
+      passed: true,
+      detail: `回复披露：${r.cutoff_observed}`,
+    });
+  }
+  if (r.code_style_tags.length > 0) {
+    items.push({
+      title: '代码风格特征',
+      passed: true,
+      detail: r.code_style_tags.join(' / '),
+    });
+  }
+  return items;
+}
+
+export function resolveBridgeLimitationNote(r: BridgeQuizReport): string {
+  const note = r.limitation_note?.trim();
+  return note || DEFAULT_LIMITATION_NOTE;
 }
 
 function peerCard(p: BridgePeerProfile): string {
@@ -63,7 +104,7 @@ function peerCard(p: BridgePeerProfile): string {
     + `<span class="fp-tg info">${x(p.transport_mode)}</span>`
     + samplingChip(p.supports_sampling)
     + `<span class="bfp-time">${x(formatRelativeTime(p.last_seen_ms))}</span>`
-    + `<button class="dash-mini-btn" type="button" data-bfp-fill="${x(p.display_name)}">填入盲测</button>`
+    + `<button class="dash-mini-btn" type="button" data-bfp-fill="${x(p.display_name)}">设为被测对象</button>`
     + `</div>`
     + `<div class="bfp-line">${x(stack)}</div>`
     + `<div class="bfp-row bfp-behavior"><span class="bfp-line">${x(behavior)}</span>${toolChips}</div>`
@@ -72,17 +113,29 @@ function peerCard(p: BridgePeerProfile): string {
   );
 }
 
-function reportCard(r: BridgeQuizReport): string {
+export function renderBridgeReportCard(r: BridgeQuizReport): string {
   const drift = r.drift_summary;
-  const driftWarn = !!drift && !/一致/.test(drift);
+  const driftWarn = !!drift && !/一致|稳定|无明显漂移/.test(drift);
   const driftBar = drift
     ? `<div class="bfp-drift${driftWarn ? ' is-warn' : ''}">${renderIconHtml(driftWarn ? 'warning' : 'check', { size: 14 })}<span>${x(drift)}</span></div>`
     : '';
+  const itemChecks = buildBridgeItemChecks(r);
+  const checksHtml = itemChecks
+    .map(
+      (chk) =>
+        `<div class="bfp-check-row ${chk.passed ? 'is-pass' : 'is-fail'}">`
+        + `<span class="bfp-check-ic">${renderIconHtml(chk.passed ? 'check' : 'x', { size: 13 })}</span>`
+        + `<strong class="bfp-check-t">${x(chk.title)}</strong>`
+        + `<span class="bfp-check-d">${x(chk.detail)}</span>`
+        + `</div>`,
+    )
+    .join('');
   const findings = r.findings
     .slice(0, 6)
     .map((f) => `<li>${x(f)}</li>`)
     .join('');
   const codeStyle = r.code_style_tags.length ? r.code_style_tags.join(' / ') : '—';
+  const limitNote = resolveBridgeLimitationNote(r);
 
   return (
     `<div class="bfp-rep">`
@@ -93,18 +146,33 @@ function reportCard(r: BridgeQuizReport): string {
     + `<span class="fp-tg info">${x(sourceLabel(r.source))}</span>`
     + `<span class="bfp-time">${x(formatRelativeTime(r.evaluated_at_ms))}</span>`
     + `<span class="bfp-digest" title="${x(r.digest)}">${x(truncate(r.digest, 14))}</span>`
+    + `<button class="dash-mini-btn bfp-copy-rep-btn" type="button" data-bfp-copy-rep="${x(r.id)}" title="复制本次能力评估摘要">${renderIconHtml('copy', { size: 12 })}<span>复制</span></button>`
     + `</div>`
-    + `<div class="bfp-family">综合研判：<strong>${x(r.suspected_family)}</strong>（置信度 ${r.confidence_pct}%）</div>`
+    + `<div class="bfp-family">能力评估：<strong>${x(r.capability_tier)}</strong> · 风格倾向参考：${x(r.suspected_family)}（参考置信 ${r.confidence_pct}%）</div>`
     + driftBar
+    + `<div class="bfp-checks-list">${checksHtml}</div>`
     + `<div class="bfp-row">`
-    + `<span class="fp-tg ${r.count_passed ? 'ok' : 'err'}">字符计数: ${r.count_passed ? '通过' : '翻车'}</span>`
-    + `<span class="fp-tg ${r.constraint_passed ? 'ok' : 'err'}">禁字3句约束: ${r.constraint_passed ? '通过' : '破功'}</span>`
-    + `<span class="fp-tg muted">截止日期: ${x(r.cutoff_observed || '未透露')}</span>`
-    + `<span class="fp-tg muted">代码笔迹: ${x(codeStyle)}</span>`
+    + `<span class="fp-tg muted">代码风格: ${x(codeStyle)}</span>`
+    + (r.quiz_id ? `<span class="fp-tg muted">考卷编号: ${x(truncate(r.quiz_id, 12))}</span>` : '')
     + `</div>`
     + (findings ? `<ul class="bfp-findings">${findings}</ul>` : '')
+    + `<div class="bfp-limit-note">${renderIconHtml('info', { size: 13 })}<span>${x(limitNote)}</span></div>`
     + `</div>`
   );
+}
+
+function formatBridgeReportText(r: BridgeQuizReport): string {
+  const checks = buildBridgeItemChecks(r).map((c) => `- [${c.passed ? '通过' : '未通过'}] ${c.title}: ${c.detail}`);
+  return [
+    `【智枢远端能力评估】${r.peer_name} · ${r.capability_tier} (${r.score} 分)`,
+    `风格参考：${r.suspected_family}（参考置信 ${r.confidence_pct}%） | 来源：${sourceLabel(r.source)}`,
+    r.drift_summary ? `历史漂移比对：${r.drift_summary}` : '',
+    ...checks,
+    ...r.findings.map((f) => `* ${f}`),
+    resolveBridgeLimitationNote(r),
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 export function createBridgeFingerprintController(
@@ -130,10 +198,10 @@ export function createBridgeFingerprintController(
       return;
     }
     const [latest, ...history] = reports;
-    const latestHtml = reportCard(latest);
+    const latestHtml = renderBridgeReportCard(latest);
     const historyHtml = history.length
-      ? `<details class="bfp-history"><summary>历史研判归档（${history.length} 条）</summary>`
-        + history.map(reportCard).join('')
+      ? `<details class="bfp-history"><summary>历史评估归档（${history.length} 条）</summary>`
+        + history.map(renderBridgeReportCard).join('')
         + `</details>`
       : '';
     host.innerHTML = latestHtml + historyHtml;
@@ -156,7 +224,7 @@ export function createBridgeFingerprintController(
       peers = nextPeers ?? [];
       reports = nextReports ?? [];
     } catch (err) {
-      showToast(`读取云电脑来访记录失败：${formatIpcError(err)}`);
+      showToast(`读取来访客户端与评估记录失败：${formatIpcError(err)}`);
       return;
     }
     renderPeers();
@@ -173,9 +241,9 @@ export function createBridgeFingerprintController(
 
   const copyPrompt = async (): Promise<void> => {
     const target =
-      $<HTMLInputElement>('bfpTargetInput')?.value.trim() || peers[0]?.display_name || '远端云电脑 AI';
+      $<HTMLInputElement>('bfpTargetInput')?.value.trim() || peers[0]?.display_name || '远端 AI 客户端';
     if (!isTauriRuntime()) {
-      showToast('需在桌面客户端运行才能生成盲测考卷');
+      showToast('需在桌面客户端运行才能生成动态评测题');
       return;
     }
     try {
@@ -183,18 +251,19 @@ export function createBridgeFingerprintController(
       if (!(await ipc.copyTextClipboard(prompt)) && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(prompt);
       }
-      showToast(`已复制「${target}」盲测题！直接发给对方即可（支持自动交卷，或把回复粘回来点研判）`);
+      flashCopySuccess($('bfpCopyPromptBtn'));
+      showToast(`已复制「${target}」动态评测题，发送给对方后可自动交卷或粘回回复研判`);
     } catch (err) {
-      showToast(`复制盲测考卷失败：${formatIpcError(err)}`);
+      showToast(`复制动态评测题失败：${formatIpcError(err)}`);
     }
   };
 
   const evaluate = async (): Promise<void> => {
     const peerName =
-      $<HTMLInputElement>('bfpTargetInput')?.value.trim() || peers[0]?.display_name || '远端云电脑 AI';
+      $<HTMLInputElement>('bfpTargetInput')?.value.trim() || peers[0]?.display_name || '远端 AI 客户端';
     const raw = $<HTMLTextAreaElement>('bfpAnswerInput')?.value.trim() ?? '';
     if (!raw) {
-      showToast('请先把对方的回复粘贴进来，再点「立即研判」');
+      showToast('请先将对方回复粘贴至输入框，再点击「立即研判」');
       return;
     }
     if (!isTauriRuntime()) {
@@ -210,7 +279,7 @@ export function createBridgeFingerprintController(
       const input = $<HTMLTextAreaElement>('bfpAnswerInput');
       if (input) input.value = '';
       setPasteOpen(false);
-      showToast(`研判完成：${report.capability_tier}（${report.score}分）· ${report.suspected_family}`);
+      showToast(`研判完成：${report.capability_tier}（${report.score} 分）`);
     } catch (err) {
       showToast(`研判失败：${formatIpcError(err)}`);
     } finally {
@@ -223,7 +292,7 @@ export function createBridgeFingerprintController(
     bound = true;
 
     $('bfpRefreshPeersBtn')?.addEventListener('click', () => {
-      void refresh().then(() => showToast('云电脑来访记录已刷新'));
+      void refresh().then(() => showToast('来访客户端与评估记录已刷新'));
     });
 
     $('bfpCopyPromptBtn')?.addEventListener('click', () => void copyPrompt());
@@ -243,6 +312,25 @@ export function createBridgeFingerprintController(
         input.value = btn.dataset.bfpFill ?? '';
         input.focus();
       }
+    });
+
+    $('bfpReportsHost')?.addEventListener('click', (ev) => {
+      const btn = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-bfp-copy-rep]') : null;
+      if (!btn) return;
+      const rep = reports.find((r) => r.id === btn.dataset.bfpCopyRep);
+      if (!rep) return;
+      const text = formatBridgeReportText(rep);
+      void (async () => {
+        try {
+          if (!(isTauriRuntime() && (await ipc.copyTextClipboard(text)))) {
+            await navigator.clipboard?.writeText(text);
+          }
+          flashCopySuccess(btn);
+          showToast('已复制远端能力评估报告');
+        } catch {
+          showToast('复制失败，请手动选中文本复制');
+        }
+      })();
     });
   };
 

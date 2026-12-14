@@ -31,6 +31,7 @@ import {
 } from '../shared/format.ts';
 import {
   askConfirm,
+  classifyActionableError,
   createEmptyMonitorSnapshot,
   DEFAULT_APPEARANCE_CONFIG,
   extractErrorParts,
@@ -41,6 +42,7 @@ import {
   TAURI_EVENTS,
 } from '../shared/ipc.ts';
 import type {
+  ActionableErrorHint,
   ActivitySessionGroup,
   AppearanceConfig,
   AppearanceUpdatedPayload,
@@ -54,8 +56,14 @@ import type {
   ModelUsageItem,
   MonitorSnapshot,
   ProjectUsageItem,
+  RecoveryActionKind,
   UsagePeriodKey,
 } from '../shared/ipc.ts';
+import {
+  animateRollingText,
+  attachHoldToConfirm,
+  attachSlidingIndicator,
+} from '../shared/ui_moments.ts';
 import {
   applyAppearanceToDocument,
   resolveThemePreset,
@@ -119,6 +127,9 @@ type ProjectSortKey = 'tokens' | 'cost' | 'sessions';
 let allowThirdPartyCredScan = false;
 let dailyBudgetAmount = 0;
 let dailyBudgetCurrency: 'CNY' | 'USD' = 'CNY';
+let dismissedFallbackNote = '';
+let sessionHoldDisposers: Array<() => void> = [];
+let uiMomentDisposers: Array<() => void> = [];
 
 interface DashboardState {
   tab: DashboardTab;
@@ -448,10 +459,91 @@ function hasAnyUsageData(): boolean {
   );
 }
 
+export interface DashboardBannerModel {
+  visible: boolean;
+  tone: 'error' | 'warn' | 'soft';
+  icon: IconName;
+  message: string;
+  detail: string | null;
+  actions: Array<{ kind: RecoveryActionKind; label: string; primary?: boolean }>;
+  dismissible?: boolean;
+}
+
+export function buildDashboardErrorBannerModel(
+  snapshot: MonitorSnapshot,
+  opts: { dailyBudgetAmount: number; dailyBudgetCurrency: 'CNY' | 'USD'; dismissedFallbackNote?: string },
+): DashboardBannerModel {
+  if (snapshot.last_error) {
+    const hint = classifyActionableError(snapshot.last_error, 'scan');
+    return {
+      visible: true,
+      tone: hint.category === 'local_scan_timeout' ? 'warn' : 'error',
+      icon: hint.category === 'local_scan_timeout' ? 'bolt' : 'warning',
+      message: hint.title,
+      detail: hint.detail,
+      actions: hint.actions,
+    };
+  }
+
+  const fallbackNote = snapshot.scan_fallback_note?.trim() ?? '';
+  if (fallbackNote && fallbackNote !== (opts.dismissedFallbackNote ?? '')) {
+    return {
+      visible: true,
+      tone: 'soft',
+      icon: 'info',
+      message: fallbackNote,
+      detail: null,
+      actions: [{ kind: 'clear_scan_cache', label: '清理缓存恢复全量' }],
+      dismissible: true,
+    };
+  }
+
+  const todayCostUsd = snapshot.periods.today?.cost_usd ?? 0;
+  const rate = snapshot.usd_to_cny || 7.2;
+  const todayBudgetCurrency = opts.dailyBudgetCurrency === 'USD' ? todayCostUsd : todayCostUsd * rate;
+  if (opts.dailyBudgetAmount > 0 && todayBudgetCurrency >= opts.dailyBudgetAmount) {
+    const sym = opts.dailyBudgetCurrency === 'USD' ? '$' : '¥';
+    return {
+      visible: true,
+      tone: 'warn',
+      icon: 'warning',
+      message: `今日 AI 花费 (${sym}${todayBudgetCurrency.toFixed(2)}) 已达到预设上限 ${sym}${opts.dailyBudgetAmount}`,
+      detail: null,
+      actions: [],
+    };
+  }
+
+  if (
+    snapshot.limits.some((p) =>
+      p.windows.some((w) => w.burn_rate_per_hour != null && w.burn_rate_per_hour >= 40 && w.remaining_percent <= 35),
+    )
+  ) {
+    return {
+      visible: true,
+      tone: 'warn',
+      icon: 'flame',
+      message: '检测到部分套餐额度消耗速度较快，建议留意余量防断流',
+      detail: null,
+      actions: [{ kind: 'retry_limit', label: '刷新额度' }],
+    };
+  }
+
+  return { visible: false, tone: 'soft', icon: 'info', message: '', detail: null, actions: [] };
+}
+
+export function buildLimitCardErrorHint(provider: LimitProviderStatus): ActionableErrorHint | null {
+  if (provider.status === 'unavailable' || Boolean(provider.unavailable_reason)) return null;
+  if (provider.status !== 'error' && !(provider.status === 'cached' && provider.error_message)) {
+    return null;
+  }
+  const raw = provider.error_message || `${provider.label} 额度探测超时`;
+  return classifyActionableError(raw, 'limits');
+}
+
 function updateHeaderStatus(): void {
   const pill = byId('dashStatusPill');
   const loadingBar = byId('dashLoadingBar');
-  const warningBanner = byId('dashWarningBanner');
+  const errorBar = byId('dashErrorBar') ?? byId('dashWarningBanner');
   const currencyBtn = byId('currencyToggle');
 
   if (currencyBtn) {
@@ -465,18 +557,19 @@ function updateHeaderStatus(): void {
   const isBusy = state.refreshing || state.snapshot.loading;
   if (loadingBar) loadingBar.hidden = !isBusy;
 
-  const hasCachedLimit = state.snapshot.limits.some((l) => l.status === 'cached' || l.status === 'error');
-  const isOfflineRate = state.snapshot.rate_source !== 'live' && state.snapshot.currency === 'CNY';
-
   if (pill) {
     if (isBusy) {
       pill.dataset.state = 'loading';
       pill.textContent = '扫描中…';
       pill.title = '正在后台扫描本机 AI 工具与套餐额度';
-    } else if (state.snapshot.last_error || hasCachedLimit) {
+    } else if (state.snapshot.last_error) {
       pill.dataset.state = 'cached';
       pill.textContent = '离线缓存';
-      pill.title = state.snapshot.last_error ? '部分数据暂用本地缓存' : '部分套餐额度当前使用离线缓存';
+      pill.title = '用量扫描遇到异常，当前暂用本地缓存';
+    } else if (state.snapshot.fast_scan_active) {
+      pill.dataset.state = 'live';
+      pill.textContent = '极速同步';
+      pill.title = `已启用近 30 天极速扫描 · ${state.snapshot.last_scan_ms > 0 ? formatRelativeTime(state.snapshot.last_scan_ms) : '就绪'}`;
     } else if (state.snapshot.last_scan_ms > 0) {
       pill.dataset.state = 'live';
       pill.textContent = '已同步';
@@ -488,50 +581,37 @@ function updateHeaderStatus(): void {
     }
   }
 
-  if (warningBanner) {
-    const warnings: Array<{ icon: IconName; text: string }> = [];
-    let errDetail: string | null = null;
-    if (state.snapshot.last_error) {
-      const parts = extractErrorParts(state.snapshot.last_error);
-      warnings.push({ icon: 'info', text: `扫描提示：${parts.message}` });
-      errDetail = parts.detail;
-    }
-    if (hasCachedLimit) {
-      warnings.push({ icon: 'info', text: '部分套餐额度当前使用离线缓存（网络或连接密码暂不可用）' });
-    }
-    if (isOfflineRate && state.snapshot.last_scan_ms > 0) {
-      warnings.push({ icon: 'info', text: `汇率使用本地缓存 (1 USD ≈ ¥${state.snapshot.usd_to_cny.toFixed(2)})` });
-    }
-    const todayCostUsd = state.snapshot.periods.today?.cost_usd ?? 0;
-    const rate = state.snapshot.usd_to_cny || 7.2;
-    const todayBudgetCurrency = dailyBudgetCurrency === 'USD' ? todayCostUsd : todayCostUsd * rate;
-    if (dailyBudgetAmount > 0 && todayBudgetCurrency >= dailyBudgetAmount) {
-      const sym = dailyBudgetCurrency === 'USD' ? '$' : '¥';
-      warnings.push({
-        icon: 'warning',
-        text: `今日 AI 花费 (${sym}${todayBudgetCurrency.toFixed(2)}) 已达到预设上限 ${sym}${dailyBudgetAmount}`,
-      });
-    } else if (
-      state.snapshot.limits.some((p) =>
-        p.windows.some((w) => w.burn_rate_per_hour != null && w.burn_rate_per_hour >= 40 && w.remaining_percent <= 35),
-      )
-    ) {
-      warnings.push({ icon: 'flame', text: '检测到部分套餐额度消耗速度较快，建议留意余量防断流' });
-    }
-    if (warnings.length > 0) {
-      const detailHtml = errDetail
-        ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errDetail)}</pre></details>`
+  if (errorBar) {
+    const banner = buildDashboardErrorBannerModel(state.snapshot, {
+      dailyBudgetAmount,
+      dailyBudgetCurrency,
+      dismissedFallbackNote,
+    });
+    errorBar.classList.toggle('is-soft', banner.tone === 'soft');
+    errorBar.classList.toggle('is-error', banner.tone === 'error');
+    if (banner.visible) {
+      const detailHtml = banner.detail
+        ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(banner.detail)}</pre></details>`
         : '';
-      const msgHtml = warnings
-        .map((w) => `<span class="dash-warn-line">${renderIconHtml(w.icon, { size: 14 })}<span>${escapeXml(w.text)}</span></span>`)
-        .join('<span aria-hidden="true"> · </span>');
-      warningBanner.innerHTML = `<div class="dash-warn-main"><div class="dash-warn-line">${msgHtml}</div>${detailHtml}</div><button id="warningRetryBtn" class="dash-mini-btn" type="button">重试刷新</button>`;
-      warningBanner.hidden = false;
-      byId('warningRetryBtn')?.addEventListener('click', () => {
-        void triggerRefresh(true);
-      });
+      const actionsHtml = [
+        ...banner.actions.map(
+          (a) =>
+            `<button class="${a.primary ? 'dash-btn-primary' : 'dash-mini-btn'}" type="button" data-recover-action="${escapeXml(a.kind)}">${escapeXml(a.label)}</button>`,
+        ),
+        ...(banner.dismissible
+          ? [`<button class="dash-mini-btn" type="button" data-dismiss-fallback="1">知道了</button>`]
+          : []),
+      ].join('');
+      errorBar.innerHTML =
+        `<div class="dash-warn-main">`
+        + `<div class="dash-warn-line">${renderIconHtml(banner.icon, { size: 14 })}<span>${escapeXml(banner.message)}</span></div>`
+        + detailHtml
+        + `</div>`
+        + (actionsHtml ? `<div class="dash-warn-actions">${actionsHtml}</div>` : '');
+      errorBar.hidden = false;
     } else {
-      warningBanner.hidden = true;
+      errorBar.hidden = true;
+      errorBar.innerHTML = '';
     }
   }
 }
@@ -619,15 +699,29 @@ function renderOverview(): void {
     },
   ];
 
-  cardsEl.innerHTML = kpiList
-    .map(
-      (item) =>
-        `<div class="dash-card" title="${escapeXml(item.tip)}">`
-        + `<span class="dash-card-v">${escapeXml(item.value)}</span>`
-        + `<span class="dash-card-k">${escapeXml(item.label)}</span>`
-        + `</div>`,
-    )
-    .join('');
+  const existingCards = Array.from(cardsEl.children).filter(
+    (node): node is HTMLElement => node instanceof HTMLElement && node.classList.contains('dash-card'),
+  );
+  if (existingCards.length === kpiList.length) {
+    kpiList.forEach((item, idx) => {
+      const card = existingCards[idx];
+      card.title = item.tip;
+      const vEl = card.querySelector<HTMLElement>('.dash-card-v');
+      const kEl = card.querySelector<HTMLElement>('.dash-card-k');
+      if (vEl) animateRollingText(vEl, item.value);
+      if (kEl && kEl.textContent !== item.label) kEl.textContent = item.label;
+    });
+  } else {
+    cardsEl.innerHTML = kpiList
+      .map(
+        (item) =>
+          `<div class="dash-card" title="${escapeXml(item.tip)}">`
+          + `<span class="dash-card-v">${escapeXml(item.value)}</span>`
+          + `<span class="dash-card-k">${escapeXml(item.label)}</span>`
+          + `</div>`,
+      )
+      .join('');
+  }
 
   const cardNodes = Array.from(cardsEl.querySelectorAll('.dash-card'));
   const totalWidth = cardsEl.clientWidth;
@@ -758,18 +852,6 @@ function renderOverview(): void {
 
   limitsEl.innerHTML = optInCardHtml + limits.map((provider) => renderLimitCard(provider)).join('');
   applyBarScales(limitsEl);
-  byId('btn-dash-enable-cred-scan')?.addEventListener('click', async () => {
-    try {
-      await ipc.updateMonitorConfig({ allow_third_party_cred_scan: true });
-      allowThirdPartyCredScan = true;
-      const freshLimits = await ipc.refreshLimits(null);
-      state.snapshot = { ...state.snapshot, limits: freshLimits };
-      showToast('已授权并完成本机 AI 客户端额度刷新');
-      renderAll();
-    } catch (err) {
-      showToast(`开启失败：${formatIpcError(err)}`);
-    }
-  });
 }
 
 function renderLimitCard(provider: LimitProviderStatus): string {
@@ -785,12 +867,23 @@ function renderLimitCard(provider: LimitProviderStatus): string {
           : '未接入';
   const badgeClass = isUnavail || provider.status === 'unconfigured' ? '' : provider.status;
 
+  const limitHint = buildLimitCardErrorHint(provider);
   const fallbackMsg = isUnavail
     ? (provider.unavailable_reason || '这个渠道暂时查不到余额')
     : provider.has_credential ? '等待首次额度拉取' : '未检测到本地登录或手动凭据';
   const errParts = !isUnavail && provider.error_message
     ? extractErrorParts(provider.error_message)
     : { message: fallbackMsg, detail: null };
+  const inlineRecoveryHtml = limitHint
+    ? `<div class="dash-limit-err-box">`
+      + `<div class="dash-limit-err-msg">${escapeXml(limitHint.title)}</div>`
+      + `<div class="dash-limit-acts">`
+      + `<button class="dash-mini-btn" type="button" data-limit-retry="${escapeXml(provider.id)}">重测额度</button>`
+      + `<button class="dash-mini-btn" type="button" data-limit-mute="${escapeXml(provider.id)}">暂不提醒</button>`
+      + `</div>`
+      + (limitHint.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(limitHint.detail)}</pre></details>` : '')
+      + `</div>`
+    : '';
   const windowsHtml = provider.windows.length
     ? provider.windows
         .map((win) => {
@@ -817,9 +910,11 @@ function renderLimitCard(provider: LimitProviderStatus): string {
             + `</div>`
           );
         })
-        .join('')
-    : `<div class="dash-sub-meta" title="${escapeXml(errParts.message)}">${escapeXml(errParts.message)}</div>`
-      + (errParts.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errParts.detail)}</pre></details>` : '');
+        .join('') + (limitHint ? inlineRecoveryHtml : '')
+    : limitHint
+      ? inlineRecoveryHtml
+      : `<div class="dash-sub-meta" title="${escapeXml(errParts.message)}">${escapeXml(errParts.message)}</div>`
+        + (errParts.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errParts.detail)}</pre></details>` : '');
 
   return (
     `<div class="dash-limit-card">`
@@ -1599,14 +1694,22 @@ function resolveWorkspaceDisplay(workspaceId: string): { name: string; fullPath:
   return { name: shortId ? `文件夹 #${shortId}` : '未知文件夹', fullPath: workspaceId };
 }
 
+function disposeSessionHoldButtons(): void {
+  for (const dispose of sessionHoldDisposers) {
+    try { dispose(); } catch {}
+  }
+  sessionHoldDisposers = [];
+}
+
 function renderSessions(): void {
   const listEl = byId('sessionsList');
   const detailEl = byId('sessionDetailPane');
   if (!listEl || !detailEl) return;
+  disposeSessionHoldButtons();
 
   if (!state.sessions.length) {
-    listEl.innerHTML = '<div class="dash-sub-meta">暂无云电脑干活记录。连上云电脑 AI 后会自动按任务分组。</div>';
-    detailEl.innerHTML = '<div class="dash-sub-meta">选择左侧记录以查看每步操作详情、改动对比与一键撤回。</div>';
+    listEl.innerHTML = '<div class="dash-sub-meta">暂无远端会话操作记录。远端 AI 接入智枢后将按任务分组审计。</div>';
+    detailEl.innerHTML = '<div class="dash-sub-meta">选择左侧会话以查看每步操作详情、代码变更对比与检查点撤回。</div>';
     return;
   }
 
@@ -1647,7 +1750,7 @@ function renderSessions(): void {
             .join('')}</div>`
         : '';
       const undoBtn = ev.checkpoint_id
-        ? `<button class="dash-mini-btn" type="button" data-undo-cp="${escapeXml(ev.checkpoint_id)}">撤回此步</button>`
+        ? `<button class="dash-mini-btn" type="button" data-undo-cp="${escapeXml(ev.checkpoint_id)}" title="长按以确认撤回此步">长按撤回</button>`
         : '';
       return (
         `<div class="dash-step-card">`
@@ -1663,8 +1766,8 @@ function renderSessions(): void {
     .join('');
 
   const rollbackAllBtn = selected.checkpoint_ids.length
-    ? `<button id="rollbackSessionBtn" class="dash-btn-danger" type="button">整段撤回 (${selected.checkpoint_ids.length} 份后悔药)</button>`
-    : '<span class="dash-sub-meta">无可撤回后悔药</span>';
+    ? `<button id="rollbackSessionBtn" class="dash-btn-danger" type="button" title="长按 0.7 秒确认整段撤回">长按整段撤回 (${selected.checkpoint_ids.length} 个检查点)</button>`
+    : '<span class="dash-sub-meta">无可撤回检查点</span>';
 
   const loadMoreBtn =
     totalEvents > sessionStepLimit
@@ -1673,7 +1776,7 @@ function renderSessions(): void {
 
   detailEl.innerHTML =
     `<div class="dash-section-head">`
-    + `<div><div class="dash-section-title" title="${escapeXml(selected.session_id)}">干活记录 ${escapeXml(selected.session_id)}</div><div class="dash-sub-meta" title="${escapeXml(selectedWs.fullPath)}">${escapeXml(selectedWs.name)} · ${selected.total_steps} 步 (${selected.failed_steps} 失败)</div></div>`
+    + `<div><div class="dash-section-title" title="${escapeXml(selected.session_id)}">远端会话 ${escapeXml(selected.session_id)}</div><div class="dash-sub-meta" title="${escapeXml(selectedWs.fullPath)}">${escapeXml(selectedWs.name)} · ${selected.total_steps} 步 (${selected.failed_steps} 失败)</div></div>`
     + rollbackAllBtn
     + `</div>`
     + `<div class="dash-runtimes-bar">${filesChips}</div>`
@@ -1684,34 +1787,46 @@ function renderSessions(): void {
     sessionStepLimit += 80;
     renderSessions();
   });
-  byId('rollbackSessionBtn')?.addEventListener('click', () => {
-    void handleRollbackSession(selected.checkpoint_ids);
-  });
+  const rollbackBtn = byId('rollbackSessionBtn');
+  if (rollbackBtn instanceof HTMLButtonElement) {
+    sessionHoldDisposers.push(
+      attachHoldToConfirm(rollbackBtn, {
+        durationMs: 700,
+        holdLabel: '长按确认整段撤回',
+        onConfirm: () => handleRollbackSession(selected.checkpoint_ids, true),
+      }),
+    );
+  }
   for (const btn of detailEl.querySelectorAll('[data-undo-cp]')) {
-    btn.addEventListener('click', () => {
-      if (btn instanceof HTMLElement && btn.dataset.undoCp) {
-        void handleUndoCheckpoint(btn.dataset.undoCp);
-      }
-    });
+    if (btn instanceof HTMLButtonElement && btn.dataset.undoCp) {
+      const cpId = btn.dataset.undoCp;
+      sessionHoldDisposers.push(
+        attachHoldToConfirm(btn, {
+          durationMs: 700,
+          holdLabel: '长按确认撤回此步',
+          onConfirm: () => handleUndoCheckpoint(cpId, true),
+        }),
+      );
+    }
   }
 }
 
-async function handleRollbackSession(checkpointIds: string[]): Promise<void> {
+async function handleRollbackSession(checkpointIds: string[], skipConfirm = false): Promise<void> {
   if (!checkpointIds.length || !isTauriRuntime()) return;
-  if (!(await askConfirm(`确定要一次撤回这 ${checkpointIds.length} 处改动，把文件恢复到操作前的样子吗？`, '确认撤回'))) return;
+  if (!skipConfirm && !(await askConfirm(`确定要一次撤回这 ${checkpointIds.length} 处改动，把文件恢复到操作前的样子吗？`, '确认撤回'))) return;
   try {
     const res = await ipc.rollbackSession(checkpointIds);
     const errText = res.errors.length ? `（${res.errors.length} 个失败：${formatIpcError(res.errors[0])}）` : '';
-    showToast(`整段撤回完成：已用后悔药恢复 ${res.restored} 处改动${errText}`);
+    showToast(`整段撤回完成：已恢复 ${res.restored} 处改动${errText}`);
     await loadSessions();
   } catch (err) {
     showToast(`整段撤回失败：${formatIpcError(err)}`);
   }
 }
 
-async function handleUndoCheckpoint(checkpointId: string): Promise<void> {
+async function handleUndoCheckpoint(checkpointId: string, skipConfirm = false): Promise<void> {
   if (!isTauriRuntime()) return;
-  if (!(await askConfirm('确定要把这处改动恢复到操作前的样子吗？当前文件里的新改动会被覆盖。', '确认撤回'))) return;
+  if (!skipConfirm && !(await askConfirm('确定要把这处改动恢复到操作前的样子吗？当前文件里的新改动会被覆盖。', '确认撤回'))) return;
   try {
     const restored = await ipc.undoCheckpoint(checkpointId);
     showToast(`已撤回此步，恢复 ${restored.length} 个文件`);
@@ -1872,7 +1987,7 @@ async function loadSessions(): Promise<void> {
     sessionStepLimit = 60;
     if (state.tab === 'sessions') renderSessions();
   } catch (err) {
-    showToast(`读取云电脑干活记录失败：${formatIpcError(err)}`);
+    showToast(`读取远端任务操作记录失败：${formatIpcError(err)}`);
   }
 }
 
@@ -1950,7 +2065,122 @@ async function handleExport(format: ExportFormat): Promise<void> {
   }
 }
 
+async function runRecoveryAction(kind: RecoveryActionKind, btn?: HTMLElement): Promise<void> {
+  if (!isTauriRuntime()) {
+    showToast('当前为静态预览模式，桌面运行时可执行一键修复');
+    return;
+  }
+  if (btn instanceof HTMLButtonElement) btn.disabled = true;
+  try {
+    switch (kind) {
+      case 'clear_scan_cache': {
+        state.snapshot = await ipc.clearTokscaleCache();
+        dismissedFallbackNote = '';
+        showToast('已清理扫描缓存并重新完成扫描');
+        renderAll();
+        break;
+      }
+      case 'fast_scan_30d': {
+        state.snapshot = await ipc.setMonitorFastScanMode(true);
+        dismissedFallbackNote = '';
+        showToast('已开启极速近 30 天扫描并完成同步');
+        renderAll();
+        break;
+      }
+      case 'retry_scan':
+      case 'retry_request': {
+        await triggerRefresh(true);
+        break;
+      }
+      case 'retry_limit': {
+        const limits = await ipc.refreshLimits(null);
+        state.snapshot = { ...state.snapshot, limits };
+        showToast('已重测套餐额度');
+        renderAll();
+        break;
+      }
+      default: {
+        showToast('请在主面板「设置」中完成对应配置与自诊');
+        break;
+      }
+    }
+  } catch (err) {
+    showToast(`执行修复失败：${formatIpcError(err)}`);
+  } finally {
+    if (btn instanceof HTMLButtonElement) btn.disabled = false;
+  }
+}
+
+function disposeAllDashboard(): void {
+  spotlightCleanup?.();
+  chartHoverCleanup?.();
+  disposeSessionHoldButtons();
+  for (const dispose of uiMomentDisposers) {
+    try { dispose(); } catch {}
+  }
+  uiMomentDisposers = [];
+  fpCtrl.dispose?.();
+}
+
+function runBtnTask(btn: HTMLElement | null, failPrefix: string, task: () => Promise<void>): void {
+  if (btn instanceof HTMLButtonElement) btn.disabled = true;
+  void task()
+    .catch((err) => showToast(`${failPrefix}：${formatIpcError(err)}`))
+    .finally(() => {
+      if (btn instanceof HTMLButtonElement) btn.disabled = false;
+    });
+}
+
 function bindEvents(): void {
+  const errorBar = byId('dashErrorBar') ?? byId('dashWarningBanner');
+  errorBar?.addEventListener('click', (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+    if (target.closest('[data-dismiss-fallback]')) {
+      dismissedFallbackNote = state.snapshot.scan_fallback_note?.trim() ?? '';
+      updateHeaderStatus();
+      return;
+    }
+    const actionBtn = target.closest<HTMLElement>('[data-recover-action]');
+    const kind = actionBtn?.dataset.recoverAction as RecoveryActionKind | undefined;
+    if (kind) void runRecoveryAction(kind, actionBtn ?? undefined);
+  });
+
+  byId('dashLimitsGrid')?.addEventListener('click', (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target) return;
+    const enableBtn = target.closest<HTMLElement>('#btn-dash-enable-cred-scan');
+    if (enableBtn) {
+      runBtnTask(enableBtn, '开启失败', async () => {
+        await ipc.updateMonitorConfig({ allow_third_party_cred_scan: true });
+        allowThirdPartyCredScan = true;
+        state.snapshot = { ...state.snapshot, limits: await ipc.refreshLimits(null) };
+        showToast('已授权并完成本机 AI 客户端额度刷新');
+        renderAll();
+      });
+      return;
+    }
+    const retryBtn = target.closest<HTMLElement>('[data-limit-retry]');
+    if (retryBtn?.dataset.limitRetry) {
+      const pid = retryBtn.dataset.limitRetry;
+      runBtnTask(retryBtn, '重测失败', async () => {
+        state.snapshot = { ...state.snapshot, limits: await ipc.refreshLimits(pid) };
+        showToast('已重测该套餐额度');
+        renderAll();
+      });
+      return;
+    }
+    const muteBtn = target.closest<HTMLElement>('[data-limit-mute]');
+    if (muteBtn?.dataset.limitMute) {
+      const pid = muteBtn.dataset.limitMute;
+      runBtnTask(muteBtn, '操作失败', async () => {
+        state.snapshot = await ipc.muteLimitProvider(pid, true);
+        showToast('已暂不提醒该渠道额度超时');
+        renderAll();
+      });
+    }
+  });
+
   for (const btn of document.querySelectorAll('.dash-tab')) {
     btn.addEventListener('click', () => {
       if (!(btn instanceof HTMLElement)) return;
@@ -2344,6 +2574,12 @@ async function boot(): Promise<void> {
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
   bindEvents();
   bridgeFpCtrl.bind();
+  uiMomentDisposers = [
+    attachSlidingIndicator(document.querySelector<HTMLElement>('.dash-tabs'), '.dash-tab', 'active'),
+    ...Array.from(document.querySelectorAll<HTMLElement>('.seg')).map((seg) =>
+      attachSlidingIndicator(seg, '.seg-btn', 'active'),
+    ),
+  ];
   currentAppearance = {};
   applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
   renderDashSkinMenu();
@@ -2355,8 +2591,7 @@ async function boot(): Promise<void> {
     window.addEventListener('beforeunload', () => {
       disposeGlisse();
       disposePrism();
-      spotlightCleanup?.();
-      chartHoverCleanup?.();
+      disposeAllDashboard();
     }, { once: true });
     return;
   }
@@ -2537,8 +2772,7 @@ async function boot(): Promise<void> {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('error', onError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
-      spotlightCleanup?.();
-      chartHoverCleanup?.();
+      disposeAllDashboard();
       disposeGlisse();
       disposePrism();
     },
@@ -2546,4 +2780,6 @@ async function boot(): Promise<void> {
   );
 }
 
-void boot();
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  void boot();
+}
