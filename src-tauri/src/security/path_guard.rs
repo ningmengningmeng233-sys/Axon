@@ -1,3 +1,4 @@
+use crate::security::write_policy::{CheckedTarget, WriteOpKind};
 use crate::AppError;
 use std::fs;
 use std::sync::Arc;
@@ -12,9 +13,7 @@ impl CanonicalPath {
     }
 
     pub fn rel_to(&self, root: &Path) -> PathBuf {
-        let p = strip_verbatim(&self.0);
-        let r = strip_verbatim(root);
-        p.strip_prefix(&r).map(|s| s.to_path_buf()).unwrap_or(p)
+        rel_path_ci(&self.0, root)
     }
 }
 
@@ -24,6 +23,8 @@ pub enum PathGuardError {
     OutsideWorkspace(String),
     #[error("symlink or junction escapes workspace root: {0}")]
     SymlinkEscape(String),
+    #[error("hard-linked file is disallowed for protected mutation: {0}")]
+    HardLinkDisallowed(String),
     #[error("Windows reserved device name or NTFS ADS forbidden: {0}")]
     WindowsReservedOrAds(String),
     #[error("UNC or verbatim device prefix disallowed: {0}")]
@@ -64,7 +65,7 @@ const RESERVED_WIN_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
@@ -78,7 +79,37 @@ fn strip_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
+pub(crate) fn rel_path_ci(candidate: &Path, root: &Path) -> PathBuf {
+    let p = strip_verbatim(candidate);
+    let r = strip_verbatim(root);
+    let mut p_iter = p.components();
+    for r_comp in r.components() {
+        let Some(p_comp) = p_iter.next() else {
+            return p;
+        };
+        #[cfg(windows)]
+        {
+            if p_comp.as_os_str().to_string_lossy().to_ascii_lowercase()
+                != r_comp.as_os_str().to_string_lossy().to_ascii_lowercase()
+            {
+                return p;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if p_comp != r_comp {
+                return p;
+            }
+        }
+    }
+    let mut rel = PathBuf::new();
+    for comp in p_iter {
+        rel.push(comp.as_os_str());
+    }
+    rel
+}
+
+pub(crate) fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
     let c_clean = strip_verbatim(candidate);
     let r_clean = strip_verbatim(root);
     let mut c_iter = c_clean.components();
@@ -371,36 +402,38 @@ impl PathGuard {
     }
 
     pub fn validate_read(&self, raw: &str) -> Result<CanonicalPath, PathGuardError> {
-        if let Some(extra) = self.extra_for(raw) { return extra.validate_read(raw); }
-        let cp = self.resolve_checked(raw, false)?;
-        let rel = cp.rel_to(&self.canonical_root);
-        if self.is_ignored(&rel) {
-            return Err(PathGuardError::LingoIgnored(rel.to_string_lossy().into_owned()));
-        }
-        Ok(cp)
+        self.resolve_read_checked(raw).map(CheckedTarget::into_canonical)
     }
 
     pub fn validate_write(&self, raw: &str) -> Result<CanonicalPath, PathGuardError> {
-        if let Some(extra) = self.extra_for(raw) { return extra.validate_write(raw); }
-        let cp = self.resolve_checked(raw, true)?;
-        let rel = cp.rel_to(&self.canonical_root);
-        if self.is_ignored(&rel) {
-            return Err(PathGuardError::LingoIgnored(rel.to_string_lossy().into_owned()));
-        }
-        Ok(cp)
+        self.resolve_checked(raw, WriteOpKind::CreateOrOverwrite)
+            .map(CheckedTarget::into_canonical)
     }
 
     pub fn validate_delete(&self, raw: &str) -> Result<CanonicalPath, PathGuardError> {
-        if let Some(extra) = self.extra_for(raw) { return extra.validate_delete(raw); }
-        let cp = self.resolve_checked(raw, false)?;
-        if paths_equal_ci(cp.as_path(), &self.canonical_root) {
-            return Err(PathGuardError::RootDeleteForbidden);
+        self.resolve_checked(raw, WriteOpKind::Delete)
+            .map(CheckedTarget::into_canonical)
+    }
+
+    pub fn resolve_read_checked(&self, raw: &str) -> Result<CheckedTarget, PathGuardError> {
+        if let Some(extra) = self.extra_for(raw) {
+            return extra.resolve_read_checked(raw);
         }
-        let rel = cp.rel_to(&self.canonical_root);
-        if self.is_ignored(&rel) {
-            return Err(PathGuardError::LingoIgnored(rel.to_string_lossy().into_owned()));
+        self.resolve_checked_inner(raw, false, false, false)
+    }
+
+    pub fn resolve_checked(
+        &self,
+        raw: &str,
+        op: WriteOpKind,
+    ) -> Result<CheckedTarget, PathGuardError> {
+        if let Some(extra) = self.extra_for(raw) {
+            return extra.resolve_checked(raw, op);
         }
-        Ok(cp)
+        let allow_missing_tail = !matches!(op, WriteOpKind::Delete | WriteOpKind::MoveSrc);
+        let check_hardlinks = !matches!(op, WriteOpKind::Delete | WriteOpKind::MoveSrc);
+        let check_root_delete = matches!(op, WriteOpKind::Delete | WriteOpKind::MoveSrc);
+        self.resolve_checked_inner(raw, allow_missing_tail, check_hardlinks, check_root_delete)
     }
 
     pub(crate) fn lexical_segments(rel: &Path) -> Vec<String> {
@@ -482,7 +515,13 @@ impl PathGuard {
         )
     }
 
-    fn resolve_checked(&self, raw: &str, allow_missing_tail: bool) -> Result<CanonicalPath, PathGuardError> {
+    fn resolve_checked_inner(
+        &self,
+        raw: &str,
+        allow_missing_tail: bool,
+        check_hardlinks: bool,
+        check_root_delete: bool,
+    ) -> Result<CheckedTarget, PathGuardError> {
         let trimmed = raw.trim();
         let raw_input = if trimmed.is_empty() { "." } else { trimmed };
 
@@ -505,6 +544,7 @@ impl PathGuard {
         if !path_starts_with_ci(&lexical_candidate, &self.display_root) {
             return Err(PathGuardError::OutsideWorkspace(raw_input.to_string()));
         }
+        let raw_rel = rel_path_ci(&lexical_candidate, &self.display_root);
 
         // Second: walk from deepest existing ancestor and canonicalize to defeat symlinks / junctions
         let mut cursor = lexical_candidate.clone();
@@ -542,10 +582,42 @@ impl PathGuard {
             return Err(PathGuardError::SymlinkEscape(raw_input.to_string()));
         }
 
-        Ok(CanonicalPath(final_path))
+        if fs::symlink_metadata(&final_path).is_ok() {
+            if is_reparse_point(&final_path) {
+                return Err(PathGuardError::SymlinkEscape(raw_input.to_string()));
+            }
+            if check_hardlinks && has_multiple_hard_links(&final_path).unwrap_or(true) {
+                return Err(PathGuardError::HardLinkDisallowed(raw_input.to_string()));
+            }
+        }
+
+        if check_root_delete && paths_equal_ci(&final_path, &self.canonical_root) {
+            return Err(PathGuardError::RootDeleteForbidden);
+        }
+
+        let canonical = CanonicalPath(final_path);
+        let canonical_rel = canonical.rel_to(&self.canonical_root);
+        if self.is_ignored(&raw_rel) {
+            return Err(PathGuardError::LingoIgnored(
+                raw_rel.to_string_lossy().into_owned(),
+            ));
+        }
+        if self.is_ignored(&canonical_rel) {
+            return Err(PathGuardError::LingoIgnored(
+                canonical_rel.to_string_lossy().into_owned(),
+            ));
+        }
+
+        Ok(CheckedTarget::from_path_guard(
+            canonical,
+            self.display_root.clone(),
+            raw_rel,
+            canonical_rel,
+            raw_input.to_string(),
+        ))
     }
 
-    fn check_ads_and_reserved(raw: &str) -> Result<(), PathGuardError> {
+    pub(crate) fn check_ads_and_reserved(raw: &str) -> Result<(), PathGuardError> {
         let normalized_slashes = raw.replace('\\', "/");
         for (idx, seg) in normalized_slashes.split('/').enumerate() {
             if seg.is_empty() || seg == "." || seg == ".." {
@@ -578,7 +650,44 @@ impl PathGuard {
     }
 }
 
-fn normalize_win_segment(seg: &str) -> &str {
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+pub(crate) fn has_multiple_hard_links(path: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = fs::File::open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        }
+        Ok(info.nNumberOfLinks > 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(meta.nlink() > 1)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Ok(false)
+    }
+}
+
+pub(crate) fn normalize_win_segment(seg: &str) -> &str {
     if seg == "." || seg == ".." {
         seg
     } else {
