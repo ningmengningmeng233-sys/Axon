@@ -86,6 +86,7 @@ export function evaluateWechatAwayReadiness(
     kill_switched?: boolean;
     active_workspace_readonly?: boolean;
     workspace_trusted?: boolean;
+    workspace_full_auto?: boolean;
     mcp_endpoint_url?: string | null;
     config?: {
       tunnel_kind?: string;
@@ -131,7 +132,7 @@ export function evaluateWechatAwayReadiness(
         };
 
   const canWrite = !appState?.active_workspace_readonly;
-  const isTrusted = Boolean(appState?.workspace_trusted);
+  const isTrusted = Boolean(appState?.workspace_trusted || appState?.workspace_full_auto);
   const workspaceItem: WechatReadinessItem = !canWrite
     ? {
         id: 'workspaceAccess',

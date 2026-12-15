@@ -693,7 +693,7 @@ function renderOverview(): void {
       tip: topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} 字数单位` : '暂无模型记录',
     },
     {
-      label: '智枢帮你省下 (Tokens)',
+      label: '智枢帮你省下',
       value: `${formatCompactTokens(kpis.lingoball_saved_tokens)} Tokens`,
       tip: `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} Tokens（${kpis.lingoball_calls} 次重复读取省流）`,
     },

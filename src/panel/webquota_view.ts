@@ -221,8 +221,8 @@ export function classifyWebQuotaBannerError(
   if (
     status &&
     status.enabled &&
-    (status.stage === 'running' || status.stage === 'reusing_external') &&
-    status.accounts.length === 0
+    ((status.stage === 'running' && status.accounts.length === 0) ||
+      (status.stage === 'reusing_external' && status.accounts.length === 0 && status.models.length === 0))
   ) {
     return {
       kind: 'not_logged_in',
@@ -319,7 +319,7 @@ export function renderWebQuotaHomeCard(
     mk('span', `wq-status-pill is-${badgeInfo.tone}`, badgeInfo.text),
   );
   if (isCollapsed) {
-    titleLeft.append(mk('span', 'module-meta', '未开启，不计入上方用量'));
+    titleLeft.append(mk('span', 'module-meta', '不计入上方用量'));
   }
 
   const headActions = mk('div', 'module-head-actions');
@@ -354,8 +354,10 @@ export function renderWebQuotaHomeCard(
     cell.append(mk('span', 'wq-home-metric-val', value), mk('span', 'wq-home-metric-lbl', label));
     return cell;
   };
+  const accountsMetricValue =
+    effective.stage === 'reusing_external' && activeAccounts === 0 ? '本机中继' : `${activeAccounts} 个`;
   statsRow.append(
-    mkMetric('已连账号', `${activeAccounts} 个`),
+    mkMetric('已连账号', accountsMetricValue),
     mkMetric('今日用量', formatCompactTokens(effective.today_tokens)),
     mkMetric('可用模型', `${effective.models.length} 个`),
   );
@@ -624,7 +626,10 @@ export function createWebQuotaView(
     const card = mk('section', 'subview-card wq-card');
     const head = mk('div', 'wq-card-head');
     const step1Done = cur.stage === 'running' || cur.stage === 'reusing_external';
-    const step2Done = cur.extension_last_sync_ms != null || cur.accounts.length > 0;
+    const step2Done =
+      (cur.stage === 'reusing_external' && cur.models.length > 0) ||
+      cur.extension_last_sync_ms != null ||
+      cur.accounts.length > 0;
     const step3Done = Boolean(testResult?.ok);
     const doneCount = Number(step1Done) + Number(step2Done) + Number(step3Done);
 
@@ -721,7 +726,7 @@ export function createWebQuotaView(
 
     const step1Desc = step1Done
       ? cur.stage === 'reusing_external'
-        ? '已自动复用本机运行中的中继服务（8084），不重复启动进程。'
+        ? `已自动复用本机运行中的上游中继（8084），并通过智枢本地端口 ${cur.relay_port || 18084} 统一代理接入，不重复启动进程。`
         : '本地网关与中继服务已就绪，严格仅监听本机 127.0.0.1。'
       : '首次使用自动下载官方网关（SHA-256 校验），不额外占桌面安装包体积。';
     bodyWrap.appendChild(mkStepRow(1, step1Done, '第 1 步：下载并启动引擎', step1Desc, s1Actions, s1Extra));
@@ -758,9 +763,12 @@ export function createWebQuotaView(
       s2Actions.appendChild(guideBtn);
     }
 
-    const syncHint = cur.extension_last_sync_ms
-      ? `最近同步：${formatRelativeTime(cur.extension_last_sync_ms)}（已连 ${cur.accounts.length} 个账号）`
-      : '装好扩展后，打开 gemini.google.com 登录并开启扩展内的「网页额度同步」。';
+    const syncHint =
+      cur.stage === 'reusing_external' && cur.accounts.length === 0
+        ? '已复用本机中继服务（8084），登录态由本机原有中继管理，无需重复同步。'
+        : cur.extension_last_sync_ms
+          ? `最近同步：${formatRelativeTime(cur.extension_last_sync_ms)}（已连 ${cur.accounts.length} 个账号）`
+          : '装好扩展后，打开 gemini.google.com 登录并开启扩展内的「网页额度同步」。';
     bodyWrap.appendChild(mkStepRow(2, step2Done, '第 2 步：安装扩展并登录 Gemini', syncHint, s2Actions));
 
     // 第 3 步：发一句话测通
@@ -860,7 +868,12 @@ export function createWebQuotaView(
       return box;
     };
     kpiGrid.append(
-      mkKpi('已连账号', `${activeAccounts} / ${cur.accounts.length}`),
+      mkKpi(
+        '已连账号',
+        cur.stage === 'reusing_external' && cur.accounts.length === 0
+          ? '本机托管'
+          : `${activeAccounts} / ${cur.accounts.length}`,
+      ),
       mkKpi('今日用量', formatCompactTokens(cur.today_tokens)),
       mkKpi('可用模型', `${cur.models.length}`),
       mkKpi('本机端口', cur.relay_port ? String(cur.relay_port) : '—'),
@@ -915,7 +928,15 @@ export function createWebQuotaView(
 
     const accList = mk('div', 'wq-account-list');
     if (cur.accounts.length === 0) {
-      accList.appendChild(mk('div', 'empty-quiet', '暂无已同步的谷歌账号，请在浏览器扩展开启同步后等待自动推送'));
+      accList.appendChild(
+        mk(
+          'div',
+          'empty-quiet',
+          cur.stage === 'reusing_external'
+            ? '当前正在复用本机已有中继服务（8084），账号登录态由本机原有中继托管，下方可用模型可直接调用。'
+            : '暂无已同步的谷歌账号，请在浏览器扩展开启同步后等待自动推送',
+        ),
+      );
     } else {
       for (const acc of cur.accounts) {
         const row = mk('div', 'wq-account-row');
@@ -1014,7 +1035,7 @@ export function createWebQuotaView(
       const box = mk('div', 'wq-target-box');
       box.append(mk('div', 'wq-target-title', title), mk('div', 'wq-target-desc', desc));
       const row = mk('div', 'wq-btn-row');
-      const connBtn = mk('button', primary ? 'ctrl-btn wq-btn-primary' : 'ctrl-btn', `一键接入${title}`);
+      const connBtn = mk('button', primary ? 'ctrl-btn wq-btn-primary' : 'ctrl-btn', `一键接入 ${title}`);
       connBtn.type = 'button';
       connBtn.disabled = Boolean(busyAction) || !cur.enabled;
       connBtn.addEventListener('click', () => handleConnect(target, title));
@@ -1300,9 +1321,30 @@ export function createWebQuotaView(
         const urlBox = mk('div', 'wq-endpoint-box');
         urlBox.appendChild(mk('code', 'wq-code-inline', visibleRemoteUrl));
         const copyRemoteBtn = mkCopyButton('ctrl-btn wq-btn-primary', '复制远程地址');
-        copyRemoteBtn.addEventListener('click', () =>
-          void copyPlainText(visibleRemoteUrl, copyRemoteBtn, '远程接入地址已复制到剪贴板'),
-        );
+        copyRemoteBtn.addEventListener('click', () => {
+          const seq = ++copyReqSeq;
+          if (!isTauriRuntime()) {
+            toast('预览模式暂不支持剪贴板写入');
+            return;
+          }
+          void ipc
+            .webquotaCopyRemoteUrl()
+            .then((ok) => {
+              if (seq !== copyReqSeq || disposed) return;
+              if (ok) {
+                flashCopySuccess(copyRemoteBtn);
+                toast('完整远程接入地址（含专用密钥）已复制到剪贴板');
+              } else {
+                copyRemoteBtn.classList.remove('is-copy-ok');
+                toast('远程地址暂不可用，请确认稳连线路在线');
+              }
+            })
+            .catch((err: unknown) => {
+              if (seq !== copyReqSeq || disposed) return;
+              copyRemoteBtn.classList.remove('is-copy-ok');
+              toast(formatIpcError(err));
+            });
+        });
         urlBox.appendChild(copyRemoteBtn);
         remotePanel.appendChild(urlBox);
       } else {

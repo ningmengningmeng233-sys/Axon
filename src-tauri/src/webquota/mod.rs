@@ -492,7 +492,7 @@ impl WebQuotaManager {
         let plan_opt = self.plan.read().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(StackPlan::OwnGateway { gateway_port, .. }) = plan_opt {
             if !admin_token.trim().is_empty() {
-                let acc_url = format!("http://127.0.0.1:{}/admin/api/accounts", gateway_port);
+                let acc_url = format!("http://127.0.0.1:{}/admin/api/cookies", gateway_port);
                 if let Ok(resp) = self
                     .http_client
                     .get(&acc_url)
@@ -506,12 +506,10 @@ impl WebQuotaManager {
                     if resp.status().is_success() {
                         if let Ok(val) = resp.json::<Value>().await {
                             let parsed = parse_accounts_status(&val);
-                            if !parsed.is_empty() {
-                                *self
-                                    .accounts_cache
-                                    .write()
-                                    .unwrap_or_else(|p| p.into_inner()) = parsed;
-                            }
+                            *self
+                                .accounts_cache
+                                .write()
+                                .unwrap_or_else(|p| p.into_inner()) = parsed;
                         }
                     }
                 }
@@ -769,7 +767,7 @@ impl WebQuotaManager {
             tunnel_url
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
-                .map(|u| format!("{}/webquota/<remote-key>", u.trim_end_matches('/')))
+                .map(|u| format!("{}/webquota/<remote-key>/v1", u.trim_end_matches('/')))
         } else {
             None
         };
@@ -800,6 +798,23 @@ impl WebQuotaManager {
             proxy_ok: self.proxy_ok.load(Ordering::SeqCst),
             extension_last_sync_ms,
         }
+    }
+
+    pub fn build_remote_base_url(
+        &self,
+        cfg: &WebQuotaConfig,
+        remote_key: &str,
+        tunnel_url: Option<&str>,
+    ) -> Option<String> {
+        if !cfg.remote_enabled || self.remote_gate.is_cloudflare_only() {
+            return None;
+        }
+        let key = remote_key.trim();
+        let base = tunnel_url.map(str::trim).filter(|u| !u.is_empty())?;
+        if key.is_empty() {
+            return None;
+        }
+        Some(format!("{}/webquota/{}/v1", base.trim_end_matches('/'), key))
     }
 }
 
@@ -835,12 +850,22 @@ fn parse_accounts_status(val: &Value) -> Vec<WebQuotaAccountStatus> {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("账号 {}", authuser));
-        let health = obj
-            .get("health")
-            .or_else(|| obj.get("status"))
+        let status_str = obj
+            .get("status")
             .and_then(|v| v.as_str())
-            .unwrap_or("ok")
-            .to_string();
+            .map(str::trim)
+            .unwrap_or("");
+        let health = if status_str.eq_ignore_ascii_case("disabled") {
+            "disabled".to_string()
+        } else {
+            obj.get("health")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| if status_str.is_empty() { None } else { Some(status_str) })
+                .unwrap_or("ok")
+                .to_string()
+        };
         out.push(WebQuotaAccountStatus {
             label,
             authuser,
@@ -903,5 +928,30 @@ mod tests {
         assert!(!json_str.contains("remote_key"));
         assert!(!json_str.contains("gateway_api_key"));
         assert!(!json_str.contains("admin_token"));
+        assert!(status.remote_url.as_deref().unwrap().ends_with("/webquota/<remote-key>/v1"));
+        assert_eq!(
+            mgr.build_remote_base_url(&cfg, &secrets.remote_key, Some("https://demo.ts.net/")),
+            Some(format!("https://demo.ts.net/webquota/{}/v1", secrets.remote_key))
+        );
+    }
+
+    #[test]
+    fn parse_accounts_handles_real_admin_cookies_envelope_and_disabled_status() {
+        let payload = json!({
+            "total": 2,
+            "enabled": 1,
+            "items": [
+                { "id": 7, "label": "主号", "authuser": 0, "status": "enabled", "health": "ok" },
+                { "id": 8, "label": "备用号", "authuser": 1, "status": "disabled", "health": "ok" }
+            ]
+        });
+        let parsed = parse_accounts_status(&payload);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].label, "主号");
+        assert_eq!(parsed[0].authuser, 0);
+        assert_eq!(parsed[0].health, "ok");
+        assert_eq!(parsed[1].label, "备用号");
+        assert_eq!(parsed[1].authuser, 1);
+        assert_eq!(parsed[1].health, "disabled");
     }
 }

@@ -1385,7 +1385,7 @@ export function classifyActionableError(
       '本机 AI 历史扫描超时（日志体量较大），与网络无关',
       false,
       [ACT_FAST, ACT_CLEAR, ACT_RETRY_SCAN],
-      '本机 AI 历史记录体积很大（例如 Antigravity 会话目录过大），完整扫描超过 60 秒，与网络无关' +
+      '本机 AI 历史记录体积很大（例如 Antigravity 会话目录过大），扫描耗尽了超时预算，与网络无关' +
         (cleanedDetail ? `（原始信息：${cleanedDetail}）` : ''),
     );
   }
@@ -1776,6 +1776,7 @@ export const ipc = {
     isTauriRuntime() ? c<WebQuotaStatus>('get_webquota_status') : Promise.resolve(createEmptyWebQuotaStatus()),
   webquotaEnable: (enabled: boolean) => c<WebQuotaStatus>('webquota_enable', { enabled }),
   webquotaCopyKey: (kind: WebQuotaKeyKind) => c<boolean>('webquota_copy_key', { kind }),
+  webquotaCopyRemoteUrl: z<boolean>('webquota_copy_remote_url'),
   webquotaRotateKey: (kind: WebQuotaKeyKind) => c<WebQuotaStatus>('webquota_rotate_key', { kind }),
   webquotaSetRemote: (enabled: boolean) => c<WebQuotaStatus>('webquota_set_remote', { enabled }),
   webquotaTestPrompt: z<WebQuotaTestPromptResult>('webquota_test_prompt'),

@@ -590,11 +590,18 @@ pub async fn apply_runtime_config(base: &str, admin_token: &str) -> Result<(), S
         ));
     }
 
-    let mut doc: serde_json::Value = get_resp
+    let doc: serde_json::Value = get_resp
         .json()
         .await
         .map_err(|e| format!("解析网关运行配置失败: {}", e))?;
-    let Some(obj) = doc.as_object_mut() else {
+    // gemini-web2api-go GET /admin/api/config returns { config: {...}, deploy: {...}, models: [...] },
+    // while PUT /admin/api/config expects the inner flat config object. Unwrap if present.
+    let mut cfg_doc = doc
+        .get("config")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(doc);
+    let Some(obj) = cfg_doc.as_object_mut() else {
         return Err("网关运行配置不是 JSON 对象".to_string());
     };
     obj.insert("proxy_cooldown_min".to_string(), serde_json::json!(1));
@@ -608,7 +615,7 @@ pub async fn apply_runtime_config(base: &str, admin_token: &str) -> Result<(), S
     let put_resp = client
         .put(&url)
         .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .json(&doc)
+        .json(&cfg_doc)
         .send()
         .await
         .map_err(|e| format!("写入网关运行配置失败: {}", e))?;
@@ -886,6 +893,53 @@ mod tests {
         assert_eq!(body["max_prompt_bytes"], 128000);
         assert_eq!(body["unknown_custom_field"], "preserve-me");
         assert_eq!(body["nested_extra"]["k"], 42);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_runtime_config_unwraps_gateway_config_envelope() {
+        let put_body: Arc<StdMutex<Option<serde_json::Value>>> = Arc::new(StdMutex::new(None));
+        let app = Router::new()
+            .route(
+                "/admin/api/config",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "config": {
+                            "retry_attempts": 2,
+                            "proxy_cooldown_min": 120,
+                            "multi_turn": true,
+                            "stream_idle_timeout_sec": 30,
+                            "max_prompt_bytes": 65536
+                        },
+                        "deploy": { "port": 18083 },
+                        "models": ["gemini-4-neon"]
+                    }))
+                })
+                .put(
+                    |AxumState(put_body): AxumState<Arc<StdMutex<Option<serde_json::Value>>>>,
+                     body: Bytes| async move {
+                        *put_body.lock().unwrap() = serde_json::from_slice(&body).ok();
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&put_body));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        apply_runtime_config(&format!("http://{}", addr), "adm-tok").await.unwrap();
+        let body = put_body.lock().unwrap().clone().expect("PUT body");
+        assert!(body.get("config").is_none(), "PUT body should be unwrapped inner config");
+        assert!(body.get("deploy").is_none());
+        assert_eq!(body["retry_attempts"], 2);
+        assert_eq!(body["proxy_cooldown_min"], 1);
+        assert_eq!(body["multi_turn"], false);
+        assert_eq!(body["stream_idle_timeout_sec"], 180);
+        assert_eq!(body["max_prompt_bytes"], 128000);
         srv.abort();
     }
 

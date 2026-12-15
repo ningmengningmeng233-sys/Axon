@@ -11,7 +11,7 @@ pub use crate::monitor::daily_spend::{
 };
 use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms, sort_limits_soonest_first};
 use crate::monitor::tokscale::{
-    clear_tokscale_cache_dirs, client_display_label, ensure_tokscale_binary,
+    client_display_label, ensure_tokscale_binary,
     is_tokscale_timeout_error, normalize_project_identity, parse_tokscale_graph_json,
     parse_tokscale_windowed_models_json, query_tokscale_version,
     run_hidden_command_stdout_with_proxy, run_pre_scan_self_syncs, DailyClientModelRecord,
@@ -736,8 +736,8 @@ impl MonitorEngine {
                 };
 
                 const TOKSCALE_ONLINE_TIMEOUT: Duration = Duration::from_secs(8);
-                const TOKSCALE_OFFLINE_TIMEOUT: Duration = Duration::from_secs(60);
-                const TOKSCALE_FAST_TIMEOUT: Duration = Duration::from_secs(30);
+                const TOKSCALE_OFFLINE_TIMEOUT: Duration = Duration::from_secs(180);
+                const TOKSCALE_FAST_TIMEOUT: Duration = Duration::from_secs(150);
 
                 let graph_fast_owned = build_tokscale_graph_args(true, Some(&recent_since_iso));
                 let graph_fast_refs: Vec<&str> = graph_fast_owned.iter().map(String::as_str).collect();
@@ -858,8 +858,8 @@ impl MonitorEngine {
                     (g_out, w_out)
                 };
 
-                // Silent self-healing on full-scan timeout: clear corrupted cache shards and
-                // immediately retry a fast recent-30-day --offline scan instead of surfacing a 60s error.
+                // Silent self-healing on full-scan timeout: keep existing warm cache intact and
+                // immediately retry a fast recent-30-day --offline scan instead of wiping cache or surfacing an error.
                 let graph_timed_out = graph_out
                     .as_ref()
                     .err()
@@ -870,10 +870,7 @@ impl MonitorEngine {
                     .is_some_and(|e| is_tokscale_timeout_error(e));
                 if !fast_scan_configured && (graph_timed_out || win_timed_out) {
                     timeout_fallback_triggered = true;
-                    let clear_report = tokio::task::spawn_blocking(clear_tokscale_cache_dirs)
-                        .await
-                        .unwrap_or_default();
-                    cache_clear_failed_count = clear_report.failed_paths.len();
+                    cache_clear_failed_count = 0;
                     fast_scan_active = true;
                     if ran_graph && graph_timed_out {
                         graph_out = run_hidden_command_stdout_with_proxy(
@@ -2950,7 +2947,10 @@ fn main() {{
         assert!(graph_args.contains(&"--offline".to_string()));
 
         let win_args = build_tokscale_window_args(true, today, true);
-        assert!(win_args.contains(&"--since".to_string()));
+        assert!(
+            !win_args.contains(&"--since".to_string()),
+            "tokscale forbids --since together with --window"
+        );
         assert!(win_args.contains(&"--offline".to_string()));
         assert!(win_args.contains(&format!("all:{}:", since_iso)));
 
@@ -3074,9 +3074,17 @@ fn main() {
         .trim()
         .to_string();
     let has_since = args.iter().any(|a| a == "--since");
+    let has_bounded_all = args
+        .iter()
+        .any(|a| a.starts_with("all:") && a != "all::");
+    let has_window = args.iter().any(|a| a == "--window");
+    if has_since && has_window {
+        eprintln!("error: the argument '--since <SINCE>' cannot be used with '--window <NAME:SINCE:UNTIL>'");
+        process::exit(2);
+    }
 
-    if mode == "timeout_full_ok_30d" && !has_since {
-        eprintln!("tokscale timed out after 60s");
+    if mode == "timeout_full_ok_30d" && !has_since && !has_bounded_all {
+        eprintln!("tokscale timed out after 120s");
         process::exit(1);
     }
 
@@ -3422,10 +3430,8 @@ pub(crate) fn build_tokscale_window_args(
 ) -> Vec<String> {
     let mut args = vec!["--json".to_string()];
     let recent_floor = today_epoch - 29;
-    if recent_only {
-        args.push("--since".to_string());
-        args.push(epoch_days_to_iso(recent_floor));
-    }
+    // Note: tokscale CLI strictly rejects combining --since with --window.
+    // Recent-only scans bound every --window range directly to recent_floor below.
     if offline {
         args.push("--offline".to_string());
     }

@@ -524,7 +524,7 @@ test('Track 2D dashboard contracts: Glisse, zero Emoji, units, range=all, cache 
   assert.match(dashMain, /beforeunload/);
   assert.match(dashMain, /periods\.all\.cost_usd/);
   assert.match(dashMain, /usd_to_cny/);
-  assert.match(dashMain, /智枢帮你省下.*Tokens/);
+  assert.match(dashMain, /智枢帮你省下[\s\S]{0,80}Tokens/);
 
   assert.match(fpSrc, /computeCacheHitRate\(/);
   assert.match(bfpSrc, /renderIconHtml\(/);

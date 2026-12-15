@@ -222,7 +222,8 @@ export const VENDOR_COLORS: Readonly<Record<string, string>> = {
   zed: '#4173e7',
   mimo: '#f59e0b',
   muse: '#0866ff',
-  zcode: '#38bdf8',
+  zcode: '#10b981',
+  commandcode: '#f59e0b',
   kiro: '#9046ff',
   codebuddy: '#6c4dff',
   workbuddy: '#0dc8a5',
@@ -275,6 +276,8 @@ export const VENDOR_LABELS: Readonly<Record<string, string>> = {
   qwen: '通义千问',
   mimo: 'MiMo',
   muse: 'Muse',
+  zcode: 'ZCode',
+  commandcode: 'Command Code',
   thirdparty: '第三方中转 API',
 };
 

@@ -6240,6 +6240,29 @@ mod commands {
     }
 
     #[tauri::command]
+    pub fn webquota_copy_remote_url(
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<bool, AppError> {
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+        state.webquota_remote.set_cloudflare_only(cf_only);
+        let Some(full_url) = state.webquota.build_remote_base_url(
+            &wq_cfg,
+            &wq_secrets.remote_key,
+            tunnel_url.as_deref(),
+        ) else {
+            return Ok(false);
+        };
+        Ok(copy_text_to_clipboard_hidden(&full_url))
+    }
+
+    #[tauri::command]
     pub fn webquota_rotate_key(
         state: State<'_, Arc<AppRuntimeState>>,
         kind: String,
@@ -6668,6 +6691,7 @@ pub fn run() {
             commands::get_webquota_status,
             commands::webquota_enable,
             commands::webquota_copy_key,
+            commands::webquota_copy_remote_url,
             commands::webquota_rotate_key,
             commands::webquota_set_remote,
             commands::webquota_test_prompt,

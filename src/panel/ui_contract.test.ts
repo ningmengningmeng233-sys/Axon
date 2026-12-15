@@ -61,6 +61,7 @@ import {
   isTauriRuntime,
   TAURI_EVENTS,
   type SwitchWorkspaceOutcome,
+  type WebQuotaStatus,
   type WorkspaceRulesPayload,
 } from '../shared/ipc.ts';
 import {
@@ -2711,4 +2712,72 @@ test('M-REL / n1 contracts: v2.2.0 version alignment, MiB size units, and releas
   assert.match(bundleGate, /860160/);
   assert.match(bundleGate, /wm-verify/);
   assert.match(bundleGate, /\\u6c34\\u5370/);
+});
+
+test('R6 live audit fixes: webquota reusing_external, full-auto readiness/dedup, status bar hydration, smooth zero-day curve & wide panel layout', async () => {
+  const root = new URL('../../', import.meta.url);
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
+  const bridgeFp = readFileSync(new URL('src/dashboard/bridge_fp_view.ts', root), 'utf8');
+  const wqSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
+  const { renderWebQuotaHomeCard, classifyWebQuotaBannerError } = await import('./webquota_view.ts');
+
+  // 1. webquotaCopyRemoteUrl IPC + reusing_external renders cleanly without false login warning
+  assert.equal(typeof ipc.webquotaCopyRemoteUrl, 'function');
+  assert.match(wqSrc, /webquotaCopyRemoteUrl/);
+  const reusingStatus: WebQuotaStatus = {
+    enabled: true,
+    stage: 'reusing_external',
+    gateway: { state: 'running', pid: 0, port: 8084 },
+    relay_port: 18084,
+    local_base_url: 'http://127.0.0.1:18084/v1',
+    remote_enabled: true,
+    remote_url: 'https://pc.tail123.ts.net/webquota/<remote-key>/v1',
+    accounts: [],
+    models: ['gemini-3.1-pro', 'gemini-4-neon'],
+    today_tokens: 0,
+    last_error: null,
+    proxy_ok: true,
+    extension_last_sync_ms: null,
+  };
+  assert.equal(
+    classifyWebQuotaBannerError(reusingStatus, null),
+    null,
+    'reusing_external with models must not show false not_logged_in error',
+  );
+  await withDomEnv({}, () => {
+    const homeCard = new FakeDomNode('SECTION');
+    renderWebQuotaHomeCard(homeCard as unknown as HTMLElement, reusingStatus, {
+      onOpenManage: () => {},
+      onEnableAndOpen: () => {},
+    });
+    assert.match(homeCard.textContent, /本机中继/);
+  });
+
+  // 2. WeChat away readiness treats workspace_full_auto as trusted
+  const fullAutoReport = evaluateWechatAwayReadiness(
+    {
+      kill_switched: false,
+      active_workspace_readonly: false,
+      workspace_trusted: false,
+      workspace_full_auto: true,
+      config: { auto_connect: true, auto_reconnect_tunnel: true, keep_awake_on_tunnel: true },
+    },
+    { active_mcp_endpoint: 'https://pc.tail123.ts.net/mcp/tok_123456' },
+    { platform: 'windows', ac_sleep_timeout_mins: 0, power_plan_name: '高性能', oauth_min_remaining_days: 30 },
+  );
+  assert.equal(fullAutoReport.items.find((i) => i.id === 'workspaceAccess')?.status, 'ok');
+
+  // 3. Status bar hydration, exception dedup, dark preview for glass skin, wide-panel layout, light dashboard contrast & vendor labels
+  assert.match(panelMain, /let monitorHydrated = false/);
+  assert.match(panelMain, /if \(snap\.workspace_trusted && !snap\.workspace_full_auto\)/);
+  assert.match(panelMain, /preset\.surfaceStyle === 'glass'/);
+  assert.match(panelCss, /\.shell\.is-wide-panel \.module-activity\s*\{[^}]*grid-template-columns:/);
+  assert.match(panelCss, /\.limits-list\s*\{[^}]*repeat\(auto-fit,/);
+  assert.match(panelCss, /\.refresh-mini-btn\.is-refreshing \.refresh-glyph/);
+  assert.match(dashCss, /html\[data-theme="light"\] \.dash-warning-banner/);
+  assert.doesNotMatch(bridgeFp, /粘回回复研判/);
+  assert.equal(getVendorLabel('zcode'), 'ZCode');
+  assert.equal(getVendorLabel('commandcode'), 'Command Code');
 });

@@ -155,7 +155,7 @@
               <button class="currency-seg-btn" data-currency="CNY" type="button" aria-pressed="true">¥</button>
               <button class="currency-seg-btn" data-currency="USD" type="button" aria-pressed="false">$</button>
             </div>
-            <button id="btn-refresh-monitor" class="micro-btn refresh-mini-btn" type="button" title="刷新全机 AI 用量">↻</button>
+            <button id="btn-refresh-monitor" class="micro-btn refresh-mini-btn" type="button" title="刷新全机 AI 用量"><span class="refresh-glyph" aria-hidden="true">↻</span></button>
           </div>
         </div>
         <div id="overview-body" class="overview-body">
@@ -301,7 +301,7 @@
       <div class="settings-split-layout">
         <nav class="settings-sidebar" aria-label="设置分组导航">
           <div class="settings-search-bar">
-            <input id="settings-search-input" type="text" placeholder="搜索设置：快捷键、透明度、额度、侧边条、导出…" autocomplete="off" />
+            <input id="settings-search-input" type="text" placeholder="搜索设置项…" autocomplete="off" />
             <button id="btn-clear-search" class="micro-btn" type="button" hidden>清空</button>
           </div>
           <div id="settings-nav-list" class="settings-nav-list">
@@ -439,7 +439,7 @@
                 <div class="settings-item-row">
                   <span class="settings-item-label">每日花费警戒线（0 为关闭）</span>
                   <div style="display:flex;gap:6px;align-items:center">
-                    <select id="sel-budget-currency" style="width:66px">
+                    <select id="sel-budget-currency" style="width:86px">
                       <option value="CNY">¥ CNY</option>
                       <option value="USD">$ USD</option>
                     </select>

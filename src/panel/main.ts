@@ -460,6 +460,7 @@ function initPanelUi(): void {
   let currentSnap: AppStateSnapshot | null = null;
   let currentRemoteConfig: RemoteConfigState | null = null;
   let currentMonitor: MonitorSnapshot = createEmptyMonitorSnapshot('CNY');
+  let monitorHydrated = false;
   let currentSessions: ActivitySessionGroup[] = [];
   let currentCheckpoints: CheckpointSummary[] = [];
   let cloudConnWsId: string | null = null;
@@ -598,7 +599,10 @@ function initPanelUi(): void {
       card.dataset.presetId = preset.id;
 
       const preview = mk('span', 'theme-card-preview');
-      preview.style.background = preset.surface.card;
+      preview.style.background =
+        preset.surfaceStyle === 'glass'
+          ? `linear-gradient(135deg, ${preset.colors.bg}, ${preset.surface.popover})`
+          : preset.surface.card;
       preview.style.borderColor = preset.surface.cardBorder;
       const horizonA = mk('span', 'theme-card-horizon');
       horizonA.style.background = preset.surface.horizonA;
@@ -1372,12 +1376,16 @@ function initPanelUi(): void {
         : '正在自动下载并校验全机 AI 扫描引擎，完成后立即开扫…';
     }
     if (!bar) return;
-    if (actEl) {
-      actEl.replaceChildren();
-      actEl.hidden = true;
+    if (activePanelView === 'webquota') {
+      bar.hidden = true;
+      return;
     }
 
     if (!isTauriRuntime()) {
+      if (actEl) {
+        actEl.replaceChildren();
+        actEl.hidden = true;
+      }
       bar.hidden = false;
       bar.className = 'monitor-status-bar';
       setTxt('monitor-status-text', '静态浏览器预览模式（连接桌面内核后显示本机实扫数据）');
@@ -1385,13 +1393,25 @@ function initPanelUi(): void {
       return;
     }
     if (currentMonitor.loading) {
-      // 扫描态收拢到标题栏固定徽标，避免顶部插条弹跳导致 35px CLS 抖动
-      if (!bar.classList.contains('is-offline')) bar.hidden = true;
+      // 扫描态收拢到标题栏固定徽标；无真实错误时立即清掉旧告警，有真实错误时保留恢复按钮不清空
+      if (!currentMonitor.last_error) {
+        bar.hidden = true;
+        bar.className = 'monitor-status-bar';
+        if (actEl) {
+          actEl.replaceChildren();
+          actEl.hidden = true;
+        }
+        if (retryBtn) retryBtn.hidden = true;
+      }
       return;
     }
-    // 仅当用量扫描真实失败或引擎不可用（排除首次启动尚在载入缓存的短暂状态）时才显示全局告警
+    if (actEl) {
+      actEl.replaceChildren();
+      actEl.hidden = true;
+    }
+    // 仅当用量扫描真实失败或引擎不可用（排除首次启动尚未拿到内核快照的短暂状态）时才显示全局告警
     const hasCachedTotals = Boolean(currentMonitor.periods?.today?.total_tokens || currentMonitor.daily_history?.length);
-    const engineMissingAfterBoot = !currentMonitor.tokscale_available && (!hasCachedTotals || currentMonitor.last_scan_ms > 0);
+    const engineMissingAfterBoot = monitorHydrated && !currentMonitor.tokscale_available && !hasCachedTotals;
     if (currentMonitor.last_error || engineMissingAfterBoot) {
       bar.hidden = false;
       bar.className = 'monitor-status-bar is-offline';
@@ -1992,6 +2012,9 @@ function initPanelUi(): void {
       }
 
       if (diskFallback.length > 0) {
+        if (groups.length > 0) {
+          list.appendChild(mk('div', 'sessions-section-sep', '本机文件改前备份（可随时还原）'));
+        }
         for (const cp of diskFallback.slice(0, Math.max(5, maxGroups))) {
           const card = mk('div', 'session-card');
           const head = mk('div', 'session-head');
@@ -2285,6 +2308,7 @@ function initPanelUi(): void {
   const switchPanelView = (view: ActivePanelView) => {
     activePanelView = view;
     closeSettingsDrawer();
+    renderMonitorStatusBar();
     renderActiveSubview();
     syncWebQuotaPolling();
     if (view === 'webquota') {
@@ -2397,6 +2421,7 @@ function initPanelUi(): void {
   };
 
   const renderMonitorSnapshot = (snap: MonitorSnapshot) => {
+    monitorHydrated = true;
     currentMonitor = snap;
     if (snap.currency) currentCurrency = snap.currency;
     syncCurrencyToggle();
@@ -2874,7 +2899,7 @@ function initPanelUi(): void {
         chip.append(lbl, revBtn);
         wsExcBar.appendChild(chip);
       }
-      if (snap.workspace_trusted) {
+      if (snap.workspace_trusted && !snap.workspace_full_auto) {
         const chip = mk('span', 'ws-exc-chip');
         const lbl = mk('span', undefined, '例外：始终允许此文件夹');
         const revBtn = mk('button', 'ws-exc-revoke', '收回');

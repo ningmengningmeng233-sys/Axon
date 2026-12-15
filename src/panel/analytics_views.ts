@@ -493,18 +493,32 @@ function buildObservedDateSet(
   todayKey: string,
 ): Set<string> {
   const set = new Set<string>();
+  let earliest = '';
   for (const row of monitor.daily_history) {
     const key = String(row.date || '').slice(0, 10);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(key)) set.add(key);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+      set.add(key);
+      if (!earliest || key < earliest) earliest = key;
+    }
   }
   const todayStats = monitor.periods.today;
-  if (
+  const hasCompletedScan =
     monitor.last_scan_ms > 0 ||
     (todayStats?.total_tokens ?? 0) > 0 ||
     (todayStats?.cost_usd ?? 0) > 0 ||
-    (todayStats?.message_count ?? 0) > 0
-  ) {
+    (todayStats?.message_count ?? 0) > 0;
+  if (hasCompletedScan) {
     set.add(todayKey);
+    // tokscale 仅输出有用量的活跃日；最早记录到今日之间的零用量日属于“已扫描但当日无调用”，
+    // 不应视为缺失断层，避免趋势曲线在休息日中间裂开。
+    if (earliest && earliest < todayKey) {
+      const floorKey = shiftIsoDate(todayKey, -399);
+      let cursor = earliest < floorKey ? floorKey : earliest;
+      for (let i = 0; i <= 400 && cursor <= todayKey; i += 1) {
+        set.add(cursor);
+        cursor = shiftIsoDate(cursor, 1);
+      }
+    }
   }
   return set;
 }
@@ -1593,7 +1607,8 @@ export function renderModelsDeepView(
     const speedPart = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
     const subMeta = mk('div', 'model-rank-sub');
     subMeta.appendChild(mk('span', undefined, `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`));
-    if (callbacks.onOpenFingerprint) {
+    const isInternalBridge = m.client_id === 'lingoball' || m.model === 'mcp-bridge';
+    if (callbacks.onOpenFingerprint && !isInternalBridge) {
       const fpBtn = mk('button', 'model-fp-btn', '模型验真 ↗');
       fpBtn.type = 'button';
       fpBtn.title = `前往用量统计对「${m.model}」进行模型验真`;

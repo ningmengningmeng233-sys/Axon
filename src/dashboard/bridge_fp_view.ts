@@ -98,12 +98,14 @@ function peerCard(p: BridgePeerProfile): string {
 
   return (
     `<div class="bfp-peer">`
+    + `<div class="bfp-peer-head">`
     + `<div class="bfp-row">`
     + `<strong class="bfp-peer-name">${x(p.display_name)}</strong>`
     + version
     + `<span class="fp-tg info">${x(p.transport_mode)}</span>`
     + samplingChip(p.supports_sampling)
     + `<span class="bfp-time">${x(formatRelativeTime(p.last_seen_ms))}</span>`
+    + `</div>`
     + `<button class="dash-mini-btn" type="button" data-bfp-fill="${x(p.display_name)}">设为被测对象</button>`
     + `</div>`
     + `<div class="bfp-line">${x(stack)}</div>`
@@ -258,7 +260,7 @@ export function createBridgeFingerprintController(
         return;
       }
       flashCopySuccess($('bfpCopyPromptBtn'));
-      showToast(`已复制「${target}」动态评测题，发送给对方后可自动交卷或粘回回复研判`);
+      showToast(`已复制「${target}」动态评测题，发送给对方后可自动交卷或粘贴回复研判`);
     } catch (err) {
       showToast(`复制动态评测题失败：${formatIpcError(err)}`);
     }
