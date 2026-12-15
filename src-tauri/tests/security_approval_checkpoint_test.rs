@@ -44,8 +44,13 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
     assert!(matches!(decision, ApprovalDecision::ParkedRetry));
     assert_eq!(gate.pending_count(), 1);
 
-    // Wait past remind_after (90ms) while still pending -> reminder fires once
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    // Wait past remind_after (90ms) while still pending -> reminder fires once (bounded poll avoids Windows timer jitter)
+    let poll_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while reminders.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < poll_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(reminders.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(reminders.load(Ordering::SeqCst), 1);
 
     // Approve parked item -> issues 10-min single-use pass for same non-redline fingerprint
