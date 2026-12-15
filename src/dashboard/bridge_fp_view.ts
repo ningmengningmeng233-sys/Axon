@@ -115,6 +115,12 @@ function peerCard(p: BridgePeerProfile): string {
   );
 }
 
+function formatFamilyHint(r: BridgeQuizReport): string {
+  const fam = (r.suspected_family || '').trim();
+  const isUncertain = !fam || /线索不足|无法研判|未知/.test(fam);
+  return isUncertain ? (fam || '线索不足，暂无法研判底层家族') : `${fam}（参考置信 ${r.confidence_pct}%）`;
+}
+
 export function renderBridgeReportCard(r: BridgeQuizReport): string {
   const drift = r.drift_summary;
   const driftWarn = !!drift && !/一致|稳定|无明显漂移/.test(drift);
@@ -150,7 +156,7 @@ export function renderBridgeReportCard(r: BridgeQuizReport): string {
     + `<span class="bfp-digest" title="${x(r.digest)}">${x(truncate(r.digest, 14))}</span>`
     + `<button class="dash-mini-btn bfp-copy-rep-btn" type="button" data-bfp-copy-rep="${x(r.id)}" title="复制本次能力评估摘要">${renderIconHtml('copy', { size: 12 })}<span>复制</span></button>`
     + `</div>`
-    + `<div class="bfp-family">能力评估：<strong>${x(r.capability_tier)}</strong> · 风格倾向参考：${x(r.suspected_family)}（参考置信 ${r.confidence_pct}%）</div>`
+    + `<div class="bfp-family">能力评估：<strong>${x(r.capability_tier)}</strong> · 风格倾向参考：${x(formatFamilyHint(r))}</div>`
     + driftBar
     + `<div class="bfp-checks-list">${checksHtml}</div>`
     + `<div class="bfp-row">`
@@ -167,7 +173,7 @@ function formatBridgeReportText(r: BridgeQuizReport): string {
   const checks = buildBridgeItemChecks(r).map((c) => `- [${c.passed ? '通过' : '未通过'}] ${c.title}: ${c.detail}`);
   return [
     `【智枢远端能力评估】${r.peer_name} · ${r.capability_tier} (${r.score} 分)`,
-    `风格参考：${r.suspected_family}（参考置信 ${r.confidence_pct}%） | 来源：${sourceLabel(r.source)}`,
+    `风格参考：${formatFamilyHint(r)} | 来源：${sourceLabel(r.source)}`,
     r.drift_summary ? `历史漂移比对：${r.drift_summary}` : '',
     ...checks,
     ...r.findings.map((f) => `* ${f}`),

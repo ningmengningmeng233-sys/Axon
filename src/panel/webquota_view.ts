@@ -923,7 +923,10 @@ export function createWebQuotaView(
     const head = mk('div', 'wq-card-head');
     const titleWrap = mk('div', 'wq-title-group');
     titleWrap.append(createIconBadge('apps', 14, 'wq-inline-ico'), mk('span', 'wq-card-title', '账号与可用模型'));
-    head.append(titleWrap, mk('span', 'wq-muted-meta', `${cur.accounts.length} 账号 · ${cur.models.length} 模型`));
+    const accSummary = cur.stage === 'reusing_external' && cur.accounts.length === 0
+      ? `本机托管 · ${cur.models.length} 模型`
+      : `${cur.accounts.length} 账号 · ${cur.models.length} 模型`;
+    head.append(titleWrap, mk('span', 'wq-muted-meta', accSummary));
     card.appendChild(head);
 
     const accList = mk('div', 'wq-account-list');

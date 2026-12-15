@@ -110,10 +110,17 @@ pub async fn probe_hub_url(url: &str, proxy_mode: &ProxyMode) -> HubProbeResult 
                             status_code: Some(code),
                             latency_ms: ms,
                             diagnosis: if ms >= 2000 && !is_local {
-                                format!(
-                                    "[OK] 链路已通（延迟 {}ms，当前线路偏慢，换免注册线路或 Tailscale 会快很多）",
-                                    ms
-                                )
+                                if trimmed.to_ascii_lowercase().contains(".ts.net") {
+                                    format!(
+                                        "[OK] 链路已通（延迟 {}ms，当前延迟偏高，可尝试免注册线路或检查代理直连规则）",
+                                        ms
+                                    )
+                                } else {
+                                    format!(
+                                        "[OK] 链路已通（延迟 {}ms，当前线路偏慢，换免注册线路或 Tailscale 会快很多）",
+                                        ms
+                                    )
+                                }
                             } else {
                                 format!("[OK] 链路畅通（延迟 {}ms），可以直接连接使用！", ms)
                             },

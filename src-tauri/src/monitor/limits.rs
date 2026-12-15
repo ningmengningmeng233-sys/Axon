@@ -1266,7 +1266,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
         const PROBE_META_BODY: &str = r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
 
         let mut tried_stdin_bridge = false;
-        let mut attempted_any_rpc = false;
+        let mut attempted_non_stdin_rpc = false;
         for (proc_info, ports) in procs.into_iter().take(4) {
             let stdin_bridge_no_csrf = proc_info.has_stdin_bridge_token
                 && proc_info.csrf.is_empty()
@@ -1295,8 +1295,8 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                 candidates.push(("http", ep, tok));
             }
 
-            if !candidates.is_empty() {
-                attempted_any_rpc = true;
+            if !candidates.is_empty() && !stdin_bridge_no_csrf {
+                attempted_non_stdin_rpc = true;
             }
 
             // Tier 1: Grouped RetrieveUserQuotaSummary
@@ -1421,7 +1421,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
             }
         }
 
-        if attempted_any_rpc {
+        if attempted_non_stdin_rpc {
             antigravity_timeout_status(true)
         } else {
             unconfigured("antigravity", "Antigravity")

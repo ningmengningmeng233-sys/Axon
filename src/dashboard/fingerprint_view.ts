@@ -436,6 +436,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   let batch: BatchItem[] = [];
   let savedRelays: SavedRelayInfo[] = [];
   let manualModels: string[] = [];
+  let manualModelsSource: string = '';
   const selectedManualModels = new Set<string>();
   let activeSavedRelayId = '';
   let report: FingerprintReport | null = null;
@@ -716,7 +717,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const batchBtn = task === 'verify' && selCount > 1
       ? `<button id="fpBatchManualBtn" class="fp-rb fp-rb--sm" type="button" ${probing ? 'disabled' : ''}>${renderIconHtml('bolt', { size: 13 })}<span>批量验真已选 (${selCount})</span></button>`
       : '';
-    bar.innerHTML = `<div class="fp-chips-head"><span>共拉取 ${manualModels.length} 个模型（点选单测，或勾选多个批量验真）</span>${batchBtn}</div><div class="fp-chips-list">${chips}</div>`;
+    const headLabel = manualModelsSource === 'static_fallback'
+      ? `在线拉取失败，已提供 ${manualModels.length} 个常用兜底候选（请按实际模型名填写）`
+      : manualModelsSource === 'config_cache'
+        ? `在线拉取失败，已加载本地配置中的 ${manualModels.length} 个模型`
+        : `共拉取 ${manualModels.length} 个模型（点选单测，或勾选多个批量验真）`;
+    bar.innerHTML = `<div class="fp-chips-head"><span>${headLabel}</span>${batchBtn}</div><div class="fp-chips-list">${chips}</div>`;
   };
 
   const paintSavedRelays = () => {
@@ -1536,8 +1542,15 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const res = await ipc.listFingerprintModels({ protocol: p, base_url: baseRaw, api_key: key, endpoint_id: savedEp });
       const models = res.models ?? [];
       manualModels = models;
+      manualModelsSource = res.source || 'live_api';
       selectedManualModels.clear();
-      if (models.length) selectedManualModels.add(models[0]);
+      const mod = $<HTMLInputElement>('fpModel');
+      const typedModel = mod?.value.trim() || '';
+      if (typedModel && models.includes(typedModel)) {
+        selectedManualModels.add(typedModel);
+      } else if (models.length) {
+        selectedManualModels.add(models[0]);
+      }
       if (res.detected_protocol && p === 'auto') {
         const pr = $<HTMLSelectElement>('fpProtocol');
         if (pr && (res.detected_protocol === 'openai' || res.detected_protocol === 'anthropic' || res.detected_protocol === 'gemini')) {
@@ -1546,12 +1559,16 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       }
       const dl = $('fpModelList');
       if (dl) dl.innerHTML = models.map((m) => `<option value="${x(m)}"></option>`).join('');
-      const mod = $<HTMLInputElement>('fpModel');
-      if (mod && !mod.value.trim() && models.length) mod.value = models[0];
+      if (mod && !typedModel && models.length) mod.value = models[0];
       paintManualChips();
       const protoLabel = res.detected_protocol === 'anthropic' ? 'Claude 接口' : res.detected_protocol === 'gemini' ? 'Gemini 接口' : 'OpenAI 兼容';
-      if (models.length) showToast(`已自动识别为 ${protoLabel} · 拉取到 ${models.length} 个模型，可勾选批量验真`);
-      else showToast(res.warning || '未拉取到模型，请检查网址与密钥是否正确');
+      if (models.length && manualModelsSource === 'live_api') {
+        showToast(`已自动识别为 ${protoLabel} · 拉取到 ${models.length} 个模型，可勾选批量验真`);
+      } else if (models.length) {
+        showToast(res.warning || `在线模型列表不可用，已提供 ${models.length} 个兜底候选`);
+      } else {
+        showToast(res.warning || '未拉取到模型，请检查网址与密钥是否正确');
+      }
     } catch (e) { showToast(`拉取失败：${formatIpcError(e)}`); }
   };
 

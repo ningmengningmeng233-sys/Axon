@@ -4,10 +4,18 @@ use super::exec::{find_in_path, find_tailscale_bin, hidden_command, hidden_comma
 use super::{BallServiceLight, HubActionResult};
 use crate::config::HubServiceProfile;
 use crate::AppError;
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const AUTO_DETECT_CACHE_TTL: Duration = Duration::from_secs(60);
+const SHALLOW_SCAN_MAX_DIRS: usize = 220;
+
+static AUTO_DETECT_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> =
+    OnceLock::new();
 
 pub fn is_local_port_open(port: u16) -> bool {
     if port == 0 {
@@ -29,17 +37,37 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
             return Some(p);
         }
     }
+    let cache = AUTO_DETECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, cached)) = guard.get(&profile.id) {
+            if ts.elapsed() < AUTO_DETECT_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let detected = auto_detect_service_path_uncached(profile);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(profile.id.clone(), (Instant::now(), detected.clone()));
+    }
+    detected
+}
+
+fn auto_detect_service_path_uncached(profile: &HubServiceProfile) -> Option<PathBuf> {
     match profile.id.as_str() {
         "cmdc-pak" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
+            let mut budget = SHALLOW_SCAN_MAX_DIRS;
             if let Some(desk) = dirs::desktop_dir() {
-                if let Some(found) = find_shallow_file(&desk, &["cmdc-pak.exe"], 4) {
+                if let Some(found) = find_shallow_file_capped(&desk, &["cmdc-pak.exe"], 4, &mut budget) {
                     candidates.push(found);
                 }
             }
-            if let Some(docs) = dirs::document_dir() {
-                if let Some(found) = find_shallow_file(&docs, &["cmdc-pak.exe"], 3) {
-                    candidates.push(found);
+            if candidates.is_empty() {
+                if let Some(docs) = dirs::document_dir() {
+                    let mut doc_budget = SHALLOW_SCAN_MAX_DIRS / 2;
+                    if let Some(found) = find_shallow_file_capped(&docs, &["cmdc-pak.exe"], 3, &mut doc_budget) {
+                        candidates.push(found);
+                    }
                 }
             }
             #[cfg(windows)]
@@ -61,17 +89,26 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
                 .or_else(|| find_in_path(&["cmdc-pak.exe", "cmdc-pak"]))
         }
         "hark-gateway" => {
+            let targets = [
+                "Hark账号指挥台.exe",
+                "hark.exe",
+                "启动网关.bat",
+                "hark控制台.bat",
+                "gateway.py",
+            ];
             let mut candidates: Vec<PathBuf> = Vec::new();
+            let mut budget = SHALLOW_SCAN_MAX_DIRS;
             if let Some(desk) = dirs::desktop_dir() {
-                if let Some(found) =
-                    find_shallow_file(&desk, &["Hark账号指挥台.exe", "hark.exe", "gateway.py"], 4)
-                {
+                if let Some(found) = find_shallow_file_capped(&desk, &targets, 4, &mut budget) {
                     candidates.push(found);
                 }
             }
-            if let Some(docs) = dirs::document_dir() {
-                if let Some(found) = find_shallow_file(&docs, &["Hark账号指挥台.exe"], 3) {
-                    candidates.push(found);
+            if candidates.is_empty() {
+                if let Some(docs) = dirs::document_dir() {
+                    let mut doc_budget = SHALLOW_SCAN_MAX_DIRS / 2;
+                    if let Some(found) = find_shallow_file_capped(&docs, &targets, 3, &mut doc_budget) {
+                        candidates.push(found);
+                    }
                 }
             }
             candidates.into_iter().find(|p| p.is_file())
@@ -88,10 +125,16 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
     }
 }
 
-fn find_shallow_file(root: &Path, names: &[&str], max_depth: usize) -> Option<PathBuf> {
-    if max_depth == 0 || !root.is_dir() {
+fn find_shallow_file_capped(
+    root: &Path,
+    names: &[&str],
+    max_depth: usize,
+    dir_budget: &mut usize,
+) -> Option<PathBuf> {
+    if max_depth == 0 || *dir_budget == 0 || !root.is_dir() {
         return None;
     }
+    *dir_budget = dir_budget.saturating_sub(1);
     let entries = std::fs::read_dir(root).ok()?;
     let mut subdirs = Vec::new();
     for ent in entries.flatten() {
@@ -107,7 +150,13 @@ fn find_shallow_file(root: &Path, names: &[&str], max_depth: usize) -> Option<Pa
                 if !dname.starts_with('.')
                     && !matches!(
                         dname.to_ascii_lowercase().as_str(),
-                        "node_modules" | "target" | "dist" | "webview2"
+                        "node_modules"
+                            | "target"
+                            | "dist"
+                            | "webview2"
+                            | "release-portable"
+                            | "__pycache__"
+                            | "venv"
                     )
                 {
                     subdirs.push(p);
@@ -116,7 +165,10 @@ fn find_shallow_file(root: &Path, names: &[&str], max_depth: usize) -> Option<Pa
         }
     }
     for sub in subdirs {
-        if let Some(found) = find_shallow_file(&sub, names, max_depth - 1) {
+        if *dir_budget == 0 {
+            break;
+        }
+        if let Some(found) = find_shallow_file_capped(&sub, names, max_depth - 1, dir_budget) {
             return Some(found);
         }
     }
@@ -627,5 +679,24 @@ mod tests {
         };
         let res = start_local_service(&prof);
         assert!(res.is_err(), "early-exiting process with closed port must error: {:?}", res);
+    }
+
+    #[test]
+    fn find_shallow_file_capped_respects_budget_and_finds_hark_bat() {
+        let tmp = std::env::temp_dir().join(format!("lingohub_scan_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hark_dir = tmp.join("hark_pool");
+        std::fs::create_dir_all(&hark_dir).unwrap();
+        let bat = hark_dir.join("启动网关.bat");
+        std::fs::write(&bat, "@echo off\n").unwrap();
+
+        let mut budget = 10;
+        let found = find_shallow_file_capped(&tmp, &["启动网关.bat"], 3, &mut budget);
+        assert_eq!(found, Some(bat));
+
+        let mut zero_budget = 0;
+        let none = find_shallow_file_capped(&tmp, &["启动网关.bat"], 3, &mut zero_budget);
+        assert_eq!(none, None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

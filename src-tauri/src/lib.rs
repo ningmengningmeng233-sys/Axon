@@ -1374,31 +1374,74 @@ pub fn classify_orb_drop(path: &Path, active_workspace: Option<&Path>) -> OrbDro
     OrbDropAction::Unsupported
 }
 
+#[cfg(any(windows, test))]
+fn encode_utf16_clipboard_no_bom(text: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = Vec::with_capacity(text.len() + 1);
+    wide.extend(text.encode_utf16());
+    wide.push(0);
+    wide
+}
+
 fn copy_text_to_clipboard_hidden(text: &str) -> bool {
     #[cfg(windows)]
     {
-        use std::io::Write;
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let mut child = match Command::new("clip.exe")
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut bytes = Vec::with_capacity(2 + text.len() * 2);
-            bytes.extend_from_slice(&[0xFF, 0xFE]);
-            for u in text.encode_utf16() {
-                bytes.extend_from_slice(&u.to_le_bytes());
-            }
-            let _ = stdin.write_all(&bytes);
+        use std::ffi::c_void;
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+            fn EmptyClipboard() -> i32;
+            fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+            fn CloseClipboard() -> i32;
         }
-        return child.wait().map(|s| s.success()).unwrap_or(false);
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+            fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+            fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+            fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        let wide = encode_utf16_clipboard_no_bom(text);
+        let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+        unsafe {
+            let mut opened = false;
+            for _ in 0..5 {
+                if OpenClipboard(0) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !opened {
+                return false;
+            }
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                return false;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            CloseClipboard();
+            true
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -8766,5 +8809,19 @@ mod multi_root_tests {
         state.change_extra(canonical.clone(), false).unwrap();
         assert!(state.path_guard().validate_read(&canonical.to_string_lossy()).is_err());
         assert_eq!(id, state.active_workspace_id());
+    }
+
+    #[test]
+    fn clipboard_utf16_encoder_has_no_bom_and_ends_with_nul() {
+        let wide = encode_utf16_clipboard_no_bom("e9c0ba7e5f319727");
+        assert_eq!(wide.first().copied(), Some('e' as u16));
+        assert_ne!(wide.first().copied(), Some(0xFEFF));
+        assert_eq!(wide.last().copied(), Some(0));
+        assert_eq!(wide.len(), "e9c0ba7e5f319727".len() + 1);
+
+        let zh = encode_utf16_clipboard_no_bom("智枢");
+        assert_ne!(zh.first().copied(), Some(0xFEFF));
+        assert_eq!(zh.last().copied(), Some(0));
+        assert_eq!(String::from_utf16(&zh[..zh.len() - 1]).unwrap(), "智枢");
     }
 }

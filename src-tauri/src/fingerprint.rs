@@ -3114,7 +3114,13 @@ pub async fn list_endpoint_models_with_proxy(
     let is_auto = raw_proto.is_empty() || raw_proto == "auto";
 
     let mut base_url = clean_relay_base_url(&req.base_url);
-    let mut api_key = req.api_key.clone().unwrap_or_default().trim().to_string();
+    let mut api_key = req
+        .api_key
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .to_string();
     let mut static_models: Vec<String> = Vec::new();
 
     if let Some(ref eid) = req.endpoint_id {

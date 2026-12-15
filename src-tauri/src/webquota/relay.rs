@@ -210,7 +210,8 @@ impl RelayRuntime {
 
     pub fn local_key_matches(&self, candidate: &str) -> bool {
         let guard = self.local_key.read().unwrap_or_else(|p| p.into_inner());
-        constant_time_str_eq(&guard, candidate)
+        let clean = candidate.trim().trim_start_matches('\u{feff}');
+        constant_time_str_eq(&guard, clean)
     }
 
     pub async fn probe_upstream_health(&self) -> bool {

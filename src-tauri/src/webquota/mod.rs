@@ -635,13 +635,10 @@ impl WebQuotaManager {
             return Err("网页额度中继端口未就绪".to_string());
         }
 
-        let model = self
-            .models_cache
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "gemini-4-neon".to_string());
+        let model = {
+            let guard = self.models_cache.read().unwrap_or_else(|p| p.into_inner());
+            pick_fast_test_model(&guard)
+        };
 
         let url = format!("http://127.0.0.1:{}/v1/chat/completions", port);
         let started = Instant::now();
@@ -875,6 +872,29 @@ fn parse_accounts_status(val: &Value) -> Vec<WebQuotaAccountStatus> {
     out
 }
 
+fn pick_fast_test_model(models: &[String]) -> String {
+    if models.is_empty() {
+        return "gemini-4-neon".to_string();
+    }
+    let is_thinking = |m: &str| m.to_ascii_lowercase().contains("thinking");
+    models
+        .iter()
+        .find(|m| {
+            let l = m.to_ascii_lowercase();
+            l.contains("flash-lite") && !is_thinking(m)
+        })
+        .or_else(|| {
+            models.iter().find(|m| {
+                let l = m.to_ascii_lowercase();
+                l.contains("flash") && !is_thinking(m)
+            })
+        })
+        .or_else(|| models.iter().find(|m| !is_thinking(m)))
+        .or_else(|| models.first())
+        .cloned()
+        .unwrap_or_else(|| "gemini-4-neon".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,5 +973,22 @@ mod tests {
         assert_eq!(parsed[1].label, "备用号");
         assert_eq!(parsed[1].authuser, 1);
         assert_eq!(parsed[1].health, "disabled");
+    }
+
+    #[test]
+    fn pick_fast_test_model_prefers_non_thinking_flash() {
+        let models = vec![
+            "gemini-4-argon-thinking-medium".to_string(),
+            "gemini-4-hydrogen".to_string(),
+            "gemini-3.8-flash".to_string(),
+            "gemini-3.5-flash-lite".to_string(),
+        ];
+        assert_eq!(pick_fast_test_model(&models), "gemini-3.5-flash-lite");
+
+        let only_flash = vec![
+            "gemini-3.8-flash-thinking".to_string(),
+            "gemini-3.8-flash".to_string(),
+        ];
+        assert_eq!(pick_fast_test_model(&only_flash), "gemini-3.8-flash");
     }
 }

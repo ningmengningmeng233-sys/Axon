@@ -466,7 +466,7 @@ export function initHubWizard(opts: {
     if (backBtn) backBtn.hidden = view === 'home';
   };
 
-  const runBusy = async (key: string, fn: () => Promise<void>) => {
+  const runBusy = async (key: string, fn: () => Promise<void>, skipRefresh = false) => {
     if (busyKey) return;
     busyKey = key;
     renderBody();
@@ -476,7 +476,10 @@ export function initHubWizard(opts: {
       opts.showToast(formatIpcError(e));
     } finally {
       busyKey = '';
-      if (!await refresh(false, true) && modal && !modal.hidden) renderBody();
+      if (modal && !modal.hidden) renderBody();
+      if (!skipRefresh) {
+        void refresh(false, true);
+      }
     }
   };
 
@@ -1522,6 +1525,16 @@ export function initHubWizard(opts: {
         pinRow.appendChild(bCopyPin);
         if (activeGateSvcId) {
           const sid = activeGateSvcId;
+          const gateSvc = latestSnap?.services.find((s) => s.profile.id === sid);
+          if (gateSvc && gateSvc.profile.kind === 'local_http' && !gateSvc.local_online && gateSvc.profile.port > 0) {
+            box.appendChild(
+              el(
+                'p',
+                'hub-hint',
+                `提示：本机端口 ${gateSvc.profile.port} 尚未启动，手机扫码访问前请先在本机启动「${gateSvc.profile.name}」。`,
+              ),
+            );
+          }
           const bStopGate = el('button', 'micro-btn', '停用安全入口');
           bStopGate.type = 'button';
           bStopGate.addEventListener('click', () =>
@@ -1627,7 +1640,7 @@ export function initHubWizard(opts: {
             const r = await ipc.hubServiceAction(prof.id, 'cmdc_status');
             cmdcOut = r.detail || r.message;
             opts.showToast(formatIpcError(r.message));
-          }),
+          }, true),
         );
         const bFix = el('button', 'ctrl-btn', '卡住了？一键恢复');
         bFix.type = 'button';
@@ -1636,7 +1649,7 @@ export function initHubWizard(opts: {
             const r = await ipc.hubServiceAction(prof.id, 'cmdc_reset');
             cmdcOut = r.detail || r.message;
             opts.showToast(formatIpcError(r.message));
-          }),
+          }, true),
         );
         const bTerm = el('button', 'micro-btn', '开命令窗');
         bTerm.type = 'button';
@@ -1644,7 +1657,7 @@ export function initHubWizard(opts: {
           void runBusy('cmdc-tm', async () => {
             const r = await ipc.hubServiceAction(prof.id, 'cmdc_terminal');
             opts.showToast(formatIpcError(r.message));
-          }),
+          }, true),
         );
         row.append(bCheck, bFix, bTerm);
       } else {
