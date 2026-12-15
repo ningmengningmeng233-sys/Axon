@@ -272,16 +272,20 @@ impl ApprovalGate {
             return ApprovalDecision::KillSwitched;
         }
 
-        let hard_redline = Self::is_hard_redline(&req.kind, target_path.as_deref());
+        let hard_redline = Self::is_hard_redline(&req.kind, target_path.as_deref())
+            || Self::is_hard_redline_request(&req);
         let abs_redline = Self::is_absolute_redline(
             &req.kind,
             target_path.as_deref(),
             &req.verified_facts,
-        );
+        ) || Self::is_absolute_redline_request(&req);
         let no_park = force_no_park || matches!(req.kind, ApprovalKind::OAuthPairing);
-        if hard_redline {
+        if hard_redline || abs_redline {
             req.allow_session_grant = false;
             req.allow_similar_prefix = None;
+        }
+        if abs_redline {
+            req.verified_facts.risk_level = RiskLevel::Red;
         }
         if matches!(
             req.kind,
@@ -376,7 +380,7 @@ impl ApprovalGate {
                 return ApprovalDecision::ApprovedSession { chunk_token };
             }
 
-            let existing_id = if no_park {
+            let existing_id = if no_park || abs_redline {
                 None
             } else {
                 req.fingerprint.as_ref().and_then(|fp| {
@@ -520,11 +524,13 @@ impl ApprovalGate {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
+            || Self::is_hard_redline_request(&entry.request)
             || Self::is_absolute_redline(
                 &entry.kind,
                 entry.target_path.as_deref(),
                 &entry.request.verified_facts,
-            );
+            )
+            || Self::is_absolute_redline_request(&entry.request);
 
         let mut cascade_ws: Option<String> = None;
         let decision = if !approved {
@@ -652,7 +658,8 @@ impl ApprovalGate {
             &entry_ref.kind,
             entry_ref.target_path.as_deref(),
             &entry_ref.request.verified_facts,
-        ) {
+        ) || Self::is_absolute_redline_request(&entry_ref.request)
+        {
             return false;
         }
         guard.pending_order.retain(|item| item != id);
@@ -671,7 +678,13 @@ impl ApprovalGate {
         guard.full_auto_workspaces.insert(ws_id.clone());
         guard.trusted_workspaces.insert(ws_id.clone());
 
-        let chunk_token = if matches!(entry.kind, ApprovalKind::BinaryWrite { .. }) {
+        let chunk_token = if matches!(entry.kind, ApprovalKind::BinaryWrite { .. })
+            && !Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
+            && !entry
+                .target_path
+                .as_deref()
+                .is_some_and(Self::protected_binary_path)
+        {
             let tok = generate_mcp_token_192bit();
             if let Some(ref p) = entry.target_path {
                 let key = (ws_id.clone(), normalize_key_path(p));
@@ -841,11 +854,14 @@ impl ApprovalGate {
                     &entry.kind,
                     entry.target_path.as_deref(),
                     &entry.request.verified_facts,
-                );
+                ) || Self::is_absolute_redline_request(&entry.request);
                 if ws_full_auto {
                     return (!abs_redline).then(|| id.clone());
                 }
-                if abs_redline || Self::is_hard_redline(&entry.kind, entry.target_path.as_deref()) {
+                if abs_redline
+                    || Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
+                    || Self::is_hard_redline_request(&entry.request)
+                {
                     return None;
                 }
                 let blocked_by_interpreter = is_interpreter_or_high_risk_launcher(&entry.request);
@@ -869,7 +885,13 @@ impl ApprovalGate {
         for id in ready_ids {
             guard.pending_order.retain(|item| item != &id);
             if let Some(mut entry) = guard.pending.remove(&id) {
-                let chunk_token = if matches!(entry.kind, ApprovalKind::BinaryWrite { .. }) {
+                let chunk_token = if matches!(entry.kind, ApprovalKind::BinaryWrite { .. })
+                    && !Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
+                    && !entry
+                        .target_path
+                        .as_deref()
+                        .is_some_and(Self::protected_binary_path)
+                {
                     let tok = generate_mcp_token_192bit();
                     if let Some(ref p) = entry.target_path {
                         let key = (entry.workspace_id.clone(), normalize_key_path(p));
@@ -888,13 +910,21 @@ impl ApprovalGate {
         }
     }
 
-    pub fn issue_binary_chunk_token(&self, workspace_id: &str, target: &Path) -> String {
+    pub fn try_issue_binary_chunk_token(&self, workspace_id: &str, target: &Path) -> Option<String> {
+        if Self::protected_binary_path(target) || self.kill_switched.load(Ordering::SeqCst) {
+            return None;
+        }
         let tok = generate_mcp_token_192bit();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .binary_chunks
             .insert((workspace_id.to_string(), normalize_key_path(target)), tok.clone());
-        tok
+        Some(tok)
+    }
+
+    pub fn issue_binary_chunk_token(&self, workspace_id: &str, target: &Path) -> String {
+        self.try_issue_binary_chunk_token(workspace_id, target)
+            .unwrap_or_default()
     }
 
     pub fn verify_and_consume_binary_chunk(
@@ -903,7 +933,11 @@ impl ApprovalGate {
         target: &Path,
         chunk_token: &str,
     ) -> bool {
-        if Self::protected_binary_path(target) || self.kill_switched.load(Ordering::SeqCst) || chunk_token.is_empty() {
+        if Self::protected_binary_path(target)
+            || crate::security::write_policy::is_single_approval_or_blocked_path(target, false)
+            || self.kill_switched.load(Ordering::SeqCst)
+            || chunk_token.is_empty()
+        {
             return false;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1078,6 +1112,7 @@ impl ApprovalGate {
             || PathGuard::lexical_segments(path)
                 .iter()
                 .any(|part| part == ".lingo")
+            || crate::security::write_policy::is_single_approval_or_blocked_path(path, false)
     }
 
     pub(crate) fn is_lingo_or_git_hook_path(path: &Path) -> bool {
@@ -1087,6 +1122,28 @@ impl ApprovalGate {
             || PathGuard::lexical_segments(path)
                 .iter()
                 .any(|part| part == ".lingo")
+    }
+
+    fn is_single_approval_or_blocked_path_for_kind(kind: &ApprovalKind, path: &Path) -> bool {
+        Self::is_lingo_or_git_hook_path(path)
+            || crate::security::write_policy::is_single_approval_or_blocked_path(
+                path,
+                matches!(kind, ApprovalKind::Delete),
+            )
+    }
+
+    fn detail_line_hits_redline(kind: &ApprovalKind, line: &str) -> bool {
+        if matches!(kind, ApprovalKind::Move) {
+            if let Some((src, dst)) = line.split_once(" -> ") {
+                let src_p = Path::new(src.trim());
+                let dst_p = Path::new(dst.trim());
+                return Self::is_lingo_or_git_hook_path(src_p)
+                    || Self::is_lingo_or_git_hook_path(dst_p)
+                    || crate::security::write_policy::is_single_approval_or_blocked_path(src_p, true)
+                    || crate::security::write_policy::is_single_approval_or_blocked_path(dst_p, false);
+            }
+        }
+        Self::is_single_approval_or_blocked_path_for_kind(kind, Path::new(line))
     }
 
     pub fn is_absolute_redline(
@@ -1106,11 +1163,11 @@ impl ApprovalGate {
             | ApprovalKind::ScriptWrite
             | ApprovalKind::BinaryWrite { .. } => {
                 verified_facts.risk_level == RiskLevel::Red
-                    || target_path.is_some_and(Self::is_lingo_or_git_hook_path)
+                    || target_path.is_some_and(|p| Self::is_single_approval_or_blocked_path_for_kind(kind, p))
                     || verified_facts
                         .files_preview
                         .iter()
-                        .any(|f| Self::is_lingo_or_git_hook_path(Path::new(f)))
+                        .any(|f| Self::is_single_approval_or_blocked_path_for_kind(kind, Path::new(f)))
             }
         }
     }
@@ -1121,7 +1178,7 @@ impl ApprovalGate {
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .any(|l| Self::is_lingo_or_git_hook_path(Path::new(l)));
+            .any(|l| Self::detail_line_hits_redline(&req.kind, l));
         Self::is_absolute_redline(&req.kind, None, &req.verified_facts)
             || (!matches!(req.kind, ApprovalKind::Command(_)) && detail_hit)
     }
@@ -1130,11 +1187,33 @@ impl ApprovalGate {
         Self::is_never_auto_trusted(kind)
             || (matches!(kind, ApprovalKind::BinaryWrite { .. })
                 && target_path.is_some_and(Self::protected_binary_path))
+            || (!matches!(kind, ApprovalKind::Command(_))
+                && target_path
+                    .is_some_and(|p| Self::is_single_approval_or_blocked_path_for_kind(kind, p)))
     }
 
     pub fn is_hard_redline_request(req: &ApprovalRequest) -> bool {
         if Self::is_never_auto_trusted(&req.kind) {
             return true;
+        }
+        if !matches!(req.kind, ApprovalKind::Command(_)) {
+            if req
+                .verified_facts
+                .files_preview
+                .iter()
+                .any(|f| Self::is_single_approval_or_blocked_path_for_kind(&req.kind, Path::new(f)))
+            {
+                return true;
+            }
+            if req
+                .detail
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|l| Self::detail_line_hits_redline(&req.kind, l))
+            {
+                return true;
+            }
         }
         if matches!(req.kind, ApprovalKind::BinaryWrite { .. }) {
             if !req.detail.is_empty() && Self::protected_binary_path(Path::new(&req.detail)) {

@@ -16,6 +16,7 @@ use crate::security::{
     checkpoint::CheckpointStore,
     cmd_guard::{CmdGuard, RiskLevel},
     path_guard::PathGuard,
+    write_policy::{evaluate_move, evaluate_target, WriteOpKind, WritePolicyTier},
 };
 use crate::token_stats::{estimate_tokens, TokenDelta, TokenStatsEngine};
 use crate::AppError;
@@ -1174,14 +1175,19 @@ impl LingoMcpService {
         self.check_mutation_allowed(&ws)?;
         let target = ws
             .path_guard
-            .validate_write(&args.path)
+            .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
             .map_err(|e| AppError::Security(e.to_string()))?;
+        let wp = evaluate_target(&target, WriteOpKind::CreateOrOverwrite);
+        if wp.tier == WritePolicyTier::HardBlocked {
+            return Err(AppError::Security(wp.reason));
+        }
 
         let rel = target.rel_to(ws.path_guard.canonical_root());
         let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
         let is_git_sensitive = PathGuard::is_git_dir_or_subpath(&rel);
-        let is_script = PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive;
-        let is_hard_script = is_lingo_cfg || is_git_sensitive;
+        let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
+        let is_script = PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive || is_single_approval;
+        let is_hard_script = is_lingo_cfg || is_git_sensitive || is_single_approval;
         let auto_write = self
             .inner
             .policy
@@ -1201,12 +1207,16 @@ impl LingoMcpService {
         if is_script || is_lingo_cfg {
             let title = if is_lingo_cfg {
                 format!("修改智枢规则/配置: {}", args.path)
+            } else if is_single_approval {
+                format!("修改受保护配置文件: {}", args.path)
             } else {
                 format!("写入可执行脚本: {}", args.path)
             };
             let facts = VerifiedApprovalFacts {
                 action_label: if is_lingo_cfg {
                     "修改智枢安全规则或屏蔽配置".to_string()
+                } else if is_single_approval {
+                    "修改受保护的开发或 AI 配置文件".to_string()
                 } else {
                     "写入可执行脚本文件".to_string()
                 },
@@ -1217,8 +1227,10 @@ impl LingoMcpService {
                 } else {
                     RiskLevel::Yellow
                 },
-                risk_reason: if is_hard_script {
+                risk_reason: if is_lingo_cfg || is_git_sensitive {
                     "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+                } else if is_single_approval {
+                    wp.reason.clone()
                 } else {
                     "脚本文件后续可能被电脑直接执行，需要你确认".to_string()
                 },
@@ -1268,7 +1280,7 @@ impl LingoMcpService {
         }
 
         let (encoding, line_ending) = if target.as_path().is_file() {
-            read_text_lossless(&target, usize::MAX)
+            read_text_lossless(target.canonical(), usize::MAX)
                 .map(|d| (d.encoding, d.line_ending))
                 .unwrap_or((TextEncodingKind::Utf8, LineEnding::Lf))
         } else {
@@ -1276,12 +1288,21 @@ impl LingoMcpService {
         };
 
         self.reverify_workspace_after_approval(&ws)?;
+        let rechecked = ws
+            .path_guard
+            .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        if rechecked.as_path() != target.as_path()
+            || evaluate_target(&rechecked, WriteOpKind::CreateOrOverwrite).tier != wp.tier
+        {
+            return Err(AppError::Security("审批等待期间目标路径已发生变化，操作已取消".into()));
+        }
         let ckpt_id = self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, &target, "write", None)?;
+            .snapshot_before_mutation(&ws.workspace_id, target.canonical(), "write", None)?;
         let new_etag = match write_text_atomic_lossless(
-            &target,
+            target.canonical(),
             &args.content,
             encoding,
             line_ending,
@@ -1319,10 +1340,16 @@ impl LingoMcpService {
     ) -> Result<serde_json::Value, AppError> {
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
+        let append = args.append.unwrap_or(false);
+        let op = WriteOpKind::BinaryWrite { append };
         let target = ws
             .path_guard
-            .validate_write(&args.path)
+            .resolve_checked(&args.path, op)
             .map_err(|e| AppError::Security(e.to_string()))?;
+        let wp = evaluate_target(&target, op);
+        if wp.tier == WritePolicyTier::HardBlocked {
+            return Err(AppError::Security(wp.reason));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(args.base64_data.trim())
             .map_err(|e| AppError::Mcp(format!("invalid base64 payload: {}", e)))?;
@@ -1336,48 +1363,94 @@ impl LingoMcpService {
         let (files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
 
-        let append = args.append.unwrap_or(false);
         let rel_bin = target.rel_to(ws.path_guard.canonical_root());
         let is_git_or_lingo_bin =
             PathGuard::is_lingo_config(&rel_bin) || PathGuard::is_git_dir_or_subpath(&rel_bin);
-        let protected = ApprovalGate::protected_binary_path(target.as_path()) || is_git_or_lingo_bin;
-        let valid_chunk = !protected && append && args.chunk_token.as_deref().is_some_and(|token| {
-            self.inner.approval_gate.verify_and_consume_binary_chunk(&ws.workspace_id, target.as_path(), token)
-        });
+        let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
+        let protected = is_single_approval
+            || ApprovalGate::protected_binary_path(target.as_path())
+            || is_git_or_lingo_bin;
+        let valid_chunk = !protected
+            && append
+            && args.chunk_token.as_deref().is_some_and(|token| {
+                self.inner.approval_gate.verify_and_consume_binary_chunk(
+                    &ws.workspace_id,
+                    target.as_path(),
+                    token,
+                )
+            });
         let next_chunk_token = if valid_chunk {
-            Some(self.inner.approval_gate.issue_binary_chunk_token(&ws.workspace_id, target.as_path()))
+            self.inner
+                .approval_gate
+                .try_issue_binary_chunk_token(&ws.workspace_id, target.as_path())
         } else {
-            let rel = target.rel_to(ws.path_guard.canonical_root());
             let facts = VerifiedApprovalFacts {
-                action_label: format!("{}二进制文件（{} 字节）", if append { "追加" } else { "写入" }, bytes.len()),
+                action_label: format!(
+                    "{}二进制文件（{} 字节）",
+                    if append { "追加" } else { "写入" },
+                    bytes.len()
+                ),
                 files_preview,
                 total_files,
-                risk_level: if PathGuard::is_lingo_config(&rel) || PathGuard::is_git_dir_or_subpath(&rel) { RiskLevel::Red } else { RiskLevel::Yellow },
-                risk_reason: "二进制文件内容无法直接用文本对比预览，请确认是否允许写入".to_string(),
+                risk_level: if is_git_or_lingo_bin || is_single_approval {
+                    RiskLevel::Red
+                } else {
+                    RiskLevel::Yellow
+                },
+                risk_reason: if is_single_approval {
+                    wp.reason.clone()
+                } else {
+                    "二进制文件内容无法直接用文本对比预览，请确认是否允许写入".to_string()
+                },
                 raw_command: None,
                 raw_diff: None,
             };
-            let kind = if protected { ApprovalKind::ScriptWrite } else { ApprovalKind::BinaryWrite { chunk_token: None } };
-            let decision = self.request_approval_inner(
-                &ws, kind, format!("{}: {}", facts.action_label, args.path),
-                format!("{} ({} bytes, append={append})", args.path, bytes.len()),
-                None, !protected, Some(target.as_path().to_path_buf()), None, ai_reason, facts, Some(fp),
-            ).await?;
+            let kind = if protected {
+                ApprovalKind::ScriptWrite
+            } else {
+                ApprovalKind::BinaryWrite { chunk_token: None }
+            };
+            let decision = self
+                .request_approval_inner(
+                    &ws,
+                    kind,
+                    format!("{}: {}", facts.action_label, args.path),
+                    format!("{} ({} bytes, append={append})", args.path, bytes.len()),
+                    None,
+                    !protected,
+                    Some(target.as_path().to_path_buf()),
+                    None,
+                    ai_reason,
+                    facts,
+                    Some(fp),
+                )
+                .await?;
             self.reverify_workspace_after_approval(&ws)?;
             if protected {
                 None
             } else if let ApprovalDecision::ApprovedSession { chunk_token } = decision {
                 chunk_token
             } else {
-                Some(self.inner.approval_gate.issue_binary_chunk_token(&ws.workspace_id, target.as_path()))
+                self.inner
+                    .approval_gate
+                    .try_issue_binary_chunk_token(&ws.workspace_id, target.as_path())
             }
         };
 
         self.reverify_workspace_after_approval(&ws)?;
+        let rechecked = ws
+            .path_guard
+            .resolve_checked(&args.path, op)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        if rechecked.as_path() != target.as_path()
+            || evaluate_target(&rechecked, op).tier != wp.tier
+        {
+            return Err(AppError::Security("审批等待期间目标路径已发生变化，操作已取消".into()));
+        }
         let ckpt_id = self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, &target, "write_binary", None)?;
+            .snapshot_before_mutation(&ws.workspace_id, target.canonical(), "write_binary", None)?;
         let write_io = (|| -> Result<(), AppError> {
             if let Some(parent) = target.as_path().parent() {
                 fs::create_dir_all(parent)?;
@@ -1889,7 +1962,7 @@ impl LingoMcpService {
                 );
             }
         }
-        let target = match ws.path_guard.validate_write(&args.path) {
+        let target = match ws.path_guard.resolve_checked(&args.path, WriteOpKind::Edit) {
             Ok(p) => p,
             Err(e) => {
                 return self.finish_err(
@@ -1901,10 +1974,20 @@ impl LingoMcpService {
                 )
             }
         };
+        let wp = evaluate_target(&target, WriteOpKind::Edit);
+        if wp.tier == WritePolicyTier::HardBlocked {
+            return self.finish_err(
+                &ws,
+                "edit_file",
+                args_tokens,
+                wp.reason,
+                Some(ActivityStatus::Denied),
+            );
+        }
 
         if dry_run {
             return match EditEngine::preview_and_apply_hunks(
-                &target,
+                target.canonical(),
                 &hunks,
                 args.expected_etag.as_deref(),
                 true,
@@ -1945,7 +2028,7 @@ impl LingoMcpService {
 
         // Preview diff first so approval dialog can render red/green diff lines
         let preview = match EditEngine::preview_and_apply_hunks(
-            &target,
+            target.canonical(),
             &hunks,
             args.expected_etag.as_deref(),
             true,
@@ -1965,8 +2048,9 @@ impl LingoMcpService {
         let rel = target.rel_to(ws.path_guard.canonical_root());
         let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
         let is_git_sensitive = PathGuard::is_git_dir_or_subpath(&rel);
-        let is_script = PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive;
-        let is_hard_script = is_lingo_cfg || is_git_sensitive;
+        let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
+        let is_script = PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive || is_single_approval;
+        let is_hard_script = is_lingo_cfg || is_git_sensitive || is_single_approval;
         let auto_write = self
             .inner
             .policy
@@ -1980,12 +2064,16 @@ impl LingoMcpService {
         if is_script || is_lingo_cfg {
             let title = if is_lingo_cfg {
                 format!("修改智枢规则/配置: {}", args.path)
+            } else if is_single_approval {
+                format!("修改受保护配置文件: {}", args.path)
             } else {
                 format!("修改可执行脚本: {}", args.path)
             };
             let facts = VerifiedApprovalFacts {
                 action_label: if is_lingo_cfg {
                     "修改智枢安全规则或屏蔽配置".to_string()
+                } else if is_single_approval {
+                    "修改受保护的开发或 AI 配置文件".to_string()
                 } else {
                     "修改可执行脚本文件".to_string()
                 },
@@ -1996,8 +2084,10 @@ impl LingoMcpService {
                 } else {
                     RiskLevel::Yellow
                 },
-                risk_reason: if is_hard_script {
+                risk_reason: if is_lingo_cfg || is_git_sensitive {
                     "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+                } else if is_single_approval {
+                    wp.reason.clone()
                 } else {
                     "脚本文件后续可能被电脑直接执行，需要你确认".to_string()
                 },
@@ -2085,10 +2175,33 @@ impl LingoMcpService {
         if let Err(e) = self.reverify_workspace_after_approval(&ws) {
             return self.finish_app_err(&ws, "edit_file", args_tokens, e, Some(ActivityStatus::Denied));
         }
+        match ws.path_guard.resolve_checked(&args.path, WriteOpKind::Edit) {
+            Ok(rechecked)
+                if rechecked.as_path() == target.as_path()
+                    && evaluate_target(&rechecked, WriteOpKind::Edit).tier == wp.tier => {}
+            Ok(_) => {
+                return self.finish_err(
+                    &ws,
+                    "edit_file",
+                    args_tokens,
+                    "审批等待期间目标路径已发生变化，操作已取消",
+                    Some(ActivityStatus::Denied),
+                );
+            }
+            Err(e) => {
+                return self.finish_err(
+                    &ws,
+                    "edit_file",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        }
         let ckpt_id = match self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, &target, "edit", None)
+            .snapshot_before_mutation(&ws.workspace_id, target.canonical(), "edit", None)
         {
             Ok(c) => c,
             Err(e) => {
@@ -2103,7 +2216,7 @@ impl LingoMcpService {
         };
 
         match EditEngine::preview_and_apply_hunks(
-            &target,
+            target.canonical(),
             &hunks,
             args.expected_etag.as_deref(),
             false,
@@ -2204,7 +2317,7 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
-        let target = match ws.path_guard.validate_delete(&args.path) {
+        let target = match ws.path_guard.resolve_checked(&args.path, WriteOpKind::Delete) {
             Ok(p) => p,
             Err(e) => {
                 return self.finish_err(
@@ -2216,12 +2329,14 @@ impl LingoMcpService {
                 )
             }
         };
+        let wp = evaluate_target(&target, WriteOpKind::Delete);
         let del_rel = target.rel_to(ws.path_guard.canonical_root());
         let is_git_or_lingo =
             PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_dir_or_subpath(&del_rel);
+        let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
+        let is_hard_protected = is_git_or_lingo || is_single_approval;
         let is_protected =
-            is_git_or_lingo || PathGuard::is_executable_script_or_hook(&del_rel);
-        let is_hard_protected = is_git_or_lingo;
+            is_hard_protected || PathGuard::is_executable_script_or_hook(&del_rel);
         let (files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
         let facts = VerifiedApprovalFacts {
@@ -2237,8 +2352,10 @@ impl LingoMcpService {
             } else {
                 RiskLevel::Yellow
             },
-            risk_reason: if is_hard_protected {
+            risk_reason: if is_git_or_lingo {
                 "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+            } else if is_single_approval {
+                wp.reason.clone()
             } else if is_protected {
                 "涉及可执行脚本文件，移入回收站前请先确认".to_string()
             } else {
@@ -2284,10 +2401,33 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
+        match ws.path_guard.resolve_checked(&args.path, WriteOpKind::Delete) {
+            Ok(rechecked)
+                if rechecked.as_path() == target.as_path()
+                    && evaluate_target(&rechecked, WriteOpKind::Delete).tier == wp.tier => {}
+            Ok(_) => {
+                return self.finish_err(
+                    &ws,
+                    "delete_path",
+                    args_tokens,
+                    "审批等待期间目标路径已发生变化，操作已取消",
+                    Some(ActivityStatus::Denied),
+                );
+            }
+            Err(e) => {
+                return self.finish_err(
+                    &ws,
+                    "delete_path",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        }
         let ckpt_id = match self
             .inner
             .checkpoints
-            .delete_to_trash(&ws.workspace_id, &target)
+            .delete_to_trash(&ws.workspace_id, target.canonical())
         {
             Ok(c) => c,
             Err(e) => {
@@ -2355,7 +2495,7 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
-        let src = match ws.path_guard.validate_delete(&args.from) {
+        let src = match ws.path_guard.resolve_checked(&args.from, WriteOpKind::MoveSrc) {
             Ok(p) => p,
             Err(e) => {
                 return self.finish_err(
@@ -2367,7 +2507,7 @@ impl LingoMcpService {
                 )
             }
         };
-        let dst = match ws.path_guard.validate_write(&args.to) {
+        let dst = match ws.path_guard.resolve_checked(&args.to, WriteOpKind::MoveDst) {
             Ok(p) => p,
             Err(e) => {
                 return self.finish_err(
@@ -2379,16 +2519,27 @@ impl LingoMcpService {
                 )
             }
         };
+        let wp = evaluate_move(&src, &dst);
+        if wp.tier == WritePolicyTier::HardBlocked {
+            return self.finish_err(
+                &ws,
+                "move_path",
+                args_tokens,
+                wp.reason,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let src_rel = src.rel_to(ws.path_guard.canonical_root());
         let dst_rel = dst.rel_to(ws.path_guard.canonical_root());
         let is_git_or_lingo = PathGuard::is_lingo_config(&src_rel)
             || PathGuard::is_lingo_config(&dst_rel)
             || PathGuard::is_git_dir_or_subpath(&src_rel)
             || PathGuard::is_git_dir_or_subpath(&dst_rel);
-        let is_script_or_lingo = is_git_or_lingo
+        let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
+        let is_hard_move = is_git_or_lingo || is_single_approval;
+        let is_script_or_lingo = is_hard_move
             || PathGuard::is_executable_script_or_hook(&src_rel)
             || PathGuard::is_executable_script_or_hook(&dst_rel);
-        let is_hard_move = is_git_or_lingo;
         let (files_preview, total_files) = collect_target_files_summary(
             ws.path_guard.canonical_root(),
             &[src.as_path(), dst.as_path()],
@@ -2402,8 +2553,10 @@ impl LingoMcpService {
             } else {
                 RiskLevel::Yellow
             },
-            risk_reason: if is_hard_move {
+            risk_reason: if is_git_or_lingo {
                 "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
+            } else if is_single_approval {
+                wp.reason.clone()
             } else if is_script_or_lingo {
                 "源路径或目标位置涉及可执行脚本文件，请确认是否允许移动".to_string()
             } else {
@@ -2453,10 +2606,37 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
+        let (re_src, re_dst) = match (
+            ws.path_guard.resolve_checked(&args.from, WriteOpKind::MoveSrc),
+            ws.path_guard.resolve_checked(&args.to, WriteOpKind::MoveDst),
+        ) {
+            (Ok(rs), Ok(rd)) => (rs, rd),
+            (Err(e), _) | (_, Err(e)) => {
+                return self.finish_err(
+                    &ws,
+                    "move_path",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        };
+        if re_src.as_path() != src.as_path()
+            || re_dst.as_path() != dst.as_path()
+            || evaluate_move(&re_src, &re_dst).tier != wp.tier
+        {
+            return self.finish_err(
+                &ws,
+                "move_path",
+                args_tokens,
+                "审批等待期间源或目标路径已发生变化，操作已取消",
+                Some(ActivityStatus::Denied),
+            );
+        }
         let ckpt_id = match self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, &dst, "move", Some(src.as_path()))
+            .snapshot_before_mutation(&ws.workspace_id, dst.canonical(), "move", Some(src.as_path()))
         {
             Ok(c) => c,
             Err(e) => {
