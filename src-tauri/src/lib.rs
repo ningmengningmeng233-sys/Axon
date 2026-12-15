@@ -2521,6 +2521,165 @@ pub fn build_ball_menu_state_from_tunnel(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolveApprovalOutcome {
+    pub resolved: bool,
+    pub was_edited: bool,
+    pub now_full_auto: bool,
+    pub trust_ws: bool,
+    pub eff_prefix: Option<String>,
+    pub target_ws_id: String,
+    pub policy_dirty: bool,
+    pub full_auto_early_false: bool,
+}
+
+pub(crate) fn resolve_approval_core(
+    state: &AppRuntimeState,
+    id: &str,
+    approved: bool,
+    remember_session: bool,
+    edited_command: Option<String>,
+    trust_workspace: Option<bool>,
+    allow_similar_prefix: Option<String>,
+    grant_mode: Option<String>,
+) -> Result<ResolveApprovalOutcome, String> {
+    let mode = grant_mode.as_deref().map(str::trim).unwrap_or("");
+    let trust_ws = approved
+        && (trust_workspace.unwrap_or(false) || mode == "allow_all" || mode == "trust_workspace");
+
+    // 批准时若带有编辑后的命令，必须先按执行字段长度上限与 Unicode 16.0.0 Cc/Cf/Zl/Zp 复核；
+    // 校验失败时立即将待决请求置为拒绝状态并唤醒等待方，严禁静默截断、剥离字符或回退执行原命令。
+    if approved {
+        if let Some(ref raw_edit) = edited_command {
+            if let Err(err) =
+                crate::security::cmd_guard::CmdGuard::validate_command_and_encoded(raw_edit)
+            {
+                state.approval_gate.reject_pending_by_id(id);
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    let was_edited = approved
+        && edited_command
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+    let full_auto_req = approved && mode == "full_auto" && !was_edited;
+    let has_similar_req = allow_similar_prefix
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let eff_prefix = if approved && !was_edited {
+        match mode {
+            "allow_once" | "deny" | "cancel" => None,
+            "allow_similar" | "" => allow_similar_prefix
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let eff_remember = approved
+        && !was_edited
+        && mode != "allow_similar"
+        && !has_similar_req
+        && (remember_session || mode == "allow_session");
+    let target_ws_id = state
+        .approval_gate
+        .list_pending_requests()
+        .into_iter()
+        .find(|r| r.id == id)
+        .map(|r| r.workspace_id)
+        .unwrap_or_else(|| state.active_workspace_id());
+
+    let ok = if full_auto_req {
+        let is_ro = {
+            let active_ws = state.active_workspace_id();
+            let active_ro = *state
+                .active_workspace_readonly
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            cfg.policy_for_workspace(&target_ws_id).read_only
+                || (target_ws_id == active_ws && active_ro)
+        };
+        if is_ro || !state.approval_gate.resolve_with_full_auto(id, true) {
+            return Ok(ResolveApprovalOutcome {
+                resolved: false,
+                was_edited,
+                now_full_auto: false,
+                trust_ws,
+                eff_prefix,
+                target_ws_id,
+                policy_dirty: false,
+                full_auto_early_false: true,
+            });
+        }
+        true
+    } else {
+        state
+            .approval_gate
+            .resolve_with_prefix_checked(
+                id,
+                approved,
+                eff_remember,
+                trust_ws,
+                eff_prefix.clone(),
+                edited_command,
+            )
+            .map_err(|e| e.to_string())?
+    };
+
+    let now_full_auto = approved
+        && !was_edited
+        && full_auto_req
+        && state.approval_gate.is_workspace_full_auto(&target_ws_id);
+    let now_trusted =
+        approved && !was_edited && state.approval_gate.is_workspace_trusted(&target_ws_id);
+    let latest_prefixes = state
+        .approval_gate
+        .list_allowed_command_prefixes(&target_ws_id);
+    let mut policy_dirty = false;
+    {
+        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let mut pol = cfg.policy_for_workspace(&target_ws_id);
+        if now_full_auto {
+            if !pol.full_auto {
+                pol.full_auto = true;
+                policy_dirty = true;
+            }
+            if !pol.trusted_auto_approve {
+                pol.trusted_auto_approve = true;
+                policy_dirty = true;
+            }
+        }
+        if now_trusted && !pol.trusted_auto_approve {
+            pol.trusted_auto_approve = true;
+            policy_dirty = true;
+        }
+        if pol.allowed_command_prefixes != latest_prefixes {
+            pol.allowed_command_prefixes = latest_prefixes;
+            policy_dirty = true;
+        }
+        if policy_dirty {
+            cfg.set_workspace_policy(&target_ws_id, pol);
+        }
+    }
+
+    Ok(ResolveApprovalOutcome {
+        resolved: ok,
+        was_edited,
+        now_full_auto,
+        trust_ws,
+        eff_prefix,
+        target_ws_id,
+        policy_dirty,
+        full_auto_early_false: false,
+    })
+}
+
 mod commands {
     use super::*;
     use tauri::State;
@@ -3047,112 +3206,46 @@ mod commands {
         trust_workspace: Option<bool>,
         allow_similar_prefix: Option<String>,
         grant_mode: Option<String>,
-    ) -> bool {
-        let mode = grant_mode.as_deref().map(str::trim).unwrap_or("");
-        let trust_ws = approved
-            && (trust_workspace.unwrap_or(false) || mode == "allow_all" || mode == "trust_workspace");
-        let was_edited = approved
-            && edited_command
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-        let full_auto_req = approved && mode == "full_auto" && !was_edited;
-        let has_similar_req = allow_similar_prefix
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        let eff_prefix = if approved && !was_edited {
-            match mode {
-                "allow_once" | "deny" | "cancel" => None,
-                "allow_similar" | "" => allow_similar_prefix
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let eff_remember = approved
-            && !was_edited
-            && mode != "allow_similar"
-            && !has_similar_req
-            && (remember_session || mode == "allow_session");
-        let target_ws_id = state
-            .approval_gate
-            .list_pending_requests()
-            .into_iter()
-            .find(|r| r.id == id)
-            .map(|r| r.workspace_id)
-            .unwrap_or_else(|| state.active_workspace_id());
-
-        let ok = if full_auto_req {
-            let is_ro = {
-                let active_ws = state.active_workspace_id();
-                let active_ro = *state
-                    .active_workspace_readonly
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-                cfg.policy_for_workspace(&target_ws_id).read_only
-                    || (target_ws_id == active_ws && active_ro)
-            };
-            if is_ro {
-                return false;
-            }
-            let resolved = state.approval_gate.resolve_with_full_auto(&id, true);
-            if !resolved {
-                return false;
-            }
-            resolved
-        } else {
-            state.approval_gate.resolve_with_prefix(
-                &id,
-                approved,
-                eff_remember,
-                trust_ws,
-                eff_prefix.clone(),
-                edited_command,
-            )
-        };
-
-        let now_full_auto = approved
-            && !was_edited
-            && full_auto_req
-            && state.approval_gate.is_workspace_full_auto(&target_ws_id);
-        let now_trusted =
-            approved && !was_edited && state.approval_gate.is_workspace_trusted(&target_ws_id);
-        let latest_prefixes = state
-            .approval_gate
-            .list_allowed_command_prefixes(&target_ws_id);
-        let mut policy_dirty = false;
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            let mut pol = cfg.policy_for_workspace(&target_ws_id);
-            if now_full_auto {
-                if !pol.full_auto {
-                    pol.full_auto = true;
-                    policy_dirty = true;
+    ) -> Result<bool, String> {
+        let outcome = match resolve_approval_core(
+            state.inner(),
+            &id,
+            approved,
+            remember_session,
+            edited_command,
+            trust_workspace,
+            allow_similar_prefix,
+            grant_mode,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(next_req) = state.approval_gate.next_pending_request() {
+                    let payload = approval_payload_from_request(&next_req);
+                    let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
+                } else {
+                    if let Some(win) = app.get_webview_window("approve") {
+                        let _ = win.destroy();
+                    }
+                    crate::platform::trim_working_set();
+                    let _ = app.emit(
+                        EVENT_BALL_PROGRESS,
+                        BallProgressPayload {
+                            label: "已拒绝（命令校验未通过）".to_string(),
+                            kind: "done".to_string(),
+                            ttl_ms: 2200,
+                        },
+                    );
                 }
-                if !pol.trusted_auto_approve {
-                    pol.trusted_auto_approve = true;
-                    policy_dirty = true;
-                }
+                emit_ball_state(&app, state.inner(), "");
+                return Err(err);
             }
-            if now_trusted && !pol.trusted_auto_approve {
-                pol.trusted_auto_approve = true;
-                policy_dirty = true;
-            }
-            if pol.allowed_command_prefixes != latest_prefixes {
-                pol.allowed_command_prefixes = latest_prefixes;
-                policy_dirty = true;
-            }
-            if policy_dirty {
-                cfg.set_workspace_policy(&target_ws_id, pol);
-            }
+        };
+        if outcome.full_auto_early_false {
+            return Ok(false);
         }
-        if policy_dirty {
+        if outcome.policy_dirty {
             state.persist_config();
-            let _ = app.emit(EVENT_WORKSPACE_CHANGED, &target_ws_id);
+            let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.target_ws_id);
         }
         if let Some(next_req) = state.approval_gate.next_pending_request() {
             let payload = approval_payload_from_request(&next_req);
@@ -3168,13 +3261,13 @@ mod commands {
                 BallProgressPayload {
                     label: if !approved {
                         "已拒绝"
-                    } else if was_edited {
+                    } else if outcome.was_edited {
                         "已修改并放行"
-                    } else if now_full_auto {
+                    } else if outcome.now_full_auto {
                         "已开启全自动放行"
-                    } else if trust_ws {
+                    } else if outcome.trust_ws {
                         "已信任本文件夹"
-                    } else if eff_prefix.is_some() {
+                    } else if outcome.eff_prefix.is_some() {
                         "已记住同类放行"
                     } else {
                         "已放行"
@@ -3186,7 +3279,7 @@ mod commands {
             );
         }
         emit_ball_state(&app, state.inner(), "");
-        ok
+        Ok(outcome.resolved)
     }
 
     #[tauri::command]

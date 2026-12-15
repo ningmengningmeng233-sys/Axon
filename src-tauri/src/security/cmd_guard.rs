@@ -1,3 +1,6 @@
+use crate::security::approval_input::{
+    validate_command_input, validate_decoded_command_input, ApprovalInputError,
+};
 use crate::security::path_guard::PathGuard;
 use base64::Engine;
 use regex::Regex;
@@ -69,7 +72,7 @@ fn strip_obfuscation_escapes(raw: &str) -> String {
     raw.chars().filter(|&c| c != '`' && c != '^').collect()
 }
 
-fn decode_ps_encoded_command(b64: &str) -> Option<String> {
+fn try_decode_ps_utf16le(b64: &str) -> Option<String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     if bytes.is_empty() || bytes.len() % 2 != 0 {
         return None;
@@ -78,16 +81,17 @@ fn decode_ps_encoded_command(b64: &str) -> Option<String> {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
-    let decoded = String::from_utf16(&utf16).ok()?;
-    let trimmed = decoded.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return None;
+    String::from_utf16(&utf16).ok()
+}
+
+fn decode_ps_encoded_command(b64: &str) -> Result<String, String> {
+    let Some(decoded) = try_decode_ps_utf16le(b64) else {
+        return Err("obfuscated or dangerous PowerShell -EncodedCommand".to_string());
+    };
+    if let Err(err) = validate_decoded_command_input(&decoded) {
+        return Err(format!("PowerShell -EncodedCommand {}", err));
     }
-    Some(trimmed.to_string())
+    Ok(decoded.trim().to_string())
 }
 
 fn is_single_workspace_subpath_delete(seg: &str, path_guard: &PathGuard) -> bool {
@@ -291,7 +295,29 @@ fn forbidden_green_read_cmds() -> &'static [&'static str] {
 }
 
 impl CmdGuard {
+    pub fn validate_command_and_encoded(command: &str) -> Result<(), ApprovalInputError> {
+        validate_command_input(command)?;
+        let deobf = strip_obfuscation_escapes(command);
+        for candidate in [command, deobf.as_str()] {
+            for caps in encoded_cmd_regex().captures_iter(candidate) {
+                if let Some(b64) = caps.get(1).map(|m| m.as_str()) {
+                    if let Some(decoded) = try_decode_ps_utf16le(b64) {
+                        validate_decoded_command_input(&decoded)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn classify(command: &str, path_guard: &PathGuard) -> CmdClassification {
+        if let Err(err) = validate_command_input(command) {
+            return CmdClassification {
+                level: RiskLevel::Red,
+                reason: err.to_string(),
+                allow_session_whitelist: false,
+            };
+        }
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return CmdClassification {
@@ -333,14 +359,19 @@ impl CmdGuard {
         {
             let mut decoded_count = 0usize;
             let mut all_safe = true;
+            let mut encoded_err_reason: Option<String> = None;
             for caps in encoded_cmd_regex().captures_iter(&deobf) {
                 let Some(b64) = caps.get(1).map(|m| m.as_str()) else {
                     all_safe = false;
                     break;
                 };
-                let Some(decoded) = decode_ps_encoded_command(b64) else {
-                    all_safe = false;
-                    break;
+                let decoded = match decode_ps_encoded_command(b64) {
+                    Ok(s) => s,
+                    Err(reason) => {
+                        encoded_err_reason = Some(reason);
+                        all_safe = false;
+                        break;
+                    }
                 };
                 decoded_count += 1;
                 let inner = Self::classify_without_encoded_recursion(&decoded, path_guard);
@@ -352,7 +383,8 @@ impl CmdGuard {
             if decoded_count == 0 || !all_safe {
                 return CmdClassification {
                     level: RiskLevel::Red,
-                    reason: "obfuscated or dangerous PowerShell -EncodedCommand".into(),
+                    reason: encoded_err_reason
+                        .unwrap_or_else(|| "obfuscated or dangerous PowerShell -EncodedCommand".into()),
                     allow_session_whitelist: false,
                 };
             }

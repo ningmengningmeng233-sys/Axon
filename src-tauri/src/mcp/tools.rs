@@ -13,6 +13,7 @@ use crate::security::{
         ApprovalDecision, ApprovalFingerprint, ApprovalGate, ApprovalKind, ApprovalRequest,
         VerifiedApprovalFacts,
     },
+    approval_input::{validate_path_input, validate_tool_name},
     checkpoint::CheckpointStore,
     cmd_guard::{CmdGuard, RiskLevel},
     path_guard::PathGuard,
@@ -456,8 +457,15 @@ impl LingoMcpService {
             shell_info: detect_preferred_shell(),
             rules_cache: Mutex::new(None),
         });
+        let tool_router = Self::build_tool_router();
+        for name in TOOL_NAMES {
+            validate_tool_name(name).map_err(|e| AppError::Security(e.to_string()))?;
+        }
+        for name in tool_router.map.keys() {
+            validate_tool_name(name.as_ref()).map_err(|e| AppError::Security(e.to_string()))?;
+        }
         Ok(Self {
-            tool_router: Self::build_tool_router(),
+            tool_router,
             inner,
             request_read_only: None,
             request_client_tag: None,
@@ -485,8 +493,18 @@ impl LingoMcpService {
         }
     }
 
-    fn build_tool_router() -> ToolRouter<Self> {
+    pub(crate) fn build_tool_router() -> ToolRouter<Self> {
         let mut router = Self::tool_router();
+        for name in TOOL_NAMES {
+            if let Err(err) = validate_tool_name(name) {
+                panic!("registered tool name invalid: {}", err);
+            }
+        }
+        for name in router.map.keys() {
+            if let Err(err) = validate_tool_name(name.as_ref()) {
+                panic!("registered tool router name invalid: {}", err);
+            }
+        }
         const REASON_TOOLS: [&str; 8] = [
             "write_file",
             "edit_file",
@@ -1086,12 +1104,15 @@ impl LingoMcpService {
         path: &str,
         if_none_match: Option<&str>,
     ) -> Result<ReadFileTestResult, AppError> {
+        validate_path_input(path).map_err(|e| AppError::Security(e.to_string()))?;
         let ws = self.current_workspace().for_path(path);
         let args_tokens = estimate_tokens(path)
             + if_none_match.map(estimate_tokens).unwrap_or(0);
         let target = ws
             .path_guard
             .validate_read(path)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&target.as_path().to_string_lossy())
             .map_err(|e| AppError::Security(e.to_string()))?;
         let decoded = read_text_lossless(&target, DEFAULT_MAX_LINE_BYTES)
             .map_err(|e| AppError::Io(e.to_string()))?;
@@ -1211,6 +1232,62 @@ impl LingoMcpService {
     }
 
     #[cfg(test)]
+    pub(crate) async fn list_directory_for_test(
+        &self,
+        args: ListDirectoryArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.list_directory(Parameters(args)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn find_files_for_test(
+        &self,
+        args: FindFilesArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.find_files(Parameters(args)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn search_text_for_test(
+        &self,
+        args: SearchTextArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.search_text(Parameters(args)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_files_for_test(
+        &self,
+        args: ReadFilesArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.read_files(Parameters(args)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn manage_job_for_test(
+        &self,
+        args: ManageJobArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.manage_job(Parameters(args)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_dropped_file_for_test(
+        &self,
+        args: ReadDroppedFileArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.read_dropped_file(Parameters(args)).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_command_for_test(
+        &self,
+        args: RunCommandArgs,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.run_command(Parameters(args)).await
+    }
+
+    #[cfg(test)]
     pub async fn delete_path_for_test(&self, path: &str) -> Result<serde_json::Value, AppError> {
         let res = self
             .delete_path(Parameters(DeletePathArgs {
@@ -1240,11 +1317,14 @@ impl LingoMcpService {
     }
 
     async fn exec_write_file(&self, args: WriteFileArgs) -> Result<serde_json::Value, AppError> {
+        validate_path_input(&args.path).map_err(|e| AppError::Security(e.to_string()))?;
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
         let target = ws
             .path_guard
             .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&target.as_path().to_string_lossy())
             .map_err(|e| AppError::Security(e.to_string()))?;
         let wp = evaluate_target(&target, WriteOpKind::CreateOrOverwrite);
         if wp.tier == WritePolicyTier::HardBlocked {
@@ -1353,13 +1433,20 @@ impl LingoMcpService {
                 .map(|d| (d.encoding, d.line_ending))
                 .unwrap_or((TextEncodingKind::Utf8, LineEnding::Lf))
         } else {
-            (TextEncodingKind::Utf8, LineEnding::Lf)
+            let line_ending = if args.content.contains("\r\n") {
+                LineEnding::Crlf
+            } else {
+                LineEnding::Lf
+            };
+            (TextEncodingKind::Utf8, line_ending)
         };
 
         self.reverify_workspace_after_approval(&ws)?;
         let rechecked = ws
             .path_guard
             .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&rechecked.as_path().to_string_lossy())
             .map_err(|e| AppError::Security(e.to_string()))?;
         if rechecked.as_path() != target.as_path()
             || evaluate_target(&rechecked, WriteOpKind::CreateOrOverwrite).tier != wp.tier
@@ -1412,6 +1499,7 @@ impl LingoMcpService {
         &self,
         args: WriteBinaryFileArgs,
     ) -> Result<serde_json::Value, AppError> {
+        validate_path_input(&args.path).map_err(|e| AppError::Security(e.to_string()))?;
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
         let append = args.append.unwrap_or(false);
@@ -1419,6 +1507,8 @@ impl LingoMcpService {
         let target = ws
             .path_guard
             .resolve_checked(&args.path, op)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&target.as_path().to_string_lossy())
             .map_err(|e| AppError::Security(e.to_string()))?;
         let wp = evaluate_target(&target, op);
         if wp.tier == WritePolicyTier::HardBlocked {
@@ -1515,6 +1605,8 @@ impl LingoMcpService {
         let rechecked = ws
             .path_guard
             .resolve_checked(&args.path, op)
+            .map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&rechecked.as_path().to_string_lossy())
             .map_err(|e| AppError::Security(e.to_string()))?;
         if rechecked.as_path() != target.as_path()
             || evaluate_target(&rechecked, op).tier != wp.tier
@@ -1638,10 +1730,22 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ListDirectoryArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace().for_path(args.path.as_deref().unwrap_or("."));
-        self.notify_legal_tool_call(&ws, "list_directory");
         let rel = args.path.as_deref().unwrap_or(".");
         let args_tokens = estimate_tokens(rel);
+        if let Some(ref raw_path) = args.path {
+            let cur_ws = self.current_workspace();
+            if let Err(e) = validate_path_input(raw_path) {
+                return self.finish_err(
+                    &cur_ws,
+                    "list_directory",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        }
+        let ws = self.current_workspace().for_path(rel);
+        self.notify_legal_tool_call(&ws, "list_directory");
         let target = match ws.path_guard.validate_read(rel) {
             Ok(p) => p,
             Err(e) => {
@@ -1654,6 +1758,15 @@ impl LingoMcpService {
                 )
             }
         };
+        if let Err(e) = validate_path_input(&target.as_path().to_string_lossy()) {
+            return self.finish_err(
+                &ws,
+                "list_directory",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let max_depth = args.depth.unwrap_or(1).clamp(1, 5);
         let mut entries = Vec::new();
         collect_dir_entries(
@@ -1689,6 +1802,12 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<FindFilesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        if let Some(root) = args.workspace_root.as_deref() {
+            let cur_ws = self.current_workspace();
+            if let Err(e) = validate_path_input(root) {
+                return self.finish_err(&cur_ws, "find_files", 0, e, Some(ActivityStatus::Denied));
+            }
+        }
         let ws = self.current_workspace().for_path(args.workspace_root.as_deref().unwrap_or("."));
         if let Some(root) = args.workspace_root.as_deref() {
             if !ws.path_guard.matches_root(root) || ws.path_guard.validate_read(root).is_err() {
@@ -1740,6 +1859,12 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<SearchTextArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        if let Some(root) = args.workspace_root.as_deref() {
+            let cur_ws = self.current_workspace();
+            if let Err(e) = validate_path_input(root) {
+                return self.finish_err(&cur_ws, "search_text", 0, e, Some(ActivityStatus::Denied));
+            }
+        }
         let ws = self.current_workspace().for_path(args.workspace_root.as_deref().unwrap_or("."));
         if let Some(root) = args.workspace_root.as_deref() {
             if !ws.path_guard.matches_root(root) || ws.path_guard.validate_read(root).is_err() {
@@ -1801,14 +1926,24 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ReadFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ws = self.current_workspace().for_path(&args.path);
-        self.notify_legal_tool_call(&ws, "read_file");
         let args_tokens = estimate_tokens(&args.path)
             + args
                 .if_none_match
                 .as_deref()
                 .map(estimate_tokens)
                 .unwrap_or(0);
+        if let Err(e) = validate_path_input(&args.path) {
+            let cur_ws = self.current_workspace();
+            return self.finish_err(
+                &cur_ws,
+                "read_file",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
+        let ws = self.current_workspace().for_path(&args.path);
+        self.notify_legal_tool_call(&ws, "read_file");
         let target = match ws.path_guard.validate_read(&args.path) {
             Ok(p) => p,
             Err(e) => {
@@ -1821,6 +1956,15 @@ impl LingoMcpService {
                 )
             }
         };
+        if let Err(e) = validate_path_input(&target.as_path().to_string_lossy()) {
+            return self.finish_err(
+                &ws,
+                "read_file",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let decoded = match read_text_lossless(&target, DEFAULT_MAX_LINE_BYTES) {
             Ok(d) => d,
             Err(e) => {
@@ -1892,6 +2036,17 @@ impl LingoMcpService {
         Parameters(args): Parameters<ReadFilesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        for item in args.files.iter().take(32) {
+            if let Err(e) = validate_path_input(&item.path) {
+                return self.finish_err(
+                    &ws,
+                    "read_files",
+                    estimate_tokens(&item.path),
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        }
         self.notify_legal_tool_call(&ws, "read_files");
         let mut results = Vec::new();
         let mut args_tokens: u64 = 0;
@@ -1910,7 +2065,15 @@ impl LingoMcpService {
                         .unwrap_or(0),
                 );
             match ws.path_guard.validate_read(&item.path) {
-                Ok(target) => match read_text_lossless(&target, DEFAULT_MAX_LINE_BYTES) {
+                Ok(target) => {
+                    if let Err(e) = validate_path_input(&target.as_path().to_string_lossy()) {
+                        results.push(serde_json::json!({
+                            "path": item.path,
+                            "error": e.to_string(),
+                        }));
+                        continue;
+                    }
+                    match read_text_lossless(&target, DEFAULT_MAX_LINE_BYTES) {
                     Ok(decoded) => {
                         let content =
                             slice_text_lines(&decoded.text, item.start_line, item.end_line);
@@ -1938,7 +2101,8 @@ impl LingoMcpService {
                         "path": item.path,
                         "error": e.to_string(),
                     })),
-                },
+                }
+                }
                 Err(e) => results.push(serde_json::json!({
                     "path": item.path,
                     "error": e.to_string(),
@@ -2008,6 +2172,15 @@ impl LingoMcpService {
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "edit_file");
+        if let Err(e) = validate_path_input(&args.path) {
+            return self.finish_err(
+                &ws,
+                "edit_file",
+                estimate_tokens(&args.path),
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "edit_file".to_string(),
@@ -2053,6 +2226,15 @@ impl LingoMcpService {
                 )
             }
         };
+        if let Err(e) = validate_path_input(&target.as_path().to_string_lossy()) {
+            return self.finish_err(
+                &ws,
+                "edit_file",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let wp = evaluate_target(&target, WriteOpKind::Edit);
         if wp.tier == WritePolicyTier::HardBlocked {
             return self.finish_err(
@@ -2257,6 +2439,7 @@ impl LingoMcpService {
         match ws.path_guard.resolve_checked(&args.path, WriteOpKind::Edit) {
             Ok(rechecked)
                 if rechecked.as_path() == target.as_path()
+                    && validate_path_input(&rechecked.as_path().to_string_lossy()).is_ok()
                     && evaluate_target(&rechecked, WriteOpKind::Edit).tier == wp.tier => {}
             Ok(_) => {
                 return self.finish_err(
@@ -2393,13 +2576,22 @@ impl LingoMcpService {
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace().for_path(&args.path);
         self.notify_legal_tool_call(&ws, "delete_path");
+        let args_tokens = estimate_tokens(&args.path);
+        if let Err(e) = validate_path_input(&args.path) {
+            return self.finish_err(
+                &ws,
+                "delete_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "delete_path".to_string(),
             canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
-        let args_tokens = estimate_tokens(&args.path);
         if let Err(e) = self.check_mutation_allowed(&ws) {
             return self.finish_err(
                 &ws,
@@ -2421,6 +2613,15 @@ impl LingoMcpService {
                 )
             }
         };
+        if let Err(e) = validate_path_input(&target.as_path().to_string_lossy()) {
+            return self.finish_err(
+                &ws,
+                "delete_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let wp = evaluate_target(&target, WriteOpKind::Delete);
         let del_rel = target.rel_to(ws.path_guard.canonical_root());
         let is_git_or_lingo =
@@ -2496,6 +2697,7 @@ impl LingoMcpService {
         match ws.path_guard.resolve_checked(&args.path, WriteOpKind::Delete) {
             Ok(rechecked)
                 if rechecked.as_path() == target.as_path()
+                    && validate_path_input(&rechecked.as_path().to_string_lossy()).is_ok()
                     && evaluate_target(&rechecked, WriteOpKind::Delete).tier == wp.tier => {}
             Ok(_) => {
                 return self.finish_err(
@@ -2566,6 +2768,16 @@ impl LingoMcpService {
         Parameters(args): Parameters<MovePathArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let primary = self.current_workspace();
+        let args_tokens = estimate_tokens(&args.from) + estimate_tokens(&args.to);
+        if let Err(e) = validate_path_input(&args.from).and_then(|_| validate_path_input(&args.to)) {
+            return self.finish_err(
+                &primary,
+                "move_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let ws = primary.for_path(&args.from);
         if ws.workspace_id != primary.for_path(&args.to).workspace_id {
             return self.finish_err(&ws, "move_path", 0, "不支持跨工作区移动，请分别执行复制和删除", None);
@@ -2577,7 +2789,6 @@ impl LingoMcpService {
             canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
-        let args_tokens = estimate_tokens(&args.from) + estimate_tokens(&args.to);
         if let Err(e) = self.check_mutation_allowed(&ws) {
             return self.finish_err(
                 &ws,
@@ -2611,6 +2822,17 @@ impl LingoMcpService {
                 )
             }
         };
+        if let Err(e) = validate_path_input(&src.as_path().to_string_lossy())
+            .and_then(|_| validate_path_input(&dst.as_path().to_string_lossy()))
+        {
+            return self.finish_err(
+                &ws,
+                "move_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let wp = evaluate_move(&src, &dst);
         if wp.tier == WritePolicyTier::HardBlocked {
             return self.finish_err(
@@ -2715,6 +2937,8 @@ impl LingoMcpService {
         };
         if re_src.as_path() != src.as_path()
             || re_dst.as_path() != dst.as_path()
+            || validate_path_input(&re_src.as_path().to_string_lossy()).is_err()
+            || validate_path_input(&re_dst.as_path().to_string_lossy()).is_err()
             || evaluate_move(&re_src, &re_dst).tier != wp.tier
         {
             return self.finish_err(
@@ -2813,16 +3037,37 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<RunCommandArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let args_tokens = estimate_tokens(&args.command)
+            + args.cwd.as_deref().map(estimate_tokens).unwrap_or(0);
+        if let Some(ref raw_cwd) = args.cwd {
+            let cur_ws = self.current_workspace();
+            if let Err(e) = validate_path_input(raw_cwd) {
+                return self.finish_err(
+                    &cur_ws,
+                    "run_command",
+                    args_tokens,
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        }
         let ws = self.current_workspace().for_path(args.cwd.as_deref().unwrap_or("."));
         self.notify_legal_tool_call(&ws, "run_command");
+        if let Err(e) = CmdGuard::validate_command_and_encoded(&args.command) {
+            return self.finish_err(
+                &ws,
+                "run_command",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "run_command".to_string(),
             canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
-        let args_tokens = estimate_tokens(&args.command)
-            + args.cwd.as_deref().map(estimate_tokens).unwrap_or(0);
         if let Err(e) = self.check_mutation_allowed(&ws) {
             return self.finish_err(
                 &ws,
@@ -2845,6 +3090,15 @@ impl LingoMcpService {
                 )
             }
         };
+        if let Err(e) = validate_path_input(&cwd.as_path().to_string_lossy()) {
+            return self.finish_err(
+                &ws,
+                "run_command",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
+        }
 
         let class = CmdGuard::classify(&args.command, &ws.path_guard);
         let auto_ro = self
@@ -2928,6 +3182,15 @@ impl LingoMcpService {
 
         if let Err(e) = self.reverify_workspace_after_approval(&ws) {
             return self.finish_app_err(&ws, "run_command", args_tokens, e, Some(ActivityStatus::Denied));
+        }
+        if let Err(e) = CmdGuard::validate_command_and_encoded(&exec_command) {
+            return self.finish_err(
+                &ws,
+                "run_command",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Denied),
+            );
         }
         let background = args.background.unwrap_or(false);
         match self
@@ -3015,6 +3278,12 @@ impl LingoMcpService {
         &self,
         Parameters(args): Parameters<ManageJobArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        if let Some(root) = args.workspace_root.as_deref() {
+            let cur_ws = self.current_workspace();
+            if let Err(e) = validate_path_input(root) {
+                return self.finish_err(&cur_ws, "manage_job", 0, e, Some(ActivityStatus::Denied));
+            }
+        }
         let ws = self.current_workspace().for_path(args.workspace_root.as_deref().unwrap_or("."));
         if let Some(root) = args.workspace_root.as_deref() {
             if !ws.path_guard.matches_root(root) || ws.path_guard.validate_read(root).is_err() {
@@ -3238,6 +3507,17 @@ impl LingoMcpService {
         Parameters(args): Parameters<ReadDroppedFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
+        if let Some(ref raw_path) = args.path {
+            if let Err(e) = validate_path_input(raw_path) {
+                return self.finish_err(
+                    &ws,
+                    "read_dropped_file",
+                    estimate_tokens(raw_path),
+                    e,
+                    Some(ActivityStatus::Denied),
+                );
+            }
+        }
         self.notify_legal_tool_call(&ws, "read_dropped_file");
         let item_opt = {
             let store = self
@@ -3258,6 +3538,9 @@ impl LingoMcpService {
         let Some(item) = item_opt else {
             return self.tool_err_with_notes("没有找到匹配的拖入文件记录，请先调用 get_dropped_files 查看");
         };
+        if let Err(e) = validate_path_input(&item.path) {
+            return self.finish_err(&ws, "read_dropped_file", 0, e, Some(ActivityStatus::Denied));
+        }
         let p = Path::new(&item.path);
         let Ok(meta) = fs::metadata(p) else {
             return self.tool_err_with_notes("该拖入文件已不存在或被移动");

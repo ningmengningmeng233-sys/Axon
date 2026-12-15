@@ -5,6 +5,167 @@ import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import type { AppearanceUpdatedPayload, ApprovalKind, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 
+export const MAX_COMMAND_UTF8_BYTES = 4096;
+export const UNICODE_TABLE_VERSION = '16.0.0';
+
+export type ForbiddenUnicodeCategory = 'Cc' | 'Cf' | 'Zl' | 'Zp';
+
+export interface ForbiddenUnicodeHit {
+  index: number;
+  codePoint: number;
+  category: ForbiddenUnicodeCategory;
+}
+
+const FORBIDDEN_UNICODE_RANGES: ReadonlyArray<readonly [number, number, ForbiddenUnicodeCategory]> = [
+  [0x0000, 0x001f, 'Cc'],
+  [0x007f, 0x009f, 'Cc'],
+  [0x00ad, 0x00ad, 'Cf'],
+  [0x0600, 0x0605, 'Cf'],
+  [0x061c, 0x061c, 'Cf'],
+  [0x06dd, 0x06dd, 'Cf'],
+  [0x070f, 0x070f, 'Cf'],
+  [0x0890, 0x0891, 'Cf'],
+  [0x08e2, 0x08e2, 'Cf'],
+  [0x180e, 0x180e, 'Cf'],
+  [0x200b, 0x200f, 'Cf'],
+  [0x2028, 0x2028, 'Zl'],
+  [0x2029, 0x2029, 'Zp'],
+  [0x202a, 0x202e, 'Cf'],
+  [0x2060, 0x2064, 'Cf'],
+  [0x2066, 0x206f, 'Cf'],
+  [0xfeff, 0xfeff, 'Cf'],
+  [0xfff9, 0xfffb, 'Cf'],
+  [0x110bd, 0x110bd, 'Cf'],
+  [0x110cd, 0x110cd, 'Cf'],
+  [0x13430, 0x1343f, 'Cf'],
+  [0x1bca0, 0x1bca3, 'Cf'],
+  [0x1d173, 0x1d17a, 'Cf'],
+  [0xe0001, 0xe0001, 'Cf'],
+  [0xe0020, 0xe007f, 'Cf'],
+];
+
+const BIDI_SHORT_NAMES: Readonly<Record<number, string>> = {
+  0x00ad: 'SHY',
+  0x061c: 'ALM',
+  0x200b: 'ZWSP',
+  0x200c: 'ZWNJ',
+  0x200d: 'ZWJ',
+  0x200e: 'LRM',
+  0x200f: 'RLM',
+  0x2028: 'LS',
+  0x2029: 'PS',
+  0x202a: 'LRE',
+  0x202b: 'RLE',
+  0x202c: 'PDF',
+  0x202d: 'LRO',
+  0x202e: 'RLO',
+  0x2060: 'WJ',
+  0x2066: 'LRI',
+  0x2067: 'RLI',
+  0x2068: 'FSI',
+  0x2069: 'PDI',
+  0xfeff: 'BOM',
+};
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(input: string): number {
+  return utf8Encoder.encode(input).length;
+}
+
+export function classifyForbiddenUnicode(cp: number): ForbiddenUnicodeCategory | null {
+  let lo = 0;
+  let hi = FORBIDDEN_UNICODE_RANGES.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const [start, end, cat] = FORBIDDEN_UNICODE_RANGES[mid];
+    if (cp < start) hi = mid - 1;
+    else if (cp > end) lo = mid + 1;
+    else return cat;
+  }
+  return null;
+}
+
+export function findForbiddenUnicode(
+  input: string,
+  allowTabAndNewlines = false,
+): ForbiddenUnicodeHit | null {
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    if (!(allowTabAndNewlines && (cp === 0x09 || cp === 0x0a || cp === 0x0d))) {
+      const cat = classifyForbiddenUnicode(cp);
+      if (cat) return { index: i, codePoint: cp, category: cat };
+    }
+    i += step;
+  }
+  return null;
+}
+
+export function formatCodePointMarker(cp: number): string {
+  const hex = cp.toString(16).toUpperCase().padStart(4, '0');
+  const tag = BIDI_SHORT_NAMES[cp];
+  return tag ? `[U+${hex} ${tag}]` : `[U+${hex}]`;
+}
+
+export function validateCommandInput(
+  command: string,
+): { ok: true; utf8Bytes: number } | { ok: false; utf8Bytes: number; reason: string } {
+  const utf8Bytes = utf8ByteLength(command);
+  const hit = findForbiddenUnicode(command, false);
+  if (hit) {
+    const hex = hit.codePoint.toString(16).toUpperCase().padStart(4, '0');
+    return {
+      ok: false,
+      utf8Bytes,
+      reason: `命令包含禁止的不可见或控制字符 U+${hex}（${hit.category}），提交后将被直接拒绝`,
+    };
+  }
+  if (utf8Bytes > MAX_COMMAND_UTF8_BYTES) {
+    return {
+      ok: false,
+      utf8Bytes,
+      reason: `命令超出 ${MAX_COMMAND_UTF8_BYTES} 字节上限（当前 ${utf8Bytes} 字节），提交后将被直接拒绝`,
+    };
+  }
+  return { ok: true, utf8Bytes };
+}
+
+export interface PreviewSegment {
+  kind: 'text' | 'marker';
+  value: string;
+}
+
+export function renderSafePreviewSegments(
+  input: string,
+  allowTabAndNewlines = true,
+): { segments: PreviewSegment[]; hasMarkers: boolean } {
+  const segments: PreviewSegment[] = [];
+  let buf = '';
+  let hasMarkers = false;
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = input.slice(i, i + step);
+    const isExempt = allowTabAndNewlines && (cp === 0x09 || cp === 0x0a || cp === 0x0d);
+    if (!isExempt && classifyForbiddenUnicode(cp)) {
+      if (buf) {
+        segments.push({ kind: 'text', value: buf });
+        buf = '';
+      }
+      segments.push({ kind: 'marker', value: formatCodePointMarker(cp) });
+      hasMarkers = true;
+    } else {
+      buf += ch;
+    }
+    i += step;
+  }
+  if (buf) segments.push({ kind: 'text', value: buf });
+  return { segments, hasMarkers };
+}
+
 export function shouldAllowSessionCheckbox(riskLevel: RiskLevel, allowSessionGrant: boolean): boolean {
   return riskLevel !== 'Red' && allowSessionGrant;
 }
@@ -162,6 +323,9 @@ export function createApproveSubmitGuard(): ApproveSubmitGuard {
 
 export function resolveCommandEdit(original: string | null | undefined, draft: string): string | null {
   if (!original) return null;
+  if (draft !== original && (findForbiddenUnicode(draft, false) !== null || utf8ByteLength(draft) > MAX_COMMAND_UTF8_BYTES)) {
+    return draft;
+  }
   const t = draft.trim();
   return t && t !== original.trim() ? t : null;
 }
@@ -282,11 +446,71 @@ function initApproveUi(): void {
     if (cmdEdit) cmdEdit.scrollTop = 0;
   };
 
+  const makeNoticeBanner = (): HTMLDivElement => {
+    const el = document.createElement('div');
+    el.hidden = true;
+    el.style.padding = '6px 9px';
+    el.style.borderRadius = 'var(--lg-r-inner, 10px)';
+    el.style.background = 'var(--kb)';
+    el.style.color = 'var(--k)';
+    el.style.border = '1px solid var(--kl)';
+    el.style.fontSize = '12px';
+    el.style.lineHeight = '1.45';
+    return el;
+  };
+
+  const cmdWarnEl = makeNoticeBanner();
+  if (editWrap) editWrap.appendChild(cmdWarnEl);
+  const previewWarnEl = makeNoticeBanner();
+  if (diffEl.parentElement) diffEl.parentElement.insertBefore(previewWarnEl, diffEl);
+
+  const appendMarkedText = (target: HTMLElement, text: string, allowTabAndNewlines: boolean): boolean => {
+    const { segments, hasMarkers } = renderSafePreviewSegments(text, allowTabAndNewlines);
+    for (const seg of segments) {
+      if (seg.kind === 'text') {
+        target.appendChild(document.createTextNode(seg.value));
+      } else {
+        const badgeEl = document.createElement('span');
+        badgeEl.textContent = seg.value;
+        badgeEl.style.background = 'var(--kb)';
+        badgeEl.style.color = 'var(--k)';
+        badgeEl.style.border = '1px solid var(--kl)';
+        badgeEl.style.borderRadius = '4px';
+        badgeEl.style.padding = '0 4px';
+        badgeEl.style.margin = '0 1px';
+        badgeEl.style.fontSize = '12px';
+        badgeEl.style.fontWeight = '700';
+        target.appendChild(badgeEl);
+      }
+    }
+    return hasMarkers;
+  };
+
   const syncEdit = () => {
     if (!cur || !btnAllow) return;
-    const edited = resolveCommandEdit(cur.editable_command, cmdEdit?.value ?? '');
-    btnAllow.textContent = edited ? '按修改后同意这一次' : '同意这一次';
-    if (hint) hint.textContent = edited ? '已修改命令（仅本次有效）' : '可微调命令后单次放行';
+    const draft = cmdEdit?.value ?? '';
+    const edited = resolveCommandEdit(cur.editable_command, draft);
+    const hasCmd = Boolean(cur.editable_command);
+    const cmdCheck = hasCmd ? validateCommandInput(draft) : { ok: true as const, utf8Bytes: 0 };
+    if (!cmdCheck.ok) {
+      cmdWarnEl.hidden = false;
+      cmdWarnEl.textContent = cmdCheck.reason;
+    } else {
+      cmdWarnEl.hidden = true;
+      cmdWarnEl.textContent = '';
+    }
+    btnAllow.textContent = !cmdCheck.ok
+      ? '命令校验未通过（点击将拒批）'
+      : edited
+        ? '按修改后同意这一次'
+        : '同意这一次';
+    if (hint) {
+      hint.textContent = !cmdCheck.ok
+        ? '含禁止字符或超出 4096 字节上限'
+        : edited
+          ? '已修改命令（仅本次有效）'
+          : '可微调命令后单次放行';
+    }
     const btns = resolveApprovalActionButtons(cur, edited);
     if (btnTrust) {
       btnTrust.hidden = !btns.showTrustWorkspace;
@@ -330,7 +554,19 @@ function initApproveUi(): void {
       sub.similarPrefix,
       sub.grantMode,
     )
-      .catch(() => {
+      .then((resolved) => {
+        if (sub.approved && !resolved) {
+          cmdWarnEl.hidden = false;
+          cmdWarnEl.textContent = '审批未通过，当前请求已被拒绝。';
+        }
+      })
+      .catch((err) => {
+        const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
+        if (msg.includes('已拒绝') || msg.includes('拒绝')) {
+          cmdWarnEl.hidden = false;
+          cmdWarnEl.textContent = msg;
+          return;
+        }
         if (!cur) cur = req;
       })
       .finally(() => {
@@ -378,7 +614,11 @@ function initApproveUi(): void {
       rChip.title = hasCmd ? vm.riskReason : '';
     }
     detail.hidden = hasCmd || (!req.detail && !rawCmd);
-    detail.textContent = hasCmd ? '' : (rawCmd || req.detail);
+    detail.replaceChildren();
+    let sawPreviewMarkers = false;
+    if (!hasCmd) {
+      sawPreviewMarkers = appendMarkedText(detail, rawCmd || req.detail || '', true);
+    }
     if (editWrap && cmdEdit) { editWrap.hidden = !hasCmd; cmdEdit.value = req.editable_command ?? ''; }
     syncEdit();
 
@@ -389,9 +629,19 @@ function initApproveUi(): void {
       for (const l of parseUnifiedDiffLines(diffRaw)) {
         const d = document.createElement('div');
         d.className = `diff-line diff-${l.kind}`;
-        d.textContent = l.text;
+        if (appendMarkedText(d, l.text, true)) {
+          sawPreviewMarkers = true;
+        }
         diffEl.appendChild(d);
       }
+    }
+    if (sawPreviewMarkers) {
+      previewWarnEl.hidden = false;
+      previewWarnEl.textContent = '检测到不可见控制或双向格式字符，已以高亮标记显示，请仔细核对后再决定。';
+      if (techDetails) techDetails.open = true;
+    } else {
+      previewWarnEl.hidden = true;
+      previewWarnEl.textContent = '';
     }
   };
 

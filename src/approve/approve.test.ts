@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  classifyForbiddenUnicode,
   createApproveSubmitGuard,
+  findForbiddenUnicode,
   isAbsoluteRedlineApproval,
+  MAX_COMMAND_UTF8_BYTES,
+  renderSafePreviewSegments,
   resolveApprovalActionButtons,
   resolveApproveKeyAction,
   resolveApproveSubmission,
+  resolveCommandEdit,
+  UNICODE_TABLE_VERSION,
+  validateCommandInput,
 } from './main.ts';
 import type { ApprovalRequestPayload } from '../shared/ipc.ts';
 
@@ -275,4 +282,74 @@ test('RequireSingleApproval dev-config payloads expose strictly 2 buttons and bl
     assert.equal(sub.trustWs, false);
     assert.equal(sub.grantMode, 'allow_once');
   }
+});
+
+test('Unicode 16.0.0 Cc/Cf/Zl/Zp guard, 4096B boundary, edit preservation, and safe preview markers', () => {
+  assert.equal(UNICODE_TABLE_VERSION, '16.0.0');
+  assert.equal(MAX_COMMAND_UTF8_BYTES, 4096);
+
+  // Cc / Cf / Zl / Zp detection
+  assert.equal(classifyForbiddenUnicode(0x0000), 'Cc');
+  assert.equal(classifyForbiddenUnicode(0x0009), 'Cc');
+  assert.equal(classifyForbiddenUnicode(0x001f), 'Cc');
+  assert.equal(classifyForbiddenUnicode(0x007f), 'Cc');
+  assert.equal(classifyForbiddenUnicode(0x009f), 'Cc');
+  assert.equal(classifyForbiddenUnicode(0x00ad), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x061c), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x0890), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x200b), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x202e), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x2069), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0xfeff), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x13430), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0xe0001), 'Cf');
+  assert.equal(classifyForbiddenUnicode(0x2028), 'Zl');
+  assert.equal(classifyForbiddenUnicode(0x2029), 'Zp');
+  assert.equal(classifyForbiddenUnicode(0x4e2d), null); // '中'
+  assert.equal(classifyForbiddenUnicode(0x0020), null); // space
+
+  // 4095 / 4096 / 4097 B UTF-8 boundaries (ASCII & multi-byte Chinese)
+  assert.equal(validateCommandInput('a'.repeat(4095)).ok, true);
+  assert.equal(validateCommandInput('a'.repeat(4096)).ok, true);
+  const overAscii = validateCommandInput('a'.repeat(4097));
+  assert.equal(overAscii.ok, false);
+  if (!overAscii.ok) assert.match(overAscii.reason, /4096/);
+
+  const cn4096 = '字'.repeat(1365) + 'a'; // 1365*3 + 1 = 4096
+  assert.equal(validateCommandInput(cn4096).ok, true);
+  const cn4097 = '字'.repeat(1365) + 'ab'; // 4097
+  assert.equal(validateCommandInput(cn4097).ok, false);
+
+  // resolveCommandEdit MUST NOT strip trailing \u2028 or \t into null (unedited)
+  assert.equal(resolveCommandEdit('echo ok', 'echo ok'), null);
+  assert.equal(resolveCommandEdit('echo ok', 'echo ok\u2028'), 'echo ok\u2028');
+  assert.equal(resolveCommandEdit('echo ok', 'echo ok\t'), 'echo ok\t');
+  const overEdit = 'x'.repeat(4097);
+  assert.equal(resolveCommandEdit('echo ok', overEdit), overEdit);
+
+  // resolveApproveSubmission forwards invalid edited command so backend rejects without fallback
+  const cmdReq = makeReq({
+    kind: { Command: 'Yellow' },
+    editable_command: 'echo ok',
+    allow_session_grant: true,
+    allow_similar_prefix: 'echo ok',
+  });
+  const badSub = resolveApproveSubmission(cmdReq, true, 'full_auto', 'echo ok\u202E');
+  assert.equal(badSub.editedCommand, 'echo ok\u202E');
+  assert.equal(badSub.grantMode, 'allow_edited');
+
+  // Preview exempts normal \t/\r/\n in code diffs while visibly marking Cf/Zl/Zp/other Cc
+  assert.equal(findForbiddenUnicode('fn main() {\r\n\tlet a = "中文";\r\n}', true), null);
+  const safePreview = renderSafePreviewSegments('\tlet s = "中文";', true);
+  assert.equal(safePreview.hasMarkers, false);
+
+  const dangerousPreview = renderSafePreviewSegments('let x = "a\u202Eb";', true);
+  assert.equal(dangerousPreview.hasMarkers, true);
+  assert.ok(dangerousPreview.segments.some((s) => s.kind === 'marker' && s.value === '[U+202E RLO]'));
+
+  // Zero hardcoded colors & zero innerHTML in src/approve/main.ts
+  const ts = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(ts, /\.innerHTML\s*=/);
+  assert.doesNotMatch(ts, /#[0-9a-fA-F]{3,8}\b/);
+  assert.doesNotMatch(ts, /\brgba?\s*\(/i);
 });

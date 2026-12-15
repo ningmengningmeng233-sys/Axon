@@ -1,5 +1,8 @@
 use crate::config::generate_mcp_token_192bit;
-use crate::security::cmd_guard::RiskLevel;
+use crate::security::approval_input::{
+    validate_path_input, validate_tool_name, ApprovalFieldKind, ApprovalInputError,
+};
+use crate::security::cmd_guard::{CmdGuard, RiskLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -272,13 +275,48 @@ impl ApprovalGate {
             return ApprovalDecision::KillSwitched;
         }
 
+        if let Some(ref fp) = req.fingerprint {
+            if validate_tool_name(&fp.tool_name).is_err() {
+                return ApprovalDecision::Denied;
+            }
+        }
+        if let Some(ref tp) = target_path {
+            if validate_path_input(&tp.to_string_lossy()).is_err() {
+                return ApprovalDecision::Denied;
+            }
+        }
+        if req
+            .verified_facts
+            .files_preview
+            .iter()
+            .any(|p| validate_path_input(p).is_err())
+        {
+            return ApprovalDecision::Denied;
+        }
+        let raw_cmd_invalid = matches!(req.kind, ApprovalKind::Command(_))
+            && req
+                .verified_facts
+                .raw_command
+                .as_deref()
+                .is_some_and(|c| CmdGuard::validate_command_and_encoded(c).is_err());
+        if matches!(req.kind, ApprovalKind::Command(_))
+            && req
+                .editable_command
+                .as_deref()
+                .is_some_and(|c| CmdGuard::validate_command_and_encoded(c).is_err())
+        {
+            return ApprovalDecision::Denied;
+        }
+
         let hard_redline = Self::is_hard_redline(&req.kind, target_path.as_deref())
             || Self::is_hard_redline_request(&req);
-        let abs_redline = Self::is_absolute_redline(
-            &req.kind,
-            target_path.as_deref(),
-            &req.verified_facts,
-        ) || Self::is_absolute_redline_request(&req);
+        let abs_redline = raw_cmd_invalid
+            || Self::is_absolute_redline(
+                &req.kind,
+                target_path.as_deref(),
+                &req.verified_facts,
+            )
+            || Self::is_absolute_redline_request(&req);
         let no_park = force_no_park || matches!(req.kind, ApprovalKind::OAuthPairing);
         if hard_redline || abs_redline {
             req.allow_session_grant = false;
@@ -504,6 +542,18 @@ impl ApprovalGate {
         )
     }
 
+    pub fn reject_pending_by_id(&self, id: &str) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_order.retain(|item| item != id);
+        let Some(mut entry) = guard.pending.remove(id) else {
+            return false;
+        };
+        for tx in entry.txs.drain(..) {
+            let _ = tx.send(ApprovalDecision::Denied);
+        }
+        true
+    }
+
     /// Resolves a pending approval with optional per-kind session grant, workspace-wide
     /// trust (non-command files/deletes/moves), or safe two-word command prefix grant.
     /// Hard redlines, interpreters/high-risk launchers, and edited commands are never whitelisted.
@@ -516,22 +566,85 @@ impl ApprovalGate {
         allow_similar_prefix: Option<String>,
         edited_command: Option<String>,
     ) -> bool {
+        self.resolve_with_prefix_checked(
+            id,
+            approved,
+            remember_session,
+            trust_workspace,
+            allow_similar_prefix,
+            edited_command,
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn resolve_with_prefix_checked(
+        &self,
+        id: &str,
+        approved: bool,
+        remember_session: bool,
+        trust_workspace: bool,
+        allow_similar_prefix: Option<String>,
+        edited_command: Option<String>,
+    ) -> Result<bool, ApprovalInputError> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.pending_order.retain(|item| item != id);
         let Some(mut entry) = guard.pending.remove(id) else {
-            return false;
+            return Ok(false);
         };
 
         if self.kill_switched.load(Ordering::SeqCst) {
             for tx in entry.txs.drain(..) {
                 let _ = tx.send(ApprovalDecision::KillSwitched);
             }
-            return true;
+            return Ok(true);
+        }
+
+        if approved {
+            if let Some(ref raw_edit) = edited_command {
+                if let Err(err) = CmdGuard::validate_command_and_encoded(raw_edit) {
+                    for tx in entry.txs.drain(..) {
+                        let _ = tx.send(ApprovalDecision::Denied);
+                    }
+                    return Err(err);
+                }
+                if !matches!(entry.kind, ApprovalKind::Command(_)) && !raw_edit.trim().is_empty() {
+                    for tx in entry.txs.drain(..) {
+                        let _ = tx.send(ApprovalDecision::Denied);
+                    }
+                    return Err(ApprovalInputError::Empty {
+                        field: ApprovalFieldKind::Command,
+                    });
+                }
+            }
         }
 
         let cleaned_edit = edited_command
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if approved {
+            if let Some(ref cmd) = cleaned_edit {
+                if let Err(err) = CmdGuard::validate_command_and_encoded(cmd) {
+                    for tx in entry.txs.drain(..) {
+                        let _ = tx.send(ApprovalDecision::Denied);
+                    }
+                    return Err(err);
+                }
+            } else if matches!(entry.kind, ApprovalKind::Command(_)) {
+                if let Some(raw_cmd) = entry
+                    .request
+                    .editable_command
+                    .as_deref()
+                    .or(entry.request.verified_facts.raw_command.as_deref())
+                {
+                    if let Err(err) = CmdGuard::validate_command_and_encoded(raw_cmd) {
+                        for tx in entry.txs.drain(..) {
+                            let _ = tx.send(ApprovalDecision::Denied);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
         let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
             || Self::is_hard_redline_request(&entry.request)
             || Self::is_absolute_redline(
@@ -649,7 +762,7 @@ impl ApprovalGate {
         if let Some(ws_id) = cascade_ws {
             Self::drain_auto_approved_pending(&mut guard, &ws_id);
         }
-        true
+        Ok(true)
     }
 
     /// Resolves a pending approval with one-click workspace `full_auto` grant,
@@ -1165,7 +1278,10 @@ impl ApprovalGate {
             | ApprovalKind::OAuthPairing
             | ApprovalKind::PhoneSensitive(_)
             | ApprovalKind::WindowScreenshot => true,
-            ApprovalKind::Command(_) => false,
+            ApprovalKind::Command(_) => verified_facts
+                .raw_command
+                .as_deref()
+                .is_some_and(|c| CmdGuard::validate_command_and_encoded(c).is_err()),
             ApprovalKind::FileWrite
             | ApprovalKind::Delete
             | ApprovalKind::Move
