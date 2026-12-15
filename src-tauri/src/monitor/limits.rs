@@ -1214,7 +1214,7 @@ async fn probe_antigravity() -> LimitProviderStatus {
         if !has_antigravity_process_fast() {
             return unconfigured("antigravity", "Antigravity");
         }
-        match tokio::time::timeout(Duration::from_secs(5), probe_antigravity_inner()).await {
+        match tokio::time::timeout(Duration::from_secs(9), probe_antigravity_inner()).await {
             Ok(status) => status,
             Err(_) => antigravity_timeout_status(true),
         }
@@ -1233,11 +1233,11 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
             return unconfigured("antigravity", "Antigravity");
         }
         let ps = Path::new("powershell.exe");
-        let script = r#"$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' }; foreach ($p in $procs) { $ports = (Get-NetTCPConnection -OwningProcess $p.ProcessId -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort) -join ','; "$($p.ProcessId)|$ports|$($p.CommandLine)" }"#;
+        let script = r#"$procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'language_server%' OR Name LIKE 'language-server%'"; $ns = netstat -ano -p tcp; foreach ($p in $procs) { $pidStr = "$($p.ProcessId)"; $ports = ($ns | Select-String "LISTENING\s+$pidStr$" | ForEach-Object { if ($_ -match ':(\d+)\s+\S+\s+LISTENING') { $Matches[1] } } | Select-Object -Unique) -join ','; "$($p.ProcessId)|$ports|$($p.CommandLine)" }"#;
         let stdout = match crate::monitor::tokscale::run_hidden_command_stdout(
             ps,
             &["-NoProfile", "-NonInteractive", "-Command", script],
-            Duration::from_secs(4),
+            Duration::from_secs(6),
         )
         .await
         {
@@ -1266,6 +1266,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
         const PROBE_META_BODY: &str = r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
 
         let mut tried_stdin_bridge = false;
+        let mut attempted_any_rpc = false;
         for (proc_info, ports) in procs.into_iter().take(4) {
             let stdin_bridge_no_csrf = proc_info.has_stdin_bridge_token
                 && proc_info.csrf.is_empty()
@@ -1292,6 +1293,10 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                     .clone()
                     .unwrap_or_else(|| proc_info.csrf.clone());
                 candidates.push(("http", ep, tok));
+            }
+
+            if !candidates.is_empty() {
+                attempted_any_rpc = true;
             }
 
             // Tier 1: Grouped RetrieveUserQuotaSummary
@@ -1416,7 +1421,11 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
             }
         }
 
-        antigravity_timeout_status(true)
+        if attempted_any_rpc {
+            antigravity_timeout_status(true)
+        } else {
+            unconfigured("antigravity", "Antigravity")
+        }
     }
 
     #[cfg(not(windows))]
