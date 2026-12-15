@@ -437,6 +437,7 @@ export function initHubWizard(opts: {
   let issuedGeminiUrl: string | null = null;
   let pinkyStatus: PinkyStatus | null = null;
   let selectedGemBrowser: 'chromium' | 'firefox' = 'chromium';
+  let adbDetailsOpen = false;
   let busyKey = '';
   let refreshSequence = 0;
   let openSequence = 0;
@@ -1353,12 +1354,20 @@ export function initHubWizard(opts: {
     }
 
     // Bottom Collapsed Fallback: Legacy minimal ADB Android direct connection
-    const adbDet = el('details', 'hub-more');
-    adbDet.appendChild(el('summary', 'hub-more-sum', '极简安卓直连（免装 Pinky，备用）'));
-
     const ph = snap.phone;
     const readyList = ph.devices.filter((d) => d.state === 'device');
     const unauthList = ph.devices.filter((d) => d.state === 'unauthorized');
+
+    const adbDet = el('details', 'hub-more');
+    adbDet.open = adbDetailsOpen
+      || readyList.length > 0
+      || unauthList.length > 0
+      || busyKey.startsWith('adb-')
+      || busyKey === 'usb-wifi';
+    adbDet.addEventListener('toggle', () => {
+      adbDetailsOpen = adbDet.open;
+    });
+    adbDet.appendChild(el('summary', 'hub-more-sum', '极简安卓直连（免装 Pinky，备用）'));
 
     const hero = el('section', 'hub-card');
     if (readyList.length > 0) {
@@ -1412,9 +1421,14 @@ export function initHubWizard(opts: {
         hTitle,
         el('p', 'hub-hint', '电脑已经插上手机了，但手机弹出的「允许调试」还没确认。点完允许再点下面检查。'),
       );
-      const bChk = el('button', 'hub-big-btn', '我点好了，重新检测');
+      const bChk = el('button', 'hub-big-btn', busyKey === 'adb-chk' ? '正在检测手机…' : '我点好了，重新检测');
       bChk.type = 'button';
-      bChk.addEventListener('click', () => void refresh(false).then(() => opts.showToast('已重新检测手机')));
+      bChk.addEventListener('click', () =>
+        void runBusy('adb-chk', async () => {
+          await refresh(true, false);
+          opts.showToast('已重新检测手机');
+        }, true),
+      );
       hero.appendChild(bChk);
     } else {
       hero.append(
@@ -1423,9 +1437,14 @@ export function initHubWizard(opts: {
         el('p', 'hub-hint', '2. 返回打开「开发者选项 → 调试开关」'),
         el('p', 'hub-hint', '3. 手机插上电脑，弹出窗口点「允许」，然后点下面检查'),
       );
-      const bChk = el('button', 'hub-big-btn', '插好了，检测我的手机');
+      const bChk = el('button', 'hub-big-btn', busyKey === 'adb-chk' ? '正在检测手机…' : '插好了，检测我的手机');
       bChk.type = 'button';
-      bChk.addEventListener('click', () => void refresh(false).then(() => opts.showToast('已重新检测手机')));
+      bChk.addEventListener('click', () =>
+        void runBusy('adb-chk', async () => {
+          await refresh(true, false);
+          opts.showToast('已重新检测手机');
+        }, true),
+      );
       hero.appendChild(bChk);
     }
     adbDet.appendChild(hero);

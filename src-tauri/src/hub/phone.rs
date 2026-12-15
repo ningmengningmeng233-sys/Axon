@@ -1,6 +1,7 @@
 //! 安卓手机 ADB 探测、同 Wi-Fi 无线调试连接与官方 Platform-Tools 按需下载。
 
 use super::exec::{find_adb_bin, find_in_path, run_cmd_bytes_timeout, run_cmd_timeout};
+use super::services::is_local_port_open;
 use super::{AdbDeviceInfo, HubActionResult, PhoneAdbStatus};
 use crate::config::ProxyMode;
 use crate::tunnel::net_diag::{build_http_client, proxy_candidates_for_url};
@@ -81,7 +82,12 @@ pub fn inspect_phone_adb(data_bin_dir: Option<&Path>) -> PhoneAdbStatus {
         };
     };
 
-    let devices = match run_cmd_timeout(&adb, &["devices", "-l"], Duration::from_secs(3)) {
+    let adb_timeout = if is_local_port_open(5037) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(10)
+    };
+    let devices = match run_cmd_timeout(&adb, &["devices", "-l"], adb_timeout) {
         Ok(stdout) => parse_adb_devices_output(&stdout),
         Err(_) => Vec::new(),
     };
@@ -594,7 +600,11 @@ pub fn check_sensitive_phone_screen(focused: &str, ui_xml: &str) -> Option<&'sta
 fn extract_focused_window(dumpsys_out: &str) -> String {
     for line in dumpsys_out.lines() {
         let t = line.trim();
-        if t.contains("mCurrentFocus") || t.contains("mFocusedApp") {
+        if t.contains("mCurrentFocus")
+            || t.contains("mFocusedApp")
+            || t.contains("topResumedActivity")
+            || t.contains("mResumedActivity")
+        {
             if let Some((_, rest)) = t.split_once('=') {
                 let clean = rest.trim();
                 if !clean.is_empty() && clean != "null" {
@@ -604,6 +614,29 @@ fn extract_focused_window(dumpsys_out: &str) -> String {
         }
     }
     String::new()
+}
+
+fn query_focused_window(adb: &Path, serial: &str) -> String {
+    // Android 11-16 / HyperOS moved mCurrentFocus/mFocusedApp out of `dumpsys window windows`
+    // into `dumpsys window displays`, and exposes `topResumedActivity` via activity service.
+    for cmd in [
+        "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'",
+        "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",
+    ] {
+        if let Ok(out) = run_cmd_timeout(adb, &["-s", serial, "shell", cmd], Duration::from_secs(4)) {
+            let found = extract_focused_window(&out);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    let fallback = run_cmd_timeout(
+        adb,
+        &["-s", serial, "shell", "dumpsys", "window", "windows"],
+        Duration::from_secs(5),
+    )
+    .unwrap_or_default();
+    extract_focused_window(&fallback)
 }
 
 fn parse_attr(node: &str, attr: &str) -> Option<String> {
@@ -672,13 +705,7 @@ pub fn phone_inspect_screen(
     include_screenshot: bool,
 ) -> Result<PhoneScreenState, AppError> {
     let (adb, serial) = resolve_target_serial(data_bin_dir, serial_opt)?;
-    let focus_out = run_cmd_timeout(
-        &adb,
-        &["-s", &serial, "shell", "dumpsys", "window", "windows"],
-        Duration::from_secs(5),
-    )
-    .unwrap_or_default();
-    let focused_window = extract_focused_window(&focus_out);
+    let focused_window = query_focused_window(&adb, &serial);
 
     let _ = run_cmd_timeout(
         &adb,
@@ -766,13 +793,7 @@ pub fn phone_execute_action(
     package: Option<&str>,
 ) -> Result<String, AppError> {
     let (adb, serial) = resolve_target_serial(data_bin_dir, serial_opt)?;
-    let focus_out = run_cmd_timeout(
-        &adb,
-        &["-s", &serial, "shell", "dumpsys", "window", "windows"],
-        Duration::from_secs(4),
-    )
-    .unwrap_or_default();
-    let focused = extract_focused_window(&focus_out);
+    let focused = query_focused_window(&adb, &serial);
     if let Some(reason) = check_sensitive_phone_screen(&focused, "") {
         return Err(AppError::Security(reason.to_string()));
     }
@@ -1040,5 +1061,18 @@ mod tests {
         assert!(verify_adb_clipboard_set_output("Unknown command: clipboard").is_err());
         assert!(verify_adb_clipboard_set_output("No shell command implementation").is_err());
         assert!(verify_adb_clipboard_set_output("SecurityException: Permission Denial").is_err());
+    }
+
+    #[test]
+    fn extract_focused_window_handles_android15_displays_and_resumed_activity() {
+        let displays = "  mCurrentFocus=Window{d18bc45 u0 com.eg.android.AlipayGphone/.AlipayLogin}\n";
+        let f1 = extract_focused_window(displays);
+        assert!(f1.contains("AlipayGphone"));
+        assert!(check_sensitive_phone_screen(&f1, "").is_some());
+
+        let activity = "      topResumedActivity=ActivityRecord{163030709 u0 com.miui.home/.launcher.Launcher t2}\n";
+        let f2 = extract_focused_window(activity);
+        assert!(f2.contains("com.miui.home/.launcher.Launcher"));
+        assert!(check_sensitive_phone_screen(&f2, "").is_none());
     }
 }
