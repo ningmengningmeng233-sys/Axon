@@ -284,7 +284,16 @@ impl ApprovalGate {
             req.allow_session_grant = false;
             req.allow_similar_prefix = None;
         }
-        if abs_redline {
+        if abs_redline
+            && matches!(
+                req.kind,
+                ApprovalKind::FileWrite
+                    | ApprovalKind::Delete
+                    | ApprovalKind::Move
+                    | ApprovalKind::ScriptWrite
+                    | ApprovalKind::BinaryWrite { .. }
+            )
+        {
             req.verified_facts.risk_level = RiskLevel::Red;
         }
         if matches!(
@@ -1162,12 +1171,17 @@ impl ApprovalGate {
             | ApprovalKind::Move
             | ApprovalKind::ScriptWrite
             | ApprovalKind::BinaryWrite { .. } => {
+                let preview_is_delete = matches!(kind, ApprovalKind::Delete | ApprovalKind::Move);
                 verified_facts.risk_level == RiskLevel::Red
                     || target_path.is_some_and(|p| Self::is_single_approval_or_blocked_path_for_kind(kind, p))
-                    || verified_facts
-                        .files_preview
-                        .iter()
-                        .any(|f| Self::is_single_approval_or_blocked_path_for_kind(kind, Path::new(f)))
+                    || verified_facts.files_preview.iter().any(|f| {
+                        let fp = Path::new(f);
+                        Self::is_lingo_or_git_hook_path(fp)
+                            || crate::security::write_policy::is_single_approval_or_blocked_path(
+                                fp,
+                                preview_is_delete,
+                            )
+                    })
             }
         }
     }
@@ -1197,12 +1211,15 @@ impl ApprovalGate {
             return true;
         }
         if !matches!(req.kind, ApprovalKind::Command(_)) {
-            if req
-                .verified_facts
-                .files_preview
-                .iter()
-                .any(|f| Self::is_single_approval_or_blocked_path_for_kind(&req.kind, Path::new(f)))
-            {
+            let preview_is_delete = matches!(req.kind, ApprovalKind::Delete | ApprovalKind::Move);
+            if req.verified_facts.files_preview.iter().any(|f| {
+                let fp = Path::new(f);
+                Self::is_lingo_or_git_hook_path(fp)
+                    || crate::security::write_policy::is_single_approval_or_blocked_path(
+                        fp,
+                        preview_is_delete,
+                    )
+            }) {
                 return true;
             }
             if req

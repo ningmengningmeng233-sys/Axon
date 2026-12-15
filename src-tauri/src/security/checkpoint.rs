@@ -2,11 +2,28 @@ use crate::security::path_guard::CanonicalPath;
 use crate::AppError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeforeTargetState {
+    Absent,
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointConflict {
+    pub code: String,
+    pub checkpoint_id: String,
+    pub target_path: String,
+    pub expected_sha256: Option<String>,
+    pub actual_sha256: Option<String>,
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointSummary {
@@ -27,8 +44,16 @@ struct CheckpointEntry {
     op: String,
     target_path: PathBuf,
     existed_before: bool,
+    #[serde(default)]
+    before_state: Option<BeforeTargetState>,
     blob_sha256: Option<String>,
     moved_from: Option<PathBuf>,
+    #[serde(default)]
+    moved_from_sha256: Option<String>,
+    #[serde(default)]
+    post_write_sha256: Option<String>,
+    #[serde(default)]
+    post_write_absent: bool,
     undone: bool,
 }
 
@@ -44,6 +69,7 @@ pub struct CheckpointStore {
     workspaces_dir: PathBuf,
     max_bytes: u64,
     lock: Arc<Mutex<()>>,
+    in_flight_tx: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl CheckpointStore {
@@ -58,6 +84,7 @@ impl CheckpointStore {
             workspaces_dir,
             max_bytes: max_bytes.max(1),
             lock: Arc::new(Mutex::new(())),
+            in_flight_tx: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -68,22 +95,96 @@ impl CheckpointStore {
         op: &str,
         moved_from: Option<&Path>,
     ) -> Result<String, AppError> {
+        self.snapshot_before_mutation_inner(workspace_id, path, op, moved_from, false)
+    }
+
+    /// 供完整写/改/删/移事务使用：在写前锁定并保护本次快照哈希，直到 `record_post_write` / `record_post_move` / `discard_checkpoint` 释放。
+    pub fn snapshot_tx_before_mutation(
+        &self,
+        workspace_id: &str,
+        path: &CanonicalPath,
+        op: &str,
+        moved_from: Option<&Path>,
+    ) -> Result<String, AppError> {
+        self.snapshot_before_mutation_inner(workspace_id, path, op, moved_from, true)
+    }
+
+    fn persist_and_verify_blob(&self, file_path: &Path) -> Result<String, AppError> {
+        let bytes = fs::read(file_path)?;
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let blob_path = self.blobs_dir.join(&hash);
+        let mut need_write = !blob_path.exists();
+        if !need_write {
+            match fs::read(&blob_path) {
+                Ok(existing) if hex::encode(Sha256::digest(&existing)) == hash => {}
+                _ => {
+                    need_write = true;
+                }
+            }
+        }
+        if need_write {
+            crate::config::atomic_write_bytes(&blob_path, &bytes)?;
+        }
+        let verified_bytes = fs::read(&blob_path).map_err(|e| {
+            AppError::Io(format!(
+                "写入前快照校验读取失败，已阻止修改原文件\n[技术详情] pre-write blob readback failed: {}",
+                e
+            ))
+        })?;
+        let verified_hash = hex::encode(Sha256::digest(&verified_bytes));
+        if verified_hash != hash {
+            return Err(AppError::Io(
+                "写入前快照哈希校验不一致，已阻止修改原文件\n[技术详情] pre-write blob sha256 mismatch".into(),
+            ));
+        }
+        Ok(hash)
+    }
+
+    fn snapshot_before_mutation_inner(
+        &self,
+        workspace_id: &str,
+        path: &CanonicalPath,
+        op: &str,
+        moved_from: Option<&Path>,
+        pin_in_flight: bool,
+    ) -> Result<String, AppError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let target = path.as_path();
         let existed_before = target.exists();
+        let before_state = if !existed_before {
+            Some(BeforeTargetState::Absent)
+        } else if target.is_file() {
+            Some(BeforeTargetState::File)
+        } else {
+            Some(BeforeTargetState::Directory)
+        };
         let mut blob_sha256 = None;
+        let mut protected_hashes = Vec::new();
 
         if existed_before && target.is_file() {
-            let bytes = fs::read(target)?;
-            let hash = hex::encode(Sha256::digest(&bytes));
-            let blob_path = self.blobs_dir.join(&hash);
-            if !blob_path.exists() {
-                fs::write(&blob_path, &bytes)?;
-            }
+            let hash = self.persist_and_verify_blob(target)?;
+            protected_hashes.push(hash.clone());
             blob_sha256 = Some(hash);
         }
 
+        let moved_from_sha256 = if let Some(src) = moved_from {
+            if src.exists() && src.is_file() {
+                let src_hash = self.persist_and_verify_blob(src)?;
+                protected_hashes.push(src_hash.clone());
+                Some(src_hash)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let id = format!("cp_{}", uuid::Uuid::new_v4().simple());
+        if pin_in_flight && !protected_hashes.is_empty() {
+            let mut tx_map = self.in_flight_tx.lock().unwrap_or_else(|p| p.into_inner());
+            tx_map.insert(id.clone(), protected_hashes.clone());
+        }
+
         let entry = CheckpointEntry {
             id: id.clone(),
             workspace_id: workspace_id.to_string(),
@@ -91,17 +192,154 @@ impl CheckpointStore {
             op: op.to_string(),
             target_path: target.to_path_buf(),
             existed_before,
-            blob_sha256,
+            before_state,
+            blob_sha256: blob_sha256.clone(),
             moved_from: moved_from.map(|p| p.to_path_buf()),
+            moved_from_sha256: moved_from_sha256.clone(),
+            post_write_sha256: None,
+            post_write_absent: false,
             undone: false,
         };
 
         let mut index = self.load_index(workspace_id)?;
         index.entries.push(entry);
         self.save_index(workspace_id, &index)?;
-        self.enforce_lru_cap()?;
+        let pin_set: HashSet<String> = protected_hashes.iter().cloned().collect();
+        self.enforce_lru_cap_excluding(&pin_set)?;
+
+        // 写前再次确认当前事务快照仍在磁盘可读且未被 LRU 淘汰
+        for hash in &protected_hashes {
+            let blob_path = self.blobs_dir.join(hash);
+            let bytes = fs::read(&blob_path).map_err(|_| {
+                if pin_in_flight {
+                    self.in_flight_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                }
+                AppError::Io(
+                    "写入前快照已被淘汰或不可读，已中止修改原文件\n[技术详情] pre-write snapshot evicted before commit"
+                        .into(),
+                )
+            })?;
+            if hex::encode(Sha256::digest(&bytes)) != *hash {
+                if pin_in_flight {
+                    self.in_flight_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                }
+                return Err(AppError::Io(
+                    "写入前快照内容损坏，已中止修改原文件\n[技术详情] pre-write snapshot hash mismatch"
+                        .into(),
+                ));
+            }
+        }
 
         Ok(id)
+    }
+
+    pub fn record_post_write(
+        &self,
+        workspace_id: &str,
+        checkpoint_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Option<String>, AppError> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut tx_map = self.in_flight_tx.lock().unwrap_or_else(|p| p.into_inner());
+            tx_map.remove(checkpoint_id);
+        }
+        let mut index = self.load_index(workspace_id)?;
+        let Some(entry) = index
+            .entries
+            .iter_mut()
+            .find(|e| e.id == checkpoint_id && e.workspace_id == workspace_id)
+        else {
+            return Err(AppError::Security(format!(
+                "找不到对应检查点记录: {}",
+                checkpoint_id
+            )));
+        };
+
+        let target = path.as_path();
+        if target.is_file() {
+            let sha = sha256_file(target)?;
+            entry.post_write_sha256 = Some(sha.clone());
+            entry.post_write_absent = false;
+            self.save_index(workspace_id, &index)?;
+            self.enforce_lru_cap()?;
+            Ok(Some(sha))
+        } else if !target.exists() {
+            entry.post_write_sha256 = None;
+            entry.post_write_absent = true;
+            self.save_index(workspace_id, &index)?;
+            self.enforce_lru_cap()?;
+            Ok(None)
+        } else {
+            entry.post_write_sha256 = None;
+            entry.post_write_absent = false;
+            self.save_index(workspace_id, &index)?;
+            self.enforce_lru_cap()?;
+            Ok(None)
+        }
+    }
+
+    pub fn record_post_move(
+        &self,
+        workspace_id: &str,
+        checkpoint_id: &str,
+        moved_from: &Path,
+        dst: &CanonicalPath,
+    ) -> Result<Option<String>, AppError> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut tx_map = self.in_flight_tx.lock().unwrap_or_else(|p| p.into_inner());
+            tx_map.remove(checkpoint_id);
+        }
+        let mut index = self.load_index(workspace_id)?;
+        let Some(entry) = index
+            .entries
+            .iter_mut()
+            .find(|e| e.id == checkpoint_id && e.workspace_id == workspace_id)
+        else {
+            return Err(AppError::Security(format!(
+                "找不到对应检查点记录: {}",
+                checkpoint_id
+            )));
+        };
+
+        entry.post_write_absent = !moved_from.exists();
+        if dst.as_path().is_file() {
+            let sha = sha256_file(dst.as_path())?;
+            entry.post_write_sha256 = Some(sha);
+        } else {
+            entry.post_write_sha256 = None;
+        }
+        let out = entry.post_write_sha256.clone();
+        self.save_index(workspace_id, &index)?;
+        self.enforce_lru_cap()?;
+        Ok(out)
+    }
+
+    pub fn check_restore_conflict(
+        &self,
+        workspace_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointConflict>, AppError> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let index = self.load_index(workspace_id)?;
+        let Some(entry) = index
+            .entries
+            .iter()
+            .find(|e| e.id == checkpoint_id && e.workspace_id == workspace_id)
+        else {
+            return Err(AppError::Security(format!(
+                "找不到这条后悔药记录\n[技术详情] checkpoint {} not found in workspace {}",
+                checkpoint_id, workspace_id
+            )));
+        };
+        detect_restore_conflict(entry)
     }
 
     pub fn undo_single(&self, workspace_id: &str, checkpoint_id: &str) -> Result<PathBuf, AppError> {
@@ -243,7 +481,7 @@ impl CheckpointStore {
         workspace_id: &str,
         path: &CanonicalPath,
     ) -> Result<String, AppError> {
-        let cp_id = self.snapshot_before_mutation(workspace_id, path, "delete", None)?;
+        let cp_id = self.snapshot_tx_before_mutation(workspace_id, path, "delete", None)?;
         if let Err(e) = trash::delete(path.as_path()) {
             let _ = self.discard_checkpoint(workspace_id, &cp_id);
             return Err(AppError::Io(format!(
@@ -251,6 +489,7 @@ impl CheckpointStore {
                 e
             )));
         }
+        let _ = self.record_post_write(workspace_id, &cp_id, path);
         Ok(cp_id)
     }
 
@@ -260,6 +499,10 @@ impl CheckpointStore {
         checkpoint_id: &str,
     ) -> Result<bool, AppError> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut tx_map = self.in_flight_tx.lock().unwrap_or_else(|p| p.into_inner());
+            tx_map.remove(checkpoint_id);
+        }
         let mut index = self.load_index(workspace_id)?;
         let before = index.entries.len();
         index
@@ -267,6 +510,7 @@ impl CheckpointStore {
             .retain(|e| !(e.id == checkpoint_id && e.workspace_id == workspace_id));
         if index.entries.len() < before {
             self.save_index(workspace_id, &index)?;
+            let _ = self.enforce_lru_cap();
             Ok(true)
         } else {
             Ok(false)
@@ -284,6 +528,19 @@ impl CheckpointStore {
     }
 
     fn restore_entry(&self, entry: &CheckpointEntry) -> Result<PathBuf, AppError> {
+        // 禁止利用恢复功能重建 HardBlocked 系统快捷方式或外壳文件
+        if (entry.existed_before
+            && crate::security::write_policy::is_hard_blocked_target_path(&entry.target_path))
+            || entry
+                .moved_from
+                .as_deref()
+                .is_some_and(crate::security::write_policy::is_hard_blocked_target_path)
+        {
+            return Err(AppError::Security(
+                "安全策略禁止通过历史快照还原或重建系统快捷方式/外壳文件\n[技术详情] CHECKPOINT_HARDBLOCKED_RESTORE_FORBIDDEN".into(),
+            ));
+        }
+
         if let Some(guard) = &self.guard {
             for target in std::iter::once(&entry.target_path).chain(entry.moved_from.iter()) {
                 let raw = target.to_string_lossy();
@@ -295,21 +552,45 @@ impl CheckpointStore {
                 }
             }
         }
+
+        // 恢复前检测人工修改漂移冲突，绝不静默覆盖用户改动
+        if let Some(conflict) = detect_restore_conflict(entry)? {
+            let detail = serde_json::to_string(&conflict).unwrap_or_default();
+            return Err(AppError::State(format!(
+                "{}\n[技术详情] CHECKPOINT_DRIFT_CONFLICT: {}",
+                conflict.reason, detail
+            )));
+        }
+
         if let Some(ref orig) = entry.moved_from {
             if entry.target_path.exists() {
+                if entry.existed_before {
+                    if let Some(ref sha) = entry.blob_sha256 {
+                        let blob_path = self.blobs_dir.join(sha);
+                        if !blob_path.exists() {
+                            return Err(AppError::Io(format!(
+                                "目标覆盖前快照已被清理，无法安全还原\n[技术详情] checkpoint blob {} was evicted",
+                                sha
+                            )));
+                        }
+                        let bytes = fs::read(&blob_path)?;
+                        if hex::encode(Sha256::digest(&bytes)) != *sha {
+                            return Err(AppError::Io(
+                                "快照内容校验失败，已中止还原\n[技术详情] checkpoint blob hash mismatch".into(),
+                            ));
+                        }
+                        if let Some(parent) = orig.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::rename(&entry.target_path, orig)?;
+                        crate::config::atomic_write_bytes(&entry.target_path, &bytes)?;
+                        return Ok(orig.clone());
+                    }
+                }
                 if let Some(parent) = orig.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 fs::rename(&entry.target_path, orig)?;
-                if entry.existed_before {
-                    if let Some(ref sha) = entry.blob_sha256 {
-                        let blob_path = self.blobs_dir.join(sha);
-                        if blob_path.exists() {
-                            let bytes = fs::read(&blob_path)?;
-                            crate::config::atomic_write_bytes(&entry.target_path, &bytes)?;
-                        }
-                    }
-                }
                 return Ok(orig.clone());
             }
         }
@@ -328,6 +609,11 @@ impl CheckpointStore {
                 return Err(AppError::Io(format!("快照已被清理，无法还原\n[技术详情] checkpoint blob {} was evicted", sha)));
             }
             let data = fs::read(&blob_path)?;
+            if hex::encode(Sha256::digest(&data)) != *sha {
+                return Err(AppError::Io(
+                    "快照内容校验失败，已中止还原\n[技术详情] checkpoint blob hash mismatch".into(),
+                ));
+            }
             if let Some(parent) = entry.target_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -362,6 +648,20 @@ impl CheckpointStore {
     }
 
     fn enforce_lru_cap(&self) -> Result<(), AppError> {
+        self.enforce_lru_cap_excluding(&HashSet::new())
+    }
+
+    fn enforce_lru_cap_excluding(&self, current_tx_protected: &HashSet<String>) -> Result<(), AppError> {
+        let mut protected = current_tx_protected.clone();
+        {
+            let tx_map = self.in_flight_tx.lock().unwrap_or_else(|p| p.into_inner());
+            for hashes in tx_map.values() {
+                for h in hashes {
+                    protected.insert(h.clone());
+                }
+            }
+        }
+
         let mut blobs: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total: u64 = 0;
 
@@ -394,6 +694,10 @@ impl CheckpointStore {
                                 referenced.insert(sha.clone());
                                 all_entries.push((e.ts_unix_secs, sha));
                             }
+                            if let Some(src_sha) = e.moved_from_sha256 {
+                                referenced.insert(src_sha.clone());
+                                all_entries.push((e.ts_unix_secs, src_sha));
+                            }
                         }
                     }
                 }
@@ -404,26 +708,26 @@ impl CheckpointStore {
             }
         }
 
-        // First evict unreferenced blobs oldest-first
+        // First evict unreferenced blobs oldest-first (never evict active tx protected blobs)
         blobs.sort_by_key(|(_, _, mtime)| *mtime);
         for (path, len, _) in &blobs {
             if total <= self.max_bytes {
                 break;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !referenced.contains(name) && fs::remove_file(path).is_ok() {
+            if !protected.contains(name) && !referenced.contains(name) && fs::remove_file(path).is_ok() {
                 total = total.saturating_sub(*len);
             }
         }
 
-        // If still over cap, evict oldest referenced blobs until strictly within max_bytes
+        // If still over cap, evict oldest referenced blobs (never evict active tx protected blobs)
         if total > self.max_bytes {
             let mut evicted = HashSet::new();
             for sha in ref_order {
                 if total <= self.max_bytes {
                     break;
                 }
-                if !evicted.insert(sha.clone()) {
+                if protected.contains(&sha) || !evicted.insert(sha.clone()) {
                     continue;
                 }
                 let p = self.blobs_dir.join(&sha);
@@ -436,13 +740,14 @@ impl CheckpointStore {
             }
         }
 
-        // Fallback if any remaining blobs still exceed cap
+        // Fallback for non-protected remaining blobs if any still exceed cap
         if total > self.max_bytes {
             for (path, len, _) in blobs {
                 if total <= self.max_bytes {
                     break;
                 }
-                if path.exists() && fs::remove_file(&path).is_ok() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !protected.contains(name) && path.exists() && fs::remove_file(&path).is_ok() {
                     total = total.saturating_sub(len);
                 }
             }
@@ -450,6 +755,104 @@ impl CheckpointStore {
 
         Ok(())
     }
+}
+
+fn sha256_file(path: &Path) -> Result<String, AppError> {
+    let bytes = fs::read(path)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn detect_restore_conflict(entry: &CheckpointEntry) -> Result<Option<CheckpointConflict>, AppError> {
+    if let Some(ref orig) = entry.moved_from {
+        if entry.post_write_absent && orig.exists() {
+            let actual = if orig.is_file() {
+                sha256_file(orig).ok()
+            } else {
+                None
+            };
+            return Ok(Some(CheckpointConflict {
+                code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                checkpoint_id: entry.id.clone(),
+                target_path: orig.display().to_string(),
+                expected_sha256: None,
+                actual_sha256: actual,
+                reason: "原路径在移动后已被人工新建或修改，继续还原将覆盖当前文件".to_string(),
+            }));
+        }
+        if let Some(ref expected_dst) = entry.post_write_sha256 {
+            if !entry.target_path.exists() {
+                return Ok(Some(CheckpointConflict {
+                    code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                    checkpoint_id: entry.id.clone(),
+                    target_path: entry.target_path.display().to_string(),
+                    expected_sha256: Some(expected_dst.clone()),
+                    actual_sha256: None,
+                    reason: "移动后的目标文件已被人工删除或移走，无法安全还原".to_string(),
+                }));
+            }
+            if entry.target_path.is_file() {
+                let actual = sha256_file(&entry.target_path)?;
+                if &actual != expected_dst {
+                    return Ok(Some(CheckpointConflict {
+                        code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                        checkpoint_id: entry.id.clone(),
+                        target_path: entry.target_path.display().to_string(),
+                        expected_sha256: Some(expected_dst.clone()),
+                        actual_sha256: Some(actual),
+                        reason: "移动后的目标文件在操作后已被人工修改，已阻止静默覆盖".to_string(),
+                    }));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    if entry.op == "delete" && entry.post_write_absent {
+        if entry.target_path.exists() {
+            let actual = if entry.target_path.is_file() {
+                sha256_file(&entry.target_path).ok()
+            } else {
+                None
+            };
+            return Ok(Some(CheckpointConflict {
+                code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                checkpoint_id: entry.id.clone(),
+                target_path: entry.target_path.display().to_string(),
+                expected_sha256: None,
+                actual_sha256: actual,
+                reason: "文件在删除后已被人工重新创建，继续还原会覆盖你的后续改动".to_string(),
+            }));
+        }
+        return Ok(None);
+    }
+
+    if let Some(ref expected_post) = entry.post_write_sha256 {
+        if !entry.target_path.exists() {
+            return Ok(Some(CheckpointConflict {
+                code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                checkpoint_id: entry.id.clone(),
+                target_path: entry.target_path.display().to_string(),
+                expected_sha256: Some(expected_post.clone()),
+                actual_sha256: None,
+                reason: "文件在 AI 写入后已被人工删除或移走，无法按原快照安全还原".to_string(),
+            }));
+        }
+        if entry.target_path.is_file() {
+            let actual = sha256_file(&entry.target_path)?;
+            if &actual != expected_post {
+                return Ok(Some(CheckpointConflict {
+                    code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                    checkpoint_id: entry.id.clone(),
+                    target_path: entry.target_path.display().to_string(),
+                    expected_sha256: Some(expected_post.clone()),
+                    actual_sha256: Some(actual),
+                    reason: "文件在 AI 写入后已被人工修改，为防静默覆盖已拒绝还原".to_string(),
+                }));
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 fn now_unix_secs() -> u64 {

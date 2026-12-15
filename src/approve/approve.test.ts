@@ -247,3 +247,32 @@ test('showFullAuto exposes #btn-full-auto for Yellow commands/interpreters/works
     assert.notEqual(sub.grantMode, 'full_auto');
   }
 });
+
+test('RequireSingleApproval dev-config payloads expose strictly 2 buttons and block trust/similar/full_auto', () => {
+  for (const cfgPath of ['.vscode/settings.json', '.mcp.json', '.claude/settings.json', '.husky/pre-commit']) {
+    const req = makeReq({
+      kind: 'ScriptWrite',
+      risk_level: 'Red',
+      allow_session_grant: false,
+      allow_similar_prefix: null,
+      detail: cfgPath,
+      verified_facts: {
+        action_label: '修改受保护的开发或 AI 配置文件',
+        files_preview: [cfgPath],
+        total_files: 1,
+        risk_level: 'Red',
+        risk_reason: '必须由你单次亲自确认',
+      },
+    });
+    assert.equal(isAbsoluteRedlineApproval(req), true);
+    const btns = resolveApprovalActionButtons(req, null);
+    assert.equal(btns.mode, 'none');
+    assert.equal(btns.showTrustWorkspace, false);
+    assert.equal(btns.showSimilarCommand, false);
+    assert.equal(btns.showFullAuto, false);
+    const sub = resolveApproveSubmission(req, true, 'trust_workspace');
+    assert.equal(sub.remember, false);
+    assert.equal(sub.trustWs, false);
+    assert.equal(sub.grantMode, 'allow_once');
+  }
+});

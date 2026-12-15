@@ -1170,6 +1170,75 @@ impl LingoMcpService {
         .await
     }
 
+    #[cfg(test)]
+    fn parse_tool_result_for_test(res: CallToolResult) -> Result<serde_json::Value, AppError> {
+        let text = res
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        if res.is_error == Some(true) {
+            return Err(AppError::Security(text));
+        }
+        if text.contains("用户还没有在桌面端点击确认") {
+            return Err(AppError::ApprovalParked(text));
+        }
+        serde_json::from_str(&text).map_err(|e| AppError::Mcp(e.to_string()))
+    }
+
+    #[cfg(test)]
+    pub async fn edit_file_for_test(
+        &self,
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let res = self
+            .edit_file(Parameters(EditFileArgs {
+                path: path.to_string(),
+                old_string: Some(old_string.to_string()),
+                new_string: Some(new_string.to_string()),
+                replace_all: None,
+                edits: None,
+                expected_etag: None,
+                dry_run: None,
+                reason: None,
+            }))
+            .await
+            .map_err(|e| AppError::Mcp(e.message.into_owned()))?;
+        Self::parse_tool_result_for_test(res)
+    }
+
+    #[cfg(test)]
+    pub async fn delete_path_for_test(&self, path: &str) -> Result<serde_json::Value, AppError> {
+        let res = self
+            .delete_path(Parameters(DeletePathArgs {
+                path: path.to_string(),
+                reason: None,
+            }))
+            .await
+            .map_err(|e| AppError::Mcp(e.message.into_owned()))?;
+        Self::parse_tool_result_for_test(res)
+    }
+
+    #[cfg(test)]
+    pub async fn move_path_for_test(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let res = self
+            .move_path(Parameters(MovePathArgs {
+                from: from.to_string(),
+                to: to.to_string(),
+                reason: None,
+            }))
+            .await
+            .map_err(|e| AppError::Mcp(e.message.into_owned()))?;
+        Self::parse_tool_result_for_test(res)
+    }
+
     async fn exec_write_file(&self, args: WriteFileArgs) -> Result<serde_json::Value, AppError> {
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
@@ -1300,7 +1369,7 @@ impl LingoMcpService {
         let ckpt_id = self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, target.canonical(), "write", None)?;
+            .snapshot_tx_before_mutation(&ws.workspace_id, target.canonical(), "write", None)?;
         let new_etag = match write_text_atomic_lossless(
             target.canonical(),
             &args.content,
@@ -1317,6 +1386,11 @@ impl LingoMcpService {
                 return Err(AppError::Io(e.to_string()));
             }
         };
+        let _ = self.inner.checkpoints.record_post_write(
+            &ws.workspace_id,
+            &ckpt_id,
+            target.canonical(),
+        )?;
 
         self.record_activity(
             &ws,
@@ -1450,7 +1524,7 @@ impl LingoMcpService {
         let ckpt_id = self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, target.canonical(), "write_binary", None)?;
+            .snapshot_tx_before_mutation(&ws.workspace_id, target.canonical(), "write_binary", None)?;
         let write_io = (|| -> Result<(), AppError> {
             if let Some(parent) = target.as_path().parent() {
                 fs::create_dir_all(parent)?;
@@ -1474,6 +1548,11 @@ impl LingoMcpService {
                 .discard_checkpoint(&ws.workspace_id, &ckpt_id);
             return Err(e);
         }
+        let _ = self.inner.checkpoints.record_post_write(
+            &ws.workspace_id,
+            &ckpt_id,
+            target.canonical(),
+        )?;
 
         self.record_activity(
             &ws,
@@ -2201,7 +2280,7 @@ impl LingoMcpService {
         let ckpt_id = match self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, target.canonical(), "edit", None)
+            .snapshot_tx_before_mutation(&ws.workspace_id, target.canonical(), "edit", None)
         {
             Ok(c) => c,
             Err(e) => {
@@ -2222,6 +2301,19 @@ impl LingoMcpService {
             false,
         ) {
             Ok(out) => {
+                if let Err(e) = self.inner.checkpoints.record_post_write(
+                    &ws.workspace_id,
+                    &ckpt_id,
+                    target.canonical(),
+                ) {
+                    return self.finish_err(
+                        &ws,
+                        "edit_file",
+                        args_tokens,
+                        e,
+                        Some(ActivityStatus::Failed),
+                    );
+                }
                 self.record_activity(
                     &ws,
                     "edit_file",
@@ -2636,7 +2728,7 @@ impl LingoMcpService {
         let ckpt_id = match self
             .inner
             .checkpoints
-            .snapshot_before_mutation(&ws.workspace_id, dst.canonical(), "move", Some(src.as_path()))
+            .snapshot_tx_before_mutation(&ws.workspace_id, dst.canonical(), "move", Some(src.as_path()))
         {
             Ok(c) => c,
             Err(e) => {
@@ -2669,6 +2761,20 @@ impl LingoMcpService {
                 .inner
                 .checkpoints
                 .discard_checkpoint(&ws.workspace_id, &ckpt_id);
+            return self.finish_err(
+                &ws,
+                "move_path",
+                args_tokens,
+                e,
+                Some(ActivityStatus::Failed),
+            );
+        }
+        if let Err(e) = self.inner.checkpoints.record_post_move(
+            &ws.workspace_id,
+            &ckpt_id,
+            src.as_path(),
+            dst.canonical(),
+        ) {
             return self.finish_err(
                 &ws,
                 "move_path",
