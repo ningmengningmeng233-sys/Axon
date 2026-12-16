@@ -1,8 +1,19 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
 
+const fusionTier = (process.env.VITE_FUSION_TIER || 'L3').trim();
+const enableB04Raw = process.env.VITE_ENABLE_B04 ?? (fusionTier === 'L2' || fusionTier === 'L3' ? '1' : '0');
+const enableP1Raw = process.env.VITE_ENABLE_P1 ?? (fusionTier === 'L3' ? '1' : '0');
+const enableB04 = enableB04Raw === '1' || enableB04Raw === 'true';
+const enableP1 = enableP1Raw === '1' || enableP1Raw === 'true';
+
 export default defineConfig({
   clearScreen: false,
+  define: {
+    'import.meta.env.VITE_FUSION_TIER': JSON.stringify(fusionTier),
+    'import.meta.env.VITE_ENABLE_B04': JSON.stringify(enableB04),
+    'import.meta.env.VITE_ENABLE_P1': JSON.stringify(enableP1),
+  },
   esbuild: { legalComments: 'none', drop: ['console', 'debugger'] },
   plugins: [
     {
