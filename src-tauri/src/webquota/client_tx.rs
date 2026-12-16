@@ -45,8 +45,6 @@ pub enum FusionErrorCode {
     Conflict,
     Busy,
     StaleEpoch,
-    Expired,
-    InvalidPlan,
     UnknownOutcome,
     RecoveryRequired,
     Unavailable,
@@ -1423,7 +1421,7 @@ impl ClientTxCoordinator {
             let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
             let Some(existing) = guard.get(plan_id) else {
                 return Err(ferr(
-                    FusionErrorCode::InvalidPlan,
+                    FusionErrorCode::StaleEpoch,
                     "客户端配置预览计划不存在或已失效，请重新预览",
                     false,
                     "re_preview",
@@ -1432,7 +1430,7 @@ impl ClientTxCoordinator {
             if now_ms > existing.expires_at_unix_ms {
                 guard.remove(plan_id);
                 return Err(ferr(
-                    FusionErrorCode::Expired,
+                    FusionErrorCode::StaleEpoch,
                     "客户端配置预览计划已过期，请重新预览",
                     false,
                     "re_preview",
@@ -3695,7 +3693,7 @@ mod tests {
         let coord = ClientTxCoordinator::new(&state_dir, "inst-bind");
         assert_eq!(
             coord.build_approval_binding("missing-plan").unwrap_err().code,
-            FusionErrorCode::InvalidPlan
+            FusionErrorCode::StaleEpoch
         );
 
         let paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &conn_path);
@@ -3720,7 +3718,7 @@ mod tests {
         );
         assert!(coord.commit_with_receipt(&gate, &plan.plan_id, &req_id).is_ok());
 
-        // Expired plan returns Expired and removes it from pending_plans.
+        // Expired plan returns StaleEpoch and removes it from pending_plans.
         let mut expired_plan = coord
             .preview(&paths, ClientAction::Withdraw, None, None, None, None)
             .unwrap();
@@ -3731,14 +3729,12 @@ mod tests {
             .lock()
             .unwrap()
             .insert(exp_id.clone(), expired_plan);
-        assert_eq!(
-            coord.build_approval_binding(&exp_id).unwrap_err().code,
-            FusionErrorCode::Expired
-        );
-        assert_eq!(
-            coord.build_approval_binding(&exp_id).unwrap_err().code,
-            FusionErrorCode::InvalidPlan
-        );
+        let exp_err = coord.build_approval_binding(&exp_id).unwrap_err();
+        assert_eq!(exp_err.code, FusionErrorCode::StaleEpoch);
+        assert!(exp_err.message.contains("已过期"));
+        let gone_err = coord.build_approval_binding(&exp_id).unwrap_err();
+        assert_eq!(gone_err.code, FusionErrorCode::StaleEpoch);
+        assert!(gone_err.message.contains("不存在"));
     }
 
     #[test]

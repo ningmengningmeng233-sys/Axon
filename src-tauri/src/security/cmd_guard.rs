@@ -2,10 +2,13 @@ use crate::security::approval_input::{
     validate_command_input, validate_decoded_command_input, ApprovalInputError,
 };
 use crate::security::path_guard::PathGuard;
-use crate::security::write_policy::{classify_path_with_op, WriteOpKind, WritePolicyTier};
+use crate::security::write_policy::{
+    classify_path_with_op, evaluate_target_with_tree, WriteOpKind, WritePolicyTier,
+};
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -71,6 +74,93 @@ fn quote_concat_regex() -> &'static Regex {
 
 fn strip_obfuscation_escapes(raw: &str) -> String {
     raw.chars().filter(|&c| c != '`' && c != '^').collect()
+}
+
+fn split_raw_shell_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                cur.push(ch);
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn strip_token_quotes_and_escapes(tok: &str) -> String {
+    tok.chars()
+        .filter(|&c| !matches!(c, '"' | '\'' | '`' | '^'))
+        .collect()
+}
+
+fn collect_nested_quoted_commands(cmd: &str, max_depth: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+
+    let push_queue = |q: &mut VecDeque<(String, usize)>, vis: &mut HashSet<String>, s: String, d: usize| {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() && vis.insert(trimmed.clone()) {
+            q.push_back((trimmed, d));
+        }
+    };
+
+    push_queue(&mut queue, &mut visited, cmd.to_string(), 0);
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        out.push(cur.clone());
+        if depth >= max_depth {
+            continue;
+        }
+
+        // Extract quoted substrings so outer wrappers like `powershell -c "powershell -e'c' b64"`
+        // are unwrapped and scanned recursively without treating `"..."` as an opaque token.
+        let mut quote: Option<char> = None;
+        let mut start_byte: usize = 0;
+        for (idx, ch) in cur.char_indices() {
+            match quote {
+                Some(q) if ch == q => {
+                    let inner = &cur[start_byte..idx];
+                    if inner.chars().any(char::is_whitespace)
+                        || inner.contains([';', '|', '&'])
+                    {
+                        push_queue(&mut queue, &mut visited, inner.to_string(), depth + 1);
+                        if inner.contains("\\\"") || inner.contains("\\'") {
+                            let unescaped = inner.replace("\\\"", "\"").replace("\\'", "'");
+                            push_queue(&mut queue, &mut visited, unescaped, depth + 1);
+                        }
+                    }
+                    quote = None;
+                }
+                Some(_) => {}
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    start_byte = idx + ch.len_utf8();
+                }
+                None => {}
+            }
+        }
+    }
+
+    out
 }
 
 fn split_unquoted_cmd_segments(cmd: &str) -> Vec<String> {
@@ -139,12 +229,7 @@ fn is_ps_encoded_flag_name(flag_lower: &str, allow_short_e: bool) -> bool {
 }
 
 fn extract_ps_encoded_payloads(command: &str) -> (bool, Vec<String>) {
-    let deobf = strip_obfuscation_escapes(command);
-    let deobf_concat = quote_concat_regex().replace_all(&deobf, "").into_owned();
-
-    let mut saw_flag = ps_encoded_flag_regex().is_match(command)
-        || ps_encoded_flag_regex().is_match(&deobf)
-        || ps_encoded_flag_regex().is_match(&deobf_concat);
+    let mut saw_flag = false;
     let mut payloads: Vec<String> = Vec::new();
     let mut push_unique = |val: &str| {
         let trimmed = val.trim();
@@ -153,36 +238,55 @@ fn extract_ps_encoded_payloads(command: &str) -> (bool, Vec<String>) {
         }
     };
 
-    for candidate in [command, deobf.as_str(), deobf_concat.as_str()] {
-        for caps in encoded_cmd_regex().captures_iter(candidate) {
+    for layer in collect_nested_quoted_commands(command, 4) {
+        let deobf = strip_obfuscation_escapes(&layer);
+        let deobf_concat = quote_concat_regex().replace_all(&deobf, "").into_owned();
+
+        if ps_encoded_flag_regex().is_match(&layer)
+            || ps_encoded_flag_regex().is_match(&deobf)
+            || ps_encoded_flag_regex().is_match(&deobf_concat)
+        {
             saw_flag = true;
-            if let Some(b64) = caps.get(1).map(|m| m.as_str()) {
-                push_unique(b64);
-            }
         }
 
-        for seg in split_unquoted_cmd_segments(candidate) {
-            let tokens = split_shell_tokens(&seg);
-            let seg_has_ps = tokens.iter().any(|t| is_ps_program_token(t));
-            for (idx, tok) in tokens.iter().enumerate() {
-                let lower = tok.to_ascii_lowercase();
-                if is_ps_encoded_flag_name(&lower, seg_has_ps) {
-                    saw_flag = true;
-                    if let Some(next_tok) = tokens.get(idx + 1) {
-                        if !next_tok.starts_with('-') {
-                            push_unique(next_tok);
-                        }
-                    }
-                    continue;
+        for candidate in [layer.as_str(), deobf.as_str(), deobf_concat.as_str()] {
+            for caps in encoded_cmd_regex().captures_iter(candidate) {
+                saw_flag = true;
+                if let Some(b64) = caps.get(1).map(|m| m.as_str()) {
+                    push_unique(b64);
                 }
-                if let Some((flag_part, val_part)) =
-                    tok.split_once(':').or_else(|| tok.split_once('='))
-                {
-                    let flag_lower = flag_part.to_ascii_lowercase();
-                    if is_ps_encoded_flag_name(&flag_lower, seg_has_ps) {
+            }
+
+            for seg in split_unquoted_cmd_segments(candidate) {
+                let raw_tokens = split_raw_shell_tokens(&seg);
+                let mut norm_tokens = Vec::with_capacity(raw_tokens.len() * 2);
+                for rt in &raw_tokens {
+                    let stripped = strip_token_quotes_and_escapes(rt);
+                    if !stripped.is_empty() {
+                        norm_tokens.push(stripped);
+                    }
+                }
+                let seg_has_ps = norm_tokens.iter().any(|t| is_ps_program_token(t));
+                for (idx, tok) in norm_tokens.iter().enumerate() {
+                    let lower = tok.to_ascii_lowercase();
+                    if is_ps_encoded_flag_name(&lower, seg_has_ps) {
                         saw_flag = true;
-                        if !val_part.is_empty() {
-                            push_unique(val_part);
+                        if let Some(next_tok) = norm_tokens.get(idx + 1) {
+                            if !next_tok.starts_with('-') {
+                                push_unique(next_tok);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some((flag_part, val_part)) =
+                        tok.split_once(':').or_else(|| tok.split_once('='))
+                    {
+                        let flag_lower = flag_part.to_ascii_lowercase();
+                        if is_ps_encoded_flag_name(&flag_lower, seg_has_ps) {
+                            saw_flag = true;
+                            if !val_part.is_empty() {
+                                push_unique(val_part);
+                            }
                         }
                     }
                 }
@@ -232,11 +336,23 @@ fn is_single_workspace_subpath_delete(seg: &str, path_guard: &PathGuard) -> bool
         return false;
     }
     let mut targets = Vec::new();
-    for tok in tokens.iter().skip(1) {
-        let lower = tok.to_ascii_lowercase();
-        if tok.starts_with('-') || (matches!(first.as_str(), "del" | "erase" | "rmdir" | "rd") && is_win_dir_switch(tok)) {
+    for raw_tok in tokens.iter().skip(1) {
+        let tok: &str = if raw_tok.starts_with('-') {
+            if let Some((_, val)) = raw_tok.split_once(':').or_else(|| raw_tok.split_once('=')) {
+                let v = val.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                v
+            } else {
+                continue;
+            }
+        } else if matches!(first.as_str(), "del" | "erase" | "rmdir" | "rd") && is_win_dir_switch(raw_tok) {
             continue;
-        }
+        } else {
+            raw_tok.as_str()
+        };
+        let lower = tok.to_ascii_lowercase();
         if matches!(lower.as_str(), "." | "./" | ".\\" | ".." | "/" | "\\" | "*" | ".*")
             || tok.contains('*')
             || tok.contains('?')
@@ -254,17 +370,17 @@ fn is_single_workspace_subpath_delete(seg: &str, path_guard: &PathGuard) -> bool
         {
             return false;
         }
-        let Ok(validated) = path_guard.validate_write(tok) else {
+        let Ok(checked) = path_guard.resolve_checked(tok, WriteOpKind::Delete) else {
             return false;
         };
-        let rel = validated.rel_to(path_guard.canonical_root());
-        if classify_path_with_op(&rel, WriteOpKind::Delete).tier != WritePolicyTier::Normal {
+        let tree_scan = evaluate_target_with_tree(&checked, WriteOpKind::Delete);
+        if tree_scan.decision.tier != WritePolicyTier::Normal || tree_scan.contains_executable_script {
             return false;
         }
-        if validated.as_path() == path_guard.canonical_root() {
+        if checked.as_path() == path_guard.canonical_root() {
             return false;
         }
-        targets.push(validated);
+        targets.push(checked);
     }
     !targets.is_empty()
 }
@@ -730,6 +846,20 @@ fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option
                     ),
                     allow_session_whitelist: false,
                 });
+            }
+            if let Ok(checked) = path_guard.resolve_checked(candidate, op) {
+                let tree_scan = evaluate_target_with_tree(&checked, op);
+                if tree_scan.decision.tier != WritePolicyTier::Normal {
+                    return Some(CmdClassification {
+                        level: RiskLevel::Red,
+                        reason: format!(
+                            "mutates or deletes directory containing protected config ({}): {}",
+                            tree_scan.decision.matched_rule.unwrap_or("protected"),
+                            sub_tok
+                        ),
+                        allow_session_whitelist: false,
+                    });
+                }
             }
         }
         if path_guard.is_ignored(collapsed_path)
