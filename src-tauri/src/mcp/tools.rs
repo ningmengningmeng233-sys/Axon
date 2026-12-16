@@ -17,7 +17,10 @@ use crate::security::{
     checkpoint::CheckpointStore,
     cmd_guard::{CmdGuard, RiskLevel},
     path_guard::PathGuard,
-    write_policy::{evaluate_move, evaluate_target, WriteOpKind, WritePolicyTier},
+    write_policy::{
+        evaluate_move_with_tree, evaluate_target, evaluate_target_with_tree, WriteOpKind,
+        WritePolicyTier,
+    },
 };
 use crate::token_stats::{estimate_tokens, TokenDelta, TokenStatsEngine};
 use crate::AppError;
@@ -2518,7 +2521,7 @@ impl LingoMcpService {
         match EditEngine::preview_and_apply_hunks(
             target.canonical(),
             &hunks,
-            args.expected_etag.as_deref(),
+            Some(preview.new_etag.as_str()),
             false,
         ) {
             Ok(out) => {
@@ -2660,16 +2663,21 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
-        let wp = evaluate_target(&target, WriteOpKind::Delete);
+        let tree_scan = evaluate_target_with_tree(&target, WriteOpKind::Delete);
+        let wp = tree_scan.decision;
         let del_rel = target.rel_to(ws.path_guard.canonical_root());
         let is_git_or_lingo =
             PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_dir_or_subpath(&del_rel);
         let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
         let is_hard_protected = is_git_or_lingo || is_single_approval;
-        let is_protected =
-            is_hard_protected || PathGuard::is_executable_script_or_hook(&del_rel);
-        let (files_preview, total_files) =
+        let is_protected = is_hard_protected
+            || PathGuard::is_executable_script_or_hook(&del_rel)
+            || tree_scan.contains_executable_script;
+        let (mut files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
+        if let Some(ref matched_rel) = tree_scan.matched_rel_path {
+            prioritize_matched_preview(&mut files_preview, matched_rel);
+        }
         let facts = VerifiedApprovalFacts {
             action_label: if target.as_path().is_dir() {
                 "把文件夹移入系统回收站".to_string()
@@ -2736,7 +2744,7 @@ impl LingoMcpService {
             Ok(rechecked)
                 if rechecked.as_path() == target.as_path()
                     && validate_path_input(&rechecked.as_path().to_string_lossy()).is_ok()
-                    && evaluate_target(&rechecked, WriteOpKind::Delete).tier == wp.tier => {}
+                    && evaluate_target_with_tree(&rechecked, WriteOpKind::Delete).decision.tier <= wp.tier => {}
             Ok(_) => {
                 return self.finish_err(
                     &ws,
@@ -2871,7 +2879,8 @@ impl LingoMcpService {
                 Some(ActivityStatus::Denied),
             );
         }
-        let wp = evaluate_move(&src, &dst);
+        let tree_scan = evaluate_move_with_tree(&src, &dst);
+        let wp = tree_scan.decision;
         if wp.tier == WritePolicyTier::HardBlocked {
             return self.finish_err(
                 &ws,
@@ -2891,11 +2900,15 @@ impl LingoMcpService {
         let is_hard_move = is_git_or_lingo || is_single_approval;
         let is_script_or_lingo = is_hard_move
             || PathGuard::is_executable_script_or_hook(&src_rel)
-            || PathGuard::is_executable_script_or_hook(&dst_rel);
-        let (files_preview, total_files) = collect_target_files_summary(
+            || PathGuard::is_executable_script_or_hook(&dst_rel)
+            || tree_scan.contains_executable_script;
+        let (mut files_preview, total_files) = collect_target_files_summary(
             ws.path_guard.canonical_root(),
             &[src.as_path(), dst.as_path()],
         );
+        if let Some(ref matched_rel) = tree_scan.matched_rel_path {
+            prioritize_matched_preview(&mut files_preview, matched_rel);
+        }
         let facts = VerifiedApprovalFacts {
             action_label: "移动或重命名文件/文件夹".to_string(),
             files_preview,
@@ -2977,7 +2990,7 @@ impl LingoMcpService {
             || re_dst.as_path() != dst.as_path()
             || validate_path_input(&re_src.as_path().to_string_lossy()).is_err()
             || validate_path_input(&re_dst.as_path().to_string_lossy()).is_err()
-            || evaluate_move(&re_src, &re_dst).tier != wp.tier
+            || evaluate_move_with_tree(&re_src, &re_dst).decision.tier > wp.tier
         {
             return self.finish_err(
                 &ws,
@@ -4016,6 +4029,15 @@ fn rel_display(ws_root: &Path, target: &Path) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn prioritize_matched_preview(files_preview: &mut Vec<String>, matched_rel: &Path) {
+    let display = matched_rel.to_string_lossy().replace('\\', "/");
+    if display.is_empty() || files_preview.iter().any(|p| p == &display) {
+        return;
+    }
+    files_preview.insert(0, display);
+    files_preview.truncate(5);
 }
 
 fn collect_target_files_summary(ws_root: &Path, targets: &[&Path]) -> (Vec<String>, usize) {

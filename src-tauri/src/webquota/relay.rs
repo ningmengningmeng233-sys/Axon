@@ -21,6 +21,7 @@ use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -38,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 /// 与最终转发硬上限 `MAX_INLINE_PROMPT_BYTES`（3,800,000 字节）严格区分。
 pub const MAX_RELAY_BODY_BYTES: usize = MAX_INLINE_PROMPT_BYTES * 2;
 const DEFAULT_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(1500);
+const DEFAULT_UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn is_safe_idempotent_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
@@ -286,6 +289,8 @@ pub struct RelayRuntime {
     proxy_host_port: Option<(String, u16)>,
     http_client: reqwest::Client,
     transient_retry_delay: Duration,
+    request_timeout: Duration,
+    stream_idle_timeout: Duration,
     load: Arc<GatewayLoadCounters>,
     disconnected: AtomicBool,
     conv_tracker: RwLock<Option<Arc<OwnConversationTracker>>>,
@@ -332,10 +337,18 @@ impl RelayRuntime {
             proxy_host_port: parse_proxy_host_port(proxy_url),
             http_client,
             transient_retry_delay,
+            request_timeout: DEFAULT_UPSTREAM_REQUEST_TIMEOUT,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             load: Arc::new(GatewayLoadCounters::default()),
             disconnected: AtomicBool::new(false),
             conv_tracker: RwLock::new(None),
         })
+    }
+
+    pub fn with_timeouts(mut self, request_timeout: Duration, stream_idle_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout.max(Duration::from_millis(1));
+        self.stream_idle_timeout = stream_idle_timeout.max(Duration::from_millis(1));
+        self
     }
 
     pub fn with_load_limits(mut self, inflight_limit: usize, rpm_limit: usize, rph_limit: usize) -> Self {
@@ -552,12 +565,14 @@ impl RelayRuntime {
             format!("{}/{}", self.upstream, path_and_query)
         };
 
-        let first_resp = match self
-            .send_upstream_once(&method, &target_url, &req_headers, &forward_body)
-            .await
+        let first_resp = match tokio::time::timeout(
+            self.request_timeout,
+            self.send_upstream_once(&method, &target_url, &req_headers, &forward_body),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(err) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
                 if err.is_connect() {
                     let msg = format!("中继正常但无法连接本地 Go 网关（{}）: {}", self.upstream, err);
                     return relay_err(
@@ -578,11 +593,31 @@ impl RelayRuntime {
                 let msg = fmt_err("relay cannot reach the local interface", &err);
                 return relay_err(StatusCode::BAD_GATEWAY, "gateway_unreachable", None, &msg);
             }
+            Err(_) => {
+                if !is_safe_idempotent_method(&method) {
+                    return relay_err(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "generation_status_unknown",
+                        Some("generation_status_unknown"),
+                        "本次结果未确认，请检查后重试：请求已发往上游但等待响应超时，严禁自动重放。",
+                    );
+                }
+                return relay_err(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    Some("gateway_timeout"),
+                    "等待本地网关响应超时。",
+                );
+            }
         };
 
         let final_resp = if first_resp.status().as_u16() == 502 {
             let err_headers = copy_upstream_headers(first_resp.headers(), false);
-            let err_body = first_resp.bytes().await.unwrap_or_default();
+            let err_body = tokio::time::timeout(self.request_timeout, first_resp.bytes())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
 
             if is_proxy_unavailable_error(502, &err_body) {
                 if let Some((ref phost, pport)) = self.proxy_host_port {
@@ -626,18 +661,28 @@ impl RelayRuntime {
                 return build_buffered_response(StatusCode::BAD_GATEWAY, err_headers, err_body);
             }
 
-            match self
-                .send_upstream_once(&method, &target_url, &req_headers, &forward_body)
-                .await
+            match tokio::time::timeout(
+                self.request_timeout,
+                self.send_upstream_once(&method, &target_url, &req_headers, &forward_body),
+            )
+            .await
             {
-                Ok(r) => r,
-                Err(err) => {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
                     let msg = fmt_err("relay cannot reach the local interface", &err);
                     return relay_err(
                         StatusCode::BAD_GATEWAY,
                         "gateway_unreachable",
                         Some("gateway_unreachable"),
                         &msg,
+                    );
+                }
+                Err(_) => {
+                    return relay_err(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "gateway_timeout",
+                        Some("gateway_timeout"),
+                        "本地网关重试等待响应超时。",
                     );
                 }
             }
@@ -649,7 +694,11 @@ impl RelayRuntime {
             .unwrap_or(StatusCode::BAD_GATEWAY);
 
         if status == StatusCode::BAD_REQUEST {
-            let err_body = final_resp.bytes().await.unwrap_or_default();
+            let err_body = tokio::time::timeout(self.request_timeout, final_resp.bytes())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
             let msg = sanitize_upstream_400_message(&err_body);
             return relay_err(
                 StatusCode::BAD_REQUEST,
@@ -661,7 +710,15 @@ impl RelayRuntime {
 
         if method == Method::GET && route_path == "/v1/models" {
             let out_headers = copy_upstream_headers(final_resp.headers(), false);
-            let raw_body = final_resp.bytes().await.unwrap_or_default();
+            let Ok(raw_res) = tokio::time::timeout(self.request_timeout, final_resp.bytes()).await else {
+                return relay_err(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    Some("gateway_timeout"),
+                    "读取 /v1/models 响应超时。",
+                );
+            };
+            let raw_body = raw_res.unwrap_or_default();
             let final_body = if status == StatusCode::OK {
                 enrich_models_response_body(&path_and_query, &raw_body, DEFAULT_CONTEXT_LENGTH)
                     .map(Bytes::from)
@@ -682,7 +739,23 @@ impl RelayRuntime {
 
         if !is_sse && content_type.contains("application/json") {
             let out_headers = copy_upstream_headers(final_resp.headers(), false);
-            let resp_bytes = final_resp.bytes().await.unwrap_or_default();
+            let Ok(bytes_res) = tokio::time::timeout(self.request_timeout, final_resp.bytes()).await else {
+                if !is_safe_idempotent_method(&method) {
+                    return relay_err(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "generation_status_unknown",
+                        Some("generation_status_unknown"),
+                        "本次结果未确认，请检查后重试：读取上游响应体超时。",
+                    );
+                }
+                return relay_err(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    Some("gateway_timeout"),
+                    "读取上游 JSON 响应体超时。",
+                );
+            };
+            let resp_bytes = bytes_res.unwrap_or_default();
             if is_chat_completion && status.is_success() {
                 if let Ok(val) = serde_json::from_slice::<Value>(&resp_bytes) {
                     self.record_owned_conversation_if_present(&val);
@@ -725,6 +798,8 @@ impl RelayRuntime {
             line_buf: String::new(),
             load: Arc::clone(&self.load),
             _slot_guard: _load_guard,
+            idle_timeout: self.stream_idle_timeout,
+            idle_sleep: Box::pin(tokio::time::sleep(self.stream_idle_timeout)),
         };
         let mut resp = Response::new(Body::from_stream(byte_stream));
         *resp.status_mut() = status;
@@ -823,6 +898,8 @@ struct UpstreamPassthroughStream {
     line_buf: String,
     load: Arc<GatewayLoadCounters>,
     _slot_guard: Option<InflightSlotGuard>,
+    idle_timeout: Duration,
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
 }
 
 fn is_json_chat_empty_response(val: &Value) -> bool {
@@ -954,6 +1031,8 @@ impl Stream for UpstreamPassthroughStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
+                let next_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                self.idle_sleep.as_mut().reset(next_deadline);
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.observe_chunk(&chunk);
                 }
@@ -966,6 +1045,7 @@ impl Stream for UpstreamPassthroughStream {
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.flush();
                 }
+                self._slot_guard = None;
                 Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
             }
             Poll::Ready(None) => {
@@ -983,9 +1063,27 @@ impl Stream for UpstreamPassthroughStream {
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.flush();
                 }
+                self._slot_guard = None;
                 Poll::Ready(None)
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if self.idle_sleep.as_mut().poll(cx).is_ready() {
+                    if !self.saw_output {
+                        if let Some(ref mut t) = self.tracker {
+                            t.suppress();
+                        }
+                    } else if let Some(ref mut t) = self.tracker {
+                        t.flush();
+                    }
+                    self.tracker = None;
+                    self._slot_guard = None;
+                    return Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream stream idle timeout",
+                    ))));
+                }
+                Poll::Pending
+            }
         }
     }
 }
@@ -2230,6 +2328,82 @@ mod tests {
         assert_eq!(snap.rpm, 2);
         assert_eq!(snap.local_rejected_count, 1);
         assert_eq!(snap.inflight, 0);
+
+        handle.shutdown().await;
+        up_t.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_request_and_stream_idle_timeouts_release_inflight_slots() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                any(|req: Request| async move {
+                    let body = axum::body::to_bytes(req.into_body(), 1024 * 64)
+                        .await
+                        .unwrap();
+                    if String::from_utf8_lossy(&body).contains("hang-headers") {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return Response::new(Body::from("late"));
+                    }
+                    // Send SSE headers immediately, then stall forever before closing stream
+                    let stalled_stream = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stalled_stream))
+                        .unwrap()
+                }),
+            );
+        let up_t = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_addr),
+                "gw-k".into(),
+                "".into(),
+                "loc-to".into(),
+                usage,
+                None,
+            )
+            .unwrap()
+            .with_load_limits(16, 60, 1200)
+            .with_timeouts(Duration::from_millis(80), Duration::from_millis(80)),
+        );
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // 1. Hanging upstream headers must time out without replaying POST and must free slot
+        let resp1 = client
+            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-to")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hang-headers"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), reqwest::StatusCode::GATEWAY_TIMEOUT);
+        let err1: Value = resp1.json().await.unwrap();
+        assert_eq!(err1["error"]["code"], "generation_status_unknown");
+        assert_eq!(rt.load_snapshot().inflight, 0);
+
+        // 2. Stalled SSE stream must hit idle timeout and drop InflightSlotGuard
+        let resp2 = client
+            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-to")
+            .json(&json!({"model": "gemini-4-neon", "stream": true, "messages": [{"role": "user", "content": "hang-stream"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+        let _ = resp2.bytes().await;
+        // Wait briefly for server task drop cleanup
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(rt.load_snapshot().inflight, 0);
 
         handle.shutdown().await;
         up_t.abort();

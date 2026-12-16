@@ -763,7 +763,7 @@ fn sha256_file(path: &Path) -> Result<String, AppError> {
 
 fn detect_restore_conflict(entry: &CheckpointEntry) -> Result<Option<CheckpointConflict>, AppError> {
     if let Some(ref orig) = entry.moved_from {
-        if entry.post_write_absent && orig.exists() {
+        if entry.post_write_absent && (orig.exists() || fs::symlink_metadata(orig).is_ok()) {
             let actual = if orig.is_file() {
                 sha256_file(orig).ok()
             } else {
@@ -779,27 +779,41 @@ fn detect_restore_conflict(entry: &CheckpointEntry) -> Result<Option<CheckpointC
             }));
         }
         if let Some(ref expected_dst) = entry.post_write_sha256 {
-            if !entry.target_path.exists() {
-                return Ok(Some(CheckpointConflict {
-                    code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
-                    checkpoint_id: entry.id.clone(),
-                    target_path: entry.target_path.display().to_string(),
-                    expected_sha256: Some(expected_dst.clone()),
-                    actual_sha256: None,
-                    reason: "移动后的目标文件已被人工删除或移走，无法安全还原".to_string(),
-                }));
-            }
-            if entry.target_path.is_file() {
-                let actual = sha256_file(&entry.target_path)?;
-                if &actual != expected_dst {
+            match fs::symlink_metadata(&entry.target_path) {
+                Err(_) => {
                     return Ok(Some(CheckpointConflict {
                         code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
                         checkpoint_id: entry.id.clone(),
                         target_path: entry.target_path.display().to_string(),
                         expected_sha256: Some(expected_dst.clone()),
-                        actual_sha256: Some(actual),
-                        reason: "移动后的目标文件在操作后已被人工修改，已阻止静默覆盖".to_string(),
+                        actual_sha256: None,
+                        reason: "移动后的目标文件已被人工删除或移走，无法安全还原".to_string(),
                     }));
+                }
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                    return Ok(Some(CheckpointConflict {
+                        code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                        checkpoint_id: entry.id.clone(),
+                        target_path: entry.target_path.display().to_string(),
+                        expected_sha256: Some(expected_dst.clone()),
+                        actual_sha256: None,
+                        reason: "移动后的目标文件已被人工替换为目录或符号链接，为防误删已拒绝还原"
+                            .to_string(),
+                    }));
+                }
+                Ok(_) => {
+                    let actual = sha256_file(&entry.target_path)?;
+                    if &actual != expected_dst {
+                        return Ok(Some(CheckpointConflict {
+                            code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                            checkpoint_id: entry.id.clone(),
+                            target_path: entry.target_path.display().to_string(),
+                            expected_sha256: Some(expected_dst.clone()),
+                            actual_sha256: Some(actual),
+                            reason: "移动后的目标文件在操作后已被人工修改，已阻止静默覆盖"
+                                .to_string(),
+                        }));
+                    }
                 }
             }
         }
@@ -807,7 +821,7 @@ fn detect_restore_conflict(entry: &CheckpointEntry) -> Result<Option<CheckpointC
     }
 
     if entry.op == "delete" && entry.post_write_absent {
-        if entry.target_path.exists() {
+        if entry.target_path.exists() || fs::symlink_metadata(&entry.target_path).is_ok() {
             let actual = if entry.target_path.is_file() {
                 sha256_file(&entry.target_path).ok()
             } else {
@@ -826,27 +840,40 @@ fn detect_restore_conflict(entry: &CheckpointEntry) -> Result<Option<CheckpointC
     }
 
     if let Some(ref expected_post) = entry.post_write_sha256 {
-        if !entry.target_path.exists() {
-            return Ok(Some(CheckpointConflict {
-                code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
-                checkpoint_id: entry.id.clone(),
-                target_path: entry.target_path.display().to_string(),
-                expected_sha256: Some(expected_post.clone()),
-                actual_sha256: None,
-                reason: "文件在 AI 写入后已被人工删除或移走，无法按原快照安全还原".to_string(),
-            }));
-        }
-        if entry.target_path.is_file() {
-            let actual = sha256_file(&entry.target_path)?;
-            if &actual != expected_post {
+        match fs::symlink_metadata(&entry.target_path) {
+            Err(_) => {
                 return Ok(Some(CheckpointConflict {
                     code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
                     checkpoint_id: entry.id.clone(),
                     target_path: entry.target_path.display().to_string(),
                     expected_sha256: Some(expected_post.clone()),
-                    actual_sha256: Some(actual),
-                    reason: "文件在 AI 写入后已被人工修改，为防静默覆盖已拒绝还原".to_string(),
+                    actual_sha256: None,
+                    reason: "文件在 AI 写入后已被人工删除或移走，无法按原快照安全还原".to_string(),
                 }));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Ok(Some(CheckpointConflict {
+                    code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                    checkpoint_id: entry.id.clone(),
+                    target_path: entry.target_path.display().to_string(),
+                    expected_sha256: Some(expected_post.clone()),
+                    actual_sha256: None,
+                    reason: "原文件在 AI 写入后已被人工替换为目录或符号链接，为防误删用户目录已拒绝还原"
+                        .to_string(),
+                }));
+            }
+            Ok(_) => {
+                let actual = sha256_file(&entry.target_path)?;
+                if &actual != expected_post {
+                    return Ok(Some(CheckpointConflict {
+                        code: "CHECKPOINT_DRIFT_CONFLICT".to_string(),
+                        checkpoint_id: entry.id.clone(),
+                        target_path: entry.target_path.display().to_string(),
+                        expected_sha256: Some(expected_post.clone()),
+                        actual_sha256: Some(actual),
+                        reason: "文件在 AI 写入后已被人工修改，为防静默覆盖已拒绝还原".to_string(),
+                    }));
+                }
             }
         }
     }

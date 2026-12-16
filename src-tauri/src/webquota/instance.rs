@@ -347,11 +347,84 @@ pub struct InstanceLockGuard {
     lock_path: PathBuf,
     pub mutex_name: String,
     #[cfg(windows)]
-    mutex_handle: isize,
+    mutex_owner: Option<WindowsMutexOwner>,
 }
 
-unsafe impl Send for InstanceLockGuard {}
-unsafe impl Sync for InstanceLockGuard {}
+#[cfg(windows)]
+struct WindowsMutexOwner {
+    release_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WindowsMutexOwner {
+    fn try_acquire(mutex_name: String) -> Result<Option<Self>, String> {
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<bool, String>>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let join_handle = std::thread::Builder::new()
+            .name("wq-mutex-owner".to_string())
+            .spawn(move || {
+                use windows::core::PCWSTR;
+                use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+                use windows::Win32::System::Threading::{
+                    CreateMutexW, ReleaseMutex, WaitForSingleObject,
+                };
+
+                let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
+                let handle = match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("创建内核互斥锁失败: {}", e)));
+                        return;
+                    }
+                };
+                let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
+                if wait_rc != WAIT_OBJECT_0 {
+                    let _ = unsafe { CloseHandle(handle) };
+                    let _ = init_tx.send(Ok(false));
+                    return;
+                }
+                let _ = init_tx.send(Ok(true));
+                let _ = release_rx.recv();
+                unsafe {
+                    let _ = ReleaseMutex(handle);
+                    let _ = CloseHandle(handle);
+                }
+            })
+            .map_err(|e| format!("创建内核互斥锁守护线程失败: {}", e))?;
+
+        match init_rx.recv() {
+            Ok(Ok(true)) => Ok(Some(Self {
+                release_tx: Some(release_tx),
+                join_handle: Some(join_handle),
+            })),
+            Ok(Ok(false)) => {
+                let _ = join_handle.join();
+                Ok(None)
+            }
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                Err("内核互斥锁守护线程异常退出".to_string())
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsMutexOwner {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+    }
+}
 
 impl InstanceLockGuard {
     pub fn try_acquire(paths: &InstancePaths) -> Result<Option<Self>, String> {
@@ -360,24 +433,9 @@ impl InstanceLockGuard {
         let mutex_name = windows_instance_mutex_name(&user_hash, &paths.instance_id)?;
 
         #[cfg(windows)]
-        let mutex_handle = {
-            use windows::core::PCWSTR;
-            use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
-            use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-
-            let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
-            let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
-                .map_err(|e| format!("创建内核互斥锁失败: {}", e))?;
-            let err = unsafe { GetLastError() };
-            let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
-            if wait_rc != WAIT_OBJECT_0 {
-                let _ = unsafe { CloseHandle(handle) };
-                return Ok(None);
-            }
-            if err == ERROR_ALREADY_EXISTS {
-                // Another handle in the same session exists; file lock below will also arbitrate.
-            }
-            handle.0 as isize
+        let mutex_owner = match WindowsMutexOwner::try_acquire(mutex_name.clone())? {
+            Some(owner) => Some(owner),
+            None => return Ok(None),
         };
 
         let mut opts = OpenOptions::new();
@@ -387,14 +445,9 @@ impl InstanceLockGuard {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = match opts.open(&paths.lock_file) {
-            Ok(f) => f,
-            Err(e) => {
-                #[cfg(windows)]
-                release_win_mutex(mutex_handle);
-                return Err(format!("打开实例锁文件失败: {}", e));
-            }
-        };
+        let file = opts
+            .open(&paths.lock_file)
+            .map_err(|e| format!("打开实例锁文件失败: {}", e))?;
 
         #[cfg(windows)]
         {
@@ -417,7 +470,6 @@ impl InstanceLockGuard {
                 )
             };
             if res.is_err() {
-                release_win_mutex(mutex_handle);
                 return Ok(None);
             }
         }
@@ -436,23 +488,8 @@ impl InstanceLockGuard {
             lock_path: paths.lock_file.clone(),
             mutex_name,
             #[cfg(windows)]
-            mutex_handle,
+            mutex_owner,
         }))
-    }
-}
-
-#[cfg(windows)]
-fn release_win_mutex(raw_handle: isize) {
-    if raw_handle == 0 {
-        return;
-    }
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Threading::ReleaseMutex;
-    let h = HANDLE(raw_handle as *mut c_void);
-    unsafe {
-        let _ = ReleaseMutex(h);
-        let _ = CloseHandle(h);
     }
 }
 
@@ -475,8 +512,7 @@ impl Drop for InstanceLockGuard {
                     &mut overlapped,
                 );
             }
-            release_win_mutex(self.mutex_handle);
-            self.mutex_handle = 0;
+            self.mutex_owner = None;
         }
         #[cfg(unix)]
         {
@@ -963,5 +999,31 @@ mod tests {
         assert!(!calls.contains(&"conv-old-foreign".to_string()));
 
         srv.abort();
+    }
+
+    #[test]
+    fn instance_lock_guard_can_drop_across_threads_and_reacquire_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = InstancePaths::from_state_root(tmp.path(), "cross-thread-lock").unwrap();
+        let guard = InstanceLockGuard::try_acquire(&paths)
+            .unwrap()
+            .expect("first acquire must succeed");
+
+        assert!(
+            InstanceLockGuard::try_acquire(&paths).unwrap().is_none(),
+            "second acquire while held must return None"
+        );
+
+        // Drop the guard on a completely different OS thread (simulating Tokio worker handoff).
+        let jh = std::thread::spawn(move || {
+            drop(guard);
+        });
+        jh.join().unwrap();
+
+        // Must re-acquire cleanly without hanging or leaking mutex ownership.
+        let reacquired = InstanceLockGuard::try_acquire(&paths)
+            .unwrap()
+            .expect("reacquire after cross-thread drop must succeed");
+        drop(reacquired);
     }
 }

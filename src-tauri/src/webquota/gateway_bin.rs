@@ -55,6 +55,12 @@ pub fn gateway_release_asset() -> Option<(&'static str, &'static str, &'static s
     gateway_release_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 /// Locates `gemini-web2api-go` in:
 /// 1. `<exe_dir>/bin/<binary>`
 /// 2. `<data_dir>/bin/<binary>`
@@ -64,14 +70,14 @@ pub fn locate_gateway_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) ->
 
     if let Some(dir) = exe_dir {
         let in_bin = dir.join("bin").join(bin_name);
-        if in_bin.is_file() {
+        if is_regular_non_symlink_file(&in_bin) {
             return Some(in_bin);
         }
     }
 
     if let Some(dir) = data_dir {
         let in_data_bin = dir.join("bin").join(bin_name);
-        if in_data_bin.is_file() {
+        if is_regular_non_symlink_file(&in_data_bin) {
             return Some(in_data_bin);
         }
     }
@@ -79,7 +85,7 @@ pub fn locate_gateway_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) ->
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(bin_name);
-            if candidate.is_file() {
+            if is_regular_non_symlink_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -96,7 +102,7 @@ pub async fn ensure_gateway_binary(
     proxy_url: Option<&str>,
 ) -> Result<PathBuf, String> {
     if let Some(found) = locate_gateway_binary(exe_dir, data_dir) {
-        return Ok(found);
+        return validate_gateway_binary_path(&found, exe_dir, data_dir);
     }
 
     let Some(data_root) = data_dir else {
@@ -107,31 +113,35 @@ pub async fn ensure_gateway_binary(
     };
 
     let dest = data_root.join("bin").join(gateway_binary_name());
-    if dest.is_file() {
-        return Ok(dest);
+    if dest.exists() {
+        return validate_gateway_binary_path(&dest, exe_dir, data_dir);
     }
 
     let url = format!(
         "https://github.com/zexadev/gemini-web2api-go/releases/download/{}/{}",
         tag, asset
     );
-    download_verified_binary(&url, expected_sha256, &dest, proxy_url).await
+    let downloaded = download_verified_binary(&url, expected_sha256, &dest, proxy_url).await?;
+    validate_gateway_binary_path(&downloaded, exe_dir, data_dir)
 }
 
-/// Validates that a gateway binary path belongs strictly to `<exe_dir>/bin/<binary>`
-/// or `<data_dir>/bin/<binary>` and is a regular file (never an arbitrary external path).
+/// Validates that a gateway binary path is a non-symlink regular file residing inside
+/// `<exe_dir>/bin/<binary>`, `<data_dir>/bin/<binary>`, or an explicit `<PATH_DIR>/<binary>`.
 pub fn validate_gateway_binary_path(
     bin: &Path,
     exe_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    if !bin.is_file() {
-        return Err(format!("网关可执行文件不存在: {}", bin.display()));
-    }
     let meta = std::fs::symlink_metadata(bin)
-        .map_err(|e| format!("无法读取网关可执行文件元数据: {}", e))?;
+        .map_err(|e| format!("无法读取网关可执行文件元数据 ({}): {}", bin.display(), e))?;
     if meta.file_type().is_symlink() {
         return Err("安全策略拒绝符号链接形式的网关可执行文件".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "安全策略拒绝非普通文件形式的网关路径（禁止目录/特殊文件）: {}",
+            bin.display()
+        ));
     }
     let canon_bin = std::fs::canonicalize(bin)
         .map_err(|e| format!("无法规范化网关可执行文件路径: {}", e))?;
@@ -143,7 +153,15 @@ pub fn validate_gateway_binary_path(
     if let Some(dir) = data_dir {
         allowed.push(dir.join("bin").join(bin_name));
     }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            allowed.push(dir.join(bin_name));
+        }
+    }
     for cand in allowed {
+        if !is_regular_non_symlink_file(&cand) {
+            continue;
+        }
         if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
             if canon_cand == canon_bin {
                 return Ok(canon_bin);
@@ -341,5 +359,50 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"gateway-old-v1");
         assert!(!part.exists());
         assert!(!old_bak.exists());
+    }
+
+    #[test]
+    fn validate_gateway_binary_path_enforces_trusted_regular_files_and_blocks_dirs() {
+        let exe_root = tempfile::tempdir().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let untrusted_root = tempfile::tempdir().unwrap();
+        let bin_name = gateway_binary_name();
+
+        let data_bin = data_root.path().join("bin").join(bin_name);
+        std::fs::create_dir_all(data_bin.parent().unwrap()).unwrap();
+        std::fs::write(&data_bin, b"ok").unwrap();
+        let validated = validate_gateway_binary_path(
+            &data_bin,
+            Some(exe_root.path()),
+            Some(data_root.path()),
+        )
+        .expect("trusted data_dir binary must validate");
+        assert_eq!(validated, std::fs::canonicalize(&data_bin).unwrap());
+
+        // Untrusted path outside exe_dir/bin, data_dir/bin, and PATH must be rejected
+        let untrusted_bin = untrusted_root.path().join(bin_name);
+        std::fs::write(&untrusted_bin, b"evil").unwrap();
+        let err = validate_gateway_binary_path(
+            &untrusted_bin,
+            Some(exe_root.path()),
+            Some(data_root.path()),
+        )
+        .unwrap_err();
+        assert!(err.contains("受信任目录之外"));
+
+        // Directory masquerading as the binary filename inside exe_dir/bin must be rejected
+        let fake_dir = exe_root.path().join("bin").join(bin_name);
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let dir_err = validate_gateway_binary_path(
+            &fake_dir,
+            Some(exe_root.path()),
+            Some(data_root.path()),
+        )
+        .unwrap_err();
+        assert!(dir_err.contains("非普通文件"));
+        assert_eq!(
+            locate_gateway_binary(Some(exe_root.path()), Some(data_root.path())),
+            Some(data_bin)
+        );
     }
 }

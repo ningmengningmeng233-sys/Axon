@@ -47,8 +47,28 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+const NO_PROXY_RESET_NEEDLES: &[&[u8]] = &[
+    b"rate_limit",
+    b"ip_slot_full",
+    b"too many requests",
+    b"quota",
+    b"downgraded",
+    b"unauthorized",
+    b"forbidden",
+    b"invalid api key",
+    b"cookie",
+    b"sign in",
+    b"login",
+];
+
 pub fn is_proxy_unavailable_error(status: u16, body: &[u8]) -> bool {
     if status != 502 {
+        return false;
+    }
+    if NO_PROXY_RESET_NEEDLES
+        .iter()
+        .any(|needle| contains_ascii_ignore_case(body, needle))
+    {
         return false;
     }
     contains_ascii_ignore_case(body, b"proxy_unavailable")
@@ -1332,5 +1352,34 @@ mod tests {
         assert!(sanitize_upstream_400_message(b"").contains("400"));
         assert!(sanitize_upstream_400_message(b"<html><body>Bad Request</body></html>").contains("网页错误页"));
         assert!(sanitize_upstream_400_message(br#"{"error":{"message":"attachment limit exceeded"}}"#).contains("9 个附件"));
+    }
+
+    #[test]
+    fn proxy_unavailable_error_excludes_no_proxy_reset_needles() {
+        assert!(is_proxy_unavailable_error(
+            502,
+            b"proxyconnect tcp: connectex 127.0.0.1:7890 actively refused"
+        ));
+        assert!(is_proxy_unavailable_error(502, b"proxy_unavailable"));
+        for needle in [
+            "rate_limit",
+            "ip_slot_full",
+            "Too Many Requests",
+            "quota exceeded",
+            "downgraded model",
+            "unauthorized",
+            "forbidden",
+            "invalid api key",
+            "cookie expired",
+            "please sign in",
+            "login required",
+        ] {
+            let body = format!("proxyconnect tcp 127.0.0.1:7890: {}", needle);
+            assert!(
+                !is_proxy_unavailable_error(502, body.as_bytes()),
+                "needle {:?} must prevent proxy reset classification",
+                needle
+            );
+        }
     }
 }

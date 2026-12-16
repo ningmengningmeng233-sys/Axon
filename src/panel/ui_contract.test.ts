@@ -2910,6 +2910,9 @@ test('B04 contracts: 12h trend, breakdown, batch controls, Attached readonly, L1
   assert.equal(mod.build12hChartEntries(baseSnap.trend12h ?? [], true).length, 2);
   assert.match(mod.formatBatchOutcomeSummary(baseSnap.lastBatchOutcomes ?? []), /忙1·未改变1/);
 
+  assert.equal(typeof ipc.clientRequestApproval, 'function');
+  assert.match(wqDashSrc, /escapeXml\(o\.status\)/);
+
   // 2. DOM integration: Managed, Attached readonly, L1 fallback, old-epoch isolation & visibility pause
   await withDomEnv({}, async ({ doc }) => {
     const globals = globalThis as Record<string, unknown>;
@@ -2959,13 +2962,14 @@ test('B04 contracts: 12h trend, breakdown, batch controls, Attached readonly, L1
       doc.dispatch('visibilitychange');
       assert.equal(activeTimers, 0, 'document.hidden must stop all foreground timers');
 
-      // Visibility restored resumes timers & refreshes
+      // Visibility restored resumes timers & triggers immediate lightweight refresh
       const countBeforeVisible = invokeCount;
       doc.hidden = false;
       (doc as unknown as { visibilityState: string }).visibilityState = 'visible';
       doc.dispatch('visibilitychange');
+      await new Promise((r) => setTimeout(r, 5));
       assert.ok(activeTimers > 0, 'restoring visibility should resume timers');
-      void countBeforeVisible;
+      assert.ok(invokeCount > countBeforeVisible, 'restoring visibility should trigger immediate snapshot refresh');
 
       // Old-epoch snapshot (epoch 2 < current epoch 3) must not clobber active state
       snapResp = { ...baseSnap, epoch: 2, mode: 'unavailable', stateFresh: false };

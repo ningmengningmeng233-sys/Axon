@@ -1,7 +1,8 @@
 use crate::security::path_guard::{
     has_multiple_hard_links, is_reparse_point, normalize_win_segment, path_starts_with_ci,
-    strip_verbatim, CanonicalPath, PathGuard, PathGuardError,
+    rel_path_ci, strip_verbatim, CanonicalPath, PathGuard, PathGuardError,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -494,6 +495,223 @@ pub fn evaluate_move(src: &CheckedTarget, dst: &CheckedTarget) -> WritePolicyDec
         dst_dec
     } else {
         src_dec
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreePolicyScan {
+    pub decision: WritePolicyDecision,
+    pub matched_rel_path: Option<PathBuf>,
+    pub contains_executable_script: bool,
+}
+
+const MAX_DIR_POLICY_SCAN_ENTRIES: usize = 20_000;
+
+fn scan_directory_tree_policy(
+    dir_root: &Path,
+    ws_root: &Path,
+    op: WriteOpKind,
+    move_dst_rel: Option<&Path>,
+    best_dec: &mut WritePolicyDecision,
+    matched_rel_path: &mut Option<PathBuf>,
+    contains_executable_script: &mut bool,
+) {
+    let Ok(root_meta) = fs::symlink_metadata(dir_root) else {
+        return;
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return;
+    }
+
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(dir_root.to_path_buf(), PathBuf::new())];
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(dir_root) {
+        visited_dirs.insert(canon);
+    }
+    let mut scanned = 0usize;
+
+    while let Some((cur_dir, rel_inside_dir)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur_dir) else {
+            // 不可读目录按 Fail-Closed 升级为单次确认，防止权限隔离目录内受保护配置被静默删除/移走
+            if best_dec.tier < WritePolicyTier::RequireSingleApproval {
+                *best_dec = WritePolicyDecision::require_single(
+                    op,
+                    "unreadable-subdir-fail-closed",
+                    "目录包含无法读取的子目录，无法确认不含受保护配置，必须由你单次亲自确认".to_string(),
+                );
+                *matched_rel_path = Some(rel_path_ci(&cur_dir, ws_root));
+            }
+            continue;
+        };
+
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            scanned += 1;
+            if scanned > MAX_DIR_POLICY_SCAN_ENTRIES {
+                if best_dec.tier < WritePolicyTier::RequireSingleApproval {
+                    *best_dec = WritePolicyDecision::require_single(
+                        op,
+                        "large-dir-fail-closed",
+                        "目录包含过多条目，无法完整确认不含受保护配置，必须由你单次亲自确认".to_string(),
+                    );
+                }
+                return;
+            }
+
+            let entry_path = ent.path();
+            let entry_rel_inside = rel_inside_dir.join(ent.file_name());
+            let ws_rel = rel_path_ci(&entry_path, ws_root);
+
+            if PathGuard::is_executable_script_or_hook(&ws_rel) {
+                *contains_executable_script = true;
+            }
+
+            let entry_dec = classify_path_with_op(&ws_rel, op);
+            if entry_dec.tier > best_dec.tier {
+                *best_dec = entry_dec;
+                *matched_rel_path = Some(ws_rel.clone());
+            }
+
+            if let Some(dst_rel_base) = move_dst_rel {
+                let dst_child_rel = dst_rel_base.join(&entry_rel_inside);
+                if PathGuard::is_executable_script_or_hook(&dst_child_rel) {
+                    *contains_executable_script = true;
+                }
+                let dst_dec = classify_path_with_op(&dst_child_rel, WriteOpKind::MoveDst);
+                if dst_dec.tier > best_dec.tier {
+                    *best_dec = dst_dec;
+                    *matched_rel_path = Some(dst_child_rel);
+                }
+            }
+
+            if best_dec.tier == WritePolicyTier::HardBlocked {
+                return;
+            }
+
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(canon_link) = fs::canonicalize(&entry_path) {
+                    if path_starts_with_ci(&canon_link, ws_root) {
+                        let link_rel = rel_path_ci(&canon_link, ws_root);
+                        if PathGuard::is_executable_script_or_hook(&link_rel) {
+                            *contains_executable_script = true;
+                        }
+                        let link_dec = classify_path_with_op(&link_rel, op);
+                        if link_dec.tier > best_dec.tier {
+                            *best_dec = link_dec;
+                            *matched_rel_path = Some(link_rel);
+                        }
+                    } else if best_dec.tier < WritePolicyTier::RequireSingleApproval {
+                        *best_dec = WritePolicyDecision::require_single(
+                            op,
+                            "symlink-target-fail-closed",
+                            "目录内包含指向外部路径的符号链接，必须由你单次亲自确认".to_string(),
+                        );
+                        *matched_rel_path = Some(ws_rel);
+                    }
+                } else if best_dec.tier < WritePolicyTier::RequireSingleApproval {
+                    *best_dec = WritePolicyDecision::require_single(
+                        op,
+                        "dangling-symlink-fail-closed",
+                        "目录内包含悬空符号链接，必须由你单次亲自确认".to_string(),
+                    );
+                    *matched_rel_path = Some(ws_rel);
+                }
+                continue;
+            }
+
+            if meta.is_dir() {
+                if let Ok(canon_dir) = fs::canonicalize(&entry_path) {
+                    if visited_dirs.insert(canon_dir) {
+                        stack.push((entry_path, entry_rel_inside));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn evaluate_target_with_tree(target: &CheckedTarget, op: WriteOpKind) -> TreePolicyScan {
+    let mut best_dec = evaluate_target(target, op);
+    let mut matched_rel_path = if best_dec.tier != WritePolicyTier::Normal {
+        Some(target.canonical_rel().to_path_buf())
+    } else {
+        None
+    };
+    let mut contains_executable_script =
+        PathGuard::is_executable_script_or_hook(target.canonical_rel())
+            || PathGuard::is_executable_script_or_hook(target.raw_rel());
+
+    if best_dec.tier < WritePolicyTier::HardBlocked
+        && matches!(op, WriteOpKind::Delete | WriteOpKind::MoveSrc | WriteOpKind::MoveDst)
+    {
+        scan_directory_tree_policy(
+            target.as_path(),
+            target.workspace_root(),
+            op,
+            None,
+            &mut best_dec,
+            &mut matched_rel_path,
+            &mut contains_executable_script,
+        );
+    }
+
+    TreePolicyScan {
+        decision: best_dec,
+        matched_rel_path,
+        contains_executable_script,
+    }
+}
+
+pub fn evaluate_move_with_tree(src: &CheckedTarget, dst: &CheckedTarget) -> TreePolicyScan {
+    let mut best_dec = evaluate_move(src, dst);
+    let mut matched_rel_path = if best_dec.tier != WritePolicyTier::Normal {
+        let src_dec = evaluate_target(src, WriteOpKind::MoveSrc);
+        let dst_dec = evaluate_target(dst, WriteOpKind::MoveDst);
+        if dst_dec.tier >= src_dec.tier {
+            Some(dst.canonical_rel().to_path_buf())
+        } else {
+            Some(src.canonical_rel().to_path_buf())
+        }
+    } else {
+        None
+    };
+    let mut contains_executable_script =
+        PathGuard::is_executable_script_or_hook(src.canonical_rel())
+            || PathGuard::is_executable_script_or_hook(src.raw_rel())
+            || PathGuard::is_executable_script_or_hook(dst.canonical_rel())
+            || PathGuard::is_executable_script_or_hook(dst.raw_rel());
+
+    if best_dec.tier < WritePolicyTier::HardBlocked {
+        scan_directory_tree_policy(
+            src.as_path(),
+            src.workspace_root(),
+            WriteOpKind::MoveSrc,
+            Some(dst.canonical_rel()),
+            &mut best_dec,
+            &mut matched_rel_path,
+            &mut contains_executable_script,
+        );
+    }
+    if best_dec.tier < WritePolicyTier::HardBlocked {
+        scan_directory_tree_policy(
+            dst.as_path(),
+            dst.workspace_root(),
+            WriteOpKind::MoveDst,
+            None,
+            &mut best_dec,
+            &mut matched_rel_path,
+            &mut contains_executable_script,
+        );
+    }
+
+    TreePolicyScan {
+        decision: best_dec,
+        matched_rel_path,
+        contains_executable_script,
     }
 }
 

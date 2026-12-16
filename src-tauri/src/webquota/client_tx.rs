@@ -1,11 +1,9 @@
-use crate::security::approval::{
-    ApprovalGate, PlanApprovalReceipt, PlanReceiptError,
-};
 #[cfg(test)]
+use crate::security::approval::ApprovalDecision;
 use crate::security::approval::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, PlanApprovalBinding, VerifiedApprovalFacts,
+    ApprovalGate, ApprovalKind, ApprovalRequest, PlanApprovalBinding, PlanApprovalReceipt,
+    PlanReceiptError, VerifiedApprovalFacts,
 };
-#[cfg(test)]
 use crate::security::cmd_guard::RiskLevel;
 use crate::security::write_policy::RestrictedTarget;
 use crate::webquota::normalize::{CHAT_MEDIA_EXCLUDE_KEYWORDS, DEFAULT_CONTEXT_LENGTH};
@@ -47,6 +45,8 @@ pub enum FusionErrorCode {
     Conflict,
     Busy,
     StaleEpoch,
+    Expired,
+    InvalidPlan,
     UnknownOutcome,
     RecoveryRequired,
     Unavailable,
@@ -990,6 +990,7 @@ enum TxStage {
     Committed,
     RolledBack,
     Conflict,
+    RecoveryRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1291,14 +1292,35 @@ impl ClientTxCoordinator {
                             true
                         };
                         if needs_restore {
-                            atomic_replace_client_file(&m.path, kind_static, orig)?;
+                            if let Err(err) = atomic_replace_client_file(&m.path, kind_static, orig) {
+                                let _ = save_tx_journal(
+                                    &journal_file,
+                                    &mut journal,
+                                    TxStage::RecoveryRequired,
+                                    "recovery_rollback_failed",
+                                );
+                                return Err(ferr(
+                                    FusionErrorCode::RecoveryRequired,
+                                    &format!("未结事务回滚写入失败，需人工核查恢复: {}", err.message),
+                                    false,
+                                    "review_conflict",
+                                ));
+                            }
                         }
                     }
                     BeforeFileState::Absent => {
                         if m.path.is_file() {
                             let _ = RestrictedTarget::resolve_client_config(&m.path, kind_static)
                                 .map_err(|e| ferr_d(FusionErrorCode::Untrusted, "恢复删除受限检查失败", &e, false, "review_conflict"))?;
-                            let _ = fs::remove_file(&m.path);
+                            if let Err(e) = fs::remove_file(&m.path) {
+                                let _ = save_tx_journal(
+                                    &journal_file,
+                                    &mut journal,
+                                    TxStage::RecoveryRequired,
+                                    "recovery_delete_failed",
+                                );
+                                return Err(ferr_rec("未结事务清理新增文件失败", &e));
+                            }
                         }
                     }
                 }
@@ -1309,6 +1331,170 @@ impl ClientTxCoordinator {
         }
 
         Ok(report)
+    }
+
+    /// Read-only health inspection of encrypted `owners/<targetId>.json` and
+    /// `tx/<txId>/journal.enc` for item 12 of the 12-item check.
+    pub fn inspect_health_flags(&self) -> (bool, bool) {
+        let mut drift_or_conflict = false;
+        let mut foreign_owner = false;
+
+        let owners_dir = self.owners_dir();
+        if let Ok(entries) = fs::read_dir(&owners_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    match read_protected_bytes(&p, FusionErrorCode::Conflict, "读取所有权账本")
+                        .and_then(|plain| {
+                            serde_json::from_slice::<OwnerLedger>(&plain)
+                                .map_err(|e| ferr_c("解析所有权账本", &e))
+                        }) {
+                        Ok(ledger) => {
+                            if ledger
+                                .foreign_owner_tag
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            {
+                                foreign_owner = true;
+                            }
+                        }
+                        Err(_) => {
+                            drift_or_conflict = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let tx_root = self.tx_dir();
+        if let Ok(entries) = fs::read_dir(&tx_root) {
+            for ent in entries.flatten() {
+                let dir = ent.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let journal_file = dir.join("journal.enc");
+                if !journal_file.is_file() {
+                    continue;
+                }
+                match read_protected_bytes(
+                    &journal_file,
+                    FusionErrorCode::RecoveryRequired,
+                    "读取事务日志",
+                )
+                .and_then(|plain| {
+                    serde_json::from_slice::<TxJournal>(&plain)
+                        .map_err(|e| ferr_rec("解析事务日志", &e))
+                }) {
+                    Ok(journal) => {
+                        if matches!(journal.stage, TxStage::Conflict | TxStage::RecoveryRequired) {
+                            drift_or_conflict = true;
+                        }
+                    }
+                    Err(_) => {
+                        drift_or_conflict = true;
+                    }
+                }
+            }
+        }
+
+        (drift_or_conflict, foreign_owner)
+    }
+
+    #[cfg(test)]
+    pub fn seed_encrypted_foreign_owner_for_test(&self, target_id: &str, foreign_tag: &str) {
+        let ledger = OwnerLedger {
+            version: 1,
+            target_id: target_id.to_string(),
+            foreign_owner_tag: Some(foreign_tag.to_string()),
+            ..OwnerLedger::default()
+        };
+        let path = self.owners_dir().join(format!("{}.json", target_id));
+        let _ = fs::create_dir_all(self.owners_dir());
+        let _ = write_protected_json_bytes(&path, serde_json::to_vec(&ledger));
+    }
+
+    pub fn build_approval_binding(
+        &self,
+        plan_id: &str,
+    ) -> Result<(ApprovalRequest, PlanApprovalBinding, String), FusionError> {
+        let now_ms = now_unix_ms_i64();
+        let plan = {
+            let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(existing) = guard.get(plan_id) else {
+                return Err(ferr(
+                    FusionErrorCode::InvalidPlan,
+                    "客户端配置预览计划不存在或已失效，请重新预览",
+                    false,
+                    "re_preview",
+                ));
+            };
+            if now_ms > existing.expires_at_unix_ms {
+                guard.remove(plan_id);
+                return Err(ferr(
+                    FusionErrorCode::Expired,
+                    "客户端配置预览计划已过期，请重新预览",
+                    false,
+                    "re_preview",
+                ));
+            }
+            existing.clone()
+        };
+
+        let request_id = format!("client-tx-{}", uuid::Uuid::new_v4().simple());
+        let masked_diff = plan
+            .preview
+            .changes
+            .iter()
+            .map(|c| format!("[{}] {}: {}", c.target_alias, c.relative_label, c.masked_diff))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files_preview = vec![plan.target_paths.connections_path.to_string_lossy().into_owned()];
+        let action_title = match plan.action {
+            ClientAction::Repair => "修复历史残留",
+            ClientAction::Attach => "一键接入",
+            ClientAction::Update => "更新接入",
+            ClientAction::Withdraw => "安全撤回",
+        };
+        let title = format!("{} {} 客户端配置", action_title, plan.target.folder_name());
+        let detail = if masked_diff.is_empty() {
+            format!("将对 {} 执行受管配置变更。", plan.target.folder_name())
+        } else {
+            masked_diff.clone()
+        };
+
+        let req = ApprovalRequest {
+            id: request_id.clone(),
+            workspace_id: format!("client:{}", plan.target.as_str()),
+            kind: ApprovalKind::FileWrite,
+            title,
+            detail: detail.clone(),
+            diff_preview: Some(masked_diff.clone()),
+            allow_session_grant: false,
+            allow_similar_prefix: None,
+            editable_command: None,
+            ai_reason: None,
+            verified_facts: VerifiedApprovalFacts {
+                action_label: "客户端受管配置单次审批".to_string(),
+                files_preview,
+                total_files: plan.preview.change_count.max(1),
+                risk_level: RiskLevel::Red,
+                risk_reason: detail,
+                raw_command: None,
+                raw_diff: Some(masked_diff),
+            },
+            fingerprint: None,
+        };
+
+        let binding = PlanApprovalBinding {
+            plan_id: plan.plan_id,
+            plan_digest: plan.plan_digest,
+            instance_id: plan.instance_id,
+            epoch: plan.epoch,
+            expires_at_unix_ms: plan.expires_at_unix_ms,
+        };
+
+        Ok((req, binding, request_id))
     }
 
     pub fn preview(
@@ -2417,15 +2603,7 @@ impl ClientTxCoordinator {
             ));
         }
 
-        let file_refs: Vec<&Path> = plan.mutations.iter().map(|m| m.path.as_path()).collect();
-        let _locks = acquire_total_order_locks(
-            &self.locks_dir(),
-            &[&plan.target_id],
-            &file_refs,
-            self.lock_timeout,
-        )?;
-
-        // Check for any unfinished crash journals before proceeding
+        // Recover any unfinished crash journals BEFORE acquiring total-order locks to avoid self-deadlock.
         let rec = self.recover_unfinished_transactions()?;
         if rec.conflicts > 0 {
             return Err(ferr(
@@ -2435,6 +2613,14 @@ impl ClientTxCoordinator {
                 "review_conflict",
             ));
         }
+
+        let file_refs: Vec<&Path> = plan.mutations.iter().map(|m| m.path.as_path()).collect();
+        let _locks = acquire_total_order_locks(
+            &self.locks_dir(),
+            &[&plan.target_id],
+            &file_refs,
+            self.lock_timeout,
+        )?;
 
         // Verify current disk bytes match pre-hash from preview (no TOCTOU drift!)
         for m in &plan.mutations {
@@ -2519,7 +2705,23 @@ impl ClientTxCoordinator {
             let kind_static = allowlisted_kind_static(&m.allowlisted_kind);
             if let Some(ref new_bytes) = m.new_bytes {
                 if let Err(err) = atomic_replace_client_file(&m.path, kind_static, new_bytes) {
-                    let _ = rollback_mutations_in_place(&plan.mutations[..applied_count]);
+                    if let Err(rb_err) = rollback_mutations_in_place(&plan.mutations[..applied_count]) {
+                        let _ = save_tx_journal(
+                            &journal_file,
+                            &mut journal,
+                            TxStage::RecoveryRequired,
+                            "apply_failed_rollback_failed",
+                        );
+                        return Err(ferr(
+                            FusionErrorCode::RecoveryRequired,
+                            &format!(
+                                "配置写入失败且自动回滚失败（{}），已保留待恢复状态（{}）",
+                                rb_err.message, err.message
+                            ),
+                            false,
+                            "review_conflict",
+                        ));
+                    }
                     let _ = save_tx_journal(&journal_file, &mut journal, TxStage::RolledBack, "apply_failed_rolled_back");
                     return Err(err);
                 }
@@ -2534,7 +2736,20 @@ impl ClientTxCoordinator {
             if let Some(ref expected_sha) = m.new_sha256 {
                 let actual = fs::read(&m.path).map(|b| sha256_hex(&b)).unwrap_or_default();
                 if actual != *expected_sha {
-                    let _ = rollback_mutations_in_place(&plan.mutations);
+                    if let Err(rb_err) = rollback_mutations_in_place(&plan.mutations) {
+                        let _ = save_tx_journal(
+                            &journal_file,
+                            &mut journal,
+                            TxStage::RecoveryRequired,
+                            "verify_mismatch_rollback_failed",
+                        );
+                        return Err(ferr(
+                            FusionErrorCode::RecoveryRequired,
+                            &format!("写后哈希校验不匹配且自动回滚失败（{}），已保留待恢复状态", rb_err.message),
+                            false,
+                            "review_conflict",
+                        ));
+                    }
                     let _ = save_tx_journal(&journal_file, &mut journal, TxStage::RolledBack, "verify_mismatch_rolled_back");
                     return Err(ferr_retry(
                         FusionErrorCode::UnknownOutcome,
@@ -3466,5 +3681,150 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(foreign_err.code, FusionErrorCode::ForeignOwner);
+    }
+
+    #[test]
+    fn build_approval_binding_checks_invalid_expired_and_preserves_pending_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let client_dir = tmp.path().join("AGY Lab");
+        fs::create_dir_all(&client_dir).unwrap();
+        let conn_path = client_dir.join("model-connections.json");
+        fs::write(&conn_path, b"[]\n").unwrap();
+
+        let coord = ClientTxCoordinator::new(&state_dir, "inst-bind");
+        assert_eq!(
+            coord.build_approval_binding("missing-plan").unwrap_err().code,
+            FusionErrorCode::InvalidPlan
+        );
+
+        let paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &conn_path);
+        let cfg = ClientAttachConfig {
+            relay_base_v1: "http://127.0.0.1:18084/v1".to_string(),
+            api_key: "sk-bind".to_string(),
+            models: vec!["gemini-4-neon".to_string()],
+        };
+        let plan = coord
+            .preview(&paths, ClientAction::Attach, Some(&cfg), None, None, None)
+            .unwrap();
+        let (req, binding, req_id) = coord.build_approval_binding(&plan.plan_id).unwrap();
+        assert_eq!(req.id, req_id);
+        assert_eq!(binding.plan_id, plan.plan_id);
+        assert_eq!(binding.plan_digest, plan.plan_digest);
+
+        // Must NOT pop pending plan; calling build_approval_binding or commit_with_receipt still finds it.
+        let gate = ApprovalGate::new_default();
+        assert_eq!(
+            approve_plan_in_gate(&gate, &plan, &req_id),
+            ApprovalDecision::ApprovedOnce
+        );
+        assert!(coord.commit_with_receipt(&gate, &plan.plan_id, &req_id).is_ok());
+
+        // Expired plan returns Expired and removes it from pending_plans.
+        let mut expired_plan = coord
+            .preview(&paths, ClientAction::Withdraw, None, None, None, None)
+            .unwrap();
+        let exp_id = expired_plan.plan_id.clone();
+        expired_plan.expires_at_unix_ms = now_unix_ms_i64() - 1_000;
+        coord
+            .pending_plans
+            .lock()
+            .unwrap()
+            .insert(exp_id.clone(), expired_plan);
+        assert_eq!(
+            coord.build_approval_binding(&exp_id).unwrap_err().code,
+            FusionErrorCode::Expired
+        );
+        assert_eq!(
+            coord.build_approval_binding(&exp_id).unwrap_err().code,
+            FusionErrorCode::InvalidPlan
+        );
+    }
+
+    #[test]
+    fn rollback_failure_marks_recovery_required_and_is_not_skipped_on_recover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let client_dir = tmp.path().join("AGY Lab");
+        fs::create_dir_all(&client_dir).unwrap();
+        let conn_path = client_dir.join("model-connections.json");
+        let slots_path = client_dir.join("native-model-slots.json");
+        fs::write(&conn_path, b"[]\n").unwrap();
+        fs::write(&slots_path, b"{\"officialSlots\":{}}\n").unwrap();
+
+        let coord = ClientTxCoordinator::new(&state_dir, "inst-rbrec");
+        let tx_folder = coord.tx_dir().join("tx-sim-rollback-fail");
+        ensure_private_dir(&tx_folder).unwrap();
+
+        let mutations = vec![
+            TxFileMutation {
+                path: conn_path.clone(),
+                allowlisted_kind: "antigravity_lab".to_string(),
+                before_state: BeforeFileState::Bytes(b"[]\n".to_vec()),
+                old_sha256: Some(sha256_hex(b"[]\n")),
+                new_bytes: Some(b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n".to_vec()),
+                new_sha256: Some(sha256_hex(b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n")),
+            },
+            TxFileMutation {
+                path: slots_path.clone(),
+                allowlisted_kind: "antigravity_lab".to_string(),
+                before_state: BeforeFileState::Bytes(b"{\"officialSlots\":{}}\n".to_vec()),
+                old_sha256: Some(sha256_hex(b"{\"officialSlots\":{}}\n")),
+                new_bytes: Some(b"{\"officialSlots\":{\"x\":1}}\n".to_vec()),
+                new_sha256: Some(sha256_hex(b"{\"officialSlots\":{\"x\":1}}\n")),
+            },
+        ];
+
+        // Simulate a failed rollback that wrote TxStage::RecoveryRequired after half-write
+        fs::write(&conn_path, b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n").unwrap();
+        let tx_plan = TxActionPlan {
+            tx_id: "tx-sim-rollback-fail".to_string(),
+            plan_id: "plan-rbrec".to_string(),
+            target_id: "lab-dummy".to_string(),
+            action: ClientAction::Attach,
+            instance_id: "inst-rbrec".to_string(),
+            epoch: 1,
+            created_at_ms: now_unix_ms_i64(),
+            mutations,
+            next_owner_ledger: OwnerLedger::default(),
+        };
+        write_protected_json_bytes(&tx_folder.join("plan.enc"), serde_json::to_vec(&tx_plan)).unwrap();
+        let mut journal = TxJournal {
+            tx_id: "tx-sim-rollback-fail".to_string(),
+            stage: TxStage::Applying,
+            events: vec!["applying".to_string()],
+        };
+        save_tx_journal(
+            &tx_folder.join("journal.enc"),
+            &mut journal,
+            TxStage::RecoveryRequired,
+            "apply_failed_rollback_failed",
+        )
+        .unwrap();
+
+        // Health inspection must surface drift/conflict for RecoveryRequired
+        let (drift, _) = coord.inspect_health_flags();
+        assert!(drift, "RecoveryRequired journal must be detected by inspect_health_flags");
+
+        // Make conn_path unwritable/a directory temporarily -> recovery rollback fails and stays RecoveryRequired
+        fs::remove_file(&conn_path).unwrap();
+        fs::create_dir_all(&conn_path).unwrap();
+        let err = coord.recover_unfinished_transactions().unwrap_err();
+        assert_eq!(err.code, FusionErrorCode::RecoveryRequired);
+        let j_plain = read_protected_bytes(
+            &tx_folder.join("journal.enc"),
+            FusionErrorCode::RecoveryRequired,
+            "read",
+        )
+        .unwrap();
+        let j_after: TxJournal = serde_json::from_slice(&j_plain).unwrap();
+        assert_eq!(j_after.stage, TxStage::RecoveryRequired);
+
+        // Once obstacle cleared, recover_unfinished_transactions MUST NOT skip RecoveryRequired and rolls back cleanly!
+        fs::remove_dir(&conn_path).unwrap();
+        fs::write(&conn_path, b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n").unwrap();
+        let rep = coord.recover_unfinished_transactions().unwrap();
+        assert_eq!(rep.rolled_back, 1);
+        assert_eq!(fs::read(&conn_path).unwrap(), b"[]\n");
     }
 }

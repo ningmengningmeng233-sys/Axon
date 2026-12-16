@@ -104,6 +104,7 @@ struct UsageInner {
 }
 
 pub struct WebQuotaUsageStore {
+    instance_id: String,
     path: Option<PathBuf>,
     events_path: Option<PathBuf>,
     inner: Mutex<UsageInner>,
@@ -111,6 +112,20 @@ pub struct WebQuotaUsageStore {
 
 impl WebQuotaUsageStore {
     pub fn load_or_init(path: Option<PathBuf>) -> Self {
+        Self::load_or_init_for_instance(path, "default")
+    }
+
+    pub fn load_or_init_for_instance(
+        path: Option<PathBuf>,
+        instance_id: impl Into<String>,
+    ) -> Self {
+        let raw_id = instance_id.into();
+        let clean_id = raw_id.trim();
+        let instance_id = if clean_id.is_empty() {
+            "default".to_string()
+        } else {
+            clean_id.to_string()
+        };
         let mut disk = path
             .as_ref()
             .filter(|p| p.is_file())
@@ -146,6 +161,7 @@ impl WebQuotaUsageStore {
             journal.seen_keys.entry(k).or_insert(ev.event_time_ms);
         }
         Self {
+            instance_id,
             path,
             events_path,
             inner: Mutex::new(UsageInner {
@@ -160,7 +176,21 @@ impl WebQuotaUsageStore {
     }
 
     pub fn from_data_dir(data_dir: Option<&Path>) -> Self {
-        Self::load_or_init(data_dir.map(|d| d.join("webquota_usage.json")))
+        Self::from_data_dir_for_instance(data_dir, "default")
+    }
+
+    pub fn from_data_dir_for_instance(
+        data_dir: Option<&Path>,
+        instance_id: impl Into<String>,
+    ) -> Self {
+        Self::load_or_init_for_instance(
+            data_dir.map(|d| d.join("webquota_usage.json")),
+            instance_id,
+        )
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     pub fn record(&self, model: &str, prompt_tokens: u64, completion_tokens: u64) {
@@ -201,11 +231,11 @@ impl WebQuotaUsageStore {
             guard.journal.seq_cursor = guard.journal.seq_cursor.saturating_add(1);
             let seq = guard.journal.seq_cursor;
             let event_id = format!("local-req-{}", seq);
-            let key = event_dedup_key("default", "local", &model_key, "requests", &event_id);
+            let key = event_dedup_key(&self.instance_id, "local", &model_key, "requests", &event_id);
             if guard.seen_set.insert(key.clone()) {
                 guard.journal.seen_keys.insert(key, now_ms);
                 guard.journal.events.push(UsageEventRecord {
-                    instance_id: "default".to_string(),
+                    instance_id: self.instance_id.clone(),
                     account_alias: "local".to_string(),
                     model_key,
                     unit: "requests".to_string(),
@@ -563,5 +593,24 @@ mod tests {
         store.flush_now().unwrap();
         let flushed_text = fs::read_to_string(&file).unwrap();
         assert!(flushed_text.contains("\"input_tokens\": 30"));
+    }
+
+    #[test]
+    fn usage_store_records_real_instance_id_when_constructed_for_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("webquota_usage.json");
+        let store = WebQuotaUsageStore::load_or_init_for_instance(Some(file), "inst-custom-99");
+        assert_eq!(store.instance_id(), "inst-custom-99");
+        store.record("gemini-4-neon", 120, 80);
+        let (events, _) = store.events_snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].instance_id, "inst-custom-99");
+        assert!(store.has_event_id(
+            "inst-custom-99",
+            "local",
+            "gemini-4-neon",
+            "requests",
+            &events[0].event_id
+        ));
     }
 }

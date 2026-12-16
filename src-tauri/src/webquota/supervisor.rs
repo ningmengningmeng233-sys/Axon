@@ -216,6 +216,8 @@ impl GatewayDriver for RealGatewayDriver {
     }
 }
 
+pub type ReadyHook = Arc<dyn Fn(ReadyV1) + Send + Sync>;
+
 pub struct GatewaySupervisor {
     child: Arc<AsyncMutex<Option<Box<dyn ManagedProcess>>>>,
     status: Arc<StdRwLock<GatewayStatus>>,
@@ -225,6 +227,7 @@ pub struct GatewaySupervisor {
     op_lock: AsyncMutex<()>,
     last_ready: Arc<StdRwLock<Option<ReadyV1>>>,
     last_stop_reason: Arc<StdRwLock<Option<String>>>,
+    on_recovered: Arc<StdRwLock<Option<ReadyHook>>>,
     policy: WatchdogPolicy,
     driver: Arc<dyn GatewayDriver>,
 }
@@ -255,8 +258,15 @@ impl GatewaySupervisor {
             op_lock: AsyncMutex::new(()),
             last_ready: Arc::new(StdRwLock::new(None)),
             last_stop_reason: Arc::new(StdRwLock::new(None)),
+            on_recovered: Arc::new(StdRwLock::new(None)),
             policy,
             driver,
+        }
+    }
+
+    pub fn set_on_recovered_hook(&self, hook: Option<ReadyHook>) {
+        if let Ok(mut guard) = self.on_recovered.write() {
+            *guard = hook;
         }
     }
 
@@ -273,6 +283,27 @@ impl GatewaySupervisor {
 
     pub fn last_stop_reason(&self) -> Option<String> {
         self.last_stop_reason.read().ok().and_then(|g| g.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_running_ready_for_test(&self, instance_id: &str, epoch: u64, port: u16) {
+        if let Ok(mut g) = self.status.write() {
+            *g = GatewayStatus::Running { pid: 9999, port };
+        }
+        if let Ok(mut rg) = self.last_ready.write() {
+            *rg = Some(ReadyV1 {
+                schema: 1,
+                instance_id: instance_id.to_string(),
+                epoch,
+                role: ReadyRole::Gateway,
+                seq: 1,
+                port,
+                capabilities: vec![
+                    "web_channel".to_string(),
+                    "auto_delete_conversation".to_string(),
+                ],
+            });
+        }
     }
 
     pub async fn start(
@@ -340,6 +371,7 @@ impl GatewaySupervisor {
             let gen_arc = Arc::clone(&self.generation);
             let ready_arc = Arc::clone(&self.last_ready);
             let stop_reason_arc = Arc::clone(&self.last_stop_reason);
+            let on_recovered_arc = Arc::clone(&self.on_recovered);
             let driver = Arc::clone(&self.driver);
             let policy = self.policy;
             let cancel_bg = cancel.clone();
@@ -356,6 +388,7 @@ impl GatewaySupervisor {
                     gen_arc,
                     ready_arc,
                     stop_reason_arc,
+                    on_recovered_arc,
                     ready_tx,
                 )
                 .await;
@@ -474,6 +507,7 @@ async fn run_lifecycle_loop(
     gen_arc: Arc<AtomicU64>,
     ready_arc: Arc<StdRwLock<Option<ReadyV1>>>,
     stop_reason_arc: Arc<StdRwLock<Option<String>>>,
+    on_recovered_arc: Arc<StdRwLock<Option<ReadyHook>>>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
     let mut ready_tx = Some(ready_tx);
@@ -484,22 +518,24 @@ async fn run_lifecycle_loop(
 
     let is_stale = || cancel.is_cancelled() || gen_arc.load(Ordering::SeqCst) != my_gen;
 
-    let publish_ready = |port: u16, seq: &mut u64| {
+    let publish_ready = |port: u16, seq: &mut u64| -> ReadyV1 {
         *seq += 1;
+        let ready = ReadyV1 {
+            schema: 1,
+            instance_id: spec.instance_id.clone(),
+            epoch: spec.epoch,
+            role: ReadyRole::Gateway,
+            seq: *seq,
+            port,
+            capabilities: vec![
+                "web_channel".to_string(),
+                "auto_delete_conversation".to_string(),
+            ],
+        };
         if let Ok(mut rg) = ready_arc.write() {
-            *rg = Some(ReadyV1 {
-                schema: 1,
-                instance_id: spec.instance_id.clone(),
-                epoch: spec.epoch,
-                role: ReadyRole::Gateway,
-                seq: *seq,
-                port,
-                capabilities: vec![
-                    "web_channel".to_string(),
-                    "auto_delete_conversation".to_string(),
-                ],
-            });
+            *rg = Some(ready.clone());
         }
+        ready
     };
 
     let initial_err: Option<String> = match driver.spawn_and_wait_ready(&spec, &cancel).await {
@@ -631,7 +667,16 @@ async fn run_lifecycle_loop(
                         }
                         drop(guard);
                         consecutive_health_failures = 0;
-                        publish_ready(spec.gateway_port, &mut ready_seq);
+                        let ready = publish_ready(spec.gateway_port, &mut ready_seq);
+                        if !is_stale() {
+                            let hook_opt = on_recovered_arc
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            if let Some(hook) = hook_opt {
+                                hook(ready);
+                            }
+                        }
                         tokio::select! {
                             _ = cancel.cancelled() => return,
                             _ = driver.on_restarted(&spec) => {}
@@ -793,13 +838,23 @@ async fn spawn_and_wait_ready(
 
     #[cfg(unix)]
     let liveness_write_fd = {
-        use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
+        use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(LaunchFailure::Retryable("创建进程存活管道失败".to_string()));
         }
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        unsafe {
+            let flags = libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(
+                    write_fd.as_raw_fd(),
+                    libc::F_SETFD,
+                    flags | libc::FD_CLOEXEC,
+                );
+            }
+        }
         cmd.process_group(0);
         // Pass read end fd into child environment/inheritance while keeping write end in parent.
         let raw_read = read_fd.into_raw_fd();

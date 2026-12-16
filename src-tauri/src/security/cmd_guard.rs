@@ -2,6 +2,7 @@ use crate::security::approval_input::{
     validate_command_input, validate_decoded_command_input, ApprovalInputError,
 };
 use crate::security::path_guard::PathGuard;
+use crate::security::write_policy::{classify_path_with_op, WriteOpKind, WritePolicyTier};
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,126 @@ fn strip_obfuscation_escapes(raw: &str) -> String {
     raw.chars().filter(|&c| c != '`' && c != '^').collect()
 }
 
+fn split_unquoted_cmd_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                cur.push(ch);
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            None if matches!(ch, ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '{' | '}') => {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn is_ps_program_token(tok: &str) -> bool {
+    let leaf = tok
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = leaf.strip_suffix(".exe").unwrap_or(&leaf);
+    matches!(stem, "powershell" | "pwsh")
+}
+
+fn is_ps_encoded_flag_name(flag_lower: &str, allow_short_e: bool) -> bool {
+    const ENCODED_FLAGS: &[&str] = &[
+        "-ec",
+        "-en",
+        "-enc",
+        "-enco",
+        "-encod",
+        "-encode",
+        "-encoded",
+        "-encodedc",
+        "-encodedco",
+        "-encodedcom",
+        "-encodedcomm",
+        "-encodedcomma",
+        "-encodedcomman",
+        "-encodedcommand",
+    ];
+    if allow_short_e && flag_lower == "-e" {
+        return true;
+    }
+    ENCODED_FLAGS.contains(&flag_lower)
+}
+
+fn extract_ps_encoded_payloads(command: &str) -> (bool, Vec<String>) {
+    let deobf = strip_obfuscation_escapes(command);
+    let deobf_concat = quote_concat_regex().replace_all(&deobf, "").into_owned();
+
+    let mut saw_flag = ps_encoded_flag_regex().is_match(command)
+        || ps_encoded_flag_regex().is_match(&deobf)
+        || ps_encoded_flag_regex().is_match(&deobf_concat);
+    let mut payloads: Vec<String> = Vec::new();
+    let mut push_unique = |val: &str| {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !payloads.iter().any(|existing| existing == trimmed) {
+            payloads.push(trimmed.to_string());
+        }
+    };
+
+    for candidate in [command, deobf.as_str(), deobf_concat.as_str()] {
+        for caps in encoded_cmd_regex().captures_iter(candidate) {
+            saw_flag = true;
+            if let Some(b64) = caps.get(1).map(|m| m.as_str()) {
+                push_unique(b64);
+            }
+        }
+
+        for seg in split_unquoted_cmd_segments(candidate) {
+            let tokens = split_shell_tokens(&seg);
+            let seg_has_ps = tokens.iter().any(|t| is_ps_program_token(t));
+            for (idx, tok) in tokens.iter().enumerate() {
+                let lower = tok.to_ascii_lowercase();
+                if is_ps_encoded_flag_name(&lower, seg_has_ps) {
+                    saw_flag = true;
+                    if let Some(next_tok) = tokens.get(idx + 1) {
+                        if !next_tok.starts_with('-') {
+                            push_unique(next_tok);
+                        }
+                    }
+                    continue;
+                }
+                if let Some((flag_part, val_part)) =
+                    tok.split_once(':').or_else(|| tok.split_once('='))
+                {
+                    let flag_lower = flag_part.to_ascii_lowercase();
+                    if is_ps_encoded_flag_name(&flag_lower, seg_has_ps) {
+                        saw_flag = true;
+                        if !val_part.is_empty() {
+                            push_unique(val_part);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (saw_flag, payloads)
+}
+
 fn try_decode_ps_utf16le(b64: &str) -> Option<String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     if bytes.is_empty() || bytes.len() % 2 != 0 {
@@ -129,12 +250,17 @@ fn is_single_workspace_subpath_delete(seg: &str, path_guard: &PathGuard) -> bool
         let norm = tok.replace('\\', "/").to_ascii_lowercase();
         if norm == ".git" || norm.starts_with(".git/") || norm.contains("/.git/")
             || norm == ".lingo" || norm.starts_with(".lingo/") || norm.contains("/.lingo/")
+            || classify_path_with_op(Path::new(&norm), WriteOpKind::Delete).tier != WritePolicyTier::Normal
         {
             return false;
         }
         let Ok(validated) = path_guard.validate_write(tok) else {
             return false;
         };
+        let rel = validated.rel_to(path_guard.canonical_root());
+        if classify_path_with_op(&rel, WriteOpKind::Delete).tier != WritePolicyTier::Normal {
+            return false;
+        }
         if validated.as_path() == path_guard.canonical_root() {
             return false;
         }
@@ -297,14 +423,10 @@ fn forbidden_green_read_cmds() -> &'static [&'static str] {
 impl CmdGuard {
     pub fn validate_command_and_encoded(command: &str) -> Result<(), ApprovalInputError> {
         validate_command_input(command)?;
-        let deobf = strip_obfuscation_escapes(command);
-        for candidate in [command, deobf.as_str()] {
-            for caps in encoded_cmd_regex().captures_iter(candidate) {
-                if let Some(b64) = caps.get(1).map(|m| m.as_str()) {
-                    if let Some(decoded) = try_decode_ps_utf16le(b64) {
-                        validate_decoded_command_input(&decoded)?;
-                    }
-                }
+        let (_saw_flag, payloads) = extract_ps_encoded_payloads(command);
+        for b64 in payloads {
+            if let Some(decoded) = try_decode_ps_utf16le(&b64) {
+                validate_decoded_command_input(&decoded)?;
             }
         }
         Ok(())
@@ -351,21 +473,13 @@ impl CmdGuard {
         }
 
         // 1c. PowerShell -EncodedCommand / -ec: inspect ALL decoded UTF-16LE segments across original & deobfuscated command
-        let deobf = strip_obfuscation_escapes(trimmed);
-        if ps_encoded_flag_regex().is_match(trimmed)
-            || ps_encoded_flag_regex().is_match(&deobf)
-            || encoded_cmd_regex().is_match(trimmed)
-            || encoded_cmd_regex().is_match(&deobf)
-        {
+        let (saw_encoded_flag, encoded_payloads) = extract_ps_encoded_payloads(trimmed);
+        if saw_encoded_flag || !encoded_payloads.is_empty() {
             let mut decoded_count = 0usize;
             let mut all_safe = true;
             let mut encoded_err_reason: Option<String> = None;
-            for caps in encoded_cmd_regex().captures_iter(&deobf) {
-                let Some(b64) = caps.get(1).map(|m| m.as_str()) else {
-                    all_safe = false;
-                    break;
-                };
-                let decoded = match decode_ps_encoded_command(b64) {
+            for b64 in encoded_payloads {
+                let decoded = match decode_ps_encoded_command(&b64) {
                     Ok(s) => s,
                     Err(reason) => {
                         encoded_err_reason = Some(reason);
@@ -460,12 +574,8 @@ impl CmdGuard {
                 };
             }
         }
-        let deobf = strip_obfuscation_escapes(trimmed);
-        if ps_encoded_flag_regex().is_match(trimmed)
-            || ps_encoded_flag_regex().is_match(&deobf)
-            || encoded_cmd_regex().is_match(trimmed)
-            || encoded_cmd_regex().is_match(&deobf)
-        {
+        let (saw_encoded_flag, encoded_payloads) = extract_ps_encoded_payloads(trimmed);
+        if saw_encoded_flag || !encoded_payloads.is_empty() {
             return CmdClassification {
                 level: RiskLevel::Red,
                 reason: "nested PowerShell -EncodedCommand".into(),
@@ -483,26 +593,20 @@ impl CmdGuard {
     }
 }
 
-fn has_git_dir_mutation_intent(deobf: &str) -> bool {
-    if deobf.contains('>') {
+fn has_write_or_redirect_intent(deobf: &str) -> bool {
+    if deobf.contains('>') || deobf.to_ascii_lowercase().contains("--output") {
         return true;
     }
-    const MUTATION_VERBS: &[&str] = &[
+    const WRITE_VERBS: &[&str] = &[
         "mv",
         "move",
         "ren",
         "rename",
-        "del",
-        "erase",
-        "rm",
-        "rmdir",
-        "rd",
         "cp",
         "copy",
         "xcopy",
         "robocopy",
         "move-item",
-        "remove-item",
         "copy-item",
         "rename-item",
         "new-item",
@@ -518,12 +622,13 @@ fn has_git_dir_mutation_intent(deobf: &str) -> bool {
         "ln",
         "mklink",
         "mi",
-        "ri",
         "cpi",
         "rni",
         "ni",
         "sc",
         "ac",
+        "touch",
+        "truncate",
     ];
     for tok in deobf.split(|ch: char| {
         ch.is_whitespace()
@@ -537,7 +642,38 @@ fn has_git_dir_mutation_intent(deobf: &str) -> bool {
             .strip_suffix(".exe")
             .or_else(|| lower.strip_suffix(".cmd"))
             .unwrap_or(&lower);
-        if MUTATION_VERBS.contains(&norm) {
+        if WRITE_VERBS.contains(&norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_delete_verb_intent(deobf: &str) -> bool {
+    const DELETE_VERBS: &[&str] = &[
+        "del",
+        "erase",
+        "rm",
+        "rmdir",
+        "rd",
+        "remove-item",
+        "ri",
+        "unlink",
+        "shred",
+    ];
+    for tok in deobf.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ';' | '&' | '|' | '(' | ')' | '"' | '\'' | '\n' | '\r'
+            )
+    }) {
+        let lower = tok.trim().to_ascii_lowercase();
+        let norm = lower
+            .strip_suffix(".exe")
+            .or_else(|| lower.strip_suffix(".cmd"))
+            .unwrap_or(&lower);
+        if DELETE_VERBS.contains(&norm) {
             return true;
         }
     }
@@ -546,7 +682,9 @@ fn has_git_dir_mutation_intent(deobf: &str) -> bool {
 
 fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option<CmdClassification> {
     let deobf = strip_obfuscation_escapes(trimmed);
-    let git_dir_mutation = has_git_dir_mutation_intent(&deobf);
+    let write_redirect_intent = has_write_or_redirect_intent(&deobf);
+    let delete_intent = has_delete_verb_intent(&deobf);
+    let git_dir_mutation = write_redirect_intent || delete_intent;
     for sub_tok in extract_guard_subtokens(trimmed) {
         let candidate = strip_ws_root_prefix(&sub_tok, path_guard.canonical_root());
         let collapsed_segs = PathGuard::lexical_segments(Path::new(candidate));
@@ -574,6 +712,25 @@ fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option
                 reason: format!("mutates sensitive .git directory path: {}", sub_tok),
                 allow_session_whitelist: false,
             });
+        }
+        if write_redirect_intent || delete_intent {
+            let op = if write_redirect_intent {
+                WriteOpKind::CreateOrOverwrite
+            } else {
+                WriteOpKind::Delete
+            };
+            let policy = classify_path_with_op(collapsed_path, op);
+            if policy.tier != WritePolicyTier::Normal {
+                return Some(CmdClassification {
+                    level: RiskLevel::Red,
+                    reason: format!(
+                        "mutates or deletes protected config/shell path ({}): {}",
+                        policy.matched_rule.unwrap_or("protected"),
+                        sub_tok
+                    ),
+                    allow_session_whitelist: false,
+                });
+            }
         }
         if path_guard.is_ignored(collapsed_path)
             && !is_generic_keyword_only_token(&collapsed_str, path_guard)

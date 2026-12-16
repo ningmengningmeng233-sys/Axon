@@ -2556,6 +2556,10 @@ pub(crate) fn resolve_approval_core(
     // 校验失败时立即将待决请求置为拒绝状态并唤醒等待方，严禁静默截断、剥离字符或回退执行原命令。
     if approved {
         if let Some(ref raw_edit) = edited_command {
+            if !raw_edit.is_empty() && raw_edit.trim().is_empty() {
+                state.approval_gate.reject_pending_by_id(id);
+                return Err("编辑后的命令不能仅包含空白字符，已拒绝本次放行".to_string());
+            }
             if let Err(err) =
                 crate::security::cmd_guard::CmdGuard::validate_command_and_encoded(raw_edit)
             {
@@ -6380,6 +6384,41 @@ mod commands {
         Ok(details.result)
     }
 
+    pub async fn client_request_approval(
+        window: tauri::WebviewWindow,
+        app: AppHandle,
+        state: Arc<AppRuntimeState>,
+        plan_id: String,
+    ) -> Result<String, crate::webquota::client_tx::FusionError> {
+        crate::webquota::client_tx::verify_client_command_window(&window)?;
+        let (req, binding, request_id) = state
+            .webquota
+            .client_tx()
+            .build_approval_binding(&plan_id)?;
+        let sink = make_client_approval_sink(app, Arc::clone(&state));
+        let decision = state
+            .approval_gate
+            .request_plan_approval(req, binding, Duration::from_secs(120), sink.as_ref())
+            .await;
+        match decision {
+            crate::security::approval::ApprovalDecision::ApprovedOnce => Ok(request_id),
+            crate::security::approval::ApprovalDecision::KillSwitched => {
+                Err(crate::webquota::client_tx::ferr(
+                    crate::webquota::client_tx::FusionErrorCode::Denied,
+                    "已触发紧急断开，客户端配置操作已取消",
+                    false,
+                    "release_kill_switch",
+                ))
+            }
+            _ => Err(crate::webquota::client_tx::ferr(
+                crate::webquota::client_tx::FusionErrorCode::Denied,
+                "用户拒绝或未确认本次客户端配置操作",
+                false,
+                "retry_after_confirm",
+            )),
+        }
+    }
+
     fn make_client_approval_sink(
         app: AppHandle,
         state: Arc<AppRuntimeState>,
@@ -6745,26 +6784,39 @@ async fn commit_client_plan_with_approval(
                         "check_mode",
                     ));
                 }
-                {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                    if enable_acc {
-                        cfg.webquota
-                            .disabled_accounts
-                            .retain(|d| !plan.account_refs.iter().any(|a| a == d));
-                    } else {
-                        for acc in &plan.account_refs {
-                            if !cfg.webquota.disabled_accounts.iter().any(|d| d == acc) {
-                                cfg.webquota.disabled_accounts.push(acc.clone());
-                            }
-                        }
-                    }
-                }
-                state.persist_config();
+                let mut succeeded_accounts = Vec::new();
                 for acc in &plan.account_refs {
-                    state
+                    if state
                         .webquota
                         .toggle_gateway_account(acc, enable_acc, &wq_secrets.admin_token)
-                        .await?;
+                        .await?
+                    {
+                        succeeded_accounts.push(acc.clone());
+                    }
+                }
+                if !succeeded_accounts.is_empty() {
+                    let changed = {
+                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                        let mut dirty = false;
+                        if enable_acc {
+                            let before = cfg.webquota.disabled_accounts.len();
+                            cfg.webquota
+                                .disabled_accounts
+                                .retain(|d| !succeeded_accounts.iter().any(|a| a == d));
+                            dirty = cfg.webquota.disabled_accounts.len() != before;
+                        } else {
+                            for acc in &succeeded_accounts {
+                                if !cfg.webquota.disabled_accounts.iter().any(|d| d == acc) {
+                                    cfg.webquota.disabled_accounts.push(acc.clone());
+                                    dirty = true;
+                                }
+                            }
+                        }
+                        dirty
+                    };
+                    if changed {
+                        state.persist_config();
+                    }
                 }
                 state
                     .webquota
@@ -7395,6 +7447,7 @@ pub fn run() {
                     "webquota_revert_antigravity" => async_arm!(invoke, "webquota_revert_antigravity", commands::webquota_revert_antigravity, w, a, s, (jstr "target"), (j "confirmConflicts"), (jostr "expectedSnapshotToken")),
                     "webquota_restore_legacy_backup" => async_arm!(invoke, "webquota_restore_legacy_backup", commands::webquota_restore_legacy_backup, w, a, s, (jstr "target")),
                     "wq_request_approval" => async_arm!(invoke, "wq_request_approval", commands::wq_request_approval, w, a, s, (jstr "planId")),
+                    "client_request_approval" => async_arm!(invoke, "client_request_approval", commands::client_request_approval, w, a, s, (jstr "planId")),
                     "wq_apply" => async_arm!(invoke, "wq_apply", commands::wq_apply, w, s, (jstr "planId"), (jstr "requestId")),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", commands::cage_status_once, w, s),
                     _ => false,
@@ -9451,5 +9504,67 @@ mod multi_root_tests {
         assert_ne!(zh.first().copied(), Some(0xFEFF));
         assert_eq!(zh.last().copied(), Some(0));
         assert_eq!(String::from_utf16(&zh[..zh.len() - 1]).unwrap(), "智枢");
+    }
+
+    #[tokio::test]
+    async fn resolve_approval_core_rejects_whitespace_only_edited_command_without_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_secs(5),
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+        );
+        let st = AppRuntimeState::new_for_test_with_approval(tmp.path(), gate.clone());
+        let ws_id = st.active_workspace_id();
+
+        let gate_wait = gate.clone();
+        let ws_wait = ws_id.clone();
+        let waiter = tokio::spawn(async move {
+            gate_wait
+                .request(
+                    ApprovalRequest {
+                        id: "req-ws-only-edit".into(),
+                        workspace_id: ws_wait,
+                        kind: ApprovalKind::Command(RiskLevel::Yellow),
+                        title: "执行命令".into(),
+                        detail: "echo safe".into(),
+                        allow_session_grant: true,
+                        editable_command: Some("echo safe".into()),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some("echo safe".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.pending_count(), 1);
+
+        let err = resolve_approval_core(
+            &st,
+            "req-ws-only-edit",
+            true,
+            false,
+            Some("   ".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("空白字符"));
+        assert_eq!(gate.pending_count(), 0);
+        assert_eq!(
+            waiter.await.unwrap(),
+            crate::security::approval::ApprovalDecision::Denied
+        );
     }
 }

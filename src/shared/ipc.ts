@@ -1982,6 +1982,7 @@ export const ipc = {
     c<boolean>('webquota_restore_legacy_backup', { target }),
   clientPreview: (target: ClientTargetId, action: ClientAction, routeRef?: string | null) =>
     c<PreviewPlan>('client_preview', { target, action, routeRef: routeRef ?? null }),
+  clientRequestApproval: (planId: string) => c<string>('client_request_approval', { planId }),
   clientCommit: (planId: string, requestId: string) =>
     c<CommitResult>('client_commit', { planId, requestId }),
   wqPlan: (

@@ -86,7 +86,7 @@ export function createDashboardWebQuotaSection(
 ): DashboardWebQuotaController {
   const b04On = b04Compiled && (opts.enableB04 ?? true);
   let snap: WebQuotaSnapshot | null = null, chks: WebQuotaCheckItem[] | null = null;
-  let busy = false, active = false, disposed = false, open = false, bdOpen = false, freshAt = 0, wasFresh = false;
+  let busy = false, active = false, disposed = false, open = false, bdOpen = false, inFlight = false, freshAt = 0, wasFresh = false;
   let tPoll: ReturnType<typeof setInterval> | null = null;
   let tTick: ReturnType<typeof setInterval> | null = null;
   const sel = new Set<string>();
@@ -178,7 +178,7 @@ export function createDashboardWebQuotaSection(
         : '<small>暂无账号</small>';
 
       if (b04On && snap.lastBatchOutcomes?.length) {
-        body += `<div class="wq-bd">${snap.lastBatchOutcomes.map((o) => `<div class="wq-chk wq-r"><span>${escapeXml(o.accountAlias)}</span>${tg(OUTS[o.status]?.[0] ?? 'muted', OUTS[o.status]?.[1] ?? o.status)}<small>${escapeXml(o.message)}</small></div>`).join('')}</div>`;
+        body += `<div class="wq-bd">${snap.lastBatchOutcomes.map((o) => `<div class="wq-chk wq-r"><span>${escapeXml(o.accountAlias)}</span>${tg(OUTS[o.status]?.[0] ?? 'muted', OUTS[o.status]?.[1] ?? escapeXml(o.status))}<small>${escapeXml(o.message)}</small></div>`).join('')}</div>`;
       }
     }
 
@@ -228,7 +228,8 @@ export function createDashboardWebQuotaSection(
   };
 
   const refresh = async (silent = false) => {
-    if (disposed || !isTauriRuntime()) { if (!disposed) render(); return; }
+    if (disposed || inFlight || !isTauriRuntime()) { if (!disposed && !isTauriRuntime()) render(); return; }
+    inFlight = true;
     try {
       const next = await ipc.wqSnapshot({ instanceId: 'default', epoch: snap?.epoch ?? 0 });
       if (disposed || (snap && next.epoch > 0 && snap.epoch > 0 && next.epoch < snap.epoch)) return;
@@ -238,6 +239,7 @@ export function createDashboardWebQuotaSection(
       for (const s of [...sel]) if (!valid.has(s)) sel.delete(s);
       sync();
     } catch (e) { if (!silent) opts.showToast(formatIpcError(e)); }
+    finally { inFlight = false; }
     if (!disposed) render();
   };
 
@@ -245,8 +247,9 @@ export function createDashboardWebQuotaSection(
     if (disposed) return;
     if (document.hidden) return stop();
     if (active) {
-      if (isTauriRuntime() && (!snap || Date.now() - freshAt >= 5_000)) void refresh(true);
-      sync(); render();
+      sync();
+      if (isTauriRuntime() && b04On) void refresh(true);
+      else render();
     }
   };
   document.addEventListener('visibilitychange', onVis);

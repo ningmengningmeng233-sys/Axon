@@ -19,7 +19,9 @@ use crate::webquota::client_tx::{
     build_local_http_client, ferr, fmt_err, ClientTxCoordinator, FusionError, FusionErrorCode,
 };
 use crate::webquota::discovery::{allocate_compat_relay_port, plan_stack};
-use crate::webquota::gateway_bin::{ensure_gateway_binary, locate_gateway_binary};
+use crate::webquota::gateway_bin::{
+    ensure_gateway_binary, locate_gateway_binary, validate_gateway_binary_path,
+};
 use crate::webquota::health::{run_12_health_checks, HealthCheckInput, WebQuotaCheckItem};
 use crate::webquota::instance::{
     load_instance_config, sanitize_instance_id, ClickDeduplicator, InstanceLockGuard,
@@ -160,13 +162,13 @@ pub struct WebQuotaManager {
     relay_port: AtomicU16,
     downloading: AtomicBool,
     starting: AtomicBool,
-    last_error: RwLock<Option<String>>,
+    last_error: Arc<RwLock<Option<String>>>,
     proxy_ok: AtomicBool,
     models_cache: RwLock<Vec<String>>,
     accounts_cache: RwLock<Vec<WebQuotaAccountStatus>>,
     account_ids_cache: RwLock<HashMap<String, u64>>,
-    actual_web_channel: RwLock<Option<bool>>,
-    actual_auto_delete: RwLock<Option<bool>>,
+    actual_web_channel: Arc<RwLock<Option<bool>>>,
+    actual_auto_delete: Arc<RwLock<Option<bool>>>,
     last_cleanup_status: RwLock<String>,
     last_live_probe_ok: RwLock<Option<bool>>,
     extension_last_sync_ms: AtomicU64,
@@ -197,10 +199,16 @@ impl WebQuotaManager {
             .as_deref()
             .and_then(|root| InstancePaths::from_state_root(root, &clean_id).ok());
         let usage = match (&instance_paths, clean_id.as_str()) {
-            (Some(ip), id) if id != "default" => {
-                Arc::new(WebQuotaUsageStore::load_or_init(Some(ip.root.join("webquota_usage.json"))))
-            }
-            _ => Arc::new(WebQuotaUsageStore::from_data_dir(data_dir.as_deref())),
+            (Some(ip), id) if id != "default" => Arc::new(
+                WebQuotaUsageStore::load_or_init_for_instance(
+                    Some(ip.root.join("webquota_usage.json")),
+                    &clean_id,
+                ),
+            ),
+            _ => Arc::new(WebQuotaUsageStore::from_data_dir_for_instance(
+                data_dir.as_deref(),
+                &clean_id,
+            )),
         };
         let state_root = data_dir
             .clone()
@@ -233,13 +241,13 @@ impl WebQuotaManager {
             relay_port: AtomicU16::new(18084),
             downloading: AtomicBool::new(false),
             starting: AtomicBool::new(false),
-            last_error: RwLock::new(None),
+            last_error: Arc::new(RwLock::new(None)),
             proxy_ok: AtomicBool::new(true),
             models_cache: RwLock::new(Vec::new()),
             accounts_cache: RwLock::new(Vec::new()),
             account_ids_cache: RwLock::new(HashMap::new()),
-            actual_web_channel: RwLock::new(None),
-            actual_auto_delete: RwLock::new(None),
+            actual_web_channel: Arc::new(RwLock::new(None)),
+            actual_auto_delete: Arc::new(RwLock::new(None)),
             last_cleanup_status: RwLock::new("none".to_string()),
             last_live_probe_ok: RwLock::new(None),
             extension_last_sync_ms: AtomicU64::new(0),
@@ -311,6 +319,7 @@ impl WebQuotaManager {
 
     async fn stop_inner(&self) {
         // 1. Bump epoch, close route, reject new requests before tearing down processes.
+        self.supervisor.set_on_recovered_hook(None);
         self.route_table.clear_route(WebQuotaMode::Unavailable);
         self.remote_gate.set_relay(None);
         if let Some(rt) = self
@@ -338,6 +347,7 @@ impl WebQuotaManager {
     /// Emergency disconnect (KillSwitch): immediately bumps epoch, rejects new requests,
     /// cancels supervisor/waiters, and cleans up own process tree in `relay -> Go` order.
     pub async fn emergency_disconnect(&self) -> u64 {
+        self.supervisor.set_on_recovered_hook(None);
         let new_epoch = self.route_table.emergency_disconnect();
         self.remote_gate.set_enabled(false);
         self.remote_gate.set_relay(None);
@@ -496,7 +506,13 @@ impl WebQuotaManager {
                 .await;
                 self.downloading.store(false, Ordering::SeqCst);
 
-                let bin_path = match bin_res {
+                let bin_path = match bin_res.and_then(|p| {
+                    validate_gateway_binary_path(
+                        &p,
+                        self.exe_dir.as_deref(),
+                        self.data_dir.as_deref(),
+                    )
+                }) {
                     Ok(p) => p,
                     Err(err) => {
                         self.set_last_error(Some(err));
@@ -557,7 +573,7 @@ impl WebQuotaManager {
 
                 match self
                     .start_and_bind_relay(
-                        gw_base,
+                        gw_base.clone(),
                         secrets.gateway_api_key.clone(),
                         secrets.admin_token.clone(),
                         secrets.local_key.clone(),
@@ -569,6 +585,14 @@ impl WebQuotaManager {
                     .await
                 {
                     Ok((rt, bound)) => {
+                        self.install_recovery_route_publisher(
+                            Arc::clone(&rt),
+                            bound,
+                            gw_base,
+                            secrets.admin_token.clone(),
+                            secrets.local_key.clone(),
+                            next_epoch,
+                        );
                         if !initial_start_failed {
                             // Zero-billing local roundtrip verification before publishing ready route.
                             let roundtrip_ok = self
@@ -602,31 +626,89 @@ impl WebQuotaManager {
         self.build_status(cfg, tunnel_url)
     }
 
+    fn install_recovery_route_publisher(
+        &self,
+        rt: Arc<RelayRuntime>,
+        relay_port: u16,
+        gw_base: String,
+        admin_token: String,
+        local_key: String,
+        expected_start_epoch: u64,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::webquota::route::ReadyV1>(4);
+        let tx_hook = tx.clone();
+        self.supervisor.set_on_recovered_hook(Some(Arc::new(move |ready| {
+            let _ = tx_hook.try_send(ready);
+        })));
+
+        // Catch up if background recovery completed right before hook installation.
+        if matches!(self.supervisor.status(), GatewayStatus::Running { .. }) {
+            if let Some(ready) = self.supervisor.last_ready() {
+                if ready.epoch == expected_start_epoch {
+                    let _ = tx.try_send(ready);
+                }
+            }
+        }
+        drop(tx);
+
+        let supervisor = Arc::clone(&self.supervisor);
+        let route_table = Arc::clone(&self.route_table);
+        let http_client = self.http_client.clone();
+        let instance_id = self.instance_id.clone();
+        let actual_web_channel = Arc::clone(&self.actual_web_channel);
+        let actual_auto_delete = Arc::clone(&self.actual_auto_delete);
+        let last_error = Arc::clone(&self.last_error);
+
+        tokio::spawn(async move {
+            while let Some(ready) = rx.recv().await {
+                if ready.epoch != expected_start_epoch || ready.instance_id != instance_id {
+                    continue;
+                }
+                if !matches!(supervisor.status(), GatewayStatus::Running { .. }) {
+                    continue;
+                }
+                match apply_runtime_config_verified(&gw_base, &admin_token).await {
+                    Ok(report) => {
+                        *actual_web_channel.write().unwrap_or_else(|p| p.into_inner()) =
+                            Some(report.web_channel);
+                        *actual_auto_delete.write().unwrap_or_else(|p| p.into_inner()) =
+                            Some(report.auto_delete_conversation);
+                        *last_error.write().unwrap_or_else(|p| p.into_inner()) = None;
+                    }
+                    Err(err) => {
+                        *last_error.write().unwrap_or_else(|p| p.into_inner()) = Some(err);
+                    }
+                }
+                let roundtrip_ok = verify_local_relay_roundtrip_with_client(
+                    &http_client,
+                    relay_port,
+                    &local_key,
+                )
+                .await;
+                if roundtrip_ok
+                    && matches!(supervisor.status(), GatewayStatus::Running { .. })
+                    && supervisor
+                        .last_ready()
+                        .is_some_and(|r| r.epoch == expected_start_epoch)
+                {
+                    route_table.publish_route(
+                        instance_id.clone(),
+                        WebQuotaMode::Managed,
+                        Arc::clone(&rt),
+                        Some(ready.port),
+                        relay_port,
+                        vec![
+                            "web_channel".to_string(),
+                            "auto_delete_conversation".to_string(),
+                        ],
+                    );
+                }
+            }
+        });
+    }
+
     async fn verify_local_relay_roundtrip(&self, relay_port: u16, local_key: &str) -> bool {
-        let health_url = format!("http://127.0.0.1:{}/_relay/health", relay_port);
-        let Ok(h_resp) = self.http_client.get(&health_url).send().await else {
-            return false;
-        };
-        if !h_resp.status().is_success() {
-            return false;
-        }
-        if local_key.trim().is_empty() {
-            return true;
-        }
-        let models_url = format!("http://127.0.0.1:{}/v1/models", relay_port);
-        match self
-            .http_client
-            .get(&models_url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", local_key.trim()),
-            )
-            .send()
-            .await
-        {
-            Ok(r) => r.status().is_success(),
-            Err(_) => false,
-        }
+        verify_local_relay_roundtrip_with_client(&self.http_client, relay_port, local_key).await
     }
 
     pub async fn disable(&self, cfg: &WebQuotaConfig, tunnel_url: Option<&str>) -> WebQuotaStatus {
@@ -1199,7 +1281,7 @@ impl WebQuotaManager {
         account_alias: &str,
         enabled: bool,
         admin_token: &str,
-    ) -> Result<(), FusionError> {
+    ) -> Result<bool, FusionError> {
         #[cfg(feature = "fusion-b04")]
         let action = if enabled {
             WqAction::Enable
@@ -1239,7 +1321,7 @@ impl WebQuotaManager {
                     "account_busy",
                     "账号正忙，未执行切换，未自动切号重试",
                 );
-                return Ok(());
+                return Ok(false);
             }
             if (enabled && st == AccountRowState::Ready)
                 || (!enabled && st == AccountRowState::Stopped)
@@ -1254,7 +1336,7 @@ impl WebQuotaManager {
                         "账号已处于停用状态，未改变"
                     },
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -1274,7 +1356,7 @@ impl WebQuotaManager {
                     "已记录停用配置（账号已保留）"
                 },
             );
-            return Ok(());
+            return Ok(false);
         };
         if admin_token.trim().is_empty() {
             #[cfg(feature = "fusion-b04")]
@@ -1283,7 +1365,7 @@ impl WebQuotaManager {
                 "missing_admin_token",
                 "管理凭证缺失，切换失败",
             );
-            return Ok(());
+            return Ok(false);
         }
         let cookie_id = {
             let map = self
@@ -1299,7 +1381,7 @@ impl WebQuotaManager {
                 "account_not_found",
                 "网关缓存中未找到该账号，未自动切号重试",
             );
-            return Ok(());
+            return Ok(false);
         };
         let url = format!("http://127.0.0.1:{}/admin/api/cookies/{}", gateway_port, id);
         let status_str = if enabled { "enabled" } else { "disabled" };
@@ -1320,7 +1402,7 @@ impl WebQuotaManager {
                     "gateway_unreachable",
                     "无法连接本地网关，切换失败（未自动重试）",
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
         let code = resp.status().as_u16();
@@ -1341,7 +1423,7 @@ impl WebQuotaManager {
             }
             #[cfg(not(feature = "fusion-b04"))]
             let _ = code;
-            return Ok(());
+            return Ok(false);
         }
 
         {
@@ -1371,7 +1453,7 @@ impl WebQuotaManager {
             "ok",
             if enabled { "已启用" } else { "已停用（账号已保留）" },
         );
-        Ok(())
+        Ok(true)
     }
 
     pub fn build_status(
@@ -1490,26 +1572,38 @@ fn generate_hex_256bit() -> String {
     crate::crypto_util::hex_encode(&bytes)
 }
 
-fn read_client_tx_health_flags(coord: &ClientTxCoordinator) -> (bool, bool) {
-    let mut drift_or_conflict = false;
-    let mut foreign_owner = false;
-    let tx_dir = coord.tx_dir();
-    if let Ok(entries) = std::fs::read_dir(&tx_dir) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p.is_file() {
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    if raw.contains("\"Conflict\"") || raw.contains("\"RecoveryRequired\"") {
-                        drift_or_conflict = true;
-                    }
-                    if raw.contains("\"ForeignOwner\"") {
-                        foreign_owner = true;
-                    }
-                }
-            }
-        }
+async fn verify_local_relay_roundtrip_with_client(
+    http_client: &reqwest::Client,
+    relay_port: u16,
+    local_key: &str,
+) -> bool {
+    let health_url = format!("http://127.0.0.1:{}/_relay/health", relay_port);
+    let Ok(h_resp) = http_client.get(&health_url).send().await else {
+        return false;
+    };
+    if !h_resp.status().is_success() {
+        return false;
     }
-    (drift_or_conflict, foreign_owner)
+    if local_key.trim().is_empty() {
+        return true;
+    }
+    let models_url = format!("http://127.0.0.1:{}/v1/models", relay_port);
+    match http_client
+        .get(&models_url)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", local_key.trim()),
+        )
+        .send()
+        .await
+    {
+        Ok(r) => r.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+fn read_client_tx_health_flags(coord: &ClientTxCoordinator) -> (bool, bool) {
+    coord.inspect_health_flags()
 }
 
 async fn fetch_bearer_json(
@@ -2066,9 +2160,9 @@ mod tests {
             gateway_port: 18095,
             relay_port: 18096,
         });
-        mgr.toggle_gateway_account("acc-0", false, "adm").await.unwrap();
-        mgr.toggle_gateway_account("acc-1", false, "adm").await.unwrap();
-        mgr.toggle_gateway_account("acc-2", false, "adm").await.unwrap();
+        assert!(!mgr.toggle_gateway_account("acc-0", false, "adm").await.unwrap());
+        assert!(!mgr.toggle_gateway_account("acc-1", false, "adm").await.unwrap());
+        assert!(!mgr.toggle_gateway_account("acc-2", false, "adm").await.unwrap());
 
         let cfg = WebQuotaConfig {
             enabled: true,
@@ -2085,5 +2179,191 @@ mod tests {
         assert_eq!(snap.last_batch_outcomes[0].status, BatchOutcomeStatus::Busy);
         assert_eq!(snap.last_batch_outcomes[1].status, BatchOutcomeStatus::Unchanged);
         assert_eq!(snap.last_batch_outcomes[2].status, BatchOutcomeStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn toggle_gateway_account_returns_true_only_on_2xx_and_false_otherwise() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::patch, Json, Router};
+        let app = Router::new().route(
+            "/admin/api/cookies/{id}",
+            patch(|AxumPath(id): AxumPath<u64>| async move {
+                match id {
+                    10 => (StatusCode::OK, Json(json!({"ok": true}))),
+                    11 => (StatusCode::CONFLICT, Json(json!({"error": "busy"}))),
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "err"}))),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let gate = Arc::new(WebQuotaRemoteGate::new(false, "rk".into()));
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = WebQuotaManager::new_for_instance("inst-toggle", None, Some(tmp.path().to_path_buf()), gate);
+        *mgr.accounts_cache.write().unwrap() = vec![
+            WebQuotaAccountStatus { label: "acc-ok".into(), authuser: 0, health: "ok".into() },
+            WebQuotaAccountStatus { label: "acc-409".into(), authuser: 1, health: "ok".into() },
+            WebQuotaAccountStatus { label: "acc-500".into(), authuser: 2, health: "ok".into() },
+        ];
+        *mgr.account_ids_cache.write().unwrap() = HashMap::from([
+            ("acc-ok".into(), 10u64),
+            ("acc-409".into(), 11u64),
+            ("acc-500".into(), 12u64),
+        ]);
+        *mgr.plan.write().unwrap() = Some(StackPlan::OwnGateway {
+            gateway_port: addr.port(),
+            relay_port: 18099,
+        });
+
+        assert!(mgr.toggle_gateway_account("acc-ok", false, "adm").await.unwrap());
+        assert!(!mgr.toggle_gateway_account("acc-409", false, "adm").await.unwrap());
+        assert!(!mgr.toggle_gateway_account("acc-500", false, "adm").await.unwrap());
+        assert!(!mgr.toggle_gateway_account("acc-missing", false, "adm").await.unwrap());
+
+        srv.abort();
+    }
+
+    #[test]
+    fn health_check_item_12_detects_encrypted_foreign_owner_and_tx_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(WebQuotaRemoteGate::new(false, "rk".into()));
+        let mgr = WebQuotaManager::new_for_instance(
+            "inst-health12",
+            None,
+            Some(tmp.path().to_path_buf()),
+            gate,
+        );
+        let cfg = WebQuotaConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Initially healthy item 12
+        let items_ok = mgr
+            .run_wq_health_check(&cfg, "inst-health12", true, false, true)
+            .unwrap();
+        assert_eq!(items_ok.len(), 12);
+        assert_eq!(
+            items_ok[11].state,
+            crate::webquota::health::HealthCheckState::Ok
+        );
+
+        // Seed encrypted foreign owner ledger -> item 12 must fail with client_foreign_owner
+        mgr.client_tx
+            .seed_encrypted_foreign_owner_for_test("t-foreign", "other-app");
+        let items_foreign = mgr
+            .run_wq_health_check(&cfg, "inst-health12", true, false, true)
+            .unwrap();
+        assert_eq!(
+            items_foreign[11].state,
+            crate::webquota::health::HealthCheckState::Fail
+        );
+        assert_eq!(items_foreign[11].reason_code, "client_foreign_owner");
+    }
+
+    #[tokio::test]
+    async fn background_recovery_route_publisher_publishes_managed_route_when_running() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+
+        let cfg_body = Arc::new(RwLock::new(json!({
+            "config": {
+                "web_channel": false,
+                "multi_turn": true,
+                "max_prompt_bytes": 64000,
+                "stream_idle_timeout_sec": 30,
+                "request_timeout_sec": 60,
+                "auto_delete_conversation": false,
+                "proxy_cooldown_min": 5,
+                "per_ip_concurrent": 4,
+                "per_ip_rpm": 10,
+                "per_ip_rph": 100
+            }
+        })));
+        let cfg_put = Arc::clone(&cfg_body);
+        let cfg_get = Arc::clone(&cfg_body);
+        let up_app = Router::new()
+            .route(
+                "/admin/api/config",
+                get(move || {
+                    let c = cfg_get.read().unwrap().clone();
+                    async move { (StatusCode::OK, Json(c)) }
+                })
+                .put(move |Json(payload): Json<Value>| {
+                    *cfg_put.write().unwrap() = json!({ "config": payload });
+                    async move { (StatusCode::OK, Json(json!({ "ok": true }))) }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async move {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"data": [{"id": "gemini-4-neon"}]})),
+                    )
+                }),
+            );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = Arc::new(WebQuotaRemoteGate::new(false, "rk".into()));
+        let mgr = WebQuotaManager::new_for_instance(
+            "inst-bgrec",
+            None,
+            Some(tmp.path().to_path_buf()),
+            gate,
+        );
+        let gw_base = format!("http://{}", up_addr);
+        let plan = StackPlan::OwnGateway {
+            gateway_port: up_addr.port(),
+            relay_port: 0,
+        };
+        let (rt, bound) = mgr
+            .start_and_bind_relay(
+                gw_base.clone(),
+                "gw-k".into(),
+                "adm".into(),
+                "loc".into(),
+                None,
+                0,
+                &plan,
+                true,
+            )
+            .await
+            .unwrap();
+
+        mgr.supervisor
+            .seed_running_ready_for_test("inst-bgrec", 1, up_addr.port());
+        mgr.install_recovery_route_publisher(
+            rt,
+            bound,
+            gw_base,
+            "adm".into(),
+            "loc".into(),
+            1,
+        );
+
+        let mut published = false;
+        for _ in 0..40 {
+            if mgr.route_table.mode() == WebQuotaMode::Managed {
+                published = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            published,
+            "recovery publisher must publish WebQuotaMode::Managed route"
+        );
+        assert_eq!(*mgr.actual_web_channel.read().unwrap(), Some(true));
+
+        mgr.shutdown().await;
+        up_srv.abort();
     }
 }
