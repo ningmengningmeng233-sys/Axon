@@ -1,14 +1,17 @@
+pub mod client_tx;
 pub mod connect;
 pub mod discovery;
 pub mod gateway_bin;
 pub mod normalize;
 pub mod relay;
 pub mod session;
+pub mod slots;
 pub mod supervisor;
 pub mod usage;
 
 use crate::config::{SecretsBundle, WebQuotaConfig};
 use crate::monitor::limits::now_unix_ms;
+use crate::webquota::client_tx::ClientTxCoordinator;
 use crate::webquota::discovery::{allocate_compat_relay_port, plan_stack};
 use crate::webquota::gateway_bin::{ensure_gateway_binary, locate_gateway_binary};
 use crate::webquota::normalize::CHAT_MEDIA_EXCLUDE_KEYWORDS;
@@ -137,6 +140,7 @@ pub struct WebQuotaManager {
     last_metadata_refresh_ms: AtomicU64,
     lifecycle_lock: AsyncMutex<()>,
     http_client: reqwest::Client,
+    client_tx: Arc<ClientTxCoordinator>,
 }
 
 impl WebQuotaManager {
@@ -146,6 +150,13 @@ impl WebQuotaManager {
         remote_gate: Arc<WebQuotaRemoteGate>,
     ) -> Self {
         let usage = Arc::new(WebQuotaUsageStore::from_data_dir(data_dir.as_deref()));
+        let state_root = data_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("lingohub-webquota-ephemeral"));
+        let client_tx = Arc::new(ClientTxCoordinator::new(&state_root, "host-webquota"));
+        if data_dir.is_some() {
+            let _ = client_tx.recover_unfinished_transactions();
+        }
         let http_client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(3))
@@ -172,7 +183,12 @@ impl WebQuotaManager {
             last_metadata_refresh_ms: AtomicU64::new(0),
             lifecycle_lock: AsyncMutex::new(()),
             http_client,
+            client_tx,
         }
+    }
+
+    pub fn client_tx(&self) -> &Arc<ClientTxCoordinator> {
+        &self.client_tx
     }
 
     pub fn usage_store(&self) -> Arc<WebQuotaUsageStore> {

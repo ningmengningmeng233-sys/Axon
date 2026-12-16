@@ -6459,10 +6459,125 @@ mod commands {
     }
 
     #[tauri::command]
-    pub fn webquota_connect_antigravity(
+    pub fn client_preview(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        target: crate::webquota::client_tx::ClientTargetId,
+        action: crate::webquota::client_tx::ClientAction,
+        route_ref: Option<String>,
+    ) -> Result<crate::webquota::client_tx::PreviewPlan, crate::webquota::client_tx::FusionError>
+    {
+        crate::webquota::client_tx::verify_client_command_window(&window)?;
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target)?;
+        let attach_cfg = if matches!(
+            action,
+            crate::webquota::client_tx::ClientAction::Attach
+                | crate::webquota::client_tx::ClientAction::Update
+        ) {
+            let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
+                crate::webquota::client_tx::FusionError::new(
+                    crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                    e.to_string(),
+                    false,
+                    "retry_later",
+                )
+            })?;
+            let wq_cfg = state
+                .config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .webquota
+                .clone();
+            let relay_port = state.webquota.current_relay_port(&wq_cfg);
+            Some(crate::webquota::client_tx::ClientAttachConfig {
+                relay_base_v1: format!("http://127.0.0.1:{}/v1", relay_port),
+                api_key: wq_secrets.local_key,
+                models: state.webquota.cached_models(),
+            })
+        } else {
+            None
+        };
+        let plan = state.webquota.client_tx().preview(
+            &paths,
+            action,
+            attach_cfg.as_ref(),
+            route_ref.as_deref(),
+            None,
+            None,
+        )?;
+        Ok(plan.preview)
+    }
+
+    #[tauri::command]
+    pub fn client_commit(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        plan_id: String,
+        request_id: String,
+    ) -> Result<crate::webquota::client_tx::CommitResult, crate::webquota::client_tx::FusionError>
+    {
+        crate::webquota::client_tx::verify_client_command_window(&window)?;
+        let details = state.webquota.client_tx().commit_with_receipt(
+            &state.approval_gate,
+            &plan_id,
+            &request_id,
+        )?;
+        Ok(details.result)
+    }
+
+    fn make_client_approval_sink(
+        app: AppHandle,
+        state: Arc<AppRuntimeState>,
+    ) -> Box<dyn Fn(&ApprovalRequest) + Send + Sync> {
+        Box::new(move |req: &ApprovalRequest| {
+            let is_head = state
+                .approval_gate
+                .next_pending_request()
+                .map(|r| r.id == req.id)
+                .unwrap_or(true);
+            let payload = approval_payload_from_request(req);
+            if is_head {
+                let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
+            }
+            emit_ball_state(&app, &state, "待审批");
+            if !is_head {
+                return;
+            }
+            let st_ready = Arc::clone(&state);
+            show_or_create_window_bg(
+                app.clone(),
+                "approve",
+                false,
+                Some(Box::new(move |app_ready| {
+                    let app_delayed = app_ready.clone();
+                    let st_delayed = Arc::clone(&st_ready);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if let Some(head) = st_delayed.approval_gate.next_pending_request() {
+                            let _ = app_delayed.emit(
+                                EVENT_APPROVAL_REQUEST,
+                                approval_payload_from_request(&head),
+                            );
+                        }
+                    });
+                })),
+            );
+        })
+    }
+
+    #[tauri::command]
+    pub async fn webquota_connect_antigravity(
+        window: tauri::WebviewWindow,
+        app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
         target: String,
     ) -> Result<crate::webquota::connect::WebQuotaConnectResult, AppError> {
+        crate::webquota::client_tx::verify_client_command_window(&window)
+            .map_err(|e| AppError::Security(e.message))?;
+        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
+            .map_err(|e| AppError::Config(e.message))?;
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
         let wq_cfg = state
             .config
@@ -6471,49 +6586,158 @@ mod commands {
             .webquota
             .clone();
         let relay_port = state.webquota.current_relay_port(&wq_cfg);
-        let base_v1 = format!("http://127.0.0.1:{}/v1", relay_port);
-        let models = state.webquota.cached_models();
-        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
-            .map_err(AppError::Config)?;
-        crate::webquota::connect::connect_antigravity_at(
-            &path,
-            &base_v1,
-            &wq_secrets.local_key,
-            &models,
+        let attach_cfg = crate::webquota::client_tx::ClientAttachConfig {
+            relay_base_v1: format!("http://127.0.0.1:{}/v1", relay_port),
+            api_key: wq_secrets.local_key,
+            models: state.webquota.cached_models(),
+        };
+        let coord = state.webquota.client_tx();
+        let plan = coord
+            .preview(
+                &paths,
+                crate::webquota::client_tx::ClientAction::Attach,
+                Some(&attach_cfg),
+                None,
+                None,
+                None,
+            )
+            .map_err(|e| AppError::Io(e.message))?;
+        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
+        let details = crate::webquota::connect::request_plan_approval_and_commit(
+            coord,
+            &state.approval_gate,
+            plan,
+            format!("一键接入 {} 客户端配置", target_id.folder_name()),
+            format!(
+                "将向 {} 的模型配置写入网页额度本地中继端点，改前已加密保存回滚快照。",
+                target_id.folder_name()
+            ),
+            sink.as_ref(),
         )
-        .map_err(AppError::Io)
+        .await
+        .map_err(|e| AppError::Security(e.message))?;
+        Ok(crate::webquota::connect::WebQuotaConnectResult {
+            path: paths.connections_path.to_string_lossy().into_owned(),
+            backup_path: details.backup_ref,
+            models_written: details.models_written,
+        })
     }
 
     #[tauri::command]
     pub fn webquota_preview_revert_antigravity(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
         target: String,
     ) -> Result<crate::webquota::connect::WebQuotaRevertPlan, AppError> {
-        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
-            .map_err(AppError::Config)?;
-        crate::webquota::connect::preview_revert_antigravity_at(&path).map_err(AppError::Io)
+        crate::webquota::client_tx::verify_client_command_window(&window)
+            .map_err(|e| AppError::Security(e.message))?;
+        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
+            .map_err(|e| AppError::Config(e.message))?;
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        crate::webquota::connect::preview_revert_antigravity_with_coord(
+            state.webquota.client_tx(),
+            &paths,
+        )
+        .map_err(|e| AppError::Io(e.message))
     }
 
     #[tauri::command]
-    pub fn webquota_revert_antigravity(
+    pub async fn webquota_revert_antigravity(
+        window: tauri::WebviewWindow,
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
         target: String,
         confirm_conflicts: Option<Vec<String>>,
         expected_snapshot_token: Option<String>,
     ) -> Result<crate::webquota::connect::WebQuotaRevertResult, AppError> {
-        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
-            .map_err(AppError::Config)?;
-        crate::webquota::connect::revert_antigravity_with_options_at(
-            &path,
-            confirm_conflicts.as_deref(),
-            expected_snapshot_token.as_deref(),
+        crate::webquota::client_tx::verify_client_command_window(&window)
+            .map_err(|e| AppError::Security(e.message))?;
+        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
+            .map_err(|e| AppError::Config(e.message))?;
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        let coord = state.webquota.client_tx();
+        let plan = coord
+            .preview(
+                &paths,
+                crate::webquota::client_tx::ClientAction::Withdraw,
+                None,
+                None,
+                confirm_conflicts.as_deref(),
+                expected_snapshot_token.as_deref(),
+            )
+            .map_err(|e| AppError::Io(e.message))?;
+        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
+        let details = crate::webquota::connect::request_plan_approval_and_commit(
+            coord,
+            &state.approval_gate,
+            plan,
+            format!("撤回 {} 网页额度接入配置", target_id.folder_name()),
+            format!(
+                "将从 {} 安全撤回网页额度受管配置并还原至干净基准 H1，用户自建配置将保留。",
+                target_id.folder_name()
+            ),
+            sink.as_ref(),
         )
-        .map_err(AppError::Io)
+        .await
+        .map_err(|e| AppError::Security(e.message))?;
+        let applied = matches!(
+            details.result.state,
+            crate::webquota::client_tx::CommitOutcomeState::Applied
+                | crate::webquota::client_tx::CommitOutcomeState::Exact
+                | crate::webquota::client_tx::CommitOutcomeState::Merged
+        );
+        Ok(crate::webquota::connect::WebQuotaRevertResult {
+            applied,
+            removed: details.removed,
+            kept_user_count: details.kept_user_count,
+            preserved_conflicts: details.preserved_conflicts,
+            legacy_backup_only: details.legacy_backup_only,
+            unchanged: !applied,
+        })
     }
 
     #[tauri::command]
-    pub fn webquota_restore_legacy_backup(target: String) -> Result<bool, AppError> {
-        let path = crate::webquota::connect::resolve_antigravity_config_path(&target)
-            .map_err(AppError::Config)?;
-        crate::webquota::connect::restore_legacy_backup_at(&path).map_err(AppError::Io)
+    pub async fn webquota_restore_legacy_backup(
+        window: tauri::WebviewWindow,
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        target: String,
+    ) -> Result<bool, AppError> {
+        crate::webquota::client_tx::verify_client_command_window(&window)
+            .map_err(|e| AppError::Security(e.message))?;
+        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
+            .map_err(|e| AppError::Config(e.message))?;
+        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
+            .map_err(|e| AppError::Config(e.message))?;
+        let coord = state.webquota.client_tx();
+        let plan = coord
+            .preview_restore_legacy_backup(&paths)
+            .map_err(|e| AppError::Io(e.message))?;
+        if plan.preview.plan_id.is_none() {
+            return Ok(false);
+        }
+        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
+        let details = crate::webquota::connect::request_plan_approval_and_commit(
+            coord,
+            &state.approval_gate,
+            plan,
+            format!("整份恢复 {} 旧版配置备份", target_id.folder_name()),
+            format!(
+                "将使用历史备份文件覆盖 {} 当前的 model-connections.json，请确认后执行。",
+                target_id.folder_name()
+            ),
+            sink.as_ref(),
+        )
+        .await
+        .map_err(|e| AppError::Security(e.message))?;
+        Ok(matches!(
+            details.result.state,
+            crate::webquota::client_tx::CommitOutcomeState::Applied
+                | crate::webquota::client_tx::CommitOutcomeState::Exact
+                | crate::webquota::client_tx::CommitOutcomeState::Merged
+        ))
     }
 }
 
@@ -6831,6 +7055,8 @@ pub fn run() {
             commands::webquota_rotate_key,
             commands::webquota_set_remote,
             commands::webquota_test_prompt,
+            commands::client_preview,
+            commands::client_commit,
             commands::webquota_connect_antigravity,
             commands::webquota_preview_revert_antigravity,
             commands::webquota_revert_antigravity,

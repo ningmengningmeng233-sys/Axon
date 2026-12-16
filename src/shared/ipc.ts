@@ -842,6 +842,58 @@ export interface WebQuotaRevertPlan {
   snapshot_token: string;
 }
 
+export type ClientTargetId = 'lab' | 'original';
+export type ClientAction = 'repair' | 'attach' | 'update' | 'withdraw';
+export type WqAction = 'mount' | 'configure' | 'connect' | 'disconnect' | 'start' | 'stop' | 'enable' | 'disable';
+
+export interface SanitizedChange {
+  action: ClientAction | WqAction;
+  targetAlias: string;
+  relativeLabel: string;
+  maskedDiff: string;
+}
+
+export interface PreviewPlan {
+  planId: string | null;
+  expiresAt: number | null;
+  changeCount: number;
+  conflictCount: number;
+  changes: ReadonlyArray<SanitizedChange>;
+}
+
+export type CommitOutcomeState =
+  | 'APPLIED'
+  | 'EXACT'
+  | 'MERGED'
+  | 'NO_CHANGE'
+  | 'CONFLICT'
+  | 'RECOVERY_REQUIRED';
+
+export interface CommitResult {
+  state: CommitOutcomeState;
+  generation: number;
+  verified: boolean;
+}
+
+export type FusionErrorCode =
+  | 'DENIED'
+  | 'UNTRUSTED'
+  | 'FOREIGN_OWNER'
+  | 'DRIFT'
+  | 'CONFLICT'
+  | 'BUSY'
+  | 'STALE_EPOCH'
+  | 'UNKNOWN_OUTCOME'
+  | 'RECOVERY_REQUIRED'
+  | 'UNAVAILABLE';
+
+export interface FusionError {
+  code: FusionErrorCode;
+  message: string;
+  retryable: boolean;
+  localAction: string;
+}
+
 export interface WebQuotaRevertResult {
   applied: boolean;
   removed: string[];
@@ -1796,4 +1848,8 @@ export const ipc = {
     }),
   webquotaRestoreLegacyBackup: (target: WebQuotaAntigravityTarget) =>
     c<boolean>('webquota_restore_legacy_backup', { target }),
+  clientPreview: (target: ClientTargetId, action: ClientAction, routeRef?: string | null) =>
+    c<PreviewPlan>('client_preview', { target, action, routeRef: routeRef ?? null }),
+  clientCommit: (planId: string, requestId: string) =>
+    c<CommitResult>('client_commit', { planId, requestId }),
 };

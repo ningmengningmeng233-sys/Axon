@@ -104,12 +104,52 @@ enum SessionGrantKey {
     YellowCommand(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanApprovalBinding {
+    pub plan_id: String,
+    pub plan_digest: [u8; 32],
+    pub instance_id: String,
+    pub epoch: u64,
+    pub expires_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanApprovalReceipt {
+    pub plan_id: String,
+    pub request_id: String,
+    pub plan_digest: [u8; 32],
+    pub instance_id: String,
+    pub epoch: u64,
+    pub permission_epoch: u64,
+    pub expires_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanReceiptError {
+    KillSwitched,
+    MissingOrAlreadyConsumed,
+    PlanMismatch,
+    DigestMismatch,
+    InstanceMismatch,
+    EpochMismatch,
+    PermissionEpochStale,
+    Expired,
+}
+
+fn current_unix_ms_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 struct PendingEntry {
     request: ApprovalRequest,
     workspace_id: String,
     kind: ApprovalKind,
     allow_session_grant: bool,
     target_path: Option<PathBuf>,
+    plan_binding: Option<PlanApprovalBinding>,
     txs: Vec<oneshot::Sender<ApprovalDecision>>,
     created_at: Instant,
     parked: bool,
@@ -139,6 +179,8 @@ struct GateInner {
     // (workspace_id, normalized_target_path) -> valid chunk_token
     binary_chunks: HashMap<(String, String), String>,
     one_time_passes: HashMap<ApprovalFingerprint, OneTimePass>,
+    plan_receipts: HashMap<String, PlanApprovalReceipt>,
+    permission_epoch: u64,
     reminder_sink: Option<ReminderSinkFn>,
 }
 
@@ -194,6 +236,8 @@ impl ApprovalGate {
                 allowed_command_prefixes: HashMap::new(),
                 binary_chunks: HashMap::new(),
                 one_time_passes: HashMap::new(),
+                plan_receipts: HashMap::new(),
+                permission_epoch: 1,
                 reminder_sink: None,
             })),
         }
@@ -249,7 +293,7 @@ impl ApprovalGate {
         target_path: Option<PathBuf>,
         sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
     ) -> ApprovalDecision {
-        self.request_inner(req, target_path, self.park_after, false, sink)
+        self.request_inner(req, target_path, None, self.park_after, false, sink)
             .await
     }
 
@@ -259,14 +303,91 @@ impl ApprovalGate {
         timeout: Duration,
         sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
     ) -> ApprovalDecision {
-        self.request_inner(req, None, timeout.max(Duration::from_millis(1)), true, sink)
+        self.request_inner(req, None, None, timeout.max(Duration::from_millis(1)), true, sink)
             .await
+    }
+
+    pub async fn request_plan_approval(
+        &self,
+        req: ApprovalRequest,
+        binding: PlanApprovalBinding,
+        timeout: Duration,
+        sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
+    ) -> ApprovalDecision {
+        self.request_inner(
+            req,
+            None,
+            Some(binding),
+            timeout.max(Duration::from_millis(1)),
+            true,
+            sink,
+        )
+        .await
+    }
+
+    pub fn permission_epoch(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.permission_epoch
+    }
+
+    pub fn bump_permission_epoch(&self) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
+        guard.plan_receipts.clear();
+        guard.permission_epoch
+    }
+
+    pub fn consume_plan_receipt(
+        &self,
+        request_id: &str,
+        expected_plan_id: &str,
+        expected_plan_digest: &[u8; 32],
+        expected_instance_id: &str,
+        expected_epoch: u64,
+        now_unix_ms: i64,
+    ) -> Result<PlanApprovalReceipt, PlanReceiptError> {
+        if self.kill_switched.load(Ordering::SeqCst) {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.plan_receipts.clear();
+            return Err(PlanReceiptError::KillSwitched);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.kill_switched.load(Ordering::SeqCst) {
+            guard.plan_receipts.clear();
+            return Err(PlanReceiptError::KillSwitched);
+        }
+        let Some(receipt) = guard.plan_receipts.remove(request_id) else {
+            return Err(PlanReceiptError::MissingOrAlreadyConsumed);
+        };
+        if now_unix_ms > receipt.expires_at_unix_ms {
+            return Err(PlanReceiptError::Expired);
+        }
+        if receipt.permission_epoch != guard.permission_epoch {
+            return Err(PlanReceiptError::PermissionEpochStale);
+        }
+        if receipt.plan_id != expected_plan_id {
+            return Err(PlanReceiptError::PlanMismatch);
+        }
+        {
+            use subtle::ConstantTimeEq;
+            if !bool::from(receipt.plan_digest.ct_eq(expected_plan_digest)) {
+                return Err(PlanReceiptError::DigestMismatch);
+            }
+        }
+        if receipt.instance_id != expected_instance_id {
+            return Err(PlanReceiptError::InstanceMismatch);
+        }
+        if receipt.epoch != expected_epoch {
+            return Err(PlanReceiptError::EpochMismatch);
+        }
+        Ok(receipt)
     }
 
     async fn request_inner(
         &self,
         mut req: ApprovalRequest,
         target_path: Option<PathBuf>,
+        plan_binding: Option<PlanApprovalBinding>,
         wait_timeout: Duration,
         force_no_park: bool,
         sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
@@ -308,19 +429,26 @@ impl ApprovalGate {
             return ApprovalDecision::Denied;
         }
 
-        let hard_redline = Self::is_hard_redline(&req.kind, target_path.as_deref())
+        let has_plan_binding = plan_binding.is_some();
+        let hard_redline = has_plan_binding
+            || Self::is_hard_redline(&req.kind, target_path.as_deref())
             || Self::is_hard_redline_request(&req);
-        let abs_redline = raw_cmd_invalid
+        let abs_redline = has_plan_binding
+            || raw_cmd_invalid
             || Self::is_absolute_redline(
                 &req.kind,
                 target_path.as_deref(),
                 &req.verified_facts,
             )
             || Self::is_absolute_redline_request(&req);
-        let no_park = force_no_park || matches!(req.kind, ApprovalKind::OAuthPairing);
+        let no_park = force_no_park || has_plan_binding || matches!(req.kind, ApprovalKind::OAuthPairing);
         if hard_redline || abs_redline {
             req.allow_session_grant = false;
             req.allow_similar_prefix = None;
+        }
+        if has_plan_binding {
+            req.fingerprint = None;
+            req.verified_facts.risk_level = RiskLevel::Red;
         }
         if abs_redline
             && matches!(
@@ -459,6 +587,7 @@ impl ApprovalGate {
                         kind: req.kind.clone(),
                         allow_session_grant: req.allow_session_grant,
                         target_path,
+                        plan_binding,
                         txs: vec![tx],
                         created_at: now,
                         parked: false,
@@ -645,7 +774,8 @@ impl ApprovalGate {
                 }
             }
         }
-        let never_auto = Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
+        let never_auto = entry.plan_binding.is_some()
+            || Self::is_hard_redline(&entry.kind, entry.target_path.as_deref())
             || Self::is_hard_redline_request(&entry.request)
             || Self::is_absolute_redline(
                 &entry.kind,
@@ -657,6 +787,29 @@ impl ApprovalGate {
         let mut cascade_ws: Option<String> = None;
         let decision = if !approved {
             ApprovalDecision::Denied
+        } else if entry.plan_binding.is_some() && cleaned_edit.is_some() {
+            for tx in entry.txs.drain(..) {
+                let _ = tx.send(ApprovalDecision::Denied);
+            }
+            return Err(ApprovalInputError::Empty {
+                field: ApprovalFieldKind::Command,
+            });
+        } else if let Some(binding) = entry.plan_binding.as_ref() {
+            if current_unix_ms_i64() > binding.expires_at_unix_ms {
+                ApprovalDecision::Denied
+            } else {
+                let receipt = PlanApprovalReceipt {
+                    plan_id: binding.plan_id.clone(),
+                    request_id: id.to_string(),
+                    plan_digest: binding.plan_digest,
+                    instance_id: binding.instance_id.clone(),
+                    epoch: binding.epoch,
+                    permission_epoch: guard.permission_epoch,
+                    expires_at_unix_ms: binding.expires_at_unix_ms,
+                };
+                guard.plan_receipts.insert(id.to_string(), receipt);
+                ApprovalDecision::ApprovedOnce
+            }
         } else if let (ApprovalKind::Command(_), Some(cmd)) = (&entry.kind, cleaned_edit) {
             // Edited commands NEVER grant workspace trust, session grants, or prefix allowlists.
             ApprovalDecision::ApprovedEdited {
@@ -776,11 +929,13 @@ impl ApprovalGate {
         let Some(entry_ref) = guard.pending.get(id) else {
             return false;
         };
-        if Self::is_absolute_redline(
-            &entry_ref.kind,
-            entry_ref.target_path.as_deref(),
-            &entry_ref.request.verified_facts,
-        ) || Self::is_absolute_redline_request(&entry_ref.request)
+        if entry_ref.plan_binding.is_some()
+            || Self::is_absolute_redline(
+                &entry_ref.kind,
+                entry_ref.target_path.as_deref(),
+                &entry_ref.request.verified_facts,
+            )
+            || Self::is_absolute_redline_request(&entry_ref.request)
         {
             return false;
         }
@@ -885,6 +1040,8 @@ impl ApprovalGate {
             | SessionGrantKey::BinaryWrite(ws)
             | SessionGrantKey::YellowCommand(ws) => ws != workspace_id,
         });
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
+        guard.plan_receipts.clear();
     }
 
     pub fn is_workspace_trusted(&self, workspace_id: &str) -> bool {
@@ -969,7 +1126,7 @@ impl ApprovalGate {
             .pending
             .iter()
             .filter_map(|(id, entry)| {
-                if entry.workspace_id != workspace_id {
+                if entry.workspace_id != workspace_id || entry.plan_binding.is_some() {
                     return None;
                 }
                 let abs_redline = Self::is_absolute_redline(
@@ -1086,6 +1243,8 @@ impl ApprovalGate {
         guard.allowed_command_prefixes.clear();
         guard.binary_chunks.clear();
         guard.one_time_passes.clear();
+        guard.plan_receipts.clear();
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
     }
 
     pub fn trigger_kill_switch(&self) {
@@ -1097,6 +1256,8 @@ impl ApprovalGate {
         guard.allowed_command_prefixes.clear();
         guard.binary_chunks.clear();
         guard.one_time_passes.clear();
+        guard.plan_receipts.clear();
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
         guard.pending_order.clear();
         let drained: Vec<_> = guard.pending.drain().collect();
         for (_, mut entry) in drained {
@@ -1171,6 +1332,8 @@ impl ApprovalGate {
 
     pub fn deny_all_pending(&self) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.plan_receipts.clear();
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
         guard.pending_order.clear();
         let drained: Vec<_> = guard.pending.drain().collect();
         let count = drained.len();
@@ -1185,6 +1348,8 @@ impl ApprovalGate {
     pub fn deny_all_and_clear_passes(&self) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.one_time_passes.clear();
+        guard.plan_receipts.clear();
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
         guard.pending_order.clear();
         let drained: Vec<_> = guard.pending.drain().collect();
         let count = drained.len();
@@ -1206,6 +1371,8 @@ impl ApprovalGate {
             return 0;
         }
         guard.one_time_passes.clear();
+        guard.plan_receipts.clear();
+        guard.permission_epoch = guard.permission_epoch.saturating_add(1);
         guard.pending_order.clear();
         let drained: Vec<_> = guard.pending.drain().collect();
         let count = drained.len();
@@ -4809,5 +4976,227 @@ mod tests {
             assert_eq!(dec, ApprovalDecision::ParkedRetry);
         }
         gate.deny_all_and_clear_passes();
+    }
+
+    #[tokio::test]
+    async fn plan_approval_receipt_issues_once_and_rejects_replay_expiry_edit_revoke_and_kill_switch() {
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        gate.set_workspace_full_auto("ws-plan", true);
+        gate.trust_workspace("ws-plan");
+
+        let digest = [0x42u8; 32];
+        let now = current_unix_ms_i64();
+        let binding = PlanApprovalBinding {
+            plan_id: "plan-1".into(),
+            plan_digest: digest,
+            instance_id: "inst-a".into(),
+            epoch: 3,
+            expires_at_unix_ms: now + 60_000,
+        };
+
+        // 1. Even under full_auto + trusted workspace, plan approval MUST prompt and ignore full_auto
+        let g1 = gate.clone();
+        let b1 = binding.clone();
+        let h = tokio::spawn(async move {
+            g1.request_plan_approval(
+                ApprovalRequest {
+                    id: "req-1".into(),
+                    workspace_id: "ws-plan".into(),
+                    kind: ApprovalKind::FileWrite,
+                    allow_session_grant: true,
+                    ..Default::default()
+                },
+                b1,
+                Duration::from_secs(2),
+                &|_| {},
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.pending_count(), 1);
+        assert!(!gate.resolve_with_full_auto("req-1", true));
+        assert!(gate.resolve_with_prefix_checked("req-1", true, true, true, None, None).unwrap());
+        assert_eq!(h.await.unwrap(), ApprovalDecision::ApprovedOnce);
+
+        // Consume once -> succeeds; second consume -> MissingOrAlreadyConsumed (no replay)
+        let receipt = gate
+            .consume_plan_receipt("req-1", "plan-1", &digest, "inst-a", 3, now + 100)
+            .expect("first consume succeeds");
+        assert_eq!(receipt.request_id, "req-1");
+        assert_eq!(
+            gate.consume_plan_receipt("req-1", "plan-1", &digest, "inst-a", 3, now + 100),
+            Err(PlanReceiptError::MissingOrAlreadyConsumed)
+        );
+
+        // 2. Digest mismatch consumes and rejects
+        let g2 = gate.clone();
+        let b2 = binding.clone();
+        let h2 = tokio::spawn(async move {
+            g2.request_plan_approval(
+                ApprovalRequest {
+                    id: "req-2".into(),
+                    workspace_id: "ws-plan".into(),
+                    kind: ApprovalKind::FileWrite,
+                    ..Default::default()
+                },
+                b2,
+                Duration::from_secs(2),
+                &|_| {},
+            )
+            .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.resolve("req-2", true, false));
+        assert_eq!(h2.await.unwrap(), ApprovalDecision::ApprovedOnce);
+        let bad_digest = [0x99u8; 32];
+        assert_eq!(
+            gate.consume_plan_receipt("req-2", "plan-1", &bad_digest, "inst-a", 3, now + 100),
+            Err(PlanReceiptError::DigestMismatch)
+        );
+
+        // 3. Permission epoch revocation invalidates previously approved receipt
+        let g3 = gate.clone();
+        let b3 = binding.clone();
+        let h3 = tokio::spawn(async move {
+            g3.request_plan_approval(
+                ApprovalRequest {
+                    id: "req-3".into(),
+                    workspace_id: "ws-plan".into(),
+                    kind: ApprovalKind::FileWrite,
+                    ..Default::default()
+                },
+                b3,
+                Duration::from_secs(2),
+                &|_| {},
+            )
+            .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.resolve("req-3", true, false));
+        assert_eq!(h3.await.unwrap(), ApprovalDecision::ApprovedOnce);
+        gate.bump_permission_epoch();
+        assert_eq!(
+            gate.consume_plan_receipt("req-3", "plan-1", &digest, "inst-a", 3, now + 100),
+            Err(PlanReceiptError::MissingOrAlreadyConsumed)
+        );
+
+        // 4. Edited command on plan approval is rejected without issuing receipt
+        let g4 = gate.clone();
+        let b4 = binding.clone();
+        let h4 = tokio::spawn(async move {
+            g4.request_plan_approval(
+                ApprovalRequest {
+                    id: "req-4".into(),
+                    workspace_id: "ws-plan".into(),
+                    kind: ApprovalKind::FileWrite,
+                    ..Default::default()
+                },
+                b4,
+                Duration::from_secs(2),
+                &|_| {},
+            )
+            .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate
+            .resolve_with_prefix_checked("req-4", true, false, false, None, Some("edited".into()))
+            .is_err());
+        assert_eq!(h4.await.unwrap(), ApprovalDecision::Denied);
+        assert_eq!(
+            gate.consume_plan_receipt("req-4", "plan-1", &digest, "inst-a", 3, now + 100),
+            Err(PlanReceiptError::MissingOrAlreadyConsumed)
+        );
+
+        // 5. Expiry rejects at consume time
+        let g5 = gate.clone();
+        let b5 = PlanApprovalBinding {
+            plan_id: "plan-5".into(),
+            plan_digest: digest,
+            instance_id: "inst-a".into(),
+            epoch: 3,
+            expires_at_unix_ms: now + 5_000,
+        };
+        let h5 = tokio::spawn(async move {
+            g5.request_plan_approval(
+                ApprovalRequest {
+                    id: "req-5".into(),
+                    workspace_id: "ws-plan".into(),
+                    kind: ApprovalKind::FileWrite,
+                    ..Default::default()
+                },
+                b5,
+                Duration::from_secs(2),
+                &|_| {},
+            )
+            .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.resolve("req-5", true, false));
+        assert_eq!(h5.await.unwrap(), ApprovalDecision::ApprovedOnce);
+        assert_eq!(
+            gate.consume_plan_receipt("req-5", "plan-5", &digest, "inst-a", 3, now + 6_000),
+            Err(PlanReceiptError::Expired)
+        );
+
+        // 6. Kill switch clears pending/receipts and rejects consume
+        let g6 = gate.clone();
+        let b6 = binding.clone();
+        let h6 = tokio::spawn(async move {
+            g6.request_plan_approval(
+                ApprovalRequest {
+                    id: "req-6".into(),
+                    workspace_id: "ws-plan".into(),
+                    kind: ApprovalKind::FileWrite,
+                    ..Default::default()
+                },
+                b6,
+                Duration::from_secs(2),
+                &|_| {},
+            )
+            .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.resolve("req-6", true, false));
+        assert_eq!(h6.await.unwrap(), ApprovalDecision::ApprovedOnce);
+        gate.trigger_kill_switch();
+        assert_eq!(
+            gate.consume_plan_receipt("req-6", "plan-1", &digest, "inst-a", 3, now + 100),
+            Err(PlanReceiptError::KillSwitched)
+        );
     }
 }

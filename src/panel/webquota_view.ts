@@ -1011,7 +1011,11 @@ export function createWebQuotaView(
           selectedConflictIds = new Set();
           legacyRestoreArmed = false;
         }
-        toast(`已接入 ${label}（写入 ${res.models_written.length} 个模型并创建备份）`);
+        toast(
+          res.backup_path
+            ? `已接入 ${label}（写入 ${res.models_written.length} 个模型并保存加密回滚快照）`
+            : `${label} 已是最新接入状态（无需重复写入）`,
+        );
       });
     };
     const handlePreviewRevert = (target: WebQuotaAntigravityTarget, label: string) => {
