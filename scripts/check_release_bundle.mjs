@@ -62,10 +62,24 @@ const forbiddenMarkers = [forbiddenTerm, 'wm-verify', 'lh-surface-grain', 'lingo
 const distFiles = scanFiles(path.join(root, 'dist'), ['.html', '.js', '.css']);
 assert.ok(distFiles.length > 0, 'dist/ must contain built frontend assets');
 for (const file of distFiles) {
+  const rel = path.relative(path.join(root, 'dist'), file).replace(/\\/g, '/');
+  assert.doesNotMatch(
+    rel,
+    /(?:^|\/)(?:vendor\/webquota|runtime\/python|experiments\/fusion)(?:$|\/)/i,
+    `forbidden fusion boundary asset leaked into dist/: ${rel}`,
+  );
   const txt = fs.readFileSync(file, 'utf8');
   for (const marker of forbiddenMarkers) {
     assert.ok(!txt.includes(marker), `forbidden marker "${marker}" leaked into ${file}`);
   }
+}
+
+const winPkgScript = fs.readFileSync(path.join(root, 'scripts/package_release.mjs'), 'utf8');
+const macPkgScript = fs.readFileSync(path.join(root, 'scripts/package_release_mac.sh'), 'utf8');
+for (const token of ['vendor/webquota', 'runtime/python', 'experiments/fusion', 'cage_trust']) {
+  const tokenRe = new RegExp(token.replace('/', '\\\\?/'));
+  assert.match(winPkgScript, tokenRe, `package_release.mjs must forbid ${token} in lite bundle`);
+  assert.match(macPkgScript, tokenRe, `package_release_mac.sh must forbid ${token} in lite bundle`);
 }
 
 const htmlEntryFiles = ['index.html', 'dashboard.html', 'approve.html', 'ball.html', 'ball-menu.html', 'edge-dock.html']

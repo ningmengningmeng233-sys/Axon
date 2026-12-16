@@ -5,6 +5,16 @@ pub const DEFAULT_CONTEXT_LENGTH: u64 = 1_000_000;
 /// 最终转发预算：规范化与裁剪后允许发往上游网关的最终 JSON 序列化字节硬上限（3.8 MB）。
 /// 与 `relay.rs` 中的入口读取上限 `MAX_RELAY_BODY_BYTES`（7,600,000 字节）严格区分。
 pub const MAX_INLINE_PROMPT_BYTES: usize = 3_800_000;
+/// 单次请求最多保留 9 个用户附件，为 `message.txt` 预留 1 个槽位（合计 <= 10 附件）。
+pub const MAX_ATTACHMENTS_PER_REQUEST: usize = 9;
+pub const ATTACHMENT_PART_TYPES: &[&str] = &[
+    "image_url",
+    "input_image",
+    "file",
+    "input_file",
+    "input_audio",
+    "audio_url",
+];
 pub const MAX_TOOL_DESC_CHARS: usize = 320;
 pub const MAX_PROP_DESC_CHARS: usize = 160;
 pub const OLD_TOOL_RESULT_MAX_CHARS: usize = 1200;
@@ -64,8 +74,68 @@ pub fn is_transient_502_error(status: u16, body: &[u8]) -> bool {
         || contains_ascii_ignore_case(body, b"forcibly closed")
         || contains_ascii_ignore_case(body, b"stream error")
         || contains_ascii_ignore_case(body, b"rst_stream")
+        || contains_ascii_ignore_case(body, b"inner[31]")
         || contains_bytes(body, "远程主机强迫关闭".as_bytes())
         || contains_bytes(body, "中止了一个已建立的连接".as_bytes())
+}
+
+pub fn is_retryable_sse_error(error_obj: &Value) -> bool {
+    let Some(obj) = error_obj.as_object() else {
+        return false;
+    };
+    let msg = obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let err_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if [
+        "no content frame",
+        "inner[31]",
+        "failure reply",
+        "unexpected eof",
+        "connection reset",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+    {
+        return true;
+    }
+    err_type == "upstream_error" && msg.contains("empty")
+}
+
+pub fn sanitize_upstream_400_message(body: &[u8]) -> String {
+    if body.is_empty() {
+        return "上游返回异常 HTTP 400 空错误体，请检查请求参数或附件数量后重试。".to_string();
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .or_else(|| val.get("message").and_then(|m| m.as_str()))
+        {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("attachment") || lower.contains("file") && lower.contains("limit") {
+                return "请求附件数量或单文件大小超出网页端限制（单次最多保留 9 个附件并预留 1 个 message.txt 槽位）。".to_string();
+            }
+            if lower.contains("no content frame") || lower.contains("inner[31]") {
+                return "上游返回空内容帧（400），请确认网关 web_channel=true 已开启后重试。".to_string();
+            }
+            let clean: String = msg.trim().chars().take(160).collect();
+            if !clean.is_empty() {
+                return format!("上游拒绝请求（400）：{}", clean);
+            }
+        }
+    }
+    if contains_ascii_ignore_case(body, b"<html") || contains_ascii_ignore_case(body, b"<!doctype") {
+        return "上游返回异常 HTTP 400 网页错误页，请检查网关状态与账号登录态。".to_string();
+    }
+    "上游返回 HTTP 400 参数错误，请精简上下文或附件后重试。".to_string()
 }
 
 fn collapse_and_trim(text: &str, limit: usize) -> String {
@@ -457,6 +527,99 @@ pub fn fit_messages_within_budget(payload: &mut Value, max_prompt_bytes: usize) 
     changed
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentCapReport {
+    pub changed: bool,
+    pub total_seen: usize,
+    pub kept: usize,
+    pub dropped: usize,
+    pub explanation: Option<String>,
+}
+
+/// Keeps only the newest `max_attachments` attachment parts across `messages`
+/// (preserving 1 slot for `message.txt`, so total <= 10) and preserves relative order
+/// even when multiple attachments share identical filenames or URLs.
+pub fn cap_attachments_in_messages_with_report(
+    payload: &mut Value,
+    max_attachments: usize,
+) -> AttachmentCapReport {
+    if max_attachments == 0 {
+        return AttachmentCapReport {
+            changed: false,
+            total_seen: 0,
+            kept: 0,
+            dropped: 0,
+            explanation: None,
+        };
+    }
+    let Some(messages) = payload
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("messages"))
+        .and_then(|v| v.as_array_mut())
+    else {
+        return AttachmentCapReport {
+            changed: false,
+            total_seen: 0,
+            kept: 0,
+            dropped: 0,
+            explanation: None,
+        };
+    };
+
+    let mut seen = 0usize;
+    let mut dropped = 0usize;
+    let mut changed = false;
+    for msg in messages.iter_mut().rev() {
+        let Some(content) = msg
+            .as_object_mut()
+            .and_then(|m| m.get_mut("content"))
+            .and_then(|c| c.as_array_mut())
+        else {
+            continue;
+        };
+        for idx in (0..content.len()).rev() {
+            let is_attachment = content[idx]
+                .as_object()
+                .and_then(|p| p.get("type"))
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| ATTACHMENT_PART_TYPES.contains(&t));
+            if is_attachment {
+                seen += 1;
+                if seen > max_attachments {
+                    content[idx] = json!({
+                        "type": "text",
+                        "text": "[已省略较早的历史图片/文件附件，以满足网页端单次最多 10 个附件限制（已为 message.txt 预留 1 个槽位）]"
+                    });
+                    dropped += 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let kept = seen.min(max_attachments);
+    let explanation = if dropped > 0 {
+        Some(format!(
+            "单次请求最多保留最新 {} 个附件（为 message.txt 预留 1 个槽位），已自动省略 {} 个较早附件",
+            max_attachments, dropped
+        ))
+    } else {
+        None
+    };
+
+    AttachmentCapReport {
+        changed,
+        total_seen: seen,
+        kept,
+        dropped,
+        explanation,
+    }
+}
+
+pub fn cap_attachments_in_messages(payload: &mut Value, max_attachments: usize) -> bool {
+    cap_attachments_in_messages_with_report(payload, max_attachments).changed
+}
+
 pub fn normalize_chat_request_body(
     path: &str,
     body: &[u8],
@@ -536,6 +699,10 @@ pub fn normalize_chat_request_body(
         if !tools.is_empty() && compact_tools_schema(tools) {
             changed = true;
         }
+    }
+
+    if cap_attachments_in_messages(&mut payload, MAX_ATTACHMENTS_PER_REQUEST) {
+        changed = true;
     }
 
     if fit_messages_within_budget(&mut payload, max_prompt_bytes) {
@@ -1062,5 +1229,108 @@ mod tests {
         assert_eq!(msgs[n - 2]["tool_calls"][0]["id"], "c_keep");
         assert_eq!(msgs[n - 1]["role"], "tool");
         assert_eq!(msgs[n - 1]["content"], "结果中文");
+    }
+
+    #[test]
+    fn cap_attachments_handles_0_9_10_11_and_duplicate_names_preserving_relative_order() {
+        // 0 attachments -> unchanged
+        let mut p0 = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]});
+        let r0 = cap_attachments_in_messages_with_report(&mut p0, MAX_ATTACHMENTS_PER_REQUEST);
+        assert!(!r0.changed);
+        assert_eq!(r0.total_seen, 0);
+        assert_eq!(r0.kept, 0);
+        assert_eq!(r0.dropped, 0);
+
+        // Helper to build N attachments (some with duplicate names) across messages
+        let build_payload = |count: usize| -> Value {
+            let mut msgs = Vec::new();
+            for i in 0..count {
+                // Intentionally give attachments 3 and 8 the exact same filename/url
+                let name = if i == 3 || i == 8 {
+                    "dup-diagram.png".to_string()
+                } else {
+                    format!("file-{}.png", i)
+                };
+                let ptype = match i % 3 {
+                    0 => "image_url",
+                    1 => "input_file",
+                    _ => "input_image",
+                };
+                let part = match ptype {
+                    "image_url" => json!({"type": "image_url", "image_url": {"url": format!("https://example.com/{}?seq={}", name, i)}}),
+                    "input_file" => json!({"type": "input_file", "filename": name, "seq": i}),
+                    _ => json!({"type": "input_image", "filename": name, "seq": i}),
+                };
+                msgs.push(json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": format!("msg-{}", i)},
+                        part
+                    ]
+                }));
+            }
+            json!({"model": "gemini-4-neon", "messages": msgs})
+        };
+
+        // 9 attachments -> untouched (reserves 1 slot for message.txt)
+        let mut p9 = build_payload(9);
+        let r9 = cap_attachments_in_messages_with_report(&mut p9, MAX_ATTACHMENTS_PER_REQUEST);
+        assert!(!r9.changed);
+        assert_eq!(r9.kept, 9);
+        assert_eq!(r9.dropped, 0);
+
+        // 10 attachments -> drops 1 oldest (index 0), keeps newest 9 (indices 1..=9)
+        let mut p10 = build_payload(10);
+        let r10 = cap_attachments_in_messages_with_report(&mut p10, MAX_ATTACHMENTS_PER_REQUEST);
+        assert!(r10.changed);
+        assert_eq!(r10.total_seen, 10);
+        assert_eq!(r10.kept, 9);
+        assert_eq!(r10.dropped, 1);
+        assert!(r10.explanation.as_deref().unwrap().contains("message.txt"));
+        assert_eq!(p10["messages"][0]["content"][1]["type"], "text");
+        assert!(p10["messages"][0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("10 个附件限制"));
+
+        // 11 attachments via normalize_chat_request_body -> drops 2 oldest (0,1), keeps 2..=10 in order,
+        // including duplicate-named attachment at index 8 while dropping older duplicate at index 3? Wait: 3 >= 2 so both 3 and 8 stay, let's check 12 where index 3 stays and index 1 is dropped, or 13 where index 3 is dropped and index 8 stays!
+        let raw13 = serde_json::to_vec(&build_payload(13)).unwrap();
+        let norm13 = normalize_chat_request_body("/v1/chat/completions", &raw13, MAX_INLINE_PROMPT_BYTES)
+            .expect("13 attachments must normalize");
+        let out13: Value = serde_json::from_slice(&norm13).unwrap();
+        let msgs13 = out13["messages"].as_array().unwrap();
+        // Indices 0..=3 dropped (4 dropped), indices 4..=12 kept (9 kept, including index 8 dup-diagram.png)
+        for i in 0..4 {
+            assert_eq!(msgs13[i]["content"][1]["type"], "text", "idx {} must be replaced", i);
+        }
+        let mut kept_seqs = Vec::new();
+        for i in 4..13 {
+            let part = &msgs13[i]["content"][1];
+            let pt = part["type"].as_str().unwrap();
+            assert!(ATTACHMENT_PART_TYPES.contains(&pt), "idx {} must stay attachment", i);
+            if let Some(seq) = part.get("seq").and_then(|v| v.as_u64()) {
+                kept_seqs.push(seq as usize);
+            } else {
+                // image_url has ?seq=i
+                let u = part["image_url"]["url"].as_str().unwrap();
+                let seq: usize = u.split("seq=").nth(1).unwrap().parse().unwrap();
+                kept_seqs.push(seq);
+            }
+        }
+        assert_eq!(kept_seqs, vec![4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn retryable_sse_error_and_400_sanitization_cover_q1_cases() {
+        assert!(is_retryable_sse_error(&json!({"message": "upstream returned no content frame"})));
+        assert!(is_retryable_sse_error(&json!({"message": "inner[31] parse error"})));
+        assert!(is_retryable_sse_error(&json!({"message": "received failure reply from backend"})));
+        assert!(is_retryable_sse_error(&json!({"type": "upstream_error", "message": "Empty stream"})));
+        assert!(!is_retryable_sse_error(&json!({"type": "rate_limit", "message": "quota exceeded"})));
+
+        assert!(sanitize_upstream_400_message(b"").contains("400"));
+        assert!(sanitize_upstream_400_message(b"<html><body>Bad Request</body></html>").contains("网页错误页"));
+        assert!(sanitize_upstream_400_message(br#"{"error":{"message":"attachment limit exceeded"}}"#).contains("9 个附件"));
     }
 }

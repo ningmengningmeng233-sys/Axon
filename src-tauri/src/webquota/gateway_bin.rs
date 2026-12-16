@@ -118,6 +118,41 @@ pub async fn ensure_gateway_binary(
     download_verified_binary(&url, expected_sha256, &dest, proxy_url).await
 }
 
+/// Validates that a gateway binary path belongs strictly to `<exe_dir>/bin/<binary>`
+/// or `<data_dir>/bin/<binary>` and is a regular file (never an arbitrary external path).
+pub fn validate_gateway_binary_path(
+    bin: &Path,
+    exe_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if !bin.is_file() {
+        return Err(format!("网关可执行文件不存在: {}", bin.display()));
+    }
+    let meta = std::fs::symlink_metadata(bin)
+        .map_err(|e| format!("无法读取网关可执行文件元数据: {}", e))?;
+    if meta.file_type().is_symlink() {
+        return Err("安全策略拒绝符号链接形式的网关可执行文件".to_string());
+    }
+    let canon_bin = std::fs::canonicalize(bin)
+        .map_err(|e| format!("无法规范化网关可执行文件路径: {}", e))?;
+    let bin_name = gateway_binary_name();
+    let mut allowed = Vec::new();
+    if let Some(dir) = exe_dir {
+        allowed.push(dir.join("bin").join(bin_name));
+    }
+    if let Some(dir) = data_dir {
+        allowed.push(dir.join("bin").join(bin_name));
+    }
+    for cand in allowed {
+        if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+            if canon_cand == canon_bin {
+                return Ok(canon_bin);
+            }
+        }
+    }
+    Err("安全策略拒绝受信任目录之外的任意网关可执行路径".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

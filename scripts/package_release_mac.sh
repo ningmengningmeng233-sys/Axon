@@ -241,7 +241,7 @@ cat > "${EXT_STAGE}/${EXT_FOLDER_NAME}/扩展安装说明.txt" << EOF
 3. 复制浏览器显示的扩展 ID，打开智枢主面板「连接向导 -> Gemini 网页版 / 官方桌面端」，粘贴扩展 ID 点「一键注册本机通信」。
 EOF
 ditto -c -k --sequesterRsrc --keepParent "${EXT_STAGE}/${EXT_FOLDER_NAME}" "${OUT_DIR}/${EXT_ZIP_NAME}"
-if unzip -Z1 "${OUT_DIR}/${EXT_ZIP_NAME}" | grep -qiE "(wm-verify|gemini\.db|\.db$|webquota_usage\.json|config\.json|secrets\.enc|e2e-test-hooks)"; then
+if unzip -Z1 "${OUT_DIR}/${EXT_ZIP_NAME}" | grep -qiE "(wm-verify|gemini\.db|\.db$|webquota_usage\.json|config\.json|secrets\.enc|e2e-test-hooks|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
   echo "ERROR: forbidden artifact leaked into ${EXT_ZIP_NAME}!" >&2
   exit 1
 fi
@@ -261,7 +261,7 @@ fi
 ditto -c -k --sequesterRsrc --keepParent "${ZIP_STAGE}/${APP_DISPLAY_NAME}" "${OUT_DIR}/${ZIP_NAME}"
 
 # Privacy & lightweight-boundary cleanliness check on zip
-if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json)"; then
+if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
   echo "ERROR: privacy file or disallowed component leaked into ${ZIP_NAME}!" >&2
   exit 1
 fi

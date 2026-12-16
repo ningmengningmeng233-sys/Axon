@@ -115,6 +115,29 @@ impl AppDataPaths {
     pub fn webquota_usage_file(&self) -> PathBuf {
         self.root.join("webquota_usage.json")
     }
+
+    pub fn fusion_dir(&self) -> PathBuf {
+        self.root.join("fusion").join("v1")
+    }
+
+    pub fn fusion_instances_dir(&self) -> PathBuf {
+        self.fusion_dir().join("instances")
+    }
+
+    pub fn fusion_instance_dir(&self, instance_id: &str) -> PathBuf {
+        let clean: String = instance_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        let safe = if clean.is_empty() {
+            "default".to_string()
+        } else {
+            clean
+        };
+        self.fusion_instances_dir().join(safe)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

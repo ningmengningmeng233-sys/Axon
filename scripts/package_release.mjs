@@ -66,7 +66,20 @@ if (requireRemap || currentRustflags.trim().length > 0) {
   );
 }
 
-const exePath = path.join(root, 'release-portable', 'LingoHub.exe');
+function getCliArgValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx >= 0 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const prefix = `${flag}=`;
+  const eqArg = process.argv.find((a) => a.startsWith(prefix));
+  return eqArg ? eqArg.slice(prefix.length) : null;
+}
+
+const exeOverride = getCliArgValue('--exe');
+const exePath = exeOverride
+  ? path.resolve(root, exeOverride)
+  : path.join(root, 'release-portable', 'LingoHub.exe');
 assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
 
 function auditReleaseBinary(binPath) {
@@ -126,7 +139,8 @@ assert.ok(
   'THIRD_PARTY_NOTICES.md must preserve MIT license notices for 0kzh/glisse, Sword-New-New/Gemini-Bridge, and zexadev/gemini-web2api-go',
 );
 
-const outDir = path.join(root, 'release-dist');
+const outDirOverride = getCliArgValue('--out-dir');
+const outDir = outDirOverride ? path.resolve(root, outDirOverride) : path.join(root, 'release-dist');
 const stageRoot = path.join(outDir, '_stage');
 fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
@@ -206,6 +220,10 @@ const LITE_ONLY_FORBIDDEN_PATTERNS = [
   { name: 'react_in_lite', re: /(?:^|\/)react(?:-dom)?(?:\.min|\.production)?\.js$/i },
   { name: 'webp_encoder_in_lite', re: /(?:cwebp|dwebp|libwebp|webp[-_]?enc)/i },
   { name: 'gemini_web2api_go_in_lite', re: /(?:^|\/)gemini-web2api-go(?:\.exe|$|\/)/i },
+  { name: 'vendor_webquota_in_lite', re: /(?:^|\/)vendor\/webquota(?:$|\/)/i },
+  { name: 'runtime_python_in_lite', re: /(?:^|\/)runtime\/python(?:$|\/)/i },
+  { name: 'experiments_fusion_in_lite', re: /(?:^|\/)experiments\/fusion(?:$|\/)/i },
+  { name: 'cage_trust_in_lite', re: /cage_trust/i },
 ];
 
 function copyDirRecursive(srcDir, dstDir) {

@@ -1,6 +1,9 @@
+use crate::webquota::discovery::bind_exclusive_tokio;
+use crate::webquota::instance::OwnConversationTracker;
 use crate::webquota::normalize::{
-    enrich_models_response_body, is_proxy_unavailable_error, is_transient_502_error,
-    normalize_chat_request_body, DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
+    enrich_models_response_body, is_proxy_unavailable_error, is_retryable_sse_error,
+    is_transient_502_error, normalize_chat_request_body, sanitize_upstream_400_message,
+    DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
 };
 use crate::webquota::supervisor::{reset_cooled_proxies, tcp_probe_addr};
 use crate::webquota::usage::WebQuotaUsageStore;
@@ -14,14 +17,17 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::Stream;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+#[cfg(test)]
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -143,7 +149,134 @@ impl WebQuotaRemoteGate {
     }
 }
 
+pub const DEFAULT_LOCAL_INFLIGHT_LIMIT: usize = 16;
+pub const DEFAULT_LOCAL_RPM_LIMIT: usize = 60;
+pub const DEFAULT_LOCAL_RPH_LIMIT: usize = 1200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayLoadSnapshot {
+    pub rph: usize,
+    pub rph_limit: usize,
+    pub rpm: usize,
+    pub rpm_limit: usize,
+    pub inflight: usize,
+    pub inflight_limit: usize,
+    pub local_rejected_count: u64,
+    pub empty_frame_count: u64,
+}
+
+pub struct GatewayLoadCounters {
+    inflight_limit: usize,
+    rpm_limit: usize,
+    rph_limit: usize,
+    inflight: Arc<AtomicUsize>,
+    timestamps: StdMutex<VecDeque<Instant>>,
+    local_rejected_count: AtomicU64,
+    empty_frame_count: AtomicU64,
+}
+
+impl Default for GatewayLoadCounters {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_LOCAL_INFLIGHT_LIMIT,
+            DEFAULT_LOCAL_RPM_LIMIT,
+            DEFAULT_LOCAL_RPH_LIMIT,
+        )
+    }
+}
+
+impl GatewayLoadCounters {
+    pub fn new(inflight_limit: usize, rpm_limit: usize, rph_limit: usize) -> Self {
+        Self {
+            inflight_limit: inflight_limit.max(1),
+            rpm_limit: rpm_limit.max(1),
+            rph_limit: rph_limit.max(1),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            timestamps: StdMutex::new(VecDeque::new()),
+            local_rejected_count: AtomicU64::new(0),
+            empty_frame_count: AtomicU64::new(0),
+        }
+    }
+
+    fn prune_locked(q: &mut VecDeque<Instant>, now: Instant) {
+        let one_hour = Duration::from_secs(3600);
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= one_hour {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn try_acquire_metered(&self) -> Result<InflightSlotGuard, &'static str> {
+        let now = Instant::now();
+        let one_min = Duration::from_secs(60);
+
+        let mut q = self.timestamps.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_locked(&mut q, now);
+
+        let cur_inflight = self.inflight.load(Ordering::SeqCst);
+        if cur_inflight >= self.inflight_limit {
+            self.local_rejected_count.fetch_add(1, Ordering::SeqCst);
+            return Err("本地网关并发请求已达上限（16 并发），请稍后重试。");
+        }
+
+        let rph = q.len();
+        if rph >= self.rph_limit {
+            self.local_rejected_count.fetch_add(1, Ordering::SeqCst);
+            return Err("本地网关每小时请求已达上限（1200 RPH），请稍后重试。");
+        }
+
+        let rpm = q.iter().rev().take_while(|t| now.duration_since(**t) < one_min).count();
+        if rpm >= self.rpm_limit {
+            self.local_rejected_count.fetch_add(1, Ordering::SeqCst);
+            return Err("本地网关每分钟请求已达上限（60 RPM），请稍后重试。");
+        }
+
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        q.push_back(now);
+        Ok(InflightSlotGuard {
+            inflight: Arc::clone(&self.inflight),
+        })
+    }
+
+    pub fn record_empty_frame(&self) {
+        self.empty_frame_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn snapshot(&self) -> GatewayLoadSnapshot {
+        let now = Instant::now();
+        let one_min = Duration::from_secs(60);
+        let mut q = self.timestamps.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune_locked(&mut q, now);
+        let rph = q.len();
+        let rpm = q.iter().rev().take_while(|t| now.duration_since(**t) < one_min).count();
+        GatewayLoadSnapshot {
+            rph,
+            rph_limit: self.rph_limit,
+            rpm,
+            rpm_limit: self.rpm_limit,
+            inflight: self.inflight.load(Ordering::SeqCst),
+            inflight_limit: self.inflight_limit,
+            local_rejected_count: self.local_rejected_count.load(Ordering::SeqCst),
+            empty_frame_count: self.empty_frame_count.load(Ordering::SeqCst),
+        }
+    }
+}
+
+pub struct InflightSlotGuard {
+    inflight: Arc<AtomicUsize>,
+}
+
+impl Drop for InflightSlotGuard {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct RelayRuntime {
+    instance_id: RwLock<String>,
     upstream: String,
     upstream_api_key: String,
     admin_token: String,
@@ -152,6 +285,9 @@ pub struct RelayRuntime {
     proxy_host_port: Option<(String, u16)>,
     http_client: reqwest::Client,
     transient_retry_delay: Duration,
+    load: Arc<GatewayLoadCounters>,
+    disconnected: AtomicBool,
+    conv_tracker: RwLock<Option<Arc<OwnConversationTracker>>>,
 }
 
 impl RelayRuntime {
@@ -189,6 +325,7 @@ impl RelayRuntime {
             .build()
             .map_err(|e| format!("初始化网页额度中继 HTTP 客户端失败: {}", e))?;
         Ok(Self {
+            instance_id: RwLock::new("default".to_string()),
             upstream: upstream.trim_end_matches('/').to_string(),
             upstream_api_key: upstream_api_key.trim().to_string(),
             admin_token: admin_token.trim().to_string(),
@@ -197,7 +334,31 @@ impl RelayRuntime {
             proxy_host_port: parse_proxy_host_port(proxy_url),
             http_client,
             transient_retry_delay,
+            load: Arc::new(GatewayLoadCounters::default()),
+            disconnected: AtomicBool::new(false),
+            conv_tracker: RwLock::new(None),
         })
+    }
+
+    pub fn with_load_limits(mut self, inflight_limit: usize, rpm_limit: usize, rph_limit: usize) -> Self {
+        self.load = Arc::new(GatewayLoadCounters::new(inflight_limit, rpm_limit, rph_limit));
+        self
+    }
+
+    pub fn set_instance_id(&self, id: String) {
+        *self.instance_id.write().unwrap_or_else(|p| p.into_inner()) = id;
+    }
+
+    pub fn set_conversation_tracker(&self, tracker: Option<Arc<OwnConversationTracker>>) {
+        *self.conv_tracker.write().unwrap_or_else(|p| p.into_inner()) = tracker;
+    }
+
+    pub fn mark_disconnected(&self, disconnected: bool) {
+        self.disconnected.store(disconnected, Ordering::SeqCst);
+    }
+
+    pub fn load_snapshot(&self) -> GatewayLoadSnapshot {
+        self.load.snapshot()
     }
 
     pub fn upstream(&self) -> &str {
@@ -212,6 +373,19 @@ impl RelayRuntime {
         let guard = self.local_key.read().unwrap_or_else(|p| p.into_inner());
         let clean = candidate.trim().trim_start_matches('\u{feff}');
         constant_time_str_eq(&guard, clean)
+    }
+
+    fn record_owned_conversation_if_present(&self, val: &Value) {
+        let Some(cid) = val
+            .get("conversation_id")
+            .or_else(|| val.get("chat_id"))
+            .and_then(|v| v.as_str())
+        else {
+            return;
+        };
+        if let Some(ref tracker) = *self.conv_tracker.read().unwrap_or_else(|p| p.into_inner()) {
+            tracker.record_owned(cid);
+        }
     }
 
     pub async fn probe_upstream_health(&self) -> bool {
@@ -299,6 +473,19 @@ impl RelayRuntime {
         req_headers: HeaderMap,
         body: Bytes,
     ) -> Response {
+        if self.disconnected.load(Ordering::SeqCst) {
+            return json_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "error": {
+                        "type": "route_disconnected",
+                        "code": "route_disconnected",
+                        "message": "网页额度链路已断开，已拒绝新请求。"
+                    }
+                }),
+            );
+        }
+
         if body.len() > MAX_RELAY_BODY_BYTES {
             return json_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -318,6 +505,28 @@ impl RelayRuntime {
             .to_string();
         let is_chat_completion =
             method == Method::POST && route_path == "/v1/chat/completions";
+        let is_metered_post = !is_safe_idempotent_method(&method)
+            && (route_path.starts_with("/v1/") || route_path.starts_with("/mcp"));
+
+        let _load_guard = if is_metered_post {
+            match self.load.try_acquire_metered() {
+                Ok(g) => Some(g),
+                Err(msg) => {
+                    return json_error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        json!({
+                            "error": {
+                                "type": "rate_limit_error",
+                                "code": "local_gateway_load_limit",
+                                "message": msg
+                            }
+                        }),
+                    );
+                }
+            }
+        } else {
+            None
+        };
 
         let requested_model = if is_chat_completion && !body.is_empty() {
             serde_json::from_slice::<Value>(&body)
@@ -365,10 +574,35 @@ impl RelayRuntime {
         {
             Ok(r) => r,
             Err(err) => {
+                if err.is_connect() {
+                    return json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        json!({
+                            "error": {
+                                "type": "gateway_unreachable",
+                                "code": "gateway_unreachable",
+                                "message": format!("中继正常但无法连接本地 Go 网关（{}）: {}", self.upstream, err)
+                            }
+                        }),
+                    );
+                }
+                if !is_safe_idempotent_method(&method) {
+                    return json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        json!({
+                            "error": {
+                                "type": "generation_status_unknown",
+                                "code": "generation_status_unknown",
+                                "message": "本次结果未确认，请检查后重试：请求已发往上游但连接异常中断，严禁自动重放。"
+                            }
+                        }),
+                    );
+                }
                 return json_error_response(
                     StatusCode::BAD_GATEWAY,
                     json!({
                         "error": {
+                            "type": "gateway_unreachable",
                             "message": format!("relay cannot reach the local interface: {}", err)
                         }
                     }),
@@ -416,7 +650,7 @@ impl RelayRuntime {
                         "error": {
                             "type": "generation_status_unknown",
                             "code": "generation_status_unknown",
-                            "message": "提交状态未知：请求已发往上游但返回 502，请勿自动重试以免重复生成。请先核实上次结果后再手动决定是否重发。"
+                            "message": "提交状态未知：请求已发往上游但返回 502，本次结果未确认，请检查后重试，切勿自动重放以免重复生成。"
                         }
                     }),
                 );
@@ -438,6 +672,8 @@ impl RelayRuntime {
                         StatusCode::BAD_GATEWAY,
                         json!({
                             "error": {
+                                "type": "gateway_unreachable",
+                                "code": "gateway_unreachable",
                                 "message": format!("relay cannot reach the local interface: {}", err)
                             }
                         }),
@@ -450,6 +686,21 @@ impl RelayRuntime {
 
         let status = StatusCode::from_u16(final_resp.status().as_u16())
             .unwrap_or(StatusCode::BAD_GATEWAY);
+
+        if status == StatusCode::BAD_REQUEST {
+            let err_body = final_resp.bytes().await.unwrap_or_default();
+            let msg = sanitize_upstream_400_message(&err_body);
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "upstream_400",
+                        "message": msg
+                    }
+                }),
+            );
+        }
 
         if method == Method::GET && route_path == "/v1/models" {
             let out_headers = copy_upstream_headers(final_resp.headers(), false);
@@ -476,6 +727,22 @@ impl RelayRuntime {
             let out_headers = copy_upstream_headers(final_resp.headers(), false);
             let resp_bytes = final_resp.bytes().await.unwrap_or_default();
             if is_chat_completion && status.is_success() {
+                if let Ok(val) = serde_json::from_slice::<Value>(&resp_bytes) {
+                    self.record_owned_conversation_if_present(&val);
+                    if is_json_chat_empty_response(&val) {
+                        self.load.record_empty_frame();
+                        return json_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            json!({
+                                "error": {
+                                    "type": "empty_response_frame",
+                                    "code": "generation_status_unknown",
+                                    "message": "检测到上游返回空响应，本次结果未确认，请检查后重试。"
+                                }
+                            }),
+                        );
+                    }
+                }
                 record_json_chat_usage(
                     &self.usage,
                     requested_model.as_deref(),
@@ -499,6 +766,12 @@ impl RelayRuntime {
         let byte_stream = UpstreamPassthroughStream {
             inner: Box::pin(final_resp.bytes_stream()),
             tracker: usage_tracker,
+            inspect_sse_empty: is_chat_completion && status.is_success() && is_sse,
+            saw_output: false,
+            injected_empty_notice: false,
+            line_buf: String::new(),
+            load: Arc::clone(&self.load),
+            _slot_guard: _load_guard,
         };
         let mut resp = Response::new(Body::from_stream(byte_stream));
         *resp.status_mut() = status;
@@ -577,6 +850,10 @@ impl UsageStreamTracker {
         }
     }
 
+    fn suppress(&mut self) {
+        self.recorded = true;
+    }
+
     fn flush(&mut self) {
         if self.recorded {
             return;
@@ -604,6 +881,117 @@ impl Drop for UsageStreamTracker {
 struct UpstreamPassthroughStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     tracker: Option<UsageStreamTracker>,
+    inspect_sse_empty: bool,
+    saw_output: bool,
+    injected_empty_notice: bool,
+    line_buf: String,
+    load: Arc<GatewayLoadCounters>,
+    _slot_guard: Option<InflightSlotGuard>,
+}
+
+fn is_json_chat_empty_response(val: &Value) -> bool {
+    if val.get("error").is_some() {
+        return true;
+    }
+    let Some(choice0) = val.get("choices").and_then(|c| c.get(0)) else {
+        return false;
+    };
+    let msg = choice0.get("message").and_then(|m| m.as_object());
+    let has_content = msg
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    let has_tools = msg
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    !has_content && !has_tools
+}
+
+impl UpstreamPassthroughStream {
+    fn inspect_sse_chunk(&mut self, chunk: &[u8]) -> Option<Bytes> {
+        if !self.inspect_sse_empty {
+            return None;
+        }
+        let text = String::from_utf8_lossy(chunk);
+        self.line_buf.push_str(&text);
+        let mut rewritten = String::new();
+        let mut triggered_empty_error = false;
+
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line_with_nl = self.line_buf[..=pos].to_string();
+            self.line_buf.drain(..=pos);
+            let trimmed = line_with_nl.trim();
+
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                let data_part = rest.trim();
+                if data_part == "[DONE]" {
+                    if !self.saw_output && !self.injected_empty_notice {
+                        self.injected_empty_notice = true;
+                        self.load.record_empty_frame();
+                        rewritten.push_str(
+                            "data: {\"error\":{\"type\":\"empty_response_frame\",\"code\":\"generation_status_unknown\",\"message\":\"检测到上游返回空响应帧（214B/无有效正文），本次结果未确认，请检查后重试。\"}}\n\n",
+                        );
+                        triggered_empty_error = true;
+                    }
+                    rewritten.push_str(&line_with_nl);
+                    continue;
+                }
+                if !data_part.is_empty() {
+                    if let Ok(val) = serde_json::from_str::<Value>(data_part) {
+                        if let Some(err_obj) = val.get("error") {
+                            if !self.saw_output && is_retryable_sse_error(err_obj) {
+                                self.injected_empty_notice = true;
+                                self.load.record_empty_frame();
+                                rewritten.push_str(
+                                    "data: {\"error\":{\"type\":\"empty_response_frame\",\"code\":\"generation_status_unknown\",\"message\":\"检测到上游流内空响应错误，本次结果未确认，请检查后重试。\"}}\n\n",
+                                );
+                                triggered_empty_error = true;
+                                continue;
+                            }
+                        }
+                        if let Some(delta) = val
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c0| c0.get("delta"))
+                            .and_then(|d| d.as_object())
+                        {
+                            let has_content = delta
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            let has_tools = delta
+                                .get("tool_calls")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty());
+                            if has_content || has_tools {
+                                self.saw_output = true;
+                            }
+                        }
+                    }
+                }
+            }
+            rewritten.push_str(&line_with_nl);
+        }
+
+        if triggered_empty_error {
+            // Suppress usage recording for failed empty-frame streams.
+            if let Some(ref mut t) = self.tracker {
+                t.suppress();
+            }
+            self.tracker = None;
+            return Some(Bytes::from(rewritten));
+        }
+        if self.line_buf.len() > 32 * 1024 {
+            let drop_len = self.line_buf.len() - 16 * 1024;
+            let mut safe_idx = drop_len;
+            while !self.line_buf.is_char_boundary(safe_idx) && safe_idx < self.line_buf.len() {
+                safe_idx += 1;
+            }
+            self.line_buf.drain(..safe_idx);
+        }
+        None
+    }
 }
 
 impl Stream for UpstreamPassthroughStream {
@@ -615,6 +1003,9 @@ impl Stream for UpstreamPassthroughStream {
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.observe_chunk(&chunk);
                 }
+                if let Some(rewritten) = self.inspect_sse_chunk(&chunk) {
+                    return Poll::Ready(Some(Ok(rewritten)));
+                }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(e))) => {
@@ -624,6 +1015,17 @@ impl Stream for UpstreamPassthroughStream {
                 Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
             }
             Poll::Ready(None) => {
+                if self.inspect_sse_empty && !self.saw_output && !self.injected_empty_notice {
+                    self.injected_empty_notice = true;
+                    self.load.record_empty_frame();
+                    if let Some(ref mut t) = self.tracker {
+                        t.suppress();
+                    }
+                    self.tracker = None;
+                    return Poll::Ready(Some(Ok(Bytes::from_static(
+                        "data: {\"error\":{\"type\":\"empty_response_frame\",\"code\":\"generation_status_unknown\",\"message\":\"检测到上游返回空响应帧（无有效正文），本次结果未确认，请检查后重试。\"}}\n\ndata: [DONE]\n\n".as_bytes(),
+                    ))));
+                }
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.flush();
                 }
@@ -761,10 +1163,23 @@ async fn local_health_handler(State(rt): State<Arc<RelayRuntime>>, req: Request)
             .into_response();
     }
     let upstream_ok = rt.probe_upstream_health().await;
+    let inst_id = rt
+        .instance_id
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let load = rt.load_snapshot();
     Json(json!({
         "ok": true,
         "upstream_ok": upstream_ok,
+        "protocol": 1,
+        "schema": 1,
+        "role": "relay",
+        "version": env!("CARGO_PKG_VERSION"),
+        "instance_id": inst_id,
+        "capabilities": ["openai_chat", "mcp", "normalize_v1", "cap_attachments_9"],
         "context_length": DEFAULT_CONTEXT_LENGTH,
+        "load": load,
     }))
     .into_response()
 }
@@ -838,9 +1253,7 @@ async fn local_ingress_handler(State(rt): State<Arc<RelayRuntime>>, req: Request
 }
 
 pub async fn start_local_relay(rt: Arc<RelayRuntime>, port: u16) -> Result<RelayHandle, String> {
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let listener = TcpListener::bind(bind_addr)
-        .await
+    let listener = bind_exclusive_tokio(port)
         .map_err(|e| format!("绑定本地网页额度中继端口 127.0.0.1:{} 失败: {}", port, e))?;
     let bound_addr = listener
         .local_addr()
@@ -1664,5 +2077,219 @@ mod tests {
 
         handle.shutdown().await;
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_214b_empty_frame_and_in_stream_error_never_replay_post_and_emit_unconfirmed() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let err_hits = Arc::new(AtomicUsize::new(0));
+        let err_hits_c = Arc::clone(&err_hits);
+
+        let upstream_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let h = Arc::clone(&hits_c);
+                    let eh = Arc::clone(&err_hits_c);
+                    async move {
+                        let txt = String::from_utf8_lossy(&body);
+                        if txt.contains("trigger-in-stream-error") {
+                            eh.fetch_add(1, AtomicOrdering::SeqCst);
+                            let s = futures_util::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                                Bytes::from_static(
+                                    b"data: {\"error\":{\"type\":\"upstream_error\",\"message\":\"no content frame (inner[31])\"}}\n\ndata: [DONE]\n\n",
+                                ),
+                            )]);
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(s))
+                                .unwrap();
+                        }
+                        h.fetch_add(1, AtomicOrdering::SeqCst);
+                        // ~214B empty SSE frame: role + finish_reason=stop + [DONE], zero content
+                        let empty_214 = concat!(
+                            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let s = futures_util::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                            Bytes::from(empty_214.as_bytes().to_vec()),
+                        )]);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(s))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_addr),
+                "gw-key".into(),
+                "adm".into(),
+                "local-empty-key".into(),
+                Arc::clone(&usage),
+                None,
+            )
+            .unwrap(),
+        );
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let chat_url = format!("http://{}/v1/chat/completions", handle.bound_addr);
+
+        // 1) 214B empty SSE frame
+        let resp1 = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-empty-key")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), reqwest::StatusCode::OK);
+        let body1 = resp1.text().await.unwrap();
+        assert!(body1.contains("empty_response_frame"));
+        assert!(body1.contains("本次结果未确认，请检查后重试"));
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "POST 214B empty frame must never replay");
+
+        // 2) In-stream error (no content frame / inner[31])
+        let resp2 = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer local-empty-key")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "trigger-in-stream-error"}], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        let body2 = resp2.text().await.unwrap();
+        assert!(body2.contains("empty_response_frame"));
+        assert!(body2.contains("本次结果未确认，请检查后重试"));
+        assert_eq!(err_hits.load(AtomicOrdering::SeqCst), 1, "POST in-stream error must never replay");
+
+        assert_eq!(usage.today_tokens(), 0, "empty frame streams must not record usage");
+        assert_eq!(rt.load_snapshot().empty_frame_count, 2);
+
+        handle.shutdown().await;
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_unreachable_and_400_sanitized_and_load_limits_enforced() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = up_listener.local_addr().unwrap();
+        drop(up_listener);
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt_dead = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", dead_addr),
+                "gw".into(),
+                "adm".into(),
+                "loc-dead".into(),
+                Arc::clone(&usage),
+                None,
+            )
+            .unwrap(),
+        );
+        let h_dead = start_local_relay(rt_dead, 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r_conn = client
+            .post(format!("http://{}/v1/chat/completions", h_dead.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-dead")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_conn.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let j_conn: Value = r_conn.json().await.unwrap();
+        assert_eq!(j_conn["error"]["code"], "gateway_unreachable");
+        h_dead.shutdown().await;
+
+        // Live upstream returning abnormal HTML 400 + load counter check (rpm_limit = 2)
+        let upstream_app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"object": "list", "data": [{"id": "gemini-4-neon"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async { (StatusCode::BAD_REQUEST, "<html>bad gateway input</html>") }),
+            );
+        let up_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_a = up_l.local_addr().unwrap();
+        let up_t = tokio::spawn(async move {
+            let _ = axum::serve(up_l, upstream_app).await;
+        });
+
+        let rt = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_a),
+                "gw".into(),
+                "adm".into(),
+                "loc-lim".into(),
+                usage,
+                None,
+            )
+            .unwrap()
+            .with_load_limits(16, 2, 1200),
+        );
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
+
+        // Free local probes (/v1/models and /_relay/health) must NOT consume RPM/RPH
+        for _ in 0..5 {
+            let m = client
+                .get(format!("http://{}/v1/models", handle.bound_addr))
+                .header(reqwest::header::AUTHORIZATION, "Bearer loc-lim")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(m.status(), reqwest::StatusCode::OK);
+            let h = client
+                .get(format!("http://{}/_relay/health", handle.bound_addr))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(h.status(), reqwest::StatusCode::OK);
+        }
+        assert_eq!(rt.load_snapshot().rpm, 0);
+
+        // 2 metered POSTs succeed (receiving sanitized 400), 3rd hits local RPM limit -> 429
+        for _ in 0..2 {
+            let resp = client
+                .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+                .header(reqwest::header::AUTHORIZATION, "Bearer loc-lim")
+                .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let err: Value = resp.json().await.unwrap();
+            assert_eq!(err["error"]["code"], "upstream_400");
+            assert!(err["error"]["message"].as_str().unwrap().contains("网页错误页"));
+        }
+        let resp3 = client
+            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-lim")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let snap = rt.load_snapshot();
+        assert_eq!(snap.rpm, 2);
+        assert_eq!(snap.local_rejected_count, 1);
+        assert_eq!(snap.inflight, 0);
+
+        handle.shutdown().await;
+        up_t.abort();
     }
 }
