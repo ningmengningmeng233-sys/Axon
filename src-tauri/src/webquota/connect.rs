@@ -4,9 +4,11 @@ use crate::security::approval::{
 };
 use crate::security::cmd_guard::RiskLevel;
 use crate::webquota::client_tx::{
-    ClientAction, ClientAttachConfig, ClientTargetId, ClientTargetPaths, ClientTxCoordinator,
-    CommitOutcomeState, FusionError, FusionErrorCode, PreparedClientPlan,
+    ferr, ClientAction, ClientTargetPaths, ClientTxCoordinator, FusionError, FusionErrorCode,
+    PreparedClientPlan,
 };
+#[cfg(test)]
+use crate::webquota::client_tx::{ClientAttachConfig, ClientTargetId, CommitOutcomeState};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -183,13 +185,13 @@ pub async fn request_plan_approval_and_commit(
         ApprovalDecision::ApprovedOnce => {
             coord.commit_with_receipt(gate, &plan.plan_id, &request_id)
         }
-        ApprovalDecision::KillSwitched => Err(FusionError::new(
+        ApprovalDecision::KillSwitched => Err(ferr(
             FusionErrorCode::Denied,
             "已触发紧急断开，客户端配置操作已取消",
             false,
             "release_kill_switch",
         )),
-        _ => Err(FusionError::new(
+        _ => Err(ferr(
             FusionErrorCode::Denied,
             "用户拒绝或未确认客户端配置修改",
             false,
@@ -207,12 +209,14 @@ pub fn preview_revert_antigravity_with_coord(
 }
 
 /// Isolated state root helper when legacy `*_at` functions are called without an explicit coordinator.
+#[cfg(test)]
 fn isolated_compat_state_root(config_path: &Path) -> PathBuf {
     let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
     let grand = parent.parent().unwrap_or(parent);
     grand.join(".lingohub-tx-state")
 }
 
+#[cfg(test)]
 fn compat_target_paths(config_path: &Path) -> ClientTargetPaths {
     let is_original = config_path
         .parent()
@@ -227,6 +231,7 @@ fn compat_target_paths(config_path: &Path) -> ClientTargetPaths {
     ClientTargetPaths::from_connections_path(target, config_path)
 }
 
+#[cfg(test)]
 fn run_with_auto_approved_test_gate<F, T>(
     coord: &ClientTxCoordinator,
     plan: PreparedClientPlan,
@@ -284,7 +289,7 @@ where
                 ApprovalDecision::ApprovedOnce => {
                     coord.commit_with_receipt(&gate, &plan.plan_id, &req_id)
                 }
-                _ => Err(FusionError::new(
+                _ => Err(ferr(
                     FusionErrorCode::Denied,
                     "审批未通过",
                     false,
@@ -296,6 +301,7 @@ where
     Ok(action(details))
 }
 
+#[cfg(test)]
 pub fn connect_antigravity_at_with_state(
     state_root: &Path,
     config_path: &Path,
@@ -320,6 +326,7 @@ pub fn connect_antigravity_at_with_state(
     })
 }
 
+#[cfg(test)]
 pub fn connect_antigravity_at(
     config_path: &Path,
     relay_base_v1: &str,
@@ -330,6 +337,7 @@ pub fn connect_antigravity_at(
     connect_antigravity_at_with_state(&state_root, config_path, relay_base_v1, api_key, models)
 }
 
+#[cfg(test)]
 pub fn preview_revert_antigravity_at_with_state(
     state_root: &Path,
     config_path: &Path,
@@ -339,11 +347,13 @@ pub fn preview_revert_antigravity_at_with_state(
     preview_revert_antigravity_with_coord(&coord, &paths).map_err(|e| e.message)
 }
 
+#[cfg(test)]
 pub fn preview_revert_antigravity_at(config_path: &Path) -> Result<WebQuotaRevertPlan, String> {
     let state_root = isolated_compat_state_root(config_path);
     preview_revert_antigravity_at_with_state(&state_root, config_path)
 }
 
+#[cfg(test)]
 pub fn revert_antigravity_with_options_at_with_state(
     state_root: &Path,
     config_path: &Path,
@@ -378,6 +388,7 @@ pub fn revert_antigravity_with_options_at_with_state(
     })
 }
 
+#[cfg(test)]
 pub fn revert_antigravity_with_options_at(
     config_path: &Path,
     confirm_conflicts: Option<&[String]>,
@@ -392,6 +403,7 @@ pub fn revert_antigravity_with_options_at(
     )
 }
 
+#[cfg(test)]
 pub fn restore_legacy_backup_at_with_state(
     state_root: &Path,
     config_path: &Path,
@@ -412,6 +424,7 @@ pub fn restore_legacy_backup_at_with_state(
     })
 }
 
+#[cfg(test)]
 pub fn restore_legacy_backup_at(config_path: &Path) -> Result<bool, String> {
     let state_root = isolated_compat_state_root(config_path);
     restore_legacy_backup_at_with_state(&state_root, config_path)

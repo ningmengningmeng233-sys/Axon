@@ -4,7 +4,6 @@ use crate::AppError;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +12,195 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CALIBRATION_TEXT: &str =
     "智枢LingoHub#2026: αβγ ∑(x²) -> [\"hello_world\", 3.14159] \u{1F680}\u{2728}";
 const BASELINE_HI_TEXT: &str = "Hi";
+
+#[inline(never)]
+fn fp_bearer(b: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+    if api_key.is_empty() {
+        b
+    } else {
+        b.header("authorization", format!("Bearer {}", api_key))
+    }
+}
+
+#[inline(never)]
+fn build_protocol_endpoint(protocol: &str, base: &str, model: &str, stream: bool) -> String {
+    match protocol {
+        "anthropic" => {
+            if base.ends_with("/v1/messages") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{}/messages", base)
+            } else {
+                format!("{}/v1/messages", base)
+            }
+        }
+        "gemini" => {
+            let op = if stream { "streamGenerateContent" } else { "generateContent" };
+            let raw = if base.contains(&format!(":{}", op)) {
+                base.to_string()
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{}/models/{}:{}", base, model, op)
+            } else {
+                format!("{}/v1beta/models/{}:{}", base, model, op)
+            };
+            if !stream || raw.contains("alt=sse") {
+                raw
+            } else if raw.contains('?') {
+                format!("{}&alt=sse", raw)
+            } else {
+                format!("{}?alt=sse", raw)
+            }
+        }
+        _ => {
+            if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else if has_api_version_suffix(base) {
+                format!("{}/chat/completions", base)
+            } else {
+                format!("{}/v1/chat/completions", base)
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn build_protocol_post(
+    client: &reqwest::Client,
+    protocol: &str,
+    endpoint: &str,
+    api_key: &str,
+    stream: bool,
+) -> reqwest::RequestBuilder {
+    let mut b = client.post(endpoint).header("content-type", "application/json");
+    if stream {
+        b = b.header("accept", "text/event-stream");
+    }
+    match protocol {
+        "anthropic" => {
+            b = b.header("anthropic-version", "2023-06-01");
+            if !api_key.is_empty() {
+                b = fp_bearer(b.header("x-api-key", api_key), api_key);
+            }
+            b
+        }
+        "gemini" => {
+            if !api_key.is_empty() {
+                b = b.header("x-goog-api-key", api_key);
+            }
+            b
+        }
+        _ => fp_bearer(b, api_key),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn make_endpoint(
+    id: String,
+    label: String,
+    protocol: &str,
+    base_url: String,
+    model_hint: String,
+    has_key: bool,
+    key_masked: String,
+    source_label: &str,
+    available_models: Vec<String>,
+    is_local: bool,
+    auth_header_mode: &str,
+    app_id: &str,
+    app_name: &str,
+    agent_display_name: String,
+    bound_agent: String,
+    active_model_hint: Option<String>,
+    raw_key: String,
+) -> ResolvedEndpointSecret {
+    ResolvedEndpointSecret {
+        info: DiscoveredEndpoint {
+            id,
+            label,
+            protocol: protocol.to_string(),
+            route_summary: summarize_route(&base_url, is_local),
+            base_url,
+            model_hint,
+            has_key,
+            key_masked,
+            source_label: source_label.to_string(),
+            available_models,
+            is_local,
+            auth_header_mode: auth_header_mode.to_string(),
+            app_id: app_id.to_string(),
+            app_name: app_name.to_string(),
+            agent_display_name,
+            bound_agents: if bound_agent.is_empty() { Vec::new() } else { vec![bound_agent] },
+            active_model_hint,
+            local_reachable: None,
+            health_status: "unknown".into(),
+            health_reason: None,
+        },
+        raw_key,
+    }
+}
+
+#[inline(never)]
+fn push_env_endpoint(
+    out: &mut Vec<ResolvedEndpointSecret>,
+    id: &str,
+    label_prefix: &str,
+    protocol: &str,
+    base: String,
+    model_hint: &str,
+    auth_header_mode: &str,
+    env_key_name: &str,
+    key: &str,
+) {
+    let is_local = is_local_host(&base);
+    let key_masked = if is_local && is_placeholder_local_key(key) {
+        String::new()
+    } else {
+        mask_secret(key)
+    };
+    let label = format!("{} ({})", label_prefix, extract_host_hint(&base));
+    push_unique_endpoint(
+        out,
+        make_endpoint(
+            id.into(),
+            label,
+            protocol,
+            base,
+            model_hint.into(),
+            true,
+            key_masked,
+            "系统环境变量",
+            Vec::new(),
+            is_local,
+            auth_header_mode,
+            "env",
+            "系统环境变量",
+            env_key_name.into(),
+            "环境变量注入通道".into(),
+            None,
+            key.trim().to_string(),
+        ),
+    );
+}
+
+#[inline(never)]
+fn fp_req_err(url: Option<&str>, err: &dyn std::fmt::Display) -> String {
+    match url {
+        Some(u) => format!("请求失败 ({}): {}", extract_host_hint(u), err),
+        None => format!("请求失败: {}", err),
+    }
+}
+
+#[inline(never)]
+fn fp_read_err(err: &dyn std::fmt::Display) -> String {
+    format!("读取响应体失败: {}", err)
+}
+
+#[inline(never)]
+fn fp_json_err(err: &dyn std::fmt::Display) -> String {
+    format!("返回非 JSON ({})", err)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredEndpoint {
@@ -405,7 +593,7 @@ pub(crate) fn parse_zcode_agent_bindings(
     raw_json: &str,
 ) -> HashMap<String, (Vec<String>, Option<String>)> {
     let mut out: HashMap<String, (Vec<String>, Option<String>)> = HashMap::new();
-    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+    let Ok(v) = serde_json::from_slice::<Value>(raw_json.as_bytes()) else {
         return out;
     };
     let sections = ["builtInModelSelectionOverrides", "pluginAgentModelSelectionOverrides"];
@@ -509,7 +697,7 @@ pub(crate) fn has_api_version_suffix(base: &str) -> bool {
 
 /// Parses a `/models` style response body from OpenAI / Gemini / Anthropic.
 pub(crate) fn parse_models_response(raw: &str) -> Vec<String> {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+    let Ok(v) = serde_json::from_slice::<Value>(raw.as_bytes()) else {
         return Vec::new();
     };
     let mut models: Vec<String> = Vec::new();
@@ -663,7 +851,7 @@ pub(crate) fn classify_models_probe_health(
 /// Many relays return HTTP 200 while wrapping a business error in the JSON body.
 #[cfg(test)]
 fn classify_wrapped_probe_success(body: &str) -> (String, Option<String>) {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
+    let Ok(v) = serde_json::from_slice::<Value>(body.as_bytes()) else {
         return ("alive".to_string(), None);
     };
 
@@ -789,7 +977,7 @@ fn push_unique_endpoint(list: &mut Vec<ResolvedEndpointSecret>, item: ResolvedEn
 /// Parses ZCode's real provider registry (`~/.zcode/v2/config.json` -> `provider` map)
 /// into resolved endpoints. Enabled providers only; secrets stay in memory.
 pub(crate) fn parse_zcode_config_providers(raw_json: &str) -> Vec<ResolvedEndpointSecret> {
-    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+    let Ok(v) = serde_json::from_slice::<Value>(raw_json.as_bytes()) else {
         return Vec::new();
     };
     let Some(providers) = v.get("provider").and_then(|p| p.as_object()) else {
@@ -887,7 +1075,7 @@ pub(crate) fn parse_zcode_config_providers(raw_json: &str) -> Vec<ResolvedEndpoi
 fn read_zcode_registry_json(home: Option<&PathBuf>) -> Option<Value> {
     let path = home?.join(".zcode").join("v2").join("config.json");
     let raw = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str::<Value>(&raw).ok()
+    serde_json::from_slice::<Value>(raw.as_bytes()).ok()
 }
 
 fn unquote_dsh(raw: &str) -> String {
@@ -919,7 +1107,7 @@ fn resolve_dsh_home_dir() -> Option<PathBuf> {
             .join("home")
             .join("desktop-next-last-home.json");
         if let Ok(raw) = std::fs::read_to_string(&marker) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Ok(v) = serde_json::from_slice::<Value>(raw.as_bytes()) {
                 if let Some(home) = v.get("home").and_then(|s| s.as_str()) {
                     let p = PathBuf::from(home.trim());
                     if p.is_dir() {
@@ -1091,31 +1279,25 @@ fn build_dsh_provider_endpoint(
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| pid.to_string());
 
-    ResolvedEndpointSecret {
-        info: DiscoveredEndpoint {
-            id: format!("dsh-prov-{}", pid),
-            label: format!("DSH · {} ({})", display_name, extract_host_hint(&base_url)),
-            protocol: protocol.to_string(),
-            base_url: base_url.clone(),
-            model_hint,
-            has_key: !secret.is_empty(),
-            key_masked,
-            source_label: "DSH 配置渠道".into(),
-            available_models: models,
-            is_local,
-            auth_header_mode: auth_header_mode.into(),
-            app_id: "dsh".into(),
-            app_name: "DSH".into(),
-            agent_display_name: display_name,
-            route_summary: summarize_route(&base_url, is_local),
-            bound_agents: vec!["DSH 模型配置".into()],
-            active_model_hint: None,
-            local_reachable: None,
-            health_status: "unknown".into(),
-            health_reason: None,
-        },
-        raw_key: secret,
-    }
+    make_endpoint(
+        format!("dsh-prov-{}", pid),
+        format!("DSH · {} ({})", display_name, extract_host_hint(&base_url)),
+        protocol,
+        base_url,
+        model_hint,
+        !secret.is_empty(),
+        key_masked,
+        "DSH 配置渠道",
+        models,
+        is_local,
+        auth_header_mode,
+        "dsh",
+        "DSH",
+        display_name,
+        "DSH 模型配置".into(),
+        None,
+        secret,
+    )
 }
 
 /// Parses DSH custom provider configuration (JSON or YAML) into resolved endpoints.
@@ -1145,7 +1327,7 @@ fn parse_dsh_providers_json(
     creds: &HashMap<String, String>,
     allow_invalid_url: bool,
 ) -> Vec<ResolvedEndpointSecret> {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+    let Ok(v) = serde_json::from_slice::<Value>(raw.as_bytes()) else {
         return Vec::new();
     };
     let mut out: Vec<ResolvedEndpointSecret> = Vec::new();
@@ -1393,7 +1575,7 @@ fn parse_dsh_providers_yaml(
 fn parse_dsh_agy_link(dsh_home: &Path) -> Option<ResolvedEndpointSecret> {
     let catalog =
         std::fs::read_to_string(dsh_home.join("agy-link").join("model-catalog.json")).ok()?;
-    let v = serde_json::from_str::<Value>(&catalog).ok()?;
+    let v = serde_json::from_slice::<Value>(catalog.as_bytes()).ok()?;
 
     let mut models: Vec<String> = Vec::new();
     if let Some(arr) = v
@@ -1419,7 +1601,7 @@ fn parse_dsh_agy_link(dsh_home: &Path) -> Option<ResolvedEndpointSecret> {
 
     let acc_count = std::fs::read_to_string(dsh_home.join("agy-accounts").join("pool.json"))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|raw| serde_json::from_slice::<Value>(raw.as_bytes()).ok())
         .and_then(|v| {
             v.get("accounts")
                 .and_then(|a| a.as_array())
@@ -1495,7 +1677,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     if let Some(ref h) = home {
         let claude_path = h.join(".claude").join("settings.json");
         if let Ok(raw) = std::fs::read_to_string(&claude_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Ok(v) = serde_json::from_slice::<Value>(raw.as_bytes()) {
                 let env_obj = v.get("env").and_then(|e| e.as_object());
                 let base_url = env_obj
                     .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
@@ -1538,33 +1720,25 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                     };
                     push_unique_endpoint(
                         &mut out,
-                        ResolvedEndpointSecret {
-                            info: DiscoveredEndpoint {
-                                id: "local-claude-code".into(),
-                                label: format!("Claude Code ({})", extract_host_hint(&base_url)),
-                                protocol: "anthropic".into(),
-                                base_url: base_url.clone(),
-                                model_hint: model.clone(),
-                                has_key: !key.is_empty(),
-                                key_masked,
-                                source_label: "Claude Code 本机配置".into(),
-                                available_models: Vec::new(),
-                                is_local,
-                                auth_header_mode: auth_header_mode.into(),
-                                app_id: "claude".into(),
-                                app_name: "Claude Code".into(),
-                                agent_display_name: "Claude Code 主配置".into(),
-                                route_summary: summarize_route(&base_url, is_local),
-                                bound_agents: vec!["Claude Code 终端与插件主通道".into()],
-                                active_model_hint: if model.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(model.clone())
-                                },
-                                local_reachable: None, health_status: "unknown".into(), health_reason: None,
-                            },
-                            raw_key: key,
-                        },
+                        make_endpoint(
+                            "local-claude-code".into(),
+                            format!("Claude Code ({})", extract_host_hint(&base_url)),
+                            "anthropic",
+                            base_url,
+                            model.clone(),
+                            !key.is_empty(),
+                            key_masked,
+                            "Claude Code 本机配置",
+                            Vec::new(),
+                            is_local,
+                            auth_header_mode,
+                            "claude",
+                            "Claude Code",
+                            "Claude Code 主配置".into(),
+                            "Claude Code 终端与插件主通道".into(),
+                            if model.trim().is_empty() { None } else { Some(model) },
+                            key,
+                        ),
                     );
                 }
             }
@@ -1575,7 +1749,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
         let codex_cfg = std::fs::read_to_string(codex_dir.join("config.toml")).ok();
         let codex_auth = std::fs::read_to_string(codex_dir.join("auth.json"))
             .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            .and_then(|s| serde_json::from_slice::<Value>(s.as_bytes()).ok());
         if codex_cfg.is_some() || codex_auth.is_some() {
             let mut base_url = "https://api.openai.com/v1".to_string();
             let mut model = String::new();
@@ -1743,7 +1917,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                 .and_then(|h| {
                     std::fs::read_to_string(h.join(".zcode").join("v2").join("setting.json")).ok()
                 })
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|raw| serde_json::from_slice::<Value>(raw.as_bytes()).ok())
                 .and_then(|v| {
                     v.get("modelProviderFamilySelectedKeys")
                         .and_then(|k| k.as_array())
@@ -1802,38 +1976,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "https://api.openai.com/v1".into());
-            let is_local = is_local_host(&base);
-            let key_masked = if is_local && is_placeholder_local_key(&key) {
-                String::new()
-            } else {
-                mask_secret(&key)
-            };
-            push_unique_endpoint(
-                &mut out,
-                ResolvedEndpointSecret {
-                    info: DiscoveredEndpoint {
-                        id: "env-openai".into(),
-                        label: format!("环境变量 OpenAI ({})", extract_host_hint(&base)),
-                        protocol: "openai".into(),
-                        base_url: base.clone(),
-                        model_hint: String::new(),
-                        has_key: true,
-                        key_masked,
-                        source_label: "系统环境变量".into(),
-                        available_models: Vec::new(),
-                        is_local,
-                        auth_header_mode: "bearer".into(),
-                        app_id: "env".into(),
-                        app_name: "系统环境变量".into(),
-                        agent_display_name: "OPENAI_API_KEY".into(),
-                        route_summary: summarize_route(&base, is_local),
-                        bound_agents: vec!["环境变量注入通道".into()],
-                        active_model_hint: None,
-                        local_reachable: None, health_status: "unknown".into(), health_reason: None,
-                    },
-                    raw_key: key.trim().to_string(),
-                },
-            );
+            push_env_endpoint(&mut out, "env-openai", "环境变量 OpenAI", "openai", base, "", "bearer", "OPENAI_API_KEY", &key);
         }
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
@@ -1842,38 +1985,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "https://api.anthropic.com".into());
-            let is_local = is_local_host(&base);
-            let key_masked = if is_local && is_placeholder_local_key(&key) {
-                String::new()
-            } else {
-                mask_secret(&key)
-            };
-            push_unique_endpoint(
-                &mut out,
-                ResolvedEndpointSecret {
-                    info: DiscoveredEndpoint {
-                        id: "env-anthropic".into(),
-                        label: format!("环境变量 Claude ({})", extract_host_hint(&base)),
-                        protocol: "anthropic".into(),
-                        base_url: base.clone(),
-                        model_hint: String::new(),
-                        has_key: true,
-                        key_masked,
-                        source_label: "系统环境变量".into(),
-                        available_models: Vec::new(),
-                        is_local,
-                        auth_header_mode: "x-api-key".into(),
-                        app_id: "env".into(),
-                        app_name: "系统环境变量".into(),
-                        agent_display_name: "ANTHROPIC_API_KEY".into(),
-                        route_summary: summarize_route(&base, is_local),
-                        bound_agents: vec!["环境变量注入通道".into()],
-                        active_model_hint: None,
-                        local_reachable: None, health_status: "unknown".into(), health_reason: None,
-                    },
-                    raw_key: key.trim().to_string(),
-                },
-            );
+            push_env_endpoint(&mut out, "env-anthropic", "环境变量 Claude", "anthropic", base, "", "x-api-key", "ANTHROPIC_API_KEY", &key);
         }
     }
     if let Ok(key) = std::env::var("GEMINI_API_KEY") {
@@ -1889,38 +2001,7 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
             if !is_orphan_gemini_sk_key(&key, custom_base.as_deref()) {
                 let base = custom_base
                     .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into());
-                let is_local = is_local_host(&base);
-                let key_masked = if is_local && is_placeholder_local_key(&key) {
-                    String::new()
-                } else {
-                    mask_secret(&key)
-                };
-                push_unique_endpoint(
-                    &mut out,
-                    ResolvedEndpointSecret {
-                        info: DiscoveredEndpoint {
-                            id: "env-gemini".into(),
-                            label: format!("环境变量 Gemini ({})", extract_host_hint(&base)),
-                            protocol: "gemini".into(),
-                            base_url: base.clone(),
-                            model_hint: "gemini-2.5-pro".into(),
-                            has_key: true,
-                            key_masked,
-                            source_label: "系统环境变量".into(),
-                            available_models: Vec::new(),
-                            is_local,
-                            auth_header_mode: "x-goog-api-key".into(),
-                            app_id: "env".into(),
-                            app_name: "系统环境变量".into(),
-                            agent_display_name: "GEMINI_API_KEY".into(),
-                            route_summary: summarize_route(&base, is_local),
-                            bound_agents: vec!["环境变量注入通道".into()],
-                            active_model_hint: None,
-                            local_reachable: None, health_status: "unknown".into(), health_reason: None,
-                        },
-                        raw_key: key.trim().to_string(),
-                    },
-                );
+                push_env_endpoint(&mut out, "env-gemini", "环境变量 Gemini", "gemini", base, "gemini-2.5-pro", "x-goog-api-key", "GEMINI_API_KEY", &key);
             }
         }
     }
@@ -1933,57 +2014,49 @@ fn discover_endpoints_internal() -> Vec<ResolvedEndpointSecret> {
     if !has_host(&out, "127.0.0.1:11434") && !has_host(&out, "localhost:11434") {
         push_unique_endpoint(
             &mut out,
-            ResolvedEndpointSecret {
-                info: DiscoveredEndpoint {
-                    id: "local-ollama".into(),
-                    label: "Ollama 本地引擎 (127.0.0.1:11434)".into(),
-                    protocol: "openai".into(),
-                    base_url: "http://127.0.0.1:11434/v1".into(),
-                    model_hint: "qwen2.5:7b".into(),
-                    has_key: false,
-                    key_masked: "本地免 Key".into(),
-                    source_label: "本地推理引擎".into(),
-                    available_models: Vec::new(),
-                    is_local: true,
-                    auth_header_mode: "bearer".into(),
-                    app_id: "local".into(),
-                    app_name: "本机本地推理".into(),
-                    agent_display_name: "Ollama".into(),
-                    route_summary: summarize_route("http://127.0.0.1:11434/v1", true),
-                    bound_agents: vec!["本机 Ollama 引擎".into()],
-                    active_model_hint: Some("qwen2.5:7b".into()),
-                    local_reachable: None, health_status: "unknown".into(), health_reason: None,
-                },
-                raw_key: "ollama".into(),
-            },
+            make_endpoint(
+                "local-ollama".into(),
+                "Ollama 本地引擎 (127.0.0.1:11434)".into(),
+                "openai",
+                "http://127.0.0.1:11434/v1".into(),
+                "qwen2.5:7b".into(),
+                false,
+                "本地免 Key".into(),
+                "本地推理引擎",
+                Vec::new(),
+                true,
+                "bearer",
+                "local",
+                "本机本地推理",
+                "Ollama".into(),
+                "本机 Ollama 引擎".into(),
+                Some("qwen2.5:7b".into()),
+                "ollama".into(),
+            ),
         );
     }
     if !has_host(&out, "127.0.0.1:1234") && !has_host(&out, "localhost:1234") {
         push_unique_endpoint(
             &mut out,
-            ResolvedEndpointSecret {
-                info: DiscoveredEndpoint {
-                    id: "local-lmstudio".into(),
-                    label: "LM Studio 本地引擎 (127.0.0.1:1234)".into(),
-                    protocol: "openai".into(),
-                    base_url: "http://127.0.0.1:1234/v1".into(),
-                    model_hint: "local-model".into(),
-                    has_key: false,
-                    key_masked: "本地免 Key".into(),
-                    source_label: "本地推理引擎".into(),
-                    available_models: Vec::new(),
-                    is_local: true,
-                    auth_header_mode: "bearer".into(),
-                    app_id: "local".into(),
-                    app_name: "本机本地推理".into(),
-                    agent_display_name: "LM Studio".into(),
-                    route_summary: summarize_route("http://127.0.0.1:1234/v1", true),
-                    bound_agents: vec!["本机 LM Studio 引擎".into()],
-                    active_model_hint: Some("local-model".into()),
-                    local_reachable: None, health_status: "unknown".into(), health_reason: None,
-                },
-                raw_key: "lm-studio".into(),
-            },
+            make_endpoint(
+                "local-lmstudio".into(),
+                "LM Studio 本地引擎 (127.0.0.1:1234)".into(),
+                "openai",
+                "http://127.0.0.1:1234/v1".into(),
+                "local-model".into(),
+                false,
+                "本地免 Key".into(),
+                "本地推理引擎",
+                Vec::new(),
+                true,
+                "bearer",
+                "local",
+                "本机本地推理",
+                "LM Studio".into(),
+                "本机 LM Studio 引擎".into(),
+                Some("local-model".into()),
+                "lm-studio".into(),
+            ),
         );
     }
 
@@ -2235,7 +2308,7 @@ fn persist_health_cache(data_dir: Option<&Path>, cache: &HealthCacheFile) {
     let Some(dir) = data_dir else {
         return;
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(cache) {
+    if let Ok(bytes) = serde_json::to_vec(cache) {
         let _ = atomic_write_bytes(&health_cache_path(dir), &bytes);
     }
 }
@@ -2266,7 +2339,7 @@ fn has_cjk(s: &str) -> bool {
 }
 
 fn short_error_summary(body: &str) -> Option<String> {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
+    let Ok(v) = serde_json::from_slice::<Value>(body.as_bytes()) else {
         return None;
     };
     let pick = |val: Option<&Value>| -> Option<String> {
@@ -2339,7 +2412,7 @@ pub(crate) fn classify_liveness_post_result(
     }
     let lower = body.to_ascii_lowercase();
     let summary = short_error_summary(body);
-    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let parsed: Option<Value> = serde_json::from_slice(body.as_bytes()).ok();
     let code = parsed.as_ref().and_then(extract_business_code);
 
     let quota_kw = lower.contains("insufficient_balance")
@@ -2504,79 +2577,29 @@ async fn send_liveness_post(
 ) -> Result<(u16, String, u64), String> {
     let base = base_url.trim().trim_end_matches('/');
     let started = Instant::now();
-    let (url, payload, builder) = match protocol {
-        "anthropic" => {
-            let endpoint = if base.ends_with("/v1/messages") {
-                base.to_string()
-            } else if base.ends_with("/v1") {
-                format!("{}/messages", base)
-            } else {
-                format!("{}/v1/messages", base)
-            };
-            let payload = json!({
-                "model": model,
-                "max_tokens": 1,
-                "messages": [{ "role": "user", "content": "1" }]
-            });
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json")
-                .header("anthropic-version", "2023-06-01")
-                .header("User-Agent", "claude-cli/2.1.0");
-            if !api_key.is_empty() {
-                b = b
-                    .header("x-api-key", api_key)
-                    .header("authorization", format!("Bearer {}", api_key));
-            }
-            (endpoint, payload, b)
-        }
-        "gemini" => {
-            let endpoint = if base.contains(":generateContent") {
-                base.to_string()
-            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
-                format!("{}/models/{}:generateContent", base, model)
-            } else {
-                format!("{}/v1beta/models/{}:generateContent", base, model)
-            };
-            let payload = json!({
-                "contents": [{ "role": "user", "parts": [{ "text": "1" }] }],
-                "generationConfig": { "maxOutputTokens": 1 }
-            });
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json");
-            if !api_key.is_empty() {
-                b = b.header("x-goog-api-key", api_key);
-            }
-            (endpoint, payload, b)
-        }
-        _ => {
-            let endpoint = if base.ends_with("/chat/completions") {
-                base.to_string()
-            } else if has_api_version_suffix(base) {
-                format!("{}/chat/completions", base)
-            } else {
-                format!("{}/v1/chat/completions", base)
-            };
-            let payload = json!({
-                "model": model,
-                "max_tokens": 1,
-                "messages": [{ "role": "user", "content": "1" }]
-            });
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json");
-            if !api_key.is_empty() {
-                b = b.header("authorization", format!("Bearer {}", api_key));
-            }
-            (endpoint, payload, b)
-        }
+    let url = build_protocol_endpoint(protocol, base, model, false);
+    let mut builder = build_protocol_post(client, protocol, &url, api_key, false);
+    if protocol == "anthropic" {
+        builder = builder.header("User-Agent", "claude-cli/2.1.0");
+    }
+    let payload = if protocol == "gemini" {
+        json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "1" }] }],
+            "generationConfig": { "maxOutputTokens": 1 }
+        })
+    } else {
+        json!({
+            "model": model,
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "1" }]
+        })
     };
-    let resp = builder
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("请求失败 ({}): {}", extract_host_hint(&url), e))?;
+    let resp = crate::crypto_util::send_json_bytes(
+        builder,
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    )
+    .await
+    .map_err(|e| fp_req_err(Some(&url), &e))?;
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
     Ok((status, body, started.elapsed().as_millis() as u64))
@@ -3017,9 +3040,7 @@ fn build_models_request(
             }
         }
         _ => {
-            if !api_key.is_empty() {
-                b = b.header("authorization", format!("Bearer {}", api_key));
-            }
+            b = fp_bearer(b, api_key);
         }
     }
     b
@@ -3321,7 +3342,7 @@ fn persist_baselines(data_dir: &Path, baselines: &[FingerprintBaseline]) -> Resu
         version: 1,
         baselines: baselines.to_vec(),
     };
-    let bytes = serde_json::to_vec_pretty(&store)?;
+    let bytes = serde_json::to_vec(&store)?;
     atomic_write_bytes(&path, &bytes)
 }
 
@@ -3601,7 +3622,7 @@ fn should_bypass_proxy(base_url: &str) -> bool {
     if let Some(home) = dirs::home_dir() {
         let claude_path = home.join(".claude").join("settings.json");
         if let Ok(raw) = std::fs::read_to_string(&claude_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Ok(v) = serde_json::from_slice::<Value>(raw.as_bytes()) {
                 for key in ["NO_PROXY", "no_proxy"] {
                     if let Some(val) = v.pointer(&format!("/env/{}", key)).and_then(|s| s.as_str()) {
                         if no_proxy_matches(Some(val), &host) {
@@ -3702,7 +3723,12 @@ async fn measure_streaming_ttft_ms(
         }
     }
     let started = std::time::Instant::now();
-    let resp = req.json(&payload).send().await.ok()?;
+    let resp = crate::crypto_util::send_json_bytes(
+        req,
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    )
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -3810,15 +3836,10 @@ fn build_probe_request_with_opts(
     let base = base_url.trim().trim_end_matches('/');
     let budget = effective_probe_max_tokens(protocol, model, max_tokens, with_thinking);
 
-    match protocol {
+    let endpoint = build_protocol_endpoint(protocol, base, model, false);
+    let b = build_protocol_post(client, protocol, &endpoint, api_key, false);
+    let payload = match protocol {
         "anthropic" => {
-            let endpoint = if base.ends_with("/v1/messages") {
-                base.to_string()
-            } else if base.ends_with("/v1") {
-                format!("{}/messages", base)
-            } else {
-                format!("{}/v1/messages", base)
-            };
             let mut payload = json!({
                 "model": model,
                 "max_tokens": budget,
@@ -3844,25 +3865,9 @@ fn build_probe_request_with_opts(
             if with_thinking {
                 payload["thinking"] = json!({ "type": "enabled", "budget_tokens": 1024 });
             }
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json")
-                .header("anthropic-version", "2023-06-01");
-            if !api_key.is_empty() {
-                b = b
-                    .header("x-api-key", api_key)
-                    .header("authorization", format!("Bearer {}", api_key));
-            }
-            (endpoint, payload, b)
+            payload
         }
         "gemini" => {
-            let endpoint = if base.contains(":generateContent") {
-                base.to_string()
-            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
-                format!("{}/models/{}:generateContent", base, model)
-            } else {
-                format!("{}/v1beta/models/{}:generateContent", base, model)
-            };
             let mut gen_cfg = json!({ "maxOutputTokens": budget });
             if let Some(t) = temperature {
                 gen_cfg["temperature"] = json!(t);
@@ -3884,22 +3889,9 @@ fn build_probe_request_with_opts(
                     }]
                 }]);
             }
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json");
-            if !api_key.is_empty() {
-                b = b.header("x-goog-api-key", api_key);
-            }
-            (endpoint, payload, b)
+            payload
         }
         _ => {
-            let endpoint = if base.ends_with("/chat/completions") {
-                base.to_string()
-            } else if has_api_version_suffix(base) {
-                format!("{}/chat/completions", base)
-            } else {
-                format!("{}/v1/chat/completions", base)
-            };
             let mut payload = json!({
                 "model": model,
                 "messages": [{ "role": "user", "content": prompt }],
@@ -3927,15 +3919,10 @@ fn build_probe_request_with_opts(
                 }]);
                 payload["tool_choice"] = json!("auto");
             }
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json");
-            if !api_key.is_empty() {
-                b = b.header("authorization", format!("Bearer {}", api_key));
-            }
-            (endpoint, payload, b)
+            payload
         }
-    }
+    };
+    (endpoint, payload, b)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3966,17 +3953,18 @@ async fn send_probe_http(
         use_max_completion_tokens,
     );
     let started = Instant::now();
-    let resp = req_builder
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("请求失败 ({}): {}", extract_host_hint(&url), e))?;
+    let resp = crate::crypto_util::send_json_bytes(
+        req_builder,
+        serde_json::to_vec(&body).unwrap_or_default(),
+    )
+    .await
+    .map_err(|e| fp_req_err(Some(&url), &e))?;
     let status = resp.status();
     let headers = collect_interesting_headers(resp.headers());
     let raw_body = resp
         .text()
         .await
-        .map_err(|e| format!("读取响应体失败: {}", e))?;
+        .map_err(|e| fp_read_err(&e))?;
     let latency_ms = started.elapsed().as_millis() as u64;
     let _ = url;
     Ok(RawSendResult {
@@ -4069,7 +4057,7 @@ async fn send_llm_probe(
     }
 
     let v: Value =
-        serde_json::from_str(&raw_body).map_err(|e| format!("返回非 JSON ({})", e))?;
+        serde_json::from_slice(raw_body.as_bytes()).map_err(|e| fp_json_err(&e))?;
 
     let mut out = SingleCallOutcome {
         text: String::new(),
@@ -4252,13 +4240,7 @@ async fn probe_prompt_cache(
     model: &str,
 ) -> Result<(Option<u64>, Option<u64>), String> {
     let base = base_url.trim().trim_end_matches('/');
-    let endpoint = if base.ends_with("/v1/messages") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{}/messages", base)
-    } else {
-        format!("{}/v1/messages", base)
-    };
+    let endpoint = build_protocol_endpoint("anthropic", base, "", false);
     // Anthropic requires >= 1024-2048 tokens for cache activation depending on model; ~2300 tokens safely triggers both Sonnet & Opus.
     let block = "The quick brown fox jumps over the lazy dog near the riverbank at dawn. "
         .repeat(190);
@@ -4268,26 +4250,19 @@ async fn probe_prompt_cache(
         "system": [{ "type": "text", "text": block, "cache_control": { "type": "ephemeral" } }],
         "messages": [{ "role": "user", "content": "Reply with the single word OK." }]
     });
-    let mut b = client
-        .post(&endpoint)
-        .header("content-type", "application/json")
-        .header("anthropic-version", "2023-06-01");
-    if !api_key.is_empty() {
-        b = b
-            .header("x-api-key", api_key)
-            .header("authorization", format!("Bearer {}", api_key));
-    }
-    let resp = b
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
+    let b = build_protocol_post(client, "anthropic", &endpoint, api_key, false);
+    let resp = crate::crypto_util::send_json_bytes(
+        b,
+        serde_json::to_vec(&payload).unwrap_or_default(),
+    )
+    .await
+    .map_err(|e| fp_req_err(None, &e))?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| format!("读取响应体失败: {}", e))?;
+    let body = resp.text().await.map_err(|e| fp_read_err(&e))?;
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    let v: Value = serde_json::from_str(&body).map_err(|e| format!("返回非 JSON ({})", e))?;
+    let v: Value = serde_json::from_slice(body.as_bytes()).map_err(|e| fp_json_err(&e))?;
     let read = v
         .pointer("/usage/cache_read_input_tokens")
         .and_then(|n| n.as_u64());
@@ -4349,7 +4324,7 @@ fn compute_report_digest(
     tokenizer_delta: Option<i64>,
     behavioral: &[BehavioralCellResult],
 ) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = crate::crypto_util::sha256_context();
     hasher.update(returned_model.unwrap_or("unknown").as_bytes());
     hasher.update(b"|");
     hasher.update(
@@ -4364,7 +4339,7 @@ fn compute_report_digest(
         hasher.update(b":");
         hasher.update(cell.top_token.as_bytes());
     }
-    let hex_str = hex::encode(hasher.finalize());
+    let hex_str = crate::crypto_util::hex_encode(hasher.finish().as_ref());
     format!(
         "FP-{}-{}",
         hex_str[0..4].to_ascii_uppercase(),
@@ -6534,7 +6509,7 @@ pub(crate) fn parse_sse_event(
             terminal_frame: is_anthropic_stop,
         };
     }
-    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+    let Ok(v) = serde_json::from_slice::<Value>(trimmed.as_bytes()) else {
         return SseEventInfo::default();
     };
     match protocol {
@@ -6647,71 +6622,20 @@ fn build_speed_stream_request(
     } else {
         max_tokens
     };
-    match protocol {
-        "anthropic" => {
-            let endpoint = if base.ends_with("/v1/messages") {
-                base.to_string()
-            } else if base.ends_with("/v1") {
-                format!("{}/messages", base)
-            } else {
-                format!("{}/v1/messages", base)
-            };
-            let payload = json!({
-                "model": model,
-                "max_tokens": budget,
-                "stream": true,
-                "messages": [{ "role": "user", "content": SPEED_TEST_PROMPT }]
-            });
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream")
-                .header("anthropic-version", "2023-06-01");
-            if !api_key.is_empty() {
-                b = b
-                    .header("x-api-key", api_key)
-                    .header("authorization", format!("Bearer {}", api_key));
-            }
-            (endpoint, payload, b)
-        }
-        "gemini" => {
-            let endpoint = if base.contains(":streamGenerateContent") {
-                if base.contains("alt=sse") {
-                    base.to_string()
-                } else if base.contains('?') {
-                    format!("{}&alt=sse", base)
-                } else {
-                    format!("{}?alt=sse", base)
-                }
-            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
-                format!("{}/models/{}:streamGenerateContent?alt=sse", base, model)
-            } else {
-                format!(
-                    "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-                    base, model
-                )
-            };
-            let payload = json!({
-                "contents": [{ "role": "user", "parts": [{ "text": SPEED_TEST_PROMPT }] }],
-                "generationConfig": { "maxOutputTokens": budget }
-            });
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream");
-            if !api_key.is_empty() {
-                b = b.header("x-goog-api-key", api_key);
-            }
-            (endpoint, payload, b)
-        }
+    let endpoint = build_protocol_endpoint(protocol, base, model, true);
+    let b = build_protocol_post(client, protocol, &endpoint, api_key, true);
+    let payload = match protocol {
+        "anthropic" => json!({
+            "model": model,
+            "max_tokens": budget,
+            "stream": true,
+            "messages": [{ "role": "user", "content": SPEED_TEST_PROMPT }]
+        }),
+        "gemini" => json!({
+            "contents": [{ "role": "user", "parts": [{ "text": SPEED_TEST_PROMPT }] }],
+            "generationConfig": { "maxOutputTokens": budget }
+        }),
         _ => {
-            let endpoint = if base.ends_with("/chat/completions") {
-                base.to_string()
-            } else if has_api_version_suffix(base) {
-                format!("{}/chat/completions", base)
-            } else {
-                format!("{}/v1/chat/completions", base)
-            };
             let mut payload = json!({
                 "model": model,
                 "stream": true,
@@ -6725,16 +6649,10 @@ fn build_speed_stream_request(
             if include_stream_options {
                 payload["stream_options"] = json!({ "include_usage": true });
             }
-            let mut b = client
-                .post(&endpoint)
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream");
-            if !api_key.is_empty() {
-                b = b.header("authorization", format!("Bearer {}", api_key));
-            }
-            (endpoint, payload, b)
+            payload
         }
-    }
+    };
+    (endpoint, payload, b)
 }
 
 async fn run_single_speed_round(
@@ -6787,7 +6705,12 @@ async fn run_single_speed_round_with_timeout(
             use_mct,
         );
         let started = Instant::now();
-        let resp = match req.json(&payload).send().await {
+        let resp = match crate::crypto_util::send_json_bytes(
+            req,
+            serde_json::to_vec(&payload).unwrap_or_default(),
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 last_err = Some(format!("请求失败 ({}): {}", extract_host_hint(&endpoint), e));
@@ -6836,7 +6759,7 @@ async fn run_single_speed_round_with_timeout(
         if content_type.contains("application/json") && !content_type.contains("event-stream") {
             let body = resp.text().await.unwrap_or_default();
             let total_ms = started.elapsed().as_millis() as u64;
-            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            if let Ok(v) = serde_json::from_slice::<Value>(body.as_bytes()) {
                 let (text, reported) = extract_non_stream_text_and_usage(protocol, &v);
                 let tokens = reported.or_else(|| {
                     let est = estimate_chunk_tokens(&text);

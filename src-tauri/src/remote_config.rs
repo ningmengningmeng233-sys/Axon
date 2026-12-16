@@ -47,7 +47,7 @@ pub fn parse_ed25519_public_key_str(raw: &str) -> Result<[u8; 32], String> {
         return Err("invalid Ed25519 SPKI PEM length or prefix".into());
     }
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let bytes = hex::decode(trimmed).map_err(|e| format!("invalid hex pubkey: {}", e))?;
+        let bytes = crate::crypto_util::hex_decode(trimmed).map_err(|e| format!("invalid hex pubkey: {}", e))?;
         let mut out = [0u8; 32];
         out.copy_from_slice(&bytes);
         return Ok(out);
@@ -266,7 +266,7 @@ pub fn decode_ed25519_signature(sig_raw: &str) -> Result<Vec<u8>, String> {
         return Err("missing signature".into());
     }
     let bytes = if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(trimmed).map_err(|e| format!("invalid hex signature: {}", e))?
+        crate::crypto_util::hex_decode(trimmed).map_err(|e| format!("invalid hex signature: {}", e))?
     } else {
         base64::engine::general_purpose::STANDARD
             .decode(trimmed)
@@ -297,7 +297,7 @@ pub fn verify_remote_config_json(
         return Err(RemoteConfigError::TooLarge);
     }
     let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| RemoteConfigError::InvalidJson(e.to_string()))?;
+        serde_json::from_slice(raw.as_bytes()).map_err(|e| RemoteConfigError::InvalidJson(e.to_string()))?;
     if !val.is_object() {
         return Err(RemoteConfigError::InvalidSchema(
             "root must be a JSON object".into(),
@@ -766,7 +766,7 @@ mod tests {
 
         // Also supports 128-hex signature
         let canonical = canonicalize_json_value(&base, true).unwrap();
-        let sig_hex = hex::encode(kp.sign(canonical.as_bytes()).as_ref());
+        let sig_hex = crate::crypto_util::hex_encode(kp.sign(canonical.as_bytes()).as_ref());
         let mut hex_val = base.clone();
         hex_val
             .as_object_mut()
@@ -1090,7 +1090,7 @@ mod tests {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _guard = EnvResetGuard(vec!["LINGOHUB_REMOTE_CONFIG_PUBKEY"]);
         let (_, other_pub) = gen_test_keypair();
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_PUBKEY", hex::encode(other_pub));
+        std::env::set_var("LINGOHUB_REMOTE_CONFIG_PUBKEY", crate::crypto_util::hex_encode(&other_pub));
         assert_eq!(resolve_runtime_public_key(), EMBEDDED_PUBLIC_KEY);
         let mgr = RemoteConfigManager::new_in_memory();
         assert_eq!(mgr.pubkey, EMBEDDED_PUBLIC_KEY);
@@ -1108,7 +1108,7 @@ mod tests {
         ]);
 
         let (kp, pub32) = gen_test_keypair();
-        let hex_pub = hex::encode(pub32);
+        let hex_pub = crate::crypto_util::hex_encode(&pub32);
         let b64_pub = base64::engine::general_purpose::STANDARD.encode(pub32);
         let mut spki_der = ED25519_SPKI_PREFIX.to_vec();
         spki_der.extend_from_slice(&pub32);

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod crypto_util;
 pub mod diagnostics;
 pub mod fingerprint;
 pub mod fs_ops;
@@ -111,12 +112,14 @@ pub enum AppError {
 }
 
 impl From<std::io::Error> for AppError {
+    #[inline(never)]
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
     }
 }
 
 impl From<serde_json::Error> for AppError {
+    #[inline(never)]
     fn from(err: serde_json::Error) -> Self {
         Self::Config(err.to_string())
     }
@@ -1497,25 +1500,16 @@ fn handle_ball_native_drop(app: AppHandle, dropped_path: PathBuf) {
                         .unwrap_or("文件夹");
                     let _ = app_sw.emit(EVENT_WORKSPACE_CHANGED, out.workspace_id);
                     emit_ball_state(&app_sw, state.as_ref(), "");
-                    let _ = app_sw.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: format!("已切换文件夹: {}", name),
-                            kind: "done".to_string(),
-                            ttl_ms: 3000,
-                        },
+                    emit_ball_progress_owned(
+                        &app_sw,
+                        format!("已切换文件夹: {}", name),
+                        "done",
+                        3000,
                     );
                 }
                 Ok(out) if out.requires_job_confirm => {
                     open_or_focus_main_panel(&app_sw);
-                    let _ = app_sw.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "有后台任务，请确认".to_string(),
-                            kind: "warn".to_string(),
-                            ttl_ms: 3000,
-                        },
-                    );
+                    emit_ball_warn(&app_sw, "有后台任务，请确认", 3000);
                 }
                 _ => {}
             }
@@ -1695,6 +1689,40 @@ fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelSt
 fn emit_ball_state(app: &AppHandle, state: &AppRuntimeState, label: &str) {
     let payload = state.ball_payload(label.to_string());
     let _ = app.emit(EVENT_BALL_STATE, payload);
+}
+
+#[inline(never)]
+fn emit_ball_progress_owned(app: &AppHandle, label: String, kind: &'static str, ttl_ms: u64) {
+    let _ = app.emit(
+        EVENT_BALL_PROGRESS,
+        BallProgressPayload {
+            label,
+            kind: kind.to_string(),
+            ttl_ms,
+        },
+    );
+}
+
+#[inline(never)]
+fn emit_ball_done(app: &AppHandle, label: &str, ttl_ms: u64) {
+    emit_ball_progress_owned(app, label.to_string(), "done", ttl_ms);
+}
+
+#[inline(never)]
+fn emit_ball_warn(app: &AppHandle, label: &str, ttl_ms: u64) {
+    emit_ball_progress_owned(app, label.to_string(), "warn", ttl_ms);
+}
+
+#[inline(never)]
+fn check_cloud_allowed_or_warn(app: &AppHandle, state: &AppRuntimeState) -> bool {
+    if let Err(err) = state.ensure_cloud_connection_allowed() {
+        state
+            .log_vault
+            .emit_log("WARN", "remote_config", &err.to_string());
+        emit_ball_warn(app, "版本过旧，请先下载新版", 4000);
+        return false;
+    }
+    true
 }
 
 static MAIN_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
@@ -2207,18 +2235,7 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
             emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
         });
         if phase == "Off" || phase == "Error" {
-            if let Err(err) = state.ensure_cloud_connection_allowed() {
-                state
-                    .log_vault
-                    .emit_log("WARN", "remote_config", &err.to_string());
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: "版本过旧，请先下载新版".to_string(),
-                        kind: "warn".to_string(),
-                        ttl_ms: 4000,
-                    },
-                );
+            if !check_cloud_allowed_or_warn(&app, &state) {
                 return;
             }
             let (chosen, proxy_mode) = {
@@ -2251,18 +2268,7 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
 
 fn start_tunnel_kind_async(app: AppHandle, state: Arc<AppRuntimeState>, chosen: TunnelKind) {
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = state.ensure_cloud_connection_allowed() {
-            state
-                .log_vault
-                .emit_log("WARN", "remote_config", &err.to_string());
-            let _ = app.emit(
-                EVENT_BALL_PROGRESS,
-                BallProgressPayload {
-                    label: "版本过旧，请先下载新版".to_string(),
-                    kind: "warn".to_string(),
-                    ttl_ms: 4000,
-                },
-            );
+        if !check_cloud_allowed_or_warn(&app, &state) {
             return;
         }
         let proxy_mode = state
@@ -2339,14 +2345,7 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
                 if st.approval_gate.is_kill_switched() {
                     release_kill_switch_and_sync(st.inner());
                     emit_ball_state(app, st.inner(), "");
-                    let _ = app.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "已恢复".to_string(),
-                            kind: "done".to_string(),
-                            ttl_ms: 1500,
-                        },
-                    );
+                    emit_ball_done(app, "已恢复", 1500);
                 } else {
                     trigger_kill_switch_ui(app, st.inner());
                 }
@@ -2690,15 +2689,24 @@ mod commands {
     use super::*;
     use tauri::State;
 
+    trait CmdStateExt {
+        fn inner(&self) -> &Arc<AppRuntimeState>;
+    }
+    impl CmdStateExt for Arc<AppRuntimeState> {
+        #[inline(always)]
+        fn inner(&self) -> &Arc<AppRuntimeState> {
+            self
+        }
+    }
+
     #[tauri::command]
     pub fn get_app_state(state: State<'_, Arc<AppRuntimeState>>) -> AppStateSnapshot {
         state.snapshot()
     }
 
-    #[tauri::command]
     pub async fn switch_workspace(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         new_root: String,
         terminate_old_jobs: bool,
     ) -> Result<SwitchWorkspaceOutcome, AppError> {
@@ -2750,10 +2758,9 @@ mod commands {
         read_only
     }
 
-    #[tauri::command]
     pub async fn trigger_kill_switch(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<(), AppError> {
         state
             .log_vault
@@ -2772,20 +2779,12 @@ mod commands {
             .log_vault
             .emit_log("INFO", "kill_switch", "Kill Switch released");
         emit_ball_state(&app, state.inner(), "");
-        let _ = app.emit(
-            EVENT_BALL_PROGRESS,
-            BallProgressPayload {
-                label: "已恢复".to_string(),
-                kind: "done".to_string(),
-                ttl_ms: 1500,
-            },
-        );
+        emit_ball_done(&app, "已恢复", 1500);
     }
 
-    #[tauri::command]
     pub async fn start_tunnel(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         kind: Option<TunnelKind>,
     ) -> Result<TunnelState, AppError> {
         state.ensure_cloud_connection_allowed()?;
@@ -2818,10 +2817,9 @@ mod commands {
         Ok(final_state)
     }
 
-    #[tauri::command]
     pub async fn stop_tunnel(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<TunnelState, AppError> {
         {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
@@ -3073,9 +3071,8 @@ mod commands {
         Ok(state.snapshot())
     }
 
-    #[tauri::command]
     pub async fn run_net_diag(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<NetDiagReport, AppError> {
         let mode = state
             .config
@@ -3142,7 +3139,6 @@ mod commands {
         pub label: String,
     }
 
-    #[tauri::command]
     pub async fn pick_shortcut_target(
         app: AppHandle,
         mode: String,
@@ -3233,14 +3229,7 @@ mod commands {
                         let _ = win.destroy();
                     }
                     crate::platform::trim_working_set();
-                    let _ = app.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "已拒绝（命令校验未通过）".to_string(),
-                            kind: "done".to_string(),
-                            ttl_ms: 2200,
-                        },
-                    );
+                    emit_ball_done(&app, "已拒绝（命令校验未通过）", 2200);
                 }
                 emit_ball_state(&app, state.inner(), "");
                 return Err(err);
@@ -3262,27 +3251,20 @@ mod commands {
                 let _ = win.destroy();
             }
             crate::platform::trim_working_set();
-            let _ = app.emit(
-                EVENT_BALL_PROGRESS,
-                BallProgressPayload {
-                    label: if !approved {
-                        "已拒绝"
-                    } else if outcome.was_edited {
-                        "已修改并放行"
-                    } else if outcome.now_full_auto {
-                        "已开启全自动放行"
-                    } else if outcome.trust_ws {
-                        "已信任本文件夹"
-                    } else if outcome.eff_prefix.is_some() {
-                        "已记住同类放行"
-                    } else {
-                        "已放行"
-                    }
-                    .to_string(),
-                    kind: "done".to_string(),
-                    ttl_ms: 1800,
-                },
-            );
+            let done_label = if !approved {
+                "已拒绝"
+            } else if outcome.was_edited {
+                "已修改并放行"
+            } else if outcome.now_full_auto {
+                "已开启全自动放行"
+            } else if outcome.trust_ws {
+                "已信任本文件夹"
+            } else if outcome.eff_prefix.is_some() {
+                "已记住同类放行"
+            } else {
+                "已放行"
+            };
+            emit_ball_done(&app, done_label, 1800);
         }
         emit_ball_state(&app, state.inner(), "");
         Ok(outcome.resolved)
@@ -3436,10 +3418,9 @@ mod commands {
         Ok(stealth)
     }
 
-    #[tauri::command]
     pub async fn expand_ball_window(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         expanded: bool,
         toggle_panel: Option<bool>,
     ) -> Result<(), AppError> {
@@ -3557,6 +3538,39 @@ mod commands {
         Ok(())
     }
 
+    #[inline(never)]
+    fn emit_ball_progress(app: &AppHandle, label: &str, kind: &str, ttl_ms: u64) {
+        let _ = app.emit(
+            EVENT_BALL_PROGRESS,
+            BallProgressPayload {
+                label: label.to_string(),
+                kind: kind.to_string(),
+                ttl_ms,
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn open_main_settings_tab(app: &AppHandle, tab: &'static str, double_retry: bool) {
+        show_or_create_window_bg(
+            app.clone(),
+            "main",
+            false,
+            Some(Box::new(move |app_ready| {
+                let _ = app_ready.emit(EVENT_OPEN_SETTINGS, tab);
+                let app_d = app_ready.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let _ = app_d.emit(EVENT_OPEN_SETTINGS, tab);
+                    if double_retry {
+                        tokio::time::sleep(Duration::from_millis(420)).await;
+                        let _ = app_d.emit(EVENT_OPEN_SETTINGS, tab);
+                    }
+                });
+            })),
+        );
+    }
+
     #[tauri::command]
     pub fn run_ball_menu_action(
         app: AppHandle,
@@ -3629,23 +3643,7 @@ mod commands {
             return Ok(());
         }
         match act {
-            "open_custom_skin_picker" => {
-                show_or_create_window_bg(
-                    app.clone(),
-                    "main",
-                    false,
-                    Some(Box::new(|app_ready| {
-                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
-                        let app_d = app_ready.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(260)).await;
-                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
-                            tokio::time::sleep(Duration::from_millis(420)).await;
-                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "pick-orb-image");
-                        });
-                    })),
-                );
-            }
+            "open_custom_skin_picker" => open_main_settings_tab(&app, "pick-orb-image", true),
             "open_dashboard" => {
                 let _ = open_dashboard_window(app, None, None);
             }
@@ -3668,40 +3666,20 @@ mod commands {
                             state.auth.mcp_token()
                         );
                         let ok = copy_text_to_clipboard_hidden(&ep);
-                        let _ = app.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: if ok {
-                                    "已复制连接地址".to_string()
-                                } else {
-                                    "复制连接地址失败".to_string()
-                                },
-                                kind: if ok { "done" } else { "warn" }.to_string(),
-                                ttl_ms: 2400,
-                            },
+                        emit_ball_progress(
+                            &app,
+                            if ok { "已复制连接地址" } else { "复制连接地址失败" },
+                            if ok { "done" } else { "warn" },
+                            2400,
                         );
                     }
                     TunnelState::Starting
                     | TunnelState::Probing { .. }
                     | TunnelState::DegradedReconnecting { .. } => {
-                        let _ = app.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: "云电脑正在连接中，请稍候再复制".to_string(),
-                                kind: "warn".to_string(),
-                                ttl_ms: 2400,
-                            },
-                        );
+                        emit_ball_progress(&app, "云电脑正在连接中，请稍候再复制", "warn", 2400);
                     }
                     _ => {
-                        let _ = app.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: "尚未开始连接".to_string(),
-                                kind: "warn".to_string(),
-                                ttl_ms: 2400,
-                            },
-                        );
+                        emit_ball_progress(&app, "尚未开始连接", "warn", 2400);
                     }
                 }
             }
@@ -3723,30 +3701,17 @@ mod commands {
                 let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
                 let enabled = prefs.task_watchdog_enabled;
                 let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: if enabled {
-                            "已开启完成提醒".to_string()
-                        } else {
-                            "已关闭完成提醒".to_string()
-                        },
-                        kind: "done".to_string(),
-                        ttl_ms: 2200,
-                    },
+                emit_ball_progress(
+                    &app,
+                    if enabled { "已开启完成提醒" } else { "已关闭完成提醒" },
+                    "done",
+                    2200,
                 );
             }
             "refresh_stats" => {
                 let app_r = app.clone();
                 let st_r = Arc::clone(state.inner());
-                let _ = app_r.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: "正在刷新用量…".to_string(),
-                        kind: "read".to_string(),
-                        ttl_ms: 1800,
-                    },
-                );
+                emit_ball_progress(&app_r, "正在刷新用量…", "read", 1800);
                 tauri::async_runtime::spawn(async move {
                     let cfg = st_r
                         .config
@@ -3756,14 +3721,7 @@ mod commands {
                     let lb_stats = st_r.token_stats.snapshot();
                     let snap = st_r.monitor.refresh_usage(true, &cfg, &lb_stats).await;
                     let _ = app_r.emit(EVENT_MONITOR_UPDATED, &snap);
-                    let _ = app_r.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "已刷新最新用量".to_string(),
-                            kind: "done".to_string(),
-                            ttl_ms: 2000,
-                        },
-                    );
+                    emit_ball_progress(&app_r, "已刷新最新用量", "done", 2000);
                 });
             }
             "cycle_theme" => {
@@ -3799,47 +3757,10 @@ mod commands {
                     },
                 );
                 emit_ball_state(&app, state.inner(), "");
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: format!("皮肤：{}", label_zh),
-                        kind: "done".to_string(),
-                        ttl_ms: 2000,
-                    },
-                );
+                emit_ball_progress(&app, &format!("皮肤：{}", label_zh), "done", 2000);
             }
-            "open_settings" => {
-                show_or_create_window_bg(
-                    app.clone(),
-                    "main",
-                    false,
-                    Some(Box::new(|app_ready| {
-                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "general");
-                        let app_d = app_ready.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(220)).await;
-                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "general");
-                        });
-                    })),
-                );
-            }
-            "open_menu_editor" => {
-                show_or_create_window_bg(
-                    app.clone(),
-                    "main",
-                    false,
-                    Some(Box::new(|app_ready| {
-                        let _ = app_ready.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
-                        let app_d = app_ready.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(260)).await;
-                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
-                            tokio::time::sleep(Duration::from_millis(420)).await;
-                            let _ = app_d.emit(EVENT_OPEN_SETTINGS, "ball-menu-editor");
-                        });
-                    })),
-                );
-            }
+            "open_settings" => open_main_settings_tab(&app, "general", false),
+            "open_menu_editor" => open_main_settings_tab(&app, "ball-menu-editor", true),
             "open_workspace" => {
                 let ws_dir = state
                     .config
@@ -3862,23 +3783,9 @@ mod commands {
                             .arg(&dir)
                             .spawn();
                     }
-                    let _ = app.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "已打开文件夹".to_string(),
-                            kind: "done".to_string(),
-                            ttl_ms: 1800,
-                        },
-                    );
+                    emit_ball_progress(&app, "已打开文件夹", "done", 1800);
                 } else {
-                    let _ = app.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "请先选择给 AI 的文件夹".to_string(),
-                            kind: "warn".to_string(),
-                            ttl_ms: 2200,
-                        },
-                    );
+                    emit_ball_progress(&app, "请先选择给 AI 的文件夹", "warn", 2200);
                 }
             }
             "copy_today_report" => {
@@ -3912,17 +3819,11 @@ mod commands {
                     money_str, tok_str, top_tool
                 );
                 let ok = copy_text_to_clipboard_hidden(&report);
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: if ok {
-                            "已复制今日战报".to_string()
-                        } else {
-                            "复制战报失败".to_string()
-                        },
-                        kind: if ok { "done" } else { "warn" }.to_string(),
-                        ttl_ms: 2200,
-                    },
+                emit_ball_progress(
+                    &app,
+                    if ok { "已复制今日战报" } else { "复制战报失败" },
+                    if ok { "done" } else { "warn" },
+                    2200,
                 );
             }
             "toggle_currency" => {
@@ -3942,17 +3843,11 @@ mod commands {
                 let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
                 let snap = state.monitor.get_snapshot();
                 let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: if next_cny {
-                            "币种：人民币 (¥)".to_string()
-                        } else {
-                            "币种：美元 ($)".to_string()
-                        },
-                        kind: "done".to_string(),
-                        ttl_ms: 1800,
-                    },
+                emit_ball_progress(
+                    &app,
+                    if next_cny { "币种：人民币 (¥)" } else { "币种：美元 ($)" },
+                    "done",
+                    1800,
                 );
             }
             "open_hub_wizard" | "open_hub_services" | "open_hub_qr" => {
@@ -4151,13 +4046,10 @@ mod commands {
                                         );
                                     }
                                     Err(_) => {
-                                        let _ = app.emit(
-                                            EVENT_BALL_PROGRESS,
-                                            BallProgressPayload {
-                                                label: "无效或不安全的网址，已拦截".to_string(),
-                                                kind: "warn".to_string(),
-                                                ttl_ms: 2600,
-                                            },
+                                        emit_ball_warn(
+                                            &app,
+                                            "无效或不安全的网址，已拦截",
+                                            2600,
                                         );
                                     }
                                 }
@@ -4171,29 +4063,25 @@ mod commands {
                                 if local_ok {
                                     use tauri_plugin_opener::OpenerExt;
                                     let _ = app.opener().open_path(p, None::<&str>);
-                                    let _ = app.emit(
-                                        EVENT_BALL_PROGRESS,
-                                        BallProgressPayload {
-                                            label: format!("已打开 {}", item.label),
-                                            kind: "done".to_string(),
-                                            ttl_ms: 1800,
-                                        },
+                                    emit_ball_progress_owned(
+                                        &app,
+                                        format!("已打开 {}", item.label),
+                                        "done",
+                                        1800,
                                     );
                                 }
                             }
                             "snippet" => {
                                 let ok = copy_text_to_clipboard_hidden(&item.target);
-                                let _ = app.emit(
-                                    EVENT_BALL_PROGRESS,
-                                    BallProgressPayload {
-                                        label: if ok {
-                                            format!("已复制 {}", item.label)
-                                        } else {
-                                            "复制失败".to_string()
-                                        },
-                                        kind: if ok { "done" } else { "warn" }.to_string(),
-                                        ttl_ms: 2000,
+                                emit_ball_progress_owned(
+                                    &app,
+                                    if ok {
+                                        format!("已复制 {}", item.label)
+                                    } else {
+                                        "复制失败".to_string()
                                     },
+                                    if ok { "done" } else { "warn" },
+                                    2000,
                                 );
                             }
                             _ => {}
@@ -4205,9 +4093,8 @@ mod commands {
         Ok(())
     }
 
-    #[tauri::command]
     pub async fn add_workspace_folder(
-        app: AppHandle, state: State<'_, Arc<AppRuntimeState>>,
+        app: AppHandle, state: Arc<AppRuntimeState>,
     ) -> Result<bool, AppError> {
         use tauri_plugin_dialog::DialogExt;
         let dialog = app.clone();
@@ -4230,18 +4117,16 @@ mod commands {
         Ok(())
     }
 
-    #[tauri::command]
-    pub async fn workspace_checks(state: State<'_, Arc<AppRuntimeState>>) -> Result<Vec<serde_json::Value>, AppError> {
+    pub async fn workspace_checks(state: Arc<AppRuntimeState>) -> Result<Vec<serde_json::Value>, AppError> {
         let guard = state.path_guard();
         tokio::task::spawn_blocking(move || guard.roots().map(|g| serde_json::json!({
             "path": g.canonical_root(), "read_only": g.read_only, "checks": g.project_checks()
         })).collect::<Vec<_>>()).await.map_err(|e| AppError::Platform(e.to_string()))
     }
 
-    #[tauri::command]
     pub async fn pick_workspace_folder(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<Option<SwitchWorkspaceOutcome>, AppError> {
         use tauri_plugin_dialog::DialogExt;
         let current_dir = state
@@ -4303,10 +4188,9 @@ mod commands {
             .map_err(|e| AppError::Platform(e.to_string()))
     }
 
-    #[tauri::command]
     pub async fn apply_legacy_import(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         legacy_path: Option<String>,
     ) -> Result<LegacyImportApplyOutcome, AppError> {
         let path = if let Some(p) = legacy_path.filter(|s| !s.trim().is_empty()) {
@@ -4455,10 +4339,9 @@ mod commands {
         state.monitor.get_snapshot()
     }
 
-    #[tauri::command]
     pub async fn refresh_monitor_usage(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         force: Option<bool>,
     ) -> Result<MonitorSnapshot, AppError> {
         let cfg = state
@@ -4475,10 +4358,9 @@ mod commands {
         Ok(snap)
     }
 
-    #[tauri::command]
     pub async fn clear_tokscale_cache(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<MonitorSnapshot, AppError> {
         let _ = tokio::task::spawn_blocking(crate::monitor::tokscale::clear_tokscale_cache_dirs)
             .await;
@@ -4494,10 +4376,9 @@ mod commands {
         Ok(snap)
     }
 
-    #[tauri::command]
     pub async fn set_monitor_fast_scan_mode(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         enabled: bool,
     ) -> Result<MonitorSnapshot, AppError> {
         let cfg = {
@@ -4514,10 +4395,9 @@ mod commands {
         Ok(snap)
     }
 
-    #[tauri::command]
     pub async fn mute_limit_provider(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         provider_id: String,
         muted: bool,
     ) -> Result<MonitorSnapshot, AppError> {
@@ -4546,10 +4426,9 @@ mod commands {
         Ok(snap)
     }
 
-    #[tauri::command]
     pub async fn refresh_limits(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         provider_id: Option<String>,
     ) -> Result<Vec<LimitProviderStatus>, AppError> {
         let stored = state
@@ -4583,10 +4462,9 @@ mod commands {
         Ok(updated)
     }
 
-    #[tauri::command]
     pub async fn set_limit_credential(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         provider_id: String,
         secret: String,
         base_url: Option<String>,
@@ -4862,7 +4740,6 @@ mod commands {
         Ok(())
     }
 
-    #[tauri::command]
     pub async fn discover_fingerprint_endpoints(
     ) -> Result<Vec<crate::fingerprint::DiscoveredEndpoint>, String> {
         tokio::task::spawn_blocking(crate::fingerprint::discover_local_endpoints)
@@ -4901,9 +4778,8 @@ mod commands {
         }
     }
 
-    #[tauri::command]
     pub async fn list_fingerprint_models(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         mut request: crate::fingerprint::EndpointModelsRequest,
     ) -> Result<crate::fingerprint::EndpointModelsResponse, AppError> {
         inject_saved_relay_if_needed(
@@ -4932,9 +4808,8 @@ mod commands {
         }
     }
 
-    #[tauri::command]
     pub async fn run_model_fingerprint(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         mut request: crate::fingerprint::FingerprintProbeRequest,
     ) -> Result<crate::fingerprint::FingerprintReport, AppError> {
         inject_saved_relay_if_needed(
@@ -4962,9 +4837,8 @@ mod commands {
         crate::fingerprint::run_fingerprint_probe(&data_dir, request).await
     }
 
-    #[tauri::command]
     pub async fn run_model_speed_test(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         mut req: crate::fingerprint::SpeedTestRequest,
     ) -> Result<crate::fingerprint::SpeedTestReport, String> {
         inject_saved_relay_if_needed(
@@ -5164,9 +5038,8 @@ mod commands {
         crate::fingerprint::delete_baseline(&data_dir, &baseline_id)
     }
 
-    #[tauri::command]
     pub async fn check_fingerprint_endpoints_health(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         force: Option<bool>,
     ) -> Result<Vec<crate::fingerprint::EndpointHealthResult>, String> {
         let data_dir = state.paths.as_ref().map(|p| p.root.clone());
@@ -5194,9 +5067,8 @@ mod commands {
         Ok(())
     }
 
-    #[tauri::command]
     pub async fn get_activity_sessions(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         limit: Option<usize>,
     ) -> Result<Vec<ActivitySessionGroup>, String> {
         let st = Arc::clone(state.inner());
@@ -5233,10 +5105,9 @@ mod commands {
         RollbackSessionResult { restored, errors }
     }
 
-    #[tauri::command]
     pub async fn export_usage_report(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         format: String,
         period: UsagePeriodKey,
     ) -> Result<ExportUsageReportResult, AppError> {
@@ -5303,9 +5174,8 @@ mod commands {
         })
     }
 
-    #[tauri::command]
     pub async fn get_bridge_peers(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<Vec<BridgePeerProfile>, String> {
         Ok(state.bridge_fp.list_peers())
     }
@@ -5323,10 +5193,9 @@ mod commands {
         state.bridge_fp.generate_quiz_prompt(name)
     }
 
-    #[tauri::command]
     pub async fn evaluate_bridge_quiz(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         peer_name: String,
         raw_answer: String,
     ) -> Result<BridgeQuizReport, String> {
@@ -5341,16 +5210,14 @@ mod commands {
         Ok(report)
     }
 
-    #[tauri::command]
     pub async fn list_bridge_quiz_reports(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<Vec<BridgeQuizReport>, String> {
         Ok(state.bridge_fp.list_reports())
     }
 
-    #[tauri::command]
     pub async fn get_hub_snapshot(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         force: Option<bool>,
     ) -> Result<crate::hub::HubSnapshot, AppError> {
         if force.unwrap_or(false) {
@@ -5427,10 +5294,9 @@ mod commands {
         Ok(clean)
     }
 
-    #[tauri::command]
     pub async fn hub_service_action(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         service_id: String,
         action: String,
     ) -> Result<crate::hub::HubActionResult, AppError> {
@@ -5605,10 +5471,9 @@ mod commands {
         }
     }
 
-    #[tauri::command]
     pub async fn hub_helper_action(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         action: String,
     ) -> Result<crate::hub::HubActionResult, AppError> {
         let act = action.trim().to_string();
@@ -5721,9 +5586,8 @@ mod commands {
         }
     }
 
-    #[tauri::command]
     pub async fn hub_adb_connect(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         addr: String,
         pair_code: Option<String>,
     ) -> Result<crate::hub::HubActionResult, AppError> {
@@ -5735,9 +5599,8 @@ mod commands {
         .map_err(|e| AppError::Io(e.to_string()))?
     }
 
-    #[tauri::command]
     pub async fn hub_adb_usb_to_wireless(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::hub::HubActionResult, AppError> {
         let bin_dir = state.paths.as_ref().map(|p| p.bin_dir.clone());
         tokio::task::spawn_blocking(move || crate::hub::usb_to_wireless_adb(bin_dir.as_deref()))
@@ -5752,9 +5615,8 @@ mod commands {
         pub qr_svg: Option<String>,
     }
 
-    #[tauri::command]
     pub async fn hub_start_lan_gate(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         service_id: String,
     ) -> Result<LanGateQrResult, AppError> {
         let sid = service_id.trim().to_string();
@@ -5801,18 +5663,16 @@ mod commands {
         })
     }
 
-    #[tauri::command]
     pub async fn hub_stop_lan_gate(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         service_id: String,
     ) -> Result<(), AppError> {
         state.lan_gate.release_gate(service_id.trim(), GateConsumer::Lan).await;
         Ok(())
     }
 
-    #[tauri::command]
     pub async fn hub_probe_url(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         url: String,
     ) -> Result<crate::hub::HubProbeResult, AppError> {
         let proxy_mode = state
@@ -5834,9 +5694,8 @@ mod commands {
         Ok(copy_text_to_clipboard_hidden(&text))
     }
 
-    #[tauri::command]
     pub async fn hub_one_click_connect(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         service_id: String,
         prefer_public: Option<bool>,
     ) -> Result<crate::hub::HubOneClickConnectResult, AppError> {
@@ -5930,10 +5789,9 @@ mod commands {
         )
     }
 
-    #[tauri::command]
     pub async fn check_app_update_cmd(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::diagnostics::ReleaseCheckResult, AppError> {
         let mode = state
             .config
@@ -5959,10 +5817,9 @@ mod commands {
         state.remote_config.snapshot()
     }
 
-    #[tauri::command]
     pub async fn refresh_remote_config(
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::remote_config::RemoteConfigStateSnapshot, AppError> {
         let mode = state
             .config
@@ -6048,9 +5905,8 @@ mod commands {
         Ok(snap)
     }
 
-    #[tauri::command]
     pub async fn get_away_readiness_env(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<AwayReadinessEnv, AppError> {
         let clients = state.auth.oauth().list_clients();
         let now = now_unix_secs();
@@ -6185,9 +6041,8 @@ mod commands {
         crate::native_host::open_gemini_extension_folder()
     }
 
-    #[tauri::command]
     pub async fn get_pinky_status(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::hub::PinkyStatus, AppError> {
         let has_token = state
             .secrets
@@ -6224,9 +6079,8 @@ mod commands {
         Ok(status)
     }
 
-    #[tauri::command]
     pub async fn set_pinky_bridge_enabled(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         enabled: bool,
     ) -> Result<crate::hub::PinkyStatus, AppError> {
         {
@@ -6238,9 +6092,8 @@ mod commands {
         get_pinky_status(state).await
     }
 
-    #[tauri::command]
     pub async fn save_pinky_agent_token(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         token: String,
     ) -> Result<crate::hub::PinkyStatus, AppError> {
         let cleaned = {
@@ -6260,7 +6113,6 @@ mod commands {
         get_pinky_status(state).await
     }
 
-    #[tauri::command]
     pub async fn launch_pinky_app() -> Result<crate::hub::HubActionResult, AppError> {
         tokio::task::spawn_blocking(crate::hub::pinky::launch_pinky_app)
             .await
@@ -6314,9 +6166,8 @@ mod commands {
         (public_url, cf_only)
     }
 
-    #[tauri::command]
     pub async fn get_webquota_status(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
         let wq_cfg = state
@@ -6336,9 +6187,8 @@ mod commands {
             .build_status(&wq_cfg, tunnel_url.as_deref()))
     }
 
-    #[tauri::command]
     pub async fn webquota_enable(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         enabled: bool,
     ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
@@ -6452,9 +6302,8 @@ mod commands {
             .build_status(&wq_cfg, tunnel_url.as_deref()))
     }
 
-    #[tauri::command]
     pub async fn webquota_test_prompt(
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::webquota::WebQuotaTestPromptResult, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
         state
@@ -6481,9 +6330,9 @@ mod commands {
                 | crate::webquota::client_tx::ClientAction::Update
         ) {
             let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
-                crate::webquota::client_tx::FusionError::new(
+                crate::webquota::client_tx::ferr(
                     crate::webquota::client_tx::FusionErrorCode::Unavailable,
-                    e.to_string(),
+                    &e.to_string(),
                     false,
                     "retry_later",
                 )
@@ -6571,19 +6420,54 @@ mod commands {
         })
     }
 
-    #[tauri::command]
-    pub async fn webquota_connect_antigravity(
-        window: tauri::WebviewWindow,
-        app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
-        target: String,
-    ) -> Result<crate::webquota::connect::WebQuotaConnectResult, AppError> {
-        crate::webquota::client_tx::verify_client_command_window(&window)
+    #[inline(never)]
+    fn resolve_verified_client_target(
+        window: &tauri::WebviewWindow,
+        target: &str,
+    ) -> Result<
+        (
+            crate::webquota::client_tx::ClientTargetId,
+            crate::webquota::client_tx::ClientTargetPaths,
+        ),
+        AppError,
+    > {
+        crate::webquota::client_tx::verify_client_command_window(window)
             .map_err(|e| AppError::Security(e.message))?;
-        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
+        let target_id = crate::webquota::client_tx::ClientTargetId::parse(target)
             .map_err(|e| AppError::Config(e.message))?;
         let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
             .map_err(|e| AppError::Config(e.message))?;
+        Ok((target_id, paths))
+    }
+
+async fn commit_client_plan_with_approval(
+        app: AppHandle,
+        state: Arc<AppRuntimeState>,
+        plan: crate::webquota::client_tx::PreparedClientPlan,
+        title: String,
+        desc: String,
+    ) -> Result<crate::webquota::client_tx::ClientCommitDetails, AppError> {
+        let coord = state.webquota.client_tx();
+        let sink = make_client_approval_sink(app, Arc::clone(&state));
+        crate::webquota::connect::request_plan_approval_and_commit(
+            coord,
+            &state.approval_gate,
+            plan,
+            title,
+            desc,
+            sink.as_ref(),
+        )
+        .await
+        .map_err(|e| AppError::Security(e.message))
+    }
+
+    pub async fn webquota_connect_antigravity(
+        window: tauri::WebviewWindow,
+        app: AppHandle,
+        state: Arc<AppRuntimeState>,
+        target: String,
+    ) -> Result<crate::webquota::connect::WebQuotaConnectResult, AppError> {
+        let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
         let wq_cfg = state
             .config
@@ -6597,8 +6481,9 @@ mod commands {
             api_key: wq_secrets.local_key,
             models: state.webquota.cached_models(),
         };
-        let coord = state.webquota.client_tx();
-        let plan = coord
+        let plan = state
+            .webquota
+            .client_tx()
             .preview(
                 &paths,
                 crate::webquota::client_tx::ClientAction::Attach,
@@ -6608,20 +6493,17 @@ mod commands {
                 None,
             )
             .map_err(|e| AppError::Io(e.message))?;
-        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
-        let details = crate::webquota::connect::request_plan_approval_and_commit(
-            coord,
-            &state.approval_gate,
+        let details = commit_client_plan_with_approval(
+            app,
+            Arc::clone(state.inner()),
             plan,
             format!("一键接入 {} 客户端配置", target_id.folder_name()),
             format!(
                 "将向 {} 的模型配置写入网页额度本地中继端点，改前已加密保存回滚快照。",
                 target_id.folder_name()
             ),
-            sink.as_ref(),
         )
-        .await
-        .map_err(|e| AppError::Security(e.message))?;
+        .await?;
         Ok(crate::webquota::connect::WebQuotaConnectResult {
             path: paths.connections_path.to_string_lossy().into_owned(),
             backup_path: details.backup_ref,
@@ -6635,12 +6517,7 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         target: String,
     ) -> Result<crate::webquota::connect::WebQuotaRevertPlan, AppError> {
-        crate::webquota::client_tx::verify_client_command_window(&window)
-            .map_err(|e| AppError::Security(e.message))?;
-        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
-            .map_err(|e| AppError::Config(e.message))?;
-        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
-            .map_err(|e| AppError::Config(e.message))?;
+        let (_, paths) = resolve_verified_client_target(&window, &target)?;
         crate::webquota::connect::preview_revert_antigravity_with_coord(
             state.webquota.client_tx(),
             &paths,
@@ -6648,23 +6525,18 @@ mod commands {
         .map_err(|e| AppError::Io(e.message))
     }
 
-    #[tauri::command]
     pub async fn webquota_revert_antigravity(
         window: tauri::WebviewWindow,
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         target: String,
         confirm_conflicts: Option<Vec<String>>,
         expected_snapshot_token: Option<String>,
     ) -> Result<crate::webquota::connect::WebQuotaRevertResult, AppError> {
-        crate::webquota::client_tx::verify_client_command_window(&window)
-            .map_err(|e| AppError::Security(e.message))?;
-        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
-            .map_err(|e| AppError::Config(e.message))?;
-        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
-            .map_err(|e| AppError::Config(e.message))?;
-        let coord = state.webquota.client_tx();
-        let plan = coord
+        let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
+        let plan = state
+            .webquota
+            .client_tx()
             .preview(
                 &paths,
                 crate::webquota::client_tx::ClientAction::Withdraw,
@@ -6674,20 +6546,17 @@ mod commands {
                 expected_snapshot_token.as_deref(),
             )
             .map_err(|e| AppError::Io(e.message))?;
-        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
-        let details = crate::webquota::connect::request_plan_approval_and_commit(
-            coord,
-            &state.approval_gate,
+        let details = commit_client_plan_with_approval(
+            app,
+            Arc::clone(state.inner()),
             plan,
             format!("撤回 {} 网页额度接入配置", target_id.folder_name()),
             format!(
                 "将从 {} 安全撤回网页额度受管配置并还原至干净基准 H1，用户自建配置将保留。",
                 target_id.folder_name()
             ),
-            sink.as_ref(),
         )
-        .await
-        .map_err(|e| AppError::Security(e.message))?;
+        .await?;
         let applied = matches!(
             details.result.state,
             crate::webquota::client_tx::CommitOutcomeState::Applied
@@ -6704,40 +6573,32 @@ mod commands {
         })
     }
 
-    #[tauri::command]
     pub async fn webquota_restore_legacy_backup(
         window: tauri::WebviewWindow,
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         target: String,
     ) -> Result<bool, AppError> {
-        crate::webquota::client_tx::verify_client_command_window(&window)
-            .map_err(|e| AppError::Security(e.message))?;
-        let target_id = crate::webquota::client_tx::ClientTargetId::parse(&target)
-            .map_err(|e| AppError::Config(e.message))?;
-        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target_id)
-            .map_err(|e| AppError::Config(e.message))?;
-        let coord = state.webquota.client_tx();
-        let plan = coord
+        let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
+        let plan = state
+            .webquota
+            .client_tx()
             .preview_restore_legacy_backup(&paths)
             .map_err(|e| AppError::Io(e.message))?;
         if plan.preview.plan_id.is_none() {
             return Ok(false);
         }
-        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
-        let details = crate::webquota::connect::request_plan_approval_and_commit(
-            coord,
-            &state.approval_gate,
+        let details = commit_client_plan_with_approval(
+            app,
+            Arc::clone(state.inner()),
             plan,
             format!("整份恢复 {} 旧版配置备份", target_id.folder_name()),
             format!(
                 "将使用历史备份文件覆盖 {} 当前的 model-connections.json，请确认后执行。",
                 target_id.folder_name()
             ),
-            sink.as_ref(),
         )
-        .await
-        .map_err(|e| AppError::Security(e.message))?;
+        .await?;
         Ok(matches!(
             details.result.state,
             crate::webquota::client_tx::CommitOutcomeState::Applied
@@ -6777,11 +6638,10 @@ mod commands {
         )
     }
 
-    #[tauri::command]
     pub async fn wq_request_approval(
         window: tauri::WebviewWindow,
         app: AppHandle,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         plan_id: String,
     ) -> Result<String, crate::webquota::client_tx::FusionError> {
         crate::webquota::metrics::verify_dashboard_command_window(&window)?;
@@ -6797,14 +6657,14 @@ mod commands {
         match decision {
             crate::security::approval::ApprovalDecision::ApprovedOnce => Ok(request_id),
             crate::security::approval::ApprovalDecision::KillSwitched => {
-                Err(crate::webquota::client_tx::FusionError::new(
+                Err(crate::webquota::client_tx::ferr(
                     crate::webquota::client_tx::FusionErrorCode::Denied,
                     "已触发紧急断开，网页额度操作已取消",
                     false,
                     "release_kill_switch",
                 ))
             }
-            _ => Err(crate::webquota::client_tx::FusionError::new(
+            _ => Err(crate::webquota::client_tx::ferr(
                 crate::webquota::client_tx::FusionErrorCode::Denied,
                 "用户拒绝或未确认本次网页额度操作",
                 false,
@@ -6813,10 +6673,9 @@ mod commands {
         }
     }
 
-    #[tauri::command]
     pub async fn wq_apply(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         plan_id: String,
         request_id: String,
     ) -> Result<crate::webquota::client_tx::CommitResult, crate::webquota::client_tx::FusionError>
@@ -6831,9 +6690,9 @@ mod commands {
         )?;
 
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
-            crate::webquota::client_tx::FusionError::new(
+            crate::webquota::client_tx::ferr(
                 crate::webquota::client_tx::FusionErrorCode::Unavailable,
-                e.to_string(),
+                &e.to_string(),
                 false,
                 "retry_later",
             )
@@ -6879,7 +6738,7 @@ mod commands {
                 if state.webquota.effective_mode(&wq_cfg)
                     == crate::webquota::route::WebQuotaMode::Attached
                 {
-                    return Err(crate::webquota::client_tx::FusionError::new(
+                    return Err(crate::webquota::client_tx::ferr(
                         crate::webquota::client_tx::FusionErrorCode::Denied,
                         "外部连接模式不支持启停外部账号",
                         false,
@@ -6985,10 +6844,9 @@ mod commands {
     }
 
     #[cfg(all(windows, feature = "fusion-p1"))]
-    #[tauri::command]
     pub async fn cage_status_once(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::monitor::cage::CageView, crate::webquota::client_tx::FusionError> {
         crate::monitor::cage::verify_cage_command_window(&window)?;
         let st = Arc::clone(state.inner());
@@ -6997,7 +6855,7 @@ mod commands {
         })
         .await
         .map_err(|_| {
-            crate::webquota::client_tx::FusionError::new(
+            crate::webquota::client_tx::ferr(
                 crate::webquota::client_tx::FusionErrorCode::Unavailable,
                 "读取本机状态任务异常终止",
                 true,
@@ -7202,150 +7060,345 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler({
-            macro_rules! build_invoke_handler {
-                ($($extra:path),* $(,)?) => {
-                    tauri::generate_handler![
-                        commands::get_app_state,
-            commands::switch_workspace,
-            commands::toggle_workspace_readonly,
-            commands::trigger_kill_switch,
-            commands::release_kill_switch,
-            commands::start_tunnel,
-            commands::stop_tunnel,
-            commands::save_settings,
-            commands::run_net_diag,
-            commands::start_oauth_pairing,
-            commands::revoke_oauth_client,
-            commands::get_pending_approval,
-            commands::clear_ball_custom_skin,
-            commands::set_ball_custom_skin,
-            commands::pick_shortcut_target,
-            commands::resolve_approval,
-            commands::set_workspace_trust,
-            commands::set_workspace_full_auto,
-            commands::focus_approval_window,
-            commands::undo_checkpoint,
-            commands::set_ball_stealth_options,
-            commands::expand_ball_window,
-            commands::begin_ball_drag,
-            commands::update_ball_drag,
-            commands::end_ball_drag,
-            commands::show_ball_context_menu,
-            commands::pick_workspace_folder,
-            commands::add_workspace_folder,
-            commands::remove_workspace_folder,
-            commands::workspace_checks,
-            commands::open_path_in_explorer,
-            commands::apply_legacy_import,
-            commands::reset_mcp_token,
-            commands::get_recent_logs,
-            commands::get_autostart,
-            commands::set_autostart,
-            commands::get_token_stats,
-            commands::get_workspace_rules,
-            commands::save_workspace_rules,
-            commands::quit_app,
-            commands::get_monitor_snapshot,
-            commands::refresh_monitor_usage,
-            commands::clear_tokscale_cache,
-            commands::set_monitor_fast_scan_mode,
-            commands::mute_limit_provider,
-            commands::refresh_limits,
-            commands::set_limit_credential,
-            commands::set_window_behavior,
-            commands::update_appearance,
-            commands::update_monitor_config,
-            commands::set_toggle_shortcut,
-            commands::set_edge_dock,
-            commands::set_auto_reconnect_tunnel,
-            commands::open_dashboard_window,
-            commands::close_dashboard_window,
-            commands::discover_fingerprint_endpoints,
-            commands::list_fingerprint_models,
-            commands::list_fingerprint_baselines,
-            commands::run_model_fingerprint,
-            commands::run_model_speed_test,
-            commands::save_fingerprint_baseline,
-            commands::delete_fingerprint_baseline,
-            commands::check_fingerprint_endpoints_health,
-            commands::list_saved_relays,
-            commands::save_relay_station,
-            commands::delete_saved_relay,
-            commands::record_saved_relay_result,
-            commands::get_activity_sessions,
-            commands::rollback_session,
-            commands::export_usage_report,
-            commands::get_bridge_peers,
-            commands::get_bridge_quiz_prompt,
-            commands::evaluate_bridge_quiz,
-            commands::list_bridge_quiz_reports,
-            commands::get_ball_menu_state,
-            commands::run_ball_menu_action,
-            commands::get_hub_snapshot,
-            commands::save_hub_services,
-            commands::hub_service_action,
-            commands::hub_helper_action,
-            commands::hub_adb_connect,
-            commands::hub_adb_usb_to_wireless,
-            commands::hub_start_lan_gate,
-            commands::hub_stop_lan_gate,
-            commands::hub_probe_url,
-            commands::generate_qr_svg_cmd,
-            commands::copy_text_clipboard,
-            commands::hub_one_click_connect,
-            commands::open_external_url,
-            commands::list_recent_checkpoints,
-            commands::copy_portable_to_desktop_cmd,
-            commands::export_redacted_diagnostics_cmd,
-            commands::check_app_update_cmd,
-            commands::get_remote_config_state,
-            commands::refresh_remote_config,
-            commands::get_background_image,
-            commands::set_background_image,
-            commands::revoke_command_prefix,
-            commands::show_main_panel,
-            commands::get_away_readiness_env,
-            commands::get_gemini_bridge_status,
-            commands::issue_gemini_path_token,
-            commands::revoke_gemini_path_token,
-            commands::register_gemini_extension_host,
-            commands::open_gemini_extension_folder,
-            commands::get_pinky_status,
-            commands::set_pinky_bridge_enabled,
-            commands::save_pinky_agent_token,
-            commands::launch_pinky_app,
-            commands::list_owner_notes,
-            commands::cancel_owner_note,
-            commands::enqueue_owner_note,
-            commands::get_webquota_status,
-            commands::webquota_enable,
-            commands::webquota_copy_key,
-            commands::webquota_copy_remote_url,
-            commands::webquota_rotate_key,
-            commands::webquota_set_remote,
-            commands::webquota_test_prompt,
-            commands::client_preview,
-            commands::client_commit,
-            commands::wq_plan,
-            commands::wq_request_approval,
-            commands::wq_apply,
-            commands::wq_snapshot,
-            commands::wq_check,
-            commands::webquota_connect_antigravity,
-            commands::webquota_preview_revert_antigravity,
-            commands::webquota_revert_antigravity,
-            commands::webquota_restore_legacy_backup,
-            $($extra,)*
-                    ]
-                };
+            trait IntoIpcErr {
+                fn into_ipc_err(self) -> tauri::ipc::InvokeError;
             }
-            #[cfg(all(windows, feature = "fusion-p1"))]
-            {
-                build_invoke_handler!(commands::cage_candidate, commands::cage_status_once)
+            impl IntoIpcErr for AppError {
+                #[inline(never)]
+                fn into_ipc_err(self) -> tauri::ipc::InvokeError {
+                    self.into()
+                }
             }
-            #[cfg(not(all(windows, feature = "fusion-p1")))]
-            {
-                build_invoke_handler!()
+            impl IntoIpcErr for String {
+                #[inline(never)]
+                fn into_ipc_err(self) -> tauri::ipc::InvokeError {
+                    self.into()
+                }
+            }
+            impl IntoIpcErr for crate::webquota::client_tx::FusionError {
+                #[inline(never)]
+                fn into_ipc_err(self) -> tauri::ipc::InvokeError {
+                    self.into()
+                }
+            }
+            #[inline(never)]
+            fn ipc_body<T: tauri::ipc::IpcResponse>(
+                v: T,
+            ) -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+                v.body().map_err(Into::into)
+            }
+            #[inline(always)]
+            fn ipc_finish<T: tauri::ipc::IpcResponse, E: IntoIpcErr>(
+                res: Result<T, E>,
+            ) -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+                match res {
+                    Ok(v) => ipc_body(v),
+                    Err(e) => Err(e.into_ipc_err()),
+                }
+            }
+            #[inline(never)]
+            fn respond_async_boxed(
+                resolver: tauri::ipc::InvokeResolver<tauri::Wry>,
+                fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError>> + Send>>,
+            ) {
+                resolver.respond_async_serialized(fut);
+            }
+            #[inline(never)]
+            fn respond_sync_boxed(
+                resolver: tauri::ipc::InvokeResolver<tauri::Wry>,
+                res: Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError>,
+            ) {
+                resolver.respond(res);
+            }
+            #[inline(never)]
+            fn cmd_err_key(key: &'static str) -> tauri::ipc::InvokeError {
+                tauri::ipc::InvokeError::from(key)
+            }
+            #[inline(never)]
+            fn cmd_state<'a>(
+                message: &'a tauri::ipc::InvokeMessage<tauri::Wry>,
+            ) -> Result<tauri::State<'a, Arc<AppRuntimeState>>, tauri::ipc::InvokeError> {
+                message
+                    .webview_ref()
+                    .try_state()
+                    .ok_or_else(|| cmd_err_key("state"))
+            }
+            #[inline(never)]
+            fn cmd_state_arc(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+            ) -> Result<Arc<AppRuntimeState>, tauri::ipc::InvokeError> {
+                cmd_state(message).map(|s| Arc::clone(s.inner()))
+            }
+            #[inline(never)]
+            fn cmd_app(message: &tauri::ipc::InvokeMessage<tauri::Wry>) -> AppHandle {
+                message.webview().app_handle().clone()
+            }
+            #[inline(never)]
+            fn cmd_win(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+            ) -> Result<tauri::WebviewWindow, tauri::ipc::InvokeError> {
+                let empty_acl = None;
+                tauri::ipc::CommandArg::from_command(tauri::ipc::CommandItem {
+                    plugin: None,
+                    name: "",
+                    key: "window",
+                    message,
+                    acl: &empty_acl,
+                })
+            }
+            #[inline(never)]
+            fn cmd_json_val<'a>(
+                message: &'a tauri::ipc::InvokeMessage<tauri::Wry>,
+                key: &'static str,
+            ) -> Result<&'a serde_json::Value, tauri::ipc::InvokeError> {
+                match message.payload() {
+                    tauri::ipc::InvokeBody::Json(v) => {
+                        Ok(v.get(key).unwrap_or(&serde_json::Value::Null))
+                    }
+                    tauri::ipc::InvokeBody::Raw(_) => {
+                        Err(tauri::ipc::InvokeError::from("expected json payload"))
+                    }
+                }
+            }
+            #[inline(never)]
+            fn cmd_de_err(e: serde_json::Error) -> tauri::ipc::InvokeError {
+                tauri::ipc::InvokeError::from_error(e)
+            }
+            #[inline(never)]
+            fn cmd_json_bytes(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+                key: &'static str,
+            ) -> Result<Vec<u8>, tauri::ipc::InvokeError> {
+                serde_json::to_vec(cmd_json_val(message, key)?).map_err(cmd_de_err)
+            }
+            fn cmd_arg<T: serde::de::DeserializeOwned>(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+                key: &'static str,
+            ) -> Result<T, tauri::ipc::InvokeError> {
+                serde_json::from_slice(&cmd_json_bytes(message, key)?).map_err(cmd_de_err)
+            }
+            #[inline(never)]
+            fn cmd_str(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+                key: &'static str,
+            ) -> Result<String, tauri::ipc::InvokeError> {
+                cmd_json_val(message, key)?
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| cmd_err_key(key))
+            }
+            #[inline(never)]
+            fn cmd_ostr(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+                key: &'static str,
+            ) -> Result<Option<String>, tauri::ipc::InvokeError> {
+                match cmd_json_val(message, key)? {
+                    serde_json::Value::Null => Ok(None),
+                    serde_json::Value::String(s) => Ok(Some(s.clone())),
+                    _ => Err(cmd_err_key(key)),
+                }
+            }
+            #[inline(never)]
+            fn cmd_bool(
+                message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+                key: &'static str,
+            ) -> Result<bool, tauri::ipc::InvokeError> {
+                cmd_json_val(message, key)?
+                    .as_bool()
+                    .ok_or_else(|| cmd_err_key(key))
+            }
+            macro_rules! cmd_val_expr {
+                ($msg:ident, $cmd:literal, s) => { cmd_state(&$msg)? };
+                ($msg:ident, $cmd:literal, a) => { cmd_app(&$msg) };
+                ($msg:ident, $cmd:literal, w) => { cmd_win(&$msg)? };
+                ($msg:ident, $cmd:literal, (jstr $k:literal)) => { cmd_str(&$msg, $k)? };
+                ($msg:ident, $cmd:literal, (jostr $k:literal)) => { cmd_ostr(&$msg, $k)? };
+                ($msg:ident, $cmd:literal, (jbool $k:literal)) => { cmd_bool(&$msg, $k)? };
+                ($msg:ident, $cmd:literal, (j $k:literal)) => { cmd_arg(&$msg, $k)? };
+            }
+            macro_rules! sync_arm {
+                ($invoke:ident, $cmd:literal, res, $func:path $(, $arg:tt)*) => {{
+                    #[allow(unused_variables)]
+                    let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
+                    let out = (|| -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+                        let res = $func($(cmd_val_expr!(message, $cmd, $arg),)*);
+                        ipc_finish(res)
+                    })();
+                    respond_sync_boxed(resolver, out);
+                    return true;
+                }};
+                ($invoke:ident, $cmd:literal, val, $func:path $(, $arg:tt)*) => {{
+                    #[allow(unused_variables)]
+                    let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
+                    let out = (|| -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+                        let v = $func($(cmd_val_expr!(message, $cmd, $arg),)*);
+                        ipc_body(v)
+                    })();
+                    respond_sync_boxed(resolver, out);
+                    return true;
+                }};
+            }
+            macro_rules! cmd_async_expr {
+                ($msg:ident, $cmd:literal, s) => { cmd_state_arc(&$msg)? };
+                ($msg:ident, $cmd:literal, a) => { cmd_app(&$msg) };
+                ($msg:ident, $cmd:literal, w) => { cmd_win(&$msg)? };
+                ($msg:ident, $cmd:literal, (jstr $k:literal)) => { cmd_str(&$msg, $k)? };
+                ($msg:ident, $cmd:literal, (jostr $k:literal)) => { cmd_ostr(&$msg, $k)? };
+                ($msg:ident, $cmd:literal, (jbool $k:literal)) => { cmd_bool(&$msg, $k)? };
+                ($msg:ident, $cmd:literal, (j $k:literal)) => { cmd_arg(&$msg, $k)? };
+            }
+            macro_rules! async_arm {
+                ($invoke:ident, $cmd:literal, $func:path $(, $arg:tt)*) => {{
+                    #[allow(unused_variables)]
+                    let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
+                    match (|| -> Result<_, tauri::ipc::InvokeError> {
+                        Ok($func($(cmd_async_expr!(message, $cmd, $arg),)*))
+                    })() {
+                        Ok(fut) => respond_async_boxed(
+                            resolver,
+                            Box::pin(async move { ipc_finish(fut.await) }),
+                        ),
+                        Err(err) => respond_sync_boxed(resolver, Err(err)),
+                    }
+                    return true;
+                }};
+            }
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| -> bool {
+                match invoke.message.command() {
+                    "get_app_state" => sync_arm!(invoke, "get_app_state", val, commands::get_app_state, s),
+                    "toggle_workspace_readonly" => sync_arm!(invoke, "toggle_workspace_readonly", val, commands::toggle_workspace_readonly, a, s, (jbool "readOnly")),
+                    "release_kill_switch" => sync_arm!(invoke, "release_kill_switch", val, commands::release_kill_switch, a, s),
+                    "save_settings" => sync_arm!(invoke, "save_settings", res, commands::save_settings, a, s, (j "payload")),
+                    "start_oauth_pairing" => sync_arm!(invoke, "start_oauth_pairing", val, commands::start_oauth_pairing, s, (j "ttlSecs")),
+                    "revoke_oauth_client" => sync_arm!(invoke, "revoke_oauth_client", val, commands::revoke_oauth_client, s, (jstr "clientId")),
+                    "get_pending_approval" => sync_arm!(invoke, "get_pending_approval", val, commands::get_pending_approval, s),
+                    "clear_ball_custom_skin" => sync_arm!(invoke, "clear_ball_custom_skin", val, commands::clear_ball_custom_skin, a),
+                    "set_ball_custom_skin" => sync_arm!(invoke, "set_ball_custom_skin", res, commands::set_ball_custom_skin, a, (jstr "dataUrl")),
+                    "resolve_approval" => sync_arm!(invoke, "resolve_approval", res, commands::resolve_approval, a, s, (jstr "id"), (jbool "approved"), (jbool "rememberSession"), (jostr "editedCommand"), (j "trustWorkspace"), (jostr "allowSimilarPrefix"), (jostr "grantMode")),
+                    "set_workspace_trust" => sync_arm!(invoke, "set_workspace_trust", val, commands::set_workspace_trust, a, s, (jbool "trusted")),
+                    "set_workspace_full_auto" => sync_arm!(invoke, "set_workspace_full_auto", res, commands::set_workspace_full_auto, a, s, (jbool "enabled"), (jostr "workspaceId")),
+                    "focus_approval_window" => sync_arm!(invoke, "focus_approval_window", val, commands::focus_approval_window, a, s),
+                    "undo_checkpoint" => sync_arm!(invoke, "undo_checkpoint", res, commands::undo_checkpoint, s, (jostr "checkpointId"), (j "recentMinutes")),
+                    "set_ball_stealth_options" => sync_arm!(invoke, "set_ball_stealth_options", res, commands::set_ball_stealth_options, a, s, (j "stealth")),
+                    "begin_ball_drag" => sync_arm!(invoke, "begin_ball_drag", res, commands::begin_ball_drag, a, s),
+                    "update_ball_drag" => sync_arm!(invoke, "update_ball_drag", res, commands::update_ball_drag, a, (j "dx"), (j "dy")),
+                    "end_ball_drag" => sync_arm!(invoke, "end_ball_drag", res, commands::end_ball_drag, a, s),
+                    "show_ball_context_menu" => sync_arm!(invoke, "show_ball_context_menu", res, commands::show_ball_context_menu, a, s),
+                    "remove_workspace_folder" => sync_arm!(invoke, "remove_workspace_folder", res, commands::remove_workspace_folder, a, s, (j "path")),
+                    "open_path_in_explorer" => sync_arm!(invoke, "open_path_in_explorer", res, commands::open_path_in_explorer, a, s, (jstr "target")),
+                    "reset_mcp_token" => sync_arm!(invoke, "reset_mcp_token", res, commands::reset_mcp_token, a, s),
+                    "get_recent_logs" => sync_arm!(invoke, "get_recent_logs", val, commands::get_recent_logs, s),
+                    "get_autostart" => sync_arm!(invoke, "get_autostart", val, commands::get_autostart, a),
+                    "set_autostart" => sync_arm!(invoke, "set_autostart", res, commands::set_autostart, a, (jbool "enabled")),
+                    "get_token_stats" => sync_arm!(invoke, "get_token_stats", val, commands::get_token_stats, s),
+                    "get_workspace_rules" => sync_arm!(invoke, "get_workspace_rules", res, commands::get_workspace_rules, s),
+                    "save_workspace_rules" => sync_arm!(invoke, "save_workspace_rules", res, commands::save_workspace_rules, s, (jstr "ignore_text"), (jstr "rules_text")),
+                    "quit_app" => sync_arm!(invoke, "quit_app", val, commands::quit_app, a),
+                    "get_monitor_snapshot" => sync_arm!(invoke, "get_monitor_snapshot", val, commands::get_monitor_snapshot, s),
+                    "set_window_behavior" => sync_arm!(invoke, "set_window_behavior", res, commands::set_window_behavior, a, s, (j "behavior")),
+                    "update_appearance" => sync_arm!(invoke, "update_appearance", res, commands::update_appearance, a, s, (j "appearance")),
+                    "update_monitor_config" => sync_arm!(invoke, "update_monitor_config", res, commands::update_monitor_config, a, s, (j "patch")),
+                    "set_toggle_shortcut" => sync_arm!(invoke, "set_toggle_shortcut", res, commands::set_toggle_shortcut, a, s, (jstr "shortcut")),
+                    "set_edge_dock" => sync_arm!(invoke, "set_edge_dock", res, commands::set_edge_dock, a, s, (jbool "enabled"), (jostr "side")),
+                    "set_auto_reconnect_tunnel" => sync_arm!(invoke, "set_auto_reconnect_tunnel", res, commands::set_auto_reconnect_tunnel, s, (jbool "enabled")),
+                    "open_dashboard_window" => sync_arm!(invoke, "open_dashboard_window", res, commands::open_dashboard_window, a, (jostr "initialTab"), (jostr "modelHint")),
+                    "close_dashboard_window" => sync_arm!(invoke, "close_dashboard_window", res, commands::close_dashboard_window, a),
+                    "list_fingerprint_baselines" => sync_arm!(invoke, "list_fingerprint_baselines", val, commands::list_fingerprint_baselines, s),
+                    "save_fingerprint_baseline" => sync_arm!(invoke, "save_fingerprint_baseline", res, commands::save_fingerprint_baseline, s, (jstr "name"), (j "report")),
+                    "delete_fingerprint_baseline" => sync_arm!(invoke, "delete_fingerprint_baseline", res, commands::delete_fingerprint_baseline, s, (jstr "baselineId")),
+                    "list_saved_relays" => sync_arm!(invoke, "list_saved_relays", val, commands::list_saved_relays, s),
+                    "save_relay_station" => sync_arm!(invoke, "save_relay_station", res, commands::save_relay_station, s, (jostr "id"), (jstr "name"), (jostr "protocol"), (jstr "baseUrl"), (jostr "apiKey"), (jostr "defaultModel")),
+                    "delete_saved_relay" => sync_arm!(invoke, "delete_saved_relay", res, commands::delete_saved_relay, s, (jstr "id")),
+                    "record_saved_relay_result" => sync_arm!(invoke, "record_saved_relay_result", res, commands::record_saved_relay_result, s, (jstr "id"), (jstr "verdict"), (j "score"), (jstr "model")),
+                    "rollback_session" => sync_arm!(invoke, "rollback_session", val, commands::rollback_session, s, (j "checkpointIds")),
+                    "get_bridge_quiz_prompt" => sync_arm!(invoke, "get_bridge_quiz_prompt", val, commands::get_bridge_quiz_prompt, s, (jostr "targetName")),
+                    "get_ball_menu_state" => sync_arm!(invoke, "get_ball_menu_state", val, commands::get_ball_menu_state, s),
+                    "run_ball_menu_action" => sync_arm!(invoke, "run_ball_menu_action", res, commands::run_ball_menu_action, a, s, (jstr "action")),
+                    "save_hub_services" => sync_arm!(invoke, "save_hub_services", res, commands::save_hub_services, s, (j "services")),
+                    "generate_qr_svg_cmd" => sync_arm!(invoke, "generate_qr_svg_cmd", res, commands::generate_qr_svg_cmd, (jstr "content")),
+                    "copy_text_clipboard" => sync_arm!(invoke, "copy_text_clipboard", res, commands::copy_text_clipboard, (jstr "text")),
+                    "open_external_url" => sync_arm!(invoke, "open_external_url", res, commands::open_external_url, a, (jstr "url")),
+                    "list_recent_checkpoints" => sync_arm!(invoke, "list_recent_checkpoints", val, commands::list_recent_checkpoints, s, (j "limit")),
+                    "copy_portable_to_desktop_cmd" => sync_arm!(invoke, "copy_portable_to_desktop_cmd", res, commands::copy_portable_to_desktop_cmd, s),
+                    "export_redacted_diagnostics_cmd" => sync_arm!(invoke, "export_redacted_diagnostics_cmd", val, commands::export_redacted_diagnostics_cmd, s, (jostr "netDiagNote")),
+                    "get_remote_config_state" => sync_arm!(invoke, "get_remote_config_state", val, commands::get_remote_config_state, s),
+                    "get_background_image" => sync_arm!(invoke, "get_background_image", res, commands::get_background_image, s),
+                    "set_background_image" => sync_arm!(invoke, "set_background_image", res, commands::set_background_image, a, s, (jostr "dataUrl")),
+                    "revoke_command_prefix" => sync_arm!(invoke, "revoke_command_prefix", val, commands::revoke_command_prefix, a, s, (jstr "workspaceId"), (jstr "prefix")),
+                    "show_main_panel" => sync_arm!(invoke, "show_main_panel", val, commands::show_main_panel, a),
+                    "get_gemini_bridge_status" => sync_arm!(invoke, "get_gemini_bridge_status", val, commands::get_gemini_bridge_status, s),
+                    "issue_gemini_path_token" => sync_arm!(invoke, "issue_gemini_path_token", res, commands::issue_gemini_path_token, s),
+                    "revoke_gemini_path_token" => sync_arm!(invoke, "revoke_gemini_path_token", val, commands::revoke_gemini_path_token, s),
+                    "register_gemini_extension_host" => sync_arm!(invoke, "register_gemini_extension_host", res, commands::register_gemini_extension_host, (jstr "browser"), (jstr "extensionId")),
+                    "open_gemini_extension_folder" => sync_arm!(invoke, "open_gemini_extension_folder", res, commands::open_gemini_extension_folder),
+                    "list_owner_notes" => sync_arm!(invoke, "list_owner_notes", val, commands::list_owner_notes, s),
+                    "cancel_owner_note" => sync_arm!(invoke, "cancel_owner_note", val, commands::cancel_owner_note, s, (jstr "id")),
+                    "enqueue_owner_note" => sync_arm!(invoke, "enqueue_owner_note", res, commands::enqueue_owner_note, s, (jostr "clientTag"), (jstr "message"), (jostr "mode")),
+                    "webquota_copy_key" => sync_arm!(invoke, "webquota_copy_key", res, commands::webquota_copy_key, s, (jstr "kind")),
+                    "webquota_copy_remote_url" => sync_arm!(invoke, "webquota_copy_remote_url", res, commands::webquota_copy_remote_url, s),
+                    "webquota_rotate_key" => sync_arm!(invoke, "webquota_rotate_key", res, commands::webquota_rotate_key, s, (jstr "kind")),
+                    "webquota_set_remote" => sync_arm!(invoke, "webquota_set_remote", res, commands::webquota_set_remote, s, (jbool "enabled")),
+                    "client_preview" => sync_arm!(invoke, "client_preview", res, commands::client_preview, w, s, (j "target"), (j "action"), (jostr "routeRef")),
+                    "client_commit" => sync_arm!(invoke, "client_commit", res, commands::client_commit, w, s, (jstr "planId"), (jstr "requestId")),
+                    "wq_plan" => sync_arm!(invoke, "wq_plan", res, commands::wq_plan, w, s, (j "instance"), (j "action"), (j "accountRefs"), (jostr "componentRef"), (jostr "presetRef")),
+                    "wq_snapshot" => sync_arm!(invoke, "wq_snapshot", res, commands::wq_snapshot, w, s, (j "instance")),
+                    "wq_check" => sync_arm!(invoke, "wq_check", res, commands::wq_check, w, s, (j "instance")),
+                    "webquota_preview_revert_antigravity" => sync_arm!(invoke, "webquota_preview_revert_antigravity", res, commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
+                    #[cfg(all(windows, feature = "fusion-p1"))] "cage_candidate" => sync_arm!(invoke, "cage_candidate", res, commands::cage_candidate, w),
+                    "switch_workspace" => async_arm!(invoke, "switch_workspace", commands::switch_workspace, a, s, (jstr "newRoot"), (jbool "terminateOldJobs")),
+                    "trigger_kill_switch" => async_arm!(invoke, "trigger_kill_switch", commands::trigger_kill_switch, a, s),
+                    "start_tunnel" => async_arm!(invoke, "start_tunnel", commands::start_tunnel, a, s, (j "kind")),
+                    "stop_tunnel" => async_arm!(invoke, "stop_tunnel", commands::stop_tunnel, a, s),
+                    "run_net_diag" => async_arm!(invoke, "run_net_diag", commands::run_net_diag, s),
+                    "pick_shortcut_target" => async_arm!(invoke, "pick_shortcut_target", commands::pick_shortcut_target, a, (jstr "mode")),
+                    "expand_ball_window" => async_arm!(invoke, "expand_ball_window", commands::expand_ball_window, a, s, (jbool "expanded"), (j "togglePanel")),
+                    "add_workspace_folder" => async_arm!(invoke, "add_workspace_folder", commands::add_workspace_folder, a, s),
+                    "workspace_checks" => async_arm!(invoke, "workspace_checks", commands::workspace_checks, s),
+                    "pick_workspace_folder" => async_arm!(invoke, "pick_workspace_folder", commands::pick_workspace_folder, a, s),
+                    "apply_legacy_import" => async_arm!(invoke, "apply_legacy_import", commands::apply_legacy_import, a, s, (jostr "legacyPath")),
+                    "refresh_monitor_usage" => async_arm!(invoke, "refresh_monitor_usage", commands::refresh_monitor_usage, a, s, (j "force")),
+                    "clear_tokscale_cache" => async_arm!(invoke, "clear_tokscale_cache", commands::clear_tokscale_cache, a, s),
+                    "set_monitor_fast_scan_mode" => async_arm!(invoke, "set_monitor_fast_scan_mode", commands::set_monitor_fast_scan_mode, a, s, (jbool "enabled")),
+                    "mute_limit_provider" => async_arm!(invoke, "mute_limit_provider", commands::mute_limit_provider, a, s, (jstr "providerId"), (jbool "muted")),
+                    "refresh_limits" => async_arm!(invoke, "refresh_limits", commands::refresh_limits, a, s, (jostr "providerId")),
+                    "set_limit_credential" => async_arm!(invoke, "set_limit_credential", commands::set_limit_credential, a, s, (jstr "providerId"), (jstr "secret"), (jostr "baseUrl")),
+                    "discover_fingerprint_endpoints" => async_arm!(invoke, "discover_fingerprint_endpoints", commands::discover_fingerprint_endpoints),
+                    "list_fingerprint_models" => async_arm!(invoke, "list_fingerprint_models", commands::list_fingerprint_models, s, (j "request")),
+                    "run_model_fingerprint" => async_arm!(invoke, "run_model_fingerprint", commands::run_model_fingerprint, s, (j "request")),
+                    "run_model_speed_test" => async_arm!(invoke, "run_model_speed_test", commands::run_model_speed_test, s, (j "req")),
+                    "check_fingerprint_endpoints_health" => async_arm!(invoke, "check_fingerprint_endpoints_health", commands::check_fingerprint_endpoints_health, s, (j "force")),
+                    "get_activity_sessions" => async_arm!(invoke, "get_activity_sessions", commands::get_activity_sessions, s, (j "limit")),
+                    "export_usage_report" => async_arm!(invoke, "export_usage_report", commands::export_usage_report, a, s, (jstr "format"), (j "period")),
+                    "get_bridge_peers" => async_arm!(invoke, "get_bridge_peers", commands::get_bridge_peers, s),
+                    "evaluate_bridge_quiz" => async_arm!(invoke, "evaluate_bridge_quiz", commands::evaluate_bridge_quiz, a, s, (jstr "peerName"), (jstr "rawAnswer")),
+                    "list_bridge_quiz_reports" => async_arm!(invoke, "list_bridge_quiz_reports", commands::list_bridge_quiz_reports, s),
+                    "get_hub_snapshot" => async_arm!(invoke, "get_hub_snapshot", commands::get_hub_snapshot, s, (j "force")),
+                    "hub_service_action" => async_arm!(invoke, "hub_service_action", commands::hub_service_action, a, s, (jstr "serviceId"), (jstr "action")),
+                    "hub_helper_action" => async_arm!(invoke, "hub_helper_action", commands::hub_helper_action, a, s, (jstr "action")),
+                    "hub_adb_connect" => async_arm!(invoke, "hub_adb_connect", commands::hub_adb_connect, s, (jstr "addr"), (jostr "pairCode")),
+                    "hub_adb_usb_to_wireless" => async_arm!(invoke, "hub_adb_usb_to_wireless", commands::hub_adb_usb_to_wireless, s),
+                    "hub_start_lan_gate" => async_arm!(invoke, "hub_start_lan_gate", commands::hub_start_lan_gate, s, (jstr "serviceId")),
+                    "hub_stop_lan_gate" => async_arm!(invoke, "hub_stop_lan_gate", commands::hub_stop_lan_gate, s, (jstr "serviceId")),
+                    "hub_probe_url" => async_arm!(invoke, "hub_probe_url", commands::hub_probe_url, s, (jstr "url")),
+                    "hub_one_click_connect" => async_arm!(invoke, "hub_one_click_connect", commands::hub_one_click_connect, s, (jstr "serviceId"), (j "preferPublic")),
+                    "check_app_update_cmd" => async_arm!(invoke, "check_app_update_cmd", commands::check_app_update_cmd, a, s),
+                    "refresh_remote_config" => async_arm!(invoke, "refresh_remote_config", commands::refresh_remote_config, a, s),
+                    "get_away_readiness_env" => async_arm!(invoke, "get_away_readiness_env", commands::get_away_readiness_env, s),
+                    "get_pinky_status" => async_arm!(invoke, "get_pinky_status", commands::get_pinky_status, s),
+                    "set_pinky_bridge_enabled" => async_arm!(invoke, "set_pinky_bridge_enabled", commands::set_pinky_bridge_enabled, s, (jbool "enabled")),
+                    "save_pinky_agent_token" => async_arm!(invoke, "save_pinky_agent_token", commands::save_pinky_agent_token, s, (jstr "token")),
+                    "launch_pinky_app" => async_arm!(invoke, "launch_pinky_app", commands::launch_pinky_app),
+                    "get_webquota_status" => async_arm!(invoke, "get_webquota_status", commands::get_webquota_status, s),
+                    "webquota_enable" => async_arm!(invoke, "webquota_enable", commands::webquota_enable, s, (jbool "enabled")),
+                    "webquota_test_prompt" => async_arm!(invoke, "webquota_test_prompt", commands::webquota_test_prompt, s),
+                    "webquota_connect_antigravity" => async_arm!(invoke, "webquota_connect_antigravity", commands::webquota_connect_antigravity, w, a, s, (jstr "target")),
+                    "webquota_revert_antigravity" => async_arm!(invoke, "webquota_revert_antigravity", commands::webquota_revert_antigravity, w, a, s, (jstr "target"), (j "confirmConflicts"), (jostr "expectedSnapshotToken")),
+                    "webquota_restore_legacy_backup" => async_arm!(invoke, "webquota_restore_legacy_backup", commands::webquota_restore_legacy_backup, w, a, s, (jstr "target")),
+                    "wq_request_approval" => async_arm!(invoke, "wq_request_approval", commands::wq_request_approval, w, a, s, (jstr "planId")),
+                    "wq_apply" => async_arm!(invoke, "wq_apply", commands::wq_apply, w, s, (jstr "planId"), (jstr "requestId")),
+                    #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", commands::cage_status_once, w, s),
+                    _ => false,
+                }
             }
         })
         .on_menu_event(|app, event| {
@@ -7430,14 +7483,7 @@ pub fn run() {
                     if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
                         let denied = handle_approve_window_close_requested(st.inner());
                         if denied > 0 {
-                            let _ = app.emit(
-                                EVENT_BALL_PROGRESS,
-                                BallProgressPayload {
-                                    label: "已拒绝".to_string(),
-                                    kind: "done".to_string(),
-                                    ttl_ms: 1500,
-                                },
-                            );
+                            emit_ball_done(app, "已拒绝", 1500);
                         }
                         emit_ball_state(app, st.inner(), "");
                     }
@@ -7562,14 +7608,7 @@ pub fn run() {
                             .is_ok()
                     {
                         let _ = app_401.emit(EVENT_MCP_UNAUTHORIZED, ());
-                        let _ = app_401.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: "连接密码已更新 · 点我复制新地址".to_string(),
-                                kind: "warn".to_string(),
-                                ttl_ms: 5200,
-                            },
-                        );
+                        emit_ball_warn(&app_401, "连接密码已更新 · 点我复制新地址", 5200);
                     }
                 })));
             }
@@ -7741,14 +7780,7 @@ pub fn run() {
                 state_for_setup.task_watchdog.start(
                     move |ev| {
                         let _ = app_wd.emit(EVENT_TASK_COMPLETED, ev.clone());
-                        let _ = app_wd.emit(
-                            EVENT_BALL_PROGRESS,
-                            BallProgressPayload {
-                                label: ev.summary.clone(),
-                                kind: "done".to_string(),
-                                ttl_ms: 4200,
-                            },
-                        );
+                        emit_ball_progress_owned(&app_wd, ev.summary.clone(), "done", 4200);
                     },
                     move |pulse| {
                         let _ = app_pulse.emit(EVENT_BALL_LIVE_PULSE, pulse);
@@ -7815,14 +7847,7 @@ pub fn run() {
                         let ev = st_conn.record_legal_mcp_connection(ws_id, folder_name, tool_name);
                         let _ = app_conn.emit(EVENT_MCP_CONNECTED, &ev);
                         if ev.first_time {
-                            let _ = app_conn.emit(
-                                EVENT_BALL_PROGRESS,
-                                BallProgressPayload {
-                                    label: "云电脑已经连上了".to_string(),
-                                    kind: "done".to_string(),
-                                    ttl_ms: 4200,
-                                },
-                            );
+                            emit_ball_done(&app_conn, "云电脑已经连上了", 4200);
                         }
                     }));
             }
@@ -7868,13 +7893,11 @@ pub fn run() {
                 let app_rem = handle.clone();
                 let st_rem = Arc::clone(&state_for_setup);
                 state_for_setup.approval_gate.set_reminder_sink(Arc::new(move |_req| {
-                    let _ = app_rem.emit(
-                        EVENT_BALL_PROGRESS,
-                        BallProgressPayload {
-                            label: "审批已等待超 10 分钟，请点开确认".to_string(),
-                            kind: "approval".to_string(),
-                            ttl_ms: 0,
-                        },
+                    emit_ball_progress_owned(
+                        &app_rem,
+                        "审批已等待超 10 分钟，请点开确认".to_string(),
+                        "approval",
+                        0,
                     );
                     focus_or_open_approval(&app_rem, &st_rem);
                     crate::platform::send_system_notification(

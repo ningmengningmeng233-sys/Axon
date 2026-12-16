@@ -1,6 +1,8 @@
+use crate::webquota::instance::{restrict_dir_perms, restrict_file_perms};
 use async_trait::async_trait;
 use crate::config::ProxyMode;
 use crate::tunnel::net_diag::{normalize_proxy_entry, resolve_proxy_url};
+use crate::webquota::client_tx::{build_local_http_client, fmt_err};
 use crate::webquota::route::{ReadyRole, ReadyV1};
 pub use crate::webquota::GatewayStatus;
 use crate::webquota::WebQuotaSecrets;
@@ -119,7 +121,7 @@ enum LaunchFailure {
 struct RealManagedProcess {
     child: Option<Child>,
     #[cfg(windows)]
-    job: Option<win32job::Job>,
+    job: Option<crate::platform::win::KillOnCloseJob>,
     #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(unix)]
@@ -433,6 +435,34 @@ fn prune_and_check_recovery_budget(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn take_and_kill(child_arc: &AsyncMutex<Option<Box<dyn ManagedProcess>>>) {
+    let mut old = {
+        let mut guard = child_arc.lock().await;
+        guard.take()
+    };
+    if let Some(ref mut p) = old {
+        p.kill_and_wait().await;
+    }
+}
+
+fn finish_stopped_with_reason(
+    stop_reason_arc: &StdRwLock<Option<String>>,
+    status_arc: &StdRwLock<GatewayStatus>,
+    ready_tx: &mut Option<oneshot::Sender<Result<(), String>>>,
+    reason: String,
+) {
+    if let Ok(mut sr) = stop_reason_arc.write() {
+        *sr = Some(reason.clone());
+    }
+    if let Ok(mut g) = status_arc.write() {
+        *g = GatewayStatus::Stopped;
+    }
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(Err(reason));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_lifecycle_loop(
     my_gen: u64,
     cancel: CancellationToken,
@@ -499,16 +529,12 @@ async fn run_lifecycle_loop(
             None
         }
         Err(LaunchFailure::NonRetryable(reason, msg)) => {
-            let full = format!("{} ({})", msg, reason.as_str());
-            if let Ok(mut sr) = stop_reason_arc.write() {
-                *sr = Some(full.clone());
-            }
-            if let Ok(mut g) = status_arc.write() {
-                *g = GatewayStatus::Stopped;
-            }
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err(full));
-            }
+            finish_stopped_with_reason(
+                &stop_reason_arc,
+                &status_arc,
+                &mut ready_tx,
+                fmt_err(&msg, &reason.as_str()),
+            );
             return;
         }
         Err(LaunchFailure::Retryable(err)) => {
@@ -545,15 +571,7 @@ async fn run_lifecycle_loop(
                         "5 分钟内恢复次数已达上限（{} 次），已停止自动重启: {}",
                         policy.max_recoveries_per_window, last_error
                     );
-                    if let Ok(mut sr) = stop_reason_arc.write() {
-                        *sr = Some(limit_msg.clone());
-                    }
-                    if let Ok(mut g) = status_arc.write() {
-                        *g = GatewayStatus::Stopped;
-                    }
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(limit_msg));
-                    }
+                    finish_stopped_with_reason(&stop_reason_arc, &status_arc, &mut ready_tx, limit_msg);
                     return;
                 }
 
@@ -621,13 +639,12 @@ async fn run_lifecycle_loop(
                         break;
                     }
                     Err(LaunchFailure::NonRetryable(reason, msg)) => {
-                        let full = format!("{} ({})", msg, reason.as_str());
-                        if let Ok(mut sr) = stop_reason_arc.write() {
-                            *sr = Some(full);
-                        }
-                        if let Ok(mut g) = status_arc.write() {
-                            *g = GatewayStatus::Stopped;
-                        }
+                        finish_stopped_with_reason(
+                            &stop_reason_arc,
+                            &status_arc,
+                            &mut ready_tx,
+                            fmt_err(&msg, &reason.as_str()),
+                        );
                         return;
                     }
                     Err(LaunchFailure::Retryable(err)) => {
@@ -669,11 +686,8 @@ async fn run_lifecycle_loop(
                     HealthCheckOutcome::ProbeFailed(reason) => {
                         consecutive_health_failures = consecutive_health_failures.saturating_add(1);
                         if consecutive_health_failures >= policy.health_failure_threshold {
-                            let mut old = guard.take();
                             drop(guard);
-                            if let Some(ref mut p) = old {
-                                p.kill_and_wait().await;
-                            }
+                            take_and_kill(&child_arc).await;
                             PollDecision::Recover(format!(
                                 "连续 {} 次健康检查失败: {}",
                                 consecutive_health_failures, reason
@@ -683,20 +697,14 @@ async fn run_lifecycle_loop(
                         }
                     }
                     HealthCheckOutcome::ProcessExited(reason) => {
-                        let mut old = guard.take();
                         drop(guard);
-                        if let Some(ref mut p) = old {
-                            p.kill_and_wait().await;
-                        }
+                        take_and_kill(&child_arc).await;
                         PollDecision::Recover(reason)
                     }
                     HealthCheckOutcome::NonRetryable(reason, msg) => {
-                        let mut old = guard.take();
                         drop(guard);
-                        if let Some(ref mut p) = old {
-                            p.kill_and_wait().await;
-                        }
-                        PollDecision::StopNonRetryable(format!("{} ({})", msg, reason.as_str()))
+                        take_and_kill(&child_arc).await;
+                        PollDecision::StopNonRetryable(fmt_err(&msg, &reason.as_str()))
                     }
                 },
                 None => PollDecision::Recover("网关进程未运行".to_string()),
@@ -720,12 +728,7 @@ async fn run_lifecycle_loop(
                 pending_backoff_error = Some(reason);
             }
             PollDecision::StopNonRetryable(msg) => {
-                if let Ok(mut sr) = stop_reason_arc.write() {
-                    *sr = Some(msg);
-                }
-                if let Ok(mut g) = status_arc.write() {
-                    *g = GatewayStatus::Stopped;
-                }
+                finish_stopped_with_reason(&stop_reason_arc, &status_arc, &mut ready_tx, msg);
                 return;
             }
         }
@@ -754,7 +757,7 @@ async fn spawn_and_wait_ready(
         .parent()
         .ok_or_else(|| LaunchFailure::Retryable("无效网关数据库路径".to_string()))?;
     std::fs::create_dir_all(db_parent)
-        .map_err(|e| LaunchFailure::Retryable(format!("创建网页额度数据目录失败: {}", e)))?;
+        .map_err(|e| LaunchFailure::Retryable(fmt_err("创建网页额度数据目录失败", &e)))?;
     restrict_dir_perms(db_parent);
 
     if spec.db_path.is_file() {
@@ -782,12 +785,8 @@ async fn spawn_and_wait_ready(
 
     #[cfg(windows)]
     let win_job = {
-        use win32job::{ExtendedLimitInfo, Job};
-        let mut info = ExtendedLimitInfo::new();
-        info.limit_kill_on_job_close();
-        let job = Job::create_with_limit_info(&info).map_err(|e| {
-            LaunchFailure::Retryable(format!("创建网关 Job Object 失败: {}", e))
-        })?;
+        let job = crate::platform::win::KillOnCloseJob::create_kill_on_close()
+            .map_err(|e| LaunchFailure::Retryable(fmt_err("创建网关 Job Object 失败", &e)))?;
         cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
         job
     };
@@ -810,7 +809,7 @@ async fn spawn_and_wait_ready(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| LaunchFailure::Retryable(format!("启动网页额度网关失败: {}", e)))?;
+        .map_err(|e| LaunchFailure::Retryable(fmt_err("启动网页额度网关失败", &e)))?;
 
     #[cfg(unix)]
     let (liveness_write_fd, pgid) = {
@@ -839,12 +838,7 @@ async fn spawn_and_wait_ready(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| LaunchFailure::Retryable(format!("创建网关探活客户端失败: {}", e)))?;
+    let client = build_local_http_client(2, 2).map_err(LaunchFailure::Retryable)?;
 
     let models_url = format!("http://127.0.0.1:{}/v1/models", spec.gateway_port);
     let auth_header = format!("Bearer {}", spec.secrets.gateway_api_key);
@@ -924,30 +918,6 @@ async fn spawn_and_wait_ready(
     }
 }
 
-fn restrict_dir_perms(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-}
-
-fn restrict_file_perms(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfigVerifyReport {
     pub web_channel: bool,
@@ -978,127 +948,102 @@ pub async fn apply_runtime_config_verified(
     base: &str,
     admin_token: &str,
 ) -> Result<RuntimeConfigVerifyReport, String> {
+    const BOOL_TUNING: &[(&str, bool)] = &[
+        ("web_channel", true),
+        ("multi_turn", false),
+        ("auto_delete_conversation", true),
+    ];
+    const INT_TUNING: &[(&str, i64)] = &[
+        ("max_prompt_bytes", 128000),
+        ("stream_idle_timeout_sec", 180),
+        ("request_timeout_sec", 360),
+        ("proxy_cooldown_min", 1),
+        ("per_ip_concurrent", 16),
+        ("per_ip_rpm", 60),
+        ("per_ip_rph", 1200),
+    ];
+
     let clean_base = base.trim_end_matches('/');
     let url = format!("{}/admin/api/config", clean_base);
     let auth_header = format!("Bearer {}", admin_token);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("初始化管理请求失败: {}", e))?;
+    let client = build_local_http_client(5, 5)?;
 
-    let get_resp = client
-        .get(&url)
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .send()
-        .await
-        .map_err(|e| format!("读取网关运行配置失败: {}", e))?;
-    if !get_resp.status().is_success() {
-        return Err(format!(
-            "读取网关运行配置返回 HTTP {}",
-            get_resp.status().as_u16()
-        ));
-    }
-
-    let doc: serde_json::Value = get_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析网关运行配置失败: {}", e))?;
+    let doc = fetch_admin_json(&client, &url, &auth_header, "读取网关运行配置").await?;
     let mut cfg_doc = unwrap_gateway_config_object(doc)?;
     let obj = cfg_doc
         .as_object_mut()
         .ok_or_else(|| "网关运行配置不是 JSON 对象".to_string())?;
 
     // Q1–Q5 verified gateway tuning keys (strictly keeping max_prompt_bytes=128000 for message.txt threshold).
-    obj.insert("web_channel".to_string(), serde_json::json!(true));
-    obj.insert("multi_turn".to_string(), serde_json::json!(false));
-    obj.insert("max_prompt_bytes".to_string(), serde_json::json!(128000));
-    obj.insert(
-        "stream_idle_timeout_sec".to_string(),
-        serde_json::json!(180),
-    );
-    obj.insert("request_timeout_sec".to_string(), serde_json::json!(360));
-    obj.insert(
-        "auto_delete_conversation".to_string(),
-        serde_json::json!(true),
-    );
-    obj.insert("proxy_cooldown_min".to_string(), serde_json::json!(1));
-    obj.insert("per_ip_concurrent".to_string(), serde_json::json!(16));
-    obj.insert("per_ip_rpm".to_string(), serde_json::json!(60));
-    obj.insert("per_ip_rph".to_string(), serde_json::json!(1200));
+    for &(k, v) in BOOL_TUNING {
+        obj.insert(k.to_string(), serde_json::Value::Bool(v));
+    }
+    for &(k, v) in INT_TUNING {
+        obj.insert(k.to_string(), serde_json::Value::from(v));
+    }
 
-    let put_resp = client
-        .put(&url)
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .json(&cfg_doc)
-        .send()
-        .await
-        .map_err(|e| format!("写入网关运行配置失败: {}", e))?;
+    let put_resp = crate::crypto_util::send_json_value(
+        client
+            .put(&url)
+            .header(reqwest::header::AUTHORIZATION, &auth_header),
+        &cfg_doc,
+    )
+    .await
+    .map_err(|e| fmt_err("写入网关运行配置失败", &e))?;
     if !put_resp.status().is_success() {
-        return Err(format!(
-            "写入网关运行配置返回 HTTP {}",
-            put_resp.status().as_u16()
-        ));
+        return Err(fmt_err("写入网关运行配置返回 HTTP", &put_resp.status().as_u16()));
     }
 
     // Read-back verification (GET /admin/api/config after PUT).
-    let verify_resp = client
-        .get(&url)
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .send()
-        .await
-        .map_err(|e| format!("回读核验网关运行配置失败: {}", e))?;
-    if !verify_resp.status().is_success() {
-        return Err(format!(
-            "回读核验网关运行配置返回 HTTP {}",
-            verify_resp.status().as_u16()
-        ));
-    }
-    let verify_doc: serde_json::Value = verify_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析回读核验配置失败: {}", e))?;
+    let verify_doc = fetch_admin_json(&client, &url, &auth_header, "回读核验网关运行配置").await?;
     let verified = unwrap_gateway_config_object(verify_doc)?;
     let vobj = verified
         .as_object()
         .ok_or_else(|| "回读核验配置不是 JSON 对象".to_string())?;
 
-    let expect_bool = |key: &str, expected: bool| -> Result<bool, String> {
-        let actual = vobj.get(key).and_then(|v| v.as_bool());
-        if actual == Some(expected) {
-            Ok(expected)
-        } else {
-            Err(format!(
-                "回读核验失败: {} 期望 {}, 实际 {:?}",
-                key, expected, actual
-            ))
+    for &(k, expected) in BOOL_TUNING {
+        if vobj.get(k).and_then(|v| v.as_bool()) != Some(expected) {
+            return Err(format!("回读核验失败: {} 期望 {}", k, expected));
         }
-    };
-    let expect_i64 = |key: &str, expected: i64| -> Result<i64, String> {
-        let actual = vobj.get(key).and_then(|v| v.as_i64());
-        if actual == Some(expected) {
-            Ok(expected)
-        } else {
-            Err(format!(
-                "回读核验失败: {} 期望 {}, 实际 {:?}",
-                key, expected, actual
-            ))
+    }
+    for &(k, expected) in INT_TUNING {
+        if vobj.get(k).and_then(|v| v.as_i64()) != Some(expected) {
+            return Err(format!("回读核验失败: {} 期望 {}", k, expected));
         }
-    };
+    }
 
     Ok(RuntimeConfigVerifyReport {
-        web_channel: expect_bool("web_channel", true)?,
-        multi_turn: expect_bool("multi_turn", false)?,
-        max_prompt_bytes: expect_i64("max_prompt_bytes", 128000)?,
-        stream_idle_timeout_sec: expect_i64("stream_idle_timeout_sec", 180)?,
-        request_timeout_sec: expect_i64("request_timeout_sec", 360)?,
-        auto_delete_conversation: expect_bool("auto_delete_conversation", true)?,
-        proxy_cooldown_min: expect_i64("proxy_cooldown_min", 1)?,
-        per_ip_concurrent: expect_i64("per_ip_concurrent", 16)?,
-        per_ip_rpm: expect_i64("per_ip_rpm", 60)?,
-        per_ip_rph: expect_i64("per_ip_rph", 1200)?,
+        web_channel: true,
+        multi_turn: false,
+        max_prompt_bytes: 128000,
+        stream_idle_timeout_sec: 180,
+        request_timeout_sec: 360,
+        auto_delete_conversation: true,
+        proxy_cooldown_min: 1,
+        per_ip_concurrent: 16,
+        per_ip_rpm: 60,
+        per_ip_rph: 1200,
     })
+}
+
+async fn fetch_admin_json(
+    client: &reqwest::Client,
+    url: &str,
+    auth_header: &str,
+    label: &str,
+) -> Result<serde_json::Value, String> {
+    let resp = client
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, auth_header)
+        .send()
+        .await
+        .map_err(|e| fmt_err(label, &e))?;
+    if !resp.status().is_success() {
+        return Err(fmt_err(label, &resp.status().as_u16()));
+    }
+    crate::crypto_util::read_json_value(resp)
+        .await
+        .map_err(|e| fmt_err(label, &e))
 }
 
 pub async fn apply_runtime_config(base: &str, admin_token: &str) -> Result<(), String> {
@@ -1174,31 +1119,10 @@ pub async fn reset_cooled_proxies(base: &str, admin_token: &str) -> Result<Vec<S
     }
 
     let auth_header = format!("Bearer {}", admin_token);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("初始化代理重置客户端失败: {}", e))?;
+    let client = build_local_http_client(5, 5)?;
 
     let list_url = format!("{}/admin/api/proxies", clean_base);
-    let list_resp = client
-        .get(&list_url)
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .send()
-        .await
-        .map_err(|e| format!("查询网关代理列表失败: {}", e))?;
-    if !list_resp.status().is_success() {
-        return Err(format!(
-            "查询网关代理列表返回 HTTP {}",
-            list_resp.status().as_u16()
-        ));
-    }
-
-    let payload: serde_json::Value = list_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析网关代理列表失败: {}", e))?;
+    let payload = fetch_admin_json(&client, &list_url, &auth_header, "查询网关代理列表").await?;
     let ids = extract_enabled_proxy_ids(&payload);
 
     let mut reset_ids = Vec::new();

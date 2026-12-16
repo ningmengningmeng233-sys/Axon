@@ -16,18 +16,14 @@ export interface CageSectionOptions {
   now?: () => number;
 }
 
-const p1Compiled = (() => {
-  try {
-    return (
-      import.meta.env.VITE_ENABLE_P1 !== false &&
-      import.meta.env.VITE_ENABLE_P1 !== '0' &&
-      import.meta.env.VITE_FUSION_TIER !== 'L1' &&
-      import.meta.env.VITE_FUSION_TIER !== 'L2'
-    );
-  } catch {
-    return true;
-  }
-})();
+const p1Compiled =
+  typeof __FUSION_ENABLE_P1__ === 'boolean'
+    ? __FUSION_ENABLE_P1__
+    : !import.meta.env ||
+      (import.meta.env.VITE_ENABLE_P1 !== false &&
+        import.meta.env.VITE_ENABLE_P1 !== '0' &&
+        import.meta.env.VITE_FUSION_TIER !== 'L1' &&
+        import.meta.env.VITE_FUSION_TIER !== 'L2');
 
 const CLS: Record<string, string> = { o: 'ok', w: 'warn', e: 'err', m: 'muted' };
 const ENV: Record<CageEnvironmentState, string> = {
@@ -64,6 +60,9 @@ export function createDashboardCageSection(
   host: HTMLElement,
   opts: CageSectionOptions = {},
 ): DashboardCageController {
+  if (!p1Compiled) {
+    return { setActive() {}, dispose() {} };
+  }
   const p1On = p1Compiled && (opts.enableP1 ?? true);
   const nowFn = opts.now ?? (() => Date.now());
   let disposed = false, active = false, checked = false, candidate = false, open = false, busy = false;

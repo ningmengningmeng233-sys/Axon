@@ -22,7 +22,7 @@ pub fn parse_tailscale_serve_routes(
     json_raw: &str,
     dns_name: Option<&str>,
 ) -> Vec<TailscaleRouteInfo> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_raw) else {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json_raw.as_bytes()) else {
         return Vec::new();
     };
     let mut routes = Vec::new();
@@ -123,7 +123,7 @@ pub fn inspect_tailscale_env() -> TailscaleEnvStatus {
         };
     };
 
-    let parsed: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_slice(status_raw.as_bytes()).unwrap_or_default();
     let backend_state = parsed
         .get("BackendState")
         .and_then(|v| v.as_str())
@@ -209,7 +209,7 @@ pub(super) fn exact_local_root(route: &TailscaleRouteInfo, port: u16) -> bool {
 // foreground and raw TCP binding so an absent proxy never means "available".
 fn allocation_routes(raw: &str) -> Result<Vec<TailscaleRouteInfo>, AppError> {
     let invalid = || AppError::Tunnel("无法确认现有 Tailscale 映射，已保留原配置，请刷新后重试".into());
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let value: serde_json::Value = serde_json::from_slice(raw.as_bytes()).map_err(|_| invalid())?;
     let config = value.as_object().ok_or_else(invalid)?;
     let mut routes = parse_tailscale_serve_routes(raw, None);
     let mut reserved = HashSet::new();
@@ -498,7 +498,7 @@ fn revoke_routes(
         let mut attempted = HashSet::new();
         loop {
             let raw = run(&["serve", "status", "--json"])?;
-            let config: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("路由状态无效：{e}"))?;
+            let config: serde_json::Value = serde_json::from_slice(raw.as_bytes()).map_err(|e| format!("路由状态无效：{e}"))?;
             let config = config.as_object().ok_or("无效的 Tailscale 配置")?;
             let routes = parse_tailscale_serve_routes(&raw, None);
             let ports = collect_tailscale_ports_to_close(profile, effective_port, gate_port, &routes);
@@ -660,7 +660,7 @@ pub fn resume_stopped_client_detailed(
     mut run: impl FnMut(&[&str]) -> Result<String, String>,
 ) -> (String, Option<String>) {
     let state = |text: String| {
-        serde_json::from_str::<serde_json::Value>(&text)
+        serde_json::from_slice::<serde_json::Value>(text.as_bytes())
             .ok()
             .and_then(|v| v["BackendState"].as_str().map(str::to_owned))
             .unwrap_or_default()

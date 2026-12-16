@@ -1,8 +1,7 @@
+use crate::crypto_util::{random_bytes, sha256_bytes};
 use crate::AppError;
 use base64::Engine as _;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -316,8 +315,8 @@ pub fn sniff_bg_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub fn make_bg_rev(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    format!("bg_{}", hex::encode(&digest[..8]))
+    let digest = sha256_bytes(bytes);
+    format!("bg_{}", crate::crypto_util::hex_encode(&digest[..8]))
 }
 
 pub fn decode_and_validate_bg_data_url(raw: &str) -> Result<(Vec<u8>, &'static str), AppError> {
@@ -1040,7 +1039,7 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        match serde_json::from_str::<Self>(&raw) {
+        match serde_json::from_slice::<Self>(raw.as_bytes()) {
             Ok(mut cfg) => {
                 let mut migrated = migrate_ball_menu_shortcuts(&mut cfg.ball_menu_shortcuts);
                 if cfg.toggle_panel_shortcut.eq_ignore_ascii_case("Alt+Space") {
@@ -1074,7 +1073,7 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), AppError> {
-        let json = serde_json::to_vec_pretty(self)?;
+        let json = serde_json::to_vec(self)?;
         atomic_write_bytes(path, &json)
     }
 
@@ -1208,8 +1207,8 @@ impl fmt::Debug for SecretsBundle {
 pub fn ensure_webquota_secrets(bundle: &mut SecretsBundle) -> bool {
     fn gen_hex_256bit() -> String {
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        hex::encode(bytes)
+        random_bytes(&mut bytes);
+        crate::crypto_util::hex_encode(&bytes)
     }
 
     let mut changed = false;
@@ -1431,11 +1430,6 @@ struct WindowsDpapiSecretsStore {
 #[cfg(windows)]
 impl WindowsDpapiSecretsStore {
     fn load_envelope(&self) -> Result<SecretsEnvelope, SecretsLoadError> {
-        use windows::Win32::Foundation::{LocalFree, HLOCAL};
-        use windows::Win32::Security::Cryptography::{
-            CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-        };
-
         if !self.secrets_file.exists() {
             return Err(SecretsLoadError::NotFound);
         }
@@ -1447,36 +1441,9 @@ impl WindowsDpapiSecretsStore {
             ));
         }
 
-        let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: u32::try_from(ciphertext.len())
-                .map_err(|_| SecretsLoadError::DecryptFailedReauthRequired("blob too large".into()))?,
-            pbData: ciphertext.as_ptr() as *mut u8,
-        };
-        let mut out_blob = CRYPT_INTEGER_BLOB::default();
-        let res = unsafe {
-            CryptUnprotectData(
-                &in_blob,
-                None,
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out_blob,
-            )
-        };
-        if let Err(err) = res {
-            return Err(SecretsLoadError::DecryptFailedReauthRequired(format!(
-                "DPAPI unprotect failed: {}",
-                err
-            )));
-        }
-
-        let plaintext = unsafe {
-            let slice =
-                std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-            let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
-            slice
-        };
+        let plaintext = crate::crypto_util::dpapi_unprotect(&ciphertext).map_err(|err| {
+            SecretsLoadError::DecryptFailedReauthRequired(format!("DPAPI unprotect failed: {}", err))
+        })?;
 
         serde_json::from_slice::<SecretsEnvelope>(&plaintext).map_err(|_| {
             SecretsLoadError::DecryptFailedReauthRequired("invalid decrypted secrets payload".into())
@@ -1484,38 +1451,9 @@ impl WindowsDpapiSecretsStore {
     }
 
     fn save_envelope(&self, env: &SecretsEnvelope) -> Result<(), AppError> {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{LocalFree, HLOCAL};
-        use windows::Win32::Security::Cryptography::{
-            CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-        };
-
         let plaintext = serde_json::to_vec(env)?;
-        let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: u32::try_from(plaintext.len())
-                .map_err(|_| AppError::Config("secrets payload too large".into()))?,
-            pbData: plaintext.as_ptr() as *mut u8,
-        };
-        let mut out_blob = CRYPT_INTEGER_BLOB::default();
-        unsafe {
-            CryptProtectData(
-                &in_blob,
-                PCWSTR::null(),
-                None,
-                None,
-                None,
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out_blob,
-            )
-        }
-        .map_err(|e| AppError::Config(format!("DPAPI protect failed: {}", e)))?;
-
-        let ciphertext = unsafe {
-            let slice =
-                std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-            let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
-            slice
-        };
+        let ciphertext = crate::crypto_util::dpapi_protect(&plaintext)
+            .map_err(|e| AppError::Config(format!("DPAPI protect failed: {}", e)))?;
 
         atomic_write_bytes(&self.secrets_file, &ciphertext)
     }
@@ -1689,7 +1627,7 @@ struct KeyringStoreWithBackend<B: KeyringBackend> {
 impl<B: KeyringBackend> KeyringStoreWithBackend<B> {
     fn load_envelope(&self) -> Result<SecretsEnvelope, SecretsLoadError> {
         let raw = self.backend.get_secret()?;
-        serde_json::from_str::<SecretsEnvelope>(&raw).map_err(|_| {
+        serde_json::from_slice::<SecretsEnvelope>(raw.as_bytes()).map_err(|_| {
             SecretsLoadError::DecryptFailedReauthRequired("corrupted keyring payload".into())
         })
     }
@@ -1812,7 +1750,7 @@ impl<B: KeyringBackend> SecretsStore for KeyringStoreWithBackend<B> {
 
 pub fn generate_mcp_token_192bit() -> String {
     let mut bytes = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    random_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -1825,10 +1763,8 @@ pub fn compute_workspace_id(canonical_root: &Path) -> String {
     } else {
         raw.into_owned()
     };
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
-    let digest = hasher.finalize();
-    hex::encode(&digest[..8])
+    let digest = sha256_bytes(normalized.as_bytes());
+    crate::crypto_util::hex_encode(&digest[..8])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1849,8 +1785,8 @@ pub struct LegacyImportPayload {
 }
 
 pub fn read_legacy_config_for_apply(legacy_path: &Path) -> Result<LegacyImportPayload, AppError> {
-    let file = OpenOptions::new().read(true).open(legacy_path)?;
-    let val: serde_json::Value = serde_json::from_reader(file)
+    let bytes = fs::read(legacy_path)?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::Config("failed to parse legacy config JSON".into()))?;
     let obj = val
         .as_object()
@@ -1968,7 +1904,7 @@ mod merge_config_tests {
             "theme": "obsidian",
             "auto_connect": true
         }"#;
-        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy AppConfig");
+        let cfg: AppConfig = serde_json::from_slice(legacy_json.as_bytes()).expect("legacy AppConfig");
         assert_eq!(cfg.port, 3999);
         assert_eq!(cfg.tunnel_kind, TunnelKind::Ngrok);
         assert_eq!(cfg.window_behavior, WindowBehavior::Normal);
@@ -2002,7 +1938,7 @@ mod merge_config_tests {
         assert_eq!(app.glass_blur, 64);
         assert_eq!(app.ui_zoom, 75);
 
-        let zoom_high: AppearancePatch = serde_json::from_str(r#"{"ui_zoom": 220}"#).unwrap();
+        let zoom_high: AppearancePatch = serde_json::from_slice(r#"{"ui_zoom": 220}"#.as_bytes()).unwrap();
         app.apply_patch(zoom_high);
         assert_eq!(app.ui_zoom, 150);
 
@@ -2282,7 +2218,7 @@ mod merge_config_tests {
 
     #[test]
     fn workspace_safety_policy_supports_allowed_command_prefixes_and_pinky_default() {
-        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        let cfg: AppConfig = serde_json::from_slice("{}".as_bytes()).unwrap();
         assert!(!cfg.pinky_bridge_enabled);
         let pol = cfg.policy_for_workspace("ws_new");
         assert!(pol.allowed_command_prefixes.is_empty());
@@ -2300,7 +2236,7 @@ mod merge_config_tests {
     #[test]
     fn monitor_config_backwards_compat_fast_scan_and_muted_providers() {
         let legacy: MonitorConfig =
-            serde_json::from_str(r#"{"currency":"USD","refresh_interval_sec":120}"#).unwrap();
+            serde_json::from_slice(r#"{"currency":"USD","refresh_interval_sec":120}"#.as_bytes()).unwrap();
         assert!(!legacy.fast_scan_recent_only);
         assert!(legacy.muted_limit_providers.is_empty());
 
@@ -2321,7 +2257,7 @@ mod merge_config_tests {
 
     #[test]
     fn webquota_config_defaults_and_legacy_compat() {
-        let cfg: AppConfig = serde_json::from_str(r#"{"port": 4000}"#).unwrap();
+        let cfg: AppConfig = serde_json::from_slice(r#"{"port": 4000}"#.as_bytes()).unwrap();
         assert!(!cfg.webquota.enabled);
         assert!(!cfg.webquota.remote_enabled);
         assert_eq!(cfg.webquota.gateway_port, 18083);

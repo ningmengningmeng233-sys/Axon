@@ -130,7 +130,7 @@ fn mac_ball_expand_slot() -> &'static Mutex<MacBallExpandState> {
 pub struct ManagedChild {
     pub(crate) child: Child,
     #[cfg(windows)]
-    pub(crate) job: Option<win32job::Job>,
+    pub(crate) job: Option<win::KillOnCloseJob>,
     #[cfg(unix)]
     pub(crate) pgid: Option<i32>,
     pub(crate) killed: bool,

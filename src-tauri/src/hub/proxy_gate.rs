@@ -7,7 +7,6 @@ use axum::{
     routing::any,
     Router,
 };
-use rand::Rng;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -69,28 +68,20 @@ fn now_unix_secs() -> u64 {
 }
 
 fn gen_random_pin() -> String {
-    let n: u32 = rand::rngs::OsRng.gen_range(100_000..1_000_000);
+    let n: u32 = crate::crypto_util::random_u32_range(100_000, 1_000_000);
     format!("{:06}", n)
 }
 
 fn gen_ticket_token() -> String {
     let mut buf = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut buf);
-    hex::encode(buf)
+    crate::crypto_util::random_bytes(&mut buf);
+    crate::crypto_util::hex_encode(&buf)
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
-    let ha = sha256_digest(a.as_bytes());
-    let hb = sha256_digest(b.as_bytes());
+    let ha = crate::crypto_util::sha256_bytes(a.as_bytes());
+    let hb = crate::crypto_util::sha256_bytes(b.as_bytes());
     bool::from(ha.ct_eq(&hb))
-}
-
-fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let d = Sha256::digest(bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&d);
-    out
 }
 
 pub fn is_virtual_adapter_name(name: &str) -> bool {
@@ -386,7 +377,7 @@ impl LanGatekeeperManager {
             .unwrap_or_else(gen_random_pin);
         let ticket = gen_ticket_token();
         let mut key_bytes = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key_bytes);
+        crate::crypto_util::random_bytes(&mut key_bytes);
         let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
 
         let mut tickets = HashMap::new();
@@ -549,7 +540,7 @@ fn extract_cookie_session(headers: &HeaderMap) -> Option<String> {
 fn sign_session_cookie(key: &hmac::Key, exp_secs: u64) -> String {
     let payload = format!("{}", exp_secs);
     let tag = hmac::sign(key, payload.as_bytes());
-    format!("{}.{}", payload, hex::encode(tag.as_ref()))
+    format!("{}.{}", payload, crate::crypto_util::hex_encode(tag.as_ref()))
 }
 
 fn verify_session_cookie(key: &hmac::Key, cookie: &str) -> bool {
@@ -562,7 +553,7 @@ fn verify_session_cookie(key: &hmac::Key, cookie: &str) -> bool {
     if now_unix_secs() >= exp {
         return false;
     }
-    let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else {
+    let Ok(sig_bytes) = crate::crypto_util::hex_decode(sig_hex.trim()) else {
         return false;
     };
     hmac::verify(key, exp_str.as_bytes(), &sig_bytes).is_ok()

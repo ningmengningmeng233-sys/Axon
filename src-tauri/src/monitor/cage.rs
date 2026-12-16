@@ -15,8 +15,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
+use crate::platform::win::KillOnCloseJob;
 use std::time::{Duration, Instant};
-use win32job::{ExtendedLimitInfo, Job};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::Storage::FileSystem::{
@@ -154,7 +154,7 @@ impl CageQueryCoordinator {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(FusionError::new(
+            return Err(crate::webquota::client_tx::ferr(
                 FusionErrorCode::Busy,
                 "Cage 状态查询正在进行中，请稍候再试",
                 true,
@@ -743,11 +743,8 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     })
 }
 
-fn attach_kill_on_close_job(child: &Child) -> Option<Job> {
-    let job = Job::create().ok()?;
-    let mut info = ExtendedLimitInfo::new();
-    info.limit_kill_on_job_close();
-    job.set_extended_limit_info(&info).ok()?;
+fn attach_kill_on_close_job(child: &Child) -> Option<KillOnCloseJob> {
+    let job = KillOnCloseJob::create_kill_on_close().ok()?;
     job.assign_process(child.as_raw_handle() as isize).ok()?;
     Some(job)
 }
@@ -1287,75 +1284,23 @@ pub fn verify_cage_label_and_url(
     url_str: &str,
     is_dev: bool,
 ) -> Result<(), FusionError> {
-    if label != "dashboard" {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            "当前窗口无权读取本机环境状态，仅限本机仪表板使用",
-            false,
-            "open_dashboard",
-        ));
-    }
-
-    let parsed = reqwest::Url::parse(url_str.trim()).map_err(|_| {
-        FusionError::new(
-            FusionErrorCode::Denied,
-            "调用来源地址无效，已拒绝读取本机环境状态",
-            false,
-            "reload_window",
-        )
-    })?;
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            "调用来源包含非预期认证信息，已拒绝执行",
-            false,
-            "reload_window",
-        ));
-    }
-
-    let scheme = parsed.scheme();
-    let host = parsed.host_str();
-    let port = parsed.port();
-
-    let bundled_prod = (scheme == "tauri" && host == Some("localhost") && port.is_none())
-        || ((scheme == "http" || scheme == "https")
-            && host == Some("tauri.localhost")
-            && port.is_none());
-    let dev_local = is_dev && scheme == "http" && host == Some("localhost") && port == Some(1420);
-
-    if !bundled_prod && !dev_local {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            "仅允许随包内置仪表板页面读取本机环境状态",
-            false,
-            "reload_window",
-        ));
-    }
-
-    if parsed.path() != "/dashboard.html" {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            "当前页面与内置仪表板路径不匹配，已拒绝执行",
-            false,
-            "reload_window",
-        ));
-    }
-
-    Ok(())
+    crate::webquota::client_tx::verify_app_window_origin(
+        label,
+        url_str,
+        is_dev,
+        false,
+        "当前窗口无权读取本机环境状态，仅限本机仪表板使用",
+        FusionErrorCode::Denied,
+    )
 }
 
 pub fn verify_cage_command_window(window: &tauri::WebviewWindow) -> Result<(), FusionError> {
-    let label = window.label();
-    let url = window.url().map_err(|_| {
-        FusionError::new(
-            FusionErrorCode::Denied,
-            "无法校验仪表板窗口来源，已拒绝执行",
-            false,
-            "reload_window",
-        )
-    })?;
-    verify_cage_label_and_url(label, url.as_str(), cfg!(debug_assertions))
+    crate::webquota::client_tx::verify_app_command_window(
+        window,
+        false,
+        "当前窗口无权读取本机环境状态，仅限本机仪表板使用",
+        FusionErrorCode::Denied,
+    )
 }
 
 pub fn cage_candidate_with<F: FnOnce() -> bool>(

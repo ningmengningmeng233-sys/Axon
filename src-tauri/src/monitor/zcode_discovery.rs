@@ -7,7 +7,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -165,7 +164,7 @@ pub fn decrypt_zcode_credential(envelope: &str, secret: &str) -> Option<String> 
     }
     cipher_and_tag.extend_from_slice(&tag);
 
-    let key_bytes = Sha256::digest(secret.as_bytes());
+    let key_bytes = crate::crypto_util::sha256_bytes(secret.as_bytes());
     let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).ok()?;
     let key = LessSafeKey::new(unbound);
     let nonce = Nonce::try_assume_unique_for_key(&iv).ok()?;
@@ -179,7 +178,7 @@ pub fn decrypt_zcode_credential(envelope: &str, secret: &str) -> Option<String> 
 
 fn read_json_file(path: &Path) -> Option<Value> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_slice(raw.as_bytes()).ok()
 }
 
 fn selected_provider_id(settings: &Value, family: &str) -> String {
@@ -257,7 +256,7 @@ fn stored_profile_identity(store: &Value, secret: &str, family: &str) -> Option<
         .get(format!("oauth:{}:user_info", family))
         .and_then(|v| v.as_str())?;
     let plain = decrypt_zcode_credential(enc, secret)?;
-    let profile: Value = serde_json::from_str(&plain).ok()?;
+    let profile: Value = serde_json::from_slice(plain.as_bytes()).ok()?;
     let normalized = profile.get("id").and_then(|v| v.as_str()).is_some()
         && profile.get("username").and_then(|v| v.as_str()).is_some()
         && profile.get("displayName").and_then(|v| v.as_str()).is_some();
@@ -497,7 +496,7 @@ mod tests {
     use ring::aead::Tag;
 
     fn encrypt_test_envelope(plain: &str, secret: &str) -> String {
-        let key_bytes = Sha256::digest(secret.as_bytes());
+        let key_bytes = crate::crypto_util::sha256_bytes(secret.as_bytes());
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).unwrap();
         let key = LessSafeKey::new(unbound);
         let iv = [7u8; 12];

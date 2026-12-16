@@ -874,8 +874,7 @@ async fn ntfs_16_plus_real_file_ops_and_checkpoint_01c_drift_absent_move_lru_and
     let legacy_store = CheckpointStore::new(&legacy_cp, 1024 * 1024).unwrap();
     let legacy_ws_id = "ws_legacy";
     let old_bytes = b"old_data";
-    use sha2::Digest;
-    let old_sha = hex::encode(sha2::Sha256::digest(old_bytes));
+    let old_sha = crate::crypto_util::sha256_hex(old_bytes);
     fs::write(legacy_cp.join("blobs").join(&old_sha), old_bytes).unwrap();
     fs::create_dir_all(legacy_cp.join("workspaces").join(legacy_ws_id)).unwrap();
     let legacy_index = serde_json::json!({
@@ -913,7 +912,7 @@ async fn ntfs_16_plus_real_file_ops_and_checkpoint_01c_drift_absent_move_lru_and
     let tx1_id = lru_store
         .snapshot_tx_before_mutation("ws_lru", &tx1_canon, "write", None)
         .unwrap();
-    let tx1_sha = hex::encode(sha2::Sha256::digest("A".repeat(200).as_bytes()));
+    let tx1_sha = crate::crypto_util::sha256_hex("A".repeat(200).as_bytes());
     // Concurrent tx2 writes 200 bytes (200 + 200 = 400 > 300 cap): tx1's in-flight blob MUST NOT be evicted while tx1 is uncommitted!
     fs::write(lru_ws.join("tx2.txt"), "B".repeat(200)).unwrap();
     let tx2_canon = lru_guard.validate_write("tx2.txt").unwrap();

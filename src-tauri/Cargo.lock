@@ -2591,13 +2591,12 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chardetng",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "encoding_rs",
  "futures-rustls",
  "futures-util",
  "grep-regex",
  "grep-searcher",
- "hex",
  "ignore",
  "keyring",
  "libc",
@@ -2606,7 +2605,6 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "qrcode",
- "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
  "ring",
@@ -2615,7 +2613,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "similar",
  "strsim",
  "subtle",
@@ -2635,7 +2632,6 @@ dependencies = [
  "trash",
  "uuid",
  "webview2-com",
- "win32job",
  "windows",
 ]
 
@@ -6056,16 +6052,6 @@ dependencies = [
  "thiserror 2.0.21",
  "windows",
  "windows-core",
-]
-
-[[package]]
-name = "win32job"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21b25acac91041257d64f5625690b626133e0ca9e4e17814552b5803b1a82f7c"
-dependencies = [
- "thiserror 1.0.69",
- "windows",
 ]
 
 [[package]]

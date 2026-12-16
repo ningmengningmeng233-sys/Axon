@@ -321,7 +321,7 @@ impl LogVault {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(ev) = serde_json::from_str::<ActivityEvent>(trimmed) {
+                if let Ok(ev) = serde_json::from_slice::<ActivityEvent>(trimmed.as_bytes()) {
                     let bucket = activities.entry(ev.workspace_id.clone()).or_default();
                     if bucket.len() >= cap {
                         bucket.pop_front();

@@ -263,7 +263,6 @@ pub(crate) async fn download_verified_binary(
         .ok_or_else(|| format!("自动下载引擎失败（请检查网络/代理）: {}", last_dl_err))?;
 
     use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
     use std::io::Write;
 
     let file_name = dest
@@ -273,7 +272,7 @@ pub(crate) async fn download_verified_binary(
     let tmp_path = parent.join(format!("{}.part", file_name));
     let mut file =
         std::fs::File::create(&tmp_path).map_err(|e| format!("写入临时引擎失败: {}", e))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = crate::crypto_util::sha256_context();
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
         let chunk = match chunk_res {
@@ -303,7 +302,7 @@ pub(crate) async fn download_verified_binary(
     }
     drop(file);
 
-    let actual_sha256 = hex::encode(hasher.finalize());
+    let actual_sha256 = crate::crypto_util::hex_encode(hasher.finish().as_ref());
     let expected_clean = expected_sha256.trim();
     if !actual_sha256.eq_ignore_ascii_case(expected_clean) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -887,12 +886,12 @@ pub fn extract_json_payload(stdout: &str) -> Result<Value, String> {
     if trimmed.is_empty() {
         return Err("empty stdout".into());
     }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+    if let Ok(v) = serde_json::from_slice::<Value>(trimmed.as_bytes()) {
         return Ok(v);
     }
     for ch in ['{', '['] {
         if let Some(pos) = trimmed.find(ch) {
-            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[pos..]) {
+            if let Ok(v) = serde_json::from_slice::<Value>(trimmed[pos..].as_bytes()) {
                 return Ok(v);
             }
         }

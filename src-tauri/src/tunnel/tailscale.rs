@@ -60,7 +60,7 @@ impl TailscaleFunnelProvider {
     }
 
     pub fn parse_status_https_url(status_json: &str) -> Result<String, AppError> {
-        let val: serde_json::Value = serde_json::from_str(status_json)
+        let val: serde_json::Value = serde_json::from_slice(status_json.as_bytes())
             .map_err(|e| AppError::Tunnel(format!("解析 tailscale status --json 失败: {}", e)))?;
 
         if let Some(state) = val.get("BackendState").and_then(|v| v.as_str()) {
@@ -103,7 +103,7 @@ enum Port443 {
 // Another mount, private Serve rule or standalone TCP handler must survive.
 fn inspect_443(raw: &str, port: u16) -> Result<Port443, AppError> {
     let invalid = || AppError::Tunnel("Tailscale 443 端口状态无法确认".into());
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let value: serde_json::Value = serde_json::from_slice(raw.as_bytes()).map_err(|_| invalid())?;
     let config = value.as_object().ok_or_else(invalid)?;
     let map = |name: &str| match config.get(name) {
         None | Some(serde_json::Value::Null) => Ok(None),

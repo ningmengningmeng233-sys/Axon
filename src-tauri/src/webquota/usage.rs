@@ -115,7 +115,7 @@ impl WebQuotaUsageStore {
             .as_ref()
             .filter(|p| p.is_file())
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<UsageDisk>(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<UsageDisk>(raw.as_bytes()).ok())
             .unwrap_or_else(|| UsageDisk {
                 version: 1,
                 days: BTreeMap::new(),
@@ -128,7 +128,7 @@ impl WebQuotaUsageStore {
             .as_ref()
             .filter(|p| p.is_file())
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<UsageEventJournal>(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<UsageEventJournal>(raw.as_bytes()).ok())
             .unwrap_or_else(UsageEventJournal::new_empty);
         if journal.version == 0 {
             journal.version = 1;
@@ -313,7 +313,7 @@ impl WebQuotaUsageStore {
         }
 
         if let Some(ref ev_path) = self.events_path {
-            let bytes = serde_json::to_vec_pretty(&guard.journal)
+            let bytes = serde_json::to_vec(&guard.journal)
                 .map_err(|e| format!("序列化滚动窗口事件失败: {e}"))?;
             if let Err(e) = atomic_write_bytes(ev_path, &bytes) {
                 guard.journal = prev_journal;
@@ -343,7 +343,7 @@ impl WebQuotaUsageStore {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.journal.confirmed_quota_baseline = confirmed;
         if let Some(ref ev_path) = self.events_path {
-            let bytes = serde_json::to_vec_pretty(&guard.journal)
+            let bytes = serde_json::to_vec(&guard.journal)
                 .map_err(|e| format!("序列化事件基线状态失败: {e}"))?;
             atomic_write_bytes(ev_path, &bytes)
                 .map_err(|e| format!("写入事件基线状态失败: {e}"))?;
@@ -424,7 +424,7 @@ impl WebQuotaUsageStore {
         let Some(ref ev_path) = self.events_path else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec_pretty(journal)
+        let bytes = serde_json::to_vec(journal)
             .map_err(|e| format!("serialize webquota events failed: {e}"))?;
         if let Err(e) = atomic_write_bytes(ev_path, &bytes) {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());

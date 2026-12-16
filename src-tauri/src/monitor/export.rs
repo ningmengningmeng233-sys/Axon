@@ -165,7 +165,7 @@ pub fn format_usage_json(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
         kpis: &snapshot.kpis,
         daily_history: &snapshot.daily_history,
     };
-    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
 pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> String {

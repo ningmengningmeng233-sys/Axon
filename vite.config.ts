@@ -10,6 +10,8 @@ const enableP1 = enableP1Raw === '1' || enableP1Raw === 'true';
 export default defineConfig({
   clearScreen: false,
   define: {
+    __FUSION_ENABLE_B04__: JSON.stringify(enableB04),
+    __FUSION_ENABLE_P1__: JSON.stringify(enableP1),
     'import.meta.env.VITE_FUSION_TIER': JSON.stringify(fusionTier),
     'import.meta.env.VITE_ENABLE_B04': JSON.stringify(enableB04),
     'import.meta.env.VITE_ENABLE_P1': JSON.stringify(enableP1),

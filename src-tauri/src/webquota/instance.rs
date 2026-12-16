@@ -1,6 +1,5 @@
 use crate::config::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -90,7 +89,7 @@ impl InstancePaths {
     }
 }
 
-fn restrict_dir_perms(dir: &Path) {
+pub(crate) fn restrict_dir_perms(dir: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -102,7 +101,7 @@ fn restrict_dir_perms(dir: &Path) {
     }
 }
 
-fn restrict_file_perms(path: &Path) {
+pub(crate) fn restrict_file_perms(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -279,7 +278,7 @@ pub fn load_instance_config(paths: &InstancePaths) -> Result<(InstanceConfigDoc,
     }
     let raw = fs::read_to_string(&paths.config_file)
         .map_err(|e| format!("读取实例配置失败: {}", e))?;
-    let doc: InstanceConfigDoc = serde_json::from_str(&raw)
+    let doc: InstanceConfigDoc = serde_json::from_slice(raw.as_bytes())
         .map_err(|e| format!("解析实例配置失败: {}", e))?;
     let read_only = doc.schema_version > SUPPORTED_INSTANCE_SCHEMA_VERSION;
     Ok((doc, read_only))
@@ -308,7 +307,7 @@ pub fn save_instance_config(paths: &InstancePaths, doc: &InstanceConfigDoc) -> R
         return Err("实例配置禁止保存自定义可执行路径".to_string());
     }
     paths.ensure_dirs()?;
-    let bytes = serde_json::to_vec_pretty(doc)
+    let bytes = serde_json::to_vec(doc)
         .map_err(|e| format!("序列化实例配置失败: {}", e))?;
     atomic_write_bytes(&paths.config_file, &bytes)
         .map_err(|e| format!("写入实例配置失败: {}", e))?;
@@ -322,8 +321,8 @@ pub fn current_user_hash() -> String {
     let raw_user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "unknown-user".to_string());
-    let digest = Sha256::digest(raw_user.trim().as_bytes());
-    hex::encode(&digest[..6])
+    let digest = crate::crypto_util::sha256_bytes(raw_user.trim().as_bytes());
+    crate::crypto_util::hex_encode(&digest[..6])
 }
 
 pub fn windows_instance_mutex_name(user_hash: &str, instance_id: &str) -> Result<String, String> {
@@ -631,7 +630,7 @@ impl OwnConversationTracker {
             .as_ref()
             .filter(|p| p.is_file())
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<Vec<OwnedConversationRecord>>(&s).ok())
+            .and_then(|s| serde_json::from_slice::<Vec<OwnedConversationRecord>>(s.as_bytes()).ok())
             .unwrap_or_default()
             .into_iter()
             .filter(|r| r.instance_id == instance_id)
@@ -686,7 +685,7 @@ impl OwnConversationTracker {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(snapshot) {
+        if let Ok(bytes) = serde_json::to_vec(snapshot) {
             let _ = atomic_write_bytes(path, &bytes);
         }
     }

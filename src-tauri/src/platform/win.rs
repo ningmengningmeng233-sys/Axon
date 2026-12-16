@@ -11,7 +11,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
-use win32job::{ExtendedLimitInfo, Job};
 #[cfg(not(debug_assertions))]
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -37,7 +36,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::JobObjects::TerminateJobObject;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
@@ -1790,8 +1793,50 @@ impl Default for WindowsPlatformDriver {
     }
 }
 
-pub(crate) fn terminate_job(job: &Job) -> Result<(), AppError> {
-    let handle = HANDLE(job.handle() as *mut c_void);
+pub(crate) struct KillOnCloseJob(isize);
+
+impl KillOnCloseJob {
+    pub(crate) fn create_kill_on_close() -> Result<Self, String> {
+        unsafe {
+            let h = CreateJobObjectW(None, None).map_err(|e| format!("CreateJobObjectW failed: {}", e))?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Err(e) = SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) {
+                let _ = CloseHandle(h);
+                return Err(format!("SetInformationJobObject failed: {}", e));
+            }
+            Ok(Self(h.0 as isize))
+        }
+    }
+
+    pub(crate) fn assign_process(&self, raw_proc: isize) -> Result<(), String> {
+        unsafe {
+            AssignProcessToJobObject(
+                HANDLE(self.0 as *mut c_void),
+                HANDLE(raw_proc as *mut c_void),
+            )
+            .map_err(|e| format!("AssignProcessToJobObject failed: {}", e))
+        }
+    }
+}
+
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut c_void));
+            }
+        }
+    }
+}
+
+pub(crate) fn terminate_job(job: &KillOnCloseJob) -> Result<(), AppError> {
+    let handle = HANDLE(job.0 as *mut c_void);
     unsafe { TerminateJobObject(handle, 1) }
         .map_err(|e| AppError::Platform(format!("TerminateJobObject failed: {}", e)))
 }
@@ -2059,10 +2104,7 @@ fn ensure_power_watcher_started() -> Result<(), AppError> {
 
 impl PlatformDriver for WindowsPlatformDriver {
     fn spawn_managed_command(&self, cmd: &mut Command) -> Result<ManagedChild, AppError> {
-        let mut info = ExtendedLimitInfo::new();
-        info.limit_kill_on_job_close();
-        let job = Job::create_with_limit_info(&info)
-            .map_err(|e| AppError::Platform(format!("Job::create_with_limit_info failed: {}", e)))?;
+        let job = KillOnCloseJob::create_kill_on_close().map_err(AppError::Platform)?;
 
         cmd.creation_flags(CREATE_NO_WINDOW.0);
         let mut child = cmd
@@ -2074,7 +2116,7 @@ impl PlatformDriver for WindowsPlatformDriver {
             if !already_exited {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(AppError::Platform(format!("Job::assign_process failed: {}", err)));
+                return Err(AppError::Platform(err));
             }
         }
 

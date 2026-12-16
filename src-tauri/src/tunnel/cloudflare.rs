@@ -5,7 +5,6 @@ use crate::tunnel::TunnelProvider;
 use crate::AppError;
 use async_trait::async_trait;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -77,7 +76,7 @@ impl CloudflareProvider {
 
     pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), AppError> {
         let data = fs::read(path)?;
-        let actual = hex::encode(Sha256::digest(&data));
+        let actual = crate::crypto_util::sha256_hex(&data);
         if actual.eq_ignore_ascii_case(expected_hex.trim()) {
             Ok(())
         } else {

@@ -1,3 +1,4 @@
+use crate::webquota::client_tx::{build_local_http_client, fmt_err};
 use crate::webquota::discovery::bind_exclusive_tokio;
 use crate::webquota::instance::OwnConversationTracker;
 use crate::webquota::normalize::{
@@ -319,11 +320,8 @@ impl RelayRuntime {
         proxy_url: Option<&str>,
         transient_retry_delay: Duration,
     ) -> Result<Self, String> {
-        let http_client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| format!("初始化网页额度中继 HTTP 客户端失败: {}", e))?;
+        let http_client = build_local_http_client(5, 0)
+            .map_err(|e| fmt_err("初始化网页额度中继 HTTP 客户端失败", &e))?;
         Ok(Self {
             instance_id: RwLock::new("default".to_string()),
             upstream: upstream.trim_end_matches('/').to_string(),
@@ -474,27 +472,20 @@ impl RelayRuntime {
         body: Bytes,
     ) -> Response {
         if self.disconnected.load(Ordering::SeqCst) {
-            return json_error_response(
+            return relay_err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                json!({
-                    "error": {
-                        "type": "route_disconnected",
-                        "code": "route_disconnected",
-                        "message": "网页额度链路已断开，已拒绝新请求。"
-                    }
-                }),
+                "route_disconnected",
+                Some("route_disconnected"),
+                "网页额度链路已断开，已拒绝新请求。",
             );
         }
 
         if body.len() > MAX_RELAY_BODY_BYTES {
-            return json_error_response(
+            return relay_err(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                json!({
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": "请求体超过 7.6 MB 安全上限"
-                    }
-                }),
+                "invalid_request_error",
+                None,
+                "请求体超过 7.6 MB 安全上限",
             );
         }
 
@@ -512,15 +503,11 @@ impl RelayRuntime {
             match self.load.try_acquire_metered() {
                 Ok(g) => Some(g),
                 Err(msg) => {
-                    return json_error_response(
+                    return relay_err(
                         StatusCode::TOO_MANY_REQUESTS,
-                        json!({
-                            "error": {
-                                "type": "rate_limit_error",
-                                "code": "local_gateway_load_limit",
-                                "message": msg
-                            }
-                        }),
+                        "rate_limit_error",
+                        Some("local_gateway_load_limit"),
+                        msg,
                     );
                 }
             }
@@ -545,19 +532,16 @@ impl RelayRuntime {
         };
 
         if forward_body.len() > MAX_INLINE_PROMPT_BYTES {
-            return json_error_response(
+            let msg = format!(
+                "请求体规范化裁剪后仍为 {} 字节，超过最终转发上限 {} 字节（3.8 MB）。请缩短单轮文本、精简工具输出或减少附件后重试。",
+                forward_body.len(),
+                MAX_INLINE_PROMPT_BYTES
+            );
+            return relay_err(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                json!({
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "prompt_too_large",
-                        "message": format!(
-                            "请求体规范化裁剪后仍为 {} 字节，超过最终转发上限 {} 字节（3.8 MB）。请缩短单轮文本、精简工具输出或减少附件后重试。",
-                            forward_body.len(),
-                            MAX_INLINE_PROMPT_BYTES
-                        )
-                    }
-                }),
+                "invalid_request_error",
+                Some("prompt_too_large"),
+                &msg,
             );
         }
         let prompt_bytes = forward_body.len();
@@ -575,38 +559,24 @@ impl RelayRuntime {
             Ok(r) => r,
             Err(err) => {
                 if err.is_connect() {
-                    return json_error_response(
+                    let msg = format!("中继正常但无法连接本地 Go 网关（{}）: {}", self.upstream, err);
+                    return relay_err(
                         StatusCode::BAD_GATEWAY,
-                        json!({
-                            "error": {
-                                "type": "gateway_unreachable",
-                                "code": "gateway_unreachable",
-                                "message": format!("中继正常但无法连接本地 Go 网关（{}）: {}", self.upstream, err)
-                            }
-                        }),
+                        "gateway_unreachable",
+                        Some("gateway_unreachable"),
+                        &msg,
                     );
                 }
                 if !is_safe_idempotent_method(&method) {
-                    return json_error_response(
+                    return relay_err(
                         StatusCode::BAD_GATEWAY,
-                        json!({
-                            "error": {
-                                "type": "generation_status_unknown",
-                                "code": "generation_status_unknown",
-                                "message": "本次结果未确认，请检查后重试：请求已发往上游但连接异常中断，严禁自动重放。"
-                            }
-                        }),
+                        "generation_status_unknown",
+                        Some("generation_status_unknown"),
+                        "本次结果未确认，请检查后重试：请求已发往上游但连接异常中断，严禁自动重放。",
                     );
                 }
-                return json_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    json!({
-                        "error": {
-                            "type": "gateway_unreachable",
-                            "message": format!("relay cannot reach the local interface: {}", err)
-                        }
-                    }),
-                );
+                let msg = fmt_err("relay cannot reach the local interface", &err);
+                return relay_err(StatusCode::BAD_GATEWAY, "gateway_unreachable", None, &msg);
             }
         };
 
@@ -623,17 +593,15 @@ impl RelayRuntime {
                     };
                     let addr = format!("{}:{}", probe_host, pport);
                     if !tcp_probe_addr(&addr) {
-                        return json_error_response(
+                        let msg = format!(
+                            "本机代理 {}:{} 未连通，请检查本地代理软件（如 Clash Verge）是否已开启。",
+                            phost, pport
+                        );
+                        return relay_err(
                             StatusCode::BAD_GATEWAY,
-                            json!({
-                                "error": {
-                                    "type": "local_proxy_unreachable",
-                                    "message": format!(
-                                        "本机代理 {}:{} 未连通，请检查本地代理软件（如 Clash Verge）是否已开启。",
-                                        phost, pport
-                                    )
-                                }
-                            }),
+                            "local_proxy_unreachable",
+                            None,
+                            &msg,
                         );
                     }
                 }
@@ -644,15 +612,11 @@ impl RelayRuntime {
                 // Non-idempotent requests (e.g. POST /v1/chat/completions, POST /v1/images/generations)
                 // have already transmitted their body and lack guaranteed upstream deduplication;
                 // never auto-retry on 502 to prevent duplicate generation or double billing.
-                return json_error_response(
+                return relay_err(
                     StatusCode::BAD_GATEWAY,
-                    json!({
-                        "error": {
-                            "type": "generation_status_unknown",
-                            "code": "generation_status_unknown",
-                            "message": "提交状态未知：请求已发往上游但返回 502，本次结果未确认，请检查后重试，切勿自动重放以免重复生成。"
-                        }
-                    }),
+                    "generation_status_unknown",
+                    Some("generation_status_unknown"),
+                    "提交状态未知：请求已发往上游但返回 502，本次结果未确认，请检查后重试，切勿自动重放以免重复生成。",
                 );
             } else if is_transient_502_error(502, &err_body) {
                 if !self.transient_retry_delay.is_zero() {
@@ -668,15 +632,12 @@ impl RelayRuntime {
             {
                 Ok(r) => r,
                 Err(err) => {
-                    return json_error_response(
+                    let msg = fmt_err("relay cannot reach the local interface", &err);
+                    return relay_err(
                         StatusCode::BAD_GATEWAY,
-                        json!({
-                            "error": {
-                                "type": "gateway_unreachable",
-                                "code": "gateway_unreachable",
-                                "message": format!("relay cannot reach the local interface: {}", err)
-                            }
-                        }),
+                        "gateway_unreachable",
+                        Some("gateway_unreachable"),
+                        &msg,
                     );
                 }
             }
@@ -690,15 +651,11 @@ impl RelayRuntime {
         if status == StatusCode::BAD_REQUEST {
             let err_body = final_resp.bytes().await.unwrap_or_default();
             let msg = sanitize_upstream_400_message(&err_body);
-            return json_error_response(
+            return relay_err(
                 StatusCode::BAD_REQUEST,
-                json!({
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "upstream_400",
-                        "message": msg
-                    }
-                }),
+                "invalid_request_error",
+                Some("upstream_400"),
+                &msg,
             );
         }
 
@@ -731,15 +688,11 @@ impl RelayRuntime {
                     self.record_owned_conversation_if_present(&val);
                     if is_json_chat_empty_response(&val) {
                         self.load.record_empty_frame();
-                        return json_error_response(
+                        return relay_err(
                             StatusCode::BAD_GATEWAY,
-                            json!({
-                                "error": {
-                                    "type": "empty_response_frame",
-                                    "code": "generation_status_unknown",
-                                    "message": "检测到上游返回空响应，本次结果未确认，请检查后重试。"
-                                }
-                            }),
+                            "empty_response_frame",
+                            Some("generation_status_unknown"),
+                            "检测到上游返回空响应，本次结果未确认，请检查后重试。",
                         );
                     }
                 }
@@ -814,14 +767,7 @@ impl UsageStreamTracker {
             self.tail_buf.drain(..=pos);
             self.inspect_line(&line);
         }
-        if self.tail_buf.len() > 32 * 1024 {
-            let drop_len = self.tail_buf.len() - 16 * 1024;
-            let mut safe_idx = drop_len;
-            while !self.tail_buf.is_char_boundary(safe_idx) && safe_idx < self.tail_buf.len() {
-                safe_idx += 1;
-            }
-            self.tail_buf.drain(..safe_idx);
-        }
+        drain_oversized_buf(&mut self.tail_buf);
     }
 
     fn inspect_line(&mut self, line: &str) {
@@ -832,20 +778,10 @@ impl UsageStreamTracker {
         if json_part.is_empty() || json_part == "[DONE]" || !json_part.contains("usage") {
             return;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(json_part) {
-            if let Some(usage) = val.get("usage").and_then(|u| u.as_object()) {
-                let pt = usage
-                    .get("prompt_tokens")
-                    .or_else(|| usage.get("input_tokens"))
-                    .and_then(|v| v.as_u64());
-                let ct = usage
-                    .get("completion_tokens")
-                    .or_else(|| usage.get("output_tokens"))
-                    .and_then(|v| v.as_u64());
-                if pt.is_some() || ct.is_some() {
-                    self.prompt_tokens = pt;
-                    self.completion_tokens = ct;
-                }
+        if let Ok(val) = serde_json::from_slice::<Value>(json_part.as_bytes()) {
+            if let Some((pt, ct)) = extract_usage_tokens(&val) {
+                self.prompt_tokens = Some(pt);
+                self.completion_tokens = Some(ct);
             }
         }
     }
@@ -938,7 +874,7 @@ impl UpstreamPassthroughStream {
                     continue;
                 }
                 if !data_part.is_empty() {
-                    if let Ok(val) = serde_json::from_str::<Value>(data_part) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(data_part.as_bytes()) {
                         if let Some(err_obj) = val.get("error") {
                             if !self.saw_output && is_retryable_sse_error(err_obj) {
                                 self.injected_empty_notice = true;
@@ -982,16 +918,34 @@ impl UpstreamPassthroughStream {
             self.tracker = None;
             return Some(Bytes::from(rewritten));
         }
-        if self.line_buf.len() > 32 * 1024 {
-            let drop_len = self.line_buf.len() - 16 * 1024;
-            let mut safe_idx = drop_len;
-            while !self.line_buf.is_char_boundary(safe_idx) && safe_idx < self.line_buf.len() {
-                safe_idx += 1;
-            }
-            self.line_buf.drain(..safe_idx);
-        }
+        drain_oversized_buf(&mut self.line_buf);
         None
     }
+}
+
+#[inline(never)]
+fn drain_oversized_buf(buf: &mut String) {
+    if buf.len() > 32 * 1024 {
+        let mut safe_idx = buf.len() - 16 * 1024;
+        while !buf.is_char_boundary(safe_idx) && safe_idx < buf.len() {
+            safe_idx += 1;
+        }
+        buf.drain(..safe_idx);
+    }
+}
+
+#[inline(never)]
+fn extract_usage_tokens(val: &Value) -> Option<(u64, u64)> {
+    let u = val.get("usage").and_then(|u| u.as_object())?;
+    let pt = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())?;
+    let ct = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())?;
+    Some((pt, ct))
 }
 
 impl Stream for UpstreamPassthroughStream {
@@ -1048,23 +1002,9 @@ fn record_json_chat_usage(
         .and_then(|v| v.get("model").and_then(|m| m.as_str()))
         .or(requested_model)
         .unwrap_or("gemini-web");
-    if let Some(u) = parsed
-        .as_ref()
-        .and_then(|v| v.get("usage"))
-        .and_then(|u| u.as_object())
-    {
-        let pt = u
-            .get("prompt_tokens")
-            .or_else(|| u.get("input_tokens"))
-            .and_then(|v| v.as_u64());
-        let ct = u
-            .get("completion_tokens")
-            .or_else(|| u.get("output_tokens"))
-            .and_then(|v| v.as_u64());
-        if let (Some(p), Some(c)) = (pt, ct) {
-            usage.record(model, p, c);
-            return;
-        }
+    if let Some((p, c)) = parsed.as_ref().and_then(extract_usage_tokens) {
+        usage.record(model, p, c);
+        return;
     }
     usage.record_estimated(model, prompt_bytes, resp_bytes.len());
 }
@@ -1135,8 +1075,22 @@ fn build_buffered_response(status: StatusCode, mut headers: HeaderMap, body: Byt
     resp
 }
 
-fn json_error_response(status: StatusCode, payload: Value) -> Response {
-    let mut resp = (status, Json(payload)).into_response();
+#[inline(never)]
+fn relay_err(
+    status: StatusCode,
+    err_type: &str,
+    code: Option<&str>,
+    message: &str,
+) -> Response {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("type".to_string(), Value::String(err_type.to_string()));
+    if let Some(c) = code {
+        err_obj.insert("code".to_string(), Value::String(c.to_string()));
+    }
+    err_obj.insert("message".to_string(), Value::String(message.to_string()));
+    let mut root = serde_json::Map::new();
+    root.insert("error".to_string(), Value::Object(err_obj));
+    let mut resp = (status, Json(Value::Object(root))).into_response();
     resp.headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
     resp
@@ -1186,27 +1140,21 @@ async fn local_health_handler(State(rt): State<Arc<RelayRuntime>>, req: Request)
 
 async fn local_ingress_handler(State(rt): State<Arc<RelayRuntime>>, req: Request) -> Response {
     if has_forwarded_proxy_headers(req.headers()) {
-        return json_error_response(
+        return relay_err(
             StatusCode::UNAUTHORIZED,
-            json!({
-                "error": {
-                    "type": "unauthorized",
-                    "message": "forwarded headers are not permitted on local relay"
-                }
-            }),
+            "unauthorized",
+            None,
+            "forwarded headers are not permitted on local relay",
         );
     }
 
     let provided = extract_bearer_token(req.headers()).unwrap_or("");
     if !rt.local_key_matches(provided) {
-        return json_error_response(
+        return relay_err(
             StatusCode::UNAUTHORIZED,
-            json!({
-                "error": {
-                    "type": "unauthorized",
-                    "message": "invalid or missing local relay key"
-                }
-            }),
+            "unauthorized",
+            None,
+            "invalid or missing local relay key",
         );
     }
 
@@ -1216,14 +1164,11 @@ async fn local_ingress_handler(State(rt): State<Arc<RelayRuntime>>, req: Request
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
     if content_length.is_some_and(|n| n > MAX_RELAY_BODY_BYTES as u64) {
-        return json_error_response(
+        return relay_err(
             StatusCode::PAYLOAD_TOO_LARGE,
-            json!({
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": "请求体超过 7.6 MB 安全上限"
-                }
-            }),
+            "invalid_request_error",
+            None,
+            "请求体超过 7.6 MB 安全上限",
         );
     }
 
@@ -1236,14 +1181,11 @@ async fn local_ingress_handler(State(rt): State<Arc<RelayRuntime>>, req: Request
     let body_bytes = match axum::body::to_bytes(body, MAX_RELAY_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => {
-            return json_error_response(
+            return relay_err(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                json!({
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": "请求体超过 7.6 MB 安全上限"
-                    }
-                }),
+                "invalid_request_error",
+                None,
+                "请求体超过 7.6 MB 安全上限",
             );
         }
     };

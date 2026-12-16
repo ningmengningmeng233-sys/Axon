@@ -59,7 +59,7 @@ impl DailySpendTracker {
             .as_ref()
             .filter(|p| p.is_file())
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<DailySpendDisk>(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<DailySpendDisk>(raw.as_bytes()).ok())
             .unwrap_or_else(|| DailySpendDisk {
                 version: 1,
                 date: today_date.to_string(),
@@ -267,7 +267,7 @@ impl DailySpendTracker {
 
     fn persist(&self) {
         if let Some(ref p) = self.path {
-            if let Ok(bytes) = serde_json::to_vec_pretty(&self.disk) {
+            if let Ok(bytes) = serde_json::to_vec(&self.disk) {
                 let _ = atomic_write_bytes(p, &bytes);
             }
         }

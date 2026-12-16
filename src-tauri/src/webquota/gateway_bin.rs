@@ -157,7 +157,6 @@ pub fn validate_gateway_binary_path(
 mod tests {
     use super::*;
     use axum::{routing::get, Router};
-    use sha2::{Digest, Sha256};
 
     #[tokio::test]
     async fn gateway_download_mismatch_cleans_partial_and_reports() {
@@ -222,7 +221,7 @@ mod tests {
     #[tokio::test]
     async fn tokscale_download_still_uses_shared_helper() {
         let payload = b"valid-tokscale-binary-payload-v1";
-        let expected_sha = hex::encode(Sha256::digest(payload));
+        let expected_sha = crate::crypto_util::sha256_hex(payload);
         let app = Router::new().route("/ok-bin", get(move || async move { payload.to_vec() }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -274,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_download_preserves_existing_binary_on_checksum_mismatch_and_replaces_safely_on_match() {
         let new_payload = b"gateway-v4.34.1-new-binary";
-        let new_sha = hex::encode(Sha256::digest(new_payload));
+        let new_sha = crate::crypto_util::sha256_hex(new_payload);
         let app = Router::new()
             .route("/bad-bin", get(|| async { b"corrupted-download".to_vec() }))
             .route("/good-bin", get(move || async move { new_payload.to_vec() }));

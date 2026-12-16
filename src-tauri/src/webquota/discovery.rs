@@ -234,7 +234,7 @@ pub async fn probe_relay_identity(
     if resp.status() != reqwest::StatusCode::OK {
         return None;
     }
-    let val = resp.json::<serde_json::Value>().await.ok()?;
+    let val = crate::crypto_util::read_json_value(resp).await.ok()?;
     let obj = val.as_object()?;
     if obj.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return None;

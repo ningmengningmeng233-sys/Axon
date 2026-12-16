@@ -294,7 +294,7 @@ pub fn parse_json_array_with_format(
     let entries = if text.trim().is_empty() {
         Vec::new()
     } else {
-        serde_json::from_str::<Vec<Value>>(text)
+        serde_json::from_slice::<Vec<Value>>(text.as_bytes())
             .map_err(|e| SlotsError::InvalidJson(e.to_string()))?
     };
     Ok((entries, fmt))
@@ -311,7 +311,7 @@ pub fn parse_ordered_slots_with_format(
     let obj = if text.trim().is_empty() {
         OrderedJsonObject::default()
     } else {
-        serde_json::from_str::<OrderedJsonObject>(text)
+        serde_json::from_slice::<OrderedJsonObject>(text.as_bytes())
             .map_err(|e| SlotsError::InvalidJson(e.to_string()))?
     };
     Ok((obj, fmt))

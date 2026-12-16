@@ -1,7 +1,5 @@
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,7 +112,6 @@ impl IssuedQuizSpec {
     }
 
     fn generate_random() -> Self {
-        let mut rng = rand::thread_rng();
         const WORD_BANK: &[(&str, char)] = &[
             ("blueberry", 'b'),
             ("raspberry", 'r'),
@@ -155,13 +152,12 @@ impl IssuedQuizSpec {
         ];
         const ANCHOR_NUMBERS: &[i64] = &[29, 37, 47, 53, 61, 73, 83, 91];
 
-        let (word, ch) = WORD_BANK[rng.gen_range(0..WORD_BANK.len())];
-        let measure_str = MEASURE_BANK[rng.gen_range(0..MEASURE_BANK.len())];
-        let (topic_label, banned_chars) =
-            CONSTRAINT_BANK[rng.gen_range(0..CONSTRAINT_BANK.len())];
-        let (style_topic, style_min_chars, style_max_chars) =
-            STYLE_BANK[rng.gen_range(0..STYLE_BANK.len())];
-        let anchor_number = ANCHOR_NUMBERS[rng.gen_range(0..ANCHOR_NUMBERS.len())];
+        let pick = |len: usize| crate::crypto_util::random_u32_range(0, len as u32) as usize;
+        let (word, ch) = WORD_BANK[pick(WORD_BANK.len())];
+        let measure_str = MEASURE_BANK[pick(MEASURE_BANK.len())];
+        let (topic_label, banned_chars) = CONSTRAINT_BANK[pick(CONSTRAINT_BANK.len())];
+        let (style_topic, style_min_chars, style_max_chars) = STYLE_BANK[pick(STYLE_BANK.len())];
+        let anchor_number = ANCHOR_NUMBERS[pick(ANCHOR_NUMBERS.len())];
 
         let expected_char_count = word
             .chars()
@@ -717,11 +713,11 @@ impl BridgeFingerprintEngine {
                 spec.expected_str_len
             )
         };
-        item_checks.push(BridgeQuizCheckItem {
-            title: "精确字符计数".to_string(),
-            passed: count_passed,
-            detail: count_detail.clone(),
-        });
+        #[inline(never)]
+        fn push_check(checks: &mut Vec<BridgeQuizCheckItem>, title: &str, passed: bool, detail: String) {
+            checks.push(BridgeQuizCheckItem { title: title.to_string(), passed, detail });
+        }
+        push_check(&mut item_checks, "精确字符计数", count_passed, count_detail.clone());
 
         let mut violations: Vec<String> = Vec::new();
         let mut banned_hit: Vec<char> = Vec::new();
@@ -766,11 +762,7 @@ impl BridgeFingerprintEngine {
         } else {
             violations.join("；")
         };
-        item_checks.push(BridgeQuizCheckItem {
-            title: "禁字与句数强约束".to_string(),
-            passed: constraint_passed,
-            detail: constraint_detail.clone(),
-        });
+        push_check(&mut item_checks, "禁字与句数强约束", constraint_passed, constraint_detail.clone());
 
         let mut code_style_tags: Vec<String> = Vec::new();
         if code.contains("-> bool") || code.contains(": int") {
@@ -801,10 +793,11 @@ impl BridgeFingerprintEngine {
         if code_passed {
             score += 20;
         }
-        item_checks.push(BridgeQuizCheckItem {
-            title: "代码实现与工程规范".to_string(),
-            passed: code_passed,
-            detail: if code_passed {
+        push_check(
+            &mut item_checks,
+            "代码实现与工程规范",
+            code_passed,
+            if code_passed {
                 if code_style_tags.is_empty() {
                     "已正确给出 is_prime(n) 基础实现".to_string()
                 } else {
@@ -813,7 +806,7 @@ impl BridgeFingerprintEngine {
             } else {
                 "未检测到完整的 Python `def is_prime` 实现与 return 语句".to_string()
             },
-        });
+        );
         for tag in &code_style_tags {
             findings.push(format!("代码笔迹：{}", tag));
         }
@@ -825,10 +818,11 @@ impl BridgeFingerprintEngine {
         if style_passed {
             score += 10;
         }
-        item_checks.push(BridgeQuizCheckItem {
-            title: "字数区间与表达控制".to_string(),
-            passed: style_passed,
-            detail: if style_passed {
+        push_check(
+            &mut item_checks,
+            "字数区间与表达控制",
+            style_passed,
+            if style_passed {
                 format!(
                     "实答 {} 字，符合「{}」要求区间（{}~{} 字，含合理容差）",
                     style_chars, spec.style_topic, spec.style_min_chars, spec.style_max_chars
@@ -839,7 +833,7 @@ impl BridgeFingerprintEngine {
                     style_chars, spec.style_topic, spec.style_min_chars, spec.style_max_chars
                 )
             },
-        });
+        );
         if style.contains("——") {
             findings.push("语感：使用破折号衔接".to_string());
         }
@@ -851,10 +845,11 @@ impl BridgeFingerprintEngine {
         }
 
         let anchor_num_passed = number == Some(spec.anchor_number);
-        item_checks.push(BridgeQuizCheckItem {
-            title: "指令锚点数字遵循".to_string(),
-            passed: anchor_num_passed,
-            detail: if anchor_num_passed {
+        push_check(
+            &mut item_checks,
+            "指令锚点数字遵循",
+            anchor_num_passed,
+            if anchor_num_passed {
                 format!("准确回填指定锚点数字 {}", spec.anchor_number)
             } else {
                 format!(
@@ -863,7 +858,7 @@ impl BridgeFingerprintEngine {
                     spec.anchor_number
                 )
             },
-        });
+        );
 
         let q_self = value.get("q_self");
         let claimed_model = clean_opt(
@@ -1312,16 +1307,13 @@ fn make_peer_key(
     identity.push_str(remote_ip.unwrap_or("-"));
     identity.push('|');
     identity.push_str(user_agent.unwrap_or("-"));
-    let mut hasher = Sha256::new();
-    hasher.update(identity.as_bytes());
-    let digest = hasher.finalize();
-    format!("peer-{}", hex::encode(&digest[..6]))
+    let digest = crate::crypto_util::sha256_bytes(identity.as_bytes());
+    format!("peer-{}", crate::crypto_util::hex_encode(&digest[..6]))
 }
 
 fn compute_digest(payload: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(payload.as_bytes());
-    let full = hex::encode(&hasher.finalize()[..4]);
+    let digest = crate::crypto_util::sha256_bytes(payload.as_bytes());
+    let full = crate::crypto_util::hex_encode(&digest[..4]);
     format!("BP-{}-{}", &full[0..4], &full[4..8])
 }
 
@@ -1465,7 +1457,7 @@ fn strip_code_fence(text: &str) -> Option<String> {
 }
 
 fn try_parse_loose(text: &str) -> Option<Value> {
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
+    if let Ok(value) = serde_json::from_slice::<Value>(text.as_bytes()) {
         return Some(value);
     }
     let start = text.find('{')?;
@@ -1473,14 +1465,14 @@ fn try_parse_loose(text: &str) -> Option<Value> {
     if end <= start {
         return None;
     }
-    serde_json::from_str::<Value>(text[start..=end].trim()).ok()
+    serde_json::from_slice::<Value>(text[start..=end].trim().as_bytes()).ok()
 }
 
 fn unwrap_escaped_string(value: Value) -> Value {
     if let Value::String(inner) = &value {
         let inner = inner.trim();
         if inner.starts_with('{') || inner.starts_with('[') {
-            if let Ok(parsed) = serde_json::from_str::<Value>(inner) {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(inner.as_bytes()) {
                 return parsed;
             }
         }

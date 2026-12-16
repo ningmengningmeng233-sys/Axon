@@ -17,7 +17,6 @@ use crate::webquota::slots::{
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -63,19 +62,109 @@ pub struct FusionError {
 }
 
 impl FusionError {
+    #[inline(never)]
+    fn from_owned(
+        code: FusionErrorCode,
+        message: String,
+        retryable: bool,
+        local_action: String,
+    ) -> Self {
+        Self {
+            code,
+            message,
+            retryable,
+            local_action,
+        }
+    }
+
     pub fn new(
         code: FusionErrorCode,
         message: impl Into<String>,
         retryable: bool,
         local_action: impl Into<String>,
     ) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            retryable,
-            local_action: local_action.into(),
-        }
+        Self::from_owned(code, message.into(), retryable, local_action.into())
     }
+}
+
+#[inline(never)]
+pub(crate) fn ferr(
+    code: FusionErrorCode,
+    message: &str,
+    retryable: bool,
+    local_action: &str,
+) -> FusionError {
+    FusionError::from_owned(
+        code,
+        message.to_string(),
+        retryable,
+        local_action.to_string(),
+    )
+}
+
+#[inline(never)]
+pub(crate) fn ferr_d(
+    code: FusionErrorCode,
+    prefix: &str,
+    err: &dyn fmt::Display,
+    retryable: bool,
+    local_action: &str,
+) -> FusionError {
+    FusionError::from_owned(
+        code,
+        format!("{}: {}", prefix, err),
+        retryable,
+        local_action.to_string(),
+    )
+}
+
+#[inline(never)]
+pub(crate) fn ferr_u(prefix: &str, err: &dyn fmt::Display) -> FusionError {
+    ferr_d(FusionErrorCode::Unavailable, prefix, err, false, "check_disk")
+}
+
+#[inline(never)]
+pub(crate) fn ferr_c(prefix: &str, err: &dyn fmt::Display) -> FusionError {
+    ferr_d(FusionErrorCode::Conflict, prefix, err, false, "review_conflict")
+}
+
+#[inline(never)]
+fn ferr_rec(prefix: &str, err: &dyn fmt::Display) -> FusionError {
+    ferr_d(FusionErrorCode::RecoveryRequired, prefix, err, false, "review_conflict")
+}
+
+#[inline(never)]
+fn ferr_review(code: FusionErrorCode, msg: &str) -> FusionError {
+    ferr(code, msg, false, "review_conflict")
+}
+
+#[inline(never)]
+fn ferr_retry(code: FusionErrorCode, msg: &str) -> FusionError {
+    ferr(code, msg, false, "retry_later")
+}
+
+#[inline(never)]
+fn ferr_preview(code: FusionErrorCode, msg: &str) -> FusionError {
+    ferr(code, msg, false, "re_preview")
+}
+
+#[inline(never)]
+pub(crate) fn fmt_err(prefix: &str, err: &dyn fmt::Display) -> String {
+    format!("{}: {}", prefix, err)
+}
+
+#[inline(never)]
+pub(crate) fn build_local_http_client(
+    connect_secs: u64,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(connect_secs));
+    if timeout_secs > 0 {
+        b = b.timeout(Duration::from_secs(timeout_secs));
+    }
+    b.build().map_err(|e| fmt_err("初始化本地 HTTP 客户端失败", &e))
 }
 
 impl fmt::Display for FusionError {
@@ -98,7 +187,7 @@ impl ClientTargetId {
         match raw.trim().to_ascii_lowercase().as_str() {
             "lab" => Ok(Self::Lab),
             "original" => Ok(Self::Original),
-            _ => Err(FusionError::new(
+            _ => Err(ferr(
                 FusionErrorCode::Denied,
                 "不支持的客户端目标，仅支持 lab 或 original",
                 false,
@@ -219,71 +308,48 @@ impl ClientTargetPaths {
 
     pub fn resolve_default(target: ClientTargetId) -> Result<Self, FusionError> {
         let conn = crate::webquota::connect::resolve_antigravity_config_path(target.as_str())
-            .map_err(|e| FusionError::new(FusionErrorCode::Unavailable, e, false, "check_target"))?;
+            .map_err(|e| ferr(FusionErrorCode::Unavailable, &e, false, "check_target"))?;
         Ok(Self::from_connections_path(target, &conn))
     }
 
     pub fn validate_restricted_targets(&self) -> Result<(), FusionError> {
-        RestrictedTarget::resolve_client_config(
-            &self.connections_path,
-            self.target.allowlisted_kind(),
-        )
-        .map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Untrusted,
-                format!("目标配置文件未通过安全路径校验: {}", e),
-                false,
-                "check_client_path",
-            )
-        })?;
-        RestrictedTarget::resolve_client_config(
-            &self.slots_path,
-            self.target.allowlisted_kind(),
-        )
-        .map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Untrusted,
-                format!("目标槽位文件未通过安全路径校验: {}", e),
-                false,
-                "check_client_path",
-            )
-        })?;
+        let kind = self.target.allowlisted_kind();
+        for p in [&self.connections_path, &self.slots_path] {
+            RestrictedTarget::resolve_client_config(p, kind)
+                .map_err(|e| ferr_d(FusionErrorCode::Untrusted, "目标路径未通过安全路径校验", &e, false, "check_client_path"))?;
+        }
         Ok(())
     }
 }
 
-/// Validates caller window label ∈ `{"dashboard", "main"}` and URL origin matches
-/// the bundled local application page (`dashboard.html` / `index.html`).
-pub fn verify_window_label_and_url(
+#[inline(never)]
+pub(crate) fn verify_app_window_origin(
     label: &str,
     url_str: &str,
     is_dev: bool,
+    allow_main: bool,
+    denied_msg: &str,
+    origin_err_code: FusionErrorCode,
 ) -> Result<(), FusionError> {
     let expected_paths: &[&str] = match label {
         "dashboard" => &["/dashboard.html"],
-        "main" => &["/index.html", "/"],
+        "main" if allow_main => &["/index.html", "/"],
         _ => {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::Denied,
-                format!("窗口 \"{}\" 无权修改外部客户端配置", label),
+                denied_msg,
                 false,
-                "open_panel_or_dashboard",
+                if allow_main { "open_panel_or_dashboard" } else { "open_dashboard" },
             ));
         }
     };
 
-    let parsed = reqwest::Url::parse(url_str.trim()).map_err(|_| {
-        FusionError::new(
-            FusionErrorCode::Untrusted,
-            "调用来源 URL 无效，已拒绝执行客户端配置操作",
-            false,
-            "reload_window",
-        )
-    })?;
+    let parsed = reqwest::Url::parse(url_str.trim())
+        .map_err(|_| ferr(origin_err_code, "调用来源 URL 无效，已拒绝执行", false, "reload_window"))?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(FusionError::new(
-            FusionErrorCode::Untrusted,
+        return Err(ferr(
+            origin_err_code,
             "调用来源包含非预期认证信息，已拒绝执行",
             false,
             "reload_window",
@@ -301,19 +367,18 @@ pub fn verify_window_label_and_url(
     let dev_local = is_dev && scheme == "http" && host == Some("localhost") && port == Some(1420);
 
     if !bundled_prod && !dev_local {
-        return Err(FusionError::new(
-            FusionErrorCode::Untrusted,
-            format!("拒绝来自非随包本地页面 ({}) 的客户端配置请求", scheme),
+        return Err(ferr(
+            origin_err_code,
+            "拒绝来自非随包本地页面的敏感请求",
             false,
             "reload_window",
         ));
     }
 
-    let path = parsed.path();
-    if !expected_paths.contains(&path) {
-        return Err(FusionError::new(
-            FusionErrorCode::Untrusted,
-            format!("窗口 \"{}\" 当前页面路径 \"{}\" 与预期内置页面不匹配", label, path),
+    if !expected_paths.contains(&parsed.path()) {
+        return Err(ferr(
+            origin_err_code,
+            "当前页面路径与预期内置页面不匹配",
             false,
             "reload_window",
         ));
@@ -322,17 +387,56 @@ pub fn verify_window_label_and_url(
     Ok(())
 }
 
-pub fn verify_client_command_window(window: &tauri::WebviewWindow) -> Result<(), FusionError> {
+#[inline(never)]
+pub(crate) fn verify_app_command_window(
+    window: &tauri::WebviewWindow,
+    allow_main: bool,
+    denied_msg: &str,
+    origin_err_code: FusionErrorCode,
+) -> Result<(), FusionError> {
     let label = window.label();
     let url = window.url().map_err(|_| {
-        FusionError::new(
-            FusionErrorCode::Untrusted,
+        ferr(
+            origin_err_code,
             "无法读取调用窗口来源地址，已拒绝执行",
             false,
             "reload_window",
         )
     })?;
-    verify_window_label_and_url(label, url.as_str(), cfg!(debug_assertions))
+    verify_app_window_origin(
+        label,
+        url.as_str(),
+        cfg!(debug_assertions),
+        allow_main,
+        denied_msg,
+        origin_err_code,
+    )
+}
+
+/// Validates caller window label ∈ `{"dashboard", "main"}` and URL origin matches
+/// the bundled local application page (`dashboard.html` / `index.html`).
+pub fn verify_window_label_and_url(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+) -> Result<(), FusionError> {
+    verify_app_window_origin(
+        label,
+        url_str,
+        is_dev,
+        true,
+        "当前窗口无权修改外部客户端配置",
+        FusionErrorCode::Untrusted,
+    )
+}
+
+pub fn verify_client_command_window(window: &tauri::WebviewWindow) -> Result<(), FusionError> {
+    verify_app_command_window(
+        window,
+        true,
+        "当前窗口无权修改外部客户端配置",
+        FusionErrorCode::Untrusted,
+    )
 }
 
 fn now_unix_ms_i64() -> i64 {
@@ -349,14 +453,8 @@ fn now_unix_ms_u64() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
-}
-
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(sha256_bytes(bytes))
+    crate::crypto_util::sha256_hex(bytes)
 }
 
 fn canonicalize_json(val: &Value) -> Value {
@@ -438,7 +536,7 @@ pub fn compute_target_id(
     let mut sorted_names: Vec<&str> = filenames.to_vec();
     sorted_names.sort_unstable();
     let names_digest = sha256_hex(sorted_names.join("\0").as_bytes());
-    let mut h = Sha256::new();
+    let mut h = crate::crypto_util::sha256_context();
     h.update(target.as_str().as_bytes());
     h.update(b"\0");
     h.update(profile_name.as_bytes());
@@ -446,7 +544,7 @@ pub fn compute_target_id(
     h.update(parent_id.as_bytes());
     h.update(b"\0");
     h.update(names_digest.as_bytes());
-    let digest = hex::encode(h.finalize());
+    let digest = crate::crypto_util::hex_encode(h.finish().as_ref());
     format!("{}-{}", target.as_str(), &digest[..16])
 }
 
@@ -459,175 +557,93 @@ struct ProtectedEnvelope {
 
 #[cfg(windows)]
 fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, FusionError> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::Security::Cryptography::{
-        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    };
-
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(plaintext.len()).map_err(|_| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                "状态数据过大，无法加密保存",
-                false,
-                "check_disk",
-            )
-        })?,
-        pbData: plaintext.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        CryptProtectData(
-            &in_blob,
-            PCWSTR::null(),
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    }
-    .map_err(|e| {
-        FusionError::new(
-            FusionErrorCode::Unavailable,
-            format!("DPAPI 加密状态数据失败: {}", e),
-            false,
-            "retry_later",
-        )
-    })?;
-    let ciphertext = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
-        slice
-    };
-    Ok(ciphertext)
+    crate::crypto_util::dpapi_protect(plaintext)
+        .map_err(|e| ferr_d(FusionErrorCode::Unavailable, "DPAPI 加密状态数据失败", &e, false, "retry_later"))
 }
 
 #[cfg(windows)]
 fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, FusionError> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    };
-
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ciphertext.len()).map_err(|_| {
-            FusionError::new(
-                FusionErrorCode::Conflict,
-                "状态密文长度异常，已冻结操作",
-                false,
-                "review_conflict",
-            )
-        })?,
-        pbData: ciphertext.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    }
-    .map_err(|e| {
-        FusionError::new(
-            FusionErrorCode::Conflict,
-            format!("DPAPI 解密状态数据失败（可能已损坏或跨用户）: {}", e),
-            false,
-            "review_conflict",
-        )
-    })?;
-    let plaintext = unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
-        slice
-    };
-    Ok(plaintext)
+    crate::crypto_util::dpapi_unprotect(ciphertext)
+        .map_err(|e| ferr_c("DPAPI 解密状态数据失败（可能已损坏或跨用户）", &e))
 }
 
+#[inline(never)]
 fn protect_state_bytes(plaintext: &[u8]) -> Result<Vec<u8>, FusionError> {
     #[cfg(windows)]
-    {
-        let cipher = dpapi_protect(plaintext)?;
-        let env = ProtectedEnvelope {
-            version: 1,
-            scheme: "dpapi-v1".to_string(),
-            payload: base64::engine::general_purpose::STANDARD.encode(cipher),
-        };
-        serde_json::to_vec_pretty(&env).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("序列化加密信封失败: {}", e),
-                false,
-                "retry_later",
-            )
-        })
-    }
+    let (scheme, payload_bytes) = ("dpapi-v1", dpapi_protect(plaintext)?);
     #[cfg(not(windows))]
-    {
-        let env = ProtectedEnvelope {
-            version: 1,
-            scheme: "b64-v1".to_string(),
-            payload: base64::engine::general_purpose::STANDARD.encode(plaintext),
-        };
-        serde_json::to_vec_pretty(&env).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("序列化状态信封失败: {}", e),
-                false,
-                "retry_later",
-            )
-        })
-    }
+    let (scheme, payload_bytes) = ("b64-v1", plaintext.to_vec());
+
+    let env = ProtectedEnvelope {
+        version: 1,
+        scheme: scheme.to_string(),
+        payload: base64::engine::general_purpose::STANDARD.encode(payload_bytes),
+    };
+    serde_json::to_vec(&env)
+        .map_err(|e| ferr_d(FusionErrorCode::Unavailable, "序列化状态信封失败", &e, false, "retry_later"))
 }
 
+#[inline(never)]
 fn unprotect_state_bytes(raw: &[u8]) -> Result<Vec<u8>, FusionError> {
-    let env: ProtectedEnvelope = serde_json::from_slice(raw).map_err(|e| {
-        FusionError::new(
-            FusionErrorCode::Conflict,
-            format!("状态信封损坏或格式无效: {}", e),
-            false,
-            "review_conflict",
-        )
-    })?;
+    let env: ProtectedEnvelope = serde_json::from_slice(raw)
+        .map_err(|e| ferr_d(FusionErrorCode::Conflict, "状态信封损坏或格式无效", &e, false, "review_conflict"))?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&env.payload)
-        .map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Conflict,
-                format!("状态密文编码损坏: {}", e),
-                false,
-                "review_conflict",
-            )
-        })?;
+        .map_err(|e| ferr_d(FusionErrorCode::Conflict, "状态密文编码损坏", &e, false, "review_conflict"))?;
     match env.scheme.as_str() {
         #[cfg(windows)]
         "dpapi-v1" => dpapi_unprotect(&decoded),
         #[cfg(not(windows))]
         "b64-v1" => Ok(decoded),
-        other => Err(FusionError::new(
-            FusionErrorCode::Conflict,
-            format!("不支持的状态保护方案: {}", other),
-            false,
-            "review_conflict",
-        )),
+        other => Err(ferr_c("不支持的状态保护方案", &other)),
+    }
+}
+
+#[inline(never)]
+fn write_protected_json_bytes(
+    path: &Path,
+    plain_res: Result<Vec<u8>, serde_json::Error>,
+) -> Result<(), FusionError> {
+    let plain = plain_res
+        .map_err(|e| ferr_d(FusionErrorCode::Unavailable, "序列化状态失败", &e, false, "retry_later"))?;
+    let enc = protect_state_bytes(&plain)?;
+    write_private_atomic(path, &enc)
+}
+
+#[inline(never)]
+fn read_protected_bytes(
+    path: &Path,
+    err_code: FusionErrorCode,
+    prefix: &str,
+) -> Result<Vec<u8>, FusionError> {
+    let raw = fs::read(path).map_err(|e| ferr_d(err_code, prefix, &e, false, "review_conflict"))?;
+    unprotect_state_bytes(&raw)
+}
+
+#[inline(never)]
+fn read_file_sha256_opt(
+    path: &Path,
+    err_code: FusionErrorCode,
+    prefix: &str,
+) -> Result<Option<String>, FusionError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|e| ferr_d(err_code, prefix, &e, false, "check_disk"))?;
+    Ok(Some(sha256_hex(&bytes)))
+}
+
+fn allowlisted_kind_static(kind: &str) -> &'static str {
+    if kind == "antigravity_lab" {
+        "antigravity_lab"
+    } else {
+        "antigravity_original"
     }
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), FusionError> {
-    fs::create_dir_all(dir).map_err(|e| {
-        FusionError::new(
-            FusionErrorCode::Unavailable,
-            format!("创建私有状态目录失败: {}", e),
-            false,
-            "check_disk",
-        )
-    })?;
+    fs::create_dir_all(dir)
+        .map_err(|e| ferr_u("创建私有状态目录失败", &e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -636,18 +652,14 @@ fn ensure_private_dir(dir: &Path) -> Result<(), FusionError> {
     Ok(())
 }
 
-fn write_private_atomic(dest: &Path, data: &[u8]) -> Result<(), FusionError> {
-    let parent = dest.parent().ok_or_else(|| {
-        FusionError::new(
-            FusionErrorCode::Unavailable,
-            "目标状态路径缺少父目录",
-            false,
-            "check_disk",
-        )
-    })?;
-    ensure_private_dir(parent)?;
-    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("state");
-    let stage = parent.join(format!(".{}.tmp-{}", name, uuid::Uuid::new_v4().simple()));
+#[inline(never)]
+fn write_atomic_core(
+    parent: &Path,
+    stage: &Path,
+    dest: &Path,
+    data: &[u8],
+) -> Result<(), FusionError> {
+    let _ = parent;
     let res = (|| -> Result<(), FusionError> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -656,40 +668,33 @@ fn write_private_atomic(dest: &Path, data: &[u8]) -> Result<(), FusionError> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&stage).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("创建私有临时文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
-        f.write_all(data).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("写入私有状态文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
-        f.sync_all().map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("刷新私有状态文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
+        let mut f = opts.open(stage)
+            .map_err(|e| ferr_u("创建暂存文件失败", &e))?;
+        f.write_all(data)
+            .map_err(|e| ferr_u("写入暂存文件失败", &e))?;
+        f.sync_all()
+            .map_err(|e| ferr_u("刷新暂存文件失败", &e))?;
         drop(f);
-        replace_file_same_volume_unchecked(&stage, dest)?;
+        replace_file_same_volume_unchecked(stage, dest)?;
         Ok(())
     })();
     if res.is_err() {
-        let _ = fs::remove_file(&stage);
+        let _ = fs::remove_file(stage);
     }
     res
 }
 
+fn write_private_atomic(dest: &Path, data: &[u8]) -> Result<(), FusionError> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| ferr(FusionErrorCode::Unavailable, "目标状态路径缺少父目录", false, "check_disk"))?;
+    ensure_private_dir(parent)?;
+    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let stage = parent.join(format!(".{}.tmp-{}", name, uuid::Uuid::new_v4().simple()));
+    write_atomic_core(parent, &stage, dest, data)
+}
+
+#[inline(never)]
 fn replace_file_same_volume_unchecked(stage: &Path, dest: &Path) -> Result<(), FusionError> {
     #[cfg(windows)]
     {
@@ -715,14 +720,7 @@ fn replace_file_same_volume_unchecked(stage: &Path, dest: &Path) -> Result<(), F
                     None,
                 )
             }
-            .map_err(|e| {
-                FusionError::new(
-                    FusionErrorCode::Busy,
-                    format!("原子替换目标文件失败: {}", e),
-                    true,
-                    "close_client_and_retry",
-                )
-            })?;
+            .map_err(|e| ferr_d(FusionErrorCode::Busy, "原子替换目标文件失败", &e, true, "close_client_and_retry"))?;
         } else {
             unsafe {
                 MoveFileExW(
@@ -731,27 +729,14 @@ fn replace_file_same_volume_unchecked(stage: &Path, dest: &Path) -> Result<(), F
                     MOVEFILE_WRITE_THROUGH,
                 )
             }
-            .map_err(|e| {
-                FusionError::new(
-                    FusionErrorCode::Busy,
-                    format!("原子创建目标文件失败: {}", e),
-                    true,
-                    "retry_later",
-                )
-            })?;
+            .map_err(|e| ferr_d(FusionErrorCode::Busy, "原子创建目标文件失败", &e, true, "retry_later"))?;
         }
         Ok(())
     }
     #[cfg(unix)]
     {
-        fs::rename(stage, dest).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Busy,
-                format!("原子替换目标文件失败: {}", e),
-                true,
-                "retry_later",
-            )
-        })?;
+        fs::rename(stage, dest)
+            .map_err(|e| ferr_d(FusionErrorCode::Busy, "原子替换目标文件失败", &e, true, "retry_later"))?;
         if let Some(parent) = dest.parent() {
             if let Ok(dir_file) = File::open(parent) {
                 let _ = dir_file.sync_all();
@@ -761,14 +746,8 @@ fn replace_file_same_volume_unchecked(stage: &Path, dest: &Path) -> Result<(), F
     }
     #[cfg(not(any(windows, unix)))]
     {
-        fs::rename(stage, dest).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("替换目标文件失败: {}", e),
-                false,
-                "retry_later",
-            )
-        })
+        fs::rename(stage, dest)
+            .map_err(|e| ferr_d(FusionErrorCode::Unavailable, "替换目标文件失败", &e, false, "retry_later"))
     }
 }
 
@@ -777,76 +756,21 @@ pub fn atomic_replace_client_file(
     allowlisted_kind: &'static str,
     data: &[u8],
 ) -> Result<(), FusionError> {
-    let checked = RestrictedTarget::resolve_client_config(dest, allowlisted_kind).map_err(|e| {
-        FusionError::new(
-            FusionErrorCode::Untrusted,
-            format!("拒绝写入不受信任路径: {}", e),
-            false,
-            "check_client_path",
-        )
-    })?;
+    let checked = RestrictedTarget::resolve_client_config(dest, allowlisted_kind)
+        .map_err(|e| ferr_d(FusionErrorCode::Untrusted, "拒绝写入不受信任路径", &e, false, "check_client_path"))?;
     let target = checked.as_path();
-    let parent = target.parent().ok_or_else(|| {
-        FusionError::new(
-            FusionErrorCode::Unavailable,
-            "客户端配置路径缺少父目录",
-            false,
-            "check_client_path",
-        )
-    })?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| ferr(FusionErrorCode::Unavailable, "客户端配置路径缺少父目录", false, "check_client_path"))?;
     if !parent.is_dir() {
-        return Err(FusionError::new(
-            FusionErrorCode::Unavailable,
-            "客户端配置目录不存在",
-            false,
-            "check_client_installed",
-        ));
+        return Err(ferr(FusionErrorCode::Unavailable, "客户端配置目录不存在", false, "check_client_installed"));
     }
     let name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config.json");
     let stage = parent.join(format!(".{}.lh-stage-{}", name, uuid::Uuid::new_v4().simple()));
-    let res = (|| -> Result<(), FusionError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&stage).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("创建同卷暂存文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
-        f.write_all(data).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("写入同卷暂存文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
-        f.sync_all().map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("刷新同卷暂存文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
-        drop(f);
-        replace_file_same_volume_unchecked(&stage, target)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&stage);
-    }
-    res
+    write_atomic_core(parent, &stage, target, data)
 }
 
 /// OS-backed lock handle. Never deletes the lock file or unlocks by PID.
@@ -868,14 +792,8 @@ impl HeldLock {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(path).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("打开锁文件失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
+        let file = opts.open(path)
+            .map_err(|e| ferr_u("打开锁文件失败", &e))?;
 
         #[cfg(windows)]
         {
@@ -1003,7 +921,7 @@ pub fn acquire_total_order_locks(
                 }
                 None => {
                     if Instant::now() >= deadline {
-                        return Err(FusionError::new(
+                        return Err(ferr(
                             FusionErrorCode::Busy,
                             "当前有另一个配置操作正在进行，请稍后再试",
                             true,
@@ -1019,7 +937,8 @@ pub fn acquire_total_order_locks(
     Ok(TotalOrderLockSet { _guards: guards })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct ManagedEntrySnapshot {
     id: String,
     action: String,
@@ -1100,17 +1019,7 @@ struct LegacyConnectManifest {
     updated_at_ms: u64,
     backup_path: String,
     foreign_owner: Option<String>,
-    managed_entries: Vec<LegacyManagedEntryRecord>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct LegacyManagedEntryRecord {
-    id: String,
-    action: String,
-    prior_entry: Option<Value>,
-    written_entry: Value,
-    written_hash: String,
+    managed_entries: Vec<ManagedEntrySnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -1219,9 +1128,9 @@ impl ClientTxCoordinator {
         let mut guard = self.fault_hook.lock().unwrap_or_else(|p| p.into_inner());
         if *guard == Some(point) {
             *guard = None;
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::UnknownOutcome,
-                format!("simulated crash at {:?}", point),
+                "simulated crash",
                 false,
                 "recover",
             ));
@@ -1271,37 +1180,14 @@ impl ClientTxCoordinator {
         if !p.is_file() {
             return Ok(None);
         }
-        let raw = fs::read(&p).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Conflict,
-                format!("读取所有权账本失败: {}", e),
-                false,
-                "review_conflict",
-            )
-        })?;
-        let plain = unprotect_state_bytes(&raw)?;
-        let ledger: OwnerLedger = serde_json::from_slice(&plain).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Conflict,
-                format!("解析所有权账本失败: {}", e),
-                false,
-                "review_conflict",
-            )
-        })?;
+        let plain = read_protected_bytes(&p, FusionErrorCode::Conflict, "读取所有权账本失败")?;
+        let ledger: OwnerLedger = serde_json::from_slice(&plain)
+            .map_err(|e| ferr_c("解析所有权账本失败", &e))?;
         Ok(Some(ledger))
     }
 
     fn save_owner_ledger(&self, ledger: &OwnerLedger) -> Result<(), FusionError> {
-        let plain = serde_json::to_vec(ledger).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("序列化所有权账本失败: {}", e),
-                false,
-                "retry_later",
-            )
-        })?;
-        let protected = protect_state_bytes(&plain)?;
-        write_private_atomic(&self.owner_path(&ledger.target_id), &protected)
+        write_protected_json_bytes(&self.owner_path(&ledger.target_id), serde_json::to_vec(ledger))
     }
 
     pub fn acquire_locks_for_paths(
@@ -1329,14 +1215,8 @@ impl ClientTxCoordinator {
             return Ok(RecoveryReport::default());
         }
         let mut report = RecoveryReport::default();
-        let entries = fs::read_dir(&tx_root).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("扫描未结事务目录失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
+        let entries = fs::read_dir(&tx_root)
+            .map_err(|e| ferr_u("扫描未结事务目录失败", &e))?;
         let mut tx_dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -1351,23 +1231,9 @@ impl ClientTxCoordinator {
                 continue;
             }
             report.scanned += 1;
-            let journal_raw = fs::read(&journal_file).map_err(|e| {
-                FusionError::new(
-                    FusionErrorCode::RecoveryRequired,
-                    format!("读取恢复日志失败: {}", e),
-                    false,
-                    "review_conflict",
-                )
-            })?;
-            let mut journal: TxJournal =
-                serde_json::from_slice(&unprotect_state_bytes(&journal_raw)?).map_err(|e| {
-                    FusionError::new(
-                        FusionErrorCode::RecoveryRequired,
-                        format!("解析恢复日志失败: {}", e),
-                        false,
-                        "review_conflict",
-                    )
-                })?;
+            let journal_plain = read_protected_bytes(&journal_file, FusionErrorCode::RecoveryRequired, "读取恢复日志失败")?;
+            let mut journal: TxJournal = serde_json::from_slice(&journal_plain)
+                .map_err(|e| ferr_rec("解析恢复日志失败", &e))?;
 
             if matches!(
                 journal.stage,
@@ -1377,23 +1243,9 @@ impl ClientTxCoordinator {
                 continue;
             }
 
-            let plan_raw = fs::read(&plan_file).map_err(|e| {
-                FusionError::new(
-                    FusionErrorCode::RecoveryRequired,
-                    format!("读取事务计划失败: {}", e),
-                    false,
-                    "review_conflict",
-                )
-            })?;
-            let plan: TxActionPlan =
-                serde_json::from_slice(&unprotect_state_bytes(&plan_raw)?).map_err(|e| {
-                    FusionError::new(
-                        FusionErrorCode::RecoveryRequired,
-                        format!("解析事务计划失败: {}", e),
-                        false,
-                        "review_conflict",
-                    )
-                })?;
+            let plan_plain = read_protected_bytes(&plan_file, FusionErrorCode::RecoveryRequired, "读取事务计划失败")?;
+            let plan: TxActionPlan = serde_json::from_slice(&plan_plain)
+                .map_err(|e| ferr_rec("解析事务计划失败", &e))?;
 
             let file_refs: Vec<&Path> = plan.mutations.iter().map(|m| m.path.as_path()).collect();
             let _locks = acquire_total_order_locks(
@@ -1407,10 +1259,7 @@ impl ClientTxCoordinator {
                 for m in &plan.mutations {
                     cleanup_stage_files_for(&m.path);
                 }
-                journal.stage = TxStage::RolledBack;
-                journal.events.push("recovered_before_apply".to_string());
-                let j_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-                write_private_atomic(&journal_file, &j_enc)?;
+                save_tx_journal(&journal_file, &mut journal, TxStage::RolledBack, "recovered_before_apply")?;
                 report.rolled_back += 1;
                 continue;
             }
@@ -1418,44 +1267,22 @@ impl ClientTxCoordinator {
             // Applying or Verified -> check each file against old_sha256 / new_sha256
             let mut has_third_party_drift = false;
             for m in &plan.mutations {
-                let current_hash = if m.path.exists() {
-                    let cur = fs::read(&m.path).map_err(|e| {
-                        FusionError::new(
-                            FusionErrorCode::RecoveryRequired,
-                            format!("恢复检查读取文件失败: {}", e),
-                            false,
-                            "review_conflict",
-                        )
-                    })?;
-                    Some(sha256_hex(&cur))
-                } else {
-                    None
-                };
-                let matches_old = current_hash == m.old_sha256;
-                let matches_new = current_hash == m.new_sha256;
-                if !matches_old && !matches_new {
+                let current_hash = read_file_sha256_opt(&m.path, FusionErrorCode::RecoveryRequired, "恢复检查读取文件失败")?;
+                if current_hash != m.old_sha256 && current_hash != m.new_sha256 {
                     has_third_party_drift = true;
                     break;
                 }
             }
 
             if has_third_party_drift {
-                journal.stage = TxStage::Conflict;
-                journal
-                    .events
-                    .push("recovery_frozen_third_party_drift".to_string());
-                let j_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-                write_private_atomic(&journal_file, &j_enc)?;
+                save_tx_journal(&journal_file, &mut journal, TxStage::Conflict, "recovery_frozen_third_party_drift")?;
                 report.conflicts += 1;
                 continue;
             }
 
             for m in plan.mutations.iter().rev() {
                 cleanup_stage_files_for(&m.path);
-                let kind_static: &'static str = match m.allowlisted_kind.as_str() {
-                    "antigravity_lab" => "antigravity_lab",
-                    _ => "antigravity_original",
-                };
+                let kind_static = allowlisted_kind_static(&m.allowlisted_kind);
                 match &m.before_state {
                     BeforeFileState::Bytes(orig) => {
                         let needs_restore = if m.path.exists() {
@@ -1470,24 +1297,14 @@ impl ClientTxCoordinator {
                     BeforeFileState::Absent => {
                         if m.path.is_file() {
                             let _ = RestrictedTarget::resolve_client_config(&m.path, kind_static)
-                                .map_err(|e| {
-                                    FusionError::new(
-                                        FusionErrorCode::Untrusted,
-                                        format!("恢复删除受限检查失败: {}", e),
-                                        false,
-                                        "review_conflict",
-                                    )
-                                })?;
+                                .map_err(|e| ferr_d(FusionErrorCode::Untrusted, "恢复删除受限检查失败", &e, false, "review_conflict"))?;
                             let _ = fs::remove_file(&m.path);
                         }
                     }
                 }
             }
 
-            journal.stage = TxStage::RolledBack;
-            journal.events.push("recovered_rolled_back".to_string());
-            let j_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-            write_private_atomic(&journal_file, &j_enc)?;
+            save_tx_journal(&journal_file, &mut journal, TxStage::RolledBack, "recovered_rolled_back")?;
             report.rolled_back += 1;
         }
 
@@ -1519,9 +1336,10 @@ impl ClientTxCoordinator {
 
         if let Some(ref ledger) = owner_ledger {
             if let Some(ref foreign) = ledger.foreign_owner_tag {
-                return Err(FusionError::new(
+                return Err(ferr_d(
                     FusionErrorCode::ForeignOwner,
-                    format!("客户端配置当前由外部实例（{}）托管，禁止双写", foreign),
+                    "客户端配置当前由外部实例托管，禁止双写",
+                    foreign,
                     false,
                     "disconnect_foreign_owner",
                 ));
@@ -1530,7 +1348,7 @@ impl ClientTxCoordinator {
                 && ledger.owner_instance_id != self.instance_id
                 && matches!(action, ClientAction::Attach | ClientAction::Update)
             {
-                return Err(FusionError::new(
+                return Err(ferr(
                     FusionErrorCode::ForeignOwner,
                     "客户端配置归属于另一个活跃智枢实例，已拒绝双写",
                     false,
@@ -1540,9 +1358,10 @@ impl ClientTxCoordinator {
         }
         if let Some(ref lm) = legacy_manifest {
             if let Some(ref foreign) = lm.foreign_owner {
-                return Err(FusionError::new(
+                return Err(ferr_d(
                     FusionErrorCode::ForeignOwner,
-                    format!("检测到外部独立版（{}）声明了该配置所有权，禁止双写", foreign),
+                    "检测到外部独立版声明了该配置所有权，禁止双写",
+                    foreign,
                     false,
                     "disconnect_foreign_owner",
                 ));
@@ -1550,7 +1369,7 @@ impl ClientTxCoordinator {
         }
         if let Some(rr) = route_ref {
             if rr.trim_start().starts_with("foreign:") {
-                return Err(FusionError::new(
+                return Err(ferr(
                     FusionErrorCode::ForeignOwner,
                     "外部独立版正在占用目标客户端配置，禁止双写",
                     false,
@@ -1560,7 +1379,7 @@ impl ClientTxCoordinator {
         }
 
         if !paths.connections_path.is_file() {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::Unavailable,
                 "没有找到该软件的模型配置",
                 false,
@@ -1568,14 +1387,8 @@ impl ClientTxCoordinator {
             ));
         }
 
-        let conn_raw = fs::read(&paths.connections_path).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("读取模型配置失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
+        let conn_raw = fs::read(&paths.connections_path)
+            .map_err(|e| ferr_d(FusionErrorCode::Unavailable, "读取模型配置失败", &e, false, "check_disk"))?;
         let snapshot_token = sha256_hex(&conn_raw);
 
         if let Some(expected) = expected_snapshot_token
@@ -1583,7 +1396,7 @@ impl ClientTxCoordinator {
             .filter(|s| !s.is_empty())
         {
             if expected != snapshot_token {
-                return Err(FusionError::new(
+                return Err(ferr(
                     FusionErrorCode::Drift,
                     "配置文件在预览后已发生变化，请重新预览后再试",
                     false,
@@ -1595,14 +1408,10 @@ impl ClientTxCoordinator {
         let (entries, conn_fmt) = parse_json_array_with_format(&conn_raw).map_err(map_slots_err)?;
 
         let slots_raw_opt = if paths.slots_path.is_file() {
-            Some(fs::read(&paths.slots_path).map_err(|e| {
-                FusionError::new(
-                    FusionErrorCode::Unavailable,
-                    format!("读取槽位配置失败: {}", e),
-                    false,
-                    "check_disk",
-                )
-            })?)
+            Some(
+                fs::read(&paths.slots_path)
+                    .map_err(|e| ferr_d(FusionErrorCode::Unavailable, "读取槽位配置失败", &e, false, "check_disk"))?,
+            )
         } else {
             None
         };
@@ -1651,7 +1460,7 @@ impl ClientTxCoordinator {
             )?,
             ClientAction::Attach | ClientAction::Update => {
                 let cfg = attach_cfg.ok_or_else(|| {
-                    FusionError::new(
+                    ferr(
                         FusionErrorCode::Unavailable,
                         "缺少中继接入参数",
                         false,
@@ -1717,16 +1526,10 @@ impl ClientTxCoordinator {
         );
         let mut candidates = find_legacy_backups_readonly(&paths.connections_path);
         let conn_raw = if paths.connections_path.is_file() {
-            fs::read(&paths.connections_path).map_err(|e| {
-                FusionError::new(
-                    FusionErrorCode::Unavailable,
-                    format!("读取模型配置失败: {}", e),
-                    false,
-                    "check_disk",
-                )
-            })?
+            fs::read(&paths.connections_path)
+                .map_err(|e| ferr_u("读取模型配置失败", &e))?
         } else if candidates.is_empty() {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::Unavailable,
                 "没有找到该软件的模型配置",
                 false,
@@ -1737,46 +1540,26 @@ impl ClientTxCoordinator {
         };
 
         if candidates.is_empty() {
-            return Ok(PreparedClientPlan {
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                plan_digest: [0u8; 32],
-                instance_id: self.instance_id.clone(),
-                epoch: self.current_epoch(),
-                expires_at_unix_ms: now_unix_ms_i64() + PLAN_TTL_MS,
-                target: paths.target,
-                action: ClientAction::Withdraw,
-                target_paths: paths.clone(),
-                target_id,
-                preview: PreviewPlan {
-                    plan_id: None,
-                    expires_at: None,
-                    change_count: 0,
-                    conflict_count: 0,
-                    changes: Vec::new(),
-                },
-                outcome_if_no_change: CommitOutcomeState::NoChange,
-                legacy_backup_only: false,
-                legacy_restore_source: None,
-                revert_to_remove: Vec::new(),
-                revert_kept_user_count: 0,
-                revert_conflicts: Vec::new(),
-                snapshot_token: sha256_hex(&conn_raw),
-                mutations: Vec::new(),
-                next_owner_ledger: None,
-                confirm_conflicts: Vec::new(),
-                models_written: Vec::new(),
-            });
+            return Ok(self.make_noop_plan(
+                paths,
+                &target_id,
+                ClientAction::Withdraw,
+                self.current_epoch(),
+                now_unix_ms_i64() + PLAN_TTL_MS,
+                CommitOutcomeState::NoChange,
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                &sha256_hex(&conn_raw),
+                Vec::new(),
+            ));
         }
 
         let (_, latest_backup) = candidates.pop().expect("non-empty candidates");
-        let backup_bytes = fs::read(&latest_backup).map_err(|e| {
-            FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("读取旧版备份失败: {}", e),
-                false,
-                "check_disk",
-            )
-        })?;
+        let backup_bytes = fs::read(&latest_backup)
+            .map_err(|e| ferr_u("读取旧版备份失败", &e))?;
         let before_state = if paths.connections_path.is_file() {
             BeforeFileState::Bytes(conn_raw.clone())
         } else {
@@ -1796,54 +1579,143 @@ impl ClientTxCoordinator {
             new_bytes: Some(backup_bytes),
             new_sha256: Some(new_sha),
         }];
-        let plan_id = uuid::Uuid::new_v4().to_string();
-        let epoch = self.current_epoch();
-        let expires_at = now_unix_ms_i64() + PLAN_TTL_MS;
-        let digest = compute_plan_digest(
-            &plan_id,
+        let mut plan = self.make_active_plan(
+            paths,
             &target_id,
             ClientAction::Withdraw,
-            &self.instance_id,
-            epoch,
-            &mutations,
+            self.current_epoch(),
+            now_unix_ms_i64() + PLAN_TTL_MS,
+            vec![SanitizedChange {
+                action: "withdraw".to_string(),
+                target_alias: paths.target.folder_name().to_string(),
+                relative_label: "model-connections.json".to_string(),
+                masked_diff: "整份恢复为历史旧版备份".to_string(),
+            }],
+            0,
+            CommitOutcomeState::Applied,
+            0,
+            &sha256_hex(&conn_raw),
+            mutations,
+            None,
+            Vec::new(),
         );
-        let plan = PreparedClientPlan {
-            plan_id: plan_id.clone(),
-            plan_digest: digest,
+        plan.legacy_backup_only = true;
+        plan.legacy_restore_source = Some(latest_backup);
+        let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(plan.plan_id.clone(), plan.clone());
+        Ok(plan)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_base_plan(
+        &self,
+        paths: &ClientTargetPaths,
+        target_id: &str,
+        action: ClientAction,
+        epoch: u64,
+        expires_at: i64,
+        outcome_if_no_change: CommitOutcomeState,
+        legacy_backup_only: bool,
+        kept_user_count: usize,
+        snapshot_token: &str,
+        models_written: Vec<String>,
+    ) -> PreparedClientPlan {
+        PreparedClientPlan {
+            plan_id: uuid::Uuid::new_v4().to_string(),
+            plan_digest: [0u8; 32],
             instance_id: self.instance_id.clone(),
             epoch,
             expires_at_unix_ms: expires_at,
             target: paths.target,
-            action: ClientAction::Withdraw,
+            action,
             target_paths: paths.clone(),
-            target_id,
+            target_id: target_id.to_string(),
             preview: PreviewPlan {
-                plan_id: Some(plan_id.clone()),
-                expires_at: Some(expires_at),
-                change_count: 1,
+                plan_id: None,
+                expires_at: None,
+                change_count: 0,
                 conflict_count: 0,
-                changes: vec![SanitizedChange {
-                    action: "withdraw".to_string(),
-                    target_alias: paths.target.folder_name().to_string(),
-                    relative_label: "model-connections.json".to_string(),
-                    masked_diff: "整份恢复为历史旧版备份".to_string(),
-                }],
+                changes: Vec::new(),
             },
-            outcome_if_no_change: CommitOutcomeState::Applied,
-            legacy_backup_only: true,
-            legacy_restore_source: Some(latest_backup),
+            outcome_if_no_change,
+            legacy_backup_only,
+            legacy_restore_source: None,
             revert_to_remove: Vec::new(),
-            revert_kept_user_count: 0,
+            revert_kept_user_count: kept_user_count,
             revert_conflicts: Vec::new(),
-            snapshot_token: sha256_hex(&conn_raw),
-            mutations,
+            snapshot_token: snapshot_token.to_string(),
+            mutations: Vec::new(),
             next_owner_ledger: None,
             confirm_conflicts: Vec::new(),
-            models_written: Vec::new(),
+            models_written,
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_noop_plan(
+        &self,
+        paths: &ClientTargetPaths,
+        target_id: &str,
+        action: ClientAction,
+        epoch: u64,
+        expires_at: i64,
+        outcome_if_no_change: CommitOutcomeState,
+        legacy_backup_only: bool,
+        kept_user_count: usize,
+        revert_to_remove: Vec<String>,
+        revert_conflicts: Vec<RevertConflictDetail>,
+        changes: Vec<SanitizedChange>,
+        snapshot_token: &str,
+        models_written: Vec<String>,
+    ) -> PreparedClientPlan {
+        let mut p = self.make_base_plan(
+            paths, target_id, action, epoch, expires_at, outcome_if_no_change,
+            legacy_backup_only, kept_user_count, snapshot_token, models_written,
+        );
+        p.preview.conflict_count = revert_conflicts.len();
+        p.preview.changes = changes;
+        p.revert_to_remove = revert_to_remove;
+        p.revert_conflicts = revert_conflicts;
+        p
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_active_plan(
+        &self,
+        paths: &ClientTargetPaths,
+        target_id: &str,
+        action: ClientAction,
+        epoch: u64,
+        expires_at: i64,
+        changes: Vec<SanitizedChange>,
+        conflict_count: usize,
+        outcome_if_no_change: CommitOutcomeState,
+        kept_user_count: usize,
+        snapshot_token: &str,
+        mutations: Vec<TxFileMutation>,
+        next_owner_ledger: Option<OwnerLedger>,
+        models_written: Vec<String>,
+    ) -> PreparedClientPlan {
+        let mut p = self.make_base_plan(
+            paths, target_id, action, epoch, expires_at, outcome_if_no_change,
+            false, kept_user_count, snapshot_token, models_written,
+        );
+        p.plan_digest = compute_plan_digest(
+            &p.plan_id, target_id, action, &self.instance_id, epoch, &mutations,
+        );
+        p.preview = PreviewPlan {
+            plan_id: Some(p.plan_id.clone()),
+            expires_at: Some(expires_at),
+            change_count: changes.len(),
+            conflict_count,
+            changes,
         };
-        let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
-        guard.insert(plan_id, plan.clone());
-        Ok(plan)
+        p.mutations = mutations;
+        p.next_owner_ledger = next_owner_ledger;
+        p
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1863,34 +1735,18 @@ impl ClientTxCoordinator {
         evidenced_short_ids: &mut HashSet<String>,
         snapshot_token: &str,
     ) -> Result<PreparedClientPlan, FusionError> {
-        let mut prior_by_id: BTreeMap<String, Option<Value>> = BTreeMap::new();
-        if let Some(ledger) = owner_ledger {
-            for rec in &ledger.managed_entries {
-                prior_by_id.insert(rec.id.clone(), rec.prior_entry.clone());
-            }
-        }
-        if let Some(lm) = legacy_manifest {
-            for rec in &lm.managed_entries {
-                prior_by_id
-                    .entry(rec.id.clone())
-                    .or_insert_with(|| rec.prior_entry.clone());
-            }
-        }
+        let prior_by_id = collect_prior_by_id(owner_ledger, legacy_manifest);
 
-        let mut cleaned_entries = Vec::with_capacity(entries.len());
-        let mut removed_conn_ids = Vec::new();
-        for item in entries {
+        let (mut cleaned_entries, removed_managed) =
+            split_managed_entries(entries, evidenced_short_ids);
+        let mut removed_conn_ids = Vec::with_capacity(removed_managed.len());
+        for item in &removed_managed {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                if id.starts_with("lingohub-webquota-") {
-                    evidenced_short_ids.insert(derive_short_id12(id).to_ascii_lowercase());
-                    if let Some(Some(prior)) = prior_by_id.get(id) {
-                        cleaned_entries.push(prior.clone());
-                    }
-                    removed_conn_ids.push(id.to_string());
-                    continue;
+                if let Some(Some(prior)) = prior_by_id.get(id) {
+                    cleaned_entries.push(prior.clone());
                 }
+                removed_conn_ids.push(id.to_string());
             }
-            cleaned_entries.push(item.clone());
         }
 
         let conn_changed = !removed_conn_ids.is_empty();
@@ -1903,147 +1759,89 @@ impl ClientTxCoordinator {
         let mut mutations = Vec::new();
         let mut changes = Vec::new();
         if conn_changed {
-            let new_sha = sha256_hex(&next_conn_bytes);
-            mutations.push(TxFileMutation {
-                path: paths.connections_path.clone(),
-                allowlisted_kind: paths.target.allowlisted_kind().to_string(),
-                before_state: BeforeFileState::Bytes(conn_raw.to_vec()),
-                old_sha256: Some(sha256_hex(conn_raw)),
-                new_bytes: Some(next_conn_bytes.clone()),
-                new_sha256: Some(new_sha),
-            });
-            changes.push(SanitizedChange {
-                action: "repair".to_string(),
-                target_alias: paths.target.folder_name().to_string(),
-                relative_label: "model-connections.json".to_string(),
-                masked_diff: format!("清理 {} 条历史遗留受管连接条目", removed_conn_ids.len()),
-            });
+            push_file_mutation(
+                &mut mutations,
+                &mut changes,
+                &paths.connections_path,
+                paths.target,
+                "repair",
+                "model-connections.json",
+                conn_raw,
+                next_conn_bytes.clone(),
+                format!("清理 {} 条历史遗留受管连接条目", removed_conn_ids.len()),
+            );
         }
 
         let mut next_slots_bytes_for_h1 = slots_raw_opt.map(|b| b.to_vec());
-        if let (Some(slots_raw), Some((slots_obj, slots_fmt))) = (slots_raw_opt, slots_parsed_opt)
+        if let Some((next_slots_bytes, _new_sha, orphan_cnt)) =
+            clean_orphan_slots_bytes(&cleaned_entries, slots_parsed_opt, evidenced_short_ids)?
         {
-            let analysis = analyze_orphan_slots(&cleaned_entries, slots_obj, evidenced_short_ids);
-            if !analysis.confirmed_orphan_keys.is_empty() {
-                let remove_set: HashSet<String> =
-                    analysis.confirmed_orphan_keys.iter().cloned().collect();
-                let cleaned_slots = remove_slot_keys(slots_obj, &remove_set);
-                let next_slots_bytes =
-                    render_json_with_format(&cleaned_slots, slots_fmt).map_err(map_slots_err)?;
-                let new_sha = sha256_hex(&next_slots_bytes);
+            if let Some(slots_raw) = slots_raw_opt {
                 next_slots_bytes_for_h1 = Some(next_slots_bytes.clone());
-                mutations.push(TxFileMutation {
-                    path: paths.slots_path.clone(),
-                    allowlisted_kind: paths.target.allowlisted_kind().to_string(),
-                    before_state: BeforeFileState::Bytes(slots_raw.to_vec()),
-                    old_sha256: Some(sha256_hex(slots_raw)),
-                    new_bytes: Some(next_slots_bytes),
-                    new_sha256: Some(new_sha),
-                });
-                changes.push(SanitizedChange {
-                    action: "repair".to_string(),
-                    target_alias: paths.target.folder_name().to_string(),
-                    relative_label: "native-model-slots.json".to_string(),
-                    masked_diff: format!(
+                push_file_mutation(
+                    &mut mutations,
+                    &mut changes,
+                    &paths.slots_path,
+                    paths.target,
+                    "repair",
+                    "native-model-slots.json",
+                    slots_raw,
+                    next_slots_bytes,
+                    format!(
                         "清理 {} 条已确认孤儿槽位键（保留用户与外部有效槽位）",
-                        analysis.confirmed_orphan_keys.len()
+                        orphan_cnt
                     ),
-                });
+                );
             }
         }
 
         if mutations.is_empty() {
-            return Ok(PreparedClientPlan {
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                plan_digest: [0u8; 32],
-                instance_id: self.instance_id.clone(),
+            return Ok(self.make_noop_plan(
+                paths,
+                target_id,
+                ClientAction::Repair,
                 epoch,
-                expires_at_unix_ms: expires_at,
-                target: paths.target,
-                action: ClientAction::Repair,
-                target_paths: paths.clone(),
-                target_id: target_id.to_string(),
-                preview: PreviewPlan {
-                    plan_id: None,
-                    expires_at: None,
-                    change_count: 0,
-                    conflict_count: 0,
-                    changes: Vec::new(),
-                },
-                outcome_if_no_change: CommitOutcomeState::NoChange,
-                legacy_backup_only: false,
-                legacy_restore_source: None,
-                revert_to_remove: Vec::new(),
-                revert_kept_user_count: cleaned_entries.len(),
-                revert_conflicts: Vec::new(),
-                snapshot_token: snapshot_token.to_string(),
-                mutations: Vec::new(),
-                next_owner_ledger: None,
-                confirm_conflicts: Vec::new(),
-                models_written: Vec::new(),
-            });
+                expires_at,
+                CommitOutcomeState::NoChange,
+                false,
+                cleaned_entries.len(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                snapshot_token,
+                Vec::new(),
+            ));
         }
 
         let mut ev_vec: Vec<String> = evidenced_short_ids.iter().cloned().collect();
-        ev_vec.sort();
-        let next_gen = owner_ledger.map(|l| l.generation + 1).unwrap_or(1);
-        let h1_conn_sha = sha256_hex(&next_conn_bytes);
-        let h1_slots_sha = next_slots_bytes_for_h1.as_deref().map(sha256_hex);
-
-        let next_ledger = OwnerLedger {
-            version: 1,
-            target_id: target_id.to_string(),
-            owner_instance_id: self.instance_id.clone(),
-            foreign_owner_tag: None,
-            generation: next_gen,
-            legacy_repaired: true,
-            h1_connections_sha256: Some(h1_conn_sha),
-            h1_connections_bytes: Some(next_conn_bytes),
-            h1_slots_sha256: h1_slots_sha,
-            h1_slots_bytes: next_slots_bytes_for_h1,
-            managed_entries: Vec::new(),
-            evidenced_short_ids: ev_vec,
-        };
-
-        let plan_id = uuid::Uuid::new_v4().to_string();
-        let digest = compute_plan_digest(
-            &plan_id,
+        let next_ledger = build_next_ledger(
             target_id,
-            ClientAction::Repair,
             &self.instance_id,
-            epoch,
-            &mutations,
+            owner_ledger,
+            true,
+            sha256_hex(&next_conn_bytes),
+            next_conn_bytes,
+            next_slots_bytes_for_h1.as_deref().map(sha256_hex),
+            next_slots_bytes_for_h1,
+            Vec::new(),
+            &mut ev_vec,
         );
 
-        Ok(PreparedClientPlan {
-            plan_id: plan_id.clone(),
-            plan_digest: digest,
-            instance_id: self.instance_id.clone(),
+        Ok(self.make_active_plan(
+            paths,
+            target_id,
+            ClientAction::Repair,
             epoch,
-            expires_at_unix_ms: expires_at,
-            target: paths.target,
-            action: ClientAction::Repair,
-            target_paths: paths.clone(),
-            target_id: target_id.to_string(),
-            preview: PreviewPlan {
-                plan_id: Some(plan_id),
-                expires_at: Some(expires_at),
-                change_count: changes.len(),
-                conflict_count: 0,
-                changes,
-            },
-            outcome_if_no_change: CommitOutcomeState::Applied,
-            legacy_backup_only: false,
-            legacy_restore_source: None,
-            revert_to_remove: Vec::new(),
-            revert_kept_user_count: cleaned_entries.len(),
-            revert_conflicts: Vec::new(),
-            snapshot_token: snapshot_token.to_string(),
+            expires_at,
+            changes,
+            0,
+            CommitOutcomeState::Applied,
+            cleaned_entries.len(),
+            snapshot_token,
             mutations,
-            next_owner_ledger: Some(next_ledger),
-            confirm_conflicts: Vec::new(),
-            models_written: Vec::new(),
-        })
+            Some(next_ledger),
+            Vec::new(),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2065,32 +1863,9 @@ impl ClientTxCoordinator {
         evidenced_short_ids: &mut HashSet<String>,
         snapshot_token: &str,
     ) -> Result<PreparedClientPlan, FusionError> {
-        let mut prior_by_id: BTreeMap<String, Option<Value>> = BTreeMap::new();
-        if let Some(ledger) = owner_ledger {
-            for rec in &ledger.managed_entries {
-                prior_by_id.insert(rec.id.clone(), rec.prior_entry.clone());
-            }
-        }
-        if let Some(lm) = legacy_manifest {
-            for rec in &lm.managed_entries {
-                prior_by_id
-                    .entry(rec.id.clone())
-                    .or_insert_with(|| rec.prior_entry.clone());
-            }
-        }
+        let mut prior_by_id = collect_prior_by_id(owner_ledger, legacy_manifest);
 
-        let mut kept_entries = Vec::with_capacity(entries.len());
-        let mut existing_managed: Vec<Value> = Vec::new();
-        for item in entries {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                if id.starts_with("lingohub-webquota-") {
-                    evidenced_short_ids.insert(derive_short_id12(id).to_ascii_lowercase());
-                    existing_managed.push(item.clone());
-                    continue;
-                }
-            }
-            kept_entries.push(item.clone());
-        }
+        let (kept_entries, existing_managed) = split_managed_entries(entries, evidenced_short_ids);
 
         let clean_base = cfg.relay_base_v1.trim_end_matches('/');
         let chosen_models = collect_chat_models(&cfg.models);
@@ -2125,7 +1900,6 @@ impl ClientTxCoordinator {
             next_entries.push(entry_val);
         }
 
-        // Check if current model-connections.json already matches next_entries canonically AND owner ledger is synced
         let entries_unchanged = entries.len() == next_entries.len()
             && entries
                 .iter()
@@ -2140,10 +1914,8 @@ impl ClientTxCoordinator {
                     .all(|(a, b)| a.id == b.id && a.written_hash == b.written_hash)
         });
 
-        // Establish clean H1 baseline (without H0 legacy orphans or legacy lingohub-webquota-* entries)
         let has_prior_to_restore = managed_entries.iter().any(|r| r.prior_entry.is_some());
         let (h1_conn_bytes, h1_conn_sha) = if existing_managed.is_empty() && !has_prior_to_restore {
-            // Current file has no managed entries, so its exact raw bytes ARE the clean H1 baseline
             (conn_raw.to_vec(), sha256_hex(conn_raw))
         } else if let Some(ledger) =
             owner_ledger.filter(|l| l.h1_connections_bytes.is_some())
@@ -2171,84 +1943,57 @@ impl ClientTxCoordinator {
         let mut mutations = Vec::new();
         let mut changes = Vec::new();
 
-        if let (Some(slots_raw), Some((slots_obj, slots_fmt))) = (slots_raw_opt, slots_parsed_opt)
-        {
-            let analysis = analyze_orphan_slots(&kept_entries, slots_obj, evidenced_short_ids);
-            if !analysis.confirmed_orphan_keys.is_empty() {
-                let remove_set: HashSet<String> =
-                    analysis.confirmed_orphan_keys.iter().cloned().collect();
-                let cleaned_slots = remove_slot_keys(slots_obj, &remove_set);
-                let clean_slots_bytes =
-                    render_json_with_format(&cleaned_slots, slots_fmt).map_err(map_slots_err)?;
-                h1_slots_sha = Some(sha256_hex(&clean_slots_bytes));
-                h1_slots_bytes = Some(clean_slots_bytes);
+        if slots_raw_opt.is_some() {
+            if let Some((clean_bytes, clean_sha, _)) =
+                clean_orphan_slots_bytes(&kept_entries, slots_parsed_opt, evidenced_short_ids)?
+            {
+                h1_slots_bytes = Some(clean_bytes);
+                h1_slots_sha = Some(clean_sha);
             } else if let Some(ledger) = owner_ledger {
                 if ledger.h1_slots_bytes.is_some() {
                     h1_slots_bytes = ledger.h1_slots_bytes.clone();
                     h1_slots_sha = ledger.h1_slots_sha256.clone();
                 }
             }
-            let _ = slots_raw;
         }
 
         if entries_unchanged && ledger_synced {
-            return Ok(PreparedClientPlan {
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                plan_digest: [0u8; 32],
-                instance_id: self.instance_id.clone(),
-                epoch,
-                expires_at_unix_ms: expires_at,
-                target: paths.target,
+            return Ok(self.make_noop_plan(
+                paths,
+                target_id,
                 action,
-                target_paths: paths.clone(),
-                target_id: target_id.to_string(),
-                preview: PreviewPlan {
-                    plan_id: None,
-                    expires_at: None,
-                    change_count: 0,
-                    conflict_count: 0,
-                    changes: Vec::new(),
-                },
-                outcome_if_no_change: CommitOutcomeState::NoChange,
-                legacy_backup_only: false,
-                legacy_restore_source: None,
-                revert_to_remove: Vec::new(),
-                revert_kept_user_count: kept_entries.len(),
-                revert_conflicts: Vec::new(),
-                snapshot_token: snapshot_token.to_string(),
-                mutations: Vec::new(),
-                next_owner_ledger: None,
-                confirm_conflicts: Vec::new(),
-                models_written: chosen_models,
-            });
+                epoch,
+                expires_at,
+                CommitOutcomeState::NoChange,
+                false,
+                kept_entries.len(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                snapshot_token,
+                chosen_models,
+            ));
         }
 
-        let next_conn_bytes = if entries_unchanged {
-            conn_raw.to_vec()
-        } else {
-            render_json_with_format(&next_entries, conn_fmt).map_err(map_slots_err)?
-        };
         if !entries_unchanged {
-            let new_sha = sha256_hex(&next_conn_bytes);
-            mutations.push(TxFileMutation {
-                path: paths.connections_path.clone(),
-                allowlisted_kind: paths.target.allowlisted_kind().to_string(),
-                before_state: BeforeFileState::Bytes(conn_raw.to_vec()),
-                old_sha256: Some(sha256_hex(conn_raw)),
-                new_bytes: Some(next_conn_bytes),
-                new_sha256: Some(new_sha),
-            });
-            changes.push(SanitizedChange {
-                action: action.as_str().to_string(),
-                target_alias: paths.target.folder_name().to_string(),
-                relative_label: "model-connections.json".to_string(),
-                masked_diff: format!(
+            let next_conn_bytes =
+                render_json_with_format(&next_entries, conn_fmt).map_err(map_slots_err)?;
+            push_file_mutation(
+                &mut mutations,
+                &mut changes,
+                &paths.connections_path,
+                paths.target,
+                action.as_str(),
+                "model-connections.json",
+                conn_raw,
+                next_conn_bytes,
+                format!(
                     "写入 {} 个网页额度模型至 {}（保留 {} 项已有配置，密钥已脱敏）",
                     chosen_models.len(),
                     clean_base,
                     kept_entries.len()
                 ),
-            });
+            );
         } else {
             changes.push(SanitizedChange {
                 action: action.as_str().to_string(),
@@ -2259,62 +2004,34 @@ impl ClientTxCoordinator {
         }
 
         let mut ev_vec: Vec<String> = evidenced_short_ids.iter().cloned().collect();
-        ev_vec.sort();
-        let next_gen = owner_ledger.map(|l| l.generation + 1).unwrap_or(1);
-        let next_ledger = OwnerLedger {
-            version: 1,
-            target_id: target_id.to_string(),
-            owner_instance_id: self.instance_id.clone(),
-            foreign_owner_tag: None,
-            generation: next_gen,
-            legacy_repaired: owner_ledger.is_some_and(|l| l.legacy_repaired),
-            h1_connections_sha256: Some(h1_conn_sha),
-            h1_connections_bytes: Some(h1_conn_bytes),
-            h1_slots_sha256: h1_slots_sha,
-            h1_slots_bytes: h1_slots_bytes,
-            managed_entries,
-            evidenced_short_ids: ev_vec,
-        };
-
-        let plan_id = uuid::Uuid::new_v4().to_string();
-        let digest = compute_plan_digest(
-            &plan_id,
+        let next_ledger = build_next_ledger(
             target_id,
-            action,
             &self.instance_id,
-            epoch,
-            &mutations,
+            owner_ledger,
+            owner_ledger.is_some_and(|l| l.legacy_repaired),
+            h1_conn_sha,
+            h1_conn_bytes,
+            h1_slots_sha,
+            h1_slots_bytes,
+            managed_entries,
+            &mut ev_vec,
         );
 
-        Ok(PreparedClientPlan {
-            plan_id: plan_id.clone(),
-            plan_digest: digest,
-            instance_id: self.instance_id.clone(),
-            epoch,
-            expires_at_unix_ms: expires_at,
-            target: paths.target,
+        Ok(self.make_active_plan(
+            paths,
+            target_id,
             action,
-            target_paths: paths.clone(),
-            target_id: target_id.to_string(),
-            preview: PreviewPlan {
-                plan_id: Some(plan_id),
-                expires_at: Some(expires_at),
-                change_count: changes.len(),
-                conflict_count: 0,
-                changes,
-            },
-            outcome_if_no_change: CommitOutcomeState::Applied,
-            legacy_backup_only: false,
-            legacy_restore_source: None,
-            revert_to_remove: Vec::new(),
-            revert_kept_user_count: kept_entries.len(),
-            revert_conflicts: Vec::new(),
-            snapshot_token: snapshot_token.to_string(),
+            epoch,
+            expires_at,
+            changes,
+            0,
+            CommitOutcomeState::Applied,
+            kept_entries.len(),
+            snapshot_token,
             mutations,
-            next_owner_ledger: Some(next_ledger),
-            confirm_conflicts: Vec::new(),
-            models_written: chosen_models,
-        })
+            Some(next_ledger),
+            chosen_models,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2338,47 +2055,23 @@ impl ClientTxCoordinator {
         let managed_list: Vec<ManagedEntrySnapshot> = if let Some(ledger) = owner_ledger {
             ledger.managed_entries.clone()
         } else if let Some(lm) = legacy_manifest {
-            lm.managed_entries
-                .iter()
-                .map(|r| ManagedEntrySnapshot {
-                    id: r.id.clone(),
-                    action: r.action.clone(),
-                    prior_entry: r.prior_entry.clone(),
-                    written_entry: r.written_entry.clone(),
-                    written_hash: r.written_hash.clone(),
-                })
-                .collect()
+            lm.managed_entries.clone()
         } else {
-            let legacy_backup_only = !legacy_backups.is_empty();
-            return Ok(PreparedClientPlan {
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                plan_digest: [0u8; 32],
-                instance_id: self.instance_id.clone(),
+            return Ok(self.make_noop_plan(
+                paths,
+                target_id,
+                ClientAction::Withdraw,
                 epoch,
-                expires_at_unix_ms: expires_at,
-                target: paths.target,
-                action: ClientAction::Withdraw,
-                target_paths: paths.clone(),
-                target_id: target_id.to_string(),
-                preview: PreviewPlan {
-                    plan_id: None,
-                    expires_at: None,
-                    change_count: 0,
-                    conflict_count: 0,
-                    changes: Vec::new(),
-                },
-                outcome_if_no_change: CommitOutcomeState::NoChange,
-                legacy_backup_only,
-                legacy_restore_source: None,
-                revert_to_remove: Vec::new(),
-                revert_kept_user_count: entries.len(),
-                revert_conflicts: Vec::new(),
-                snapshot_token: snapshot_token.to_string(),
-                mutations: Vec::new(),
-                next_owner_ledger: None,
-                confirm_conflicts: Vec::new(),
-                models_written: Vec::new(),
-            });
+                expires_at,
+                CommitOutcomeState::NoChange,
+                !legacy_backups.is_empty(),
+                entries.len(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                snapshot_token,
+                Vec::new(),
+            ));
         };
 
         let managed_by_id: HashMap<&str, &ManagedEntrySnapshot> =
@@ -2469,40 +2162,28 @@ impl ClientTxCoordinator {
                 reason: "H1 基准快照校验和损坏，已冻结撤回".to_string(),
                 action: "freeze".to_string(),
             });
-            return Ok(PreparedClientPlan {
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                plan_digest: [0u8; 32],
-                instance_id: self.instance_id.clone(),
+            let mut plan = self.make_noop_plan(
+                paths,
+                target_id,
+                ClientAction::Withdraw,
                 epoch,
-                expires_at_unix_ms: expires_at,
-                target: paths.target,
-                action: ClientAction::Withdraw,
-                target_paths: paths.clone(),
-                target_id: target_id.to_string(),
-                preview: PreviewPlan {
-                    plan_id: None,
-                    expires_at: None,
-                    change_count: 0,
-                    conflict_count: conflicts.len(),
-                    changes: vec![SanitizedChange {
-                        action: "withdraw".to_string(),
-                        target_alias: paths.target.folder_name().to_string(),
-                        relative_label: "model-connections.json".to_string(),
-                        masked_diff: "基准快照损坏，冻结撤回操作".to_string(),
-                    }],
-                },
-                outcome_if_no_change: CommitOutcomeState::Conflict,
-                legacy_backup_only: false,
-                legacy_restore_source: None,
-                revert_to_remove: Vec::new(),
-                revert_kept_user_count: to_keep_user_count,
-                revert_conflicts: conflicts,
-                snapshot_token: snapshot_token.to_string(),
-                mutations: Vec::new(),
-                next_owner_ledger: None,
-                confirm_conflicts: confirm_conflicts.to_vec(),
-                models_written: Vec::new(),
-            });
+                expires_at,
+                CommitOutcomeState::Conflict,
+                false,
+                to_keep_user_count,
+                Vec::new(),
+                conflicts,
+                vec![SanitizedChange {
+                    action: "withdraw".to_string(),
+                    target_alias: paths.target.folder_name().to_string(),
+                    relative_label: "model-connections.json".to_string(),
+                    masked_diff: "基准快照损坏，冻结撤回操作".to_string(),
+                }],
+                snapshot_token,
+                Vec::new(),
+            );
+            plan.confirm_conflicts = confirm_conflicts.to_vec();
+            return Ok(plan);
         }
 
         if !will_remove_any {
@@ -2520,35 +2201,23 @@ impl ClientTxCoordinator {
                     masked_diff: format!("{}：{}", c.id, c.reason),
                 })
                 .collect();
-            return Ok(PreparedClientPlan {
-                plan_id: uuid::Uuid::new_v4().to_string(),
-                plan_digest: [0u8; 32],
-                instance_id: self.instance_id.clone(),
+            let mut plan = self.make_noop_plan(
+                paths,
+                target_id,
+                ClientAction::Withdraw,
                 epoch,
-                expires_at_unix_ms: expires_at,
-                target: paths.target,
-                action: ClientAction::Withdraw,
-                target_paths: paths.clone(),
-                target_id: target_id.to_string(),
-                preview: PreviewPlan {
-                    plan_id: None,
-                    expires_at: None,
-                    change_count: 0,
-                    conflict_count: conflicts.len(),
-                    changes,
-                },
-                outcome_if_no_change: outcome,
-                legacy_backup_only: false,
-                legacy_restore_source: None,
-                revert_to_remove: to_remove,
-                revert_kept_user_count: to_keep_user_count,
-                revert_conflicts: conflicts,
-                snapshot_token: snapshot_token.to_string(),
-                mutations: Vec::new(),
-                next_owner_ledger: None,
-                confirm_conflicts: confirm_conflicts.to_vec(),
-                models_written: Vec::new(),
-            });
+                expires_at,
+                outcome,
+                false,
+                to_keep_user_count,
+                to_remove,
+                conflicts,
+                changes,
+                snapshot_token,
+                Vec::new(),
+            );
+            plan.confirm_conflicts = confirm_conflicts.to_vec();
+            return Ok(plan);
         }
 
         if next_conn_bytes.is_empty() {
@@ -2556,20 +2225,18 @@ impl ClientTxCoordinator {
                 render_json_with_format(&next_entries, conn_fmt).map_err(map_slots_err)?;
         }
 
-        let mut mutations = vec![TxFileMutation {
-            path: paths.connections_path.clone(),
-            allowlisted_kind: paths.target.allowlisted_kind().to_string(),
-            before_state: BeforeFileState::Bytes(conn_raw.to_vec()),
-            old_sha256: Some(sha256_hex(conn_raw)),
-            new_bytes: Some(next_conn_bytes.clone()),
-            new_sha256: Some(sha256_hex(&next_conn_bytes)),
-        }];
-
-        let mut changes = vec![SanitizedChange {
-            action: "withdraw".to_string(),
-            target_alias: paths.target.folder_name().to_string(),
-            relative_label: "model-connections.json".to_string(),
-            masked_diff: if is_exact_h1 {
+        let mut mutations = Vec::new();
+        let mut changes = Vec::new();
+        push_file_mutation(
+            &mut mutations,
+            &mut changes,
+            &paths.connections_path,
+            paths.target,
+            "withdraw",
+            "model-connections.json",
+            conn_raw,
+            next_conn_bytes.clone(),
+            if is_exact_h1 {
                 format!("精确撤回至干净基准 H1（保留 {} 项用户配置）", to_keep_user_count)
             } else {
                 format!(
@@ -2578,7 +2245,7 @@ impl ClientTxCoordinator {
                     to_keep_user_count
                 )
             },
-        }];
+        );
 
         // Check native-model-slots.json against H1 baseline if we also hold H1 slots snapshot
         if let (Some(ledger), Some(slots_raw), Some((slots_obj, _))) =
@@ -2597,20 +2264,17 @@ impl ClientTxCoordinator {
                     if !analysis.confirmed_orphan_keys.is_empty() {
                         // Only restore/clean slots if confirmed orphans exist and no unconfirmed conflicts remain
                         if is_exact_h1 && preserved_conflicts.is_empty() {
-                            mutations.push(TxFileMutation {
-                                path: paths.slots_path.clone(),
-                                allowlisted_kind: paths.target.allowlisted_kind().to_string(),
-                                before_state: BeforeFileState::Bytes(slots_raw.to_vec()),
-                                old_sha256: Some(sha256_hex(slots_raw)),
-                                new_bytes: Some(h1_slots_bytes.clone()),
-                                new_sha256: Some(h1_slots_sha.clone()),
-                            });
-                            changes.push(SanitizedChange {
-                                action: "withdraw".to_string(),
-                                target_alias: paths.target.folder_name().to_string(),
-                                relative_label: "native-model-slots.json".to_string(),
-                                masked_diff: "恢复干净槽位基准 H1".to_string(),
-                            });
+                            push_file_mutation(
+                                &mut mutations,
+                                &mut changes,
+                                &paths.slots_path,
+                                paths.target,
+                                "withdraw",
+                                "native-model-slots.json",
+                                slots_raw,
+                                h1_slots_bytes.clone(),
+                                "恢复干净槽位基准 H1".to_string(),
+                            );
                         }
                     }
                 }
@@ -2628,7 +2292,6 @@ impl ClientTxCoordinator {
             .into_iter()
             .filter(|m| preserved_set.contains(m.id.as_str()))
             .collect();
-        let next_gen = owner_ledger.map(|l| l.generation + 1).unwrap_or(1);
         let mut ev_vec: Vec<String> = owner_ledger
             .map(|l| l.evidenced_short_ids.clone())
             .unwrap_or_default();
@@ -2637,63 +2300,39 @@ impl ClientTxCoordinator {
                 ev_vec.push(derive_short_id12(&r.id).to_ascii_lowercase());
             }
         }
-        ev_vec.sort();
-        ev_vec.dedup();
 
-        let next_ledger = OwnerLedger {
-            version: 1,
-            target_id: target_id.to_string(),
-            owner_instance_id: self.instance_id.clone(),
-            foreign_owner_tag: None,
-            generation: next_gen,
-            legacy_repaired: owner_ledger.is_some_and(|l| l.legacy_repaired),
-            h1_connections_sha256: Some(sha256_hex(&next_conn_bytes)),
-            h1_connections_bytes: Some(next_conn_bytes),
-            h1_slots_sha256: owner_ledger.and_then(|l| l.h1_slots_sha256.clone()),
-            h1_slots_bytes: owner_ledger.and_then(|l| l.h1_slots_bytes.clone()),
-            managed_entries: next_managed,
-            evidenced_short_ids: ev_vec,
-        };
-
-        let plan_id = uuid::Uuid::new_v4().to_string();
-        let digest = compute_plan_digest(
-            &plan_id,
+        let next_ledger = build_next_ledger(
             target_id,
-            ClientAction::Withdraw,
             &self.instance_id,
-            epoch,
-            &mutations,
+            owner_ledger,
+            owner_ledger.is_some_and(|l| l.legacy_repaired),
+            sha256_hex(&next_conn_bytes),
+            next_conn_bytes,
+            owner_ledger.and_then(|l| l.h1_slots_sha256.clone()),
+            owner_ledger.and_then(|l| l.h1_slots_bytes.clone()),
+            next_managed,
+            &mut ev_vec,
         );
 
-        Ok(PreparedClientPlan {
-            plan_id: plan_id.clone(),
-            plan_digest: digest,
-            instance_id: self.instance_id.clone(),
+        let mut plan = self.make_active_plan(
+            paths,
+            target_id,
+            ClientAction::Withdraw,
             epoch,
-            expires_at_unix_ms: expires_at,
-            target: paths.target,
-            action: ClientAction::Withdraw,
-            target_paths: paths.clone(),
-            target_id: target_id.to_string(),
-            preview: PreviewPlan {
-                plan_id: Some(plan_id),
-                expires_at: Some(expires_at),
-                change_count: changes.len(),
-                conflict_count: conflicts.len(),
-                changes,
-            },
-            outcome_if_no_change: outcome,
-            legacy_backup_only: false,
-            legacy_restore_source: None,
-            revert_to_remove: to_remove,
-            revert_kept_user_count: to_keep_user_count,
-            revert_conflicts: conflicts,
-            snapshot_token: snapshot_token.to_string(),
+            expires_at,
+            changes,
+            conflicts.len(),
+            outcome,
+            to_keep_user_count,
+            snapshot_token,
             mutations,
-            next_owner_ledger: Some(next_ledger),
-            confirm_conflicts: confirm_conflicts.to_vec(),
-            models_written: Vec::new(),
-        })
+            Some(next_ledger),
+            Vec::new(),
+        );
+        plan.revert_to_remove = to_remove;
+        plan.revert_conflicts = conflicts;
+        plan.confirm_conflicts = confirm_conflicts.to_vec();
+        Ok(plan)
     }
 
     pub fn commit_with_receipt(
@@ -2705,7 +2344,7 @@ impl ClientTxCoordinator {
         let plan = {
             let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
             guard.remove(plan_id).ok_or_else(|| {
-                FusionError::new(
+                ferr(
                     FusionErrorCode::StaleEpoch,
                     "预览计划不存在或已失效，请重新预览",
                     false,
@@ -2732,7 +2371,7 @@ impl ClientTxCoordinator {
     /// Commits a `NO_CHANGE` / frozen-conflict preview without mutating any files (0 writes).
     pub fn finish_noop_plan(&self, plan: PreparedClientPlan) -> Result<ClientCommitDetails, FusionError> {
         if !plan.mutations.is_empty() {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::Denied,
                 "存在待写入变更的计划必须经过单次审批凭证核销后方可提交",
                 false,
@@ -2770,7 +2409,7 @@ impl ClientTxCoordinator {
         plan.target_paths.validate_restricted_targets()?;
 
         if plan.epoch != self.current_epoch() {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::StaleEpoch,
                 "配置代次已变更，请重新预览",
                 false,
@@ -2789,7 +2428,7 @@ impl ClientTxCoordinator {
         // Check for any unfinished crash journals before proceeding
         let rec = self.recover_unfinished_transactions()?;
         if rec.conflicts > 0 {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::RecoveryRequired,
                 "检测到未结事务存在第三方并发修改冲突，已冻结写入",
                 false,
@@ -2799,21 +2438,9 @@ impl ClientTxCoordinator {
 
         // Verify current disk bytes match pre-hash from preview (no TOCTOU drift!)
         for m in &plan.mutations {
-            let actual_sha = if m.path.exists() {
-                let cur = fs::read(&m.path).map_err(|e| {
-                    FusionError::new(
-                        FusionErrorCode::Unavailable,
-                        format!("提交前读取校验失败: {}", e),
-                        false,
-                        "check_disk",
-                    )
-                })?;
-                Some(sha256_hex(&cur))
-            } else {
-                None
-            };
+            let actual_sha = read_file_sha256_opt(&m.path, FusionErrorCode::Unavailable, "提交前读取校验失败")?;
             if actual_sha != m.old_sha256 {
-                return Err(FusionError::new(
+                return Err(ferr(
                     FusionErrorCode::Drift,
                     "目标配置文件在预览后已被外部修改，请重新预览",
                     false,
@@ -2870,42 +2497,30 @@ impl ClientTxCoordinator {
             mutations: plan.mutations.clone(),
             next_owner_ledger: plan.next_owner_ledger.clone().unwrap_or_default(),
         };
+        let journal_file = tx_folder.join("journal.enc");
         let mut journal = TxJournal {
             tx_id: tx_id.clone(),
             stage: TxStage::Prepared,
-            events: vec!["prepared".to_string()],
+            events: Vec::new(),
         };
-        let plan_enc = protect_state_bytes(&serde_json::to_vec(&tx_plan).unwrap_or_default())?;
-        write_private_atomic(&tx_folder.join("plan.enc"), &plan_enc)?;
-        let journal_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-        write_private_atomic(&tx_folder.join("journal.enc"), &journal_enc)?;
+        write_protected_json_bytes(&tx_folder.join("plan.enc"), serde_json::to_vec(&tx_plan))?;
+        save_tx_journal(&journal_file, &mut journal, TxStage::Prepared, "prepared")?;
 
         self.maybe_trigger_fault(TestFaultPoint::AfterPrepareBeforeApply)?;
 
         // Phase 2: Applying
-        journal.stage = TxStage::Applying;
-        journal.events.push("applying".to_string());
-        let journal_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-        write_private_atomic(&tx_folder.join("journal.enc"), &journal_enc)?;
+        save_tx_journal(&journal_file, &mut journal, TxStage::Applying, "applying")?;
 
         let mut applied_count = 0usize;
         for (idx, m) in plan.mutations.iter().enumerate() {
             if idx == 1 {
                 self.maybe_trigger_fault(TestFaultPoint::MidApplyAfterFirstFile)?;
             }
-            let kind_static = if m.allowlisted_kind == "antigravity_lab" {
-                "antigravity_lab"
-            } else {
-                "antigravity_original"
-            };
+            let kind_static = allowlisted_kind_static(&m.allowlisted_kind);
             if let Some(ref new_bytes) = m.new_bytes {
                 if let Err(err) = atomic_replace_client_file(&m.path, kind_static, new_bytes) {
-                    // Rollback already-applied files inside this tx
                     let _ = rollback_mutations_in_place(&plan.mutations[..applied_count]);
-                    journal.stage = TxStage::RolledBack;
-                    journal.events.push(format!("apply_failed_rolled_back: {}", err));
-                    let _ = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())
-                        .and_then(|b| write_private_atomic(&tx_folder.join("journal.enc"), &b));
+                    let _ = save_tx_journal(&journal_file, &mut journal, TxStage::RolledBack, "apply_failed_rolled_back");
                     return Err(err);
                 }
             }
@@ -2920,23 +2535,15 @@ impl ClientTxCoordinator {
                 let actual = fs::read(&m.path).map(|b| sha256_hex(&b)).unwrap_or_default();
                 if actual != *expected_sha {
                     let _ = rollback_mutations_in_place(&plan.mutations);
-                    journal.stage = TxStage::RolledBack;
-                    journal.events.push("verify_mismatch_rolled_back".to_string());
-                    let _ = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())
-                        .and_then(|b| write_private_atomic(&tx_folder.join("journal.enc"), &b));
-                    return Err(FusionError::new(
+                    let _ = save_tx_journal(&journal_file, &mut journal, TxStage::RolledBack, "verify_mismatch_rolled_back");
+                    return Err(ferr_retry(
                         FusionErrorCode::UnknownOutcome,
                         "写后哈希校验不匹配，已自动回滚原配置",
-                        false,
-                        "retry_later",
                     ));
                 }
             }
         }
-        journal.stage = TxStage::Verified;
-        journal.events.push("verified".to_string());
-        let journal_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-        write_private_atomic(&tx_folder.join("journal.enc"), &journal_enc)?;
+        save_tx_journal(&journal_file, &mut journal, TxStage::Verified, "verified")?;
 
         self.maybe_trigger_fault(TestFaultPoint::AfterVerifyBeforeCommit)?;
 
@@ -2944,10 +2551,7 @@ impl ClientTxCoordinator {
         if let Some(ref ledger) = plan.next_owner_ledger {
             self.save_owner_ledger(ledger)?;
         }
-        journal.stage = TxStage::Committed;
-        journal.events.push("committed".to_string());
-        let journal_enc = protect_state_bytes(&serde_json::to_vec(&journal).unwrap_or_default())?;
-        write_private_atomic(&tx_folder.join("journal.enc"), &journal_enc)?;
+        save_tx_journal(&journal_file, &mut journal, TxStage::Committed, "committed")?;
 
         let mut removed = plan.revert_to_remove.clone();
         for cid in &plan.confirm_conflicts {
@@ -2979,13 +2583,144 @@ impl ClientTxCoordinator {
     }
 }
 
+#[inline(never)]
+fn split_managed_entries(
+    entries: &[Value],
+    evidenced_short_ids: &mut HashSet<String>,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut managed = Vec::new();
+    for item in entries {
+        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if id.starts_with("lingohub-webquota-") {
+                evidenced_short_ids.insert(derive_short_id12(id).to_ascii_lowercase());
+                managed.push(item.clone());
+                continue;
+            }
+        }
+        kept.push(item.clone());
+    }
+    (kept, managed)
+}
+
+#[inline(never)]
+fn save_tx_journal(
+    journal_file: &Path,
+    journal: &mut TxJournal,
+    stage: TxStage,
+    event: &str,
+) -> Result<(), FusionError> {
+    journal.stage = stage;
+    journal.events.push(event.to_string());
+    write_protected_json_bytes(journal_file, serde_json::to_vec(journal))
+}
+
+#[inline(never)]
+fn collect_prior_by_id(
+    owner_ledger: Option<&OwnerLedger>,
+    legacy_manifest: Option<&LegacyConnectManifest>,
+) -> BTreeMap<String, Option<Value>> {
+    let mut prior_by_id: BTreeMap<String, Option<Value>> = BTreeMap::new();
+    if let Some(ledger) = owner_ledger {
+        for rec in &ledger.managed_entries {
+            prior_by_id.insert(rec.id.clone(), rec.prior_entry.clone());
+        }
+    }
+    if let Some(lm) = legacy_manifest {
+        for rec in &lm.managed_entries {
+            prior_by_id
+                .entry(rec.id.clone())
+                .or_insert_with(|| rec.prior_entry.clone());
+        }
+    }
+    prior_by_id
+}
+
+#[inline(never)]
+fn clean_orphan_slots_bytes(
+    entries: &[Value],
+    slots_parsed_opt: Option<&(OrderedJsonObject, TextFileFormat)>,
+    evidenced_short_ids: &HashSet<String>,
+) -> Result<Option<(Vec<u8>, String, usize)>, FusionError> {
+    let Some((slots_obj, slots_fmt)) = slots_parsed_opt else {
+        return Ok(None);
+    };
+    let analysis = analyze_orphan_slots(entries, slots_obj, evidenced_short_ids);
+    if analysis.confirmed_orphan_keys.is_empty() {
+        return Ok(None);
+    }
+    let remove_set: HashSet<String> = analysis.confirmed_orphan_keys.iter().cloned().collect();
+    let cleaned_slots = remove_slot_keys(slots_obj, &remove_set);
+    let bytes = render_json_with_format(&cleaned_slots, slots_fmt).map_err(map_slots_err)?;
+    let sha = sha256_hex(&bytes);
+    Ok(Some((bytes, sha, analysis.confirmed_orphan_keys.len())))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_next_ledger(
+    target_id: &str,
+    instance_id: &str,
+    prev: Option<&OwnerLedger>,
+    legacy_repaired: bool,
+    h1_conn_sha: String,
+    h1_conn_bytes: Vec<u8>,
+    h1_slots_sha: Option<String>,
+    h1_slots_bytes: Option<Vec<u8>>,
+    managed_entries: Vec<ManagedEntrySnapshot>,
+    ev_vec: &mut Vec<String>,
+) -> OwnerLedger {
+    ev_vec.sort();
+    ev_vec.dedup();
+    OwnerLedger {
+        version: 1,
+        target_id: target_id.to_string(),
+        owner_instance_id: instance_id.to_string(),
+        foreign_owner_tag: None,
+        generation: prev.map(|l| l.generation + 1).unwrap_or(1),
+        legacy_repaired,
+        h1_connections_sha256: Some(h1_conn_sha),
+        h1_connections_bytes: Some(h1_conn_bytes),
+        h1_slots_sha256: h1_slots_sha,
+        h1_slots_bytes,
+        managed_entries,
+        evidenced_short_ids: std::mem::take(ev_vec),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_file_mutation(
+    mutations: &mut Vec<TxFileMutation>,
+    changes: &mut Vec<SanitizedChange>,
+    path: &Path,
+    target: ClientTargetId,
+    action: &str,
+    relative_label: &str,
+    old_bytes: &[u8],
+    new_bytes: Vec<u8>,
+    masked_diff: String,
+) {
+    let new_sha = sha256_hex(&new_bytes);
+    mutations.push(TxFileMutation {
+        path: path.to_path_buf(),
+        allowlisted_kind: target.allowlisted_kind().to_string(),
+        before_state: BeforeFileState::Bytes(old_bytes.to_vec()),
+        old_sha256: Some(sha256_hex(old_bytes)),
+        new_bytes: Some(new_bytes),
+        new_sha256: Some(new_sha),
+    });
+    changes.push(SanitizedChange {
+        action: action.to_string(),
+        target_alias: target.folder_name().to_string(),
+        relative_label: relative_label.to_string(),
+        masked_diff,
+    });
+}
+
 fn rollback_mutations_in_place(mutations: &[TxFileMutation]) -> Result<(), FusionError> {
     for m in mutations.iter().rev() {
-        let kind_static = if m.allowlisted_kind == "antigravity_lab" {
-            "antigravity_lab"
-        } else {
-            "antigravity_original"
-        };
+        let kind_static = allowlisted_kind_static(&m.allowlisted_kind);
         match &m.before_state {
             BeforeFileState::Bytes(orig) => {
                 atomic_replace_client_file(&m.path, kind_static, orig)?;
@@ -3030,7 +2765,7 @@ fn compute_plan_digest(
     epoch: u64,
     mutations: &[TxFileMutation],
 ) -> [u8; 32] {
-    let mut h = Sha256::new();
+    let mut h = crate::crypto_util::sha256_context();
     h.update(plan_id.as_bytes());
     h.update(b"\0");
     h.update(target_id.as_bytes());
@@ -3039,7 +2774,7 @@ fn compute_plan_digest(
     h.update(b"\0");
     h.update(instance_id.as_bytes());
     h.update(b"\0");
-    h.update(epoch.to_le_bytes());
+    h.update(&epoch.to_le_bytes());
     for m in mutations {
         h.update(b"\0");
         h.update(m.path.to_string_lossy().as_bytes());
@@ -3052,65 +2787,50 @@ fn compute_plan_digest(
             h.update(s.as_bytes());
         }
     }
-    h.finalize().into()
+    let d = h.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
 
 fn map_slots_err(err: SlotsError) -> FusionError {
     match err {
-        SlotsError::JsoncCommentsPresent => FusionError::new(
+        SlotsError::JsoncCommentsPresent => ferr_review(
             FusionErrorCode::Drift,
             "配置文件包含 JSONC 注释，无法安全无损自动重写，请先手动审阅或清理注释",
-            false,
-            "review_conflict",
         ),
-        SlotsError::UnsupportedEncoding(msg) => FusionError::new(
-            FusionErrorCode::Drift,
-            msg,
-            false,
-            "review_conflict",
-        ),
-        SlotsError::InvalidJson(msg) => FusionError::new(
-            FusionErrorCode::Conflict,
-            format!("模型配置文件格式无效: {}", msg),
-            false,
-            "review_conflict",
-        ),
+        SlotsError::UnsupportedEncoding(msg) => ferr_review(FusionErrorCode::Drift, &msg),
+        SlotsError::InvalidJson(msg) => ferr_c("模型配置文件格式无效", &msg),
     }
 }
 
 fn map_receipt_err(err: PlanReceiptError) -> FusionError {
     match err {
-        PlanReceiptError::KillSwitched => FusionError::new(
+        PlanReceiptError::KillSwitched => ferr(
             FusionErrorCode::Denied,
             "系统处于紧急断开状态，所有待审批凭证已作废",
             false,
             "release_kill_switch",
         ),
-        PlanReceiptError::MissingOrAlreadyConsumed => FusionError::new(
+        PlanReceiptError::MissingOrAlreadyConsumed => ferr(
             FusionErrorCode::Denied,
             "缺少有效的单次审批凭证或凭证已被消费，禁止重放",
             false,
             "request_approval",
         ),
-        PlanReceiptError::PlanMismatch | PlanReceiptError::DigestMismatch => FusionError::new(
+        PlanReceiptError::PlanMismatch | PlanReceiptError::DigestMismatch => ferr_preview(
             FusionErrorCode::Drift,
             "计划摘要与审批凭证不匹配，请重新预览并审批",
-            false,
-            "re_preview",
         ),
         PlanReceiptError::InstanceMismatch
         | PlanReceiptError::EpochMismatch
-        | PlanReceiptError::PermissionEpochStale => FusionError::new(
+        | PlanReceiptError::PermissionEpochStale => ferr_preview(
             FusionErrorCode::StaleEpoch,
             "权限或实例代次已变更，审批凭证已失效，请重新预览并审批",
-            false,
-            "re_preview",
         ),
-        PlanReceiptError::Expired => FusionError::new(
+        PlanReceiptError::Expired => ferr_preview(
             FusionErrorCode::StaleEpoch,
             "审批凭证已过期，请重新预览并审批",
-            false,
-            "re_preview",
         ),
     }
 }
@@ -3186,7 +2906,7 @@ fn read_legacy_manifest_readonly(config_path: &Path) -> Option<LegacyConnectMani
     }
     fs::read_to_string(&p)
         .ok()
-        .and_then(|s| serde_json::from_str::<LegacyConnectManifest>(&s).ok())
+        .and_then(|s| serde_json::from_slice::<LegacyConnectManifest>(s.as_bytes()).ok())
 }
 
 fn find_legacy_backups_readonly(config_path: &Path) -> Vec<(String, PathBuf)> {

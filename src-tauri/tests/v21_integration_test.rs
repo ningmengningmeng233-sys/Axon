@@ -35,8 +35,7 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 fn pkce_pair(verifier: &str) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(verifier.as_bytes());
+    let digest = lingoball_v2_lib::crypto_util::sha256_bytes(verifier.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 

@@ -103,7 +103,7 @@ pub fn classify_session_tail(tool_id: &str, tail: &str) -> TailSignal {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(6)
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|l| serde_json::from_slice::<Value>(l.as_bytes()).ok())
         .collect();
     if lines.is_empty() {
         return TailSignal::Activity;
@@ -360,7 +360,7 @@ fn read_tail_4kb(path: &Path) -> Option<String> {
 pub fn extract_tail_tokens(tail: &str) -> u64 {
     let mut found: u64 = 0;
     for line in tail.lines().rev().filter(|l| !l.trim().is_empty()).take(3) {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
+        if let Ok(v) = serde_json::from_slice::<Value>(line.as_bytes()) {
             let direct = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
                 + v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)
                 + v.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);

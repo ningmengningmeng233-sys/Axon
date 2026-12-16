@@ -19,13 +19,13 @@ export interface DashboardWebQuotaController {
   dispose(): void;
 }
 
-const b04Compiled = (() => {
-  try {
-    return import.meta.env.VITE_ENABLE_B04 !== false && import.meta.env.VITE_ENABLE_B04 !== '0' && import.meta.env.VITE_FUSION_TIER !== 'L1';
-  } catch {
-    return true;
-  }
-})();
+const b04Compiled =
+  typeof __FUSION_ENABLE_B04__ === 'boolean'
+    ? __FUSION_ENABLE_B04__
+    : !import.meta.env ||
+      (import.meta.env.VITE_ENABLE_B04 !== false &&
+        import.meta.env.VITE_ENABLE_B04 !== '0' &&
+        import.meta.env.VITE_FUSION_TIER !== 'L1');
 
 const MODES: Record<string, string> = { managed: '托管', attached: '外部只读', legacy: '原版', unavailable: '未开启' };
 const CHKS = '本体,配置,目录,端口,Go,转发,协议,附件,账号,清理,统计,隔离'.split(',');

@@ -2,9 +2,7 @@ use crate::config::{
     generate_mcp_token_192bit, OAuthClientRecord, SecretsBundle, SecretsStore,
 };
 use base64::Engine;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::Ipv6Addr;
@@ -496,7 +494,7 @@ impl OAuthPairingState {
 
     pub fn start_pairing_window(&self, ttl_secs: u64) -> String {
         let ttl = ttl_secs.clamp(30, 600);
-        let pin_num: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
+        let pin_num: u32 = crate::crypto_util::random_u32_range(0, 1_000_000);
         let pin = format!("{:06}", pin_num);
         let expires_at_unix = now_unix_secs().saturating_add(ttl);
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1208,7 +1206,8 @@ pub fn is_valid_pkce_verifier(s: &str) -> bool {
 }
 
 pub fn compute_pkce_s256(verifier: &str) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(crate::crypto_util::sha256_bytes(verifier.as_bytes()))
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -1244,13 +1243,13 @@ fn is_loopback_origin(origin: &str) -> bool {
 
 fn ct_str_eq(a: &str, b: &str) -> bool {
     // Compare SHA-256 digests in constant time to prevent both content and length timing leaks.
-    let ha = Sha256::digest(a.as_bytes());
-    let hb = Sha256::digest(b.as_bytes());
+    let ha = crate::crypto_util::sha256_bytes(a.as_bytes());
+    let hb = crate::crypto_util::sha256_bytes(b.as_bytes());
     bool::from(ha.as_slice().ct_eq(hb.as_slice()))
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
+    crate::crypto_util::sha256_hex(data)
 }
 
 pub fn normalize_resource_path(raw: &str) -> Result<String, OAuthError> {

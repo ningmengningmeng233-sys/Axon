@@ -3,7 +3,6 @@ use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
 use futures_util::future::join_all;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -32,26 +31,7 @@ const PROVIDERS: &[ProviderDescriptor] = &[
 ];
 
 pub fn default_unconfigured_limits() -> Vec<LimitProviderStatus> {
-    let now = now_unix_ms();
-    PROVIDERS
-        .iter()
-        .map(|p| LimitProviderStatus {
-            id: p.id.to_string(),
-            label: p.label.to_string(),
-            status: "unconfigured".to_string(),
-            plan_label: None,
-            windows: Vec::new(),
-            error_message: None,
-            updated_at_ms: now,
-            has_credential: false,
-            credential_source: "none".to_string(),
-            unavailable_reason: None,
-            billing_mode: "unknown".to_string(),
-            native_balance: None,
-            native_currency: None,
-            cred_fingerprint: None,
-        })
-        .collect()
+    PROVIDERS.iter().map(|p| unconfigured(p.id, p.label)).collect()
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -312,14 +292,12 @@ fn fallback_with_cache(
 }
 
 fn key_fingerprint(raw: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(raw.trim().as_bytes());
-    let hex = format!("{:x}", h.finalize());
-    hex.chars().take(16).collect()
+    let hex = crate::crypto_util::sha256_hex(raw.trim().as_bytes());
+    hex[..16].to_string()
 }
 
 fn cred_fingerprint_for(key: &str, base_url: Option<&str>) -> String {
-    let mut h = Sha256::new();
+    let mut h = crate::crypto_util::sha256_context();
     h.update(key.trim().as_bytes());
     h.update(b"\0");
     h.update(
@@ -330,8 +308,8 @@ fn cred_fingerprint_for(key: &str, base_url: Option<&str>) -> String {
             .to_ascii_lowercase()
             .as_bytes(),
     );
-    let hex = format!("{:x}", h.finalize());
-    hex.chars().take(16).collect()
+    let hex = crate::crypto_util::hex_encode(h.finish().as_ref());
+    hex[..16].to_string()
 }
 
 fn extract_host_from_url(url: &str) -> String {
@@ -359,22 +337,9 @@ fn unavailable_dsh_status(
     has_credential: bool,
     reason: &str,
 ) -> LimitProviderStatus {
-    LimitProviderStatus {
-        id: id.to_string(),
-        label: label.to_string(),
-        status: "unavailable".to_string(),
-        plan_label: None,
-        windows: Vec::new(),
-        error_message: None,
-        updated_at_ms: now_unix_ms(),
-        has_credential,
-        credential_source: "local_auto".to_string(),
-        unavailable_reason: Some(reason.to_string()),
-        billing_mode: "unknown".to_string(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
-    }
+    let mut st = make_status(id, label, "unavailable", has_credential, "local_auto".into(), "unknown");
+    st.unavailable_reason = Some(reason.to_string());
+    st
 }
 
 pub fn sort_limits_soonest_first(limits: &mut [LimitProviderStatus], usd_to_cny: f64) {
@@ -742,81 +707,148 @@ pub async fn refresh_all_limits_with_options(
     results
 }
 
-async fn probe_single_provider(
-    client: &reqwest::Client,
-    short_client: &reqwest::Client,
-    id: &str,
-    label: &str,
-    stored: &HashMap<String, StoredLimitCredential>,
-) -> LimitProviderStatus {
+fn probe_single_provider<'a>(
+    client: &'a reqwest::Client,
+    short_client: &'a reqwest::Client,
+    id: &'a str,
+    label: &'a str,
+    stored: &'a HashMap<String, StoredLimitCredential>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = LimitProviderStatus> + Send + 'a>> {
     match id {
-        "claude" => probe_claude(client, stored).await,
-        "codex" => probe_codex(client, stored).await,
-        "antigravity" => probe_antigravity().await,
-        "cursor" => probe_cursor(client, stored).await,
-        "copilot" => probe_copilot(client, stored).await,
-        "deepseek" => probe_deepseek(client, stored).await,
-        "minimax" => probe_minimax(client, stored).await,
-        "kimi" => probe_kimi(client, stored).await,
-        "zai" => probe_zai(client, stored).await,
-        "openrouter" => probe_openrouter(client, stored).await,
-        "ollama" => probe_ollama(client, stored).await,
-        "thirdparty" => probe_thirdparty(short_client, stored).await,
-        _ => LimitProviderStatus {
-            id: id.to_string(),
-            label: label.to_string(),
-            status: "unconfigured".to_string(),
-            plan_label: None,
-            windows: Vec::new(),
-            error_message: None,
-            updated_at_ms: now_unix_ms(),
-            has_credential: false,
-            credential_source: "none".to_string(),
-            unavailable_reason: None,
-            billing_mode: "unknown".to_string(),
-            native_balance: None,
-            native_currency: None,
-            cred_fingerprint: None,
-        },
+        "claude" => Box::pin(probe_claude(client, stored)),
+        "codex" => Box::pin(probe_codex(client, stored)),
+        "antigravity" => Box::pin(probe_antigravity()),
+        "cursor" => Box::pin(probe_cursor(client, stored)),
+        "copilot" => Box::pin(probe_copilot(client, stored)),
+        "deepseek" => Box::pin(probe_deepseek(client, stored)),
+        "minimax" => Box::pin(probe_minimax(client, stored)),
+        "kimi" => Box::pin(probe_kimi(client, stored)),
+        "zai" => Box::pin(probe_zai(client, stored)),
+        "openrouter" => Box::pin(probe_openrouter(client, stored)),
+        "ollama" => Box::pin(probe_ollama(client, stored)),
+        "thirdparty" => Box::pin(probe_thirdparty(short_client, stored)),
+        _ => Box::pin(std::future::ready(unconfigured(id, label))),
     }
 }
 
-fn unconfigured(id: &str, label: &str) -> LimitProviderStatus {
+#[inline(never)]
+fn make_status(
+    id: &str,
+    label: &str,
+    status: &str,
+    has_credential: bool,
+    credential_source: String,
+    billing_mode: &str,
+) -> LimitProviderStatus {
     LimitProviderStatus {
-        id: id.to_string(),
-        label: label.to_string(),
-        status: "unconfigured".to_string(),
+        id: id.into(),
+        label: label.into(),
+        status: status.into(),
         plan_label: None,
         windows: Vec::new(),
         error_message: None,
         updated_at_ms: now_unix_ms(),
-        has_credential: false,
-        credential_source: "none".to_string(),
+        has_credential,
+        credential_source,
         unavailable_reason: None,
-        billing_mode: "unknown".to_string(),
+        billing_mode: billing_mode.into(),
         native_balance: None,
         native_currency: None,
         cred_fingerprint: None,
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_status(
+    id: &str,
+    label: &str,
+    source: String,
+    billing_mode: &str,
+    plan_label: Option<String>,
+    windows: Vec<LimitWindowItem>,
+    empty_err: &str,
+    native_balance: Option<f64>,
+    native_currency: Option<String>,
+    cred_fingerprint: Option<String>,
+) -> LimitProviderStatus {
+    let ok = !windows.is_empty();
+    let mut st = make_status(id, label, if ok { "ok" } else { "error" }, true, source, billing_mode);
+    st.plan_label = plan_label;
+    st.error_message = if ok { None } else { Some(empty_err.into()) };
+    st.windows = windows;
+    st.native_balance = native_balance;
+    st.native_currency = native_currency;
+    st.cred_fingerprint = cred_fingerprint;
+    st
+}
+
+#[inline(never)]
+fn bearer_get(client: &reqwest::Client, url: &str, key: &str) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header("Authorization", format!("Bearer {}", key))
+        .header("Accept", "application/json")
+}
+
+#[inline(never)]
+fn unconfigured(id: &str, label: &str) -> LimitProviderStatus {
+    make_status(id, label, "unconfigured", false, "none".into(), "unknown")
+}
+
+#[inline(never)]
 fn error_status(id: &str, label: &str, source: String, msg: String) -> LimitProviderStatus {
-    LimitProviderStatus {
-        id: id.to_string(),
-        label: label.to_string(),
-        status: "error".to_string(),
-        plan_label: None,
-        windows: Vec::new(),
-        error_message: Some(LogVault::redact(&msg)),
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "unknown".to_string(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
+    let mut st = make_status(id, label, "error", true, source, "unknown");
+    st.error_message = Some(LogVault::redact(&msg));
+    st
+}
+
+#[inline(never)]
+async fn fetch_limit_response(
+    req: reqwest::RequestBuilder,
+    id: &str,
+    label: &str,
+    source: &str,
+    net_hint: &str,
+    status_hint: &str,
+) -> Result<reqwest::Response, LimitProviderStatus> {
+    let resp = req.send().await.map_err(|e| {
+        error_status(
+            id,
+            label,
+            source.to_string(),
+            format!("{}\n[技术详情] {}", net_hint, e),
+        )
+    })?;
+    if !resp.status().is_success() {
+        return Err(error_status(
+            id,
+            label,
+            source.to_string(),
+            format!("{}\n[技术详情] HTTP {}", status_hint, resp.status().as_u16()),
+        ));
     }
+    Ok(resp)
+}
+
+#[inline(never)]
+async fn fetch_limit_json(
+    req: reqwest::RequestBuilder,
+    id: &str,
+    label: &str,
+    source: &str,
+    net_hint: &str,
+    status_hint: &str,
+) -> Result<Value, LimitProviderStatus> {
+    let resp = fetch_limit_response(req, id, label, source, net_hint, status_hint).await?;
+    crate::crypto_util::read_json_value(resp).await.map_err(|e| {
+        error_status(
+            id,
+            label,
+            source.to_string(),
+            format!("暂时无法读取余额结果\n[技术详情] {}", e),
+        )
+    })
 }
 
 async fn probe_claude(
@@ -834,7 +866,7 @@ async fn probe_claude(
             .map(|d| d.join(".credentials.json"));
         if let Some(path) = cred_path.filter(|p| p.is_file()) {
             if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
                     let oauth = json
                         .get("claudeAiOauth")
                         .or_else(|| json.get("oauth"))
@@ -858,30 +890,24 @@ async fn probe_claude(
         return unconfigured("claude", "Claude Code");
     };
 
-    let resp = client
+    let req = client
         .get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
         .header("Accept", "application/json")
         .header("Authorization", format!("Bearer {}", token))
         .header("anthropic-beta", "oauth-2025-04-20")
-        .header("User-Agent", "claude-cli/2.1.280 (external, cli)")
-        .send()
-        .await;
-
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => return error_status("claude", "Claude Code", source, format!("查询余额失败，请检查网络或重新登录\n[技术详情] {}", e)),
-    };
-    if !resp.status().is_success() {
-        return error_status(
-            "claude",
-            "Claude Code",
-            source,
-            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
-    let body: Value = match resp.json().await {
+        .header("User-Agent", "claude-cli/2.1.280 (external, cli)");
+    let body = match fetch_limit_json(
+        req,
+        "claude",
+        "Claude Code",
+        &source,
+        "查询余额失败，请检查网络或重新登录",
+        "查询余额失败，请检查登录状态",
+    )
+    .await
+    {
         Ok(v) => v,
-        Err(e) => return error_status("claude", "Claude Code", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
 
     let mut windows = Vec::new();
@@ -911,26 +937,7 @@ async fn probe_claude(
         }
     }
 
-    LimitProviderStatus {
-        id: "claude".into(),
-        label: "Claude Code".into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label: plan_hint,
-        error_message: if windows.is_empty() {
-            Some("未返回可用额度窗口".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "subscription".to_string(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
-    }
+    finish_status("claude", "Claude Code", source, "subscription", plan_hint, windows, "未返回可用额度窗口", None, None, None)
 }
 
 async fn probe_codex(
@@ -953,7 +960,7 @@ async fn probe_codex(
     if access_token.is_none() {
         if let Some(auth_path) = codex_home.as_ref().map(|d| d.join("auth.json")).filter(|p| p.is_file()) {
             if let Ok(raw) = fs::read_to_string(&auth_path) {
-                if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
                     let tokens = json.get("tokens").unwrap_or(&json);
                     if let Some(tok) = tokens
                         .get("access_token")
@@ -1015,21 +1022,18 @@ async fn probe_codex(
         req = req.header("chatgpt-account-id", acct);
     }
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return error_status("codex", "Codex", source, format!("查询余额失败，请检查网络或重新登录\n[技术详情] {}", e)),
-    };
-    if !resp.status().is_success() {
-        return error_status(
-            "codex",
-            "Codex",
-            source,
-            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
-    let body: Value = match resp.json().await {
+    let body = match fetch_limit_json(
+        req,
+        "codex",
+        "Codex",
+        &source,
+        "查询余额失败，请检查网络或重新登录",
+        "查询余额失败，请检查登录状态",
+    )
+    .await
+    {
         Ok(v) => v,
-        Err(e) => return error_status("codex", "Codex", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
 
     let plan = body
@@ -1068,26 +1072,7 @@ async fn probe_codex(
         }
     }
 
-    LimitProviderStatus {
-        id: "codex".into(),
-        label: "Codex".into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label: plan,
-        error_message: if windows.is_empty() {
-            Some("未解析到 Codex 额度窗口".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "subscription".to_string(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
-    }
+    finish_status("codex", "Codex", source, "subscription", plan, windows, "未解析到 Codex 额度窗口", None, None, None)
 }
 
 #[cfg(windows)]
@@ -1324,22 +1309,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                         .await
                         .and_then(|st| extract_antigravity_plan(&st))
                         .or_else(|| Some("Local RPC".into()));
-                        return LimitProviderStatus {
-                            id: "antigravity".into(),
-                            label: "Antigravity".into(),
-                            status: "ok".into(),
-                            plan_label: plan,
-                            windows,
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: "local_auto".into(),
-                            unavailable_reason: None,
-                            billing_mode: "subscription".into(),
-                            native_balance: None,
-                            native_currency: None,
-                            cred_fingerprint: None,
-                        };
+                        return finish_status("antigravity", "Antigravity", "local_auto".into(), "subscription", plan, windows, "", None, None, None);
                     }
                 }
             }
@@ -1365,22 +1335,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                     );
                     if !windows.is_empty() {
                         let plan = extract_antigravity_plan(&body).or_else(|| Some("Local RPC".into()));
-                        return LimitProviderStatus {
-                            id: "antigravity".into(),
-                            label: "Antigravity".into(),
-                            status: "ok".into(),
-                            plan_label: plan,
-                            windows,
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: "local_auto".into(),
-                            unavailable_reason: None,
-                            billing_mode: "subscription".into(),
-                            native_balance: None,
-                            native_currency: None,
-                            cred_fingerprint: None,
-                        };
+                        return finish_status("antigravity", "Antigravity", "local_auto".into(), "subscription", plan, windows, "", None, None, None);
                     }
                 }
             }
@@ -1400,22 +1355,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
                     let windows =
                         parse_antigravity_model_config_pools(body.get("clientModelConfigs"));
                     if !windows.is_empty() {
-                        return LimitProviderStatus {
-                            id: "antigravity".into(),
-                            label: "Antigravity".into(),
-                            status: "ok".into(),
-                            plan_label: Some("Local RPC".into()),
-                            windows,
-                            error_message: None,
-                            updated_at_ms: now_unix_ms(),
-                            has_credential: true,
-                            credential_source: "local_auto".into(),
-                            unavailable_reason: None,
-                            billing_mode: "subscription".into(),
-                            native_balance: None,
-                            native_currency: None,
-                            cred_fingerprint: None,
-                        };
+                        return finish_status("antigravity", "Antigravity", "local_auto".into(), "subscription", Some("Local RPC".into()), windows, "", None, None, None);
                     }
                 }
             }
@@ -1459,7 +1399,7 @@ async fn call_antigravity_rpc(
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<Value>().await.ok()
+    crate::crypto_util::read_json_value(resp).await.ok()
 }
 
 #[cfg(windows)]
@@ -1593,7 +1533,7 @@ async fn probe_cursor(
         if let Some(path) = cursor_credentials_path_with(xdg_cfg.as_deref(), dirs::home_dir()) {
             if path.is_file() {
                 if let Ok(raw) = fs::read_to_string(&path) {
-                    if let Ok(json) = serde_json::from_str::<Value>(&raw) {
+                    if let Ok(json) = serde_json::from_slice::<Value>(raw.as_bytes()) {
                         let active_id = json.get("activeAccountId").and_then(|v| v.as_str());
                         if let Some(accounts) = json.get("accounts").and_then(|v| v.as_object()) {
                             let picked = active_id
@@ -1623,28 +1563,23 @@ async fn probe_cursor(
         format!("WorkosCursorSessionToken={}", raw_tok)
     };
 
-    let resp = match client
+    let req = client
         .get("https://cursor.com/api/usage-summary")
         .header("Cookie", &cookie_val)
         .header("Referer", "https://cursor.com/dashboard")
-        .header("Accept", "*/*")
-        .send()
-        .await
+        .header("Accept", "*/*");
+    let body = match fetch_limit_json(
+        req,
+        "cursor",
+        "Cursor",
+        &source,
+        "查询余额失败，请检查网络或重新登录",
+        "查询余额失败，请检查登录状态",
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return error_status("cursor", "Cursor", source, format!("查询余额失败，请检查网络或重新登录\n[技术详情] {}", e)),
-    };
-    if !resp.status().is_success() {
-        return error_status(
-            "cursor",
-            "Cursor",
-            source,
-            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
-    let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("cursor", "Cursor", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
 
     let plan_label = body
@@ -1665,26 +1600,7 @@ async fn probe_cursor(
         }
     }
 
-    LimitProviderStatus {
-        id: "cursor".into(),
-        label: "Cursor".into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label,
-        error_message: if windows.is_empty() {
-            Some("未解析到 Cursor 套餐窗口".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "subscription".into(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
-    }
+    finish_status("cursor", "Cursor", source, "subscription", plan_label, windows, "未解析到 Cursor 套餐窗口", None, None, None)
 }
 
 async fn probe_copilot(
@@ -1704,31 +1620,26 @@ async fn probe_copilot(
         .map(|h| format!("{}/copilot_internal/user", h.trim_end_matches('/')))
         .unwrap_or_else(|| "https://api.github.com/copilot_internal/user".to_string());
 
-    let resp = match client
+    let req = client
         .get(&url)
         .header("Accept", "application/json")
         .header("Authorization", format!("token {}", token))
         .header("Editor-Version", "vscode/1.96.2")
         .header("Editor-Plugin-Version", "copilot-chat/0.26.7")
         .header("User-Agent", "GitHubCopilotChat/0.26.7")
-        .header("X-Github-Api-Version", "2025-04-01")
-        .send()
-        .await
+        .header("X-Github-Api-Version", "2025-04-01");
+    let body = match fetch_limit_json(
+        req,
+        "copilot",
+        "GitHub Copilot",
+        &source,
+        "查询余额失败，请检查网络或连接密码",
+        "查询余额失败，请检查连接密码是否有效",
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return error_status("copilot", "GitHub Copilot", source, format!("查询余额失败，请检查网络或连接密码\n[技术详情] {}", e)),
-    };
-    if !resp.status().is_success() {
-        return error_status(
-            "copilot",
-            "GitHub Copilot",
-            source,
-            format!("查询余额失败，请检查连接密码是否有效\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
-    let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status("copilot", "GitHub Copilot", source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
 
     let plan = body
@@ -1756,26 +1667,7 @@ async fn probe_copilot(
         }
     }
 
-    LimitProviderStatus {
-        id: "copilot".into(),
-        label: "GitHub Copilot".into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label: plan,
-        error_message: if windows.is_empty() {
-            Some("未解析到 Copilot 配额".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "subscription".into(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
-    }
+    finish_status("copilot", "GitHub Copilot", source, "subscription", plan, windows, "未解析到 Copilot 配额", None, None, None)
 }
 
 async fn probe_deepseek_with_key(
@@ -1787,27 +1679,19 @@ async fn probe_deepseek_with_key(
     base_url: Option<&str>,
 ) -> LimitProviderStatus {
     let base = normalize_provider_base_url(base_url, "https://api.deepseek.com");
-    let resp = match client
-        .get(format!("{}/user/balance", base))
-        .header("Authorization", format!("Bearer {}", key))
-        .header("Accept", "application/json")
-        .send()
-        .await
+    let req = bearer_get(client, &format!("{}/user/balance", base), key);
+    let body = match fetch_limit_json(
+        req,
+        id,
+        label,
+        &source,
+        "查询余额失败，请检查网络",
+        "查询余额失败，请检查连接密码",
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return error_status(id, label, source, format!("查询余额失败，请检查网络\n[技术详情] {}", e)),
-    };
-    if !resp.status().is_success() {
-        return error_status(
-            id,
-            label,
-            source,
-            format!("查询余额失败，请检查连接密码\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
-    let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status(id, label, source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
 
     let mut windows = Vec::new();
@@ -1850,26 +1734,7 @@ async fn probe_deepseek_with_key(
         }
     }
 
-    LimitProviderStatus {
-        id: id.into(),
-        label: label.into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label: Some("按量计费".into()),
-        error_message: if windows.is_empty() {
-            Some("未返回余额信息".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "payg".into(),
-        native_balance,
-        native_currency,
-        cred_fingerprint: Some(cred_fingerprint_for(key, Some(&base))),
-    }
+    finish_status(id, label, source, "payg", Some("按量计费".into()), windows, "未返回余额信息", native_balance, native_currency, Some(cred_fingerprint_for(key, Some(&base))))
 }
 
 async fn probe_deepseek(
@@ -1909,12 +1774,7 @@ async fn probe_minimax_with_key(
     let mut last_err = "所有接口均不可达".to_string();
 
     for url in endpoints {
-        let Ok(resp) = client
-            .get(url)
-            .header("Authorization", format!("Bearer {}", key))
-            .header("Accept", "application/json")
-            .send()
-            .await
+        let Ok(resp) = bearer_get(client, url, key).send().await
         else {
             continue;
         };
@@ -1922,7 +1782,7 @@ async fn probe_minimax_with_key(
             last_err = format!("HTTP {}", resp.status().as_u16());
             continue;
         }
-        let Ok(body) = resp.json::<Value>().await else {
+        let Ok(body) = crate::crypto_util::read_json_value(resp).await else {
             continue;
         };
         let rows = body
@@ -1945,22 +1805,7 @@ async fn probe_minimax_with_key(
                     windows.push(make_window("周额度", 100.0 - rem_w, reset, Some(7 * 86400), None));
                 }
                 if !windows.is_empty() {
-                    return LimitProviderStatus {
-                        id: id.into(),
-                        label: label.into(),
-                        status: "ok".into(),
-                        plan_label: Some("包月用量额度".into()),
-                        windows,
-                        error_message: None,
-                        updated_at_ms: now_unix_ms(),
-                        has_credential: true,
-                        credential_source: source,
-                        unavailable_reason: None,
-                        billing_mode: "subscription".into(),
-                        native_balance: None,
-                        native_currency: None,
-                        cred_fingerprint: None,
-                    };
+                    return finish_status(id, label, source, "subscription", Some("包月用量额度".into()), windows, "", None, None, None);
                 }
             }
         }
@@ -1988,27 +1833,19 @@ async fn probe_kimi_with_key(
     source: String,
     key: &str,
 ) -> LimitProviderStatus {
-    let resp = match client
-        .get("https://api.kimi.com/coding/v1/usages")
-        .header("Authorization", format!("Bearer {}", key))
-        .header("Accept", "application/json")
-        .send()
-        .await
+    let req = bearer_get(client, "https://api.kimi.com/coding/v1/usages", key);
+    let body = match fetch_limit_json(
+        req,
+        id,
+        label,
+        &source,
+        "查询余额失败，请检查网络",
+        "查询余额失败，请检查连接密码",
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return error_status(id, label, source, format!("查询余额失败，请检查网络\n[技术详情] {}", e)),
-    };
-    if !resp.status().is_success() {
-        return error_status(
-            id,
-            label,
-            source,
-            format!("查询余额失败，请检查连接密码\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
-    let body: Value = match resp.json().await {
         Ok(v) => v,
-        Err(e) => return error_status(id, label, source, format!("暂时无法读取余额结果\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
 
     let root = body.get("data").unwrap_or(&body);
@@ -2052,26 +1889,7 @@ async fn probe_kimi_with_key(
         }
     }
 
-    LimitProviderStatus {
-        id: id.into(),
-        label: label.into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label: Some("Kimi Code".into()),
-        error_message: if windows.is_empty() {
-            Some("未解析到 Kimi 配额".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "subscription".into(),
-        native_balance: None,
-        native_currency: None,
-        cred_fingerprint: None,
-    }
+    finish_status(id, label, source, "subscription", Some("Kimi Code".into()), windows, "未解析到 Kimi 配额", None, None, None)
 }
 
 async fn probe_kimi(
@@ -2260,7 +2078,7 @@ async fn fetch_zai_quota_lane(
             last_err = format!("HTTP {}", resp.status().as_u16());
             continue;
         }
-        let Ok(body) = resp.json::<Value>().await else {
+        let Ok(body) = crate::crypto_util::read_json_value(resp).await else {
             continue;
         };
         if let Some(code) = body.get("code").and_then(|v| v.as_i64()) {
@@ -2299,7 +2117,7 @@ async fn fetch_zai_quota_lane(
                     .await
                 {
                     if sub_resp.status().is_success() {
-                        if let Ok(sub_json) = sub_resp.json::<Value>().await {
+                        if let Ok(sub_json) = crate::crypto_util::read_json_value(sub_resp).await {
                             if let Some(rows) = sub_json.get("data").and_then(|v| v.as_array()) {
                                 plan = rows
                                     .iter()
@@ -2351,8 +2169,7 @@ async fn fetch_zcode_billing_lane(
     if !resp.status().is_success() {
         return Err(format!("ZCode 账单返回 HTTP {}", resp.status().as_u16()));
     }
-    let body: Value = resp
-        .json()
+    let body: Value = crate::crypto_util::read_json_value(resp)
         .await
         .map_err(|e| format!("ZCode 账单解析失败: {}", e))?;
     Ok(parse_zcode_billing_windows(&body))
@@ -2494,22 +2311,7 @@ async fn probe_zai(
     }
 
     if !all_windows.is_empty() {
-        return LimitProviderStatus {
-            id: "zai".into(),
-            label: "Z.ai / GLM".into(),
-            status: "ok".into(),
-            plan_label,
-            windows: all_windows,
-            error_message: None,
-            updated_at_ms: now_unix_ms(),
-            has_credential: true,
-            credential_source: source,
-            unavailable_reason: None,
-            billing_mode: "subscription".into(),
-            native_balance: None,
-            native_currency: None,
-            cred_fingerprint: None,
-        };
+        return finish_status("zai", "Z.ai / GLM", source, "subscription", plan_label, all_windows, "", None, None, None);
     }
 
     if attempted {
@@ -2539,16 +2341,8 @@ async fn probe_openrouter_with_key(
 ) -> LimitProviderStatus {
     let base = normalize_provider_base_url(base_url, "https://openrouter.ai");
     let (key_res, cred_res) = tokio::join!(
-        client
-            .get(format!("{}/api/v1/key", base))
-            .header("Authorization", format!("Bearer {}", key))
-            .header("Accept", "application/json")
-            .send(),
-        client
-            .get(format!("{}/api/v1/credits", base))
-            .header("Authorization", format!("Bearer {}", key))
-            .header("Accept", "application/json")
-            .send(),
+        bearer_get(client, &format!("{}/api/v1/key", base), key).send(),
+        bearer_get(client, &format!("{}/api/v1/credits", base), key).send(),
     );
 
     let mut windows = Vec::new();
@@ -2557,7 +2351,7 @@ async fn probe_openrouter_with_key(
 
     if let Ok(r) = cred_res {
         if r.status().is_success() {
-            if let Ok(body) = r.json::<Value>().await {
+            if let Ok(body) = crate::crypto_util::read_json_value(r).await {
                 if let Some(d) = body.get("data") {
                     if let (Some(total), Some(used)) = (
                         num_f64(d.get("total_credits")).filter(|v| *v >= 0.0),
@@ -2587,7 +2381,7 @@ async fn probe_openrouter_with_key(
 
     if let Ok(r) = key_res {
         if r.status().is_success() {
-            if let Ok(body) = r.json::<Value>().await {
+            if let Ok(body) = crate::crypto_util::read_json_value(r).await {
                 if let Some(d) = body.get("data") {
                     if d.get("is_free_tier").and_then(|v| v.as_bool()) == Some(true) {
                         plan_label = Some("Free".into());
@@ -2624,26 +2418,8 @@ async fn probe_openrouter_with_key(
         }
     }
 
-    LimitProviderStatus {
-        id: id.into(),
-        label: label.into(),
-        status: if windows.is_empty() { "error" } else { "ok" }.into(),
-        plan_label,
-        error_message: if windows.is_empty() {
-            Some("未能获取 OpenRouter 余额或限额".into())
-        } else {
-            None
-        },
-        windows,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: source,
-        unavailable_reason: None,
-        billing_mode: "payg".into(),
-        native_balance,
-        native_currency: native_balance.map(|_| "USD".to_string()),
-        cred_fingerprint: Some(cred_fingerprint_for(key, Some(&base))),
-    }
+    let nat_cur = native_balance.map(|_| "USD".to_string());
+    finish_status(id, label, source, "payg", plan_label, windows, "未能获取 OpenRouter 余额或限额", native_balance, nat_cur, Some(cred_fingerprint_for(key, Some(&base))))
 }
 
 async fn probe_openrouter(
@@ -2684,7 +2460,7 @@ async fn probe_ollama(
 
     if let Ok(resp) = local_cli.get("http://127.0.0.1:11434/api/tags").send().await {
         if resp.status().is_success() {
-            if let Ok(body) = resp.json::<Value>().await {
+            if let Ok(body) = crate::crypto_util::read_json_value(resp).await {
                 let count = body
                     .get("models")
                     .and_then(|v| v.as_array())
@@ -2722,24 +2498,23 @@ async fn probe_ollama(
     else {
         return unconfigured("ollama", "Ollama");
     };
-    let resp = match client
+    let req = client
         .get("https://ollama.com/settings")
         .header("Cookie", &cookie)
-        .header("Accept", "text/html")
-        .send()
-        .await
+        .header("Accept", "text/html");
+    let resp = match fetch_limit_response(
+        req,
+        "ollama",
+        "Ollama",
+        &source,
+        "查询余额失败，请检查网络",
+        "查询余额失败，请检查登录状态",
+    )
+    .await
     {
         Ok(r) => r,
-        Err(e) => return error_status("ollama", "Ollama", source, format!("查询余额失败，请检查网络\n[技术详情] {}", e)),
+        Err(st) => return st,
     };
-    if !resp.status().is_success() {
-        return error_status(
-            "ollama",
-            "Ollama",
-            source,
-            format!("查询余额失败，请检查登录状态\n[技术详情] HTTP {}", resp.status().as_u16()),
-        );
-    }
     let html = resp.text().await.unwrap_or_default();
     let re = regex::Regex::new(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*%\s*used").ok();
     let mut windows = Vec::new();
@@ -2795,7 +2570,7 @@ async fn probe_newapi_with_key_detailed(
             .await
             .map_err(|e| format!("连接中转站失败: {}", e))?;
         if sr.status().is_success() {
-            if let Ok(sv) = sr.json::<Value>().await {
+            if let Ok(sv) = crate::crypto_util::read_json_value(sr).await {
                 if let Some(qpu) = num_f64(sv.pointer("/data/quota_per_unit")).filter(|v| *v > 0.0)
                 {
                     return Ok(Some(qpu));
@@ -2836,7 +2611,7 @@ async fn probe_newapi_with_key_detailed(
             .ok()
             .and_then(|res| res.ok())
             .unwrap_or_default();
-        let msg_detail = serde_json::from_str::<Value>(&raw_body)
+        let msg_detail = serde_json::from_slice::<Value>(raw_body.as_bytes())
             .ok()
             .and_then(|v| {
                 v.get("message")
@@ -2862,7 +2637,7 @@ async fn probe_newapi_with_key_detailed(
         )));
     }
 
-    let body = match tokio::time::timeout(Duration::from_secs(2), r.json::<Value>()).await {
+    let body = match tokio::time::timeout(Duration::from_secs(2), crate::crypto_util::read_json_value(r)).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return Err(format!("额度接口返回非 JSON 数据: {}", e)),
         Err(_) => return Err("读取中转站额度响应超时".into()),
@@ -2892,49 +2667,13 @@ async fn probe_newapi_with_key_detailed(
             .map(|v| v / unit)
             .filter(|v| *v >= 0.0);
         if unlimited {
-            return Ok(LimitProviderStatus {
-                id: id.into(),
-                label: label.into(),
-                status: "ok".into(),
-                plan_label: Some("无限额度".into()),
-                windows: vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))],
-                error_message: None,
-                updated_at_ms: now_unix_ms(),
-                has_credential: true,
-                credential_source: source.into(),
-                unavailable_reason: None,
-                billing_mode: "unlimited".into(),
-                native_balance: None,
-                native_currency: None,
-                cred_fingerprint: None,
-            });
+            return Ok(finish_status(id, label, source.into(), "unlimited", Some("无限额度".into()), vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))], "", None, None, None));
         }
         if let Some(rem) = avail {
             let u = used.unwrap_or(0.0);
             let tot = rem + u;
             let pct = if tot > 0.0 { (u / tot) * 100.0 } else { 0.0 };
-            return Ok(LimitProviderStatus {
-                id: id.into(),
-                label: label.into(),
-                status: "ok".into(),
-                plan_label: Some("NewAPI".into()),
-                windows: vec![make_window(
-                    "账号余额",
-                    pct,
-                    None,
-                    None,
-                    Some(format!("${:.2}", rem)),
-                )],
-                error_message: None,
-                updated_at_ms: now_unix_ms(),
-                has_credential: true,
-                credential_source: source.into(),
-                unavailable_reason: None,
-                billing_mode: "payg".into(),
-                native_balance: Some(rem),
-                native_currency: Some("USD".into()),
-                cred_fingerprint: Some(cred_fingerprint_for(key, Some(&base_url))),
-            });
+            return Ok(finish_status(id, label, source.into(), "payg", Some("NewAPI".into()), vec![make_window("账号余额", pct, None, None, Some(format!("${:.2}", rem)))], "", Some(rem), Some("USD".into()), Some(cred_fingerprint_for(key, Some(&base_url)))));
         }
     }
     Err("中转站未返回有效可用额度（可能不支持标准 NewAPI 余额查询）".into())
@@ -3016,7 +2755,7 @@ async fn probe_moonshot_balance(
     if !resp.status().is_success() {
         return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
     }
-    let Ok(body) = resp.json::<Value>().await else {
+    let Ok(body) = crate::crypto_util::read_json_value(resp).await else {
         return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
     };
     let bal_opt = num_f64(body.pointer("/data/available_balance"))
@@ -3025,28 +2764,18 @@ async fn probe_moonshot_balance(
     let Some(bal) = bal_opt else {
         return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
     };
-    LimitProviderStatus {
-        id: id.to_string(),
-        label: label.to_string(),
-        status: "ok".to_string(),
-        plan_label: Some("按量计费".to_string()),
-        windows: vec![make_window(
-            "账户余额",
-            if bal > 0.0 { 0.0 } else { 100.0 },
-            None,
-            None,
-            Some(format!("¥{:.2}", bal)),
-        )],
-        error_message: None,
-        updated_at_ms: now_unix_ms(),
-        has_credential: true,
-        credential_source: "local_auto".to_string(),
-        unavailable_reason: None,
-        billing_mode: "payg".to_string(),
-        native_balance: Some(bal),
-        native_currency: Some("CNY".to_string()),
-        cred_fingerprint: Some(cred_fingerprint_for(key, Some(host))),
-    }
+    finish_status(
+        id,
+        label,
+        "local_auto".into(),
+        "payg",
+        Some("按量计费".into()),
+        vec![make_window("账户余额", if bal > 0.0 { 0.0 } else { 100.0 }, None, None, Some(format!("¥{:.2}", bal)))],
+        "",
+        Some(bal),
+        Some("CNY".into()),
+        Some(cred_fingerprint_for(key, Some(host))),
+    )
 }
 
 fn is_dsh_unsupported_host(host: &str) -> bool {

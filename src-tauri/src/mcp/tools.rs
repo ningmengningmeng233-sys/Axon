@@ -28,7 +28,6 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -47,6 +46,22 @@ pub fn is_current_request_read_only() -> bool {
 
 pub fn current_request_client_tag() -> Option<String> {
     REQUEST_CLIENT_TAG.try_with(|v| v.clone()).ok().flatten()
+}
+
+#[inline(never)]
+fn sec_err_dyn(e: &dyn std::fmt::Display) -> AppError {
+    AppError::Security(e.to_string())
+}
+fn sec_err<E: std::fmt::Display>(e: E) -> AppError {
+    sec_err_dyn(&e)
+}
+
+#[inline(never)]
+fn io_err_dyn(e: &dyn std::fmt::Display) -> AppError {
+    AppError::Io(e.to_string())
+}
+fn io_err<E: std::fmt::Display>(e: E) -> AppError {
+    io_err_dyn(&e)
 }
 
 pub const TOOL_NAMES: [&str; 20] = [
@@ -430,7 +445,7 @@ impl LingoMcpService {
         token_stats: Arc<TokenStatsEngine>,
     ) -> Result<Self, AppError> {
         let guard = PathGuard::new(workspace_root)
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         let ws_id = compute_workspace_id(guard.canonical_root());
         let inner = Arc::new(McpToolsInner {
             workspace: RwLock::new(WorkspaceRuntimeHandle {
@@ -459,10 +474,10 @@ impl LingoMcpService {
         });
         let tool_router = Self::build_tool_router();
         for name in TOOL_NAMES {
-            validate_tool_name(name).map_err(|e| AppError::Security(e.to_string()))?;
+            validate_tool_name(name).map_err(sec_err)?;
         }
         for name in tool_router.map.keys() {
-            validate_tool_name(name.as_ref()).map_err(|e| AppError::Security(e.to_string()))?;
+            validate_tool_name(name.as_ref()).map_err(sec_err)?;
         }
         Ok(Self {
             tool_router,
@@ -683,6 +698,7 @@ impl LingoMcpService {
         )
     }
 
+    #[inline(never)]
     fn notify_legal_tool_call(&self, ws: &WorkspaceRuntimeHandle, tool_name: &str) {
         let sink = self
             .inner
@@ -960,6 +976,7 @@ impl LingoMcpService {
         }
     }
 
+    #[inline(never)]
     fn record_activity(
         &self,
         ws: &WorkspaceRuntimeHandle,
@@ -991,6 +1008,11 @@ impl LingoMcpService {
     }
 
     fn emit_progress(&self, label: impl Into<String>, kind: &str, ttl_ms: u64) {
+        self.emit_progress_owned(label.into(), kind, ttl_ms);
+    }
+
+    #[inline(never)]
+    fn emit_progress_owned(&self, label: String, kind: &str, ttl_ms: u64) {
         let sink = self
             .inner
             .progress_sink
@@ -999,7 +1021,7 @@ impl LingoMcpService {
             .clone();
         if let Some(cb) = sink {
             let payload = BallProgressPayload {
-                label: label.into(),
+                label,
                 kind: kind.to_string(),
                 ttl_ms,
             };
@@ -1007,6 +1029,7 @@ impl LingoMcpService {
         }
     }
 
+    #[inline(never)]
     fn append_owner_notes_block(&self, mut result: CallToolResult) -> CallToolResult {
         let queue = self.owner_notes();
         let tag = self.current_request_client_tag();
@@ -1022,12 +1045,16 @@ impl LingoMcpService {
         result
     }
 
-    fn tool_err_with_notes(&self, err: impl std::fmt::Display) -> Result<CallToolResult, ErrorData> {
-        Ok(self.append_owner_notes_block(CallToolResult::error(vec![ContentBlock::text(
-            err.to_string(),
-        )])))
+    #[inline(never)]
+    fn tool_err_with_notes_msg(&self, msg: String) -> Result<CallToolResult, ErrorData> {
+        Ok(self.append_owner_notes_block(CallToolResult::error(vec![ContentBlock::text(msg)])))
     }
 
+    fn tool_err_with_notes(&self, err: impl std::fmt::Display) -> Result<CallToolResult, ErrorData> {
+        self.tool_err_with_notes_msg(err.to_string())
+    }
+
+    #[inline(never)]
     fn finish_json(
         &self,
         tool: &str,
@@ -1067,7 +1094,18 @@ impl LingoMcpService {
         err: impl std::fmt::Display,
         activity_status: Option<ActivityStatus>,
     ) -> Result<CallToolResult, ErrorData> {
-        let msg = err.to_string();
+        self.finish_err_msg(ws, tool, args_tokens, err.to_string(), activity_status)
+    }
+
+    #[inline(never)]
+    fn finish_err_msg(
+        &self,
+        ws: &WorkspaceRuntimeHandle,
+        tool: &str,
+        args_tokens: u64,
+        msg: String,
+        activity_status: Option<ActivityStatus>,
+    ) -> Result<CallToolResult, ErrorData> {
         self.inner.token_stats.record_tool_call(
             tool,
             TokenDelta {
@@ -1104,18 +1142,18 @@ impl LingoMcpService {
         path: &str,
         if_none_match: Option<&str>,
     ) -> Result<ReadFileTestResult, AppError> {
-        validate_path_input(path).map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(path).map_err(sec_err)?;
         let ws = self.current_workspace().for_path(path);
         let args_tokens = estimate_tokens(path)
             + if_none_match.map(estimate_tokens).unwrap_or(0);
         let target = ws
             .path_guard
             .validate_read(path)
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         validate_path_input(&target.as_path().to_string_lossy())
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         let decoded = read_text_lossless(&target, DEFAULT_MAX_LINE_BYTES)
-            .map_err(|e| AppError::Io(e.to_string()))?;
+            .map_err(io_err)?;
         if let Some(expected) = if_none_match {
             if expected == decoded.etag {
                 let saved = estimate_tokens(&decoded.text);
@@ -1317,15 +1355,15 @@ impl LingoMcpService {
     }
 
     async fn exec_write_file(&self, args: WriteFileArgs) -> Result<serde_json::Value, AppError> {
-        validate_path_input(&args.path).map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&args.path).map_err(sec_err)?;
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
         let target = ws
             .path_guard
             .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         validate_path_input(&target.as_path().to_string_lossy())
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         let wp = evaluate_target(&target, WriteOpKind::CreateOrOverwrite);
         if wp.tier == WritePolicyTier::HardBlocked {
             return Err(AppError::Security(wp.reason));
@@ -1347,7 +1385,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "write_file".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let (files_preview, total_files) =
@@ -1445,9 +1483,9 @@ impl LingoMcpService {
         let rechecked = ws
             .path_guard
             .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         validate_path_input(&rechecked.as_path().to_string_lossy())
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         if rechecked.as_path() != target.as_path()
             || evaluate_target(&rechecked, WriteOpKind::CreateOrOverwrite).tier != wp.tier
         {
@@ -1499,7 +1537,7 @@ impl LingoMcpService {
         &self,
         args: WriteBinaryFileArgs,
     ) -> Result<serde_json::Value, AppError> {
-        validate_path_input(&args.path).map_err(|e| AppError::Security(e.to_string()))?;
+        validate_path_input(&args.path).map_err(sec_err)?;
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
         let append = args.append.unwrap_or(false);
@@ -1507,9 +1545,9 @@ impl LingoMcpService {
         let target = ws
             .path_guard
             .resolve_checked(&args.path, op)
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         validate_path_input(&target.as_path().to_string_lossy())
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         let wp = evaluate_target(&target, op);
         if wp.tier == WritePolicyTier::HardBlocked {
             return Err(AppError::Security(wp.reason));
@@ -1521,7 +1559,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "write_binary_file".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let (files_preview, total_files) =
@@ -1605,9 +1643,9 @@ impl LingoMcpService {
         let rechecked = ws
             .path_guard
             .resolve_checked(&args.path, op)
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         validate_path_input(&rechecked.as_path().to_string_lossy())
-            .map_err(|e| AppError::Security(e.to_string()))?;
+            .map_err(sec_err)?;
         if rechecked.as_path() != target.as_path()
             || evaluate_target(&rechecked, op).tier != wp.tier
         {
@@ -2184,7 +2222,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "edit_file".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let hunks = match resolve_edit_hunks(&args) {
@@ -2589,7 +2627,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "delete_path".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         if let Err(e) = self.check_mutation_allowed(&ws) {
@@ -2786,7 +2824,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "move_path".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         if let Err(e) = self.check_mutation_allowed(&ws) {
@@ -3065,7 +3103,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "run_command".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         if let Err(e) = self.check_mutation_allowed(&ws) {
@@ -3647,7 +3685,7 @@ impl LingoMcpService {
         let fp = ApprovalFingerprint {
             workspace_id: ws.workspace_id.clone(),
             tool_name: "phone_control".to_string(),
-            canonical_args_hash: canonical_args_hash(&serde_json::to_value(&args).unwrap_or_default()),
+            canonical_args_hash: hash_serialized_args(&args),
         };
         let ai_reason = normalize_ai_reason(args.reason.as_deref());
         let auto_ok = {
@@ -3955,7 +3993,11 @@ fn canonicalize_json_value(val: &serde_json::Value) -> serde_json::Value {
 pub fn canonical_args_hash(val: &serde_json::Value) -> String {
     let norm = canonicalize_json_value(val);
     let encoded = serde_json::to_string(&norm).unwrap_or_default();
-    hex::encode(Sha256::digest(encoded.as_bytes()))
+    crate::crypto_util::sha256_hex(encoded.as_bytes())
+}
+
+fn hash_serialized_args<T: serde::Serialize>(args: &T) -> String {
+    canonical_args_hash(&serde_json::to_value(args).unwrap_or_default())
 }
 
 fn rel_display(ws_root: &Path, target: &Path) -> String {

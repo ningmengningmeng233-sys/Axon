@@ -1,7 +1,6 @@
 use crate::security::path_guard::CanonicalPath;
 use crate::AppError;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -111,12 +110,12 @@ impl CheckpointStore {
 
     fn persist_and_verify_blob(&self, file_path: &Path) -> Result<String, AppError> {
         let bytes = fs::read(file_path)?;
-        let hash = hex::encode(Sha256::digest(&bytes));
+        let hash = crate::crypto_util::sha256_hex(&bytes);
         let blob_path = self.blobs_dir.join(&hash);
         let mut need_write = !blob_path.exists();
         if !need_write {
             match fs::read(&blob_path) {
-                Ok(existing) if hex::encode(Sha256::digest(&existing)) == hash => {}
+                Ok(existing) if crate::crypto_util::sha256_hex(&existing) == hash => {}
                 _ => {
                     need_write = true;
                 }
@@ -131,7 +130,7 @@ impl CheckpointStore {
                 e
             ))
         })?;
-        let verified_hash = hex::encode(Sha256::digest(&verified_bytes));
+        let verified_hash = crate::crypto_util::sha256_hex(&verified_bytes);
         if verified_hash != hash {
             return Err(AppError::Io(
                 "写入前快照哈希校验不一致，已阻止修改原文件\n[技术详情] pre-write blob sha256 mismatch".into(),
@@ -222,7 +221,7 @@ impl CheckpointStore {
                         .into(),
                 )
             })?;
-            if hex::encode(Sha256::digest(&bytes)) != *hash {
+            if crate::crypto_util::sha256_hex(&bytes) != *hash {
                 if pin_in_flight {
                     self.in_flight_tx
                         .lock()
@@ -574,7 +573,7 @@ impl CheckpointStore {
                             )));
                         }
                         let bytes = fs::read(&blob_path)?;
-                        if hex::encode(Sha256::digest(&bytes)) != *sha {
+                        if crate::crypto_util::sha256_hex(&bytes) != *sha {
                             return Err(AppError::Io(
                                 "快照内容校验失败，已中止还原\n[技术详情] checkpoint blob hash mismatch".into(),
                             ));
@@ -609,7 +608,7 @@ impl CheckpointStore {
                 return Err(AppError::Io(format!("快照已被清理，无法还原\n[技术详情] checkpoint blob {} was evicted", sha)));
             }
             let data = fs::read(&blob_path)?;
-            if hex::encode(Sha256::digest(&data)) != *sha {
+            if crate::crypto_util::sha256_hex(&data) != *sha {
                 return Err(AppError::Io(
                     "快照内容校验失败，已中止还原\n[技术详情] checkpoint blob hash mismatch".into(),
                 ));
@@ -638,12 +637,12 @@ impl CheckpointStore {
             return Ok(WorkspaceIndex::default());
         }
         let raw = fs::read_to_string(&p)?;
-        Ok(serde_json::from_str(&raw)?)
+        Ok(serde_json::from_slice(raw.as_bytes())?)
     }
 
     fn save_index(&self, workspace_id: &str, index: &WorkspaceIndex) -> Result<(), AppError> {
         let p = self.index_path(workspace_id);
-        let bytes = serde_json::to_vec_pretty(index)?;
+        let bytes = serde_json::to_vec(index)?;
         crate::config::atomic_write_bytes(&p, &bytes)
     }
 
@@ -688,7 +687,7 @@ impl CheckpointStore {
             for d in ws_dirs.flatten() {
                 let idx_path = d.path().join("index.json");
                 if let Ok(raw) = fs::read_to_string(&idx_path) {
-                    if let Ok(idx) = serde_json::from_str::<WorkspaceIndex>(&raw) {
+                    if let Ok(idx) = serde_json::from_slice::<WorkspaceIndex>(raw.as_bytes()) {
                         for e in idx.entries {
                             if let Some(sha) = e.blob_sha256 {
                                 referenced.insert(sha.clone());
@@ -759,7 +758,7 @@ impl CheckpointStore {
 
 fn sha256_file(path: &Path) -> Result<String, AppError> {
     let bytes = fs::read(path)?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
+    Ok(crate::crypto_util::sha256_hex(&bytes))
 }
 
 fn detect_restore_conflict(entry: &CheckpointEntry) -> Result<Option<CheckpointConflict>, AppError> {

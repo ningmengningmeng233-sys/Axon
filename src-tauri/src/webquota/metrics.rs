@@ -4,15 +4,17 @@ use crate::security::approval::{
 };
 use crate::security::cmd_guard::RiskLevel;
 use crate::webquota::client_tx::{
-    CommitOutcomeState, CommitResult, FusionError, FusionErrorCode, PreviewPlan, SanitizedChange,
+    ferr, ferr_d, verify_app_command_window, verify_app_window_origin, CommitOutcomeState,
+    CommitResult, FusionError, FusionErrorCode, PreviewPlan, SanitizedChange,
 };
 use crate::webquota::instance::sanitize_instance_id;
 use crate::webquota::relay::GatewayLoadSnapshot;
 use crate::webquota::route::WebQuotaMode;
-use crate::webquota::usage::{UsageEventRecord, WebQuotaUsageStore};
+use crate::webquota::usage::UsageEventRecord;
+#[cfg(feature = "fusion-b04")]
+use crate::webquota::usage::WebQuotaUsageStore;
 use crate::webquota::WebQuotaAccountStatus;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -103,6 +105,7 @@ pub struct WebQuotaAccountRow {
     pub last_error_code: Option<String>,
 }
 
+#[cfg(feature = "fusion-b04")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HourlyTrendBucket {
@@ -113,6 +116,7 @@ pub struct HourlyTrendBucket {
     pub tokens: u64,
 }
 
+#[cfg(feature = "fusion-b04")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageBreakdownRow {
@@ -123,6 +127,7 @@ pub struct UsageBreakdownRow {
     pub requests: u64,
 }
 
+#[cfg(feature = "fusion-b04")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchOutcomeStatus {
@@ -133,6 +138,7 @@ pub enum BatchOutcomeStatus {
     Unchanged,
 }
 
+#[cfg(feature = "fusion-b04")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchAccountOutcome {
@@ -143,12 +149,14 @@ pub struct BatchAccountOutcome {
     pub message: String,
 }
 
+#[cfg(feature = "fusion-b04")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochUsageEvent {
     pub epoch: u64,
     pub event: UsageEventRecord,
 }
 
+#[cfg(feature = "fusion-b04")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpochIngestOutcome {
     Accepted,
@@ -169,10 +177,13 @@ pub struct WebQuotaSnapshot {
     pub effective_config: EffectiveConfigView,
     pub capability_flags: CapabilityFlags,
     pub accounts: Vec<WebQuotaAccountRow>,
+    #[cfg(feature = "fusion-b04")]
     #[serde(default)]
     pub trend_12h: Vec<HourlyTrendBucket>,
+    #[cfg(feature = "fusion-b04")]
     #[serde(default)]
     pub breakdown: Vec<UsageBreakdownRow>,
+    #[cfg(feature = "fusion-b04")]
     #[serde(default)]
     pub last_batch_outcomes: Vec<BatchAccountOutcome>,
 }
@@ -425,10 +436,13 @@ pub fn compute_rolling_5h(
     }
 }
 
+#[cfg(feature = "fusion-b04")]
 pub const HOUR_MS: i64 = 3_600_000;
+#[cfg(feature = "fusion-b04")]
 pub const TREND_HOURS: usize = 12;
 
 /// Computes 12 hourly buckets ending at the current UTC hour from `UsageEventJournal`.
+#[cfg(feature = "fusion-b04")]
 pub fn compute_12h_hourly_trend(
     events: &[UsageEventRecord],
     instance_id: &str,
@@ -481,6 +495,7 @@ pub fn compute_12h_hourly_trend(
 }
 
 /// Computes 5-hour rolling breakdown grouped by sanitized `(accountAlias, modelKey, unit)`.
+#[cfg(feature = "fusion-b04")]
 pub fn compute_5h_breakdown(
     events: &[UsageEventRecord],
     instance_id: &str,
@@ -548,6 +563,7 @@ pub fn is_stale_epoch(event_epoch: u64, current_epoch: u64) -> bool {
 }
 
 /// Guards usage journal writes against delayed or replayed events from superseded epochs.
+#[cfg(feature = "fusion-b04")]
 pub fn ingest_epoch_guarded_event(
     store: &WebQuotaUsageStore,
     current_epoch: u64,
@@ -565,6 +581,7 @@ pub fn ingest_epoch_guarded_event(
 }
 
 /// Evaluates each selected account independently without auto-switching or retrying.
+#[cfg(feature = "fusion-b04")]
 pub async fn run_batch_account_toggles<F, Fut>(
     accounts: &[String],
     enable: bool,
@@ -638,75 +655,23 @@ pub fn verify_dashboard_label_and_url(
     url_str: &str,
     is_dev: bool,
 ) -> Result<(), FusionError> {
-    if label != "dashboard" {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            format!("窗口 \"{}\" 无权调用网页额度管理接口，仅限本机仪表板", label),
-            false,
-            "open_dashboard",
-        ));
-    }
-
-    let parsed = reqwest::Url::parse(url_str.trim()).map_err(|_| {
-        FusionError::new(
-            FusionErrorCode::Untrusted,
-            "调用来源 URL 无效，已拒绝执行网页额度操作",
-            false,
-            "reload_window",
-        )
-    })?;
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(FusionError::new(
-            FusionErrorCode::Untrusted,
-            "调用来源包含非预期认证信息，已拒绝执行",
-            false,
-            "reload_window",
-        ));
-    }
-
-    let scheme = parsed.scheme();
-    let host = parsed.host_str();
-    let port = parsed.port();
-
-    let bundled_prod = (scheme == "tauri" && host == Some("localhost") && port.is_none())
-        || ((scheme == "http" || scheme == "https")
-            && host == Some("tauri.localhost")
-            && port.is_none());
-    let dev_local = is_dev && scheme == "http" && host == Some("localhost") && port == Some(1420);
-
-    if !bundled_prod && !dev_local {
-        return Err(FusionError::new(
-            FusionErrorCode::Untrusted,
-            format!("拒绝来自非随包本地页面 ({}) 的管理请求", scheme),
-            false,
-            "reload_window",
-        ));
-    }
-
-    if parsed.path() != "/dashboard.html" {
-        return Err(FusionError::new(
-            FusionErrorCode::Untrusted,
-            format!("仪表板当前页面路径 \"{}\" 与内置 dashboard.html 不匹配", parsed.path()),
-            false,
-            "reload_window",
-        ));
-    }
-
-    Ok(())
+    verify_app_window_origin(
+        label,
+        url_str,
+        is_dev,
+        false,
+        "当前窗口无权调用网页额度管理接口，仅限本机仪表板",
+        FusionErrorCode::Untrusted,
+    )
 }
 
 pub fn verify_dashboard_command_window(window: &tauri::WebviewWindow) -> Result<(), FusionError> {
-    let label = window.label();
-    let url = window.url().map_err(|_| {
-        FusionError::new(
-            FusionErrorCode::Untrusted,
-            "无法读取调用窗口来源地址，已拒绝执行",
-            false,
-            "reload_window",
-        )
-    })?;
-    verify_dashboard_label_and_url(label, url.as_str(), cfg!(debug_assertions))
+    verify_app_command_window(
+        window,
+        false,
+        "当前窗口无权调用网页额度管理接口，仅限本机仪表板",
+        FusionErrorCode::Untrusted,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -766,6 +731,7 @@ pub struct PreparedWqPlan {
 
 pub struct WqPlanCoordinator {
     pending: Mutex<HashMap<String, PreparedWqPlan>>,
+    #[cfg(feature = "fusion-b04")]
     last_batch_outcomes: Mutex<Vec<BatchAccountOutcome>>,
 }
 
@@ -773,6 +739,7 @@ impl Default for WqPlanCoordinator {
     fn default() -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
+            #[cfg(feature = "fusion-b04")]
             last_batch_outcomes: Mutex::new(Vec::new()),
         }
     }
@@ -781,12 +748,7 @@ impl Default for WqPlanCoordinator {
 fn validate_safe_ref(raw: &str, field: &str) -> Result<String, FusionError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            format!("{} 参数长度无效", field),
-            false,
-            "check_input",
-        ));
+        return Err(ferr_d(FusionErrorCode::Denied, field, &"参数长度无效", false, "check_input"));
     }
     if trimmed.contains('@')
         || trimmed.contains("..")
@@ -794,32 +756,27 @@ fn validate_safe_ref(raw: &str, field: &str) -> Result<String, FusionError> {
         || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_control())
     {
-        return Err(FusionError::new(
-            FusionErrorCode::Denied,
-            format!("{} 参数包含不安全字符", field),
-            false,
-            "check_input",
-        ));
+        return Err(ferr_d(FusionErrorCode::Denied, field, &"参数包含不安全字符", false, "check_input"));
     }
     Ok(trimmed.to_string())
 }
 
 fn map_wq_receipt_err(err: PlanReceiptError) -> FusionError {
     match err {
-        PlanReceiptError::KillSwitched => FusionError::new(
+        PlanReceiptError::KillSwitched => ferr(
             FusionErrorCode::Denied,
             "已触发紧急断开，当前计划已作废",
             false,
             "release_kill_switch",
         ),
-        PlanReceiptError::MissingOrAlreadyConsumed => FusionError::new(
+        PlanReceiptError::MissingOrAlreadyConsumed => ferr(
             FusionErrorCode::Denied,
             "缺少有效本机单次审批凭证或凭证已被核销，拒绝执行",
             false,
             "request_approval",
         ),
         PlanReceiptError::Expired | PlanReceiptError::PermissionEpochStale | PlanReceiptError::EpochMismatch => {
-            FusionError::new(
+            ferr(
                 FusionErrorCode::StaleEpoch,
                 "审批凭证已过期或状态代次已变化，请重新预览并确认",
                 false,
@@ -828,7 +785,7 @@ fn map_wq_receipt_err(err: PlanReceiptError) -> FusionError {
         }
         PlanReceiptError::PlanMismatch
         | PlanReceiptError::DigestMismatch
-        | PlanReceiptError::InstanceMismatch => FusionError::new(
+        | PlanReceiptError::InstanceMismatch => ferr(
             FusionErrorCode::Denied,
             "审批凭证与当前计划摘要不匹配，已拒绝执行",
             false,
@@ -848,11 +805,10 @@ impl WqPlanCoordinator {
         component_ref: Option<String>,
         preset_ref: Option<String>,
     ) -> Result<PreviewPlan, FusionError> {
-        let clean_inst = sanitize_instance_id(&instance.instance_id).map_err(|e| {
-            FusionError::new(FusionErrorCode::Denied, e, false, "check_instance")
-        })?;
+        let clean_inst = sanitize_instance_id(&instance.instance_id)
+            .map_err(|e| ferr(FusionErrorCode::Denied, &e, false, "check_instance"))?;
         if instance.epoch != 0 && current_epoch != 0 && instance.epoch != current_epoch {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::StaleEpoch,
                 "实例状态代次已变化，请先刷新快照后再生成操作计划",
                 false,
@@ -868,7 +824,7 @@ impl WqPlanCoordinator {
         if current_mode == WebQuotaMode::Attached
             && !matches!(action, WqAction::Connect | WqAction::Disconnect)
         {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::Denied,
                 "当前为外部只读连接模式，仅允许连接或断开，不支持启停外部账号或修改外部引擎",
                 false,
@@ -880,7 +836,7 @@ impl WqPlanCoordinator {
         for acc in account_refs {
             let trimmed = acc.trim();
             if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains('@') || trimmed.chars().any(|c| c.is_control()) {
-                return Err(FusionError::new(
+                return Err(ferr(
                     FusionErrorCode::Denied,
                     "账号引用格式不合法，必须使用本机匿名别名",
                     false,
@@ -891,7 +847,7 @@ impl WqPlanCoordinator {
         }
 
         if matches!(action, WqAction::Enable | WqAction::Disable) && clean_accounts.is_empty() {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::Denied,
                 "启停账号操作至少需要指定一个目标账号别名",
                 false,
@@ -912,10 +868,10 @@ impl WqPlanCoordinator {
         let expires_at = now_ms.saturating_add(PLAN_TTL_MS);
         let plan_id = format!("wq-plan-{}", uuid::Uuid::new_v4().simple());
 
-        let mut hasher = Sha256::new();
+        let mut hasher = crate::crypto_util::sha256_context();
         hasher.update(plan_id.as_bytes());
         hasher.update(clean_inst.as_bytes());
-        hasher.update(bound_epoch.to_le_bytes());
+        hasher.update(&bound_epoch.to_le_bytes());
         hasher.update(action.as_str().as_bytes());
         for a in &clean_accounts {
             hasher.update(b"\x1f");
@@ -929,7 +885,9 @@ impl WqPlanCoordinator {
             hasher.update(b"\x1d");
             hasher.update(p.as_bytes());
         }
-        let plan_digest: [u8; 32] = hasher.finalize().into();
+        let d = hasher.finish();
+        let mut plan_digest = [0u8; 32];
+        plan_digest.copy_from_slice(d.as_ref());
 
         let changes = if clean_accounts.is_empty() {
             vec![SanitizedChange {
@@ -991,7 +949,7 @@ impl WqPlanCoordinator {
         let now_ms = now_utc_unix_ms();
         let guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let plan = guard.get(plan_id).ok_or_else(|| {
-            FusionError::new(
+            ferr(
                 FusionErrorCode::StaleEpoch,
                 "操作计划不存在或已失效，请重新生成预览",
                 false,
@@ -999,7 +957,7 @@ impl WqPlanCoordinator {
             )
         })?;
         if now_ms > plan.expires_at_unix_ms {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::StaleEpoch,
                 "操作计划已过期，请重新预览",
                 false,
@@ -1070,7 +1028,7 @@ impl WqPlanCoordinator {
         let (expected_digest, expected_inst, expected_epoch, expires_at) = {
             let guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let plan = guard.get(plan_id).ok_or_else(|| {
-                FusionError::new(
+                ferr(
                     FusionErrorCode::StaleEpoch,
                     "操作计划不存在或已失效，请重新预览",
                     false,
@@ -1086,7 +1044,7 @@ impl WqPlanCoordinator {
         };
 
         if now_ms > expires_at || (expected_epoch != 0 && current_epoch != 0 && expected_epoch != current_epoch) {
-            return Err(FusionError::new(
+            return Err(ferr(
                 FusionErrorCode::StaleEpoch,
                 "操作计划已过期或实例状态已变更，请重新预览",
                 false,
@@ -1107,7 +1065,7 @@ impl WqPlanCoordinator {
 
         let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let taken = guard.remove(plan_id).ok_or_else(|| {
-            FusionError::new(
+            ferr(
                 FusionErrorCode::StaleEpoch,
                 "操作计划已被消费或已失效",
                 false,
@@ -1115,6 +1073,7 @@ impl WqPlanCoordinator {
             )
         })?;
         drop(guard);
+        #[cfg(feature = "fusion-b04")]
         if matches!(taken.action, WqAction::Enable | WqAction::Disable) {
             self.last_batch_outcomes
                 .lock()
@@ -1124,6 +1083,7 @@ impl WqPlanCoordinator {
         Ok(taken)
     }
 
+    #[cfg(feature = "fusion-b04")]
     pub fn record_batch_outcome(&self, outcome: BatchAccountOutcome) {
         let mut guard = self
             .last_batch_outcomes
@@ -1139,6 +1099,7 @@ impl WqPlanCoordinator {
         }
     }
 
+    #[cfg(feature = "fusion-b04")]
     pub fn last_batch_outcomes(&self) -> Vec<BatchAccountOutcome> {
         self.last_batch_outcomes
             .lock()
@@ -1408,6 +1369,7 @@ mod tests {
         assert!(coord.consume_and_take(&gate, &plan_id, &req_id, 1).is_err());
     }
 
+    #[cfg(feature = "fusion-b04")]
     #[test]
     fn b04_12h_trend_buckets_and_5h_breakdown_sanitize_and_group() {
         // 2026-12-16 12:30:00 UTC
@@ -1467,6 +1429,7 @@ mod tests {
         assert!(attached_bd.iter().all(|r| r.unit == "requests"));
     }
 
+    #[cfg(feature = "fusion-b04")]
     #[test]
     fn b04_stale_epoch_events_are_isolated_from_active_journal() {
         let dir = tempfile::tempdir().unwrap();
@@ -1530,6 +1493,7 @@ mod tests {
         assert_eq!(rolling.summary.total_units, 7);
     }
 
+    #[cfg(feature = "fusion-b04")]
     #[tokio::test]
     async fn b04_batch_account_toggle_reports_partial_success_busy_failed_without_retry() {
         let accounts = vec![

@@ -287,7 +287,7 @@ impl TokenStatsEngine {
         let now_stamp = current_local_stamp();
         let mut disk = match file_path.as_ref() {
             Some(path) if path.exists() => match fs::read_to_string(path) {
-                Ok(raw) => serde_json::from_str::<TokenStatsDisk>(&raw).unwrap_or_default(),
+                Ok(raw) => serde_json::from_slice::<TokenStatsDisk>(raw.as_bytes()).unwrap_or_default(),
                 Err(_) => TokenStatsDisk::default(),
             },
             _ => TokenStatsDisk::default(),
@@ -463,7 +463,7 @@ impl TokenStatsEngine {
             guard.disk.clone()
         };
 
-        let bytes = match serde_json::to_vec_pretty(&disk_clone) {
+        let bytes = match serde_json::to_vec(&disk_clone) {
             Ok(b) => b,
             Err(e) => {
                 self.dirty.store(true, Ordering::Release);

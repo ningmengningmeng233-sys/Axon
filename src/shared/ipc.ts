@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
 declare global {
+  const __FUSION_ENABLE_B04__: boolean | undefined;
+  const __FUSION_ENABLE_P1__: boolean | undefined;
   interface ImportMeta {
     readonly env: {
       readonly VITE_FUSION_TIER?: string;

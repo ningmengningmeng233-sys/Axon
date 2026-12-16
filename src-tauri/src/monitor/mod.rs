@@ -25,7 +25,6 @@ use crate::monitor::tokscale::{
 };
 use crate::token_stats::{civil_from_days, current_local_stamp, days_from_civil, TokenStatsSnapshot};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -331,7 +330,7 @@ impl MonitorEngine {
             .as_ref()
             .filter(|p| p.is_file())
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<MonitorSnapshot>(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<MonitorSnapshot>(raw.as_bytes()).ok())
             .unwrap_or_else(|| MonitorSnapshot::empty(currency));
         initial_snap.loading = false;
         initial_snap.currency = currency;
@@ -375,7 +374,7 @@ impl MonitorEngine {
             .as_ref()
             .filter(|p| p.is_file())
             .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<PersistedMonitorRecords>(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<PersistedMonitorRecords>(raw.as_bytes()).ok())
             .unwrap_or_default();
         let initial_live_records: Vec<DailyClientModelRecord> = persisted_records
             .live_records
@@ -1259,7 +1258,7 @@ impl MonitorEngine {
             for url in EXCHANGE_RATE_SOURCES {
                 if let Ok(resp) = client.get(*url).send().await {
                     if resp.status().is_success() {
-                        if let Ok(json) = resp.json::<Value>().await {
+                        if let Ok(json) = crate::crypto_util::read_json_value(resp).await {
                             if let Some(cny) = json
                                 .pointer("/usd/cny")
                                 .and_then(|v| v.as_f64())
@@ -1455,7 +1454,7 @@ pub async fn scan_local_runtimes() -> Vec<LocalRuntimeInfo> {
         if let Ok(resp) = cli.get("http://127.0.0.1:11434/api/ps").send().await {
             if resp.status().is_success() {
                 running = true;
-                if let Ok(body) = resp.json::<Value>().await {
+                if let Ok(body) = crate::crypto_util::read_json_value(resp).await {
                     if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
                         for m in arr {
                             if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
@@ -1472,7 +1471,7 @@ pub async fn scan_local_runtimes() -> Vec<LocalRuntimeInfo> {
             if resp.status().is_success() {
                 running = true;
                 if models.is_empty() {
-                    if let Ok(body) = resp.json::<Value>().await {
+                    if let Ok(body) = crate::crypto_util::read_json_value(resp).await {
                         if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
                             for m in arr.iter().take(12) {
                                 if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
@@ -1498,7 +1497,7 @@ pub async fn scan_local_runtimes() -> Vec<LocalRuntimeInfo> {
         if let Ok(resp) = cli.get("http://127.0.0.1:1234/v1/models").send().await {
             if resp.status().is_success() {
                 running = true;
-                if let Ok(body) = resp.json::<Value>().await {
+                if let Ok(body) = crate::crypto_util::read_json_value(resp).await {
                     if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
                         for m in arr.iter().take(12) {
                             if let Some(id) = m.get("id").and_then(|v| v.as_str()) {

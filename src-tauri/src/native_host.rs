@@ -16,7 +16,6 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -626,15 +625,15 @@ pub async fn start_native_control_plane_at(
         .port();
 
     let mut tok_bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut tok_bytes);
-    let token = hex::encode(tok_bytes);
+    crate::crypto_util::random_bytes(&mut tok_bytes);
+    let token = crate::crypto_util::hex_encode(&tok_bytes);
 
     let ipc_info = NativeIpcInfo {
         port,
         token: token.clone(),
         pid: std::process::id(),
     };
-    let json_bytes = serde_json::to_vec_pretty(&ipc_info)?;
+    let json_bytes = serde_json::to_vec(&ipc_info)?;
     atomic_write_bytes(&ipc_path, &json_bytes)?;
     #[cfg(unix)]
     {
@@ -865,7 +864,7 @@ fn load_registrations() -> NativeHostRegistrations {
 
 fn save_registrations(regs: &NativeHostRegistrations) -> Result<(), AppError> {
     let path = registrations_file_path();
-    let bytes = serde_json::to_vec_pretty(regs)?;
+    let bytes = serde_json::to_vec(regs)?;
     atomic_write_bytes(&path, &bytes)
 }
 
@@ -989,7 +988,7 @@ fn write_manifests_and_registry(
                 "allowed_origins": origins,
             });
             let manifest_path = host_dir.join("chromium-host.json");
-            atomic_write_bytes(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
+            atomic_write_bytes(&manifest_path, &serde_json::to_vec(&manifest)?)?;
             for vendor in WINDOWS_CHROMIUM_VENDORS {
                 write_hkcu_native_host_reg(vendor, &manifest_path)?;
             }
@@ -1003,7 +1002,7 @@ fn write_manifests_and_registry(
                 "allowed_extensions": firefox_ids,
             });
             let manifest_path = host_dir.join("firefox-host.json");
-            atomic_write_bytes(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
+            atomic_write_bytes(&manifest_path, &serde_json::to_vec(&manifest)?)?;
             write_hkcu_native_host_reg("Mozilla", &manifest_path)?;
         }
         Ok(())
@@ -1054,7 +1053,7 @@ fn write_manifests_and_registry(
                 "type": "stdio",
                 "allowed_origins": origins,
             });
-            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let bytes = serde_json::to_vec(&manifest)?;
             for dir in chromium_dirs {
                 atomic_write_bytes(&dir.join(format!("{}.json", NATIVE_HOST_NAME)), &bytes)?;
             }
@@ -1067,7 +1066,7 @@ fn write_manifests_and_registry(
                 "type": "stdio",
                 "allowed_extensions": firefox_ids,
             });
-            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            let bytes = serde_json::to_vec(&manifest)?;
             atomic_write_bytes(
                 &firefox_dir.join(format!("{}.json", NATIVE_HOST_NAME)),
                 &bytes,

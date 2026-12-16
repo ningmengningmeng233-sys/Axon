@@ -2,7 +2,6 @@ use crate::security::path_guard::CanonicalPath;
 use chardetng::EncodingDetector;
 use encoding_rs::{Encoding, GB18030, GBK, UTF_16BE, UTF_16LE, UTF_8};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
@@ -57,8 +56,8 @@ pub enum CodecError {
 }
 
 pub fn compute_etag(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex::encode(&digest[..4])
+    let digest = crate::crypto_util::sha256_bytes(bytes);
+    crate::crypto_util::hex_encode(&digest[..4])
 }
 
 pub const MAX_TEXT_FILE_BYTES: u64 = 4 * 1024 * 1024;
