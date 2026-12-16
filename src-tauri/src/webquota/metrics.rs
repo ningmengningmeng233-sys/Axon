@@ -9,7 +9,7 @@ use crate::webquota::client_tx::{
 use crate::webquota::instance::sanitize_instance_id;
 use crate::webquota::relay::GatewayLoadSnapshot;
 use crate::webquota::route::WebQuotaMode;
-use crate::webquota::usage::UsageEventRecord;
+use crate::webquota::usage::{UsageEventRecord, WebQuotaUsageStore};
 use crate::webquota::WebQuotaAccountStatus;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -105,6 +105,59 @@ pub struct WebQuotaAccountRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HourlyTrendBucket {
+    pub hour_start_ms: i64,
+    pub label: String,
+    pub units: u64,
+    pub requests: u64,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBreakdownRow {
+    pub account_alias: String,
+    pub model_key: String,
+    pub unit: String,
+    pub amount: u64,
+    pub requests: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchOutcomeStatus {
+    Succeeded,
+    Stopped,
+    Busy,
+    Failed,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAccountOutcome {
+    pub account_alias: String,
+    pub action: WqAction,
+    pub status: BatchOutcomeStatus,
+    pub reason_code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochUsageEvent {
+    pub epoch: u64,
+    pub event: UsageEventRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochIngestOutcome {
+    Accepted,
+    Duplicate,
+    DroppedStaleEpoch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebQuotaSnapshot {
     pub instance_id: String,
     pub epoch: u64,
@@ -116,6 +169,12 @@ pub struct WebQuotaSnapshot {
     pub effective_config: EffectiveConfigView,
     pub capability_flags: CapabilityFlags,
     pub accounts: Vec<WebQuotaAccountRow>,
+    #[serde(default)]
+    pub trend_12h: Vec<HourlyTrendBucket>,
+    #[serde(default)]
+    pub breakdown: Vec<UsageBreakdownRow>,
+    #[serde(default)]
+    pub last_batch_outcomes: Vec<BatchAccountOutcome>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -366,6 +425,162 @@ pub fn compute_rolling_5h(
     }
 }
 
+pub const HOUR_MS: i64 = 3_600_000;
+pub const TREND_HOURS: usize = 12;
+
+/// Computes 12 hourly buckets ending at the current UTC hour from `UsageEventJournal`.
+pub fn compute_12h_hourly_trend(
+    events: &[UsageEventRecord],
+    instance_id: &str,
+    now_ms: i64,
+    is_attached_external: bool,
+) -> Vec<HourlyTrendBucket> {
+    if now_ms <= 0 {
+        return Vec::new();
+    }
+    let cur_hour_ms = now_ms - now_ms.rem_euclid(HOUR_MS);
+    let start_hour_ms = cur_hour_ms.saturating_sub(((TREND_HOURS - 1) as i64) * HOUR_MS);
+    let end_exclusive_ms = cur_hour_ms.saturating_add(HOUR_MS);
+
+    let mut buckets: Vec<HourlyTrendBucket> = (0..TREND_HOURS)
+        .map(|i| {
+            let h_ms = start_hour_ms.saturating_add((i as i64) * HOUR_MS);
+            let hour = h_ms.div_euclid(HOUR_MS).rem_euclid(24);
+            HourlyTrendBucket {
+                hour_start_ms: h_ms,
+                label: format!("{:02}:00", hour),
+                units: 0,
+                requests: 0,
+                tokens: 0,
+            }
+        })
+        .collect();
+
+    for ev in events {
+        if ev.instance_id != instance_id || !ev.success {
+            continue;
+        }
+        if ev.event_time_ms < start_hour_ms
+            || ev.event_time_ms > now_ms
+            || ev.event_time_ms >= end_exclusive_ms
+        {
+            continue;
+        }
+        let idx = ((ev.event_time_ms - start_hour_ms) / HOUR_MS) as usize;
+        if let Some(b) = buckets.get_mut(idx) {
+            b.requests = b.requests.saturating_add(1);
+            b.tokens = b
+                .tokens
+                .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
+            if !is_attached_external && ev.unit == "units" {
+                b.units = b.units.saturating_add(ev.amount);
+            }
+        }
+    }
+    buckets
+}
+
+/// Computes 5-hour rolling breakdown grouped by sanitized `(accountAlias, modelKey, unit)`.
+pub fn compute_5h_breakdown(
+    events: &[UsageEventRecord],
+    instance_id: &str,
+    now_ms: i64,
+    is_attached_external: bool,
+) -> Vec<UsageBreakdownRow> {
+    if now_ms <= 0 {
+        return Vec::new();
+    }
+    let window_start_ms = now_ms.saturating_sub(FIVE_HOURS_MS);
+    let mut grouped: BTreeMap<(String, String, String), (u64, u64)> = BTreeMap::new();
+
+    for ev in events {
+        if ev.instance_id != instance_id || !ev.success {
+            continue;
+        }
+        if ev.event_time_ms <= window_start_ms || ev.event_time_ms > now_ms {
+            continue;
+        }
+        let alias = sanitize_account_alias(&ev.account_alias, 0);
+        let model = ev.model_key.trim();
+        let model_key = if model.is_empty() {
+            "gemini-web".to_string()
+        } else {
+            model.to_string()
+        };
+        let (unit, add_amount) = if is_attached_external {
+            ("requests".to_string(), 1u64)
+        } else {
+            let u = ev.unit.trim();
+            let u_str = if u.is_empty() { "requests" } else { u }.to_string();
+            (u_str, ev.amount)
+        };
+        let entry = grouped.entry((alias, model_key, unit)).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(add_amount);
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    let mut rows: Vec<UsageBreakdownRow> = grouped
+        .into_iter()
+        .map(
+            |((account_alias, model_key, unit), (amount, requests))| UsageBreakdownRow {
+                account_alias,
+                model_key,
+                unit,
+                amount,
+                requests,
+            },
+        )
+        .collect();
+    rows.sort_by(|a, b| {
+        b.amount
+            .cmp(&a.amount)
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.account_alias.cmp(&b.account_alias))
+            .then_with(|| a.model_key.cmp(&b.model_key))
+            .then_with(|| a.unit.cmp(&b.unit))
+    });
+    rows
+}
+
+/// Returns true when an incoming or replayed event belongs to an older epoch (`epoch < current_epoch`).
+pub fn is_stale_epoch(event_epoch: u64, current_epoch: u64) -> bool {
+    current_epoch > 0 && event_epoch < current_epoch
+}
+
+/// Guards usage journal writes against delayed or replayed events from superseded epochs.
+pub fn ingest_epoch_guarded_event(
+    store: &WebQuotaUsageStore,
+    current_epoch: u64,
+    scoped: EpochUsageEvent,
+    also_daily_tokens: bool,
+) -> Result<EpochIngestOutcome, String> {
+    if is_stale_epoch(scoped.epoch, current_epoch) {
+        return Ok(EpochIngestOutcome::DroppedStaleEpoch);
+    }
+    if store.record_event_tx(scoped.event, also_daily_tokens)? {
+        Ok(EpochIngestOutcome::Accepted)
+    } else {
+        Ok(EpochIngestOutcome::Duplicate)
+    }
+}
+
+/// Evaluates each selected account independently without auto-switching or retrying.
+pub async fn run_batch_account_toggles<F, Fut>(
+    accounts: &[String],
+    enable: bool,
+    mut toggle_fn: F,
+) -> Vec<BatchAccountOutcome>
+where
+    F: FnMut(String, bool) -> Fut,
+    Fut: std::future::Future<Output = BatchAccountOutcome>,
+{
+    let mut outcomes = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+        outcomes.push(toggle_fn(acc.clone(), enable).await);
+    }
+    outcomes
+}
+
 pub fn build_gateway_load_view(snap: Option<&GatewayLoadSnapshot>) -> GatewayLoadView {
     match snap {
         Some(s) => GatewayLoadView {
@@ -551,12 +766,14 @@ pub struct PreparedWqPlan {
 
 pub struct WqPlanCoordinator {
     pending: Mutex<HashMap<String, PreparedWqPlan>>,
+    last_batch_outcomes: Mutex<Vec<BatchAccountOutcome>>,
 }
 
 impl Default for WqPlanCoordinator {
     fn default() -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
+            last_batch_outcomes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -889,14 +1106,44 @@ impl WqPlanCoordinator {
             .map_err(map_wq_receipt_err)?;
 
         let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove(plan_id).ok_or_else(|| {
+        let taken = guard.remove(plan_id).ok_or_else(|| {
             FusionError::new(
                 FusionErrorCode::StaleEpoch,
                 "操作计划已被消费或已失效",
                 false,
                 "re_preview",
             )
-        })
+        })?;
+        drop(guard);
+        if matches!(taken.action, WqAction::Enable | WqAction::Disable) {
+            self.last_batch_outcomes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+        Ok(taken)
+    }
+
+    pub fn record_batch_outcome(&self, outcome: BatchAccountOutcome) {
+        let mut guard = self
+            .last_batch_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|item| item.account_alias == outcome.account_alias)
+        {
+            *existing = outcome;
+        } else {
+            guard.push(outcome);
+        }
+    }
+
+    pub fn last_batch_outcomes(&self) -> Vec<BatchAccountOutcome> {
+        self.last_batch_outcomes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn ok_result(generation: u64) -> CommitResult {
@@ -1159,5 +1406,182 @@ mod tests {
 
         // Replay rejected
         assert!(coord.consume_and_take(&gate, &plan_id, &req_id, 1).is_err());
+    }
+
+    #[test]
+    fn b04_12h_trend_buckets_and_5h_breakdown_sanitize_and_group() {
+        // 2026-12-16 12:30:00 UTC
+        let t_now: i64 = 1_797_424_200_000;
+        let t_cur_hour = t_now - t_now.rem_euclid(HOUR_MS); // 12:00 UTC
+        let t_h_minus_11 = t_cur_hour - 11 * HOUR_MS; // 01:00 UTC
+        let t_h_minus_12 = t_cur_hour - 12 * HOUR_MS; // 00:00 UTC (outside 12h)
+        let t_in_5h = t_now - 2 * HOUR_MS; // 10:30 UTC (inside both 5h and 12h)
+        let t_outside_5h = t_now - FIVE_HOURS_MS - 60_000; // 07:29 UTC (outside 5h, inside 12h)
+
+        let mut email_ev = mk_event("inst-1", "alice@example.com", "gemini-4-neon", "units", "e-1", t_in_5h, 4);
+        email_ev.input_tokens = 200;
+        email_ev.output_tokens = 100;
+        let mut fail_ev = mk_event("inst-1", "主号", "gemini-4-neon", "units", "e-fail", t_in_5h, 99);
+        fail_ev.success = false;
+        let events = vec![
+            mk_event("inst-1", "主号", "gemini-4-neon", "units", "e-old12", t_h_minus_12 + 60_000, 50),
+            mk_event("inst-1", "主号", "gemini-4-neon", "units", "e-h1", t_h_minus_11 + 60_000, 3),
+            mk_event("inst-1", "主号", "gemini-4-neon", "units", "e-out5", t_outside_5h, 5),
+            email_ev,
+            mk_event("inst-1", "主号", "gemini-4-hydrogen", "requests", "e-2", t_in_5h + 10_000, 2),
+            mk_event("inst-1", "主号", "gemini-4-neon", "units", "e-3", t_now - 60_000, 6),
+            fail_ev,
+            mk_event("inst-other", "主号", "gemini-4-neon", "units", "e-other", t_now - 60_000, 88),
+        ];
+
+        let trend = compute_12h_hourly_trend(&events, "inst-1", t_now, false);
+        assert_eq!(trend.len(), 12);
+        assert_eq!(trend[0].hour_start_ms, t_h_minus_11);
+        assert_eq!(trend[0].units, 3);
+        assert_eq!(trend[0].requests, 1);
+        assert_eq!(trend[11].hour_start_ms, t_cur_hour);
+        assert_eq!(trend[11].units, 6);
+        let total_trend_units: u64 = trend.iter().map(|b| b.units).sum();
+        assert_eq!(total_trend_units, 3 + 5 + 4 + 6);
+
+        // Attached mode zeroes units in 12h trend and normalizes breakdown to requests
+        let attached_trend = compute_12h_hourly_trend(&events, "inst-1", t_now, true);
+        assert!(attached_trend.iter().all(|b| b.units == 0));
+        assert_eq!(attached_trend[11].requests, 1);
+
+        let bd = compute_5h_breakdown(&events, "inst-1", t_now, false);
+        assert_eq!(bd.len(), 3);
+        // Must sanitize email alias and exclude failed / >5h / other instance events
+        assert!(bd.iter().all(|r| !r.account_alias.contains('@')));
+        assert_eq!(bd[0].account_alias, "主号");
+        assert_eq!(bd[0].model_key, "gemini-4-neon");
+        assert_eq!(bd[0].unit, "units");
+        assert_eq!(bd[0].amount, 6);
+        assert_eq!(bd[1].account_alias, "账号 #0");
+        assert_eq!(bd[1].amount, 4);
+        assert_eq!(bd[2].model_key, "gemini-4-hydrogen");
+        assert_eq!(bd[2].unit, "requests");
+        assert_eq!(bd[2].amount, 2);
+
+        let attached_bd = compute_5h_breakdown(&events, "inst-1", t_now, true);
+        assert!(attached_bd.iter().all(|r| r.unit == "requests"));
+    }
+
+    #[test]
+    fn b04_stale_epoch_events_are_isolated_from_active_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WebQuotaUsageStore::from_data_dir(Some(dir.path()));
+        let now_ms = 1_797_424_200_000;
+
+        // Active epoch is 3; delayed events from epoch 1 and 2 must be dropped without polluting counts
+        let out_old = ingest_epoch_guarded_event(
+            &store,
+            3,
+            EpochUsageEvent {
+                epoch: 2,
+                event: mk_event("inst-1", "主号", "gemini-4-neon", "units", "late-2", now_ms - 5_000, 99),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_old, EpochIngestOutcome::DroppedStaleEpoch);
+
+        let out_zero = ingest_epoch_guarded_event(
+            &store,
+            3,
+            EpochUsageEvent {
+                epoch: 0,
+                event: mk_event("inst-1", "主号", "gemini-4-neon", "units", "late-0", now_ms - 4_000, 50),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_zero, EpochIngestOutcome::DroppedStaleEpoch);
+
+        // Current epoch event accepted; duplicate dropped
+        let out_cur = ingest_epoch_guarded_event(
+            &store,
+            3,
+            EpochUsageEvent {
+                epoch: 3,
+                event: mk_event("inst-1", "主号", "gemini-4-neon", "units", "cur-3", now_ms - 3_000, 7),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_cur, EpochIngestOutcome::Accepted);
+        assert_eq!(
+            ingest_epoch_guarded_event(
+                &store,
+                3,
+                EpochUsageEvent {
+                    epoch: 3,
+                    event: mk_event("inst-1", "主号", "gemini-4-neon", "units", "cur-3", now_ms - 3_000, 7),
+                },
+                false,
+            )
+            .unwrap(),
+            EpochIngestOutcome::Duplicate
+        );
+
+        let (events, _) = store.events_snapshot();
+        assert_eq!(events.len(), 1);
+        let rolling = compute_rolling_5h(&events, "inst-1", now_ms, true, false);
+        assert_eq!(rolling.summary.total_units, 7);
+    }
+
+    #[tokio::test]
+    async fn b04_batch_account_toggle_reports_partial_success_busy_failed_without_retry() {
+        let accounts = vec![
+            "账号 #0".to_string(),
+            "账号 #1".to_string(),
+            "账号 #2".to_string(),
+            "账号 #3".to_string(),
+        ];
+        let mut calls: Vec<String> = Vec::new();
+        let outcomes = run_batch_account_toggles(&accounts, false, |alias, enable| {
+            calls.push(alias.clone());
+            async move {
+                match alias.as_str() {
+                    "账号 #0" => BatchAccountOutcome {
+                        account_alias: alias,
+                        action: if enable { WqAction::Enable } else { WqAction::Disable },
+                        status: BatchOutcomeStatus::Stopped,
+                        reason_code: "ok".into(),
+                        message: "已停用".into(),
+                    },
+                    "账号 #1" => BatchAccountOutcome {
+                        account_alias: alias,
+                        action: if enable { WqAction::Enable } else { WqAction::Disable },
+                        status: BatchOutcomeStatus::Busy,
+                        reason_code: "account_busy".into(),
+                        message: "账号正忙，未执行停用".into(),
+                    },
+                    "账号 #2" => BatchAccountOutcome {
+                        account_alias: alias,
+                        action: if enable { WqAction::Enable } else { WqAction::Disable },
+                        status: BatchOutcomeStatus::Failed,
+                        reason_code: "gateway_error".into(),
+                        message: "网关拒绝切换，未自动重试".into(),
+                    },
+                    _ => BatchAccountOutcome {
+                        account_alias: alias,
+                        action: if enable { WqAction::Enable } else { WqAction::Disable },
+                        status: BatchOutcomeStatus::Unchanged,
+                        reason_code: "unchanged".into(),
+                        message: "已处于停用状态".into(),
+                    },
+                }
+            }
+        })
+        .await;
+
+        // Every account attempted exactly once (no auto-retry, no auto-switch)
+        assert_eq!(calls, accounts);
+        assert_eq!(outcomes.len(), 4);
+        assert_eq!(outcomes[0].status, BatchOutcomeStatus::Stopped);
+        assert_eq!(outcomes[1].status, BatchOutcomeStatus::Busy);
+        assert_eq!(outcomes[2].status, BatchOutcomeStatus::Failed);
+        assert_eq!(outcomes[3].status, BatchOutcomeStatus::Unchanged);
     }
 }

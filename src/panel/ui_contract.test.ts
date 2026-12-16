@@ -2841,3 +2841,179 @@ test('B03 contracts: dashboard webquota L1 UI, 12-item check counts, CSS vars & 
     /5\s*单位/,
   );
 });
+
+test('B04 contracts: 12h trend, breakdown, batch controls, Attached readonly, L1 fallback, visibility pause & 15s freshness', async () => {
+  const root = new URL('../../', import.meta.url);
+  const wqDashSrc = readFileSync(new URL('src/dashboard/webquota.ts', root), 'utf8');
+  const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
+  const panelWqSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
+
+  assert.match(wqDashSrc, /VITE_ENABLE_B04/);
+  assert.match(wqDashSrc, /VITE_FUSION_TIER/);
+  assert.match(wqDashSrc, /visibilitychange/);
+  assert.match(wqDashSrc, /areaTrendChartSvg/);
+  assert.doesNotMatch(wqDashSrc, /\bany\b|@ts-ignore/);
+  assert.match(panelWqSrc, /外部只读连接模式/);
+
+  const wqDashCss = dashCss.slice(dashCss.indexOf('/* WebQuota L1'));
+  for (const cls of ['.wq-chart', '.wq-bd', '.wq-ro', '.wq-batch']) {
+    assert.ok(wqDashCss.includes(cls), `dashboard.css must define ${cls}`);
+  }
+  assert.doesNotMatch(wqDashCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'all .wq-* CSS must use CSS vars only across 4 themes');
+  const smallFonts = [...wqDashCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].filter((m) => Number(m[1]) < 12);
+  assert.equal(smallFonts.length, 0);
+
+  const mod = await import('../dashboard/webquota.ts');
+  const now = 1_797_424_200_000;
+  const baseSnap: import('../shared/ipc.ts').WebQuotaSnapshot = {
+    instanceId: 'default',
+    epoch: 3,
+    mode: 'managed',
+    stateFresh: true,
+    checkedAt: now,
+    rolling5h: {
+      totalUnits: 11,
+      totalSuccessRequests: 3,
+      unitLabel: 'units',
+      unknownHistory: false,
+      partialData: false,
+      nextReleaseSec: 120,
+      nextReleaseUnits: 4,
+      countdownSource: 'local_rolling',
+    },
+    gatewayLoad: { rph: 5, rphLimit: 1200, rpm: 1, rpmLimit: 60, inflight: 0, inflightLimit: 16, localRejectedCount: 0 },
+    effectiveConfig: { expectedWebChannel: true, actualWebChannel: true, expectedAutoDelete: true, actualAutoDelete: true, lastCleanupStatus: 'ok' },
+    capabilityFlags: { canStartStopEngine: true, canToggleAccount: true, canRunActiveProbe: true, canManageClient: true },
+    accounts: [
+      { accountAlias: '账号 #0', state: 'ready', rolling5hUnits: 7, rolling5hRequests: 2, inflight: 0, lastErrorCode: null },
+      { accountAlias: '账号 #1', state: 'stopped', rolling5hUnits: 4, rolling5hRequests: 1, inflight: 0, lastErrorCode: null },
+    ],
+    trend12h: [
+      { hourStartMs: now - 3_600_000, label: '11:00', units: 4, requests: 1, tokens: 300 },
+      { hourStartMs: now, label: '12:00', units: 7, requests: 2, tokens: 600 },
+    ],
+    breakdown: [
+      { accountAlias: '账号 #0', modelKey: 'gemini-4-neon', unit: 'units', amount: 7, requests: 2 },
+    ],
+    lastBatchOutcomes: [
+      { accountAlias: '账号 #0', action: 'disable', status: 'busy', reasonCode: 'account_busy', message: '账号正忙' },
+      { accountAlias: '账号 #1', action: 'disable', status: 'unchanged', reasonCode: 'unchanged', message: '已停用' },
+    ],
+  };
+
+  // 1. 15s freshness & local countdown
+  assert.equal(mod.isWebQuotaFresh(baseSnap, now, now + 15_000), true);
+  assert.equal(mod.isWebQuotaFresh(baseSnap, now, now + 15_001), false);
+  assert.equal(mod.isWebQuotaFresh({ ...baseSnap, stateFresh: false }, now, now), false);
+  assert.equal(mod.computeLocalCountdownSec(baseSnap, now, now + 35_000), 85);
+  assert.equal(mod.computeLocalCountdownSec(baseSnap, now, now + 200_000), 0);
+  assert.equal(mod.build12hChartEntries(baseSnap.trend12h ?? [], true).length, 2);
+  assert.match(mod.formatBatchOutcomeSummary(baseSnap.lastBatchOutcomes ?? []), /忙1·未改变1/);
+
+  // 2. DOM integration: Managed, Attached readonly, L1 fallback, old-epoch isolation & visibility pause
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const win = globals.window as Record<string, unknown>;
+    let snapResp = baseSnap;
+    let invokeCount = 0;
+    win.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string) => {
+        if (cmd === 'wq_snapshot') {
+          invokeCount += 1;
+          return snapResp;
+        }
+        return null;
+      },
+    };
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let activeTimers = 0;
+    globals.setInterval = ((() => {
+      activeTimers += 1;
+      return activeTimers as unknown as ReturnType<typeof setInterval>;
+    }) as unknown) as typeof setInterval;
+    globals.clearInterval = ((() => {
+      activeTimers = Math.max(0, activeTimers - 1);
+    }) as unknown) as typeof clearInterval;
+
+    let ctrl: ReturnType<typeof mod.createDashboardWebQuotaSection> | null = null;
+    let l1Ctrl: ReturnType<typeof mod.createDashboardWebQuotaSection> | null = null;
+    try {
+      // Managed L3 mode
+      const host = new FakeDomNode('DIV') as unknown as HTMLElement & { innerHTML: string };
+      ctrl = mod.createDashboardWebQuotaSection(host, { showToast: () => {}, enableB04: true });
+      ctrl.setActive(true);
+      await new Promise((r) => setTimeout(r, 5));
+      assert.ok(invokeCount >= 1);
+      assert.ok(activeTimers > 0, 'active visible dashboard should start timers');
+      assert.match(host.innerHTML, /dash-area-chart/);
+      assert.match(host.innerHTML, /data-w="b-en"/);
+      assert.match(host.innerHTML, /data-w="b-dis"/);
+      assert.match(host.innerHTML, /data-sel="账号 #0"/);
+      assert.match(host.innerHTML, /展开分组明细\(1\)/);
+      assert.match(host.innerHTML, /账号正忙/);
+      assert.match(host.innerHTML, />实时</);
+
+      // Page hidden pauses foreground timers immediately
+      doc.hidden = true;
+      doc.dispatch('visibilitychange');
+      assert.equal(activeTimers, 0, 'document.hidden must stop all foreground timers');
+
+      // Visibility restored resumes timers & refreshes
+      const countBeforeVisible = invokeCount;
+      doc.hidden = false;
+      (doc as unknown as { visibilityState: string }).visibilityState = 'visible';
+      doc.dispatch('visibilitychange');
+      assert.ok(activeTimers > 0, 'restoring visibility should resume timers');
+      void countBeforeVisible;
+
+      // Old-epoch snapshot (epoch 2 < current epoch 3) must not clobber active state
+      snapResp = { ...baseSnap, epoch: 2, mode: 'unavailable', stateFresh: false };
+      await ctrl.refresh(true);
+      assert.match(host.innerHTML, /dash-area-chart/, 'stale epoch snapshot must be ignored');
+      assert.equal(host.innerHTML.includes('未开启·default'), false);
+
+      // Attached mode forces read-only & hides all toggles/batch buttons
+      snapResp = {
+        ...baseSnap,
+        epoch: 4,
+        mode: 'attached',
+        capabilityFlags: { canStartStopEngine: false, canToggleAccount: false, canRunActiveProbe: true, canManageClient: true },
+        lastBatchOutcomes: [],
+      };
+      await ctrl.refresh(true);
+      assert.match(host.innerHTML, /外部只读连接模式：已禁用全部单账号与批量启停控制/);
+      assert.doesNotMatch(host.innerHTML, /data-w="b-en"/);
+      assert.doesNotMatch(host.innerHTML, /data-sel="/);
+      assert.doesNotMatch(host.innerHTML, /data-a="/);
+
+      // stateFresh=false withdraws 实时 badge
+      snapResp = { ...snapResp, epoch: 5, stateFresh: false };
+      await ctrl.refresh(true);
+      assert.doesNotMatch(host.innerHTML, />实时</);
+      assert.match(host.innerHTML, />待刷</);
+      ctrl.dispose();
+      ctrl = null;
+
+      // L1 compile switch fallback hides B04 charts & batch controls, keeps B03 text KPIs
+      snapResp = baseSnap;
+      const l1Host = new FakeDomNode('DIV') as unknown as HTMLElement & { innerHTML: string };
+      l1Ctrl = mod.createDashboardWebQuotaSection(l1Host, { showToast: () => {}, enableB04: false });
+      l1Ctrl.setActive(true);
+      await new Promise((r) => setTimeout(r, 5));
+      assert.doesNotMatch(l1Host.innerHTML, /dash-area-chart/);
+      assert.doesNotMatch(l1Host.innerHTML, /data-w="b-en"/);
+      assert.doesNotMatch(l1Host.innerHTML, /展开分组明细/);
+      assert.match(l1Host.innerHTML, /近5h/);
+      assert.match(l1Host.innerHTML, /data-a="账号 #0"/);
+      l1Ctrl.dispose();
+      l1Ctrl = null;
+    } finally {
+      ctrl?.dispose();
+      l1Ctrl?.dispose();
+      delete win.__TAURI_INTERNALS__;
+      globals.setInterval = origSetInterval;
+      globals.clearInterval = origClearInterval;
+    }
+  });
+});

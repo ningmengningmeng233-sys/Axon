@@ -2895,7 +2895,7 @@ async function boot(): Promise<void> {
     }
     if (document.visibilityState === 'visible') {
       fpCtrl.setViewActive?.(state.tab === 'fingerprint');
-      wqDashCtrl?.setActive(state.tab === 'overview');
+      wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
       if (dirtyDash) {
         dirtyDash = false;
         renderDashSkinMenu();

@@ -964,7 +964,9 @@ export function createWebQuotaView(
         sw.type = 'checkbox';
         sw.checked = !isDisabled;
         sw.disabled = true;
-        sw.title = '在浏览器伴侣扩展的账号序号列表中管理启用状态';
+        sw.title = cur.stage === 'reusing_external'
+          ? '外部只读连接模式：只读展示，不支持启停'
+          : '在浏览器伴侣扩展的账号序号列表中管理启用状态';
         sw.setAttribute('aria-label', `${acc.label || acc.authuser} 状态`);
         right.appendChild(sw);
 

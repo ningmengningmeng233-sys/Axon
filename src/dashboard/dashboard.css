@@ -1871,3 +1871,7 @@ html[data-theme="light"] .range-btn.active { background: var(--as, rgba(37,99,23
 .wq-chk{padding:7px 9px;border-radius:8px;border:1px solid var(--line);font-size:12px}
 .wq-chk small{font-size:12px;color:var(--muted)}
 .wq-chk.is-fail{border-color:color-mix(in srgb,var(--red) 45%,transparent)}
+.wq-chart{height:120px;border-radius:8px;border:1px solid var(--line);padding:4px}
+.wq-bd{display:flex;flex-direction:column;gap:4px}
+.wq-ro{padding:6px 9px;border-radius:8px;border:1px solid var(--line);font-size:12px;color:var(--muted)}
+.wq-batch{padding-top:2px}

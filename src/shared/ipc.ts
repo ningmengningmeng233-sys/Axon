@@ -1,6 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
+declare global {
+  interface ImportMeta {
+    readonly env: {
+      readonly VITE_FUSION_TIER?: string;
+      readonly VITE_ENABLE_B04?: boolean | string;
+      readonly VITE_ENABLE_P1?: boolean | string;
+    };
+  }
+}
+
 export type TunnelKind = 'ngrok' | 'cloudflare' | 'tailscale' | 'custom' | 'none';
 export type ProxyMode = 'auto' | 'direct' | 'system' | { custom: string };
 export type RiskLevel = 'Green' | 'Yellow' | 'Red';
@@ -923,6 +933,28 @@ export interface WebQuotaAccountRow {
   inflight: number;
   lastErrorCode: string | null;
 }
+export interface WebQuotaHourlyPoint {
+  hourStartMs: number;
+  label: string;
+  units: number;
+  requests: number;
+  tokens: number;
+}
+export interface WebQuotaBreakdownRow {
+  accountAlias: string;
+  modelKey: string;
+  unit: string;
+  amount: number;
+  requests: number;
+}
+export type BatchOutcomeStatus = 'succeeded' | 'stopped' | 'busy' | 'failed' | 'unchanged';
+export interface WebQuotaBatchOutcome {
+  accountAlias: string;
+  action: 'enable' | 'disable';
+  status: BatchOutcomeStatus;
+  reasonCode: string;
+  message: string;
+}
 export interface WebQuotaSnapshot {
   instanceId: string;
   epoch: number;
@@ -962,6 +994,9 @@ export interface WebQuotaSnapshot {
     canManageClient: boolean;
   };
   accounts: ReadonlyArray<WebQuotaAccountRow>;
+  trend12h?: ReadonlyArray<WebQuotaHourlyPoint>;
+  breakdown?: ReadonlyArray<WebQuotaBreakdownRow>;
+  lastBatchOutcomes?: ReadonlyArray<WebQuotaBatchOutcome>;
 }
 
 export interface WebQuotaRevertResult {

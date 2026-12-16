@@ -24,9 +24,10 @@ use crate::webquota::instance::{
     InstancePaths, OwnConversationTracker,
 };
 use crate::webquota::metrics::{
-    build_account_rows, build_gateway_load_view, compute_rolling_5h, now_utc_unix_ms,
-    sanitize_account_alias, CapabilityFlags, EffectiveConfigView, WebQuotaSnapshot,
-    WqPlanCoordinator,
+    build_account_rows, build_gateway_load_view, compute_12h_hourly_trend, compute_5h_breakdown,
+    compute_rolling_5h, ingest_epoch_guarded_event, now_utc_unix_ms, sanitize_account_alias,
+    AccountRowState, BatchAccountOutcome, BatchOutcomeStatus, CapabilityFlags, EffectiveConfigView,
+    EpochIngestOutcome, EpochUsageEvent, WebQuotaSnapshot, WqAction, WqPlanCoordinator,
 };
 use crate::webquota::normalize::CHAT_MEDIA_EXCLUDE_KEYWORDS;
 use crate::webquota::relay::{start_local_relay, RelayHandle, RelayRuntime, WebQuotaRemoteGate};
@@ -691,6 +692,7 @@ impl WebQuotaManager {
     }
 
     async fn refresh_metadata_inner(&self, local_key: &str, admin_token: &str) {
+        let start_epoch = self.route_table.current_epoch();
         let port = self.relay_port.load(Ordering::SeqCst);
         if port > 0 && !local_key.trim().is_empty() {
             let url = format!("http://127.0.0.1:{}/v1/models", port);
@@ -704,11 +706,17 @@ impl WebQuotaManager {
                 .send()
                 .await
             {
+                if self.route_table.current_epoch() != start_epoch {
+                    return;
+                }
                 if resp.status().is_success() {
                     if matches!(self.supervisor.status(), GatewayStatus::Running { .. }) {
                         self.set_last_error(None);
                     }
                     if let Ok(val) = resp.json::<Value>().await {
+                        if self.route_table.current_epoch() != start_epoch {
+                            return;
+                        }
                         if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                             let mut models = Vec::new();
                             for item in arr {
@@ -732,6 +740,9 @@ impl WebQuotaManager {
             }
         }
 
+        if self.route_table.current_epoch() != start_epoch {
+            return;
+        }
         let plan_opt = self.plan.read().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(StackPlan::OwnGateway { gateway_port, .. }) = plan_opt {
             if !admin_token.trim().is_empty() {
@@ -746,8 +757,14 @@ impl WebQuotaManager {
                     .send()
                     .await
                 {
+                    if self.route_table.current_epoch() != start_epoch {
+                        return;
+                    }
                     if resp.status().is_success() {
                         if let Ok(val) = resp.json::<Value>().await {
+                            if self.route_table.current_epoch() != start_epoch {
+                                return;
+                            }
                             let parsed = parse_accounts_status(&val);
                             let id_map = parse_account_id_map(&val);
                             *self
@@ -761,6 +778,9 @@ impl WebQuotaManager {
                         }
                     }
                 }
+                if self.route_table.current_epoch() != start_epoch {
+                    return;
+                }
                 let cfg_url = format!("http://127.0.0.1:{}/admin/api/config", gateway_port);
                 if let Ok(resp) = self
                     .http_client
@@ -772,8 +792,14 @@ impl WebQuotaManager {
                     .send()
                     .await
                 {
+                    if self.route_table.current_epoch() != start_epoch {
+                        return;
+                    }
                     if resp.status().is_success() {
                         if let Ok(val) = resp.json::<Value>().await {
+                            if self.route_table.current_epoch() != start_epoch {
+                                return;
+                            }
                             let obj = val.get("config").and_then(|v| v.as_object()).or_else(|| val.as_object());
                             if let Some(c) = obj {
                                 if let Some(wc) = c.get("web_channel").and_then(|v| v.as_bool()) {
@@ -825,6 +851,7 @@ impl WebQuotaManager {
                     "cookie": payload.cookies,
                 });
 
+                let start_epoch = self.route_table.current_epoch();
                 let resp = self
                     .http_client
                     .post(&url)
@@ -836,6 +863,10 @@ impl WebQuotaManager {
                     .send()
                     .await
                     .map_err(|e| format!("连接网页额度网关同步登录状态失败: {}", e))?;
+
+                if self.route_table.current_epoch() != start_epoch {
+                    return Err("网页额度实例状态代次已变更，已忽略旧代次同步结果".to_string());
+                }
 
                 let status_code = resp.status();
                 let resp_val: Value = resp
@@ -922,6 +953,7 @@ impl WebQuotaManager {
             .build()
             .map_err(|e| format!("创建测通客户端失败: {}", e))?;
 
+        let start_epoch = self.route_table.current_epoch();
         let resp = client
             .post(&url)
             .header(
@@ -971,7 +1003,9 @@ impl WebQuotaManager {
             .to_string();
 
         let ok = !reply_text.is_empty();
-        *self.last_live_probe_ok.write().unwrap_or_else(|p| p.into_inner()) = Some(ok);
+        if self.route_table.current_epoch() == start_epoch {
+            *self.last_live_probe_ok.write().unwrap_or_else(|p| p.into_inner()) = Some(ok);
+        }
 
         Ok(WebQuotaTestPromptResult {
             ok,
@@ -1020,6 +1054,9 @@ impl WebQuotaManager {
         let (events, confirmed_baseline) = self.usage.events_snapshot();
         let is_attached = mode == WebQuotaMode::Attached;
         let rolling = compute_rolling_5h(&events, &self.instance_id, now_ms, confirmed_baseline, is_attached);
+        let trend_12h = compute_12h_hourly_trend(&events, &self.instance_id, now_ms, is_attached);
+        let breakdown = compute_5h_breakdown(&events, &self.instance_id, now_ms, is_attached);
+        let last_batch_outcomes = self.wq_planner.last_batch_outcomes();
 
         let load_snap = self
             .relay_runtime
@@ -1085,7 +1122,28 @@ impl WebQuotaManager {
                 can_manage_client: true,
             },
             accounts,
+            trend_12h,
+            breakdown,
+            last_batch_outcomes,
         })
+    }
+
+    pub fn record_epoch_usage_event(
+        &self,
+        event_epoch: u64,
+        event: crate::webquota::usage::UsageEventRecord,
+        also_daily_tokens: bool,
+    ) -> Result<EpochIngestOutcome, String> {
+        let current_epoch = self.route_table.current_epoch();
+        ingest_epoch_guarded_event(
+            &self.usage,
+            current_epoch,
+            EpochUsageEvent {
+                epoch: event_epoch,
+                event,
+            },
+            also_daily_tokens,
+        )
     }
 
     /// Runs the 12-item local-only, zero-billing, zero-write health check.
@@ -1197,11 +1255,81 @@ impl WebQuotaManager {
         enabled: bool,
         admin_token: &str,
     ) -> Result<(), FusionError> {
+        let action = if enabled {
+            WqAction::Enable
+        } else {
+            WqAction::Disable
+        };
+        let record_outcome = |status: BatchOutcomeStatus, reason_code: &str, message: &str| {
+            self.wq_planner.record_batch_outcome(BatchAccountOutcome {
+                account_alias: account_alias.to_string(),
+                action,
+                status,
+                reason_code: reason_code.to_string(),
+                message: message.to_string(),
+            });
+        };
+
+        let cached_state = {
+            let accs = self
+                .accounts_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            accs.iter()
+                .find(|a| {
+                    a.label == account_alias
+                        || sanitize_account_alias(&a.label, a.authuser) == account_alias
+                })
+                .map(|a| crate::webquota::metrics::map_account_state(&a.health).0)
+        };
+        if let Some(st) = cached_state {
+            if st == AccountRowState::Busy {
+                record_outcome(
+                    BatchOutcomeStatus::Busy,
+                    "account_busy",
+                    "账号正忙，未执行切换，未自动切号重试",
+                );
+                return Ok(());
+            }
+            if (enabled && st == AccountRowState::Ready)
+                || (!enabled && st == AccountRowState::Stopped)
+            {
+                record_outcome(
+                    BatchOutcomeStatus::Unchanged,
+                    "unchanged",
+                    if enabled {
+                        "账号已处于启用状态，未改变"
+                    } else {
+                        "账号已处于停用状态，未改变"
+                    },
+                );
+                return Ok(());
+            }
+        }
+
         let plan_opt = self.plan.read().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(StackPlan::OwnGateway { gateway_port, .. }) = plan_opt else {
+            record_outcome(
+                if enabled {
+                    BatchOutcomeStatus::Succeeded
+                } else {
+                    BatchOutcomeStatus::Stopped
+                },
+                "config_saved",
+                if enabled {
+                    "已记录启用配置（引擎启动后生效）"
+                } else {
+                    "已记录停用配置（账号已保留）"
+                },
+            );
             return Ok(());
         };
         if admin_token.trim().is_empty() {
+            record_outcome(
+                BatchOutcomeStatus::Failed,
+                "missing_admin_token",
+                "管理凭证缺失，切换失败",
+            );
             return Ok(());
         }
         let cookie_id = {
@@ -1212,11 +1340,16 @@ impl WebQuotaManager {
             map.get(account_alias).copied()
         };
         let Some(id) = cookie_id else {
+            record_outcome(
+                BatchOutcomeStatus::Failed,
+                "account_not_found",
+                "网关缓存中未找到该账号，未自动切号重试",
+            );
             return Ok(());
         };
         let url = format!("http://127.0.0.1:{}/admin/api/cookies/{}", gateway_port, id);
         let status_str = if enabled { "enabled" } else { "disabled" };
-        let resp = self
+        let resp = match self
             .http_client
             .patch(&url)
             .header(
@@ -1226,22 +1359,61 @@ impl WebQuotaManager {
             .json(&json!({ "status": status_str }))
             .send()
             .await
-            .map_err(|_| {
-                FusionError::new(
-                    FusionErrorCode::Unavailable,
-                    "无法连接本地网页额度网关切换账号状态",
-                    true,
-                    "retry_later",
-                )
-            })?;
+        {
+            Ok(r) => r,
+            Err(_) => {
+                record_outcome(
+                    BatchOutcomeStatus::Failed,
+                    "gateway_unreachable",
+                    "无法连接本地网关，切换失败（未自动重试）",
+                );
+                return Ok(());
+            }
+        };
+        let code = resp.status().as_u16();
         if !resp.status().is_success() {
-            return Err(FusionError::new(
-                FusionErrorCode::Unavailable,
-                format!("本地网关拒绝切换账号状态 (HTTP {})", resp.status().as_u16()),
-                false,
-                "retry_later",
-            ));
+            if code == 409 || code == 423 {
+                record_outcome(
+                    BatchOutcomeStatus::Busy,
+                    &format!("http_{}", code),
+                    "账号正忙或被锁定，未执行切换",
+                );
+            } else {
+                record_outcome(
+                    BatchOutcomeStatus::Failed,
+                    &format!("http_{}", code),
+                    &format!("网关拒绝切换 (HTTP {})，未自动重试", code),
+                );
+            }
+            return Ok(());
         }
+
+        {
+            let mut accs = self
+                .accounts_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for a in accs.iter_mut() {
+                if a.label == account_alias
+                    || sanitize_account_alias(&a.label, a.authuser) == account_alias
+                {
+                    a.health = if enabled {
+                        "ok".to_string()
+                    } else {
+                        "disabled".to_string()
+                    };
+                }
+            }
+        }
+        record_outcome(
+            if enabled {
+                BatchOutcomeStatus::Succeeded
+            } else {
+                BatchOutcomeStatus::Stopped
+            },
+            "ok",
+            if enabled { "已启用" } else { "已停用（账号已保留）" },
+        );
         Ok(())
     }
 
@@ -1823,5 +1995,130 @@ mod tests {
         assert_eq!(attached_snap.effective_config.actual_web_channel, None);
         assert_eq!(attached_snap.effective_config.actual_auto_delete, None);
         assert_eq!(attached_snap.effective_config.last_cleanup_status, "unknown");
+    }
+
+    #[tokio::test]
+    async fn b04_manager_exposes_trend_breakdown_epoch_isolation_and_batch_outcomes() {
+        let state_root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(WebQuotaRemoteGate::default());
+        let mgr = WebQuotaManager::new_for_instance(
+            "inst-b04",
+            None,
+            Some(state_root.path().to_path_buf()),
+            gate,
+        );
+        let rt = Arc::new(
+            RelayRuntime::new(
+                "http://127.0.0.1:18095".into(),
+                "gw".into(),
+                "adm".into(),
+                "loc-b04".into(),
+                mgr.usage_store(),
+                None,
+            )
+            .unwrap(),
+        );
+        *mgr.relay_runtime.write().unwrap() = Some(Arc::clone(&rt));
+        let ep2 = {
+            mgr.route_table().next_epoch();
+            mgr.route_table().publish_route(
+                "inst-b04".into(),
+                WebQuotaMode::Managed,
+                Arc::clone(&rt),
+                Some(18095),
+                18096,
+                vec!["web_channel".into()],
+            )
+        };
+        assert_eq!(ep2, 2);
+
+        let now_ms = now_utc_unix_ms();
+        // Old epoch=1 event must be rejected without polluting snapshot
+        let dropped = mgr
+            .record_epoch_usage_event(
+                1,
+                crate::webquota::usage::UsageEventRecord {
+                    instance_id: "inst-b04".into(),
+                    account_alias: "acc-0".into(),
+                    model_key: "gemini-4-neon".into(),
+                    unit: "units".into(),
+                    event_id: "stale-ep1".into(),
+                    event_time_ms: now_ms - 5_000,
+                    amount: 50,
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    success: true,
+                    rolling_rule_confirmed: true,
+                    upstream_reset_at_ms: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(dropped, EpochIngestOutcome::DroppedStaleEpoch);
+
+        // Current epoch=2 event accepted
+        let accepted = mgr
+            .record_epoch_usage_event(
+                ep2,
+                crate::webquota::usage::UsageEventRecord {
+                    instance_id: "inst-b04".into(),
+                    account_alias: "acc-0".into(),
+                    model_key: "gemini-4-neon".into(),
+                    unit: "units".into(),
+                    event_id: "cur-ep2".into(),
+                    event_time_ms: now_ms - 5_000,
+                    amount: 9,
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    success: true,
+                    rolling_rule_confirmed: true,
+                    upstream_reset_at_ms: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(accepted, EpochIngestOutcome::Accepted);
+
+        // Populate accounts cache with one busy, one stopped, one ready-without-cookie-id
+        *mgr.accounts_cache.write().unwrap() = vec![
+            WebQuotaAccountStatus {
+                label: "acc-0".into(),
+                authuser: 0,
+                health: "busy".into(),
+            },
+            WebQuotaAccountStatus {
+                label: "acc-1".into(),
+                authuser: 1,
+                health: "disabled".into(),
+            },
+            WebQuotaAccountStatus {
+                label: "acc-2".into(),
+                authuser: 2,
+                health: "ok".into(),
+            },
+        ];
+        *mgr.plan.write().unwrap() = Some(StackPlan::OwnGateway {
+            gateway_port: 18095,
+            relay_port: 18096,
+        });
+        mgr.toggle_gateway_account("acc-0", false, "adm").await.unwrap();
+        mgr.toggle_gateway_account("acc-1", false, "adm").await.unwrap();
+        mgr.toggle_gateway_account("acc-2", false, "adm").await.unwrap();
+
+        let cfg = WebQuotaConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let snap = mgr.build_wq_snapshot(&cfg, "inst-b04").unwrap();
+        assert_eq!(snap.rolling_5h.total_units, 9);
+        assert_eq!(snap.trend_12h.len(), 12);
+        assert_eq!(snap.trend_12h.iter().map(|b| b.units).sum::<u64>(), 9);
+        assert_eq!(snap.breakdown.len(), 1);
+        assert_eq!(snap.breakdown[0].account_alias, "acc-0");
+        assert_eq!(snap.breakdown[0].model_key, "gemini-4-neon");
+        assert_eq!(snap.last_batch_outcomes.len(), 3);
+        assert_eq!(snap.last_batch_outcomes[0].status, BatchOutcomeStatus::Busy);
+        assert_eq!(snap.last_batch_outcomes[1].status, BatchOutcomeStatus::Unchanged);
+        assert_eq!(snap.last_batch_outcomes[2].status, BatchOutcomeStatus::Failed);
     }
 }
