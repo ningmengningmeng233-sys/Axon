@@ -6739,6 +6739,235 @@ mod commands {
                 | crate::webquota::client_tx::CommitOutcomeState::Merged
         ))
     }
+
+    #[tauri::command]
+    pub fn wq_plan(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        instance: crate::webquota::metrics::InstanceRef,
+        action: crate::webquota::metrics::WqAction,
+        account_refs: Vec<String>,
+        component_ref: Option<String>,
+        preset_ref: Option<String>,
+    ) -> Result<crate::webquota::client_tx::PreviewPlan, crate::webquota::client_tx::FusionError>
+    {
+        crate::webquota::metrics::verify_dashboard_command_window(&window)?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let mode = state.webquota.effective_mode(&wq_cfg);
+        let epoch = state.webquota.route_table().current_epoch();
+        state.webquota.wq_planner().plan(
+            &instance,
+            mode,
+            epoch,
+            action,
+            account_refs,
+            component_ref,
+            preset_ref,
+        )
+    }
+
+    #[tauri::command]
+    pub async fn wq_request_approval(
+        window: tauri::WebviewWindow,
+        app: AppHandle,
+        state: State<'_, Arc<AppRuntimeState>>,
+        plan_id: String,
+    ) -> Result<String, crate::webquota::client_tx::FusionError> {
+        crate::webquota::metrics::verify_dashboard_command_window(&window)?;
+        let (req, binding, request_id) = state
+            .webquota
+            .wq_planner()
+            .build_approval_binding(&plan_id)?;
+        let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
+        let decision = state
+            .approval_gate
+            .request_plan_approval(req, binding, Duration::from_secs(120), sink.as_ref())
+            .await;
+        match decision {
+            crate::security::approval::ApprovalDecision::ApprovedOnce => Ok(request_id),
+            crate::security::approval::ApprovalDecision::KillSwitched => {
+                Err(crate::webquota::client_tx::FusionError::new(
+                    crate::webquota::client_tx::FusionErrorCode::Denied,
+                    "已触发紧急断开，网页额度操作已取消",
+                    false,
+                    "release_kill_switch",
+                ))
+            }
+            _ => Err(crate::webquota::client_tx::FusionError::new(
+                crate::webquota::client_tx::FusionErrorCode::Denied,
+                "用户拒绝或未确认本次网页额度操作",
+                false,
+                "retry_after_confirm",
+            )),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn wq_apply(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        plan_id: String,
+        request_id: String,
+    ) -> Result<crate::webquota::client_tx::CommitResult, crate::webquota::client_tx::FusionError>
+    {
+        crate::webquota::metrics::verify_dashboard_command_window(&window)?;
+        let current_epoch = state.webquota.route_table().current_epoch();
+        let plan = state.webquota.wq_planner().consume_and_take(
+            &state.approval_gate,
+            &plan_id,
+            &request_id,
+            current_epoch,
+        )?;
+
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
+            crate::webquota::client_tx::FusionError::new(
+                crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                e.to_string(),
+                false,
+                "retry_later",
+            )
+        })?;
+
+        match plan.action {
+            crate::webquota::metrics::WqAction::Start
+            | crate::webquota::metrics::WqAction::Connect => {
+                let wq_cfg = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.webquota.enabled = true;
+                    cfg.webquota.clone()
+                };
+                state.persist_config();
+                let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+                state.webquota_remote.set_cloudflare_only(cf_only);
+                let _ = state
+                    .webquota
+                    .enable(&wq_cfg, &wq_secrets, tunnel_url.as_deref())
+                    .await;
+            }
+            crate::webquota::metrics::WqAction::Stop
+            | crate::webquota::metrics::WqAction::Disconnect => {
+                let wq_cfg = {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    cfg.webquota.enabled = false;
+                    cfg.webquota.clone()
+                };
+                state.persist_config();
+                let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+                state.webquota_remote.set_cloudflare_only(cf_only);
+                let _ = state.webquota.disable(&wq_cfg, tunnel_url.as_deref()).await;
+            }
+            crate::webquota::metrics::WqAction::Enable
+            | crate::webquota::metrics::WqAction::Disable => {
+                let enable_acc = matches!(plan.action, crate::webquota::metrics::WqAction::Enable);
+                let wq_cfg = state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .webquota
+                    .clone();
+                if state.webquota.effective_mode(&wq_cfg)
+                    == crate::webquota::route::WebQuotaMode::Attached
+                {
+                    return Err(crate::webquota::client_tx::FusionError::new(
+                        crate::webquota::client_tx::FusionErrorCode::Denied,
+                        "外部连接模式不支持启停外部账号",
+                        false,
+                        "check_mode",
+                    ));
+                }
+                {
+                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    if enable_acc {
+                        cfg.webquota
+                            .disabled_accounts
+                            .retain(|d| !plan.account_refs.iter().any(|a| a == d));
+                    } else {
+                        for acc in &plan.account_refs {
+                            if !cfg.webquota.disabled_accounts.iter().any(|d| d == acc) {
+                                cfg.webquota.disabled_accounts.push(acc.clone());
+                            }
+                        }
+                    }
+                }
+                state.persist_config();
+                for acc in &plan.account_refs {
+                    state
+                        .webquota
+                        .toggle_gateway_account(acc, enable_acc, &wq_secrets.admin_token)
+                        .await?;
+                }
+                state
+                    .webquota
+                    .refresh_metadata_if_due(&wq_secrets.local_key, &wq_secrets.admin_token)
+                    .await;
+            }
+            crate::webquota::metrics::WqAction::Mount
+            | crate::webquota::metrics::WqAction::Configure => {
+                if let Some(ref preset) = plan.preset_ref {
+                    if preset == "reuse_external" || preset == "managed_only" {
+                        let reuse = preset == "reuse_external";
+                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                        cfg.webquota.reuse_existing = reuse;
+                        state.persist_config();
+                    }
+                }
+            }
+        }
+
+        Ok(crate::webquota::metrics::WqPlanCoordinator::ok_result(
+            state.webquota.route_table().current_epoch(),
+        ))
+    }
+
+    #[tauri::command]
+    pub fn wq_snapshot(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        instance: crate::webquota::metrics::InstanceRef,
+    ) -> Result<crate::webquota::metrics::WebQuotaSnapshot, crate::webquota::client_tx::FusionError>
+    {
+        crate::webquota::metrics::verify_dashboard_command_window(&window)?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        state
+            .webquota
+            .build_wq_snapshot(&wq_cfg, &instance.instance_id)
+    }
+
+    #[tauri::command]
+    pub fn wq_check(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        instance: crate::webquota::metrics::InstanceRef,
+    ) -> Result<Vec<crate::webquota::health::WebQuotaCheckItem>, crate::webquota::client_tx::FusionError>
+    {
+        crate::webquota::metrics::verify_dashboard_command_window(&window)?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        let kill_switched = state.approval_gate.is_kill_switched();
+        let permission_epoch_valid = state.approval_gate.permission_epoch() > 0;
+        let host_healthy = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner()) > 0;
+        state.webquota.run_wq_health_check(
+            &wq_cfg,
+            &instance.instance_id,
+            host_healthy,
+            kill_switched,
+            permission_epoch_valid,
+        )
+    }
 }
 
 struct LingoNativeBackend {
@@ -7057,6 +7286,11 @@ pub fn run() {
             commands::webquota_test_prompt,
             commands::client_preview,
             commands::client_commit,
+            commands::wq_plan,
+            commands::wq_request_approval,
+            commands::wq_apply,
+            commands::wq_snapshot,
+            commands::wq_check,
             commands::webquota_connect_antigravity,
             commands::webquota_preview_revert_antigravity,
             commands::webquota_revert_antigravity,

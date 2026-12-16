@@ -74,6 +74,7 @@ import {
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
+import { createDashboardWebQuotaSection, type DashboardWebQuotaController } from './webquota.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   addDaysUTC,
@@ -215,6 +216,7 @@ let currentAppearance: Partial<AppearanceConfig> = {};
 let currentShowBall = true;
 const fpCtrl = createFingerprintController((msg) => showToast(msg));
 const bridgeFpCtrl = createBridgeFingerprintController((msg) => showToast(msg));
+let wqDashCtrl: DashboardWebQuotaController | null = null;
 let bridgeFpPending = false;
 
 function byId(id: string): HTMLElement | null {
@@ -2064,6 +2066,7 @@ function renderAll(): void {
   }
 
   fpCtrl.setViewActive?.(state.tab === 'fingerprint');
+  wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
 
   if (state.tab === 'overview') renderOverview();
   else if (state.tab === 'trends') renderTrends();
@@ -2213,6 +2216,8 @@ function disposeAllDashboard(): void {
   }
   uiMomentDisposers = [];
   fpCtrl.dispose?.();
+  wqDashCtrl?.dispose();
+  wqDashCtrl = null;
 }
 
 function runBtnTask(btn: HTMLElement | null, failPrefix: string, task: () => Promise<void>): void {
@@ -2693,6 +2698,13 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
+  const overviewPane = byId('overviewPane');
+  if (overviewPane && !byId('dashWebQuotaHost')) {
+    const wqHost = document.createElement('div');
+    wqHost.id = 'dashWebQuotaHost';
+    overviewPane.appendChild(wqHost);
+    wqDashCtrl = createDashboardWebQuotaSection(wqHost, { showToast });
+  }
   bindEvents();
   bridgeFpCtrl.bind();
   uiMomentDisposers = [
@@ -2878,10 +2890,12 @@ async function boot(): Promise<void> {
   const onVisibilityChange = () => {
     if (document.hidden) {
       fpCtrl.setViewActive?.(false);
+      wqDashCtrl?.setActive(false);
       return;
     }
     if (document.visibilityState === 'visible') {
       fpCtrl.setViewActive?.(state.tab === 'fingerprint');
+      wqDashCtrl?.setActive(state.tab === 'overview');
       if (dirtyDash) {
         dirtyDash = false;
         renderDashSkinMenu();

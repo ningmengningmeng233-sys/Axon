@@ -2,14 +2,81 @@ use crate::config::atomic_write_bytes;
 use crate::monitor::tokscale::DailyClientModelRecord;
 use crate::token_stats::current_local_stamp;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FLUSH_THROTTLE: Duration = Duration::from_secs(5);
 const MAX_STORED_DAYS: usize = 370;
+const EVENT_RETENTION_MS: i64 = 7 * 24 * 3600 * 1000;
+const MAX_DEDUP_KEYS: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageEventRecord {
+    pub instance_id: String,
+    pub account_alias: String,
+    pub model_key: String,
+    pub unit: String,
+    pub event_id: String,
+    pub event_time_ms: i64,
+    pub amount: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub success: bool,
+    #[serde(default)]
+    pub rolling_rule_confirmed: bool,
+    #[serde(default)]
+    pub upstream_reset_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct UsageEventJournal {
+    version: u32,
+    seq_cursor: u64,
+    confirmed_quota_baseline: bool,
+    events: Vec<UsageEventRecord>,
+    seen_keys: BTreeMap<String, i64>,
+}
+
+impl UsageEventJournal {
+    fn new_empty() -> Self {
+        Self {
+            version: 1,
+            seq_cursor: 0,
+            confirmed_quota_baseline: false,
+            events: Vec::new(),
+            seen_keys: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn event_dedup_key(
+    instance_id: &str,
+    account_alias: &str,
+    model_key: &str,
+    unit: &str,
+    event_id: &str,
+) -> String {
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        instance_id.trim(),
+        account_alias.trim(),
+        model_key.trim(),
+        unit.trim(),
+        event_id.trim()
+    )
+}
+
+fn now_utc_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,12 +96,16 @@ struct UsageDisk {
 
 struct UsageInner {
     disk: UsageDisk,
+    journal: UsageEventJournal,
+    seen_set: HashSet<String>,
     dirty: bool,
+    journal_dirty: bool,
     last_flush: Option<Instant>,
 }
 
 pub struct WebQuotaUsageStore {
     path: Option<PathBuf>,
+    events_path: Option<PathBuf>,
     inner: Mutex<UsageInner>,
 }
 
@@ -52,11 +123,37 @@ impl WebQuotaUsageStore {
         if disk.version == 0 {
             disk.version = 1;
         }
+        let events_path = path.as_ref().map(|p| p.with_file_name("webquota_events.json"));
+        let mut journal = events_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<UsageEventJournal>(&raw).ok())
+            .unwrap_or_else(UsageEventJournal::new_empty);
+        if journal.version == 0 {
+            journal.version = 1;
+        }
+        let mut seen_set: HashSet<String> = journal.seen_keys.keys().cloned().collect();
+        for ev in &journal.events {
+            let k = event_dedup_key(
+                &ev.instance_id,
+                &ev.account_alias,
+                &ev.model_key,
+                &ev.unit,
+                &ev.event_id,
+            );
+            seen_set.insert(k.clone());
+            journal.seen_keys.entry(k).or_insert(ev.event_time_ms);
+        }
         Self {
             path,
+            events_path,
             inner: Mutex::new(UsageInner {
                 disk,
+                journal,
+                seen_set,
                 dirty: false,
+                journal_dirty: false,
                 last_flush: None,
             }),
         }
@@ -86,10 +183,11 @@ impl WebQuotaUsageStore {
                 trimmed.to_string()
             }
         };
+        let now_ms = now_utc_ms();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let day_map = guard.disk.days.entry(date.to_string()).or_default();
-            let entry = day_map.entry(model_key).or_default();
+            let entry = day_map.entry(model_key.clone()).or_default();
             entry.input_tokens = entry.input_tokens.saturating_add(prompt_tokens);
             entry.output_tokens = entry.output_tokens.saturating_add(completion_tokens);
             entry.message_count = entry.message_count.saturating_add(1);
@@ -99,6 +197,30 @@ impl WebQuotaUsageStore {
                 } else {
                     break;
                 }
+            }
+            guard.journal.seq_cursor = guard.journal.seq_cursor.saturating_add(1);
+            let seq = guard.journal.seq_cursor;
+            let event_id = format!("local-req-{}", seq);
+            let key = event_dedup_key("default", "local", &model_key, "requests", &event_id);
+            if guard.seen_set.insert(key.clone()) {
+                guard.journal.seen_keys.insert(key, now_ms);
+                guard.journal.events.push(UsageEventRecord {
+                    instance_id: "default".to_string(),
+                    account_alias: "local".to_string(),
+                    model_key,
+                    unit: "requests".to_string(),
+                    event_id,
+                    event_time_ms: now_ms,
+                    amount: 1,
+                    input_tokens: prompt_tokens,
+                    output_tokens: completion_tokens,
+                    success: true,
+                    rolling_rule_confirmed: false,
+                    upstream_reset_at_ms: None,
+                });
+                let inner = &mut *guard;
+                Self::prune_journal_locked(&mut inner.journal, &mut inner.seen_set, now_ms);
+                inner.journal_dirty = true;
             }
             guard.dirty = true;
         }
@@ -111,10 +233,150 @@ impl WebQuotaUsageStore {
         self.record(model, prompt_tokens, completion_tokens);
     }
 
+    fn prune_journal_locked(
+        journal: &mut UsageEventJournal,
+        seen_set: &mut HashSet<String>,
+        now_ms: i64,
+    ) {
+        let cutoff = now_ms.saturating_sub(EVENT_RETENTION_MS);
+        journal.events.retain(|ev| ev.event_time_ms > cutoff);
+        if journal.seen_keys.len() > MAX_DEDUP_KEYS {
+            let mut entries: Vec<(String, i64)> =
+                journal.seen_keys.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let excess = journal.seen_keys.len().saturating_sub(MAX_DEDUP_KEYS);
+            for (k, _) in entries.into_iter().take(excess) {
+                journal.seen_keys.remove(&k);
+                seen_set.remove(&k);
+            }
+        }
+    }
+
+    /// Transactionally records a deduplicated usage event (`instanceId + accountAlias + modelKey + unit + eventId`).
+    /// Persists the window journal atomically before returning `Ok(true)`; on disk write failure, rolls back memory state.
+    pub fn record_event_tx(
+        &self,
+        mut event: UsageEventRecord,
+        also_daily_tokens: bool,
+    ) -> Result<bool, String> {
+        if event.event_id.trim().is_empty() {
+            return Err("事件编号 eventId 不能为空".to_string());
+        }
+        if event.event_time_ms <= 0 {
+            return Err("事件时间戳无效".to_string());
+        }
+        if event.instance_id.trim().is_empty() {
+            event.instance_id = "default".to_string();
+        }
+        if event.account_alias.trim().is_empty() {
+            event.account_alias = "local".to_string();
+        }
+        if event.model_key.trim().is_empty() {
+            event.model_key = "gemini-web".to_string();
+        }
+        if event.unit.trim().is_empty() {
+            event.unit = "requests".to_string();
+        }
+
+        let key = event_dedup_key(
+            &event.instance_id,
+            &event.account_alias,
+            &event.model_key,
+            &event.unit,
+            &event.event_id,
+        );
+
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.seen_set.contains(&key) {
+            return Ok(false);
+        }
+
+        let prev_journal = guard.journal.clone();
+        let prev_disk = guard.disk.clone();
+
+        guard.seen_set.insert(key.clone());
+        guard.journal.seen_keys.insert(key.clone(), event.event_time_ms);
+        guard.journal.seq_cursor = guard.journal.seq_cursor.saturating_add(1);
+        guard.journal.events.push(event.clone());
+        let inner = &mut *guard;
+        Self::prune_journal_locked(&mut inner.journal, &mut inner.seen_set, event.event_time_ms);
+
+        if also_daily_tokens && event.success && (event.input_tokens > 0 || event.output_tokens > 0)
+        {
+            let today = current_local_stamp().date;
+            let day_map = guard.disk.days.entry(today).or_default();
+            let entry = day_map.entry(event.model_key.clone()).or_default();
+            entry.input_tokens = entry.input_tokens.saturating_add(event.input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(event.output_tokens);
+            entry.message_count = entry.message_count.saturating_add(1);
+            guard.dirty = true;
+        }
+
+        if let Some(ref ev_path) = self.events_path {
+            let bytes = serde_json::to_vec_pretty(&guard.journal)
+                .map_err(|e| format!("序列化滚动窗口事件失败: {e}"))?;
+            if let Err(e) = atomic_write_bytes(ev_path, &bytes) {
+                guard.journal = prev_journal;
+                guard.disk = prev_disk;
+                guard.seen_set.remove(&key);
+                return Err(format!("落盘滚动窗口事件失败，已回滚事务: {e}"));
+            }
+            guard.journal_dirty = false;
+        } else {
+            guard.journal_dirty = false;
+        }
+
+        if also_daily_tokens && guard.dirty {
+            if let Some(ref path) = self.path {
+                let bytes = serde_json::to_vec_pretty(&guard.disk)
+                    .map_err(|e| format!("serialize webquota usage failed: {e}"))?;
+                if atomic_write_bytes(path, &bytes).is_ok() {
+                    guard.dirty = false;
+                    guard.last_flush = Some(Instant::now());
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn set_confirmed_quota_baseline(&self, confirmed: bool) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.journal.confirmed_quota_baseline = confirmed;
+        if let Some(ref ev_path) = self.events_path {
+            let bytes = serde_json::to_vec_pretty(&guard.journal)
+                .map_err(|e| format!("序列化事件基线状态失败: {e}"))?;
+            atomic_write_bytes(ev_path, &bytes)
+                .map_err(|e| format!("写入事件基线状态失败: {e}"))?;
+        }
+        guard.journal_dirty = false;
+        Ok(())
+    }
+
+    pub fn events_snapshot(&self) -> (Vec<UsageEventRecord>, bool) {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            guard.journal.events.clone(),
+            guard.journal.confirmed_quota_baseline,
+        )
+    }
+
+    pub fn has_event_id(
+        &self,
+        instance_id: &str,
+        account_alias: &str,
+        model_key: &str,
+        unit: &str,
+        event_id: &str,
+    ) -> bool {
+        let key = event_dedup_key(instance_id, account_alias, model_key, unit, event_id);
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.seen_set.contains(&key)
+    }
+
     pub fn flush_if_due(&self) -> Result<(), String> {
-        let snapshot = {
+        let (snapshot, journal_opt) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if !guard.dirty {
+            if !guard.dirty && !guard.journal_dirty {
                 return Ok(());
             }
             if guard
@@ -124,20 +386,52 @@ impl WebQuotaUsageStore {
                 return Ok(());
             }
             guard.dirty = false;
+            let j_opt = if guard.journal_dirty {
+                guard.journal_dirty = false;
+                Some(guard.journal.clone())
+            } else {
+                None
+            };
             guard.last_flush = Some(Instant::now());
-            guard.disk.clone()
+            (guard.disk.clone(), j_opt)
         };
+        if let Some(j) = journal_opt {
+            self.write_journal(&j)?;
+        }
         self.write_snapshot(&snapshot)
     }
 
     pub fn flush_now(&self) -> Result<(), String> {
-        let snapshot = {
+        let (snapshot, journal_opt) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.dirty = false;
+            let j_opt = if guard.journal_dirty {
+                guard.journal_dirty = false;
+                Some(guard.journal.clone())
+            } else {
+                None
+            };
             guard.last_flush = Some(Instant::now());
-            guard.disk.clone()
+            (guard.disk.clone(), j_opt)
         };
+        if let Some(j) = journal_opt {
+            self.write_journal(&j)?;
+        }
         self.write_snapshot(&snapshot)
+    }
+
+    fn write_journal(&self, journal: &UsageEventJournal) -> Result<(), String> {
+        let Some(ref ev_path) = self.events_path else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(journal)
+            .map_err(|e| format!("serialize webquota events failed: {e}"))?;
+        if let Err(e) = atomic_write_bytes(ev_path, &bytes) {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.journal_dirty = true;
+            return Err(format!("write webquota events failed: {e}"));
+        }
+        Ok(())
     }
 
     fn write_snapshot(&self, snapshot: &UsageDisk) -> Result<(), String> {

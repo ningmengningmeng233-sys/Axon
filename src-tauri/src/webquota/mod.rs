@@ -2,7 +2,9 @@ pub mod client_tx;
 pub mod connect;
 pub mod discovery;
 pub mod gateway_bin;
+pub mod health;
 pub mod instance;
+pub mod metrics;
 pub mod normalize;
 pub mod relay;
 pub mod route;
@@ -13,24 +15,31 @@ pub mod usage;
 
 use crate::config::{SecretsBundle, WebQuotaConfig};
 use crate::monitor::limits::now_unix_ms;
-use crate::webquota::client_tx::ClientTxCoordinator;
+use crate::webquota::client_tx::{ClientTxCoordinator, FusionError, FusionErrorCode};
 use crate::webquota::discovery::{allocate_compat_relay_port, plan_stack};
 use crate::webquota::gateway_bin::{ensure_gateway_binary, locate_gateway_binary};
+use crate::webquota::health::{run_12_health_checks, HealthCheckInput, WebQuotaCheckItem};
 use crate::webquota::instance::{
-    sanitize_instance_id, ClickDeduplicator, InstanceLockGuard, InstancePaths,
-    OwnConversationTracker,
+    load_instance_config, sanitize_instance_id, ClickDeduplicator, InstanceLockGuard,
+    InstancePaths, OwnConversationTracker,
+};
+use crate::webquota::metrics::{
+    build_account_rows, build_gateway_load_view, compute_rolling_5h, now_utc_unix_ms,
+    sanitize_account_alias, CapabilityFlags, EffectiveConfigView, WebQuotaSnapshot,
+    WqPlanCoordinator,
 };
 use crate::webquota::normalize::CHAT_MEDIA_EXCLUDE_KEYWORDS;
 use crate::webquota::relay::{start_local_relay, RelayHandle, RelayRuntime, WebQuotaRemoteGate};
 use crate::webquota::route::{RouteTable, WebQuotaMode};
 use crate::webquota::session::WebQuotaSessionPayload;
 use crate::webquota::supervisor::{
-    apply_runtime_config, resolve_webquota_proxy, GatewaySupervisor,
+    apply_runtime_config_verified, resolve_webquota_proxy, GatewaySupervisor,
 };
 use crate::webquota::usage::WebQuotaUsageStore;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -149,11 +158,17 @@ pub struct WebQuotaManager {
     proxy_ok: AtomicBool,
     models_cache: RwLock<Vec<String>>,
     accounts_cache: RwLock<Vec<WebQuotaAccountStatus>>,
+    account_ids_cache: RwLock<HashMap<String, u64>>,
+    actual_web_channel: RwLock<Option<bool>>,
+    actual_auto_delete: RwLock<Option<bool>>,
+    last_cleanup_status: RwLock<String>,
+    last_live_probe_ok: RwLock<Option<bool>>,
     extension_last_sync_ms: AtomicU64,
     last_metadata_refresh_ms: AtomicU64,
     lifecycle_lock: AsyncMutex<()>,
     http_client: reqwest::Client,
     client_tx: Arc<ClientTxCoordinator>,
+    wq_planner: Arc<WqPlanCoordinator>,
 }
 
 impl WebQuotaManager {
@@ -220,12 +235,22 @@ impl WebQuotaManager {
             proxy_ok: AtomicBool::new(true),
             models_cache: RwLock::new(Vec::new()),
             accounts_cache: RwLock::new(Vec::new()),
+            account_ids_cache: RwLock::new(HashMap::new()),
+            actual_web_channel: RwLock::new(None),
+            actual_auto_delete: RwLock::new(None),
+            last_cleanup_status: RwLock::new("none".to_string()),
+            last_live_probe_ok: RwLock::new(None),
             extension_last_sync_ms: AtomicU64::new(0),
             last_metadata_refresh_ms: AtomicU64::new(0),
             lifecycle_lock: AsyncMutex::new(()),
             http_client,
             client_tx,
+            wq_planner: Arc::new(WqPlanCoordinator::default()),
         }
+    }
+
+    pub fn wq_planner(&self) -> &Arc<WqPlanCoordinator> {
+        &self.wq_planner
     }
 
     pub fn instance_id(&self) -> &str {
@@ -301,6 +326,9 @@ impl WebQuotaManager {
         self.supervisor.stop().await;
         *self.instance_lock.lock().await = None;
         *self.plan.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.actual_web_channel.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.actual_auto_delete.write().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.last_live_probe_ok.write().unwrap_or_else(|p| p.into_inner()) = None;
         self.downloading.store(false, Ordering::SeqCst);
         self.starting.store(false, Ordering::SeqCst);
     }
@@ -492,8 +520,16 @@ impl WebQuotaManager {
 
                 let gw_base = format!("http://127.0.0.1:{}", gateway_port);
                 if !initial_start_failed {
-                    if let Err(err) = apply_runtime_config(&gw_base, &secrets.admin_token).await {
-                        self.set_last_error(Some(err));
+                    match apply_runtime_config_verified(&gw_base, &secrets.admin_token).await {
+                        Ok(report) => {
+                            *self.actual_web_channel.write().unwrap_or_else(|p| p.into_inner()) =
+                                Some(report.web_channel);
+                            *self.actual_auto_delete.write().unwrap_or_else(|p| p.into_inner()) =
+                                Some(report.auto_delete_conversation);
+                        }
+                        Err(err) => {
+                            self.set_last_error(Some(err));
+                        }
                     }
                 }
 
@@ -713,10 +749,40 @@ impl WebQuotaManager {
                     if resp.status().is_success() {
                         if let Ok(val) = resp.json::<Value>().await {
                             let parsed = parse_accounts_status(&val);
+                            let id_map = parse_account_id_map(&val);
                             *self
                                 .accounts_cache
                                 .write()
                                 .unwrap_or_else(|p| p.into_inner()) = parsed;
+                            *self
+                                .account_ids_cache
+                                .write()
+                                .unwrap_or_else(|p| p.into_inner()) = id_map;
+                        }
+                    }
+                }
+                let cfg_url = format!("http://127.0.0.1:{}/admin/api/config", gateway_port);
+                if let Ok(resp) = self
+                    .http_client
+                    .get(&cfg_url)
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        format!("Bearer {}", admin_token.trim()),
+                    )
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            let obj = val.get("config").and_then(|v| v.as_object()).or_else(|| val.as_object());
+                            if let Some(c) = obj {
+                                if let Some(wc) = c.get("web_channel").and_then(|v| v.as_bool()) {
+                                    *self.actual_web_channel.write().unwrap_or_else(|p| p.into_inner()) = Some(wc);
+                                }
+                                if let Some(ad) = c.get("auto_delete_conversation").and_then(|v| v.as_bool()) {
+                                    *self.actual_auto_delete.write().unwrap_or_else(|p| p.into_inner()) = Some(ad);
+                                }
+                            }
                         }
                     }
                 }
@@ -904,12 +970,279 @@ impl WebQuotaManager {
             .trim()
             .to_string();
 
+        let ok = !reply_text.is_empty();
+        *self.last_live_probe_ok.write().unwrap_or_else(|p| p.into_inner()) = Some(ok);
+
         Ok(WebQuotaTestPromptResult {
-            ok: !reply_text.is_empty(),
+            ok,
             model,
             latency_ms,
             reply_preview: reply_text.chars().take(40).collect(),
         })
+    }
+
+    pub fn effective_mode(&self, cfg: &WebQuotaConfig) -> WebQuotaMode {
+        let rt_mode = self.route_table.mode();
+        if rt_mode != WebQuotaMode::Unavailable {
+            return rt_mode;
+        }
+        let plan_opt = self.plan.read().unwrap_or_else(|p| p.into_inner()).clone();
+        match plan_opt {
+            Some(StackPlan::ReuseExternalRelay { .. }) => WebQuotaMode::Attached,
+            Some(StackPlan::OwnGateway { .. }) => WebQuotaMode::Managed,
+            None if cfg.enabled => WebQuotaMode::Legacy,
+            None => WebQuotaMode::Unavailable,
+        }
+    }
+
+    /// Returns a strictly local, cached, privacy-sanitized WebQuotaSnapshot without triggering
+    /// engine start, reconnect, or upstream network requests.
+    pub fn build_wq_snapshot(
+        &self,
+        cfg: &WebQuotaConfig,
+        instance_id: &str,
+    ) -> Result<WebQuotaSnapshot, FusionError> {
+        let clean_id = sanitize_instance_id(instance_id).map_err(|e| {
+            FusionError::new(FusionErrorCode::Denied, e, false, "check_instance")
+        })?;
+        if clean_id != self.instance_id {
+            return Err(FusionError::new(
+                FusionErrorCode::Unavailable,
+                format!("未找到实例 {}", clean_id),
+                false,
+                "check_instance",
+            ));
+        }
+
+        let mode = self.effective_mode(cfg);
+        let epoch = self.route_table.current_epoch();
+        let now_ms = now_utc_unix_ms();
+        let (events, confirmed_baseline) = self.usage.events_snapshot();
+        let is_attached = mode == WebQuotaMode::Attached;
+        let rolling = compute_rolling_5h(&events, &self.instance_id, now_ms, confirmed_baseline, is_attached);
+
+        let load_snap = self
+            .relay_runtime
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|rt| rt.load_snapshot());
+        let gateway_load = build_gateway_load_view(load_snap.as_ref());
+
+        let accounts_raw = self
+            .accounts_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let accounts = build_account_rows(&accounts_raw, &rolling.by_account, &cfg.disabled_accounts);
+
+        let actual_wc = if is_attached {
+            None
+        } else {
+            *self.actual_web_channel.read().unwrap_or_else(|p| p.into_inner())
+        };
+        let actual_ad = if is_attached {
+            None
+        } else {
+            *self.actual_auto_delete.read().unwrap_or_else(|p| p.into_inner())
+        };
+        let cleanup_status = if is_attached {
+            "unknown".to_string()
+        } else {
+            self.last_cleanup_status
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+
+        let is_managed = mode == WebQuotaMode::Managed;
+        let has_relay = self
+            .relay_runtime
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        let state_fresh = !cfg.enabled || has_relay || mode != WebQuotaMode::Unavailable;
+
+        Ok(WebQuotaSnapshot {
+            instance_id: self.instance_id.clone(),
+            epoch,
+            mode,
+            state_fresh,
+            checked_at: now_ms,
+            rolling_5h: rolling.summary,
+            gateway_load,
+            effective_config: EffectiveConfigView {
+                expected_web_channel: is_managed,
+                actual_web_channel: actual_wc,
+                expected_auto_delete: is_managed,
+                actual_auto_delete: actual_ad,
+                last_cleanup_status: cleanup_status,
+            },
+            capability_flags: CapabilityFlags {
+                can_start_stop_engine: !is_attached,
+                can_toggle_account: is_managed,
+                can_run_active_probe: has_relay,
+                can_manage_client: true,
+            },
+            accounts,
+        })
+    }
+
+    /// Runs the 12-item local-only, zero-billing, zero-write health check.
+    pub fn run_wq_health_check(
+        &self,
+        cfg: &WebQuotaConfig,
+        instance_id: &str,
+        host_healthy: bool,
+        kill_switched: bool,
+        permission_epoch_valid: bool,
+    ) -> Result<Vec<WebQuotaCheckItem>, FusionError> {
+        let snap = self.build_wq_snapshot(cfg, instance_id)?;
+        let (events, confirmed_baseline) = self.usage.events_snapshot();
+        let now_ms = now_utc_unix_ms();
+        let rolling = compute_rolling_5h(
+            &events,
+            &self.instance_id,
+            now_ms,
+            confirmed_baseline,
+            snap.mode == WebQuotaMode::Attached,
+        );
+
+        let (config_valid, config_ro) = match self.instance_paths {
+            Some(ref ip) => match load_instance_config(ip) {
+                Ok((_, ro)) => (true, ro),
+                Err(_) => (false, false),
+            },
+            None => (true, false),
+        };
+        let binary_present =
+            locate_gateway_binary(self.exe_dir.as_deref(), self.data_dir.as_deref()).is_some();
+        let instance_dirs_ok = self
+            .instance_paths
+            .as_ref()
+            .is_some_and(|ip| ip.root.is_dir() && ip.db_dir.is_dir());
+        let gateway_ready = matches!(self.supervisor.status(), GatewayStatus::Running { .. });
+        let relay_ready = self
+            .relay_runtime
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        let route_published = self.route_table.mode() != WebQuotaMode::Unavailable;
+        let accounts_ready = snap
+            .accounts
+            .iter()
+            .filter(|a| matches!(a.state, crate::webquota::metrics::AccountRowState::Ready))
+            .count();
+
+        let (client_drift_or_conflict, client_foreign_owner) =
+            read_client_tx_health_flags(&self.client_tx);
+        let remote_isolation_ok = (!cfg.remote_enabled && !self.remote_gate.is_enabled())
+            || (cfg.remote_enabled
+                && self.remote_gate.is_enabled()
+                && !self.remote_gate.is_cloudflare_only());
+
+        let input = HealthCheckInput {
+            instance_id: snap.instance_id,
+            host_healthy,
+            kill_switched,
+            permission_epoch_valid,
+            enabled: cfg.enabled,
+            mode: snap.mode,
+            config_valid,
+            config_read_only_schema: config_ro,
+            binary_present,
+            external_identity_verified: snap.mode == WebQuotaMode::Attached && relay_ready,
+            instance_dirs_ok,
+            instance_lock_conflict: self
+                .last_error
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_deref()
+                .is_some_and(|e| e.contains("已被另一个进程占用")),
+            loopback_only: true,
+            port_conflict: self
+                .last_error
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_deref()
+                .is_some_and(|e| e.contains("端口") && e.contains("占用")),
+            gateway_ready,
+            gateway_epoch_matched: !gateway_ready || self.supervisor.last_ready().is_some(),
+            relay_ready,
+            route_published,
+            actual_web_channel: snap.effective_config.actual_web_channel,
+            actual_auto_delete: snap.effective_config.actual_auto_delete,
+            last_cleanup_status: snap.effective_config.last_cleanup_status,
+            proxy_ok: self.proxy_ok.load(Ordering::SeqCst),
+            accounts_ready,
+            accounts_total: snap.accounts.len(),
+            explicit_live_probe_ok: *self
+                .last_live_probe_ok
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+            gateway_load: snap.gateway_load,
+            rolling_5h: snap.rolling_5h,
+            clock_anomaly: rolling.clock_anomaly,
+            has_any_events: !events.is_empty(),
+            client_drift_or_conflict,
+            client_foreign_owner,
+            remote_isolation_ok,
+        };
+        Ok(run_12_health_checks(&input))
+    }
+
+    pub async fn toggle_gateway_account(
+        &self,
+        account_alias: &str,
+        enabled: bool,
+        admin_token: &str,
+    ) -> Result<(), FusionError> {
+        let plan_opt = self.plan.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(StackPlan::OwnGateway { gateway_port, .. }) = plan_opt else {
+            return Ok(());
+        };
+        if admin_token.trim().is_empty() {
+            return Ok(());
+        }
+        let cookie_id = {
+            let map = self
+                .account_ids_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            map.get(account_alias).copied()
+        };
+        let Some(id) = cookie_id else {
+            return Ok(());
+        };
+        let url = format!("http://127.0.0.1:{}/admin/api/cookies/{}", gateway_port, id);
+        let status_str = if enabled { "enabled" } else { "disabled" };
+        let resp = self
+            .http_client
+            .patch(&url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", admin_token.trim()),
+            )
+            .json(&json!({ "status": status_str }))
+            .send()
+            .await
+            .map_err(|_| {
+                FusionError::new(
+                    FusionErrorCode::Unavailable,
+                    "无法连接本地网页额度网关切换账号状态",
+                    true,
+                    "retry_later",
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(FusionError::new(
+                FusionErrorCode::Unavailable,
+                format!("本地网关拒绝切换账号状态 (HTTP {})", resp.status().as_u16()),
+                false,
+                "retry_later",
+            ));
+        }
+        Ok(())
     }
 
     pub fn build_status(
@@ -1026,6 +1359,61 @@ fn generate_hex_256bit() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+fn read_client_tx_health_flags(coord: &ClientTxCoordinator) -> (bool, bool) {
+    let mut drift_or_conflict = false;
+    let mut foreign_owner = false;
+    let tx_dir = coord.tx_dir();
+    if let Ok(entries) = std::fs::read_dir(&tx_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if raw.contains("\"Conflict\"") || raw.contains("\"RecoveryRequired\"") {
+                        drift_or_conflict = true;
+                    }
+                    if raw.contains("\"ForeignOwner\"") {
+                        foreign_owner = true;
+                    }
+                }
+            }
+        }
+    }
+    (drift_or_conflict, foreign_owner)
+}
+
+fn parse_account_id_map(val: &Value) -> HashMap<String, u64> {
+    let items: &[Value] = if let Some(arr) = val.as_array() {
+        arr
+    } else if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+        arr
+    } else if let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) {
+        arr
+    } else {
+        &[]
+    };
+    let mut out = HashMap::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let authuser = obj.get("authuser").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let raw_label = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("账号 {}", authuser));
+        let alias = sanitize_account_alias(&raw_label, authuser);
+        out.insert(alias, id);
+        out.insert(raw_label, id);
+    }
+    out
 }
 
 fn parse_accounts_status(val: &Value) -> Vec<WebQuotaAccountStatus> {
@@ -1334,5 +1722,106 @@ mod tests {
             assert!(cfg_src.contains("DEFAULT_MAX_INLINE_PROMPT_BYTES = 3800000"));
             assert!(cfg_src.contains("DEFAULT_CONTEXT_LENGTH = 1000000"));
         }
+    }
+
+    #[tokio::test]
+    async fn b03_manager_snapshot_and_health_check_zero_side_effects() {
+        let state_root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(WebQuotaRemoteGate::default());
+        let mgr = WebQuotaManager::new_for_instance(
+            "inst-b03",
+            None,
+            Some(state_root.path().to_path_buf()),
+            gate,
+        );
+        let cfg = WebQuotaConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Pre-populate runtime state in memory to verify Managed snapshot & 12-item check.
+        let rt = Arc::new(
+            RelayRuntime::new(
+                "http://127.0.0.1:18093".into(),
+                "gw".into(),
+                "adm".into(),
+                "loc-b03".into(),
+                mgr.usage_store(),
+                None,
+            )
+            .unwrap(),
+        );
+        *mgr.relay_runtime.write().unwrap() = Some(Arc::clone(&rt));
+        mgr.route_table().publish_route(
+            "inst-b03".into(),
+            WebQuotaMode::Managed,
+            Arc::clone(&rt),
+            Some(18093),
+            18094,
+            vec!["web_channel".into()],
+        );
+        *mgr.accounts_cache.write().unwrap() = vec![WebQuotaAccountStatus {
+            label: "user@example.com".into(),
+            authuser: 0,
+            health: "ready".into(),
+        }];
+        *mgr.actual_web_channel.write().unwrap() = Some(true);
+        *mgr.actual_auto_delete.write().unwrap() = Some(true);
+        *mgr.last_cleanup_status.write().unwrap() = "ok".into();
+
+        let now_ms = now_utc_unix_ms();
+        mgr.usage_store()
+            .record_event_tx(
+                crate::webquota::usage::UsageEventRecord {
+                    instance_id: "inst-b03".into(),
+                    account_alias: "acc-0".into(),
+                    model_key: "gemini-2.5-pro".into(),
+                    unit: "units".into(),
+                    event_id: "evt-1".into(),
+                    event_time_ms: now_ms - 60_000,
+                    amount: 7,
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    success: true,
+                    rolling_rule_confirmed: true,
+                    upstream_reset_at_ms: None,
+                },
+                false,
+            )
+            .unwrap();
+
+        let snap = mgr.build_wq_snapshot(&cfg, "inst-b03").unwrap();
+        assert_eq!(snap.mode, WebQuotaMode::Managed);
+        assert_eq!(snap.rolling_5h.total_units, 7);
+        assert_eq!(snap.rolling_5h.total_success_requests, 1);
+        assert!(snap.capability_flags.can_toggle_account);
+        assert!(snap.accounts.iter().all(|a| !a.account_alias.contains('@')));
+
+        // Running 12-item check must write nothing new and create no journal/config files.
+        let before_count = std::fs::read_dir(state_root.path()).unwrap().count();
+        let items = mgr
+            .run_wq_health_check(&cfg, "inst-b03", true, false, true)
+            .unwrap();
+        let after_count = std::fs::read_dir(state_root.path()).unwrap().count();
+        assert_eq!(items.len(), 12);
+        assert_eq!(before_count, after_count);
+        assert_eq!(mgr.mode(), WebQuotaMode::Managed);
+
+        // Attached mode forces read-only flags, zero unsupported toggles, and hides policy internals.
+        mgr.route_table().publish_route(
+            "inst-b03".into(),
+            WebQuotaMode::Attached,
+            Arc::clone(&rt),
+            None,
+            18094,
+            vec!["attached".into()],
+        );
+        let attached_snap = mgr.build_wq_snapshot(&cfg, "inst-b03").unwrap();
+        assert_eq!(attached_snap.mode, WebQuotaMode::Attached);
+        assert!(!attached_snap.capability_flags.can_toggle_account);
+        assert!(!attached_snap.capability_flags.can_start_stop_engine);
+        assert_eq!(attached_snap.effective_config.actual_web_channel, None);
+        assert_eq!(attached_snap.effective_config.actual_auto_delete, None);
+        assert_eq!(attached_snap.effective_config.last_cleanup_status, "unknown");
     }
 }

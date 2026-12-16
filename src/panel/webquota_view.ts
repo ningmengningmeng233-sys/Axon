@@ -857,7 +857,12 @@ export function createWebQuotaView(
     refreshBtn.type = 'button';
     refreshBtn.disabled = Boolean(busyAction);
     refreshBtn.addEventListener('click', () => void refresh());
-    right.append(toggleBtn, refreshBtn);
+    const dashBtn = mk('button', 'mini-link', '仪表板体检 ›');
+    dashBtn.type = 'button';
+    dashBtn.addEventListener('click', () => {
+      if (isTauriRuntime()) void ipc.openDashboardWindow('overview');
+    });
+    right.append(toggleBtn, refreshBtn, dashBtn);
     head.append(left, right);
 
     const kpiGrid = mk('div', 'wq-kpi-grid');

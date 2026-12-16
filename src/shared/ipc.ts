@@ -894,6 +894,76 @@ export interface FusionError {
   localAction: string;
 }
 
+export type WebQuotaMode = 'legacy' | 'attached' | 'managed' | 'unavailable';
+export interface InstanceRef {
+  instanceId: string;
+  epoch: number;
+}
+export type HealthCheckState = 'ok' | 'fail' | 'disabled' | 'unverified';
+export type HealthNextAction =
+  | 'none'
+  | 'start_engine'
+  | 'check_proxy'
+  | 'sync_extension'
+  | 'repair_client'
+  | 'review_conflict'
+  | 'retry_later';
+export interface WebQuotaCheckItem {
+  id: number;
+  state: HealthCheckState;
+  reasonCode: string;
+  checkedAt: number;
+  nextAction: HealthNextAction;
+}
+export interface WebQuotaAccountRow {
+  accountAlias: string;
+  state: 'ready' | 'stopped' | 'cooldown' | 'auth_required' | 'busy' | 'error';
+  rolling5hUnits: number;
+  rolling5hRequests: number;
+  inflight: number;
+  lastErrorCode: string | null;
+}
+export interface WebQuotaSnapshot {
+  instanceId: string;
+  epoch: number;
+  mode: WebQuotaMode;
+  stateFresh: boolean;
+  checkedAt: number;
+  rolling5h: {
+    totalUnits: number;
+    totalSuccessRequests: number;
+    unitLabel: string;
+    unknownHistory: boolean;
+    partialData: boolean;
+    nextReleaseSec: number | null;
+    nextReleaseUnits: number | null;
+    countdownSource: 'upstream' | 'local_rolling' | 'none';
+  };
+  gatewayLoad: {
+    rph: number;
+    rphLimit: number | null;
+    rpm: number;
+    rpmLimit: number | null;
+    inflight: number;
+    inflightLimit: number | null;
+    localRejectedCount: number;
+  };
+  effectiveConfig: {
+    expectedWebChannel: boolean;
+    actualWebChannel: boolean | null;
+    expectedAutoDelete: boolean;
+    actualAutoDelete: boolean | null;
+    lastCleanupStatus: 'ok' | 'partial_failed' | 'none' | 'unknown';
+  };
+  capabilityFlags: {
+    canStartStopEngine: boolean;
+    canToggleAccount: boolean;
+    canRunActiveProbe: boolean;
+    canManageClient: boolean;
+  };
+  accounts: ReadonlyArray<WebQuotaAccountRow>;
+}
+
 export interface WebQuotaRevertResult {
   applied: boolean;
   removed: string[];
@@ -1852,4 +1922,24 @@ export const ipc = {
     c<PreviewPlan>('client_preview', { target, action, routeRef: routeRef ?? null }),
   clientCommit: (planId: string, requestId: string) =>
     c<CommitResult>('client_commit', { planId, requestId }),
+  wqPlan: (
+    instance: InstanceRef,
+    action: WqAction,
+    accountRefs: string[] = [],
+    componentRef?: string | null,
+    presetRef?: string | null,
+  ) =>
+    c<PreviewPlan>('wq_plan', {
+      instance,
+      action,
+      accountRefs,
+      componentRef: componentRef ?? null,
+      presetRef: presetRef ?? null,
+    }),
+  wqRequestApproval: (planId: string) => c<string>('wq_request_approval', { planId }),
+  wqApply: (planId: string, requestId: string) => c<CommitResult>('wq_apply', { planId, requestId }),
+  wqSnapshot: (instance: InstanceRef = { instanceId: 'default', epoch: 0 }) =>
+    c<WebQuotaSnapshot>('wq_snapshot', { instance }),
+  wqCheck: (instance: InstanceRef = { instanceId: 'default', epoch: 0 }) =>
+    c<WebQuotaCheckItem[]>('wq_check', { instance }),
 };

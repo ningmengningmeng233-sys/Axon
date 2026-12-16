@@ -2781,3 +2781,63 @@ test('R6 live audit fixes: webquota reusing_external, full-auto readiness/dedup,
   assert.equal(getVendorLabel('zcode'), 'ZCode');
   assert.equal(getVendorLabel('commandcode'), 'Command Code');
 });
+
+test('B03 contracts: dashboard webquota L1 UI, 12-item check counts, CSS vars & narrow IPCs', async () => {
+  const root = new URL('../../', import.meta.url);
+  const wqDashSrc = readFileSync(new URL('src/dashboard/webquota.ts', root), 'utf8');
+  const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
+  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+
+  for (const fn of [ipc.wqPlan, ipc.wqRequestApproval, ipc.wqApply, ipc.wqSnapshot, ipc.wqCheck]) {
+    assert.equal(typeof fn, 'function');
+  }
+  assert.match(dashMain, /createDashboardWebQuotaSection/);
+  assert.doesNotMatch(wqDashSrc, /\bany\b|@ts-ignore/);
+  const keyFieldRe = new RegExp('local' + '_key|remote' + '_key|gateway' + '_api_key|admin' + '_token');
+  assert.doesNotMatch(wqDashSrc, keyFieldRe);
+
+  const wqDashCssIdx = dashCss.indexOf('/* WebQuota L1');
+  assert.ok(wqDashCssIdx >= 0, 'dashboard.css must define WebQuota L1 .wq-* styles');
+  const wqDashCss = dashCss.slice(wqDashCssIdx);
+  assert.doesNotMatch(wqDashCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'dashboard .wq-* CSS must use only CSS variables');
+  const smallFonts = [...wqDashCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].filter((m) => Number(m[1]) < 12);
+  assert.equal(smallFonts.length, 0, 'dashboard .wq-* CSS must keep font-size >= 12px');
+
+  const mod = await import('../dashboard/webquota.ts');
+  const items = Array.from({ length: 12 }, (_, idx) => ({
+    id: idx + 1,
+    state: (idx < 7 ? 'ok' : idx < 9 ? 'fail' : idx === 9 ? 'disabled' : 'unverified') as 'ok' | 'fail' | 'disabled' | 'unverified',
+    reasonCode: 'test',
+    checkedAt: 1700000000000,
+    nextAction: 'none' as const,
+  }));
+  const cnt = mod.summarizeCheckCounts(items);
+  assert.deepEqual(cnt, { ok: 7, fail: 2, disabled: 1, unverified: 2, total: 12 });
+
+  assert.match(
+    mod.formatRolling5hText({
+      totalUnits: 0,
+      totalSuccessRequests: 0,
+      unitLabel: 'requests',
+      unknownHistory: true,
+      partialData: true,
+      nextReleaseSec: null,
+      nextReleaseUnits: null,
+      countdownSource: 'none',
+    }),
+    /未知/,
+  );
+  assert.match(
+    mod.formatRolling5hText({
+      totalUnits: 5,
+      totalSuccessRequests: 2,
+      unitLabel: 'units',
+      unknownHistory: false,
+      partialData: false,
+      nextReleaseSec: 60,
+      nextReleaseUnits: 2,
+      countdownSource: 'local_rolling',
+    }),
+    /5\s*单位/,
+  );
+});
