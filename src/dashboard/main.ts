@@ -75,6 +75,7 @@ import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import { createBridgeFingerprintController } from './bridge_fp_view.ts';
 import { createFingerprintController } from './fingerprint_view.ts';
 import { createDashboardWebQuotaSection, type DashboardWebQuotaController } from './webquota.ts';
+import { createDashboardCageSection, type DashboardCageController } from './cage.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
 import {
   addDaysUTC,
@@ -217,6 +218,7 @@ let currentShowBall = true;
 const fpCtrl = createFingerprintController((msg) => showToast(msg));
 const bridgeFpCtrl = createBridgeFingerprintController((msg) => showToast(msg));
 let wqDashCtrl: DashboardWebQuotaController | null = null;
+let cageDashCtrl: DashboardCageController | null = null;
 let bridgeFpPending = false;
 
 function byId(id: string): HTMLElement | null {
@@ -2067,6 +2069,7 @@ function renderAll(): void {
 
   fpCtrl.setViewActive?.(state.tab === 'fingerprint');
   wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
+  cageDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
 
   if (state.tab === 'overview') renderOverview();
   else if (state.tab === 'trends') renderTrends();
@@ -2218,6 +2221,8 @@ function disposeAllDashboard(): void {
   fpCtrl.dispose?.();
   wqDashCtrl?.dispose();
   wqDashCtrl = null;
+  cageDashCtrl?.dispose();
+  cageDashCtrl = null;
 }
 
 function runBtnTask(btn: HTMLElement | null, failPrefix: string, task: () => Promise<void>): void {
@@ -2705,6 +2710,13 @@ async function boot(): Promise<void> {
     overviewPane.appendChild(wqHost);
     wqDashCtrl = createDashboardWebQuotaSection(wqHost, { showToast });
   }
+  if (overviewPane && !byId('dashCageHost')) {
+    const cageHost = document.createElement('div');
+    cageHost.id = 'dashCageHost';
+    cageHost.hidden = true;
+    overviewPane.appendChild(cageHost);
+    cageDashCtrl = createDashboardCageSection(cageHost);
+  }
   bindEvents();
   bridgeFpCtrl.bind();
   uiMomentDisposers = [
@@ -2891,11 +2903,13 @@ async function boot(): Promise<void> {
     if (document.hidden) {
       fpCtrl.setViewActive?.(false);
       wqDashCtrl?.setActive(false);
+      cageDashCtrl?.setActive(false);
       return;
     }
     if (document.visibilityState === 'visible') {
       fpCtrl.setViewActive?.(state.tab === 'fingerprint');
       wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
+      cageDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
       if (dirtyDash) {
         dirtyDash = false;
         renderDashSkinMenu();

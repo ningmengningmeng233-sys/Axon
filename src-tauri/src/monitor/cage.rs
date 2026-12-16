@@ -181,6 +181,11 @@ impl CageQueryCoordinator {
         })
     }
 
+    #[cfg(test)]
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
+    }
+
     /// Cancels any active query (signaling CLI child termination and bumping the
     /// cancel epoch so any late WinVerifyTrust result is discarded).
     pub fn cancel_active(&self) {
@@ -1272,4 +1277,122 @@ pub fn query_cage_status_once(coordinator: &CageQueryCoordinator) -> Result<Cage
         || now_unix_ms() as i64,
     )?;
     Ok(outcome.view)
+}
+
+/// Strictly enforces that Cage IPC commands are invoked ONLY from the bundled
+/// `dashboard` window (`dashboard.html`) and NEVER from `ball`, `main`,
+/// `edge-dock`, `ball-menu`, `approve`, or any remote URL.
+pub fn verify_cage_label_and_url(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+) -> Result<(), FusionError> {
+    if label != "dashboard" {
+        return Err(FusionError::new(
+            FusionErrorCode::Denied,
+            "当前窗口无权读取本机环境状态，仅限本机仪表板使用",
+            false,
+            "open_dashboard",
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(url_str.trim()).map_err(|_| {
+        FusionError::new(
+            FusionErrorCode::Denied,
+            "调用来源地址无效，已拒绝读取本机环境状态",
+            false,
+            "reload_window",
+        )
+    })?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(FusionError::new(
+            FusionErrorCode::Denied,
+            "调用来源包含非预期认证信息，已拒绝执行",
+            false,
+            "reload_window",
+        ));
+    }
+
+    let scheme = parsed.scheme();
+    let host = parsed.host_str();
+    let port = parsed.port();
+
+    let bundled_prod = (scheme == "tauri" && host == Some("localhost") && port.is_none())
+        || ((scheme == "http" || scheme == "https")
+            && host == Some("tauri.localhost")
+            && port.is_none());
+    let dev_local = is_dev && scheme == "http" && host == Some("localhost") && port == Some(1420);
+
+    if !bundled_prod && !dev_local {
+        return Err(FusionError::new(
+            FusionErrorCode::Denied,
+            "仅允许随包内置仪表板页面读取本机环境状态",
+            false,
+            "reload_window",
+        ));
+    }
+
+    if parsed.path() != "/dashboard.html" {
+        return Err(FusionError::new(
+            FusionErrorCode::Denied,
+            "当前页面与内置仪表板路径不匹配，已拒绝执行",
+            false,
+            "reload_window",
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn verify_cage_command_window(window: &tauri::WebviewWindow) -> Result<(), FusionError> {
+    let label = window.label();
+    let url = window.url().map_err(|_| {
+        FusionError::new(
+            FusionErrorCode::Denied,
+            "无法校验仪表板窗口来源，已拒绝执行",
+            false,
+            "reload_window",
+        )
+    })?;
+    verify_cage_label_and_url(label, url.as_str(), cfg!(debug_assertions))
+}
+
+pub fn cage_candidate_with<F: FnOnce() -> bool>(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+    probe: F,
+) -> Result<bool, FusionError> {
+    verify_cage_label_and_url(label, url_str, is_dev)?;
+    Ok(probe())
+}
+
+pub fn cage_status_once_with<F: FnOnce() -> Result<CageView, FusionError>>(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+    probe: F,
+) -> Result<CageView, FusionError> {
+    verify_cage_label_and_url(label, url_str, is_dev)?;
+    probe()
+}
+
+pub fn cage_candidate_for_window(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+) -> Result<bool, FusionError> {
+    cage_candidate_with(label, url_str, is_dev, has_cage_candidate)
+}
+
+pub fn cage_status_once_for_window(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+    coordinator: &CageQueryCoordinator,
+) -> Result<CageView, FusionError> {
+    cage_status_once_with(label, url_str, is_dev, || {
+        query_cage_status_once(coordinator)
+    })
 }

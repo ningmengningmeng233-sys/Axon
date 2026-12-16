@@ -999,6 +999,31 @@ export interface WebQuotaSnapshot {
   lastBatchOutcomes?: ReadonlyArray<WebQuotaBatchOutcome>;
 }
 
+export type CageEnvironmentState =
+  | 'unknown'
+  | 'unavailable'
+  | 'locked'
+  | 'missing'
+  | 'action_required'
+  | 'stopped'
+  | 'starting'
+  | 'running';
+
+export type CageNetworkState =
+  | 'unknown'
+  | 'paused'
+  | 'checking'
+  | 'closed'
+  | 'fault'
+  | 'reported_open';
+
+export interface CageView {
+  environment: CageEnvironmentState;
+  network: CageNetworkState;
+  checkedAt: number;
+  expiresAt: number | null;
+}
+
 export interface WebQuotaRevertResult {
   applied: boolean;
   removed: string[];
@@ -1977,4 +2002,6 @@ export const ipc = {
     c<WebQuotaSnapshot>('wq_snapshot', { instance }),
   wqCheck: (instance: InstanceRef = { instanceId: 'default', epoch: 0 }) =>
     c<WebQuotaCheckItem[]>('wq_check', { instance }),
+  cageCandidate: z<boolean>('cage_candidate'),
+  cageStatusOnce: z<CageView>('cage_status_once'),
 };

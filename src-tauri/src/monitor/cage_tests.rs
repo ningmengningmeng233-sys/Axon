@@ -1,9 +1,11 @@
 use crate::monitor::cage::{
-    execute_cage_probe_with_backend, join_cage_executable, map_status_reply_to_cage_view,
-    parse_rfc3339_utc_ms, run_restricted_cli_process, validate_capabilities_reply,
-    validate_install_location_syntax, validate_path_chain_no_reparse, CageEnvironmentState,
-    CageExecutionBackend, CageNetworkState, CageProbeReason, CageQueryCoordinator, CageView,
-    CliCallOutput, MAX_REPORTED_OPEN_TTL_MS, MAX_TOTAL_CLI_OUTPUT_BYTES,
+    cage_candidate_for_window, cage_candidate_with, cage_status_once_for_window,
+    cage_status_once_with, execute_cage_probe_with_backend, join_cage_executable,
+    map_status_reply_to_cage_view, parse_rfc3339_utc_ms, run_restricted_cli_process,
+    validate_capabilities_reply, validate_install_location_syntax, validate_path_chain_no_reparse,
+    verify_cage_label_and_url, CageEnvironmentState, CageExecutionBackend, CageNetworkState,
+    CageProbeReason, CageQueryCoordinator, CageView, CliCallOutput, MAX_REPORTED_OPEN_TTL_MS,
+    MAX_TOTAL_CLI_OUTPUT_BYTES,
 };
 use crate::monitor::cage_trust::{
     classify_trust_error, open_locked_regular_file, read_file_identity_no_reparse,
@@ -1635,4 +1637,117 @@ fn test_status_sanitized_no_projects_paths_or_raw_errors_leaked() {
     assert!(!serialized.contains("config_path"));
     assert!(serialized.contains("\"checkedAt\""));
     assert!(serialized.contains("\"expiresAt\""));
+}
+
+// =========================================================================
+// 7. Window Hard Allowlist & Zero-Side-Effect Tests (P1-02)
+// =========================================================================
+
+#[test]
+fn test_window_allowlist_rejects_five_unauthorized_windows_across_both_commands_with_zero_side_effects() {
+    let engine = crate::monitor::MonitorEngine::new_in_memory(crate::config::CurrencyCode::CNY);
+    let snap_before = engine.get_snapshot();
+    let coord = CageQueryCoordinator::new();
+
+    let unauthorized = [
+        ("ball", "tauri://localhost/ball.html"),
+        ("main", "tauri://localhost/index.html"),
+        ("edge-dock", "tauri://localhost/edge-dock.html"),
+        ("ball-menu", "tauri://localhost/ball-menu.html"),
+        ("approve", "tauri://localhost/approve.html"),
+    ];
+
+    let mut denial_count = 0usize;
+    for (label, url) in unauthorized {
+        // Command 1: cage_candidate -> DENIED, probe never invoked
+        let mut candidate_side_effect = false;
+        let err_cand = cage_candidate_with(label, url, false, || {
+            candidate_side_effect = true;
+            true
+        })
+        .unwrap_err();
+        assert_eq!(err_cand.code, FusionErrorCode::Denied, "label={label}");
+        assert!(!err_cand.retryable, "DENIED must not be retryable");
+        assert!(!candidate_side_effect, "cage_candidate side effect leaked for {label}");
+
+        // Direct entry point also denies
+        let err_cand_direct = cage_candidate_for_window(label, url, false).unwrap_err();
+        assert_eq!(err_cand_direct.code, FusionErrorCode::Denied);
+        denial_count += 1;
+
+        // Command 2: cage_status_once -> DENIED, probe never invoked, seq unchanged
+        let mut status_side_effect = false;
+        let err_stat = cage_status_once_with(label, url, false, || {
+            status_side_effect = true;
+            Ok(CageView::unknown(0))
+        })
+        .unwrap_err();
+        assert_eq!(err_stat.code, FusionErrorCode::Denied, "label={label}");
+        assert!(!err_stat.retryable);
+        assert!(!status_side_effect, "cage_status_once side effect leaked for {label}");
+
+        let err_stat_direct = cage_status_once_for_window(label, url, false, &coord).unwrap_err();
+        assert_eq!(err_stat_direct.code, FusionErrorCode::Denied);
+        denial_count += 1;
+    }
+
+    assert_eq!(denial_count, 10);
+    assert_eq!(coord.current_seq(), 0, "coordinator seq must remain 0 on denied requests");
+    assert_eq!(engine.get_snapshot(), snap_before, "MonitorSnapshot must remain untouched");
+}
+
+#[test]
+fn test_window_allowlist_rejects_remote_origins_wrong_paths_and_credentials_with_zero_side_effects() {
+    let coord = CageQueryCoordinator::new();
+    let bad_urls = [
+        ("https://evil.example/dashboard.html", false),
+        ("http://127.0.0.1:8084/dashboard.html", false),
+        ("http://localhost:1420/dashboard.html", false), // dev URL disallowed when is_dev=false
+        ("chrome-extension://abcdef/dashboard.html", true),
+        ("file:///C:/Users/demo/dashboard.html", true),
+        ("tauri://user:pass@localhost/dashboard.html", true),
+        ("tauri://localhost/index.html", false),
+        ("tauri://localhost/ball.html", false),
+        ("tauri://localhost/", false),
+        ("not a valid url", true),
+    ];
+
+    for (url, is_dev) in bad_urls {
+        let mut side_effect = false;
+        let err1 = cage_candidate_with("dashboard", url, is_dev, || {
+            side_effect = true;
+            true
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, FusionErrorCode::Denied, "url={url}");
+        assert!(!side_effect);
+
+        let err2 = cage_status_once_with("dashboard", url, is_dev, || {
+            side_effect = true;
+            Ok(CageView::unknown(0))
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, FusionErrorCode::Denied, "url={url}");
+        assert!(!side_effect);
+
+        let err2_direct = cage_status_once_for_window("dashboard", url, is_dev, &coord).unwrap_err();
+        assert_eq!(err2_direct.code, FusionErrorCode::Denied, "url={url}");
+    }
+    assert_eq!(coord.current_seq(), 0);
+}
+
+#[test]
+fn test_window_allowlist_accepts_bundled_dashboard_and_dev_dashboard_origins() {
+    for (url, is_dev) in [
+        ("tauri://localhost/dashboard.html", false),
+        ("http://tauri.localhost/dashboard.html", false),
+        ("https://tauri.localhost/dashboard.html", false),
+        ("http://localhost:1420/dashboard.html", true),
+    ] {
+        assert_eq!(
+            verify_cage_label_and_url("dashboard", url, is_dev),
+            Ok(()),
+            "should accept dashboard url={url} is_dev={is_dev}"
+        );
+    }
 }

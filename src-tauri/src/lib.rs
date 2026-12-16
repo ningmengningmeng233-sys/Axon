@@ -404,6 +404,8 @@ pub struct AppRuntimeState {
     native_control: AsyncMutex<Option<NativeControlHandle>>,
     webquota_remote: Arc<crate::webquota::relay::WebQuotaRemoteGate>,
     webquota: Arc<crate::webquota::WebQuotaManager>,
+    #[cfg(all(windows, feature = "fusion-p1"))]
+    cage_coordinator: crate::monitor::cage::CageQueryCoordinator,
 }
 
 static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
@@ -559,6 +561,8 @@ impl AppRuntimeState {
             native_control: AsyncMutex::new(None),
             webquota_remote,
             webquota,
+            #[cfg(all(windows, feature = "fusion-p1"))]
+            cage_coordinator: crate::monitor::cage::CageQueryCoordinator::new(),
         }
     }
 
@@ -728,6 +732,8 @@ impl AppRuntimeState {
             native_control: AsyncMutex::new(None),
             webquota_remote,
             webquota,
+            #[cfg(all(windows, feature = "fusion-p1"))]
+            cage_coordinator: crate::monitor::cage::CageQueryCoordinator::new(),
         })
     }
 
@@ -6968,6 +6974,37 @@ mod commands {
             permission_epoch_valid,
         )
     }
+
+    #[cfg(all(windows, feature = "fusion-p1"))]
+    #[tauri::command]
+    pub fn cage_candidate(
+        window: tauri::WebviewWindow,
+    ) -> Result<bool, crate::webquota::client_tx::FusionError> {
+        crate::monitor::cage::verify_cage_command_window(&window)?;
+        Ok(crate::monitor::cage::has_cage_candidate())
+    }
+
+    #[cfg(all(windows, feature = "fusion-p1"))]
+    #[tauri::command]
+    pub async fn cage_status_once(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::monitor::cage::CageView, crate::webquota::client_tx::FusionError> {
+        crate::monitor::cage::verify_cage_command_window(&window)?;
+        let st = Arc::clone(state.inner());
+        tokio::task::spawn_blocking(move || {
+            crate::monitor::cage::query_cage_status_once(&st.cage_coordinator)
+        })
+        .await
+        .map_err(|_| {
+            crate::webquota::client_tx::FusionError::new(
+                crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                "读取本机状态任务异常终止",
+                true,
+                "retry_later",
+            )
+        })?
+    }
 }
 
 struct LingoNativeBackend {
@@ -7164,8 +7201,11 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![
-            commands::get_app_state,
+        .invoke_handler({
+            macro_rules! build_invoke_handler {
+                ($($extra:path),* $(,)?) => {
+                    tauri::generate_handler![
+                        commands::get_app_state,
             commands::switch_workspace,
             commands::toggle_workspace_readonly,
             commands::trigger_kill_switch,
@@ -7295,7 +7335,19 @@ pub fn run() {
             commands::webquota_preview_revert_antigravity,
             commands::webquota_revert_antigravity,
             commands::webquota_restore_legacy_backup,
-        ])
+            $($extra,)*
+                    ]
+                };
+            }
+            #[cfg(all(windows, feature = "fusion-p1"))]
+            {
+                build_invoke_handler!(commands::cage_candidate, commands::cage_status_once)
+            }
+            #[cfg(not(all(windows, feature = "fusion-p1")))]
+            {
+                build_invoke_handler!()
+            }
+        })
         .on_menu_event(|app, event| {
             handle_menu_action(app, event.id.as_ref());
         })
