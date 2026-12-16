@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "plugin_id": "fusion.p2.mock_recovery_probe",
+  "name": "Minimal Boolean Recovery-Point Probe (Experiment Only)",
+  "experimental": true,
+  "production_shipped": false,
+  "transport": "stdio-ndjson",
+  "entrypoint": "mock_stdio.mjs",
+  "isolation_guarantees": {
+    "real_host_access": false,
+    "filesystem_write": false,
+    "shared_files": false,
+    "network_outbound": false,
+    "listening_ports": false,
+    "main_account_access": false,
+    "phone_access": false,
+    "shell_commands": false,
+    "real_recovery_capability": false
+  },
+  "input_constraints": {
+    "max_utf8_bytes": 4000,
+    "reject_cr": true,
+    "reject_unicode_categories": ["Cc", "Cf", "Zl", "Zp"],
+    "unicode_standard_version": "16.0.0",
+    "reserved_words": [
+      "auto",
+      "default",
+      "admin",
+      "root",
+      "system",
+      "lingohub",
+      "claude",
+      "cage",
+      "recovery",
+      "restore",
+      "exec",
+      "shell",
+      "main",
+      "dashboard",
+      "approve",
+      "ball",
+      "edge-dock",
+      "ball-menu",
+      "secrets",
+      "token",
+      "cookie",
+      "null",
+      "undefined",
+      "true",
+      "false",
+      "localhost"
+    ]
+  },
+  "tools": [
+    {
+      "name": "query_mock_recovery_point",
+      "description": "Read-only experimental probe returning whether a fictional workspace alias has a simulated recovery point.",
+      "readOnlyHint": true,
+      "mutates": false,
+      "inputSchema": {
+        "type": "object",
+        "required": ["workspace_alias"],
+        "additionalProperties": false,
+        "properties": {
+          "workspace_alias": {
+            "type": "string",
+            "minLength": 1,
+            "maxUtf8Bytes": 4000
+          },
+          "simulate_delay_ms": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["has_recovery_point", "synthetic"],
+        "additionalProperties": false,
+        "properties": {
+          "has_recovery_point": { "type": "boolean" },
+          "synthetic": { "type": "boolean", "const": true }
+        }
+      }
+    }
+  ]
+}

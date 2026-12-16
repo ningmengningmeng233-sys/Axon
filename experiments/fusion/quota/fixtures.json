@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "notice": {
+    "pre_call_warning": "显示的可能是旧记录，原应用随后可能联网更新",
+    "fallback_warning": "当前未授权或未连接原应用，仅展示合成占位数据，未读取任何真实凭证"
+  },
+  "constants": {
+    "poll_throttle_ms": 60000,
+    "quota_fresh_ms": 900000,
+    "max_five_hour_pct": 100,
+    "max_seven_day_pct": 100
+  },
+  "base_now_unix": 1765800000,
+  "accounts": [
+    {
+      "id": "000000000000000000000101",
+      "alias": "synthetic-acct-01",
+      "email": "acct-alpha@example.invalid",
+      "organization": "org-synthetic-a",
+      "identity_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "source": "managed",
+      "enabled": true,
+      "code_unlinked": false,
+      "status": "ready",
+      "usage_status": "reported",
+      "usage_checked_at": 1765799880,
+      "quota": {
+        "observed_at": 1765799880,
+        "five_hour": {
+          "used_percentage": 35,
+          "resets_at": 1765810800,
+          "observed_at": 1765799880
+        },
+        "seven_day": {
+          "used_percentage": 60,
+          "resets_at": 1766318400,
+          "observed_at": 1765799880
+        }
+      }
+    },
+    {
+      "id": "000000000000000000000102",
+      "alias": "synthetic-acct-02-zero",
+      "email": "acct-beta@example.invalid",
+      "organization": "",
+      "identity_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+      "source": "managed",
+      "enabled": true,
+      "code_unlinked": false,
+      "status": "ready",
+      "usage_status": "reported",
+      "usage_checked_at": 1765799970,
+      "quota": {
+        "observed_at": 1765799970,
+        "five_hour": {
+          "used_percentage": 0,
+          "resets_at": 1765814400,
+          "observed_at": 1765799970
+        },
+        "seven_day": {
+          "used_percentage": 0,
+          "resets_at": 1766404800,
+          "observed_at": 1765799970
+        }
+      }
+    },
+    {
+      "id": "000000000000000000000103",
+      "alias": "synthetic-acct-03-null",
+      "email": "acct-gamma@example.invalid",
+      "organization": "",
+      "identity_hash": "3333333333333333333333333333333333333333333333333333333333333333",
+      "source": "managed",
+      "enabled": true,
+      "code_unlinked": false,
+      "status": "ready",
+      "usage_status": "unavailable",
+      "usage_checked_at": null,
+      "quota": null
+    },
+    {
+      "id": "000000000000000000000104",
+      "alias": "synthetic-acct-04-default",
+      "email": "acct-default@example.invalid",
+      "organization": "",
+      "identity_hash": "4444444444444444444444444444444444444444444444444444444444444444",
+      "source": "default",
+      "enabled": true,
+      "code_unlinked": false,
+      "status": "ready",
+      "usage_status": "partial",
+      "usage_checked_at": 1765799700,
+      "quota": {
+        "observed_at": 1765799700,
+        "five_hour": {
+          "used_percentage": 25,
+          "resets_at": 1765812000,
+          "observed_at": 1765799700
+        },
+        "seven_day": null
+      }
+    },
+    {
+      "id": "000000000000000000000105",
+      "alias": "synthetic-acct-05-disabled",
+      "email": "acct-disabled@example.invalid",
+      "organization": "",
+      "identity_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+      "source": "managed",
+      "enabled": false,
+      "code_unlinked": false,
+      "status": "ready",
+      "usage_status": "cached",
+      "usage_checked_at": 1765799000,
+      "quota": {
+        "observed_at": 1765799000,
+        "five_hour": {
+          "used_percentage": 50,
+          "resets_at": 1765807200,
+          "observed_at": 1765799000
+        },
+        "seven_day": {
+          "used_percentage": 55,
+          "resets_at": 1766300000,
+          "observed_at": 1765799000
+        }
+      }
+    },
+    {
+      "id": "000000000000000000000106",
+      "alias": "synthetic-acct-06-unlinked",
+      "email": "acct-unlinked@example.invalid",
+      "organization": "",
+      "identity_hash": "6666666666666666666666666666666666666666666666666666666666666666",
+      "source": "managed",
+      "enabled": true,
+      "code_unlinked": true,
+      "status": "signed_out",
+      "usage_status": null,
+      "usage_checked_at": null,
+      "quota": {
+        "observed_at": 1765796000,
+        "five_hour": {
+          "used_percentage": 42,
+          "resets_at": 1765805000,
+          "observed_at": 1765796000
+        },
+        "seven_day": null
+      }
+    }
+  ],
+  "fallback_synthetic_snapshot": {
+    "synthetic": true,
+    "authorized": false,
+    "notice": "当前未授权或未连接原应用，仅展示合成占位数据，未读取任何真实凭证",
+    "accounts": [
+      {
+        "alias": "synthetic-placeholder-01",
+        "source": "synthetic",
+        "usage_status": "unverified",
+        "five_hour_used_pct": null,
+        "seven_day_used_pct": null
+      }
+    ]
+  }
+}
