@@ -1,6 +1,6 @@
 # 智枢（LingoHub）v2.2.0 待 macOS 实机验证清单
 
-> **重要状态声明**：本清单所列全部条目在 Windows 开发主机周期内（截至提交 `7be7ad2b8d4d0ca6982d009e15c7641e06eb349c`）**仅完成了静态代码兼容与条件编译结构核对**，**均【未在 macOS 实机验证】**。在 Apple Silicon（M1–M4）与 Intel（x86_64）macOS 实机完成逐项实测并签收前，**严禁**将以下任一项标注为“已通过”。
+> **重要状态声明**：本清单所列全部条目在 Windows 开发主机周期内（截至提交 `82ad24f34b60e98924f35c6c92404914616790e6`）**仅完成了静态代码兼容与条件编译结构核对**，**均【未在 macOS 实机验证】**。在 Apple Silicon（M1–M4）与 Intel（x86_64）macOS 实机完成逐项实测并签收前，**严禁**将以下任一项标注为“已通过”。
 
 ---
 
@@ -22,8 +22,8 @@
 | 编号 | 验证项 | 代码定位 | 实机验证方法与通过标准 | 状态 |
 |---|---|---|---|---|
 | **MAC-07** | macOS 客户端路径定位 | `connect.rs:74-97` | 验证 `lab` 解析为 `~/Library/Application Support/AGY Lab/model-connections.json`、`original` 解析为 `~/Library/Application Support/Antigravity/model-connections.json`，并联动同目录下 `native-model-slots.json` | **未在 macOS 实机验证** |
-| **MAC-08** | 同卷 `rename` + 目录 `fsync` 原子替换 | `client_tx.rs:655-752, 754-774` | APFS 卷上验证写入同目录 `.lh-stage-*` 临时文件（`mode 0o600`）→ `sync_all()` → `fs::rename` → 父目录 `File::open(parent).sync_all()`；不向客户端目录写新 `.bak-lingohub-*` 或 `.lingohub-meta.json` | **未在 macOS 实机验证** |
-| **MAC-09** | `flock` 跨进程独占锁与私有目录权限 | `client_tx.rs:644-653, 784-879` | 验证 `<state>/fusion/v1/{owners,tx,locks}` 目录权限 `0o700`、状态/锁文件权限 `0o600`；双进程并发对同一 `targetId` 发起预览/提交时 `libc::flock(LOCK_EX | LOCK_NB)` 正确互斥并返回 `BUSY`（且无同键死锁） | **未在 macOS 实机验证** |
+| **MAC-08** | 同卷 `rename` + 目录 `fsync` 原子替换 | `client_tx.rs:653-750, 752-772` | APFS 卷上验证写入同目录 `.lh-stage-*` 临时文件（`mode 0o600`）→ `sync_all()` → `fs::rename` → 父目录 `File::open(parent).sync_all()`；不向客户端目录写新 `.bak-lingohub-*` 或 `.lingohub-meta.json` | **未在 macOS 实机验证** |
+| **MAC-09** | `flock` 跨进程独占锁与私有目录权限 | `client_tx.rs:642-651, 782-877` | 验证 `<state>/fusion/v1/{owners,tx,locks}` 目录权限 `0o700`、状态/锁文件权限 `0o600`；双进程并发对同一 `targetId` 发起预览/提交时 `libc::flock(LOCK_EX | LOCK_NB)` 正确互斥并返回 `BUSY`（且无同键死锁） | **未在 macOS 实机验证** |
 | **MAC-10** | 历史清理与客户端实机重载 | `client_tx.rs` / `slots.rs` | 在 macOS 版 AGY Lab / Antigravity 中验证接入、清理历史孤儿槽位、两次重启/重载客户端后自定义模型下拉框完整可用，撤回后精确恢复基准 `H1`（LF / UTF-8 BOM 保真） | **未在 macOS 实机验证** |
 
 ---
@@ -53,7 +53,7 @@
 
 | 编号 | 验证项 | 代码/脚本定位 | 实机验证方法与通过标准 | 状态 |
 |---|---|---|---|---|
-| **MAC-18** | macOS 目标全量 Rust 单测与集成测试 | `src-tauri/Cargo.toml` | 在 macOS（`aarch64-apple-darwin` 与 `x86_64-apple-darwin`）执行 `cargo test --locked --features fusion-b04 -- --test-threads=4` 与默认 `--locked` 全绿（含 `gate2_shard1_probe_test` 与 `gate2_shard2_probe_test`） | **未在 macOS 实机验证** |
+| **MAC-18** | macOS 目标全量 Rust 单测与集成测试 | `src-tauri/Cargo.toml` | 在 macOS（`aarch64-apple-darwin` 与 `x86_64-apple-darwin`）执行 `cargo test --locked --features fusion-b04 -- --test-threads=4` 与默认 `--locked` 全绿（覆盖全部 **21 个集成测试文件**，含 `gate2_shard1_probe_test`、`gate2_shard1_recheck_probe_test` 与 `gate2_shard2_probe_test`） | **未在 macOS 实机验证** |
 | **MAC-19** | `package_release_mac.sh` 三模式打包 | `scripts/package_release_mac.sh:11-27` | 分别以 `TARGET_MODE=arm64`、`x64`、`universal` 执行打包，确认 `lipo -info` 架构完整、路径脱敏检查（`strings` 无 `/Users/runner`/`e2e-test-hooks`）、`codesign --verify --deep --strict` 通过 | **未在 macOS 实机验证** |
 | **MAC-20** | 产物洁净与隐私正则门禁 | `scripts/package_release_mac.sh:244,264` | 核验 `智枢-Gemini网页伴侣扩展.zip`、`便携压缩包.zip`、`安装包.dmg` 与 `SHA256SUMS-mac.txt`，确认不包含 `vendor/webquota`、`runtime/python`、`experiments/fusion`、`cage_trust`、`gemini.db` 等禁用项 | **未在 macOS 实机验证** |
 | **MAC-21** | Gatekeeper 隔离放行与首次启动体验 | `scripts/package_release_mac.sh:95-145` | 模拟从浏览器下载带 `com.apple.quarantine` 标记的 `.dmg` / `.zip`，在 macOS 15+ 实机验证拖拽安装及「首次打开点我（一键解除苹果拦截）.command」可正常解除隔离并拉起悬浮球 | **未在 macOS 实机验证** |
