@@ -1,3 +1,9 @@
+#[cfg(all(windows, feature = "fusion-p1"))]
+pub mod cage;
+#[cfg(all(test, windows, feature = "fusion-p1"))]
+mod cage_tests;
+#[cfg(all(windows, feature = "fusion-p1"))]
+pub mod cage_trust;
 pub mod daily_spend;
 pub mod export;
 pub mod limits;
