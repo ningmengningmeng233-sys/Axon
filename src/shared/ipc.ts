@@ -822,6 +822,8 @@ export interface WebQuotaStatus {
   last_error: string | null;
   proxy_ok: boolean;
   extension_last_sync_ms: number | null;
+  real_quotas?: ReadonlyArray<AccountRealQuotaDto>;
+  slot_alerts?: ReadonlyArray<{ label: string; alert: SlotSyncAlertDto }>;
 }
 
 export interface WebQuotaTestPromptResult {
@@ -999,6 +1001,119 @@ export interface WebQuotaSnapshot {
   trend12h?: ReadonlyArray<WebQuotaHourlyPoint>;
   breakdown?: ReadonlyArray<WebQuotaBreakdownRow>;
   lastBatchOutcomes?: ReadonlyArray<WebQuotaBatchOutcome>;
+  realQuotas?: ReadonlyArray<AccountRealQuotaDto>;
+  real_quotas?: ReadonlyArray<AccountRealQuotaDto>;
+  slotAlerts?: ReadonlyArray<{ accountAlias: string; alert: SlotSyncAlertDto }>;
+}
+
+export type AccountTierGroup = 'ultra' | 'pro' | 'free' | 'unknown';
+
+export interface AccountRealQuotaDto {
+  account_id: number;
+  label?: string;
+  tier_group: AccountTierGroup;
+  remain_5h_pct: number | null;
+  remain_5h_text: string;
+  remain_7d_pct: number | null;
+  remain_7d_text: string;
+  credits: number | null;
+  is_stale: boolean;
+  observed_at_ms: number;
+  error_code: string | null;
+}
+
+export type EnvCheckSeverity = 'ok' | 'warn' | 'block';
+
+export interface EnvCheckItemDto {
+  id: string;
+  title: string;
+  passed: boolean;
+  severity: EnvCheckSeverity;
+  summary: string;
+  fix_hint: string | null;
+}
+
+export type SlotPlatform =
+  | 'claude'
+  | 'codex'
+  | 'gemini_web'
+  | 'gemini_cli'
+  | 'Claude'
+  | 'Codex'
+  | 'GeminiWeb'
+  | 'GeminiCli';
+
+export type SlotSyncAlertDto =
+  | { kind: 'IdentityOrTierDrift'; expected: string; observed: string }
+  | { kind: 'NodeMissingOrBlocked'; reason?: string | null }
+  | { IdentityOrTierDrift: { expected: string; observed: string } }
+  | 'NodeMissingOrBlocked';
+
+export interface AccountSlotDto {
+  slot_id: string;
+  platform: SlotPlatform;
+  label: string;
+  bound_node_id: string | null;
+  bound_node_label?: string | null;
+  dedicated_port: number;
+  region_label?: string | null;
+  country_code?: string | null;
+  capsule_tz?: string | null;
+  is_residential?: boolean;
+  guard_state?: 'stopped' | 'verifying' | 'protected' | 'tripped_reject';
+  trip_reason?: string | null;
+  last_known_tier: AccountTierGroup;
+  active_alert: SlotSyncAlertDto | null;
+  real_quota?: AccountRealQuotaDto | null;
+}
+
+export interface EnvNodeSummaryDto {
+  id: string;
+  name: string;
+  protocol: string;
+  dialer_proxy_id: string | null;
+  expected_country: string | null;
+  is_residential?: boolean;
+}
+
+export interface EnvShieldSnapshotDto {
+  enabled: boolean;
+  protected_channels: number;
+  clash_bypass_active: boolean;
+  physical_iface: string | null;
+  active_front_node_id: string | null;
+  active_landing_node_id: string | null;
+  nodes: ReadonlyArray<EnvNodeSummaryDto>;
+  slots: ReadonlyArray<AccountSlotDto>;
+  real_quotas?: ReadonlyArray<AccountRealQuotaDto>;
+  host_checks?: ReadonlyArray<EnvCheckItemDto>;
+  phone_checks?: ReadonlyArray<EnvCheckItemDto>;
+  tripped_reason?: string | null;
+}
+
+export interface SaveNodeChainReq {
+  action?: 'bind_chain' | 'add_static_node' | 'import_subscription';
+  front_node_id?: string | null;
+  landing_node_id?: string | null;
+  slot_id?: string | null;
+  node_name?: string | null;
+  protocol?: string | null;
+  server?: string | null;
+  port?: number | null;
+  username?: string | null;
+  secret?: string | null;
+  expected_country?: string | null;
+  subscription_url?: string | null;
+}
+
+export interface CapsuleLaunchResultDto {
+  ok: boolean;
+  slot_id: string;
+  kind: 'browser' | 'terminal';
+  dedicated_port: number;
+  iana_tz: string;
+  bcp47_lang: string;
+  message: string;
 }
 
 export type CageEnvironmentState =
@@ -2007,4 +2122,18 @@ export const ipc = {
     c<WebQuotaCheckItem[]>('wq_check', { instance }),
   cageCandidate: z<boolean>('cage_candidate'),
   cageStatusOnce: z<CageView>('cage_status_once'),
+  envShieldSnapshot: z<EnvShieldSnapshotDto>('env_shield_snapshot'),
+  envShieldSaveNodeOrChain: (req: SaveNodeChainReq) =>
+    c<EnvShieldSnapshotDto>('env_shield_save_node_or_chain', { req }),
+  envShieldOpenSlotCapsule: (slotId: string, kind: 'browser' | 'terminal') =>
+    c<CapsuleLaunchResultDto>('env_shield_open_slot_capsule', { slotId, slot_id: slotId, kind }),
+  envShieldRunCheck: (target: 'host' | 'phone', targetCountry = 'US') =>
+    c<EnvCheckItemDto[]>('env_shield_run_check', { target, targetCountry, target_country: targetCountry }),
+  webquotaRefreshRealQuota: z<AccountRealQuotaDto[]>('webquota_refresh_real_quota'),
 };
+
+export const envShieldSnapshot = ipc.envShieldSnapshot;
+export const envShieldSaveNodeOrChain = ipc.envShieldSaveNodeOrChain;
+export const envShieldOpenSlotCapsule = ipc.envShieldOpenSlotCapsule;
+export const envShieldRunCheck = ipc.envShieldRunCheck;
+export const webquotaRefreshRealQuota = ipc.webquotaRefreshRealQuota;

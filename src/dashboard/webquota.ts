@@ -4,7 +4,9 @@ import {
   formatIpcError,
   ipc,
   isTauriRuntime,
+  type AccountRealQuotaDto,
   type BatchOutcomeStatus,
+  type SlotSyncAlertDto,
   type WebQuotaBatchOutcome,
   type WebQuotaCheckItem,
   type WebQuotaHourlyPoint,
@@ -40,6 +42,22 @@ const OUTS: Record<BatchOutcomeStatus, [string, string]> = {
   failed: ['err', '失败'],
   unchanged: ['muted', '未改变'],
 };
+const TIERS: Record<string, string> = { ultra: 'Ultra', pro: 'Pro', free: '免费档', unknown: '待识别' };
+
+function readDashDrift(a: SlotSyncAlertDto | null | undefined): { expected: string; observed: string } | null {
+  if (!a || typeof a !== 'object') return null;
+  if ('kind' in a && a.kind === 'IdentityOrTierDrift') return a;
+  if ('IdentityOrTierDrift' in a && a.IdentityOrTierDrift) return a.IdentityOrTierDrift;
+  return null;
+}
+
+export function renderDashRealQuotaHtml(q: AccountRealQuotaDto): string {
+  const mkBar = (lbl: string, pct: number | null, txt: string) => {
+    const w = typeof pct === 'number' && Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : 0;
+    return `<small class="wq-r">${lbl} ${escapeXml(txt || `${w}%`)}<span class="fp-dk" style="width:42px"><span class="fp-df" style="width:${w}%"></span></span></small>`;
+  };
+  return `<span class="wq-r"><span class="fp-tg ${q.tier_group === 'free' ? 'warn' : 'info'}">${TIERS[q.tier_group] ?? '待识别'}</span>${mkBar('5h余', q.remain_5h_pct, q.remain_5h_text)}${mkBar('周余', q.remain_7d_pct, q.remain_7d_text)}${q.is_stale ? '<span class="fp-tg muted">缓存</span>' : ''}</span>`;
+}
 
 export function summarizeCheckCounts(items: readonly WebQuotaCheckItem[]) {
   const c = { ok: 0, fail: 0, disabled: 0, unverified: 0, total: items.length };
@@ -85,7 +103,7 @@ export function createDashboardWebQuotaSection(
   opts: { showToast: (m: string) => void; enableB04?: boolean },
 ): DashboardWebQuotaController {
   const b04On = b04Compiled && (opts.enableB04 ?? true);
-  let snap: WebQuotaSnapshot | null = null, chks: WebQuotaCheckItem[] | null = null;
+  let snap: WebQuotaSnapshot | null = null, chks: WebQuotaCheckItem[] | null = null, rqs: AccountRealQuotaDto[] | null = null;
   let busy = false, active = false, disposed = false, open = false, bdOpen = false, inFlight = false, freshAt = 0, wasFresh = false;
   let tPoll: ReturnType<typeof setInterval> | null = null;
   let tTick: ReturnType<typeof setInterval> | null = null;
@@ -173,8 +191,12 @@ export function createDashboardWebQuotaSection(
         body += `<div class="wq-r wq-batch">${bt('data-w="all"', sc === snap.accounts.length ? '取消' : '全选')}${bt('data-w="b-en"', `批量启用(${sc})`, busy || !sc)}${bt('data-w="b-dis"', `批量停用(${sc})`, busy || !sc)}</div>`;
       }
 
+      const quotas = rqs ?? snap.realQuotas ?? snap.real_quotas ?? [];
       body += snap.accounts.length
-        ? snap.accounts.map((a) => `<div class="wq-chk wq-r"><span class="wq-r">${b04On && canToggle ? `<input type="checkbox" data-sel="${escapeXml(a.accountAlias)}"${sel.has(a.accountAlias) ? ' checked' : ''}${d}>` : ''}<b>${escapeXml(a.accountAlias)}</b>${tg(a.state === 'ready' ? 'ok' : a.state === 'stopped' ? 'muted' : 'warn', ACCS[a.state] ?? '异常')}</span><span class="wq-r"><small>${a.rolling5hUnits}/${a.rolling5hRequests}次</small>${canToggle ? bt(`data-a="${escapeXml(a.accountAlias)}" data-e="${a.state === 'stopped' ? 1 : 0}"`, a.state === 'stopped' ? '启用' : '停用') : m === 'attached' ? '<small>只读</small>' : ''}</span></div>`).join('')
+        ? snap.accounts.map((a, idx) => {
+            const q = quotas.find((it) => it.label === a.accountAlias || it.account_id === idx);
+            return `<div class="wq-chk wq-r"><span class="wq-r">${b04On && canToggle ? `<input type="checkbox" data-sel="${escapeXml(a.accountAlias)}"${sel.has(a.accountAlias) ? ' checked' : ''}${d}>` : ''}<b>${escapeXml(a.accountAlias)}</b>${tg(a.state === 'ready' ? 'ok' : a.state === 'stopped' ? 'muted' : 'warn', ACCS[a.state] ?? '异常')}${q ? renderDashRealQuotaHtml(q) : ''}</span><span class="wq-r"><small>${a.rolling5hUnits}/${a.rolling5hRequests}次</small>${canToggle ? bt(`data-a="${escapeXml(a.accountAlias)}" data-e="${a.state === 'stopped' ? 1 : 0}"`, a.state === 'stopped' ? '启用' : '停用') : m === 'attached' ? '<small>只读</small>' : ''}</span></div>`;
+          }).join('')
         : '<small>暂无账号</small>';
 
       if (b04On && snap.lastBatchOutcomes?.length) {
@@ -187,8 +209,14 @@ export function createDashboardWebQuotaSection(
       body += `<small>体检:通过${c.ok} 需处理${c.fail} 未启用${c.disabled} 未验证${c.unverified}</small><div class="wq-kpis">${chks.map((it) => `<div class="wq-chk wq-r is-${it.state}"><span>${it.id < 10 ? 0 : ''}${it.id}${CHKS[it.id - 1] ?? ''}</span>${tg(it.state === 'ok' ? 'ok' : it.state === 'fail' ? 'err' : it.state === 'unverified' ? 'warn' : 'muted', STS[it.state])}<small>${ACTS[it.nextAction]}</small></div>`).join('')}</div>`;
     }
 
+    const drifts = (snap?.slotAlerts ?? [])
+      .map((x) => ({ alias: x.accountAlias, d: readDashDrift(x.alert) }))
+      .filter((x): x is { alias: string; d: { expected: string; observed: string } } => x.d !== null);
+    const driftHtml = drifts.length
+      ? `<div class="fp-vb is-warn" role="alert"><b>检测到账号串位或套餐掉档，已冻结防覆盖：</b><span>${drifts.map((x) => `${escapeXml(x.alias)}(${escapeXml(x.d.expected)}→${escapeXml(x.d.observed)})`).join('；')}</span></div>`
+      : '';
     wasFresh = isWebQuotaFresh(snap, freshAt);
-    host.innerHTML = `<section class="dash-panel-card fp-s"><div class="wq-r"><div class="wq-r"><span class="dash-section-title">网页额度</span>${tg(m === 'managed' || m === 'attached' ? 'ok' : 'muted', MODES[m])}${snap && m !== 'unavailable' ? tg(wasFresh ? 'ok' : 'warn', wasFresh ? '实时' : '待刷') : ''}</div><div class="wq-r">${bt('data-w="check"', busy ? '检查中' : '12项体检')}${bt('data-w="refresh"', '刷新')}${snap?.capabilityFlags.canStartStopEngine ? bt(`data-w="${on ? 'stop' : 'start'}"`, on ? '停用' : '开启') : ''}</div></div><div class="wq-kpis">${kpi('引擎', snap ? `${MODES[m]}·${snap.instanceId}` : '未开启')}${kpi('近5h', r ? formatRolling5hText(r) : '未知(仅启用后)')}${kpi('负载', g ? `RPH ${g.rph}/${g.rphLimit ?? '-'} RPM ${g.rpm}/${g.rpmLimit ?? '-'} 并发 ${g.inflight}/${g.inflightLimit ?? '-'}${g.localRejectedCount ? ` 拒${g.localRejectedCount}` : ''}` : '未启用')}${kpi('检查', snap?.checkedAt ? formatRelativeTime(snap.checkedAt) : '未检查')}</div><details class="fp-det"${open ? ' open' : ''}><summary>详情(${b04On ? '趋势/分组/' : ''}倒计时/12项体检/账号)</summary><div class="fp-s">${body}</div></details></section>`;
+    host.innerHTML = `<section class="dash-panel-card fp-s"><div class="wq-r"><div class="wq-r"><span class="dash-section-title">网页额度</span>${tg(m === 'managed' || m === 'attached' ? 'ok' : 'muted', MODES[m])}${snap && m !== 'unavailable' ? tg(wasFresh ? 'ok' : 'warn', wasFresh ? '实时' : '待刷') : ''}</div><div class="wq-r">${bt('data-w="rq"', '真额度')}${bt('data-w="check"', busy ? '检查中' : '12项体检')}${bt('data-w="refresh"', '刷新')}${snap?.capabilityFlags.canStartStopEngine ? bt(`data-w="${on ? 'stop' : 'start'}"`, on ? '停用' : '开启') : ''}</div></div>${driftHtml}<div class="wq-kpis">${kpi('引擎', snap ? `${MODES[m]}·${snap.instanceId}` : '未开启')}${kpi('近5h', r ? formatRolling5hText(r) : '未知(仅启用后)')}${kpi('负载', g ? `RPH ${g.rph}/${g.rphLimit ?? '-'} RPM ${g.rpm}/${g.rpmLimit ?? '-'} 并发 ${g.inflight}/${g.inflightLimit ?? '-'}${g.localRejectedCount ? ` 拒${g.localRejectedCount}` : ''}` : '未启用')}${kpi('检查', snap?.checkedAt ? formatRelativeTime(snap.checkedAt) : '未检查')}</div><details class="fp-det"${open ? ' open' : ''}><summary>详情(${b04On ? '趋势/分组/' : ''}倒计时/12项体检/账号)</summary><div class="fp-s">${body}</div></details></section>`;
     const dEl = host.querySelector('details');
     if (dEl) dEl.ontoggle = () => { open = dEl.open; };
   };
@@ -206,7 +234,13 @@ export function createDashboardWebQuotaSection(
     const t = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-w],[data-a]') : null;
     if (!t) return;
     const act = t.dataset.w;
-    if (act === 'check') void run(async () => {
+    if (act === 'rq') void run(async () => {
+      if (document.hidden) return;
+      open = true;
+      rqs = await ipc.webquotaRefreshRealQuota();
+      opts.showToast('已更新真实 5h / 周剩余额度');
+    });
+    else if (act === 'check') void run(async () => {
       open = true;
       chks = await ipc.wqCheck(snap ? { instanceId: snap.instanceId, epoch: snap.epoch } : { instanceId: 'default', epoch: 0 });
       const c = summarizeCheckCounts(chks);

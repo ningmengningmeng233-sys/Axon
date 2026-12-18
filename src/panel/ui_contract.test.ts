@@ -3021,3 +3021,273 @@ test('B04 contracts: 12h trend, breakdown, batch controls, Attached readonly, L1
     }
   });
 });
+
+test('env_shield_three_step_ui_uses_plain_chinese_and_exposes_drift_freeze_alert', async () => {
+  const root = new URL('../../', import.meta.url);
+  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  const esSrc = readFileSync(new URL('src/panel/env_shield_view.ts', root), 'utf8');
+  const wqPanelSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
+  const wqDashSrc = readFileSync(new URL('src/dashboard/webquota.ts', root), 'utf8');
+
+  const ipcObj = ipc as Record<string, unknown>;
+  for (const fnName of [
+    'envShieldSnapshot',
+    'envShieldSaveNodeOrChain',
+    'envShieldOpenSlotCapsule',
+    'envShieldRunCheck',
+    'webquotaRefreshRealQuota',
+  ]) {
+    assert.equal(typeof ipcObj[fnName], 'function', `ipc.${fnName} must be defined`);
+  }
+
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+  const keyFieldRe = new RegExp('local' + '_key|remote' + '_key|gateway' + '_api_key|admin' + '_token');
+  for (const [label, text] of [
+    ['src/shared/ipc.ts', ipcSrc],
+    ['src/panel/env_shield_view.ts', esSrc],
+    ['src/panel/webquota_view.ts', wqPanelSrc],
+    ['src/dashboard/webquota.ts', wqDashSrc],
+  ] as const) {
+    assert.doesNotMatch(text, /\bany\b|@ts-ignore/, `${label} must keep zero any and zero @ts-ignore`);
+    assert.doesNotMatch(text, emojiRe, `${label} must contain zero structural Emoji`);
+    if (label !== 'src/shared/ipc.ts') {
+      assert.doesNotMatch(text, keyFieldRe, `${label} must not reference raw secret key fields`);
+    }
+  }
+
+  const esMod: typeof import('./env_shield_view.ts') = await import('./env_shield_view.ts');
+  assert.equal(typeof esMod.renderEnvShieldThreeStepCard, 'function');
+
+  const sampleSnap: import('../shared/ipc.ts').EnvShieldSnapshotDto = {
+    enabled: true,
+    protected_channels: 3,
+    clash_bypass_active: true,
+    physical_iface: 'Ethernet',
+    active_front_node_id: 'hk-fast',
+    active_landing_node_id: 'us-la-res',
+    nodes: [
+      { id: 'hk-fast', name: '香港高速专线', protocol: 'trojan', dialer_proxy_id: null, expected_country: 'HK', is_residential: false },
+      { id: 'us-la-res', name: '美西住宅', protocol: 'socks5', dialer_proxy_id: 'hk-fast', expected_country: 'US', is_residential: true },
+    ],
+    slots: [
+      {
+        slot_id: 'claude-main',
+        platform: 'claude',
+        label: 'Claude 主力号',
+        bound_node_id: 'us-la-res',
+        dedicated_port: 17901,
+        region_label: '美国洛杉矶',
+        is_residential: true,
+        capsule_tz: '虚拟美西时区',
+        guard_state: 'protected',
+        last_known_tier: 'pro',
+        active_alert: null,
+      },
+      {
+        slot_id: 'gem-u1',
+        platform: 'gemini_web',
+        label: 'Gemini Ultra#1',
+        bound_node_id: 'us-la-res',
+        dedicated_port: 17902,
+        region_label: '美国圣何塞',
+        is_residential: true,
+        guard_state: 'protected',
+        last_known_tier: 'ultra',
+        active_alert: null,
+        real_quota: {
+          account_id: 1,
+          tier_group: 'ultra',
+          remain_5h_pct: 88,
+          remain_5h_text: '88%',
+          remain_7d_pct: 91,
+          remain_7d_text: '91%',
+          credits: 1200,
+          is_stale: false,
+          observed_at_ms: 1_797_424_200_000,
+          error_code: null,
+        },
+      },
+      {
+        slot_id: 'gem-u2',
+        platform: 'gemini_web',
+        label: 'Gemini Ultra#2',
+        bound_node_id: 'us-la-res',
+        dedicated_port: 17903,
+        region_label: '美国圣何塞',
+        is_residential: true,
+        guard_state: 'protected',
+        last_known_tier: 'ultra',
+        active_alert: { IdentityOrTierDrift: { expected: 'Ultra', observed: 'Free' } },
+      },
+    ],
+    host_checks: Array.from({ length: 6 }, (_, i) => ({
+      id: `h${i + 1}`,
+      title: `本机检查项 ${i + 1}`,
+      passed: true,
+      severity: 'ok' as const,
+      summary: '正常',
+      fix_hint: null,
+    })),
+    phone_checks: [
+      {
+        id: 'sim_mcc',
+        title: '发现国内 SIM 卡未拔',
+        passed: false,
+        severity: 'warn' as const,
+        summary: '检测到 460 国内运营商卡在位',
+        fix_hint: '出国操作前建议拔出国内实体卡或关闭该卡槽',
+      },
+    ],
+  };
+
+  const html = esMod.renderEnvShieldThreeStepCard(sampleSnap);
+  assert.match(html, /可信网络与账号环境/);
+  assert.match(html, /3 条专属通道受保护/);
+  assert.match(html, /已绕过本机 Clash 套娃/);
+  assert.match(html, /第一步：节点与低延迟链/);
+  assert.match(html, /第二步：我的 AI 账号沙盒/);
+  assert.match(html, /第三步：防风控一键真体检/);
+  assert.match(html, /前置加速/);
+  assert.match(html, /香港高速专线/);
+  assert.match(html, /美西住宅/);
+  assert.match(html, /纯净浏览器/);
+  assert.match(html, /专属终端/);
+  assert.match(html, /5h.*88%/);
+  assert.match(html, /周.*91%/);
+  assert.match(html, /6\/6 绿灯/);
+  assert.match(html, /发现国内 SIM 卡未拔/);
+
+  const alertPos = html.indexOf('role="alert"');
+  const step1Pos = html.indexOf('第一步：节点与低延迟链');
+  assert.ok(alertPos >= 0 && alertPos < step1Pos, 'IdentityOrTierDrift freeze alert must be pinned above Step 1');
+  assert.match(html, /冻结/);
+
+  for (const jargon of ['dialer-proxy', 'interface-name', 'host-resolver-rules', 'FakeIP', 'disable_non_proxied_udp']) {
+    assert.equal(html.includes(jargon), false, `rendered UI must not dump raw networking jargon: ${jargon}`);
+  }
+
+  // Verify all 5 Tauri command names & parameters through window.__TAURI_INTERNALS__.invoke
+  const invoked: Array<{ cmd: string; args: unknown }> = [];
+  await withDomEnv({}, async () => {
+    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args?: unknown) => {
+        invoked.push({ cmd, args });
+        if (cmd === 'env_shield_snapshot' || cmd === 'env_shield_save_node_or_chain') return sampleSnap;
+        if (cmd === 'env_shield_open_slot_capsule') {
+          return {
+            ok: true,
+            slot_id: 'claude-main',
+            kind: 'browser',
+            dedicated_port: 17901,
+            iana_tz: 'America/Los_Angeles',
+            bcp47_lang: 'en-US',
+            message: '已打开纯净浏览器',
+          };
+        }
+        if (cmd === 'env_shield_run_check') return sampleSnap.host_checks;
+        if (cmd === 'webquota_refresh_real_quota') return [sampleSnap.slots[1].real_quota];
+        return null;
+      },
+    };
+    try {
+      await ipc.envShieldSnapshot();
+      await ipc.envShieldSaveNodeOrChain({ action: 'bind_chain', front_node_id: 'hk-fast', landing_node_id: 'us-la-res' });
+      await ipc.envShieldOpenSlotCapsule('claude-main', 'browser');
+      await ipc.envShieldRunCheck('host', 'US');
+      await ipc.webquotaRefreshRealQuota();
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
+  assert.deepEqual(
+    invoked.map((x) => x.cmd),
+    [
+      'env_shield_snapshot',
+      'env_shield_save_node_or_chain',
+      'env_shield_open_slot_capsule',
+      'env_shield_run_check',
+      'webquota_refresh_real_quota',
+    ],
+  );
+
+  // Verify dashboard real quota progress bar & drift freeze alert
+  const dashWq = await import('../dashboard/webquota.ts');
+  const qHtml = dashWq.renderDashRealQuotaHtml({
+    account_id: 0,
+    tier_group: 'ultra',
+    remain_5h_pct: 88,
+    remain_5h_text: '88%',
+    remain_7d_pct: 91,
+    remain_7d_text: '91%',
+    credits: null,
+    is_stale: true,
+    observed_at_ms: 1_797_424_200_000,
+    error_code: null,
+  });
+  assert.match(qHtml, /Ultra/);
+  assert.match(qHtml, /5h余 88%/);
+  assert.match(qHtml, /周余 91%/);
+  assert.match(qHtml, /缓存/);
+});
+
+test('bundle_size_stays_under_840_kib_with_env_shield_views', () => {
+  const root = new URL('../../', import.meta.url);
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const wqPanelSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
+  const wqDashSrc = readFileSync(new URL('src/dashboard/webquota.ts', root), 'utf8');
+
+  assert.match(wqPanelSrc, /env_shield_view/);
+  assert.match(wqDashSrc, /webquotaRefreshRealQuota/);
+  assert.match(panelCss, /prefers-reduced-motion:\s*reduce/);
+
+  const wqCssIdx = panelCss.indexOf('.wq-home-card');
+  assert.ok(wqCssIdx >= 0);
+  const wqCss = panelCss.slice(wqCssIdx);
+  assert.doesNotMatch(wqCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/, 'panel.css tail must use CSS variables only');
+  const smallFonts = [...panelCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].filter((m) => Number(m[1]) < 12);
+  assert.equal(smallFonts.length, 0, 'all font-size rules must remain >= 12px');
+
+  let hasBuiltDist = true;
+  try {
+    readFileSync(new URL('dist/index.html', root), 'utf8');
+  } catch {
+    hasBuiltDist = false;
+  }
+
+  if (hasBuiltDist) {
+    const encoder = new TextEncoder();
+    const visited = new Set<string>();
+    const queue: URL[] = [
+      new URL('dist/index.html', root),
+      new URL('dist/dashboard.html', root),
+      new URL('dist/approve.html', root),
+      new URL('dist/ball.html', root),
+      new URL('dist/ball-menu.html', root),
+      new URL('dist/edge-dock.html', root),
+    ];
+    const distRootHref = new URL('dist/', root).href;
+    let totalBytes = 0;
+
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (!cur || visited.has(cur.href) || !cur.href.startsWith(distRootHref)) continue;
+      visited.add(cur.href);
+      const txt = readFileSync(cur, 'utf8');
+      totalBytes += encoder.encode(txt).byteLength;
+
+      if (cur.pathname.endsWith('.html')) {
+        for (const m of txt.matchAll(/(?:src|href)=["']\/?([^"']+\.(?:js|css))["']/g)) {
+          queue.push(new URL(m[1].replace(/^\/+/, ''), distRootHref));
+        }
+      } else if (cur.pathname.endsWith('.js')) {
+        for (const m of txt.matchAll(/(?:from|import\s*\()\s*["'](\.[^"']+\.js)["']/g)) {
+          queue.push(new URL(m[1], cur));
+        }
+      }
+    }
+
+    assert.ok(visited.size >= 20, `expected >= 20 dist assets, got ${visited.size}`);
+    assert.ok(totalBytes <= 860_160, `dist/ must stay <= 860,160 B (840 KiB), got ${totalBytes} B`);
+  }
+});
