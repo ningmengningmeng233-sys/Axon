@@ -115,6 +115,10 @@ impl AppDataPaths {
         self.root.join("webquota_usage.json")
     }
 
+    pub fn env_shield_dir(&self) -> PathBuf {
+        self.root.join("env_shield")
+    }
+
     pub fn fusion_dir(&self) -> PathBuf {
         self.root.join("fusion").join("v1")
     }
@@ -698,6 +702,71 @@ fn default_webquota_proxy_url() -> String {
     "auto".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetMode {
+    Off,
+    #[default]
+    Apply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverflowMode {
+    #[default]
+    Window,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardMode {
+    Off,
+    #[default]
+    Observe,
+    CorrectOnce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSourceMode {
+    Local,
+    #[default]
+    WebReal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvProxyMode {
+    #[default]
+    WorkspacePorts,
+    EnhancedTun,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvShieldConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: EnvProxyMode,
+    #[serde(default)]
+    pub preferred_physical_iface: Option<String>,
+    #[serde(default = "default_true")]
+    pub strict_media_scrub: bool,
+}
+
+impl Default for EnvShieldConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: EnvProxyMode::WorkspacePorts,
+            preferred_physical_iface: None,
+            strict_media_scrub: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebQuotaConfig {
@@ -712,6 +781,16 @@ pub struct WebQuotaConfig {
     pub disabled_accounts: Vec<String>,
     #[serde(default = "default_true")]
     pub reuse_existing: bool,
+    #[serde(default)]
+    pub budget_mode: BudgetMode,
+    #[serde(default)]
+    pub overflow_mode: OverflowMode,
+    #[serde(default)]
+    pub guard_mode: GuardMode,
+    #[serde(default)]
+    pub quota_source: QuotaSourceMode,
+    #[serde(default = "default_true")]
+    pub scrub_upload_metadata: bool,
 }
 
 impl Default for WebQuotaConfig {
@@ -724,6 +803,11 @@ impl Default for WebQuotaConfig {
             proxy_url: default_webquota_proxy_url(),
             disabled_accounts: Vec::new(),
             reuse_existing: true,
+            budget_mode: BudgetMode::Apply,
+            overflow_mode: OverflowMode::Window,
+            guard_mode: GuardMode::Observe,
+            quota_source: QuotaSourceMode::WebReal,
+            scrub_upload_metadata: true,
         }
     }
 }
@@ -803,6 +887,8 @@ pub struct AppConfig {
     pub pinky_bridge_enabled: bool,
     #[serde(default)]
     pub webquota: WebQuotaConfig,
+    #[serde(default)]
+    pub env_shield: EnvShieldConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1029,6 +1115,7 @@ impl Default for AppConfig {
             remote_config_fallback_url: None,
             pinky_bridge_enabled: false,
             webquota: WebQuotaConfig::default(),
+            env_shield: EnvShieldConfig::default(),
         }
     }
 }
@@ -2322,5 +2409,27 @@ mod merge_config_tests {
         assert!(!dbg.contains("secret-wq-gw-9983"));
         assert!(!dbg.contains("secret-wq-admin-9984"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn v23_config_defaults_and_legacy_json_compat() {
+        let legacy_json = r#"{"port": 4000, "webquota": {"enabled": true}}"#;
+        let cfg: AppConfig = serde_json::from_slice(legacy_json.as_bytes()).unwrap();
+        assert!(cfg.webquota.enabled);
+        assert_eq!(cfg.webquota.budget_mode, BudgetMode::Apply);
+        assert_eq!(cfg.webquota.overflow_mode, OverflowMode::Window);
+        assert_eq!(cfg.webquota.guard_mode, GuardMode::Observe);
+        assert_eq!(cfg.webquota.quota_source, QuotaSourceMode::WebReal);
+        assert!(cfg.webquota.scrub_upload_metadata);
+
+        assert!(!cfg.env_shield.enabled);
+        assert_eq!(cfg.env_shield.mode, EnvProxyMode::WorkspacePorts);
+        assert_eq!(cfg.env_shield.preferred_physical_iface, None);
+        assert!(cfg.env_shield.strict_media_scrub);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(dir.path()).unwrap();
+        assert_eq!(paths.env_shield_dir(), paths.root.join("env_shield"));
     }
 }

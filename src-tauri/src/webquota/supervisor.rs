@@ -977,6 +977,7 @@ async fn spawn_and_wait_ready(
 pub struct RuntimeConfigVerifyReport {
     pub web_channel: bool,
     pub multi_turn: bool,
+    pub strict_model: bool,
     pub max_prompt_bytes: i64,
     pub stream_idle_timeout_sec: i64,
     pub request_timeout_sec: i64,
@@ -1007,6 +1008,7 @@ pub async fn apply_runtime_config_verified(
         ("web_channel", true),
         ("multi_turn", false),
         ("auto_delete_conversation", true),
+        ("strict_model", true),
     ];
     const INT_TUNING: &[(&str, i64)] = &[
         ("max_prompt_bytes", 128000),
@@ -1070,6 +1072,7 @@ pub async fn apply_runtime_config_verified(
     Ok(RuntimeConfigVerifyReport {
         web_channel: true,
         multi_turn: false,
+        strict_model: true,
         max_prompt_bytes: 128000,
         stream_idle_timeout_sec: 180,
         request_timeout_sec: 360,
@@ -1352,6 +1355,7 @@ mod tests {
             .unwrap();
         assert!(report.web_channel);
         assert!(!report.multi_turn);
+        assert!(report.strict_model);
         assert_eq!(report.max_prompt_bytes, 128000);
         assert_eq!(report.stream_idle_timeout_sec, 180);
         assert_eq!(report.request_timeout_sec, 360);
@@ -1426,6 +1430,8 @@ mod tests {
         assert!(body.get("deploy").is_none());
         assert_eq!(body["retry_attempts"], 2);
         assert_eq!(body["web_channel"], true);
+        assert_eq!(body["multi_turn"], false);
+        assert_eq!(body["strict_model"], true);
         assert_eq!(body["auto_delete_conversation"], true);
         assert_eq!(body["request_timeout_sec"], 360);
         assert_eq!(body["per_ip_concurrent"], 16);
