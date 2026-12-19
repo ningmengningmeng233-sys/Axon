@@ -509,7 +509,12 @@ test('Track 2D dashboard contracts: Glisse, zero Emoji, units, range=all, cache 
   }
 
   assert.match(dashHtml, /<title>智枢 试验版 · 使用仪表板<\/title>/);
-  assert.match(dashCss, /@import\s+["']\.\.\/shared\/glisse\.css["']/);
+  assert.match(
+    dashHtml,
+    /<link\s+rel="stylesheet"\s+href="\/src\/shared\/glisse\.css"\s*\/>\s*<link\s+rel="stylesheet"\s+href="\/src\/dashboard\/dashboard\.css"\s*\/>/,
+  );
+  assert.doesNotMatch(dashCss, /@import\s+["']\.\.\/shared\/glisse\.css["']/);
+  assert.match(dashCss, /\.dash-pane\s*\{[^}]*max-width:\s*1380px;[^}]*margin-inline:\s*auto/);
   assert.doesNotMatch(dashCss, /html,\s*body\s*\{[^}]*user-select:\s*none/);
   assert.doesNotMatch(dashCss, /line-height:\s*20px/);
   assert.match(dashCss, /\.fp-gg\s*\{[^}]*repeat\(auto-fit/);

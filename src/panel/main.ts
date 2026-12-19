@@ -560,7 +560,7 @@ function initPanelUi(): void {
   const syncMiniCardMode = () => {
     const w = shell.clientWidth || window.innerWidth;
     const h = shell.clientHeight || window.innerHeight;
-    const mini = isMiniCardViewport(w, h);
+    const mini = isMiniCardViewport(w, h, currentAppearance.ui_zoom);
     shell.classList.toggle('is-mini-card', mini);
     shell.dataset.bp = w < 400 ? 'xs' : w < 570 ? 'sm' : w < 760 ? 'md' : w < 900 ? 'lg' : 'xl';
     shell.classList.toggle('is-narrow-panel', w < 760);
@@ -832,7 +832,7 @@ function initPanelUi(): void {
     syncCustomSkinButton();
     syncActiveOrbSkinUi(id);
     if (currentSnap) currentSnap.config.skin = id;
-    void ipc.clearBallCustomSkin().catch(() => {});
+    void ipc.clearBallCustomSkin().catch(failMsg('清除自定义悬浮球皮肤失败'));
     saveLegacySettings({ skin: id }, `已切换悬浮球「${name}」`);
   };
 
@@ -1074,6 +1074,7 @@ function initPanelUi(): void {
       void syncCustomBackground(resolved.background_image_rev, ipc.getBackgroundImage, document);
     }
     syncAppearanceControls(resolved);
+    syncMiniCardMode();
     onThemePaletteChanged?.();
     return resolved;
   };
@@ -4232,18 +4233,24 @@ function initPanelUi(): void {
       box.appendChild(row);
     }
   };
-  const loadCheckpoints = async () => {
+  const loadCheckpoints = async (showError = false) => {
     if (!isTauriRuntime()) return;
     try {
       currentCheckpoints = await ipc.listRecentCheckpoints(20);
       renderCheckpoints(currentCheckpoints);
       renderSessionsCard();
-    } catch {}
+    } catch (err) {
+      const box = byId('checkpoint-undo-list');
+      if (box) {
+        box.replaceChildren(mk('div', 'muted small', `加载还原点失败：${formatIpcError(err)}`));
+      }
+      if (showError) failMsg('加载还原点列表失败')(err);
+    }
   };
   byId('checkpoints-details')?.addEventListener('toggle', (ev) => {
-    if (ev.currentTarget instanceof HTMLDetailsElement && ev.currentTarget.open) void loadCheckpoints();
+    if (ev.currentTarget instanceof HTMLDetailsElement && ev.currentTarget.open) void loadCheckpoints(true);
   });
-  byId('btn-refresh-checkpoints')?.addEventListener('click', () => void loadCheckpoints());
+  byId('btn-refresh-checkpoints')?.addEventListener('click', () => void loadCheckpoints(true));
   byId('btn-move-to-desktop')?.addEventListener('click', () => {
     void ipc
       .copyPortableToDesktop()

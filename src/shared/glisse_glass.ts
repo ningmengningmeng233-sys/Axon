@@ -36,8 +36,19 @@ const DEFAULT_RIM_SELECTOR = [
   '.approve-card',
 ].join(', ');
 
+export const MAX_RIM_TEXTURE_DIM = 1024;
+export const MAX_RIM_ASPECT_RATIO = 12;
+
+export function shouldUseCssRimFallback(width: number, height: number): boolean {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return true;
+  if (width > MAX_RIM_TEXTURE_DIM || height > MAX_RIM_TEXTURE_DIM) return true;
+  const minDim = Math.min(width, height);
+  const maxDim = Math.max(width, height);
+  return maxDim / minDim > MAX_RIM_ASPECT_RATIO;
+}
+
 const DEFAULT_PRESS_SELECTOR = [
-  '.lg-interactive',
+  '.lg-interactive:not(.ios-switch)',
   '.ctrl-btn',
   '.micro-btn',
   '.period-pill',
@@ -286,6 +297,7 @@ export function attachGlissePress(
     if (!evTarget || typeof (evTarget as Element).closest !== 'function') return null;
     const el = (evTarget as Element).closest(selector);
     if (!(el instanceof HTMLElement)) return null;
+    if (el.classList.contains('ios-switch')) return null;
     if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return null;
     return el;
   };
@@ -417,10 +429,17 @@ export function initGlisseGlass(
   const applyRimToElement = (el: HTMLElement): void => {
     if (rootEl.dataset.glisseRefraction === 'off' || isReducedTransparency()) {
       el.style.removeProperty('--lg-rim');
+      delete el.dataset.glisseRimFallback;
       return;
     }
     const rect = el.getBoundingClientRect();
     if (rect.width < 12 || rect.height < 12) return;
+    if (shouldUseCssRimFallback(rect.width, rect.height)) {
+      el.style.removeProperty('--lg-rim');
+      el.dataset.glisseRimFallback = 'css';
+      return;
+    }
+    delete el.dataset.glisseRimFallback;
     let radius = 12;
     try {
       if (typeof getComputedStyle === 'function') {
@@ -484,12 +503,109 @@ export function initGlisseGlass(
   });
 
   const detachPress = attachGlissePress(doc, pressSelector);
+  const detachSwitchPulse = attachSwitchPulse(doc);
 
   return () => {
+    detachSwitchPulse();
     detachPress();
     ro?.disconnect();
     mo?.disconnect();
     attrMo?.disconnect();
     observed.clear();
+  };
+}
+
+/**
+ * Lightweight delegated droplet pulse for `.ios-switch` on toggle (click / Space) and label press.
+ */
+export function attachSwitchPulse(
+  root: Document | HTMLElement | null | undefined,
+  pulseMs = 180,
+): () => void {
+  if (!root || typeof root.addEventListener !== 'function') return () => {};
+
+  const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+  let pressingEl: HTMLElement | null = null;
+
+  const findSwitch = (target: EventTarget | null): HTMLInputElement | null => {
+    if (!target || typeof (target as Element).closest !== 'function') return null;
+    const el = target as Element;
+    const direct = el.closest('input.ios-switch');
+    if (direct && typeof (direct as HTMLInputElement).disabled === 'boolean') {
+      return (direct as HTMLInputElement).disabled ? null : (direct as HTMLInputElement);
+    }
+    const lbl = el.closest('label');
+    const nested = lbl?.querySelector?.('input.ios-switch') ?? null;
+    if (nested && !(nested as HTMLInputElement).disabled) {
+      return nested as HTMLInputElement;
+    }
+    return null;
+  };
+
+  const clearPress = (): void => {
+    if (!pressingEl) return;
+    pressingEl.classList.remove('is-pressing');
+    pressingEl = null;
+  };
+
+  const triggerPulse = (sw: HTMLElement): void => {
+    if (isReducedMotion()) return;
+    const prev = timers.get(sw);
+    if (prev !== undefined) clearTimeout(prev);
+    sw.classList.add('is-switching');
+    const tid = setTimeout(() => {
+      timers.delete(sw);
+      sw.classList.remove('is-switching');
+    }, pulseMs);
+    timers.set(sw, tid);
+  };
+
+  const onPointerDown = (ev: Event): void => {
+    const pe = ev as PointerEvent;
+    if (pe.isPrimary === false || (typeof pe.button === 'number' && pe.button !== 0)) return;
+    clearPress();
+    if (isReducedMotion()) return;
+    const sw = findSwitch(pe.target);
+    if (!sw) return;
+    sw.classList.add('is-pressing');
+    pressingEl = sw;
+  };
+
+  const onChange = (ev: Event): void => {
+    const sw = findSwitch(ev.target);
+    if (!sw) return;
+    triggerPulse(sw);
+  };
+
+  root.addEventListener('pointerdown', onPointerDown, { passive: true });
+  root.addEventListener('pointerup', clearPress, { passive: true });
+  root.addEventListener('pointercancel', clearPress, { passive: true });
+  root.addEventListener('pointerleave', clearPress, { passive: true });
+  root.addEventListener('change', onChange);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('mouseleave', clearPress);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('blur', clearPress);
+  }
+
+  return () => {
+    root.removeEventListener('pointerdown', onPointerDown);
+    root.removeEventListener('pointerup', clearPress);
+    root.removeEventListener('pointercancel', clearPress);
+    root.removeEventListener('pointerleave', clearPress);
+    root.removeEventListener('change', onChange);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('mouseleave', clearPress);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('blur', clearPress);
+    }
+    clearPress();
+    for (const [el, tid] of timers.entries()) {
+      clearTimeout(tid);
+      el.classList.remove('is-switching');
+    }
+    timers.clear();
   };
 }

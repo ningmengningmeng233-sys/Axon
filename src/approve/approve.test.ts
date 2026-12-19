@@ -142,6 +142,9 @@ test('approve window integrates Glisse appearance, scroll resets, and beforeunlo
 
   assert.match(css, /\.rc\s*\{[^}]*text-overflow:\s*ellipsis/);
   assert.match(css, /overscroll-behavior:\s*contain/);
+  assert.match(css, /@media\s*\(max-width:\s*340px\)/);
+  assert.match(css, /\.bd\s*\{[^}]*min-height:\s*88px/);
+  assert.match(ts, /审批提交失败/);
 });
 
 test('resolveApproveSubmission sets remember=false for allow_similar and remember=true only for trust_workspace', () => {

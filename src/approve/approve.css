@@ -43,4 +43,6 @@ button,textarea{font:inherit;color:inherit}.sh,.bd,.cw,.card,.fb,.fact-files{dis
 @media(hover:hover){.b0:not(:disabled):hover{background:var(--h);border-color:var(--b)}.b1:not(:disabled):hover,.b2:not(:disabled):hover{filter:brightness(1.08)}}
 .sh[data-risk="Red"] .b2{background:rgba(225,29,72,.86);color:#fff;border-color:rgba(244,63,94,.85)}
 :root[data-theme="light"] .sh[data-risk="Red"] .b2{background:#dc2626;color:#fff;border-color:#dc2626}
+@media (max-width:340px){.sh{padding:8px 10px;gap:6px}.hd{min-height:24px}.bd{min-height:88px;gap:6px}.card{padding:7px 9px;gap:4px}.ac{gap:5px;padding-top:0}.pb{padding:5px 10px;font-size:12px;max-width:100%}}
+@media (max-height:320px){.sh{padding:8px 10px;gap:6px}.bd{min-height:88px;gap:6px}.ac{gap:5px;padding-top:0}.pb{padding:5px 10px;font-size:12px}}
 @media(prefers-reduced-motion:reduce){.sh[data-risk="Red"]{animation:none}}

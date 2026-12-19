@@ -1917,9 +1917,18 @@ fn focus_or_open_approval(app: &AppHandle, state: &AppRuntimeState) -> bool {
     };
     let payload = approval_payload_from_request(&next_req);
     if let Some(win) = app.get_webview_window("approve") {
+        let ui_zoom = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .appearance
+            .ui_zoom
+            .clamp(75, 150) as u8;
+        crate::platform::apply_ui_zoom(&win, ui_zoom);
         let _ = win.unminimize();
         let _ = win.set_always_on_top(true);
         let _ = win.show();
+        crate::platform::clamp_window_inside_work_area(&win);
         let _ = win.set_focus();
         let _ = app.emit(EVENT_APPROVAL_REQUEST, payload);
         true
@@ -2065,20 +2074,23 @@ fn show_or_create_window_bg(
         }
         crate::platform::resume_webview(&existing, label == "edge-dock");
         if label == "main" {
-            let (behavior, saved_bounds) = app
+            let (behavior, saved_bounds, ui_zoom) = app
                 .try_state::<Arc<AppRuntimeState>>()
                 .map(|st| {
                     let cfg = st.config.read().unwrap_or_else(|p| p.into_inner());
-                    (cfg.window_behavior, cfg.panel_bounds)
+                    (cfg.window_behavior, cfg.panel_bounds, cfg.appearance.ui_zoom)
                 })
-                .unwrap_or((WindowBehavior::Normal, None));
+                .unwrap_or((WindowBehavior::Normal, None, 100));
+            let zoom_u8 = ui_zoom.clamp(75, 150) as u8;
             let ball_win = app.get_webview_window("ball");
             crate::platform::present_panel_window_with_behavior(
                 &existing,
                 ball_win.as_ref(),
                 behavior,
                 saved_bounds,
+                zoom_u8,
             );
+            crate::platform::apply_ui_zoom(&existing, zoom_u8);
         } else if label == "ball-menu" {
             BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
             let menu_h = app
@@ -2101,8 +2113,25 @@ fn show_or_create_window_bg(
             crate::platform::position_edge_dock_window(&existing, &side);
             let _ = existing.show();
         } else {
+            if label == "approve" {
+                let ui_zoom = app
+                    .try_state::<Arc<AppRuntimeState>>()
+                    .map(|st| {
+                        st.config
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .appearance
+                            .ui_zoom
+                    })
+                    .unwrap_or(100)
+                    .clamp(75, 150) as u8;
+                crate::platform::apply_ui_zoom(&existing, ui_zoom);
+            }
             let _ = existing.unminimize();
             let _ = existing.show();
+            if label == "approve" {
+                crate::platform::clamp_window_inside_work_area(&existing);
+            }
         }
         if label != "edge-dock" && label != "ball-menu" {
             let _ = existing.set_focus();
@@ -2155,11 +2184,10 @@ fn show_or_create_window_bg(
                     if label != "edge-dock" && label != "ball-menu" {
                         apply_surface_appearance(&built, st.inner());
                     }
-                    if matches!(label, "main" | "approve" | "dashboard") {
-                        crate::platform::apply_ui_zoom(&built, ui_zoom.clamp(75, 150) as u8);
-                    }
+                    let zoom_u8 = ui_zoom.clamp(75, 150) as u8;
                     match label {
                         "main" => {
+                            crate::platform::reset_zoom_track("main");
                             let (behavior, saved_bounds) = {
                                 let c = st.config.read().unwrap_or_else(|p| p.into_inner());
                                 (c.window_behavior, c.panel_bounds)
@@ -2170,10 +2198,18 @@ fn show_or_create_window_bg(
                                 ball_win.as_ref(),
                                 behavior,
                                 saved_bounds,
+                                zoom_u8,
                             );
+                            crate::platform::apply_ui_zoom(&built, zoom_u8);
                         }
-                        "approve" | "dashboard" => {
-                            let _ = built.center();
+                        "approve" => {
+                            crate::platform::reset_zoom_track("approve");
+                            crate::platform::apply_ui_zoom(&built, zoom_u8);
+                            crate::platform::center_window_inside_work_area(&built);
+                        }
+                        "dashboard" => {
+                            crate::platform::apply_ui_zoom(&built, zoom_u8);
+                            crate::platform::center_window_inside_work_area(&built);
                         }
                         "ball-menu" => {
                             BALL_MENU_SHOWN_AT_MS.store(
@@ -7825,7 +7861,7 @@ pub fn run() {
             // Re-clamp floating windows inside visible monitors on display/DPI changes
             let app_disp = app.handle().clone();
             let _ = crate::platform::register_display_change(Arc::new(move || {
-                for label in ["ball", "main", "edge-dock"] {
+                for label in ["ball", "main", "approve", "edge-dock"] {
                     if let Some(w) = app_disp.get_webview_window(label) {
                         crate::platform::clamp_window_inside_work_area(&w);
                     }

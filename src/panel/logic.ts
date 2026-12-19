@@ -470,8 +470,14 @@ export function getWindowBehaviorMeta(mode: WindowBehavior) {
   return WINDOW_BEHAVIOR_CYCLE.find((item) => item.mode === mode) ?? WINDOW_BEHAVIOR_CYCLE[1];
 }
 
-export function isMiniCardViewport(width: number, height: number): boolean {
-  return (Number.isFinite(width) && width > 0 && width <= 300) || (Number.isFinite(height) && height > 0 && height <= 250);
+export function isMiniCardViewport(width: number, height: number, uiZoom = 100): boolean {
+  const scale = Number.isFinite(uiZoom) && uiZoom > 0 ? uiZoom / 100 : 1;
+  const physicalWidth = width * scale;
+  const physicalHeight = height * scale;
+  return (
+    (Number.isFinite(physicalWidth) && physicalWidth > 0 && physicalWidth <= 300) ||
+    (Number.isFinite(physicalHeight) && physicalHeight > 0 && physicalHeight <= 250)
+  );
 }
 
 /** Rust backoff_delay_secs counts completed retries. The UI counts from one. */

@@ -254,7 +254,7 @@ test('workspace grants connect the panel to IPC and stay hidden in both mini lay
   assert.match(panel, /cfg\.extra_workspaces \?\? \[\]/);
   assert.match(panel, /isCur \? '当前' : extras\.includes\(bm\.path\) \? '同时授权中'/);
   assert.match(css, /\.shell\.is-mini-card #ws-extra-bar[^{]*\{[^}]*display:\s*none/);
-  assert.match(css, /@media \(max-width: 300px\), \(max-height: 250px\)\s*\{[^@]*?#ws-extra-bar[^{]*\{[^}]*display:\s*none/);
+  assert.doesNotMatch(css, /@media\s*\(max-width:\s*300px\),\s*\(max-height:\s*250px\)/);
 });
 
 test('workspace grants handle cancellation, repeated clicks, same-name folders and blocked removal', async () => {
@@ -567,6 +567,11 @@ test('panel window behavior cycle, mini-card breakpoint, search filter, and sess
   assert.equal(isMiniCardViewport(240, 480), true);
   assert.equal(isMiniCardViewport(360, 220), true);
   assert.equal(isMiniCardViewport(360, 616), false);
+  // ui_zoom 125% / 150% must not falsely collapse a 360x616 panel into mini-card
+  assert.equal(isMiniCardViewport(288, 492.8, 125), false);
+  assert.equal(isMiniCardViewport(240, 410.67, 150), false);
+  assert.equal(isMiniCardViewport(190, 410, 150), true);
+  assert.equal(isMiniCardViewport(360, 160, 150), true);
 
   assert.equal(
     formatTunnelRetryStatus({ phase: 'DegradedReconnecting', attempt: 2, reason: 'EOF' }, 4),
@@ -1432,8 +1437,20 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(analyticsViews, /middleEllipsisModel/);
   assert.match(analyticsViews, /formatWorkspaceProjectName/);
 
-  // 2. Glisse + smoked glass 8px + card position: relative outside optical block + light contrast + unitless line-height
-  assert.match(panelCss, /@import\s+["']\.\.\/shared\/glisse\.css["']/);
+  // 2. Glisse shared link before panel.css (zero duplicate @import), no legacy .ios-switch override, edge-case guards
+  assert.doesNotMatch(panelCss, /@import\s+["']\.\.\/shared\/glisse\.css["']/);
+  assert.doesNotMatch(panelCss, /\.ios-switch\s*\{/);
+  assert.match(
+    indexHtml,
+    /<link\s+rel="stylesheet"\s+href="\/src\/shared\/glisse\.css"\s*\/>\s*<link\s+rel="stylesheet"\s+href="\/src\/panel\/panel\.css"\s*\/>/,
+  );
+  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  assert.match(ipcSrc, /askConfirm[\s\S]*z-index:\s*120/);
+  const wqViewSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
+  assert.match(wqViewSrc, /wq-ro-badge['"],\s*'只读'/);
+  assert.match(panelMain, /clearBallCustomSkin\(\)\.catch\(failMsg/);
+  assert.match(panelMain, /加载还原点失败/);
+  assert.match(panelMain, /isMiniCardViewport\(w,\s*h,\s*currentAppearance\.ui_zoom\)/);
   assert.match(panelCss, /html\[data-surface-style="glass"\]\s+\.shell\s*\{[^}]*border-radius:\s*8px/);
   assert.match(panelCss, /html\[data-surface-style="glass"\]\s+\.shell\s*\{[^}]*backdrop-filter:\s*none/);
   assert.match(panelCss, /\.home-card\s*\{[^}]*position:\s*relative/);

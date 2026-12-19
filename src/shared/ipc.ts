@@ -1760,9 +1760,10 @@ export function askConfirm(msg: string, okLabel = '确定'): Promise<boolean> {
       return n;
     };
     const bd = '1px solid var(--ls,rgba(255,255,255,.2))';
-    const ov = mk('div', 'position:fixed;inset:0;z-index:99;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.5)');
+    const ov = mk('div', 'position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.5)');
     const box = mk('div', `width:100%;max-width:300px;padding:14px;border-radius:10px;background:rgba(var(--panel-rgb,22,26,34),.97);border:${bd};color:var(--text,#eef5fb);font-size:13px;line-height:1.5`);
     box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
     const p = document.createElement('div');
     p.textContent = msg;
     const row = mk('div', 'display:flex;justify-content:flex-end;gap:8px;margin-top:12px');
@@ -1784,7 +1785,7 @@ export function askConfirm(msg: string, okLabel = '确定'): Promise<boolean> {
       return b;
     };
     const btnNo = mkBtn('取消', `border:${bd};background:transparent;color:inherit`, false);
-    const btnOk = mkBtn(okLabel, 'border:1px solid rgba(244,119,136,.5);background:rgba(244,119,136,.18);color:#f47788;font-weight:600', true);
+    const btnOk = mkBtn(okLabel, 'border:1px solid rgba(244,119,136,.5);background:rgba(244,119,136,.18);color:var(--red, #f47788);font-weight:600', true);
     ov.onclick = (e) => {
       if (e.target === ov) done(false);
     };

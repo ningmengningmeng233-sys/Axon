@@ -1,5 +1,3 @@
-@import "../shared/glisse.css";
-
 * { box-sizing: border-box; }
 
 :root {
@@ -474,15 +472,17 @@ html[data-surface-style="glass"] .dash-shell {
   flex-direction: column;
   gap: 14px;
   padding: 14px 18px 18px;
+  max-width: 1380px;
+  width: 100%;
+  margin-inline: auto;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
 
-#overviewPane {
-  max-width: 1240px;
-  width: 100%;
-  margin-inline: auto;
+#clientsPane,
+#sessionsPane {
+  max-width: 1480px;
 }
 
 .dash-cards {

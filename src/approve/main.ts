@@ -568,6 +568,8 @@ function initApproveUi(): void {
           return;
         }
         if (!cur) cur = req;
+        cmdWarnEl.hidden = false;
+        cmdWarnEl.textContent = msg ? `审批提交失败：${msg}` : '审批提交失败，请重试';
       })
       .finally(() => {
         submitGuard.end();

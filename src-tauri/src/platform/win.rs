@@ -1,6 +1,7 @@
 use crate::platform::{
     ball_size_dims, ball_size_tier_from_str, compute_ball_expand_geometry_for_tier,
-    BallExpandGeometry, ManagedChild, PlatformDriver,
+    compute_zoom_adjusted_rect, normalize_bounds_with_zoom_track, set_zoom_track_for,
+    zoom_track_for, BallExpandGeometry, ManagedChild, PlatformDriver, ZoomWindowKind,
 };
 use crate::AppError;
 use std::ffi::c_void;
@@ -30,8 +31,8 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -41,7 +42,7 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
 };
@@ -74,7 +75,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadImageW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LoadImageW,
     MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, HWND_BOTTOM,
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR,
@@ -809,6 +810,55 @@ fn monitor_work_area_for_point(pt: POINT) -> RECT {
             top: 0,
             right: 1920,
             bottom: 1040,
+        }
+    }
+}
+
+fn dpi_to_scale_factor(dpi: u32, fallback_scale: f64) -> f64 {
+    if dpi > 0 {
+        (dpi as f64 / 96.0).clamp(0.5, 4.0)
+    } else if fallback_scale.is_finite() && fallback_scale > 0.0 {
+        fallback_scale
+    } else {
+        1.0
+    }
+}
+
+fn min_physical_panel_size(scale: f64) -> (i32, i32) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (
+        (240.0 * safe_scale).round() as i32,
+        (140.0 * safe_scale).round() as i32,
+    )
+}
+
+fn monitor_scale_factor_for_point(pt: POINT, fallback_scale: f64) -> f64 {
+    type GetDpiForMonitorFn =
+        unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
+
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return dpi_to_scale_factor(0, fallback_scale);
+        }
+        let shcore = GetModuleHandleW(w!("shcore.dll"))
+            .ok()
+            .or_else(|| LoadLibraryW(w!("shcore.dll")).ok());
+        let Some(hmod) = shcore else {
+            return dpi_to_scale_factor(0, fallback_scale);
+        };
+        let Some(proc) = GetProcAddress(hmod, windows::core::s!("GetDpiForMonitor")) else {
+            return dpi_to_scale_factor(0, fallback_scale);
+        };
+        let get_dpi: GetDpiForMonitorFn = std::mem::transmute(proc);
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        let hr = get_dpi(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        if hr == 0 && dpi_x > 0 {
+            dpi_to_scale_factor(dpi_x, fallback_scale)
+        } else {
+            dpi_to_scale_factor(0, fallback_scale)
         }
     }
 }
@@ -1587,11 +1637,11 @@ pub fn is_panel_healthy_state(visible: bool, iconic: bool, width: i32, height: i
     visible && !iconic && width >= 200 && height >= 120
 }
 
-/// Captures a window's current physical `[x, y, w, h]` if visible and not minimized.
+/// Captures a window's current physical `[x, y, w, h]` if visible, not minimized, and not maximized.
 pub fn capture_window_bounds(window: &tauri::WebviewWindow) -> Option<[i32; 4]> {
     let hwnd = window.hwnd().ok()?;
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             return None;
         }
         let mut wr = RECT::default();
@@ -1606,7 +1656,115 @@ pub fn capture_window_bounds(window: &tauri::WebviewWindow) -> Option<[i32; 4]> 
         if w < min_w || h < min_h {
             return None;
         }
-        Some([wr.left, wr.top, w, h])
+        let raw = [wr.left, wr.top, w, h];
+        if ZoomWindowKind::from_label(window.label()) == ZoomWindowKind::Main {
+            let track = zoom_track_for("main");
+            return Some(normalize_bounds_with_zoom_track(raw, scale, track));
+        }
+        Some(raw)
+    }
+}
+
+pub fn apply_zoom_window_layout(window: &tauri::WebviewWindow, ui_zoom: u8, force_apply: bool) {
+    let kind = ZoomWindowKind::from_label(window.label());
+    if kind.base_dims().is_none() {
+        return;
+    }
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return;
+        }
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let track = zoom_track_for(window.label());
+        if zoomed {
+            let mut next = track;
+            next.last_ui_zoom = ui_zoom.clamp(75, 150);
+            set_zoom_track_for(window.label(), next);
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hmon.0.is_null() || !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let scale = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.scale_factor())
+            .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+        let cur_rect = (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+        let work_rect = (work.left, work.top, work.right, work.bottom);
+        let adj = compute_zoom_adjusted_rect(
+            kind,
+            cur_rect,
+            work_rect,
+            scale,
+            ui_zoom,
+            false,
+            force_apply,
+            track,
+        );
+        set_zoom_track_for(window.label(), adj.next_track);
+        if adj.changed {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                adj.rect.0,
+                adj.rect.1,
+                adj.rect.2,
+                adj.rect.3,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+pub fn center_window_inside_work_area(window: &tauri::WebviewWindow) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if hmon.0.is_null() || !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let work_w = (work.right - work.left).max(1);
+        let work_h = (work.bottom - work.top).max(1);
+        let cur_w = (rc.right - rc.left).max(1);
+        let cur_h = (rc.bottom - rc.top).max(1);
+        let w = cur_w.min(work_w);
+        let h = cur_h.min(work_h);
+        let x = work.left + (work_w - w) / 2;
+        let y = work.top + (work_h - h) / 2;
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if w == cur_w && h == cur_h {
+            flags |= SWP_NOSIZE;
+        }
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, flags);
     }
 }
 
@@ -1643,13 +1801,17 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
         let cur_w = pr.right - pr.left;
         let cur_h = pr.bottom - pr.top;
         let needs_heal = cur_w < min_w || cur_h < min_h;
-        let pw = if needs_heal { def_w } else { cur_w };
-        let ph = if needs_heal { def_h } else { cur_h };
+        let raw_pw = if needs_heal { def_w } else { cur_w };
+        let raw_ph = if needs_heal { def_h } else { cur_h };
         let center = POINT {
             x: (br.left + br.right) / 2,
             y: (br.top + br.bottom) / 2,
         };
         let work = monitor_work_area_for_point(center);
+        let work_w = (work.right - work.left).max(1);
+        let work_h = (work.bottom - work.top).max(1);
+        let pw = raw_pw.clamp(min_w.min(work_w), work_w);
+        let ph = raw_ph.clamp(min_h.min(work_h), work_h);
         let gap = 12;
 
         // Place panel to the left of the ball if there is room, otherwise to the right
@@ -1660,9 +1822,13 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
         } else {
             (work.right - pw - 16).max(work.left)
         };
-        let y = (br.bottom - ph).clamp(work.top + 8, (work.bottom - ph - 8).max(work.top + 8));
+        let margin_y = ((work_h - ph) / 2).clamp(0, 8);
+        let y = (br.bottom - ph).clamp(
+            work.top + margin_y,
+            (work.bottom - ph - margin_y).max(work.top + margin_y),
+        );
 
-        let flags = if needs_heal {
+        let flags = if pw != cur_w || ph != cur_h {
             SWP_NOZORDER
         } else {
             SWP_NOSIZE | SWP_NOZORDER
@@ -1672,7 +1838,7 @@ pub fn position_panel_near_ball(ball: &tauri::WebviewWindow, panel: &tauri::Webv
 }
 
 pub fn present_panel_window(panel: &tauri::WebviewWindow, ball: Option<&tauri::WebviewWindow>) {
-    present_panel_window_with_behavior(panel, ball, crate::config::WindowBehavior::Normal, None);
+    present_panel_window_with_behavior(panel, ball, crate::config::WindowBehavior::Normal, None, 100);
 }
 
 pub fn present_panel_window_with_behavior(
@@ -1680,44 +1846,96 @@ pub fn present_panel_window_with_behavior(
     ball: Option<&tauri::WebviewWindow>,
     behavior: crate::config::WindowBehavior,
     saved_bounds: Option<[i32; 4]>,
+    ui_zoom: u8,
 ) {
     let Ok(hwnd) = panel.hwnd() else {
         return;
     };
+    let zoom_clamped = ui_zoom.clamp(75, 150);
     let mut restored_saved = false;
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let scale = panel.scale_factor().unwrap_or(1.0);
-        let min_w = (240.0 * scale).round() as i32;
-        let min_h = (140.0 * scale).round() as i32;
+        let zoomed = IsZoomed(hwnd).as_bool();
+        if zoomed {
+            restored_saved = true;
+        } else {
+            let fallback_scale = panel.scale_factor().unwrap_or(1.0);
 
-        if let Some([sx, sy, sw, sh]) = saved_bounds {
-            if sw >= min_w && sh >= min_h {
-                let work = monitor_work_area_for_point(POINT {
+            if let Some([sx, sy, sw, sh]) = saved_bounds {
+                let target_pt = POINT {
                     x: sx + sw / 2,
                     y: sy + sh / 2,
-                });
-                let max_w = (work.right - work.left).max(min_w);
-                let max_h = (work.bottom - work.top).max(min_h);
-                let cw = sw.clamp(min_w, max_w);
-                let ch = sh.clamp(min_h, max_h);
-                let cx = sx.clamp(work.left, (work.right - cw).max(work.left));
-                let cy = sy.clamp(work.top, (work.bottom - ch).max(work.top));
-                let _ = SetWindowPos(hwnd, None, cx, cy, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
-                restored_saved = true;
-            }
-        }
+                };
+                let target_scale = monitor_scale_factor_for_point(target_pt, fallback_scale);
+                let (min_w, min_h) = min_physical_panel_size(target_scale);
+                if sw >= min_w && sh >= min_h {
+                    let work = monitor_work_area_for_point(target_pt);
+                    let work_w = (work.right - work.left).max(1);
+                    let work_h = (work.bottom - work.top).max(1);
+                    let track = zoom_track_for("main");
+                    let log_w = ((sw as f64) / target_scale).round() as i32;
+                    let log_h = ((sh as f64) / target_scale).round() as i32;
+                    let matches_pre = (track.pre_zoom_w.is_some() || track.pre_zoom_h.is_some())
+                        && track.pre_zoom_w.map(|pw| (log_w - pw).abs() <= 2).unwrap_or(true)
+                        && track.pre_zoom_h.map(|ph| (log_h - ph).abs() <= 2).unwrap_or(true);
+                    let force_zoom = track.last_ui_zoom != zoom_clamped || matches_pre;
 
-        if !restored_saved {
-            let mut pr = RECT::default();
-            if GetWindowRect(hwnd, &mut pr).is_ok()
-                && ((pr.right - pr.left) < min_w || (pr.bottom - pr.top) < min_h)
-            {
-                let def_w = (360.0 * scale).round() as i32;
-                let def_h = (616.0 * scale).round() as i32;
-                let _ = SetWindowPos(hwnd, None, 0, 0, def_w, def_h, SWP_NOMOVE | SWP_NOZORDER);
+                    let (cx, cy, cw, ch) = if force_zoom {
+                        let adj = compute_zoom_adjusted_rect(
+                            ZoomWindowKind::Main,
+                            (sx, sy, sw, sh),
+                            (work.left, work.top, work.right, work.bottom),
+                            target_scale,
+                            zoom_clamped,
+                            false,
+                            true,
+                            track,
+                        );
+                        set_zoom_track_for("main", adj.next_track);
+                        adj.rect
+                    } else {
+                        let max_w = work_w.max(min_w.min(work_w));
+                        let max_h = work_h.max(min_h.min(work_h));
+                        let cw = sw.clamp(min_w.min(work_w), max_w);
+                        let ch = sh.clamp(min_h.min(work_h), max_h);
+                        let cx = sx.clamp(work.left, (work.right - cw).max(work.left));
+                        let cy = sy.clamp(work.top, (work.bottom - ch).max(work.top));
+                        (cx, cy, cw, ch)
+                    };
+                    let _ = SetWindowPos(hwnd, None, cx, cy, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+                    restored_saved = true;
+                }
+            }
+
+            if !restored_saved {
+                apply_zoom_window_layout(panel, zoom_clamped, true);
+                let mut pr = RECT::default();
+                if GetWindowRect(hwnd, &mut pr).is_ok() {
+                    let cur_w = pr.right - pr.left;
+                    let cur_h = pr.bottom - pr.top;
+                    let cur_pt = POINT {
+                        x: (pr.left + pr.right) / 2,
+                        y: (pr.top + pr.bottom) / 2,
+                    };
+                    let scale = monitor_scale_factor_for_point(cur_pt, fallback_scale);
+                    let (min_w, min_h) = min_physical_panel_size(scale);
+                    let work = monitor_work_area_for_point(cur_pt);
+                    let work_w = (work.right - work.left).max(1);
+                    let work_h = (work.bottom - work.top).max(1);
+                    if cur_w < min_w || cur_h < min_h || cur_w > work_w || cur_h > work_h {
+                        let (def_w_log, def_h_log) =
+                            crate::platform::comfortable_logical_size_for_zoom(360, 616, zoom_clamped);
+                        let target_w = ((def_w_log as f64) * scale).round() as i32;
+                        let target_h = ((def_h_log as f64) * scale).round() as i32;
+                        let cw = target_w.clamp(min_w.min(work_w), work_w);
+                        let ch = target_h.clamp(min_h.min(work_h), work_h);
+                        let cx = pr.left.clamp(work.left, (work.right - cw).max(work.left));
+                        let cy = pr.top.clamp(work.top, (work.bottom - ch).max(work.top));
+                        let _ = SetWindowPos(hwnd, None, cx, cy, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
             }
         }
     }
@@ -1958,15 +2176,18 @@ pub fn send_system_notification(title: &str, body: &str) {
 pub fn clamp_window_inside_work_area(window: &tauri::WebviewWindow) {
     let Ok(hwnd) = window.hwnd() else { return };
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsZoomed(hwnd).as_bool()
+        {
             return;
         }
         let mut rc = RECT::default();
         if GetWindowRect(hwnd, &mut rc).is_err() {
             return;
         }
-        let w = (rc.right - rc.left).max(1);
-        let h = (rc.bottom - rc.top).max(1);
+        let cur_w = (rc.right - rc.left).max(1);
+        let cur_h = (rc.bottom - rc.top).max(1);
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -1976,20 +2197,20 @@ pub fn clamp_window_inside_work_area(window: &tauri::WebviewWindow) {
             return;
         }
         let work = mi.rcWork;
-        let max_x = (work.right - w).max(work.left);
-        let max_y = (work.bottom - h).max(work.top);
+        let work_w = (work.right - work.left).max(1);
+        let work_h = (work.bottom - work.top).max(1);
+        let nw = cur_w.min(work_w);
+        let nh = cur_h.min(work_h);
+        let max_x = (work.right - nw).max(work.left);
+        let max_y = (work.bottom - nh).max(work.top);
         let nx = rc.left.clamp(work.left, max_x);
         let ny = rc.top.clamp(work.top, max_y);
-        if nx != rc.left || ny != rc.top {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                nx,
-                ny,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+        if nx != rc.left || ny != rc.top || nw != cur_w || nh != cur_h {
+            let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            if nw == cur_w && nh == cur_h {
+                flags |= SWP_NOSIZE;
+            }
+            let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, flags);
         }
     }
 }
@@ -2413,6 +2634,35 @@ mod size_tests {
         assert_eq!(ph, 480); // 320 * 1.5
         assert_eq!(x, 3600 - 384 - 12); // gap = 8 * 1.5 = 12
         assert_eq!(y, 200);
+    }
+
+    #[test]
+    fn target_monitor_dpi_scale_and_physical_min_bounds() {
+        assert_eq!(dpi_to_scale_factor(96, 1.0), 1.0);
+        assert_eq!(dpi_to_scale_factor(144, 1.0), 1.5);
+        assert_eq!(dpi_to_scale_factor(192, 1.0), 2.0);
+        assert_eq!(dpi_to_scale_factor(0, 1.25), 1.25);
+
+        let (min_w_150, min_h_150) = min_physical_panel_size(1.5);
+        assert_eq!((min_w_150, min_h_150), (360, 210));
+        // 300x200 physical px on 150% DPI screen is below 240x140 logical minimum
+        assert!(300 < min_w_150 || 200 < min_h_150);
+
+        // Restoring 540x924 physical bounds (360x616 logical) onto a 150% DPI secondary monitor
+        // must use target_scale=1.5 rather than primary monitor scale=1.0
+        let target_scale = dpi_to_scale_factor(144, 1.0);
+        let adj = compute_zoom_adjusted_rect(
+            ZoomWindowKind::Main,
+            (1920, 40, 540, 924),
+            (1920, 0, 3840, 1040),
+            target_scale,
+            100,
+            false,
+            true,
+            Default::default(),
+        );
+        assert_eq!(adj.rect, (1920, 40, 540, 924));
+        assert_eq!(adj.next_track.last_ui_zoom, 100);
     }
 }
 

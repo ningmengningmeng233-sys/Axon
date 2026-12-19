@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  attachGlissePress,
+  attachSwitchPulse,
   clearRimCache,
   computeRimData,
   getRimCacheSize,
   initGlisseGlass,
+  shouldUseCssRimFallback,
 } from './glisse_glass.ts';
 import { renderIcon, renderIconHtml, type IconName } from './icons.ts';
 import {
@@ -181,7 +184,15 @@ test('glisse.css, prism_fx.ts, THIRD_PARTY_NOTICES.md and ipc.ts satisfy Glisse 
   assert.match(glisseCss, /scrollbar-width:\s*thin/);
   assert.match(glisseCss, /::-webkit-scrollbar-thumb/);
   assert.match(glisseCss, /\.is-theme-switching/);
-  assert.match(glisseCss, /\.shell[^{]*\{[^}]*corner-shape:\s*round/);
+  assert.equal(glisseCss.includes('.ios-switch'), true);
+  assert.match(glisseCss, /\.ios-switch\s*\{[^}]*width:\s*38px[^}]*height:\s*22px/);
+  assert.match(glisseCss, /\.ios-switch::after\s*\{[^}]*width:\s*18px[^}]*height:\s*18px/);
+  assert.match(glisseCss, /translate3d\(16px,\s*-50%,\s*0\)/);
+  assert.match(glisseCss, /width:\s*24px;[^}]*scale\(1\.06\)/);
+  assert.match(glisseCss, /translate3d\(10px,\s*-50%,\s*0\)/);
+  assert.match(glisseCss, /cubic-bezier\(0\.34,\s*1\.56,\s*0\.64,\s*1\)/);
+  assert.match(glisseCss, /backdrop-filter:\s*blur\(4px\)\s*saturate\(165%\)/);
+  assert.match(glisseCss, /\[data-glisse-rim-fallback="css"\]::before/);
 
   for (const m of glisseCss.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)) {
     assert.ok(Number(m[1]) >= 12, `glisse.css font-size ${m[1]}px must be >= 12px`);
@@ -237,4 +248,197 @@ test('accent buttons preserve readable foregrounds across the four themes and cu
   assert.equal(accentInk('#ffff00'), '#000000');
   assert.equal(accentInk('#757575'), '#ffffff');
   assert.equal(accentInk('#767676'), '#000000');
+});
+
+test('shouldUseCssRimFallback degrades cards >1024px or extreme aspect ratios cleanly and restores below threshold', () => {
+  assert.equal(shouldUseCssRimFallback(360, 616), false);
+  assert.equal(shouldUseCssRimFallback(1024, 400), false);
+  assert.equal(shouldUseCssRimFallback(1025, 400), true);
+  assert.equal(shouldUseCssRimFallback(400, 1025), true);
+  assert.equal(shouldUseCssRimFallback(1000, 60), true);
+  assert.equal(shouldUseCssRimFallback(0, 100), true);
+
+  let width = 1440;
+  let height = 180;
+  const props = new Map<string, string>();
+  const card = {
+    dataset: {} as Record<string, string>,
+    style: {
+      setProperty: (k: string, v: string) => props.set(k, v),
+      removeProperty: (k: string) => props.delete(k),
+    },
+    getBoundingClientRect: () => ({ width, height }),
+  };
+  const globals = globalThis as Record<string, unknown>;
+  const prevResizeObserver = globals.ResizeObserver;
+  const prevMutationObserver = globals.MutationObserver;
+  const prevHtmlEl = globals.HTMLElement;
+  const roRef: { cb: ((entries: Array<{ target: unknown }>) => void) | null } = { cb: null };
+  globals.HTMLElement = class {};
+  Object.setPrototypeOf(card, (globals.HTMLElement as { prototype: object }).prototype);
+  globals.ResizeObserver = class {
+    constructor(cb: (entries: Array<{ target: unknown }>) => void) {
+      roRef.cb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  globals.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  const doc = {
+    documentElement: { dataset: {} as Record<string, string> },
+    body: {},
+    querySelectorAll: () => [card],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as Document;
+
+  try {
+    const dispose = initGlisseGlass(doc);
+    assert.equal(card.dataset.glisseRimFallback, 'css');
+    assert.equal(props.has('--lg-rim'), false);
+
+    // Shrink back below 1024px -> clears fallback marker
+    width = 640;
+    height = 220;
+    roRef.cb?.([{ target: card }]);
+    assert.equal(card.dataset.glisseRimFallback, undefined);
+    dispose();
+  } finally {
+    globals.ResizeObserver = prevResizeObserver;
+    globals.MutationObserver = prevMutationObserver;
+    globals.HTMLElement = prevHtmlEl;
+  }
+});
+
+test('attachGlissePress excludes .ios-switch and attachSwitchPulse toggles .is-switching for enabled switches', async () => {
+  type Listener = (ev: Record<string, unknown>) => void;
+  const listeners = new Map<string, Listener[]>();
+  const classes = new Set<string>();
+  const props = new Map<string, string>();
+
+  const sw = {
+    disabled: false,
+    classList: {
+      add: (c: string) => classes.add(c),
+      remove: (c: string) => classes.delete(c),
+      contains: (c: string) => classes.has(c),
+    },
+    style: {
+      setProperty: (k: string, v: string) => props.set(k, v),
+      removeProperty: (k: string) => props.delete(k),
+    },
+    closest: (sel: string) => (sel.includes('ios-switch') ? sw : null),
+  };
+
+  const root = {
+    addEventListener: (type: string, fn: Listener) => {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener: (type: string, fn: Listener) => {
+      listeners.set(type, (listeners.get(type) ?? []).filter((f) => f !== fn));
+    },
+  } as unknown as Document;
+
+  const globals = globalThis as Record<string, unknown>;
+  const prevHtmlEl = globals.HTMLElement;
+  globals.HTMLElement = class {};
+  Object.setPrototypeOf(sw, (globals.HTMLElement as { prototype: object }).prototype);
+
+  try {
+    const detachPress = attachGlissePress(root);
+    const detachPulse = attachSwitchPulse(root, 20);
+
+    // Even if an .ios-switch also carries .lg-interactive, attachGlissePress must ignore it
+    classes.add('lg-interactive');
+    classes.add('ios-switch');
+    for (const fn of listeners.get('pointerdown') ?? []) {
+      fn({ isPrimary: true, button: 0, pointerId: 1, clientX: 5, clientY: 5, target: sw });
+    }
+    assert.equal(props.has('--lg-press-scale'), false);
+    assert.equal(classes.has('is-pressing'), true);
+
+    for (const fn of listeners.get('pointerup') ?? []) fn({ pointerId: 1 });
+    assert.equal(classes.has('is-pressing'), false);
+
+    // Enabled switch change adds .is-switching and auto-clears after pulseMs
+    for (const fn of listeners.get('change') ?? []) fn({ target: sw });
+    assert.equal(classes.has('is-switching'), true);
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(classes.has('is-switching'), false);
+
+    // Disabled switch must not receive .is-switching
+    sw.disabled = true;
+    for (const fn of listeners.get('change') ?? []) fn({ target: sw });
+    assert.equal(classes.has('is-switching'), false);
+
+    detachPulse();
+    detachPress();
+  } finally {
+    globals.HTMLElement = prevHtmlEl;
+  }
+});
+
+test('attachSwitchPulse clears .is-pressing on pointerleave and document mouseleave', () => {
+  type Listener = (ev: Record<string, unknown>) => void;
+  const rootListeners = new Map<string, Listener[]>();
+  const docListeners = new Map<string, Listener[]>();
+  const classes = new Set<string>();
+
+  const sw = {
+    disabled: false,
+    classList: {
+      add: (c: string) => classes.add(c),
+      remove: (c: string) => classes.delete(c),
+      contains: (c: string) => classes.has(c),
+    },
+    closest: (sel: string) => (sel.includes('ios-switch') ? sw : null),
+  };
+
+  const mkTarget = (map: Map<string, Listener[]>) => ({
+    addEventListener: (type: string, fn: Listener) => {
+      const list = map.get(type) ?? [];
+      list.push(fn);
+      map.set(type, list);
+    },
+    removeEventListener: (type: string, fn: Listener) => {
+      map.set(type, (map.get(type) ?? []).filter((f) => f !== fn));
+    },
+  });
+
+  const root = mkTarget(rootListeners) as unknown as HTMLElement;
+  const globals = globalThis as Record<string, unknown>;
+  const prevDoc = globals.document;
+  globals.document = mkTarget(docListeners);
+
+  try {
+    const detach = attachSwitchPulse(root, 20);
+
+    for (const fn of rootListeners.get('pointerdown') ?? []) {
+      fn({ isPrimary: true, button: 0, target: sw });
+    }
+    assert.equal(classes.has('is-pressing'), true);
+
+    // Dragging outside root clears .is-pressing via pointerleave
+    for (const fn of rootListeners.get('pointerleave') ?? []) fn({});
+    assert.equal(classes.has('is-pressing'), false);
+
+    // Dragging outside window clears .is-pressing via document mouseleave
+    for (const fn of rootListeners.get('pointerdown') ?? []) {
+      fn({ isPrimary: true, button: 0, target: sw });
+    }
+    assert.equal(classes.has('is-pressing'), true);
+    for (const fn of docListeners.get('mouseleave') ?? []) fn({});
+    assert.equal(classes.has('is-pressing'), false);
+
+    detach();
+    assert.equal((rootListeners.get('pointerleave') ?? []).length, 0);
+    assert.equal((docListeners.get('mouseleave') ?? []).length, 0);
+  } finally {
+    globals.document = prevDoc;
+  }
 });
