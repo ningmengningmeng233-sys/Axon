@@ -1,6 +1,7 @@
 pub mod config;
 pub mod crypto_util;
 pub mod diagnostics;
+pub mod env_shield;
 pub mod fingerprint;
 pub mod fs_ops;
 pub mod hub;

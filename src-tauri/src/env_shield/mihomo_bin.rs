@@ -1,0 +1,436 @@
+use super::EnvShieldError;
+use crate::hub::exec::{run_cmd_bytes_timeout, run_cmd_timeout};
+use crate::monitor::tokscale::download_verified_binary;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const MIHOMO_PINNED_TAG: &str = "v1.19.33";
+
+pub fn mihomo_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "mihomo.exe"
+    } else {
+        "mihomo"
+    }
+}
+
+/// Official pinned `MetaCubeX/mihomo` `v1.19.33` release archives and SHA-256 digests.
+/// Returns `(tag, asset_filename, archive_kind, sha256_hex)`.
+pub fn mihomo_release_asset_for(
+    os: &str,
+    arch: &str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some((
+            MIHOMO_PINNED_TAG,
+            "mihomo-windows-amd64-compatible-v1.19.33.zip",
+            "zip",
+            "7aaf636a4f2172dcd8ec34ac4f52797b059195e5afd6409508c963e545f8864d",
+        )),
+        ("windows", "aarch64") => Some((
+            MIHOMO_PINNED_TAG,
+            "mihomo-windows-arm64-v1.19.33.zip",
+            "zip",
+            "a2a26869a14634c49f3fbcecc593b498ed8591fbdd7616b24475b3d60b148da3",
+        )),
+        ("macos", "aarch64") => Some((
+            MIHOMO_PINNED_TAG,
+            "mihomo-darwin-arm64-v1.19.33.gz",
+            "gz",
+            "060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6",
+        )),
+        ("macos", "x86_64") => Some((
+            MIHOMO_PINNED_TAG,
+            "mihomo-darwin-amd64-compatible-v1.19.33.gz",
+            "gz",
+            "eefe967b74312f70b64efa0dfa54929d00c7af8e94416e1b12df09863a40f35b",
+        )),
+        ("linux", "x86_64") => Some((
+            MIHOMO_PINNED_TAG,
+            "mihomo-linux-amd64-compatible-v1.19.33.gz",
+            "gz",
+            "386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6",
+        )),
+        ("linux", "aarch64") => Some((
+            MIHOMO_PINNED_TAG,
+            "mihomo-linux-arm64-v1.19.33.gz",
+            "gz",
+            "ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187",
+        )),
+        _ => None,
+    }
+}
+
+pub fn mihomo_release_asset() -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    mihomo_release_asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// Locates isolated `mihomo` binary in `<exe_dir>/bin/mihomo/<bin>` or `<data_dir>/bin/mihomo/<bin>`.
+pub fn locate_mihomo_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    let bin_name = mihomo_binary_name();
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("bin").join("mihomo").join(bin_name);
+        if is_regular_non_symlink_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(dir) = data_dir {
+        let candidate = dir.join("bin").join("mihomo").join(bin_name);
+        if is_regular_non_symlink_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn validate_mihomo_binary_path(
+    bin: &Path,
+    exe_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<PathBuf, EnvShieldError> {
+    let meta = std::fs::symlink_metadata(bin).map_err(|e| {
+        EnvShieldError::BinaryVerifyFailed(format!("无法读取代理引擎文件属性: {}", e))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(EnvShieldError::BinaryVerifyFailed(
+            "安全策略拒绝符号链接形式的代理引擎可执行文件".to_string(),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(EnvShieldError::BinaryVerifyFailed(
+            "代理引擎路径不是普通文件".to_string(),
+        ));
+    }
+    let canon_bin = std::fs::canonicalize(bin).map_err(|e| {
+        EnvShieldError::BinaryVerifyFailed(format!("无法规范化代理引擎路径: {}", e))
+    })?;
+    let bin_name = mihomo_binary_name();
+    let mut allowed = Vec::new();
+    if let Some(dir) = exe_dir {
+        allowed.push(dir.join("bin").join("mihomo").join(bin_name));
+    }
+    if let Some(dir) = data_dir {
+        allowed.push(dir.join("bin").join("mihomo").join(bin_name));
+    }
+    for cand in allowed {
+        if !is_regular_non_symlink_file(&cand) {
+            continue;
+        }
+        if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+            if canon_cand == canon_bin {
+                return Ok(canon_bin);
+            }
+        }
+    }
+    Err(EnvShieldError::BinaryVerifyFailed(
+        "安全策略拒绝受信任 bin/mihomo 目录之外的可执行路径".to_string(),
+    ))
+}
+
+fn find_extracted_mihomo_exe(stage_dir: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(stage_dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !is_regular_non_symlink_file(&p) {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if cfg!(windows) {
+            if fname.starts_with("mihomo") && fname.ends_with(".exe") {
+                return Some(p);
+            }
+        } else if fname.starts_with("mihomo") && !fname.ends_with(".gz") && !fname.ends_with(".zip")
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn extract_verified_mihomo_archive(
+    archive_path: &Path,
+    archive_kind: &str,
+    dest_bin: &Path,
+) -> Result<PathBuf, EnvShieldError> {
+    let mihomo_dir = dest_bin.parent().ok_or_else(|| {
+        EnvShieldError::Io("目标代理引擎路径缺少父目录".to_string())
+    })?;
+    std::fs::create_dir_all(mihomo_dir)
+        .map_err(|e| EnvShieldError::Io(format!("创建 bin/mihomo 目录失败: {}", e)))?;
+
+    let stage_id = uuid::Uuid::new_v4().simple().to_string();
+    let stage_dir = mihomo_dir.join(format!(".mihomo_stage_{}", stage_id));
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| EnvShieldError::Io(format!("创建临时解压目录失败: {}", e)))?;
+
+    let extracted_bin = match archive_kind {
+        "zip" => {
+            #[cfg(windows)]
+            {
+                let zip_str = archive_path.display().to_string().replace('\'', "''");
+                let dst_str = stage_dir.display().to_string().replace('\'', "''");
+                let ps_script = format!(
+                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    zip_str, dst_str
+                );
+                if let Err(e) = run_cmd_timeout(
+                    Path::new("powershell"),
+                    &["-NoProfile", "-Command", &ps_script],
+                    Duration::from_secs(30),
+                ) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(EnvShieldError::Io(format!("解压 mihomo zip 失败: {}", e)));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let z = archive_path.to_string_lossy().to_string();
+                let d = stage_dir.to_string_lossy().to_string();
+                if let Err(e) = run_cmd_timeout(
+                    Path::new("/usr/bin/unzip"),
+                    &["-o", &z, "-d", &d],
+                    Duration::from_secs(30),
+                ) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(EnvShieldError::Io(format!("解压 mihomo zip 失败: {}", e)));
+                }
+            }
+            match find_extracted_mihomo_exe(&stage_dir) {
+                Some(found) => found,
+                None => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(EnvShieldError::BinaryVerifyFailed(
+                        "压缩包校验通过但未找到 mihomo 可执行文件".to_string(),
+                    ));
+                }
+            }
+        }
+        "gz" => {
+            let gz_arg = archive_path.to_string_lossy().to_string();
+            let gunzip_bin = if Path::new("/usr/bin/gzip").is_file() {
+                Path::new("/usr/bin/gzip")
+            } else {
+                Path::new("gzip")
+            };
+            let raw_bytes = match run_cmd_bytes_timeout(
+                gunzip_bin,
+                &["-dc", &gz_arg],
+                Duration::from_secs(30),
+                64 * 1024 * 1024,
+            ) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(EnvShieldError::BinaryVerifyFailed(
+                        "解压 mihomo gz 后内容为空".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(EnvShieldError::Io(format!("解压 mihomo gz 失败: {}", e)));
+                }
+            };
+            let staged_file = stage_dir.join(mihomo_binary_name());
+            if let Err(e) = std::fs::write(&staged_file, &raw_bytes) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(EnvShieldError::Io(format!("写入解压后的 mihomo 失败: {}", e)));
+            }
+            staged_file
+        }
+        other => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(EnvShieldError::BinaryVerifyFailed(format!(
+                "不支持的压缩包类型: {}",
+                other
+            )));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&extracted_bin)
+            .output();
+    }
+
+    if dest_bin.exists() {
+        let _ = std::fs::remove_file(dest_bin);
+    }
+    if let Err(e) = std::fs::rename(&extracted_bin, dest_bin) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(EnvShieldError::Io(format!("原子落盘 mihomo 可执行文件失败: {}", e)));
+    }
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    Ok(dest_bin.to_path_buf())
+}
+
+pub async fn download_and_install_mihomo_from_url(
+    url: &str,
+    archive_filename: &str,
+    archive_kind: &str,
+    expected_sha256: &str,
+    data_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, EnvShieldError> {
+    let mihomo_dir = data_dir.join("bin").join("mihomo");
+    std::fs::create_dir_all(&mihomo_dir)
+        .map_err(|e| EnvShieldError::Io(format!("创建 bin/mihomo 目录失败: {}", e)))?;
+    let archive_dest = mihomo_dir.join(format!(
+        ".dl_{}_{}",
+        uuid::Uuid::new_v4().simple(),
+        archive_filename
+    ));
+    let verified_archive =
+        download_verified_binary(url, expected_sha256, &archive_dest, proxy_url)
+            .await
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&archive_dest);
+                if e.contains("SHA-256") {
+                    EnvShieldError::BinaryVerifyFailed(e)
+                } else {
+                    EnvShieldError::Io(e)
+                }
+            })?;
+
+    let dest_bin = mihomo_dir.join(mihomo_binary_name());
+    let extract_res = tokio::task::spawn_blocking({
+        let verified_archive = verified_archive.clone();
+        let archive_kind = archive_kind.to_string();
+        let dest_bin = dest_bin.clone();
+        move || extract_verified_mihomo_archive(&verified_archive, &archive_kind, &dest_bin)
+    })
+    .await
+    .map_err(|e| EnvShieldError::Io(format!("解压任务异常终止: {}", e)))?;
+    let _ = std::fs::remove_file(&verified_archive);
+    let installed = extract_res?;
+    validate_mihomo_binary_path(&installed, None, Some(data_dir))
+}
+
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.33` exists under `<data_dir>/bin/mihomo/`,
+/// downloading and SHA-256 verifying it on demand when absent.
+pub async fn ensure_mihomo_binary(
+    data_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, EnvShieldError> {
+    if let Some(found) = locate_mihomo_binary(None, Some(data_dir)) {
+        return validate_mihomo_binary_path(&found, None, Some(data_dir));
+    }
+    let Some((tag, asset, archive_kind, expected_sha256)) = mihomo_release_asset() else {
+        return Err(EnvShieldError::BinaryVerifyFailed(
+            "当前系统架构暂无预锁定的 mihomo 官方构建资产".to_string(),
+        ));
+    };
+    let url = format!(
+        "https://github.com/MetaCubeX/mihomo/releases/download/{}/{}",
+        tag, asset
+    );
+    download_and_install_mihomo_from_url(
+        &url,
+        asset,
+        archive_kind,
+        expected_sha256,
+        data_dir,
+        proxy_url,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::get, Router};
+
+    #[test]
+    fn mihomo_asset_table_pins_v1_19_33_official_sha256() {
+        let (tag_w, asset_w, kind_w, sha_w) =
+            mihomo_release_asset_for("windows", "x86_64").expect("win x64 mihomo");
+        assert_eq!(tag_w, "v1.19.33");
+        assert_eq!(asset_w, "mihomo-windows-amd64-compatible-v1.19.33.zip");
+        assert_eq!(kind_w, "zip");
+        assert_eq!(
+            sha_w,
+            "7aaf636a4f2172dcd8ec34ac4f52797b059195e5afd6409508c963e545f8864d"
+        );
+
+        let (tag_ma, asset_ma, kind_ma, sha_ma) =
+            mihomo_release_asset_for("macos", "aarch64").expect("macos arm64 mihomo");
+        assert_eq!(tag_ma, "v1.19.33");
+        assert_eq!(asset_ma, "mihomo-darwin-arm64-v1.19.33.gz");
+        assert_eq!(kind_ma, "gz");
+        assert_eq!(
+            sha_ma,
+            "060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6"
+        );
+
+        let (tag_mx, asset_mx, kind_mx, sha_mx) =
+            mihomo_release_asset_for("macos", "x86_64").expect("macos x64 mihomo");
+        assert_eq!(tag_mx, "v1.19.33");
+        assert_eq!(asset_mx, "mihomo-darwin-amd64-compatible-v1.19.33.gz");
+        assert_eq!(kind_mx, "gz");
+        assert_eq!(
+            sha_mx,
+            "eefe967b74312f70b64efa0dfa54929d00c7af8e94416e1b12df09863a40f35b"
+        );
+
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+        ] {
+            let (_, _, _, sha) = mihomo_release_asset_for(os, arch).unwrap();
+            assert_eq!(sha.len(), 64);
+            assert!(sha
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+    }
+
+    #[tokio::test]
+    async fn mihomo_download_rejects_sha256_mismatch_without_leaving_binary() {
+        let app = Router::new().route("/bad.zip", get(|| async { b"tampered-archive".to_vec() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let err = download_and_install_mihomo_from_url(
+            &format!("http://{}/bad.zip", addr),
+            "mihomo-test.zip",
+            "zip",
+            &"a".repeat(64),
+            tmp.path(),
+            None,
+        )
+        .await
+        .expect_err("tampered archive must fail verification");
+        assert!(matches!(err, EnvShieldError::BinaryVerifyFailed(_)));
+        assert!(!tmp
+            .path()
+            .join("bin")
+            .join("mihomo")
+            .join(mihomo_binary_name())
+            .exists());
+        srv.abort();
+    }
+}
