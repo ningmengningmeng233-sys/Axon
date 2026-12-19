@@ -725,6 +725,14 @@ pub fn normalize_chat_request_body(
         changed = true;
     }
 
+    if let Ok(scrubbed_n) =
+        crate::env_shield::meta_scrub::scrub_chat_payload_inline_media(&mut payload, false)
+    {
+        if scrubbed_n > 0 {
+            changed = true;
+        }
+    }
+
     if fit_messages_within_budget(&mut payload, max_prompt_bytes) {
         changed = true;
     }
@@ -1042,6 +1050,55 @@ mod tests {
         let msgs = out["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[1]["content"], "OLD_MSG_SHOULD_STAY");
+    }
+
+    #[test]
+    fn normalize_scrubs_base64_data_uri_images_in_outbound_messages() {
+        use base64::Engine as _;
+
+        // Construct minimal valid JPEG containing APP1 EXIF GPS & +08:00 metadata
+        let mut jpg = vec![0xFF, 0xD8];
+        let exif = b"Exif\0\0GPS:31.2304N,121.4737E;Xiaomi 25113PN0EC;+08:00";
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(exif);
+        let sos = [
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7E, 0x42, 0xFF, 0xD9,
+        ];
+        jpg.extend_from_slice(&sos);
+
+        let b64_in = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        let raw_req = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "check screenshot"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64_in}")}}
+                ]
+            }]
+        }))
+        .unwrap();
+
+        let out_bytes = normalize_chat_request_body(
+            "/v1/chat/completions",
+            &raw_req,
+            MAX_INLINE_PROMPT_BYTES,
+        )
+        .expect("outbound message with EXIF JPEG must be scrubbed");
+        let out_val: Value = serde_json::from_slice(&out_bytes).unwrap();
+        let out_url = out_val["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let out_b64 = out_url
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("must preserve valid jpeg data URI prefix");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(out_b64)
+            .expect("scrubbed base64 must remain valid");
+        assert!(!decoded.windows(4).any(|w| w == b"GPS:"));
+        assert!(!decoded.windows(6).any(|w| w == b"+08:00"));
+        assert!(decoded.ends_with(&sos), "SOS image bytes must remain intact");
     }
 
     #[test]
