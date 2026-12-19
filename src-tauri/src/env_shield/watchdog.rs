@@ -617,13 +617,13 @@ impl EnvShieldWatchdog {
             "http://127.0.0.1:{}/proxies/ch-{}",
             snap.ctrl_port, safe_ch
         );
-        let _ = self
-            .ctrl_client
-            .put(&selector_url)
-            .header(reqwest::header::AUTHORIZATION, &auth_val)
-            .json(&json!({ "name": "REJECT" }))
-            .send()
-            .await;
+        let _ = crate::crypto_util::send_json_value(
+            self.ctrl_client
+                .put(&selector_url)
+                .header(reqwest::header::AUTHORIZATION, &auth_val),
+            &json!({ "name": "REJECT" }),
+        )
+        .await;
 
         if !snap.physical_iface.is_empty() {
             if let Ok(new_yaml) = generate_mihomo_config_yaml(
@@ -640,13 +640,13 @@ impl EnvShieldWatchdog {
                 }
                 let configs_url =
                     format!("http://127.0.0.1:{}/configs?force=true", snap.ctrl_port);
-                let _ = self
-                    .ctrl_client
-                    .put(&configs_url)
-                    .header(reqwest::header::AUTHORIZATION, &auth_val)
-                    .json(&json!({ "payload": new_yaml }))
-                    .send()
-                    .await;
+                let _ = crate::crypto_util::send_json_value(
+                    self.ctrl_client
+                        .put(&configs_url)
+                        .header(reqwest::header::AUTHORIZATION, &auth_val),
+                    &json!({ "payload": new_yaml }),
+                )
+                .await;
             }
         }
 
