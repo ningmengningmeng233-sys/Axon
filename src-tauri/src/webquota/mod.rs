@@ -3,6 +3,7 @@ pub mod client_tx;
 pub mod connect;
 pub mod discovery;
 pub mod gateway_bin;
+pub mod guard;
 pub mod health;
 pub mod instance;
 pub mod metrics;
@@ -480,6 +481,7 @@ impl WebQuotaManager {
                     .await
                 {
                     Ok((rt, bound)) => {
+                        rt.set_v23_modes(cfg.budget_mode, cfg.guard_mode);
                         self.route_table.publish_route(
                             self.instance_id.clone(),
                             WebQuotaMode::Attached,
@@ -586,6 +588,7 @@ impl WebQuotaManager {
                     .await
                 {
                     Ok((rt, bound)) => {
+                        rt.set_v23_modes(cfg.budget_mode, cfg.guard_mode);
                         self.install_recovery_route_publisher(
                             Arc::clone(&rt),
                             bound,

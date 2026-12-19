@@ -1,5 +1,12 @@
+use crate::config::{BudgetMode, GuardMode};
+use crate::webquota::budget::apply_three_layer_budget;
 use crate::webquota::client_tx::{build_local_http_client, fmt_err};
 use crate::webquota::discovery::bind_exclusive_tokio;
+use crate::webquota::guard::{
+    build_default_api_escape_payload, completion_json_to_sse_bytes, extract_declared_tool_names,
+    parse_tool_contract_spec, validate_nonstream_completion_contract, AttemptLedger,
+    SseStreamInspector, StreamOutcome, ToolContractSpec, MAX_TOOL_ARGS_TOTAL_BYTES,
+};
 use crate::webquota::instance::OwnConversationTracker;
 use crate::webquota::normalize::{
     enrich_models_response_body, is_proxy_unavailable_error, is_retryable_sse_error,
@@ -17,10 +24,10 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -167,6 +174,10 @@ pub struct GatewayLoadSnapshot {
     pub inflight_limit: usize,
     pub local_rejected_count: u64,
     pub empty_frame_count: u64,
+    #[serde(default)]
+    pub incomplete_stream_count: u64,
+    #[serde(default)]
+    pub guard_contract_error_count: u64,
 }
 
 pub struct GatewayLoadCounters {
@@ -177,6 +188,8 @@ pub struct GatewayLoadCounters {
     timestamps: StdMutex<VecDeque<Instant>>,
     local_rejected_count: AtomicU64,
     empty_frame_count: AtomicU64,
+    incomplete_stream_count: AtomicU64,
+    guard_contract_error_count: AtomicU64,
 }
 
 impl Default for GatewayLoadCounters {
@@ -199,6 +212,8 @@ impl GatewayLoadCounters {
             timestamps: StdMutex::new(VecDeque::new()),
             local_rejected_count: AtomicU64::new(0),
             empty_frame_count: AtomicU64::new(0),
+            incomplete_stream_count: AtomicU64::new(0),
+            guard_contract_error_count: AtomicU64::new(0),
         }
     }
 
@@ -249,6 +264,15 @@ impl GatewayLoadCounters {
         self.empty_frame_count.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn record_incomplete_stream(&self) {
+        self.incomplete_stream_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn record_guard_contract_error(&self) {
+        self.guard_contract_error_count
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn snapshot(&self) -> GatewayLoadSnapshot {
         let now = Instant::now();
         let one_min = Duration::from_secs(60);
@@ -265,6 +289,8 @@ impl GatewayLoadCounters {
             inflight_limit: self.inflight_limit,
             local_rejected_count: self.local_rejected_count.load(Ordering::SeqCst),
             empty_frame_count: self.empty_frame_count.load(Ordering::SeqCst),
+            incomplete_stream_count: self.incomplete_stream_count.load(Ordering::SeqCst),
+            guard_contract_error_count: self.guard_contract_error_count.load(Ordering::SeqCst),
         }
     }
 }
@@ -294,6 +320,9 @@ pub struct RelayRuntime {
     load: Arc<GatewayLoadCounters>,
     disconnected: AtomicBool,
     conv_tracker: RwLock<Option<Arc<OwnConversationTracker>>>,
+    budget_mode: RwLock<BudgetMode>,
+    guard_mode: RwLock<GuardMode>,
+    last_stream_outcome: Arc<RwLock<Option<StreamOutcome>>>,
 }
 
 impl RelayRuntime {
@@ -342,7 +371,42 @@ impl RelayRuntime {
             load: Arc::new(GatewayLoadCounters::default()),
             disconnected: AtomicBool::new(false),
             conv_tracker: RwLock::new(None),
+            budget_mode: RwLock::new(BudgetMode::Apply),
+            guard_mode: RwLock::new(GuardMode::Observe),
+            last_stream_outcome: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn with_v23_modes(self, budget_mode: BudgetMode, guard_mode: GuardMode) -> Self {
+        self.set_v23_modes(budget_mode, guard_mode);
+        self
+    }
+
+    pub fn set_v23_modes(&self, budget_mode: BudgetMode, guard_mode: GuardMode) {
+        *self.budget_mode.write().unwrap_or_else(|p| p.into_inner()) = budget_mode;
+        *self.guard_mode.write().unwrap_or_else(|p| p.into_inner()) = guard_mode;
+    }
+
+    pub fn budget_mode(&self) -> BudgetMode {
+        *self.budget_mode.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn guard_mode(&self) -> GuardMode {
+        *self.guard_mode.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn last_stream_outcome(&self) -> Option<StreamOutcome> {
+        self.last_stream_outcome
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set_last_stream_outcome(&self, outcome: StreamOutcome) {
+        *self
+            .last_stream_outcome
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
     }
 
     pub fn with_timeouts(mut self, request_timeout: Duration, stream_idle_timeout: Duration) -> Self {
@@ -528,20 +592,44 @@ impl RelayRuntime {
             None
         };
 
-        let requested_model = if is_chat_completion && !body.is_empty() {
-            serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(ToString::to_string))
-        } else {
-            None
-        };
+        let req_started = Instant::now();
+        let mut ledger = AttemptLedger::new();
+        let budget_mode = self.budget_mode();
+        let guard_mode = self.guard_mode();
 
-        let forward_body = if method == Method::POST && !body.is_empty() {
-            normalize_chat_request_body(&path_and_query, &body, MAX_INLINE_PROMPT_BYTES)
+        let (requested_model, declared_tools, contract_spec, budgeted_body) =
+            if is_chat_completion && !body.is_empty() {
+                if let Ok(orig_val) = serde_json::from_slice::<Value>(&body) {
+                    let req_model = orig_val
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .map(ToString::to_string);
+                    let decl = extract_declared_tool_names(&orig_val);
+                    let spec = parse_tool_contract_spec(&orig_val);
+                    let budget_out = apply_three_layer_budget(&orig_val, budget_mode);
+                    let next_body =
+                        if budget_out.folded_l1_count > 0 || budget_out.folded_l3_count > 0 {
+                            serde_json::to_vec(&budget_out.payload)
+                                .map(Bytes::from)
+                                .unwrap_or_else(|_| body.clone())
+                        } else {
+                            body
+                        };
+                    (req_model, decl, spec, next_body)
+                } else {
+                    (None, HashSet::new(), ToolContractSpec::AutoOrNone, body)
+                }
+            } else {
+                (None, HashSet::new(), ToolContractSpec::AutoOrNone, body)
+            };
+        let has_declared_tools = !declared_tools.is_empty();
+
+        let forward_body = if method == Method::POST && !budgeted_body.is_empty() {
+            normalize_chat_request_body(&path_and_query, &budgeted_body, MAX_INLINE_PROMPT_BYTES)
                 .map(Bytes::from)
-                .unwrap_or(body)
+                .unwrap_or(budgeted_body)
         } else {
-            body
+            budgeted_body
         };
 
         if forward_body.len() > MAX_INLINE_PROMPT_BYTES {
@@ -565,8 +653,18 @@ impl RelayRuntime {
             format!("{}/{}", self.upstream, path_and_query)
         };
 
+        let rem_first = self.request_timeout.saturating_sub(req_started.elapsed());
+        if !ledger.try_acquire(false, None, rem_first) {
+            return relay_err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_timeout",
+                Some("deadline_expired"),
+                "请求截止时间已耗尽。",
+            );
+        }
+
         let first_resp = match tokio::time::timeout(
-            self.request_timeout,
+            rem_first,
             self.send_upstream_once(&method, &target_url, &req_headers, &forward_body),
         )
         .await
@@ -619,6 +717,10 @@ impl RelayRuntime {
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
 
+            if ledger.check_terminal_error(502, &err_body) {
+                return build_buffered_response(StatusCode::BAD_GATEWAY, err_headers, err_body);
+            }
+
             if is_proxy_unavailable_error(502, &err_body) {
                 if let Some((ref phost, pport)) = self.proxy_host_port {
                     let probe_host = if phost.eq_ignore_ascii_case("localhost") {
@@ -661,8 +763,18 @@ impl RelayRuntime {
                 return build_buffered_response(StatusCode::BAD_GATEWAY, err_headers, err_body);
             }
 
+            let rem_retry = self.request_timeout.saturating_sub(req_started.elapsed());
+            if !ledger.try_acquire(false, Some(502), rem_retry) {
+                return relay_err(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "gateway_timeout",
+                    Some("deadline_expired"),
+                    "本地网关重试截止时间不足，已停止重试。",
+                );
+            }
+
             match tokio::time::timeout(
-                self.request_timeout,
+                rem_retry,
                 self.send_upstream_once(&method, &target_url, &req_headers, &forward_body),
             )
             .await
@@ -690,7 +802,11 @@ impl RelayRuntime {
             first_resp
         };
 
-        let status = StatusCode::from_u16(final_resp.status().as_u16())
+        let status_u16 = final_resp.status().as_u16();
+        if matches!(status_u16, 400 | 401 | 403 | 429) {
+            let _ = ledger.try_acquire(false, Some(status_u16), Duration::from_secs(1));
+        }
+        let status = StatusCode::from_u16(status_u16)
             .unwrap_or(StatusCode::BAD_GATEWAY);
 
         if status == StatusCode::BAD_REQUEST {
@@ -759,8 +875,27 @@ impl RelayRuntime {
             if is_chat_completion && status.is_success() {
                 if let Ok(val) = serde_json::from_slice::<Value>(&resp_bytes) {
                     self.record_owned_conversation_if_present(&val);
+                    let is_mandatory_contract = matches!(
+                        contract_spec,
+                        ToolContractSpec::RequiredAny(_) | ToolContractSpec::Named(_)
+                    );
+                    if guard_mode != GuardMode::Off && is_mandatory_contract {
+                        if let Err(code) = validate_nonstream_completion_contract(
+                            &val,
+                            &contract_spec,
+                            &declared_tools,
+                        ) {
+                            self.load.record_guard_contract_error();
+                            self.set_last_stream_outcome(StreamOutcome::GuardContractError(
+                                code.clone(),
+                            ));
+                            ledger.mark_headers_flushed();
+                            return relay_contract_422_err(&code);
+                        }
+                    }
                     if is_json_chat_empty_response(&val) {
                         self.load.record_empty_frame();
+                        ledger.mark_headers_flushed();
                         return relay_err(
                             StatusCode::BAD_GATEWAY,
                             "empty_response_frame",
@@ -768,6 +903,21 @@ impl RelayRuntime {
                             "检测到上游返回空响应，本次结果未确认，请检查后重试。",
                         );
                     }
+                    if guard_mode != GuardMode::Off && has_declared_tools {
+                        if let Err(code) = validate_nonstream_completion_contract(
+                            &val,
+                            &contract_spec,
+                            &declared_tools,
+                        ) {
+                            self.load.record_guard_contract_error();
+                            self.set_last_stream_outcome(StreamOutcome::GuardContractError(
+                                code.clone(),
+                            ));
+                            ledger.mark_headers_flushed();
+                            return relay_contract_422_err(&code);
+                        }
+                    }
+                    self.set_last_stream_outcome(StreamOutcome::Ok);
                 }
                 record_json_chat_usage(
                     &self.usage,
@@ -776,10 +926,59 @@ impl RelayRuntime {
                     &resp_bytes,
                 );
             }
+            ledger.mark_headers_flushed();
             return build_buffered_response(status, out_headers, resp_bytes);
         }
 
         let out_headers = copy_upstream_headers(final_resp.headers(), true);
+        if is_chat_completion && status.is_success() && is_sse && guard_mode != GuardMode::Off {
+            let is_mandatory_contract = matches!(
+                contract_spec,
+                ToolContractSpec::RequiredAny(_) | ToolContractSpec::Named(_)
+            );
+            if is_mandatory_contract {
+                return self
+                    .handle_mandatory_contract_sse(
+                        final_resp,
+                        out_headers,
+                        &method,
+                        &target_url,
+                        &req_headers,
+                        &forward_body,
+                        &contract_spec,
+                        &declared_tools,
+                        guard_mode,
+                        requested_model.as_deref(),
+                        prompt_bytes,
+                        req_started,
+                        &mut ledger,
+                        _load_guard,
+                    )
+                    .await;
+            }
+            if has_declared_tools {
+                return self
+                    .handle_tool_aware_auto_sse(
+                        final_resp,
+                        status,
+                        out_headers,
+                        &method,
+                        &target_url,
+                        &req_headers,
+                        &forward_body,
+                        &contract_spec,
+                        &declared_tools,
+                        requested_model,
+                        prompt_bytes,
+                        req_started,
+                        &mut ledger,
+                        _load_guard,
+                    )
+                    .await;
+            }
+        }
+
+        ledger.mark_headers_flushed();
         let usage_tracker = if is_chat_completion && status.is_success() {
             Some(UsageStreamTracker::new(
                 Arc::clone(&self.usage),
@@ -794,10 +993,361 @@ impl RelayRuntime {
             tracker: usage_tracker,
             inspect_sse_empty: is_chat_completion && status.is_success() && is_sse,
             saw_output: false,
+            saw_done: false,
             injected_empty_notice: false,
             line_buf: String::new(),
             load: Arc::clone(&self.load),
+            outcome_sink: Arc::clone(&self.last_stream_outcome),
             _slot_guard: _load_guard,
+            idle_timeout: self.stream_idle_timeout,
+            idle_sleep: Box::pin(tokio::time::sleep(self.stream_idle_timeout)),
+        };
+        let mut resp = Response::new(Body::from_stream(byte_stream));
+        *resp.status_mut() = status;
+        *resp.headers_mut() = out_headers;
+        resp
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_background_default_api_escape(
+        &self,
+        method: &Method,
+        target_url: &str,
+        req_headers: &HeaderMap,
+        forward_body: &Bytes,
+        contract_spec: &ToolContractSpec,
+        req_started: Instant,
+        ledger: &mut AttemptLedger,
+    ) -> Option<Value> {
+        if ledger.is_headers_flushed() {
+            return None;
+        }
+        let orig_json: Value = serde_json::from_slice(forward_body).ok()?;
+        let stage1_payload = build_default_api_escape_payload(&orig_json, contract_spec, 1)?;
+        let stage1_bytes = Bytes::from(serde_json::to_vec(&stage1_payload).ok()?);
+
+        if !self.transient_retry_delay.is_zero() {
+            let max_wait = self.transient_retry_delay.min(Duration::from_secs(1));
+            let rem_before = self.request_timeout.saturating_sub(req_started.elapsed());
+            if rem_before <= max_wait {
+                ledger.mark_halted("deadline_expired");
+                return None;
+            }
+            tokio::time::sleep(max_wait).await;
+        }
+
+        let rem = self.request_timeout.saturating_sub(req_started.elapsed());
+        if !ledger.try_acquire(false, None, rem) {
+            return None;
+        }
+
+        let fb_resp = tokio::time::timeout(
+            rem,
+            self.send_upstream_once(method, target_url, req_headers, &stage1_bytes),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        let fb_status = fb_resp.status().as_u16();
+        let rem_read = self.request_timeout.saturating_sub(req_started.elapsed());
+        let fb_bytes = tokio::time::timeout(rem_read.max(Duration::from_millis(50)), fb_resp.bytes())
+            .await
+            .ok()?
+            .ok()?;
+
+        if fb_status != 200 {
+            ledger.check_terminal_error(fb_status, &fb_bytes);
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(&fb_bytes).ok()?;
+        self.record_owned_conversation_if_present(&parsed);
+        Some(parsed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_mandatory_contract_sse(
+        self: &Arc<Self>,
+        final_resp: reqwest::Response,
+        out_headers: HeaderMap,
+        method: &Method,
+        target_url: &str,
+        req_headers: &HeaderMap,
+        forward_body: &Bytes,
+        contract_spec: &ToolContractSpec,
+        declared_tools: &HashSet<String>,
+        guard_mode: GuardMode,
+        requested_model: Option<&str>,
+        prompt_bytes: usize,
+        req_started: Instant,
+        ledger: &mut AttemptLedger,
+        _load_guard: Option<InflightSlotGuard>,
+    ) -> Response {
+        let mut stream = Box::pin(final_resp.bytes_stream());
+        let mut inspector = SseStreamInspector::new();
+        let mut buffered: Vec<Bytes> = Vec::new();
+        let mut total_bytes = 0usize;
+        let max_buf = MAX_TOOL_ARGS_TOTAL_BYTES + 65_536;
+        let mut read_error = false;
+
+        loop {
+            match tokio::time::timeout(self.stream_idle_timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    total_bytes = total_bytes.saturating_add(chunk.len());
+                    inspector.feed_chunk(&chunk);
+                    buffered.push(chunk);
+                    if inspector.saw_done() || inspector.saw_retryable_empty_error() {
+                        break;
+                    }
+                    if total_bytes > max_buf {
+                        self.load.record_guard_contract_error();
+                        self.set_last_stream_outcome(StreamOutcome::GuardContractError(
+                            "tool_args_size_exceeded".to_string(),
+                        ));
+                        ledger.mark_headers_flushed();
+                        return relay_contract_422_err("tool_args_size_exceeded");
+                    }
+                }
+                Ok(Some(Err(_))) | Err(_) => {
+                    read_error = true;
+                    break;
+                }
+                Ok(None) => break,
+            }
+        }
+
+        let outcome = if read_error && !inspector.saw_done() {
+            StreamOutcome::IncompleteStream
+        } else {
+            inspector.finalize_with_declared(contract_spec, declared_tools, guard_mode)
+        };
+
+        match outcome {
+            StreamOutcome::Ok => {
+                let mut tracker = UsageStreamTracker::new(
+                    Arc::clone(&self.usage),
+                    requested_model.unwrap_or("gemini-web").to_string(),
+                    prompt_bytes,
+                );
+                let mut combined = Vec::with_capacity(total_bytes);
+                for ch in &buffered {
+                    tracker.observe_chunk(ch);
+                    combined.extend_from_slice(ch);
+                }
+                tracker.flush();
+                self.set_last_stream_outcome(StreamOutcome::Ok);
+                ledger.mark_headers_flushed();
+                build_sse_bytes_response(StatusCode::OK, out_headers, Bytes::from(combined))
+            }
+            StreamOutcome::EmptyFrameDefaultApiTrap => {
+                if let Some(fb_val) = self
+                    .try_background_default_api_escape(
+                        method,
+                        target_url,
+                        req_headers,
+                        forward_body,
+                        contract_spec,
+                        req_started,
+                        ledger,
+                    )
+                    .await
+                {
+                    match validate_nonstream_completion_contract(
+                        &fb_val,
+                        contract_spec,
+                        declared_tools,
+                    ) {
+                        Ok(()) => {
+                            if let Some(sse_bytes) = completion_json_to_sse_bytes(&fb_val) {
+                                if let Ok(fb_raw) = serde_json::to_vec(&fb_val) {
+                                    record_json_chat_usage(
+                                        &self.usage,
+                                        requested_model,
+                                        prompt_bytes,
+                                        &fb_raw,
+                                    );
+                                }
+                                self.set_last_stream_outcome(StreamOutcome::Ok);
+                                ledger.mark_headers_flushed();
+                                return build_sse_bytes_response(
+                                    StatusCode::OK,
+                                    out_headers,
+                                    sse_bytes,
+                                );
+                            }
+                        }
+                        Err(code) => {
+                            self.load.record_guard_contract_error();
+                            self.set_last_stream_outcome(StreamOutcome::GuardContractError(
+                                code.clone(),
+                            ));
+                            ledger.mark_headers_flushed();
+                            return relay_contract_422_err(&code);
+                        }
+                    }
+                }
+                self.load.record_empty_frame();
+                self.load.record_guard_contract_error();
+                self.set_last_stream_outcome(StreamOutcome::GuardContractError(
+                    "required_tool_call_missing".to_string(),
+                ));
+                ledger.mark_headers_flushed();
+                relay_contract_422_err("required_tool_call_missing")
+            }
+            StreamOutcome::GuardContractError(code) => {
+                self.load.record_guard_contract_error();
+                self.set_last_stream_outcome(StreamOutcome::GuardContractError(code.clone()));
+                ledger.mark_headers_flushed();
+                relay_contract_422_err(&code)
+            }
+            StreamOutcome::IncompleteStream => {
+                self.load.record_incomplete_stream();
+                self.set_last_stream_outcome(StreamOutcome::IncompleteStream);
+                ledger.mark_headers_flushed();
+                relay_contract_422_err("incomplete_stream_before_tool_contract")
+            }
+            StreamOutcome::UpstreamError(_) => {
+                self.load.record_guard_contract_error();
+                self.set_last_stream_outcome(StreamOutcome::UpstreamError(502));
+                ledger.mark_headers_flushed();
+                relay_contract_422_err("upstream_stream_error_under_mandatory_contract")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_tool_aware_auto_sse(
+        self: &Arc<Self>,
+        final_resp: reqwest::Response,
+        status: StatusCode,
+        out_headers: HeaderMap,
+        method: &Method,
+        target_url: &str,
+        req_headers: &HeaderMap,
+        forward_body: &Bytes,
+        contract_spec: &ToolContractSpec,
+        declared_tools: &HashSet<String>,
+        requested_model: Option<String>,
+        prompt_bytes: usize,
+        req_started: Instant,
+        ledger: &mut AttemptLedger,
+        load_guard: Option<InflightSlotGuard>,
+    ) -> Response {
+        const PRELUDE_MAX_BYTES: usize = 16 * 1024;
+        let mut upstream_stream = Box::pin(final_resp.bytes_stream());
+        let mut pre_inspector = SseStreamInspector::new();
+        let mut prelude_chunks: Vec<Bytes> = Vec::new();
+        let mut prelude_bytes = 0usize;
+        let mut hit_empty_trap = false;
+
+        loop {
+            match tokio::time::timeout(self.stream_idle_timeout, upstream_stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    prelude_bytes = prelude_bytes.saturating_add(chunk.len());
+                    pre_inspector.feed_chunk(&chunk);
+                    prelude_chunks.push(chunk);
+
+                    if pre_inspector.saw_output() || prelude_bytes >= PRELUDE_MAX_BYTES {
+                        break;
+                    }
+                    if pre_inspector.saw_retryable_empty_error() || pre_inspector.saw_done() {
+                        hit_empty_trap = !pre_inspector.saw_output();
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    hit_empty_trap = !pre_inspector.saw_output();
+                    break;
+                }
+                Ok(Some(Err(_))) | Err(_) => {
+                    break;
+                }
+            }
+        }
+
+        if hit_empty_trap && !ledger.is_headers_flushed() {
+            if let Some(fb_val) = self
+                .try_background_default_api_escape(
+                    method,
+                    target_url,
+                    req_headers,
+                    forward_body,
+                    contract_spec,
+                    req_started,
+                    ledger,
+                )
+                .await
+            {
+                if let Err(code) = validate_nonstream_completion_contract(
+                    &fb_val,
+                    contract_spec,
+                    declared_tools,
+                ) {
+                    self.load.record_guard_contract_error();
+                    self.set_last_stream_outcome(StreamOutcome::GuardContractError(code.clone()));
+                    ledger.mark_headers_flushed();
+                    return relay_contract_422_err(&code);
+                }
+                if let Some(sse_bytes) = completion_json_to_sse_bytes(&fb_val) {
+                    if let Ok(fb_raw) = serde_json::to_vec(&fb_val) {
+                        record_json_chat_usage(
+                            &self.usage,
+                            requested_model.as_deref(),
+                            prompt_bytes,
+                            &fb_raw,
+                        );
+                    }
+                    self.set_last_stream_outcome(StreamOutcome::Ok);
+                    ledger.mark_headers_flushed();
+                    return build_sse_bytes_response(StatusCode::OK, out_headers, sse_bytes);
+                }
+            }
+
+            // Stage 2 收尾（总请求数严格 <= 2，不再发第 3 次上游请求）：向用户输出清晰的恢复引导
+            self.load.record_empty_frame();
+            self.set_last_stream_outcome(StreamOutcome::EmptyFrameDefaultApiTrap);
+            ledger.mark_headers_flushed();
+            let recovery_notice = json!({
+                "id": "chatcmpl-escape-guidance",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "检测到网页端工具通道返回空响应帧（default_api 限制），已停止自动重放；请使用一条明确的具体指令继续。"
+                    },
+                    "finish_reason": "stop"
+                }]
+            });
+            if let Some(sse_bytes) = completion_json_to_sse_bytes(&recovery_notice) {
+                return build_sse_bytes_response(StatusCode::OK, out_headers, sse_bytes);
+            }
+        }
+
+        // 已产生首个有效输出或超过前导阈值：锁定响应头并无缝接力流式透传，后续绝不重试
+        ledger.mark_headers_flushed();
+        let chained = futures_util::stream::iter(
+            prelude_chunks
+                .into_iter()
+                .map(Ok::<Bytes, reqwest::Error>),
+        )
+        .chain(upstream_stream);
+        let usage_tracker = Some(UsageStreamTracker::new(
+            Arc::clone(&self.usage),
+            requested_model.unwrap_or_else(|| "gemini-web".to_string()),
+            prompt_bytes,
+        ));
+        let byte_stream = UpstreamPassthroughStream {
+            inner: Box::pin(chained),
+            tracker: usage_tracker,
+            inspect_sse_empty: true,
+            saw_output: false,
+            saw_done: false,
+            injected_empty_notice: false,
+            line_buf: String::new(),
+            load: Arc::clone(&self.load),
+            outcome_sink: Arc::clone(&self.last_stream_outcome),
+            _slot_guard: load_guard,
             idle_timeout: self.stream_idle_timeout,
             idle_sleep: Box::pin(tokio::time::sleep(self.stream_idle_timeout)),
         };
@@ -894,9 +1444,11 @@ struct UpstreamPassthroughStream {
     tracker: Option<UsageStreamTracker>,
     inspect_sse_empty: bool,
     saw_output: bool,
+    saw_done: bool,
     injected_empty_notice: bool,
     line_buf: String,
     load: Arc<GatewayLoadCounters>,
+    outcome_sink: Arc<RwLock<Option<StreamOutcome>>>,
     _slot_guard: Option<InflightSlotGuard>,
     idle_timeout: Duration,
     idle_sleep: Pin<Box<tokio::time::Sleep>>,
@@ -939,6 +1491,7 @@ impl UpstreamPassthroughStream {
             if let Some(rest) = trimmed.strip_prefix("data:") {
                 let data_part = rest.trim();
                 if data_part == "[DONE]" {
+                    self.saw_done = true;
                     if !self.saw_output && !self.injected_empty_notice {
                         self.injected_empty_notice = true;
                         self.load.record_empty_frame();
@@ -1042,6 +1595,13 @@ impl Stream for UpstreamPassthroughStream {
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(e))) => {
+                if self.inspect_sse_empty && !self.saw_done {
+                    self.load.record_incomplete_stream();
+                    *self
+                        .outcome_sink
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(StreamOutcome::IncompleteStream);
+                }
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.flush();
                 }
@@ -1049,9 +1609,21 @@ impl Stream for UpstreamPassthroughStream {
                 Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
             }
             Poll::Ready(None) => {
+                if self.inspect_sse_empty && !self.line_buf.trim().is_empty() {
+                    if let Some(rest) = self.line_buf.trim().strip_prefix("data:") {
+                        if rest.trim() == "[DONE]" {
+                            self.saw_done = true;
+                        }
+                    }
+                }
                 if self.inspect_sse_empty && !self.saw_output && !self.injected_empty_notice {
                     self.injected_empty_notice = true;
                     self.load.record_empty_frame();
+                    *self
+                        .outcome_sink
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        Some(StreamOutcome::EmptyFrameDefaultApiTrap);
                     if let Some(ref mut t) = self.tracker {
                         t.suppress();
                     }
@@ -1059,6 +1631,22 @@ impl Stream for UpstreamPassthroughStream {
                     return Poll::Ready(Some(Ok(Bytes::from_static(
                         "data: {\"error\":{\"type\":\"empty_response_frame\",\"code\":\"generation_status_unknown\",\"message\":\"检测到上游返回空响应帧（无有效正文），本次结果未确认，请检查后重试。\"}}\n\ndata: [DONE]\n\n".as_bytes(),
                     ))));
+                }
+                if self.inspect_sse_empty {
+                    if !self.saw_done {
+                        // 严禁补造假 `data: [DONE]`，如实标记为 IncompleteStream
+                        self.load.record_incomplete_stream();
+                        *self
+                            .outcome_sink
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(StreamOutcome::IncompleteStream);
+                    } else if !self.injected_empty_notice {
+                        *self
+                            .outcome_sink
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(StreamOutcome::Ok);
+                    }
                 }
                 if let Some(ref mut tracker) = self.tracker {
                     tracker.flush();
@@ -1171,6 +1759,28 @@ fn build_buffered_response(status: StatusCode, mut headers: HeaderMap, body: Byt
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
     resp
+}
+
+fn build_sse_bytes_response(status: StatusCode, mut headers: HeaderMap, body: Bytes) -> Response {
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.remove(header::CONTENT_LENGTH);
+    let one_shot = futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(body) });
+    let mut resp = Response::new(Body::from_stream(one_shot));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
+}
+
+fn relay_contract_422_err(detail_code: &str) -> Response {
+    relay_err(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "tool_contract_error",
+        Some("guard_contract_error"),
+        &format!("上游响应未满足必需的工具调用契约（{}）。", detail_code),
+    )
 }
 
 #[inline(never)]
@@ -2407,5 +3017,213 @@ mod tests {
 
         handle.shutdown().await;
         up_t.abort();
+    }
+
+    #[tokio::test]
+    async fn v23_relay_enforces_422_contract_escapes_default_api_trap_and_marks_incomplete_stream() {
+        let up_hits = Arc::new(AtomicUsize::new(0));
+        let up_hits_c = Arc::clone(&up_hits);
+        let seen_bodies: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_bodies_c = Arc::clone(&seen_bodies);
+
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let h = Arc::clone(&up_hits_c);
+                let sb = Arc::clone(&seen_bodies_c);
+                async move {
+                    let call_no = h.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    let req_json: Value = serde_json::from_slice(&body).unwrap();
+                    sb.lock().unwrap().push(req_json.clone());
+
+                    let last_text = req_json["messages"]
+                        .as_array()
+                        .and_then(|a| a.last())
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let is_stream = req_json.get("stream").and_then(|v| v.as_bool()) == Some(true);
+
+                    // Case 1: required tool contract violated with plain text -> relay must block with 422
+                    if last_text.contains("violate-required-sse") {
+                        let s = futures_util::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                            Bytes::from_static(
+                                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"plain answer\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            ),
+                        )]);
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(s))
+                            .unwrap();
+                    }
+
+                    // Case 2: default_api empty-frame trap on streaming first attempt, recovered on non-stream stage 1
+                    if last_text.contains("trigger-default-api-escape") {
+                        if is_stream {
+                            let s = futures_util::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                                Bytes::from_static(
+                                    b"data: {\"error\":{\"type\":\"upstream_error\",\"message\":\"upstream returned no content frame\"}}\n\n",
+                                ),
+                            )]);
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(s))
+                                .unwrap();
+                        }
+                        assert!(
+                            last_text.contains("default_api"),
+                            "escape call #{} must carry anti-default_api reminder",
+                            call_no
+                        );
+                        return Json(json!({
+                            "id": "chatcmpl-escaped-1",
+                            "object": "chat.completion",
+                            "model": "gemini-4-neon",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [{
+                                        "id": "call_ok_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": "{\"path\":\"Cargo.toml\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        }))
+                        .into_response();
+                    }
+
+                    // Case 3: SSE flushes first chunk then terminates without `data: [DONE]`
+                    let partial = futures_util::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                        Bytes::from_static(
+                            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half-reply\"}}]}\n\n",
+                        ),
+                    )]);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(partial))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new_with_retry_delay(
+                format!("http://{}", up_addr),
+                "gw-key".into(),
+                "adm".into(),
+                "loc-v23-key".into(),
+                usage,
+                None,
+                Duration::from_millis(5),
+            )
+            .unwrap()
+            .with_v23_modes(BudgetMode::Apply, GuardMode::Observe),
+        );
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let chat_url = format!("http://{}/v1/chat/completions", handle.bound_addr);
+
+        let tools_decl = json!([{
+            "type": "function",
+            "function": {"name": "read_file", "parameters": {"type": "object"}}
+        }]);
+
+        // 1) Observe mode still blocks required tool violation with HTTP 422 + folds historical read_file > 4096B
+        let big_hist = "历史只读文件行_1234567890\n".repeat(400);
+        let r_422 = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-v23-key")
+            .json(&json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": tools_decl,
+                "tool_choice": "required",
+                "messages": [
+                    {"role": "user", "content": "先读旧文件"},
+                    {"role": "assistant", "tool_calls": [{"id": "c_old", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c_old", "name": "read_file", "content": big_hist},
+                    {"role": "user", "content": "violate-required-sse"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_422.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let err_422: Value = r_422.json().await.unwrap();
+        assert_eq!(err_422["error"]["code"], "guard_contract_error");
+        assert_eq!(up_hits.load(AtomicOrdering::SeqCst), 1);
+        let forwarded_old_tool = seen_bodies.lock().unwrap()[0]["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(forwarded_old_tool.contains("[上下文预算L1折叠:"));
+
+        // 2) Pre-commit default_api empty-frame trap escapes once via non-stream without stripping required tools
+        let r_esc = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-v23-key")
+            .json(&json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": tools_decl,
+                "tool_choice": {"type": "function", "function": {"name": "read_file"}},
+                "messages": [{"role": "user", "content": "trigger-default-api-escape"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_esc.status(), reqwest::StatusCode::OK);
+        let esc_text = r_esc.text().await.unwrap();
+        assert!(esc_text.contains("\"name\":\"read_file\""));
+        assert!(esc_text.contains("data: [DONE]"));
+        assert_eq!(up_hits.load(AtomicOrdering::SeqCst), 3); // 1 from case 1 + 2 from case 2
+
+        // 3) Mid-stream EOF after first chunk flushed: never retries, never fabricates `[DONE]`, marks IncompleteStream
+        let r_inc = client
+            .post(&chat_url)
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-v23-key")
+            .json(&json!({
+                "model": "gemini-4-neon",
+                "stream": true,
+                "tools": tools_decl,
+                "messages": [{"role": "user", "content": "partial-missing-done"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_inc.status(), reqwest::StatusCode::OK);
+        let inc_text = r_inc.text().await.unwrap();
+        assert!(inc_text.contains("half-reply"));
+        assert!(
+            !inc_text.contains("[DONE]"),
+            "relay must NEVER fabricate missing [DONE] marker"
+        );
+        assert_eq!(
+            up_hits.load(AtomicOrdering::SeqCst),
+            4,
+            "must NOT retry after headers/first chunk flushed"
+        );
+        assert_eq!(rt.last_stream_outcome(), Some(StreamOutcome::IncompleteStream));
+        assert_eq!(rt.load_snapshot().incomplete_stream_count, 1);
+
+        handle.shutdown().await;
+        up_task.abort();
     }
 }
