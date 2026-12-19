@@ -208,7 +208,13 @@ pub async fn probe_exit_via_local_port(
     let resp = tokio::time::timeout(capped_timeout, client.get(probe_url).send())
         .await
         .map_err(|_| "4 秒出口连通超时".to_string())?
-        .map_err(|e| format!("代理连接失败: {}", e))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                "4 秒出口连通超时".to_string()
+            } else {
+                "无法通过所选代理节点连通出口".to_string()
+            }
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!("探测服务返回 HTTP {}", resp.status().as_u16()));

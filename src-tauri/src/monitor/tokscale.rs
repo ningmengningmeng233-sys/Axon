@@ -165,44 +165,44 @@ pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -
     None
 }
 
-/// Pinned MIT release assets from Token-Monitor's `scripts/vendor/tokscale.json` (`Javis603/tokscale`).
+/// Pinned MIT release assets from Token-Monitor's `scripts/vendor/tokscale.json` (`Javis603/tokscale`, v4.26.0).
 pub fn tokscale_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
-    const TAG: &str = "token-monitor-8f99629a";
+    const TAG: &str = "token-monitor-22a7cc08";
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     return Some((
         TAG,
         "tokscale-win32-x64.exe",
-        "10c53b05057afcf9164e6c3ff0c4fd3f2146fd311488c3b6a58fa1feed4660c8",
+        "a9705954737e5b0d93cc21f92549f598ca4892f0ba24b6499474c3a0a06de78c",
     ));
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     return Some((
         TAG,
         "tokscale-win32-arm64.exe",
-        "72ff2537ef16e01883429f703f759550048d310901fdf479743216471ac23af8",
+        "ee884573cedd0a222a17a205b65792ee764ae5467f461606452a6d7020a2fd26",
     ));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return Some((
         TAG,
         "tokscale-darwin-arm64",
-        "29ccdbcd1035ce1ad51b777582c33101909dffa89c8f51b7c721911041e99243",
+        "30e12e7872311ff74ba5ac6611b6c15182beecfb3ffd9e1e42b723153f9462e3",
     ));
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     return Some((
         TAG,
         "tokscale-darwin-x64",
-        "3602403e87216cccc2dd5c9a0c5d78902670a38eb4a12d4b576caa6bf0552331",
+        "86e2e3dc4e738bbc2bb4e2a6ebaf9dd36acef09efa0419fdd867180ba1ac253f",
     ));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return Some((
         TAG,
         "tokscale-linux-x64",
-        "252974e9e0e5fa5f0ef379e2267602a9a0c3d8a65741da1f9793b2a60b69e907",
+        "4c9411eea3f0075c3714be2a5033576f5b42a0101b15c87e75b5a72c3b8f09b1",
     ));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     return Some((
         TAG,
         "tokscale-linux-arm64",
-        "098d92b4f9580eb70bf05f4e23efa06f266f45c2744639608b6931696334e54b",
+        "01838739ac74d63fbc7038466f736b04df14101fa86fc15fa2eb93a2646a37c7",
     ));
     #[allow(unreachable_code)]
     None
