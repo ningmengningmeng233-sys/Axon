@@ -543,22 +543,22 @@ fn official_cloudflared_release_urls() -> (&'static str, &'static str) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe",
-            "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba",
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe",
+            "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
         )
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-darwin-arm64.tgz",
-            "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60",
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-darwin-arm64.tgz",
+            "9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3",
         )
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-darwin-amd64.tgz",
-            "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7",
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-darwin-amd64.tgz",
+            "f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97",
         )
     }
     #[cfg(not(any(
@@ -568,8 +568,8 @@ fn official_cloudflared_release_urls() -> (&'static str, &'static str) {
     )))]
     {
         (
-            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-linux-amd64",
-            "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64",
+            "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
         )
     }
 }
@@ -935,14 +935,14 @@ mod tests {
     #[test]
     fn cloudflared_download_urls_prioritize_official_and_validate_binary_magic() {
         let (official, sha) = official_cloudflared_release_urls();
-        assert!(official.contains("/releases/download/2026.12.0/"));
+        assert!(official.contains("/releases/download/2026.12.2/"));
         assert_eq!(sha.len(), 64);
         assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
 
         let urls = build_cloudflared_download_urls(official);
-        assert!(urls[0].starts_with("https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/"));
+        assert!(urls[0].starts_with("https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/"));
         assert!(urls.len() >= 2);
-        assert!(urls[1].contains("2026.12.0"));
+        assert!(urls[1].contains("2026.12.2"));
         assert!(!is_valid_cloudflared_binary(b"<html>502 Bad Gateway</html>"));
         assert!(!is_valid_cloudflared_binary(b"MZtiny"));
     }
@@ -973,7 +973,7 @@ mod tests {
             "shorthex cloudflared-linux-amd64\n"
         );
         assert_eq!(
-            parse_sha256_for_asset(manifest, "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-windows-amd64.exe").as_deref(),
+            parse_sha256_for_asset(manifest, "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe").as_deref(),
             Some("d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba")
         );
         assert_eq!(

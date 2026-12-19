@@ -4190,7 +4190,7 @@ mod commands {
             "logs" => state
                 .paths
                 .as_ref()
-                .map(|p| p.logs_dir.join("lingoball.log"))
+                .map(|p| p.logs_dir.join("lingohub.log"))
                 .filter(|p| p.exists())
                 .or_else(|| state.paths.as_ref().map(|p| p.logs_dir.clone()))
                 .ok_or_else(|| AppError::Io("日志目录不可用".into()))?,
@@ -5159,7 +5159,7 @@ mod commands {
         };
 
         let stamp = crate::token_stats::current_local_stamp();
-        let default_name = format!("lingoball-usage-{}-{}.{}", period.as_str(), stamp.date, ext);
+        let default_name = format!("lingohub-usage-{}-{}.{}", period.as_str(), stamp.date, ext);
         let app_for_dialog = app.clone();
         let ext_owned = ext.to_string();
         let filter_owned = filter_name.to_string();
@@ -7181,15 +7181,18 @@ impl NativeControlBackend for LingoNativeBackend {
         &self,
         payload: crate::webquota::session::WebQuotaSessionPayload,
     ) -> Result<serde_json::Value, String> {
-        let observed_tier: crate::env_shield::slots::ShieldTierGroup = self
-            .state
-            .webquota
-            .observed_tier_for_label(&payload.label)
-            .into();
-        let payload = self
-            .state
-            .env_shield
-            .verify_gemini_web_session_sync(payload, observed_tier)?;
+        let payload = if self.state.env_shield.is_enabled() {
+            let observed_tier: crate::env_shield::slots::ShieldTierGroup = self
+                .state
+                .webquota
+                .observed_tier_for_label(&payload.label)
+                .into();
+            self.state
+                .env_shield
+                .verify_gemini_web_session_sync(payload, observed_tier)?
+        } else {
+            crate::webquota::session::sanitize_session_payload(payload)?
+        };
 
         let disabled = self
             .state
@@ -8211,7 +8214,7 @@ pub fn run() {
                         }
                         Err(e) => {
                             eprintln!(
-                                "LingoBall-v2 MCP bind attempt {} failed: {}",
+                                "LingoHub MCP bind attempt {} failed: {}",
                                 attempt + 1,
                                 e
                             );

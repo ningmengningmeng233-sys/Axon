@@ -145,14 +145,28 @@ fn should_strip_env_key(key: &str) -> bool {
 /// Builds a sanitized child-process environment variable list:
 /// - Strips all `LINGOHUB_*`, `WEBQUOTA_*`, `CAGE_*`, `CLASH_*`, `MIHOMO_*` self-exposing markers
 /// - Injects process-scoped `TZ`, `LANG`, `LC_ALL`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`
-pub fn build_sanitized_child_env(
+/// - When `cli_home_dir` is provided, isolates per-slot `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
+pub fn build_sanitized_slot_env(
     base_env: &[(String, String)],
     local_proxy_port: u16,
     capsule: &LocaleCapsule,
+    cli_home_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
+    let strip_cli_homes = cli_home_dir.is_some();
     let mut env_out: Vec<(String, String)> = base_env
         .iter()
-        .filter(|(k, _)| !should_strip_env_key(k))
+        .filter(|(k, _)| {
+            if should_strip_env_key(k) {
+                return false;
+            }
+            if strip_cli_homes
+                && (k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")
+                    || k.eq_ignore_ascii_case("CODEX_HOME"))
+            {
+                return false;
+            }
+            true
+        })
         .cloned()
         .collect();
 
@@ -167,6 +181,17 @@ pub fn build_sanitized_child_env(
     env_out.push(("ALL_PROXY".to_string(), proxy_url.clone()));
     env_out.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
 
+    if let Some(root) = cli_home_dir {
+        env_out.push((
+            "CLAUDE_CONFIG_DIR".to_string(),
+            root.join("claude").display().to_string(),
+        ));
+        env_out.push((
+            "CODEX_HOME".to_string(),
+            root.join("codex").display().to_string(),
+        ));
+    }
+
     #[cfg(not(windows))]
     {
         env_out.push(("http_proxy".to_string(), proxy_url.clone()));
@@ -176,6 +201,14 @@ pub fn build_sanitized_child_env(
     }
 
     env_out
+}
+
+pub fn build_sanitized_child_env(
+    base_env: &[(String, String)],
+    local_proxy_port: u16,
+    capsule: &LocaleCapsule,
+) -> Vec<(String, String)> {
+    build_sanitized_slot_env(base_env, local_proxy_port, capsule, None)
 }
 
 /// Builds Chromium CLI flags enforcing isolated user-data-dir, loopback proxy, kernel-level local DNS blackhole,
@@ -277,12 +310,25 @@ pub fn write_hardened_chromium_preferences(
 
     let serialized = serde_json::to_vec_pretty(&root)
         .map_err(|e| format!("序列化浏览器硬化配置失败: {}", e))?;
-    let tmp_path = default_dir.join("Preferences.tmp");
+    let tmp_path = default_dir.join(format!("Preferences.{}.tmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp_path, &serialized)
         .map_err(|e| format!("写入浏览器临时配置失败: {}", e))?;
-    std::fs::rename(&tmp_path, &prefs_path)
-        .map_err(|e| format!("原子更新浏览器硬化配置失败: {}", e))?;
-    Ok(())
+    match std::fs::rename(&tmp_path, &prefs_path) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(32) =>
+        {
+            // Browser profile is already open and holding a lock on Preferences;
+            // skip rewriting gracefully so Chromium reuses the active profile window.
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!("原子更新浏览器硬化配置失败: {}", e))
+        }
+    }
 }
 
 pub fn ensure_channel_protected_for_capsule(state: &ChannelGuardState) -> Result<(), String> {
@@ -381,32 +427,104 @@ pub fn launch_isolated_chromium_capsule(
     Ok(child.id())
 }
 
-/// Launches an isolated terminal window pre-injected with virtual timezone/language capsule
-/// and dedicated proxy environment variables, strictly gated on `ChannelGuardState::Protected`.
-pub fn launch_isolated_terminal_capsule(
+/// Builds Windows PowerShell arguments with `-NoProfile` so user `$PROFILE` scripts
+/// cannot overwrite `HTTPS_PROXY` / `TZ` / isolated CLI home variables.
+pub fn build_windows_terminal_capsule_args(
+    capsule: &LocaleCapsule,
+    local_proxy_port: u16,
+    cli_home_dir: Option<&Path>,
+) -> Vec<String> {
+    let iso_note = if cli_home_dir.is_some() {
+        " · 已隔离 CLAUDE_CONFIG_DIR/CODEX_HOME"
+    } else {
+        ""
+    };
+    let banner = format!(
+        "$Host.UI.RawUI.WindowTitle = '智枢专属纯净终端 [{0} | {1} | 127.0.0.1:{2}]'; Write-Host '[智枢胶囊已就绪] 地区={0} 虚拟时区={1} 专属端口=127.0.0.1:{2}{3}（宿主机系统时间未做任何改动）' -ForegroundColor Green",
+        capsule.country_code, capsule.iana_tz, local_proxy_port, iso_note
+    );
+    vec![
+        "-NoProfile".to_string(),
+        "-NoExit".to_string(),
+        "-NoLogo".to_string(),
+        "-Command".to_string(),
+        banner,
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Launches an isolated terminal window pre-injected with virtual timezone/language capsule,
+/// dedicated proxy environment variables, and optional per-slot `CLAUDE_CONFIG_DIR`/`CODEX_HOME`,
+/// strictly gated on `ChannelGuardState::Protected`.
+pub fn launch_isolated_terminal_capsule_in(
     guard_state: &ChannelGuardState,
     working_dir: Option<&Path>,
     local_proxy_port: u16,
     capsule: &LocaleCapsule,
+    cli_home_dir: Option<&Path>,
 ) -> Result<u32, String> {
     ensure_channel_protected_for_capsule(guard_state)?;
+    if let Some(root) = cli_home_dir {
+        std::fs::create_dir_all(root.join("claude"))
+            .map_err(|e| format!("创建 Claude 独立配置目录失败: {}", e))?;
+        std::fs::create_dir_all(root.join("codex"))
+            .map_err(|e| format!("创建 Codex 独立配置目录失败: {}", e))?;
+    }
     let host_env: Vec<(String, String)> = std::env::vars().collect();
-    let clean_env = build_sanitized_child_env(&host_env, local_proxy_port, capsule);
+    let clean_env = build_sanitized_slot_env(&host_env, local_proxy_port, capsule, cli_home_dir);
 
     #[cfg(windows)]
     let mut cmd = {
-        let banner = format!(
-            "$Host.UI.RawUI.WindowTitle = '智枢专属纯净终端 [{0} | {1} | 127.0.0.1:{2}]'; Write-Host '[智枢胶囊已就绪] 地区={0} 虚拟时区={1} 专属端口=127.0.0.1:{2}（宿主机北京时间未做任何改动）' -ForegroundColor Green",
-            capsule.country_code, capsule.iana_tz, local_proxy_port
-        );
+        let args = build_windows_terminal_capsule_args(capsule, local_proxy_port, cli_home_dir);
         let mut c = Command::new("powershell.exe");
-        c.args(["-NoExit", "-NoLogo", "-Command", &banner]);
+        c.args(&args);
         c
     };
 
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let c = Command::new("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal");
+        use std::os::unix::fs::PermissionsExt;
+        let script_dir = cli_home_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&script_dir);
+        let script_path = script_dir.join(format!("capsule_term_{}.command", local_proxy_port));
+        let mut script = String::from("#!/bin/sh\n");
+        for key in [
+            "TZ",
+            "LANG",
+            "LC_ALL",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+        ] {
+            if let Some((_, val)) = clean_env.iter().find(|(k, _)| k == key) {
+                script.push_str(&format!("export {}={}\n", key, shell_single_quote(val)));
+            }
+        }
+        if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
+            script.push_str(&format!(
+                "cd {}\n",
+                shell_single_quote(&dir.display().to_string())
+            ));
+        }
+        script.push_str("exec \"${SHELL:-/bin/zsh}\" -l\n");
+        std::fs::write(&script_path, script.as_bytes())
+            .map_err(|e| format!("写入 macOS 胶囊终端启动脚本失败: {}", e))?;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+        let mut c = Command::new("/usr/bin/open");
+        c.args(["-a", "Terminal"]).arg(&script_path);
         c
     };
 
@@ -425,6 +543,15 @@ pub fn launch_isolated_terminal_capsule(
         .spawn()
         .map_err(|e| format!("拉起防串号专属终端失败: {}", e))?;
     Ok(child.id())
+}
+
+pub fn launch_isolated_terminal_capsule(
+    guard_state: &ChannelGuardState,
+    working_dir: Option<&Path>,
+    local_proxy_port: u16,
+    capsule: &LocaleCapsule,
+) -> Result<u32, String> {
+    launch_isolated_terminal_capsule_in(guard_state, working_dir, local_proxy_port, capsule, None)
 }
 
 #[cfg(test)]
@@ -539,5 +666,41 @@ mod tests {
             country: "US".into()
         })
         .is_ok());
+    }
+
+    #[test]
+    fn terminal_capsule_enforces_noprofile_and_slot_isolated_cli_homes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot_cli_home = tmp.path().join("cli_homes").join("claude_primary");
+        let cap = capsule_for_country("JP", None);
+
+        let args = build_windows_terminal_capsule_args(&cap, 17901, Some(&slot_cli_home));
+        assert!(
+            args.iter().any(|a| a == "-NoProfile"),
+            "Windows PowerShell terminal MUST pass -NoProfile to prevent $PROFILE proxy override"
+        );
+        assert!(args.iter().any(|a| a.contains("Asia/Tokyo")));
+
+        let base_env = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("CLAUDE_CONFIG_DIR".to_string(), "C:\\old_claude".to_string()),
+            ("CODEX_HOME".to_string(), "C:\\old_codex".to_string()),
+            ("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string()),
+        ];
+        let out = build_sanitized_slot_env(&base_env, 17901, &cap, Some(&slot_cli_home));
+        let claude_vals: Vec<&str> = out
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let codex_vals: Vec<&str> = out
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CODEX_HOME"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(claude_vals.len(), 1);
+        assert_eq!(codex_vals.len(), 1);
+        assert_eq!(claude_vals[0], slot_cli_home.join("claude").display().to_string());
+        assert_eq!(codex_vals[0], slot_cli_home.join("codex").display().to_string());
     }
 }

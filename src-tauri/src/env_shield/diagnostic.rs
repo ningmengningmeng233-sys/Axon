@@ -1,9 +1,11 @@
-use super::capsule::LocaleCapsule;
+use super::capsule::{discover_local_chromium_binary, LocaleCapsule};
 use super::net_iface::{
     detect_active_tun_adapters, enumerate_host_network_interfaces, select_physical_outbound_iface,
 };
+use super::watchdog::ChannelGuardState;
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
@@ -81,14 +83,14 @@ pub async fn probe_udp_stun_leak(stun_probe_addr: SocketAddr, timeout: Duration)
 
     let sock = match UdpSocket::bind(bind_addr).await {
         Ok(s) => s,
-        Err(_) => {
+        Err(e) => {
             return EnvCheckItem {
                 id: "udp_stun_leak",
-                title: "本地 UDP STUN 反射防漏实测".to_string(),
-                passed: true,
-                severity: "ok",
-                summary: "本机 UDP 非代理直连已被系统策略阻断，零反射回包".to_string(),
-                fix_hint: None,
+                title: "宿主机 UDP STUN 反射实测".to_string(),
+                passed: false,
+                severity: "warn",
+                summary: format!("未能初始化本地 UDP 探测套接字，无法完成 STUN 实测（{}）", e),
+                fix_hint: Some("请检查防火墙或本地网络权限后重试体检".to_string()),
             };
         }
     };
@@ -100,14 +102,17 @@ pub async fn probe_udp_stun_leak(stun_probe_addr: SocketAddr, timeout: Duration)
     stun_req[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
     crate::crypto_util::random_bytes(&mut stun_req[8..20]);
 
-    if sock.send_to(&stun_req, stun_probe_addr).await.is_err() {
+    if let Err(e) = sock.send_to(&stun_req, stun_probe_addr).await {
         return EnvCheckItem {
             id: "udp_stun_leak",
-            title: "本地 UDP STUN 反射防漏实测".to_string(),
-            passed: true,
-            severity: "ok",
-            summary: "STUN 探测发包已被即时拒绝，未发生非代理 UDP 泄露".to_string(),
-            fix_hint: None,
+            title: "宿主机 UDP STUN 反射实测".to_string(),
+            passed: false,
+            severity: "warn",
+            summary: format!(
+                "向 {} 发送 UDP STUN 探测包失败，未能完成实测（{}）",
+                stun_probe_addr, e
+            ),
+            fix_hint: Some("请确认当前宿主机网络畅通后重试；日常访问网页请通过智枢「纯净浏览器」打开".to_string()),
         };
     }
 
@@ -115,39 +120,61 @@ pub async fn probe_udp_stun_leak(stun_probe_addr: SocketAddr, timeout: Duration)
     match tokio::time::timeout(timeout, sock.recv_from(&mut recv_buf)).await {
         Ok(Ok((n, _peer))) if n > 0 => EnvCheckItem {
             id: "udp_stun_leak",
-            title: "本地 UDP STUN 反射防漏实测".to_string(),
+            title: "宿主机 UDP STUN 反射实测".to_string(),
             passed: false,
             severity: "block",
             summary: format!(
-                "收到 {} 字节 UDP STUN 反射回包，非代理环境可能经 WebRTC 暴露真实公网 IP",
-                n
+                "宿主机直连收到 {} 字节 UDP STUN 反射回包（目标 {}）：说明常规浏览器直连时 WebRTC 可能暴露真实 IP",
+                n, stun_probe_addr
             ),
             fix_hint: Some(
-                "请务必从智枢「纯净浏览器」按钮打开网页，以强制启用 WebRTC 非代理 UDP 封锁"
+                "本项检测的是宿主机常规 UDP 路径；请务必从智枢「纯净浏览器」打开 AI 网页，自动启用非代理 UDP 封锁"
                     .to_string(),
             ),
         },
-        // Timeout or ICMP Port Unreachable (Err on Windows UDP socket) => zero reflexive echo!
+        // Timeout or ICMP Port Unreachable => zero reflexive UDP echo observed from target
         _ => EnvCheckItem {
             id: "udp_stun_leak",
-            title: "本地 UDP STUN 反射防漏实测".to_string(),
+            title: "宿主机 UDP STUN 反射实测".to_string(),
             passed: true,
             severity: "ok",
-            summary: "STUN UDP 反射回包为 0，WebRTC 旁路已封死".to_string(),
+            summary: format!(
+                "向 {} 发出宿主机 UDP STUN 探测后未收到反射回包（本项仅测宿主机 UDP，网页端仍建议通过智枢纯净浏览器访问）",
+                stun_probe_addr
+            ),
             fix_hint: None,
         },
     }
 }
 
-/// Runs the 6 host anti-risk diagnostic checks locally without uploading telemetry to third-party sites.
+/// Runs the 4 real, falsifiable host anti-risk diagnostic probes (zero always-true filler checks).
 pub async fn run_host_env_diagnostic(
     local_proxy_port: u16,
+    guard_state: &ChannelGuardState,
     expected_capsule: &LocaleCapsule,
     stun_probe_addr: SocketAddr,
 ) -> Vec<EnvCheckItem> {
-    let mut items = Vec::with_capacity(6);
+    let browser_bin = discover_local_chromium_binary();
+    run_host_env_diagnostic_with_browser(
+        local_proxy_port,
+        guard_state,
+        expected_capsule,
+        stun_probe_addr,
+        browser_bin,
+    )
+    .await
+}
 
-    // 1. Physical NIC & Clash TUN anti-nesting check
+pub async fn run_host_env_diagnostic_with_browser(
+    local_proxy_port: u16,
+    guard_state: &ChannelGuardState,
+    expected_capsule: &LocaleCapsule,
+    stun_probe_addr: SocketAddr,
+    browser_bin: Option<PathBuf>,
+) -> Vec<EnvCheckItem> {
+    let mut items = Vec::with_capacity(4);
+
+    // 1. Physical NIC & Clash TUN anti-nesting check (falsifiable: fails if no physical NIC)
     let host_ifaces = enumerate_host_network_interfaces();
     let active_names: Vec<String> = host_ifaces
         .iter()
@@ -187,112 +214,129 @@ pub async fn run_host_env_diagnostic(
         }
     }
 
-    // 2. Dedicated workspace port reachability
+    // 2. Real slot channel protection status (requires BOTH watchdog Protected state AND live TCP port)
     let proxy_addr: SocketAddr = ([127, 0, 0, 1], local_proxy_port).into();
     let port_open = local_proxy_port > 0
         && TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(250)).is_ok();
-    items.push(if port_open {
-        EnvCheckItem {
+    items.push(match guard_state {
+        ChannelGuardState::Protected { exit_ip, country } if port_open => EnvCheckItem {
             id: "dedicated_port_reachability",
-            title: "账号专属隔离端口连通性".to_string(),
+            title: "专属槽位通道真实保护态".to_string(),
             passed: true,
             severity: "ok",
-            summary: format!("专属端口 127.0.0.1:{} 在线且处于零直连保护态", local_proxy_port),
+            summary: format!(
+                "专属端口 127.0.0.1:{} 在线且已通过零直连出口核验（实测出口 {} · {}）",
+                local_proxy_port, country, exit_ip
+            ),
             fix_hint: None,
-        }
-    } else {
-        EnvCheckItem {
+        },
+        ChannelGuardState::Protected { .. } => EnvCheckItem {
             id: "dedicated_port_reachability",
-            title: "账号专属隔离端口连通性".to_string(),
+            title: "专属槽位通道真实保护态".to_string(),
+            passed: false,
+            severity: "block",
+            summary: format!(
+                "看门狗记录为保护态，但专属端口 127.0.0.1:{} 当前无法建立 TCP 连接",
+                local_proxy_port
+            ),
+            fix_hint: Some("请点击「启动通道」重新拉起隔离代理内核".to_string()),
+        },
+        ChannelGuardState::TrippedReject { reason } => EnvCheckItem {
+            id: "dedicated_port_reachability",
+            title: "专属槽位通道真实保护态".to_string(),
+            passed: false,
+            severity: "block",
+            summary: format!("专属通道处于断网熔断拒绝态：{}", reason),
+            fix_hint: Some("请检查节点出口地区或更换节点后重新点击「启动通道」".to_string()),
+        },
+        ChannelGuardState::Verifying => EnvCheckItem {
+            id: "dedicated_port_reachability",
+            title: "专属槽位通道真实保护态".to_string(),
             passed: false,
             severity: "warn",
             summary: format!(
-                "专属端口 127.0.0.1:{} 当前尚未启动监听",
+                "专属端口 127.0.0.1:{} 正在进行 4 秒出口核验，尚未放行",
                 local_proxy_port
             ),
-            fix_hint: Some("请先在第一步绑定静态住宅节点并启动可信网络通道".to_string()),
-        }
-    });
-
-    // 3. Web vs API unified exit consistency (isolated slot port range + zero DIRECT policy)
-    let isolated_slot_port = (17901..=17960).contains(&local_proxy_port);
-    items.push(if isolated_slot_port {
-        EnvCheckItem {
-            id: "web_api_exit_consistency",
-            title: "网页端与 API 域名同出口一致性".to_string(),
-            passed: true,
-            severity: "ok",
-            summary: "当前槽位使用独立回环端口且无国内分流绕行，网页与 API 100% 走同一住宅出口"
-                .to_string(),
-            fix_hint: None,
-        }
-    } else {
-        EnvCheckItem {
-            id: "web_api_exit_consistency",
-            title: "网页端与 API 域名同出口一致性".to_string(),
+            fix_hint: Some("请等待几秒核验绿灯就绪后再打开隔离窗口".to_string()),
+        },
+        ChannelGuardState::Stopped => EnvCheckItem {
+            id: "dedicated_port_reachability",
+            title: "专属槽位通道真实保护态".to_string(),
             passed: false,
-            severity: "warn",
-            summary: "当前端口不在智枢专属槽位段（17901..17960），可能与其他软件共用共享出口"
-                .to_string(),
-            fix_hint: Some("建议为每个主力 AI 账号分配智枢独立沙盒端口，避免多号共用 IP 连坐".to_string()),
-        }
+            severity: if port_open { "block" } else { "warn" },
+            summary: if port_open {
+                format!(
+                    "端口 127.0.0.1:{} 虽可连接但并非智枢已验证的保护通道（可能被其他进程占用）",
+                    local_proxy_port
+                )
+            } else {
+                format!("专属通道尚未启动（端口 127.0.0.1:{} 未监听）", local_proxy_port)
+            },
+            fix_hint: Some("请先给账号槽位绑定节点，并点击「启动通道」通过出口核验".to_string()),
+        },
     });
 
-    // 4. Live UDP STUN reflexive leak probe
-    items.push(probe_udp_stun_leak(stun_probe_addr, Duration::from_millis(300)).await);
+    // 3. Live host UDP STUN reflexive probe
+    items.push(probe_udp_stun_leak(stun_probe_addr, Duration::from_millis(450)).await);
 
-    // 5. Virtual timezone & language capsule consistency
+    // 4. Isolated client & timezone capsule readiness (checks real browser presence & honest OS differences)
     let cc_upper = expected_capsule.country_code.trim().to_ascii_uppercase();
     let region_clean = !super::watchdog::UNSUPPORTED_EXIT_COUNTRIES.contains(&cc_upper.as_str())
         && !expected_capsule.iana_tz.is_empty()
         && !expected_capsule.bcp47_lang.is_empty();
-    items.push(if region_clean {
+    items.push(if !region_clean {
         EnvCheckItem {
             id: "capsule_tz_locale",
-            title: "虚拟时区与语言胶囊匹配度".to_string(),
-            passed: true,
-            severity: "ok",
-            summary: format!(
-                "子进程胶囊已锁定 {}（{} / {}），无需改动电脑右下角北京时间",
-                cc_upper, expected_capsule.iana_tz, expected_capsule.bcp47_lang
-            ),
-            fix_hint: None,
-        }
-    } else {
-        EnvCheckItem {
-            id: "capsule_tz_locale",
-            title: "虚拟时区与语言胶囊匹配度".to_string(),
+            title: "隔离客户端与时区胶囊就绪度".to_string(),
             passed: false,
             severity: "block",
             summary: format!("目标地区（{}）属于受限风控区，胶囊无法放行", cc_upper),
-            fix_hint: Some("请切换至美国（US）、日本（JP）、新加坡（SG）或英国（GB）等支持地区的纯净住宅节点".to_string()),
+            fix_hint: Some(
+                "请切换至美国（US）、日本（JP）、新加坡（SG）或英国（GB）等支持地区的节点"
+                    .to_string(),
+            ),
         }
-    });
-
-    // 6. Client environment marker / cache hygiene reminder
-    let has_ambient_clash_vars = std::env::vars().any(|(k, _)| {
-        let u = k.to_ascii_uppercase();
-        u.starts_with("CLASH_") || u.starts_with("CAGE_")
-    });
-    items.push(if !has_ambient_clash_vars {
+    } else if let Some(bin) = browser_bin {
+        let bin_name = bin
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Chromium");
+        #[cfg(windows)]
+        let (summary, fix_hint) = (
+            format!(
+                "已检测到本机浏览器（{}）；专属终端将注入虚拟时区 {} 与独立配置目录，Windows 浏览器会锁定专属代理与语言 {}（注意：Windows 浏览器不读取 TZ 环境变量，网页时区仍跟随系统或扩展）",
+                bin_name, expected_capsule.iana_tz, expected_capsule.bcp47_lang
+            ),
+            Some("若网页端需要严格时区对齐，请配合系统时区或浏览器时区扩展保持与出口国一致".to_string()),
+        );
+        #[cfg(not(windows))]
+        let (summary, fix_hint) = (
+            format!(
+                "已检测到本机浏览器（{}），子进程胶囊已就绪（{} / {} / {}）",
+                bin_name, cc_upper, expected_capsule.iana_tz, expected_capsule.bcp47_lang
+            ),
+            None,
+        );
         EnvCheckItem {
-            id: "client_cache_residue",
-            title: "客户端环境变量隐身与残留检查".to_string(),
+            id: "capsule_tz_locale",
+            title: "隔离客户端与时区胶囊就绪度".to_string(),
             passed: true,
             severity: "ok",
-            summary: "专属启动器已开启敏感环境变量自动脱壳，官方客户端无法感知代理工具箱"
-                .to_string(),
-            fix_hint: None,
+            summary,
+            fix_hint,
         }
     } else {
         EnvCheckItem {
-            id: "client_cache_residue",
-            title: "客户端环境变量隐身与残留检查".to_string(),
-            passed: true,
+            id: "capsule_tz_locale",
+            title: "隔离客户端与时区胶囊就绪度".to_string(),
+            passed: false,
             severity: "warn",
-            summary: "检测到系统全局存在代理环境变量，智枢拉起专属终端时将自动为您剥离净身"
-                .to_string(),
-            fix_hint: Some("请始终通过卡片上的「纯净浏览器 / 专属终端」启动官方客户端".to_string()),
+            summary: format!(
+                "未在本机找到 Chrome / Edge / Brave 浏览器（专属终端胶囊仍可注入 {}，但无法拉起隔离浏览器）",
+                expected_capsule.iana_tz
+            ),
+            fix_hint: Some("请安装 Chrome 或 Microsoft Edge 后即可一键拉起隔离纯净浏览器".to_string()),
         }
     });
 
@@ -303,9 +347,10 @@ pub async fn run_host_env_diagnostic(
 mod tests {
     use super::*;
     use crate::env_shield::capsule::capsule_for_country;
+    use std::net::TcpListener;
 
     #[tokio::test]
-    async fn host_stun_probe_reports_pass_when_udp_reflexive_packet_blocked_and_block_on_echo() {
+    async fn host_diagnostic_probes_are_all_falsifiable_and_verify_real_state() {
         // Case 1: Mock UDP STUN echo server leaking a reflexive response -> must report `block` (`passed == false`)
         let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_sock.local_addr().unwrap();
@@ -328,10 +373,60 @@ mod tests {
         assert!(pass_item.passed, "blocked STUN without echo must pass");
         assert_eq!(pass_item.severity, "ok");
 
-        // Also verify full 6-item host diagnostic output shape
-        let cap = capsule_for_country("US", None);
-        let full = run_host_env_diagnostic(17901, &cap, blackhole_addr).await;
-        assert_eq!(full.len(), 6);
-        assert!(full.iter().any(|i| i.id == "udp_stun_leak" && i.passed));
+        // Case 3: Open TCP port WITHOUT watchdog Protected state MUST FAIL check #2 (not fake-green!)
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_port = tcp_listener.local_addr().unwrap().port();
+        let cap_us = capsule_for_country("US", None);
+        let stopped_checks = run_host_env_diagnostic_with_browser(
+            open_port,
+            &ChannelGuardState::Stopped,
+            &cap_us,
+            blackhole_addr,
+            Some(PathBuf::from("chrome.exe")),
+        )
+        .await;
+        assert_eq!(stopped_checks.len(), 4, "must only contain 4 real falsifiable checks");
+        let ch_stopped = stopped_checks
+            .iter()
+            .find(|i| i.id == "dedicated_port_reachability")
+            .unwrap();
+        assert!(!ch_stopped.passed, "unverified open TCP port must not pass");
+        assert_eq!(ch_stopped.severity, "block");
+
+        // Case 4: Protected state + open TCP port passes check #2; missing browser fails check #4
+        let prot_state = ChannelGuardState::Protected {
+            exit_ip: "203.0.113.10".into(),
+            country: "US".into(),
+        };
+        let no_browser_checks = run_host_env_diagnostic_with_browser(
+            open_port,
+            &prot_state,
+            &cap_us,
+            blackhole_addr,
+            None,
+        )
+        .await;
+        assert!(no_browser_checks
+            .iter()
+            .any(|i| i.id == "dedicated_port_reachability" && i.passed));
+        assert!(no_browser_checks
+            .iter()
+            .any(|i| i.id == "capsule_tz_locale" && !i.passed));
+
+        // Case 5: Restricted region (CN) fails check #4 even if browser exists
+        let cap_cn = capsule_for_country("CN", None);
+        let cn_checks = run_host_env_diagnostic_with_browser(
+            open_port,
+            &prot_state,
+            &cap_cn,
+            blackhole_addr,
+            Some(PathBuf::from("chrome.exe")),
+        )
+        .await;
+        assert!(cn_checks
+            .iter()
+            .any(|i| i.id == "capsule_tz_locale" && !i.passed && i.severity == "block"));
+
+        drop(tcp_listener);
     }
 }

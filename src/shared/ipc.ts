@@ -1092,7 +1092,17 @@ export interface EnvShieldSnapshotDto {
 }
 
 export interface SaveNodeChainReq {
-  action?: 'bind_chain' | 'add_static_node' | 'import_subscription';
+  action?:
+    | 'bind_chain'
+    | 'start_channels'
+    | 'add_static_node'
+    | 'import_subscription'
+    | 'stop_channels'
+    | 'delete_node'
+    | 'bind_slot_node'
+    | 'unfreeze_slot'
+    | 'reset_cli_preserve_assets'
+    | 'restore_cli_backup';
   front_node_id?: string | null;
   landing_node_id?: string | null;
   slot_id?: string | null;

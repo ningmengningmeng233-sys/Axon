@@ -748,7 +748,7 @@ function initPanelUi(): void {
       btn.dataset.tier = tier.id;
       btn.setAttribute('aria-pressed', String(on));
       btn.style.setProperty('--tier-dot', tier.dotColor);
-      btn.title = `预览今日用量达到 ${tier.range} 时的灵珠变色效果`;
+      btn.title = `预览今日用量达到 ${tier.range} 时的悬浮球变色效果`;
       const dot = mk('span', 'orb-tier-dot');
       btn.append(dot, mk('span', '', tier.label), mk('span', 'orb-tier-range', tier.range));
       btn.addEventListener('click', () => {
@@ -833,7 +833,7 @@ function initPanelUi(): void {
     syncActiveOrbSkinUi(id);
     if (currentSnap) currentSnap.config.skin = id;
     void ipc.clearBallCustomSkin().catch(() => {});
-    saveLegacySettings({ skin: id }, `已切换灵珠「${name}」`);
+    saveLegacySettings({ skin: id }, `已切换悬浮球「${name}」`);
   };
 
   let lastOrbPickerAt = 0;
@@ -875,7 +875,7 @@ function initPanelUi(): void {
           syncCustomSkinButton();
           syncActiveOrbSkinUi(currentSnap?.config.skin ?? 'prism');
           void ipc.setBallCustomSkin(dataUrl).then(() => {
-            showToast('已更换自定义灵珠图片');
+            showToast('已更换自定义悬浮球图片');
           }).catch(fail);
         } catch (e) {
           showToast(`处理图片失败：${formatIpcError(e)}`);
@@ -992,7 +992,7 @@ function initPanelUi(): void {
     btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
   });
 
-  // 初始化 7 款灵珠皮肤 + 本地选图卡片（4×2 对齐网格，悬停即联动上方 104×104 高清大球预览）
+  // 初始化 7 款悬浮球皮肤 + 本地选图卡片（4×2 对齐网格，悬停即联动上方 104×104 高清大球预览）
   const skinGrid = byId('skin-grid');
   if (skinGrid) {
     for (const [id, name] of ORB_SKIN_DEFS) {
@@ -2143,7 +2143,7 @@ function initPanelUi(): void {
     if (webquotaPollTimer === null) {
       webquotaPollTimer = window.setInterval(() => {
         if (!document.hidden && activePanelView === 'webquota') {
-          void webQuotaView?.refresh();
+          void webQuotaView?.refresh(true);
         }
       }, 5000);
     }
@@ -4888,7 +4888,7 @@ function initPanelUi(): void {
         return;
       }
       if (activePanelView === 'webquota') {
-        void webQuotaView?.refresh();
+        void webQuotaView?.refresh(true);
       }
       if (currentSnap?.tunnel_state.phase === 'DegradedReconnecting') {
         renderTunnelStatus(currentSnap.tunnel_state, currentSnap.kill_switched, currentSnap);

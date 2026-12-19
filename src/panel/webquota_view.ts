@@ -38,7 +38,7 @@ export interface WebQuotaHomeCardOptions {
 }
 
 export interface WebQuotaController {
-  refresh(): Promise<void>;
+  refresh(silent?: boolean): Promise<void>;
   dispose(): void;
 }
 
@@ -418,11 +418,15 @@ export function createWebQuotaView(
   const toast = (msg: string) => announcePolite(msg, options.showToast);
 
   const envShieldHost = mk('div', 'es-host');
+  const isEnvEditing = () => {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    return Boolean(envShieldHost.querySelector('.es-form') || (ae && envShieldHost.contains(ae)));
+  };
   const envShieldCtrl = createEnvShieldSection(envShieldHost, {
     showToast: toast,
     onQuotaUpdated: (qs) => {
       realQuotas = qs;
-      if (!disposed) render();
+      if (!disposed && !isEnvEditing()) render();
     },
   });
 
@@ -1253,20 +1257,19 @@ export function createWebQuotaView(
       loading = false;
       setStatus(next);
       void envShieldCtrl.refresh(true);
-      const ae = typeof document !== 'undefined' ? document.activeElement : null;
-      if (!(silent && ae && envShieldHost.contains(ae))) render();
+      if (!(silent && isEnvEditing())) render();
     } catch (err) {
       if (disposed) return;
       loading = false;
       fetchError = formatIpcError(err);
-      render();
+      if (!(silent && isEnvEditing())) render();
     }
   }
 
   render();
 
   return {
-    refresh: () => refresh(false),
+    refresh,
     dispose: () => {
       disposed = true;
       cleanupHoldHandlers();

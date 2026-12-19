@@ -4,7 +4,7 @@ use crate::monitor::tokscale::download_verified_binary;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const MIHOMO_PINNED_TAG: &str = "v1.19.33";
+pub const MIHOMO_PINNED_TAG: &str = "v1.19.35";
 
 pub fn mihomo_binary_name() -> &'static str {
     if cfg!(windows) {
@@ -14,7 +14,7 @@ pub fn mihomo_binary_name() -> &'static str {
     }
 }
 
-/// Official pinned `MetaCubeX/mihomo` `v1.19.33` release archives and SHA-256 digests.
+/// Official pinned `MetaCubeX/mihomo` `v1.19.35` release archives and SHA-256 digests.
 /// Returns `(tag, asset_filename, archive_kind, sha256_hex)`.
 pub fn mihomo_release_asset_for(
     os: &str,
@@ -23,39 +23,39 @@ pub fn mihomo_release_asset_for(
     match (os, arch) {
         ("windows", "x86_64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-windows-amd64-compatible-v1.19.33.zip",
+            "mihomo-windows-amd64-compatible-v1.19.35.zip",
             "zip",
-            "7aaf636a4f2172dcd8ec34ac4f52797b059195e5afd6409508c963e545f8864d",
+            "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
         )),
         ("windows", "aarch64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-windows-arm64-v1.19.33.zip",
+            "mihomo-windows-arm64-v1.19.35.zip",
             "zip",
-            "a2a26869a14634c49f3fbcecc593b498ed8591fbdd7616b24475b3d60b148da3",
+            "1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2",
         )),
         ("macos", "aarch64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-darwin-arm64-v1.19.33.gz",
+            "mihomo-darwin-arm64-v1.19.35.gz",
             "gz",
-            "060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6",
+            "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7",
         )),
         ("macos", "x86_64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-darwin-amd64-compatible-v1.19.33.gz",
+            "mihomo-darwin-amd64-compatible-v1.19.35.gz",
             "gz",
-            "eefe967b74312f70b64efa0dfa54929d00c7af8e94416e1b12df09863a40f35b",
+            "59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147",
         )),
         ("linux", "x86_64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-linux-amd64-compatible-v1.19.33.gz",
+            "mihomo-linux-amd64-compatible-v1.19.35.gz",
             "gz",
-            "386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6",
+            "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f",
         )),
         ("linux", "aarch64") => Some((
             MIHOMO_PINNED_TAG,
-            "mihomo-linux-arm64-v1.19.33.gz",
+            "mihomo-linux-arm64-v1.19.35.gz",
             "gz",
-            "ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187",
+            "c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94",
         )),
         _ => None,
     }
@@ -107,6 +107,11 @@ pub fn validate_mihomo_binary_path(
             "代理引擎路径不是普通文件".to_string(),
         ));
     }
+    if meta.len() == 0 {
+        return Err(EnvShieldError::BinaryVerifyFailed(
+            "代理引擎文件为空或已损坏，请重新下载".to_string(),
+        ));
+    }
     let canon_bin = std::fs::canonicalize(bin).map_err(|e| {
         EnvShieldError::BinaryVerifyFailed(format!("无法规范化代理引擎路径: {}", e))
     })?;
@@ -124,6 +129,33 @@ pub fn validate_mihomo_binary_path(
         }
         if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
             if canon_cand == canon_bin {
+                let sidecar = canon_bin.with_file_name(format!("{}.sha256", bin_name));
+                if is_regular_non_symlink_file(&sidecar) {
+                    let expected = std::fs::read_to_string(&sidecar)
+                        .map_err(|e| {
+                            EnvShieldError::BinaryVerifyFailed(format!(
+                                "读取缓存代理引擎校验和失败: {}",
+                                e
+                            ))
+                        })?
+                        .trim()
+                        .to_ascii_lowercase();
+                    if expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit()) {
+                        let bytes = std::fs::read(&canon_bin).map_err(|e| {
+                            EnvShieldError::BinaryVerifyFailed(format!(
+                                "读取缓存代理引擎文件失败: {}",
+                                e
+                            ))
+                        })?;
+                        let actual = crate::crypto_util::sha256_hex(&bytes);
+                        if actual != expected {
+                            return Err(EnvShieldError::BinaryVerifyFailed(
+                                "本地缓存的 mihomo.exe SHA-256 校验未通过（文件可能已被篡改或损坏）"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
                 return Ok(canon_bin);
             }
         }
@@ -276,6 +308,10 @@ pub fn extract_verified_mihomo_archive(
         let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(EnvShieldError::Io(format!("原子落盘 mihomo 可执行文件失败: {}", e)));
     }
+    if let Ok(bin_bytes) = std::fs::read(dest_bin) {
+        let sidecar = dest_bin.with_file_name(format!("{}.sha256", mihomo_binary_name()));
+        let _ = std::fs::write(&sidecar, crate::crypto_util::sha256_hex(&bin_bytes));
+    }
     let _ = std::fs::remove_dir_all(&stage_dir);
     Ok(dest_bin.to_path_buf())
 }
@@ -322,7 +358,7 @@ pub async fn download_and_install_mihomo_from_url(
     validate_mihomo_binary_path(&installed, None, Some(data_dir))
 }
 
-/// Ensures unmodified `MetaCubeX/mihomo v1.19.33` exists under `<exe_dir>/bin/mihomo/` or
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.35` exists under `<exe_dir>/bin/mihomo/` or
 /// `<data_dir>/bin/mihomo/`, downloading and SHA-256 verifying it on demand when absent.
 pub async fn ensure_mihomo_binary_in(
     exe_dir: Option<&Path>,
@@ -352,7 +388,7 @@ pub async fn ensure_mihomo_binary_in(
     .await
 }
 
-/// Ensures unmodified `MetaCubeX/mihomo v1.19.33` exists under `<data_dir>/bin/mihomo/`,
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.35` exists under `<data_dir>/bin/mihomo/`,
 /// downloading and SHA-256 verifying it on demand when absent.
 pub async fn ensure_mihomo_binary(
     data_dir: &Path,
@@ -367,35 +403,35 @@ mod tests {
     use axum::{routing::get, Router};
 
     #[test]
-    fn mihomo_asset_table_pins_v1_19_33_official_sha256() {
+    fn mihomo_asset_table_pins_v1_19_35_official_sha256() {
         let (tag_w, asset_w, kind_w, sha_w) =
             mihomo_release_asset_for("windows", "x86_64").expect("win x64 mihomo");
-        assert_eq!(tag_w, "v1.19.33");
-        assert_eq!(asset_w, "mihomo-windows-amd64-compatible-v1.19.33.zip");
+        assert_eq!(tag_w, "v1.19.35");
+        assert_eq!(asset_w, "mihomo-windows-amd64-compatible-v1.19.35.zip");
         assert_eq!(kind_w, "zip");
         assert_eq!(
             sha_w,
-            "7aaf636a4f2172dcd8ec34ac4f52797b059195e5afd6409508c963e545f8864d"
+            "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a"
         );
 
         let (tag_ma, asset_ma, kind_ma, sha_ma) =
             mihomo_release_asset_for("macos", "aarch64").expect("macos arm64 mihomo");
-        assert_eq!(tag_ma, "v1.19.33");
-        assert_eq!(asset_ma, "mihomo-darwin-arm64-v1.19.33.gz");
+        assert_eq!(tag_ma, "v1.19.35");
+        assert_eq!(asset_ma, "mihomo-darwin-arm64-v1.19.35.gz");
         assert_eq!(kind_ma, "gz");
         assert_eq!(
             sha_ma,
-            "060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6"
+            "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7"
         );
 
         let (tag_mx, asset_mx, kind_mx, sha_mx) =
             mihomo_release_asset_for("macos", "x86_64").expect("macos x64 mihomo");
-        assert_eq!(tag_mx, "v1.19.33");
-        assert_eq!(asset_mx, "mihomo-darwin-amd64-compatible-v1.19.33.gz");
+        assert_eq!(tag_mx, "v1.19.35");
+        assert_eq!(asset_mx, "mihomo-darwin-amd64-compatible-v1.19.35.gz");
         assert_eq!(kind_mx, "gz");
         assert_eq!(
             sha_mx,
-            "eefe967b74312f70b64efa0dfa54929d00c7af8e94416e1b12df09863a40f35b"
+            "59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147"
         );
 
         for (os, arch) in [
@@ -442,5 +478,33 @@ mod tests {
             .join(mihomo_binary_name())
             .exists());
         srv.abort();
+    }
+
+    #[test]
+    fn cached_mihomo_binary_validation_checks_path_non_empty_and_sidecar_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mihomo_dir = tmp.path().join("bin").join("mihomo");
+        std::fs::create_dir_all(&mihomo_dir).unwrap();
+        let bin = mihomo_dir.join(mihomo_binary_name());
+
+        // Empty cached binary must be rejected
+        std::fs::write(&bin, b"").unwrap();
+        assert!(matches!(
+            validate_mihomo_binary_path(&bin, None, Some(tmp.path())),
+            Err(EnvShieldError::BinaryVerifyFailed(_))
+        ));
+
+        // Valid cached binary with matching sidecar passes
+        let payload = b"MZ_fake_mihomo_binary_bytes";
+        std::fs::write(&bin, payload).unwrap();
+        let sidecar = mihomo_dir.join(format!("{}.sha256", mihomo_binary_name()));
+        std::fs::write(&sidecar, crate::crypto_util::sha256_hex(payload)).unwrap();
+        assert!(validate_mihomo_binary_path(&bin, None, Some(tmp.path())).is_ok());
+
+        // Tampered cached binary fails sidecar SHA-256 check
+        std::fs::write(&bin, b"MZ_tampered_bytes").unwrap();
+        let err = validate_mihomo_binary_path(&bin, None, Some(tmp.path()))
+            .expect_err("tampered cached binary must be rejected");
+        assert!(err.to_string().contains("SHA-256"));
     }
 }

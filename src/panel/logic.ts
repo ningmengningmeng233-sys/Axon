@@ -49,7 +49,7 @@ export function splitMcpEndpointAndToken(fullUrl: string): { endpoint: string; t
 }
 
 export function buildMcpConfigSnippet(url: string): string {
-  return JSON.stringify({ mcpServers: { lingoball: { url: url.trim() } } }, null, 2);
+  return JSON.stringify({ mcpServers: { lingohub: { url: url.trim() } } }, null, 2);
 }
 
 export function isLocalFallbackState(
@@ -63,14 +63,14 @@ export function buildUniversalCopyPayload(mode: McpCopyMode, fullUrl: string): {
   if (mode === 'json') return { text: buildMcpConfigSnippet(fullUrl), label: 'Cursor / 通用 JSON 配置' };
   if (mode === 'cherry') {
     return {
-      text: JSON.stringify({ mcpServers: { lingoball: { type: 'streamableHttp', url: fullUrl.trim() } } }, null, 2),
+      text: JSON.stringify({ mcpServers: { lingohub: { type: 'streamableHttp', url: fullUrl.trim() } } }, null, 2),
       label: 'Cherry / VS Code 配置',
     };
   }
   if (mode === 'header') {
     return {
       text: token
-        ? JSON.stringify({ mcpServers: { lingoball: { url: endpoint, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)
+        ? JSON.stringify({ mcpServers: { lingohub: { url: endpoint, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)
         : '',
       label: '高级验证请求头配置',
     };

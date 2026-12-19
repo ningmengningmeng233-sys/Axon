@@ -90,32 +90,26 @@ pub fn sanitize_session_payload(
     Ok(p)
 }
 
-/// Computes a privacy-safe deterministic 24-hex identity fingerprint from sanitized Google session cookies
-/// without ever persisting or exposing raw cookie values.
+/// Computes a privacy-safe deterministic 24-hex identity fingerprint from the stable normalized
+/// account identifier (`label`/email or `authuser` fallback) instead of volatile session cookie
+/// values that rotate on re-login. Still verifies primary Google session cookie presence.
 pub fn derive_session_account_fingerprint(
     payload: &WebQuotaSessionPayload,
 ) -> Result<String, String> {
-    let mut material = String::from("lingohub.wq.account.fp.v1:");
-    let mut matched_any = false;
-    for stable_key in ["SAPISID", "APISID", "SID", "HSID", PRIMARY_SESSION_COOKIE_NAME] {
-        if let Some(c) = payload
-            .cookies
-            .iter()
-            .find(|c| c.name == stable_key && !c.value.trim().is_empty())
-        {
-            material.push_str(c.name.as_str());
-            material.push('=');
-            material.push_str(c.value.trim());
-            material.push(';');
-            matched_any = true;
-            if stable_key != PRIMARY_SESSION_COOKIE_NAME {
-                break;
-            }
-        }
-    }
-    if !matched_any {
+    let has_primary = payload
+        .cookies
+        .iter()
+        .any(|c| c.name == PRIMARY_SESSION_COOKIE_NAME && !c.value.trim().is_empty());
+    if !has_primary {
         return Err(MISSING_SESSION_ERROR.to_string());
     }
+    let norm_label = payload.label.trim().to_ascii_lowercase();
+    let stable_identity = if !norm_label.is_empty() {
+        format!("label:{}", norm_label)
+    } else {
+        format!("authuser:{}", payload.authuser)
+    };
+    let material = format!("lingohub.wq.account.fp.v2:{}", stable_identity);
     let digest = crate::crypto_util::sha256_hex(material.as_bytes());
     Ok(format!("wqfp_{}", &digest[..24]))
 }
@@ -302,7 +296,7 @@ mod tests {
         // Same account A suddenly downgraded from Ultra to Free -> blocked & alert raised!
         slot.active_alert = None;
         let err_drop =
-            verify_and_sanitize_slot_session_sync(acc_a, &mut slot, None, ShieldTierGroup::Free)
+            verify_and_sanitize_slot_session_sync(acc_a.clone(), &mut slot, None, ShieldTierGroup::Free)
                 .expect_err("Ultra -> Free tier drop must freeze overwrite");
         assert!(err_drop.contains("防串号保护已冻结覆盖"));
         assert_eq!(slot.last_known_tier, ShieldTierGroup::Ultra);
@@ -310,5 +304,23 @@ mod tests {
             slot.active_alert,
             Some(SlotSyncAlert::IdentityOrTierDrift { .. })
         ));
+
+        // Same account A with rotated cookies & case-changed label -> MUST succeed (no false mixup!)
+        slot.active_alert = None;
+        let acc_a_rotated = WebQuotaSessionPayload {
+            authuser: 0,
+            label: "  ULTRA1 ".to_string(),
+            cookies: vec![
+                mk_cookie("__Secure-1PSID", "psid_rotated_new_val", ".google.com"),
+                mk_cookie("APISID", "apisid_rotated_new_val", ".google.com"),
+            ],
+        };
+        assert!(verify_and_sanitize_slot_session_sync(
+            acc_a_rotated,
+            &mut slot,
+            None,
+            ShieldTierGroup::Ultra,
+        )
+        .is_ok());
     }
 }

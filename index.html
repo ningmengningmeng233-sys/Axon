@@ -306,7 +306,7 @@
           </div>
           <div id="settings-nav-list" class="settings-nav-list">
             <button class="settings-nav-item active" type="button" data-settings-nav="general">常规与快捷键</button>
-            <button class="settings-nav-item" type="button" data-settings-nav="window">窗口与灵珠</button>
+            <button class="settings-nav-item" type="button" data-settings-nav="window">窗口与悬浮球</button>
             <button class="settings-nav-item" type="button" data-settings-nav="appearance">外观与玻璃</button>
             <button class="settings-nav-item" type="button" data-settings-nav="modules">首页模块</button>
             <button class="settings-nav-item" type="button" data-settings-nav="monitor">监控与额度</button>
@@ -394,10 +394,10 @@
           </div>
         </section>
 
-        <!-- 分组 2: 窗口与灵珠（含 Edge Dock 可选开关） -->
+        <!-- 分组 2: 窗口与悬浮球（含 Edge Dock 可选开关） -->
         <section class="settings-collapsible-group" data-settings-group="window">
           <button class="settings-section-toggle" type="button" aria-expanded="false">
-            <span class="settings-section-title">窗口形态与灵珠</span>
+            <span class="settings-section-title">窗口形态与悬浮球</span>
             <span class="settings-section-meta"><span id="summary-window" class="settings-section-summary">普通窗口</span><span class="settings-section-chevron">▾</span></span>
           </button>
           <div class="accordion-animated-container hidden">
@@ -423,8 +423,8 @@
                   </select>
                 </div>
               </div>
-              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="悬浮球 灵珠 桌面 显示">
-                <span>桌面显示 WebGL 悬浮灵珠</span>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="悬浮球 桌面 显示">
+                <span>桌面显示 WebGL 悬浮球</span>
                 <input id="opt-show-ball" class="ios-switch" type="checkbox" />
               </label>
               <label class="ios-row settings-item" data-search-item="window" data-search-keywords="完成 提醒 盯梢 后台 任务">
@@ -456,8 +456,8 @@
                   <button id="btn-open-menu-editor" class="ctrl-btn" type="button">管理快捷项 ›</button>
                 </div>
               </div>
-              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="贴边 半隐 灵珠">
-                <span>灵珠贴边闲置 3 秒半隐</span>
+              <label class="ios-row settings-item" data-search-item="window" data-search-keywords="贴边 半隐 悬浮球">
+                <span>悬浮球贴边闲置 3 秒半隐</span>
                 <input id="opt-edge-peek" class="ios-switch" type="checkbox" />
               </label>
               <label class="ios-row settings-item" data-search-item="window" data-search-keywords="全屏 躲避 隐藏">
@@ -468,15 +468,15 @@
                 <span>录屏 / 会议防窥隐身</span>
                 <input id="opt-stealth" class="ios-switch" type="checkbox" />
               </label>
-              <div class="settings-item" data-search-item="window" data-search-keywords="灵珠 皮肤 黑曜 光棱 prism 极光 星河 琉璃 图片 预览 变色 试色">
+              <div class="settings-item" data-search-item="window" data-search-keywords="悬浮球 皮肤 黑曜 光棱 prism 极光 星河 琉璃 图片 预览 变色 试色">
                 <div class="row-between">
-                  <span class="settings-item-label">灵珠皮肤与用量变色预览</span>
+                  <span class="settings-item-label">悬浮球皮肤与用量变色预览</span>
                   <button id="btn-clear-custom-skin" class="micro-btn" type="button" hidden>恢复内置</button>
                 </div>
                 <div id="orb-preview-studio" class="orb-preview-studio">
                   <div id="orb-preview-stage" class="orb-preview-stage" title="移动鼠标体验 3D 光学反光">
                     <canvas id="orb-preview-canvas" class="orb-preview-canvas" width="256" height="256"></canvas>
-                    <img id="orb-preview-img" class="orb-preview-img" alt="自定义灵珠预览" hidden />
+                    <img id="orb-preview-img" class="orb-preview-img" alt="自定义悬浮球预览" hidden />
                   </div>
                   <div class="orb-preview-info">
                     <div class="orb-preview-head">
@@ -599,10 +599,10 @@
                   <button id="btn-force-scan" class="ctrl-btn ctrl-accent" type="button">立即全机扫描</button>
                 </div>
               </div>
-              <div id="legacy-banner" class="settings-item" data-search-item="monitor" data-search-keywords="1.0 旧版 灵桥 导入">
+              <div id="legacy-banner" class="settings-item" data-search-item="monitor" data-search-keywords="1.0 旧版 智枢 导入">
                 <div class="row-between">
                   <div>
-                    <div class="small bold">灵桥 1.0 旧版导入</div>
+                    <div class="small bold">智枢旧版数据导入</div>
                     <div id="legacy-preview" class="muted small">仅导入文件夹与连接设置（不改文件）</div>
                   </div>
                   <button id="btn-import-legacy" class="micro-btn" type="button">导入</button>

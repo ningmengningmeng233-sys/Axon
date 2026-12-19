@@ -10,7 +10,7 @@ pub mod watchdog;
 use crate::AppError;
 use base64::Engine as _;
 use capsule::{
-    capsule_for_country, launch_isolated_chromium_capsule, launch_isolated_terminal_capsule,
+    capsule_for_country, launch_isolated_chromium_capsule, launch_isolated_terminal_capsule_in,
 };
 use config_gen::{ensure_no_active_tun_conflict, ChannelListenerSpec, ProxyNodeSpec};
 use diagnostic::{run_host_env_diagnostic, EnvCheckItem};
@@ -19,19 +19,23 @@ use net_iface::{
 };
 use serde::{Deserialize, Serialize};
 use slots::{
-    allocate_dedicated_slot_port, load_or_create_shield_master_key, open_account_snapshot_aes_gcm,
-    seal_account_snapshot_aes_gcm, AccountSlot, ShieldTierGroup, SlotPlatform, SlotSyncAlert,
+    allocate_dedicated_slot_port, atomic_write_synced, load_or_create_shield_master_key,
+    open_account_snapshot_aes_gcm, reset_cli_state_preserving_user_assets,
+    restore_cli_backup_snapshot, seal_account_snapshot_aes_gcm, AccountSlot, ShieldTierGroup,
+    SlotPlatform, SlotSyncAlert,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
 use watchdog::{ChannelGuardState, EnvShieldWatchdog};
 
 const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMPORTED_SUB_NODES: usize = 120;
 const EXIT_PROBE_URL_PRIMARY: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+const DEFAULT_HOST_STUN_PROBE_ADDR: &str = "74.125.250.129:19302";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
@@ -175,6 +179,22 @@ pub struct SaveNodeChainReq {
     pub expected_country: Option<String>,
     #[serde(default)]
     pub subscription_url: Option<String>,
+    #[serde(default)]
+    pub is_residential: Option<bool>,
+    #[serde(default)]
+    pub tls: Option<bool>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+    #[serde(default)]
+    pub ws_host: Option<String>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,7 +231,7 @@ fn default_starter_slots() -> Vec<AccountSlot> {
             bound_node_id: None,
             dedicated_port: 17901,
             expected_account_fingerprint: None,
-            last_known_tier: ShieldTierGroup::Pro,
+            last_known_tier: ShieldTierGroup::Unknown,
             active_alert: None,
         },
         AccountSlot {
@@ -221,7 +241,7 @@ fn default_starter_slots() -> Vec<AccountSlot> {
             bound_node_id: None,
             dedicated_port: 17902,
             expected_account_fingerprint: None,
-            last_known_tier: ShieldTierGroup::Ultra,
+            last_known_tier: ShieldTierGroup::Unknown,
             active_alert: None,
         },
         AccountSlot {
@@ -231,7 +251,7 @@ fn default_starter_slots() -> Vec<AccountSlot> {
             bound_node_id: None,
             dedicated_port: 17903,
             expected_account_fingerprint: None,
-            last_known_tier: ShieldTierGroup::Pro,
+            last_known_tier: ShieldTierGroup::Unknown,
             active_alert: None,
         },
     ]
@@ -288,29 +308,45 @@ fn decode_base64_lenient(raw: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn infer_country_code_from_name(name: &str) -> Option<String> {
+pub(crate) fn infer_country_code_from_name(name: &str) -> Option<String> {
     let upper = name.to_ascii_uppercase();
-    let rules: &[(&[&str], &str)] = &[
-        (&["美国", "美西", "美东", "洛杉矶", "硅谷", "纽约", "西雅图", "圣何塞", "USA", "UNITED STATES", "LAX", "SJC", "SEA", "NYC", "🇺🇸"], "US"),
-        (&["日本", "东京", "大阪", "JAPAN", "TOKYO", "OSAKA", "TYO", "🇯🇵"], "JP"),
-        (&["新加坡", "狮城", "SINGAPORE", "SGP", "🇸🇬"], "SG"),
-        (&["英国", "伦敦", "UK", "UNITED KINGDOM", "LONDON", "🇬🇧"], "GB"),
-        (&["德国", "法兰克福", "GERMANY", "FRANKFURT", "FRA", "🇩🇪"], "DE"),
+    // 1. Unambiguous non-ASCII (Chinese/flag emoji) and full country/city words
+    let phrase_rules: &[(&[&str], &str)] = &[
+        (&["美国", "美西", "美东", "洛杉矶", "硅谷", "纽约", "西雅图", "圣何塞", "UNITED STATES", "LOS ANGELES", "SEATTLE", "NEW YORK", "SAN JOSE", "🇺🇸"], "US"),
+        (&["日本", "东京", "大阪", "JAPAN", "TOKYO", "OSAKA", "🇯🇵"], "JP"),
+        (&["新加坡", "狮城", "SINGAPORE", "🇸🇬"], "SG"),
+        (&["英国", "伦敦", "UNITED KINGDOM", "LONDON", "BRITAIN", "🇬🇧"], "GB"),
+        (&["德国", "法兰克福", "GERMANY", "FRANKFURT", "🇩🇪"], "DE"),
         (&["韩国", "首尔", "KOREA", "SEOUL", "🇰🇷"], "KR"),
         (&["台湾", "台北", "TAIWAN", "TAIPEI", "🇹🇼"], "TW"),
-        (&["加拿大", "多伦多", "温哥华", "CANADA", "🇨🇦"], "CA"),
+        (&["加拿大", "多伦多", "温哥华", "CANADA", "TORONTO", "VANCOUVER", "🇨🇦"], "CA"),
         (&["澳大利亚", "悉尼", "AUSTRALIA", "SYDNEY", "🇦🇺"], "AU"),
-        (&["荷兰", "阿姆斯特丹", "NETHERLANDS", "🇳🇱"], "NL"),
+        (&["荷兰", "阿姆斯特丹", "NETHERLANDS", "AMSTERDAM", "🇳🇱"], "NL"),
         (&["法国", "巴黎", "FRANCE", "PARIS", "🇫🇷"], "FR"),
     ];
-    for (needles, cc) in rules {
+    for (needles, cc) in phrase_rules {
         if needles.iter().any(|n| name.contains(n) || upper.contains(n)) {
             return Some((*cc).to_string());
         }
     }
+    // 2. Short ASCII country & airport codes MUST match whole word boundaries (prevents Ukraine->UK, Seaside->SEA, France->FRA)
     for token in upper.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if matches!(token, "US" | "JP" | "SG" | "GB" | "DE" | "KR" | "TW" | "CA" | "AU" | "NL" | "FR") {
-            return Some(token.to_string());
+        let mapped = match token {
+            "US" | "USA" | "LAX" | "SJC" | "SEA" | "NYC" => Some("US"),
+            "JP" | "JPN" | "TYO" => Some("JP"),
+            "SG" | "SGP" => Some("SG"),
+            "GB" | "UK" => Some("GB"),
+            "DE" | "DEU" | "FRA" => Some("DE"),
+            "KR" | "KOR" => Some("KR"),
+            "TW" | "TWN" => Some("TW"),
+            "CA" | "CAN" => Some("CA"),
+            "AU" | "AUS" => Some("AU"),
+            "NL" | "NLD" => Some("NL"),
+            "FR" => Some("FR"),
+            _ => None,
+        };
+        if let Some(cc) = mapped {
+            return Some(cc.to_string());
         }
     }
     None
@@ -362,6 +398,32 @@ fn sanitize_node_name(raw: &str, fallback: &str, seen_names: &mut HashSet<String
     uniq
 }
 
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "tls" => Some(true),
+        "false" | "0" | "no" | "none" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        let p = pair.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            let key = percent_decode(k.trim()).to_ascii_lowercase();
+            let val = percent_decode(v.trim());
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
 fn parse_single_proxy_uri(
     raw_line: &str,
     seen_names: &mut HashSet<String>,
@@ -396,7 +458,39 @@ fn parse_single_proxy_uri(
             .get("id")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let tls = val.get("tls").and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.as_str().and_then(parse_bool_str))
+        });
+        let network = val
+            .get("net")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "tcp");
+        let ws_path = val
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let ws_host = val
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let sni = val
+            .get("sni")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if tls == Some(true) { ws_host.clone() } else { None });
+        let skip_cert_verify = val
+            .get("skip-cert-verify")
+            .or_else(|| val.get("allowInsecure"))
+            .and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_str().and_then(parse_bool_str))
+            });
         let raw_name = val
             .get("ps")
             .and_then(|v| v.as_str())
@@ -407,7 +501,7 @@ fn parse_single_proxy_uri(
             .unwrap_or_else(|| format!("VMess-{}:{}", server, port));
         let name = sanitize_node_name(&raw_name, &format!("VMess-{}", server), seen_names);
         let id = format!("node_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-        let secret_ref = uuid_str.as_ref().map(|_| format!("sec_{}", id));
+        let secret_ref = Some(format!("sec_{}", id));
         let expected_country = infer_country_code_from_name(&name);
         return Some((
             ProxyNodeSpec {
@@ -420,12 +514,23 @@ fn parse_single_proxy_uri(
                 secret_ref,
                 dialer_proxy_id: None,
                 expected_country,
+                is_residential: false,
+                tls,
+                sni,
+                network,
+                ws_path,
+                ws_host,
+                flow: None,
+                skip_cert_verify,
             },
-            uuid_str,
+            Some(uuid_str),
         ));
     }
 
-    let body_no_query = body_no_frag.split('?').next().unwrap_or(body_no_frag).trim();
+    let (body_no_query, query_params) = match body_no_frag.split_once('?') {
+        Some((b, q)) => (b.trim(), parse_query_params(q)),
+        None => (body_no_frag, HashMap::new()),
+    };
     let authority = body_no_query.split('/').next().unwrap_or(body_no_query).trim();
 
     if scheme == "ss" || scheme == "shadowsocks" {
@@ -460,6 +565,8 @@ fn parse_single_proxy_uri(
                 secret_ref,
                 dialer_proxy_id: None,
                 expected_country,
+                is_residential: false,
+                ..Default::default()
             },
             Some(pass),
         ));
@@ -481,13 +588,13 @@ fn parse_single_proxy_uri(
     let (server, port) = split_host_port(hostport)?;
 
     let (username, secret) = match proto {
-        "trojan" | "vless" => (
-            None,
-            userinfo_opt
+        "trojan" | "vless" => {
+            let cred = userinfo_opt
                 .map(percent_decode)
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        ),
+                .filter(|s| !s.is_empty())?;
+            (None, Some(cred))
+        }
         _ => match userinfo_opt {
             Some(ui) => match ui.split_once(':') {
                 Some((u, p)) => (
@@ -499,6 +606,29 @@ fn parse_single_proxy_uri(
             None => (None, None),
         },
     };
+
+    let tls = query_params
+        .get("security")
+        .map(|s| s.eq_ignore_ascii_case("tls") || s.eq_ignore_ascii_case("xtls"))
+        .or_else(|| query_params.get("tls").and_then(|v| parse_bool_str(v)))
+        .or_else(|| (proto == "trojan" || proto == "https").then_some(true));
+    let sni = query_params
+        .get("sni")
+        .or_else(|| query_params.get("servername"))
+        .or_else(|| query_params.get("peer"))
+        .cloned();
+    let network = query_params
+        .get("type")
+        .or_else(|| query_params.get("net"))
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "tcp");
+    let ws_path = query_params.get("path").cloned();
+    let ws_host = query_params.get("host").cloned();
+    let flow = query_params.get("flow").cloned();
+    let skip_cert_verify = query_params
+        .get("allowinsecure")
+        .or_else(|| query_params.get("skip-cert-verify"))
+        .and_then(|v| parse_bool_str(v));
 
     let raw_name = frag_opt
         .filter(|s| !s.trim().is_empty())
@@ -518,6 +648,14 @@ fn parse_single_proxy_uri(
             secret_ref,
             dialer_proxy_id: None,
             expected_country,
+            is_residential: false,
+            tls,
+            sni,
+            network,
+            ws_path,
+            ws_host,
+            flow,
+            skip_cert_verify,
         },
         secret,
     ))
@@ -552,12 +690,6 @@ fn build_node_from_kv(
     if server.is_empty() || port == 0 {
         return None;
     }
-    let raw_name = kv
-        .get("name")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{}-{}:{}", proto.to_ascii_uppercase(), server, port));
-    let name = sanitize_node_name(&raw_name, &format!("{}-{}", proto, server), seen_names);
     let username = if proto == "ss" {
         kv.get("cipher").cloned().filter(|s| !s.is_empty())
     } else {
@@ -568,6 +700,46 @@ fn build_node_from_kv(
         _ => kv.get("password").or_else(|| kv.get("uuid")).cloned(),
     }
     .filter(|s| !s.is_empty());
+
+    // Skip/reject nodes missing required credentials for protocols that mandate them
+    if matches!(proto, "trojan" | "ss" | "vmess" | "vless") && secret.is_none() {
+        return None;
+    }
+
+    let raw_name = kv
+        .get("name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}-{}:{}", proto.to_ascii_uppercase(), server, port));
+    let name = sanitize_node_name(&raw_name, &format!("{}-{}", proto, server), seen_names);
+
+    let tls = kv
+        .get("tls")
+        .and_then(|v| parse_bool_str(v))
+        .or_else(|| (proto == "https").then_some(true));
+    let sni = kv
+        .get("sni")
+        .or_else(|| kv.get("servername"))
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let network = kv
+        .get("network")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "tcp");
+    let ws_path = kv
+        .get("ws-path")
+        .or_else(|| kv.get("path"))
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let ws_host = kv
+        .get("ws-host")
+        .or_else(|| kv.get("host"))
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let flow = kv.get("flow").cloned().filter(|s| !s.is_empty());
+    let skip_cert_verify = kv
+        .get("skip-cert-verify")
+        .and_then(|v| parse_bool_str(v));
 
     let id = format!("node_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
     let secret_ref = secret.as_ref().map(|_| format!("sec_{}", id));
@@ -583,6 +755,14 @@ fn build_node_from_kv(
             secret_ref,
             dialer_proxy_id: None,
             expected_country,
+            is_residential: false,
+            tls,
+            sni,
+            network,
+            ws_path,
+            ws_host,
+            flow,
+            skip_cert_verify,
         },
         secret,
     ))
@@ -697,10 +877,34 @@ fn parse_clash_yaml_proxies(
                 let val = unquote_yaml_scalar(v);
                 if matches!(
                     key.as_str(),
-                    "name" | "type" | "server" | "port" | "username" | "password" | "uuid" | "cipher"
+                    "name"
+                        | "type"
+                        | "server"
+                        | "port"
+                        | "username"
+                        | "password"
+                        | "uuid"
+                        | "cipher"
+                        | "tls"
+                        | "sni"
+                        | "servername"
+                        | "network"
+                        | "ws-path"
+                        | "path"
+                        | "host"
+                        | "flow"
+                        | "skip-cert-verify"
                 ) && !val.is_empty()
                 {
                     kv.insert(key, val);
+                } else if key == "ws-opts" && val.starts_with('{') && val.ends_with('}') {
+                    let sub = parse_inline_yaml_map(&val[1..val.len() - 1]);
+                    if let Some(p) = sub.get("path") {
+                        kv.insert("ws-path".to_string(), p.clone());
+                    }
+                    if let Some(h) = sub.get("host") {
+                        kv.insert("ws-host".to_string(), h.clone());
+                    }
                 }
             }
         }
@@ -807,20 +1011,16 @@ async fn fetch_subscription_text(url: &str, proxy_url: Option<&str>) -> Result<S
     };
 
     let primary = build_client(proxy_url)?;
-    let resp = match primary.get(url).send().await {
-        Ok(r) => r,
-        Err(first_err) if proxy_url.is_some() => {
-            let direct = build_client(None)?;
-            direct
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| AppError::Io(format!("拉取订阅链接失败，请检查网络或代理：{}", first_err)))?
+    let resp = primary.get(url).send().await.map_err(|e| {
+        if proxy_url.is_some() {
+            AppError::Io(format!(
+                "经指定代理拉取订阅链接失败（按零直连原则已拒绝回退裸直连，请检查代理是否可用）：{}",
+                e
+            ))
+        } else {
+            AppError::Io(format!("拉取订阅链接失败，请检查网络或代理：{}", e))
         }
-        Err(e) => {
-            return Err(AppError::Io(format!("拉取订阅链接失败，请检查网络或代理：{}", e)));
-        }
-    };
+    })?;
 
     if !resp.status().is_success() {
         return Err(AppError::Io(format!(
@@ -838,6 +1038,22 @@ async fn fetch_subscription_text(url: &str, proxy_url: Option<&str>) -> Result<S
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn backup_corrupt_state_file(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let bak = path.with_file_name(format!("{}.corrupt.{}.bak", fname, ts));
+    let _ = std::fs::rename(path, bak);
+}
+
 /// High-level thread-safe state coordinator for the `env_shield` subsystem.
 /// Persists non-sensitive node/slot topology in `<shield_dir>/topology.json` while sealing all
 /// proxy passwords in `<shield_dir>/node_secrets.lhsnap` via DPAPI/Keychain-backed AES-256-GCM.
@@ -849,6 +1065,7 @@ pub struct EnvShieldManager {
     last_host_checks: Arc<RwLock<Option<Vec<EnvCheckItem>>>>,
     last_phone_checks: Arc<RwLock<Option<Vec<EnvCheckItem>>>>,
     watchdog: Arc<EnvShieldWatchdog>,
+    action_lock: Arc<AsyncMutex<()>>,
 }
 
 impl EnvShieldManager {
@@ -865,7 +1082,19 @@ impl EnvShieldManager {
             last_host_checks: Arc::new(RwLock::new(None)),
             last_phone_checks: Arc::new(RwLock::new(None)),
             watchdog: Arc::new(EnvShieldWatchdog::new()),
+            action_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        let persisted_enabled = self.state.read().map(|g| g.enabled).unwrap_or(false);
+        if persisted_enabled {
+            return true;
+        }
+        self.watchdog
+            .all_channel_states()
+            .values()
+            .any(|s| s.is_protected())
     }
 
     pub fn watchdog(&self) -> &EnvShieldWatchdog {
@@ -878,20 +1107,30 @@ impl EnvShieldManager {
 
     fn load_persisted_topology(shield_dir: &Path) -> Option<PersistedEnvShieldState> {
         let p = shield_dir.join("topology.json");
-        let bytes = std::fs::read(p).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        if !p.is_file() {
+            return None;
+        }
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) => {
+                backup_corrupt_state_file(&p);
+                return None;
+            }
+        };
+        match serde_json::from_slice::<PersistedEnvShieldState>(&bytes) {
+            Ok(parsed) => Some(parsed),
+            Err(_) => {
+                backup_corrupt_state_file(&p);
+                None
+            }
+        }
     }
 
     fn persist_topology(&self, st: &PersistedEnvShieldState) -> Result<(), String> {
-        std::fs::create_dir_all(&self.shield_dir)
-            .map_err(|e| format!("创建可信环境配置目录失败: {}", e))?;
         let raw = serde_json::to_vec_pretty(st)
             .map_err(|e| format!("序列化可信环境拓扑失败: {}", e))?;
-        let tmp = self.shield_dir.join("topology.json.tmp");
         let dst = self.shield_dir.join("topology.json");
-        std::fs::write(&tmp, raw).map_err(|e| format!("写入临时拓扑配置失败: {}", e))?;
-        std::fs::rename(&tmp, &dst).map_err(|e| format!("保存可信环境拓扑失败: {}", e))?;
-        Ok(())
+        atomic_write_synced(&dst, &raw, "保存可信环境拓扑失败")
     }
 
     fn load_sealed_secrets(shield_dir: &Path) -> Option<HashMap<String, String>> {
@@ -899,10 +1138,25 @@ impl EnvShieldManager {
         if !blob_path.is_file() {
             return None;
         }
-        let key = load_or_create_shield_master_key(shield_dir).ok()?;
-        let sealed = std::fs::read(&blob_path).ok()?;
-        let plain = open_account_snapshot_aes_gcm(&key, "env_shield_node_secrets", &sealed).ok()?;
-        serde_json::from_slice(&plain).ok()
+        let Ok(key) = load_or_create_shield_master_key(shield_dir) else {
+            backup_corrupt_state_file(&blob_path);
+            return None;
+        };
+        let Ok(sealed) = std::fs::read(&blob_path) else {
+            backup_corrupt_state_file(&blob_path);
+            return None;
+        };
+        let Ok(plain) = open_account_snapshot_aes_gcm(&key, "env_shield_node_secrets", &sealed) else {
+            backup_corrupt_state_file(&blob_path);
+            return None;
+        };
+        match serde_json::from_slice::<HashMap<String, String>>(&plain) {
+            Ok(map) => Some(map),
+            Err(_) => {
+                backup_corrupt_state_file(&blob_path);
+                None
+            }
+        }
     }
 
     fn persist_sealed_secrets(&self, map: &HashMap<String, String>) -> Result<(), String> {
@@ -911,11 +1165,8 @@ impl EnvShieldManager {
             serde_json::to_vec(map).map_err(|e| format!("序列化加密凭据表失败: {}", e))?;
         let sealed =
             seal_account_snapshot_aes_gcm(&key, "env_shield_node_secrets", &json_bytes)?;
-        let tmp = self.shield_dir.join("node_secrets.lhsnap.tmp");
         let dst = self.shield_dir.join("node_secrets.lhsnap");
-        std::fs::write(&tmp, sealed).map_err(|e| format!("写入加密节点凭据失败: {}", e))?;
-        std::fs::rename(&tmp, &dst).map_err(|e| format!("原子保存加密节点凭据失败: {}", e))?;
-        Ok(())
+        atomic_write_synced(&dst, &sealed, "原子保存加密节点凭据失败")
     }
 
     /// Returns a redacted, UI-ready snapshot (never exposes node passwords, server IPs, cookies, or local paths).
@@ -945,7 +1196,7 @@ impl EnvShieldManager {
                 protocol: n.protocol.clone(),
                 dialer_proxy_id: n.dialer_proxy_id.clone(),
                 expected_country: n.expected_country.clone(),
-                is_residential: n.dialer_proxy_id.is_some() || n.expected_country.is_some(),
+                is_residential: n.is_residential,
             })
             .collect();
 
@@ -959,10 +1210,6 @@ impl EnvShieldManager {
                     .bound_node_id
                     .as_ref()
                     .and_then(|nid| st.nodes.iter().find(|n| &n.id == nid));
-                let cc = bound_node
-                    .and_then(|n| n.expected_country.clone())
-                    .unwrap_or_else(|| "US".to_string());
-                let cap = capsule_for_country(&cc, None);
                 let gstate = ch_states
                     .get(&slot.slot_id)
                     .cloned()
@@ -970,6 +1217,18 @@ impl EnvShieldManager {
                 if gstate.is_protected() {
                     protected_channels += 1;
                 }
+                let observed_cc = match &gstate {
+                    ChannelGuardState::Protected { country, .. }
+                        if country.trim().len() == 2 =>
+                    {
+                        Some(country.trim().to_ascii_uppercase())
+                    }
+                    _ => None,
+                };
+                let cc = observed_cc
+                    .or_else(|| bound_node.and_then(|n| n.expected_country.clone()))
+                    .unwrap_or_else(|| "US".to_string());
+                let cap = capsule_for_country(&cc, None);
                 let trip_reason = match &gstate {
                     ChannelGuardState::TrippedReject { reason } => {
                         if first_tripped.is_none() {
@@ -989,7 +1248,7 @@ impl EnvShieldManager {
                     region_label: Some(friendly_region_label(&cc).to_string()),
                     country_code: Some(cap.country_code),
                     capsule_tz: Some(cap.iana_tz.to_string()),
-                    is_residential: bound_node.is_some(),
+                    is_residential: bound_node.map(|n| n.is_residential).unwrap_or(false),
                     guard_state: gstate.short_state_tag().to_string(),
                     trip_reason,
                     last_known_tier: slot.last_known_tier,
@@ -1035,6 +1294,8 @@ impl EnvShieldManager {
 
     /// Enforces `GeminiWeb` slot anti-mixup & paid-to-Free downgrade freeze guard on incoming
     /// browser extension session pushes, persisting newly bound identity fingerprints or freeze alerts.
+    /// Matches strictly by account label and automatically creates a new independent `GeminiWeb` slot
+    /// (with its own dedicated port in `17901..=17960`) for every new account instead of collapsing onto slot #1.
     pub fn verify_gemini_web_session_sync(
         &self,
         payload: crate::webquota::session::WebQuotaSessionPayload,
@@ -1045,25 +1306,50 @@ impl EnvShieldManager {
             .write()
             .map_err(|_| "可信环境状态锁异常".to_string())?;
         let req_label = payload.label.trim().to_string();
-        let slot_idx = st
-            .slots
-            .iter()
-            .position(|s| {
-                s.platform == SlotPlatform::GeminiWeb && !req_label.is_empty() && s.label == req_label
-            })
-            .or_else(|| {
-                st.slots
-                    .iter()
-                    .position(|s| s.platform == SlotPlatform::GeminiWeb)
-            });
+        let effective_label = if !req_label.is_empty() {
+            req_label
+        } else {
+            format!("Gemini 网页账号 #{}", payload.authuser)
+        };
 
-        let Some(idx) = slot_idx else {
-            return crate::webquota::session::sanitize_session_payload(payload);
+        let slot_idx = if let Some(existing_idx) = st.slots.iter().position(|s| {
+            s.platform == SlotPlatform::GeminiWeb
+                && s.label.trim().eq_ignore_ascii_case(&effective_label)
+        }) {
+            existing_idx
+        } else {
+            // Auto-create an independent GeminiWeb slot for this new account (never fall back to slot #1!)
+            let used_ports: Vec<u16> = st.slots.iter().map(|s| s.dedicated_port).collect();
+            let next_port = allocate_dedicated_slot_port(&used_ports)?;
+            let mut seq = st
+                .slots
+                .iter()
+                .filter(|s| s.platform == SlotPlatform::GeminiWeb)
+                .count()
+                + 1;
+            let slot_id = loop {
+                let cand = format!("gemini_wq_{}", seq);
+                if !st.slots.iter().any(|s| s.slot_id == cand) {
+                    break cand;
+                }
+                seq += 1;
+            };
+            st.slots.push(AccountSlot {
+                slot_id,
+                platform: SlotPlatform::GeminiWeb,
+                label: effective_label,
+                bound_node_id: None,
+                dedicated_port: next_port,
+                expected_account_fingerprint: None,
+                last_known_tier: ShieldTierGroup::Unknown,
+                active_alert: None,
+            });
+            st.slots.len() - 1
         };
 
         let res = crate::webquota::session::verify_and_sanitize_slot_session_sync(
             payload,
-            &mut st.slots[idx],
+            &mut st.slots[slot_idx],
             None,
             observed_tier,
         );
@@ -1071,8 +1357,9 @@ impl EnvShieldManager {
         res
     }
 
-    /// Saves a static residential/relay node or binds a `front -> landing` chain onto slots,
-    /// validating cycle/dangling-hop topology before persisting.
+    /// Saves a static residential/relay node or updates the inter-node `front -> landing` chain,
+    /// validating cycle/dangling-hop/loopback/credential topology before persisting.
+    /// Never overwrites existing per-slot `bound_node_id` assignments unless `req.slot_id` is explicitly specified.
     pub fn save_node_or_chain(
         &self,
         req: SaveNodeChainReq,
@@ -1087,7 +1374,7 @@ impl EnvShieldManager {
             .write()
             .map_err(|_| AppError::State("可信环境凭据锁异常".into()))?;
 
-        let action = req.action.as_deref().unwrap_or("bind_chain");
+        let action = req.action.as_deref().unwrap_or("bind_chain").trim();
         match action {
             "add_static_node" => {
                 let name = req
@@ -1116,6 +1403,8 @@ impl EnvShieldManager {
                     .unwrap_or("socks5")
                     .to_ascii_lowercase();
                 let node_id = format!("node_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+                // Stage secret into a candidate map so validation failures NEVER pollute in-memory secrets!
+                let mut candidate_secrets = secrets.clone();
                 let secret_ref = req
                     .secret
                     .as_deref()
@@ -1123,7 +1412,7 @@ impl EnvShieldManager {
                     .filter(|s| !s.is_empty())
                     .map(|pw| {
                         let sref = format!("sec_{}", node_id);
-                        secrets.insert(sref.clone(), pw.to_string());
+                        candidate_secrets.insert(sref.clone(), pw.to_string());
                         sref
                     });
                 let front_hop = req
@@ -1154,20 +1443,54 @@ impl EnvShieldManager {
                     secret_ref,
                     dialer_proxy_id: front_hop.clone(),
                     expected_country,
+                    is_residential: req.is_residential.unwrap_or(true),
+                    tls: req.tls,
+                    sni: req
+                        .sni
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    network: req
+                        .network
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    ws_path: req
+                        .ws_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    ws_host: req
+                        .ws_host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    flow: req
+                        .flow
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    skip_cert_verify: req.skip_cert_verify,
                 };
                 let mut next_nodes = st.nodes.clone();
                 next_nodes.push(candidate);
-                // Validate topology via config_gen using a synthetic physical NIC name
+                // Validate topology via config_gen BEFORE mutating `st` or `secrets`
                 let _ = config_gen::generate_mihomo_config_yaml(
                     19090,
                     "validate_only",
                     "Ethernet",
                     false,
                     &next_nodes,
-                    &secrets,
+                    &candidate_secrets,
                     &[],
                 )?;
                 st.nodes = next_nodes;
+                *secrets = candidate_secrets;
                 st.active_landing_node_id = Some(node_id.clone());
                 if front_hop.is_some() {
                     st.active_front_node_id = front_hop;
@@ -1176,22 +1499,12 @@ impl EnvShieldManager {
                     if let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == target_slot) {
                         slot.bound_node_id = Some(node_id);
                     }
-                } else {
-                    for slot in st.slots.iter_mut() {
-                        if slot.bound_node_id.is_none() {
-                            slot.bound_node_id = Some(node_id.clone());
-                        }
-                    }
                 }
                 st.enabled = true;
             }
-            "import_subscription" => {
-                return Err(AppError::Config(
-                    "请通过异步订阅导入入口加载远程订阅或代理节点列表".into(),
-                ));
-            }
-            _ => {
-                // bind_chain or update active chain
+            "bind_chain" => {
+                // Only update inter-node `dialer_proxy_id` and default chain selectors;
+                // NEVER overwrite existing per-slot `bound_node_id` unless `req.slot_id` is explicitly provided!
                 let front = req
                     .front_node_id
                     .as_deref()
@@ -1233,15 +1546,22 @@ impl EnvShieldManager {
                         if let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == target_slot) {
                             slot.bound_node_id = Some(land_id.clone());
                         }
-                    } else {
-                        for slot in st.slots.iter_mut() {
-                            slot.bound_node_id = Some(land_id.clone());
-                        }
                     }
                 }
                 st.active_front_node_id = front;
                 st.active_landing_node_id = landing;
                 st.enabled = true;
+            }
+            "import_subscription" => {
+                return Err(AppError::Config(
+                    "请通过异步订阅导入入口加载远程订阅或代理节点列表".into(),
+                ));
+            }
+            other => {
+                return Err(AppError::Config(format!(
+                    "不支持的环境防护操作类型：{}",
+                    other
+                )));
             }
         }
 
@@ -1331,57 +1651,14 @@ impl EnvShieldManager {
         Ok(self.snapshot(preferred_physical_iface))
     }
 
-    /// Full async entrypoint for `env_shield_save_node_or_chain`:
-    /// - `"add_static_node"`: validates & persists encrypted residential node
-    /// - `"import_subscription"`: fetches/parses subscription or proxy URIs and encrypts URL & credentials
-    /// - `"bind_chain"` (default): persists chain, ensures verified `mihomo v1.19.33`, launches supervised
-    ///   listeners on dedicated slot ports (`17901..`), and runs 4s pre-open Fail-Closed exit verification.
-    pub async fn apply_action(
+    async fn launch_and_verify_channels(
         &self,
-        req: SaveNodeChainReq,
         preferred_physical_iface: Option<&str>,
         enable_tun: bool,
         exe_dir: Option<&Path>,
         data_dir: Option<&Path>,
         download_proxy_url: Option<&str>,
     ) -> Result<EnvShieldSnapshotDto, AppError> {
-        let action = req.action.as_deref().unwrap_or("bind_chain").trim().to_string();
-        if action == "add_static_node" {
-            return self.save_node_or_chain(req, preferred_physical_iface);
-        }
-
-        if action == "import_subscription" {
-            let raw_input = req
-                .subscription_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| AppError::Config("请先粘贴订阅链接或代理节点链接".into()))?
-                .to_string();
-
-            let (raw_body, url_to_seal) = if looks_like_remote_subscription_url(&raw_input) {
-                let body = fetch_subscription_text(&raw_input, download_proxy_url).await?;
-                (body, Some(raw_input))
-            } else {
-                (raw_input, None)
-            };
-
-            let existing_names: HashSet<String> = self
-                .state
-                .read()
-                .map(|g| g.nodes.iter().map(|n| n.name.clone()).collect())
-                .unwrap_or_default();
-            let parsed = parse_subscription_nodes(&raw_body, &existing_names);
-            return self.import_parsed_nodes(
-                parsed,
-                url_to_seal.as_deref(),
-                preferred_physical_iface,
-            );
-        }
-
-        // Default: bind_chain -> persist topology, then start supervised mihomo + 4s pre-open verification
-        let _saved = self.save_node_or_chain(req, preferred_physical_iface)?;
-
         let (nodes, secrets, slots_snapshot) = {
             let st = self
                 .state
@@ -1406,7 +1683,9 @@ impl EnvShieldManager {
 
         if !listeners.iter().any(|l| l.bound_node_id.is_some()) {
             self.watchdog.stop().await;
-            return Ok(self.snapshot(preferred_physical_iface));
+            return Err(AppError::Config(
+                "请先给至少一个账号槽位选择节点后再启动通道".into(),
+            ));
         }
 
         let ifaces = enumerate_host_network_interfaces();
@@ -1457,18 +1736,18 @@ impl EnvShieldManager {
         // Concurrently run 4-second Fail-Closed exit verification across bound slots
         let verify_futs = slots_snapshot.iter().filter_map(|slot| {
             let bound_id = slot.bound_node_id.as_ref()?;
-            let expected_country = nodes
-                .iter()
-                .find(|n| &n.id == bound_id)
-                .and_then(|n| n.expected_country.clone());
+            let bound_node = nodes.iter().find(|n| &n.id == bound_id);
+            let expected_country = bound_node.and_then(|n| n.expected_country.clone());
+            let lock_exit_ip = bound_node.map(|n| n.is_residential).unwrap_or(false);
             let wd = Arc::clone(&self.watchdog);
             let slot_id = slot.slot_id.clone();
             let local_port = slot.dedicated_port;
             Some(async move {
                 let _ = wd
-                    .verify_before_open(
+                    .verify_before_open_with_lock(
                         &slot_id,
                         local_port,
+                        lock_exit_ip,
                         None,
                         expected_country.as_deref(),
                         EXIT_PROBE_URL_PRIMARY,
@@ -1478,7 +1757,448 @@ impl EnvShieldManager {
         });
         futures_util::future::join_all(verify_futs).await;
 
-        Ok(self.snapshot(preferred_physical_iface))
+        let snap = self.snapshot(preferred_physical_iface);
+        if snap.protected_channels > 0 {
+            self.watchdog
+                .start_drift_monitor(
+                    Duration::from_secs(45),
+                    EXIT_PROBE_URL_PRIMARY.to_string(),
+                )
+                .await;
+        }
+        Ok(snap)
+    }
+
+    fn resolve_cli_home_for_slot(&self, slot_id: &str, platform: SlotPlatform) -> Result<PathBuf, AppError> {
+        if platform == SlotPlatform::GeminiWeb {
+            return Err(AppError::Config(
+                "Gemini 网页额度槽位无本地 CLI 登录态，已拒绝执行 CLI 重置/恢复以防误伤 ~/.gemini 配置"
+                    .into(),
+            ));
+        }
+        let home_dir = dirs::home_dir()
+            .ok_or_else(|| AppError::Config("无法定位当前用户主目录".into()))?;
+        let default_dir = match platform {
+            SlotPlatform::Claude => home_dir.join(".claude"),
+            SlotPlatform::Codex => home_dir.join(".codex"),
+            SlotPlatform::GeminiCli => home_dir.join(".gemini"),
+            SlotPlatform::GeminiWeb => unreachable!(),
+        };
+        if default_dir.is_dir() {
+            return Ok(default_dir);
+        }
+        let isolated = match platform {
+            SlotPlatform::Claude => self.shield_dir.join("cli_homes").join(slot_id).join("claude"),
+            SlotPlatform::Codex => self.shield_dir.join("cli_homes").join(slot_id).join("codex"),
+            SlotPlatform::GeminiCli => self.shield_dir.join("cli_homes").join(slot_id).join("gemini"),
+            SlotPlatform::GeminiWeb => unreachable!(),
+        };
+        if isolated.is_dir() {
+            return Ok(isolated);
+        }
+        Ok(default_dir)
+    }
+
+    /// Full serialized async entrypoint for `env_shield_save_node_or_chain`:
+    /// - `"add_static_node"`: validates & persists encrypted residential node
+    /// - `"import_subscription"`: fetches/parses subscription or proxy URIs and encrypts URL & credentials
+    /// - `"bind_chain"`: updates inter-node `dialer_proxy_id` chain WITHOUT overwriting per-slot bindings
+    /// - `"start_channels"`: launches/restarts supervised `mihomo` according to each slot's `bound_node_id`
+    /// - `"stop_channels"`: stops supervised `mihomo` and drift patrol cleanly
+    /// - `"delete_node"`: deletes node & sealed secret, unbinds affected slots (never silently rebinds), and restarts/stops mihomo
+    /// - `"bind_slot_node"`: binds an individual slot to a chosen node (restarting channel if active)
+    /// - `"unfreeze_slot"`: clears anti-mixup/downgrade freeze alert & resets tier/fingerprint
+    /// - `"reset_cli_preserve_assets"`: backs up & resets CLI credential files (rejects GeminiWeb)
+    /// - `"restore_cli_backup"`: restores latest encrypted CLI credential backup snapshot (rejects GeminiWeb)
+    pub async fn apply_action(
+        &self,
+        req: SaveNodeChainReq,
+        preferred_physical_iface: Option<&str>,
+        enable_tun: bool,
+        exe_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+        download_proxy_url: Option<&str>,
+    ) -> Result<EnvShieldSnapshotDto, AppError> {
+        let _action_guard = self.action_lock.lock().await;
+        let action = req
+            .action
+            .as_deref()
+            .unwrap_or("bind_chain")
+            .trim()
+            .to_string();
+
+        match action.as_str() {
+            "add_static_node" => self.save_node_or_chain(req, preferred_physical_iface),
+
+            "stop_channels" => {
+                self.watchdog.stop().await;
+                {
+                    let mut st = self
+                        .state
+                        .write()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    st.enabled = false;
+                    self.persist_topology(&st).map_err(AppError::Io)?;
+                }
+                Ok(self.snapshot(preferred_physical_iface))
+            }
+
+            "delete_node" => {
+                let target_id = req
+                    .landing_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Config("请先选择要删除的节点".into()))?
+                    .to_string();
+                let mut has_any_bound = false;
+                {
+                    let mut st = self
+                        .state
+                        .write()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    let mut secrets = self
+                        .node_secrets
+                        .write()
+                        .map_err(|_| AppError::State("可信环境凭据锁异常".into()))?;
+                    let Some(pos) = st.nodes.iter().position(|n| n.id == target_id) else {
+                        return Err(AppError::Config("未找到要删除的节点".into()));
+                    };
+                    let removed = st.nodes.remove(pos);
+                    if let Some(sref) = removed.secret_ref {
+                        secrets.remove(&sref);
+                    }
+                    for n in st.nodes.iter_mut() {
+                        if n.dialer_proxy_id.as_deref() == Some(target_id.as_str()) {
+                            n.dialer_proxy_id = None;
+                        }
+                    }
+                    if st.active_front_node_id.as_deref() == Some(target_id.as_str()) {
+                        st.active_front_node_id = None;
+                    }
+                    if st.active_landing_node_id.as_deref() == Some(target_id.as_str()) {
+                        st.active_landing_node_id = None;
+                    }
+                    // NEVER silently rebind affected slots to another country/node! Set to None.
+                    for slot in st.slots.iter_mut() {
+                        if slot.bound_node_id.as_deref() == Some(target_id.as_str()) {
+                            slot.bound_node_id = None;
+                        }
+                        if slot.bound_node_id.is_some() {
+                            has_any_bound = true;
+                        }
+                    }
+                    if !has_any_bound {
+                        st.enabled = false;
+                    }
+                    self.persist_topology(&st).map_err(AppError::Io)?;
+                    self.persist_sealed_secrets(&secrets).map_err(AppError::Io)?;
+                }
+                let mihomo_running = self.watchdog.has_active_process().await
+                    || self
+                        .watchdog
+                        .all_channel_states()
+                        .values()
+                        .any(|s| !matches!(s, ChannelGuardState::Stopped));
+                if mihomo_running {
+                    if !has_any_bound {
+                        self.watchdog.stop().await;
+                    } else if self.watchdog.has_active_process().await {
+                        return self
+                            .launch_and_verify_channels(
+                                preferred_physical_iface,
+                                enable_tun,
+                                exe_dir,
+                                data_dir,
+                                download_proxy_url,
+                            )
+                            .await;
+                    } else {
+                        self.watchdog.stop().await;
+                    }
+                }
+                Ok(self.snapshot(preferred_physical_iface))
+            }
+
+            "unfreeze_slot" => {
+                let sid = req
+                    .slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Config("请指定要解除冻结的账号槽位".into()))?;
+                {
+                    let mut st = self
+                        .state
+                        .write()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == sid) else {
+                        return Err(AppError::Config(format!("未找到账号槽位：{}", sid)));
+                    };
+                    slot.active_alert = None;
+                    slot.last_known_tier = ShieldTierGroup::Unknown;
+                    slot.expected_account_fingerprint = None;
+                    self.persist_topology(&st).map_err(AppError::Io)?;
+                }
+                Ok(self.snapshot(preferred_physical_iface))
+            }
+
+            "reset_cli_preserve_assets" => {
+                let sid = req
+                    .slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Config("请指定要安全重置登录态的账号槽位".into()))?;
+                let platform = {
+                    let st = self
+                        .state
+                        .read()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    st.slots
+                        .iter()
+                        .find(|s| s.slot_id == sid)
+                        .map(|s| s.platform)
+                        .ok_or_else(|| AppError::Config(format!("未找到账号槽位：{}", sid)))?
+                };
+                let cli_dir = self.resolve_cli_home_for_slot(sid, platform)?;
+                if !cli_dir.is_dir() {
+                    return Err(AppError::Config(format!(
+                        "本机尚未初始化该工具配置目录（{}），无需重置",
+                        cli_dir.file_name().and_then(|n| n.to_str()).unwrap_or(".cli")
+                    )));
+                }
+                let master_key =
+                    load_or_create_shield_master_key(&self.shield_dir).map_err(AppError::Io)?;
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup_path = self
+                    .shield_dir
+                    .join("backups")
+                    .join(format!("cli_reset_{}_{}.lhsnap", sid, ts));
+                reset_cli_state_preserving_user_assets(&cli_dir, &backup_path, &master_key)
+                    .map_err(AppError::Io)?;
+                {
+                    let mut st = self
+                        .state
+                        .write()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    if let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == sid) {
+                        slot.active_alert = None;
+                        slot.expected_account_fingerprint = None;
+                    }
+                    self.persist_topology(&st).map_err(AppError::Io)?;
+                }
+                Ok(self.snapshot(preferred_physical_iface))
+            }
+
+            "restore_cli_backup" => {
+                let sid = req
+                    .slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Config("请指定要恢复登录备份的账号槽位".into()))?;
+                let platform = {
+                    let st = self
+                        .state
+                        .read()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    st.slots
+                        .iter()
+                        .find(|s| s.slot_id == sid)
+                        .map(|s| s.platform)
+                        .ok_or_else(|| AppError::Config(format!("未找到账号槽位：{}", sid)))?
+                };
+                let cli_dir = self.resolve_cli_home_for_slot(sid, platform)?;
+                let backups_dir = self.shield_dir.join("backups");
+                let prefix = format!("cli_reset_{}_", sid);
+                let mut candidates: Vec<PathBuf> = std::fs::read_dir(&backups_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".lhsnap"))
+                    })
+                    .collect();
+                candidates.sort();
+                let Some(latest_backup) = candidates.pop() else {
+                    return Err(AppError::Config(
+                        "未找到该槽位的可恢复加密备份快照".into(),
+                    ));
+                };
+                let master_key =
+                    load_or_create_shield_master_key(&self.shield_dir).map_err(AppError::Io)?;
+                restore_cli_backup_snapshot(&cli_dir, &latest_backup, &master_key)
+                    .map_err(AppError::Io)?;
+                Ok(self.snapshot(preferred_physical_iface))
+            }
+
+            "import_subscription" => {
+                let raw_input = req
+                    .subscription_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Config("请先粘贴订阅链接或代理节点链接".into()))?
+                    .to_string();
+
+                let (raw_body, url_to_seal) = if looks_like_remote_subscription_url(&raw_input) {
+                    let body = fetch_subscription_text(&raw_input, download_proxy_url).await?;
+                    (body, Some(raw_input))
+                } else {
+                    (raw_input, None)
+                };
+
+                let existing_names: HashSet<String> = self
+                    .state
+                    .read()
+                    .map(|g| g.nodes.iter().map(|n| n.name.clone()).collect())
+                    .unwrap_or_default();
+                let parsed = parse_subscription_nodes(&raw_body, &existing_names);
+                self.import_parsed_nodes(
+                    parsed,
+                    url_to_seal.as_deref(),
+                    preferred_physical_iface,
+                )
+            }
+
+            "bind_slot_node" => {
+                let sid = req
+                    .slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Config("请选择要绑定节点的账号槽位".into()))?
+                    .to_string();
+                let node_id = req
+                    .landing_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                {
+                    let mut st = self
+                        .state
+                        .write()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    if let Some(ref nid) = node_id {
+                        if !st.nodes.iter().any(|n| &n.id == nid) {
+                            return Err(AppError::Config("所选节点不存在".into()));
+                        }
+                    }
+                    let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == sid) else {
+                        return Err(AppError::Config(format!("未找到账号槽位：{}", sid)));
+                    };
+                    slot.bound_node_id = node_id;
+                    self.persist_topology(&st).map_err(AppError::Io)?;
+                }
+                let was_running = self.watchdog.has_active_process().await
+                    || self
+                        .watchdog
+                        .all_channel_states()
+                        .values()
+                        .any(|s| !matches!(s, ChannelGuardState::Stopped));
+                if was_running {
+                    let has_bound = self
+                        .state
+                        .read()
+                        .map(|st| st.slots.iter().any(|s| s.bound_node_id.is_some()))
+                        .unwrap_or(false);
+                    if !has_bound {
+                        self.watchdog.stop().await;
+                        return Ok(self.snapshot(preferred_physical_iface));
+                    }
+                    return self
+                        .launch_and_verify_channels(
+                            preferred_physical_iface,
+                            enable_tun,
+                            exe_dir,
+                            data_dir,
+                            download_proxy_url,
+                        )
+                        .await;
+                }
+                Ok(self.snapshot(preferred_physical_iface))
+            }
+
+            "bind_chain" => {
+                let snap = self.save_node_or_chain(req, preferred_physical_iface)?;
+                // Only hot-restart mihomo if channels are already running; NEVER overwrite slot bindings!
+                if self.watchdog.has_active_process().await {
+                    return self
+                        .launch_and_verify_channels(
+                            preferred_physical_iface,
+                            enable_tun,
+                            exe_dir,
+                            data_dir,
+                            download_proxy_url,
+                        )
+                        .await;
+                }
+                Ok(snap)
+            }
+
+            "start_channels" => {
+                {
+                    let mut st = self
+                        .state
+                        .write()
+                        .map_err(|_| AppError::State("可信环境状态锁异常".into()))?;
+                    let any_bound = st.slots.iter().any(|s| s.bound_node_id.is_some());
+                    if !any_bound {
+                        if let Some(land_id) = req
+                            .landing_node_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !st.nodes.iter().any(|n| n.id == land_id) {
+                                return Err(AppError::Config("所选落地节点不存在".into()));
+                            }
+                            if let Some(target_sid) =
+                                req.slot_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                if let Some(slot) =
+                                    st.slots.iter_mut().find(|s| s.slot_id == target_sid)
+                                {
+                                    slot.bound_node_id = Some(land_id.to_string());
+                                }
+                            } else if let Some(first_slot) = st.slots.first_mut() {
+                                // Only when ALL slots are empty, bind the first slot so one-account-one-IP is preserved
+                                first_slot.bound_node_id = Some(land_id.to_string());
+                            }
+                        } else {
+                            return Err(AppError::Config(
+                                "请先给至少一个账号槽位选择节点后再启动通道".into(),
+                            ));
+                        }
+                    }
+                    st.enabled = true;
+                    self.persist_topology(&st).map_err(AppError::Io)?;
+                }
+                self.launch_and_verify_channels(
+                    preferred_physical_iface,
+                    enable_tun,
+                    exe_dir,
+                    data_dir,
+                    download_proxy_url,
+                )
+                .await
+            }
+
+            other => Err(AppError::Config(format!(
+                "不支持的环境防护操作类型：{}",
+                other
+            ))),
+        }
     }
 
     pub fn open_slot_capsule(
@@ -1496,16 +2216,26 @@ impl EnvShieldManager {
             .find(|s| s.slot_id == slot_id.trim())
             .ok_or_else(|| AppError::Config(format!("未找到账号沙盒槽位：{}", slot_id)))?
             .clone();
-        let country = slot
+        let bound_expected_country = slot
             .bound_node_id
             .as_ref()
             .and_then(|nid| st.nodes.iter().find(|n| &n.id == nid))
-            .and_then(|n| n.expected_country.clone())
-            .unwrap_or_else(|| "US".to_string());
+            .and_then(|n| n.expected_country.clone());
         drop(st);
 
-        let cap = capsule_for_country(&country, None);
         let guard_state = self.watchdog.channel_state(&slot.slot_id);
+        // Priority 1: Observed real exit country from watchdog Protected state (M12)
+        let observed_country = match &guard_state {
+            ChannelGuardState::Protected { country, .. } if country.trim().len() == 2 => {
+                Some(country.trim().to_ascii_uppercase())
+            }
+            _ => None,
+        };
+        let country = observed_country
+            .or(bound_expected_country)
+            .unwrap_or_else(|| "US".to_string());
+
+        let cap = capsule_for_country(&country, None);
         let clean_kind = if kind.trim().eq_ignore_ascii_case("terminal") {
             "terminal"
         } else {
@@ -1513,8 +2243,15 @@ impl EnvShieldManager {
         };
 
         if clean_kind == "terminal" {
-            launch_isolated_terminal_capsule(&guard_state, None, slot.dedicated_port, &cap)
-                .map_err(AppError::Security)?;
+            let slot_cli_home = self.shield_dir.join("cli_homes").join(&slot.slot_id);
+            launch_isolated_terminal_capsule_in(
+                &guard_state,
+                None,
+                slot.dedicated_port,
+                &cap,
+                Some(&slot_cli_home),
+            )
+            .map_err(AppError::Security)?;
         } else {
             let default_url = match slot.platform {
                 SlotPlatform::Claude => "https://claude.ai",
@@ -1533,6 +2270,23 @@ impl EnvShieldManager {
             .map_err(AppError::Security)?;
         }
 
+        let message = if clean_kind == "terminal" {
+            format!(
+                "已为您打开「{}」专属隔离终端（已注入虚拟时区 {}、专属代理 127.0.0.1:{} 与独立账号配置目录，电脑系统时间未做改动）",
+                slot.label, cap.iana_tz, slot.dedicated_port
+            )
+        } else if cfg!(windows) {
+            format!(
+                "已为您打开「{}」隔离浏览器（已锁定专属代理 127.0.0.1:{} 与界面语言 {}；终端已注入虚拟时区 {}，注意 Windows 浏览器不读取 TZ 环境变量，网页时区需留意系统或扩展一致性）",
+                slot.label, slot.dedicated_port, cap.bcp47_lang, cap.iana_tz
+            )
+        } else {
+            format!(
+                "已为您打开「{}」隔离浏览器（已锁定专属代理 127.0.0.1:{}、语言 {} 与虚拟时区 {}）",
+                slot.label, slot.dedicated_port, cap.bcp47_lang, cap.iana_tz
+            )
+        };
+
         Ok(CapsuleLaunchResultDto {
             ok: true,
             slot_id: slot.slot_id,
@@ -1540,10 +2294,7 @@ impl EnvShieldManager {
             dedicated_port: slot.dedicated_port,
             iana_tz: cap.iana_tz.to_string(),
             bcp47_lang: cap.bcp47_lang.to_string(),
-            message: format!(
-                "已为您打开「{}」隔离环境（虚拟时区 {} · 专属端口 127.0.0.1:{}，电脑北京时间保持不变）",
-                slot.label, cap.iana_tz, slot.dedicated_port
-            ),
+            message,
         })
     }
 
@@ -1567,16 +2318,30 @@ impl EnvShieldManager {
             return Ok(items);
         }
 
-        let port = self
+        let (slot_id, port) = self
             .state
             .read()
             .ok()
-            .and_then(|st| st.slots.first().map(|s| s.dedicated_port))
-            .unwrap_or(17901);
-        let cap = capsule_for_country(target_country, None);
-        // Bind an ephemeral closed loopback UDP port so offline default diagnostic never sends traffic externally
-        let local_closed_stun: SocketAddr = "127.0.0.1:9".parse().expect("valid loopback addr");
-        let items = run_host_env_diagnostic(port, &cap, local_closed_stun).await;
+            .and_then(|st| {
+                st.slots
+                    .iter()
+                    .find(|s| s.bound_node_id.is_some())
+                    .or_else(|| st.slots.first())
+                    .map(|s| (s.slot_id.clone(), s.dedicated_port))
+            })
+            .unwrap_or_else(|| ("claude_primary".to_string(), 17901));
+        let guard_state = self.watchdog.channel_state(&slot_id);
+        let effective_cc = match &guard_state {
+            ChannelGuardState::Protected { country, .. } if country.trim().len() == 2 => {
+                country.as_str()
+            }
+            _ => target_country,
+        };
+        let cap = capsule_for_country(effective_cc, None);
+        let stun_target: SocketAddr = DEFAULT_HOST_STUN_PROBE_ADDR
+            .parse()
+            .expect("valid default STUN probe addr");
+        let items = run_host_env_diagnostic(port, &guard_state, &cap, stun_target).await;
         if let Ok(mut g) = self.last_host_checks.write() {
             *g = Some(items.clone());
         }
@@ -1755,5 +2520,331 @@ proxies:
             .any(|w| w == b"SUB_TOP_SECRET_888"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn bind_chain_preserves_per_slot_bindings_unknown_action_errors_and_delete_unbinds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = EnvShieldManager::new(tmp.path().join("env_shield"));
+
+        // Starter slots must all initialize with ShieldTierGroup::Unknown (B3)
+        let init_snap = mgr.snapshot(None);
+        assert!(init_snap
+            .slots
+            .iter()
+            .all(|s| s.last_known_tier == ShieldTierGroup::Unknown));
+
+        // Add node A (US) and node B (JP)
+        let s1 = mgr
+            .save_node_or_chain(
+                SaveNodeChainReq {
+                    action: Some("add_static_node".into()),
+                    node_name: Some("US-Res-A".into()),
+                    protocol: Some("socks5".into()),
+                    server: Some("203.0.113.11".into()),
+                    port: Some(1080),
+                    expected_country: Some("US".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let node_a = s1.nodes[0].id.clone();
+        let s2 = mgr
+            .save_node_or_chain(
+                SaveNodeChainReq {
+                    action: Some("add_static_node".into()),
+                    node_name: Some("JP-Res-B".into()),
+                    protocol: Some("socks5".into()),
+                    server: Some("203.0.113.22".into()),
+                    port: Some(1080),
+                    expected_country: Some("JP".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let node_b = s2.nodes[1].id.clone();
+
+        // Bind claude_primary -> node_a, codex_primary -> node_b
+        mgr.apply_action(
+            SaveNodeChainReq {
+                action: Some("bind_slot_node".into()),
+                slot_id: Some("claude_primary".into()),
+                landing_node_id: Some(node_a.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        mgr.apply_action(
+            SaveNodeChainReq {
+                action: Some("bind_slot_node".into()),
+                slot_id: Some("codex_primary".into()),
+                landing_node_id: Some(node_b.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // B2: bind_chain (node_a -> node_b) WITHOUT slot_id MUST NOT overwrite claude_primary or codex_primary!
+        let chained = mgr
+            .apply_action(
+                SaveNodeChainReq {
+                    action: Some("bind_chain".into()),
+                    front_node_id: Some(node_a.clone()),
+                    landing_node_id: Some(node_b.clone()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            chained
+                .slots
+                .iter()
+                .find(|s| s.slot_id == "claude_primary")
+                .unwrap()
+                .bound_node_id
+                .as_deref(),
+            Some(node_a.as_str())
+        );
+        assert_eq!(
+            chained
+                .slots
+                .iter()
+                .find(|s| s.slot_id == "codex_primary")
+                .unwrap()
+                .bound_node_id
+                .as_deref(),
+            Some(node_b.as_str())
+        );
+        assert_eq!(
+            chained
+                .nodes
+                .iter()
+                .find(|n| n.id == node_b)
+                .unwrap()
+                .dialer_proxy_id
+                .as_deref(),
+            Some(node_a.as_str())
+        );
+
+        // M8: unknown action MUST return explicit error
+        let unk_err = mgr
+            .apply_action(
+                SaveNodeChainReq {
+                    action: Some("totally_unknown_action".into()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("unknown action must error");
+        assert!(unk_err.to_string().contains("不支持的环境防护操作类型"));
+
+        // M2: delete_node(node_b) MUST set codex_primary.bound_node_id = None (NEVER silently rebind to node_a!)
+        let after_del = mgr
+            .apply_action(
+                SaveNodeChainReq {
+                    action: Some("delete_node".into()),
+                    landing_node_id: Some(node_b.clone()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_del
+                .slots
+                .iter()
+                .find(|s| s.slot_id == "codex_primary")
+                .unwrap()
+                .bound_node_id,
+            None
+        );
+
+        // B1: reset_cli_preserve_assets and restore_cli_backup MUST reject GeminiWeb
+        let gw_err = mgr
+            .apply_action(
+                SaveNodeChainReq {
+                    action: Some("reset_cli_preserve_assets".into()),
+                    slot_id: Some("gemini_wq_1".into()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("GeminiWeb reset must be rejected");
+        assert!(gw_err.to_string().contains("Gemini 网页额度槽位"));
+    }
+
+    #[tokio::test]
+    async fn start_channels_errors_when_all_slots_unbound_and_multi_account_auto_creates_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shield_dir = tmp.path().join("env_shield");
+        let mgr = EnvShieldManager::new(shield_dir.clone());
+
+        // M8: start_channels with zero bound slots returns explicit error
+        let err = mgr
+            .apply_action(
+                SaveNodeChainReq {
+                    action: Some("start_channels".into()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("start_channels with no bound slot must fail");
+        assert!(err.to_string().contains("请先给至少一个账号槽位选择节点"));
+
+        // B3: multi-account GeminiWeb sync auto-creates independent slots instead of collapsing onto slot #1!
+        let mk_payload = |authuser: u32, label: &str| crate::webquota::session::WebQuotaSessionPayload {
+            authuser,
+            label: label.to_string(),
+            cookies: vec![crate::webquota::session::SessionCookie {
+                name: "__Secure-1PSID".to_string(),
+                value: format!("psid_{}", authuser),
+                domain: ".google.com".to_string(),
+                path: "/".to_string(),
+            }],
+        };
+        assert!(mgr
+            .verify_gemini_web_session_sync(mk_payload(0, "alice@gmail.com"), ShieldTierGroup::Ultra)
+            .is_ok());
+        assert!(mgr
+            .verify_gemini_web_session_sync(mk_payload(1, "bob@gmail.com"), ShieldTierGroup::Free)
+            .is_ok());
+
+        let snap = mgr.snapshot(None);
+        let alice = snap.slots.iter().find(|s| s.label == "alice@gmail.com").unwrap();
+        let bob = snap.slots.iter().find(|s| s.label == "bob@gmail.com").unwrap();
+        assert_ne!(alice.slot_id, bob.slot_id);
+        assert_ne!(alice.dedicated_port, bob.dedicated_port);
+        assert!(alice.active_alert.is_none());
+        assert!(bob.active_alert.is_none());
+
+        // B3: Ultra -> Free freezes alice, then unfreeze_slot resets tier to Unknown so Free sync succeeds!
+        let freeze_err = mgr
+            .verify_gemini_web_session_sync(mk_payload(0, "alice@gmail.com"), ShieldTierGroup::Free)
+            .expect_err("Ultra -> Free must freeze");
+        assert!(freeze_err.contains("防串号保护已冻结覆盖"));
+
+        mgr.apply_action(
+            SaveNodeChainReq {
+                action: Some("unfreeze_slot".into()),
+                slot_id: Some(alice.slot_id.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let after_unfreeze = mgr.snapshot(None);
+        let alice_unfrozen = after_unfreeze
+            .slots
+            .iter()
+            .find(|s| s.slot_id == alice.slot_id)
+            .unwrap();
+        assert_eq!(alice_unfrozen.last_known_tier, ShieldTierGroup::Unknown);
+        assert!(alice_unfrozen.active_alert.is_none());
+        // Now Free sync succeeds instead of looping forever!
+        assert!(mgr
+            .verify_gemini_web_session_sync(mk_payload(0, "alice@gmail.com"), ShieldTierGroup::Free)
+            .is_ok());
+    }
+
+    #[test]
+    fn country_inference_word_boundaries_and_corrupt_state_backup() {
+        // M12: word-boundary inference prevents Ukraine->UK, Seaside->SEA, France->FRA
+        assert_eq!(infer_country_code_from_name("Ukraine-Node-01"), None);
+        assert_eq!(infer_country_code_from_name("Seaside-Tunnel"), None);
+        assert_eq!(infer_country_code_from_name("France-Paris-01").as_deref(), Some("FR"));
+        assert_eq!(infer_country_code_from_name("UK-London-02").as_deref(), Some("GB"));
+        assert_eq!(infer_country_code_from_name("US-SEA-03").as_deref(), Some("US"));
+        assert_eq!(infer_country_code_from_name("DE-FRA-04").as_deref(), Some("DE"));
+
+        // M9: corrupt topology.json & node_secrets.lhsnap are backed up to .corrupt.<ts>.bak instead of silently wiped
+        let tmp = tempfile::tempdir().unwrap();
+        let shield_dir = tmp.path().join("env_shield");
+        std::fs::create_dir_all(&shield_dir).unwrap();
+        std::fs::write(shield_dir.join("topology.json"), b"{invalid json!!!").unwrap();
+        std::fs::write(shield_dir.join("node_secrets.lhsnap"), b"corrupt_blob").unwrap();
+
+        let _mgr = EnvShieldManager::new(shield_dir.clone());
+        let entries: Vec<String> = std::fs::read_dir(&shield_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("topology.json.corrupt.") && n.ends_with(".bak")),
+            "corrupt topology.json must be backed up, got: {:?}",
+            entries
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("node_secrets.lhsnap.corrupt.") && n.ends_with(".bak")),
+            "corrupt node_secrets.lhsnap must be backed up, got: {:?}",
+            entries
+        );
+
+        // M5: subscription parsing extracts TLS/SNI/WS/flow/skip-cert-verify & skips missing-credential nodes
+        let empty = HashSet::new();
+        let uri_list = concat!(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls&sni=sni.example.com&type=ws&path=%2Fws&host=h.example.com&flow=xtls-rprx-vision&allowInsecure=1#US-VLESS\n",
+            "vless://no-uuid.example.com:443#BrokenVLESS\n",
+            "trojan://tr_pw_99@tr.example.com:443?sni=tr.sni.net#JP-Trojan\n"
+        );
+        let parsed = parse_subscription_nodes(uri_list, &empty);
+        assert_eq!(parsed.len(), 2, "broken vless without uuid must be skipped");
+        assert_eq!(parsed[0].0.tls, Some(true));
+        assert_eq!(parsed[0].0.sni.as_deref(), Some("sni.example.com"));
+        assert_eq!(parsed[0].0.network.as_deref(), Some("ws"));
+        assert_eq!(parsed[0].0.ws_path.as_deref(), Some("/ws"));
+        assert_eq!(parsed[0].0.ws_host.as_deref(), Some("h.example.com"));
+        assert_eq!(parsed[0].0.flow.as_deref(), Some("xtls-rprx-vision"));
+        assert_eq!(parsed[0].0.skip_cert_verify, Some(true));
+        assert_eq!(parsed[1].0.sni.as_deref(), Some("tr.sni.net"));
     }
 }

@@ -389,7 +389,7 @@ function setViewMode(mode: MenuViewMode, notifyResize = true): void {
 
   if (titleEl) {
     titleEl.textContent = mode === 'skins'
-      ? '灵珠皮肤与大小'
+      ? '悬浮球皮肤与大小'
       : mode === 'qr'
         ? '手机扫码直连'
         : mode === 'drop'
@@ -604,7 +604,7 @@ function init(): void {
       btn.className = `bm-tier-btn${tier.id === previewTier ? ' is-active' : ''}`;
       btn.dataset.tier = tier.id;
       btn.style.setProperty('--tier-dot', tier.dotColor);
-      btn.title = `试看用量达到 ${tier.range} 时的灵珠变色`;
+      btn.title = `试看用量达到 ${tier.range} 时的悬浮球变色`;
       const dot = document.createElement('span');
       dot.className = 'bm-tier-dot';
       const txt = document.createElement('span');

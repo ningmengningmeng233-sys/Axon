@@ -803,6 +803,31 @@ fn error_status(id: &str, label: &str, source: String, msg: String) -> LimitProv
     st
 }
 
+fn friendly_reqwest_error(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "请求超时，请检查当前网络或代理连接"
+    } else if e.is_connect() {
+        "无法连接到目标服务器，请检查网络或代理设置"
+    } else if e.is_decode() || e.is_body() {
+        "读取服务器返回数据时中断或格式异常"
+    } else if e.is_request() {
+        "构造网络请求失败，请检查接口地址配置"
+    } else {
+        "网络通信异常，请稍后重试"
+    }
+}
+
+fn friendly_parse_error_hint(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") {
+        "读取响应超时，请稍后重试"
+    } else if lower.contains("eof") || lower.contains("empty") {
+        "服务器返回空内容或连接提前断开"
+    } else {
+        "服务器返回数据格式非预期，暂无法解析余额"
+    }
+}
+
 #[inline(never)]
 async fn fetch_limit_response(
     req: reqwest::RequestBuilder,
@@ -817,7 +842,7 @@ async fn fetch_limit_response(
             id,
             label,
             source.to_string(),
-            format!("{}\n[技术详情] {}", net_hint, e),
+            format!("{}（{}）", net_hint, friendly_reqwest_error(&e)),
         )
     })?;
     if !resp.status().is_success() {
@@ -825,7 +850,7 @@ async fn fetch_limit_response(
             id,
             label,
             source.to_string(),
-            format!("{}\n[技术详情] HTTP {}", status_hint, resp.status().as_u16()),
+            format!("{}（接口返回状态码 {}）", status_hint, resp.status().as_u16()),
         ));
     }
     Ok(resp)
@@ -846,7 +871,7 @@ async fn fetch_limit_json(
             id,
             label,
             source.to_string(),
-            format!("暂时无法读取余额结果\n[技术详情] {}", e),
+            format!("暂时无法读取余额结果（{}）", friendly_parse_error_hint(&e)),
         )
     })
 }
@@ -1186,9 +1211,18 @@ fn antigravity_timeout_status(process_present: bool) -> LimitProviderStatus {
             "antigravity",
             "Antigravity",
             "local_auto".into(),
-            "Antigravity 本地进程存在但额度探测超时".into(),
+            "检测到 Antigravity 本地进程，但本次额度探测超时，稍后将自动重试".into(),
         )
     } else {
+        unconfigured("antigravity", "Antigravity")
+    }
+}
+
+fn classify_antigravity_probe_miss(attempted_classic_ide_rpc: bool) -> LimitProviderStatus {
+    if attempted_classic_ide_rpc {
+        antigravity_timeout_status(true)
+    } else {
+        // AGY Lab stdin-bridge-only processes have no legacy --csrf_token RPC; treat silently as unconfigured.
         unconfigured("antigravity", "Antigravity")
     }
 }
@@ -1199,8 +1233,9 @@ async fn probe_antigravity() -> LimitProviderStatus {
         if !has_antigravity_process_fast() {
             return unconfigured("antigravity", "Antigravity");
         }
-        match tokio::time::timeout(Duration::from_secs(9), probe_antigravity_inner()).await {
+        match tokio::time::timeout(Duration::from_secs(14), probe_antigravity_inner()).await {
             Ok(status) => status,
+            // Do NOT silently swallow a genuine probe timeout when a local process is running.
             Err(_) => antigravity_timeout_status(true),
         }
     }
@@ -1218,11 +1253,13 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
             return unconfigured("antigravity", "Antigravity");
         }
         let ps = Path::new("powershell.exe");
-        let script = r#"$procs = Get-CimInstance Win32_Process -Filter "Name LIKE 'language_server%' OR Name LIKE 'language-server%'"; $ns = netstat -ano -p tcp; foreach ($p in $procs) { $pidStr = "$($p.ProcessId)"; $ports = ($ns | Select-String "LISTENING\s+$pidStr$" | ForEach-Object { if ($_ -match ':(\d+)\s+\S+\s+LISTENING') { $Matches[1] } } | Select-Object -Unique) -join ','; "$($p.ProcessId)|$ports|$($p.CommandLine)" }"#;
+        // Fast phase: inspect language_server command lines first without running a full netstat table
+        // when only AGY Lab stdin-bridge processes (without legacy --csrf_token) are present.
+        let script = r#"$procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'language_server%' OR Name LIKE 'language-server%'"); $needPorts = $false; foreach ($p in $procs) { $c = "$($p.CommandLine)"; if ($c -match '--csrf_token|--extension_server_port|--hub-port') { $needPorts = $true; break } }; $ns = if ($needPorts) { netstat -ano -p tcp } else { @() }; foreach ($p in $procs) { $pidStr = "$($p.ProcessId)"; $ports = if ($needPorts) { ($ns | Select-String "LISTENING\s+$pidStr$" | ForEach-Object { if ($_ -match ':(\d+)\s+\S+\s+LISTENING') { $Matches[1] } } | Select-Object -Unique) -join ',' } else { '' }; "$($p.ProcessId)|$ports|$($p.CommandLine)" }"#;
         let stdout = match crate::monitor::tokscale::run_hidden_command_stdout(
             ps,
             &["-NoProfile", "-NonInteractive", "-Command", script],
-            Duration::from_secs(6),
+            Duration::from_secs(10),
         )
         .await
         {
@@ -1361,11 +1398,7 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
             }
         }
 
-        if attempted_non_stdin_rpc {
-            antigravity_timeout_status(true)
-        } else {
-            unconfigured("antigravity", "Antigravity")
-        }
+        classify_antigravity_probe_miss(attempted_non_stdin_rpc)
     }
 
     #[cfg(not(windows))]
@@ -2165,13 +2198,13 @@ async fn fetch_zcode_billing_lane(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("ZCode 账单连接失败: {}", e))?;
+        .map_err(|e| format!("ZCode 账单连接失败（{}）", friendly_reqwest_error(&e)))?;
     if !resp.status().is_success() {
-        return Err(format!("ZCode 账单返回 HTTP {}", resp.status().as_u16()));
+        return Err(format!("ZCode 账单接口返回状态码 {}", resp.status().as_u16()));
     }
     let body: Value = crate::crypto_util::read_json_value(resp)
         .await
-        .map_err(|e| format!("ZCode 账单解析失败: {}", e))?;
+        .map_err(|e| format!("ZCode 账单解析失败（{}）", friendly_parse_error_hint(&e)))?;
     Ok(parse_zcode_billing_windows(&body))
 }
 
@@ -3494,6 +3527,13 @@ mod tests {
         assert_eq!(parsed.0.csrf, "tok123");
         assert_eq!(parsed.0.hub_port, Some(50101));
         assert_eq!(parsed.1, vec![50101, 50102]);
+
+        // AGY Lab stdin-bridge-only (no --csrf_token) -> unconfigured; classic IDE RPC timeout -> error
+        assert_eq!(classify_antigravity_probe_miss(false).status, "unconfigured");
+        let ide_miss = classify_antigravity_probe_miss(true);
+        assert_eq!(ide_miss.status, "error");
+        assert!(ide_miss.error_message.as_deref().unwrap_or("").contains("探测超时"));
+        assert!(!friendly_parse_error_hint("unexpected EOF").contains("EOF"));
     }
 
     #[tokio::test]

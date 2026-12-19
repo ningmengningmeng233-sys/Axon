@@ -543,10 +543,8 @@ async fn e2e_chained_proxy_binds_physical_nic_and_watchdog_trips_reject_on_ip_dr
             protocol: "socks5".into(),
             server: "198.18.0.10".into(),
             port: 1080,
-            username: None,
-            secret_ref: None,
-            dialer_proxy_id: None,
             expected_country: Some("SG".into()),
+            ..Default::default()
         },
         ProxyNodeSpec {
             id: "land_us".into(),
@@ -558,6 +556,8 @@ async fn e2e_chained_proxy_binds_physical_nic_and_watchdog_trips_reject_on_ip_dr
             secret_ref: Some("sec1".into()),
             dialer_proxy_id: Some("front_hk".into()),
             expected_country: Some("US".into()),
+            is_residential: true,
+            ..Default::default()
         },
     ];
     let mut secrets = HashMap::new();
@@ -631,9 +631,10 @@ async fn e2e_chained_proxy_binds_physical_nic_and_watchdog_trips_reject_on_ip_dr
         listeners,
         None,
     );
-    wd.register_channel_policy(
+    wd.register_channel_policy_with_lock(
         "claude_primary",
         17901,
+        true,
         None,
         Some("US".into()),
         ChannelGuardState::Verifying,
@@ -782,31 +783,30 @@ fn e2e_slot_anti_mixup_blocks_free_tier_overwrite_and_preserves_assets_on_reset(
         .expect("first Ultra bind must succeed");
     assert!(mgr.active_slot_alerts().is_empty());
 
-    // 2. Different account B pushed into same slot -> frozen with IdentityOrTierDrift alert
-    let wrong_acc_b = WebQuotaSessionPayload {
-        authuser: 0,
-        label: "Gemini 网页额度 #1".to_string(),
+    // 2. Different account B with its own label auto-creates an independent GeminiWeb slot (B3)
+    let acc_b = WebQuotaSessionPayload {
+        authuser: 1,
+        label: "other@gmail.com".to_string(),
         cookies: vec![
             mk_cookie("__Secure-1PSID", "psid_foreign_account_b"),
             mk_cookie("SAPISID", "sapisid_foreign_account_b"),
         ],
     };
-    let mixup_err = mgr
-        .verify_gemini_web_session_sync(wrong_acc_b, ShieldTierGroup::Ultra)
-        .expect_err("account B cookie mixup must be blocked");
-    assert!(mixup_err.contains("防串号保护已冻结覆盖"));
-    let alerts = mgr.active_slot_alerts();
-    assert_eq!(alerts.len(), 1);
-    assert!(matches!(
-        alerts[0].alert,
-        SlotSyncAlert::IdentityOrTierDrift { .. }
-    ));
+    mgr.verify_gemini_web_session_sync(acc_b, ShieldTierGroup::Free)
+        .expect("second account must get its own independent slot");
+    assert!(mgr.active_slot_alerts().is_empty());
 
     // 3. Same account A downgraded from Ultra to Free -> frozen to protect paid slot state
     let drop_err = mgr
         .verify_gemini_web_session_sync(ultra_acc_a, AccountTierGroup::Free.into())
         .expect_err("Ultra -> Free drop must freeze overwrite");
     assert!(drop_err.contains("防串号保护已冻结覆盖"));
+    let alerts = mgr.active_slot_alerts();
+    assert_eq!(alerts.len(), 1);
+    assert!(matches!(
+        alerts[0].alert,
+        SlotSyncAlert::IdentityOrTierDrift { .. }
+    ));
 
     // 4. LHSNAP01 AES-256-GCM snapshot binds slot_id in AAD (cross-slot swap rejected)
     let key = load_or_create_shield_master_key(&shield_dir).unwrap();
@@ -842,7 +842,8 @@ fn e2e_slot_anti_mixup_blocks_free_tier_overwrite_and_preserves_assets_on_reset(
     assert!(preserved >= 4);
     assert!(backup_blob.is_file());
     assert!(!cli_home.join(".credentials.json").exists());
-    assert!(!cli_home.join("statsig_cache").exists());
+    // Strict whitelist: directories are NEVER deleted!
+    assert!(cli_home.join("statsig_cache").is_dir());
     assert!(cli_home
         .join("skills")
         .join("my-skill")

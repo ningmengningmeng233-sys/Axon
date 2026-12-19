@@ -231,9 +231,62 @@ pub async fn probe_exit_via_local_port(
 pub struct ChannelWatchMeta {
     pub channel_id: String,
     pub local_port: u16,
+    pub lock_exit_ip: bool,
     pub locked_ip: Option<String>,
     pub expected_country: Option<String>,
+    pub consecutive_probe_failures: u32,
     pub state: ChannelGuardState,
+}
+
+fn redact_mihomo_diagnostic(raw: &str, secrets: &[&str]) -> String {
+    let mut cleaned = crate::log_vault::LogVault::redact(raw);
+    for s in secrets {
+        let trimmed = s.trim();
+        if trimmed.len() >= 4 {
+            cleaned = cleaned.replace(trimmed, "[REDACTED]");
+        }
+    }
+    let tail: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    tail.join(" | ")
+}
+
+pub(crate) fn translate_mihomo_exit_error(stderr_tail: &str, exit_desc: &str) -> String {
+    let lower = stderr_tail.to_ascii_lowercase();
+    if lower.contains("address already in use") || lower.contains("bind:") {
+        return format!(
+            "代理内核启动失败：专属监听端口已被其他程序占用（请关闭占用端口的程序后重试）。摘要：{}",
+            stderr_tail
+        );
+    }
+    if lower.contains("permission denied") || lower.contains("access is denied") {
+        return format!(
+            "代理内核启动失败：权限不足或被安全软件拦截（请检查杀毒软件是否隔离了 mihomo）。摘要：{}",
+            stderr_tail
+        );
+    }
+    if lower.contains("invalid") || lower.contains("yaml") || lower.contains("parse") || lower.contains("config") {
+        return format!(
+            "代理内核拒绝了生成的节点配置（请检查节点地址、协议与密码/UUID 是否完整）。摘要：{}",
+            stderr_tail
+        );
+    }
+    if stderr_tail.is_empty() {
+        format!(
+            "代理内核启动后立即退出（{}），请检查节点配置或是否被系统安全软件拦截",
+            exit_desc
+        )
+    } else {
+        format!("代理内核启动异常退出（{}）：{}", exit_desc, stderr_tail)
+    }
 }
 
 struct ManagedMihomoChild {
@@ -324,6 +377,7 @@ pub struct EnvShieldWatchdog {
     runtime: Arc<RwLock<ControllerRuntimeSnapshot>>,
     channels: Arc<RwLock<HashMap<String, ChannelWatchMeta>>>,
     process: Arc<AsyncMutex<Option<ManagedMihomoChild>>>,
+    monitor_task: Arc<AsyncMutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Default for EnvShieldWatchdog {
@@ -358,7 +412,63 @@ impl EnvShieldWatchdog {
             })),
             channels: Arc::new(RwLock::new(HashMap::new())),
             process: Arc::new(AsyncMutex::new(None)),
+            monitor_task: Arc::new(AsyncMutex::new(None)),
         }
+    }
+
+    /// Starts (or restarts) a lightweight background exit-drift patrol loop that re-verifies all
+    /// currently `Protected` channels every `interval` and immediately trips to `REJECT` + severs
+    /// connections upon any residential IP or country drift.
+    pub async fn start_drift_monitor(
+        self: &Arc<Self>,
+        interval: Duration,
+        probe_url: String,
+    ) {
+        let mut mon_guard = self.monitor_task.lock().await;
+        if let Some(old) = mon_guard.take() {
+            old.abort();
+        }
+        let wd = Arc::clone(self);
+        let safe_interval = interval.max(Duration::from_secs(10));
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(safe_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick because pre-open verification just completed.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let protected_targets: Vec<(String, u16)> = wd
+                    .channels
+                    .read()
+                    .map(|m| {
+                        m.values()
+                            .filter(|c| c.state.is_protected() && c.local_port > 0)
+                            .map(|c| (c.channel_id.clone(), c.local_port))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if protected_targets.is_empty() {
+                    break;
+                }
+                for (ch_id, local_port) in protected_targets {
+                    let probe_res = probe_exit_via_local_port(
+                        local_port,
+                        &probe_url,
+                        PRE_OPEN_VERIFY_TIMEOUT,
+                    )
+                    .await;
+                    match probe_res {
+                        Ok(obs) => {
+                            let _ = wd.inspect_channel_observation(&ch_id, Ok(&obs)).await;
+                        }
+                        Err(err_msg) => {
+                            let _ = wd.inspect_channel_observation(&ch_id, Err(&err_msg)).await;
+                        }
+                    }
+                }
+            }
+        });
+        *mon_guard = Some(handle);
     }
 
     pub fn configure_controller_context(
@@ -374,22 +484,29 @@ impl EnvShieldWatchdog {
     ) {
         if let Ok(mut ch_map) = self.channels.write() {
             for lsn in &listeners {
-                let exp_country = lsn
+                let bound_node = lsn
                     .bound_node_id
                     .as_ref()
-                    .and_then(|nid| nodes.iter().find(|n| &n.id == nid))
-                    .and_then(|n| n.expected_country.clone());
+                    .and_then(|nid| nodes.iter().find(|n| &n.id == nid));
+                let exp_country = bound_node.and_then(|n| n.expected_country.clone());
+                let lock_ip = bound_node.map(|n| n.is_residential).unwrap_or(false);
                 ch_map
                     .entry(lsn.channel_id.clone())
                     .and_modify(|m| {
                         m.local_port = lsn.local_port;
                         m.expected_country = exp_country.clone();
+                        m.lock_exit_ip = lock_ip;
+                        if !lock_ip {
+                            m.locked_ip = None;
+                        }
                     })
                     .or_insert_with(|| ChannelWatchMeta {
                         channel_id: lsn.channel_id.clone(),
                         local_port: lsn.local_port,
+                        lock_exit_ip: lock_ip,
                         locked_ip: None,
                         expected_country: exp_country,
+                        consecutive_probe_failures: 0,
                         state: if lsn.force_reject {
                             ChannelGuardState::TrippedReject {
                                 reason: "通道处于熔断拒绝保护态".to_string(),
@@ -413,10 +530,11 @@ impl EnvShieldWatchdog {
         }
     }
 
-    pub fn register_channel_policy(
+    pub fn register_channel_policy_with_lock(
         &self,
         channel_id: &str,
         local_port: u16,
+        lock_exit_ip: bool,
         locked_ip: Option<String>,
         expected_country: Option<String>,
         initial_state: ChannelGuardState,
@@ -427,12 +545,37 @@ impl EnvShieldWatchdog {
                 ChannelWatchMeta {
                     channel_id: channel_id.to_string(),
                     local_port,
+                    lock_exit_ip,
                     locked_ip,
                     expected_country,
+                    consecutive_probe_failures: 0,
                     state: initial_state,
                 },
             );
         }
+    }
+
+    pub fn register_channel_policy(
+        &self,
+        channel_id: &str,
+        local_port: u16,
+        locked_ip: Option<String>,
+        expected_country: Option<String>,
+        initial_state: ChannelGuardState,
+    ) {
+        let lock = locked_ip.is_some();
+        self.register_channel_policy_with_lock(
+            channel_id,
+            local_port,
+            lock,
+            locked_ip,
+            expected_country,
+            initial_state,
+        );
+    }
+
+    pub async fn has_active_process(&self) -> bool {
+        self.process.lock().await.is_some()
     }
 
     pub fn channel_state(&self, channel_id: &str) -> ChannelGuardState {
@@ -502,6 +645,54 @@ impl EnvShieldWatchdog {
             let _ = std::fs::set_permissions(&yaml_path, std::fs::Permissions::from_mode(0o600));
         }
 
+        // Pre-flight config validation: `mihomo -t -d <dir> -f <yaml>`
+        let mut secret_refs: Vec<&str> = Vec::with_capacity(resolved_secrets.len() + 1);
+        secret_refs.push(&ctrl_secret);
+        for val in resolved_secrets.values() {
+            secret_refs.push(val.as_str());
+        }
+
+        let mut test_cmd = tokio::process::Command::new(mihomo_bin);
+        test_cmd
+            .arg("-t")
+            .arg("-d")
+            .arg(runtime_dir)
+            .arg("-f")
+            .arg(&yaml_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            test_cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        let test_out = tokio::time::timeout(Duration::from_secs(5), test_cmd.output())
+            .await
+            .map_err(|_| EnvShieldError::Io("代理内核配置校验（mihomo -t）超时".to_string()))?
+            .map_err(|e| EnvShieldError::Io(format!("执行 mihomo 配置校验失败: {}", e)))?;
+        if !test_out.status.success() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&test_out.stdout),
+                String::from_utf8_lossy(&test_out.stderr)
+            );
+            let diag = redact_mihomo_diagnostic(&combined, &secret_refs);
+            return Err(EnvShieldError::Io(translate_mihomo_exit_error(
+                &diag,
+                &format!("{}", test_out.status),
+            )));
+        }
+
+        // Redirect stderr to `<runtime_dir>/mihomo_stderr.log` for crash diagnostics
+        let stderr_log_path = runtime_dir.join("mihomo_stderr.log");
+        let stderr_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&stderr_log_path)
+            .map_err(|e| EnvShieldError::Io(format!("创建 mihomo 运行日志失败: {}", e)))?;
+
         let mut cmd = tokio::process::Command::new(mihomo_bin);
         cmd.arg("-d")
             .arg(runtime_dir)
@@ -509,7 +700,7 @@ impl EnvShieldWatchdog {
             .arg(&yaml_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
             .kill_on_drop(true);
 
         #[cfg(windows)]
@@ -543,6 +734,17 @@ impl EnvShieldWatchdog {
             }
         }
 
+        // Wait 300ms and check if mihomo exited immediately (e.g. port conflict or AV block)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let raw_err = std::fs::read_to_string(&stderr_log_path).unwrap_or_default();
+            let diag = redact_mihomo_diagnostic(&raw_err, &secret_refs);
+            return Err(EnvShieldError::Io(translate_mihomo_exit_error(
+                &diag,
+                &format!("{}", exit_status),
+            )));
+        }
+
         #[cfg(unix)]
         let pgid = child.id().map(|id| id as i32);
 
@@ -569,6 +771,9 @@ impl EnvShieldWatchdog {
     }
 
     pub async fn stop(&self) {
+        if let Some(handle) = self.monitor_task.lock().await.take() {
+            handle.abort();
+        }
         let mut guard = self.process.lock().await;
         if let Some(mut managed) = guard.take() {
             managed.kill_and_cleanup().await;
@@ -589,10 +794,13 @@ impl EnvShieldWatchdog {
                 .or_insert_with(|| ChannelWatchMeta {
                     channel_id: channel_id.to_string(),
                     local_port: 0,
+                    lock_exit_ip: false,
                     locked_ip: None,
                     expected_country: None,
+                    consecutive_probe_failures: 0,
                     state: ChannelGuardState::Stopped,
                 });
+            entry.consecutive_probe_failures = 0;
             entry.state = ChannelGuardState::TrippedReject {
                 reason: reason.clone(),
             };
@@ -666,23 +874,68 @@ impl EnvShieldWatchdog {
     }
 
     /// Evaluates a fresh runtime exit observation against `channel_id`'s locked IP & expected country.
-    /// Automatically trips to `REJECT` and severs connections on any drift or failure.
+    /// - Confirmed country drift, restricted region, or residential IP drift trips IMMEDIATELY.
+    /// - Transient probe timeouts/errors on an already-`Protected` channel require 2 consecutive
+    ///   failures before tripping (debounce), while pre-open verification (`Verifying`) fails closed immediately.
+    /// - Single-IP locking is enforced ONLY for static residential nodes (`lock_exit_ip == true`).
     pub async fn inspect_channel_observation(
         &self,
         channel_id: &str,
         obs: Result<&ExitObservation, &str>,
     ) -> ChannelGuardState {
-        let (locked_ip, expected_country) = self
+        let (lock_exit_ip, locked_ip, expected_country, prev_state) = self
             .channels
             .read()
             .ok()
             .and_then(|m| {
-                m.get(channel_id)
-                    .map(|c| (c.locked_ip.clone(), c.expected_country.clone()))
+                m.get(channel_id).map(|c| {
+                    (
+                        c.lock_exit_ip,
+                        c.locked_ip.clone(),
+                        c.expected_country.clone(),
+                        c.state.clone(),
+                    )
+                })
             })
-            .unwrap_or((None, None));
+            .unwrap_or((false, None, None, ChannelGuardState::Stopped));
 
-        match evaluate_exit_policy(locked_ip.as_deref(), expected_country.as_deref(), obs) {
+        if let Err(err_msg) = obs {
+            if prev_state.is_protected() {
+                let fail_count = if let Ok(mut ch_map) = self.channels.write() {
+                    if let Some(meta) = ch_map.get_mut(channel_id) {
+                        meta.consecutive_probe_failures =
+                            meta.consecutive_probe_failures.saturating_add(1);
+                        meta.consecutive_probe_failures
+                    } else {
+                        2
+                    }
+                } else {
+                    2
+                };
+                if fail_count < 2 {
+                    return prev_state;
+                }
+                let reason = format!(
+                    "连续 {} 次出口连通探测失败（{}），已按零直连策略熔断",
+                    fail_count, err_msg
+                );
+                self.trip_channel_to_reject(channel_id, reason.clone()).await;
+                return ChannelGuardState::TrippedReject { reason };
+            }
+            let reason = evaluate_exit_policy(None, expected_country.as_deref(), Err(err_msg))
+                .err()
+                .unwrap_or_else(|| err_msg.to_string());
+            self.trip_channel_to_reject(channel_id, reason.clone()).await;
+            return ChannelGuardState::TrippedReject { reason };
+        }
+
+        let effective_locked_ip = if lock_exit_ip {
+            locked_ip.as_deref()
+        } else {
+            None
+        };
+
+        match evaluate_exit_policy(effective_locked_ip, expected_country.as_deref(), obs) {
             Ok(()) => {
                 let valid = obs.expect("checked Ok");
                 let next_state = ChannelGuardState::Protected {
@@ -691,7 +944,8 @@ impl EnvShieldWatchdog {
                 };
                 if let Ok(mut ch_map) = self.channels.write() {
                     if let Some(meta) = ch_map.get_mut(channel_id) {
-                        if meta.locked_ip.is_none() {
+                        meta.consecutive_probe_failures = 0;
+                        if meta.lock_exit_ip && meta.locked_ip.is_none() {
                             meta.locked_ip = Some(valid.ip.trim().to_string());
                         }
                         meta.state = next_state.clone();
@@ -706,19 +960,20 @@ impl EnvShieldWatchdog {
         }
     }
 
-    /// Pre-open 4-second verification gate: probes exit IP & country through `local_port`
-    /// and blocks channel activation if unreachable, timed out, or in an unsupported/drifted region.
-    pub async fn verify_before_open(
+    /// Pre-open 4-second verification gate with explicit static-residential IP lock flag.
+    pub async fn verify_before_open_with_lock(
         &self,
         channel_id: &str,
         local_port: u16,
+        lock_exit_ip: bool,
         locked_ip: Option<&str>,
         expected_country: Option<&str>,
         probe_url: &str,
     ) -> Result<ExitObservation, String> {
-        self.register_channel_policy(
+        self.register_channel_policy_with_lock(
             channel_id,
             local_port,
+            lock_exit_ip,
             locked_ip.map(str::to_string),
             expected_country.map(str::to_string),
             ChannelGuardState::Verifying,
@@ -747,6 +1002,27 @@ impl EnvShieldWatchdog {
                 }
             }
         }
+    }
+
+    /// Pre-open 4-second verification gate: probes exit IP & country through `local_port`
+    /// and blocks channel activation if unreachable, timed out, or in an unsupported/drifted region.
+    pub async fn verify_before_open(
+        &self,
+        channel_id: &str,
+        local_port: u16,
+        locked_ip: Option<&str>,
+        expected_country: Option<&str>,
+        probe_url: &str,
+    ) -> Result<ExitObservation, String> {
+        self.verify_before_open_with_lock(
+            channel_id,
+            local_port,
+            locked_ip.is_some(),
+            locked_ip,
+            expected_country,
+            probe_url,
+        )
+        .await
     }
 }
 
@@ -908,10 +1184,9 @@ mod tests {
             protocol: "socks5".into(),
             server: "203.0.113.50".into(),
             port: 1080,
-            username: None,
-            secret_ref: None,
-            dialer_proxy_id: None,
             expected_country: Some("US".into()),
+            is_residential: true,
+            ..Default::default()
         }];
         let listeners = vec![ChannelListenerSpec {
             channel_id: "claude_slot_1".into(),
@@ -969,5 +1244,99 @@ mod tests {
         assert!(reloaded_yaml.contains("IN-NAME,in-claude_slot_1,REJECT"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn watchdog_debounces_single_probe_jitter_and_only_locks_ip_for_residential_nodes() {
+        let wd = EnvShieldWatchdog::new();
+        let nodes = vec![ProxyNodeSpec {
+            id: "airport_us".into(),
+            name: "US-Airport-Pool".into(),
+            protocol: "socks5".into(),
+            server: "203.0.113.10".into(),
+            port: 1080,
+            expected_country: Some("US".into()),
+            is_residential: false,
+            ..Default::default()
+        }];
+        let listeners = vec![ChannelListenerSpec {
+            channel_id: "codex_slot".into(),
+            local_port: 17903,
+            bound_node_id: Some("airport_us".into()),
+            force_reject: false,
+        }];
+        wd.configure_controller_context(
+            0,
+            "sec",
+            "Ethernet",
+            false,
+            nodes,
+            HashMap::new(),
+            listeners,
+            None,
+        );
+
+        let obs1 = ExitObservation {
+            ip: "198.51.100.11".into(),
+            country_code: "US".into(),
+            latency_ms: 40,
+        };
+        let s1 = wd.inspect_channel_observation("codex_slot", Ok(&obs1)).await;
+        assert!(s1.is_protected());
+
+        // Non-residential airport node changes IP within US -> MUST stay Protected!
+        let obs2 = ExitObservation {
+            ip: "198.51.100.22".into(),
+            country_code: "US".into(),
+            latency_ms: 45,
+        };
+        let s2 = wd.inspect_channel_observation("codex_slot", Ok(&obs2)).await;
+        assert_eq!(
+            s2,
+            ChannelGuardState::Protected {
+                exit_ip: "198.51.100.22".into(),
+                country: "US".into()
+            }
+        );
+
+        // Single probe timeout jitter on Protected channel -> stays Protected (debounced)!
+        let s_jitter1 = wd
+            .inspect_channel_observation("codex_slot", Err("4 秒出口连通超时"))
+            .await;
+        assert!(s_jitter1.is_protected(), "single transient timeout must not trip");
+
+        // Second consecutive probe failure -> trips to TrippedReject!
+        let s_jitter2 = wd
+            .inspect_channel_observation("codex_slot", Err("4 秒出口连通超时"))
+            .await;
+        assert!(matches!(s_jitter2, ChannelGuardState::TrippedReject { .. }));
+
+        // Confirmed country drift (US -> SG) trips IMMEDIATELY without waiting for 2nd failure!
+        wd.register_channel_policy_with_lock(
+            "drift_slot",
+            17904,
+            false,
+            None,
+            Some("US".into()),
+            ChannelGuardState::Protected {
+                exit_ip: "198.51.100.11".into(),
+                country: "US".into(),
+            },
+        );
+        let obs_drift = ExitObservation {
+            ip: "198.51.100.99".into(),
+            country_code: "SG".into(),
+            latency_ms: 50,
+        };
+        let s_drift = wd
+            .inspect_channel_observation("drift_slot", Ok(&obs_drift))
+            .await;
+        assert!(matches!(s_drift, ChannelGuardState::TrippedReject { .. }));
+
+        // Also test M4 diagnostic translator & redaction
+        let diag = redact_mihomo_diagnostic("level=fatal msg=\"bind: address already in use\" secret=TOP_SEC_999", &["TOP_SEC_999"]);
+        assert!(!diag.contains("TOP_SEC_999"));
+        let msg = translate_mihomo_exit_error(&diag, "exit code 1");
+        assert!(msg.contains("端口已被其他程序占用"));
     }
 }

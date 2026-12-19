@@ -1,10 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    同步本地 tokscale.exe 到灵桥便携发布目录（严禁提交 31MB 二进制文件至 git）。
+    同步本地 tokscale.exe 到智枢便携发布目录（严禁提交 31MB 二进制文件至 git）。
 
 .DESCRIPTION
     按优先级定位本机已安装的 tokscale.exe 并复制到 release-portable/bin/tokscale.exe，
-    让灵桥小球 v2 无需额外配置即可直接完成全机 40+ AI 客户端用量扫描。
+    让智枢无需额外配置即可直接完成全机 40+ AI 客户端用量扫描。
     也可通过 -SourcePath 手动指定 tokscale.exe 路径，或使用 -TargetDir 指定目标目录。
 
 .EXAMPLE
@@ -38,7 +38,7 @@ $Candidates += @(
     (Join-Path $env:LOCALAPPDATA "Programs\Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
     (Join-Path $env:ProgramFiles "Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
     (Join-Path $env:APPDATA "npm\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
-    (Join-Path $env:LOCALAPPDATA "LingoBall-v2\bin\tokscale.exe"),
+    (Join-Path $env:LOCALAPPDATA "LingoHub\bin\tokscale.exe"),
     (Join-Path $RepoRoot "src-tauri\target\release\bin\tokscale.exe")
 )
 

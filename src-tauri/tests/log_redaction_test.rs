@@ -70,8 +70,8 @@ fn emit_log_and_push_activity_redact_disk_and_isolate_workspaces() {
         );
     }
 
-    let disk_cur = std::fs::read_to_string(dir.path().join("lingoball.log")).unwrap();
-    let disk_rot = std::fs::read_to_string(dir.path().join("lingoball.log.1")).unwrap();
+    let disk_cur = std::fs::read_to_string(dir.path().join("lingohub.log")).unwrap();
+    let disk_rot = std::fs::read_to_string(dir.path().join("lingohub.log.1")).unwrap();
     assert!(!disk_cur.contains("secret_tok_"));
     assert!(!disk_cur.contains("qs_"));
     assert!(!disk_rot.contains("secret_tok_"));
@@ -335,7 +335,7 @@ fn canary_json_equals_and_camelcase_header_variants_never_leak() {
     let dir = tempfile::tempdir().unwrap();
     let vault = LogVault::new(dir.path(), 16).unwrap();
     vault.emit_log("ERROR", "limits", payload);
-    let disk_log = std::fs::read_to_string(dir.path().join("lingoball.log")).unwrap();
+    let disk_log = std::fs::read_to_string(dir.path().join("lingohub.log")).unwrap();
 
     for canary in canaries {
         assert!(!redacted.contains(canary), "LogVault::redact leaked: {}", canary);

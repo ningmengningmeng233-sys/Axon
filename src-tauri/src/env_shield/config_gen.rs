@@ -2,8 +2,9 @@ use super::net_iface::{detect_active_tun_adapters, is_virtual_or_tun_interface_n
 use super::EnvShieldError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyNodeSpec {
     pub id: String,
     pub name: String,
@@ -18,6 +19,22 @@ pub struct ProxyNodeSpec {
     pub dialer_proxy_id: Option<String>,
     #[serde(default)]
     pub expected_country: Option<String>,
+    #[serde(default)]
+    pub is_residential: bool,
+    #[serde(default)]
+    pub tls: Option<bool>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+    #[serde(default)]
+    pub ws_host: Option<String>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub skip_cert_verify: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,10 +101,28 @@ fn sanitize_identifier(raw: &str) -> String {
     }
 }
 
-fn validate_nodes_and_dialer_topology(
-    nodes: &[ProxyNodeSpec],
-) -> Result<HashMap<String, &ProxyNodeSpec>, EnvShieldError> {
-    let mut by_id: HashMap<String, &ProxyNodeSpec> = HashMap::with_capacity(nodes.len());
+pub(crate) fn is_loopback_or_unspecified_server(server: &str) -> bool {
+    let clean = server
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if clean.eq_ignore_ascii_case("localhost")
+        || clean.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+fn validate_nodes_and_dialer_topology<'a>(
+    nodes: &'a [ProxyNodeSpec],
+    physical_iface: &str,
+) -> Result<HashMap<String, &'a ProxyNodeSpec>, EnvShieldError> {
+    let mut by_id: HashMap<String, &'a ProxyNodeSpec> = HashMap::with_capacity(nodes.len());
     let mut seen_names: HashSet<String> = HashSet::with_capacity(nodes.len());
 
     for node in nodes {
@@ -99,9 +134,21 @@ fn validate_nodes_and_dialer_topology(
                 "代理节点缺少必填的标识、名称、服务器地址或有效端口".to_string(),
             ));
         }
+        if is_loopback_or_unspecified_server(server) {
+            return Err(EnvShieldError::Io(format!(
+                "节点「{}」的服务器地址（{}）是本机回环地址，无法绑定真实物理网卡直出；请填写远端代理服务器公网 IP 或域名，不要填本机 Clash/V2Ray 地址",
+                name, server
+            )));
+        }
         if name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT") {
             return Err(EnvShieldError::Io(format!(
                 "节点名称「{}」与保留策略关键字冲突",
+                name
+            )));
+        }
+        if name.eq_ignore_ascii_case(physical_iface) {
+            return Err(EnvShieldError::Io(format!(
+                "节点名称「{}」不能与宿主机物理网卡名称相同，请更换节点名称以免干扰 DoH 直绑",
                 name
             )));
         }
@@ -176,7 +223,7 @@ pub fn generate_mihomo_config_yaml(
         return Err(EnvShieldError::NoPhysicalInterface);
     }
 
-    let nodes_by_id = validate_nodes_and_dialer_topology(nodes)?;
+    let nodes_by_id = validate_nodes_and_dialer_topology(nodes, iface)?;
     let quoted_iface = yaml_double_quote(iface);
     let ctrl_addr = yaml_double_quote(&format!("127.0.0.1:{}", ctrl_port));
     let quoted_ctrl_secret = yaml_double_quote(ctrl_secret);
@@ -250,9 +297,102 @@ pub fn generate_mihomo_config_yaml(
             yaml.push_str("    udp: true\n");
             yaml.push_str(&format!("    interface-name: {}\n", quoted_iface));
 
-            if proto_lower == "https" {
-                yaml.push_str("    tls: true\n");
+            let secret_val_opt = node
+                .secret_ref
+                .as_ref()
+                .and_then(|k| resolved_secrets.get(k))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+
+            match mihomo_type {
+                "trojan" | "ss" => {
+                    let Some(pw) = secret_val_opt else {
+                        return Err(EnvShieldError::Io(format!(
+                            "节点「{}」（{}）缺少必填密码，已拒绝生成配置",
+                            node.name.trim(),
+                            mihomo_type
+                        )));
+                    };
+                    yaml.push_str(&format!("    password: {}\n", yaml_double_quote(pw)));
+                }
+                "vmess" | "vless" => {
+                    let Some(uid) = secret_val_opt else {
+                        return Err(EnvShieldError::Io(format!(
+                            "节点「{}」（{}）缺少必填 UUID，已拒绝生成配置",
+                            node.name.trim(),
+                            mihomo_type
+                        )));
+                    };
+                    yaml.push_str(&format!("    uuid: {}\n", yaml_double_quote(uid)));
+                    if mihomo_type == "vmess" {
+                        yaml.push_str("    alterId: 0\n");
+                        yaml.push_str("    cipher: \"auto\"\n");
+                    }
+                }
+                "socks5" | "http" => {
+                    if let Some(pw) = secret_val_opt {
+                        yaml.push_str(&format!("    password: {}\n", yaml_double_quote(pw)));
+                    }
+                }
+                _ => {}
             }
+
+            if proto_lower == "https" || node.tls == Some(true) {
+                yaml.push_str("    tls: true\n");
+            } else if node.tls == Some(false) && matches!(mihomo_type, "vmess" | "vless") {
+                yaml.push_str("    tls: false\n");
+            }
+
+            if let Some(sni) = node.sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if mihomo_type == "trojan" {
+                    yaml.push_str(&format!("    sni: {}\n", yaml_double_quote(sni)));
+                } else {
+                    yaml.push_str(&format!("    servername: {}\n", yaml_double_quote(sni)));
+                }
+            }
+
+            if let Some(skip) = node.skip_cert_verify {
+                yaml.push_str(&format!("    skip-cert-verify: {}\n", skip));
+            }
+
+            if mihomo_type == "vless" {
+                if let Some(flow) = node.flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    yaml.push_str(&format!("    flow: {}\n", yaml_double_quote(flow)));
+                }
+            }
+
+            if let Some(net) = node
+                .network
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let net_lower = net.to_ascii_lowercase();
+                yaml.push_str(&format!("    network: {}\n", yaml_double_quote(&net_lower)));
+                if net_lower == "ws" {
+                    let ws_path = node
+                        .ws_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let ws_host = node
+                        .ws_host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if ws_path.is_some() || ws_host.is_some() {
+                        yaml.push_str("    ws-opts:\n");
+                        if let Some(p) = ws_path {
+                            yaml.push_str(&format!("      path: {}\n", yaml_double_quote(p)));
+                        }
+                        if let Some(h) = ws_host {
+                            yaml.push_str("      headers:\n");
+                            yaml.push_str(&format!("        Host: {}\n", yaml_double_quote(h)));
+                        }
+                    }
+                }
+            }
+
             if let Some(ref user) = node.username.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
             {
                 if matches!(mihomo_type, "socks5" | "http") {
@@ -262,29 +402,6 @@ pub fn generate_mihomo_config_yaml(
                 }
             } else if mihomo_type == "ss" {
                 yaml.push_str("    cipher: \"aes-256-gcm\"\n");
-            }
-
-            if let Some(secret_val) = node
-                .secret_ref
-                .as_ref()
-                .and_then(|k| resolved_secrets.get(k))
-            {
-                match mihomo_type {
-                    "socks5" | "http" | "trojan" | "ss" => {
-                        yaml.push_str(&format!(
-                            "    password: {}\n",
-                            yaml_double_quote(secret_val)
-                        ));
-                    }
-                    "vmess" | "vless" => {
-                        yaml.push_str(&format!("    uuid: {}\n", yaml_double_quote(secret_val)));
-                        if mihomo_type == "vmess" {
-                            yaml.push_str("    alterId: 0\n");
-                            yaml.push_str("    cipher: \"auto\"\n");
-                        }
-                    }
-                    _ => {}
-                }
             }
 
             if let Some(hop_id) = node
@@ -303,11 +420,13 @@ pub fn generate_mihomo_config_yaml(
         }
     }
 
+    let mut resolved_listener_slugs: Vec<String> = Vec::with_capacity(listeners.len());
     if listeners.is_empty() {
         yaml.push_str("listeners: []\n");
         yaml.push_str("proxy-groups: []\n");
     } else {
         let mut seen_ports = HashSet::with_capacity(listeners.len());
+        let mut seen_slugs = HashSet::with_capacity(listeners.len());
         yaml.push_str("listeners:\n");
         for lsn in listeners {
             if lsn.local_port == 0 || !seen_ports.insert(lsn.local_port) {
@@ -316,7 +435,15 @@ pub fn generate_mihomo_config_yaml(
                     lsn.local_port
                 )));
             }
-            let safe_ch = sanitize_identifier(&lsn.channel_id);
+            let base_slug = sanitize_identifier(&lsn.channel_id);
+            let safe_ch = if seen_slugs.insert(base_slug.clone()) {
+                base_slug
+            } else {
+                let disambiguated = format!("{}_{}", base_slug, lsn.local_port);
+                seen_slugs.insert(disambiguated.clone());
+                disambiguated
+            };
+            resolved_listener_slugs.push(safe_ch.clone());
             yaml.push_str(&format!(
                 "  - name: {}\n",
                 yaml_double_quote(&format!("in-{}", safe_ch))
@@ -327,7 +454,7 @@ pub fn generate_mihomo_config_yaml(
         }
 
         let mut active_groups = Vec::new();
-        for lsn in listeners {
+        for (lsn, safe_ch) in listeners.iter().zip(resolved_listener_slugs.iter()) {
             if lsn.force_reject {
                 continue;
             }
@@ -338,7 +465,6 @@ pub fn generate_mihomo_config_yaml(
                 .filter(|s| !s.is_empty())
             {
                 if let Some(bound_node) = nodes_by_id.get(bound_id) {
-                    let safe_ch = sanitize_identifier(&lsn.channel_id);
                     active_groups.push((format!("ch-{}", safe_ch), bound_node.name.trim()));
                 }
             }
@@ -361,8 +487,7 @@ pub fn generate_mihomo_config_yaml(
     yaml.push_str("rules:\n");
     yaml.push_str("  - DST-PORT,3478/5349/19302-19309,REJECT\n");
     yaml.push_str("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n");
-    for lsn in listeners {
-        let safe_ch = sanitize_identifier(&lsn.channel_id);
+    for (lsn, safe_ch) in listeners.iter().zip(resolved_listener_slugs.iter()) {
         let in_name = format!("in-{}", safe_ch);
         let target = if lsn.force_reject {
             "REJECT".to_string()
@@ -427,10 +552,9 @@ mod tests {
                 protocol: "socks5".into(),
                 server: "198.51.100.10".into(),
                 port: 1080,
-                username: None,
-                secret_ref: None,
                 dialer_proxy_id: Some("node_b".into()),
                 expected_country: Some("US".into()),
+                ..Default::default()
             },
             ProxyNodeSpec {
                 id: "node_b".into(),
@@ -438,10 +562,9 @@ mod tests {
                 protocol: "socks5".into(),
                 server: "203.0.113.20".into(),
                 port: 1080,
-                username: None,
-                secret_ref: None,
                 dialer_proxy_id: Some("node_a".into()),
                 expected_country: Some("US".into()),
+                ..Default::default()
             },
         ];
 
@@ -463,10 +586,9 @@ mod tests {
             protocol: "http".into(),
             server: "203.0.113.55".into(),
             port: 8080,
-            username: None,
-            secret_ref: None,
             dialer_proxy_id: Some("deleted_relay".into()),
             expected_country: Some("US".into()),
+            ..Default::default()
         }];
         let err2 = generate_mihomo_config_yaml(
             19090,
@@ -490,10 +612,8 @@ mod tests {
                 protocol: "trojan".into(),
                 server: "hk-relay.example.net".into(),
                 port: 443,
-                username: None,
                 secret_ref: Some("sec_hk".into()),
-                dialer_proxy_id: None,
-                expected_country: None,
+                ..Default::default()
             },
             ProxyNodeSpec {
                 id: "us_res".into(),
@@ -505,6 +625,8 @@ mod tests {
                 secret_ref: Some("sec_us".into()),
                 dialer_proxy_id: Some("hk_fast".into()),
                 expected_country: Some("US".into()),
+                is_residential: true,
+                ..Default::default()
             },
         ];
         let mut secrets = HashMap::new();
@@ -606,5 +728,109 @@ mod tests {
 
         // WorkspacePorts mode (enable_tun == false) coexists peacefully with existing Clash TUN!
         assert!(ensure_no_active_tun_conflict(false, &adapters).is_ok());
+    }
+
+    #[test]
+    fn config_gen_rejects_loopback_iface_collision_missing_secrets_and_dedups_listeners() {
+        // 1. Loopback addresses rejected
+        for bad_host in ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"] {
+            let n = vec![ProxyNodeSpec {
+                id: "n1".into(),
+                name: "LocalClash".into(),
+                protocol: "socks5".into(),
+                server: bad_host.into(),
+                port: 7890,
+                ..Default::default()
+            }];
+            let err = generate_mihomo_config_yaml(19090, "sec", "WLAN", false, &n, &HashMap::new(), &[])
+                .expect_err("loopback server must be rejected");
+            assert!(err.to_string().contains("回环地址"), "unexpected err: {}", err);
+        }
+
+        // 2. Node name matching physical_iface rejected
+        let same_iface = vec![ProxyNodeSpec {
+            id: "n_wlan".into(),
+            name: "WLAN".into(),
+            protocol: "socks5".into(),
+            server: "203.0.113.10".into(),
+            port: 1080,
+            ..Default::default()
+        }];
+        let err_iface = generate_mihomo_config_yaml(19090, "sec", "WLAN", false, &same_iface, &HashMap::new(), &[])
+            .expect_err("node named same as physical iface must fail");
+        assert!(err_iface.to_string().contains("物理网卡名称相同"));
+
+        // 3. Missing required password/uuid rejected
+        let missing_uuid = vec![ProxyNodeSpec {
+            id: "n_vless".into(),
+            name: "VLESS-NoUUID".into(),
+            protocol: "vless".into(),
+            server: "vless.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }];
+        let err_uuid = generate_mihomo_config_yaml(19090, "sec", "Ethernet", false, &missing_uuid, &HashMap::new(), &[])
+            .expect_err("vless without uuid must fail");
+        assert!(err_uuid.to_string().contains("缺少必填 UUID"));
+
+        let missing_tr_pw = vec![ProxyNodeSpec {
+            id: "n_tr".into(),
+            name: "Trojan-NoPW".into(),
+            protocol: "trojan".into(),
+            server: "tr.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }];
+        let err_pw = generate_mihomo_config_yaml(19090, "sec", "Ethernet", false, &missing_tr_pw, &HashMap::new(), &[])
+            .expect_err("trojan without password must fail");
+        assert!(err_pw.to_string().contains("缺少必填密码"));
+
+        // 4. Full TLS/SNI/WS/flow/skip-cert-verify passthrough + listener name dedup ("a b" vs "a_b")
+        let full_nodes = vec![ProxyNodeSpec {
+            id: "vless_ws".into(),
+            name: "US-VLESS-WS".into(),
+            protocol: "vless".into(),
+            server: "edge.example.com".into(),
+            port: 443,
+            secret_ref: Some("sec_vless".into()),
+            expected_country: Some("US".into()),
+            tls: Some(true),
+            sni: Some("sni.example.com".into()),
+            network: Some("ws".into()),
+            ws_path: Some("/ws-path".into()),
+            ws_host: Some("host.example.com".into()),
+            flow: Some("xtls-rprx-vision".into()),
+            skip_cert_verify: Some(true),
+            ..Default::default()
+        }];
+        let mut secs = HashMap::new();
+        secs.insert("sec_vless".to_string(), "11111111-2222-3333-4444-555555555555".to_string());
+        let lsns = vec![
+            ChannelListenerSpec {
+                channel_id: "a b".into(),
+                local_port: 17901,
+                bound_node_id: Some("vless_ws".into()),
+                force_reject: false,
+            },
+            ChannelListenerSpec {
+                channel_id: "a_b".into(),
+                local_port: 17902,
+                bound_node_id: Some("vless_ws".into()),
+                force_reject: false,
+            },
+        ];
+        let yaml = generate_mihomo_config_yaml(19090, "sec", "Ethernet", false, &full_nodes, &secs, &lsns)
+            .expect("full vless ws config must succeed");
+        assert!(yaml.contains("tls: true"));
+        assert!(yaml.contains("servername: \"sni.example.com\""));
+        assert!(yaml.contains("skip-cert-verify: true"));
+        assert!(yaml.contains("flow: \"xtls-rprx-vision\""));
+        assert!(yaml.contains("network: \"ws\""));
+        assert!(yaml.contains("path: \"/ws-path\""));
+        assert!(yaml.contains("Host: \"host.example.com\""));
+        assert!(yaml.contains("name: \"in-a_b\""));
+        assert!(yaml.contains("name: \"in-a_b_17902\""));
+        assert!(yaml.contains("IN-NAME,in-a_b,ch-a_b"));
+        assert!(yaml.contains("IN-NAME,in-a_b_17902,ch-a_b_17902"));
     }
 }

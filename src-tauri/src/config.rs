@@ -22,15 +22,27 @@ pub struct AppDataPaths {
     pub webview_dir: PathBuf,
 }
 
+pub(crate) fn resolve_non_portable_data_root(local_base: &Path) -> PathBuf {
+    let legacy_root = local_base.join("LingoBall-v2");
+    let new_root = local_base.join("LingoHub");
+    let new_has_real_data =
+        new_root.join("config.json").is_file() || new_root.join("secrets.enc").is_file();
+    if !new_has_real_data && legacy_root.is_dir() {
+        legacy_root
+    } else {
+        new_root
+    }
+}
+
 impl AppDataPaths {
     pub fn resolve_from_exe_dir(exe_dir: &Path) -> Result<Self, AppError> {
         let is_portable = exe_dir.join("portable.flag").exists() || exe_dir.join("data").is_dir();
         let root = if is_portable {
             exe_dir.join("data")
         } else {
-            dirs::data_local_dir()
-                .ok_or_else(|| AppError::Config("cannot resolve local app data directory".into()))?
-                .join("LingoBall-v2")
+            let local_base = dirs::data_local_dir()
+                .ok_or_else(|| AppError::Config("cannot resolve local app data directory".into()))?;
+            resolve_non_portable_data_root(&local_base)
         };
 
         Ok(Self {
@@ -1150,7 +1162,7 @@ impl AppConfig {
                 let backup = path.with_extension(format!("json.corrupt.{}.bak", ts));
                 let _ = fs::rename(path, &backup);
                 eprintln!(
-                    "LingoBall-v2 config.json corrupt ({}); backed up to {} and recovered defaults",
+                    "LingoHub config.json corrupt ({}); backed up to {} and recovered defaults",
                     err,
                     backup.display()
                 );
@@ -2431,5 +2443,25 @@ mod merge_config_tests {
         std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
         let paths = AppDataPaths::resolve_from_exe_dir(dir.path()).unwrap();
         assert_eq!(paths.env_shield_dir(), paths.root.join("env_shield"));
+    }
+
+    #[test]
+    fn empty_new_lingohub_dir_does_not_shadow_legacy_lingoball_v2_data() {
+        let base = tempfile::tempdir().unwrap();
+        let legacy = base.path().join("LingoBall-v2");
+        let new_dir = base.path().join("LingoHub");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+
+        // Empty LingoHub directory (e.g. created by audit/build) must NOT shadow legacy LingoBall-v2!
+        assert_eq!(resolve_non_portable_data_root(base.path()), legacy);
+
+        // Once LingoHub has actual config.json (or secrets.enc), LingoHub takes precedence
+        std::fs::write(new_dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(resolve_non_portable_data_root(base.path()), new_dir);
+
+        std::fs::remove_file(new_dir.join("config.json")).unwrap();
+        std::fs::write(new_dir.join("secrets.enc"), b"enc").unwrap();
+        assert_eq!(resolve_non_portable_data_root(base.path()), new_dir);
     }
 }

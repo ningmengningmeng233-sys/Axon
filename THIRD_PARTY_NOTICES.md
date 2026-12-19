@@ -175,7 +175,7 @@ SOFTWARE.
 
 - **Repository**: https://github.com/zexadev/gemini-web2api-go
 - **License**: MIT License
-- **Usage in LingoHub**: Pinned upstream local Gemini Web-to-API gateway binary (`v4.34.1`, SHA-256 verified on demand into `<app_data>/bin/`), plus OpenAI-compatible normalization, tool schema compaction, 1M context budgeting, and proxy cooldown reset patterns adapted into `src-tauri/src/webquota/`.
+- **Usage in LingoHub**: Pinned upstream local Gemini Web-to-API gateway binary (`v4.37.0`, SHA-256 verified on demand into `<app_data>/bin/`), plus OpenAI-compatible normalization, tool schema compaction, 1M context budgeting, and proxy cooldown reset patterns adapted into `src-tauri/src/webquota/`.
 
 ```text
 MIT License
@@ -205,9 +205,9 @@ SOFTWARE.
 
 ## 8. Mihomo (`MetaCubeX/mihomo`) — Isolated External Process Only
 
-- **Repository & Source Code**: https://github.com/MetaCubeX/mihomo (Release Tag: `v1.19.33`)
+- **Repository & Source Code**: https://github.com/MetaCubeX/mihomo (Release Tag: `v1.19.35`)
 - **License**: GNU General Public License v3.0 (`GPL-3.0`)
 - **Process & Licensing Isolation Boundary in LingoHub**:
   - LingoHub **does NOT** incorporate, statically link, dynamically link, or derive from any `mihomo` (or Clash) source code or library crates, and **does NOT** bundle the `mihomo` binary inside the core LingoHub installer.
-  - When the user explicitly enables the optional Trusted Network (`env_shield`) feature, LingoHub downloads the official unmodified upstream `MetaCubeX/mihomo` `v1.19.33` release archive on demand into `<app_data>/bin/mihomo/`, verifies its official SHA-256 digest before execution, and interacts with it exclusively at arm's length as a separate OS process via standard command-line flags, generated YAML configuration files, and loopback HTTP REST calls (`127.0.0.1`).
-  - Complete corresponding source code for `mihomo v1.19.33` and the full text of the GNU General Public License v3.0 are publicly available at https://github.com/MetaCubeX/mihomo/tree/v1.19.33 and https://www.gnu.org/licenses/gpl-3.0.txt.
+  - When the user explicitly enables the optional Trusted Network (`env_shield`) feature, LingoHub downloads the official unmodified upstream `MetaCubeX/mihomo` `v1.19.35` release archive on demand into `<app_data>/bin/mihomo/`, verifies its official SHA-256 digest before execution, and interacts with it exclusively at arm's length as a separate OS process via standard command-line flags, generated YAML configuration files, and loopback HTTP REST calls (`127.0.0.1`).
+  - Complete corresponding source code for `mihomo v1.19.35` and the full text of the GNU General Public License v3.0 are publicly available at https://github.com/MetaCubeX/mihomo/tree/v1.19.35 and https://www.gnu.org/licenses/gpl-3.0.txt.

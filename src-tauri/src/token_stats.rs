@@ -779,7 +779,7 @@ mod tests {
         let code = estimate_tokens("fn main() { println!(\"ok\"); }");
         assert!(code >= 8, "code={}", code);
 
-        let cjk = estimate_tokens("灵桥小球本地工作区规则校验");
+        let cjk = estimate_tokens("智枢悬浮球本地工作区规则校验");
         assert!((14..=24).contains(&cjk), "cjk={}", cjk);
     }
 

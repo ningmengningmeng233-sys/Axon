@@ -25,13 +25,17 @@ export default defineConfig({
           .replace(/<!--[\s\S]*?-->/g, '')
           .replace(/>\s+</g, '><')
           .replace(/\s{2,}/g, ' ')
+          .replace(/ \/>/g, '/>')
+          .replace(/ xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '')
           .replace(/ (?:crossorigin|type="button"|title="")/g, '')
           .trim(),
       generateBundle(_, bundle) {
         for (const item of Object.values(bundle)) {
           if (item.type === 'asset' && item.fileName.endsWith('.css') && typeof item.source === 'string') {
             item.source = item.source
-              .replace(/-webkit-backdrop-filter:[^;}]+;?/g, '')
+              .replace(/-webkit-(?:backdrop-filter|user-select):[^;}]+;?/g, '')
+              .replace(/([: ,])0px\b/g, '$10')
+              .replace(/([: ,(])0(\.\d+)/g, '$1$2')
               .replace(/;}/g, '}');
           }
         }

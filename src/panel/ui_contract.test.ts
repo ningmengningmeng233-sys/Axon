@@ -136,16 +136,16 @@ test('buildUniversalCopyPayload splits endpoint/token and builds universal JSON 
 
   const jsonPayload = buildUniversalCopyPayload('json', url);
   const parsed = JSON.parse(jsonPayload.text);
-  assert.deepEqual(parsed, { mcpServers: { lingoball: { url } } });
+  assert.deepEqual(parsed, { mcpServers: { lingohub: { url } } });
   assert.equal(buildMcpConfigSnippet(url), jsonPayload.text);
   assert.equal(buildUniversalCopyPayload('endpoint', url).text, 'https://demo.example.com/mcp');
   assert.equal(buildUniversalCopyPayload('token', url).text, 'tok_secret_123');
   assert.equal(buildUniversalCopyPayload('url', url).text, url);
 
   const cherry = JSON.parse(buildUniversalCopyPayload('cherry', url).text);
-  assert.deepEqual(cherry, { mcpServers: { lingoball: { type: 'streamableHttp', url } } });
+  assert.deepEqual(cherry, { mcpServers: { lingohub: { type: 'streamableHttp', url } } });
   const header = JSON.parse(buildUniversalCopyPayload('header', url).text);
-  assert.deepEqual(header, { mcpServers: { lingoball: { url: 'https://demo.example.com/mcp', headers: { Authorization: 'Bearer tok_secret_123' } } } });
+  assert.deepEqual(header, { mcpServers: { lingohub: { url: 'https://demo.example.com/mcp', headers: { Authorization: 'Bearer tok_secret_123' } } } });
 
   const now = 1_700_000_000_000;
   assert.deepEqual(
@@ -575,7 +575,7 @@ test('panel window behavior cycle, mini-card breakpoint, search filter, and sess
 
   const search = computeSettingsSearchVisibility('edge dock', [
     { groupId: 'general', keywords: '快捷键 开机自启' },
-    { groupId: 'window', keywords: '窗口 灵珠 Edge Dock 侧边停靠' },
+    { groupId: 'window', keywords: '窗口 悬浮球 Edge Dock 侧边停靠' },
   ]);
   assert.equal(search.hasQuery, true);
   assert.deepEqual([...search.matchedGroups], ['window']);
@@ -3307,4 +3307,235 @@ test('env_shield_form_preserves_input_on_silent_refresh_and_buttons_stay_compact
   const esSrc = readFileSync(new URL('src/panel/env_shield_view.ts', root), 'utf8');
   assert.match(esSrc, /if \(silent && \(formMode !== 'none' \|\| isEditing\(\)\)\) return;/);
   assert.match(esSrc, /暂无可查询的网页额度账号/);
+});
+
+test('M7 regression: webquota_view refresh(true) preserves envShieldHost DOM when form open or focused', async () => {
+  const root = new URL('../../', import.meta.url);
+  const mainSrc = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  assert.match(mainSrc, /webQuotaView\?\.refresh\(true\)/, '5s polling must call refresh(true)');
+
+  const wqMod = await import('./webquota_view.ts');
+  const esMod = await import('./env_shield_view.ts');
+  const ipcMod = await import('../shared/ipc.ts');
+
+  await withDomEnv({}, async ({ doc }) => {
+    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>;
+    const emptyWq = ipcMod.createEmptyWebQuotaStatus();
+    const emptyEs = esMod.createEmptyEnvShieldSnapshot();
+    let esRefreshCount = 0;
+
+    win.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string) => {
+        if (cmd === 'get_webquota_status') return emptyWq;
+        if (cmd === 'env_shield_snapshot') {
+          esRefreshCount += 1;
+          return emptyEs;
+        }
+        return null;
+      },
+    };
+
+    const host = new FakeDomNode('DIV');
+    let ctrl: ReturnType<typeof wqMod.createWebQuotaView> | null = null;
+    try {
+      ctrl = wqMod.createWebQuotaView(host as unknown as HTMLElement, { showToast: () => {} });
+      await ctrl.refresh(false);
+
+      const envShieldHost = host.querySelector('.es-host');
+      assert.ok(envShieldHost, 'webquota view must mount .es-host container');
+
+      let replaceCalls = 0;
+      const origReplace = host.replaceChildren.bind(host);
+      host.replaceChildren = (...nodes: FakeDomNode[]) => {
+        replaceCalls += 1;
+        origReplace(...nodes);
+      };
+
+      // Case 1: .es-form expanded inside envShieldHost -> silent refresh must NOT replaceChildren
+      const formNode = new FakeDomNode('DIV');
+      formNode.setAttribute('class', 'es-form');
+      envShieldHost.appendChild(formNode);
+      const beforeEsCount = esRefreshCount;
+      await ctrl.refresh(true);
+      assert.equal(replaceCalls, 0, 'silent refresh with expanded .es-form must not rebuild host DOM');
+      assert.ok(esRefreshCount > beforeEsCount, 'envShieldCtrl.refresh(true) must still run in place');
+
+      // Case 2: activeElement inside envShieldHost (e.g. select dropdown focused) -> must NOT replaceChildren
+      formNode.remove();
+      const selNode = new FakeDomNode('SELECT');
+      envShieldHost.appendChild(selNode);
+      (doc as unknown as { activeElement: FakeDomNode | null }).activeElement = selNode;
+      await ctrl.refresh(true);
+      assert.equal(replaceCalls, 0, 'silent refresh while activeElement is in envShieldHost must not steal focus');
+
+      // Case 3: idle silent refresh (no .es-form, focus outside) -> allowed to render
+      (doc as unknown as { activeElement: FakeDomNode | null }).activeElement = null;
+      await ctrl.refresh(true);
+      assert.equal(replaceCalls, 1, 'idle silent refresh should update host DOM');
+    } finally {
+      ctrl?.dispose();
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
+});
+
+test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no reset, delete confirm & brand cleanup', async () => {
+  const root = new URL('../../', import.meta.url);
+  const esMod = await import('./env_shield_view.ts');
+
+  const snap: import('../shared/ipc.ts').EnvShieldSnapshotDto = {
+    enabled: false,
+    protected_channels: 0,
+    clash_bypass_active: false,
+    physical_iface: 'Ethernet',
+    active_front_node_id: 'hk-1',
+    active_landing_node_id: 'us-1',
+    nodes: [
+      { id: 'hk-1', name: '香港前置', protocol: 'trojan', dialer_proxy_id: null, expected_country: 'HK', is_residential: false },
+      { id: 'us-1', name: '美西住宅', protocol: 'socks5', dialer_proxy_id: 'hk-1', expected_country: 'US', is_residential: true },
+    ],
+    slots: [
+      {
+        slot_id: 'claude-1',
+        platform: 'claude',
+        label: 'Claude 主力',
+        bound_node_id: 'us-1',
+        dedicated_port: 17901,
+        last_known_tier: 'pro',
+        active_alert: null,
+      },
+      {
+        slot_id: 'gem-web-1',
+        platform: 'gemini_web',
+        label: 'Gemini 网页 #1',
+        bound_node_id: 'us-1',
+        dedicated_port: 17902,
+        last_known_tier: 'ultra',
+        active_alert: null,
+      },
+    ],
+  };
+
+  const html = esMod.renderEnvShieldThreeStepCard(snap);
+  // B1: GeminiWeb slot must NOT render Reset Login button; CLI slot MUST render it
+  assert.match(html, /data-ea="rst" data-s="claude-1"/);
+  assert.doesNotMatch(html, /data-ea="rst" data-s="gem-web-1"/);
+  // B2: bind_chain ('保存链路') and start_channels ('启动通道') are separated
+  assert.match(html, /data-ea="bind"[^>]*>保存链路</);
+  assert.match(html, /data-ea="start"[^>]*>启动通道</);
+  assert.doesNotMatch(html, />应用链路</);
+  // B4: honest Step 2 copy about terminal TZ vs browser proxy/lang
+  assert.match(html, /一账号一固定 IP · 不改电脑时间（专属终端锁目标时区，浏览器锁专属代理与语言）/);
+
+  // Interactive verification for B2, M2, B1 confirm text, and M8 honest toast
+  await withDomEnv({}, async () => {
+    const globals = globalThis as Record<string, unknown>;
+    const win = globals.window as Record<string, unknown>;
+    const prevEl = globals.Element;
+    const prevConfirm = globals.confirm;
+    const reqs: Array<import('../shared/ipc.ts').SaveNodeChainReq> = [];
+    const toasts: string[] = [];
+    const confirms: string[] = [];
+    let confirmResult = false;
+    let landingSelectValue = '';
+
+    class TestEl extends FakeDomNode {
+      closest(): TestEl {
+        return this;
+      }
+    }
+
+    globals.Element = TestEl;
+    globals.confirm = (msg: string) => {
+      confirms.push(msg);
+      return confirmResult;
+    };
+    win.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args?: { req?: import('../shared/ipc.ts').SaveNodeChainReq }) => {
+        if (cmd === 'env_shield_snapshot') return snap;
+        if (cmd === 'env_shield_save_node_or_chain' && args?.req) {
+          reqs.push(args.req);
+          return { ...snap, protected_channels: 0, tripped_reason: null };
+        }
+        return null;
+      },
+    };
+
+    const host = new FakeDomNode('DIV') as unknown as HTMLElement & {
+      onclick: ((ev: { target: unknown }) => void) | null;
+      querySelector: (sel: string) => unknown;
+    };
+    host.querySelector = (sel: string) => {
+      if (sel === '[data-er="l"]') return { value: landingSelectValue };
+      if (sel === '[data-er="f"]') return { value: 'hk-1' };
+      return null;
+    };
+
+    const clickAction = async (ea: string, sid?: string) => {
+      const btn = new TestEl('BUTTON');
+      btn.dataset.ea = ea;
+      if (sid) btn.dataset.s = sid;
+      host.onclick?.({ target: btn });
+      await new Promise((r) => setTimeout(r, 10));
+    };
+
+    const ctrl = esMod.createEnvShieldSection(host, { showToast: (m) => toasts.push(m) });
+    try {
+      await ctrl.refresh(false);
+
+      // M2: delete with empty selection must NOT silently delete nodes.at(-1)
+      landingSelectValue = '';
+      await clickAction('del');
+      assert.equal(reqs.length, 0);
+      assert.match(toasts.at(-1) ?? '', /请先选择要删除的落地节点/);
+
+      // M2: delete with selection asks confirm; cancel aborts, ok proceeds
+      landingSelectValue = 'us-1';
+      confirmResult = false;
+      await clickAction('del');
+      assert.equal(confirms.length, 1);
+      assert.equal(reqs.length, 0);
+      confirmResult = true;
+      await clickAction('del');
+      assert.equal(reqs.at(-1)?.action, 'delete_node');
+      assert.equal(reqs.at(-1)?.landing_node_id, 'us-1');
+
+      // B1: reset confirm dialog clearly explains backup + credential-only cleanup
+      confirmResult = false;
+      await clickAction('rst', 'claude-1');
+      assert.match(confirms.at(-1) ?? '', /将先加密备份再仅清理登录凭证文件，保留聊天历史、skills 与配置/);
+
+      // B2: bind sends bind_chain; start sends start_channels
+      await clickAction('bind');
+      assert.equal(reqs.at(-1)?.action, 'bind_chain');
+      assert.equal(toasts.at(-1), '链路已保存');
+
+      // M8: start_channels with 0 protected_channels honestly reports no started channels
+      await clickAction('start');
+      assert.equal(reqs.at(-1)?.action, 'start_channels');
+      assert.equal(toasts.at(-1), '暂无已绑节点的槽位，未启动通道');
+    } finally {
+      ctrl.dispose();
+      delete win.__TAURI_INTERNALS__;
+      if (prevEl === undefined) delete globals.Element;
+      else globals.Element = prevEl;
+      if (prevConfirm === undefined) delete globals.confirm;
+      else globals.confirm = prevConfirm;
+    }
+  });
+
+  // #23 brand & upstream version cleanup assertions
+  const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
+  const notices = readFileSync(new URL('THIRD_PARTY_NOTICES.md', root), 'utf8');
+  const setupPs1 = readFileSync(new URL('scripts/setup_tokscale.ps1', root), 'utf8');
+  const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
+  const mainSrc = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+
+  assert.match(dashHtml, /placeholder="搜索项目名称、路径或工具（如 智枢、lingohub、claude）…"/);
+  assert.doesNotMatch(dashHtml, /placeholder="[^"]*lingoball/i);
+  assert.match(notices, /gemini-web2api-go[\s\S]*`v4\.37\.0`/);
+  assert.doesNotMatch(notices, /v4\.34\.1/);
+  assert.doesNotMatch(setupPs1, /LingoBall-v2/);
+  assert.doesNotMatch(orbSrc, /7 款灵珠缩略图/);
+  assert.doesNotMatch(mainSrc, /7 款灵珠皮肤/);
 });

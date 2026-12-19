@@ -3,7 +3,52 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
+
+pub(crate) fn atomic_write_synced(dst: &Path, bytes: &[u8], err_ctx: &str) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("{}（创建目录失败）: {}", err_ctx, e))?;
+    }
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        fname,
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = dst
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("{}: {}", err_ctx, e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("{}（原子替换失败）: {}", err_ctx, e));
+    }
+    Ok(())
+}
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"LHSNAP01";
 pub const SNAPSHOT_NONCE_LEN: usize = 12;
@@ -211,15 +256,7 @@ pub fn load_or_create_shield_master_key(shield_dir: &Path) -> Result<[u8; 32], S
     #[cfg(not(windows))]
     let stored = fresh.to_vec();
 
-    let tmp_path = shield_dir.join("slot_master.key.tmp");
-    std::fs::write(&tmp_path, &stored).map_err(|e| format!("写入保险箱主密钥失败: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp_path, &key_path)
-        .map_err(|e| format!("原子保存保险箱主密钥失败: {}", e))?;
+    atomic_write_synced(&key_path, &stored, "原子保存保险箱主密钥失败")?;
     Ok(fresh)
 }
 
@@ -280,43 +317,108 @@ pub fn verify_webquota_slot_sync_guard(
     Ok(())
 }
 
-const PRESERVED_USER_DIRS: &[&str] = &[
-    "skills",
-    "hooks",
-    "commands",
-    "agents",
-    "plugins",
-    "rules",
-    "prompts",
-    "memories",
-];
-
-const PRESERVED_INSTRUCTION_FILES: &[&str] = &[
-    "claude.md",
-    "agents.md",
-    "gemini.md",
-    "codex.md",
-    "instructions.md",
+/// Strict whitelist of volatile CLI login/credential files eligible for deletion during reset.
+/// Subdirectories (such as `projects/`, `sessions/`, `todos/`, `skills/`) and non-whitelisted files
+/// (such as `history.jsonl`, `config.toml`, `CLAUDE.md`) are NEVER deleted.
+const CREDENTIAL_FILES_WHITELIST: &[&str] = &[
+    ".credentials.json",
+    "credentials.json",
+    "auth.json",
+    "oauth_creds.json",
+    "google_accounts.json",
+    "session.json",
+    ".auth.json",
+    "tokens.json",
 ];
 
 const PREFERENCE_JSON_FILES: &[&str] = &["settings.json", "settings.local.json", "config.json"];
 
-fn is_credential_json_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    [
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+}
+
+/// Strictly matches known credential/auth JSON keys without false-positively stripping
+/// preference keys such as `includeCoAuthoredBy` or `author`.
+pub(crate) fn is_credential_json_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .collect();
+
+    const EXACT_COMPACT_KEYS: &[&str] = &[
         "token",
+        "tokens",
         "apikey",
-        "api_key",
+        "apitoken",
+        "oauthtoken",
+        "oauthaccount",
+        "oauthcredentials",
+        "oauthconfig",
         "oauth",
-        "cookie",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "authtoken",
+        "bearertoken",
+        "sessiontoken",
+        "sessionid",
+        "sessionkey",
+        "sessioncookie",
         "session",
+        "cookie",
+        "cookies",
+        "secret",
+        "secretkey",
+        "clientsecret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "auth",
+        "authconfig",
+        "authcredentials",
+        "authheader",
+        "authorization",
+    ];
+    if EXACT_COMPACT_KEYS.contains(&compact.as_str()) {
+        return true;
+    }
+
+    if compact.starts_with("oauth")
+        || lower.starts_with("auth_")
+        || lower.starts_with("auth-")
+        || trimmed.starts_with("authToken")
+        || trimmed.starts_with("authSecret")
+        || trimmed.starts_with("authKey")
+    {
+        return true;
+    }
+
+    const CREDENTIAL_SUFFIXES: &[&str] = &[
+        "apikey",
+        "token",
         "secret",
         "password",
+        "passwd",
         "credential",
-        "auth",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+        "credentials",
+        "cookie",
+        "cookies",
+        "sessionid",
+        "sessionkey",
+    ];
+    CREDENTIAL_SUFFIXES.iter().any(|suf| compact.ends_with(suf))
 }
 
 fn scrub_credentials_from_preferences_json(val: &mut Value) -> Value {
@@ -337,8 +439,15 @@ fn scrub_credentials_from_preferences_json(val: &mut Value) -> Value {
 }
 
 /// Archives existing CLI authentication state under `home_root` into an AES-256-GCM encrypted
-/// snapshot at `backup_blob_out` (sealed with slot ID `"cli_reset_backup"`), removes volatile login/session
-/// caches, and preserves user personal assets (`skills/`, `hooks/`, `CLAUDE.md`, non-auth `settings.json`, etc.).
+/// snapshot at `backup_blob_out` (sealed with slot ID `"cli_reset_backup"`), then scrubs
+/// credential keys from `settings.json`/`config.json` and deletes ONLY strictly whitelisted
+/// credential files.
+///
+/// Safety guarantees:
+/// - Backup snapshot is durably written (`sync_all` + atomic rename) BEFORE modifying any file.
+/// - Never deletes ANY subdirectory (`projects/`, `sessions/`, `todos/`, `skills/`, etc.).
+/// - Never deletes non-whitelisted files (`history.jsonl`, `config.toml`, `CLAUDE.md`, etc.).
+/// - Propagates any `remove_file` error instead of silently swallowing it.
 /// Returns the count of preserved user asset entries.
 pub fn reset_cli_state_preserving_user_assets(
     home_root: &Path,
@@ -356,8 +465,8 @@ pub fn reset_cli_state_preserving_user_assets(
 
     let mut archived_files: BTreeMap<String, String> = BTreeMap::new();
     let mut extracted_pref_creds: BTreeMap<String, Value> = BTreeMap::new();
-    let mut files_to_delete = Vec::new();
-    let mut dirs_to_delete = Vec::new();
+    let mut pending_pref_writes: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+    let mut files_to_delete: Vec<std::path::PathBuf> = Vec::new();
     let mut preserved_count = 0usize;
 
     let rd =
@@ -373,50 +482,44 @@ pub fn reset_cli_state_preserving_user_assets(
         let name = entry.file_name().to_string_lossy().to_string();
         let lower = name.to_ascii_lowercase();
 
+        // Never delete ANY subdirectory (protects projects/, sessions/, todos/, skills/, hooks/, etc.)
         if meta.is_dir() {
-            if PRESERVED_USER_DIRS.iter().any(|d| *d == lower) {
-                preserved_count += 1;
-            } else {
-                dirs_to_delete.push(path);
-            }
-            continue;
-        }
-
-        if PRESERVED_INSTRUCTION_FILES.iter().any(|f| *f == lower) {
             preserved_count += 1;
             continue;
         }
 
         if PREFERENCE_JSON_FILES.iter().any(|f| *f == lower) {
             let raw_bytes =
-                std::fs::read(&path).map_err(|e| format!("读取偏好文件失败: {}", e))?;
+                std::fs::read(&path).map_err(|e| format!("读取偏好文件 {} 失败: {}", name, e))?;
             if let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw_bytes) {
                 let removed = scrub_credentials_from_preferences_json(&mut parsed);
                 if removed.as_object().is_some_and(|m| !m.is_empty()) {
                     extracted_pref_creds.insert(name.clone(), removed);
                     let clean_bytes = serde_json::to_vec_pretty(&parsed)
-                        .map_err(|e| format!("写回清洗后的偏好文件失败: {}", e))?;
-                    std::fs::write(&path, clean_bytes)
-                        .map_err(|e| format!("保存清洗后的偏好文件失败: {}", e))?;
+                        .map_err(|e| format!("序列化清洗后的偏好文件 {} 失败: {}", name, e))?;
+                    pending_pref_writes.push((path, clean_bytes));
                 }
-                preserved_count += 1;
-                continue;
             }
+            preserved_count += 1;
+            continue;
         }
 
-        // Archive small auth/session files (<= 2 MiB) into encrypted backup before removal
-        if meta.len() <= 2 * 1024 * 1024 {
-            if let Ok(bytes) = std::fs::read(&path) {
-                archived_files.insert(
-                    name,
-                    base64::engine::general_purpose::STANDARD.encode(&bytes),
-                );
-            }
+        if CREDENTIAL_FILES_WHITELIST.iter().any(|f| *f == lower) {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("备份前读取登录凭证文件 {} 失败: {}", name, e))?;
+            archived_files.insert(
+                name,
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+            );
+            files_to_delete.push(path);
+            continue;
         }
-        files_to_delete.push(path);
+
+        // Preserve all other user files (history.jsonl, config.toml, CLAUDE.md, etc.)
+        preserved_count += 1;
     }
 
-    // Seal backup BEFORE deleting any auth files!
+    // 1. Durably seal & persist encrypted backup BEFORE mutating preferences or deleting any credential file!
     let snapshot_json = serde_json::to_vec(&json!({
         "schema": 1,
         "archived_files_b64": archived_files,
@@ -425,20 +528,119 @@ pub fn reset_cli_state_preserving_user_assets(
     .map_err(|e| format!("序列化备份快照失败: {}", e))?;
 
     let sealed = seal_account_snapshot_aes_gcm(master_key, "cli_reset_backup", &snapshot_json)?;
-    if let Some(parent) = backup_blob_out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败: {}", e))?;
-    }
-    std::fs::write(backup_blob_out, &sealed)
-        .map_err(|e| format!("写入加密备份快照失败: {}", e))?;
+    atomic_write_synced(backup_blob_out, &sealed, "写入加密备份快照失败")?;
 
-    for f in files_to_delete {
-        let _ = std::fs::remove_file(&f);
+    // 2. Now safely write scrubbed preference files atomically
+    for (pref_path, clean_bytes) in pending_pref_writes {
+        atomic_write_synced(&pref_path, &clean_bytes, "保存清洗后的偏好文件失败")?;
     }
-    for d in dirs_to_delete {
-        let _ = std::fs::remove_dir_all(&d);
+
+    // 3. Delete strictly whitelisted credential files — NEVER swallow errors!
+    for f in files_to_delete {
+        std::fs::remove_file(&f).map_err(|e| {
+            let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("凭证文件");
+            format!(
+                "清理登录凭证文件 {} 失败（可能正被运行中的 CLI 或编辑器占用，已保留加密备份，请关闭相关终端后重试）: {}",
+                fname, e
+            )
+        })?;
     }
 
     Ok(preserved_count)
+}
+
+/// Restores archived CLI credential files and scrubbed preference JSON keys from an AES-256-GCM
+/// backup snapshot created by `reset_cli_state_preserving_user_assets`.
+/// Returns the number of restored files and preference documents.
+pub fn restore_cli_backup_snapshot(
+    home_root: &Path,
+    backup_blob_in: &Path,
+    master_key: &[u8; 32],
+) -> Result<usize, String> {
+    if home_root.parent().is_none() {
+        return Err("安全拦截：拒绝恢复到根目录".to_string());
+    }
+    if home_root.exists() {
+        let root_meta = std::fs::symlink_metadata(home_root)
+            .map_err(|e| format!("读取 CLI 配置目录失败: {}", e))?;
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Err("安全拦截：CLI 配置目录不能为符号链接或非目录路径".to_string());
+        }
+    } else {
+        std::fs::create_dir_all(home_root)
+            .map_err(|e| format!("创建 CLI 配置目录失败: {}", e))?;
+    }
+
+    let raw_blob = std::fs::read(backup_blob_in)
+        .map_err(|e| format!("读取加密备份快照失败: {}", e))?;
+    let plain = open_account_snapshot_aes_gcm(master_key, "cli_reset_backup", &raw_blob)?;
+    let snap: Value = serde_json::from_slice(&plain)
+        .map_err(|e| format!("解析备份快照内容失败: {}", e))?;
+
+    let mut restored_count = 0usize;
+
+    if let Some(files_map) = snap.get("archived_files_b64").and_then(|v| v.as_object()) {
+        for (fname, b64_val) in files_map {
+            if !is_safe_single_filename(fname) {
+                return Err(format!("安全拦截：备份快照包含非法文件名 {}", fname));
+            }
+            let Some(b64_str) = b64_val.as_str() else {
+                continue;
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64_str)
+                .map_err(|e| format!("解码备份文件 {} 失败: {}", fname, e))?;
+            atomic_write_synced(
+                &home_root.join(fname),
+                &bytes,
+                &format!("恢复登录凭证文件 {} 失败", fname),
+            )?;
+            restored_count += 1;
+        }
+    }
+
+    if let Some(prefs_map) = snap
+        .get("extracted_pref_credentials")
+        .and_then(|v| v.as_object())
+    {
+        for (pref_name, extracted_val) in prefs_map {
+            if !is_safe_single_filename(pref_name) {
+                return Err(format!("安全拦截：备份快照包含非法偏好文件名 {}", pref_name));
+            }
+            let Some(extracted_obj) = extracted_val.as_object() else {
+                continue;
+            };
+            if extracted_obj.is_empty() {
+                continue;
+            }
+            let pref_path = home_root.join(pref_name);
+            let mut root_val = if pref_path.is_file() {
+                let existing = std::fs::read(&pref_path)
+                    .map_err(|e| format!("读取现有偏好文件 {} 失败: {}", pref_name, e))?;
+                serde_json::from_slice::<Value>(&existing).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            if !root_val.is_object() {
+                root_val = json!({});
+            }
+            if let Some(target_obj) = root_val.as_object_mut() {
+                for (k, v) in extracted_obj {
+                    target_obj.insert(k.clone(), v.clone());
+                }
+            }
+            let merged_bytes = serde_json::to_vec_pretty(&root_val)
+                .map_err(|e| format!("序列化恢复后的偏好文件 {} 失败: {}", pref_name, e))?;
+            atomic_write_synced(
+                &pref_path,
+                &merged_bytes,
+                &format!("恢复偏好文件 {} 失败", pref_name),
+            )?;
+            restored_count += 1;
+        }
+    }
+
+    Ok(restored_count)
 }
 
 #[cfg(test)]
@@ -518,32 +720,41 @@ mod tests {
     }
 
     #[test]
-    fn reset_cli_preserves_skills_and_preferences_while_archiving_auth() {
+    fn reset_cli_uses_strict_whitelist_preserves_history_dirs_and_supports_restore() {
         let tmp = tempfile::tempdir().unwrap();
         let claude_home = tmp.path().join("dot_claude");
         std::fs::create_dir_all(claude_home.join("skills").join("my-skill")).unwrap();
         std::fs::create_dir_all(claude_home.join("hooks")).unwrap();
-        std::fs::create_dir_all(claude_home.join("statsig_cache")).unwrap();
+        std::fs::create_dir_all(claude_home.join("projects").join("p1")).unwrap();
+        std::fs::create_dir_all(claude_home.join("sessions")).unwrap();
+        std::fs::create_dir_all(claude_home.join("todos")).unwrap();
 
         std::fs::write(
             claude_home.join("skills").join("my-skill").join("SKILL.md"),
             b"# Custom Skill",
         )
         .unwrap();
+        std::fs::write(
+            claude_home.join("projects").join("p1").join("chat.jsonl"),
+            b"{\"msg\":\"important history\"}",
+        )
+        .unwrap();
         std::fs::write(claude_home.join("CLAUDE.md"), b"# Personal Rules").unwrap();
+        std::fs::write(claude_home.join("history.jsonl"), b"large-history-line\n").unwrap();
+        std::fs::write(claude_home.join("config.toml"), b"model = \"gpt-5\"\n").unwrap();
         std::fs::write(
             claude_home.join(".credentials.json"),
             br#"{"accessToken":"old_auth_secret"}"#,
         )
         .unwrap();
         std::fs::write(
-            claude_home.join("settings.json"),
-            br#"{"theme":"dark","model":"sonnet","oauthToken":"strip_me_123"}"#,
+            claude_home.join("auth.json"),
+            br#"{"token":"codex_tok_abc"}"#,
         )
         .unwrap();
         std::fs::write(
-            claude_home.join("statsig_cache").join("device_id"),
-            b"tracking_id_999",
+            claude_home.join("settings.json"),
+            br#"{"theme":"dark","model":"sonnet","includeCoAuthoredBy":false,"oauthToken":"strip_me_123"}"#,
         )
         .unwrap();
 
@@ -552,13 +763,18 @@ mod tests {
         let preserved =
             reset_cli_state_preserving_user_assets(&claude_home, &backup_path, &master_key)
                 .expect("reset preserving assets must succeed");
-        assert_eq!(preserved, 4, "skills/, hooks/, CLAUDE.md, settings.json");
+        assert!(preserved >= 8, "all dirs and non-credential files preserved");
 
-        // Auth file & tracking cache removed
+        // Strictly whitelisted auth files removed
         assert!(!claude_home.join(".credentials.json").exists());
-        assert!(!claude_home.join("statsig_cache").exists());
+        assert!(!claude_home.join("auth.json").exists());
 
-        // Personal assets intact, and settings.json stripped of oauthToken while keeping theme & model!
+        // Subdirectories (projects/sessions/todos/skills/hooks) & history.jsonl/config.toml MUST stay intact!
+        assert!(claude_home.join("projects").join("p1").join("chat.jsonl").is_file());
+        assert!(claude_home.join("sessions").is_dir());
+        assert!(claude_home.join("todos").is_dir());
+        assert!(claude_home.join("history.jsonl").is_file());
+        assert!(claude_home.join("config.toml").is_file());
         assert!(claude_home
             .join("skills")
             .join("my-skill")
@@ -569,23 +785,59 @@ mod tests {
             std::fs::read_to_string(claude_home.join("CLAUDE.md")).unwrap(),
             "# Personal Rules"
         );
+
+        // settings.json stripped of oauthToken while keeping includeCoAuthoredBy, theme & model!
         let clean_settings: Value =
             serde_json::from_slice(&std::fs::read(claude_home.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(clean_settings["theme"], "dark");
         assert_eq!(clean_settings["model"], "sonnet");
+        assert_eq!(clean_settings["includeCoAuthoredBy"], false);
         assert!(clean_settings.get("oauthToken").is_none());
 
-        // Encrypted backup is valid and recoverable via open_account_snapshot_aes_gcm
-        let raw_backup = std::fs::read(&backup_path).unwrap();
-        let decrypted =
-            open_account_snapshot_aes_gcm(&master_key, "cli_reset_backup", &raw_backup)
-                .expect("encrypted backup must decrypt cleanly");
-        let snap_val: Value = serde_json::from_slice(&decrypted).unwrap();
-        assert!(snap_val["archived_files_b64"][".credentials.json"].is_string());
+        // Encrypted backup is valid and restorable via restore_cli_backup_snapshot
+        let restored = restore_cli_backup_snapshot(&claude_home, &backup_path, &master_key)
+            .expect("restore backup snapshot must succeed");
+        assert_eq!(restored, 3, ".credentials.json, auth.json, and settings.json");
         assert_eq!(
-            snap_val["extracted_pref_credentials"]["settings.json"]["oauthToken"],
-            "strip_me_123"
+            std::fs::read_to_string(claude_home.join(".credentials.json")).unwrap(),
+            r#"{"accessToken":"old_auth_secret"}"#
         );
+        assert_eq!(
+            std::fs::read_to_string(claude_home.join("auth.json")).unwrap(),
+            r#"{"token":"codex_tok_abc"}"#
+        );
+        let restored_settings: Value =
+            serde_json::from_slice(&std::fs::read(claude_home.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(restored_settings["oauthToken"], "strip_me_123");
+        assert_eq!(restored_settings["includeCoAuthoredBy"], false);
+        assert_eq!(restored_settings["theme"], "dark");
+    }
+
+    #[test]
+    fn reset_cli_writes_backup_before_touching_settings_when_backup_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_home = tmp.path().join("dot_claude");
+        std::fs::create_dir_all(&claude_home).unwrap();
+        let orig_settings = r#"{"theme":"dark","oauthToken":"keep_if_backup_fails"}"#;
+        std::fs::write(claude_home.join("settings.json"), orig_settings).unwrap();
+        std::fs::write(claude_home.join(".credentials.json"), r#"{"t":"secret"}"#).unwrap();
+
+        // Point backup_blob_out to an existing directory so atomic rename fails!
+        let bad_backup_dir = tmp.path().join("backup_is_a_dir");
+        std::fs::create_dir_all(&bad_backup_dir).unwrap();
+        let master_key = [0x55u8; 32];
+        let err =
+            reset_cli_state_preserving_user_assets(&claude_home, &bad_backup_dir, &master_key)
+                .expect_err("failing backup write must abort reset");
+        assert!(err.contains("写入加密备份快照失败"));
+
+        // Original settings.json and .credentials.json MUST remain untouched!
+        assert_eq!(
+            std::fs::read_to_string(claude_home.join("settings.json")).unwrap(),
+            orig_settings
+        );
+        assert!(claude_home.join(".credentials.json").is_file());
     }
 }

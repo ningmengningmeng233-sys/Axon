@@ -415,7 +415,7 @@ const SKIN_SNAPSHOT_PRESETS: Record<OrbSkinId, { flow: number; energy: number; p
 };
 const orbSnapshotCache = new Map<string, Partial<Record<OrbSkinId, string>>>();
 
-// 用同一套真实 WebGL 着色器一次性离屏渲染 7 款灵珠缩略图并立刻释放上下文（0 常驻显存占用）
+// 用同一套真实 WebGL 着色器一次性离屏渲染 7 款悬浮球缩略图并立刻释放上下文（0 常驻显存占用）
 export function renderOrbSkinSnapshots(
   size = 96,
   usageRatio?: number | null,
