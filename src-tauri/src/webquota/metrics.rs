@@ -1,3 +1,4 @@
+use crate::config::QuotaSourceMode;
 use crate::security::approval::{
     ApprovalGate, ApprovalKind, ApprovalRequest, PlanApprovalBinding, PlanReceiptError,
     VerifiedApprovalFacts,
@@ -8,6 +9,7 @@ use crate::webquota::client_tx::{
     CommitResult, FusionError, FusionErrorCode, PreviewPlan, SanitizedChange,
 };
 use crate::webquota::instance::sanitize_instance_id;
+use crate::webquota::real_quota::{AccountRealQuota, AccountTierGroup};
 use crate::webquota::relay::GatewayLoadSnapshot;
 use crate::webquota::route::WebQuotaMode;
 use crate::webquota::usage::UsageEventRecord;
@@ -103,6 +105,14 @@ pub struct WebQuotaAccountRow {
     pub rolling_5h_requests: u64,
     pub inflight: usize,
     pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_group: Option<AccountTierGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remain_5h_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remain_7d_pct: Option<u8>,
+    #[serde(default)]
+    pub quota_stale: bool,
 }
 
 #[cfg(feature = "fusion-b04")]
@@ -177,6 +187,10 @@ pub struct WebQuotaSnapshot {
     pub effective_config: EffectiveConfigView,
     pub capability_flags: CapabilityFlags,
     pub accounts: Vec<WebQuotaAccountRow>,
+    #[serde(default)]
+    pub quota_source: QuotaSourceMode,
+    #[serde(default)]
+    pub real_quotas: Vec<AccountRealQuota>,
     #[cfg(feature = "fusion-b04")]
     #[serde(default)]
     pub trend_12h: Vec<HourlyTrendBucket>,
@@ -643,9 +657,41 @@ pub fn build_account_rows(
             rolling_5h_requests: bucket.map(|b| b.success_requests).unwrap_or(0),
             inflight: 0,
             last_error_code,
+            tier_group: None,
+            remain_5h_pct: None,
+            remain_7d_pct: None,
+            quota_stale: false,
         });
     }
     rows
+}
+
+/// 将本地只读缓存的脱敏 `AccountRealQuota` 按账号 ID 映射（或序号）挂载到 `WebQuotaAccountRow`，零网络 I/O。
+pub fn attach_cached_real_quotas(
+    rows: &mut [WebQuotaAccountRow],
+    account_id_map: &HashMap<String, u64>,
+    real_quotas: &[AccountRealQuota],
+) {
+    if rows.is_empty() || real_quotas.is_empty() {
+        return;
+    }
+    let by_id: HashMap<i64, &AccountRealQuota> =
+        real_quotas.iter().map(|q| (q.account_id, q)).collect();
+    for (idx, row) in rows.iter_mut().enumerate() {
+        let matched = account_id_map
+            .get(&row.account_alias)
+            .and_then(|&id| by_id.get(&(id as i64)).copied())
+            .or_else(|| real_quotas.get(idx));
+        if let Some(rq) = matched {
+            row.tier_group = Some(rq.tier_group);
+            row.remain_5h_pct = rq.remain_5h_pct;
+            row.remain_7d_pct = rq.remain_7d_pct;
+            row.quota_stale = rq.is_stale;
+            if row.last_error_code.is_none() {
+                row.last_error_code = rq.error_code.clone();
+            }
+        }
+    }
 }
 
 /// Strictly validates caller window label == "dashboard" and URL origin matches

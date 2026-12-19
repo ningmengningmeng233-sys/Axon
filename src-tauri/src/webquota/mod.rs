@@ -8,6 +8,7 @@ pub mod health;
 pub mod instance;
 pub mod metrics;
 pub mod normalize;
+pub mod real_quota;
 pub mod relay;
 pub mod route;
 pub mod session;
@@ -15,7 +16,7 @@ pub mod slots;
 pub mod supervisor;
 pub mod usage;
 
-use crate::config::{SecretsBundle, WebQuotaConfig};
+use crate::config::{QuotaSourceMode, SecretsBundle, WebQuotaConfig};
 use crate::monitor::limits::now_unix_ms;
 use crate::webquota::client_tx::{
     build_local_http_client, ferr, fmt_err, ClientTxCoordinator, FusionError, FusionErrorCode,
@@ -30,10 +31,11 @@ use crate::webquota::instance::{
     InstancePaths, OwnConversationTracker,
 };
 use crate::webquota::metrics::{
-    build_account_rows, build_gateway_load_view, compute_rolling_5h, now_utc_unix_ms,
-    sanitize_account_alias, AccountRowState, CapabilityFlags, EffectiveConfigView,
+    attach_cached_real_quotas, build_account_rows, build_gateway_load_view, compute_rolling_5h,
+    now_utc_unix_ms, sanitize_account_alias, AccountRowState, CapabilityFlags, EffectiveConfigView,
     WebQuotaSnapshot, WqAction, WqPlanCoordinator,
 };
+use crate::webquota::real_quota::{AccountRealQuota, RealQuotaGovernor};
 #[cfg(feature = "fusion-b04")]
 use crate::webquota::metrics::{
     compute_12h_hourly_trend, compute_5h_breakdown, ingest_epoch_guarded_event,
@@ -179,6 +181,7 @@ pub struct WebQuotaManager {
     http_client: reqwest::Client,
     client_tx: Arc<ClientTxCoordinator>,
     wq_planner: Arc<WqPlanCoordinator>,
+    real_quota: Arc<RealQuotaGovernor>,
 }
 
 impl WebQuotaManager {
@@ -225,6 +228,12 @@ impl WebQuotaManager {
         ));
         let http_client = build_local_http_client(3, 6)
             .unwrap_or_else(|_| reqwest::Client::new());
+        let real_quota_root = instance_paths
+            .as_ref()
+            .filter(|_| clean_id != "default")
+            .map(|ip| ip.root.clone())
+            .or_else(|| data_dir.clone());
+        let real_quota = Arc::new(RealQuotaGovernor::new(real_quota_root));
         Self {
             instance_id: clean_id,
             exe_dir,
@@ -258,7 +267,35 @@ impl WebQuotaManager {
             http_client,
             client_tx,
             wq_planner: Arc::new(WqPlanCoordinator::default()),
+            real_quota,
         }
+    }
+
+    pub fn real_quota_governor(&self) -> &Arc<RealQuotaGovernor> {
+        &self.real_quota
+    }
+
+    /// 显式按需刷新真实 5h/7d 剩余额度（受 15 分钟防封节流与 `panel_visible` 保护）。
+    pub async fn refresh_real_quota_if_allowed(
+        &self,
+        cfg: &WebQuotaConfig,
+        admin_token: &str,
+        panel_visible: bool,
+    ) -> Result<Vec<AccountRealQuota>, String> {
+        if cfg.quota_source == QuotaSourceMode::Local {
+            return Ok(Vec::new());
+        }
+        let plan_opt = self.plan.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(StackPlan::OwnGateway { gateway_port, .. }) = plan_opt else {
+            return Ok(self.real_quota.cached_snapshot());
+        };
+        if !matches!(self.supervisor.status(), GatewayStatus::Running { .. }) {
+            return Ok(self.real_quota.cached_snapshot());
+        }
+        let gw_base = format!("http://127.0.0.1:{}", gateway_port);
+        self.real_quota
+            .refresh_if_allowed(&gw_base, admin_token, now_unix_ms(), panel_visible)
+            .await
     }
 
     pub fn wq_planner(&self) -> &Arc<WqPlanCoordinator> {
@@ -1098,7 +1135,28 @@ impl WebQuotaManager {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let accounts = build_account_rows(&accounts_raw, &rolling.by_account, &cfg.disabled_accounts);
+        let mut accounts =
+            build_account_rows(&accounts_raw, &rolling.by_account, &cfg.disabled_accounts);
+        let (effective_quota_source, real_quotas) =
+            if is_attached || cfg.quota_source == QuotaSourceMode::Local {
+                (QuotaSourceMode::Local, Vec::new())
+            } else {
+                let src = self.real_quota.effective_quota_source();
+                let cached = if src == QuotaSourceMode::WebReal {
+                    self.real_quota.cached_snapshot()
+                } else {
+                    Vec::new()
+                };
+                (src, cached)
+            };
+        if !real_quotas.is_empty() {
+            let id_map = self
+                .account_ids_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            attach_cached_real_quotas(&mut accounts, &id_map, &real_quotas);
+        }
 
         let actual_wc = if is_attached {
             None
@@ -1149,6 +1207,8 @@ impl WebQuotaManager {
                 can_manage_client: true,
             },
             accounts,
+            quota_source: effective_quota_source,
+            real_quotas,
             #[cfg(feature = "fusion-b04")]
             trend_12h,
             #[cfg(feature = "fusion-b04")]
