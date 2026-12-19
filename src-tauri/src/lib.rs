@@ -1963,6 +1963,7 @@ fn request_graceful_exit(app: &AppHandle) {
                 st.approval_gate.trigger_kill_switch();
                 let _ = st.jobs.kill_all_jobs();
                 st.lan_gate.stop_all().await;
+                st.env_shield.watchdog().stop().await;
                 let _ = st.tunnel_manager.stop(None).await;
                 if let Some(srv) = st.mcp_server.lock().await.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(1), srv.shutdown()).await;
@@ -6940,22 +6941,37 @@ async fn commit_client_plan_with_approval(
         Ok(snap)
     }
 
-    pub fn env_shield_save_node_or_chain(
+    pub async fn env_shield_save_node_or_chain(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         req: crate::env_shield::SaveNodeChainReq,
     ) -> Result<crate::env_shield::EnvShieldSnapshotDto, AppError> {
         verify_env_shield_window_app_err(&window)?;
-        let preferred_iface = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .env_shield
-            .preferred_physical_iface
-            .clone();
+        let (preferred_iface, enable_tun, download_proxy_url) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            let px = crate::tunnel::net_diag::resolve_proxy_url(&cfg.proxy_mode)
+                .or_else(|| crate::tunnel::net_diag::resolve_proxy_url(&crate::config::ProxyMode::System));
+            (
+                cfg.env_shield.preferred_physical_iface.clone(),
+                cfg.env_shield.mode == crate::config::EnvProxyMode::EnhancedTun,
+                px,
+            )
+        };
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let data_dir = state.paths.as_ref().map(|p| p.root.clone());
         let mut snap = state
             .env_shield
-            .save_node_or_chain(req, preferred_iface.as_deref())?;
+            .apply_action(
+                req,
+                preferred_iface.as_deref(),
+                enable_tun,
+                exe_dir.as_deref(),
+                data_dir.as_deref(),
+                download_proxy_url.as_deref(),
+            )
+            .await?;
         let cached_rq = state.webquota.real_quota_governor().cached_snapshot();
         if !cached_rq.is_empty() {
             snap.real_quotas = Some(cached_rq);
@@ -7548,7 +7564,6 @@ pub fn run() {
                     "wq_check" => sync_arm!(invoke, "wq_check", res, commands::wq_check, w, s, (j "instance")),
                     "webquota_preview_revert_antigravity" => sync_arm!(invoke, "webquota_preview_revert_antigravity", res, commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
                     "env_shield_snapshot" => sync_arm!(invoke, "env_shield_snapshot", res, commands::env_shield_snapshot, w, s),
-                    "env_shield_save_node_or_chain" => sync_arm!(invoke, "env_shield_save_node_or_chain", res, commands::env_shield_save_node_or_chain, w, s, (j "req")),
                     "env_shield_open_slot_capsule" => sync_arm!(invoke, "env_shield_open_slot_capsule", res, commands::env_shield_open_slot_capsule, w, s, (jostr "slotId"), (jostr "slot_id"), (jstr "kind")),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_candidate" => sync_arm!(invoke, "cage_candidate", res, commands::cage_candidate, w),
                     "switch_workspace" => async_arm!(invoke, "switch_workspace", commands::switch_workspace, a, s, (jstr "newRoot"), (jbool "terminateOldJobs")),
@@ -7603,6 +7618,7 @@ pub fn run() {
                     "wq_request_approval" => async_arm!(invoke, "wq_request_approval", commands::wq_request_approval, w, a, s, (jstr "planId")),
                     "client_request_approval" => async_arm!(invoke, "client_request_approval", commands::client_request_approval, w, a, s, (jstr "planId")),
                     "wq_apply" => async_arm!(invoke, "wq_apply", commands::wq_apply, w, s, (jstr "planId"), (jstr "requestId")),
+                    "env_shield_save_node_or_chain" => async_arm!(invoke, "env_shield_save_node_or_chain", commands::env_shield_save_node_or_chain, w, s, (j "req")),
                     "env_shield_run_check" => async_arm!(invoke, "env_shield_run_check", commands::env_shield_run_check, w, s, (jstr "target"), (jostr "targetCountry"), (jostr "target_country")),
                     "webquota_refresh_real_quota" => async_arm!(invoke, "webquota_refresh_real_quota", commands::webquota_refresh_real_quota, w, s),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", commands::cage_status_once, w, s),
@@ -8545,6 +8561,7 @@ pub fn run() {
                             let _ = st.jobs.kill_all_jobs();
                             tauri::async_runtime::block_on(async move {
                                 let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                                    st.env_shield.watchdog().stop().await;
                                     let _ = st.tunnel_manager.stop(None).await;
                                     if let Some(srv) = st.mcp_server.lock().await.take() {
                                         srv.shutdown().await;

@@ -322,14 +322,15 @@ pub async fn download_and_install_mihomo_from_url(
     validate_mihomo_binary_path(&installed, None, Some(data_dir))
 }
 
-/// Ensures unmodified `MetaCubeX/mihomo v1.19.33` exists under `<data_dir>/bin/mihomo/`,
-/// downloading and SHA-256 verifying it on demand when absent.
-pub async fn ensure_mihomo_binary(
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.33` exists under `<exe_dir>/bin/mihomo/` or
+/// `<data_dir>/bin/mihomo/`, downloading and SHA-256 verifying it on demand when absent.
+pub async fn ensure_mihomo_binary_in(
+    exe_dir: Option<&Path>,
     data_dir: &Path,
     proxy_url: Option<&str>,
 ) -> Result<PathBuf, EnvShieldError> {
-    if let Some(found) = locate_mihomo_binary(None, Some(data_dir)) {
-        return validate_mihomo_binary_path(&found, None, Some(data_dir));
+    if let Some(found) = locate_mihomo_binary(exe_dir, Some(data_dir)) {
+        return validate_mihomo_binary_path(&found, exe_dir, Some(data_dir));
     }
     let Some((tag, asset, archive_kind, expected_sha256)) = mihomo_release_asset() else {
         return Err(EnvShieldError::BinaryVerifyFailed(
@@ -349,6 +350,15 @@ pub async fn ensure_mihomo_binary(
         proxy_url,
     )
     .await
+}
+
+/// Ensures unmodified `MetaCubeX/mihomo v1.19.33` exists under `<data_dir>/bin/mihomo/`,
+/// downloading and SHA-256 verifying it on demand when absent.
+pub async fn ensure_mihomo_binary(
+    data_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, EnvShieldError> {
+    ensure_mihomo_binary_in(None, data_dir, proxy_url).await
 }
 
 #[cfg(test)]

@@ -228,7 +228,13 @@ export function createEnvShieldSection(
       if (!landing) return toast('请先选择一个落地住宅节点');
       return void run('bind', async () => {
         snap = await ipc.envShieldSaveNodeOrChain({ action: 'bind_chain', front_node_id: front, landing_node_id: landing });
-        toast('低延迟链式通道已生效');
+        toast(
+          snap.tripped_reason
+            ? `已熔断保护：${snap.tripped_reason}`
+            : snap.protected_channels > 0
+              ? `已启动 ${snap.protected_channels} 条专属通道`
+              : '低延迟链式通道已生效',
+        );
       });
     }
     if (act === 'save-sub') {
@@ -237,7 +243,7 @@ export function createEnvShieldSection(
       return void run('sub', async () => {
         snap = await ipc.envShieldSaveNodeOrChain({ action: 'import_subscription', subscription_url: url });
         formMode = 'none';
-        toast('订阅节点已加密导入');
+        toast(`订阅已加密导入（共 ${snap.nodes.length} 节点）`);
       });
     }
     if (act === 'save-node') {
