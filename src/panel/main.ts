@@ -4831,6 +4831,11 @@ function initPanelUi(): void {
     applyAndSyncAppearance(payload.appearance, payload.theme);
   }));
 
+  trackUnlisten(listenEvent<{ reason?: string }>('env-shield-tripped', (ev) => {
+    showToast(`通道断流保护：${ev?.reason || '出口变动'}`);
+    void webQuotaView?.refresh(true);
+  }));
+
   const webquotaStage = byId('panel-webquota-view');
   if (webquotaStage) {
     webQuotaView = createWebQuotaView(webquotaStage, {

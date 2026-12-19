@@ -1965,6 +1965,7 @@ mod tests {
         let payload = WebQuotaSessionPayload {
             authuser: 0,
             label: "acc0".to_string(),
+            account_id: None,
             cookies: vec![],
         };
         let res = mgr_a.sync_session(payload, &[], "secret").await.unwrap();

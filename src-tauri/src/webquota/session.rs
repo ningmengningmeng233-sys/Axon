@@ -31,6 +31,8 @@ pub struct WebQuotaSessionPayload {
     pub authuser: u32,
     #[serde(default)]
     pub label: String,
+    #[serde(default, alias = "email")]
+    pub account_id: Option<String>,
     #[serde(alias = "cookie")]
     pub cookies: Vec<SessionCookie>,
 }
@@ -103,8 +105,15 @@ pub fn derive_session_account_fingerprint(
     if !has_primary {
         return Err(MISSING_SESSION_ERROR.to_string());
     }
+    let norm_account = payload
+        .account_id
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let norm_label = payload.label.trim().to_ascii_lowercase();
-    let stable_identity = if !norm_label.is_empty() {
+    let stable_identity = if let Some(acc) = norm_account {
+        format!("account:{}", acc)
+    } else if !norm_label.is_empty() {
         format!("label:{}", norm_label)
     } else {
         format!("authuser:{}", payload.authuser)
@@ -131,7 +140,7 @@ pub fn verify_and_sanitize_slot_session_sync(
         |alert| match alert {
             crate::env_shield::slots::SlotSyncAlert::IdentityOrTierDrift { expected, observed } => {
                 format!(
-                    "防串号保护已冻结覆盖：槽位「{}」原绑定身份/档位为 {}，本次同步实测为 {}，已保留旧有效凭证并触发告警",
+                    "防掉档/身份变更保护已冻结覆盖：槽位「{}」原绑定身份/档位为 {}，本次同步实测为 {}，已保留旧有效凭证并触发告警",
                     slot.label, expected, observed
                 )
             }
@@ -162,6 +171,7 @@ mod tests {
         let payload = WebQuotaSessionPayload {
             authuser: 0,
             label: "default".to_string(),
+            account_id: None,
             cookies: vec![mk_cookie("SID", "abc", ".google.com")],
         };
         let err = sanitize_session_payload(payload).unwrap_err();
@@ -176,6 +186,7 @@ mod tests {
         let payload = WebQuotaSessionPayload {
             authuser: 1,
             label: "work".to_string(),
+            account_id: None,
             cookies: vec![
                 mk_cookie("__Secure-1PSID", "psid-val", ".GOOGLE.COM"),
                 mk_cookie("SAPISID", "sapi-val", "google.com"),
@@ -200,6 +211,7 @@ mod tests {
         let payload = WebQuotaSessionPayload {
             authuser: 0,
             label: "many".to_string(),
+            account_id: None,
             cookies,
         };
         let clean = sanitize_session_payload(payload).expect("should cap cleanly");
@@ -225,6 +237,7 @@ mod tests {
         let payload = WebQuotaSessionPayload {
             authuser: 0,
             label: "acc0".to_string(),
+            account_id: None,
             cookies: vec![mk_cookie("__Secure-1PSID", secret_val, ".google.com")],
         };
         let dbg_cookie = format!("{:?}", payload.cookies[0]);
@@ -252,7 +265,8 @@ mod tests {
 
         let acc_a = WebQuotaSessionPayload {
             authuser: 0,
-            label: "ultra1".to_string(),
+            label: "账号 1".to_string(),
+            account_id: Some("alice@gmail.com".to_string()),
             cookies: vec![
                 mk_cookie("__Secure-1PSID", "psid_account_a", ".google.com"),
                 mk_cookie("SAPISID", "sapisid_account_a", ".google.com"),
@@ -271,10 +285,11 @@ mod tests {
         let bound_fp = slot.expected_account_fingerprint.clone().unwrap();
         assert!(!bound_fp.contains("sapisid_account_a"));
 
-        // Different account B pushed into slot 1 -> blocked & alert raised!
+        // R2-1: Same ordinal label ("账号 1") but swapped real Google account_id -> MUST freeze!
         let acc_b = WebQuotaSessionPayload {
             authuser: 0,
-            label: "wrong_acc".to_string(),
+            label: "账号 1".to_string(),
+            account_id: Some("bob@gmail.com".to_string()),
             cookies: vec![
                 mk_cookie("__Secure-1PSID", "psid_account_b", ".google.com"),
                 mk_cookie("SAPISID", "sapisid_account_b", ".google.com"),
@@ -282,8 +297,8 @@ mod tests {
         };
         let err_mixup =
             verify_and_sanitize_slot_session_sync(acc_b, &mut slot, None, ShieldTierGroup::Ultra)
-                .expect_err("different account cookie fingerprint must be blocked");
-        assert!(err_mixup.contains("防串号保护已冻结覆盖"));
+                .expect_err("different account_id under same ordinal label must be blocked");
+        assert!(err_mixup.contains("已冻结覆盖"));
         assert!(matches!(
             slot.active_alert,
             Some(SlotSyncAlert::IdentityOrTierDrift { .. })
@@ -298,18 +313,19 @@ mod tests {
         let err_drop =
             verify_and_sanitize_slot_session_sync(acc_a.clone(), &mut slot, None, ShieldTierGroup::Free)
                 .expect_err("Ultra -> Free tier drop must freeze overwrite");
-        assert!(err_drop.contains("防串号保护已冻结覆盖"));
+        assert!(err_drop.contains("已冻结覆盖"));
         assert_eq!(slot.last_known_tier, ShieldTierGroup::Ultra);
         assert!(matches!(
             slot.active_alert,
             Some(SlotSyncAlert::IdentityOrTierDrift { .. })
         ));
 
-        // Same account A with rotated cookies & case-changed label -> MUST succeed (no false mixup!)
+        // Same account A with rotated cookies & case-changed account_id -> MUST succeed!
         slot.active_alert = None;
         let acc_a_rotated = WebQuotaSessionPayload {
             authuser: 0,
-            label: "  ULTRA1 ".to_string(),
+            label: "账号 1".to_string(),
+            account_id: Some("  ALICE@GMAIL.COM ".to_string()),
             cookies: vec![
                 mk_cookie("__Secure-1PSID", "psid_rotated_new_val", ".google.com"),
                 mk_cookie("APISID", "apisid_rotated_new_val", ".google.com"),

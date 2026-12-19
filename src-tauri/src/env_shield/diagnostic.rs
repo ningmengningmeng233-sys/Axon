@@ -132,17 +132,21 @@ pub async fn probe_udp_stun_leak(stun_probe_addr: SocketAddr, timeout: Duration)
                     .to_string(),
             ),
         },
-        // Timeout or ICMP Port Unreachable => zero reflexive UDP echo observed from target
+        // R2-6: Timeout or ICMP unreachable cannot prove leak-free under domestic/firewalled networks.
+        // Emit honest amber warning instead of misleading green.
         _ => EnvCheckItem {
             id: "udp_stun_leak",
             title: "宿主机 UDP STUN 反射实测".to_string(),
-            passed: true,
-            severity: "ok",
+            passed: false,
+            severity: "warn",
             summary: format!(
-                "向 {} 发出宿主机 UDP STUN 探测后未收到反射回包（本项仅测宿主机 UDP，网页端仍建议通过智枢纯净浏览器访问）",
+                "向 {} 发出宿主机 UDP STUN 探测后未收到回包（无法判断：国内网络或防火墙本就可能拦截该地址，不能仅凭此断定无泄露）",
                 stun_probe_addr
             ),
-            fix_hint: None,
+            fix_hint: Some(
+                "网页端请始终通过智枢「纯净浏览器」打开 AI 网站，自动开启非代理 UDP 封锁"
+                    .to_string(),
+            ),
         },
     }
 }
@@ -303,15 +307,19 @@ pub async fn run_host_env_diagnostic_with_browser(
             .and_then(|s| s.to_str())
             .unwrap_or("Chromium");
         #[cfg(windows)]
-        let (summary, fix_hint) = (
+        let (passed, severity, summary, fix_hint) = (
+            false,
+            "warn",
             format!(
-                "已检测到本机浏览器（{}）；专属终端将注入虚拟时区 {} 与独立配置目录，Windows 浏览器会锁定专属代理与语言 {}（注意：Windows 浏览器不读取 TZ 环境变量，网页时区仍跟随系统或扩展）",
+                "已检测到本机浏览器（{}）；专属终端已注入虚拟时区 {} 与独立配置目录，Windows 浏览器会锁定专属代理与语言 {}（注意：Windows 浏览器不读取 TZ 环境变量，网页时区仍跟随电脑系统）",
                 bin_name, expected_capsule.iana_tz, expected_capsule.bcp47_lang
             ),
             Some("若网页端需要严格时区对齐，请配合系统时区或浏览器时区扩展保持与出口国一致".to_string()),
         );
         #[cfg(not(windows))]
-        let (summary, fix_hint) = (
+        let (passed, severity, summary, fix_hint) = (
+            true,
+            "ok",
             format!(
                 "已检测到本机浏览器（{}），子进程胶囊已就绪（{} / {} / {}）",
                 bin_name, cc_upper, expected_capsule.iana_tz, expected_capsule.bcp47_lang
@@ -321,8 +329,8 @@ pub async fn run_host_env_diagnostic_with_browser(
         EnvCheckItem {
             id: "capsule_tz_locale",
             title: "隔离客户端与时区胶囊就绪度".to_string(),
-            passed: true,
-            severity: "ok",
+            passed,
+            severity,
             summary,
             fix_hint,
         }
@@ -366,12 +374,13 @@ mod tests {
         assert_eq!(leak_item.severity, "block");
         let _ = echo_srv.await;
 
-        // Case 2: Silent / blackholed UDP socket that never echoes -> must report `ok` (`passed == true`)
+        // Case 2: Silent / blackholed UDP socket -> honest amber warning ("cannot prove leak-free")
         let blackhole_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let blackhole_addr = blackhole_sock.local_addr().unwrap();
-        let pass_item = probe_udp_stun_leak(blackhole_addr, Duration::from_millis(180)).await;
-        assert!(pass_item.passed, "blocked STUN without echo must pass");
-        assert_eq!(pass_item.severity, "ok");
+        let silent_item = probe_udp_stun_leak(blackhole_addr, Duration::from_millis(180)).await;
+        assert!(!silent_item.passed, "silent STUN timeout must not show false-green");
+        assert_eq!(silent_item.severity, "warn");
+        assert!(silent_item.summary.contains("无法判断"));
 
         // Case 3: Open TCP port WITHOUT watchdog Protected state MUST FAIL check #2 (not fake-green!)
         let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -412,6 +421,25 @@ mod tests {
         assert!(no_browser_checks
             .iter()
             .any(|i| i.id == "capsule_tz_locale" && !i.passed));
+
+        // Case 4b (R2-5): On Windows, present browser MUST show amber warn (not false-green) because Windows Chrome ignores TZ
+        #[cfg(windows)]
+        {
+            let win_browser_checks = run_host_env_diagnostic_with_browser(
+                open_port,
+                &prot_state,
+                &cap_us,
+                blackhole_addr,
+                Some(PathBuf::from("chrome.exe")),
+            )
+            .await;
+            let tz_item = win_browser_checks
+                .iter()
+                .find(|i| i.id == "capsule_tz_locale")
+                .unwrap();
+            assert!(!tz_item.passed, "Windows browser TZ limitation must not render green");
+            assert_eq!(tz_item.severity, "warn");
+        }
 
         // Case 5: Restricted region (CN) fails check #4 even if browser exists
         let cap_cn = capsule_for_country("CN", None);

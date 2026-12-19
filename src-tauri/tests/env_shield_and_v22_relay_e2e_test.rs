@@ -772,6 +772,7 @@ fn e2e_slot_anti_mixup_blocks_free_tier_overwrite_and_preserves_assets_on_reset(
     let ultra_acc_a = WebQuotaSessionPayload {
         authuser: 0,
         label: "Gemini 网页额度 #1".to_string(),
+        account_id: None,
         cookies: vec![
             mk_cookie("__Secure-1PSID", "psid_ultra_owner_a"),
             mk_cookie("SAPISID", "sapisid_ultra_owner_a"),
@@ -787,6 +788,7 @@ fn e2e_slot_anti_mixup_blocks_free_tier_overwrite_and_preserves_assets_on_reset(
     let acc_b = WebQuotaSessionPayload {
         authuser: 1,
         label: "other@gmail.com".to_string(),
+        account_id: None,
         cookies: vec![
             mk_cookie("__Secure-1PSID", "psid_foreign_account_b"),
             mk_cookie("SAPISID", "sapisid_foreign_account_b"),
@@ -800,7 +802,7 @@ fn e2e_slot_anti_mixup_blocks_free_tier_overwrite_and_preserves_assets_on_reset(
     let drop_err = mgr
         .verify_gemini_web_session_sync(ultra_acc_a, AccountTierGroup::Free.into())
         .expect_err("Ultra -> Free drop must freeze overwrite");
-    assert!(drop_err.contains("防串号保护已冻结覆盖"));
+    assert!(drop_err.contains("已冻结覆盖"));
     let alerts = mgr.active_slot_alerts();
     assert_eq!(alerts.len(), 1);
     assert!(matches!(

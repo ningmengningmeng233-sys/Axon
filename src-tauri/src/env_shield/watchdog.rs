@@ -369,6 +369,8 @@ struct ControllerRuntimeSnapshot {
     runtime_yaml_path: Option<PathBuf>,
 }
 
+type TripHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Supervises the isolated external `mihomo` process (zero orphan residue on exit),
 /// enforces pre-open 4s exit verification, and trips any drifted channel to `REJECT`
 /// while immediately severing active connections via `DELETE /connections`.
@@ -378,6 +380,7 @@ pub struct EnvShieldWatchdog {
     channels: Arc<RwLock<HashMap<String, ChannelWatchMeta>>>,
     process: Arc<AsyncMutex<Option<ManagedMihomoChild>>>,
     monitor_task: Arc<AsyncMutex<Option<tokio::task::JoinHandle<()>>>>,
+    trip_hook: Arc<RwLock<Option<TripHook>>>,
 }
 
 impl Default for EnvShieldWatchdog {
@@ -413,6 +416,17 @@ impl EnvShieldWatchdog {
             channels: Arc::new(RwLock::new(HashMap::new())),
             process: Arc::new(AsyncMutex::new(None)),
             monitor_task: Arc::new(AsyncMutex::new(None)),
+            trip_hook: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Registers a real-time callback fired whenever a channel transitions to `TrippedReject`.
+    pub fn set_trip_hook<F>(&self, hook: F)
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.trip_hook.write() {
+            *guard = Some(Arc::new(hook));
         }
     }
 
@@ -804,6 +818,10 @@ impl EnvShieldWatchdog {
             entry.state = ChannelGuardState::TrippedReject {
                 reason: reason.clone(),
             };
+        }
+
+        if let Some(hook) = self.trip_hook.read().ok().and_then(|g| g.clone()) {
+            hook(channel_id, &reason);
         }
 
         let snapshot_opt = if let Ok(mut rt) = self.runtime.write() {
@@ -1338,5 +1356,17 @@ mod tests {
         assert!(!diag.contains("TOP_SEC_999"));
         let msg = translate_mihomo_exit_error(&diag, "exit code 1");
         assert!(msg.contains("端口已被其他程序占用"));
+
+        // R2-4: trip_hook fires synchronously on circuit-breaker trip
+        let fired = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let fired_clone = Arc::clone(&fired);
+        wd.set_trip_hook(move |ch, rsn| {
+            fired_clone.lock().unwrap().push((ch.to_string(), rsn.to_string()));
+        });
+        wd.trip_channel_to_reject("hook_slot", "出口漂移测试".to_string()).await;
+        let events = fired.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "hook_slot");
+        assert!(events[0].1.contains("出口漂移测试"));
     }
 }

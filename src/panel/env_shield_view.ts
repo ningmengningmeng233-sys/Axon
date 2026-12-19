@@ -1,5 +1,6 @@
 import { renderIconHtml } from '../shared/icons.ts';
 import {
+  askConfirm,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -111,7 +112,7 @@ export function renderEnvShieldThreeStepCard(
     .filter((x): x is { label: string; d: { expected: string; observed: string } } => x.d !== null);
 
   const alertHtml = drifts.length
-    ? `<div class="wq-error-banner" role="alert"><div class="wq-error-head">${renderIconHtml('warning', { size: 15, className: 'wq-inline-ico' })}<span class="wq-error-title">检测到串号或降档，已冻结</span></div><p class="wq-error-desc">${drifts
+    ? `<div class="wq-error-banner" role="alert"><div class="wq-error-head">${renderIconHtml('warning', { size: 15, className: 'wq-inline-ico' })}<span class="wq-error-title">检测到掉档或身份变更，已冻结</span></div><p class="wq-error-desc">${drifts
         .map((x) => `${esc(x.label)}（原 ${esc(tierName(x.d.expected))} → 现 ${esc(tierName(x.d.observed))}）`)
         .join('；')}。已拒覆旧凭证，请点「纯净浏览器」核对。</p></div>`
     : '';
@@ -200,7 +201,6 @@ export function createEnvShieldSection(
   };
   const val = (f: string) => host.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-ef="${f}"]`)?.value.trim() ?? '';
   const selVal = (r: string) => host.querySelector<HTMLSelectElement>(`[data-er="${r}"]`)?.value || null;
-  const ask = (m: string) => typeof confirm !== 'function' || confirm(m);
 
   const run = async (key: string, fn: () => Promise<void>) => {
     if (busyKey || disposed) return;
@@ -223,7 +223,7 @@ export function createEnvShieldSection(
       toast(typeof msg === 'function' ? msg() : msg);
     });
 
-  host.onclick = (ev) => {
+  host.onclick = async (ev) => {
     const el = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-ea],[data-ec],[data-ek]') : null;
     if (!el || busyKey) return;
     const act = el.dataset.ea, sid = el.dataset.s;
@@ -243,12 +243,12 @@ export function createEnvShieldSection(
       const id = selVal('l');
       if (!id) return toast('请先选择要删除的落地节点');
       const nm = snap.nodes.find((n) => n.id === id)?.name || id;
-      if (!ask(`确定删除节点「${nm}」？已绑槽位将解除绑定。`)) return;
+      if (!(await askConfirm(`确定删除节点「${nm}」？已绑槽位将解除绑定。`, '删除'))) return;
       return mut('del', { action: 'delete_node', landing_node_id: id }, '已删除节点');
     }
     if (act === 'uf' && sid) return mut('uf', { action: 'unfreeze_slot', slot_id: sid }, '已解除冻结');
     if (act === 'rst' && sid) {
-      if (!ask('将先加密备份再仅清理登录凭证文件，保留聊天历史、skills 与配置，继续？')) return;
+      if (!(await askConfirm('将先加密备份再仅清理该槽位专属终端登录凭证，保留历史与配置，不改动全局登录，继续？', '重置'))) return;
       return mut('rst', { action: 'reset_cli_preserve_assets', slot_id: sid }, '已备份并清理登录凭证');
     }
     if (act === 'bind') {

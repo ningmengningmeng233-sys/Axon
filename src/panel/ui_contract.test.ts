@@ -2145,6 +2145,7 @@ class FakeDomNode {
     this.append(node);
     return node;
   }
+  focus() {}
   prepend(...nodes: FakeDomNode[]) {
     for (let i = nodes.length - 1; i >= 0; i -= 1) {
       const n = nodes[i];
@@ -3427,16 +3428,13 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
   // B4: honest Step 2 copy about terminal TZ vs browser proxy/lang
   assert.match(html, /一账号一固定 IP · 不改电脑时间（专属终端锁目标时区，浏览器锁专属代理与语言）/);
 
-  // Interactive verification for B2, M2, B1 confirm text, and M8 honest toast
-  await withDomEnv({}, async () => {
+  // Interactive verification for B2, M2, B1/R2-3 async askConfirm modal, and M8 honest toast
+  await withDomEnv({}, async ({ doc }) => {
     const globals = globalThis as Record<string, unknown>;
     const win = globals.window as Record<string, unknown>;
     const prevEl = globals.Element;
-    const prevConfirm = globals.confirm;
     const reqs: Array<import('../shared/ipc.ts').SaveNodeChainReq> = [];
     const toasts: string[] = [];
-    const confirms: string[] = [];
-    let confirmResult = false;
     let landingSelectValue = '';
 
     class TestEl extends FakeDomNode {
@@ -3446,10 +3444,6 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
     }
 
     globals.Element = TestEl;
-    globals.confirm = (msg: string) => {
-      confirms.push(msg);
-      return confirmResult;
-    };
     win.__TAURI_INTERNALS__ = {
       invoke: async (cmd: string, args?: { req?: import('../shared/ipc.ts').SaveNodeChainReq }) => {
         if (cmd === 'env_shield_snapshot') return snap;
@@ -3471,12 +3465,27 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
       return null;
     };
 
-    const clickAction = async (ea: string, sid?: string) => {
+    const triggerAction = (ea: string, sid?: string) => {
       const btn = new TestEl('BUTTON');
       btn.dataset.ea = ea;
       if (sid) btn.dataset.s = sid;
       host.onclick?.({ target: btn });
+    };
+    const clickAction = async (ea: string, sid?: string) => {
+      triggerAction(ea, sid);
       await new Promise((r) => setTimeout(r, 10));
+    };
+    const resolveModal = async (confirmOk: boolean): Promise<string> => {
+      await new Promise((r) => setTimeout(r, 5));
+      const ov = doc.body.children.at(-1);
+      assert.ok(ov, 'askConfirm modal overlay must be mounted in document.body');
+      const box = ov.children[0];
+      assert.equal(box.getAttribute('role'), 'dialog');
+      const msgText = box.children[0].textContent;
+      const [btnNo, btnOk] = box.children[1].children;
+      (confirmOk ? btnOk : btnNo).onclick?.();
+      await new Promise((r) => setTimeout(r, 15));
+      return msgText;
     };
 
     const ctrl = esMod.createEnvShieldSection(host, { showToast: (m) => toasts.push(m) });
@@ -3489,21 +3498,21 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
       assert.equal(reqs.length, 0);
       assert.match(toasts.at(-1) ?? '', /请先选择要删除的落地节点/);
 
-      // M2: delete with selection asks confirm; cancel aborts, ok proceeds
+      // M2 + R2-3: delete uses async in-DOM askConfirm modal; cancel aborts, ok proceeds
       landingSelectValue = 'us-1';
-      confirmResult = false;
-      await clickAction('del');
-      assert.equal(confirms.length, 1);
+      triggerAction('del');
+      const delMsgCancel = await resolveModal(false);
+      assert.match(delMsgCancel, /确定删除节点「美西住宅」/);
       assert.equal(reqs.length, 0);
-      confirmResult = true;
-      await clickAction('del');
+      triggerAction('del');
+      await resolveModal(true);
       assert.equal(reqs.at(-1)?.action, 'delete_node');
       assert.equal(reqs.at(-1)?.landing_node_id, 'us-1');
 
-      // B1: reset confirm dialog clearly explains backup + credential-only cleanup
-      confirmResult = false;
-      await clickAction('rst', 'claude-1');
-      assert.match(confirms.at(-1) ?? '', /将先加密备份再仅清理登录凭证文件，保留聊天历史、skills 与配置/);
+      // B1 + R2-2 + R2-3: reset confirm dialog clearly explains isolated slot terminal backup & cleanup
+      triggerAction('rst', 'claude-1');
+      const rstMsg = await resolveModal(false);
+      assert.match(rstMsg, /将先加密备份再仅清理该槽位专属终端登录凭证，保留历史与配置，不改动全局登录/);
 
       // B2: bind sends bind_chain; start sends start_channels
       await clickAction('bind');
@@ -3519,8 +3528,6 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
       delete win.__TAURI_INTERNALS__;
       if (prevEl === undefined) delete globals.Element;
       else globals.Element = prevEl;
-      if (prevConfirm === undefined) delete globals.confirm;
-      else globals.confirm = prevConfirm;
     }
   });
 

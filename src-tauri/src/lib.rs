@@ -7803,6 +7803,15 @@ pub fn run() {
                 }
             };
             app.manage(Arc::clone(&state_for_setup));
+            {
+                let app_handle_for_shield = app.handle().clone();
+                state_for_setup.env_shield.watchdog().set_trip_hook(move |ch, reason| {
+                    let _ = app_handle_for_shield.emit(
+                        "env-shield-tripped",
+                        serde_json::json!({ "channel_id": ch, "reason": reason }),
+                    );
+                });
+            }
 
             // Self-heal Windows autostart registry path if user moved the portable folder
             {

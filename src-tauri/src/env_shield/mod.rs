@@ -1770,33 +1770,20 @@ impl EnvShieldManager {
     }
 
     fn resolve_cli_home_for_slot(&self, slot_id: &str, platform: SlotPlatform) -> Result<PathBuf, AppError> {
-        if platform == SlotPlatform::GeminiWeb {
-            return Err(AppError::Config(
-                "Gemini 网页额度槽位无本地 CLI 登录态，已拒绝执行 CLI 重置/恢复以防误伤 ~/.gemini 配置"
-                    .into(),
-            ));
-        }
-        let home_dir = dirs::home_dir()
-            .ok_or_else(|| AppError::Config("无法定位当前用户主目录".into()))?;
-        let default_dir = match platform {
-            SlotPlatform::Claude => home_dir.join(".claude"),
-            SlotPlatform::Codex => home_dir.join(".codex"),
-            SlotPlatform::GeminiCli => home_dir.join(".gemini"),
-            SlotPlatform::GeminiWeb => unreachable!(),
+        let sub = match platform {
+            SlotPlatform::Claude => "claude",
+            SlotPlatform::Codex => "codex",
+            SlotPlatform::GeminiCli => "gemini",
+            SlotPlatform::GeminiWeb => {
+                return Err(AppError::Config(
+                    "Gemini 网页额度槽位无本地 CLI 登录态，已拒绝执行 CLI 重置/恢复以防误伤 ~/.gemini 配置"
+                        .into(),
+                ));
+            }
         };
-        if default_dir.is_dir() {
-            return Ok(default_dir);
-        }
-        let isolated = match platform {
-            SlotPlatform::Claude => self.shield_dir.join("cli_homes").join(slot_id).join("claude"),
-            SlotPlatform::Codex => self.shield_dir.join("cli_homes").join(slot_id).join("codex"),
-            SlotPlatform::GeminiCli => self.shield_dir.join("cli_homes").join(slot_id).join("gemini"),
-            SlotPlatform::GeminiWeb => unreachable!(),
-        };
-        if isolated.is_dir() {
-            return Ok(isolated);
-        }
-        Ok(default_dir)
+        // R2-2: Always target the slot's isolated capsule CLI directory (matches launch_capsule_terminal),
+        // NEVER touch the user's global ~/.claude, ~/.codex, or ~/.gemini directory.
+        Ok(self.shield_dir.join("cli_homes").join(slot_id).join(sub))
     }
 
     /// Full serialized async entrypoint for `env_shield_save_node_or_chain`:
@@ -1963,10 +1950,10 @@ impl EnvShieldManager {
                 };
                 let cli_dir = self.resolve_cli_home_for_slot(sid, platform)?;
                 if !cli_dir.is_dir() {
-                    return Err(AppError::Config(format!(
-                        "本机尚未初始化该工具配置目录（{}），无需重置",
-                        cli_dir.file_name().and_then(|n| n.to_str()).unwrap_or(".cli")
-                    )));
+                    return Err(AppError::Config(
+                        "该槽位的专属终端隔离目录尚未登录初始化，无需重置（不会改动电脑全局登录配置）"
+                            .into(),
+                    ));
                 }
                 let master_key =
                     load_or_create_shield_master_key(&self.shield_dir).map_err(AppError::Io)?;
@@ -2735,6 +2722,7 @@ proxies:
         let mk_payload = |authuser: u32, label: &str| crate::webquota::session::WebQuotaSessionPayload {
             authuser,
             label: label.to_string(),
+            account_id: None,
             cookies: vec![crate::webquota::session::SessionCookie {
                 name: "__Secure-1PSID".to_string(),
                 value: format!("psid_{}", authuser),
@@ -2761,7 +2749,7 @@ proxies:
         let freeze_err = mgr
             .verify_gemini_web_session_sync(mk_payload(0, "alice@gmail.com"), ShieldTierGroup::Free)
             .expect_err("Ultra -> Free must freeze");
-        assert!(freeze_err.contains("防串号保护已冻结覆盖"));
+        assert!(freeze_err.contains("已冻结覆盖"));
 
         mgr.apply_action(
             SaveNodeChainReq {
@@ -2846,5 +2834,76 @@ proxies:
         assert_eq!(parsed[0].0.flow.as_deref(), Some("xtls-rprx-vision"));
         assert_eq!(parsed[0].0.skip_cert_verify, Some(true));
         assert_eq!(parsed[1].0.sni.as_deref(), Some("tr.sni.net"));
+    }
+
+    #[tokio::test]
+    async fn r2_2_cli_reset_and_restore_target_slot_isolated_home_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shield_dir = tmp.path().join("env_shield");
+        let mgr = EnvShieldManager::new(shield_dir.clone());
+
+        // Uninitialized slot isolated home returns honest error (never touches global ~/.claude)
+        let init_err = mgr
+            .apply_action(
+                SaveNodeChainReq {
+                    action: Some("reset_cli_preserve_assets".into()),
+                    slot_id: Some("claude_primary".into()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("uninitialized slot cli_home must not touch global ~/.claude");
+        assert!(init_err.to_string().contains("专属终端隔离目录尚未登录初始化"));
+
+        // Seed isolated slot CLI home with credentials + user assets
+        let slot_claude_dir = shield_dir.join("cli_homes").join("claude_primary").join("claude");
+        std::fs::create_dir_all(slot_claude_dir.join("projects")).unwrap();
+        std::fs::write(slot_claude_dir.join(".credentials.json"), br#"{"token":"sec123"}"#).unwrap();
+        std::fs::write(slot_claude_dir.join("CLAUDE.md"), b"# My rules").unwrap();
+        std::fs::write(slot_claude_dir.join("projects").join("chat.jsonl"), b"{}").unwrap();
+
+        mgr.apply_action(
+            SaveNodeChainReq {
+                action: Some("reset_cli_preserve_assets".into()),
+                slot_id: Some("claude_primary".into()),
+                ..Default::default()
+            },
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("isolated slot reset must succeed");
+
+        assert!(!slot_claude_dir.join(".credentials.json").exists());
+        assert!(slot_claude_dir.join("CLAUDE.md").exists());
+        assert!(slot_claude_dir.join("projects").join("chat.jsonl").exists());
+
+        // Restore backup recovers credentials into the exact same isolated slot CLI home
+        mgr.apply_action(
+            SaveNodeChainReq {
+                action: Some("restore_cli_backup".into()),
+                slot_id: Some("claude_primary".into()),
+                ..Default::default()
+            },
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("isolated slot restore must succeed");
+        assert_eq!(
+            std::fs::read_to_string(slot_claude_dir.join(".credentials.json")).unwrap(),
+            r#"{"token":"sec123"}"#
+        );
     }
 }
