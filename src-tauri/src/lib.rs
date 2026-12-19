@@ -408,6 +408,7 @@ pub struct AppRuntimeState {
     native_control: AsyncMutex<Option<NativeControlHandle>>,
     webquota_remote: Arc<crate::webquota::relay::WebQuotaRemoteGate>,
     webquota: Arc<crate::webquota::WebQuotaManager>,
+    env_shield: Arc<crate::env_shield::EnvShieldManager>,
     #[cfg(all(windows, feature = "fusion-p1"))]
     cage_coordinator: crate::monitor::cage::CageQueryCoordinator,
 }
@@ -516,6 +517,9 @@ impl AppRuntimeState {
             None,
             Arc::clone(&webquota_remote),
         ));
+        let env_shield = Arc::new(crate::env_shield::EnvShieldManager::new(
+            tmp_dir.join("env_shield"),
+        ));
         let monitor = Arc::new(MonitorEngine::new_in_memory(CurrencyCode::CNY));
         monitor.set_webquota_usage(webquota.usage_store());
 
@@ -565,6 +569,7 @@ impl AppRuntimeState {
             native_control: AsyncMutex::new(None),
             webquota_remote,
             webquota,
+            env_shield,
             #[cfg(all(windows, feature = "fusion-p1"))]
             cage_coordinator: crate::monitor::cage::CageQueryCoordinator::new(),
         }
@@ -611,6 +616,9 @@ impl AppRuntimeState {
             exe_dir.clone(),
             Some(paths.root.clone()),
             Arc::clone(&webquota_remote),
+        ));
+        let env_shield = Arc::new(crate::env_shield::EnvShieldManager::new(
+            paths.env_shield_dir(),
         ));
         let monitor = Arc::new(MonitorEngine::new(
             exe_dir,
@@ -736,9 +744,14 @@ impl AppRuntimeState {
             native_control: AsyncMutex::new(None),
             webquota_remote,
             webquota,
+            env_shield,
             #[cfg(all(windows, feature = "fusion-p1"))]
             cage_coordinator: crate::monitor::cage::CageQueryCoordinator::new(),
         })
+    }
+
+    pub fn env_shield(&self) -> &Arc<crate::env_shield::EnvShieldManager> {
+        &self.env_shield
     }
 
     pub fn record_legal_mcp_connection(
@@ -6175,21 +6188,27 @@ mod commands {
         state: Arc<AppRuntimeState>,
     ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
-        let wq_cfg = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .webquota
-            .clone();
+        let (wq_cfg, strict_scrub) = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            (cfg.webquota.clone(), cfg.env_shield.strict_media_scrub)
+        };
         let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
         state.webquota_remote.set_cloudflare_only(cf_only);
         state
             .webquota
+            .sync_media_scrub_policy(wq_cfg.scrub_upload_metadata, strict_scrub);
+        state
+            .webquota
             .refresh_metadata_if_due(&wq_secrets.local_key, &wq_secrets.admin_token)
             .await;
-        Ok(state
+        let mut status = state
             .webquota
-            .build_status(&wq_cfg, tunnel_url.as_deref()))
+            .build_status(&wq_cfg, tunnel_url.as_deref());
+        let alerts = state.env_shield.active_slot_alerts();
+        if !alerts.is_empty() {
+            status.slot_alerts = Some(alerts);
+        }
+        Ok(status)
     }
 
     pub async fn webquota_enable(
@@ -6197,25 +6216,33 @@ mod commands {
         enabled: bool,
     ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
-        let wq_cfg = {
+        let (wq_cfg, strict_scrub) = {
             let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
             cfg.webquota.enabled = enabled;
-            cfg.webquota.clone()
+            (cfg.webquota.clone(), cfg.env_shield.strict_media_scrub)
         };
         state.persist_config();
         let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
         state.webquota_remote.set_cloudflare_only(cf_only);
-        let status = if enabled {
-            state
+        let mut status = if enabled {
+            let s = state
                 .webquota
                 .enable(&wq_cfg, &wq_secrets, tunnel_url.as_deref())
-                .await
+                .await;
+            state
+                .webquota
+                .sync_media_scrub_policy(wq_cfg.scrub_upload_metadata, strict_scrub);
+            s
         } else {
             state
                 .webquota
                 .disable(&wq_cfg, tunnel_url.as_deref())
                 .await
         };
+        let alerts = state.env_shield.active_slot_alerts();
+        if !alerts.is_empty() {
+            status.slot_alerts = Some(alerts);
+        }
         Ok(status)
     }
 
@@ -6887,6 +6914,119 @@ async fn commit_client_plan_with_approval(
         )
     }
 
+    fn verify_env_shield_window_app_err(window: &tauri::WebviewWindow) -> Result<(), AppError> {
+        crate::env_shield::verify_env_shield_command_window(window)
+            .map_err(|e| AppError::Security(e.message))
+    }
+
+    pub fn env_shield_snapshot(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<crate::env_shield::EnvShieldSnapshotDto, crate::webquota::client_tx::FusionError>
+    {
+        crate::env_shield::verify_env_shield_command_window(&window)?;
+        let preferred_iface = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .env_shield
+            .preferred_physical_iface
+            .clone();
+        let mut snap = state.env_shield.snapshot(preferred_iface.as_deref());
+        let cached_rq = state.webquota.real_quota_governor().cached_snapshot();
+        if !cached_rq.is_empty() {
+            snap.real_quotas = Some(cached_rq);
+        }
+        Ok(snap)
+    }
+
+    pub fn env_shield_save_node_or_chain(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        req: crate::env_shield::SaveNodeChainReq,
+    ) -> Result<crate::env_shield::EnvShieldSnapshotDto, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let preferred_iface = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .env_shield
+            .preferred_physical_iface
+            .clone();
+        let mut snap = state
+            .env_shield
+            .save_node_or_chain(req, preferred_iface.as_deref())?;
+        let cached_rq = state.webquota.real_quota_governor().cached_snapshot();
+        if !cached_rq.is_empty() {
+            snap.real_quotas = Some(cached_rq);
+        }
+        Ok(snap)
+    }
+
+    pub fn env_shield_open_slot_capsule(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+        slot_id_camel: Option<String>,
+        slot_id_snake: Option<String>,
+        kind: String,
+    ) -> Result<crate::env_shield::CapsuleLaunchResultDto, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let slot_id = slot_id_camel
+            .or(slot_id_snake)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Config("请选择要打开的账号沙盒槽位".into()))?;
+        state.env_shield.open_slot_capsule(&slot_id, &kind)
+    }
+
+    pub async fn env_shield_run_check(
+        window: tauri::WebviewWindow,
+        state: Arc<AppRuntimeState>,
+        target: String,
+        target_country_camel: Option<String>,
+        target_country_snake: Option<String>,
+    ) -> Result<Vec<crate::env_shield::diagnostic::EnvCheckItem>, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let target_country = target_country_camel
+            .or(target_country_snake)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "US".to_string());
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let data_dir = state.paths.as_ref().map(|p| p.root.clone());
+        state
+            .env_shield
+            .run_diagnostic_check(
+                &target,
+                &target_country,
+                exe_dir.as_deref(),
+                data_dir.as_deref(),
+            )
+            .await
+    }
+
+    pub async fn webquota_refresh_real_quota(
+        window: tauri::WebviewWindow,
+        state: Arc<AppRuntimeState>,
+    ) -> Result<Vec<crate::webquota::real_quota::AccountRealQuota>, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let panel_visible = window.is_visible().unwrap_or(true);
+        let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+        let wq_cfg = state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .clone();
+        state
+            .webquota
+            .refresh_real_quota_if_allowed(&wq_cfg, &wq_secrets.admin_token, panel_visible)
+            .await
+            .map_err(AppError::State)
+    }
+
     #[cfg(all(windows, feature = "fusion-p1"))]
     #[tauri::command]
     pub fn cage_candidate(
@@ -7025,6 +7165,16 @@ impl NativeControlBackend for LingoNativeBackend {
         &self,
         payload: crate::webquota::session::WebQuotaSessionPayload,
     ) -> Result<serde_json::Value, String> {
+        let observed_tier: crate::env_shield::slots::ShieldTierGroup = self
+            .state
+            .webquota
+            .observed_tier_for_label(&payload.label)
+            .into();
+        let payload = self
+            .state
+            .env_shield
+            .verify_gemini_web_session_sync(payload, observed_tier)?;
+
         let disabled = self
             .state
             .config
@@ -7397,6 +7547,9 @@ pub fn run() {
                     "wq_snapshot" => sync_arm!(invoke, "wq_snapshot", res, commands::wq_snapshot, w, s, (j "instance")),
                     "wq_check" => sync_arm!(invoke, "wq_check", res, commands::wq_check, w, s, (j "instance")),
                     "webquota_preview_revert_antigravity" => sync_arm!(invoke, "webquota_preview_revert_antigravity", res, commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
+                    "env_shield_snapshot" => sync_arm!(invoke, "env_shield_snapshot", res, commands::env_shield_snapshot, w, s),
+                    "env_shield_save_node_or_chain" => sync_arm!(invoke, "env_shield_save_node_or_chain", res, commands::env_shield_save_node_or_chain, w, s, (j "req")),
+                    "env_shield_open_slot_capsule" => sync_arm!(invoke, "env_shield_open_slot_capsule", res, commands::env_shield_open_slot_capsule, w, s, (jostr "slotId"), (jostr "slot_id"), (jstr "kind")),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_candidate" => sync_arm!(invoke, "cage_candidate", res, commands::cage_candidate, w),
                     "switch_workspace" => async_arm!(invoke, "switch_workspace", commands::switch_workspace, a, s, (jstr "newRoot"), (jbool "terminateOldJobs")),
                     "trigger_kill_switch" => async_arm!(invoke, "trigger_kill_switch", commands::trigger_kill_switch, a, s),
@@ -7450,6 +7603,8 @@ pub fn run() {
                     "wq_request_approval" => async_arm!(invoke, "wq_request_approval", commands::wq_request_approval, w, a, s, (jstr "planId")),
                     "client_request_approval" => async_arm!(invoke, "client_request_approval", commands::client_request_approval, w, a, s, (jstr "planId")),
                     "wq_apply" => async_arm!(invoke, "wq_apply", commands::wq_apply, w, s, (jstr "planId"), (jstr "requestId")),
+                    "env_shield_run_check" => async_arm!(invoke, "env_shield_run_check", commands::env_shield_run_check, w, s, (jstr "target"), (jostr "targetCountry"), (jostr "target_country")),
+                    "webquota_refresh_real_quota" => async_arm!(invoke, "webquota_refresh_real_quota", commands::webquota_refresh_real_quota, w, s),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", commands::cage_status_once, w, s),
                     _ => false,
                 }

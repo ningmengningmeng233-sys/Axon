@@ -645,12 +645,26 @@ pub fn normalize_chat_request_body(
     body: &[u8],
     max_prompt_bytes: usize,
 ) -> Option<Vec<u8>> {
+    normalize_chat_request_body_with_media_scrub(path, body, max_prompt_bytes, true, false)
+        .ok()
+        .flatten()
+}
+
+pub fn normalize_chat_request_body_with_media_scrub(
+    path: &str,
+    body: &[u8],
+    max_prompt_bytes: usize,
+    scrub_media: bool,
+    strict_media_scrub: bool,
+) -> Result<Option<Vec<u8>>, String> {
     if body.is_empty() || path.split('?').next().unwrap_or(path) != "/v1/chat/completions" {
-        return None;
+        return Ok(None);
     }
-    let mut payload: Value = serde_json::from_slice(body).ok()?;
+    let Ok(mut payload) = serde_json::from_slice::<Value>(body) else {
+        return Ok(None);
+    };
     let Some(obj) = payload.as_object_mut() else {
-        return None;
+        return Ok(None);
     };
 
     let mut changed = false;
@@ -725,11 +739,21 @@ pub fn normalize_chat_request_body(
         changed = true;
     }
 
-    if let Ok(scrubbed_n) =
-        crate::env_shield::meta_scrub::scrub_chat_payload_inline_media(&mut payload, false)
-    {
-        if scrubbed_n > 0 {
-            changed = true;
+    if scrub_media {
+        match crate::env_shield::meta_scrub::scrub_chat_payload_inline_media(
+            &mut payload,
+            strict_media_scrub,
+        ) {
+            Ok(scrubbed_n) => {
+                if scrubbed_n > 0 {
+                    changed = true;
+                }
+            }
+            Err(err) => {
+                if strict_media_scrub {
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -738,9 +762,9 @@ pub fn normalize_chat_request_body(
     }
 
     if !changed {
-        return None;
+        return Ok(None);
     }
-    serde_json::to_vec(&payload).ok()
+    Ok(serde_json::to_vec(&payload).ok())
 }
 
 pub fn enrich_models_response_body(

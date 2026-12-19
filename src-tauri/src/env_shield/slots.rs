@@ -37,6 +37,28 @@ impl ShieldTierGroup {
     }
 }
 
+impl From<crate::webquota::real_quota::AccountTierGroup> for ShieldTierGroup {
+    fn from(value: crate::webquota::real_quota::AccountTierGroup) -> Self {
+        match value {
+            crate::webquota::real_quota::AccountTierGroup::Ultra => Self::Ultra,
+            crate::webquota::real_quota::AccountTierGroup::Pro => Self::Pro,
+            crate::webquota::real_quota::AccountTierGroup::Free => Self::Free,
+            crate::webquota::real_quota::AccountTierGroup::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<ShieldTierGroup> for crate::webquota::real_quota::AccountTierGroup {
+    fn from(value: ShieldTierGroup) -> Self {
+        match value {
+            ShieldTierGroup::Ultra => Self::Ultra,
+            ShieldTierGroup::Pro => Self::Pro,
+            ShieldTierGroup::Free => Self::Free,
+            ShieldTierGroup::Unknown => Self::Unknown,
+        }
+    }
+}
+
 pub type AccountTierGroup = ShieldTierGroup;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

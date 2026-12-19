@@ -89,6 +89,12 @@ pub struct AccountSlotDto {
     pub active_alert: Option<SlotSyncAlert>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotAlertSummaryDto {
+    pub label: String,
+    pub alert: SlotSyncAlert,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvShieldSnapshotDto {
     pub enabled: bool,
@@ -99,11 +105,42 @@ pub struct EnvShieldSnapshotDto {
     pub active_landing_node_id: Option<String>,
     pub nodes: Vec<EnvNodeSummaryDto>,
     pub slots: Vec<AccountSlotDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_quotas: Option<Vec<crate::webquota::real_quota::AccountRealQuota>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_checks: Option<Vec<EnvCheckItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone_checks: Option<Vec<EnvCheckItem>>,
     pub tripped_reason: Option<String>,
+}
+
+/// Validates caller window label ∈ `{"dashboard", "main"}` and URL origin matches
+/// the bundled local application page (`dashboard.html` / `index.html`).
+/// Rejects `ball`, `edge-dock`, `ball-menu`, `approve` and any remote/HTTP origin with zero side effects.
+pub fn verify_env_shield_window_label_and_url(
+    label: &str,
+    url_str: &str,
+    is_dev: bool,
+) -> Result<(), crate::webquota::client_tx::FusionError> {
+    crate::webquota::client_tx::verify_app_window_origin(
+        label,
+        url_str,
+        is_dev,
+        true,
+        "当前窗口无权访问可信环境与真实额度控制面",
+        crate::webquota::client_tx::FusionErrorCode::Denied,
+    )
+}
+
+pub fn verify_env_shield_command_window(
+    window: &tauri::WebviewWindow,
+) -> Result<(), crate::webquota::client_tx::FusionError> {
+    crate::webquota::client_tx::verify_app_command_window(
+        window,
+        true,
+        "当前窗口无权访问可信环境与真实额度控制面",
+        crate::webquota::client_tx::FusionErrorCode::Denied,
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -379,10 +416,65 @@ impl EnvShieldManager {
             active_landing_node_id: st.active_landing_node_id,
             nodes: nodes_dto,
             slots: slots_dto,
+            real_quotas: None,
             host_checks,
             phone_checks,
             tripped_reason: first_tripped,
         }
+    }
+
+    /// Pure in-memory read of any active anti-mixup / tier-downgrade slot freeze alerts.
+    pub fn active_slot_alerts(&self) -> Vec<SlotAlertSummaryDto> {
+        let Ok(st) = self.state.read() else {
+            return Vec::new();
+        };
+        st.slots
+            .iter()
+            .filter_map(|s| {
+                s.active_alert.as_ref().map(|a| SlotAlertSummaryDto {
+                    label: s.label.clone(),
+                    alert: a.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Enforces `GeminiWeb` slot anti-mixup & paid-to-Free downgrade freeze guard on incoming
+    /// browser extension session pushes, persisting newly bound identity fingerprints or freeze alerts.
+    pub fn verify_gemini_web_session_sync(
+        &self,
+        payload: crate::webquota::session::WebQuotaSessionPayload,
+        observed_tier: ShieldTierGroup,
+    ) -> Result<crate::webquota::session::WebQuotaSessionPayload, String> {
+        let mut st = self
+            .state
+            .write()
+            .map_err(|_| "可信环境状态锁异常".to_string())?;
+        let req_label = payload.label.trim().to_string();
+        let slot_idx = st
+            .slots
+            .iter()
+            .position(|s| {
+                s.platform == SlotPlatform::GeminiWeb && !req_label.is_empty() && s.label == req_label
+            })
+            .or_else(|| {
+                st.slots
+                    .iter()
+                    .position(|s| s.platform == SlotPlatform::GeminiWeb)
+            });
+
+        let Some(idx) = slot_idx else {
+            return crate::webquota::session::sanitize_session_payload(payload);
+        };
+
+        let res = crate::webquota::session::verify_and_sanitize_slot_session_sync(
+            payload,
+            &mut st.slots[idx],
+            None,
+            observed_tier,
+        );
+        let _ = self.persist_topology(&st);
+        res
     }
 
     /// Saves a static residential/relay node or binds a `front -> landing` chain onto slots,

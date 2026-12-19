@@ -10,8 +10,8 @@ use crate::webquota::guard::{
 use crate::webquota::instance::OwnConversationTracker;
 use crate::webquota::normalize::{
     enrich_models_response_body, is_proxy_unavailable_error, is_retryable_sse_error,
-    is_transient_502_error, normalize_chat_request_body, sanitize_upstream_400_message,
-    DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
+    is_transient_502_error, normalize_chat_request_body_with_media_scrub,
+    sanitize_upstream_400_message, DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
 };
 use crate::webquota::supervisor::{reset_cooled_proxies, tcp_probe_addr};
 use crate::webquota::usage::WebQuotaUsageStore;
@@ -322,6 +322,8 @@ pub struct RelayRuntime {
     conv_tracker: RwLock<Option<Arc<OwnConversationTracker>>>,
     budget_mode: RwLock<BudgetMode>,
     guard_mode: RwLock<GuardMode>,
+    scrub_upload_metadata: AtomicBool,
+    strict_media_scrub: AtomicBool,
     last_stream_outcome: Arc<RwLock<Option<StreamOutcome>>>,
 }
 
@@ -373,6 +375,8 @@ impl RelayRuntime {
             conv_tracker: RwLock::new(None),
             budget_mode: RwLock::new(BudgetMode::Apply),
             guard_mode: RwLock::new(GuardMode::Observe),
+            scrub_upload_metadata: AtomicBool::new(true),
+            strict_media_scrub: AtomicBool::new(false),
             last_stream_outcome: Arc::new(RwLock::new(None)),
         })
     }
@@ -385,6 +389,22 @@ impl RelayRuntime {
     pub fn set_v23_modes(&self, budget_mode: BudgetMode, guard_mode: GuardMode) {
         *self.budget_mode.write().unwrap_or_else(|p| p.into_inner()) = budget_mode;
         *self.guard_mode.write().unwrap_or_else(|p| p.into_inner()) = guard_mode;
+    }
+
+    pub fn with_media_scrub_policy(
+        self,
+        scrub_upload_metadata: bool,
+        strict_media_scrub: bool,
+    ) -> Self {
+        self.set_media_scrub_policy(scrub_upload_metadata, strict_media_scrub);
+        self
+    }
+
+    pub fn set_media_scrub_policy(&self, scrub_upload_metadata: bool, strict_media_scrub: bool) {
+        self.scrub_upload_metadata
+            .store(scrub_upload_metadata, Ordering::SeqCst);
+        self.strict_media_scrub
+            .store(strict_media_scrub, Ordering::SeqCst);
     }
 
     pub fn budget_mode(&self) -> BudgetMode {
@@ -625,9 +645,26 @@ impl RelayRuntime {
         let has_declared_tools = !declared_tools.is_empty();
 
         let forward_body = if method == Method::POST && !budgeted_body.is_empty() {
-            normalize_chat_request_body(&path_and_query, &budgeted_body, MAX_INLINE_PROMPT_BYTES)
-                .map(Bytes::from)
-                .unwrap_or(budgeted_body)
+            let scrub_media = self.scrub_upload_metadata.load(Ordering::SeqCst);
+            let strict_scrub = self.strict_media_scrub.load(Ordering::SeqCst);
+            match normalize_chat_request_body_with_media_scrub(
+                &path_and_query,
+                &budgeted_body,
+                MAX_INLINE_PROMPT_BYTES,
+                scrub_media,
+                strict_scrub,
+            ) {
+                Ok(Some(clean)) => Bytes::from(clean),
+                Ok(None) => budgeted_body,
+                Err(err) => {
+                    return relay_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "media_metadata_scrub_rejected",
+                        Some("media_metadata_scrub_rejected"),
+                        &err,
+                    );
+                }
+            }
         } else {
             budgeted_body
         };

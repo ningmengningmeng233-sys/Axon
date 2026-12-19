@@ -134,6 +134,10 @@ pub struct WebQuotaStatus {
     pub last_error: Option<String>,
     pub proxy_ok: bool,
     pub extension_last_sync_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_quotas: Option<Vec<AccountRealQuota>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_alerts: Option<Vec<crate::env_shield::SlotAlertSummaryDto>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +304,37 @@ impl WebQuotaManager {
 
     pub fn wq_planner(&self) -> &Arc<WqPlanCoordinator> {
         &self.wq_planner
+    }
+
+    pub fn sync_media_scrub_policy(&self, scrub_upload_metadata: bool, strict_media_scrub: bool) {
+        if let Some(ref rt) = *self.relay_runtime.read().unwrap_or_else(|p| p.into_inner()) {
+            rt.set_media_scrub_policy(scrub_upload_metadata, strict_media_scrub);
+        }
+    }
+
+    pub fn observed_tier_for_label(&self, label: &str) -> self::real_quota::AccountTierGroup {
+        let cached = self.real_quota.cached_snapshot();
+        if cached.is_empty() {
+            return self::real_quota::AccountTierGroup::Unknown;
+        }
+        let clean = label.trim();
+        if !clean.is_empty() {
+            if let Some(&aid) = self
+                .account_ids_cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(clean)
+            {
+                if let Some(found) = cached.iter().find(|q| q.account_id == aid as i64) {
+                    return found.tier_group;
+                }
+            }
+        }
+        if cached.len() == 1 {
+            cached[0].tier_group
+        } else {
+            self::real_quota::AccountTierGroup::Unknown
+        }
     }
 
     pub fn instance_id(&self) -> &str {
@@ -519,6 +554,7 @@ impl WebQuotaManager {
                 {
                     Ok((rt, bound)) => {
                         rt.set_v23_modes(cfg.budget_mode, cfg.guard_mode);
+                        rt.set_media_scrub_policy(cfg.scrub_upload_metadata, false);
                         self.route_table.publish_route(
                             self.instance_id.clone(),
                             WebQuotaMode::Attached,
@@ -626,6 +662,7 @@ impl WebQuotaManager {
                 {
                     Ok((rt, bound)) => {
                         rt.set_v23_modes(cfg.budget_mode, cfg.guard_mode);
+                        rt.set_media_scrub_policy(cfg.scrub_upload_metadata, false);
                         self.install_recovery_route_publisher(
                             Arc::clone(&rt),
                             bound,
@@ -1586,6 +1623,12 @@ impl WebQuotaManager {
 
         let sync_ms = self.extension_last_sync_ms.load(Ordering::SeqCst);
         let extension_last_sync_ms = if sync_ms > 0 { Some(sync_ms) } else { None };
+        let cached_rq = self.real_quota.cached_snapshot();
+        let real_quotas = if cached_rq.is_empty() {
+            None
+        } else {
+            Some(cached_rq)
+        };
 
         WebQuotaStatus {
             enabled: cfg.enabled,
@@ -1609,6 +1652,8 @@ impl WebQuotaManager {
             last_error: last_err,
             proxy_ok: self.proxy_ok.load(Ordering::SeqCst),
             extension_last_sync_ms,
+            real_quotas,
+            slot_alerts: None,
         }
     }
 
