@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod client_tx;
 pub mod connect;
 pub mod discovery;
