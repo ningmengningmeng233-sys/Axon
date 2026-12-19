@@ -1,6 +1,7 @@
 pub mod config_gen;
 pub mod mihomo_bin;
 pub mod net_iface;
+pub mod watchdog;
 
 use crate::AppError;
 use serde::{Deserialize, Serialize};
