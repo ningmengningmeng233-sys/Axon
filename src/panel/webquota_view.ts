@@ -1253,7 +1253,8 @@ export function createWebQuotaView(
       loading = false;
       setStatus(next);
       void envShieldCtrl.refresh(true);
-      render();
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      if (!(silent && ae && envShieldHost.contains(ae))) render();
     } catch (err) {
       if (disposed) return;
       loading = false;

@@ -3291,3 +3291,20 @@ test('bundle_size_stays_under_840_kib_with_env_shield_views', () => {
     assert.ok(totalBytes <= 860_160, `dist/ must stay <= 860,160 B (840 KiB), got ${totalBytes} B`);
   }
 });
+
+test('env_shield_form_preserves_input_on_silent_refresh_and_buttons_stay_compact', async () => {
+  const esMod: typeof import('./env_shield_view.ts') = await import('./env_shield_view.ts');
+  const html = esMod.renderEnvShieldThreeStepCard({
+    ...esMod.createEmptyEnvShieldSnapshot(),
+    host_checks: [
+      { id: 'h1', title: '账号专属隔离端口连通性长标题测试项', passed: false, severity: 'warn', summary: '未启动', fix_hint: null },
+    ],
+  });
+  assert.match(html, /体检本机环境（需留意 1 项）/);
+  assert.doesNotMatch(html, /体检本机环境（账号专属隔离端口连通性长标题测试项）/);
+
+  const root = new URL('../../', import.meta.url);
+  const esSrc = readFileSync(new URL('src/panel/env_shield_view.ts', root), 'utf8');
+  assert.match(esSrc, /if \(silent && \(formMode !== 'none' \|\| isEditing\(\)\)\) return;/);
+  assert.match(esSrc, /暂无可查询的网页额度账号/);
+});

@@ -76,9 +76,7 @@ function chkLabel(base: string, items: ReadonlyArray<EnvCheckItemDto> | undefine
   if (busy) return `${base}（检查中…）`;
   if (!items?.length) return base;
   const ok = items.filter((i) => i.passed).length;
-  if (ok === items.length) return `${base}（${ok}/${items.length} 绿灯）`;
-  const bad = items.find((i) => !i.passed);
-  return `${base}（${bad ? bad.title : `需留意 ${items.length - ok} 项`}）`;
+  return ok === items.length ? `${base}（${ok}/${items.length} 绿灯）` : `${base}（需留意 ${items.length - ok} 项）`;
 }
 
 function chkListHtml(title: string, items: ReadonlyArray<EnvCheckItemDto> | undefined): string {
@@ -166,7 +164,7 @@ export function renderEnvShieldThreeStepCard(
     snap.nodes.length > 0,
     '第一步：节点与低延迟链',
     '高速节点带静态住宅 IP 降低延迟，直走物理网卡绕开本机 Clash 二次套娃。',
-    `<div class="es-chain-row">${btn('ctrl-btn', 'data-es-act="toggle-sub"', '导入订阅')}${btn('ctrl-btn', 'data-es-act="toggle-add"', '+ 静态住宅 IP')}<span class="wq-muted-meta">前置加速：</span><select class="es-sel" aria-label="前置加速节点" data-es-role="front"${dis}>${optsOf(snap.active_front_node_id, '不挂前置（直连落地）', false)}</select><span class="wq-muted-meta">→ 落地：</span><select class="es-sel" aria-label="落地住宅节点" data-es-role="landing"${dis}>${optsOf(snap.active_landing_node_id, '选择落地住宅节点', true)}</select>${btn('ctrl-btn wq-btn-primary', 'data-es-act="bind-chain"', '应用链路')}</div>${formHtml}`,
+    `<div class="wq-btn-row">${btn('ctrl-btn', 'data-es-act="toggle-sub"', '导入订阅')}${btn('ctrl-btn', 'data-es-act="toggle-add"', '+ 静态住宅 IP')}</div>${formHtml}<div class="es-chain-row"><span class="wq-muted-meta">前置加速</span><select class="es-sel" aria-label="前置加速节点" data-es-role="front"${dis}>${optsOf(snap.active_front_node_id, '不挂前置（直连落地）', false)}</select><span class="wq-muted-meta">→ 落地</span><select class="es-sel" aria-label="落地住宅节点" data-es-role="landing"${dis}>${optsOf(snap.active_landing_node_id, '选择落地住宅节点', true)}</select>${btn('ctrl-btn wq-btn-primary', 'data-es-act="bind-chain"', '应用链路')}</div>`,
   )}${step(
     2,
     snap.protected_channels > 0 && !drifts.length,
@@ -216,7 +214,13 @@ export function createEnvShieldSection(
     if (act === 'toggle-sub' || act === 'toggle-add' || act === 'close-form') {
       const next: EnvShieldFormMode = act === 'toggle-sub' ? 'sub' : act === 'toggle-add' ? 'add' : 'none';
       formMode = formMode === next ? 'none' : next;
-      return render();
+      render();
+      if (formMode !== 'none') {
+        const formEl = host.querySelector<HTMLElement>('.es-form');
+        formEl?.scrollIntoView?.({ block: 'nearest' });
+        formEl?.querySelector<HTMLInputElement>('input')?.focus?.();
+      }
+      return;
     }
     if (act === 'bind-chain') {
       const front = host.querySelector<HTMLSelectElement>('[data-es-role="front"]')?.value || null;
@@ -260,7 +264,7 @@ export function createEnvShieldSection(
         const qs = await ipc.webquotaRefreshRealQuota();
         snap = { ...snap, real_quotas: qs };
         opts.onQuotaUpdated?.(qs);
-        toast('已同步真实 5h / 周剩余额度');
+        toast(qs.length ? `已同步 ${qs.length} 个账号的真实 5h / 周剩余额度` : '暂无可查询的网页额度账号，请先启用网页额度并登录');
       });
     }
     const cap = el.dataset.esCapsule, sid = el.dataset.slot;
@@ -283,6 +287,11 @@ export function createEnvShieldSection(
     }
   };
 
+  const isEditing = () => {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    return Boolean(ae && host.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName));
+  };
+
   const refresh = async (silent = false) => {
     if (disposed || !isTauriRuntime()) return render();
     try {
@@ -298,6 +307,7 @@ export function createEnvShieldSection(
     } catch (e) {
       if (!silent) toast(formatIpcError(e));
     }
+    if (silent && (formMode !== 'none' || isEditing())) return;
     render();
   };
 
