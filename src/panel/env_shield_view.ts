@@ -191,7 +191,11 @@ export function renderEnvShieldThreeStepCard(
 
 export function createEnvShieldSection(
   host: HTMLElement,
-  opts: { showToast?: (msg: string) => void; onQuotaUpdated?: (quotas: AccountRealQuotaDto[]) => void } = {},
+  opts: {
+    showToast?: (msg: string) => void;
+    onQuotaUpdated?: (quotas: AccountRealQuotaDto[]) => void;
+    onSnapshotChange?: (snap: EnvShieldSnapshotDto) => void;
+  } = {},
 ): EnvShieldController {
   let disposed = false, formMode: EnvShieldFormMode = 'none', busyKey = '', showAllChecks = false;
   let snap = createEmptyEnvShieldSnapshot();
@@ -219,6 +223,7 @@ export function createEnvShieldSection(
   const mut = (k: string, req: SaveNodeChainReq, msg: string | (() => string), close?: boolean) =>
     void run(k, async () => {
       snap = await ipc.envShieldSaveNodeOrChain(req);
+      opts.onSnapshotChange?.(snap);
       if (close) formMode = 'none';
       toast(typeof msg === 'function' ? msg() : msg);
     });
@@ -315,6 +320,7 @@ export function createEnvShieldSection(
         const items = await ipc.envShieldRunCheck(chk, cc);
         showAllChecks = true;
         snap = chk === 'host' ? { ...snap, host_checks: items } : { ...snap, phone_checks: items };
+        opts.onSnapshotChange?.(snap);
         const ok = items.filter((i) => i.passed).length;
         toast(ok === items.length ? `通过（${ok}/${items.length} 绿灯）` : `${items.length - ok} 项需留意`);
       });
@@ -344,6 +350,7 @@ export function createEnvShieldSection(
         phone_checks: next.phone_checks ?? snap.phone_checks,
         real_quotas: next.real_quotas ?? snap.real_quotas,
       };
+      opts.onSnapshotChange?.(snap);
       if (next.real_quotas?.length) opts.onQuotaUpdated?.([...next.real_quotas]);
     } catch (e) {
       if (!silent) toast(formatIpcError(e));

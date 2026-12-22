@@ -2144,6 +2144,7 @@ class FakeAnim {
 class FakeDomNode {
   tagName: string;
   className = '';
+  id = '';
   classList = new FakeClassList();
   style = new FakeStyle();
   dataset: Record<string, string> = {};
@@ -2207,6 +2208,28 @@ class FakeDomNode {
   appendChild(node: FakeDomNode): FakeDomNode {
     this.append(node);
     return node;
+  }
+  insertBefore(node: FakeDomNode, ref: FakeDomNode | null): FakeDomNode {
+    if (node.parentNode) {
+      node.parentNode.children = node.parentNode.children.filter((c) => c !== node);
+    }
+    node.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx < 0) this.children.push(node);
+    else this.children.splice(idx, 0, node);
+    return node;
+  }
+  querySelectorAll(sel: string): FakeDomNode[] {
+    const out: FakeDomNode[] = [];
+    const walk = (n: FakeDomNode) => {
+      for (const c of n.children) {
+        if (sel === 'button[data-tb-id]' && c.tagName === 'BUTTON' && c.dataset.tbId) out.push(c);
+        else if (sel.startsWith('.') && (c.classList.contains(sel.slice(1)) || c.className.split(/\s+/).includes(sel.slice(1)))) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
   }
   focus() {}
   prepend(...nodes: FakeDomNode[]) {
@@ -2327,6 +2350,7 @@ function withDomEnv<T>(
   const docObj = Object.assign(docNode, {
     hidden: false,
     body,
+    documentElement: new FakeDomNode('HTML'),
     createElement: (tag: string) => new FakeDomNode(tag),
     createElementNS: (_ns: string, tag: string) => new FakeDomNode(tag),
     elementFromPoint: opts.elementFromPoint ?? (() => null),
@@ -3608,4 +3632,215 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
   assert.doesNotMatch(setupPs1, /LingoBall-v2/);
   assert.doesNotMatch(orbSrc, /7 款灵珠缩略图/);
   assert.doesNotMatch(mainSrc, /7 款灵珠皮肤/);
+});
+
+test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time toolbox, and few-item auto-expand contracts', async () => {
+  const root = new URL('../../', import.meta.url);
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const { buildToolboxItems } = await import('./toolbox_view.ts');
+  const { resolveDeepItemExpanded, toggleDeepItemExpanded } = await import('./analytics_views.ts');
+
+  // 1. Slim 2-row bridge bar & removal of noodle .bridge-hub-row
+  assert.doesNotMatch(indexHtml, /class="bridge-hub-row"/);
+  assert.match(indexHtml, /class="bridge-ws-row"[\s\S]*?id="btn-ws-full-auto"/);
+  assert.match(panelCss, /\.shell\.is-xl-panel\s+\.bridge-ws-row\s*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(panelCss, /\.shell\.is-xl-panel\s+\.fa-pill\s*\{[^}]*max-width:\s*224px/);
+  assert.match(panelCss, /\.shell\.is-xl-panel\s+:is\([^)]*\.fa-desc[^)]*\.ws-exc-trust/);
+  assert.match(panelCss, /\.shell\.is-xl-panel\s+\.fa-switch\s*\{\s*width:\s*32px;\s*height:\s*18px\s*\}/);
+
+  // 2. Widescreen 2-column workspace + right toolbox rail + narrow home & view entries
+  assert.match(indexHtml, /class="panel-workspace"[\s\S]*?class="panel-main-col"[\s\S]*?id="panel-toolbox-view"[\s\S]*?id="panel-toolbox-rail"/);
+  assert.match(indexHtml, /id="panel-toolbox-rail"[\s\S]*?id="btn-open-hub-wizard"/);
+  assert.match(indexHtml, /id="card-toolbox"[^>]*data-module-id="toolbox"/);
+  assert.match(indexHtml, /id="view-switcher-menu"[\s\S]*?data-panel-view="toolbox"/);
+  assert.match(indexHtml, /class="footer-quick-pills"[\s\S]*?data-panel-view="toolbox"/);
+  assert.match(panelCss, /\.shell\.is-xl-panel\s+\.panel-workspace\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+316px/);
+  assert.match(panelCss, /\.shell\.is-xl-panel\s+#card-toolbox\{display:none\}/);
+  assert.match(panelCss, /\.es-card\.is-spotlight\s*\{/);
+
+  // 3. Toolbox 6 cards real-time status model (idle / active / warn)
+  const idleItems = buildToolboxItems({
+    appSnap: null,
+    webQuota: null,
+    envShield: null,
+    sessionGroupsCount: 0,
+    undoableCount: 0,
+    appearanceLabel: '黑曜光学',
+  });
+  assert.deepEqual(
+    idleItems.map((i) => i.id),
+    ['webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'undo-sessions', 'orb-rules'],
+  );
+  assert.deepEqual(
+    idleItems.map((i) => [i.status, i.tone]),
+    [
+      ['未启用', 'idle'],
+      ['按需开启', 'idle'],
+      ['待配对', 'idle'],
+      ['辨真假 · 测速', 'info'],
+      ['待机', 'idle'],
+      ['黑曜光学', 'info'],
+    ],
+  );
+
+  const liveItems = buildToolboxItems({
+    appSnap: {
+      kill_switched: false,
+      tunnel_state: { phase: 'Online', url: 'https://x.test', latency_ms: 42 },
+    } as never,
+    webQuota: {
+      enabled: true,
+      stage: 'running',
+      proxy_ok: true,
+      accounts: [
+        { authuser: 0, label: 'a', health: 'ok' },
+        { authuser: 1, label: 'b', health: 'healthy' },
+      ],
+      models: ['gemini-2.5-pro'],
+      today_tokens: 1000,
+      relay_port: 18084,
+      local_base_url: 'http://127.0.0.1:18084/v1',
+      remote_enabled: false,
+      remote_url: null,
+      last_error: null,
+      extension_last_sync_ms: null,
+      gateway: { state: 'running' },
+    } as unknown as WebQuotaStatus,
+    envShield: {
+      enabled: true,
+      protected_channels: 2,
+      clash_bypass_active: true,
+      physical_iface: null,
+      active_front_node_id: null,
+      active_landing_node_id: null,
+      nodes: [],
+      slots: [],
+    },
+    sessionGroupsCount: 3,
+    undoableCount: 1,
+    appearanceLabel: '白昼冷晶',
+  });
+  assert.deepEqual(
+    liveItems.map((i) => [i.status, i.tone]),
+    [
+      ['运行中 · 2 账号', 'ok'],
+      ['保护中', 'ok'],
+      ['已在线', 'ok'],
+      ['辨真假 · 测速', 'info'],
+      ['3 组可回看', 'ok'],
+      ['白昼冷晶', 'info'],
+    ],
+  );
+
+  const warnItems = buildToolboxItems({
+    appSnap: {
+      kill_switched: true,
+      tunnel_state: { phase: 'Off' },
+    } as never,
+    webQuota: {
+      enabled: true,
+      stage: 'error',
+      proxy_ok: false,
+      accounts: [],
+      models: [],
+      today_tokens: 0,
+      relay_port: 18084,
+      local_base_url: '',
+      remote_enabled: false,
+      remote_url: null,
+      last_error: 'proxy missing',
+      extension_last_sync_ms: null,
+      gateway: { state: 'stopped' },
+    } as unknown as WebQuotaStatus,
+    envShield: {
+      enabled: true,
+      protected_channels: 0,
+      tripped_reason: '出口 IP 漂移',
+      clash_bypass_active: false,
+      physical_iface: null,
+      active_front_node_id: null,
+      active_landing_node_id: null,
+      nodes: [],
+      slots: [],
+    },
+    sessionGroupsCount: 0,
+    undoableCount: 2,
+    appearanceLabel: '烟熏玻璃',
+  });
+  assert.equal(warnItems[0].tone, 'warn');
+  assert.equal(warnItems[1].status, '需留意');
+  assert.equal(warnItems[1].tone, 'warn');
+  assert.equal(warnItems[2].status, '已断开');
+  assert.equal(warnItems[4].status, '2 处可还原');
+
+  // 4. Few-item auto-expand (<= 3 items auto-expand; manual collapse/re-expand works; > 3 stays single accordion)
+  assert.equal(resolveDeepItemExpanded('antigravity', 2, null, new Set()), true);
+  assert.equal(resolveDeepItemExpanded('zcode', 2, null, new Set()), true);
+  const afterCollapse = toggleDeepItemExpanded('antigravity', 2, null, new Set());
+  assert.equal(resolveDeepItemExpanded('antigravity', 2, afterCollapse.expandedId, afterCollapse.collapsedIds), false);
+  assert.equal(resolveDeepItemExpanded('zcode', 2, afterCollapse.expandedId, afterCollapse.collapsedIds), true);
+  const afterReExpand = toggleDeepItemExpanded('antigravity', 2, afterCollapse.expandedId, afterCollapse.collapsedIds);
+  assert.equal(resolveDeepItemExpanded('antigravity', 2, afterReExpand.expandedId, afterReExpand.collapsedIds), true);
+
+  assert.equal(resolveDeepItemExpanded('antigravity', 4, null, new Set()), false);
+  const afterLargeClick = toggleDeepItemExpanded('antigravity', 4, null, new Set());
+  assert.equal(resolveDeepItemExpanded('antigravity', 4, afterLargeClick.expandedId, afterLargeClick.collapsedIds), true);
+  assert.equal(resolveDeepItemExpanded('zcode', 4, afterLargeClick.expandedId, afterLargeClick.collapsedIds), false);
+
+  // 5. Behavioral DOM test: renderToolboxRail adopts #btn-open-hub-wizard & dispatches all 6 clicks
+  const { renderToolboxRail } = await import('./toolbox_view.ts');
+  const { renderToolsDeepView } = await import('./analytics_views.ts');
+  await withDomEnv({}, ({ doc }) => {
+    const railList = doc.createElement('div');
+    const railMeta = doc.createElement('span');
+    const preWizard = doc.createElement('button');
+    preWizard.id = 'btn-open-hub-wizard';
+    preWizard.dataset.tbId = 'hub-wizard';
+    railList.append(preWizard);
+    const hits: string[] = [];
+    const actions = {
+      onOpenWebQuota: () => hits.push('webquota'),
+      onOpenEnvShield: () => hits.push('env-shield'),
+      onOpenHubWizard: () => hits.push('hub-wizard'),
+      onOpenFingerprint: () => hits.push('fingerprint'),
+      onOpenSessions: () => hits.push('undo-sessions'),
+      onOpenOrbRules: () => hits.push('orb-rules'),
+    };
+    renderToolboxRail(
+      railList as unknown as HTMLElement,
+      railMeta as unknown as HTMLElement,
+      liveItems,
+      actions,
+      false,
+    );
+    assert.equal(railList.children.length, 6);
+    assert.equal(railList.children[2], preWizard, 'rail must adopt existing #btn-open-hub-wizard node');
+    assert.equal(railMeta.textContent, '4 项在线');
+    for (const child of railList.children) child.dispatch('click');
+    assert.deepEqual(hits, ['webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'undo-sessions', 'orb-rules']);
+
+    // Behavioral DOM test: renderToolsDeepView auto-expands 2 software items by default
+    const toolsHost = doc.createElement('div');
+    const mon = createEmptyMonitorSnapshot('CNY');
+    mon.periods.today.total_tokens = 2000;
+    mon.periods.today.cost_usd = 0.2;
+    mon.periods.today.clients = [
+      { id: 'antigravity', label: 'Antigravity', source: 'tokscale', total_tokens: 1200, input_tokens: 800, output_tokens: 200, cache_read_tokens: 200, cache_write_tokens: 0, reasoning_tokens: 0, cost_usd: 0.12, message_count: 2, ms_per_1k_tokens: null, models: [] },
+      { id: 'zcode', label: 'ZCode', source: 'tokscale', total_tokens: 800, input_tokens: 600, output_tokens: 150, cache_read_tokens: 50, cache_write_tokens: 0, reasoning_tokens: 0, cost_usd: 0.08, message_count: 1, ms_per_1k_tokens: null, models: [] },
+    ];
+    renderToolsDeepView(
+      toolsHost as unknown as HTMLElement,
+      mon,
+      'today',
+      'CNY',
+      { sortBy: 'tokens', expandedToolId: null, collapsedToolIds: new Set() },
+      { onChangePeriod: () => {}, onChangeSort: () => {}, onToggleExpand: () => {}, onOpenWideDashboard: () => {} },
+    );
+    const listEl = toolsHost.children[2];
+    assert.equal(listEl.children.length, 2);
+    assert.equal(listEl.children[0].className.includes('expanded'), true);
+    assert.equal(listEl.children[1].className.includes('expanded'), true);
+  });
 });

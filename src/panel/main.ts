@@ -26,6 +26,7 @@ import {
   renderToolsDeepView,
   renderTrendsCompareView,
   resolveUsageViewState,
+  toggleDeepItemExpanded,
   type ModelsViewState,
   type ProjectsViewState,
   type ToolsViewState,
@@ -33,13 +34,19 @@ import {
 } from './analytics_views.ts';
 import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
 import {
+  buildToolboxItems,
+  renderToolboxHomeCard,
+  renderToolboxRail,
+  renderToolboxView,
+} from './toolbox_view.ts';
+import {
   createWebQuotaView,
   renderWebQuotaHomeCard,
   type WebQuotaController,
 } from './webquota_view.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
-import { renderIcon } from '../shared/icons.ts';
+import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
   askConfirm,
   classifyActionableError,
@@ -62,6 +69,7 @@ import {
   type BallStateEvent,
   type CheckpointSummary,
   type CurrencyCode,
+  type EnvShieldSnapshotDto,
   type ExportFormat,
   type HomeModuleId,
   type HomeModulePref,
@@ -224,7 +232,7 @@ const CH_META: ReadonlyArray<readonly [TunnelKind, string, string]> = [
   ['none', '本机', '仅本机使用'],
 ];
 
-type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions' | 'webquota';
+type ActivePanelView = 'home' | 'tools' | 'projects' | 'models' | 'trends' | 'sessions' | 'webquota' | 'toolbox';
 
 const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
   'home',
@@ -234,6 +242,7 @@ const PANEL_VIEW_ORDER: readonly ActivePanelView[] = [
   'trends',
   'sessions',
   'webquota',
+  'toolbox',
 ];
 
 const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
@@ -244,19 +253,20 @@ const PANEL_VIEW_LABELS: Readonly<Record<ActivePanelView, string>> = {
   trends: '趋势',
   sessions: '记录',
   webquota: '网页额度',
+  toolbox: '工具箱',
 };
 
 function isActivePanelView(value: string | undefined): value is ActivePanelView {
-  return (
-    value === 'home' ||
-    value === 'tools' ||
-    value === 'projects' ||
-    value === 'models' ||
-    value === 'trends' ||
-    value === 'sessions' ||
-    value === 'webquota'
-  );
+  return Boolean(value && value in PANEL_VIEW_LABELS);
 }
+
+function mkBtn(className: string, text?: string, disabled = false): HTMLButtonElement {
+  const b = mk('button', className, text);
+  b.type = 'button';
+  if (disabled) b.disabled = true;
+  return b;
+}
+const evOn = (el: EventTarget | null | undefined, ev: string, fn: (e: any) => void): void => { el?.addEventListener(ev, fn as EventListener); };
 
 function mk<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -339,10 +349,9 @@ export function bindExtraWorkspaces(
     for (const path of paths) {
       const chip = mk('span', 'ws-exc-chip');
       chip.title = path;
-      const remove = mk('button', 'ws-exc-revoke', '×');
-      remove.type = 'button';
+      const remove = mkBtn('ws-exc-revoke', '×');
       remove.setAttribute('aria-label', `移除授权目录 ${path}`);
-      remove.addEventListener('click', () => change(remove, path));
+      evOn(remove, 'click', () => change(remove, path));
       chip.append(mk('span', 'ws-exc-text', basenameOf(path)), remove);
       bar.append(chip);
     }
@@ -392,6 +401,9 @@ function initPanelUi(): void {
   };
   const setChk = (el: HTMLInputElement | null, checked: boolean) => {
     if (el) el.checked = checked;
+  };
+  const onClick = (id: string, fn: (ev: MouseEvent) => void) => {
+    byId(id)?.addEventListener('click', fn);
   };
 
   const chQuickMenu = byId('ch-quick-menu');
@@ -481,8 +493,8 @@ function initPanelUi(): void {
   let activePanelView: ActivePanelView = 'home';
   let bridgeBarExpanded = true;
   let trendsViewState: TrendsViewState = { days: 14, metric: 'tokens', chartMode: 'area' };
-  let toolsViewState: ToolsViewState = { sortBy: 'tokens', expandedToolId: null };
-  let projectsViewState: ProjectsViewState = { sortBy: 'tokens', expandedProjectKey: null };
+  let toolsViewState: ToolsViewState = { sortBy: 'tokens', expandedToolId: null, collapsedToolIds: new Set() };
+  let projectsViewState: ProjectsViewState = { sortBy: 'tokens', expandedProjectKey: null, collapsedProjectKeys: new Set() };
   let modelsViewState: ModelsViewState = { sortBy: 'tokens' };
 
   let expandedClientId: string | null = null;
@@ -500,7 +512,9 @@ function initPanelUi(): void {
   let activityRefreshTimer: number | null = null;
   let dayRolloverTimer: number | null = null;
   let webquotaPollTimer: number | null = null;
+  let envShieldSpotlightTimer: number | null = null;
   let currentWebQuota: WebQuotaStatus | null = null;
+  let currentEnvShield: EnvShieldSnapshotDto | null = null;
   let webQuotaView: WebQuotaController | null = null;
   let stateReqSeq = 0;
   let currencyReqSeq = 0;
@@ -535,7 +549,7 @@ function initPanelUi(): void {
     if (detailText) {
       const det = mk('details', 'tech-details');
       det.append(mk('summary', undefined, '技术详情'), mk('pre', undefined, detailText));
-      host.appendChild(det);
+      host.append(det);
     }
   };
   const trackUnlisten = (p: Promise<() => void>) => {
@@ -606,8 +620,7 @@ function initPanelUi(): void {
   const presetChipsWrap = byId('theme-preset-chips');
   if (presetChipsWrap) {
     for (const preset of THEME_PRESETS) {
-      const card = mk('button', 'theme-preset-card');
-      card.type = 'button';
+      const card = mkBtn('theme-preset-card');
       card.dataset.presetId = preset.id;
 
       const preview = mk('span', 'theme-card-preview');
@@ -632,8 +645,8 @@ function initPanelUi(): void {
       );
 
       card.append(preview, head, mk('span', 'theme-card-tagline', preset.tagline));
-      card.addEventListener('click', () => applyPreset(preset));
-      presetChipsWrap.appendChild(card);
+      evOn(card, 'click', () => applyPreset(preset));
+      presetChipsWrap.append(card);
     }
   }
 
@@ -755,20 +768,19 @@ function initPanelUi(): void {
   if (orbUsageDemoWrap) {
     for (const tier of ORB_USAGE_TIERS) {
       const on = tier.id === previewDemoTier;
-      const btn = mk('button', `orb-tier-btn${on ? ' active' : ''}`);
-      btn.type = 'button';
+      const btn = mkBtn(`orb-tier-btn${on ? ' active' : ''}`);
       btn.dataset.tier = tier.id;
       btn.setAttribute('aria-pressed', String(on));
       btn.style.setProperty('--tier-dot', tier.dotColor);
       btn.title = `预览今日用量达到 ${tier.range} 时的悬浮球变色效果`;
       const dot = mk('span', 'orb-tier-dot');
       btn.append(dot, mk('span', '', tier.label), mk('span', 'orb-tier-range', tier.range));
-      btn.addEventListener('click', () => {
+      evOn(btn, 'click', () => {
         previewDemoTier = tier.id;
         syncOrbUsageDemoButtons();
         syncOrbPreviewStage();
       });
-      orbUsageDemoWrap.appendChild(btn);
+      orbUsageDemoWrap.append(btn);
     }
   }
 
@@ -777,7 +789,7 @@ function initPanelUi(): void {
     const r = orbPreviewStage.getBoundingClientRect();
     previewOrb.setPointer(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, true);
   });
-  orbPreviewStage?.addEventListener('pointerleave', () => {
+  evOn(orbPreviewStage, 'pointerleave', () => {
     previewOrb?.setPointer(0, 0, false);
   });
 
@@ -799,6 +811,7 @@ function initPanelUi(): void {
     if (activityRefreshTimer !== null) window.clearTimeout(activityRefreshTimer);
     if (dayRolloverTimer !== null) window.clearInterval(dayRolloverTimer);
     if (webquotaPollTimer !== null) window.clearInterval(webquotaPollTimer);
+    if (envShieldSpotlightTimer !== null) window.clearTimeout(envShieldSpotlightTimer);
     disposeSessionsStageHolds();
     webQuotaView?.dispose();
     for (const fn of unlisteners) {
@@ -817,7 +830,7 @@ function initPanelUi(): void {
     });
   };
   document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const sz = normalizeOrbSize(btn.dataset.ballSize);
       const label = sz === 'sm' ? '小巧' : sz === 'lg' ? '醒目' : '标准';
       syncBallSizeUi(sz);
@@ -900,8 +913,7 @@ function initPanelUi(): void {
 
   if (skinPickerPopover) {
     for (const preset of THEME_PRESETS) {
-      const item = mk('button', 'skin-option');
-      item.type = 'button';
+      const item = mkBtn('skin-option');
       item.dataset.presetId = preset.id;
 
       const swatch = mk('span', 'skin-option-swatch');
@@ -915,20 +927,19 @@ function initPanelUi(): void {
       );
 
       const checkEl = mk('span', 'skin-option-check');
-      checkEl.appendChild(renderIcon('check', { size: 12 }));
+      checkEl.append(renderIcon('check', { size: 12 }));
       item.append(swatch, text, checkEl);
-      item.addEventListener('click', (ev) => {
+      evOn(item, 'click', (ev) => {
         ev.stopPropagation();
         applyPreset(preset);
       });
-      skinPickerPopover.appendChild(item);
+      skinPickerPopover.append(item);
     }
 
-    skinPickerPopover.appendChild(mk('div', 'skin-menu-divider'));
+    skinPickerPopover.append(mk('div', 'skin-menu-divider'));
     const orbHead = mk('div', 'skin-menu-subhead');
-    const previewJumpBtn = mk('button', 'skin-menu-preview-link', '放大预览与试色 ›');
-    previewJumpBtn.type = 'button';
-    previewJumpBtn.addEventListener('click', (ev) => {
+    const previewJumpBtn = mkBtn('skin-menu-preview-link', '放大预览与试色 ›');
+    evOn(previewJumpBtn, 'click', (ev) => {
       ev.stopPropagation();
       closeMenus();
       openSettingsGroup('window');
@@ -938,44 +949,42 @@ function initPanelUi(): void {
       }, 90);
     });
     orbHead.append(mk('span', '', '悬浮球皮肤'), previewJumpBtn);
-    skinPickerPopover.appendChild(orbHead);
+    skinPickerPopover.append(orbHead);
 
     const orbRow = mk('div', 'skin-orb-row');
     for (const [id, name, shortName] of ORB_SKIN_DEFS) {
-      const btn = mk('button', 'orb-swatch-btn');
-      btn.type = 'button';
+      const btn = mkBtn('orb-swatch-btn');
       btn.dataset.skin = id;
       btn.title = id === 'prism' ? `${name}（项目图标款）` : name;
       const dot = mk('span', 'orb-swatch-dot');
       dot.dataset.orbThumb = id;
       btn.append(dot, mk('span', 'orb-swatch-lb', shortName));
-      btn.addEventListener('click', (ev) => {
+      evOn(btn, 'click', (ev) => {
         ev.stopPropagation();
         selectBuiltinOrbSkin(id, name);
       });
-      orbRow.appendChild(btn);
+      orbRow.append(btn);
     }
-    const popUploadBtn = mk('button', 'orb-swatch-btn');
-    popUploadBtn.type = 'button';
+    const popUploadBtn = mkBtn('orb-swatch-btn');
     popUploadBtn.dataset.skinUpload = '1';
     popUploadBtn.title = '选择电脑里的图片作为悬浮球皮肤';
     const upDot = mk('span', 'orb-swatch-dot orb-swatch-upload');
     upDot.innerHTML = UPLOAD_ORB_SVG;
     popUploadBtn.append(upDot, mk('span', 'orb-swatch-lb', '选图'));
-    popUploadBtn.addEventListener('click', (ev) => {
+    evOn(popUploadBtn, 'click', (ev) => {
       ev.stopPropagation();
       closeMenus();
       triggerCustomOrbImagePicker();
     });
-    orbRow.appendChild(popUploadBtn);
-    skinPickerPopover.appendChild(orbRow);
+    orbRow.append(popUploadBtn);
+    skinPickerPopover.append(orbRow);
 
-    skinPickerPopover.appendChild(mk('div', 'skin-menu-divider'));
+    skinPickerPopover.append(mk('div', 'skin-menu-divider'));
     skinBallToggleBtn = mk('button', 'skin-ball-toggle is-on');
     skinBallToggleBtn.type = 'button';
     skinBallStatePill = mk('span', 'skin-ball-state', '已开启');
     skinBallToggleBtn.append(mk('span', '', '桌面悬浮球'), skinBallStatePill);
-    skinBallToggleBtn.addEventListener('click', (ev) => {
+    evOn(skinBallToggleBtn, 'click', (ev) => {
       ev.stopPropagation();
       const cur = currentSnap?.config.show_ball ?? (optShowBall?.checked ?? true);
       const next = !cur;
@@ -991,7 +1000,7 @@ function initPanelUi(): void {
         showToast(`切换悬浮球失败：${formatIpcError(e)}`);
       });
     });
-    skinPickerPopover.appendChild(skinBallToggleBtn);
+    skinPickerPopover.append(skinBallToggleBtn);
   }
 
   btnSkinPicker?.addEventListener('click', (ev) => {
@@ -1008,42 +1017,40 @@ function initPanelUi(): void {
   const skinGrid = byId('skin-grid');
   if (skinGrid) {
     for (const [id, name] of ORB_SKIN_DEFS) {
-      const card = mk('button', 'skin-card');
-      card.type = 'button';
+      const card = mkBtn('skin-card');
       card.dataset.skin = id;
       card.title = id === 'prism' ? '黑曜光棱（项目图标同款 · 悬停放大预览）' : `${name}（悬停放大预览）`;
       const orbEl = mk('span', 'skin-orb');
       orbEl.dataset.orbThumb = id;
       card.append(orbEl, mk('span', 'skin-name', name));
-      card.addEventListener('pointerenter', () => {
+      evOn(card, 'pointerenter', () => {
         hoveredOrbSkinId = normalizeOrbSkin(id);
         syncOrbPreviewStage();
       });
-      card.addEventListener('focus', () => {
+      evOn(card, 'focus', () => {
         hoveredOrbSkinId = normalizeOrbSkin(id);
         syncOrbPreviewStage();
       });
-      card.addEventListener('click', () => {
+      evOn(card, 'click', () => {
         hoveredOrbSkinId = null;
         selectBuiltinOrbSkin(id, name);
       });
-      skinGrid.appendChild(card);
+      skinGrid.append(card);
     }
-    skinGrid.addEventListener('pointerleave', () => {
+    evOn(skinGrid, 'pointerleave', () => {
       if (hoveredOrbSkinId !== null) {
         hoveredOrbSkinId = null;
         syncOrbPreviewStage();
       }
     });
-    const imgCard = mk('button', 'skin-card');
-    imgCard.type = 'button';
+    const imgCard = mkBtn('skin-card');
     imgCard.dataset.skinUpload = '1';
     imgCard.title = '选择电脑里的图片作为悬浮球皮肤';
     const imgOrb = mk('span', 'skin-orb skin-orb-upload');
     imgOrb.innerHTML = UPLOAD_ORB_SVG;
     imgCard.append(imgOrb, mk('span', 'skin-name', '本地选图'));
-    imgCard.addEventListener('click', () => triggerCustomOrbImagePicker());
-    skinGrid.appendChild(imgCard);
+    evOn(imgCard, 'click', () => triggerCustomOrbImagePicker());
+    skinGrid.append(imgCard);
   }
   window.setTimeout(hydrateOrbSkinThumbnails, 220);
 
@@ -1113,7 +1120,7 @@ function initPanelUi(): void {
       const card = modulesFlow.querySelector<HTMLElement>(`.home-card[data-module-id="${pref.id}"]`);
       if (!card) continue;
       card.hidden = !pref.visible;
-      modulesFlow.appendChild(card);
+      modulesFlow.append(card);
     }
     const webquotaCard = modulesFlow.querySelector<HTMLElement>('.home-card[data-module-id="webquota"]');
     if (webquotaCard) {
@@ -1122,9 +1129,20 @@ function initPanelUi(): void {
       if (limitsCard && limitsCard.nextSibling) {
         modulesFlow.insertBefore(webquotaCard, limitsCard.nextSibling);
       } else if (limitsCard) {
-        modulesFlow.appendChild(webquotaCard);
+        modulesFlow.append(webquotaCard);
       } else {
         modulesFlow.prepend(webquotaCard);
+      }
+    }
+    const toolboxCard = modulesFlow.querySelector<HTMLElement>('.home-card[data-module-id="toolbox"]');
+    if (toolboxCard) {
+      toolboxCard.hidden = false;
+      if (webquotaCard && webquotaCard.nextSibling) {
+        modulesFlow.insertBefore(toolboxCard, webquotaCard.nextSibling);
+      } else if (webquotaCard) {
+        modulesFlow.append(toolboxCard);
+      } else {
+        modulesFlow.prepend(toolboxCard);
       }
     }
   };
@@ -1152,7 +1170,7 @@ function initPanelUi(): void {
       cb.type = 'checkbox';
       cb.checked = pref.visible;
       cb.title = `显示或隐藏「${meta?.label ?? pref.id}」`;
-      cb.addEventListener('change', () => {
+      evOn(cb, 'change', () => {
         const next = currentModulePrefs.map((item) =>
           item.id === pref.id ? { ...item, visible: cb.checked } : item,
         );
@@ -1167,22 +1185,18 @@ function initPanelUi(): void {
       const label = mk('span', 'module-pref-label', meta?.label ?? pref.id);
       label.title = meta?.desc ?? '';
 
-      const upBtn = mk('button', 'micro-btn', '↑');
-      upBtn.type = 'button';
-      upBtn.disabled = idx === 0;
+      const upBtn = mkBtn('micro-btn', '↑', idx === 0);
       upBtn.title = '上移';
-      upBtn.addEventListener('click', () => {
+      evOn(upBtn, 'click', () => {
         const next = [...currentModulePrefs];
         const [item] = next.splice(idx, 1);
         next.splice(idx - 1, 0, item);
         persistModulePrefs(next);
       });
 
-      const downBtn = mk('button', 'micro-btn', '↓');
-      downBtn.type = 'button';
-      downBtn.disabled = idx === currentModulePrefs.length - 1;
+      const downBtn = mkBtn('micro-btn', '↓', idx === currentModulePrefs.length - 1);
       downBtn.title = '下移';
-      downBtn.addEventListener('click', () => {
+      evOn(downBtn, 'click', () => {
         const next = [...currentModulePrefs];
         const [item] = next.splice(idx, 1);
         next.splice(idx + 1, 0, item);
@@ -1247,7 +1261,7 @@ function initPanelUi(): void {
       });
 
       row.append(handle, cb, label, upBtn, downBtn);
-      list.appendChild(row);
+      list.append(row);
     });
   };
 
@@ -1309,14 +1323,13 @@ function initPanelUi(): void {
     heatmapTip.style.left = `${x}px`;
     heatmapTip.style.top = `${y}px`;
   });
-  heatmapWrap?.addEventListener('pointerleave', () => {
+  evOn(heatmapWrap, 'pointerleave', () => {
     if (heatmapTip) heatmapTip.hidden = true;
   });
 
   const mkBusyBtn = (label: string, primary: boolean, onClick: () => unknown, row?: HTMLElement): HTMLButtonElement => {
-    const b = mk('button', primary ? 'mini-link err-act-primary' : 'mini-link', label);
-    b.type = 'button';
-    b.addEventListener('click', async () => {
+    const b = mkBtn(primary ? 'mini-link err-act-primary' : 'mini-link', label);
+    evOn(b, 'click', async () => {
       if (row?.getAttribute('aria-busy') === 'true') return;
       row?.setAttribute('aria-busy', 'true');
       const btns = row ? Array.from(row.querySelectorAll('button')) : [b];
@@ -1435,7 +1448,7 @@ function initPanelUi(): void {
         if (actEl && hint.actions.length > 0) {
           actEl.hidden = false;
           for (const act of hint.actions) {
-            actEl.appendChild(mkBusyBtn(act.label, Boolean(act.primary), () => executeRecoveryAction(act.kind), actEl));
+            actEl.append(mkBusyBtn(act.label, Boolean(act.primary), () => executeRecoveryAction(act.kind), actEl));
           }
         }
         if (retryBtn) retryBtn.hidden = true;
@@ -1497,10 +1510,9 @@ function initPanelUi(): void {
           ? `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
           : '上次快照';
         snapTimeEl.append(mk('span', undefined, `上次采集于 ${stamp} · 本次刷新失败`));
-        const rescanBtn = mk('button', 'mini-link', '重新扫描');
-        rescanBtn.type = 'button';
-        rescanBtn.addEventListener('click', () => triggerForceScan());
-        snapTimeEl.appendChild(rescanBtn);
+        const rescanBtn = mkBtn('mini-link', '重新扫描');
+        evOn(rescanBtn, 'click', () => triggerForceScan());
+        snapTimeEl.append(rescanBtn);
       } else if (viewState.kind === 'loading' && viewState.hasSnapshot) {
         snapTimeEl.hidden = false;
         snapTimeEl.className = 'hero-snapshot-time is-updating';
@@ -1523,10 +1535,9 @@ function initPanelUi(): void {
       emptyBox.hidden = !showEmptyOnly;
       if (viewState.kind === 'uncollected') {
         emptyBox.append(mk('span', 'overview-empty-msg', '尚未采集本机 AI 用量，首次扫描后将展示各应用用量与费用'));
-        const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
-        scanBtn.type = 'button';
-        scanBtn.addEventListener('click', () => triggerForceScan());
-        emptyBox.appendChild(scanBtn);
+        const scanBtn = mkBtn('ctrl-btn ctrl-accent', '立即扫描');
+        evOn(scanBtn, 'click', () => triggerForceScan());
+        emptyBox.append(scanBtn);
       } else if (viewState.kind === 'loading' && !viewState.hasSnapshot) {
         emptyBox.append(
           mk('span', 'overview-empty-msg', '正在扫描本机 AI 工具与历史记录…'),
@@ -1536,14 +1547,12 @@ function initPanelUi(): void {
         const hint = classifyActionableError(currentMonitor.last_error ?? '', 'scan');
         emptyBox.append(mk('span', 'overview-empty-msg', hint.title || '暂时无法读取用量，且无历史快照'));
         const acts = mk('div', 'ctrl-actions');
-        const retryBtn = mk('button', 'ctrl-btn ctrl-accent', '重试');
-        retryBtn.type = 'button';
-        retryBtn.addEventListener('click', () => triggerForceScan());
-        const detailBtn = mk('button', 'mini-link', '查看详情');
-        detailBtn.type = 'button';
-        detailBtn.addEventListener('click', () => openSettingsGroup('monitor'));
+        const retryBtn = mkBtn('ctrl-btn ctrl-accent', '重试');
+        evOn(retryBtn, 'click', () => triggerForceScan());
+        const detailBtn = mkBtn('mini-link', '查看详情');
+        evOn(detailBtn, 'click', () => openSettingsGroup('monitor'));
         acts.append(retryBtn, detailBtn);
-        emptyBox.appendChild(acts);
+        emptyBox.append(acts);
       }
     }
 
@@ -1650,9 +1659,8 @@ function initPanelUi(): void {
         ),
       );
       if (!allowScan && isTauriRuntime()) {
-        const allowBtn = mk('button', 'mini-link', '授权读取额度');
-        allowBtn.type = 'button';
-        allowBtn.addEventListener('click', () => {
+        const allowBtn = mkBtn('mini-link', '授权读取额度');
+        evOn(allowBtn, 'click', () => {
           void ipc
             .updateMonitorConfig({ allow_third_party_cred_scan: true })
             .then(commitSnapshot)
@@ -1662,13 +1670,12 @@ function initPanelUi(): void {
             })
             .catch(fail);
         });
-        strip.appendChild(allowBtn);
+        strip.append(allowBtn);
       }
-      const goBtn = mk('button', 'mini-link', '探测 / 配置 ›');
-      goBtn.type = 'button';
-      goBtn.addEventListener('click', () => openSettingsGroup('monitor'));
-      strip.appendChild(goBtn);
-      list.appendChild(strip);
+      const goBtn = mkBtn('mini-link', '探测 / 配置 ›');
+      evOn(goBtn, 'click', () => openSettingsGroup('monitor'));
+      strip.append(goBtn);
+      list.append(strip);
       return;
     }
 
@@ -1680,7 +1687,7 @@ function initPanelUi(): void {
       const name = mk('span', 'limit-provider-name', provider.label || getVendorLabel(provider.id));
       name.title = provider.label || provider.id;
       left.append(icon, name);
-      if (provider.plan_label) left.appendChild(mk('span', 'limit-plan-tag', provider.plan_label));
+      if (provider.plan_label) left.append(mk('span', 'limit-plan-tag', provider.plan_label));
 
       const isUnavail = provider.status === 'unavailable' || Boolean(provider.unavailable_reason);
       const statusLabel = isUnavail
@@ -1696,7 +1703,7 @@ function initPanelUi(): void {
       const tipMsg = provider.unavailable_reason || provider.error_message;
       if (tipMsg) statusTag.title = tipMsg;
       head.append(left, statusTag);
-      card.appendChild(head);
+      card.append(head);
 
       if (provider.windows.length === 0 && (isUnavail || provider.error_message)) {
         const rawErr = provider.error_message || provider.unavailable_reason || '这个渠道暂时查不到余额';
@@ -1708,14 +1715,14 @@ function initPanelUi(): void {
         } else {
           renderTechErrorBox(box, hint.title, hint.detail);
         }
-        card.appendChild(box);
+        card.append(box);
         if (isTauriRuntime()) {
           const inlineActs = mk('div', 'limit-inline-actions');
           inlineActs.append(
             mkBusyBtn('重测', false, () => executeRecoveryAction('retry_limit', provider.id), inlineActs),
             mkBusyBtn('暂不提醒', false, () => executeRecoveryAction('mute_limit_provider', provider.id), inlineActs),
           );
-          card.appendChild(inlineActs);
+          card.append(inlineActs);
         }
       } else {
         for (const win of provider.windows) {
@@ -1739,12 +1746,12 @@ function initPanelUi(): void {
           const fill = mk('div', `limit-fill ${rem <= 15 ? 'danger' : rem <= 35 ? 'warn' : 'good'}`);
           fill.style.width = `${rem}%`;
           fill.style.background = getQuotaRemainingGradient(rem, document.documentElement.dataset.theme === 'light');
-          track.appendChild(fill);
+          track.append(fill);
           item.append(row, track);
-          card.appendChild(item);
+          card.append(item);
         }
       }
-      list.appendChild(card);
+      list.append(card);
     }
   };
 
@@ -1755,7 +1762,7 @@ function initPanelUi(): void {
       for (const rt of currentMonitor.local_runtimes) {
         const chip = mk('span', `runtime-chip${rt.running ? '' : ' off'}`, `${rt.label}${rt.running ? ` (${rt.loaded_models.length})` : ''}`);
         chip.title = rt.running ? `运行中模型：${rt.loaded_models.join(', ') || '已就绪'}` : `${rt.label} 未运行`;
-        chipsWrap.appendChild(chip);
+        chipsWrap.append(chip);
       }
     }
 
@@ -1777,12 +1784,11 @@ function initPanelUi(): void {
       const empty = mk('div', 'empty-card');
       empty.append(mk('span', undefined, '当前周期暂无 AI 工具调用记录'));
       const actions = mk('div', 'ctrl-actions');
-      const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
-      scanBtn.type = 'button';
-      scanBtn.addEventListener('click', () => triggerForceScan());
-      actions.appendChild(scanBtn);
-      empty.appendChild(actions);
-      list.appendChild(empty);
+      const scanBtn = mkBtn('ctrl-btn ctrl-accent', '立即扫描');
+      evOn(scanBtn, 'click', () => triggerForceScan());
+      actions.append(scanBtn);
+      empty.append(actions);
+      list.append(empty);
       return;
     }
 
@@ -1800,7 +1806,7 @@ function initPanelUi(): void {
       labelEl.title = `${client.label} (${client.id}) · 来源: ${client.source}`;
       left.append(icon, labelEl);
       if (client.models.length > 0) {
-        left.appendChild(mk('span', 'bd-raw', `${client.models.length}模型`));
+        left.append(mk('span', 'bd-raw', `${client.models.length}模型`));
       }
 
       const pct = Math.round((client.total_tokens / totalTok) * 100);
@@ -1820,7 +1826,7 @@ function initPanelUi(): void {
         client.total_tokens,
         currentPeriod,
       );
-      bar.appendChild(fill);
+      bar.append(fill);
 
       const acc = mk('div', 'row-accordion');
       const inner = mk('div', 'row-accordion-inner');
@@ -1838,14 +1844,14 @@ function initPanelUi(): void {
         true,
       );
 
-      inner.appendChild(content);
-      acc.appendChild(inner);
+      inner.append(content);
+      acc.append(inner);
       row.append(head, bar, acc);
-      row.addEventListener('click', () => {
+      evOn(row, 'click', () => {
         expandedClientId = expandedClientId === client.id ? null : client.id;
         renderClientsCard();
       });
-      list.appendChild(row);
+      list.append(row);
     }
   };
 
@@ -1922,7 +1928,7 @@ function initPanelUi(): void {
       if (!list) return;
       list.replaceChildren();
       if (groups.length === 0 && diskFallback.length === 0) {
-        list.appendChild(mk('div', 'empty-quiet', '暂无远端会话记录 · 连上 AI 后自动按任务归组'));
+        list.append(mk('div', 'empty-quiet', '暂无远端会话记录 · 连上 AI 后自动按任务归组'));
         return;
       }
 
@@ -1953,7 +1959,7 @@ function initPanelUi(): void {
           );
           rbBtn.type = 'button';
           rbBtn.disabled = activeCpIds.length === 0;
-          rbBtn.addEventListener('click', async (ev) => {
+          evOn(rbBtn, 'click', async (ev) => {
             ev.stopPropagation();
             if (!(await askConfirm(`确定要一次撤回这 ${activeCpIds.length} 处改动，把文件恢复到操作前的样子吗？`, '确认撤回'))) return;
             void ipc
@@ -1968,10 +1974,10 @@ function initPanelUi(): void {
               })
               .catch(failMsg('整段撤回失败'));
           });
-          actions.appendChild(rbBtn);
+          actions.append(rbBtn);
         }
         head.append(main, actions);
-        head.addEventListener('click', () => {
+        evOn(head, 'click', () => {
           expandedSessionId = expandedSessionId === group.session_id ? null : group.session_id;
           renderSessionsCard();
         });
@@ -1984,14 +1990,12 @@ function initPanelUi(): void {
           const stepEl = mk('div', 'session-step');
           const stepHead = mk('div', 'session-step-head');
           const left = mk('span', undefined, `${TOOL_LABELS[step.tool] ?? step.tool} · ${STATUS_LABELS[step.status] ?? step.status} · ${formatActivityTime(step.ts_unix_ms)}`);
-          stepHead.appendChild(left);
+          stepHead.append(left);
           if (step.checkpoint_id) {
             const cid = step.checkpoint_id;
             const isUndone = undoneIds.has(cid);
-            const undoStep = mk('button', 'micro-btn', isUndone ? '已还原' : '撤销');
-            undoStep.type = 'button';
-            undoStep.disabled = isUndone;
-            undoStep.addEventListener('click', async (ev) => {
+            const undoStep = mkBtn('micro-btn', isUndone ? '已还原' : '撤销', isUndone);
+            evOn(undoStep, 'click', async (ev) => {
               ev.stopPropagation();
               if (!(await askConfirm('确定要把这步改动恢复到修改前的样子吗？当前文件里的新改动会被覆盖。', '确认撤回'))) return;
               void ipc
@@ -2002,7 +2006,7 @@ function initPanelUi(): void {
                 })
                 .catch(failMsg('撤销失败'));
             });
-            stepHead.appendChild(undoStep);
+            stepHead.append(undoStep);
           }
           const sumEl = mk('div', 'small', step.summary);
           sumEl.title = step.summary;
@@ -2011,22 +2015,22 @@ function initPanelUi(): void {
           if (step.diff_preview) {
             const diffBox = mk('div', 'diff-box');
             for (const dl of parseUnifiedDiffLines(step.diff_preview).slice(0, 12)) {
-              diffBox.appendChild(mk('div', `diff-line diff-${dl.kind}`, dl.text));
+              diffBox.append(mk('div', `diff-line diff-${dl.kind}`, dl.text));
             }
-            stepEl.appendChild(diffBox);
+            stepEl.append(diffBox);
           }
-          content.appendChild(stepEl);
+          content.append(stepEl);
         }
 
-        inner.appendChild(content);
-        acc.appendChild(inner);
+        inner.append(content);
+        acc.append(inner);
         card.append(head, acc);
-        list.appendChild(card);
+        list.append(card);
       }
 
       if (diskFallback.length > 0) {
         if (groups.length > 0) {
-          list.appendChild(mk('div', 'sessions-section-sep', '本机文件改前备份（可随时还原）'));
+          list.append(mk('div', 'sessions-section-sep', '本机文件改前备份（可随时还原）'));
         }
         for (const cp of diskFallback.slice(0, Math.max(5, maxGroups))) {
           const card = mk('div', 'session-card');
@@ -2042,10 +2046,8 @@ function initPanelUi(): void {
           );
           main.append(titleEl, subEl);
           const actions = mk('div', 'session-actions');
-          const btn = mk('button', 'micro-btn', cp.undone ? '已还原' : '还原');
-          btn.type = 'button';
-          btn.disabled = cp.undone;
-          btn.addEventListener('click', async (ev) => {
+          const btn = mkBtn('micro-btn', cp.undone ? '已还原' : '还原', cp.undone);
+          evOn(btn, 'click', async (ev) => {
             ev.stopPropagation();
             if (!(await askConfirm(`确定要把「${cp.target_name}」恢复到 AI 改之前的样子吗？当前文件里的新改动会被覆盖。`, '确认还原'))) return;
             void ipc
@@ -2056,10 +2058,10 @@ function initPanelUi(): void {
               })
               .catch(failMsg('还原失败'));
           });
-          actions.appendChild(btn);
+          actions.append(btn);
           head.append(main, actions);
-          card.appendChild(head);
-          list.appendChild(card);
+          card.append(head);
+          list.append(card);
         }
       }
     };
@@ -2082,8 +2084,7 @@ function initPanelUi(): void {
       const acts = mk('div', 'card-toolbar-actions');
       for (const mins of [5, 15] as const) {
         const count = mins === 5 ? undo.m5 : undo.m15;
-        const b = mk('button', 'micro-btn', count ? `撤回 ${mins}m (${count})` : `撤回 ${mins}m`);
-        b.type = 'button';
+        const b = mkBtn('micro-btn', count ? `撤回 ${mins}m (${count})` : `撤回 ${mins}m`);
         b.dataset.holdBypass = count <= 0 ? '1' : '0';
         sessionsStageHoldDisposers.push(
           attachHoldToConfirm(b, {
@@ -2092,7 +2093,7 @@ function initPanelUi(): void {
             onConfirm: () => executeTimedUndo(mins, true),
           }),
         );
-        acts.appendChild(b);
+        acts.append(b);
       }
       tb.append(leftMeta, acts);
       const fullList = mk('div', 'sessions-list');
@@ -2110,6 +2111,55 @@ function initPanelUi(): void {
       btn.classList.add('is-open');
     }
   };
+
+    const renderAllToolboxes = () => {
+      const presetMeta = THEME_PRESETS.find((p) => p.id === currentAppearance.theme_preset) ?? THEME_PRESETS[0];
+      const rawEvents = currentSnap?.recent_activities ?? [];
+      const groupsCount = currentSessions.length > 0
+        ? currentSessions.length
+        : groupActivitiesFallback(rawEvents, currentSnap?.active_workspace_id ?? '').length;
+      const undoableCount = currentCheckpoints.filter((c) => !c.undone).length;
+      const items = buildToolboxItems({
+        appSnap: currentSnap,
+        webQuota: currentWebQuota,
+        envShield: currentEnvShield,
+        sessionGroupsCount: groupsCount,
+        undoableCount,
+        appearanceLabel: presetMeta.label,
+      });
+      const actions = {
+        onOpenWebQuota: () => switchPanelView('webquota'),
+        onOpenEnvShield: () => openEnvShieldSpotlight(),
+        onOpenHubWizard: () => hubWizard?.open('home'),
+        onOpenFingerprint: () => openDashboard('fingerprint'),
+        onOpenSessions: () => switchPanelView('sessions'),
+        onOpenOrbRules: () => openSettingsGroup('window'),
+        onOpenToolboxView: () => switchPanelView('toolbox'),
+      };
+      renderToolboxRail(byId('toolbox-rail-list'), byId('tb-rail-meta'), items, actions, true);
+      renderToolboxHomeCard(byId('card-toolbox'), items, actions);
+      if (activePanelView === 'toolbox') {
+        renderToolboxView(byId('panel-toolbox-view'), items, actions);
+      }
+    };
+
+    const openEnvShieldSpotlight = () => {
+      switchPanelView('webquota');
+      const spotlight = () => {
+        const card = byId('panel-webquota-view')?.querySelector<HTMLElement>('.es-card');
+        if (!card) return;
+        card.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        card.classList.remove('is-spotlight');
+        void card.offsetWidth;
+        card.classList.add('is-spotlight');
+        if (envShieldSpotlightTimer !== null) window.clearTimeout(envShieldSpotlightTimer);
+        envShieldSpotlightTimer = window.setTimeout(() => {
+          card.classList.remove('is-spotlight');
+          envShieldSpotlightTimer = null;
+        }, 1650);
+      };
+      window.requestAnimationFrame(() => window.setTimeout(spotlight, 60));
+    };
 
   const renderHomeWebQuotaCard = () => {
     renderWebQuotaHomeCard(byId('card-webquota'), currentWebQuota, {
@@ -2129,14 +2179,19 @@ function initPanelUi(): void {
       },
       showToast,
     });
+    renderAllToolboxes();
   };
 
   const refreshHomeWebQuota = async () => {
     const seq = ++webquotaReqSeq;
     try {
-      const next = await ipc.getWebQuotaStatus();
+      const [wqRes, esRes] = await Promise.allSettled([
+        ipc.getWebQuotaStatus(),
+        ipc.envShieldSnapshot(),
+      ]);
       if (seq !== webquotaReqSeq) return;
-      currentWebQuota = next;
+      if (wqRes.status === 'fulfilled') currentWebQuota = wqRes.value;
+      if (esRes.status === 'fulfilled') currentEnvShield = esRes.value;
       renderHomeWebQuotaCard();
     } catch {
       // Ignore transient startup status check errors
@@ -2187,6 +2242,7 @@ function initPanelUi(): void {
       ['panel-trends-view', 'trends'],
       ['panel-sessions-view', 'sessions'],
       ['panel-webquota-view', 'webquota'],
+      ['panel-toolbox-view', 'toolbox'],
     ];
 
     modulesFlow.hidden = activePanelView !== 'home';
@@ -2246,9 +2302,17 @@ function initPanelUi(): void {
           renderActiveSubview();
         },
         onToggleExpand: (clientId) => {
+          const count = (currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today).clients.length;
+          const next = toggleDeepItemExpanded(
+            clientId,
+            count,
+            toolsViewState.expandedToolId,
+            toolsViewState.collapsedToolIds,
+          );
           toolsViewState = {
             ...toolsViewState,
-            expandedToolId: toolsViewState.expandedToolId === clientId ? null : clientId,
+            expandedToolId: next.expandedId,
+            collapsedToolIds: next.collapsedIds,
           };
           renderActiveSubview();
         },
@@ -2268,10 +2332,17 @@ function initPanelUi(): void {
           renderActiveSubview();
         },
         onToggleExpand: (projectKey) => {
+          const count = ((currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today).projects ?? []).length;
+          const next = toggleDeepItemExpanded(
+            projectKey,
+            count,
+            projectsViewState.expandedProjectKey,
+            projectsViewState.collapsedProjectKeys,
+          );
           projectsViewState = {
             ...projectsViewState,
-            expandedProjectKey:
-              projectsViewState.expandedProjectKey === projectKey ? null : projectKey,
+            expandedProjectKey: next.expandedId,
+            collapsedProjectKeys: next.collapsedIds,
           };
           renderActiveSubview();
         },
@@ -2296,6 +2367,8 @@ function initPanelUi(): void {
       });
     } else if (activePanelView === 'sessions') {
       renderSessionsCard();
+    } else if (activePanelView === 'toolbox') {
+      renderAllToolboxes();
     }
   };
 
@@ -2327,10 +2400,9 @@ function initPanelUi(): void {
     if (view === 'webquota') {
       void webQuotaView?.refresh();
     }
-    const flow = document.querySelector<HTMLElement>('.modules-flow');
-    if (flow) flow.scrollTop = 0;
-    const stage = document.querySelector<HTMLElement>('.view-stage');
-    if (stage) stage.scrollTop = 0;
+    document.querySelectorAll<HTMLElement>('.view-stage').forEach((el) => {
+      el.scrollTop = 0;
+    });
     window.scrollTo?.(0, 0);
   };
 
@@ -2360,11 +2432,11 @@ function initPanelUi(): void {
               ? '已配置'
               : '未配置';
       head.append(left, mk('span', 'limit-status-tag', `${sourceLabel} ▾`));
-      head.addEventListener('click', () => {
+      evOn(head, 'click', () => {
         expandedCredProviderId = expandedCredProviderId === item.id ? null : item.id;
         renderLimitCredsList();
       });
-      box.appendChild(head);
+      box.append(head);
 
       if (isExp) {
         const form = mk('div', 'limit-cred-form');
@@ -2380,14 +2452,13 @@ function initPanelUi(): void {
           try {
             baseUrlInput.value = localStorage.getItem(baseUrlStorageKey) ?? '';
           } catch {}
-          form.appendChild(baseUrlInput);
+          form.append(baseUrlInput);
         }
-        form.appendChild(secretInput);
+        form.append(secretInput);
 
         const row = mk('div', 'row-actions');
-        const saveBtn = mk('button', 'btn-pri', '加密保存');
-        saveBtn.type = 'button';
-        saveBtn.addEventListener('click', () => {
+        const saveBtn = mkBtn('btn-pri', '加密保存');
+        evOn(saveBtn, 'click', () => {
           const secret = secretInput.value.trim();
           if (!secret) {
             showToast('请先输入凭据密钥；如需删除请点击「清除」');
@@ -2409,9 +2480,8 @@ function initPanelUi(): void {
             })
             .catch(failMsg('保存凭据失败'));
         });
-        const clearBtn = mk('button', 'micro-btn', '清除');
-        clearBtn.type = 'button';
-        clearBtn.addEventListener('click', () => {
+        const clearBtn = mkBtn('micro-btn', '清除');
+        evOn(clearBtn, 'click', () => {
           try {
             localStorage.removeItem(baseUrlStorageKey);
           } catch {}
@@ -2426,10 +2496,10 @@ function initPanelUi(): void {
             .catch(failMsg('清除凭据失败'));
         });
         row.append(saveBtn, clearBtn);
-        form.appendChild(row);
-        box.appendChild(form);
+        form.append(row);
+        box.append(form);
       }
-      wrap.appendChild(box);
+      wrap.append(box);
     }
   };
 
@@ -2466,6 +2536,7 @@ function initPanelUi(): void {
     renderClientsCard();
     renderHeatmap();
     renderActiveSubview();
+    renderAllToolboxes();
   };
 
   const applyCurrency = (next: CurrencyCode) => {
@@ -2546,7 +2617,7 @@ function initPanelUi(): void {
         renderTechErrorBox(err, message, parts.detail);
         const actRow = mk('div', 'err-banner-actions');
         const addBtn = (text: string, primary: boolean, onClick: () => void | Promise<unknown>) =>
-          actRow.appendChild(mkBusyBtn(text, primary, onClick, actRow));
+          actRow.append(mkBusyBtn(text, primary, onClick, actRow));
         const switchAndConnect = (nextKind: TunnelKind, labelText: string) => {
           if (currentRemoteConfig?.force_blocked) {
             showToast('当前版本过旧，已暂停开启新的云电脑连接');
@@ -2582,7 +2653,7 @@ function initPanelUi(): void {
           addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
         }
         addBtn('打开连接向导', false, () => hubWizard?.open('home'));
-        if (actRow.childElementCount > 0) err.appendChild(actRow);
+        if (actRow.childElementCount > 0) err.append(actRow);
       }
     }
 
@@ -2661,6 +2732,7 @@ function initPanelUi(): void {
       pendingBtn.hidden = pendingCount <= 0;
       pendingBtn.textContent = `待确认 ${pendingCount}`;
     }
+    renderAllToolboxes();
   };
 
   const syncCustomSkinButton = () => setHid('btn-clear-custom-skin', !localStorage.getItem(CUSTOM_SKIN_KEY));
@@ -2669,39 +2741,16 @@ function initPanelUi(): void {
   };
 
   const renderWindowBehaviorIcon = (behavior: WindowBehavior): SVGSVGElement => {
-    const NS = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(NS, 'svg');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('width', '13');
     svg.setAttribute('height', '13');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    const addPath = (d: string) => {
-      const p = document.createElementNS(NS, 'path');
-      p.setAttribute('d', d);
-      svg.appendChild(p);
-    };
-    if (behavior === 'topmost') {
-      addPath('M12 19V5');
-      addPath('M6 11l6-6 6 6');
-      addPath('M5 3h14');
-    } else if (behavior === 'desktop') {
-      addPath('M12 5v14');
-      addPath('M6 13l6 6 6-6');
-      addPath('M5 21h14');
-    } else {
-      const rect = document.createElementNS(NS, 'rect');
-      rect.setAttribute('x', '4');
-      rect.setAttribute('y', '5');
-      rect.setAttribute('width', '16');
-      rect.setAttribute('height', '14');
-      rect.setAttribute('rx', '2');
-      svg.appendChild(rect);
-      addPath('M4 9.5h16');
-    }
+    svg.innerHTML =
+      behavior === 'topmost'
+        ? '<path d="M12 19V5M6 11l6-6 6 6M5 3h14"/>'
+        : behavior === 'desktop'
+          ? '<path d="M12 5v14M6 13l6 6 6-6M5 21h14"/>'
+          : '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 9.5h16"/>';
     return svg;
   };
 
@@ -2866,15 +2915,14 @@ function initPanelUi(): void {
       wsSelectMenu.replaceChildren();
       for (const bm of cfg.recent_workspaces) {
         const isCur = bm.path === cfg.active_workspace;
-        const btn = mk('button', `ws-menu-item${isCur ? ' active' : ''}`);
-        btn.type = 'button';
+        const btn = mkBtn(`ws-menu-item${isCur ? ' active' : ''}`);
         const top = mk('div', 'ws-menu-top');
         top.append(
           mk('span', 'ws-menu-name', `${basenameOf(bm.path)}${bm.read_only ? ' · 只让 AI 看' : ''}`),
           mk('small', undefined, isCur ? '当前' : extras.includes(bm.path) ? '同时授权中' : ''),
         );
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
-        btn.addEventListener('click', () => {
+        evOn(btn, 'click', () => {
           closeMenus();
           if (isCur) return;
           void ipc
@@ -2887,49 +2935,40 @@ function initPanelUi(): void {
             })
             .catch(failMsg('切换失败'));
         });
-        wsSelectMenu.appendChild(btn);
+        wsSelectMenu.append(btn);
       }
-      const addBtn = mk('button', 'ws-menu-add', '+ 选择其他文件夹…');
-      addBtn.type = 'button';
-      addBtn.addEventListener('click', () => {
+      const addBtn = mkBtn('ws-menu-add', '+ 选择其他文件夹…');
+      evOn(addBtn, 'click', () => {
         closeMenus();
         byId('btn-pick-ws')?.click();
       });
-      wsSelectMenu.appendChild(addBtn);
+      wsSelectMenu.append(addBtn);
     }
 
     const wsExcBar = byId('ws-exceptions-bar');
     if (wsExcBar) {
       wsExcBar.replaceChildren();
       const prefixes = cfg.workspace_policies?.[snap.active_workspace_id]?.allowed_command_prefixes ?? [];
-      const hasAnyExc =
-        (Boolean(snap.workspace_trusted) && !snap.workspace_full_auto) ||
-        prefixes.length > 0;
-      wsExcBar.hidden = !hasAnyExc;
+      const showTrustExc = Boolean(snap.workspace_trusted) && !snap.workspace_full_auto;
+      wsExcBar.hidden = !showTrustExc && prefixes.length === 0;
       if (snap.workspace_trusted && !snap.workspace_full_auto) {
-        const chip = mk('span', 'ws-exc-chip');
-        const lbl = mk('span', undefined, '例外：始终允许此文件夹');
-        const revBtn = mk('button', 'ws-exc-revoke', '收回');
-        revBtn.type = 'button';
-        revBtn.addEventListener('click', () => {
-          void ipc
-            .setWorkspaceTrust(false)
-            .then(() => {
-              showToast('已收回「始终允许此文件夹」');
-              return refreshState();
-            })
-            .catch(fail);
+        const chip = mk('span', 'ws-exc-chip ws-exc-trust');
+        const revBtn = mkBtn('ws-exc-revoke', '收回');
+        evOn(revBtn, 'click', () => {
+          void ipc.setWorkspaceTrust(false).then(() => {
+            showToast('已收回「始终允许此文件夹」');
+            return refreshState();
+          }).catch(fail);
         });
-        chip.append(lbl, revBtn);
-        wsExcBar.appendChild(chip);
+        chip.append(mk('span', undefined, '例外：始终允许此文件夹'), revBtn);
+        wsExcBar.append(chip);
       }
       for (const prefix of prefixes) {
-        const chip = mk('span', 'ws-exc-chip');
+        const chip = mk('span', 'ws-exc-chip ws-exc-cmd');
         const lbl = mk('span', undefined, `放行命令：${prefix}`);
         lbl.title = prefix;
-        const revBtn = mk('button', 'ws-exc-revoke', '收回');
-        revBtn.type = 'button';
-        revBtn.addEventListener('click', () => {
+        const revBtn = mkBtn('ws-exc-revoke', '收回');
+        evOn(revBtn, 'click', () => {
           void ipc
             .revokeCommandPrefix(snap.active_workspace_id, prefix)
             .then((ok) => {
@@ -2939,7 +2978,7 @@ function initPanelUi(): void {
             .catch(fail);
         });
         chip.append(lbl, revBtn);
-        wsExcBar.appendChild(chip);
+        wsExcBar.append(chip);
       }
     }
 
@@ -2998,13 +3037,12 @@ function initPanelUi(): void {
       oauthList.replaceChildren();
       for (const client of snap.oauth_clients) {
         const li = mk('li', 'row-between');
-        const revBtn = mk('button', 'micro-btn', '吊销');
-        revBtn.type = 'button';
-        revBtn.addEventListener('click', () => {
+        const revBtn = mkBtn('micro-btn', '吊销');
+        evOn(revBtn, 'click', () => {
           void ipc.revokeOAuthClient(client.client_id).then(refreshState).catch(fail);
         });
         li.append(mk('span', 'small', `${client.name} (${client.read_only ? '只让 AI 看' : '允许 AI 改文件'})`), revBtn);
-        oauthList.appendChild(li);
+        oauthList.append(li);
       }
     }
 
@@ -3030,6 +3068,7 @@ function initPanelUi(): void {
 
     renderOverviewCard();
     renderSessionsCard();
+    renderAllToolboxes();
     syncCustomSkinButton();
 
     const wsChanged = snap.active_workspace_id !== rulesLoader.getLoadedWsId();
@@ -3069,8 +3108,12 @@ function initPanelUi(): void {
         renderCheckpoints(currentCheckpoints);
       }
       renderSessionsCard();
+      renderAllToolboxes();
     } catch {
-      if (reqSeq === sessionsReqSeq) renderSessionsCard();
+      if (reqSeq === sessionsReqSeq) {
+        renderSessionsCard();
+        renderAllToolboxes();
+      }
     }
   };
 
@@ -3221,7 +3264,7 @@ function initPanelUi(): void {
   syncSettingsSplitState(activeSettingsGroup);
 
   document.querySelectorAll<HTMLButtonElement>('.settings-nav-item[data-settings-nav]').forEach((nav) => {
-    nav.addEventListener('click', () => {
+    evOn(nav, 'click', () => {
       const gid = nav.dataset.settingsNav;
       if (!gid) return;
       if (settingsSearchInput && settingsSearchInput.value) {
@@ -3250,7 +3293,7 @@ function initPanelUi(): void {
   };
 
   document.querySelectorAll('.settings-collapsible-group .settings-section-toggle').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const isSearching = Boolean(settingsDrawer?.classList.contains('is-searching'));
       if (isDesktopSettingsSplit() && !isSearching) return;
       const group = btn.closest('.settings-collapsible-group');
@@ -3319,14 +3362,14 @@ function initPanelUi(): void {
   window.addEventListener('resize', () => syncSettingsSplitState(activeSettingsGroup));
 
   settingsSearchInput?.addEventListener('input', () => applySettingsSearch(settingsSearchInput.value));
-  btnClearSearch?.addEventListener('click', () => {
+  evOn(btnClearSearch, 'click', () => {
     if (settingsSearchInput) settingsSearchInput.value = '';
     applySettingsSearch('');
     settingsSearchInput?.focus({ preventScroll: true });
   });
 
   // 标题栏与桥接条事件绑定
-  byId('btn-window-behavior')?.addEventListener('click', () => {
+  onClick('btn-window-behavior', () => {
     const next = nextWindowBehavior(currentWindowBehavior);
     syncWindowBehaviorUi(next);
     const meta = getWindowBehaviorMeta(next);
@@ -3337,7 +3380,7 @@ function initPanelUi(): void {
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-win-behavior]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const mode = btn.dataset.winBehavior;
       if (!isWindowBehavior(mode)) return;
       syncWindowBehaviorUi(mode);
@@ -3358,15 +3401,15 @@ function initPanelUi(): void {
     void ipc.openDashboardWindow(tab, modelHint ?? null).catch(failMsg('打开用量统计失败'));
   };
 
-  byId('btn-clients-dashboard')?.addEventListener('click', () => switchPanelView('tools'));
-  byId('btn-heatmap-compare')?.addEventListener('click', openTrendsWithContext);
-  byId('btn-sessions-dashboard')?.addEventListener('click', () => {
+  onClick('btn-clients-dashboard', () => switchPanelView('tools'));
+  onClick('btn-heatmap-compare', openTrendsWithContext);
+  onClick('btn-sessions-dashboard', () => {
     bridgeBarExpanded = true;
     syncBridgeBarVisibility();
     switchPanelView('sessions');
   });
-  byId('hero-delta-badge')?.addEventListener('click', openTrendsWithContext);
-  byId('btn-footer-dashboard')?.addEventListener('click', () => {
+  onClick('hero-delta-badge', openTrendsWithContext);
+  onClick('btn-footer-dashboard', () => {
     const tabMap: Record<ActivePanelView, 'overview' | 'trends' | 'clients' | 'projects' | 'sessions'> = {
       home: 'overview',
       tools: 'clients',
@@ -3375,11 +3418,12 @@ function initPanelUi(): void {
       trends: 'trends',
       sessions: 'sessions',
       webquota: 'overview',
+      toolbox: 'overview',
     };
     openDashboard(tabMap[activePanelView]);
   });
 
-  byId('btn-view-cycle')?.addEventListener('click', () => {
+  onClick('btn-view-cycle', () => {
     const idx = PANEL_VIEW_ORDER.indexOf(activePanelView);
     const next = PANEL_VIEW_ORDER[(idx + 1) % PANEL_VIEW_ORDER.length];
     closeMenus();
@@ -3393,53 +3437,50 @@ function initPanelUi(): void {
     btnViewMenu.setAttribute('aria-expanded', String(willOpen));
     btnViewMenu.classList.toggle('is-open', willOpen);
   });
-  byId('btn-bridge-toggle')?.addEventListener('click', (ev) => {
+  onClick('btn-bridge-toggle', (ev) => {
     ev.stopPropagation();
     bridgeBarExpanded = true;
     syncBridgeBarVisibility();
     btnTunnelToggle?.focus();
   });
   document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const v = btn.dataset.panelView;
       if (!isActivePanelView(v)) return;
       closeMenus();
       switchPanelView(v);
     });
   });
-  heatmapWrap?.addEventListener('click', () => openDashboard('overview'));
-  heatmapWrap?.addEventListener('keydown', (ev) => {
+  evOn(heatmapWrap, 'click', () => openDashboard('overview'));
+  evOn(heatmapWrap, 'keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
       openDashboard('overview');
     }
   });
 
-  byId('btn-settings-drawer')?.addEventListener('click', () => {
+  onClick('btn-settings-drawer', () => {
     closeMenus();
     closeMenuEditorModal();
     hubWizard?.close();
     if (settingsDrawer?.hidden) openSettingsDrawer();
     else closeSettingsDrawer();
   });
-  byId('btn-close-drawer')?.addEventListener('click', () => {
-    closeSettingsDrawer();
-  });
-  byId('btn-min-panel')?.addEventListener('click', () => {
+  onClick('btn-close-drawer', () => closeSettingsDrawer());
+  onClick('btn-min-panel', () => {
     closeMenus();
     if (isTauriRuntime()) void ipc.minimizeMainWindow().catch(() => {});
   });
-  byId('btn-close-panel')?.addEventListener('click', () => {
+  onClick('btn-close-panel', () => {
     closeMenus();
     if (isTauriRuntime()) void ipc.hideMainWindow().catch(() => {});
   });
-
-  byId('pending-approvals-badge')?.addEventListener('click', () => {
+  onClick('pending-approvals-badge', () => {
     if (isTauriRuntime()) void ipc.focusApprovalWindow().catch(fail);
   });
 
   const bindMenu = (btnId: string, menu: HTMLElement | null, btn?: HTMLElement | null, checkEmpty = false) => {
-    byId(btnId)?.addEventListener('click', (e) => {
+    onClick(btnId, (e) => {
       e.stopPropagation();
       if (!menu || (checkEmpty && menu.childElementCount === 0)) return;
       const wasOpen = !menu.hidden;
@@ -3454,12 +3495,12 @@ function initPanelUi(): void {
   bindMenu('ws-select-trigger', wsSelectMenu, wsSelectTrigger, true);
   bindMenu('btn-ws-more', wsMoreMenu, btnWsMore);
 
-  byId('btn-copy-mcp')?.addEventListener('click', () =>
+  onClick('btn-copy-mcp', () =>
     copyTextWithToast(activeMcpUrl(), '已复制完整连接地址', true, byId('btn-copy-mcp')),
   );
 
   document.querySelectorAll<HTMLButtonElement>('.copy-preset-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const mode = btn.dataset.copyMode;
       closeMenus();
       if (!isCopyMode(mode)) return;
@@ -3471,7 +3512,7 @@ function initPanelUi(): void {
     });
   });
 
-  byId('btn-quick-oauth')?.addEventListener('click', () => {
+  onClick('btn-quick-oauth', () => {
     closeMenus();
     void ipc
       .startOAuthPairing(300)
@@ -3531,15 +3572,15 @@ function initPanelUi(): void {
     }
     void ipc.openExternalUrl(url).catch(fail);
   };
-  byId('btn-ver-block-dl')?.addEventListener('click', openRemoteDownload);
-  byId('btn-ver-upd-dl')?.addEventListener('click', openRemoteDownload);
-  byId('btn-ver-upd-dismiss')?.addEventListener('click', () => {
+  onClick('btn-ver-block-dl', openRemoteDownload);
+  onClick('btn-ver-upd-dl', openRemoteDownload);
+  onClick('btn-ver-upd-dismiss', () => {
     const ver = currentRemoteConfig?.latest_version?.trim();
     if (ver) setDismissedVer(ver);
     setHid('version-update-banner', true);
   });
 
-  byId('btn-tunnel-toggle')?.addEventListener('click', () => {
+  onClick('btn-tunnel-toggle', () => {
     if (!btnTunnelToggle) return;
     const isBusy = btnTunnelToggle.dataset.busy === '1';
     if (!isBusy && currentRemoteConfig?.force_blocked) {
@@ -3599,7 +3640,7 @@ function initPanelUi(): void {
     );
   }
 
-  byId('btn-pick-ws')?.addEventListener('click', () => {
+  onClick('btn-pick-ws', () => {
     void ipc
       .pickWorkspaceFolder()
       .then(async (r) => {
@@ -3613,8 +3654,8 @@ function initPanelUi(): void {
       })
       .catch(failMsg('选择文件夹失败'));
   });
-  byId('btn-open-ws')?.addEventListener('click', () => void ipc.openPathInExplorer('workspace').catch(fail));
-  byId('btn-ws-trust')?.addEventListener('click', () => {
+  onClick('btn-open-ws', () => void ipc.openPathInExplorer('workspace').catch(fail));
+  onClick('btn-ws-trust', () => {
     void ipc
       .setWorkspaceTrust(!(currentSnap?.workspace_trusted ?? false))
       .then((ok) => {
@@ -3623,7 +3664,7 @@ function initPanelUi(): void {
       })
       .catch(fail);
   });
-  btnWsFullAuto?.addEventListener('click', () => {
+  evOn(btnWsFullAuto, 'click', () => {
     if (currentSnap?.active_workspace_readonly) {
       showToast('只读模式下不可开启全自动放行');
       return;
@@ -3637,7 +3678,7 @@ function initPanelUi(): void {
       })
       .catch(fail);
   });
-  byId('btn-ws-readonly')?.addEventListener('click', () => {
+  onClick('btn-ws-readonly', () => {
     const nextRo = !(currentSnap?.active_workspace_readonly ?? false);
     void ipc
       .toggleWorkspaceReadonly(nextRo)
@@ -3649,11 +3690,11 @@ function initPanelUi(): void {
   });
 
   // 引导条与卡片交互
-  byId('btn-monitor-retry')?.addEventListener('click', triggerForceScan);
-  byId('btn-refresh-monitor')?.addEventListener('click', triggerForceScan);
-  byId('btn-force-scan')?.addEventListener('click', triggerForceScan);
+  onClick('btn-monitor-retry', triggerForceScan);
+  onClick('btn-refresh-monitor', triggerForceScan);
+  onClick('btn-force-scan', triggerForceScan);
 
-  byId('btn-refresh-limits')?.addEventListener('click', () => {
+  onClick('btn-refresh-limits', () => {
     if (!isTauriRuntime()) return;
     const limSeq = ++limitsReqSeq;
     const reqWsId = currentSnap?.active_workspace_id ?? '';
@@ -3669,10 +3710,10 @@ function initPanelUi(): void {
       })
       .catch(failMsg('刷新额度失败'));
   });
-  byId('btn-config-limits')?.addEventListener('click', () => openSettingsGroup('monitor'));
+  onClick('btn-config-limits', () => openSettingsGroup('monitor'));
 
   document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const p = btn.dataset.period;
       if (!isUsagePeriodKey(p)) return;
       userSelectedPeriod = true;
@@ -3683,7 +3724,7 @@ function initPanelUi(): void {
     });
   });
 
-  byId('btn-toggle-currency')?.addEventListener('click', (ev) => {
+  onClick('btn-toggle-currency', (ev) => {
     const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-currency]');
     const next = target?.dataset.currency;
     if (next !== 'CNY' && next !== 'USD') return;
@@ -3746,7 +3787,7 @@ function initPanelUi(): void {
   bindGroupKeyNav(byId('settings-nav-list'), '.settings-nav-item', true);
 
   // 设置项绑定
-  byId('btn-save-shortcut')?.addEventListener('click', () => {
+  onClick('btn-save-shortcut', () => {
     const val = inputToggleShortcut?.value.trim() || 'Ctrl+Shift+Space';
     void ipc
       .setToggleShortcut(val)
@@ -3842,7 +3883,7 @@ function initPanelUi(): void {
   inputAccentColor?.addEventListener('input', () => {
     previewAndSaveAppearance({ accent_color: inputAccentColor.value });
   });
-  byId('btn-reset-accent')?.addEventListener('click', () => {
+  onClick('btn-reset-accent', () => {
     previewAndSaveAppearance({ accent_color: null });
   });
   sliderBgOpacity?.addEventListener('input', () => {
@@ -3906,7 +3947,7 @@ function initPanelUi(): void {
       })
       .catch(failMsg('处理背景图失败'));
   });
-  byId('btn-clear-bg-image')?.addEventListener('click', () => {
+  onClick('btn-clear-bg-image', () => {
     if (inputBgImage) inputBgImage.value = '';
     clearBackgroundCache();
     if (!isTauriRuntime()) return;
@@ -3919,7 +3960,7 @@ function initPanelUi(): void {
       .catch(failMsg('清除背景图失败'));
   });
 
-  byId('btn-reset-modules')?.addEventListener('click', () => {
+  onClick('btn-reset-modules', () => {
     persistModulePrefs(DEFAULT_HOME_MODULE_PREFS.map((m) => ({ ...m })));
     showToast('已恢复默认模块排序');
   });
@@ -3983,28 +4024,27 @@ function initPanelUi(): void {
   };
 
   document.querySelectorAll<HTMLInputElement>('input[name="tunnel"]').forEach((r) => {
-    r.addEventListener('change', () => {
+    evOn(r, 'change', () => {
       if (r.checked && isTunnelKind(r.value)) selectTunnelKind(r.value, false);
     });
   });
 
   if (chQuickMenu) {
     for (const [k, label, desc] of CH_META) {
-      const m = mk('button', 'ch-menu-item');
-      m.type = 'button';
+      const m = mkBtn('ch-menu-item');
       m.dataset.ch = k;
       m.append(mk('span', undefined, label), mk('small', undefined, desc));
-      m.addEventListener('click', () => selectTunnelKind(k, true));
-      chQuickMenu.appendChild(m);
+      evOn(m, 'click', () => selectTunnelKind(k, true));
+      chQuickMenu.append(m);
     }
   }
 
-  inputNgrokDomain?.addEventListener('input', () => { domainDirty = true; });
-  inputCfPublicUrl?.addEventListener('input', () => { cfUrlDirty = true; });
-  inputCustomUrl?.addEventListener('input', () => { customUrlDirty = true; });
-  inputCustomCfg?.addEventListener('input', () => { customCfgDirty = true; });
+  evOn(inputNgrokDomain, 'input', () => { domainDirty = true; });
+  evOn(inputCfPublicUrl, 'input', () => { cfUrlDirty = true; });
+  evOn(inputCustomUrl, 'input', () => { customUrlDirty = true; });
+  evOn(inputCustomCfg, 'input', () => { customCfgDirty = true; });
 
-  byId('btn-save-ngrok')?.addEventListener('click', () => {
+  onClick('btn-save-ngrok', () => {
     const pm = selProxyMode?.value;
     const proxyMode = pm === 'direct' || pm === 'system' ? pm : 'auto';
     saveLegacySettings(
@@ -4024,7 +4064,7 @@ function initPanelUi(): void {
     setHid('cf-token-row', !chkCfNamed.checked);
     saveLegacySettings({ cf_named_tunnel: chkCfNamed.checked });
   });
-  byId('btn-save-cf')?.addEventListener('click', () => {
+  onClick('btn-save-cf', () => {
     const cfHost = inputCfPublicUrl?.value.trim() || '';
     const normCfUrl = cfHost ? (cfHost.startsWith('http://') || cfHost.startsWith('https://') ? cfHost : `https://${cfHost}`) : null;
     saveLegacySettings(
@@ -4039,7 +4079,7 @@ function initPanelUi(): void {
     if (inputCfToken) inputCfToken.value = '';
     cfUrlDirty = false;
   });
-  byId('btn-save-custom')?.addEventListener('click', () => {
+  onClick('btn-save-custom', () => {
     saveLegacySettings(
       {
         tunnel_kind: 'custom',
@@ -4059,21 +4099,21 @@ function initPanelUi(): void {
       const cb = mk('input', 'ignore-preset-cb');
       cb.type = 'checkbox';
       cb.value = pat;
-      cb.addEventListener('change', () => {
+      evOn(cb, 'change', () => {
         if (rulesIgnoreInput) rulesIgnoreInput.value = toggleIgnorePresetText(rulesIgnoreInput.value, cb.value, cb.checked);
         rulesDirty = true;
         syncRulesSaveBtn();
       });
       lbl.append(cb, mk('span', undefined, pat));
-      presetsGrid.appendChild(lbl);
+      presetsGrid.append(lbl);
     }
   }
-  rulesIgnoreInput?.addEventListener('input', () => {
+  evOn(rulesIgnoreInput, 'input', () => {
     rulesDirty = true;
     syncRulePresetCheckboxes();
     syncRulesSaveBtn();
   });
-  rulesMdInput?.addEventListener('input', () => {
+  evOn(rulesMdInput, 'input', () => {
     rulesDirty = true;
     syncRulesSaveBtn();
   });
@@ -4083,7 +4123,7 @@ function initPanelUi(): void {
       void rulesLoader.load(!rulesDirty);
     }
   });
-  byId('btn-save-rules')?.addEventListener('click', () => {
+  onClick('btn-save-rules', () => {
     if (!btnSaveRules || btnSaveRules.disabled) return;
     btnSaveRules.disabled = true;
     void rulesLoader
@@ -4096,7 +4136,7 @@ function initPanelUi(): void {
   });
 
   document.querySelectorAll<HTMLButtonElement>('.export-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       const fmt = btn.dataset.exportFormat;
       const periodVal = selExportPeriod?.value;
       if (!isExportFormat(fmt) || !isUsagePeriodKey(periodVal)) return;
@@ -4113,14 +4153,14 @@ function initPanelUi(): void {
     });
   });
 
-  byId('btn-clear-custom-skin')?.addEventListener('click', () => {
+  onClick('btn-clear-custom-skin', () => {
     localStorage.removeItem(CUSTOM_SKIN_KEY);
     syncCustomSkinButton();
     syncActiveOrbSkinUi(currentSnap?.config.skin ?? 'prism');
     void ipc.clearBallCustomSkin().catch(failMsg('清除自定义皮肤失败'));
     showToast('已恢复内置皮肤');
   });
-  byId('btn-import-legacy')?.addEventListener('click', () => {
+  onClick('btn-import-legacy', () => {
     void ipc
       .applyLegacyImport()
       .then((o) => {
@@ -4136,7 +4176,7 @@ function initPanelUi(): void {
       })
       .catch(failMsg('导入失败'));
   });
-  byId('btn-run-diag')?.addEventListener('click', () => {
+  onClick('btn-run-diag', () => {
     const wrap = byId('diag-output-wrap');
     if (wrap) wrap.hidden = false;
     if (diagOutput) {
@@ -4168,7 +4208,7 @@ function initPanelUi(): void {
       })
       .catch(fail);
   });
-  byId('btn-copy-clash')?.addEventListener('click', () => {
+  onClick('btn-copy-clash', () => {
     if (lastClashRules) copyTextWithToast(lastClashRules, '已复制代理直连规则', false, byId('btn-copy-clash'));
   });
 
@@ -4176,16 +4216,16 @@ function initPanelUi(): void {
     const details = ev.currentTarget;
     if (details instanceof HTMLDetailsElement && details.open) void refreshLogs();
   });
-  byId('btn-refresh-logs')?.addEventListener('click', () => void refreshLogs());
-  byId('btn-open-log-dir')?.addEventListener('click', () => void ipc.openPathInExplorer('logs').catch(fail));
-  byId('btn-copy-diag')?.addEventListener('click', () => {
+  onClick('btn-refresh-logs', () => void refreshLogs());
+  onClick('btn-open-log-dir', () => void ipc.openPathInExplorer('logs').catch(fail));
+  onClick('btn-copy-diag', () => {
     if (!isTauriRuntime()) return showToast('仅桌面端支持导出诊断摘要');
     void ipc
       .exportRedactedDiagnostics(diagOutput?.textContent || null)
       .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false, byId('btn-copy-diag')))
       .catch(failMsg('生成诊断摘要失败'));
   });
-  byId('btn-check-update')?.addEventListener('click', () => {
+  onClick('btn-check-update', () => {
     if (!isTauriRuntime()) return;
     void ipc
       .checkAppUpdate()
@@ -4211,7 +4251,7 @@ function initPanelUi(): void {
     if (!box) return;
     box.replaceChildren();
     if (!items.length) {
-      box.appendChild(mk('div', 'muted small', '暂无 AI 修改可还原记录'));
+      box.append(mk('div', 'muted small', '暂无 AI 修改可还原记录'));
       return;
     }
     for (const cp of items) {
@@ -4221,10 +4261,8 @@ function initPanelUi(): void {
       const sub = mk('div', 'muted small', `${formatRelativeTime(cp.ts_unix_secs * 1000)}${cp.undone ? ' · 已还原' : ''}`);
       sub.title = cp.target_path;
       left.append(title, sub);
-      const btn = mk('button', 'micro-btn', cp.undone ? '已还原' : '还原');
-      btn.type = 'button';
-      btn.disabled = cp.undone;
-      btn.addEventListener('click', async () => {
+      const btn = mkBtn('micro-btn', cp.undone ? '已还原' : '还原', cp.undone);
+      evOn(btn, 'click', async () => {
         if (!(await askConfirm(`确定要将「${cp.target_name}」恢复到此前的备份版本吗？`, '确认还原'))) return;
         void ipc
           .undoCheckpoint(cp.id)
@@ -4236,7 +4274,7 @@ function initPanelUi(): void {
           .catch(failMsg('还原失败'));
       });
       row.append(left, btn);
-      box.appendChild(row);
+      box.append(row);
     }
   };
   const loadCheckpoints = async (showError = false) => {
@@ -4256,8 +4294,8 @@ function initPanelUi(): void {
   byId('checkpoints-details')?.addEventListener('toggle', (ev) => {
     if (ev.currentTarget instanceof HTMLDetailsElement && ev.currentTarget.open) void loadCheckpoints(true);
   });
-  byId('btn-refresh-checkpoints')?.addEventListener('click', () => void loadCheckpoints(true));
-  byId('btn-move-to-desktop')?.addEventListener('click', () => {
+  onClick('btn-refresh-checkpoints', () => void loadCheckpoints(true));
+  onClick('btn-move-to-desktop', () => {
     void ipc
       .copyPortableToDesktop()
       .then((dest) => {
@@ -4266,11 +4304,11 @@ function initPanelUi(): void {
       })
       .catch(failMsg('复制到桌面失败'));
   });
-  byId('btn-401-copy-latest')?.addEventListener('click', () => {
+  onClick('btn-401-copy-latest', () => {
     setHid('mcp-401-banner', true);
     copyTextWithToast(activeMcpUrl(), '已复制最新连接地址，去云电脑粘贴替换即可', false);
   });
-  byId('btn-401-dismiss')?.addEventListener('click', () => setHid('mcp-401-banner', true));
+  onClick('btn-401-dismiss', () => setHid('mcp-401-banner', true));
 
   const bindBoolCfg = (el: HTMLInputElement | null, key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball' | 'task_watchdog_enabled' | 'task_watchdog_sound' | 'keep_awake_on_tunnel') => {
     el?.addEventListener('change', () => saveLegacySettings({ [key]: el.checked }));
@@ -4288,8 +4326,8 @@ function initPanelUi(): void {
     const cur = selBudgetCurrency?.value === 'USD' ? 'USD' : 'CNY';
     saveLegacySettings({ daily_budget_amount: amount, daily_budget_currency: cur });
   };
-  inputDailyBudget?.addEventListener('change', commitBudget);
-  selBudgetCurrency?.addEventListener('change', commitBudget);
+  evOn(inputDailyBudget, 'change', commitBudget);
+  evOn(selBudgetCurrency, 'change', commitBudget);
 
   type MenuShortcutItem = { id: string; label: string; kind: 'builtin' | 'url' | 'path' | 'snippet'; target: string };
   const MAX_MENU_SHORTCUTS = 6;
@@ -4313,46 +4351,25 @@ function initPanelUi(): void {
     { target: 'open_workspace', label: '打开文件夹', desc: '打开给 AI 的文件夹' },
     { target: 'refresh_stats', label: '刷新用量', desc: '同步本地记录' },
   ];
-  const ccIconSvg = (item: Pick<MenuShortcutItem, 'kind' | 'target'>): string => {
-    const wrap = (inner: string) =>
-      `<svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
-    if (item.kind === 'url') {
-      return wrap('<circle cx="8" cy="8" r="5.5"></circle><path d="M2.8 8h10.4"></path><path d="M8 2.5a8.5 8.5 0 0 1 0 11"></path><path d="M8 2.5a8.5 8.5 0 0 0 0 11"></path>');
-    }
-    if (item.kind === 'path') {
-      return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
-    }
-    switch (item.target) {
-      case 'open_dashboard':
-        return wrap('<rect x="2" y="2.5" width="5" height="5" rx="1.1"></rect><rect x="9" y="2.5" width="5" height="3.5" rx="1.1"></rect><rect x="9" y="8" width="5" height="5.5" rx="1.1"></rect><rect x="2" y="9.5" width="5" height="4" rx="1.1"></rect>');
-      case 'open_fingerprint_tab':
-        return wrap('<path d="M8 2.1l4.8 2v3.4c0 3-2 5.3-4.8 6.4-2.8-1.1-4.8-3.4-4.8-6.4V4.1z"></path><path d="M6 8.1l1.4 1.4 2.8-2.8"></path>');
-      case 'open_orb_skin':
-        return wrap('<circle cx="8" cy="8" r="5.5"></circle><polygon points="8,4.6 5.2,9.8 8,8.4 10.8,9.8"></polygon><circle cx="8" cy="10.5" r="0.9"></circle>');
-      case 'toggle_tunnel':
-        return wrap('<path d="M8.8 2L3.8 9h4l-.6 5 5-7h-4z"></path>');
-      case 'open_hub_wizard':
-        return wrap('<circle cx="4.5" cy="8" r="2"></circle><circle cx="11.5" cy="4.2" r="2"></circle><circle cx="11.5" cy="11.8" r="2"></circle><line x1="6.3" y1="7" x2="9.7" y2="5.2"></line><line x1="6.3" y1="9" x2="9.7" y2="10.8"></line>');
-      case 'open_qr_popup':
-        return wrap('<rect x="2.5" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="9.3" y="2.5" width="4.2" height="4.2" rx="0.6"></rect><rect x="2.5" y="9.3" width="4.2" height="4.2" rx="0.6"></rect><path d="M9.5 9.5h1.8v1.8h-1.8zM12 11.8h1.5v1.7h-1.5zM9.5 12.2h1.5"></path>');
-      case 'toggle_kill_switch':
-        return wrap('<circle cx="8" cy="8" r="5.5"></circle><rect x="5.6" y="5.6" width="4.8" height="4.8" rx="0.9"></rect>');
-      case 'copy_bridge':
-        return wrap('<path d="M6.6 9.4l2.8-2.8"></path><path d="M5.2 10.8a2.6 2.6 0 0 1 0-3.7l1.2-1.2a2.6 2.6 0 0 1 3.7 0"></path><path d="M10.8 5.2a2.6 2.6 0 0 1 0 3.7l-1.2 1.2a2.6 2.6 0 0 1-3.7 0"></path>');
-      case 'toggle_watchdog':
-        return wrap('<path d="M11.8 6.3a3.8 3.8 0 0 0-7.6 0c0 3.2-1.2 4.3-1.2 4.3h10s-1.2-1.1-1.2-4.3"></path><path d="M6.8 12.6a1.3 1.3 0 0 0 2.4 0"></path>');
-      case 'toggle_panel':
-        return wrap('<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.1"></rect><line x1="6.2" y1="2.5" x2="6.2" y2="13.5"></line>');
-      case 'open_workspace':
-        return wrap('<path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path>');
-      case 'refresh_stats':
-        return wrap('<path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"></path><polyline points="13.5 2.5 13.5 5.6 10.4 5.6"></polyline>');
-      case 'cycle_theme':
-        return wrap('<circle cx="8" cy="8" r="5.4"></circle><path d="M8 2.6v10.8"></path><path d="M8 8l3.8-3.8"></path>');
-      default:
-        return wrap('<circle cx="8" cy="8" r="4.8"></circle><circle cx="8" cy="8" r="1.4"></circle>');
-    }
+  const CC_ICON_MAP: Readonly<Record<string, IconName>> = {
+    open_dashboard: 'apps',
+    open_fingerprint_tab: 'shield',
+    open_orb_skin: 'sparkle',
+    toggle_tunnel: 'bolt',
+    open_hub_wizard: 'tunnel',
+    open_qr_popup: 'qr',
+    toggle_kill_switch: 'stop',
+    copy_bridge: 'link',
+    toggle_watchdog: 'status',
+    toggle_panel: 'terminal',
+    open_workspace: 'folder',
+    refresh_stats: 'refresh',
   };
+  const ccIconSvg = (item: Pick<MenuShortcutItem, 'kind' | 'target'>): string =>
+    renderIconHtml(
+      item.kind === 'url' ? 'globe' : item.kind === 'path' ? 'folder' : (CC_ICON_MAP[item.target] ?? 'info'),
+      { size: 14, className: 'cc-ico' },
+    );
 
   const menuEditorModal = byId('menu-editor-modal');
   const ccUrlDrawer = byId('cc-url-drawer');
@@ -4399,7 +4416,7 @@ function initPanelUi(): void {
     if (activeGrid) {
       activeGrid.replaceChildren();
       if (currentMenuShortcuts.length === 0) {
-        activeGrid.appendChild(mk('div', 'cc-active-empty', '还没有快捷项，点击下方工具即可快速加入'));
+        activeGrid.append(mk('div', 'cc-active-empty', '还没有快捷项，点击下方工具即可快速加入'));
       } else {
         currentMenuShortcuts.forEach((item, idx) => {
           const tile = mk('div', 'cc-active-tile');
@@ -4409,36 +4426,33 @@ function initPanelUi(): void {
           const lb = mk('span', 'cc-tile-label', item.label);
           const ctrls = mk('div', 'cc-tile-ctrls');
           if (idx > 0) {
-            const left = mk('button', 'cc-mini-act', '‹');
-            left.type = 'button';
+            const left = mkBtn('cc-mini-act', '‹');
             left.title = '前移';
-            left.addEventListener('click', () => {
+            evOn(left, 'click', () => {
               const copy = [...currentMenuShortcuts];
               [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
               saveMenuShortcuts(copy);
             });
-            ctrls.appendChild(left);
+            ctrls.append(left);
           }
           if (idx < currentMenuShortcuts.length - 1) {
-            const right = mk('button', 'cc-mini-act', '›');
-            right.type = 'button';
+            const right = mkBtn('cc-mini-act', '›');
             right.title = '后移';
-            right.addEventListener('click', () => {
+            evOn(right, 'click', () => {
               const copy = [...currentMenuShortcuts];
               [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
               saveMenuShortcuts(copy);
             });
-            ctrls.appendChild(right);
+            ctrls.append(right);
           }
-          const del = mk('button', 'cc-mini-act is-del', '×');
-          del.type = 'button';
+          const del = mkBtn('cc-mini-act is-del', '×');
           del.title = '从右键菜单移除';
-          del.addEventListener('click', () => {
+          evOn(del, 'click', () => {
             saveMenuShortcuts(currentMenuShortcuts.filter((_, i) => i !== idx));
           });
-          ctrls.appendChild(del);
+          ctrls.append(del);
           tile.append(ico, lb, ctrls);
-          activeGrid.appendChild(tile);
+          activeGrid.append(tile);
         });
       }
     }
@@ -4449,16 +4463,15 @@ function initPanelUi(): void {
       for (const tool of CONTROL_CENTER_LIBRARY) {
         const selectedIdx = currentMenuShortcuts.findIndex((x) => x.kind === 'builtin' && x.target === tool.target);
         const isSelected = selectedIdx >= 0;
-        const card = mk('button', `cc-lib-card${isSelected ? ' is-selected' : ''}`);
-        card.type = 'button';
+        const card = mkBtn(`cc-lib-card${isSelected ? ' is-selected' : ''}`);
         const ico = mk('span', 'cc-tile-icon');
         ico.innerHTML = ccIconSvg({ kind: 'builtin', target: tool.target });
         const text = mk('span', 'cc-lib-text');
         text.append(mk('span', 'cc-lib-name', tool.label), mk('span', 'cc-lib-desc', tool.desc));
         const badge = mk('span', 'cc-lib-badge', isSelected ? undefined : '+');
-        if (isSelected) badge.appendChild(renderIcon('check', { size: 12 }));
+        if (isSelected) badge.append(renderIcon('check', { size: 12 }));
         card.append(ico, text, badge);
-        card.addEventListener('click', () => {
+        evOn(card, 'click', () => {
           if (isSelected) {
             saveMenuShortcuts(currentMenuShortcuts.filter((_, i) => i !== selectedIdx));
             return;
@@ -4472,14 +4485,14 @@ function initPanelUi(): void {
             { id: `b_${tool.target.slice(0, 12)}_${Date.now().toString(36).slice(-3)}`, label: tool.label, kind: 'builtin', target: tool.target },
           ]);
         });
-        libGrid.appendChild(card);
+        libGrid.append(card);
       }
     }
   }
 
-  byId('btn-open-menu-editor')?.addEventListener('click', openMenuEditorModal);
-  byId('btn-close-menu-editor')?.addEventListener('click', closeMenuEditorModal);
-  byId('btn-reset-menu-shortcuts')?.addEventListener('click', () => {
+  onClick('btn-open-menu-editor', openMenuEditorModal);
+  onClick('btn-close-menu-editor', closeMenuEditorModal);
+  onClick('btn-reset-menu-shortcuts', () => {
     saveMenuShortcuts([...DEFAULT_MENU_SHORTCUTS]);
     showToast('已恢复默认 4 项实用快捷菜单');
   });
@@ -4498,8 +4511,8 @@ function initPanelUi(): void {
       showToast(`已加入「${picked.label}」`);
     }).catch(fail);
   };
-  byId('btn-cc-pick-app')?.addEventListener('click', () => pickLocalShortcut('app'));
-  byId('btn-cc-pick-folder')?.addEventListener('click', () => pickLocalShortcut('folder'));
+  onClick('btn-cc-pick-app', () => pickLocalShortcut('app'));
+  onClick('btn-cc-pick-folder', () => pickLocalShortcut('folder'));
 
   btnCcToggleUrl?.addEventListener('click', () => {
     if (!ccUrlDrawer) return;
@@ -4510,7 +4523,7 @@ function initPanelUi(): void {
   });
 
   document.querySelectorAll<HTMLButtonElement>('.cc-preset-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
+    evOn(chip, 'click', () => {
       const lb = chip.dataset.urlLabel ?? '';
       const href = chip.dataset.urlHref ?? '';
       const lbIn = byId('input-cc-url-label') as HTMLInputElement | null;
@@ -4520,7 +4533,7 @@ function initPanelUi(): void {
     });
   });
 
-  byId('btn-cc-save-url')?.addEventListener('click', () => {
+  onClick('btn-cc-save-url', () => {
     if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
       showToast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，请先点 × 移除一项`);
       return;
@@ -4567,7 +4580,7 @@ function initPanelUi(): void {
   };
   for (const el of [optEdgePeek, optHideFs, optStealth]) el?.addEventListener('change', syncStealth);
 
-  byId('btn-start-oauth')?.addEventListener('click', () => {
+  onClick('btn-start-oauth', () => {
     void ipc
       .startOAuthPairing(300)
       .then((r) => {
@@ -4577,13 +4590,13 @@ function initPanelUi(): void {
       .catch(fail);
   });
   for (const id of ['link-open-log', 'sidebar-link-open-log']) {
-    byId(id)?.addEventListener('click', (e) => {
+    onClick(id, (e) => {
       e.preventDefault();
       void ipc.openPathInExplorer('logs').catch(fail);
     });
   }
   for (const id of ['link-reset-token', 'sidebar-link-reset-token']) {
-    byId(id)?.addEventListener('click', async (e) => {
+    onClick(id, async (e) => {
       e.preventDefault();
       if (await askConfirm('重置后旧连接地址立刻失效，确定继续？', '确认重置')) {
         void ipc.resetMcpToken().then((s) => {
@@ -4594,19 +4607,19 @@ function initPanelUi(): void {
     });
   }
   for (const id of ['link-quit', 'sidebar-link-quit']) {
-    byId(id)?.addEventListener('click', (e) => {
+    onClick(id, (e) => {
       e.preventDefault();
       void ipc.quitApp();
     });
   }
 
-  document.addEventListener('click', closeMenus);
+  evOn(document, 'click', closeMenus);
   window.addEventListener('blur', closeMenus);
   document.querySelector('.titlebar')?.addEventListener('pointerdown', (ev) => {
     if (ev.target instanceof Element && ev.target.closest('.skin-picker-wrap')) return;
     closeMenus();
   });
-  window.addEventListener('keydown', (e) => {
+  evOn(window, 'keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (hubWizard?.isOpen()) {
       hubWizard.close();
@@ -4857,6 +4870,10 @@ function initPanelUi(): void {
         currentWebQuota = next;
         renderHomeWebQuotaCard();
       },
+      onEnvShieldChange: (next) => {
+        currentEnvShield = next;
+        renderAllToolboxes();
+      },
       onOpenNetDiag: () => openSettingsGroup('bridge'),
       onOpenGeminiWizard: () => hubWizard?.open('gemini'),
     });
@@ -4868,6 +4885,7 @@ function initPanelUi(): void {
   renderMonitorSnapshot(currentMonitor);
   renderHomeWebQuotaCard();
   renderSessionsCard();
+  renderAllToolboxes();
   syncWindowBehaviorUi(currentWindowBehavior);
 
   if (isTauriRuntime()) {

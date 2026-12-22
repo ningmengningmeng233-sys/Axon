@@ -300,12 +300,12 @@ function resolveToolDownloadInfo(prof: HubServiceProfile, rc: RemoteConfigState 
 function appendTechError(parent: HTMLElement, rawErr: unknown, fallbackPrefix = ''): void {
   const parts = extractErrorParts(rawErr);
   const msg = fallbackPrefix ? `${fallbackPrefix}${parts.message}` : parts.message;
-  parent.appendChild(el('div', 'hub-probe-out', msg));
+  parent.append(el('div', 'hub-probe-out', msg));
   if (parts.detail) {
     const det = el('details', 'tech-details');
-    det.appendChild(el('summary', undefined, '技术详情'));
-    det.appendChild(el('pre', undefined, parts.detail));
-    parent.appendChild(det);
+    det.append(el('summary', undefined, '技术详情'));
+    det.append(el('pre', undefined, parts.detail));
+    parent.append(det);
   }
 }
 
@@ -330,9 +330,19 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+function mkBtn(cls: string, text?: string, disabled = false): HTMLButtonElement {
+  const b = el('button', cls, text);
+  b.type = 'button';
+  if (disabled) b.disabled = true;
+  return b;
+}
+const onClick = (node: EventTarget | null, fn: (ev: MouseEvent) => void): void => {
+  node?.addEventListener('click', fn as EventListener);
+};
+
 function iconBox(name: IconName, size = 15, cls = 'hub-inline-ico'): HTMLElement {
   const span = el('span', cls);
-  span.appendChild(renderIcon(name, { size }));
+  span.append(renderIcon(name, { size }));
   return span;
 }
 
@@ -360,10 +370,8 @@ function askTextInput(opts: {
 
     const row = el('div', 'hub-btn-row');
     row.style.justifyContent = 'flex-end';
-    const btnCancel = el('button', 'micro-btn', '取消');
-    btnCancel.type = 'button';
-    const btnOk = el('button', 'ctrl-btn ctrl-accent', opts.okLabel ?? '确定');
-    btnOk.type = 'button';
+    const btnCancel = mkBtn('micro-btn', '取消');
+    const btnOk = mkBtn('ctrl-btn ctrl-accent', opts.okLabel ?? '确定');
 
     const done = (val: string | null) => {
       if (settled) return;
@@ -384,17 +392,17 @@ function askTextInput(opts: {
       }
     };
 
-    btnCancel.addEventListener('click', () => done(null));
-    btnOk.addEventListener('click', () => done(input.value));
-    ov.addEventListener('click', (ev) => {
+    onClick(btnCancel, () => done(null));
+    onClick(btnOk, () => done(input.value));
+    onClick(ov, (ev) => {
       if (ev.target === ov) done(null);
     });
 
     document.addEventListener('keydown', onKey);
     row.append(btnCancel, btnOk);
     box.append(title, input, row);
-    ov.appendChild(box);
-    document.body.appendChild(ov);
+    ov.append(box);
+    document.body.append(ov);
     input.focus();
     input.select();
   });
@@ -529,7 +537,7 @@ export function initHubWizard(opts: {
   };
 
   const renderHomeView = (snap: HubSnapshot, root: HTMLElement) => {
-    root.appendChild(el('p', 'hub-lead', '选择要连接的设备或应用，按步骤完成设置。'));
+    root.append(el('p', 'hub-lead', '选择要连接的设备或应用，按步骤完成设置。'));
 
     const tsReady = snap.tailscale.installed && snap.tailscale.logged_in;
     const bridgeOn = Boolean(readyCloudEndpoint(opts.getAppState?.(), snap));
@@ -546,11 +554,10 @@ export function initHubWizard(opts: {
       badgeCls: string,
       target: HubViewId,
     ) => {
-      const card = el('button', 'hub-task-card');
-      card.type = 'button';
+      const card = mkBtn('hub-task-card');
       const top = el('div', 'hub-task-top');
       const ico = el('span', 'hub-task-ico');
-      ico.appendChild(renderIcon(iconName, { size: 17 }));
+      ico.append(renderIcon(iconName, { size: 17 }));
       top.append(
         ico,
         el('span', 'hub-task-title', title),
@@ -559,7 +566,7 @@ export function initHubWizard(opts: {
       const bot = el('div', 'hub-task-bot');
       bot.append(el('span', 'hub-task-desc', desc), el('span', 'hub-task-arrow', '进入 ›'));
       card.append(top, bot);
-      card.addEventListener('click', () => {
+      onClick(card, () => {
         view = target;
         syncHeader();
         renderBody();
@@ -626,14 +633,14 @@ export function initHubWizard(opts: {
     );
 
     const note = el('div', 'hub-soft-note');
-    note.appendChild(
+    note.append(
       iconBox(
         tsReady ? 'check' : snap.tailscale.installed ? 'info' : 'lightbulb',
         14,
         `hub-inline-ico ${tsReady ? 'is-ok' : snap.tailscale.installed ? 'is-warn' : ''}`,
       ),
     );
-    note.appendChild(
+    note.append(
       el(
         'span',
         undefined,
@@ -644,7 +651,7 @@ export function initHubWizard(opts: {
             : '智枢安装包小巧轻便，需要什么工具时再按需下载，不往电脑塞多余软件。',
       ),
     );
-    root.appendChild(note);
+    root.append(note);
   };
 
   const renderCloudView = (snap: HubSnapshot, root: HTMLElement) => {
@@ -655,7 +662,7 @@ export function initHubWizard(opts: {
     const isTsBridge = Boolean(mcpUrl && mcpUrl.includes('.ts.net'));
     const isCfBridge = Boolean(mcpUrl && mcpUrl.includes('.trycloudflare.com'));
 
-    root.appendChild(
+    root.append(
       el('p', 'hub-lead', '主推配合 Muse 云电脑使用：选一条连接线路，把生成的连接地址粘进 Muse 就行。'),
     );
 
@@ -670,16 +677,15 @@ export function initHubWizard(opts: {
       wHead.append(tRow, el('span', 'hub-badge is-warn', '需更新'));
       warnCard.append(wHead, el('p', 'hub-hint', '智枢的连接密码换过以后，云电脑里的旧链接会被拒绝。点下面按钮复制最新地址去粘贴覆盖：'));
       const wRow = el('div', 'hub-btn-row');
-      const bFix401 = el('button', 'ctrl-btn ctrl-accent', '复制最新地址去替换');
-      bFix401.type = 'button';
-      bFix401.addEventListener('click', () => {
+      const bFix401 = mkBtn('ctrl-btn ctrl-accent', '复制最新地址去替换');
+      onClick(bFix401, () => {
         recent401Alert = false;
         void ipc.copyTextClipboard(mcpUrl).then((ok) => opts.showToast(ok ? '已复制最新地址，去 Muse 粘贴替换即可' : '复制失败'));
         renderBody();
       });
-      wRow.appendChild(bFix401);
-      warnCard.appendChild(wRow);
-      root.appendChild(warnCard);
+      wRow.append(bFix401);
+      warnCard.append(wRow);
+      root.append(warnCard);
     }
 
     const dualGrid = el('div', 'hub-dual-grid');
@@ -710,7 +716,7 @@ export function initHubWizard(opts: {
     );
     tsAct.type = 'button';
     tsAct.disabled = Boolean(busyKey) || isTsBridge || (tsReady && Boolean(opts.isCloudBlocked?.()));
-    tsAct.addEventListener('click', () => {
+    onClick(tsAct, () => {
       if (!ts.installed) {
         void runBusy('ts-win', async () => {
           const r = await ipc.hubHelperAction('tailscale_winget');
@@ -730,17 +736,15 @@ export function initHubWizard(opts: {
         });
       }
     });
-    tsCard.appendChild(tsAct);
+    tsCard.append(tsAct);
     if (!ts.installed) {
-      const bWeb = el('button', 'micro-btn', '去官网下载');
-      bWeb.type = 'button';
-      bWeb.addEventListener('click', () => void ipc.hubHelperAction('tailscale_open_download').then((r) => opts.showToast(r.message)));
-      tsCard.appendChild(bWeb);
+      const bWeb = mkBtn('micro-btn', '去官网下载');
+      onClick(bWeb, () => void ipc.hubHelperAction('tailscale_open_download').then((r) => opts.showToast(r.message)));
+      tsCard.append(bWeb);
     } else if (!tsReady) {
-      const bRef = el('button', 'micro-btn', '重新检查状态');
-      bRef.type = 'button';
-      bRef.addEventListener('click', () => void refresh(false, true).then((ok) => { if (ok) opts.showToast('已重新检查 Tailscale 状态'); }));
-      tsCard.appendChild(bRef);
+      const bRef = mkBtn('micro-btn', '重新检查状态');
+      onClick(bRef, () => void refresh(false, true).then((ok) => { if (ok) opts.showToast('已重新检查 Tailscale 状态'); }));
+      tsCard.append(bRef);
     }
 
     // Card 2: No-registration line
@@ -762,7 +766,7 @@ export function initHubWizard(opts: {
     );
     cfAct.type = 'button';
     cfAct.disabled = Boolean(busyKey) || isCfBridge || Boolean(opts.isCloudBlocked?.());
-    cfAct.addEventListener('click', () => {
+    onClick(cfAct, () => {
       if (guardCloudConnect()) return;
       void runBusy('cf-go', async () => {
         const r = await ipc.hubServiceAction('muse-mcp', 'start_cloudflare');
@@ -770,10 +774,10 @@ export function initHubWizard(opts: {
         await opts.onRefreshMainState();
       });
     });
-    cfCard.appendChild(cfAct);
+    cfCard.append(cfAct);
 
     dualGrid.append(tsCard, cfCard);
-    root.appendChild(dualGrid);
+    root.append(dualGrid);
 
     const curTunnel = opts.getAppState?.()?.tunnel_state;
     if (curTunnel && (curTunnel.phase === 'Starting' || curTunnel.phase === 'Probing' || curTunnel.phase === 'DegradedReconnecting' || curTunnel.phase === 'Error')) {
@@ -792,16 +796,16 @@ export function initHubWizard(opts: {
         el('span', 'hub-card-title', stTitle),
         el('span', `hub-badge ${isErr ? 'is-err' : 'is-warn'}`, isErr ? '失败' : '连接中'),
       );
-      stCard.appendChild(stHead);
+      stCard.append(stHead);
       if (curTunnel.phase === 'Error') {
         const raw = curTunnel.suggestion ? `${curTunnel.message}（${curTunnel.suggestion}）` : curTunnel.message;
         appendTechError(stCard, raw);
       } else if (curTunnel.phase === 'DegradedReconnecting') {
         appendTechError(stCard, curTunnel.reason);
       } else {
-        stCard.appendChild(el('p', 'hub-hint', '请稍等几秒，连通后下面会自动出现可一键复制的连接地址。'));
+        stCard.append(el('p', 'hub-hint', '请稍等几秒，连通后下面会自动出现可一键复制的连接地址。'));
       }
-      root.appendChild(stCard);
+      root.append(stCard);
     }
 
     if (mcpUrl) {
@@ -821,9 +825,8 @@ export function initHubWizard(opts: {
       );
       readyCard.append(head, el('div', 'hub-url-box', mcpUrl.replace(/\/mcp\/.+$/, '/mcp/••••••')));
 
-      const bCopy = el('button', 'hub-big-btn', '一键复制连接地址给 Muse');
-      bCopy.type = 'button';
-      bCopy.addEventListener('click', () =>
+      const bCopy = mkBtn('hub-big-btn', '一键复制连接地址给 Muse');
+      onClick(bCopy, () =>
         void ipc.copyTextClipboard(mcpUrl).then((ok) => {
           if (ok) recent401Alert = false;
           opts.showToast(ok ? '已复制完整地址，请粘贴到 Muse 的连接设置中' : '复制失败，请重试');
@@ -831,9 +834,8 @@ export function initHubWizard(opts: {
       );
 
       const subRow = el('div', 'hub-btn-row');
-      const bTest = el('button', 'ctrl-btn', busyKey === 'probe' ? '测速中…' : '测一下通不通');
-      bTest.type = 'button';
-      bTest.addEventListener('click', () =>
+      const bTest = mkBtn('ctrl-btn', busyKey === 'probe' ? '测速中…' : '测一下通不通');
+      onClick(bTest, () =>
         void runBusy('probe', async () => {
           const targetUrl = latestSnap?.active_mcp_endpoint || mcpUrl;
           const r = await ipc.hubProbeUrl(targetUrl);
@@ -841,16 +843,15 @@ export function initHubWizard(opts: {
           opts.showToast(formatIpcError(r.diagnosis));
         }),
       );
-      const bQr = el('button', 'ctrl-btn', '弹二维码手机扫');
-      bQr.type = 'button';
-      bQr.addEventListener('click', () =>
+      const bQr = mkBtn('ctrl-btn', '弹二维码手机扫');
+      onClick(bQr, () =>
         void showDirectQr('Muse 云电脑连接', mcpUrl, isCloudEndpointPublic(mcpUrl, snap)),
       );
       subRow.append(bTest, bQr);
 
       readyCard.append(bCopy, subRow);
       if (probeText) appendTechError(readyCard, probeText);
-      root.appendChild(readyCard);
+      root.append(readyCard);
     }
 
     if (activeQrRes && view === 'cloud') {
@@ -858,13 +859,13 @@ export function initHubWizard(opts: {
     }
 
     const otherDet = el('details', 'hub-more');
-    otherDet.appendChild(el('summary', 'hub-more-sum', '我用的是别的云电脑'));
+    otherDet.append(el('summary', 'hub-more-sum', '我用的是别的云电脑'));
     const otherLead = el(
       'p',
       'hub-hint',
       '不管是 Cursor、Claude Code、Cherry Studio 还是其他支持远程工具的云电脑，只要把连接地址粘到对方的工具配置里即可：',
     );
-    otherDet.appendChild(otherLead);
+    otherDet.append(otherLead);
     if (mcpUrl) {
       const tplRow = el('div', 'hub-btn-row');
       const tplItems: ReadonlyArray<readonly [string, () => string, string]> = [
@@ -874,38 +875,32 @@ export function initHubWizard(opts: {
         ['复制测试是否连上指令', () => '请调用 workspace_info 确认你已连上我选好的文件夹', '已复制验证指令，直接发给云电脑 AI 即可'],
       ];
       for (const [label, gen, okMsg] of tplItems) {
-        const bt = el('button', 'micro-btn', label);
-        bt.type = 'button';
-        bt.addEventListener('click', () => void ipc.copyTextClipboard(gen()).then((ok) => opts.showToast(ok ? okMsg : '复制失败')));
-        tplRow.appendChild(bt);
+        const bt = mkBtn('micro-btn', label);
+        onClick(bt, () => void ipc.copyTextClipboard(gen()).then((ok) => opts.showToast(ok ? okMsg : '复制失败')));
+        tplRow.append(bt);
       }
-      otherDet.appendChild(tplRow);
+      otherDet.append(tplRow);
     } else {
-      otherDet.appendChild(el('p', 'hub-hint', '先在上面选一条线路点「开始连接」，连上后这里会自动出现可复制的通用配置。'));
+      otherDet.append(el('p', 'hub-hint', '先在上面选一条线路点「开始连接」，连上后这里会自动出现可复制的通用配置。'));
     }
-    root.appendChild(otherDet);
+    root.append(otherDet);
 
     const det = el('details', 'hub-more');
-    det.appendChild(el('summary', 'hub-more-sum', '连不上或需要改设置？点此展开'));
+    det.append(el('summary', 'hub-more-sum', '连不上或需要改设置？点此展开'));
     const mBody = el('div', 'hub-btn-row');
-    const bDns = el('button', 'micro-btn', '去网页开固定域名');
-    bDns.type = 'button';
-    bDns.addEventListener('click', () => void ipc.hubHelperAction('tailscale_admin_dns').then((r) => opts.showToast(r.message)));
-    const bAcl = el('button', 'micro-btn', '去网页开公网权限');
-    bAcl.type = 'button';
-    bAcl.addEventListener('click', () => void ipc.hubHelperAction('tailscale_admin_acls').then((r) => opts.showToast(r.message)));
-    const bCf = el('button', 'micro-btn', snap.cloudflared_installed ? '免注册备用组件已装' : '下载免注册备用组件');
-    bCf.type = 'button';
-    bCf.disabled = snap.cloudflared_installed;
-    bCf.addEventListener('click', () =>
+    const bDns = mkBtn('micro-btn', '去网页开固定域名');
+    onClick(bDns, () => void ipc.hubHelperAction('tailscale_admin_dns').then((r) => opts.showToast(r.message)));
+    const bAcl = mkBtn('micro-btn', '去网页开公网权限');
+    onClick(bAcl, () => void ipc.hubHelperAction('tailscale_admin_acls').then((r) => opts.showToast(r.message)));
+    const bCf = mkBtn('micro-btn', snap.cloudflared_installed ? '免注册备用组件已装' : '下载免注册备用组件', snap.cloudflared_installed);
+    onClick(bCf, () =>
       void runBusy('cf-dl', async () => {
         const r = await ipc.hubHelperAction('cloudflared_download');
         opts.showToast(r.message);
       }),
     );
-    const bStop = el('button', 'micro-btn', '停止当前连接');
-    bStop.type = 'button';
-    bStop.addEventListener('click', () =>
+    const bStop = mkBtn('micro-btn', '停止当前连接');
+    onClick(bStop, () =>
       void runBusy('mcp-off', async () => {
         const r = await ipc.hubServiceAction('muse-mcp', 'unexpose');
         opts.showToast(r.message);
@@ -913,15 +908,15 @@ export function initHubWizard(opts: {
       }),
     );
     mBody.append(bDns, bAcl, bCf, bStop);
-    det.appendChild(mBody);
-    root.appendChild(det);
+    det.append(mBody);
+    root.append(det);
   };
 
   const renderWechatView = (snap: HubSnapshot, root: HTMLElement) => {
     const appState = opts.getAppState?.() ?? null;
     const report = evaluateWechatAwayReadiness(appState, snap, awayEnv);
 
-    root.appendChild(
+    root.append(
       el(
         'p',
         'hub-lead',
@@ -944,21 +939,20 @@ export function initHubWizard(opts: {
     ] as const) {
       const row = el('div', 'hub-soft-note');
       row.append(el('span', 'hub-badge', idx), el('span', undefined, txt));
-      steps.appendChild(row);
+      steps.append(row);
     }
 
     const promptBox = el('div', 'hub-url-box', WECHAT_MUSE_BRIDGE_PROMPT);
     promptBox.title = WECHAT_MUSE_BRIDGE_PROMPT;
-    const bCopyPrompt = el('button', 'hub-big-btn', '一键复制发给 Muse');
-    bCopyPrompt.type = 'button';
-    bCopyPrompt.addEventListener('click', () => {
+    const bCopyPrompt = mkBtn('hub-big-btn', '一键复制发给 Muse');
+    onClick(bCopyPrompt, () => {
       void ipc.copyTextClipboard(WECHAT_MUSE_BRIDGE_PROMPT).then((ok) => {
         opts.showToast(ok ? '已复制微信接入指令，直接发给 Muse 即可' : '复制失败');
       });
     });
 
     guideCard.append(gHead, steps, promptBox, bCopyPrompt);
-    root.appendChild(guideCard);
+    root.append(guideCard);
 
     // Card 2: 6-item away-from-home readiness checklist
     const checkCard = el('section', 'hub-card');
@@ -973,22 +967,21 @@ export function initHubWizard(opts: {
         report.allPassed ? `已全部就绪 (${report.readyCount}/${report.totalCount})` : `待处理 (${report.readyCount}/${report.totalCount})`,
       ),
     );
-    checkCard.appendChild(cHead);
+    checkCard.append(cHead);
 
     const list = el('div', 'hub-readiness-list');
     for (const item of report.items) {
       const row = el('div', `hub-readiness-item is-${item.status}`);
       const icoName: IconName = item.status === 'ok' ? 'check' : item.status === 'warn' ? 'warning' : 'info';
       const icoCls = `hub-inline-ico ${item.status === 'ok' ? 'is-ok' : item.status === 'warn' ? 'is-warn' : ''}`;
-      row.appendChild(iconBox(icoName, 14, icoCls));
+      row.append(iconBox(icoName, 14, icoCls));
       const bodyCol = el('div', 'hub-readiness-body');
       bodyCol.append(el('div', 'hub-readiness-title', item.title), el('div', 'hub-readiness-desc', item.detail));
 
       if (item.actionId && item.actionLabel) {
-        const actBtn = el('button', 'micro-btn', item.actionLabel);
-        actBtn.type = 'button';
+        const actBtn = mkBtn('micro-btn', item.actionLabel);
         actBtn.style.alignSelf = 'flex-start';
-        actBtn.addEventListener('click', () => {
+        onClick(actBtn, () => {
           if (item.actionId === 'go_cloud') {
             view = 'cloud';
             syncHeader();
@@ -1019,14 +1012,14 @@ export function initHubWizard(opts: {
             await opts.onRefreshMainState();
           });
         });
-        bodyCol.appendChild(actBtn);
+        bodyCol.append(actBtn);
       }
 
-      row.appendChild(bodyCol);
-      list.appendChild(row);
+      row.append(bodyCol);
+      list.append(row);
     }
-    checkCard.appendChild(list);
-    root.appendChild(checkCard);
+    checkCard.append(list);
+    root.append(checkCard);
   };
 
   const renderGeminiView = (snap: HubSnapshot, root: HTMLElement) => {
@@ -1034,7 +1027,7 @@ export function initHubWizard(opts: {
     const hasToken = Boolean(gem?.has_token);
     const activeUrl = issuedGeminiUrl || gem?.gemini_mcp_url || null;
 
-    root.appendChild(
+    root.append(
       el(
         'p',
         'hub-lead',
@@ -1059,22 +1052,20 @@ export function initHubWizard(opts: {
 
     if (hasToken) {
       if (activeUrl) {
-        tokCard.appendChild(el('div', 'hub-url-box', activeUrl));
+        tokCard.append(el('div', 'hub-url-box', activeUrl));
       } else if (gem?.token_masked) {
-        tokCard.appendChild(el('div', 'hub-soft-note', `当前私密钥匙：${gem.token_masked}（如需再次查看完整网址，请先开启公网连接或点下方重新签发）`));
+        tokCard.append(el('div', 'hub-soft-note', `当前私密钥匙：${gem.token_masked}（如需再次查看完整网址，请先开启公网连接或点下方重新签发）`));
       }
       const btnRow = el('div', 'hub-btn-row');
       if (activeUrl) {
-        const bCopy = el('button', 'ctrl-btn ctrl-accent', '复制 Gemini 专属网址');
-        bCopy.type = 'button';
-        bCopy.addEventListener('click', () => {
+        const bCopy = mkBtn('ctrl-btn ctrl-accent', '复制 Gemini 专属网址');
+        onClick(bCopy, () => {
           void ipc.copyTextClipboard(activeUrl).then((ok) => opts.showToast(ok ? '已复制 Gemini 专属网址' : '复制失败'));
         });
-        btnRow.appendChild(bCopy);
+        btnRow.append(bCopy);
       }
-      const bReissue = el('button', 'micro-btn', busyKey === 'gem-issue' ? '签发中…' : '重发专属钥匙');
-      bReissue.type = 'button';
-      bReissue.addEventListener('click', async () => {
+      const bReissue = mkBtn('micro-btn', busyKey === 'gem-issue' ? '签发中…' : '重发专属钥匙');
+      onClick(bReissue, async () => {
         if (!(await askConfirm('重新签发仅会使旧的 Gemini 专属链接失效，不会影响 Muse / Cursor 的主连接地址。确定继续？', '确认重发'))) {
           return;
         }
@@ -1084,9 +1075,8 @@ export function initHubWizard(opts: {
           opts.showToast('已签发新的 Gemini 专属网址（主连接密码保持不变）');
         });
       });
-      const bRevoke = el('button', 'micro-btn hub-card-danger-sub', '停用专属入口');
-      bRevoke.type = 'button';
-      bRevoke.addEventListener('click', async () => {
+      const bRevoke = mkBtn('micro-btn hub-card-danger-sub', '停用专属入口');
+      onClick(bRevoke, async () => {
         if (!(await askConfirm('停用后仅 Gemini 无法再用该网址，Muse 等其他工具不受影响。确定停用？', '确认停用'))) {
           return;
         }
@@ -1097,11 +1087,10 @@ export function initHubWizard(opts: {
         });
       });
       btnRow.append(bReissue, bRevoke);
-      tokCard.appendChild(btnRow);
+      tokCard.append(btnRow);
     } else {
-      const bIssue = el('button', 'hub-big-btn', busyKey === 'gem-issue' ? '正在签发…' : '生成 Gemini 专属网址');
-      bIssue.type = 'button';
-      bIssue.addEventListener('click', () => {
+      const bIssue = mkBtn('hub-big-btn', busyKey === 'gem-issue' ? '正在签发…' : '生成 Gemini 专属网址');
+      onClick(bIssue, () => {
         void runBusy('gem-issue', async () => {
           const res = await ipc.issueGeminiPathToken();
           issuedGeminiUrl = res.gemini_mcp_url;
@@ -1113,9 +1102,9 @@ export function initHubWizard(opts: {
           }
         });
       });
-      tokCard.appendChild(bIssue);
+      tokCard.append(bIssue);
     }
-    root.appendChild(tokCard);
+    root.append(tokCard);
 
     // Card 2: Companion browser extension & Native Host one-click registration
     const extCard = el('section', 'hub-card');
@@ -1129,7 +1118,7 @@ export function initHubWizard(opts: {
     const addCell = (lbl: string, val: string, ok: boolean) => {
       const cell = el('div', 'hub-status-cell');
       cell.append(el('span', undefined, lbl), el('span', `hub-badge ${ok ? 'is-ok' : ''}`, val));
-      statusGrid.appendChild(cell);
+      statusGrid.append(cell);
     };
     addCell(
       'Chrome / Edge',
@@ -1152,17 +1141,16 @@ export function initHubWizard(opts: {
     );
 
     const openRow = el('div', 'hub-btn-row');
-    const bOpenDir = el('button', 'ctrl-btn', '打开扩展文件夹');
-    bOpenDir.type = 'button';
-    bOpenDir.addEventListener('click', () => {
+    const bOpenDir = mkBtn('ctrl-btn', '打开扩展文件夹');
+    onClick(bOpenDir, () => {
       void ipc.openGeminiExtensionFolder().then(
         () => opts.showToast('已打开 Gemini 伴侣扩展目录'),
         (e) => opts.showToast(formatIpcError(e)),
       );
     });
-    openRow.appendChild(bOpenDir);
+    openRow.append(bOpenDir);
     if (gem?.extension_dir) {
-      openRow.appendChild(el('span', 'hub-tip', '已在本机检测到扩展目录'));
+      openRow.append(el('span', 'hub-tip', '已在本机检测到扩展目录'));
     }
 
     const regRow = el('div', 'hub-btn-row');
@@ -1189,9 +1177,8 @@ export function initHubWizard(opts: {
       syncIdPlaceholder();
     });
 
-    const bReg = el('button', 'ctrl-btn ctrl-accent', busyKey === 'gem-reg' ? '注册中…' : '一键注册本机通信');
-    bReg.type = 'button';
-    bReg.addEventListener('click', () => {
+    const bReg = mkBtn('ctrl-btn ctrl-accent', busyKey === 'gem-reg' ? '注册中…' : '一键注册本机通信');
+    onClick(bReg, () => {
       const br: 'chromium' | 'firefox' = selBrowser.value === 'firefox' ? 'firefox' : 'chromium';
       const idVal = idInput.value.trim();
       if (br === 'chromium' && !idVal) {
@@ -1210,9 +1197,9 @@ export function initHubWizard(opts: {
 
     if ((gem?.registered_chromium_ids?.length ?? 0) > 0 || (gem?.registered_firefox_ids?.length ?? 0) > 0) {
       const ids = [...(gem?.registered_chromium_ids ?? []), ...(gem?.registered_firefox_ids ?? [])];
-      extCard.appendChild(el('div', 'hub-tip', `已绑定扩展 ID：${ids.join('、')}`));
+      extCard.append(el('div', 'hub-tip', `已绑定扩展 ID：${ids.join('、')}`));
     }
-    root.appendChild(extCard);
+    root.append(extCard);
   };
 
   const renderPhoneView = (snap: HubSnapshot, root: HTMLElement) => {
@@ -1244,7 +1231,7 @@ export function initHubWizard(opts: {
     const addCell = (lbl: string, val: string, ok: boolean) => {
       const cell = el('div', 'hub-status-cell');
       cell.append(el('span', undefined, lbl), el('span', `hub-badge ${ok ? 'is-ok' : ''}`, val));
-      pGrid.appendChild(cell);
+      pGrid.append(cell);
     };
     addCell('本机安装', pinky.installed ? '已检测到' : '未安装', pinky.installed);
     addCell('服务运行', pinky.running_http ? `端口 ${pinky.http_port} 就绪` : '未启动', pinky.running_http);
@@ -1263,36 +1250,32 @@ export function initHubWizard(opts: {
 
     const pActs = el('div', 'hub-btn-row');
     if (!pinky.installed) {
-      const bDlPinky = el('button', 'hub-big-btn', '去官方 Releases 下载安装 Pinky');
-      bDlPinky.type = 'button';
-      bDlPinky.addEventListener('click', () => {
+      const bDlPinky = mkBtn('hub-big-btn', '去官方 Releases 下载安装 Pinky');
+      onClick(bDlPinky, () => {
         void ipc.openExternalUrl('https://github.com/DIYgod/pinky/releases').catch((e) => opts.showToast(formatIpcError(e)));
       });
-      const bRecheck = el('button', 'micro-btn', '装好了，重新检测');
-      bRecheck.type = 'button';
-      bRecheck.addEventListener('click', () => void refresh(false, true).then(() => opts.showToast('已重新检查 Pinky 状态')));
+      const bRecheck = mkBtn('micro-btn', '装好了，重新检测');
+      onClick(bRecheck, () => void refresh(false, true).then(() => opts.showToast('已重新检查 Pinky 状态')));
       pActs.append(bDlPinky, bRecheck);
     } else if (!pinky.running_http) {
-      const bLaunch = el('button', 'hub-big-btn', busyKey === 'pinky-launch' ? '正在启动 Pinky…' : '一键启动 Pinky');
-      bLaunch.type = 'button';
-      bLaunch.addEventListener('click', () => {
+      const bLaunch = mkBtn('hub-big-btn', busyKey === 'pinky-launch' ? '正在启动 Pinky…' : '一键启动 Pinky');
+      onClick(bLaunch, () => {
         void runBusy('pinky-launch', async () => {
           const r = await ipc.launchPinkyApp();
           opts.showToast(r.message);
         });
       });
-      pActs.appendChild(bLaunch);
+      pActs.append(bLaunch);
     }
-    pinkyCard.appendChild(pActs);
+    pinkyCard.append(pActs);
 
     // Token save row (manual paste or CLI fetched)
     const tokRow = el('div', 'hub-btn-row');
     const tokIn = el('input', 'hub-mini-input');
     tokIn.type = 'password';
     tokIn.placeholder = pinky.has_token ? '已存密钥（更换时粘贴新密钥）' : '粘贴 Pinky 手机配对密钥';
-    const bSaveTok = el('button', 'ctrl-btn', busyKey === 'pinky-tok' ? '保存中…' : '加密保存密钥');
-    bSaveTok.type = 'button';
-    bSaveTok.addEventListener('click', () => {
+    const bSaveTok = mkBtn('ctrl-btn', busyKey === 'pinky-tok' ? '保存中…' : '加密保存密钥');
+    onClick(bSaveTok, () => {
       const raw = tokIn.value.trim();
       if (!raw) {
         opts.showToast('请先粘贴 Pinky 手机配对密钥');
@@ -1312,7 +1295,7 @@ export function initHubWizard(opts: {
       pinky.bridge_enabled ? '关闭 Pinky 云端转发' : '开启 Pinky 云端转发',
     );
     bToggleBridge.type = 'button';
-    bToggleBridge.addEventListener('click', () => {
+    onClick(bToggleBridge, () => {
       void runBusy('pinky-bridge', async () => {
         pinkyStatus = await ipc.setPinkyBridgeEnabled(!pinky.bridge_enabled);
         opts.showToast(pinkyStatus.bridge_enabled ? '已开启 Pinky 安全云端转发' : '已关闭 Pinky 云端转发');
@@ -1321,19 +1304,17 @@ export function initHubWizard(opts: {
     });
 
     tokRow.append(tokIn, bSaveTok, bToggleBridge);
-    pinkyCard.appendChild(tokRow);
+    pinkyCard.append(tokRow);
 
     if (pinky.remote_mcp_url) {
-      pinkyCard.appendChild(el('div', 'hub-url-box', pinky.remote_mcp_url));
+      pinkyCard.append(el('div', 'hub-url-box', pinky.remote_mcp_url));
       const urlActs = el('div', 'hub-btn-row');
-      const bCopyPinky = el('button', 'ctrl-btn ctrl-accent', '复制 Pinky 专属接入地址');
-      bCopyPinky.type = 'button';
-      bCopyPinky.addEventListener('click', () => {
+      const bCopyPinky = mkBtn('ctrl-btn ctrl-accent', '复制 Pinky 专属接入地址');
+      onClick(bCopyPinky, () => {
         void ipc.copyTextClipboard(pinky.remote_mcp_url!).then((ok) => opts.showToast(ok ? '已复制 Pinky 专属接入地址' : '复制失败'));
       });
-      const bQrPinky = el('button', 'ctrl-btn', '弹二维码手机扫');
-      bQrPinky.type = 'button';
-      bQrPinky.addEventListener('click', () =>
+      const bQrPinky = mkBtn('ctrl-btn', '弹二维码手机扫');
+      onClick(bQrPinky, () =>
         void showDirectQr(
           'Pinky 控手机连接',
           pinky.remote_mcp_url!,
@@ -1341,14 +1322,14 @@ export function initHubWizard(opts: {
         ),
       );
       urlActs.append(bCopyPinky, bQrPinky);
-      pinkyCard.appendChild(urlActs);
+      pinkyCard.append(urlActs);
     } else if (pinky.bridge_enabled) {
-      pinkyCard.appendChild(
+      pinkyCard.append(
         el('p', 'hub-tip', '提示：开启公网连接并保存 Pinky 密钥后，这里会自动生成受智枢安全口令保护的 Pinky 专属接入地址。'),
       );
     }
 
-    root.appendChild(pinkyCard);
+    root.append(pinkyCard);
     if (activeQrRes && view === 'phone') {
       renderInlineQrBanner(root);
     }
@@ -1367,7 +1348,7 @@ export function initHubWizard(opts: {
     adbDet.addEventListener('toggle', () => {
       adbDetailsOpen = adbDet.open;
     });
-    adbDet.appendChild(el('summary', 'hub-more-sum', '极简安卓直连（免装 Pinky，备用）'));
+    adbDet.append(el('summary', 'hub-more-sum', '极简安卓直连（免装 Pinky，备用）'));
 
     const hero = el('section', 'hub-card');
     if (readyList.length > 0) {
@@ -1381,36 +1362,33 @@ export function initHubWizard(opts: {
       for (const d of readyList) {
         const chip = el('div', 'hub-dev-chip is-ok');
         chip.append(iconBox('phone', 13, 'hub-inline-ico is-ok'), el('span', undefined, ` ${d.model}（在线就绪${d.serial.includes(':') ? ' · 无线' : ' · 有线'}）`));
-        list.appendChild(chip);
+        list.append(chip);
       }
-      hero.appendChild(list);
+      hero.append(list);
       if (readyList.some((d) => !d.serial.includes(':'))) {
-        const bWifi = el('button', 'ctrl-btn ctrl-accent', busyKey === 'usb-wifi' ? '正在切换无线模式…' : '一键转无线（拔线不断）');
-        bWifi.type = 'button';
-        bWifi.addEventListener('click', () =>
+        const bWifi = mkBtn('ctrl-btn ctrl-accent', busyKey === 'usb-wifi' ? '正在切换无线模式…' : '一键转无线（拔线不断）');
+        onClick(bWifi, () =>
           void runBusy('usb-wifi', async () => {
             const r = await ipc.hubAdbUsbToWireless();
             opts.showToast(r.message);
           }),
         );
-        hero.appendChild(bWifi);
+        hero.append(bWifi);
       }
     } else if (!ph.adb_installed) {
       hero.append(
         el('div', 'hub-hero-title', '第 1 步：下载安卓备用连接组件（约 6 MB）'),
         el('p', 'hub-hint', '如果只想临时用数据线连安卓而不装 Pinky，点下面自动下好组件：'),
       );
-      const bDl = el('button', 'hub-big-btn', busyKey === 'adb-dl' ? '正在自动下载装好…' : '一键自动下载安卓组件');
-      bDl.type = 'button';
-      bDl.addEventListener('click', () =>
+      const bDl = mkBtn('hub-big-btn', busyKey === 'adb-dl' ? '正在自动下载装好…' : '一键自动下载安卓组件');
+      onClick(bDl, () =>
         void runBusy('adb-dl', async () => {
           const r = await ipc.hubHelperAction('adb_download');
           opts.showToast(r.message);
         }),
       );
-      const bManual = el('button', 'micro-btn', '下载失败？去官网手动下');
-      bManual.type = 'button';
-      bManual.addEventListener('click', () =>
+      const bManual = mkBtn('micro-btn', '下载失败？去官网手动下');
+      onClick(bManual, () =>
         void ipc.openExternalUrl('https://developer.android.com/tools/releases/platform-tools').catch((e) => opts.showToast(formatIpcError(e))),
       );
       hero.append(bDl, bManual);
@@ -1421,15 +1399,14 @@ export function initHubWizard(opts: {
         hTitle,
         el('p', 'hub-hint', '电脑已经插上手机了，但手机弹出的「允许调试」还没确认。点完允许再点下面检查。'),
       );
-      const bChk = el('button', 'hub-big-btn', busyKey === 'adb-chk' ? '正在检测手机…' : '我点好了，重新检测');
-      bChk.type = 'button';
-      bChk.addEventListener('click', () =>
+      const bChk = mkBtn('hub-big-btn', busyKey === 'adb-chk' ? '正在检测手机…' : '我点好了，重新检测');
+      onClick(bChk, () =>
         void runBusy('adb-chk', async () => {
           await refresh(true, false);
           opts.showToast('已重新检测手机');
         }, true),
       );
-      hero.appendChild(bChk);
+      hero.append(bChk);
     } else {
       hero.append(
         el('div', 'hub-hero-title', '方式一：用数据线把安卓手机插电脑上'),
@@ -1437,17 +1414,16 @@ export function initHubWizard(opts: {
         el('p', 'hub-hint', '2. 返回打开「开发者选项 → 调试开关」'),
         el('p', 'hub-hint', '3. 手机插上电脑，弹出窗口点「允许」，然后点下面检查'),
       );
-      const bChk = el('button', 'hub-big-btn', busyKey === 'adb-chk' ? '正在检测手机…' : '插好了，检测我的手机');
-      bChk.type = 'button';
-      bChk.addEventListener('click', () =>
+      const bChk = mkBtn('hub-big-btn', busyKey === 'adb-chk' ? '正在检测手机…' : '插好了，检测我的手机');
+      onClick(bChk, () =>
         void runBusy('adb-chk', async () => {
           await refresh(true, false);
           opts.showToast('已重新检测手机');
         }, true),
       );
-      hero.appendChild(bChk);
+      hero.append(bChk);
     }
-    adbDet.appendChild(hero);
+    adbDet.append(hero);
 
     if (ph.adb_installed) {
       const wCard = el('section', 'hub-card');
@@ -1463,9 +1439,8 @@ export function initHubWizard(opts: {
       pairIn.type = 'text';
       pairIn.maxLength = 6;
       pairIn.placeholder = '配对码（选填 6 位）';
-      const bConn = el('button', 'ctrl-btn ctrl-accent', busyKey === 'adb-w' ? '连接中…' : '无线连上');
-      bConn.type = 'button';
-      bConn.addEventListener('click', () => {
+      const bConn = mkBtn('ctrl-btn ctrl-accent', busyKey === 'adb-w' ? '连接中…' : '无线连上');
+      onClick(bConn, () => {
         const a = addrIn.value.trim();
         if (!a) {
           opts.showToast('请先填入手机“无线调试”里的 IP:端口');
@@ -1478,15 +1453,14 @@ export function initHubWizard(opts: {
         });
       });
       row.append(addrIn, pairIn, bConn);
-      wCard.appendChild(row);
-      const bScr = el('button', 'micro-btn', '在电脑看安卓画面（scrcpy）');
-      bScr.type = 'button';
-      bScr.addEventListener('click', () => void ipc.hubHelperAction('scrcpy_open_download').then((r) => opts.showToast(r.message)));
-      wCard.appendChild(bScr);
-      adbDet.appendChild(wCard);
+      wCard.append(row);
+      const bScr = mkBtn('micro-btn', '在电脑看安卓画面（scrcpy）');
+      onClick(bScr, () => void ipc.hubHelperAction('scrcpy_open_download').then((r) => opts.showToast(r.message)));
+      wCard.append(bScr);
+      adbDet.append(wCard);
     }
 
-    root.appendChild(adbDet);
+    root.append(adbDet);
   };
 
   const renderInlineQrBanner = (root: HTMLElement) => {
@@ -1503,9 +1477,8 @@ export function initHubWizard(opts: {
     head.append(
       hTitle,
       (() => {
-        const c = el('button', 'micro-btn', '收起');
-        c.type = 'button';
-        c.addEventListener('click', () => {
+        const c = mkBtn('micro-btn', '收起');
+        onClick(c, () => {
           activeQrRes = null;
           activeGatePin = null;
           activeGateSvcId = null;
@@ -1514,7 +1487,7 @@ export function initHubWizard(opts: {
         return c;
       })(),
     );
-    box.appendChild(head);
+    box.append(head);
 
     if (res.ok && res.qr_svg && res.url) {
       const stage = el('div', 'hub-qr-stage');
@@ -1535,18 +1508,17 @@ export function initHubWizard(opts: {
       box.append(stage, badge, el('div', 'hub-url-box', res.url));
       if (activeGatePin) {
         const pinRow = el('div', 'hub-btn-row');
-        pinRow.appendChild(el('span', 'hub-pin-badge', `访问口令：${activeGatePin}`));
-        const bCopyPin = el('button', 'micro-btn', '复制口令');
-        bCopyPin.type = 'button';
-        bCopyPin.addEventListener('click', () =>
+        pinRow.append(el('span', 'hub-pin-badge', `访问口令：${activeGatePin}`));
+        const bCopyPin = mkBtn('micro-btn', '复制口令');
+        onClick(bCopyPin, () =>
           void ipc.copyTextClipboard(activeGatePin!).then((ok) => opts.showToast(ok ? '已复制 6 位访问口令' : '复制失败')),
         );
-        pinRow.appendChild(bCopyPin);
+        pinRow.append(bCopyPin);
         if (activeGateSvcId) {
           const sid = activeGateSvcId;
           const gateSvc = latestSnap?.services.find((s) => s.profile.id === sid);
           if (gateSvc && gateSvc.profile.kind === 'local_http' && !gateSvc.local_online && gateSvc.profile.port > 0) {
-            box.appendChild(
+            box.append(
               el(
                 'p',
                 'hub-hint',
@@ -1554,9 +1526,8 @@ export function initHubWizard(opts: {
               ),
             );
           }
-          const bStopGate = el('button', 'micro-btn', '停用安全入口');
-          bStopGate.type = 'button';
-          bStopGate.addEventListener('click', () =>
+          const bStopGate = mkBtn('micro-btn', '停用安全入口');
+          onClick(bStopGate, () =>
             void runBusy(`stop-gate-${sid}`, async () => {
               await ipc.hubStopLanGate(sid);
               activeQrRes = null;
@@ -1565,62 +1536,57 @@ export function initHubWizard(opts: {
               opts.showToast('已关闭手机扫码访问入口');
             }),
           );
-          pinRow.appendChild(bStopGate);
+          pinRow.append(bStopGate);
         }
-        box.appendChild(pinRow);
+        box.append(pinRow);
       }
       const acts = el('div', 'hub-btn-row');
-      const bCopy = el('button', 'ctrl-btn ctrl-accent', '复制网址');
-      bCopy.type = 'button';
-      bCopy.addEventListener('click', () =>
+      const bCopy = mkBtn('ctrl-btn ctrl-accent', '复制网址');
+      onClick(bCopy, () =>
         void ipc.copyTextClipboard(res.url!).then((ok) => opts.showToast(ok ? '已复制网址' : '复制失败')),
       );
-      const bOpen = el('button', 'ctrl-btn', '本机打开');
-      bOpen.type = 'button';
-      bOpen.addEventListener('click', () =>
+      const bOpen = mkBtn('ctrl-btn', '本机打开');
+      onClick(bOpen, () =>
         void ipc.openExternalUrl(res.local_url || res.url!).catch((e) => opts.showToast(formatIpcError(e))),
       );
       acts.append(bCopy, bOpen);
-      box.appendChild(acts);
+      box.append(acts);
     } else {
-      box.appendChild(el('p', 'hub-hint', res.message));
+      box.append(el('p', 'hub-hint', res.message));
       const acts = el('div', 'hub-btn-row');
       if (res.step === 'need_tailscale_install') {
-        const b = el('button', 'ctrl-btn ctrl-accent', '一键安装 Tailscale');
-        b.type = 'button';
-        b.addEventListener('click', () =>
+        const b = mkBtn('ctrl-btn ctrl-accent', '一键安装 Tailscale');
+        onClick(b, () =>
           void runBusy('ts-win', async () => {
             const r = await ipc.hubHelperAction('tailscale_winget');
             opts.showToast(r.message);
           }),
         );
-        acts.appendChild(b);
+        acts.append(b);
       } else if (res.step === 'need_tailscale_login') {
-        const b = el('button', 'ctrl-btn ctrl-accent', '一键打开 Tailscale 登录');
-        b.type = 'button';
-        b.addEventListener('click', () =>
+        const b = mkBtn('ctrl-btn ctrl-accent', '一键打开 Tailscale 登录');
+        onClick(b, () =>
           void runBusy('ts-gui', async () => {
             const r = await ipc.hubHelperAction('tailscale_launch_gui');
             opts.showToast(r.message);
           }),
         );
-        acts.appendChild(b);
+        acts.append(b);
       }
       if (res.local_url) {
-        const bLoc = el('button', 'ctrl-btn', '先在本机浏览器打开');
-        bLoc.type = 'button';
-        bLoc.addEventListener('click', () =>
+        const bLoc = mkBtn('ctrl-btn', '先在本机浏览器打开');
+        onClick(bLoc, () =>
           void ipc.openExternalUrl(res.local_url!).catch((e) => opts.showToast(formatIpcError(e))),
         );
-        acts.appendChild(bLoc);
+        acts.append(bLoc);
       }
-      box.appendChild(acts);
+      box.append(acts);
     }
-    root.appendChild(box);
+    root.append(box);
   };
 
   const renderAppsView = (snap: HubSnapshot, root: HTMLElement) => {
-    root.appendChild(
+    root.append(
       el('p', 'hub-lead', '一键打开电脑里的常用工具（含作者推荐工具），需要时也能生成手机扫码链接：'),
     );
 
@@ -1630,7 +1596,7 @@ export function initHubWizard(opts: {
     const list = snap.services.filter((s) => s.profile.kind !== 'builtin_mcp');
     const gates = snap.active_gates ?? [];
     if (list.length === 0) {
-      root.appendChild(el('div', 'hub-soft-note', '你已清空常用工具列表，随时可在下方自己添加电脑里的软件。'));
+      root.append(el('div', 'hub-soft-note', '你已清空常用工具列表，随时可在下方自己添加电脑里的软件。'));
     }
     for (const svc of list) {
       const prof = svc.profile;
@@ -1647,32 +1613,29 @@ export function initHubWizard(opts: {
             ? (prof.kind === 'cli_tool' ? '已装好' : '本机运行中')
             : '未启动';
       head.append(el('span', 'hub-card-title', prof.name), el('span', `hub-badge ${badgeCls}`, badgeTxt));
-      card.appendChild(head);
-      if (dlInfo.desc) card.appendChild(el('p', 'hub-hint', dlInfo.desc));
+      card.append(head);
+      if (dlInfo.desc) card.append(el('p', 'hub-hint', dlInfo.desc));
 
       const row = el('div', 'hub-btn-row');
       if (prof.kind === 'cli_tool') {
-        const bCheck = el('button', 'ctrl-btn ctrl-accent', busyKey === 'cmdc-st' ? '查询中…' : '看看还剩几个可用账号');
-        bCheck.type = 'button';
-        bCheck.addEventListener('click', () =>
+        const bCheck = mkBtn('ctrl-btn ctrl-accent', busyKey === 'cmdc-st' ? '查询中…' : '看看还剩几个可用账号');
+        onClick(bCheck, () =>
           void runBusy('cmdc-st', async () => {
             const r = await ipc.hubServiceAction(prof.id, 'cmdc_status');
             cmdcOut = r.detail || r.message;
             opts.showToast(formatIpcError(r.message));
           }, true),
         );
-        const bFix = el('button', 'ctrl-btn', '卡住了？一键恢复');
-        bFix.type = 'button';
-        bFix.addEventListener('click', () =>
+        const bFix = mkBtn('ctrl-btn', '卡住了？一键恢复');
+        onClick(bFix, () =>
           void runBusy('cmdc-rs', async () => {
             const r = await ipc.hubServiceAction(prof.id, 'cmdc_reset');
             cmdcOut = r.detail || r.message;
             opts.showToast(formatIpcError(r.message));
           }, true),
         );
-        const bTerm = el('button', 'micro-btn', '开命令窗');
-        bTerm.type = 'button';
-        bTerm.addEventListener('click', () =>
+        const bTerm = mkBtn('micro-btn', '开命令窗');
+        onClick(bTerm, () =>
           void runBusy('cmdc-tm', async () => {
             const r = await ipc.hubServiceAction(prof.id, 'cmdc_terminal');
             opts.showToast(formatIpcError(r.message));
@@ -1690,18 +1653,17 @@ export function initHubWizard(opts: {
               : '一键出手机扫码',
         );
         bOne.type = 'button';
-        bOne.addEventListener('click', () => {
+        onClick(bOne, () => {
           if (svc.tailscale_exposed && svc.tailscale_url) {
             void showDirectQr(prof.name, svc.tailscale_url, svc.tailscale_mode === 'funnel', svc.local_url);
           } else {
             void triggerOneClickService(prof.id, prof.name, false);
           }
         });
-        row.appendChild(bOne);
+        row.append(bOne);
 
-        const bLan = el('button', 'ctrl-btn', busyKey === `lan-${prof.id}` ? '开启中…' : '同Wi-Fi直连');
-        bLan.type = 'button';
-        bLan.addEventListener('click', () =>
+        const bLan = mkBtn('ctrl-btn', busyKey === `lan-${prof.id}` ? '开启中…' : '同Wi-Fi直连');
+        onClick(bLan, () =>
           void runBusy(`lan-${prof.id}`, async () => {
             const qr = await ipc.hubStartLanGate(prof.id);
             activeQrName = prof.name;
@@ -1722,12 +1684,11 @@ export function initHubWizard(opts: {
             }, 40);
           }),
         );
-        row.appendChild(bLan);
+        row.append(bLan);
 
         if (gate) {
-          const bStopGate = el('button', 'micro-btn', '关闭同Wi-Fi密码');
-          bStopGate.type = 'button';
-          bStopGate.addEventListener('click', () =>
+          const bStopGate = mkBtn('micro-btn', '关闭同Wi-Fi密码');
+          onClick(bStopGate, () =>
             void runBusy(`stop-gate-${prof.id}`, async () => {
               await ipc.hubStopLanGate(prof.id);
               if (activeGateSvcId === prof.id) {
@@ -1738,22 +1699,20 @@ export function initHubWizard(opts: {
               opts.showToast(`已停用「${prof.name}」同 Wi-Fi 扫码入口`);
             }),
           );
-          row.appendChild(bStopGate);
+          row.append(bStopGate);
         }
 
         if (svc.local_online && svc.local_url) {
-          const bOpen = el('button', 'micro-btn', '本机打开');
-          bOpen.type = 'button';
-          bOpen.addEventListener('click', () =>
+          const bOpen = mkBtn('micro-btn', '本机打开');
+          onClick(bOpen, () =>
             void ipc.openExternalUrl(svc.local_url!).catch((e) => opts.showToast(formatIpcError(e))),
           );
-          row.appendChild(bOpen);
+          row.append(bOpen);
         }
 
-        const bPick = el('button', 'micro-btn', '选程序文件');
-        bPick.type = 'button';
+        const bPick = mkBtn('micro-btn', '选程序文件');
         if (svc.detected_path) bPick.title = `当前程序：${svc.detected_path}`;
-        bPick.addEventListener('click', () =>
+        onClick(bPick, () =>
           void runBusy(`pick-${prof.id}`, async () => {
             const picked = await ipc.pickShortcutTarget('app');
             if (!picked?.path) return;
@@ -1764,41 +1723,38 @@ export function initHubWizard(opts: {
             opts.showToast(`已记住「${prof.name}」的位置`);
           }),
         );
-        row.appendChild(bPick);
+        row.append(bPick);
 
         if (svc.tailscale_exposed) {
-          const bOff = el('button', 'micro-btn', '关闭手机访问');
-          bOff.type = 'button';
-          bOff.addEventListener('click', () =>
+          const bOff = mkBtn('micro-btn', '关闭手机访问');
+          onClick(bOff, () =>
             void runBusy(`off-${prof.id}`, async () => {
               const r = await ipc.hubServiceAction(prof.id, 'unexpose');
               activeQrRes = null;
               opts.showToast(r.message);
             }),
           );
-          row.appendChild(bOff);
+          row.append(bOff);
         }
       }
 
       if (dlInfo.url) {
-        const bDl = el('button', 'micro-btn', '还没有？去下载');
-        bDl.type = 'button';
-        bDl.addEventListener('click', () => {
+        const bDl = mkBtn('micro-btn', '还没有？去下载');
+        onClick(bDl, () => {
           void ipc.openExternalUrl(dlInfo.url!).catch((e) => opts.showToast(formatIpcError(e)));
         });
-        row.appendChild(bDl);
+        row.append(bDl);
       }
 
-      card.appendChild(row);
+      card.append(row);
 
       if (prof.id !== 'muse-mcp') {
         const secMore = el('details', 'hub-more');
-        secMore.appendChild(el('summary', 'hub-more-sum', '更多设置（改端口 / 移除）'));
+        secMore.append(el('summary', 'hub-more-sum', '更多设置（改端口 / 移除）'));
         const mRow = el('div', 'hub-btn-row');
         if (prof.kind !== 'cli_tool') {
-          const bPort = el('button', 'micro-btn', `修改端口 (${prof.port})`);
-          bPort.type = 'button';
-          bPort.addEventListener('click', async () => {
+          const bPort = mkBtn('micro-btn', `修改端口 (${prof.port})`);
+          onClick(bPort, async () => {
             const raw = await askTextInput({
               title: `修改「${prof.name}」端口号（1~65535）`,
               initialValue: String(prof.port),
@@ -1819,11 +1775,10 @@ export function initHubWizard(opts: {
               opts.showToast(`已更新「${prof.name}」端口为 ${pt}`);
             });
           });
-          mRow.appendChild(bPort);
+          mRow.append(bPort);
         }
-        const bDel = el('button', 'micro-btn hub-card-danger-sub', '从列表移除');
-        bDel.type = 'button';
-        bDel.addEventListener('click', async () => {
+        const bDel = mkBtn('micro-btn hub-card-danger-sub', '从列表移除');
+        onClick(bDel, async () => {
           if (!(await askConfirm(`确定要从列表中移除「${prof.name}」吗？（不会卸载你电脑里的软件）`, '确认移除'))) {
             return;
           }
@@ -1833,19 +1788,19 @@ export function initHubWizard(opts: {
             opts.showToast(`已移除 ${prof.name}`);
           });
         });
-        mRow.appendChild(bDel);
-        secMore.appendChild(mRow);
-        card.appendChild(secMore);
+        mRow.append(bDel);
+        secMore.append(mRow);
+        card.append(secMore);
       }
 
       if (prof.kind === 'cli_tool' && cmdcOut) {
-        card.appendChild(el('pre', 'hub-pre', cmdcOut));
+        card.append(el('pre', 'hub-pre', cmdcOut));
       }
-      root.appendChild(card);
+      root.append(card);
     }
 
     const addCard = el('section', 'hub-card');
-    addCard.appendChild(el('span', 'hub-card-title', '+ 添一个我电脑里的其他软件'));
+    addCard.append(el('span', 'hub-card-title', '+ 添一个我电脑里的其他软件'));
     const form = el('div', 'hub-add-grid');
     const nameIn = el('input', 'hub-mini-input');
     nameIn.type = 'text';
@@ -1853,9 +1808,8 @@ export function initHubWizard(opts: {
     const portIn = el('input', 'hub-mini-input');
     portIn.type = 'number';
     portIn.placeholder = '端口（如 8000）';
-    const bAdd = el('button', 'ctrl-btn ctrl-accent', '添加');
-    bAdd.type = 'button';
-    bAdd.addEventListener('click', () => {
+    const bAdd = mkBtn('ctrl-btn ctrl-accent', '添加');
+    onClick(bAdd, () => {
       const nm = nameIn.value.trim();
       const pt = Number.parseInt(portIn.value.trim(), 10);
       if (!nm || !Number.isFinite(pt) || pt < 1 || pt > 65535) {
@@ -1884,27 +1838,25 @@ export function initHubWizard(opts: {
       });
     });
     form.append(nameIn, portIn, bAdd);
-    addCard.appendChild(form);
+    addCard.append(form);
     if (snap.presets && snap.presets.length > 0) {
       const preRow = el('div', 'hub-btn-row');
       for (const preset of snap.presets) {
         const exists = snap.services.some((s) => s.profile.id === preset.id || s.profile.port === preset.port);
-        const bp = el('button', 'micro-btn', exists ? `已添 ${preset.name}` : `+ ${preset.name} (${preset.port})`);
-        bp.type = 'button';
-        bp.disabled = exists;
+        const bp = mkBtn('micro-btn', exists ? `已添 ${preset.name}` : `+ ${preset.name} (${preset.port})`, exists);
         bp.title = preset.description;
-        bp.addEventListener('click', () =>
+        onClick(bp, () =>
           void runBusy(`pre-${preset.id}`, async () => {
             const next = [...snap.services.map((s) => s.profile), preset];
             await ipc.saveHubServices(next);
             opts.showToast(`已快速添加「${preset.name}」`);
           }),
         );
-        preRow.appendChild(bp);
+        preRow.append(bp);
       }
-      addCard.appendChild(preRow);
+      addCard.append(preRow);
     }
-    root.appendChild(addCard);
+    root.append(addCard);
   };
 
   const renderBody = () => {
@@ -1919,12 +1871,11 @@ export function initHubWizard(opts: {
         : '正在检查电脑和手机的连接状态…';
       const hint = el('p', 'hub-hint', text);
       hint.setAttribute('role', 'status');
-      body.appendChild(hint);
+      body.append(hint);
       if (snapshotFailed && !preview) {
-        const retry = el('button', 'hub-big-btn is-primary', '重新检查');
-        retry.type = 'button';
-        retry.addEventListener('click', () => void refresh(false, true));
-        body.appendChild(retry);
+        const retry = mkBtn('hub-big-btn is-primary', '重新检查');
+        onClick(retry, () => void refresh(false, true));
+        body.append(retry);
       }
       return;
     }
@@ -2033,7 +1984,7 @@ export function initHubWizard(opts: {
     }
   };
 
-  backBtn?.addEventListener('click', () => {
+  onClick(backBtn, () => {
     view = 'home';
     activeQrRes = null;
     syncHeader();

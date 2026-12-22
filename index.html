@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/src/panel/panel.css" />
 </head>
 <body>
+  <svg hidden aria-hidden="true"><symbol id="i-cp" viewBox="0 0 16 16"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M10 3Q10 2 8 2H4Q2 2 2 4V8Q2 10 3 10"/></symbol></svg>
   <main id="app-shell" class="shell" data-glisse-backdrop>
     <!-- 1. 标题栏：智枢标识 + 固定微扫描指示 + 桥接状态胶囊 + 三态窗口按钮 + 皮肤 + 设置 + 最小化/关闭 -->
     <header class="titlebar" data-tauri-drag-region>
@@ -25,7 +26,7 @@
           <polygon points="64,71 78,88 64,102 50,88" fill="#86EACA"/>
         </svg>
         <span class="brand-mark">智枢</span>
-        <span id="title-scan-indicator" class="title-scan-indicator" hidden title="正在后台扫描本机 AI 工具与套餐额度…"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 20v-4h4"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 4v4h-4"/></svg></span>
+        <span id="title-scan-indicator" class="title-scan-indicator" hidden title="正在后台扫描本机 AI 工具与套餐额度…"><svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16M3 20v-4h4M3 12a9 9 0 0 1 15.4-6.4L21 8M21 4v4h-4"/></svg></span>
         <span id="title-rate" class="title-rate" hidden></span>
         <span id="mini-status-chip" class="mini-status-chip" hidden>未连接</span>
       </div>
@@ -34,12 +35,12 @@
         <button id="btn-window-behavior" class="icon-btn" type="button" title="切换窗口形态（悬浮置顶 / 普通 / 贴桌面）" aria-label="切换窗口形态">▫</button>
         <div class="skin-picker-wrap">
           <button id="btn-skin-picker" class="icon-btn" type="button" title="切换皮肤" aria-label="切换皮肤" aria-expanded="false">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5"/><path d="M12 12v10"/><path d="M7.5 4.6 16.5 9.5"/></svg>
+            <svg viewBox="0 0 24 24" width="13" height="13"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.6 16.5 9.5"/></svg>
           </button>
           <div id="skin-picker-popover" class="glass-menu skin-menu" hidden></div>
         </div>
         <button id="btn-settings-drawer" class="icon-btn" type="button" title="打开设置" aria-label="打开设置">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <svg viewBox="0 0 24 24" width="13" height="13"><circle cx="12" cy="12" r="2.8"/><circle cx="12" cy="12" r="6.4"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.5 1.5M17.1 17.1l1.5 1.5M18.6 5.4l-1.5 1.5M6.9 17.1l-1.5 1.5"/></svg>
         </button>
         <button id="btn-min-panel" class="icon-btn" type="button" title="最小化" aria-label="最小化">−</button>
         <button id="btn-close-panel" class="icon-btn close-btn" type="button" title="隐藏面板" aria-label="隐藏面板">×</button>
@@ -69,7 +70,7 @@
         <div class="ctrl-actions">
           <button id="btn-tunnel-toggle" class="ctrl-btn ctrl-accent" type="button">开始连接</button>
           <div class="copy-split">
-            <button id="btn-copy-mcp" class="ctrl-btn lg-copy-btn" type="button" title="一键复制连接地址"><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M10 3Q10 2 8 2H4Q2 2 2 4V8Q2 10 3 10"/></svg></span><span>复制</span></button>
+            <button id="btn-copy-mcp" class="ctrl-btn lg-copy-btn" type="button" title="一键复制连接地址"><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><use href="#i-cp"/></svg></span><span>复制</span></button>
             <button id="btn-copy-menu" aria-label="更多连接方式" class="ctrl-btn ctrl-caret" type="button" aria-expanded="false" title="更多连接方式">▾</button>
             <div id="copy-preset-menu" class="glass-menu copy-menu" hidden>
               <button class="copy-preset-btn" type="button" data-copy-mode="json"><span>Cursor / 通用配置</span><small>推荐</small></button>
@@ -107,21 +108,18 @@
             </div>
           </div>
         </div>
+        <button id="btn-ws-full-auto" class="fa-pill lg-interactive" type="button" aria-pressed="false" title="点击开启全自动放行：工作区内常规修改、脚本与开发命令不再弹窗（高危红线仍拦截）">
+          <span class="fa-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg></span>
+          <span class="fa-copy">
+            <span id="fa-pill-title" class="fa-title">全自动放行</span>
+            <span id="fa-pill-desc" class="fa-desc">关闭中 · 常规命令与改动会先问你</span>
+          </span>
+          <span class="fa-switch" aria-hidden="true"><span class="fa-thumb"></span></span>
+        </button>
       </div>
-      <button id="btn-ws-full-auto" class="fa-pill lg-interactive" type="button" aria-pressed="false" title="点击开启全自动放行：工作区内常规修改、脚本与开发命令不再弹窗（高危红线仍拦截）">
-        <span class="fa-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg></span>
-        <span class="fa-copy">
-          <span id="fa-pill-title" class="fa-title">全自动放行</span>
-          <span id="fa-pill-desc" class="fa-desc">关闭中 · 常规命令与改动会先问你</span>
-        </span>
-        <span class="fa-switch" aria-hidden="true"><span class="fa-thumb"></span></span>
-      </button>
       <div id="ws-extra-bar" class="ws-extra-bar" hidden></div>
       <div id="ws-exceptions-bar" class="ws-exceptions-bar" hidden></div>
       <div id="cloud-conn-banner" class="cloud-conn-banner" hidden></div>
-      <div class="bridge-hub-row">
-        <button id="btn-open-hub-wizard" class="ctrl-btn ctrl-accent hub-launch-btn" type="button" title="手把手向导：云电脑、微信、Gemini、手机与本机软件">连接向导<span class="hub-launch-hint">微信 · Gemini · 手机 · 云电脑</span><span aria-hidden="true">›</span></button>
-      </div>
     </section>
 
     <!-- 断线重连 / 异常 / 提醒横幅 -->
@@ -147,8 +145,10 @@
       <button id="btn-monitor-retry" class="mini-link" type="button" hidden>立即刷新</button>
     </div>
 
-    <!-- 4. 主流模块卡容器（支持勾选显隐 + 垂直拖拽排序 + 小窗自动变极简卡） -->
-    <div id="home-modules-flow" class="view-stage">
+    <!-- 4. 主工作台（宽屏左右双栏：左主视图 + 右常驻实时工具箱；窄窗单列 + 主页紧凑工具箱卡） -->
+    <div class="panel-workspace">
+      <div class="panel-main-col">
+        <div id="home-modules-flow" class="view-stage">
       <!-- 卡 1: 总览与 ¥/$ 费用含周期秒切 -->
       <section class="home-card" data-module-id="overview">
         <div class="card-toolbar">
@@ -207,6 +207,8 @@
 
       <!-- 卡 2b: 网页额度状态卡（锚定于套餐额度之后，不改变 5 模块排序白名单） -->
       <section id="card-webquota" class="home-card wq-home-card" data-module-id="webquota" aria-label="网页额度"></section>
+      <!-- 卡 2c: 窄窗主页紧凑工具箱（宽屏隐藏，由右侧常驻工具箱栏完整承接） -->
+      <section id="card-toolbox" class="home-card toolbox-home-card" data-module-id="toolbox" aria-label="整合工具箱"></section>
 
       <!-- 卡 3: 各 AI 工具与本地模型可展开拆解 -->
       <section class="home-card" data-module-id="clients">
@@ -262,13 +264,25 @@
       </section>
     </div>
 
-    <!-- 4b. 主面板内嵌深度子视图 -->
-    <div id="panel-trends-view" class="view-stage subview-stage" hidden aria-label="近期消耗与周期对比"></div>
-    <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具细拆"></div>
-    <div id="panel-projects-view" class="view-stage subview-stage" hidden aria-label="项目用量细拆"></div>
-    <div id="panel-models-view" class="view-stage subview-stage" hidden aria-label="模型排行细拆"></div>
-    <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="远端会话与评估"></div>
-    <div id="panel-webquota-view" class="view-stage subview-stage" hidden aria-label="网页额度管理"></div>
+        <!-- 4b. 主面板内嵌深度子视图 -->
+        <div id="panel-trends-view" class="view-stage subview-stage" hidden aria-label="近期消耗与周期对比"></div>
+        <div id="panel-tools-view" class="view-stage subview-stage" hidden aria-label="AI 工具细拆"></div>
+        <div id="panel-projects-view" class="view-stage subview-stage" hidden aria-label="项目用量细拆"></div>
+        <div id="panel-models-view" class="view-stage subview-stage" hidden aria-label="模型排行细拆"></div>
+        <div id="panel-sessions-view" class="view-stage subview-stage" hidden aria-label="远端会话与评估"></div>
+        <div id="panel-webquota-view" class="view-stage subview-stage" hidden aria-label="网页额度管理"></div>
+        <div id="panel-toolbox-view" class="view-stage subview-stage" hidden aria-label="整合工具箱"></div>
+      </div>
+      <aside id="panel-toolbox-rail" class="toolbox-rail" aria-label="整合工具箱">
+        <div class="tb-rail-head">
+          <span class="micro-label">工具箱 · 已整合能力</span>
+          <span id="tb-rail-meta" class="module-meta">6 项能力</span>
+        </div>
+        <div id="toolbox-rail-list" class="tb-list">
+          <button id="btn-open-hub-wizard" class="tb-card" type="button" data-tb-id="hub-wizard"></button>
+        </div>
+      </aside>
+    </div>
 
     <!-- 4c. 底部常驻栏：模式切换器 + 高频快捷入口 + 仪表板与设置 -->
     <footer id="panel-footer" class="panel-footer" aria-label="主视图切换">
@@ -281,19 +295,21 @@
           <button id="btn-view-menu" class="view-menu-btn" type="button" aria-expanded="false" aria-label="展开视图菜单">▾</button>
         </div>
         <div id="view-switcher-menu" class="view-switcher-menu" role="menu" hidden>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="home"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg><span>主页</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="tools"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg><span>软件</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="projects"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>项目</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="webquota"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5c1.2 5.2 4.3 8.3 9.5 9.5-5.2 1.2-8.3 4.3-9.5 9.5-1.2-5.2-4.3-8.3-9.5-9.5 5.2-1.2 8.3-4.3 9.5-9.5Z"/></svg><span>网页额度</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="home"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 10.5 12 3l9 7.5M5 9.5V21h14V9.5"/></svg><span>主页</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="tools"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg><span>软件</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="projects"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>项目</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24" width="14" height="14"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 20h18M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="webquota"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 2.5c1.2 5.2 4.3 8.3 9.5 9.5-5.2 1.2-8.3 4.3-9.5 9.5-1.2-5.2-4.3-8.3-9.5-9.5 5.2-1.2 8.3-4.3 9.5-9.5Z"/></svg><span>网页额度</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="toolbox"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span>工具箱</span></button>
         </div>
       </div>
       <div class="footer-quick-pills">
         <button class="quick-pill" type="button" data-panel-view="tools">软件</button>
         <button class="quick-pill" type="button" data-panel-view="projects">项目</button>
         <button class="quick-pill" type="button" data-panel-view="trends">趋势</button>
+        <button class="quick-pill" type="button" data-panel-view="toolbox">工具箱</button>
       </div>
       <div class="footer-actions">
         <button id="btn-footer-dashboard" class="footer-dash-btn" type="button" title="打开用量统计（全年热力图 / 波动图 / 账单导出）">用量统计 ↗</button>
@@ -393,7 +409,7 @@
                 <div class="row-actions wrap" style="margin-top:6px">
                   <button id="btn-refresh-logs" class="micro-btn" type="button">刷新日志</button>
                   <button id="btn-open-log-dir" class="micro-btn" type="button">打开日志目录</button>
-                  <button id="btn-copy-diag" class="micro-btn lg-copy-btn" type="button"><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M10 3Q10 2 8 2H4Q2 2 2 4V8Q2 10 3 10"/></svg></span><span>复制脱敏诊断摘要</span></button>
+                  <button id="btn-copy-diag" class="micro-btn lg-copy-btn" type="button"><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><use href="#i-cp"/></svg></span><span>复制脱敏诊断摘要</span></button>
                   <button id="btn-check-update" class="micro-btn" type="button">检查更新</button>
                 </div>
                 <pre id="raw-log-box" class="code-box log-box">点击「刷新日志」查看最新记录</pre>
@@ -704,7 +720,7 @@
               <div class="settings-item" data-search-item="bridge" data-search-keywords="网络 自诊 Clash 代理 443">
                 <div class="row-actions wrap">
                   <button id="btn-run-diag" class="ctrl-btn ctrl-accent" type="button">网络自诊（代理 / 443）</button>
-                  <button id="btn-copy-clash" class="ctrl-btn lg-copy-btn" type="button" hidden><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M10 3Q10 2 8 2H4Q2 2 2 4V8Q2 10 3 10"/></svg></span><span>复制代理直连规则</span></button>
+                  <button id="btn-copy-clash" class="ctrl-btn lg-copy-btn" type="button" hidden><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><use href="#i-cp"/></svg></span><span>复制代理直连规则</span></button>
                 </div>
                 <div id="diag-output-wrap" hidden>
                   <div id="diag-output" class="code-box"></div>
@@ -809,15 +825,15 @@
           </div>
           <div class="cc-pick-row">
             <button id="btn-cc-pick-app" class="cc-pick-btn" type="button">
-              <svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.6" width="11.6" height="8.6" rx="1.6"></rect><path d="M5.6 13.5h4.8"></path><path d="M8 11.2v2.3"></path></svg>
+              <svg class="cc-ico" viewBox="0 0 16 16"><rect x="2.2" y="2.6" width="11.6" height="8.6" rx="1.6"/><path d="M5.6 13.5h4.8M8 11.2v2.3"/></svg>
               <span>选电脑软件</span>
             </button>
             <button id="btn-cc-pick-folder" class="cc-pick-btn" type="button">
-              <svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"></path></svg>
+              <svg class="cc-ico" viewBox="0 0 16 16"><path d="M2.2 4.2a1.3 1.3 0 0 1 1.3-1.3h2.8l1.3 1.5h4.9a1.3 1.3 0 0 1 1.3 1.3v6.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3z"/></svg>
               <span>选文件夹</span>
             </button>
             <button id="btn-cc-toggle-url" class="cc-pick-btn" type="button">
-              <svg class="cc-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"></circle><path d="M2.8 8h10.4"></path><path d="M8 2.5a8.5 8.5 0 0 1 0 11"></path><path d="M8 2.5a8.5 8.5 0 0 0 0 11"></path></svg>
+              <svg class="cc-ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M2.8 8h10.4M8 2.5a8.5 8.5 0 0 1 0 11M8 2.5a8.5 8.5 0 0 0 0 11"/></svg>
               <span>加常用网址</span>
             </button>
           </div>
