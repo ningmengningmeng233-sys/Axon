@@ -99,7 +99,6 @@
           <button id="btn-pick-ws" class="micro-btn" type="button" title="选择给 AI 的文件夹">选文件夹</button>
           <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换「允许 AI 改文件 / 只让 AI 看」">允许 AI 改文件</button>
           <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换「改文件前先问我 / 不问直接改」">改文件前先问我</button>
-          <button id="btn-ws-full-auto" class="micro-btn fa-pill" type="button" aria-pressed="false" title="点击开启全自动放行：工作区内常规修改、脚本与开发命令不再弹窗（高危红线仍拦截）">开启全自动</button>
           <div class="ws-more-split">
             <button id="btn-ws-more" class="micro-btn" type="button" aria-expanded="false" title="更多文件夹操作">更多 ▾</button>
             <div id="ws-more-menu" class="glass-menu ws-more-menu" hidden>
@@ -109,6 +108,14 @@
           </div>
         </div>
       </div>
+      <button id="btn-ws-full-auto" class="fa-pill lg-interactive" type="button" aria-pressed="false" title="点击开启全自动放行：工作区内常规修改、脚本与开发命令不再弹窗（高危红线仍拦截）">
+        <span class="fa-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg></span>
+        <span class="fa-copy">
+          <span id="fa-pill-title" class="fa-title">全自动放行</span>
+          <span id="fa-pill-desc" class="fa-desc">关闭中 · 常规命令与改动会先问你</span>
+        </span>
+        <span class="fa-switch" aria-hidden="true"><span class="fa-thumb"></span></span>
+      </button>
       <div id="ws-extra-bar" class="ws-extra-bar" hidden></div>
       <div id="ws-exceptions-bar" class="ws-exceptions-bar" hidden></div>
       <div id="cloud-conn-banner" class="cloud-conn-banner" hidden></div>

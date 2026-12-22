@@ -1317,9 +1317,24 @@ test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal repl
   assert.doesNotMatch(wizardSrcCheck, /window\.prompt\(/);
 
   // Behavioral test for askConfirm with minimal DOM mock
+  const glisseCss = readFileSync(new URL('src/shared/glisse.css', root), 'utf8');
+  for (const cls of [
+    '.lg-confirm-ov',
+    '.lg-confirm-box',
+    '.lg-confirm-head',
+    '.lg-confirm-title',
+    '.lg-confirm-msg',
+    '.lg-confirm-actions',
+    '.lg-confirm-btn.is-cancel',
+    '.lg-confirm-btn.is-ok',
+    '.lg-confirm-btn.is-danger',
+  ]) {
+    assert.ok(glisseCss.includes(cls), `glisse.css missing ${cls}`);
+  }
   type MockEl = {
     tag: string;
     type?: string;
+    className: string;
     textContent: string;
     style: { cssText: string };
     attrs: Record<string, string>;
@@ -1335,6 +1350,7 @@ test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal repl
   };
   const makeEl = (tag: string): MockEl => ({
     tag,
+    className: '',
     textContent: '',
     style: { cssText: '' },
     attrs: {},
@@ -1374,35 +1390,47 @@ test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal repl
       },
     };
 
-    // 1. Clicking Cancel resolves false
+    // 1. Clicking Cancel resolves false (danger action -> 安全确认 + is-danger)
     const pCancel = askConfirm('确认撤回？', '确认撤回');
     const ov1 = body.children[0];
+    assert.equal(ov1.className, 'lg-confirm-ov');
+    assert.match(ov1.style.cssText, /z-index:\s*120/);
     const box1 = ov1.children[0];
+    assert.equal(box1.className, 'lg-confirm-box');
     assert.equal(box1.attrs.role, 'dialog');
-    assert.match(box1.style.cssText, /font-size:13px/);
-    const row1 = box1.children[1];
+    assert.equal(box1.attrs['aria-modal'], 'true');
+    assert.equal(box1.children[0].className, 'lg-confirm-head');
+    assert.equal(box1.children[0].children[0].className, 'lg-confirm-title');
+    assert.equal(box1.children[0].children[0].textContent, '安全确认');
+    assert.equal(box1.children[1].className, 'lg-confirm-msg');
+    assert.equal(box1.children[1].textContent, '确认撤回？');
+    const row1 = box1.children[2];
+    assert.equal(row1.className, 'lg-confirm-actions');
     const [btnNo1, btnOk1] = row1.children;
     assert.equal(btnNo1.textContent, '取消');
     assert.equal(btnOk1.textContent, '确认撤回');
-    assert.match(btnNo1.style.cssText, /font-size:12px/);
-    assert.match(btnOk1.style.cssText, /font-size:12px/);
+    assert.match(btnNo1.className, /\blg-confirm-btn\b.*\bis-cancel\b/);
+    assert.match(btnOk1.className, /\blg-confirm-btn\b.*\bis-danger\b/);
     assert.equal(btnNo1.focused, true);
     btnNo1.onclick?.({ target: btnNo1 });
     assert.equal(await pCancel, false);
     assert.equal(ov1.removed, true);
     assert.equal(keyHolder.fn, null);
 
-    // 2. Clicking OK resolves true
+    // 2. Clicking OK resolves true (normal action -> 确认操作 + is-ok)
     body.children.length = 0;
     const pOk = askConfirm('确认？');
     const ov2 = body.children[0];
-    const [, btnOk2] = ov2.children[0].children[1].children;
+    assert.equal(ov2.children[0].children[0].children[0].textContent, '确认操作');
+    const [, btnOk2] = ov2.children[0].children[2].children;
+    assert.match(btnOk2.className, /\blg-confirm-btn\b.*\bis-ok\b/);
     btnOk2.onclick?.({ target: btnOk2 });
     assert.equal(await pOk, true);
 
-    // 3. Pressing Escape resolves false
+    // 3. Pressing Escape resolves false (custom title supported)
     body.children.length = 0;
-    const pEsc = askConfirm('按Esc取消');
+    const pEsc = askConfirm('按Esc取消', '确定', '自定义标题');
+    assert.equal(body.children[0].children[0].children[0].children[0].textContent, '自定义标题');
     keyHolder.fn?.({ key: 'Escape' });
     assert.equal(await pEsc, false);
     assert.equal(keyHolder.fn, null);
@@ -2018,26 +2046,44 @@ test('frontend sources and built dist contain zero watermark terms, surface grai
   }
 });
 
-test('panel workspace bar exposes full_auto Glisse toggle and respects readonly guard', () => {
+test('panel workspace bar exposes full_auto Glisse toggle bar, polished buttons, semantic toast & respects readonly guard', async () => {
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
   const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  const { classifyToastTone } = await import('./main.ts');
 
-  assert.match(indexHtml, /id="btn-ws-full-auto"[^>]*class="[^"]*\bmicro-btn\b[^"]*\bfa-pill\b/);
+  assert.match(indexHtml, /id="btn-ws-full-auto"[^>]*class="[^"]*\bfa-pill\b/);
+  assert.match(indexHtml, /id="fa-pill-title"/);
+  assert.match(indexHtml, /id="fa-pill-desc"/);
+  assert.match(indexHtml, /class="fa-switch"[^>]*><span class="fa-thumb"/);
   assert.match(indexHtml, /开启全自动/);
   assert.match(ipcSrc, /workspace_full_auto\?:\s*boolean/);
   assert.match(ipcSrc, /setWorkspaceFullAuto:\s*\(enabled:\s*boolean,\s*workspaceId\?:\s*string\)/);
   assert.match(panelMain, /btn-ws-full-auto/);
   assert.match(panelMain, /setWorkspaceFullAuto/);
-  assert.match(panelMain, /全自动放行/);
+  assert.match(panelMain, /全自动放行 · 已开启/);
   assert.match(panelMain, /切回先问我/);
-  assert.match(panelMain, /btnWsFullAuto\.disabled\s*=\s*Boolean\(snap\.active_workspace_readonly\)/);
-  assert.match(panelCss, /\.fa-pill\.is-fa\s*\{[^}]*var\(--lg-fill/);
+  assert.doesNotMatch(panelMain, /例外：全自动放行/);
+  assert.match(panelMain, /btnWsFullAuto\.disabled\s*=\s*isReadonly/);
+  assert.match(panelCss, /\.fa-pill\.is-fa\s*\{[^}]*var\(--lg-on,\s*var\(--lg-fill\)\)/);
   // Must not introduce hardcoded hex/rgb colors in .fa-pill.is-fa
   const faRule = panelCss.match(/\.fa-pill\.is-fa\s*\{[^}]*\}/)?.[0] ?? '';
   assert.doesNotMatch(faRule, /#[0-9a-fA-F]{3,8}|rgba?\(/);
+  // Secondary workspace buttons must no longer hide borders into black blobs
+  assert.doesNotMatch(panelCss, /\.ws-actions\s+\.micro-btn:not\([^)]*\)\s*\{\s*border-color:\s*transparent/);
+  // Semantic Liquid Glass toast + tone classifier
+  assert.equal(classifyToastTone('已开启「全自动放行」（高危红线仍弹窗）'), 'ok');
+  assert.equal(classifyToastTone('已切回「先问我」'), 'ok');
+  assert.equal(classifyToastTone('只读模式下不可开启全自动放行'), 'err');
+  assert.equal(classifyToastTone('未找到该放行规则'), 'warn');
+  assert.equal(classifyToastTone('连接失败：超时'), 'err');
+  assert.equal(classifyToastTone('正在切换至备用线路…'), 'info');
+  assert.match(panelCss, /\.toast::before\s*\{/);
+  assert.match(panelCss, /\.toast\[data-tone="ok"\]/);
+  assert.match(panelCss, /@keyframes\s+lgToastIn/);
+  assert.match(panelCss, /html\[data-theme="light"\]\s+\.toast\s*\{[^}]*rgba\(255,\s*255,\s*255/);
 });
 
 interface FakeListenerEntry {
@@ -3498,8 +3544,8 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
       assert.ok(ov, 'askConfirm modal overlay must be mounted in document.body');
       const box = ov.children[0];
       assert.equal(box.getAttribute('role'), 'dialog');
-      const msgText = box.children[0].textContent;
-      const [btnNo, btnOk] = box.children[1].children;
+      const msgText = box.children[1].textContent;
+      const [btnNo, btnOk] = box.children[2].children;
       (confirmOk ? btnOk : btnNo).onclick?.();
       await new Promise((r) => setTimeout(r, 15));
       return msgText;

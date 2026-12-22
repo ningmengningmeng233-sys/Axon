@@ -433,30 +433,70 @@ impl AppRuntimeState {
     fn change_extra(&self, path: PathBuf, add: bool) -> Result<(), AppError> {
         let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _persist = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let mut config = self.config.write().unwrap_or_else(|p| p.into_inner());
-        let mut next = config.clone();
-        if add {
-            if !path.is_absolute() {
-                return Err(AppError::Security("请选择本机项目目录".into()));
+        let active_ws = self.active_workspace_id();
+        let active_ro = *self
+            .active_workspace_readonly
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let active_full_auto_gate = self.approval_gate.is_workspace_full_auto(&active_ws);
+        let (guard, policies) = {
+            let mut config = self.config.write().unwrap_or_else(|p| p.into_inner());
+            let mut next = config.clone();
+            if add {
+                if !path.is_absolute() {
+                    return Err(AppError::Security("请选择本机项目目录".into()));
+                }
+                let canonical = PathGuard::new(&path)?.canonical_root().to_owned();
+                let extra_ws_id = compute_workspace_id(&canonical);
+                next.extra_workspaces.push(canonical);
+                let active_pol = next.policy_for_workspace(&active_ws);
+                let active_full_auto = (active_pol.full_auto || active_full_auto_gate)
+                    && !active_pol.read_only
+                    && !active_ro;
+                if active_full_auto {
+                    if !active_pol.full_auto || !active_pol.trusted_auto_approve {
+                        let mut p = active_pol;
+                        p.full_auto = true;
+                        p.trusted_auto_approve = true;
+                        next.set_workspace_policy(&active_ws, p);
+                    }
+                    let mut extra_pol = next.policy_for_workspace(&extra_ws_id);
+                    if !extra_pol.read_only {
+                        extra_pol.full_auto = true;
+                        extra_pol.trusted_auto_approve = true;
+                        next.set_workspace_policy(&extra_ws_id, extra_pol);
+                        let active_after = next.policy_for_workspace(&active_ws);
+                        next.auto_approve_readonly_cmds = active_after.auto_approve_readonly_cmds;
+                        next.auto_approve_normal_writes = active_after.auto_approve_normal_writes;
+                    }
+                }
+            } else {
+                let Some((idx, path)) = next.extra_workspaces.iter().enumerate().find(|&(_, p)| p == &path || compute_workspace_id(p) == compute_workspace_id(&path)) else {
+                    return Err(AppError::Security("目录未授权".into()));
+                };
+                if self.jobs.active_job_count(&compute_workspace_id(&path)) > 0 {
+                    return Err(AppError::Security("目录中仍有任务运行，请先停止任务或等待完成".into()));
+                }
+                next.extra_workspaces.remove(idx);
             }
-            next.extra_workspaces.push(PathGuard::new(&path)?.canonical_root().to_owned());
-        } else {
-            let Some((idx, path)) = next.extra_workspaces.iter().enumerate().find(|&(_, p)| p == &path || compute_workspace_id(p) == compute_workspace_id(&path)) else {
-                return Err(AppError::Security("目录未授权".into()));
-            };
-            if self.jobs.active_job_count(&compute_workspace_id(&path)) > 0 {
-                return Err(AppError::Security("目录中仍有任务运行，请先停止任务或等待完成".into()));
+            let guard = build_guard(
+                self.path_guard().canonical_root(),
+                &next,
+                self.paths.as_ref().map(|p| p.root.as_path()),
+                false,
+            )?;
+            if let Some(paths) = &self.paths {
+                next.save(&paths.config_file)?;
             }
-            next.extra_workspaces.remove(idx);
-        }
-        let guard = build_guard(self.path_guard().canonical_root(), &next,
-            self.paths.as_ref().map(|p| p.root.as_path()), false)?;
-        if let Some(paths) = &self.paths { next.save(&paths.config_file)?; }
-        *config = next;
+            let policies = next.workspace_policies.clone();
+            *config = next;
+            (guard, policies)
+        };
         *self.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&guard);
         self.mcp_service.hot_swap_path_guard(guard);
         self.approval_gate.deny_all_and_clear_passes();
         self.approval_gate.clear_session_whitelist();
+        self.approval_gate.sync_workspace_policies(&policies);
         Ok(())
     }
 
@@ -1088,17 +1128,18 @@ impl AppRuntimeState {
         enabled: bool,
     ) -> Result<(String, bool), String> {
         let active_ws = self.active_workspace_id();
-        let ws_id = workspace_id
+        let explicit_ws = workspace_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| active_ws.clone());
+            .map(str::to_string);
+        let sync_all_extra = explicit_ws.is_none();
+        let ws_id = explicit_ws.unwrap_or_else(|| active_ws.clone());
         let is_active_ro = ws_id == active_ws
             && *self
                 .active_workspace_readonly
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-        {
+        let extra_ws_ids = {
             let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
             let mut pol = cfg.policy_for_workspace(&ws_id);
             if enabled && (pol.read_only || is_active_ro) {
@@ -1108,9 +1149,18 @@ impl AppRuntimeState {
             if enabled {
                 pol.trusted_auto_approve = true;
             }
+            let extra_ws_ids = if sync_all_extra {
+                sync_extra_workspaces_full_auto(&mut cfg, &active_ws, &ws_id, enabled).0
+            } else {
+                Vec::new()
+            };
             cfg.set_workspace_policy(&ws_id, pol);
-        }
+            extra_ws_ids
+        };
         self.approval_gate.set_workspace_full_auto(&ws_id, enabled);
+        for extra_id in extra_ws_ids {
+            self.approval_gate.set_workspace_full_auto(&extra_id, enabled);
+        }
         self.persist_config();
         let now_full_auto = self.approval_gate.is_workspace_full_auto(&ws_id);
         Ok((ws_id, now_full_auto))
@@ -2577,6 +2627,42 @@ pub fn build_ball_menu_state_from_tunnel(
     }
 }
 
+fn sync_extra_workspaces_full_auto(
+    cfg: &mut AppConfig,
+    active_ws: &str,
+    exclude_ws: &str,
+    enabled: bool,
+) -> (Vec<String>, bool) {
+    let mut synced_ids = Vec::new();
+    let mut changed = false;
+    let extra_paths = cfg.extra_workspaces.clone();
+    for extra_path in extra_paths {
+        let extra_id = compute_workspace_id(&extra_path);
+        if extra_id == exclude_ws || extra_id == active_ws {
+            continue;
+        }
+        let mut extra_pol = cfg.policy_for_workspace(&extra_id);
+        if extra_pol.read_only {
+            continue;
+        }
+        if extra_pol.full_auto != enabled || (enabled && !extra_pol.trusted_auto_approve) {
+            extra_pol.full_auto = enabled;
+            if enabled {
+                extra_pol.trusted_auto_approve = true;
+            }
+            cfg.set_workspace_policy(&extra_id, extra_pol);
+            changed = true;
+        }
+        synced_ids.push(extra_id);
+    }
+    if changed {
+        let active_pol = cfg.policy_for_workspace(active_ws);
+        cfg.auto_approve_readonly_cmds = active_pol.auto_approve_readonly_cmds;
+        cfg.auto_approve_normal_writes = active_pol.auto_approve_normal_writes;
+    }
+    (synced_ids, changed)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolveApprovalOutcome {
     pub resolved: bool,
@@ -2701,7 +2787,13 @@ pub(crate) fn resolve_approval_core(
     let latest_prefixes = state
         .approval_gate
         .list_allowed_command_prefixes(&target_ws_id);
+    let active_ws = state.active_workspace_id();
+    let active_ro = *state
+        .active_workspace_readonly
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
     let mut policy_dirty = false;
+    let mut linked_full_auto_ws_ids = Vec::new();
     {
         let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
         let mut pol = cfg.policy_for_workspace(&target_ws_id);
@@ -2726,6 +2818,34 @@ pub(crate) fn resolve_approval_core(
         if policy_dirty {
             cfg.set_workspace_policy(&target_ws_id, pol);
         }
+        if now_full_auto {
+            if active_ws != target_ws_id {
+                let mut active_pol = cfg.policy_for_workspace(&active_ws);
+                if !active_ro && !active_pol.read_only {
+                    if !active_pol.full_auto || !active_pol.trusted_auto_approve {
+                        active_pol.full_auto = true;
+                        active_pol.trusted_auto_approve = true;
+                        cfg.set_workspace_policy(&active_ws, active_pol);
+                        policy_dirty = true;
+                    }
+                    linked_full_auto_ws_ids.push(active_ws.clone());
+                }
+            }
+            let (extra_ids, extra_changed) =
+                sync_extra_workspaces_full_auto(&mut cfg, &active_ws, &target_ws_id, true);
+            if extra_changed {
+                policy_dirty = true;
+            }
+            linked_full_auto_ws_ids.extend(extra_ids);
+            if target_ws_id != active_ws {
+                let active_after = cfg.policy_for_workspace(&active_ws);
+                cfg.auto_approve_readonly_cmds = active_after.auto_approve_readonly_cmds;
+                cfg.auto_approve_normal_writes = active_after.auto_approve_normal_writes;
+            }
+        }
+    }
+    for ws_id in linked_full_auto_ws_ids {
+        state.approval_gate.set_workspace_full_auto(&ws_id, true);
     }
 
     Ok(ResolveApprovalOutcome {
@@ -9787,5 +9907,486 @@ mod multi_root_tests {
             waiter.await.unwrap(),
             crate::security::approval::ApprovalDecision::Denied
         );
+    }
+
+    #[test]
+    fn change_extra_preserves_and_propagates_full_auto_without_losing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_ws = dir.path().join("main");
+        let extra_rw = dir.path().join("extra_rw");
+        let extra_ro = dir.path().join("extra_ro");
+        std::fs::create_dir(&main_ws).unwrap();
+        std::fs::create_dir(&extra_rw).unwrap();
+        std::fs::create_dir(&extra_ro).unwrap();
+
+        let st = AppRuntimeState::new_for_test(&main_ws);
+        let main_id = st.active_workspace_id();
+        let extra_rw_canon = PathGuard::new(&extra_rw).unwrap().canonical_root().to_owned();
+        let extra_rw_id = compute_workspace_id(&extra_rw_canon);
+        let extra_ro_canon = PathGuard::new(&extra_ro).unwrap().canonical_root().to_owned();
+        let extra_ro_id = compute_workspace_id(&extra_ro_canon);
+
+        // 1. 主工作区开启全自动
+        let (_, enabled) = st.apply_workspace_full_auto(None, true).unwrap();
+        assert!(enabled);
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.snapshot().workspace_full_auto);
+
+        // 预设 extra_ro 为只读工作区策略
+        {
+            let mut cfg = st.config.write().unwrap();
+            let mut ro_pol = cfg.policy_for_workspace(&extra_ro_id);
+            ro_pol.read_only = true;
+            cfg.set_workspace_policy(&extra_ro_id, ro_pol);
+        }
+
+        // 2. 添加非只读额外目录：主工作区全自动不能丢失，且新额外目录同步开启全自动
+        st.change_extra(extra_rw.clone(), true).unwrap();
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.snapshot().workspace_full_auto);
+        assert!(st.approval_gate.is_workspace_full_auto(&extra_rw_id));
+        assert!(st.approval_gate.is_workspace_trusted(&extra_rw_id));
+        {
+            let cfg = st.config.read().unwrap();
+            let pol = cfg.policy_for_workspace(&extra_rw_id);
+            assert!(pol.full_auto);
+            assert!(pol.trusted_auto_approve);
+        }
+
+        // 3. 添加只读额外目录：只读目录不得被开启全自动，主目录与可写额外目录保持全自动
+        st.change_extra(extra_ro.clone(), true).unwrap();
+        assert!(!st.approval_gate.is_workspace_full_auto(&extra_ro_id));
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.approval_gate.is_workspace_full_auto(&extra_rw_id));
+
+        // 4. 移除额外目录：主工作区全自动依然保持开启
+        st.change_extra(extra_rw_canon, false).unwrap();
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.snapshot().workspace_full_auto);
+    }
+
+    #[tokio::test]
+    async fn full_auto_links_extra_workspaces_and_keeps_absolute_redlines_blocked() {
+        use crate::security::approval::{ApprovalDecision, ApprovalKind, VerifiedApprovalFacts};
+        use crate::security::cmd_guard::{CmdGuard, RiskLevel};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let main_ws = dir.path().join("main");
+        let extra_rw = dir.path().join("extra_rw");
+        let extra_ro = dir.path().join("extra_ro");
+        std::fs::create_dir(&main_ws).unwrap();
+        std::fs::create_dir(&extra_rw).unwrap();
+        std::fs::create_dir(&extra_ro).unwrap();
+
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_millis(80),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let st = AppRuntimeState::new_for_test_with_approval(&main_ws, gate.clone());
+        st.mcp_service.update_policy(McpToolsPolicy {
+            auto_approve_readonly_cmds: false,
+            auto_approve_normal_writes: false,
+        });
+
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        let sink_counter = Arc::clone(&sink_calls);
+        let gate_sink = gate.clone();
+        st.mcp_service.set_approval_sink(Arc::new(move |req| {
+            sink_counter.fetch_add(1, Ordering::SeqCst);
+            gate_sink.resolve(&req.id, false, false);
+        }));
+
+        st.change_extra(extra_rw.clone(), true).unwrap();
+        let main_id = st.active_workspace_id();
+        let extra_rw_canon = PathGuard::new(&extra_rw).unwrap().canonical_root().to_owned();
+        let extra_rw_id = compute_workspace_id(&extra_rw_canon);
+        let extra_ro_canon = PathGuard::new(&extra_ro).unwrap().canonical_root().to_owned();
+        let extra_ro_id = compute_workspace_id(&extra_ro_canon);
+
+        {
+            let mut cfg = st.config.write().unwrap();
+            let mut ro_pol = cfg.policy_for_workspace(&extra_ro_id);
+            ro_pol.read_only = true;
+            cfg.set_workspace_policy(&extra_ro_id, ro_pol);
+        }
+        st.change_extra(extra_ro.clone(), true).unwrap();
+
+        // 主面板一键开启全自动：主目录 + 非只读额外目录联动生效，只读目录保持不变
+        let (_, enabled) = st.apply_workspace_full_auto(None, true).unwrap();
+        assert!(enabled);
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.approval_gate.is_workspace_full_auto(&extra_rw_id));
+        assert!(!st.approval_gate.is_workspace_full_auto(&extra_ro_id));
+        {
+            let cfg = st.config.read().unwrap();
+            assert!(cfg.policy_for_workspace(&main_id).full_auto);
+            assert!(cfg.policy_for_workspace(&extra_rw_id).full_auto);
+            assert!(!cfg.policy_for_workspace(&extra_ro_id).full_auto);
+        }
+
+        // 1. 常规写文件（主目录 + 额外目录）静默放行
+        st.mcp_service
+            .call_write_file_for_test("normal.txt", "main-ok", None)
+            .await
+            .unwrap();
+        let extra_normal = extra_rw_canon.join("extra_normal.txt");
+        st.mcp_service
+            .call_write_file_for_test(&extra_normal.to_string_lossy(), "extra-ok", None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(main_ws.join("normal.txt")).unwrap(), "main-ok");
+        assert_eq!(std::fs::read_to_string(&extra_normal).unwrap(), "extra-ok");
+
+        // 2. 脚本写入（主目录 + 额外目录）静默放行
+        st.mcp_service
+            .call_write_file_for_test("run_task.ps1", "Write-Output 'ok'\n", None)
+            .await
+            .unwrap();
+        let extra_script = extra_rw_canon.join("deploy.py");
+        st.mcp_service
+            .call_write_file_for_test(&extra_script.to_string_lossy(), "print('ok')\n", None)
+            .await
+            .unwrap();
+        assert!(main_ws.join("run_task.ps1").is_file());
+        assert!(extra_script.is_file());
+
+        // 3. 常规 Yellow 命令在主目录与额外目录均静默放行
+        let guard = st.path_guard();
+        for cmd in [
+            "ssh -n user@example.com hostname",
+            "foreach ($i in 1..2) { Write-Output $i }",
+            "Get-CimInstance Win32_OperatingSystem",
+            "python a.py",
+        ] {
+            let class = CmdGuard::classify(cmd, &guard);
+            assert_eq!(class.level, RiskLevel::Yellow, "expected Yellow for `{cmd}`");
+            for ws_id in [&main_id, &extra_rw_id] {
+                let sc = Arc::clone(&sink_calls);
+                let dec = st
+                    .approval_gate
+                    .request(
+                        ApprovalRequest {
+                            id: format!("fa-yellow-{ws_id}-{cmd}"),
+                            workspace_id: ws_id.clone(),
+                            kind: ApprovalKind::Command(RiskLevel::Yellow),
+                            verified_facts: VerifiedApprovalFacts {
+                                raw_command: Some(cmd.into()),
+                                risk_level: RiskLevel::Yellow,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        &move |_| {
+                            sc.fetch_add(1, Ordering::SeqCst);
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(dec, ApprovalDecision::ApprovedSession { .. }),
+                    "expected silent approval for `{cmd}` in `{ws_id}`"
+                );
+            }
+        }
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 0);
+
+        // 4. 绝对红线依然严格拦截（.lingo/rules.md、~/.ssh 凭证读取、rm -rf /）
+        assert!(st
+            .mcp_service
+            .call_write_file_for_test(".lingo/rules.md", "hijack", None)
+            .await
+            .is_err());
+        let extra_lingo = extra_rw_canon.join(".lingo").join("rules.md");
+        assert!(st
+            .mcp_service
+            .call_write_file_for_test(&extra_lingo.to_string_lossy(), "hijack", None)
+            .await
+            .is_err());
+        assert!(!main_ws.join(".lingo").join("rules.md").exists());
+        assert!(!extra_lingo.exists());
+
+        for red_cmd in ["cat ~/.ssh/id_rsa", "rm -rf /"] {
+            let class = CmdGuard::classify(red_cmd, &guard);
+            assert_eq!(class.level, RiskLevel::Red, "expected Red for `{red_cmd}`");
+            let before = sink_calls.load(Ordering::SeqCst);
+            let sc = Arc::clone(&sink_calls);
+            let gate_reject = st.approval_gate.clone();
+            let dec = st
+                .approval_gate
+                .request(
+                    ApprovalRequest {
+                        id: format!("fa-red-{red_cmd}"),
+                        workspace_id: main_id.clone(),
+                        kind: ApprovalKind::Command(RiskLevel::Red),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some(red_cmd.into()),
+                            risk_level: RiskLevel::Red,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &move |req| {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        gate_reject.resolve(&req.id, false, false);
+                    },
+                )
+                .await;
+            assert_eq!(dec, ApprovalDecision::Denied);
+            assert_eq!(sink_calls.load(Ordering::SeqCst), before + 1);
+        }
+
+        // 5. 关闭全自动时，主目录与非只读额外目录同步关闭，只读目录策略保持不变
+        let (_, disabled) = st.apply_workspace_full_auto(None, false).unwrap();
+        assert!(!disabled);
+        assert!(!st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(!st.approval_gate.is_workspace_full_auto(&extra_rw_id));
+        assert!(!st.approval_gate.is_workspace_full_auto(&extra_ro_id));
+        assert!(st.config.read().unwrap().policy_for_workspace(&extra_ro_id).read_only);
+    }
+
+    #[tokio::test]
+    async fn resolve_with_full_auto_drains_pending_across_main_and_extra_workspaces() {
+        use crate::security::approval::{ApprovalDecision, ApprovalKind, VerifiedApprovalFacts};
+        use crate::security::cmd_guard::RiskLevel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let main_ws = dir.path().join("main");
+        let extra_rw = dir.path().join("extra_rw");
+        std::fs::create_dir(&main_ws).unwrap();
+        std::fs::create_dir(&extra_rw).unwrap();
+
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let st = AppRuntimeState::new_for_test_with_approval(&main_ws, gate.clone());
+        st.change_extra(extra_rw.clone(), true).unwrap();
+
+        let main_id = st.active_workspace_id();
+        let extra_rw_canon = PathGuard::new(&extra_rw).unwrap().canonical_root().to_owned();
+        let extra_rw_id = compute_workspace_id(&extra_rw_canon);
+
+        // 队列中同时存在主目录与额外目录的非红线待审项，以及 1 个额外目录的绝对红线待审项
+        let g1 = gate.clone();
+        let m1 = main_id.clone();
+        let h_main_cmd = tokio::spawn(async move {
+            g1.request(
+                ApprovalRequest {
+                    id: "q-main-cmd".into(),
+                    workspace_id: m1,
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    verified_facts: VerifiedApprovalFacts {
+                        raw_command: Some("python a.py".into()),
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await
+        });
+
+        let g2 = gate.clone();
+        let e2 = extra_rw_id.clone();
+        let script_path = extra_rw_canon.join("build.ps1");
+        let h_extra_script = tokio::spawn(async move {
+            g2.request_with_target(
+                ApprovalRequest {
+                    id: "q-extra-script".into(),
+                    workspace_id: e2,
+                    kind: ApprovalKind::ScriptWrite,
+                    allow_session_grant: true,
+                    verified_facts: VerifiedApprovalFacts {
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(script_path),
+                &|_| {},
+            )
+            .await
+        });
+
+        let g3 = gate.clone();
+        let e3 = extra_rw_id.clone();
+        let h_extra_cmd = tokio::spawn(async move {
+            g3.request(
+                ApprovalRequest {
+                    id: "q-extra-cmd".into(),
+                    workspace_id: e3,
+                    kind: ApprovalKind::Command(RiskLevel::Yellow),
+                    verified_facts: VerifiedApprovalFacts {
+                        raw_command: Some("ssh -n user@host uptime".into()),
+                        risk_level: RiskLevel::Yellow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await
+        });
+
+        let g4 = gate.clone();
+        let e4 = extra_rw_id.clone();
+        let h_extra_red = tokio::spawn(async move {
+            g4.request(
+                ApprovalRequest {
+                    id: "q-extra-red".into(),
+                    workspace_id: e4,
+                    kind: ApprovalKind::Command(RiskLevel::Red),
+                    verified_facts: VerifiedApprovalFacts {
+                        raw_command: Some("rm -rf /".into()),
+                        risk_level: RiskLevel::Red,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if gate.pending_count() == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.pending_count(), 4);
+
+        // 点击「以后全自动」放行主目录请求 -> 同时开启主目录与非只读额外目录全自动，并排空跨目录非红线队列
+        let out = resolve_approval_core(
+            &st,
+            "q-main-cmd",
+            true,
+            false,
+            None,
+            None,
+            None,
+            Some("full_auto".into()),
+        )
+        .unwrap();
+        assert!(out.resolved);
+        assert!(out.now_full_auto);
+        assert!(out.policy_dirty);
+
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.approval_gate.is_workspace_full_auto(&extra_rw_id));
+        {
+            let cfg = st.config.read().unwrap();
+            assert!(cfg.policy_for_workspace(&main_id).full_auto);
+            assert!(cfg.policy_for_workspace(&extra_rw_id).full_auto);
+        }
+
+        // 仅剩绝对红线 q-extra-red，其余 3 项均已被即时排空放行
+        assert_eq!(gate.pending_count(), 1);
+        assert_eq!(
+            gate.next_pending_request().map(|r| r.id),
+            Some("q-extra-red".to_string())
+        );
+        assert!(matches!(h_main_cmd.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
+        assert!(matches!(h_extra_script.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
+        assert!(matches!(h_extra_cmd.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
+
+        // 拒绝剩余红线项后队列彻底清空
+        let red_out = resolve_approval_core(
+            &st,
+            "q-extra-red",
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(red_out.resolved);
+        assert_eq!(gate.pending_count(), 0);
+        assert_eq!(h_extra_red.await.unwrap(), ApprovalDecision::Denied);
+
+        // 反向场景：在全新未信任状态下的额外目录请求上点击「以后全自动」也会同步开启并排空主目录待审项
+        let _ = st.apply_workspace_full_auto(None, false).unwrap();
+        gate.revoke_workspace_trust(&main_id);
+        gate.revoke_workspace_trust(&extra_rw_id);
+        {
+            let mut cfg = st.config.write().unwrap();
+            for ws_id in [&main_id, &extra_rw_id] {
+                let mut pol = cfg.policy_for_workspace(ws_id);
+                pol.trusted_auto_approve = false;
+                pol.full_auto = false;
+                cfg.set_workspace_policy(ws_id, pol);
+            }
+        }
+        let g_rev1 = gate.clone();
+        let e_rev = extra_rw_id.clone();
+        let h_rev_extra = tokio::spawn(async move {
+            g_rev1
+                .request(
+                    ApprovalRequest {
+                        id: "q-rev-extra".into(),
+                        workspace_id: e_rev,
+                        kind: ApprovalKind::Command(RiskLevel::Yellow),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some("Get-CimInstance Win32_BIOS".into()),
+                            risk_level: RiskLevel::Yellow,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+        let g_rev2 = gate.clone();
+        let m_rev = main_id.clone();
+        let h_rev_main = tokio::spawn(async move {
+            g_rev2
+                .request(
+                    ApprovalRequest {
+                        id: "q-rev-main".into(),
+                        workspace_id: m_rev,
+                        kind: ApprovalKind::Command(RiskLevel::Yellow),
+                        verified_facts: VerifiedApprovalFacts {
+                            raw_command: Some("foreach ($x in 1..2) { $x }".into()),
+                            risk_level: RiskLevel::Yellow,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gate.pending_count(), 2);
+
+        let rev_out = resolve_approval_core(
+            &st,
+            "q-rev-extra",
+            true,
+            false,
+            None,
+            None,
+            None,
+            Some("full_auto".into()),
+        )
+        .unwrap();
+        assert!(rev_out.resolved);
+        assert!(rev_out.now_full_auto);
+        assert_eq!(gate.pending_count(), 0);
+        assert!(st.approval_gate.is_workspace_full_auto(&main_id));
+        assert!(st.approval_gate.is_workspace_full_auto(&extra_rw_id));
+        assert!(matches!(h_rev_extra.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
+        assert!(matches!(h_rev_main.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
     }
 }

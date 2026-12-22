@@ -100,7 +100,10 @@ html.is-theme-switching *::after {
   .hub-big-btn,
   .dash-mini-btn,
   .fp-rb,
-  .approve-btn {
+  .approve-btn,
+  .fa-pill,
+  .lg-confirm-box,
+  .lg-confirm-btn {
     corner-shape: var(--lg-corner-shape, squircle);
   }
 }
@@ -328,8 +331,11 @@ pre {
 
   .shell,
   .dash-shell,
-  .lg-glass {
+  .lg-glass,
+  .lg-confirm-ov,
+  .lg-confirm-box {
     backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 
   .ios-switch:not(:disabled):active::after,
@@ -574,3 +580,25 @@ html[data-theme="light"] .ios-switch.is-switching:not(:disabled)::after {
     outline-offset: 1px;
   }
 }
+
+/* Apple Liquid Glass Alert Confirm Dialog (.lg-confirm-*) */
+.lg-confirm-ov{position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(6,10,18,.5);backdrop-filter:blur(8px);animation:lg-cf .16s var(--lg-ease) both}
+html[data-theme="light"] .lg-confirm-ov{background:rgba(15,23,42,.24)}
+.lg-confirm-box{width:100%;max-width:320px;padding:18px;border-radius:18px;display:flex;flex-direction:column;gap:10px;background:linear-gradient(180deg,rgba(255,255,255,.08),rgba(255,255,255,.01) 46%),rgba(var(--panel-rgb,22,26,36),.92);backdrop-filter:blur(20px) saturate(160%);border:1px solid rgba(255,255,255,.16);color:var(--text,#f2f2f5);box-shadow:0 24px 56px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.24);overscroll-behavior:contain;animation:lg-cp .2s cubic-bezier(.22,1,.36,1) both}
+html[data-theme="light"] .lg-confirm-box{background:rgba(255,255,255,.94);border-color:rgba(15,23,42,.12);color:#0f172a;box-shadow:0 22px 52px rgba(15,23,42,.18),inset 0 1px 0 #fff}
+.lg-confirm-head{display:flex;align-items:center;gap:8px}
+.lg-confirm-title{font-size:15px;font-weight:700;line-height:1.3;color:inherit}
+.lg-confirm-msg{font-size:13px;line-height:1.55;color:var(--muted,#a3adbb);overflow-wrap:anywhere}
+.lg-confirm-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}
+.lg-confirm-btn{min-height:34px;padding:6px 12px;border-radius:10px;border:1px solid transparent;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;-webkit-tap-highlight-color:transparent;transition:background .14s,filter .14s,transform .12s}
+.lg-confirm-btn:active{transform:scale(.97)}
+.lg-confirm-btn.is-cancel{background:rgba(var(--overlay-rgb,255,255,255),.09);border-color:rgba(var(--overlay-rgb,255,255,255),.16);color:inherit;box-shadow:inset 0 1px 0 rgba(255,255,255,.18)}
+.lg-confirm-btn.is-ok,.lg-confirm-btn.is-danger{background:linear-gradient(180deg,rgba(255,255,255,.22),rgba(255,255,255,0) 58%),var(--lc-a);color:var(--lc-i,#fff);box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 3px 10px var(--lc-s)}
+.lg-confirm-btn.is-ok{--lc-a:var(--lg-fill,#2563eb);--lc-i:var(--lg-accent-ink,#fff);--lc-s:rgba(37,99,235,.32)}
+.lg-confirm-btn.is-danger{--lc-a:#d92d46;--lc-s:rgba(217,45,70,.34)}
+html[data-theme="light"] .lg-confirm-btn.is-danger{--lc-a:#dc2626}
+@media (hover:hover){.lg-confirm-btn.is-cancel:hover{background:rgba(var(--overlay-rgb,255,255,255),.14)}.lg-confirm-btn.is-ok:hover,.lg-confirm-btn.is-danger:hover{filter:brightness(1.07)}}
+@keyframes lg-cf{from{opacity:0}to{opacity:1}}
+@keyframes lg-cp{from{opacity:0;transform:scale(.95) translateY(6px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.lg-confirm-ov,.lg-confirm-box{animation:none!important}.lg-confirm-btn:active{transform:none!important}}
+@media (prefers-contrast:more){.lg-confirm-box,.lg-confirm-btn{border:1.5px solid currentColor}}

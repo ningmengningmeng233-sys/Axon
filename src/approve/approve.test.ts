@@ -144,6 +144,15 @@ test('approve window integrates Glisse appearance, scroll resets, and beforeunlo
   assert.match(css, /overscroll-behavior:\s*contain/);
   assert.match(css, /@media\s*\(max-width:\s*340px\)/);
   assert.match(css, /\.bd\s*\{[^}]*min-height:\s*88px/);
+  // Apple Liquid Glass dialog aesthetics: 16px shell, frosted cards without crude left border, two-group pill footer
+  assert.match(css, /\.sh\s*\{[^}]*border-radius:\s*16px/);
+  assert.doesNotMatch(css, /border-left:\s*3px\s+solid/);
+  assert.match(css, /\.sec-k::before\s*\{/);
+  assert.match(css, /\.pb\s*\{[^}]*min-height:\s*34px/);
+  assert.match(html, /class="ac-auto"[\s\S]*class="ac-main"/);
+  assert.match(css, /\.ac-auto:not\(:has\(button:not\(\[hidden\]\)\)\)\s*\{\s*display:\s*none\s*\}/);
+  assert.doesNotMatch(css, /background:\s*var\(--(?:gl|gh)\)\s*,/);
+  assert.match(html, /id="btn-full-auto"[^>]*><svg\b/);
   assert.match(ts, /审批提交失败/);
 });
 

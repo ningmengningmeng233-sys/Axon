@@ -1750,23 +1750,28 @@ export async function listenEvent<T>(eventName: string, handler: (payload: T) =>
   return listen<T>(eventName, (ev) => handler(ev.payload));
 }
 
-export function askConfirm(msg: string, okLabel = '确定'): Promise<boolean> {
+export function askConfirm(msg: string, okLabel = '确定', title?: string): Promise<boolean> {
   if (typeof document === 'undefined') return Promise.resolve(true);
   return new Promise((resolve) => {
     let settled = false;
-    const mk = <K extends keyof HTMLElementTagNameMap>(t: K, css: string) => {
+    const isDanger = /删除|撤回|重置|停用|移除|清除|清空|还原|断开/.test(okLabel);
+    const mk = <K extends keyof HTMLElementTagNameMap>(t: K, cls: string) => {
       const n = document.createElement(t);
-      n.style.cssText = css;
+      n.className = cls;
       return n;
     };
-    const bd = '1px solid var(--ls,rgba(255,255,255,.2))';
-    const ov = mk('div', 'position:fixed;inset:0;z-index:120;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.5)');
-    const box = mk('div', `width:100%;max-width:300px;padding:14px;border-radius:10px;background:rgba(var(--panel-rgb,22,26,34),.97);border:${bd};color:var(--text,#eef5fb);font-size:13px;line-height:1.5`);
+    const ov = mk('div', 'lg-confirm-ov');
+    ov.style.cssText = 'z-index: 120';
+    const box = mk('div', 'lg-confirm-box');
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-modal', 'true');
-    const p = document.createElement('div');
+    const head = mk('div', 'lg-confirm-head');
+    const ttl = mk('div', 'lg-confirm-title');
+    ttl.textContent = title?.trim() || (isDanger ? '安全确认' : '确认操作');
+    head.appendChild(ttl);
+    const p = mk('div', 'lg-confirm-msg');
     p.textContent = msg;
-    const row = mk('div', 'display:flex;justify-content:flex-end;gap:8px;margin-top:12px');
+    const row = mk('div', 'lg-confirm-actions');
     const done = (v: boolean) => {
       if (settled) return;
       settled = true;
@@ -1777,21 +1782,21 @@ export function askConfirm(msg: string, okLabel = '确定'): Promise<boolean> {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') done(false);
     };
-    const mkBtn = (txt: string, css: string, v: boolean) => {
-      const b = mk('button', `padding:5px 12px;border-radius:6px;font-size:12px;cursor:pointer;${css}`);
+    const mkBtn = (txt: string, cls: string, v: boolean) => {
+      const b = mk('button', `lg-confirm-btn ${cls}`);
       b.type = 'button';
       b.textContent = txt;
       b.onclick = () => done(v);
       return b;
     };
-    const btnNo = mkBtn('取消', `border:${bd};background:transparent;color:inherit`, false);
-    const btnOk = mkBtn(okLabel, 'border:1px solid rgba(244,119,136,.5);background:rgba(244,119,136,.18);color:var(--red, #f47788);font-weight:600', true);
+    const btnNo = mkBtn('取消', 'is-cancel', false);
+    const btnOk = mkBtn(okLabel, isDanger ? 'is-danger' : 'is-ok', true);
     ov.onclick = (e) => {
       if (e.target === ov) done(false);
     };
     document.addEventListener('keydown', onKey);
     row.append(btnNo, btnOk);
-    box.append(p, row);
+    box.append(head, p, row);
     ov.appendChild(box);
     document.body.appendChild(ov);
     btnNo.focus();

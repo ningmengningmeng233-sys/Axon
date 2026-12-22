@@ -39,11 +39,15 @@
 </details>
 </div>
 <footer class="ac">
-<button id="btn-deny" class="pb approve-btn lg-interactive b0" type="button">不同意</button>
+<div class="ac-auto">
 <button id="btn-trust" class="pb approve-btn lg-interactive b1" type="button" hidden>始终允许此文件夹</button>
 <button id="btn-similar" class="pb approve-btn lg-interactive b1" type="button" hidden>允许同类命令</button>
-<button id="btn-full-auto" class="pb approve-btn lg-interactive b1" type="button" hidden>以后全自动（别再问我）</button>
+<button id="btn-full-auto" class="pb approve-btn lg-interactive b1 b1-fa" type="button" hidden><svg class="pb-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg><span>以后全自动（别再问我）</span></button>
+</div>
+<div class="ac-main">
+<button id="btn-deny" class="pb approve-btn lg-interactive b0" type="button">不同意</button>
 <button id="btn-allow" class="pb approve-btn lg-interactive b2" type="button">同意这一次</button>
+</div>
 </footer>
 </div>
 <script type="module" src="/src/approve/main.ts"></script>

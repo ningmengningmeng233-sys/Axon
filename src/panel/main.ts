@@ -369,6 +369,13 @@ function isCopyMode(value: string | undefined): value is McpCopyMode {
   return value === 'url' || value === 'json' || value === 'cherry' || value === 'header' || value === 'endpoint' || value === 'token';
 }
 
+export function classifyToastTone(msg: string): 'ok' | 'warn' | 'err' | 'info' {
+  if (/失败|错误|不可|无法|拒绝|未通过|过期|异常|超时/.test(msg)) return 'err';
+  if (/只读|注意|未找到|暂未|至少|请先|没有可|暂不|暂无/.test(msg)) return 'warn';
+  if (/已(开启|切|复|完|添|移|撤|还|收|保|清|刷|设|断|恢|显|隐|更|授|连|启)/.test(msg)) return 'ok';
+  return 'info';
+}
+
 function initPanelUi(): void {
   const shell = byId('app-shell');
   const modulesFlow = byId('home-modules-flow');
@@ -537,11 +544,16 @@ function initPanelUi(): void {
 
   const showToast = (msg: string) => {
     if (!toastBar) return;
+    toastBar.dataset.tone = classifyToastTone(msg);
     toastBar.textContent = msg;
     toastBar.hidden = false;
+    toastBar.classList.remove('is-in');
+    void toastBar.offsetWidth;
+    toastBar.classList.add('is-in');
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => {
       toastBar.hidden = true;
+      toastBar.classList.remove('is-in');
     }, 2600);
   };
   const failMsg = (prefix: string) => (err: unknown) => showToast(`${prefix}：${formatIpcError(err)}`);
@@ -2824,17 +2836,29 @@ function initPanelUi(): void {
       el.classList.toggle(cls, on);
     };
     setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
-    const isFullAuto = Boolean(snap.workspace_full_auto) && !snap.active_workspace_readonly;
-    setPill(btnWsFullAuto, isFullAuto, '全自动放行', '开启全自动', 'is-fa');
+    const isReadonly = Boolean(snap.active_workspace_readonly);
+    const isFullAuto = Boolean(snap.workspace_full_auto) && !isReadonly;
     if (btnWsFullAuto) {
-      btnWsFullAuto.disabled = Boolean(snap.active_workspace_readonly);
-      btnWsFullAuto.title = snap.active_workspace_readonly
+      btnWsFullAuto.setAttribute('aria-pressed', String(isFullAuto));
+      btnWsFullAuto.classList.toggle('is-fa', isFullAuto);
+      btnWsFullAuto.disabled = isReadonly;
+      const faTitle = byId('fa-pill-title');
+      const faDesc = byId('fa-pill-desc');
+      if (faTitle) faTitle.textContent = isFullAuto ? '全自动放行 · 已开启' : '全自动放行';
+      if (faDesc) {
+        faDesc.textContent = isReadonly
+          ? '只读模式下不可开启'
+          : isFullAuto
+            ? '常规改写与命令自动放行 · 仅拦红线'
+            : '关闭中 · 常规命令与改动会先问你';
+      }
+      btnWsFullAuto.title = isReadonly
         ? '只读模式下不可开启全自动放行'
         : isFullAuto
-          ? '已开启全自动放行（点击切回「先问我」）'
-          : '切换「先问我 / 全自动放行」（高危红线仍会弹窗）';
+          ? '已开启全自动放行（点击切回先问我）'
+          : '点击开启全自动放行（高危红线仍会弹窗）';
     }
-    setPill(btnWsReadonly, snap.active_workspace_readonly, '只让 AI 看', '允许 AI 改文件', 'is-ro');
+    setPill(btnWsReadonly, isReadonly, '只让 AI 看', '允许 AI 改文件', 'is-ro');
 
     const extras = cfg.extra_workspaces ?? [];
     renderExtraWorkspaces(extras);
@@ -2879,27 +2903,9 @@ function initPanelUi(): void {
       wsExcBar.replaceChildren();
       const prefixes = cfg.workspace_policies?.[snap.active_workspace_id]?.allowed_command_prefixes ?? [];
       const hasAnyExc =
-        Boolean(snap.workspace_trusted) ||
-        Boolean(snap.workspace_full_auto) ||
+        (Boolean(snap.workspace_trusted) && !snap.workspace_full_auto) ||
         prefixes.length > 0;
       wsExcBar.hidden = !hasAnyExc;
-      if (snap.workspace_full_auto) {
-        const chip = mk('span', 'ws-exc-chip');
-        const lbl = mk('span', undefined, '例外：全自动放行（高危红线仍拦截）');
-        const revBtn = mk('button', 'ws-exc-revoke', '切回先问我');
-        revBtn.type = 'button';
-        revBtn.addEventListener('click', () => {
-          void ipc
-            .setWorkspaceFullAuto(false)
-            .then(() => {
-              showToast('已切回「先问我」');
-              return refreshState();
-            })
-            .catch(fail);
-        });
-        chip.append(lbl, revBtn);
-        wsExcBar.appendChild(chip);
-      }
       if (snap.workspace_trusted && !snap.workspace_full_auto) {
         const chip = mk('span', 'ws-exc-chip');
         const lbl = mk('span', undefined, '例外：始终允许此文件夹');
