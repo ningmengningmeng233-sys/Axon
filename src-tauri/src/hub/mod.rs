@@ -30,7 +30,8 @@ pub use probe::{generate_qr_svg, probe_hub_url};
 pub use proxy_gate::{detect_lan_ipv4_addrs, GateInfo, LanGatekeeperManager};
 pub use services::{
     auto_detect_service_path, beginner_service_presets, build_fast_service_lights,
-    is_local_port_open, run_cmdc_quick_action, start_local_service,
+    detect_service_executable, is_local_port_open, run_cmdc_quick_action, service_process_hints,
+    start_local_service,
 };
 pub use tailscale::{
     choose_tailscale_port, collect_tailscale_ports_to_close, expose_service_tailscale,
@@ -476,6 +477,21 @@ pub fn connect_service_tailscale_stage(
     expose_port: u16,
     prefer_public: bool,
 ) -> HubOneClickConnectResult {
+    if profile.exposure == "none" {
+        let local_url = (target_port > 0).then(|| format!("http://127.0.0.1:{}", target_port));
+        return HubOneClickConnectResult {
+            ok: false,
+            step: "error".to_string(),
+            message: format!(
+                "「{}」仅限本机使用，不支持通过 Tailscale 对外暴露。",
+                profile.name
+            ),
+            url: None,
+            local_url,
+            qr_svg: None,
+            is_public: false,
+        };
+    }
     if target_port == 0 || expose_port == 0 {
         return HubOneClickConnectResult {
             ok: false,
@@ -767,6 +783,25 @@ mod tests {
         assert_eq!(
             matched.local_url.as_deref(),
             Some(format!("http://127.0.0.1:{}", hark.port).as_str())
+        );
+    }
+
+    #[test]
+    fn exposure_none_blocks_tailscale_connect_and_port_allocation() {
+        let c1 = beginner_service_presets()
+            .into_iter()
+            .find(|p| p.id == "c1-proxy")
+            .unwrap();
+        assert_eq!(c1.exposure, "none");
+        assert!(choose_tailscale_port(&c1, c1.port, "serve", &[]).is_err());
+        assert!(choose_tailscale_port(&c1, c1.port, "funnel", &[]).is_err());
+        assert!(expose_service_tailscale(&c1, c1.port, "serve").is_err());
+        let connect_res = connect_service_tailscale_stage(&c1, c1.port, c1.port, true);
+        assert!(!connect_res.ok);
+        assert_eq!(connect_res.step, "error");
+        assert_eq!(
+            connect_res.local_url.as_deref(),
+            Some("http://127.0.0.1:18080")
         );
     }
 }

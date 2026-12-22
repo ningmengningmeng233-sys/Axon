@@ -5555,6 +5555,12 @@ mod commands {
                     .map_err(|e| AppError::Io(e.to_string()))?
             }
             "expose_serve" | "expose_funnel" => {
+                if prof.exposure == "none" {
+                    return Err(AppError::Config(format!(
+                        "「{}」仅限本机使用（exposure=none），不支持通过 Tailscale 对外暴露。",
+                        prof.name
+                    )));
+                }
                 let mode = if act == "expose_funnel" {
                     "funnel"
                 } else {
@@ -8791,6 +8797,21 @@ where
     } else {
         prof.port
     };
+    if prof.exposure == "none" {
+        let local_url = (effective_port > 0).then(|| format!("http://127.0.0.1:{}", effective_port));
+        return Ok(crate::hub::HubOneClickConnectResult {
+            ok: false,
+            step: "error".to_string(),
+            message: format!(
+                "「{}」仅限本机使用，不支持通过 Tailscale 对外暴露。",
+                prof.name
+            ),
+            url: None,
+            local_url,
+            qr_svg: None,
+            is_public: false,
+        });
+    }
     if effective_port == 0 {
         let prof_zero = prof.clone();
         return tokio::task::spawn_blocking(move || {

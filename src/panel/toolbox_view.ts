@@ -1,9 +1,19 @@
 import { renderIcon, type IconName } from '../shared/icons.ts';
-import type { AppStateSnapshot, EnvShieldSnapshotDto, WebQuotaStatus } from '../shared/ipc.ts';
+import type { AppStateSnapshot, EnvShieldSnapshotDto, HubSnapshot, WebQuotaStatus } from '../shared/ipc.ts';
 import { extractDriftAlert } from './env_shield_view.ts';
 
-export type ToolboxCardId = 'webquota' | 'env-shield' | 'hub-wizard' | 'fingerprint' | 'undo-sessions' | 'orb-rules';
+export type ToolboxCardId =
+  | 'local-gateways'
+  | 'webquota'
+  | 'env-shield'
+  | 'hub-wizard'
+  | 'fingerprint'
+  | 'watchdog'
+  | 'undo-sessions'
+  | 'orb-rules';
 export type ToolboxTone = 'ok' | 'warn' | 'info' | 'idle';
+export type ToolboxHealthTarget = 'approvals' | 'hub-wizard' | 'webquota' | 'env-shield' | null;
+type ToolboxTint = 'emerald' | 'teal' | 'sky' | 'indigo' | 'amber' | 'violet';
 
 export interface ToolboxItemState {
   id: ToolboxCardId;
@@ -13,11 +23,20 @@ export interface ToolboxItemState {
   desc: string;
   status: string;
   tone: ToolboxTone;
-  tint: 'emerald' | 'teal' | 'sky' | 'indigo' | 'amber' | 'violet';
+  tint: ToolboxTint;
+}
+
+export interface ToolboxHealthSummary {
+  tone: 'ok' | 'warn' | 'idle';
+  label: string;
+  title: string;
+  target: ToolboxHealthTarget;
+  issueCount: number;
 }
 
 export interface ToolboxStateInput {
   appSnap: AppStateSnapshot | null;
+  hubSnap?: HubSnapshot | null;
   webQuota: WebQuotaStatus | null;
   envShield: EnvShieldSnapshotDto | null;
   sessionGroupsCount: number;
@@ -26,13 +45,34 @@ export interface ToolboxStateInput {
 }
 
 export interface ToolboxActions {
+  onOpenLocalGateways: () => void;
   onOpenWebQuota: () => void;
   onOpenEnvShield: () => void;
   onOpenHubWizard: () => void;
   onOpenFingerprint: () => void;
+  onToggleWatchdog: () => void;
   onOpenSessions: () => void;
   onOpenOrbRules: () => void;
   onOpenToolboxView?: () => void;
+  onOpenApprovals?: () => void;
+  onOpenCmdK?: () => void;
+}
+
+export interface CommandPaletteItem {
+  id: string;
+  icon: IconName;
+  title: string;
+  desc: string;
+  keywords: string;
+  badge?: string;
+  run: () => void;
+}
+
+export interface CommandPaletteController {
+  open: () => void;
+  close: () => void;
+  toggle: () => void;
+  isOpen: () => boolean;
 }
 
 const mk = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, txt?: string) => {
@@ -42,16 +82,32 @@ const mk = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, txt?: s
   return el;
 };
 
-const CARD_META: ReadonlyArray<Omit<ToolboxItemState, 'status' | 'tone'>> = [
-  { id: 'webquota', icon: 'gemini', title: '网页额度网关', shortTitle: '网页额度', desc: '把浏览器 Gemini 网页额度转为本地接口', tint: 'emerald' },
-  { id: 'env-shield', icon: 'shield', title: '可信网络与沙盒', shortTitle: '可信沙盒', desc: '一账号一固定 IP 与纯净隔离防串位', tint: 'teal' },
-  { id: 'hub-wizard', icon: 'tunnel', title: '跨端连接向导', shortTitle: '连接向导', desc: '微信 · Gemini · 手机 · 云电脑一步配对', tint: 'sky' },
-  { id: 'fingerprint', icon: 'status', title: '模型验真与测速', shortTitle: '模型验真', desc: '核验接口真伪与实测吐字响应速度', tint: 'indigo' },
-  { id: 'undo-sessions', icon: 'refresh', title: '后悔药与撤回', shortTitle: '后悔药', desc: '按任务回看 AI 每步改动并一键还原', tint: 'amber' },
-  { id: 'orb-rules', icon: 'sparkle', title: '悬浮球与安全规矩', shortTitle: '悬浮球规矩', desc: '换肤、窗口层级与项目读写防线配置', tint: 'violet' },
+const mkBtn = (cls: string, txt?: string) => {
+  const b = mk('button', cls, txt);
+  b.type = 'button';
+  return b;
+};
+
+const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = [
+  ['local-gateways', 'apps', '本机网关（hark 等）', 'hark 网关', '统一看 hark / pak / cmdc / C1 / Magpie 启停与号池', 'sky'],
+  ['webquota', 'gemini', '白嫖网页版额度', '网页额度', '把浏览器 Gemini 免费/会员额度转给 IDE 直接调', 'emerald'],
+  ['env-shield', 'shield', '账号防封与沙盒', '防封沙盒', '每个 AI 账号锁独立住宅 IP 与干净浏览器防串号', 'teal'],
+  ['hub-wizard', 'tunnel', '手机与云电脑远程连', '远程连接', '用微信 / 手机 / 云端 AI 远程操作你这台电脑', 'sky'],
+  ['fingerprint', 'status', '模型验真与测速', '模型验真', '揪出中转站掺水假模型，顺手测真实吐字速度', 'indigo'],
+  ['watchdog', 'bolt', 'AI 完工叫我', '完工提醒', 'AI 跑长任务完成后自动弹窗和响铃叫你回来', 'emerald'],
+  ['undo-sessions', 'refresh', '后悔药与撤回', '后悔药', 'AI 改坏文件别慌，按步骤对比并一键退回修改前', 'amber'],
+  ['orb-rules', 'sparkle', '外观换肤与 AI 禁区', '皮肤与禁区', '换 3D 悬浮球皮肤 · 设绝不让 AI 碰的敏感文件', 'violet'],
 ];
 
 export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
+  const gw = (i.hubSnap?.services ?? []).filter((s) => s.profile.kind !== 'builtin_mcp' && s.local_online);
+  const harkOn = gw.some((s) => s.profile.id === 'hark-gateway');
+  const gwSt: [string, ToolboxTone] = harkOn
+    ? [gw.length > 1 ? `hark 等 ${gw.length} 项在线` : 'hark 在线', 'ok']
+    : gw.length > 0
+      ? [`${gw.length} 项在线`, 'ok']
+      : ['未启动', 'idle'];
+
   const wq = i.webQuota;
   const wqAcc = wq ? wq.accounts.filter((a) => a.health !== 'disabled').length : 0;
   const wqSt: [string, ToolboxTone] = !wq
@@ -78,7 +134,7 @@ export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
       ? ['保护中', 'ok']
       : ['按需开启', 'idle'];
 
-  const ph = i.appSnap?.tunnel_state.phase;
+  const ph = i.appSnap?.tunnel_state?.phase;
   const hubSt: [string, ToolboxTone] = i.appSnap?.kill_switched
     ? ['已断开', 'warn']
     : ph === 'Online'
@@ -89,35 +145,92 @@ export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
           ? ['需检查', 'warn']
           : ['待配对', 'idle'];
 
-  const undoSt: [string, ToolboxTone] = i.sessionGroupsCount > 0
-    ? [`${i.sessionGroupsCount} 组可回看`, 'ok']
-    : i.undoableCount > 0
-      ? [`${i.undoableCount} 处可还原`, 'ok']
-      : ['待机', 'idle'];
-
   const pairs: ReadonlyArray<readonly [string, ToolboxTone]> = [
+    gwSt,
     wqSt,
     esSt,
     hubSt,
     ['辨真假 · 测速', 'info'],
-    undoSt,
+    (i.appSnap?.config?.task_watchdog_enabled ?? true) ? ['已开启', 'ok'] : ['已关闭', 'idle'],
+    i.sessionGroupsCount > 0
+      ? [`${i.sessionGroupsCount} 组可回看`, 'ok']
+      : i.undoableCount > 0
+        ? [`${i.undoableCount} 处可还原`, 'ok']
+        : ['待机', 'idle'],
     [i.appearanceLabel || '默认皮肤', 'info'],
   ];
-  return CARD_META.map((m, idx) => ({ ...m, status: pairs[idx][0], tone: pairs[idx][1] }));
+  return CARDS.map(([id, icon, title, shortTitle, desc, tint], idx) => ({
+    id, icon, title, shortTitle, desc, tint, status: pairs[idx][0], tone: pairs[idx][1],
+  }));
 }
 
-const fire = (id: ToolboxCardId, a: ToolboxActions) =>
-  (id === 'webquota'
-    ? a.onOpenWebQuota
-    : id === 'env-shield'
-      ? a.onOpenEnvShield
-      : id === 'hub-wizard'
-        ? a.onOpenHubWizard
-        : id === 'fingerprint'
-          ? a.onOpenFingerprint
-          : id === 'undo-sessions'
-            ? a.onOpenSessions
-            : a.onOpenOrbRules)();
+export function buildToolboxHealth(
+  i: ToolboxStateInput,
+  items: ReadonlyArray<ToolboxItemState>,
+): ToolboxHealthSummary {
+  const issues: Array<readonly [Exclude<ToolboxHealthTarget, null>, string]> = [];
+  const p = i.appSnap?.pending_approvals_count ?? 0;
+  if (p > 0) issues.push(['approvals', `${p} 项待确认`]);
+  const ph = i.appSnap?.tunnel_state?.phase;
+  if (i.appSnap?.kill_switched || ph === 'Error' || ph === 'DegradedReconnecting') {
+    issues.push(['hub-wizard', i.appSnap?.kill_switched ? '远程连接已断开' : '远程隧道异常']);
+  }
+  if (items.some((x) => x.id === 'webquota' && x.tone === 'warn')) issues.push(['webquota', '网页额度需排查']);
+  if (items.some((x) => x.id === 'env-shield' && x.tone === 'warn')) issues.push(['env-shield', '防封沙盒需留意']);
+  if (issues.length > 0) {
+    return {
+      tone: 'warn',
+      label: `${issues.length} 项需处理 · 点击排查`,
+      title: issues.map((x) => x[1]).join('；'),
+      target: issues[0][0],
+      issueCount: issues.length,
+    };
+  }
+  const ok = items.filter((x) => x.tone === 'ok').length;
+  return {
+    tone: ok > 0 ? 'ok' : 'idle',
+    label: ok > 0 ? `${ok} 项在线 · 状态良好` : `${items.length} 项能力 · 状态良好`,
+    title: '状态良好',
+    target: null,
+    issueCount: 0,
+  };
+}
+
+export const fireToolboxCard = (id: ToolboxCardId, a: ToolboxActions): void =>
+  (id === 'local-gateways'
+    ? a.onOpenLocalGateways
+    : id === 'webquota'
+      ? a.onOpenWebQuota
+      : id === 'env-shield'
+        ? a.onOpenEnvShield
+        : id === 'hub-wizard'
+          ? a.onOpenHubWizard
+          : id === 'fingerprint'
+            ? a.onOpenFingerprint
+            : id === 'watchdog'
+              ? a.onToggleWatchdog
+              : id === 'undo-sessions'
+                ? a.onOpenSessions
+                : a.onOpenOrbRules)();
+
+const defHealth = (items: ReadonlyArray<ToolboxItemState>): ToolboxHealthSummary => {
+  const ok = items.filter((x) => x.tone === 'ok').length;
+  return { tone: ok > 0 ? 'ok' : 'idle', label: ok > 0 ? `${ok} 项在线 · 状态良好` : `${items.length} 项能力`, title: '', target: null, issueCount: 0 };
+};
+
+function applyHealthPill(el: HTMLElement, h: ToolboxHealthSummary, a: ToolboxActions): void {
+  el.className = `tb-health-pill is-${h.tone}`;
+  el.textContent = h.label;
+  el.title = h.title;
+  const host = el as HTMLElement & { _tbFix?: () => void };
+  host._tbFix = h.target
+    ? () => (h.target === 'approvals' ? (a.onOpenApprovals ?? a.onOpenHubWizard) : h.target === 'hub-wizard' ? a.onOpenHubWizard : h.target === 'webquota' ? a.onOpenWebQuota : a.onOpenEnvShield)()
+    : undefined;
+  if (!el.dataset.tbHealthBound) {
+    el.dataset.tbHealthBound = '1';
+    el.addEventListener('click', () => host._tbFix?.());
+  }
+}
 
 function fillCard(btn: HTMLButtonElement, it: ToolboxItemState): void {
   btn.className = `tb-card tb-t-${it.tint}`;
@@ -148,10 +261,10 @@ export function renderToolboxRail(
   items: ReadonlyArray<ToolboxItemState>,
   actions: ToolboxActions,
   skipWizardListener = false,
+  health?: ToolboxHealthSummary,
 ): void {
   if (!listEl) return;
-  const ok = items.filter((x) => x.tone === 'ok').length;
-  if (metaEl) metaEl.textContent = ok > 0 ? `${ok} 项在线` : `${items.length} 项能力`;
+  if (metaEl) applyHealthPill(metaEl, health ?? defHealth(items), actions);
   const existing = new Map<string, HTMLButtonElement>();
   listEl.querySelectorAll<HTMLButtonElement>('button[data-tb-id]').forEach((b) => {
     if (b.dataset.tbId) existing.set(b.dataset.tbId, b);
@@ -159,15 +272,14 @@ export function renderToolboxRail(
   items.forEach((it, idx) => {
     let btn = existing.get(it.id);
     if (!btn) {
-      btn = mk('button', 'tb-card');
-      btn.type = 'button';
+      btn = mkBtn('tb-card');
       if (it.id === 'hub-wizard') btn.id = 'btn-open-hub-wizard';
       btn.dataset.tbId = it.id;
     }
     if (!btn.dataset.tbBound) {
       btn.dataset.tbBound = '1';
       if (!(skipWizardListener && btn.id === 'btn-open-hub-wizard')) {
-        btn.addEventListener('click', () => fire(it.id, actions));
+        btn.addEventListener('click', () => fireToolboxCard(it.id, actions));
       }
     }
     fillCard(btn, it);
@@ -179,22 +291,29 @@ export function renderToolboxHomeCard(
   cardEl: HTMLElement | null,
   items: ReadonlyArray<ToolboxItemState>,
   actions: ToolboxActions,
+  health?: ToolboxHealthSummary,
 ): void {
   if (!cardEl) return;
   cardEl.replaceChildren();
-  const ok = items.filter((x) => x.tone === 'ok').length;
   const head = mk('div', 'module-head');
   const left = mk('div', 'module-title-left');
-  left.append(mk('span', 'micro-label', '整合工具箱'), mk('span', 'module-meta', ok > 0 ? `${ok} 项在线` : '6 项能力'));
-  const allBtn = mk('button', 'mini-link', '全部 ›');
-  allBtn.type = 'button';
+  const pill = mkBtn('tb-health-pill');
+  applyHealthPill(pill, health ?? defHealth(items), actions);
+  left.append(mk('span', 'micro-label', '整合工具箱'), pill);
+  const right = mk('div', 'module-head-actions');
+  if (actions.onOpenCmdK) {
+    const kb = mkBtn('tb-cmdk-btn', 'Ctrl+K');
+    kb.addEventListener('click', () => actions.onOpenCmdK?.());
+    right.append(kb);
+  }
+  const allBtn = mkBtn('mini-link', '全部 ›');
   allBtn.addEventListener('click', () => actions.onOpenToolboxView?.());
-  head.append(left, allBtn);
+  right.append(allBtn);
+  head.append(left, right);
 
   const grid = mk('div', 'tb-compact-grid');
   for (const it of items) {
-    const btn = mk('button', `tb-mini-card tb-t-${it.tint}`);
-    btn.type = 'button';
+    const btn = mkBtn(`tb-mini-card tb-t-${it.tint}`);
     btn.dataset.tbId = it.id;
     btn.title = `${it.title} · ${it.desc}`;
     const ico = mk('span', 'tb-mini-ico');
@@ -204,7 +323,7 @@ export function renderToolboxHomeCard(
     st.append(mk('span', 'tb-dot'), mk('span', 'tb-trunc', it.status));
     cp.append(mk('span', 'tb-mini-title', it.shortTitle), st);
     btn.append(ico, cp);
-    btn.addEventListener('click', () => fire(it.id, actions));
+    btn.addEventListener('click', () => fireToolboxCard(it.id, actions));
     grid.append(btn);
   }
   cardEl.append(head, grid);
@@ -214,19 +333,137 @@ export function renderToolboxView(
   host: HTMLElement | null,
   items: ReadonlyArray<ToolboxItemState>,
   actions: ToolboxActions,
+  health?: ToolboxHealthSummary,
 ): void {
   if (!host) return;
   host.replaceChildren();
-  const ok = items.filter((x) => x.tone === 'ok').length;
   const tb = mk('div', 'subview-toolbar');
-  tb.append(mk('span', 'micro-label', '工具箱 · 已整合能力'), mk('span', 'module-meta', ok > 0 ? `${ok}/${items.length} 项在线` : `共 ${items.length} 项能力`));
+  const left = mk('div', 'module-title-left');
+  left.append(mk('span', 'micro-label', '工具箱 · 8 大常用能力'));
+  if (actions.onOpenCmdK) {
+    const kb = mkBtn('tb-cmdk-btn', 'Ctrl+K');
+    kb.addEventListener('click', () => actions.onOpenCmdK?.());
+    left.append(kb);
+  }
+  const pill = mkBtn('tb-health-pill');
+  applyHealthPill(pill, health ?? defHealth(items), actions);
+  tb.append(left, pill);
   const grid = mk('div', 'tb-view-grid');
   for (const it of items) {
-    const btn = mk('button', 'tb-card');
-    btn.type = 'button';
+    const btn = mkBtn('tb-card');
     fillCard(btn, it);
-    btn.addEventListener('click', () => fire(it.id, actions));
+    btn.addEventListener('click', () => fireToolboxCard(it.id, actions));
     grid.append(btn);
   }
   host.append(tb, grid);
+}
+
+export function filterCommandItems(items: ReadonlyArray<CommandPaletteItem>, query: string): CommandPaletteItem[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return terms.length === 0
+    ? [...items]
+    : items.filter((it) => {
+        const hay = `${it.title} ${it.desc} ${it.keywords}`.toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      });
+}
+
+export function createCommandPalette(
+  getItems: () => CommandPaletteItem[],
+  mount: HTMLElement = document.body,
+): CommandPaletteController {
+  let openState = false;
+  let activeIdx = 0;
+  let filtered: CommandPaletteItem[] = [];
+  let prevFocus: HTMLElement | null = null;
+  let backdrop: HTMLElement | null = null;
+  let input: HTMLInputElement | null = null;
+  let list: HTMLElement | null = null;
+
+  const close = () => {
+    if (!openState) return;
+    openState = false;
+    if (backdrop) backdrop.hidden = true;
+    prevFocus?.focus?.();
+    prevFocus = null;
+  };
+
+  const renderList = () => {
+    if (!list) return;
+    list.replaceChildren();
+    if (filtered.length === 0) {
+      list.append(mk('div', 'cmdk-empty', '没有匹配的快捷指令'));
+      return;
+    }
+    if (activeIdx >= filtered.length) activeIdx = 0;
+    filtered.forEach((it, idx) => {
+      const row = mkBtn(`cmdk-item${idx === activeIdx ? ' is-active' : ''}`);
+      const ico = mk('span', 'cmdk-ico');
+      ico.append(renderIcon(it.icon, { size: 14 }));
+      const cp = mk('span', 'cmdk-copy');
+      cp.append(mk('span', 'cmdk-title', it.title), mk('span', 'cmdk-desc', it.desc));
+      row.append(ico, cp);
+      if (it.badge) row.append(mk('span', 'cmdk-badge', it.badge));
+      row.addEventListener('mouseenter', () => {
+        activeIdx = idx;
+        list?.querySelectorAll('.cmdk-item').forEach((n, j) => n.classList.toggle('is-active', j === idx));
+      });
+      row.addEventListener('click', () => { close(); it.run(); });
+      list!.append(row);
+    });
+  };
+
+  const open = () => {
+    if (!backdrop) {
+      backdrop = mk('div', 'cmdk-backdrop');
+      backdrop.id = 'cmdk-palette';
+      backdrop.hidden = true;
+      const panel = mk('div', 'cmdk-panel');
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-modal', 'true');
+      const top = mk('div', 'cmdk-head');
+      const sIco = mk('span', 'cmdk-search-ico');
+      sIco.append(renderIcon('search', { size: 14 }));
+      input = mk('input', 'cmdk-input');
+      input.type = 'text';
+      input.placeholder = '搜 hark / C1 / Magpie / 网页额度 / 防封 / 验真 / 换肤…';
+      input.autocomplete = 'off';
+      top.append(sIco, input, mk('kbd', 'cmdk-esc', 'Esc'));
+      list = mk('div', 'cmdk-list');
+      panel.append(top, list);
+      backdrop.append(panel);
+      backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+      input.addEventListener('input', () => {
+        activeIdx = 0;
+        filtered = filterCommandItems(getItems(), input?.value ?? '');
+        renderList();
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); close(); }
+        else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (!filtered.length) return;
+          e.preventDefault();
+          activeIdx = (activeIdx + (e.key === 'ArrowDown' ? 1 : filtered.length - 1)) % filtered.length;
+          renderList();
+          list?.children[activeIdx]?.scrollIntoView?.({ block: 'nearest' });
+        } else if (e.key === 'Enter' && filtered.length) {
+          e.preventDefault();
+          const picked = filtered[activeIdx] ?? filtered[0];
+          close();
+          picked?.run();
+        }
+      });
+      mount.append(backdrop);
+    }
+    prevFocus = (document.activeElement as HTMLElement | null) ?? null;
+    openState = true;
+    activeIdx = 0;
+    if (input) input.value = '';
+    filtered = filterCommandItems(getItems(), '');
+    renderList();
+    backdrop.hidden = false;
+    input?.focus?.();
+  };
+
+  return { open, close, toggle: () => (openState ? close() : open()), isOpen: () => openState };
 }

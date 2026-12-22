@@ -3634,25 +3634,36 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
   assert.doesNotMatch(mainSrc, /7 款灵珠皮肤/);
 });
 
-test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time toolbox, and few-item auto-expand contracts', async () => {
+test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time toolbox, health jump, Ctrl+K palette, and few-item auto-expand contracts', async () => {
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
   const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
-  const { buildToolboxItems } = await import('./toolbox_view.ts');
-  const { resolveDeepItemExpanded, toggleDeepItemExpanded } = await import('./analytics_views.ts');
+  const hubWizardSrc = readFileSync(new URL('src/panel/hub_wizard.ts', root), 'utf8');
+  const {
+    buildToolboxHealth,
+    buildToolboxItems,
+    createCommandPalette,
+    filterCommandItems,
+    renderToolboxRail,
+  } = await import('./toolbox_view.ts');
+  const { EXTRA_GATEWAY_PRESETS, mergeHubPresets } = await import('./hub_wizard.ts');
+  const { resolveDeepItemExpanded, toggleDeepItemExpanded, renderToolsDeepView } = await import('./analytics_views.ts');
 
-  // 1. Slim 2-row bridge bar & removal of noodle .bridge-hub-row
+  // 1. Slim 2-row bridge bar & removal of noodle .bridge-hub-row + clickable #cloud-conn-banner
   assert.doesNotMatch(indexHtml, /class="bridge-hub-row"/);
   assert.match(indexHtml, /class="bridge-ws-row"[\s\S]*?id="btn-ws-full-auto"/);
+  assert.match(indexHtml, /id="cloud-conn-banner"[^>]*role="button"[^>]*tabindex="0"/);
+  assert.match(panelMain, /cloud-conn-cta', '查看\/撤回 ›'/);
+  assert.match(panelMain, /onClick\('cloud-conn-banner', \(\) => switchPanelView\('sessions'\)\)/);
   assert.match(panelCss, /\.shell\.is-xl-panel\s+\.bridge-ws-row\s*\{[^}]*flex-wrap:\s*nowrap/);
   assert.match(panelCss, /\.shell\.is-xl-panel\s+\.fa-pill\s*\{[^}]*max-width:\s*224px/);
   assert.match(panelCss, /\.shell\.is-xl-panel\s+:is\([^)]*\.fa-desc[^)]*\.ws-exc-trust/);
   assert.match(panelCss, /\.shell\.is-xl-panel\s+\.fa-switch\s*\{\s*width:\s*32px;\s*height:\s*18px\s*\}/);
 
-  // 2. Widescreen 2-column workspace + right toolbox rail + narrow home & view entries
+  // 2. Widescreen 2-column workspace + right toolbox rail + Ctrl+K button + health pill + narrow home & view entries
   assert.match(indexHtml, /class="panel-workspace"[\s\S]*?class="panel-main-col"[\s\S]*?id="panel-toolbox-view"[\s\S]*?id="panel-toolbox-rail"/);
-  assert.match(indexHtml, /id="panel-toolbox-rail"[\s\S]*?id="btn-open-hub-wizard"/);
+  assert.match(indexHtml, /id="panel-toolbox-rail"[\s\S]*?id="btn-open-cmdk"[\s\S]*?id="tb-rail-meta"[\s\S]*?id="btn-open-hub-wizard"/);
   assert.match(indexHtml, /id="card-toolbox"[^>]*data-module-id="toolbox"/);
   assert.match(indexHtml, /id="view-switcher-menu"[\s\S]*?data-panel-view="toolbox"/);
   assert.match(indexHtml, /class="footer-quick-pills"[\s\S]*?data-panel-view="toolbox"/);
@@ -3660,35 +3671,88 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time too
   assert.match(panelCss, /\.shell\.is-xl-panel\s+#card-toolbox\{display:none\}/);
   assert.match(panelCss, /\.es-card\.is-spotlight\s*\{/);
 
-  // 3. Toolbox 6 cards real-time status model (idle / active / warn)
-  const idleItems = buildToolboxItems({
+  // 2b. hub_wizard apps view title/lead + C1 & Magpie presets (no hardcoded user paths)
+  assert.match(hubWizardSrc, /apps:\s*'本机网关与常用工具'/);
+  assert.match(hubWizardSrc, /统一查看 hark、pak、cmdc、C1、Magpie 等本机端口红绿灯/);
+  assert.deepEqual(
+    EXTRA_GATEWAY_PRESETS.map((p) => [p.id, p.port, p.exposure, p.tailscale_port, p.launch_path]),
+    [
+      ['c1-proxy', 18080, 'none', 0, null],
+      ['magpie-codex', 3425, 'none', 0, null],
+    ],
+  );
+  const mergedPresets = mergeHubPresets([EXTRA_GATEWAY_PRESETS[0]]);
+  assert.equal(mergedPresets.length, 2);
+  assert.match(panelMain, /onOpenLocalGateways:\s*\(\)\s*=>\s*hubWizard\?\.open\('apps'\)/);
+  assert.match(panelMain, /saveSettings\(\{\s*task_watchdog_enabled:\s*next\s*\}\)/);
+  assert.match(panelMain, /已开启「AI 完工提醒」/);
+  assert.match(panelMain, /已关闭「AI 完工提醒」/);
+
+  // 3. Toolbox 8 cards real-time status model (idle / active / warn) + hark gateway status
+  const idleInput = {
     appSnap: null,
+    hubSnap: null,
     webQuota: null,
     envShield: null,
     sessionGroupsCount: 0,
     undoableCount: 0,
     appearanceLabel: '黑曜光学',
-  });
+  };
+  const idleItems = buildToolboxItems(idleInput);
   assert.deepEqual(
     idleItems.map((i) => i.id),
-    ['webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'undo-sessions', 'orb-rules'],
+    ['local-gateways', 'webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'watchdog', 'undo-sessions', 'orb-rules'],
   );
   assert.deepEqual(
     idleItems.map((i) => [i.status, i.tone]),
     [
+      ['未启动', 'idle'],
       ['未启用', 'idle'],
       ['按需开启', 'idle'],
       ['待配对', 'idle'],
       ['辨真假 · 测速', 'info'],
+      ['已开启', 'ok'],
       ['待机', 'idle'],
       ['黑曜光学', 'info'],
     ],
   );
+  const idleHealth = buildToolboxHealth(idleInput, idleItems);
+  assert.equal(idleHealth.tone, 'ok');
+  assert.equal(idleHealth.label, '1 项在线 · 状态良好');
+  assert.equal(idleHealth.target, null);
 
-  const liveItems = buildToolboxItems({
+  const harkOnly = buildToolboxItems({
+    ...idleInput,
+    hubSnap: {
+      services: [
+        { profile: { id: 'muse-mcp', kind: 'builtin_mcp' }, local_online: true },
+        { profile: { id: 'hark-gateway', kind: 'local_http' }, local_online: true },
+      ],
+    } as never,
+  });
+  assert.deepEqual([harkOnly[0].status, harkOnly[0].tone], ['hark 在线', 'ok']);
+
+  const otherGwOnly = buildToolboxItems({
+    ...idleInput,
+    hubSnap: {
+      services: [{ profile: { id: 'c1-proxy', kind: 'local_http' }, local_online: true }],
+    } as never,
+  });
+  assert.deepEqual([otherGwOnly[0].status, otherGwOnly[0].tone], ['1 项在线', 'ok']);
+
+  const liveInput = {
     appSnap: {
       kill_switched: false,
+      pending_approvals_count: 0,
+      config: { task_watchdog_enabled: true },
       tunnel_state: { phase: 'Online', url: 'https://x.test', latency_ms: 42 },
+    } as never,
+    hubSnap: {
+      services: [
+        { profile: { id: 'muse-mcp', kind: 'builtin_mcp' }, local_online: true },
+        { profile: { id: 'hark-gateway', kind: 'local_http' }, local_online: true },
+        { profile: { id: 'magpie-codex', kind: 'local_http' }, local_online: true },
+      ],
     } as never,
     webQuota: {
       enabled: true,
@@ -3721,24 +3785,33 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time too
     sessionGroupsCount: 3,
     undoableCount: 1,
     appearanceLabel: '白昼冷晶',
-  });
+  };
+  const liveItems = buildToolboxItems(liveInput);
   assert.deepEqual(
     liveItems.map((i) => [i.status, i.tone]),
     [
+      ['hark 等 2 项在线', 'ok'],
       ['运行中 · 2 账号', 'ok'],
       ['保护中', 'ok'],
       ['已在线', 'ok'],
       ['辨真假 · 测速', 'info'],
+      ['已开启', 'ok'],
       ['3 组可回看', 'ok'],
       ['白昼冷晶', 'info'],
     ],
   );
+  const liveHealth = buildToolboxHealth(liveInput, liveItems);
+  assert.equal(liveHealth.label, '6 项在线 · 状态良好');
+  assert.equal(liveHealth.tone, 'ok');
 
-  const warnItems = buildToolboxItems({
+  const warnInput = {
     appSnap: {
       kill_switched: true,
+      pending_approvals_count: 1,
+      config: { task_watchdog_enabled: false },
       tunnel_state: { phase: 'Off' },
     } as never,
+    hubSnap: null,
     webQuota: {
       enabled: true,
       stage: 'error',
@@ -3768,12 +3841,19 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time too
     sessionGroupsCount: 0,
     undoableCount: 2,
     appearanceLabel: '烟熏玻璃',
-  });
-  assert.equal(warnItems[0].tone, 'warn');
-  assert.equal(warnItems[1].status, '需留意');
+  };
+  const warnItems = buildToolboxItems(warnInput);
   assert.equal(warnItems[1].tone, 'warn');
-  assert.equal(warnItems[2].status, '已断开');
-  assert.equal(warnItems[4].status, '2 处可还原');
+  assert.equal(warnItems[2].status, '需留意');
+  assert.equal(warnItems[2].tone, 'warn');
+  assert.equal(warnItems[3].status, '已断开');
+  assert.deepEqual([warnItems[5].status, warnItems[5].tone], ['已关闭', 'idle']);
+  assert.equal(warnItems[6].status, '2 处可还原');
+
+  const warnHealth = buildToolboxHealth(warnInput, warnItems);
+  assert.equal(warnHealth.tone, 'warn');
+  assert.equal(warnHealth.label, '4 项需处理 · 点击排查');
+  assert.equal(warnHealth.target, 'approvals');
 
   // 4. Few-item auto-expand (<= 3 items auto-expand; manual collapse/re-expand works; > 3 stays single accordion)
   assert.equal(resolveDeepItemExpanded('antigravity', 2, null, new Set()), true);
@@ -3789,24 +3869,25 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time too
   assert.equal(resolveDeepItemExpanded('antigravity', 4, afterLargeClick.expandedId, afterLargeClick.collapsedIds), true);
   assert.equal(resolveDeepItemExpanded('zcode', 4, afterLargeClick.expandedId, afterLargeClick.collapsedIds), false);
 
-  // 5. Behavioral DOM test: renderToolboxRail adopts #btn-open-hub-wizard & dispatches all 6 clicks
-  const { renderToolboxRail } = await import('./toolbox_view.ts');
-  const { renderToolsDeepView } = await import('./analytics_views.ts');
+  // 5. Behavioral DOM test: renderToolboxRail adopts #btn-open-hub-wizard, dispatches all 8 clicks + health jump + Ctrl+K palette
   await withDomEnv({}, ({ doc }) => {
     const railList = doc.createElement('div');
-    const railMeta = doc.createElement('span');
+    const railMeta = doc.createElement('button');
     const preWizard = doc.createElement('button');
     preWizard.id = 'btn-open-hub-wizard';
     preWizard.dataset.tbId = 'hub-wizard';
     railList.append(preWizard);
     const hits: string[] = [];
     const actions = {
+      onOpenLocalGateways: () => hits.push('local-gateways'),
       onOpenWebQuota: () => hits.push('webquota'),
       onOpenEnvShield: () => hits.push('env-shield'),
       onOpenHubWizard: () => hits.push('hub-wizard'),
       onOpenFingerprint: () => hits.push('fingerprint'),
+      onToggleWatchdog: () => hits.push('watchdog'),
       onOpenSessions: () => hits.push('undo-sessions'),
       onOpenOrbRules: () => hits.push('orb-rules'),
+      onOpenApprovals: () => hits.push('approvals'),
     };
     renderToolboxRail(
       railList as unknown as HTMLElement,
@@ -3814,12 +3895,55 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 6-card real-time too
       liveItems,
       actions,
       false,
+      liveHealth,
     );
-    assert.equal(railList.children.length, 6);
-    assert.equal(railList.children[2], preWizard, 'rail must adopt existing #btn-open-hub-wizard node');
-    assert.equal(railMeta.textContent, '4 项在线');
+    assert.equal(railList.children.length, 8);
+    assert.equal(railList.children[3], preWizard, 'rail must adopt existing #btn-open-hub-wizard node at index 3');
+    assert.equal(railMeta.textContent, '6 项在线 · 状态良好');
     for (const child of railList.children) child.dispatch('click');
-    assert.deepEqual(hits, ['webquota', 'env-shield', 'hub-wizard', 'fingerprint', 'undo-sessions', 'orb-rules']);
+    assert.deepEqual(hits, [
+      'local-gateways',
+      'webquota',
+      'env-shield',
+      'hub-wizard',
+      'fingerprint',
+      'watchdog',
+      'undo-sessions',
+      'orb-rules',
+    ]);
+
+    // Health pill warns & jumps to first issue on click
+    renderToolboxRail(
+      railList as unknown as HTMLElement,
+      railMeta as unknown as HTMLElement,
+      warnItems,
+      actions,
+      false,
+      warnHealth,
+    );
+    assert.equal(railMeta.textContent, '4 项需处理 · 点击排查');
+    railMeta.dispatch('click');
+    assert.equal(hits[hits.length - 1], 'approvals');
+
+    // Ctrl+K command palette search + ArrowDown + Enter + Escape
+    const cmdHits: string[] = [];
+    const cmdItems = [
+      { id: 'gw', icon: 'apps' as const, title: '本机网关（hark 等）', desc: 'hark / C1 / Magpie', keywords: 'hark c1 magpie', run: () => cmdHits.push('gw') },
+      { id: 'wd', icon: 'bolt' as const, title: 'AI 完工叫我', desc: '完工提醒开关', keywords: 'watchdog 完工', run: () => cmdHits.push('wd') },
+    ];
+    assert.deepEqual(filterCommandItems(cmdItems, 'magpie').map((x) => x.id), ['gw']);
+    assert.deepEqual(filterCommandItems(cmdItems, '完工').map((x) => x.id), ['wd']);
+    const pal = createCommandPalette(() => cmdItems, doc.body as unknown as HTMLElement);
+    pal.open();
+    assert.equal(pal.isOpen(), true);
+    const inputNode = doc.body.querySelector('.cmdk-input')!;
+    inputNode.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+    inputNode.dispatch('keydown', { key: 'Enter', preventDefault() {} });
+    assert.deepEqual(cmdHits, ['wd']);
+    assert.equal(pal.isOpen(), false);
+    pal.open();
+    inputNode.dispatch('keydown', { key: 'Escape', preventDefault() {} });
+    assert.equal(pal.isOpen(), false);
 
     // Behavioral DOM test: renderToolsDeepView auto-expands 2 software items by default
     const toolsHost = doc.createElement('div');

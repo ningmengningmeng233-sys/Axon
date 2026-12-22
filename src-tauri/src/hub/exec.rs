@@ -135,9 +135,9 @@ pub fn run_cmd_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<S
     Ok(decode_command_output(&stdout_bytes))
 }
 
-pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+pub fn find_in_path_var(names: &[&str], path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
         for name in names {
             let p = dir.join(name);
             if p.is_file() {
@@ -146,6 +146,11 @@ pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    find_in_path_var(names, path_var.as_deref())
 }
 
 /// 唯一 Tailscale CLI 发现入口（纯文件系统探测，零额外子进程开销）。

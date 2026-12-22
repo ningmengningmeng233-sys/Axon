@@ -119,7 +119,7 @@
       </div>
       <div id="ws-extra-bar" class="ws-extra-bar" hidden></div>
       <div id="ws-exceptions-bar" class="ws-exceptions-bar" hidden></div>
-      <div id="cloud-conn-banner" class="cloud-conn-banner" hidden></div>
+      <div id="cloud-conn-banner" class="cloud-conn-banner" role="button" tabindex="0" hidden></div>
     </section>
 
     <!-- 断线重连 / 异常 / 提醒横幅 -->
@@ -275,8 +275,11 @@
       </div>
       <aside id="panel-toolbox-rail" class="toolbox-rail" aria-label="整合工具箱">
         <div class="tb-rail-head">
-          <span class="micro-label">工具箱 · 已整合能力</span>
-          <span id="tb-rail-meta" class="module-meta">6 项能力</span>
+          <div class="tb-rail-title-grp">
+            <span class="micro-label">工具箱</span>
+            <button id="btn-open-cmdk" class="tb-cmdk-btn" type="button" title="快捷指令面板 (Ctrl+K)">Ctrl+K</button>
+          </div>
+          <button id="tb-rail-meta" class="tb-health-pill" type="button">8 项能力</button>
         </div>
         <div id="toolbox-rail-list" class="tb-list">
           <button id="btn-open-hub-wizard" class="tb-card" type="button" data-tb-id="hub-wizard"></button>
@@ -295,14 +298,14 @@
           <button id="btn-view-menu" class="view-menu-btn" type="button" aria-expanded="false" aria-label="展开视图菜单">▾</button>
         </div>
         <div id="view-switcher-menu" class="view-switcher-menu" role="menu" hidden>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="home"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 10.5 12 3l9 7.5M5 9.5V21h14V9.5"/></svg><span>主页</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="tools"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg><span>软件</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="projects"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>项目</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24" width="14" height="14"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 20h18M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24" width="14" height="14"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="webquota"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 2.5c1.2 5.2 4.3 8.3 9.5 9.5-5.2 1.2-8.3 4.3-9.5 9.5-1.2-5.2-4.3-8.3-9.5-9.5 5.2-1.2 8.3-4.3 9.5-9.5Z"/></svg><span>网页额度</span></button>
-          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="toolbox"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span>工具箱</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="home"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5M5 9.5V21h14V9.5"/></svg><span>主页</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="tools"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0 5 5L21 21H3l8.3-11.3a4 4 0 0 1 3.4-3.4z"/><circle cx="7" cy="17" r="1"/></svg><span>软件</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="projects"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>项目</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="models"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>模型</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="trends"><svg viewBox="0 0 24 24"><path d="M3 20h18M4 15l5-5 4 3 7-8"/></svg><span>趋势</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="sessions"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/></svg><span>记录</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="webquota"><svg viewBox="0 0 24 24"><path d="M12 2.5c1.2 5.2 4.3 8.3 9.5 9.5-5.2 1.2-8.3 4.3-9.5 9.5-1.2-5.2-4.3-8.3-9.5-9.5 5.2-1.2 8.3-4.3 9.5-9.5Z"/></svg><span>网页额度</span></button>
+          <button class="view-switch-item" type="button" role="menuitem" data-panel-view="toolbox"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span>工具箱</span></button>
         </div>
       </div>
       <div class="footer-quick-pills">

@@ -34,10 +34,15 @@ import {
 } from './analytics_views.ts';
 import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
 import {
+  buildToolboxHealth,
   buildToolboxItems,
+  createCommandPalette,
+  fireToolboxCard,
   renderToolboxHomeCard,
   renderToolboxRail,
   renderToolboxView,
+  type CommandPaletteItem,
+  type ToolboxStateInput,
 } from './toolbox_view.ts';
 import {
   createWebQuotaView,
@@ -73,6 +78,7 @@ import {
   type ExportFormat,
   type HomeModuleId,
   type HomeModulePref,
+  type HubSnapshot,
   type LimitProviderStatus,
   type McpClientConnectedEvent,
   type MonitorConfig,
@@ -515,6 +521,7 @@ function initPanelUi(): void {
   let envShieldSpotlightTimer: number | null = null;
   let currentWebQuota: WebQuotaStatus | null = null;
   let currentEnvShield: EnvShieldSnapshotDto | null = null;
+  let currentHubSnap: HubSnapshot | null = null;
   let webQuotaView: WebQuotaController | null = null;
   let stateReqSeq = 0;
   let currencyReqSeq = 0;
@@ -523,6 +530,8 @@ function initPanelUi(): void {
   let sessionsReqSeq = 0;
   let limitsReqSeq = 0;
   let webquotaReqSeq = 0;
+  let hubSnapReqSeq = 0;
+  let watchdogBusy = false;
   let copyOpSeq = 0;
   let sessionsStageHoldDisposers: Array<() => void> = [];
   const disposeSessionsStageHolds = () => {
@@ -1866,11 +1875,14 @@ function initPanelUi(): void {
       !currentSnap?.active_workspace_id ||
       cloudConnWsId === currentSnap.active_workspace_id;
     if (cloudConnWsName && tunnelAlive && sameWs) {
-      banner.textContent = formatCloudConnectedBanner(cloudConnWsName);
+      banner.replaceChildren(
+        mk('span', 'cloud-conn-txt', formatCloudConnectedBanner(cloudConnWsName)),
+        mk('span', 'cloud-conn-cta', '查看/撤回 ›'),
+      );
       banner.hidden = false;
     } else {
       banner.hidden = true;
-      banner.textContent = '';
+      banner.replaceChildren();
     }
   };
 
@@ -2112,34 +2124,131 @@ function initPanelUi(): void {
     }
   };
 
-    const renderAllToolboxes = () => {
+    const toggleWatchdogInline = () => {
+      if (watchdogBusy) return;
+      const cur = currentSnap?.config.task_watchdog_enabled ?? true;
+      const next = !cur;
+      const msg = next ? '已开启「AI 完工提醒」' : '已关闭「AI 完工提醒」';
+      if (!isTauriRuntime()) {
+        if (currentSnap) currentSnap.config.task_watchdog_enabled = next;
+        setChk(optTaskWatchdog, next);
+        renderAllToolboxes();
+        showToast(msg);
+        return;
+      }
+      watchdogBusy = true;
+      void ipc
+        .saveSettings({ task_watchdog_enabled: next })
+        .then((s) => {
+          commitSnapshot(s);
+          showToast(msg);
+        })
+        .catch(failMsg('切换完工提醒失败'))
+        .finally(() => {
+          watchdogBusy = false;
+        });
+    };
+
+    const refreshHubSnapSilent = async () => {
+      if (!isTauriRuntime()) return;
+      const seq = ++hubSnapReqSeq;
+      try {
+        const snap = await ipc.getHubSnapshot(false);
+        if (seq !== hubSnapReqSeq) return;
+        currentHubSnap = snap;
+        renderAllToolboxes();
+      } catch {
+        // Non-blocking startup / background hub snapshot check
+      }
+    };
+
+    const getToolboxInput = (): ToolboxStateInput => {
       const presetMeta = THEME_PRESETS.find((p) => p.id === currentAppearance.theme_preset) ?? THEME_PRESETS[0];
       const rawEvents = currentSnap?.recent_activities ?? [];
       const groupsCount = currentSessions.length > 0
         ? currentSessions.length
         : groupActivitiesFallback(rawEvents, currentSnap?.active_workspace_id ?? '').length;
       const undoableCount = currentCheckpoints.filter((c) => !c.undone).length;
-      const items = buildToolboxItems({
+      return {
         appSnap: currentSnap,
+        hubSnap: currentHubSnap,
         webQuota: currentWebQuota,
         envShield: currentEnvShield,
         sessionGroupsCount: groupsCount,
         undoableCount,
         appearanceLabel: presetMeta.label,
-      });
-      const actions = {
-        onOpenWebQuota: () => switchPanelView('webquota'),
-        onOpenEnvShield: () => openEnvShieldSpotlight(),
-        onOpenHubWizard: () => hubWizard?.open('home'),
-        onOpenFingerprint: () => openDashboard('fingerprint'),
-        onOpenSessions: () => switchPanelView('sessions'),
-        onOpenOrbRules: () => openSettingsGroup('window'),
-        onOpenToolboxView: () => switchPanelView('toolbox'),
       };
-      renderToolboxRail(byId('toolbox-rail-list'), byId('tb-rail-meta'), items, actions, true);
-      renderToolboxHomeCard(byId('card-toolbox'), items, actions);
+    };
+
+    const getToolboxActions = () => ({
+      onOpenLocalGateways: () => hubWizard?.open('apps'),
+      onOpenWebQuota: () => switchPanelView('webquota'),
+      onOpenEnvShield: () => openEnvShieldSpotlight(),
+      onOpenHubWizard: () => hubWizard?.open('home'),
+      onOpenFingerprint: () => openDashboard('fingerprint'),
+      onToggleWatchdog: () => toggleWatchdogInline(),
+      onOpenSessions: () => switchPanelView('sessions'),
+      onOpenOrbRules: () => openSettingsGroup('window'),
+      onOpenToolboxView: () => switchPanelView('toolbox'),
+      onOpenApprovals: () => {
+        if (isTauriRuntime()) void ipc.focusApprovalWindow().catch(fail);
+      },
+      onOpenCmdK: () => cmdPalette.open(),
+    });
+
+    const cmdPalette = createCommandPalette((): CommandPaletteItem[] => {
+      const tbItems = buildToolboxItems(getToolboxInput());
+      const a = getToolboxActions();
+      const kw: Record<string, string> = {
+        'local-gateways': 'gateway 代理 端口 18080 3425',
+        webquota: 'webquota',
+        'env-shield': 'env shield 可信网络',
+        'hub-wizard': 'hub wizard tailscale muse 配对',
+        fingerprint: 'fingerprint',
+        watchdog: 'watchdog 开关',
+        'undo-sessions': 'undo sessions 记录',
+        'orb-rules': 'orb rules 规矩 ignore 窗口',
+      };
+      const isLight = currentAppearance.theme_preset === 'daylight-crystal';
+      return [
+        ...tbItems.map((it) => ({
+          id: it.id, icon: it.icon, title: it.title, desc: it.desc, keywords: kw[it.id] ?? '', badge: it.status,
+          run: () => fireToolboxCard(it.id, a),
+        })),
+        {
+          id: 'toggle-full-auto', icon: 'bolt', title: '切换全自动放行',
+          desc: currentSnap?.workspace_full_auto ? '已开启 · 点击关闭' : '关闭中 · 点击开启免常规弹窗',
+          keywords: 'full auto 审批', badge: currentSnap?.workspace_full_auto ? '开启' : '关闭',
+          run: () => btnWsFullAuto?.click(),
+        },
+        {
+          id: 'toggle-theme', icon: 'sparkle',
+          title: isLight ? '切到深色皮肤（黑曜光学）' : '切到浅色皮肤（白昼冷晶）',
+          desc: '一键切换亮暗皮肤', keywords: 'theme skin dark light 亮暗 换肤',
+          run: () => applyPreset(THEME_PRESETS.find((p) => p.id === (isLight ? 'obsidian-prism' : 'daylight-crystal')) ?? THEME_PRESETS[0]),
+        },
+        {
+          id: 'open-dashboard', icon: 'chart', title: '打开用量统计仪表板',
+          desc: '热力图、趋势、验真与账单导出', keywords: 'dashboard',
+          run: () => openDashboard('overview'),
+        },
+        ...(['home', 'tools', 'projects', 'models', 'trends'] as const).map((v) => ({
+          id: `view-${v}`, icon: (v === 'trends' ? 'chart' : v === 'projects' ? 'folder' : 'apps') as IconName,
+          title: `切到「${PANEL_VIEW_LABELS[v]}」`, desc: '切换主面板视图', keywords: v,
+          run: () => switchPanelView(v),
+        })),
+      ];
+    });
+
+    const renderAllToolboxes = () => {
+      const tbInput = getToolboxInput();
+      const items = buildToolboxItems(tbInput);
+      const health = buildToolboxHealth(tbInput, items);
+      const actions = getToolboxActions();
+      renderToolboxRail(byId('toolbox-rail-list'), byId('tb-rail-meta'), items, actions, true, health);
+      renderToolboxHomeCard(byId('card-toolbox'), items, actions, health);
       if (activePanelView === 'toolbox') {
-        renderToolboxView(byId('panel-toolbox-view'), items, actions);
+        renderToolboxView(byId('panel-toolbox-view'), items, actions, health);
       }
     };
 
@@ -4578,7 +4687,7 @@ function initPanelUi(): void {
       })
       .catch(fail);
   };
-  for (const el of [optEdgePeek, optHideFs, optStealth]) el?.addEventListener('change', syncStealth);
+  for (const el of [optEdgePeek, optHideFs, optStealth]) evOn(el, 'change', syncStealth);
 
   onClick('btn-start-oauth', () => {
     void ipc
@@ -4619,8 +4728,26 @@ function initPanelUi(): void {
     if (ev.target instanceof Element && ev.target.closest('.skin-picker-wrap')) return;
     closeMenus();
   });
-  evOn(window, 'keydown', (e) => {
+  onClick('btn-open-cmdk', () => cmdPalette.open());
+  onClick('cloud-conn-banner', () => switchPanelView('sessions'));
+  evOn(byId('cloud-conn-banner'), 'keydown', (e: KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      switchPanelView('sessions');
+    }
+  });
+  evOn(window, 'keydown', (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      closeMenus();
+      cmdPalette.toggle();
+      return;
+    }
     if (e.key !== 'Escape') return;
+    if (cmdPalette.isOpen()) {
+      cmdPalette.close();
+      return;
+    }
     if (hubWizard?.isOpen()) {
       hubWizard.close();
       return;
@@ -4707,6 +4834,10 @@ function initPanelUi(): void {
   hubWizard = initHubWizard({
     showToast,
     onRefreshMainState: refreshState,
+    onSnapshot: (snap) => {
+      currentHubSnap = snap;
+      renderAllToolboxes();
+    },
     getAppState: () => currentSnap,
     isCloudBlocked: () => Boolean(currentRemoteConfig?.force_blocked),
     getRemoteConfig: () => currentRemoteConfig,
@@ -4893,6 +5024,7 @@ function initPanelUi(): void {
       refreshState(),
       refreshMonitor(false),
       refreshHomeWebQuota(),
+      refreshHubSnapSilent(),
       refreshSessions(),
       loadCheckpoints(),
       ipc.getTokenStats().then((stats) => {
@@ -4937,6 +5069,7 @@ function initPanelUi(): void {
         lastRenderedDayKey = nowKey;
         lastVisibleRefreshMs = nowMs;
         quiet(refreshMonitor(false));
+        quiet(refreshHubSnapSilent());
         if (!hadDirtyState) quiet(refreshState());
       }
     });

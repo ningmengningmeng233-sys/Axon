@@ -301,6 +301,12 @@ pub fn choose_tailscale_port(
     requested_mode: &str,
     active_routes: &[TailscaleRouteInfo],
 ) -> Result<u16, AppError> {
+    if profile.exposure == "none" {
+        return Err(AppError::Config(format!(
+            "「{}」仅限本机使用（exposure=none），不支持通过 Tailscale 对外暴露。",
+            profile.name
+        )));
+    }
     if requested_mode != "funnel" {
         let p = if profile.tailscale_port > 0
             && !TAILSCALE_FUNNEL_PORTS.contains(&profile.tailscale_port)
@@ -357,6 +363,12 @@ pub fn expose_service_tailscale(
     effective_port: u16,
     requested_mode: &str,
 ) -> Result<HubActionResult, AppError> {
+    if profile.exposure == "none" {
+        return Err(AppError::Config(format!(
+            "「{}」仅限本机使用（exposure=none），不支持通过 Tailscale 对外暴露。",
+            profile.name
+        )));
+    }
     if effective_port == 0 {
         return Err(AppError::Config(
             "该工具没有监听本地端口，无需做端口映射。".into(),
