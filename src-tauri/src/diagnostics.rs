@@ -236,6 +236,143 @@ pub fn build_redacted_diagnostics(
     scrub_user_paths(&lines.join("\n"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticBundleExport {
+    pub path: String,
+    pub filename: String,
+    pub size_bytes: usize,
+    pub summary: String,
+    pub has_crash_report: bool,
+    pub outdated_engines: usize,
+}
+
+const MAX_SAVED_DIAGNOSTIC_BUNDLES: usize = 10;
+
+pub fn export_sanitized_diagnostic_bundle(
+    data_root: &Path,
+    tunnel_phase: &str,
+    tunnel_kind: &str,
+    proxy_mode: &str,
+    mcp_port: u16,
+    is_portable: bool,
+    running_in_temp: bool,
+    recent_logs: &[String],
+    net_diag_note: &str,
+    engine_snap: &crate::engines::EngineCenterSnapshot,
+    reveal_in_os: bool,
+) -> Result<DiagnosticBundleExport, AppError> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "=== 智枢 试验版 (LingoHub) 全量脱敏诊断包 (v{}) ===",
+        env!("CARGO_PKG_VERSION")
+    ));
+    lines.push(format!(
+        "系统: {} / {} | 便携模式: {} | 临时目录运行: {}",
+        engine_snap.os, engine_snap.arch, is_portable, running_in_temp
+    ));
+    lines.push(format!(
+        "本地 MCP 端口: {} | 通道模式: {} ({}) | 网络模式: {}",
+        mcp_port, tunnel_kind, tunnel_phase, proxy_mode
+    ));
+    if !net_diag_note.trim().is_empty() {
+        lines.push(format!("网络体检: {}", net_diag_note.trim()));
+    }
+    lines.push("--- 外挂引擎版本与校验状态 ---".to_string());
+    for eng in &engine_snap.engines {
+        lines.push(format!(
+            "- {} ({}): status={} source={} installed={} pinned={} sha256_ok={} | {}",
+            eng.name,
+            eng.id,
+            eng.status,
+            eng.source,
+            eng.installed_version.as_deref().unwrap_or("none"),
+            eng.pinned_version,
+            eng.sha256_verified,
+            eng.note
+        ));
+    }
+    let has_crash_report = engine_snap.last_crash.is_some();
+    if let Some(ref crash) = engine_snap.last_crash {
+        lines.push("--- 上次异常崩溃记录（已脱敏）---".to_string());
+        lines.push(crash.raw_excerpt.trim().to_string());
+    } else {
+        lines.push("--- 上次异常崩溃记录: 无 ---".to_string());
+    }
+    lines.push("--- 最近 150 条运行日志（已脱敏）---".to_string());
+    let start = recent_logs.len().saturating_sub(150);
+    for item in &recent_logs[start..] {
+        lines.push(item.clone());
+    }
+
+    let full_text = scrub_user_paths(&lines.join("\n"));
+    let diag_dir = data_root.join("diagnostics");
+    fs::create_dir_all(&diag_dir)?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let filename = format!("lingohub-diag-{}.txt", ts);
+    let dest = diag_dir.join(&filename);
+    crate::config::atomic_write_bytes(&dest, full_text.as_bytes())?;
+
+    // Keep at most MAX_SAVED_DIAGNOSTIC_BUNDLES newest bundles
+    if let Ok(rd) = fs::read_dir(&diag_dir) {
+        let mut files: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("lingohub-diag-") && n.ends_with(".txt"))
+            })
+            .collect();
+        files.sort();
+        if files.len() > MAX_SAVED_DIAGNOSTIC_BUNDLES {
+            let drop_n = files.len() - MAX_SAVED_DIAGNOSTIC_BUNDLES;
+            for old in &files[..drop_n] {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
+
+    if reveal_in_os {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("explorer.exe")
+                .args(["/select,", &dest.display().to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = reveal_in_finder(&dest);
+        }
+    }
+
+    let summary = build_redacted_diagnostics(
+        tunnel_phase,
+        tunnel_kind,
+        proxy_mode,
+        mcp_port,
+        is_portable,
+        running_in_temp,
+        recent_logs,
+        net_diag_note,
+    );
+    Ok(DiagnosticBundleExport {
+        path: dest.display().to_string(),
+        filename,
+        size_bytes: full_text.len(),
+        summary,
+        has_crash_report,
+        outdated_engines: engine_snap.outdated_count,
+    })
+}
+
 pub fn release_check_from_remote_snapshot(
     snap: &crate::remote_config::RemoteConfigStateSnapshot,
 ) -> ReleaseCheckResult {
@@ -286,4 +423,67 @@ pub async fn check_github_latest_release(proxy_mode: &ProxyMode) -> ReleaseCheck
     let mgr = crate::remote_config::RemoteConfigManager::new_in_memory();
     let _ = mgr.refresh(proxy_mode, None).await;
     release_check_from_remote_snapshot(&mgr.snapshot())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_sanitized_diagnostic_bundle_redacts_secrets_and_includes_engines_and_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = crate::engines::EngineCenterSnapshot {
+            app_version: "2.2.0".into(),
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            is_portable: true,
+            engines: vec![crate::engines::EngineStatusItem {
+                id: "tokscale".into(),
+                name: "Tokscale 扫描引擎".into(),
+                role: "用量扫描".into(),
+                installed: true,
+                source: "portable".into(),
+                installed_version: Some("4.23.1".into()),
+                pinned_version: "4.27.1".into(),
+                pinned_tag: "token-monitor-fe1a432f".into(),
+                status: "outdated".into(),
+                sha256_verified: false,
+                can_upgrade: true,
+                note: "需要升级".into(),
+            }],
+            outdated_count: 1,
+            last_crash: Some(crate::crash_guard::format_panic_summary(
+                "main",
+                Some(("src/lib.rs", 10, 1)),
+                "boom Bearer super_secret_999",
+            )),
+            checked_at_ms: 1,
+        };
+        let logs = vec![
+            "[INFO] connected Bearer tok_very_secret_abc123456".to_string(),
+            "[WARN] api_key=sk-proj-1234567890abcdef123456".to_string(),
+        ];
+        let exported = export_sanitized_diagnostic_bundle(
+            tmp.path(),
+            "Online",
+            "Tailscale",
+            "Auto",
+            3927,
+            true,
+            false,
+            &logs,
+            "ok",
+            &snap,
+            false,
+        )
+        .unwrap();
+        assert!(exported.has_crash_report);
+        assert_eq!(exported.outdated_engines, 1);
+        let content = fs::read_to_string(&exported.path).unwrap();
+        assert!(content.contains("Tokscale 扫描引擎"));
+        assert!(content.contains("上次异常崩溃记录"));
+        assert!(!content.contains("super_secret_999"));
+        assert!(!content.contains("tok_very_secret_abc123456"));
+        assert!(!content.contains("sk-proj-1234567890abcdef123456"));
+    }
 }

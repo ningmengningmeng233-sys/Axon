@@ -1,6 +1,6 @@
-use crate::config::atomic_write_bytes;
-use crate::monitor::zcode_discovery::discover_zcode_connection;
-use crate::AppError;
+use lingo_core::atomic_write_bytes;
+use lingo_core::zcode_discovery::discover_zcode_connection;
+use lingo_core::AppError;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -285,7 +285,7 @@ pub struct EndpointModelsResponse {
 }
 
 #[derive(Clone)]
-pub(crate) struct ResolvedEndpointSecret {
+pub struct ResolvedEndpointSecret {
     info: DiscoveredEndpoint,
     raw_key: String,
 }
@@ -300,11 +300,11 @@ impl std::fmt::Debug for ResolvedEndpointSecret {
 }
 
 impl ResolvedEndpointSecret {
-    pub(crate) fn info(&self) -> &DiscoveredEndpoint {
+    pub fn info(&self) -> &DiscoveredEndpoint {
         &self.info
     }
 
-    pub(crate) fn raw_key(&self) -> &str {
+    pub fn raw_key(&self) -> &str {
         &self.raw_key
     }
 }
@@ -319,7 +319,7 @@ pub struct FingerprintProbeRequest {
     pub mode: String, // "quick" | "deep"
     pub baseline_id: Option<String>,
     #[serde(default)]
-    pub proxy_mode: Option<crate::config::ProxyMode>,
+    pub proxy_mode: Option<lingo_core::ProxyMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,7 +633,7 @@ pub(crate) fn parse_zcode_agent_bindings(
 }
 
 /// Placeholder keys that local gateways ship with; they carry no secret value.
-pub(crate) fn is_placeholder_local_key(raw: &str) -> bool {
+pub fn is_placeholder_local_key(raw: &str) -> bool {
     let k = raw.trim().to_ascii_lowercase();
     if k.is_empty() {
         return true;
@@ -2248,7 +2248,7 @@ pub(crate) fn discover_dsh_endpoints_in_dir(
     out
 }
 
-pub(crate) fn discover_dsh_endpoints_for_limits() -> Vec<ResolvedEndpointSecret> {
+pub fn discover_dsh_endpoints_for_limits() -> Vec<ResolvedEndpointSecret> {
     let Some(dsh_home) = resolve_dsh_home_dir() else {
         return Vec::new();
     };
@@ -2545,7 +2545,7 @@ pub(crate) fn classify_liveness_post_result(
             });
             (
                 "unreachable".to_string(),
-                Some(crate::log_vault::LogVault::redact(&format!(
+                Some(lingo_core::redact::redact_sensitive_text(&format!(
                     "接口暂时无法访问，请检查配置后重试\n[技术详情] HTTP {}：{}",
                     status_code, short_msg
                 ))),
@@ -2594,7 +2594,7 @@ async fn send_liveness_post(
             "messages": [{ "role": "user", "content": "1" }]
         })
     };
-    let resp = crate::crypto_util::send_json_bytes(
+    let resp = lingo_core::crypto_util::send_json_bytes(
         builder,
         serde_json::to_vec(&payload).unwrap_or_default(),
     )
@@ -2652,13 +2652,13 @@ pub async fn check_endpoints_health(
     data_dir: Option<&Path>,
     force: bool,
 ) -> Vec<EndpointHealthResult> {
-    check_endpoints_health_with_proxy(data_dir, force, &crate::config::ProxyMode::Auto).await
+    check_endpoints_health_with_proxy(data_dir, force, &lingo_core::ProxyMode::Auto).await
 }
 
 pub async fn check_endpoints_health_with_proxy(
     data_dir: Option<&Path>,
     force: bool,
-    proxy_mode: &crate::config::ProxyMode,
+    proxy_mode: &lingo_core::ProxyMode,
 ) -> Vec<EndpointHealthResult> {
     let endpoints = discover_endpoints_internal();
     let cache = load_health_cache(data_dir);
@@ -3046,7 +3046,7 @@ fn build_models_request(
     b
 }
 
-pub(crate) fn clean_relay_base_url(raw: &str) -> String {
+pub fn clean_relay_base_url(raw: &str) -> String {
     let mut s = raw.trim().trim_end_matches('/').to_string();
     if s.is_empty() {
         return s;
@@ -3124,12 +3124,12 @@ fn static_fallback_models(protocol: &str) -> Vec<String> {
 pub async fn list_endpoint_models(
     req: EndpointModelsRequest,
 ) -> Result<EndpointModelsResponse, AppError> {
-    list_endpoint_models_with_proxy(req, &crate::config::ProxyMode::Auto).await
+    list_endpoint_models_with_proxy(req, &lingo_core::ProxyMode::Auto).await
 }
 
 pub async fn list_endpoint_models_with_proxy(
     req: EndpointModelsRequest,
-    proxy_mode: &crate::config::ProxyMode,
+    proxy_mode: &lingo_core::ProxyMode,
 ) -> Result<EndpointModelsResponse, AppError> {
     let raw_proto = req.protocol.trim().to_ascii_lowercase();
     let is_auto = raw_proto.is_empty() || raw_proto == "auto";
@@ -3210,7 +3210,7 @@ pub async fn list_endpoint_models_with_proxy(
                             let preview: String = body.chars().take(120).collect();
                             Err((
                                 Some(code),
-                                crate::log_vault::LogVault::redact(&format!(
+                                lingo_core::redact::redact_sensitive_text(&format!(
                                     "HTTP {} — {}",
                                     code, preview
                                 )),
@@ -3642,7 +3642,7 @@ fn build_probe_client_with_proxy(
     protocol: &str,
     base_url: &str,
     timeout: Duration,
-    proxy_mode: Option<&crate::config::ProxyMode>,
+    proxy_mode: Option<&lingo_core::ProxyMode>,
 ) -> Result<reqwest::Client, AppError> {
     let ua = if protocol == "anthropic" {
         "claude-cli/2.1.0"
@@ -3653,11 +3653,11 @@ fn build_probe_client_with_proxy(
         .timeout(timeout)
         .user_agent(ua);
     if should_bypass_proxy(base_url)
-        || matches!(proxy_mode, Some(crate::config::ProxyMode::Direct))
+        || matches!(proxy_mode, Some(lingo_core::ProxyMode::Direct))
     {
         builder = builder.no_proxy();
-    } else if let Some(crate::config::ProxyMode::Custom(px_raw)) = proxy_mode {
-        if let Some(norm) = crate::tunnel::net_diag::normalize_proxy_entry(px_raw) {
+    } else if let Some(lingo_core::ProxyMode::Custom(px_raw)) = proxy_mode {
+        if let Some(norm) = lingo_core::proxy::normalize_proxy_entry(px_raw) {
             if let Ok(px) = reqwest::Proxy::all(&norm) {
                 builder = builder.proxy(px);
             }
@@ -3723,7 +3723,7 @@ async fn measure_streaming_ttft_ms(
         }
     }
     let started = std::time::Instant::now();
-    let resp = crate::crypto_util::send_json_bytes(
+    let resp = lingo_core::crypto_util::send_json_bytes(
         req,
         serde_json::to_vec(&payload).unwrap_or_default(),
     )
@@ -3953,7 +3953,7 @@ async fn send_probe_http(
         use_max_completion_tokens,
     );
     let started = Instant::now();
-    let resp = crate::crypto_util::send_json_bytes(
+    let resp = lingo_core::crypto_util::send_json_bytes(
         req_builder,
         serde_json::to_vec(&body).unwrap_or_default(),
     )
@@ -4049,7 +4049,7 @@ async fn send_llm_probe(
 
     if !status.is_success() {
         let preview: String = raw_body.chars().take(180).collect();
-        return Err(crate::log_vault::LogVault::redact(&format!(
+        return Err(lingo_core::redact::redact_sensitive_text(&format!(
             "HTTP {} — {}",
             status.as_u16(),
             preview
@@ -4251,7 +4251,7 @@ async fn probe_prompt_cache(
         "messages": [{ "role": "user", "content": "Reply with the single word OK." }]
     });
     let b = build_protocol_post(client, "anthropic", &endpoint, api_key, false);
-    let resp = crate::crypto_util::send_json_bytes(
+    let resp = lingo_core::crypto_util::send_json_bytes(
         b,
         serde_json::to_vec(&payload).unwrap_or_default(),
     )
@@ -4324,7 +4324,7 @@ fn compute_report_digest(
     tokenizer_delta: Option<i64>,
     behavioral: &[BehavioralCellResult],
 ) -> String {
-    let mut hasher = crate::crypto_util::sha256_context();
+    let mut hasher = lingo_core::crypto_util::sha256_context();
     hasher.update(returned_model.unwrap_or("unknown").as_bytes());
     hasher.update(b"|");
     hasher.update(
@@ -4339,7 +4339,7 @@ fn compute_report_digest(
         hasher.update(b":");
         hasher.update(cell.top_token.as_bytes());
     }
-    let hex_str = crate::crypto_util::hex_encode(hasher.finish().as_ref());
+    let hex_str = lingo_core::crypto_util::hex_encode(hasher.finish().as_ref());
     format!(
         "FP-{}-{}",
         hex_str[0..4].to_ascii_uppercase(),
@@ -4570,7 +4570,7 @@ pub async fn run_fingerprint_probe(
             },
             req.proxy_mode
                 .as_ref()
-                .unwrap_or(&crate::config::ProxyMode::Auto),
+                .unwrap_or(&lingo_core::ProxyMode::Auto),
         )
         .await?;
         if want_auto_proto {
@@ -4735,7 +4735,7 @@ pub async fn run_fingerprint_probe(
                 },
                 req.proxy_mode
                     .as_ref()
-                    .unwrap_or(&crate::config::ProxyMode::Auto),
+                    .unwrap_or(&lingo_core::ProxyMode::Auto),
             )
             .await
             {
@@ -5665,7 +5665,7 @@ pub struct SpeedTestRequest {
     pub rounds: Option<u32>,
     pub max_tokens: Option<u32>,
     #[serde(default)]
-    pub proxy_mode: Option<crate::config::ProxyMode>,
+    pub proxy_mode: Option<lingo_core::ProxyMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6705,7 +6705,7 @@ async fn run_single_speed_round_with_timeout(
             use_mct,
         );
         let started = Instant::now();
-        let resp = match crate::crypto_util::send_json_bytes(
+        let resp = match lingo_core::crypto_util::send_json_bytes(
             req,
             serde_json::to_vec(&payload).unwrap_or_default(),
         )
@@ -6747,7 +6747,7 @@ async fn run_single_speed_round_with_timeout(
                 }
             }
             let preview: String = body.chars().take(160).collect();
-            last_err = Some(crate::log_vault::LogVault::redact(&format!(
+            last_err = Some(lingo_core::redact::redact_sensitive_text(&format!(
                 "HTTP {} — {}",
                 status.as_u16(),
                 preview
@@ -6795,7 +6795,7 @@ async fn run_single_speed_round_with_timeout(
                 }
                 Ok(None) => break 'sse_loop,
                 Ok(Some(Err(e))) => {
-                    stream_read_error = Some(crate::log_vault::LogVault::redact(&e.to_string()));
+                    stream_read_error = Some(lingo_core::redact::redact_sensitive_text(&e.to_string()));
                     break 'sse_loop;
                 }
                 Ok(Some(Ok(bytes))) => {
@@ -7099,7 +7099,7 @@ pub async fn run_speed_test(req: SpeedTestRequest) -> Result<SpeedTestReport, Ap
             },
             req.proxy_mode
                 .as_ref()
-                .unwrap_or(&crate::config::ProxyMode::Auto),
+                .unwrap_or(&lingo_core::ProxyMode::Auto),
         )
         .await?;
         if want_auto_proto {
@@ -7991,7 +7991,7 @@ providers:
                 api_key: Some("sk-bad".into()),
                 endpoint_id: None,
             },
-            &crate::config::ProxyMode::Direct,
+            &lingo_core::ProxyMode::Direct,
         )
         .await
         .unwrap();
@@ -8030,7 +8030,7 @@ providers:
                 api_key: Some("sk-ok".into()),
                 endpoint_id: None,
             },
-            &crate::config::ProxyMode::Direct,
+            &lingo_core::ProxyMode::Direct,
         )
         .await
         .unwrap();
@@ -8082,7 +8082,7 @@ providers:
             "openai",
             &format!("http://{}/v1", addr),
             Duration::from_secs(5),
-            Some(&crate::config::ProxyMode::Direct),
+            Some(&lingo_core::ProxyMode::Direct),
         )
         .unwrap();
         let out = send_llm_probe(
@@ -8471,7 +8471,7 @@ providers:
             model: "gpt-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(crate::config::ProxyMode::Direct),
+            proxy_mode: Some(lingo_core::ProxyMode::Direct),
         })
         .await
         .expect("sse speed test");
@@ -8525,7 +8525,7 @@ providers:
             model: "claude-sonnet-4-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(crate::config::ProxyMode::Direct),
+            proxy_mode: Some(lingo_core::ProxyMode::Direct),
         })
         .await
         .expect("anthropic sse");
@@ -8562,7 +8562,7 @@ providers:
             model: "gemini-2.5-pro".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(crate::config::ProxyMode::Direct),
+            proxy_mode: Some(lingo_core::ProxyMode::Direct),
         })
         .await
         .expect("gemini sse");
@@ -8600,7 +8600,7 @@ providers:
             model: "gpt-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(crate::config::ProxyMode::Direct),
+            proxy_mode: Some(lingo_core::ProxyMode::Direct),
         })
         .await
         .expect("partial stream returns honest non-rankable report");
@@ -8637,7 +8637,7 @@ providers:
             model: "gpt-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(crate::config::ProxyMode::Direct),
+            proxy_mode: Some(lingo_core::ProxyMode::Direct),
         })
         .await
         .expect("non-stream response");
@@ -8668,7 +8668,7 @@ providers:
             "openai",
             &format!("http://{}/v1", addr_to),
             Duration::from_secs(5),
-            Some(&crate::config::ProxyMode::Direct),
+            Some(&lingo_core::ProxyMode::Direct),
         )
         .unwrap();
         let round_to = run_single_speed_round_with_timeout(

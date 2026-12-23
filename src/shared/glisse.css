@@ -108,16 +108,6 @@ html.is-theme-switching *::after {
   }
 }
 
-/* Concentric radius utilities */
-.lg-concentric-outer {
-  border-radius: var(--lg-r-outer);
-  padding: var(--lg-r-pad);
-}
-
-.lg-concentric-inner {
-  border-radius: var(--lg-r-inner);
-}
-
 /* Glisse glass surface + static cached rimMap overlay */
 .lg-glass,
 [data-glisse-rim] {
@@ -204,37 +194,6 @@ html[data-theme="light"] [data-glisse-rim-fallback="css"]::before {
   }
   :where(.ctrl-btn, .micro-btn, .period-pill, .currency-seg-btn, .hub-big-btn, .dash-mini-btn):enabled:active {
     background-image: radial-gradient(ellipse at var(--lg-x, 50%) var(--lg-y, 50%), rgba(var(--accent-rgb), .2), transparent 76%);
-  }
-}
-
-/* Optical button padding trim & icon cross-fade */
-.lg-icon-btn-opt {
-  padding-inline-start: 8px;
-}
-
-.lg-trim {
-  text-box: trim-both cap alphabetic;
-}
-
-.lg-img-frame {
-  outline: 1px solid var(--image-outline);
-  outline-offset: -1px;
-}
-
-.lg-icon-swap {
-  animation: lg-icon-in 280ms var(--lg-ease) both;
-}
-
-@keyframes lg-icon-in {
-  from {
-    opacity: 0;
-    filter: blur(4px);
-    transform: scale(0.25);
-  }
-  to {
-    opacity: 1;
-    filter: blur(0);
-    transform: scale(1);
   }
 }
 

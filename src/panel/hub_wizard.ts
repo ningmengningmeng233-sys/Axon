@@ -471,6 +471,7 @@ export function initHubWizard(opts: {
   getAppState?: () => AppStateSnapshot | null;
   isCloudBlocked?: () => boolean;
   getRemoteConfig?: () => RemoteConfigState | null;
+  bindOpenTrigger?: boolean;
 }): HubWizardController {
   const modal = document.getElementById('hub-wizard-modal');
   const body = document.getElementById('hub-wizard-body');
@@ -2037,7 +2038,9 @@ export function initHubWizard(opts: {
     });
   });
   document.getElementById('btn-close-hub-wizard')?.addEventListener('click', close);
-  document.getElementById('btn-open-hub-wizard')?.addEventListener('click', () => open('home'));
+  if (opts.bindOpenTrigger !== false) {
+    document.getElementById('btn-open-hub-wizard')?.addEventListener('click', () => open('home'));
+  }
 
   window.setTimeout(() => void refresh(true), 350);
 

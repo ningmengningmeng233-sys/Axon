@@ -96,6 +96,7 @@ for (const file of [...htmlEntryFiles, ...nonTestSrcFiles]) {
 const codeFiles = [
   ...scanFiles(path.join(root, 'src'), ['.ts', '.css']),
   ...scanFiles(path.join(root, 'src-tauri/src'), ['.rs']),
+  ...scanFiles(path.join(root, 'src-tauri/crates'), ['.rs']),
 ];
 for (const file of codeFiles) {
   const txt = fs.readFileSync(file, 'utf8');

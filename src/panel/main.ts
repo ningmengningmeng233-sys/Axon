@@ -32,7 +32,8 @@ import {
   type ToolsViewState,
   type TrendsViewState,
 } from './analytics_views.ts';
-import { initHubWizard, type HubWizardController } from './hub_wizard.ts';
+import type { HubTabId, HubWizardController } from './hub_wizard.ts';
+import type { EnginesCenterController } from './engines_view.ts';
 import {
   buildToolboxHealth,
   buildToolboxItems,
@@ -548,6 +549,48 @@ function initPanelUi(): void {
   let reauthNoticed = false;
   let dragActive = false;
   let hubWizard: HubWizardController | null = null;
+  let hubWizardPromise: Promise<HubWizardController> | null = null;
+  let pendingHub401 = false;
+  let openHubWizard: (tab?: HubTabId) => void = () => {};
+  let enginesCenter: EnginesCenterController | null = null;
+  let enginesCenterPromise: Promise<EnginesCenterController | null> | null = null;
+  const runExportDiagnosticBundle = async () => {
+    if (!isTauriRuntime()) return showToast('仅桌面端支持导出脱敏诊断包');
+    showToast('正在打包脱敏诊断信息…');
+    try {
+      const res = await ipc.exportDiagnosticBundle(diagOutput?.textContent || null);
+      const kb = Math.max(1, Math.round(res.size_bytes / 1024));
+      showToast(`已导出诊断包 ${res.filename}（${kb} KB），已在文件夹中定位`);
+    } catch (err) {
+      failMsg('导出脱敏诊断包失败')(err);
+    }
+  };
+  const ensureEnginesCenter = (forceRefresh = false) => {
+    const host = byId('engine-center-host');
+    if (!host) return;
+    if (enginesCenter) {
+      void enginesCenter.refresh(forceRefresh);
+      return;
+    }
+    if (!enginesCenterPromise) {
+      enginesCenterPromise = import('./engines_view.ts')
+        .then(({ createEnginesCenterController }) => {
+          const ctrl = createEnginesCenterController(host, {
+            showToast,
+            getNetDiagNote: () => diagOutput?.textContent || null,
+            onExportBundle: runExportDiagnosticBundle,
+          });
+          enginesCenter = ctrl;
+          return ctrl;
+        })
+        .catch((err) => {
+          enginesCenterPromise = null;
+          failMsg('加载引擎中心失败')(err);
+          return null;
+        });
+    }
+    void enginesCenterPromise.then((ctrl) => ctrl?.refresh(forceRefresh));
+  };
   let disposeGlisse: () => void = () => {};
   let disposePrism: () => void = () => {};
   let lastSettingsTriggerEl: HTMLElement | null = null;
@@ -1386,7 +1429,7 @@ function initPanelUi(): void {
         renderMonitorSnapshot(snap);
         showToast('已暂不提醒该套餐额度告警');
       },
-      open_hub_wizard: () => hubWizard?.open('home'),
+      open_hub_wizard: () => openHubWizard('home'),
       open_limit_config: () => openSettingsGroup('monitor'),
       open_net_diag: () => openSettingsGroup('bridge'),
     };
@@ -2181,10 +2224,10 @@ function initPanelUi(): void {
     };
 
     const getToolboxActions = () => ({
-      onOpenLocalGateways: () => hubWizard?.open('apps'),
+      onOpenLocalGateways: () => openHubWizard('apps'),
       onOpenWebQuota: () => switchPanelView('webquota'),
       onOpenEnvShield: () => openEnvShieldSpotlight(),
-      onOpenHubWizard: () => hubWizard?.open('home'),
+      onOpenHubWizard: () => openHubWizard('home'),
       onOpenFingerprint: () => openDashboard('fingerprint'),
       onToggleWatchdog: () => toggleWatchdogInline(),
       onOpenSessions: () => switchPanelView('sessions'),
@@ -2231,6 +2274,21 @@ function initPanelUi(): void {
           id: 'open-dashboard', icon: 'chart', title: '打开用量统计仪表板',
           desc: '热力图、趋势、验真与账单导出', keywords: 'dashboard',
           run: () => openDashboard('overview'),
+        },
+        {
+          id: 'engine-versions', icon: 'apps', title: '内置引擎版本与升级',
+          desc: '检查并 SHA-256 校验升级 tokscale / 网关 / mihomo / cloudflared',
+          keywords: 'engine version tokscale mihomo cloudflared 升级 崩溃',
+          run: () => {
+            openSettingsGroup('general');
+            ensureEnginesCenter(true);
+          },
+        },
+        {
+          id: 'export-diag-bundle', icon: 'shield', title: '一键导出脱敏诊断包',
+          desc: '打包系统环境、引擎版本、崩溃与脱敏日志并打开文件夹',
+          keywords: 'diagnostic bundle export crash log 诊断 排障 崩溃',
+          run: () => void runExportDiagnosticBundle(),
         },
         ...(['home', 'tools', 'projects', 'models', 'trends'] as const).map((v) => ({
           id: `view-${v}`, icon: (v === 'trends' ? 'chart' : v === 'projects' ? 'folder' : 'apps') as IconName,
@@ -2761,7 +2819,7 @@ function initPanelUi(): void {
         } else {
           addBtn('改用免注册线路并连接', true, () => switchAndConnect('cloudflare', '免注册线路'));
         }
-        addBtn('打开连接向导', false, () => hubWizard?.open('home'));
+        addBtn('打开连接向导', false, () => openHubWizard('home'));
         if (actRow.childElementCount > 0) err.append(actRow);
       }
     }
@@ -3369,6 +3427,9 @@ function initPanelUi(): void {
       group.hidden = false;
       setGroupExpanded(group, wide ? active : narrowExpandedGroups.has(gid));
     });
+    if (settingsDrawer && !settingsDrawer.hidden && groupId === 'general') {
+      ensureEnginesCenter(false);
+    }
   };
   syncSettingsSplitState(activeSettingsGroup);
 
@@ -4334,6 +4395,7 @@ function initPanelUi(): void {
       .then((text) => copyTextWithToast(text, '已复制脱敏诊断摘要（所有密码均已隐藏）', false, byId('btn-copy-diag')))
       .catch(failMsg('生成诊断摘要失败'));
   });
+  onClick('btn-export-diag-bundle', () => void runExportDiagnosticBundle());
   onClick('btn-check-update', () => {
     if (!isTauriRuntime()) return;
     void ipc
@@ -4831,22 +4893,45 @@ function initPanelUi(): void {
     renderOverviewCard();
     renderHeatmap();
   }));
-  hubWizard = initHubWizard({
-    showToast,
-    onRefreshMainState: refreshState,
-    onSnapshot: (snap) => {
-      currentHubSnap = snap;
-      renderAllToolboxes();
-    },
-    getAppState: () => currentSnap,
-    isCloudBlocked: () => Boolean(currentRemoteConfig?.force_blocked),
-    getRemoteConfig: () => currentRemoteConfig,
-    onOpen: () => {
-      closeMenus();
-      closeMenuEditorModal();
-      closeSettingsDrawer();
-    },
-  });
+  const ensureHubWizard = (): Promise<HubWizardController> => {
+    if (hubWizard) return Promise.resolve(hubWizard);
+    if (!hubWizardPromise) {
+      hubWizardPromise = import('./hub_wizard.ts')
+        .then(({ initHubWizard }) => {
+          const ctrl = initHubWizard({
+            showToast,
+            onRefreshMainState: refreshState,
+            onSnapshot: (snap) => {
+              currentHubSnap = snap;
+              renderAllToolboxes();
+            },
+            getAppState: () => currentSnap,
+            isCloudBlocked: () => Boolean(currentRemoteConfig?.force_blocked),
+            getRemoteConfig: () => currentRemoteConfig,
+            bindOpenTrigger: false,
+            onOpen: () => {
+              closeMenus();
+              closeMenuEditorModal();
+              closeSettingsDrawer();
+            },
+          });
+          hubWizard = ctrl;
+          if (pendingHub401) ctrl.onUnauthorized();
+          return ctrl;
+        })
+        .catch((err) => {
+          hubWizardPromise = null;
+          throw err;
+        });
+    }
+    return hubWizardPromise;
+  };
+  openHubWizard = (tab: HubTabId = 'home') => {
+    void ensureHubWizard()
+      .then((ctrl) => ctrl.open(tab))
+      .catch(failMsg('打开连接向导失败'));
+  };
+  onClick('btn-open-hub-wizard', () => openHubWizard('home'));
 
   trackUnlisten(listenEvent<RemoteConfigState>(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, (rc) => {
     applyRemoteConfigState(rc);
@@ -4854,6 +4939,7 @@ function initPanelUi(): void {
 
   trackUnlisten(listenEvent<void>(TAURI_EVENTS.MCP_UNAUTHORIZED, () => {
     setHid('mcp-401-banner', false);
+    pendingHub401 = true;
     hubWizard?.onUnauthorized();
     showToast('检测到云电脑还在用旧地址重连，点上方按钮复制最新地址去替换');
   }));

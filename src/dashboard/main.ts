@@ -1,4 +1,3 @@
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   computeCacheHitRate,
   computePeriodComparison,
@@ -40,6 +39,7 @@ import {
   isTauriRuntime,
   listenEvent,
   TAURI_EVENTS,
+  tauriWin,
 } from '../shared/ipc.ts';
 import type {
   ActionableErrorHint,
@@ -72,8 +72,8 @@ import {
   type ThemePreset,
 } from '../shared/themes.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
-import { createBridgeFingerprintController } from './bridge_fp_view.ts';
-import { createFingerprintController } from './fingerprint_view.ts';
+import type { createBridgeFingerprintController } from './bridge_fp_view.ts';
+import type { createFingerprintController } from './fingerprint_view.ts';
 import { createDashboardWebQuotaSection, type DashboardWebQuotaController } from './webquota.ts';
 import { createDashboardCageSection, type DashboardCageController } from './cage.ts';
 import { installPrismPointerFx } from '../shared/prism_fx.ts';
@@ -215,11 +215,40 @@ const state: DashboardState = {
 
 let currentAppearance: Partial<AppearanceConfig> = {};
 let currentShowBall = true;
-const fpCtrl = createFingerprintController((msg) => showToast(msg));
-const bridgeFpCtrl = createBridgeFingerprintController((msg) => showToast(msg));
+type FingerprintController = ReturnType<typeof createFingerprintController>;
+type BridgeFingerprintController = ReturnType<typeof createBridgeFingerprintController>;
+let fpCtrl: FingerprintController | null = null;
+let fpCtrlPromise: Promise<FingerprintController> | null = null;
+let bridgeFpCtrl: BridgeFingerprintController | null = null;
+let bridgeFpCtrlPromise: Promise<BridgeFingerprintController> | null = null;
 let wqDashCtrl: DashboardWebQuotaController | null = null;
 let cageDashCtrl: DashboardCageController | null = null;
 let bridgeFpPending = false;
+
+function ensureFpCtrl(): Promise<FingerprintController> {
+  if (fpCtrl) return Promise.resolve(fpCtrl);
+  if (!fpCtrlPromise) {
+    fpCtrlPromise = import('./fingerprint_view.ts').then((m) => {
+      const ctrl = m.createFingerprintController((msg) => showToast(msg));
+      fpCtrl = ctrl;
+      return ctrl;
+    });
+  }
+  return fpCtrlPromise;
+}
+
+function ensureBridgeFpCtrl(): Promise<BridgeFingerprintController> {
+  if (bridgeFpCtrl) return Promise.resolve(bridgeFpCtrl);
+  if (!bridgeFpCtrlPromise) {
+    bridgeFpCtrlPromise = import('./bridge_fp_view.ts').then((m) => {
+      const ctrl = m.createBridgeFingerprintController((msg) => showToast(msg));
+      ctrl.bind();
+      bridgeFpCtrl = ctrl;
+      return ctrl;
+    });
+  }
+  return bridgeFpCtrlPromise;
+}
 
 function byId(id: string): HTMLElement | null {
   return document.getElementById(id);
@@ -2067,7 +2096,7 @@ function renderAll(): void {
     emptyEl.hidden = !showEmpty;
   }
 
-  fpCtrl.setViewActive?.(state.tab === 'fingerprint');
+  fpCtrl?.setViewActive?.(state.tab === 'fingerprint');
   wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
   cageDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
 
@@ -2075,7 +2104,15 @@ function renderAll(): void {
   else if (state.tab === 'trends') renderTrends();
   else if (state.tab === 'clients') renderClients();
   else if (state.tab === 'projects') renderProjects();
-  else if (state.tab === 'fingerprint') fpCtrl.render(state.snapshot);
+  else if (state.tab === 'fingerprint') {
+    if (fpCtrl) fpCtrl.render(state.snapshot);
+    else {
+      void ensureFpCtrl().then((ctrl) => {
+        ctrl.setViewActive?.(state.tab === 'fingerprint');
+        if (state.tab === 'fingerprint') ctrl.render(state.snapshot);
+      });
+    }
+  }
   else renderSessions();
 }
 
@@ -2218,7 +2255,7 @@ function disposeAllDashboard(): void {
     try { dispose(); } catch {}
   }
   uiMomentDisposers = [];
-  fpCtrl.dispose?.();
+  fpCtrl?.dispose?.();
   wqDashCtrl?.dispose();
   wqDashCtrl = null;
   cageDashCtrl?.dispose();
@@ -2294,7 +2331,7 @@ function bindEvents(): void {
       document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
       if (tab === 'sessions') {
         void loadSessions();
-        void bridgeFpCtrl.refresh();
+        void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
         bridgeFpPending = false;
       }
     });
@@ -2389,7 +2426,7 @@ function bindEvents(): void {
   const syncMaxUi = async () => {
     if (!isTauriRuntime()) return;
     try {
-      const maxed = await getCurrentWindow().isMaximized();
+      const maxed = await tauriWin.isMaximized();
       byId('dashShell')?.classList.toggle('is-maximized', maxed);
       const mb = byId('maxBtn');
       if (mb) {
@@ -2403,9 +2440,8 @@ function bindEvents(): void {
   const toggleDashboardMaximize = async () => {
     if (!isTauriRuntime()) return;
     try {
-      const win = getCurrentWindow();
-      if (await win.isMaximized()) await win.unmaximize();
-      else await win.maximize();
+      if (await tauriWin.isMaximized()) await tauriWin.unmaximize();
+      else await tauriWin.maximize();
       await syncMaxUi();
     } catch {}
   };
@@ -2420,7 +2456,7 @@ function bindEvents(): void {
   byId('minBtn')?.addEventListener('click', async () => {
     if (!isTauriRuntime()) return;
     try {
-      await getCurrentWindow().minimize();
+      await tauriWin.minimize();
     } catch {
       await ipc.closeDashboardWindow();
     }
@@ -2674,12 +2710,12 @@ function bindEvents(): void {
     state.tab = 'sessions';
     renderAll();
     void loadSessions();
-    void bridgeFpCtrl.refresh();
+    void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
     bridgeFpPending = false;
   });
   byId('refreshSessionsBtn')?.addEventListener('click', () => {
     void loadSessions();
-    void bridgeFpCtrl.refresh();
+    void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
     bridgeFpPending = false;
   });
   byId('sessionsList')?.addEventListener('click', (ev) => {
@@ -2718,7 +2754,6 @@ async function boot(): Promise<void> {
     cageDashCtrl = createDashboardCageSection(cageHost);
   }
   bindEvents();
-  bridgeFpCtrl.bind();
   uiMomentDisposers = [
     attachSlidingIndicator(document.querySelector<HTMLElement>('.dash-tabs'), '.dash-tab', 'active'),
     ...Array.from(document.querySelectorAll<HTMLElement>('.seg')).map((seg) =>
@@ -2842,7 +2877,7 @@ async function boot(): Promise<void> {
             bridgeFpPending = true;
           }
           if (payload.tab === 'fingerprint' && payload.model_hint) {
-            void fpCtrl.ensureLoaded().then(() => fpCtrl.prefillModel(payload.model_hint ?? ''));
+            void ensureFpCtrl().then((ctrl) => ctrl.ensureLoaded().then(() => ctrl.prefillModel(payload.model_hint ?? '')));
           }
           return;
         }
@@ -2850,11 +2885,11 @@ async function boot(): Promise<void> {
         document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
         if (payload.tab === 'sessions') {
           void loadSessions();
-          void bridgeFpCtrl.refresh();
+          void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
           bridgeFpPending = false;
         }
         if (payload.tab === 'fingerprint' && payload.model_hint) {
-          void fpCtrl.ensureLoaded().then(() => fpCtrl.prefillModel(payload.model_hint ?? ''));
+          void ensureFpCtrl().then((ctrl) => ctrl.ensureLoaded().then(() => ctrl.prefillModel(payload.model_hint ?? '')));
         }
       }
     }),
@@ -2871,7 +2906,7 @@ async function boot(): Promise<void> {
     }),
     listenEvent(TAURI_EVENTS.BRIDGE_FINGERPRINT_UPDATED, () => {
       if (state.tab === 'sessions' && !document.hidden) {
-        void bridgeFpCtrl.refresh();
+        void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
         bridgeFpPending = false;
       } else {
         bridgeFpPending = true;
@@ -2901,13 +2936,13 @@ async function boot(): Promise<void> {
   }, 60_000);
   const onVisibilityChange = () => {
     if (document.hidden) {
-      fpCtrl.setViewActive?.(false);
+      fpCtrl?.setViewActive?.(false);
       wqDashCtrl?.setActive(false);
       cageDashCtrl?.setActive(false);
       return;
     }
     if (document.visibilityState === 'visible') {
-      fpCtrl.setViewActive?.(state.tab === 'fingerprint');
+      fpCtrl?.setViewActive?.(state.tab === 'fingerprint');
       wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
       cageDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
       if (dirtyDash) {
@@ -2921,7 +2956,7 @@ async function boot(): Promise<void> {
       }
       if (bridgeFpPending && state.tab === 'sessions') {
         bridgeFpPending = false;
-        void bridgeFpCtrl.refresh();
+        void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
       }
       const nowKey = localTodayKey();
       const nowMs = Date.now();

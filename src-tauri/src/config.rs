@@ -4,8 +4,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -613,15 +612,7 @@ pub enum TunnelKind {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyMode {
-    #[default]
-    Auto,
-    Direct,
-    System,
-    Custom(String),
-}
+pub use lingo_core::ProxyMode;
 
 fn default_smart_avoid() -> bool {
     true
@@ -1960,35 +1951,7 @@ pub fn import_legacy_config_readonly(legacy_path: &Path) -> Result<LegacyImportP
     Ok(read_legacy_config_for_apply(legacy_path)?.preview)
 }
 
-pub(crate) fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<(), AppError> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| AppError::Io("destination path has no parent".into()))?;
-    fs::create_dir_all(parent)?;
-
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("data.tmp");
-    let tmp_path = parent.join(format!(".{}.tmp.{}", file_name, uuid::Uuid::new_v4()));
-
-    let write_res = (|| -> Result<(), AppError> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp_path, dest)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
+pub(crate) use lingo_core::atomic_write_bytes;
 
 #[cfg(test)]
 mod merge_config_tests {

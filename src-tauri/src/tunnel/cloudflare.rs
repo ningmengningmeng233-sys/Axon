@@ -539,7 +539,9 @@ impl TunnelProvider for CloudflareProvider {
     }
 }
 
-fn official_cloudflared_release_urls() -> (&'static str, &'static str) {
+pub const CLOUDFLARED_PINNED_TAG: &str = "2026.12.2";
+
+pub(crate) fn official_cloudflared_release_urls() -> (&'static str, &'static str) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         (
@@ -574,7 +576,7 @@ fn official_cloudflared_release_urls() -> (&'static str, &'static str) {
     }
 }
 
-fn build_cloudflared_download_urls(official_url: &str) -> Vec<String> {
+pub(crate) fn build_cloudflared_download_urls(official_url: &str) -> Vec<String> {
     vec![
         official_url.to_string(),
         format!("https://gh-proxy.org/{}", official_url),

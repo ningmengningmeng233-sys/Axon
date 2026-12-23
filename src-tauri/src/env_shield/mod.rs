@@ -1,7 +1,7 @@
 pub mod capsule;
 pub mod config_gen;
 pub mod diagnostic;
-pub mod meta_scrub;
+pub use lingo_media_scrub as meta_scrub;
 pub mod mihomo_bin;
 pub mod net_iface;
 pub mod slots;

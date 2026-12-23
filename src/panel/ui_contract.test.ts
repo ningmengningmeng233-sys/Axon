@@ -1918,7 +1918,7 @@ test('watermark runtime, codec, storage key, and wm-verify toolchain are complet
   }
 
   assert.match(fpView, /setViewActive\s*:/);
-  assert.match(dashMain, /fpCtrl\.setViewActive\?\.\(state\.tab === 'fingerprint'\)/);
+  assert.match(dashMain, /fpCtrl\??\.setViewActive\?\.\(state\.tab === 'fingerprint'\)/);
 });
 
 test('M4 & m7 contracts: segmented verify/speed controls, rankable probe gate, legacy fallback, and timer pause', () => {
@@ -1947,7 +1947,7 @@ test('M4 & m7 contracts: segmented verify/speed controls, rankable probe gate, l
   assert.match(fpView, /pauseTimer\('probe'\)/);
   assert.match(fpView, /pauseTimer\('speed'\)/);
   assert.match(fpView, /dirtyWhileHidden/);
-  assert.match(dashMain, /if \(document\.hidden\)[\s\S]{0,60}fpCtrl\.setViewActive\?\.\(false\)/);
+  assert.match(dashMain, /if \(document\.hidden\)[\s\S]{0,60}fpCtrl\??\.setViewActive\?\.\(false\)/);
 });
 
 test('frontend sources and built dist contain zero watermark terms, surface grain classes, or storage keys', () => {
@@ -3683,7 +3683,7 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
   );
   const mergedPresets = mergeHubPresets([EXTRA_GATEWAY_PRESETS[0]]);
   assert.equal(mergedPresets.length, 2);
-  assert.match(panelMain, /onOpenLocalGateways:\s*\(\)\s*=>\s*hubWizard\?\.open\('apps'\)/);
+  assert.match(panelMain, /onOpenLocalGateways:\s*\(\)\s*=>\s*(?:hubWizard\?\.open|openHubWizard)\('apps'\)/);
   assert.match(panelMain, /saveSettings\(\{\s*task_watchdog_enabled:\s*next\s*\}\)/);
   assert.match(panelMain, /已开启「AI 完工提醒」/);
   assert.match(panelMain, /已关闭「AI 完工提醒」/);
@@ -3966,5 +3966,85 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
     assert.equal(listEl.children.length, 2);
     assert.equal(listEl.children[0].className.includes('expanded'), true);
     assert.equal(listEl.children[1].className.includes('expanded'), true);
+  });
+});
+
+test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral DOM', async () => {
+  const { renderEngineCenter, engineStatusMeta } = await import('./engines_view.ts');
+  const panelSrc = readFileSync('src/panel/main.ts', 'utf8');
+  const dashSrc = readFileSync('src/dashboard/main.ts', 'utf8');
+  const tbSrc = readFileSync('src/panel/toolbox_view.ts', 'utf8');
+  const indexHtml = readFileSync('index.html', 'utf8');
+
+  // Dynamic lazy chunk imports (avoid eager initial bundle parse of heavy views)
+  assert.match(panelSrc, /import\('\.\/hub_wizard\.ts'\)/);
+  assert.match(panelSrc, /import\('\.\/engines_view\.ts'\)/);
+  assert.match(dashSrc, /import\('\.\/fingerprint_view\.ts'\)/);
+  assert.match(dashSrc, /import\('\.\/bridge_fp_view\.ts'\)/);
+  assert.doesNotMatch(tbSrc, /from '\.\/env_shield_view\.ts'/);
+  assert.match(indexHtml, /id="engine-center-host"/);
+  assert.match(indexHtml, /id="btn-export-diag-bundle"/);
+
+  assert.equal(engineStatusMeta({
+    id: 'tokscale', name: 'Tokscale', role: '用量', installed: true, source: 'portable',
+    installed_version: '4.23.1', pinned_version: '4.27.1', pinned_tag: 'token-monitor-fe1a432f',
+    status: 'outdated', sha256_verified: false, can_upgrade: true, note: '',
+  }).tone, 'warn');
+
+  await withDomEnv({}, ({ doc }) => {
+    const host = doc.createElement('div');
+    const calls: string[] = [];
+    renderEngineCenter(
+      host as unknown as HTMLElement,
+      {
+        app_version: '2.2.0',
+        os: 'windows',
+        arch: 'x86_64',
+        is_portable: true,
+        outdated_count: 1,
+        checked_at_ms: 1_760_000_000_000,
+        last_crash: {
+          ts_unix_ms: 1_760_000_000_000,
+          app_version: '2.2.0',
+          os: 'windows',
+          arch: 'x86_64',
+          thread: 'main',
+          location: 'src/lib.rs:42:5',
+          message: 'simulated panic',
+          raw_excerpt: 'simulated panic',
+        },
+        engines: [
+          {
+            id: 'tokscale', name: 'Tokscale 扫描引擎', role: '用量扫描', installed: true, source: 'portable',
+            installed_version: '4.23.1', pinned_version: '4.27.1', pinned_tag: 'token-monitor-fe1a432f',
+            status: 'outdated', sha256_verified: false, can_upgrade: true, note: '可升级',
+          },
+          {
+            id: 'mihomo', name: 'Mihomo 节点内核', role: '隔离代理', installed: true, source: 'managed',
+            installed_version: '1.19.35', pinned_version: '1.19.35', pinned_tag: 'v1.19.35',
+            status: 'up_to_date', sha256_verified: true, can_upgrade: true, note: '最新',
+          },
+        ],
+      },
+      {},
+      {
+        onRefresh: () => calls.push('refresh'),
+        onExportBundle: () => calls.push('export'),
+        onUpgrade: (id) => calls.push(`upgrade:${id}`),
+        onDismissCrash: () => calls.push('dismiss'),
+      },
+    );
+    const walk = (n: typeof host): Array<typeof host> => [n, ...n.children.flatMap(walk)];
+    const nodes = walk(host);
+    const refreshBtn = nodes.find((n) => n.dataset.engAct === 'refresh');
+    const exportBtn = nodes.find((n) => n.dataset.engAct === 'export');
+    const dismissBtn = nodes.find((n) => n.dataset.engAct === 'dismiss-crash');
+    const upgradeBtn = nodes.find((n) => n.dataset.engUpgrade === 'tokscale');
+    assert.ok(refreshBtn && exportBtn && dismissBtn && upgradeBtn);
+    refreshBtn.dispatch('click');
+    exportBtn.dispatch('click');
+    dismissBtn.dispatch('click');
+    upgradeBtn.dispatch('click');
+    assert.deepEqual(calls, ['refresh', 'export', 'dismiss', 'upgrade:tokscale']);
   });
 });

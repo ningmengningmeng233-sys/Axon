@@ -1,8 +1,10 @@
 pub mod config;
-pub mod crypto_util;
+pub mod crash_guard;
+pub use lingo_core::crypto_util;
 pub mod diagnostics;
+pub mod engines;
 pub mod env_shield;
-pub mod fingerprint;
+pub use lingo_fingerprint as fingerprint;
 pub mod fs_ops;
 pub mod hub;
 pub mod log_vault;
@@ -92,39 +94,7 @@ pub const EVENT_MCP_UNAUTHORIZED: &str = "mcp://unauthorized";
 pub const EVENT_MCP_CONNECTED: &str = "mcp://client-connected";
 pub const EVENT_REMOTE_CONFIG_UPDATED: &str = "lingoball://remote-config-updated";
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
-pub enum AppError {
-    #[error("config error: {0}")]
-    Config(String),
-    #[error("security error: {0}")]
-    Security(String),
-    #[error("io error: {0}")]
-    Io(String),
-    #[error("mcp error: {0}")]
-    Mcp(String),
-    #[error("{0}")]
-    ApprovalParked(String),
-    #[error("tunnel error: {0}")]
-    Tunnel(String),
-    #[error("platform error: {0}")]
-    Platform(String),
-    #[error("state error: {0}")]
-    State(String),
-}
-
-impl From<std::io::Error> for AppError {
-    #[inline(never)]
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for AppError {
-    #[inline(never)]
-    fn from(err: serde_json::Error) -> Self {
-        Self::Config(err.to_string())
-    }
-}
+pub use lingo_core::AppError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchWorkspaceOutcome {
@@ -7082,6 +7052,116 @@ async fn commit_client_plan_with_approval(
             .map_err(|e| AppError::Security(e.message))
     }
 
+    pub async fn get_engine_versions_cmd(
+        window: tauri::WebviewWindow,
+        state: Arc<AppRuntimeState>,
+    ) -> Result<crate::engines::EngineCenterSnapshot, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let data_dir = state.paths.as_ref().map(|p| p.root.clone());
+        let logs_dir = state.paths.as_ref().map(|p| p.logs_dir.clone());
+        let is_portable = state.paths.as_ref().is_some_and(|p| p.is_portable);
+        Ok(crate::engines::inspect_engine_center(
+            exe_dir.as_deref(),
+            data_dir.as_deref(),
+            logs_dir.as_deref(),
+            is_portable,
+        )
+        .await)
+    }
+
+    pub async fn upgrade_engine_binary_cmd(
+        window: tauri::WebviewWindow,
+        state: Arc<AppRuntimeState>,
+        engine_id: String,
+    ) -> Result<crate::engines::EngineStatusItem, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let proxy_url = {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+            crate::tunnel::net_diag::resolve_proxy_url(&cfg.proxy_mode)
+                .or_else(|| crate::tunnel::net_diag::resolve_proxy_url(&crate::config::ProxyMode::System))
+        };
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let data_dir = state.paths.as_ref().map(|p| p.root.clone());
+        let item = crate::engines::upgrade_engine_binary(
+            &engine_id,
+            exe_dir.as_deref(),
+            data_dir.as_deref(),
+            proxy_url.as_deref(),
+        )
+        .await?;
+        state.log_vault.emit_log(
+            "INFO",
+            "engines",
+            &format!(
+                "upgraded {} -> {} (sha256_ok={})",
+                item.id,
+                item.installed_version.as_deref().unwrap_or(&item.pinned_version),
+                item.sha256_verified
+            ),
+        );
+        Ok(item)
+    }
+
+    pub fn dismiss_last_crash_cmd(
+        window: tauri::WebviewWindow,
+        state: State<'_, Arc<AppRuntimeState>>,
+    ) -> Result<bool, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        if let Some(ref paths) = state.paths {
+            crate::crash_guard::clear_last_crash(&paths.logs_dir)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub async fn export_diagnostic_bundle_cmd(
+        window: tauri::WebviewWindow,
+        state: Arc<AppRuntimeState>,
+        net_diag_note: Option<String>,
+    ) -> Result<crate::diagnostics::DiagnosticBundleExport, AppError> {
+        verify_env_shield_window_app_err(&window)?;
+        let data_root = state
+            .paths
+            .as_ref()
+            .map(|p| p.root.clone())
+            .ok_or_else(|| AppError::Config("缺少数据目录，无法导出诊断包".into()))?;
+        let logs_dir = state.paths.as_ref().map(|p| p.logs_dir.clone());
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+        let phase = state.tunnel_manager.state().phase_name().to_string();
+        let logs = state.log_vault.recent_logs();
+        let is_portable = state.paths.as_ref().is_some_and(|p| p.is_portable);
+        let in_temp = crate::diagnostics::detect_running_in_temp();
+        let engine_snap = crate::engines::inspect_engine_center(
+            exe_dir.as_deref(),
+            Some(data_root.as_path()),
+            logs_dir.as_deref(),
+            is_portable,
+        )
+        .await;
+        crate::diagnostics::export_sanitized_diagnostic_bundle(
+            &data_root,
+            &phase,
+            &format!("{:?}", cfg.tunnel_kind),
+            &format!("{:?}", cfg.proxy_mode),
+            port,
+            is_portable,
+            in_temp,
+            &logs,
+            net_diag_note.as_deref().unwrap_or(""),
+            &engine_snap,
+            true,
+        )
+    }
+
     pub fn env_shield_snapshot(
         window: tauri::WebviewWindow,
         state: State<'_, Arc<AppRuntimeState>>,
@@ -7729,6 +7809,7 @@ pub fn run() {
                     "wq_check" => sync_arm!(invoke, "wq_check", res, commands::wq_check, w, s, (j "instance")),
                     "webquota_preview_revert_antigravity" => sync_arm!(invoke, "webquota_preview_revert_antigravity", res, commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
                     "env_shield_snapshot" => sync_arm!(invoke, "env_shield_snapshot", res, commands::env_shield_snapshot, w, s),
+                    "dismiss_last_crash_cmd" => sync_arm!(invoke, "dismiss_last_crash_cmd", res, commands::dismiss_last_crash_cmd, w, s),
                     "env_shield_open_slot_capsule" => sync_arm!(invoke, "env_shield_open_slot_capsule", res, commands::env_shield_open_slot_capsule, w, s, (jostr "slotId"), (jostr "slot_id"), (jstr "kind")),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_candidate" => sync_arm!(invoke, "cage_candidate", res, commands::cage_candidate, w),
                     "switch_workspace" => async_arm!(invoke, "switch_workspace", commands::switch_workspace, a, s, (jstr "newRoot"), (jbool "terminateOldJobs")),
@@ -7786,6 +7867,9 @@ pub fn run() {
                     "env_shield_save_node_or_chain" => async_arm!(invoke, "env_shield_save_node_or_chain", commands::env_shield_save_node_or_chain, w, s, (j "req")),
                     "env_shield_run_check" => async_arm!(invoke, "env_shield_run_check", commands::env_shield_run_check, w, s, (jstr "target"), (jostr "targetCountry"), (jostr "target_country")),
                     "webquota_refresh_real_quota" => async_arm!(invoke, "webquota_refresh_real_quota", commands::webquota_refresh_real_quota, w, s),
+                    "get_engine_versions_cmd" => async_arm!(invoke, "get_engine_versions_cmd", commands::get_engine_versions_cmd, w, s),
+                    "upgrade_engine_binary_cmd" => async_arm!(invoke, "upgrade_engine_binary_cmd", commands::upgrade_engine_binary_cmd, w, s, (jstr "engineId")),
+                    "export_diagnostic_bundle_cmd" => async_arm!(invoke, "export_diagnostic_bundle_cmd", commands::export_diagnostic_bundle_cmd, w, s, (jostr "netDiagNote")),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", commands::cage_status_once, w, s),
                     _ => false,
                 }
@@ -7927,33 +8011,7 @@ pub fn run() {
                 );
                 return Err(Box::new(e));
             }
-            {
-                let crash_log = paths.root.join("crash.log");
-                let prev_hook = std::panic::take_hook();
-                std::panic::set_hook(Box::new(move |info| {
-                    use std::io::Write;
-                    let ts = crate::monitor::limits::now_unix_ms();
-                    let loc = info
-                        .location()
-                        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                        .unwrap_or_else(|| "unknown".into());
-                    let raw = format!("[{}] PANIC at {}: {}\n", ts, loc, info);
-                    let clean = crate::diagnostics::scrub_user_paths(&raw);
-                    if std::fs::metadata(&crash_log).map(|m| m.len()).unwrap_or(0) > 512 * 1024 {
-                        let bak = crash_log.with_file_name("crash.log.1");
-                        let _ = std::fs::remove_file(&bak);
-                        let _ = std::fs::rename(&crash_log, &bak);
-                    }
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&crash_log)
-                    {
-                        let _ = f.write_all(clean.as_bytes());
-                    }
-                    prev_hook(info);
-                }));
-            }
+            crate::crash_guard::install_panic_hook(paths.root.clone(), paths.logs_dir.clone());
             let state_for_setup = match AppRuntimeState::init_for_app(paths) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {

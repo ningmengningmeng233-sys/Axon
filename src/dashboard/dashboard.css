@@ -1446,8 +1446,6 @@ html[data-theme="light"] .chart-empty-frame { stroke: rgba(15, 23, 42, 0.22); }
 .fp-mode-group{gap:8px;flex-wrap:wrap}
 .fp-task-hint{line-height:1.45}
 .fp-speed-unrated{padding:7px 11px;border-radius:8px;border:1px solid rgba(245,158,11,.35);background:rgba(245,158,11,.08);color:var(--text);font-size:12px;line-height:1.5}
-.fp-speed-btn{border-color:rgba(115,189,245,.45);color:var(--blue)}
-.fp-speed-btn:hover:not(:disabled){background:rgba(115,189,245,.14);border-color:rgba(115,189,245,.7)}
 .fp-rb--sm{padding:4px 10px}
 .fp-rb--ghost{border-color:rgba(var(--accent-rgb),.45);color:var(--accent)}
 .fp-chips-bar{gap:6px;padding:8px 10px;border-radius:8px;background:rgba(var(--overlay-rgb),.03)}

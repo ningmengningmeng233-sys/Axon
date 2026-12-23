@@ -1,4 +1,3 @@
-import { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize } from '@tauri-apps/api/window';
 import '../shared/glisse.css';
 import {
   formatCompactTokens,
@@ -15,6 +14,7 @@ import {
   isTauriRuntime,
   listenEvent,
   TAURI_EVENTS,
+  tauriWin,
 } from '../shared/ipc.ts';
 import type {
   AppearanceUpdatedPayload,
@@ -234,15 +234,14 @@ async function syncDockWindowBounds(expanded: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   const seq = ++resizeSeq;
   try {
-    const win = getCurrentWindow();
-    const monitor = await currentMonitor();
+    const monitor = await tauriWin.currentMonitor();
     if (!monitor || seq !== resizeSeq) return;
 
     const scale = monitor.scaleFactor || 1;
-    const workPos = monitor.workArea.position.toLogical(scale);
-    const workSize = monitor.workArea.size.toLogical(scale);
-    const curPos = (await win.outerPosition()).toLogical(scale);
-    const curSize = (await win.outerSize()).toLogical(scale);
+    const workPos = tauriWin.toLogicalPos(monitor.workArea.position, scale);
+    const workSize = tauriWin.toLogicalSize(monitor.workArea.size, scale);
+    const curPos = tauriWin.toLogicalPos(await tauriWin.outerPosition(), scale);
+    const curSize = tauriWin.toLogicalSize(await tauriWin.outerSize(), scale);
     if (seq !== resizeSeq) return;
 
     const targetW = expanded ? EXPANDED_WIDTH : COLLAPSED_WIDTH;
@@ -257,13 +256,13 @@ async function syncDockWindowBounds(expanded: boolean): Promise<void> {
         : Math.max(Math.round(workPos.x), Math.round(workPos.x + workSize.width - targetW));
 
     if (expanded) {
-      await win.setPosition(new LogicalPosition(targetX, targetY));
+      await tauriWin.setLogicalPosition(targetX, targetY);
       if (seq !== resizeSeq) return;
-      await win.setSize(new LogicalSize(targetW, targetH));
+      await tauriWin.setLogicalSize(targetW, targetH);
     } else {
-      await win.setSize(new LogicalSize(targetW, targetH));
+      await tauriWin.setLogicalSize(targetW, targetH);
       if (seq !== resizeSeq) return;
-      await win.setPosition(new LogicalPosition(targetX, targetY));
+      await tauriWin.setLogicalPosition(targetX, targetY);
     }
   } catch (err) {
     console.error('调整 Edge Dock 窗口尺寸失败:', formatIpcError(err));

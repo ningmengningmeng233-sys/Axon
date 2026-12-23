@@ -1,3 +1,12 @@
+[workspace]
+members = [
+    ".",
+    "crates/lingo-core",
+    "crates/lingo-media-scrub",
+    "crates/lingo-fingerprint",
+]
+resolver = "2"
+
 [package]
 name = "lingoball-v2"
 version = "2.2.0"
@@ -23,6 +32,9 @@ fusion-b04 = []
 fusion-p1 = []
 
 [dependencies]
+lingo-core = { path = "crates/lingo-core" }
+lingo-media-scrub = { path = "crates/lingo-media-scrub" }
+lingo-fingerprint = { path = "crates/lingo-fingerprint" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"

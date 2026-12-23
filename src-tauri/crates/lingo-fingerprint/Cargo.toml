@@ -1,0 +1,24 @@
+[package]
+name = "lingo-fingerprint"
+version = "2.2.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+lingo-core = { path = "../lingo-core" }
+dirs = "7"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["socks"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+bytes = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

@@ -458,6 +458,52 @@ export interface ActivitySessionGroup {
   events: ActivityEvent[];
 }
 
+export interface LastCrashSummary {
+  ts_unix_ms: number;
+  app_version: string;
+  os: string;
+  arch: string;
+  thread: string;
+  location: string;
+  message: string;
+  raw_excerpt: string;
+}
+
+export interface EngineStatusItem {
+  id: string;
+  name: string;
+  role: string;
+  installed: boolean;
+  source: 'portable' | 'managed' | 'path' | 'missing' | string;
+  installed_version: string | null;
+  pinned_version: string;
+  pinned_tag: string;
+  status: 'up_to_date' | 'outdated' | 'not_installed' | 'unknown' | string;
+  sha256_verified: boolean;
+  can_upgrade: boolean;
+  note: string;
+}
+
+export interface EngineCenterSnapshot {
+  app_version: string;
+  os: string;
+  arch: string;
+  is_portable: boolean;
+  engines: EngineStatusItem[];
+  outdated_count: number;
+  last_crash: LastCrashSummary | null;
+  checked_at_ms: number;
+}
+
+export interface DiagnosticBundleExport {
+  path: string;
+  filename: string;
+  size_bytes: number;
+  summary: string;
+  has_crash_report: boolean;
+  outdated_engines: number;
+}
+
 export interface WorkspaceRulesPayload {
   workspace_id: string;
   workspace_name: string;
@@ -2026,6 +2072,12 @@ export const ipc = {
   copyPortableToDesktop: z<string>('copy_portable_to_desktop_cmd'),
   exportRedactedDiagnostics: (netDiagNote?: string | null) =>
     c<string>('export_redacted_diagnostics_cmd', { netDiagNote: netDiagNote ?? null }),
+  getEngineVersions: z<EngineCenterSnapshot>('get_engine_versions_cmd'),
+  upgradeEngineBinary: (engineId: string) =>
+    c<EngineStatusItem>('upgrade_engine_binary_cmd', { engineId }),
+  dismissLastCrash: z<boolean>('dismiss_last_crash_cmd'),
+  exportDiagnosticBundle: (netDiagNote?: string | null) =>
+    c<DiagnosticBundleExport>('export_diagnostic_bundle_cmd', { netDiagNote: netDiagNote ?? null }),
   checkAppUpdate: z<ReleaseCheckResult>('check_app_update_cmd'),
   getRemoteConfigState: z<RemoteConfigState>('get_remote_config_state'),
   refreshRemoteConfig: z<RemoteConfigState>('refresh_remote_config'),
@@ -2153,3 +2205,33 @@ export const envShieldSaveNodeOrChain = ipc.envShieldSaveNodeOrChain;
 export const envShieldOpenSlotCapsule = ipc.envShieldOpenSlotCapsule;
 export const envShieldRunCheck = ipc.envShieldRunCheck;
 export const webquotaRefreshRealQuota = ipc.webquotaRefreshRealQuota;
+
+type RawPhysPos = { x: number; y: number } | { Physical: { x: number; y: number } };
+type RawPhysSize = { width: number; height: number } | { Physical: { width: number; height: number } };
+type RawMonitor = { scaleFactor: number; workArea: { position: RawPhysPos; size: RawPhysSize } };
+
+const currentWinLabel = (): string =>
+  (window as unknown as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } })
+    .__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? 'main';
+
+export const tauriWin = {
+  isMaximized: () => invoke<boolean>('plugin:window|is_maximized', { label: currentWinLabel() }),
+  maximize: () => invoke<void>('plugin:window|maximize', { label: currentWinLabel() }),
+  unmaximize: () => invoke<void>('plugin:window|unmaximize', { label: currentWinLabel() }),
+  minimize: () => invoke<void>('plugin:window|minimize', { label: currentWinLabel() }),
+  outerPosition: () => invoke<RawPhysPos>('plugin:window|outer_position', { label: currentWinLabel() }),
+  outerSize: () => invoke<RawPhysSize>('plugin:window|outer_size', { label: currentWinLabel() }),
+  setLogicalPosition: (x: number, y: number) =>
+    invoke<void>('plugin:window|set_position', { label: currentWinLabel(), value: { Logical: { x, y } } }),
+  setLogicalSize: (width: number, height: number) =>
+    invoke<void>('plugin:window|set_size', { label: currentWinLabel(), value: { Logical: { width, height } } }),
+  currentMonitor: () => invoke<RawMonitor | null>('plugin:window|current_monitor'),
+  toLogicalPos: (p: RawPhysPos, scale: number) => {
+    const raw = 'Physical' in p ? p.Physical : p;
+    return { x: raw.x / scale, y: raw.y / scale };
+  },
+  toLogicalSize: (s: RawPhysSize, scale: number) => {
+    const raw = 'Physical' in s ? s.Physical : s;
+    return { width: raw.width / scale, height: raw.height / scale };
+  },
+};

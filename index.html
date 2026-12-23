@@ -407,12 +407,14 @@
                   </select>
                 </div>
               </div>
-              <details id="log-details" class="settings-item sub-details" data-search-item="general" data-search-keywords="运行 日志 脱敏 debug">
+              <div id="engine-center-host" class="settings-item eng-card" data-search-item="general" data-search-keywords="引擎 版本 升级 tokscale mihomo cloudflared gemini 崩溃 诊断"></div>
+              <details id="log-details" class="settings-item sub-details" data-search-item="general" data-search-keywords="运行 日志 脱敏 debug 诊断包">
                 <summary class="details-summary">运行日志（已脱敏）</summary>
                 <div class="row-actions wrap" style="margin-top:6px">
                   <button id="btn-refresh-logs" class="micro-btn" type="button">刷新日志</button>
                   <button id="btn-open-log-dir" class="micro-btn" type="button">打开日志目录</button>
                   <button id="btn-copy-diag" class="micro-btn lg-copy-btn" type="button"><span class="lg-copy-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><use href="#i-cp"/></svg></span><span>复制脱敏诊断摘要</span></button>
+                  <button id="btn-export-diag-bundle" class="micro-btn" type="button">导出脱敏诊断包</button>
                   <button id="btn-check-update" class="micro-btn" type="button">检查更新</button>
                 </div>
                 <pre id="raw-log-box" class="code-box log-box">点击「刷新日志」查看最新记录</pre>
