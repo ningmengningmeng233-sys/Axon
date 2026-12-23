@@ -165,47 +165,52 @@ pub fn locate_tokscale_binary(exe_dir: Option<&Path>, data_dir: Option<&Path>) -
     None
 }
 
-/// Pinned MIT release assets from Token-Monitor's `scripts/vendor/tokscale.json` (`Javis603/tokscale`, v4.26.0).
+pub const PINNED_TOKSCALE_TAG: &str = "token-monitor-fe1a432f";
+
+/// Pinned MIT release assets from Token-Monitor's fork (`Javis603/tokscale`, `v4.27.1+`, `token-monitor-fe1a432f`).
+pub fn tokscale_release_asset_for(
+    os: &str,
+    arch: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    const TAG: &str = PINNED_TOKSCALE_TAG;
+    match (os, arch) {
+        ("windows", "x86_64") => Some((
+            TAG,
+            "tokscale-win32-x64.exe",
+            "9d401a548e9ce01b1818553d8e432121ec8c90b1d72866ae36c6db0b14b895b6",
+        )),
+        ("windows", "aarch64") => Some((
+            TAG,
+            "tokscale-win32-arm64.exe",
+            "262dae62f20acaa1d041bfc5fd163ca5fc1063215f5ce4c1a43a42a4f80756f9",
+        )),
+        ("macos", "aarch64") => Some((
+            TAG,
+            "tokscale-darwin-arm64",
+            "9187475e6573c6b5d910386f713377f72561ccffaf3248a90b08326c4e226203",
+        )),
+        ("macos", "x86_64") => Some((
+            TAG,
+            "tokscale-darwin-x64",
+            "a245539b87586d0086c1b99d1fa63272a4fda1b3f4b21676f93e6fcc8840457e",
+        )),
+        ("linux", "x86_64") => Some((
+            TAG,
+            "tokscale-linux-x64",
+            "10c19c575f8352f6979bd38c5c4838099534bceabcb8a02b61b54f1e5d9f9a9a",
+        )),
+        ("linux", "aarch64") => Some((
+            TAG,
+            "tokscale-linux-arm64",
+            "182b2ea848218523566d130840e5a3e7707ed49922536d2b193d771378443dbc",
+        )),
+        _ => None,
+    }
+}
+
+/// Pinned MIT release assets for the active host platform (`Javis603/tokscale`, `token-monitor-fe1a432f`).
 pub fn tokscale_release_asset() -> Option<(&'static str, &'static str, &'static str)> {
-    const TAG: &str = "token-monitor-22a7cc08";
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return Some((
-        TAG,
-        "tokscale-win32-x64.exe",
-        "a9705954737e5b0d93cc21f92549f598ca4892f0ba24b6499474c3a0a06de78c",
-    ));
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    return Some((
-        TAG,
-        "tokscale-win32-arm64.exe",
-        "ee884573cedd0a222a17a205b65792ee764ae5467f461606452a6d7020a2fd26",
-    ));
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return Some((
-        TAG,
-        "tokscale-darwin-arm64",
-        "30e12e7872311ff74ba5ac6611b6c15182beecfb3ffd9e1e42b723153f9462e3",
-    ));
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return Some((
-        TAG,
-        "tokscale-darwin-x64",
-        "86e2e3dc4e738bbc2bb4e2a6ebaf9dd36acef09efa0419fdd867180ba1ac253f",
-    ));
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Some((
-        TAG,
-        "tokscale-linux-x64",
-        "4c9411eea3f0075c3714be2a5033576f5b42a0101b15c87e75b5a72c3b8f09b1",
-    ));
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return Some((
-        TAG,
-        "tokscale-linux-arm64",
-        "01838739ac74d63fbc7038466f736b04df14101fa86fc15fa2eb93a2646a37c7",
-    ));
-    #[allow(unreachable_code)]
-    None
+    tokscale_release_asset_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 pub(crate) async fn download_verified_binary(
@@ -386,12 +391,45 @@ where
 
 /// Ensures `tokscale` exists on a brand-new machine: returns an existing binary or
 /// downloads & SHA-256 verifies the pinned MIT fork release into `<data_dir>/bin/`.
+/// When a previously LingoHub-managed binary in `<data_dir>/bin/` carries an older
+/// `.pinned_tag` marker, attempts a best-effort verified atomic upgrade while preserving
+/// offline fallback to the existing binary.
 pub async fn ensure_tokscale_binary(
     exe_dir: Option<&Path>,
     data_dir: Option<&Path>,
     proxy_url: Option<&str>,
 ) -> Result<PathBuf, String> {
+    let bin_name = if cfg!(windows) {
+        "tokscale.exe"
+    } else {
+        "tokscale"
+    };
     if let Some(found) = locate_tokscale_binary(exe_dir, data_dir) {
+        if let (Some(data_root), Some((tag, asset, expected_sha256))) =
+            (data_dir, tokscale_release_asset())
+        {
+            let managed_dest = data_root.join("bin").join(bin_name);
+            let tag_sidecar = data_root.join("bin").join("tokscale.pinned_tag");
+            if found == managed_dest && tag_sidecar.is_file() {
+                let recorded = std::fs::read_to_string(&tag_sidecar)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !recorded.is_empty() && recorded != tag {
+                    let url = format!(
+                        "https://github.com/Javis603/tokscale/releases/download/{}/{}",
+                        tag, asset
+                    );
+                    if let Ok(upgraded) =
+                        download_verified_binary(&url, expected_sha256, &managed_dest, proxy_url)
+                            .await
+                    {
+                        let _ = std::fs::write(&tag_sidecar, tag);
+                        return Ok(upgraded);
+                    }
+                }
+            }
+        }
         return Ok(found);
     }
     let Some(data_root) = data_dir else {
@@ -403,11 +441,6 @@ pub async fn ensure_tokscale_binary(
 
     let bin_dir = data_root.join("bin");
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建扫描引擎目录失败: {}", e))?;
-    let bin_name = if cfg!(windows) {
-        "tokscale.exe"
-    } else {
-        "tokscale"
-    };
     let dest = bin_dir.join(bin_name);
     if dest.is_file() {
         return Ok(dest);
@@ -417,7 +450,9 @@ pub async fn ensure_tokscale_binary(
         "https://github.com/Javis603/tokscale/releases/download/{}/{}",
         tag, asset
     );
-    download_verified_binary(&url, expected_sha256, &dest, proxy_url).await
+    let installed = download_verified_binary(&url, expected_sha256, &dest, proxy_url).await?;
+    let _ = std::fs::write(bin_dir.join("tokscale.pinned_tag"), tag);
+    Ok(installed)
 }
 
 pub async fn run_hidden_command_stdout(
@@ -657,9 +692,14 @@ pub async fn run_pre_scan_self_syncs(bin: &Path, proxy_url: Option<&str>) {
         return;
     };
 
-    let has_antigravity = ["antigravity", "antigravity-ide", "antigravity-backup"]
-        .iter()
-        .any(|name| home.join(".gemini").join(name).is_dir());
+    let has_antigravity = [
+        "antigravity",
+        "antigravity-ide",
+        "antigravity-insiders",
+        "antigravity-backup",
+    ]
+    .iter()
+    .any(|name| home.join(".gemini").join(name).is_dir());
     if has_antigravity {
         let _ = run_hidden_command_stdout_with_proxy(
             bin,
@@ -720,6 +760,11 @@ pub fn normalize_client_id(raw: &str) -> String {
         "cherry-studio" | "cherrystudio" => "cherrystudio".into(),
         "oh-my-pi" | "omp" => "omp".into(),
         "command-code" | "commandcode" => "commandcode".into(),
+        "mcode" | "minimax-code" | "minimaxcode" => "mcode".into(),
+        "catpaw" | "cat-paw" => "catpaw".into(),
+        "deeptutor" | "deep-tutor" => "deeptutor".into(),
+        "goose" => "goose".into(),
+        "vibe" | "mistral-vibe" | "mistralvibe" => "vibe".into(),
         "muse-code" | "muse" => "muse".into(),
         "lingoball" | "lingo-ball" => "lingoball".into(),
         _ => {
@@ -787,6 +832,11 @@ pub fn client_display_label(id: &str) -> String {
         "zed" => "Zed",
         "kilo" => "Kilo",
         "commandcode" => "Command Code",
+        "mcode" => "MiniMax Code",
+        "catpaw" => "CatPaw",
+        "deeptutor" => "DeepTutor",
+        "goose" => "Goose",
+        "vibe" => "Mistral Vibe",
         "mimo" => "Xiaomi MiMo",
         "muse" => "Muse Code",
         "zcode" => "ZCode",
@@ -1268,5 +1318,44 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"new-staged-binary-v2");
         assert!(!tmp_part.exists());
         assert!(!old_bak.exists());
+    }
+
+    #[test]
+    fn pinned_tokscale_release_assets_match_all_supported_platforms() {
+        let targets = [
+            ("windows", "x86_64", "tokscale-win32-x64.exe"),
+            ("windows", "aarch64", "tokscale-win32-arm64.exe"),
+            ("macos", "aarch64", "tokscale-darwin-arm64"),
+            ("macos", "x86_64", "tokscale-darwin-x64"),
+            ("linux", "x86_64", "tokscale-linux-x64"),
+            ("linux", "aarch64", "tokscale-linux-arm64"),
+        ];
+        for (os, arch, expected_asset) in targets {
+            let (tag, asset, sha) = tokscale_release_asset_for(os, arch)
+                .unwrap_or_else(|| panic!("missing tokscale asset for {}/{}", os, arch));
+            assert_eq!(tag, PINNED_TOKSCALE_TAG);
+            assert_eq!(asset, expected_asset);
+            assert_eq!(sha.len(), 64, "sha256 length mismatch for {}", asset);
+            assert!(
+                sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "non-hex sha256 for {}",
+                asset
+            );
+        }
+        assert!(tokscale_release_asset_for("freebsd", "x86_64").is_none());
+    }
+
+    #[test]
+    fn normalize_and_label_v427_fork_clients() {
+        assert_eq!(normalize_client_id("minimax-code"), "mcode");
+        assert_eq!(client_display_label("mcode"), "MiniMax Code");
+        assert_eq!(normalize_client_id("CatPaw"), "catpaw");
+        assert_eq!(client_display_label("catpaw"), "CatPaw");
+        assert_eq!(normalize_client_id("DeepTutor"), "deeptutor");
+        assert_eq!(client_display_label("deeptutor"), "DeepTutor");
+        assert_eq!(normalize_client_id("mistral-vibe"), "vibe");
+        assert_eq!(client_display_label("vibe"), "Mistral Vibe");
+        assert_eq!(normalize_client_id("Goose"), "goose");
+        assert_eq!(client_display_label("goose"), "Goose");
     }
 }

@@ -7062,6 +7062,71 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
     return list.find((s) => s.cid === cid && s.path === curPath) || null;
   }
 
+  // Hardened chat title detection & auto-sync (strip icon nodes, rollback on error)
+  const syncedSessionTitles = new Map();
+
+  function detectGeminiSessionTitle() {
+    const fromDoc = String(document.title ?? "")
+      .replace(/\s*[-–|]\s*Google Gemini$/i, "")
+      .replace(/\s*[-–|]\s*Gemini$/i, "")
+      .trim();
+    let candidate = fromDoc;
+    if (!candidate || /^(google\s+)?gemini$/i.test(candidate)) {
+      try {
+        const active = document.querySelector(
+          'a[aria-current="page"], [class*="conversation"][class*="selected"], [data-test-id="conversation"].selected'
+        );
+        if (active) {
+          const titleNode =
+            typeof active.querySelector === "function"
+              ? active.querySelector('.conversation-title, [class*="title"]')
+              : null;
+          let raw = "";
+          if (titleNode) {
+            raw = String(titleNode.textContent || "");
+          } else if (typeof active.cloneNode === "function") {
+            const clone = active.cloneNode(true);
+            if (typeof clone.querySelectorAll === "function") {
+              clone
+                .querySelectorAll(
+                  'mat-icon, svg, button, [aria-hidden="true"], .google-symbols, .material-icons, .material-symbols-outlined'
+                )
+                .forEach((node) => node.remove?.());
+            }
+            raw = String(clone.textContent || "");
+          } else {
+            raw = String(active.textContent || "");
+          }
+          candidate = raw.replace(/\s+/g, " ").trim();
+        }
+      } catch {
+        candidate = "";
+      }
+    }
+    if (!candidate || /^(google\s+)?gemini$|^新对话$|^开启对话$|^new chat$/i.test(candidate)) {
+      return "";
+    }
+    return candidate.length > 32 ? candidate.slice(0, 32).trim() : candidate;
+  }
+
+  function maybeAutoSyncSessionTitle(dash = state.dashboard) {
+    if (typeof transport.setSessionName !== "function") return;
+    const curSess = currentChatSession(dash);
+    if (!curSess?.number) return;
+    const title = detectGeminiSessionTitle();
+    if (!title) return;
+    const prev = syncedSessionTitles.get(curSess.number);
+    const shouldSync = !curSess.name || (prev && curSess.name === prev && prev !== title);
+    if (!shouldSync || prev === title) return;
+    syncedSessionTitles.set(curSess.number, title);
+    Promise.resolve(transport.setSessionName(curSess.number, title)).catch(() => {
+      if (syncedSessionTitles.get(curSess.number) === title) {
+        if (prev === undefined) syncedSessionTitles.delete(curSess.number);
+        else syncedSessionTitles.set(curSess.number, prev);
+      }
+    });
+  }
+
   async function submitSessionMode(mode) {
     const dash = state.dashboard;
     const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
@@ -10382,6 +10447,7 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
       }
       if (destroyed) return;
       syncPolicySelection(resetDraft);
+      maybeAutoSyncSessionTitle(state.dashboard);
       ensureRunningPoll();
     } catch (error) {
       if (destroyed) return;

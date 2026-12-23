@@ -9,9 +9,10 @@ use crate::webquota::guard::{
 };
 use crate::webquota::instance::OwnConversationTracker;
 use crate::webquota::normalize::{
-    enrich_models_response_body, is_proxy_unavailable_error, is_retryable_sse_error,
-    is_transient_502_error, normalize_chat_request_body_with_media_scrub,
-    sanitize_upstream_400_message, DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
+    detect_upstream_context_length_exceeded, enrich_models_response_body,
+    is_proxy_unavailable_error, is_retryable_sse_error, is_transient_502_error,
+    normalize_chat_request_body_with_media_scrub, sanitize_upstream_400_message,
+    DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
 };
 use crate::webquota::supervisor::{reset_cooled_proxies, tcp_probe_addr};
 use crate::webquota::usage::WebQuotaUsageStore;
@@ -852,6 +853,14 @@ impl RelayRuntime {
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
+            if let Some(ctx_msg) = detect_upstream_context_length_exceeded(&err_body) {
+                return relay_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("context_length_exceeded"),
+                    &ctx_msg,
+                );
+            }
             let msg = sanitize_upstream_400_message(&err_body);
             return relay_err(
                 StatusCode::BAD_REQUEST,
@@ -3259,6 +3268,78 @@ mod tests {
         );
         assert_eq!(rt.last_stream_outcome(), Some(StreamOutcome::IncompleteStream));
         assert_eq!(rt.load_snapshot().incomplete_stream_count, 1);
+
+        handle.shutdown().await;
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_v437_context_length_exceeded_without_retry() {
+        let up_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&up_hits);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            any(move || {
+                let hits_c = Arc::clone(&hits_c);
+                async move {
+                    hits_c.fetch_add(1, AtomicOrdering::SeqCst);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "context_length_exceeded",
+                                "message": "prompt is too long: 112400 tokens exceeds free tier limit"
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new_with_retry_delay(
+                format!("http://{}", up_addr),
+                "up-key".into(),
+                "adm".into(),
+                "loc-v437-key".into(),
+                usage,
+                None,
+                Duration::from_millis(5),
+            )
+            .unwrap(),
+        );
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-v437-key")
+            .json(&json!({
+                "model": "gemini-4-neon",
+                "messages": [{"role": "user", "content": "oversized prompt"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("prompt is too long"),
+            "must preserve 'prompt is too long' prefix for automatic client compaction: {:?}",
+            body
+        );
+        assert_eq!(up_hits.load(AtomicOrdering::SeqCst), 1, "400 context overflow must never retry");
 
         handle.shutdown().await;
         up_task.abort();

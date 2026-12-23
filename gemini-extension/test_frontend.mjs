@@ -3741,4 +3741,127 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + connector one-click activation + auto-consent always-allow + owner_notes + i18n_parity + lingohub_security_hardening)");
+// ============================================================
+// 20. 上游 #60 / 7884389：会话标题自动同步、图标节点剥离与失败回滚重试
+// ============================================================
+{
+  const doc = makeDoc(new MockElement("div", { "data-lingohub-composer": "1" }));
+  doc.title = "Gemini";
+  const makeLinkNode = (tag, attrs = {}, ownText = "") => {
+    const n = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      _own: ownText,
+      get textContent() { return (this._own || "") + this.children.map((ch) => ch.textContent).join(""); },
+      set textContent(v) { this._own = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      append(...cs) {
+        for (const c of cs) {
+          c.parentElement = this;
+          this.children.push(c);
+        }
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const parts = sel.split(",").map((x) => x.trim()).filter(Boolean);
+        const matches = (el) => parts.some((p) => {
+          if (p === "mat-icon") return el.tagName === "MAT-ICON";
+          if (p === "button") return el.tagName === "BUTTON";
+          if (p === '[aria-hidden="true"]') return el.getAttribute("aria-hidden") === "true";
+          if (p === ".google-symbols") return String(el.getAttribute("class") || "").split(/\s+/).includes("google-symbols");
+          return false;
+        });
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (matches(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      cloneNode() {
+        const c = makeLinkNode(this.tagName, { ...this.attrs }, this._own);
+        for (const ch of this.children) c.append(ch.cloneNode(true));
+        return c;
+      },
+    };
+    return n;
+  };
+  const activeLink = makeLinkNode("a", { "aria-current": "page" }, "");
+  activeLink.append(
+    makeLinkNode("mat-icon", {}, "push_pin"),
+    makeLinkNode("span", { class: "google-symbols", "aria-hidden": "true" }, "more_vert"),
+    makeLinkNode("span", {}, "修复并发写冲突与上游同步"),
+    makeLinkNode("button", {}, "选项")
+  );
+  const origDocQS = doc.querySelector.bind(doc);
+  doc.querySelector = (sel) => {
+    if (typeof sel === "string" && sel.includes('a[aria-current="page"]')) return activeLink;
+    return origDocQS(sel);
+  };
+
+  globalThis.document = doc;
+  globalThis.location = { origin: "https://gemini.google.com", pathname: "/app/sync-title-1" };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: globalThis.location,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const syncCalls = [];
+  let shouldFailFirst = true;
+  const ov = mountLingoHubOverlay({
+    transport: {
+      mode: "extension",
+      getDashboard: async () => ({
+        service: { state: "ready", version: "2.2.0", port: 47645 },
+        enforcement: "active",
+        capabilities: { workspaceAdd: true, sessionTickets: true, sessionModes: true },
+        projects: [{ id: "demo", path: "/tmp/demo", tasks: [], isDefault: true }],
+        connections: [{ id: "conn_1", label: "Gemini Web" }],
+        policies: [{ projectId: "demo", connectionId: "conn_1", revision: 1, policy: { read: "allow", write: "ask" } }],
+        plugins: [],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+        ownerNotes: [],
+        chatSessions: [{ cid: "conn_1", path: "/app/sync-title-1", number: 7, name: "" }],
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+      setSessionName: async (num, title) => {
+        syncCalls.push([num, title]);
+        if (shouldFailFirst) {
+          shouldFailFirst = false;
+          throw new Error("transient network failure");
+        }
+        return { ok: true };
+      },
+    },
+    shadowMode: "open",
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(syncCalls.length, 1, "首次刷新应自动提取并同步剥离图标后的会话标题");
+  assert.deepEqual(syncCalls[0], [7, "修复并发写冲突与上游同步"], "应彻底剥离 mat-icon / google-symbols / button 文本");
+
+  await ov.refresh(false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(syncCalls.length, 2, "setSessionName 失败回滚后下次刷新应重试同步");
+  assert.deepEqual(syncCalls[1], [7, "修复并发写冲突与上游同步"]);
+  ov.destroy();
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + connector one-click activation + auto-consent always-allow + owner_notes + i18n_parity + lingohub_security_hardening + session_title_sync)");

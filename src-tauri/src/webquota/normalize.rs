@@ -128,6 +128,52 @@ pub fn is_retryable_sse_error(error_obj: &Value) -> bool {
     err_type == "upstream_error" && msg.contains("empty")
 }
 
+/// Detects upstream `gemini-web2api-go v4.37.0+` (#148) HTTP 400 `context_length_exceeded`
+/// responses and preserves the `"prompt is too long"` prefix so Claude Code / OpenAI-compatible
+/// clients automatically trigger context compaction instead of aborting as a generic 400.
+pub fn detect_upstream_context_length_exceeded(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let val = serde_json::from_slice::<Value>(body).ok()?;
+    let err_obj = val.get("error");
+    let code = err_obj
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_str())
+        .or_else(|| val.get("code").and_then(|c| c.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let msg = err_obj
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| val.get("message").and_then(|m| m.as_str()))
+        .unwrap_or("")
+        .trim();
+    let lower_msg = msg.to_ascii_lowercase();
+    let is_ctx_overflow = code == "context_length_exceeded"
+        || lower_msg.contains("prompt is too long")
+        || lower_msg.contains("context_length_exceeded");
+    if !is_ctx_overflow {
+        return None;
+    }
+    let clean: String = msg
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(240)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.to_ascii_lowercase().starts_with("prompt is too long") {
+        Some(clean)
+    } else if clean.is_empty() {
+        Some("prompt is too long: request exceeded upstream context window".to_string())
+    } else {
+        Some(format!("prompt is too long: {}", clean))
+    }
+}
+
 pub fn sanitize_upstream_400_message(body: &[u8]) -> String {
     if body.is_empty() {
         return "上游返回异常 HTTP 400 空错误体，请检查请求参数或附件数量后重试。".to_string();
@@ -1433,6 +1479,24 @@ mod tests {
         assert!(sanitize_upstream_400_message(b"").contains("400"));
         assert!(sanitize_upstream_400_message(b"<html><body>Bad Request</body></html>").contains("网页错误页"));
         assert!(sanitize_upstream_400_message(br#"{"error":{"message":"attachment limit exceeded"}}"#).contains("9 个附件"));
+
+        let ctx_v437 = detect_upstream_context_length_exceeded(
+            br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt is too long: 112000 tokens > 90000 max"}}"#,
+        )
+        .expect("v4.37.0 context_length_exceeded must be detected");
+        assert!(ctx_v437.starts_with("prompt is too long"));
+        assert!(ctx_v437.contains("112000"));
+        assert_eq!(
+            detect_upstream_context_length_exceeded(
+                br#"{"error":{"code":"context_length_exceeded","message":"exceeds free tier window"}}"#
+            )
+            .as_deref(),
+            Some("prompt is too long: exceeds free tier window")
+        );
+        assert!(detect_upstream_context_length_exceeded(
+            br#"{"error":{"code":"invalid_request","message":"attachment limit exceeded"}}"#
+        )
+        .is_none());
     }
 
     #[test]

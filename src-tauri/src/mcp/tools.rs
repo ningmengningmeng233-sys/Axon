@@ -939,6 +939,38 @@ impl LingoMcpService {
         verified_facts: VerifiedApprovalFacts,
         fingerprint: Option<ApprovalFingerprint>,
     ) -> Result<ApprovalDecision, AppError> {
+        self.request_approval_inner_with_scope(
+            ws,
+            kind,
+            title,
+            detail,
+            diff_preview,
+            allow_session_grant,
+            target_path,
+            editable_command,
+            ai_reason,
+            verified_facts,
+            fingerprint,
+            None,
+        )
+        .await
+    }
+
+    async fn request_approval_inner_with_scope(
+        &self,
+        ws: &WorkspaceRuntimeHandle,
+        kind: ApprovalKind,
+        title: String,
+        detail: String,
+        diff_preview: Option<String>,
+        allow_session_grant: bool,
+        target_path: Option<PathBuf>,
+        editable_command: Option<String>,
+        ai_reason: Option<String>,
+        verified_facts: VerifiedApprovalFacts,
+        fingerprint: Option<ApprovalFingerprint>,
+        mutation_slot: Option<u64>,
+    ) -> Result<ApprovalDecision, AppError> {
         let req = ApprovalRequest {
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: ws.workspace_id.clone(),
@@ -962,7 +994,7 @@ impl LingoMcpService {
         let dec = self
             .inner
             .approval_gate
-            .request_with_target(req, target_path, sink.as_ref())
+            .request_with_target_and_scope(req, target_path, mutation_slot, sink.as_ref())
             .await;
         match dec {
             ApprovalDecision::ApprovedOnce
@@ -1361,6 +1393,12 @@ impl LingoMcpService {
         validate_path_input(&args.path).map_err(sec_err)?;
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
+        let mut_scope = self
+            .inner
+            .approval_gate
+            .enter_mutating_scope(&ws.workspace_id, "write_file");
+        let force_concurrent_ask = mut_scope.has_overlap()
+            && !self.inner.approval_gate.is_workspace_full_auto(&ws.workspace_id);
         let target = ws
             .path_guard
             .resolve_checked(&args.path, WriteOpKind::CreateOrOverwrite)
@@ -1427,7 +1465,7 @@ impl LingoMcpService {
                 raw_command: None,
                 raw_diff: None,
             };
-            self.request_approval_inner(
+            self.request_approval_inner_with_scope(
                 &ws,
                 ApprovalKind::ScriptWrite,
                 title,
@@ -1439,10 +1477,11 @@ impl LingoMcpService {
                 ai_reason,
                 facts,
                 Some(fp),
+                Some(mut_scope.slot_id()),
             )
             .await?;
             self.reverify_workspace_after_approval(&ws)?;
-        } else if !auto_write {
+        } else if !auto_write || force_concurrent_ask {
             let facts = VerifiedApprovalFacts {
                 action_label: "写入或覆盖文件内容".to_string(),
                 files_preview,
@@ -1452,7 +1491,7 @@ impl LingoMcpService {
                 raw_command: None,
                 raw_diff: None,
             };
-            self.request_approval_inner(
+            self.request_approval_inner_with_scope(
                 &ws,
                 ApprovalKind::FileWrite,
                 format!("写入文件: {}", args.path),
@@ -1464,6 +1503,7 @@ impl LingoMcpService {
                 ai_reason,
                 facts,
                 Some(fp),
+                Some(mut_scope.slot_id()),
             )
             .await?;
             self.reverify_workspace_after_approval(&ws)?;
@@ -1543,6 +1583,10 @@ impl LingoMcpService {
         validate_path_input(&args.path).map_err(sec_err)?;
         let ws = self.current_workspace().for_path(&args.path);
         self.check_mutation_allowed(&ws)?;
+        let mut_scope = self
+            .inner
+            .approval_gate
+            .enter_mutating_scope(&ws.workspace_id, "write_binary_file");
         let append = args.append.unwrap_or(false);
         let op = WriteOpKind::BinaryWrite { append };
         let target = ws
@@ -1616,7 +1660,7 @@ impl LingoMcpService {
                 ApprovalKind::BinaryWrite { chunk_token: None }
             };
             let decision = self
-                .request_approval_inner(
+                .request_approval_inner_with_scope(
                     &ws,
                     kind,
                     format!("{}: {}", facts.action_label, args.path),
@@ -1628,6 +1672,7 @@ impl LingoMcpService {
                     ai_reason,
                     facts,
                     Some(fp),
+                    Some(mut_scope.slot_id()),
                 )
                 .await?;
             self.reverify_workspace_after_approval(&ws)?;
@@ -2328,6 +2373,13 @@ impl LingoMcpService {
             };
         }
 
+        let mut_scope = self
+            .inner
+            .approval_gate
+            .enter_mutating_scope(&ws.workspace_id, "edit_file");
+        let force_concurrent_ask = mut_scope.has_overlap()
+            && !self.inner.approval_gate.is_workspace_full_auto(&ws.workspace_id);
+
         // Preview diff first so approval dialog can render red/green diff lines
         let preview = match EditEngine::preview_and_apply_hunks(
             target.canonical(),
@@ -2397,7 +2449,7 @@ impl LingoMcpService {
                 raw_diff: Some(preview.diff.clone()),
             };
             if let Err(e) = self
-                .request_approval_inner(
+                .request_approval_inner_with_scope(
                     &ws,
                     ApprovalKind::ScriptWrite,
                     title,
@@ -2409,6 +2461,7 @@ impl LingoMcpService {
                     ai_reason,
                     facts,
                     Some(fp),
+                    Some(mut_scope.slot_id()),
                 )
                 .await
             {
@@ -2429,7 +2482,7 @@ impl LingoMcpService {
                     Some(ActivityStatus::Denied),
                 );
             }
-        } else if !auto_write {
+        } else if !auto_write || force_concurrent_ask {
             let facts = VerifiedApprovalFacts {
                 action_label: "修改文件内容".to_string(),
                 files_preview,
@@ -2440,7 +2493,7 @@ impl LingoMcpService {
                 raw_diff: Some(preview.diff.clone()),
             };
             if let Err(e) = self
-                .request_approval_inner(
+                .request_approval_inner_with_scope(
                     &ws,
                     ApprovalKind::FileWrite,
                     format!("修改文件: {}", args.path),
@@ -2452,6 +2505,7 @@ impl LingoMcpService {
                     ai_reason,
                     facts,
                     Some(fp),
+                    Some(mut_scope.slot_id()),
                 )
                 .await
             {
@@ -2703,8 +2757,12 @@ impl LingoMcpService {
             raw_command: None,
             raw_diff: None,
         };
+        let mut_scope = self
+            .inner
+            .approval_gate
+            .enter_mutating_scope(&ws.workspace_id, "delete_path");
         if let Err(e) = self
-            .request_approval_inner(
+            .request_approval_inner_with_scope(
                 &ws,
                 if is_protected {
                     ApprovalKind::ScriptWrite
@@ -2720,6 +2778,7 @@ impl LingoMcpService {
                 ai_reason,
                 facts,
                 Some(fp),
+                Some(mut_scope.slot_id()),
             )
             .await
         {
@@ -2930,8 +2989,12 @@ impl LingoMcpService {
             raw_command: None,
             raw_diff: None,
         };
+        let mut_scope = self
+            .inner
+            .approval_gate
+            .enter_mutating_scope(&ws.workspace_id, "move_path");
         if let Err(e) = self
-            .request_approval_inner(
+            .request_approval_inner_with_scope(
                 &ws,
                 if is_script_or_lingo {
                     ApprovalKind::ScriptWrite
@@ -2951,6 +3014,7 @@ impl LingoMcpService {
                 ai_reason,
                 facts,
                 Some(fp),
+                Some(mut_scope.slot_id()),
             )
             .await
         {
@@ -3164,6 +3228,16 @@ impl LingoMcpService {
             RiskLevel::Yellow | RiskLevel::Red => true,
         };
 
+        let mut_scope = if matches!(class.level, RiskLevel::Green) {
+            None
+        } else {
+            Some(
+                self.inner
+                    .approval_gate
+                    .enter_mutating_scope(&ws.workspace_id, "run_command"),
+            )
+        };
+
         let mut exec_command = args.command.clone();
         let mut user_edited = false;
 
@@ -3182,7 +3256,7 @@ impl LingoMcpService {
                 raw_diff: None,
             };
             match self
-                .request_approval_inner(
+                .request_approval_inner_with_scope(
                     &ws,
                     ApprovalKind::Command(class.level),
                     format!("执行命令 [{:?}]", class.level),
@@ -3194,6 +3268,7 @@ impl LingoMcpService {
                     ai_reason,
                     facts,
                     Some(fp),
+                    mut_scope.as_ref().map(|s| s.slot_id()),
                 )
                 .await
             {

@@ -4,7 +4,7 @@ use crate::security::approval_input::{
 };
 use crate::security::cmd_guard::{CmdGuard, RiskLevel};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,8 @@ use tokio::sync::oneshot;
 pub const DEFAULT_PARK_AFTER: Duration = Duration::from_secs(45);
 pub const DEFAULT_REMIND_AFTER: Duration = Duration::from_secs(600);
 pub const DEFAULT_PASS_TTL: Duration = Duration::from_secs(600);
+pub const CONCURRENT_MUTATION_WARNING: &str =
+    "检测到同工作区并发写入/执行，已临时转为本机审批以防后台双路冲突";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalKind {
@@ -31,6 +33,21 @@ pub enum ApprovalKind {
 impl Default for ApprovalKind {
     fn default() -> Self {
         Self::FileWrite
+    }
+}
+
+impl ApprovalKind {
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Self::FileWrite
+            | Self::ScriptWrite
+            | Self::BinaryWrite { .. }
+            | Self::Delete
+            | Self::Move
+            | Self::PhoneSensitive(_) => true,
+            Self::Command(level) => !matches!(level, RiskLevel::Green),
+            Self::OAuthPairing | Self::WindowScreenshot => false,
+        }
     }
 }
 
@@ -182,6 +199,46 @@ struct GateInner {
     plan_receipts: HashMap<String, PlanApprovalReceipt>,
     permission_epoch: u64,
     reminder_sink: Option<ReminderSinkFn>,
+    inflight_mutations: HashMap<String, HashMap<u64, String>>,
+    next_mutation_seq: u64,
+}
+
+/// RAII scope guard for tracking in-flight mutating tool calls per workspace
+/// (upstream Gemini-Bridge #61 concurrent same-session mutation escalation).
+pub struct MutatingScopeGuard {
+    inner: Arc<Mutex<GateInner>>,
+    workspace_id: String,
+    slot_id: u64,
+    overlap_tools: Vec<String>,
+}
+
+impl MutatingScopeGuard {
+    pub fn slot_id(&self) -> u64 {
+        self.slot_id
+    }
+
+    pub fn has_overlap(&self) -> bool {
+        !self.overlap_tools.is_empty()
+    }
+
+    pub fn overlap_tools(&self) -> &[String] {
+        &self.overlap_tools
+    }
+}
+
+impl Drop for MutatingScopeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let remove_ws = if let Some(slots) = guard.inflight_mutations.get_mut(&self.workspace_id) {
+            slots.remove(&self.slot_id);
+            slots.is_empty()
+        } else {
+            false
+        };
+        if remove_ws {
+            guard.inflight_mutations.remove(&self.workspace_id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -239,6 +296,8 @@ impl ApprovalGate {
                 plan_receipts: HashMap::new(),
                 permission_epoch: 1,
                 reminder_sink: None,
+                inflight_mutations: HashMap::new(),
+                next_mutation_seq: 0,
             })),
         }
     }
@@ -287,14 +346,56 @@ impl ApprovalGate {
         self.request_with_target(req, None, sink).await
     }
 
+    pub fn enter_mutating_scope(&self, workspace_id: &str, tool_name: &str) -> MutatingScopeGuard {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut overlap = BTreeSet::new();
+        if let Some(slots) = guard.inflight_mutations.get(workspace_id) {
+            for tool in slots.values() {
+                overlap.insert(tool.clone());
+            }
+        }
+        guard.next_mutation_seq = guard.next_mutation_seq.saturating_add(1);
+        let slot_id = guard.next_mutation_seq;
+        guard
+            .inflight_mutations
+            .entry(workspace_id.to_string())
+            .or_default()
+            .insert(slot_id, tool_name.to_string());
+        MutatingScopeGuard {
+            inner: Arc::clone(&self.inner),
+            workspace_id: workspace_id.to_string(),
+            slot_id,
+            overlap_tools: overlap.into_iter().collect(),
+        }
+    }
+
     pub async fn request_with_target(
         &self,
         req: ApprovalRequest,
         target_path: Option<PathBuf>,
         sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
     ) -> ApprovalDecision {
-        self.request_inner(req, target_path, None, self.park_after, false, sink)
+        self.request_inner(req, target_path, None, self.park_after, false, None, sink)
             .await
+    }
+
+    pub async fn request_with_target_and_scope(
+        &self,
+        req: ApprovalRequest,
+        target_path: Option<PathBuf>,
+        mutation_slot: Option<u64>,
+        sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
+    ) -> ApprovalDecision {
+        self.request_inner(
+            req,
+            target_path,
+            None,
+            self.park_after,
+            false,
+            mutation_slot,
+            sink,
+        )
+        .await
     }
 
     pub async fn request_no_park(
@@ -303,8 +404,16 @@ impl ApprovalGate {
         timeout: Duration,
         sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
     ) -> ApprovalDecision {
-        self.request_inner(req, None, None, timeout.max(Duration::from_millis(1)), true, sink)
-            .await
+        self.request_inner(
+            req,
+            None,
+            None,
+            timeout.max(Duration::from_millis(1)),
+            true,
+            None,
+            sink,
+        )
+        .await
     }
 
     pub async fn request_plan_approval(
@@ -320,6 +429,7 @@ impl ApprovalGate {
             Some(binding),
             timeout.max(Duration::from_millis(1)),
             true,
+            None,
             sink,
         )
         .await
@@ -390,6 +500,7 @@ impl ApprovalGate {
         plan_binding: Option<PlanApprovalBinding>,
         wait_timeout: Duration,
         force_no_park: bool,
+        exclude_mutation_slot: Option<u64>,
         sink: &(dyn Fn(&ApprovalRequest) + Send + Sync),
     ) -> ApprovalDecision {
         if self.kill_switched.load(Ordering::SeqCst) {
@@ -522,18 +633,55 @@ impl ApprovalGate {
                 return ApprovalDecision::ApprovedSession { chunk_token };
             }
 
+            let concurrent_tools: Vec<String> = if req.kind.is_mutating() && !ws_full_auto {
+                let mut found = BTreeSet::new();
+                if let Some(slots) = guard.inflight_mutations.get(&req.workspace_id) {
+                    for (slot, tool) in slots {
+                        if Some(*slot) != exclude_mutation_slot {
+                            found.insert(tool.clone());
+                        }
+                    }
+                }
+                found.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let concurrent_escalation = !concurrent_tools.is_empty();
+            if concurrent_escalation {
+                req.allow_session_grant = false;
+                req.allow_similar_prefix = None;
+                let note = format!(
+                    "{}（进行中：{}）",
+                    CONCURRENT_MUTATION_WARNING,
+                    concurrent_tools.join(", ")
+                );
+                if req.verified_facts.risk_reason.trim().is_empty() {
+                    req.verified_facts.risk_reason = note;
+                } else if !req
+                    .verified_facts
+                    .risk_reason
+                    .contains(CONCURRENT_MUTATION_WARNING)
+                {
+                    req.verified_facts.risk_reason =
+                        format!("{} · {}", note, req.verified_facts.risk_reason);
+                }
+            }
+
             let blocked_by_interpreter = is_interpreter_or_high_risk_launcher(&req);
             let ws_trusted = !hard_redline
                 && !abs_redline
                 && !blocked_by_interpreter
+                && !concurrent_escalation
                 && guard.trusted_workspaces.contains(&req.workspace_id);
             let kind_granted = !hard_redline
                 && !abs_redline
                 && !blocked_by_interpreter
+                && !concurrent_escalation
                 && Self::session_grant_key(&req.workspace_id, &req.kind)
                     .is_some_and(|k| guard.session_grants.contains(&k));
             let prefix_granted = !hard_redline
                 && !abs_redline
+                && !concurrent_escalation
                 && matches!(req.kind, ApprovalKind::Command(RiskLevel::Yellow))
                 && req.allow_similar_prefix.as_ref().is_some_and(|pfx| {
                     guard
@@ -5198,5 +5346,138 @@ mod tests {
             gate.consume_plan_receipt("req-6", "plan-1", &digest, "inst-a", 3, now + 100),
             Err(PlanReceiptError::KillSwitched)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_workspace_mutation_escalates_trusted_workspace_to_approval() {
+        let gate = ApprovalGate::new_for_test(
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        // Trust workspace via normal session grant
+        let first_id = "seed-trust".to_string();
+        let g_seed = gate.clone();
+        let h_seed = tokio::spawn(async move {
+            g_seed
+                .request(
+                    ApprovalRequest {
+                        id: first_id,
+                        workspace_id: "ws-conc".into(),
+                        kind: ApprovalKind::FileWrite,
+                        allow_session_grant: true,
+                        ..Default::default()
+                    },
+                    &|_| {},
+                )
+                .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.resolve_with_options("seed-trust", true, true, true, None));
+        assert!(matches!(
+            h_seed.await.unwrap(),
+            ApprovalDecision::ApprovedSession { .. }
+        ));
+
+        // 1. Sequential mutation in trusted workspace still auto-approves cleanly
+        {
+            let scope1 = gate.enter_mutating_scope("ws-conc", "edit_file");
+            assert!(!scope1.has_overlap());
+            let dec = gate
+                .request_with_target_and_scope(
+                    ApprovalRequest {
+                        id: "seq-1".into(),
+                        workspace_id: "ws-conc".into(),
+                        kind: ApprovalKind::FileWrite,
+                        allow_session_grant: true,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(scope1.slot_id()),
+                    &|_| {},
+                )
+                .await;
+            assert!(matches!(dec, ApprovalDecision::ApprovedSession { .. }));
+        }
+
+        // 2. Concurrent mutation while another mutation is in-flight escalates to manual approval with warning
+        let scope_a = gate.enter_mutating_scope("ws-conc", "write_file");
+        let scope_b = gate.enter_mutating_scope("ws-conc", "edit_file");
+        assert!(scope_b.has_overlap());
+        assert_eq!(scope_b.overlap_tools(), &["write_file".to_string()]);
+
+        let captured_reason = Arc::new(Mutex::new(String::new()));
+        let captured_c = Arc::clone(&captured_reason);
+        let g_conc = gate.clone();
+        let slot_b = scope_b.slot_id();
+        let h_conc = tokio::spawn(async move {
+            g_conc
+                .request_with_target_and_scope(
+                    ApprovalRequest {
+                        id: "conc-2".into(),
+                        workspace_id: "ws-conc".into(),
+                        kind: ApprovalKind::FileWrite,
+                        allow_session_grant: true,
+                        verified_facts: VerifiedApprovalFacts {
+                            risk_reason: "修改文件内容".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                    Some(slot_b),
+                    &move |req| {
+                        *captured_c.lock().unwrap() = req.verified_facts.risk_reason.clone();
+                    },
+                )
+                .await
+        });
+        for _ in 0..40 {
+            if gate.pending_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            gate.pending_count(),
+            1,
+            "concurrent mutation must NOT silently auto-approve under trusted workspace"
+        );
+        let reason_text = captured_reason.lock().unwrap().clone();
+        assert!(
+            reason_text.contains(CONCURRENT_MUTATION_WARNING) && reason_text.contains("write_file"),
+            "unexpected escalated risk_reason: {}",
+            reason_text
+        );
+        assert!(gate.resolve("conc-2", true, false));
+        assert_eq!(h_conc.await.unwrap(), ApprovalDecision::ApprovedOnce);
+        drop(scope_b);
+        drop(scope_a);
+
+        // 3. Explicit full_auto workspace still respects user's full-auto choice without nagging
+        gate.set_workspace_full_auto("ws-conc", true);
+        let scope_fa1 = gate.enter_mutating_scope("ws-conc", "write_file");
+        let scope_fa2 = gate.enter_mutating_scope("ws-conc", "edit_file");
+        let dec_fa = gate
+            .request_with_target_and_scope(
+                ApprovalRequest {
+                    id: "fa-conc".into(),
+                    workspace_id: "ws-conc".into(),
+                    kind: ApprovalKind::FileWrite,
+                    ..Default::default()
+                },
+                None,
+                Some(scope_fa2.slot_id()),
+                &|_| {},
+            )
+            .await;
+        assert!(matches!(dec_fa, ApprovalDecision::ApprovedSession { .. }));
+        drop(scope_fa2);
+        drop(scope_fa1);
     }
 }

@@ -40,7 +40,7 @@ SOFTWARE.
 
 - **Repository**: https://github.com/Sword-New-New/Gemini-Bridge
 - **License**: MIT License
-- **Usage in LingoHub**: Companion WebExtension architecture (`gemini-extension/`), closed Shadow DOM isolation, `event.isTrusted` gating, native messaging protocol patterns, and split-action approval interaction design.
+- **Usage in LingoHub**: Companion WebExtension architecture (`gemini-extension/`), closed Shadow DOM isolation, `event.isTrusted` gating, native messaging protocol patterns, split-action approval interaction design, plus upstream `v0.3.0+` security/overlay hardenings (`#61` concurrent same-workspace mutating call escalation to approval and `#60` icon-stripped Gemini chat title auto-sync).
 
 ```text
 MIT License
@@ -211,3 +211,35 @@ SOFTWARE.
   - LingoHub **does NOT** incorporate, statically link, dynamically link, or derive from any `mihomo` (or Clash) source code or library crates, and **does NOT** bundle the `mihomo` binary inside the core LingoHub installer.
   - When the user explicitly enables the optional Trusted Network (`env_shield`) feature, LingoHub downloads the official unmodified upstream `MetaCubeX/mihomo` `v1.19.35` release archive on demand into `<app_data>/bin/mihomo/`, verifies its official SHA-256 digest before execution, and interacts with it exclusively at arm's length as a separate OS process via standard command-line flags, generated YAML configuration files, and loopback HTTP REST calls (`127.0.0.1`).
   - Complete corresponding source code for `mihomo v1.19.35` and the full text of the GNU General Public License v3.0 are publicly available at https://github.com/MetaCubeX/mihomo/tree/v1.19.35 and https://www.gnu.org/licenses/gpl-3.0.txt.
+
+---
+
+## 9. Tokscale (`junhoyeo/tokscale` & `Javis603/tokscale`)
+
+- **Repositories**: https://github.com/junhoyeo/tokscale and https://github.com/Javis603/tokscale (Pinned Tag: `token-monitor-fe1a432f`, based on `v4.27.1+`)
+- **License**: MIT License
+- **Usage in LingoHub**: Optional standalone multi-client AI token & spend scanner invoked as an isolated CLI subprocess (`src-tauri/src/monitor/tokscale.rs`), SHA-256 verified on demand into `<app_data>/bin/`.
+
+```text
+MIT License
+
+Copyright (c) junhoyeo/tokscale and Javis603/tokscale contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
