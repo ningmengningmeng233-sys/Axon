@@ -1,9 +1,9 @@
-//! 纯离线矢量二维码生成与统一代理回退 URL 探活（复用 tunnel::net_diag 公共网络层）。
+//! 纯离线矢量二维码生成与统一代理回退 URL 探活（复用 infra::http 公共网络层）。
 
 use super::HubProbeResult;
 use crate::config::ProxyMode;
+use crate::infra::http::{build_http_client, is_loopback_url, proxy_candidates_for_url};
 use crate::log_vault::LogVault;
-use crate::tunnel::net_diag::{build_http_client, is_loopback_url, proxy_candidates_for_url};
 use crate::AppError;
 use qrcode::{Color, EcLevel, QrCode};
 use regex::Regex;

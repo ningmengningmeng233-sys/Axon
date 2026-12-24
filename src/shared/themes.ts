@@ -145,11 +145,11 @@ function findPreset(id: string): ThemePreset | undefined {
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
-export function isValidHex(value: unknown): value is string {
+function isValidHex(value: unknown): value is string {
   return typeof value === 'string' && HEX_RE.test(value.trim());
 }
 
-export function normalizeHex(value: unknown): string | null {
+function normalizeHex(value: unknown): string | null {
   return isValidHex(value) ? value.trim().toLowerCase() : null;
 }
 
@@ -192,7 +192,7 @@ export function resolveThemePreset(presetId: string | null | undefined, fallback
   return THEME_PRESETS[0];
 }
 
-export function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));

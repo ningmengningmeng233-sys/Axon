@@ -1,6 +1,6 @@
 use crate::config::{atomic_write_bytes, ProxyMode};
+use crate::infra::http::{build_http_client, proxy_candidates_for_url};
 use crate::log_vault::LogVault;
-use crate::tunnel::net_diag::{build_http_client, proxy_candidates_for_url};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use ring::signature::{UnparsedPublicKey, ED25519};

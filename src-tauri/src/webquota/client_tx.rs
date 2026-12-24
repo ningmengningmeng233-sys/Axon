@@ -35,55 +35,7 @@ const DEFAULT_FALLBACK_CHAT_MODELS: &[&str] = &[
 const PLAN_TTL_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_LOCK_WAIT_MS: u64 = 1_500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum FusionErrorCode {
-    Denied,
-    Untrusted,
-    ForeignOwner,
-    Drift,
-    Conflict,
-    Busy,
-    StaleEpoch,
-    UnknownOutcome,
-    RecoveryRequired,
-    Unavailable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FusionError {
-    pub code: FusionErrorCode,
-    pub message: String,
-    pub retryable: bool,
-    pub local_action: String,
-}
-
-impl FusionError {
-    #[inline(never)]
-    fn from_owned(
-        code: FusionErrorCode,
-        message: String,
-        retryable: bool,
-        local_action: String,
-    ) -> Self {
-        Self {
-            code,
-            message,
-            retryable,
-            local_action,
-        }
-    }
-
-    pub fn new(
-        code: FusionErrorCode,
-        message: impl Into<String>,
-        retryable: bool,
-        local_action: impl Into<String>,
-    ) -> Self {
-        Self::from_owned(code, message.into(), retryable, local_action.into())
-    }
-}
+pub use lingo_core::ipc_error::{FusionError, FusionErrorCode};
 
 #[inline(never)]
 pub(crate) fn ferr(
@@ -164,14 +116,6 @@ pub(crate) fn build_local_http_client(
     }
     b.build().map_err(|e| fmt_err("初始化本地 HTTP 客户端失败", &e))
 }
-
-impl fmt::Display for FusionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{:?}] {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for FusionError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,96 +264,7 @@ impl ClientTargetPaths {
     }
 }
 
-#[inline(never)]
-pub(crate) fn verify_app_window_origin(
-    label: &str,
-    url_str: &str,
-    is_dev: bool,
-    allow_main: bool,
-    denied_msg: &str,
-    origin_err_code: FusionErrorCode,
-) -> Result<(), FusionError> {
-    let expected_paths: &[&str] = match label {
-        "dashboard" => &["/dashboard.html"],
-        "main" if allow_main => &["/index.html", "/"],
-        _ => {
-            return Err(ferr(
-                FusionErrorCode::Denied,
-                denied_msg,
-                false,
-                if allow_main { "open_panel_or_dashboard" } else { "open_dashboard" },
-            ));
-        }
-    };
-
-    let parsed = reqwest::Url::parse(url_str.trim())
-        .map_err(|_| ferr(origin_err_code, "调用来源 URL 无效，已拒绝执行", false, "reload_window"))?;
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ferr(
-            origin_err_code,
-            "调用来源包含非预期认证信息，已拒绝执行",
-            false,
-            "reload_window",
-        ));
-    }
-
-    let scheme = parsed.scheme();
-    let host = parsed.host_str();
-    let port = parsed.port();
-
-    let bundled_prod = (scheme == "tauri" && host == Some("localhost") && port.is_none())
-        || ((scheme == "http" || scheme == "https")
-            && host == Some("tauri.localhost")
-            && port.is_none());
-    let dev_local = is_dev && scheme == "http" && host == Some("localhost") && port == Some(1420);
-
-    if !bundled_prod && !dev_local {
-        return Err(ferr(
-            origin_err_code,
-            "拒绝来自非随包本地页面的敏感请求",
-            false,
-            "reload_window",
-        ));
-    }
-
-    if !expected_paths.contains(&parsed.path()) {
-        return Err(ferr(
-            origin_err_code,
-            "当前页面路径与预期内置页面不匹配",
-            false,
-            "reload_window",
-        ));
-    }
-
-    Ok(())
-}
-
-#[inline(never)]
-pub(crate) fn verify_app_command_window(
-    window: &tauri::WebviewWindow,
-    allow_main: bool,
-    denied_msg: &str,
-    origin_err_code: FusionErrorCode,
-) -> Result<(), FusionError> {
-    let label = window.label();
-    let url = window.url().map_err(|_| {
-        ferr(
-            origin_err_code,
-            "无法读取调用窗口来源地址，已拒绝执行",
-            false,
-            "reload_window",
-        )
-    })?;
-    verify_app_window_origin(
-        label,
-        url.as_str(),
-        cfg!(debug_assertions),
-        allow_main,
-        denied_msg,
-        origin_err_code,
-    )
-}
+pub use crate::security::window_origin::{verify_app_command_window, verify_app_window_origin};
 
 /// Validates caller window label ∈ `{"dashboard", "main"}` and URL origin matches
 /// the bundled local application page (`dashboard.html` / `index.html`).

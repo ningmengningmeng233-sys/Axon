@@ -449,7 +449,7 @@ export function createWorkspaceRulesLoader(hooks: WorkspaceRulesLoaderHooks): Wo
   return { load, save, invalidateForWorkspace, getLoadedWsId: () => loadedWsId };
 }
 
-export const WINDOW_BEHAVIOR_CYCLE: ReadonlyArray<{
+const WINDOW_BEHAVIOR_CYCLE: ReadonlyArray<{
   mode: WindowBehavior;
   glyph: string;
   label: string;

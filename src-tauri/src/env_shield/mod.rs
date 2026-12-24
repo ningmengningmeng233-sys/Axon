@@ -99,11 +99,7 @@ pub struct AccountSlotDto {
     pub active_alert: Option<SlotSyncAlert>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlotAlertSummaryDto {
-    pub label: String,
-    pub alert: SlotSyncAlert,
-}
+pub use lingo_core::quota_types::SlotAlertSummaryDto;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvShieldSnapshotDto {
@@ -116,7 +112,7 @@ pub struct EnvShieldSnapshotDto {
     pub nodes: Vec<EnvNodeSummaryDto>,
     pub slots: Vec<AccountSlotDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub real_quotas: Option<Vec<crate::webquota::real_quota::AccountRealQuota>>,
+    pub real_quotas: Option<Vec<lingo_core::quota_types::AccountRealQuota>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_checks: Option<Vec<EnvCheckItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,25 +127,25 @@ pub fn verify_env_shield_window_label_and_url(
     label: &str,
     url_str: &str,
     is_dev: bool,
-) -> Result<(), crate::webquota::client_tx::FusionError> {
-    crate::webquota::client_tx::verify_app_window_origin(
+) -> Result<(), lingo_core::ipc_error::FusionError> {
+    crate::security::window_origin::verify_app_window_origin(
         label,
         url_str,
         is_dev,
         true,
         "当前窗口无权访问可信环境与真实额度控制面",
-        crate::webquota::client_tx::FusionErrorCode::Denied,
+        lingo_core::ipc_error::FusionErrorCode::Denied,
     )
 }
 
 pub fn verify_env_shield_command_window(
     window: &tauri::WebviewWindow,
-) -> Result<(), crate::webquota::client_tx::FusionError> {
-    crate::webquota::client_tx::verify_app_command_window(
+) -> Result<(), lingo_core::ipc_error::FusionError> {
+    crate::security::window_origin::verify_app_command_window(
         window,
         true,
         "当前窗口无权访问可信环境与真实额度控制面",
-        crate::webquota::client_tx::FusionErrorCode::Denied,
+        lingo_core::ipc_error::FusionErrorCode::Denied,
     )
 }
 

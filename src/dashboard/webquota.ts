@@ -1,12 +1,12 @@
 import { formatRelativeTime } from '../shared/format.ts';
 import {
   askConfirm,
+  extractDriftAlert,
   formatIpcError,
   ipc,
   isTauriRuntime,
   type AccountRealQuotaDto,
   type BatchOutcomeStatus,
-  type SlotSyncAlertDto,
   type WebQuotaBatchOutcome,
   type WebQuotaCheckItem,
   type WebQuotaHourlyPoint,
@@ -43,13 +43,6 @@ const OUTS: Record<BatchOutcomeStatus, [string, string]> = {
   unchanged: ['muted', '未改变'],
 };
 const TIERS: Record<string, string> = { ultra: 'Ultra', pro: 'Pro', free: '免费档', unknown: '待识别' };
-
-function readDashDrift(a: SlotSyncAlertDto | null | undefined): { expected: string; observed: string } | null {
-  if (!a || typeof a !== 'object') return null;
-  if ('kind' in a && a.kind === 'IdentityOrTierDrift') return a;
-  if ('IdentityOrTierDrift' in a && a.IdentityOrTierDrift) return a.IdentityOrTierDrift;
-  return null;
-}
 
 export function renderDashRealQuotaHtml(q: AccountRealQuotaDto): string {
   const mkBar = (lbl: string, pct: number | null, txt: string) => {
@@ -210,7 +203,7 @@ export function createDashboardWebQuotaSection(
     }
 
     const drifts = (snap?.slotAlerts ?? [])
-      .map((x) => ({ alias: x.accountAlias, d: readDashDrift(x.alert) }))
+      .map((x) => ({ alias: x.accountAlias, d: extractDriftAlert(x.alert) }))
       .filter((x): x is { alias: string; d: { expected: string; observed: string } } => x.d !== null);
     const driftHtml = drifts.length
       ? `<div class="fp-vb is-warn" role="alert"><b>检测到账号串位或套餐掉档，已冻结防覆盖：</b><span>${drifts.map((x) => `${escapeXml(x.alias)}(${escapeXml(x.d.expected)}→${escapeXml(x.d.observed)})`).join('；')}</span></div>`

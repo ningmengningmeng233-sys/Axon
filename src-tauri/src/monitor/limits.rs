@@ -1,4 +1,5 @@
 use crate::config::StoredLimitCredential;
+use crate::infra::http::{build_http_client_lenient, is_loopback_url};
 use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
 use futures_util::future::join_all;
@@ -165,43 +166,12 @@ fn num_f64(val: Option<&Value>) -> Option<f64> {
     None
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    bare == "localhost"
-        || bare == "127.0.0.1"
-        || bare == "::1"
-        || bare.starts_with("127.")
-}
-
-fn is_loopback_url(url: &str) -> bool {
-    reqwest::Url::parse(url.trim())
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(is_loopback_host))
-        .unwrap_or(false)
-}
-
 fn build_http_client_with_timeouts(
     proxy_url: Option<&str>,
     connect_timeout: Duration,
     total_timeout: Duration,
 ) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(total_timeout)
-        .no_proxy();
-    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(px) = reqwest::Proxy::all(p) {
-            let px = px.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-            builder = builder.proxy(px);
-        }
-    }
-    builder
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    build_http_client_lenient(proxy_url, connect_timeout, total_timeout)
 }
 
 fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
@@ -510,7 +480,7 @@ pub async fn refresh_all_limits_with_options(
 ) -> Vec<LimitProviderStatus> {
     let pm = proxy_mode.clone();
     let proxy_url = tokio::task::spawn_blocking(move || {
-        crate::tunnel::net_diag::resolve_proxy_url(&pm)
+        crate::infra::http::resolve_proxy_url(&pm)
     })
     .await
     .ok()

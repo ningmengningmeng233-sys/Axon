@@ -8,6 +8,7 @@ pub mod env_shield;
 pub use lingo_fingerprint as fingerprint;
 pub mod fs_ops;
 pub mod hub;
+pub mod infra;
 pub mod log_vault;
 pub mod mcp;
 pub mod monitor;
@@ -343,6 +344,12 @@ pub struct BallMenuState {
     pub theme: String,
 }
 
+pub struct ActiveWorkspace {
+    pub workspace_id: String,
+    pub path_guard: Arc<PathGuard>,
+    pub read_only: bool,
+}
+
 pub struct AppRuntimeState {
     paths: Option<AppDataPaths>,
     config: RwLock<AppConfig>,
@@ -350,9 +357,7 @@ pub struct AppRuntimeState {
     secrets: Arc<Mutex<SecretsBundle>>,
     limit_credentials: Arc<Mutex<HashMap<String, StoredLimitCredential>>>,
     needs_reauth_notice: bool,
-    active_workspace_id: RwLock<String>,
-    active_workspace_readonly: RwLock<bool>,
-    path_guard: RwLock<Arc<PathGuard>>,
+    active_workspace: RwLock<Arc<ActiveWorkspace>>,
     approval_gate: ApprovalGate,
     checkpoints: CheckpointStore,
     jobs: JobManager,
@@ -403,16 +408,12 @@ fn build_guard(root: &Path, cfg: &AppConfig, data: Option<&Path>, startup: bool)
 impl AppRuntimeState {
     fn change_extra(&self, path: PathBuf, add: bool) -> Result<(), AppError> {
         let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let _persist = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let active_ws = self.active_workspace_id();
-        let active_ro = *self
-            .active_workspace_readonly
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let current_ws = self.active_workspace();
+        let active_ws = current_ws.workspace_id.clone();
+        let active_ro = current_ws.read_only;
+        let current_root = current_ws.path_guard.canonical_root().to_path_buf();
         let active_full_auto_gate = self.approval_gate.is_workspace_full_auto(&active_ws);
-        let (guard, policies) = {
-            let mut config = self.config.write().unwrap_or_else(|p| p.into_inner());
-            let mut next = config.clone();
+        let (guard, policies) = self.try_update_config(|next| {
             if add {
                 if !path.is_absolute() {
                     return Err(AppError::Security("请选择本机项目目录".into()));
@@ -451,19 +452,22 @@ impl AppRuntimeState {
                 next.extra_workspaces.remove(idx);
             }
             let guard = build_guard(
-                self.path_guard().canonical_root(),
-                &next,
+                &current_root,
+                next,
                 self.paths.as_ref().map(|p| p.root.as_path()),
                 false,
             )?;
-            if let Some(paths) = &self.paths {
-                next.save(&paths.config_file)?;
-            }
             let policies = next.workspace_policies.clone();
-            *config = next;
-            (guard, policies)
-        };
-        *self.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&guard);
+            Ok((guard, policies))
+        })?;
+        *self
+            .active_workspace
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(ActiveWorkspace {
+            workspace_id: active_ws,
+            path_guard: Arc::clone(&guard),
+            read_only: active_ro,
+        });
         self.mcp_service.hot_swap_path_guard(guard);
         self.approval_gate.deny_all_and_clear_passes();
         self.approval_gate.clear_session_whitelist();
@@ -551,9 +555,11 @@ impl AppRuntimeState {
             secrets,
             limit_credentials: Arc::new(Mutex::new(HashMap::new())),
             needs_reauth_notice: false,
-            active_workspace_id: RwLock::new(ws_id),
-            active_workspace_readonly: RwLock::new(false),
-            path_guard: RwLock::new(guard),
+            active_workspace: RwLock::new(Arc::new(ActiveWorkspace {
+                workspace_id: ws_id,
+                path_guard: guard,
+                read_only: false,
+            })),
             approval_gate: gate,
             checkpoints,
             jobs,
@@ -590,7 +596,9 @@ impl AppRuntimeState {
         paths.ensure_dirs()?;
         let mut cfg = AppConfig::load_or_default(&paths.config_file)?;
         if crate::config::migrate_legacy_background_image(&mut cfg, &paths) {
-            let _ = cfg.save(&paths.config_file);
+            if let Err(err) = cfg.save(&paths.config_file) {
+                eprintln!("LingoHub legacy background migration save failed: {}", err);
+            }
         }
         let remote_config = Arc::new(crate::remote_config::RemoteConfigManager::load_cached(
             paths.remote_config_file(),
@@ -603,7 +611,9 @@ impl AppRuntimeState {
         let secrets_store = default_secrets_store(&paths);
         let (mut bundle, needs_reauth) = load_or_rotate_secrets(secrets_store.as_ref())?;
         if ensure_webquota_secrets(&mut bundle) {
-            let _ = secrets_store.save(&bundle);
+            if let Err(err) = secrets_store.save(&bundle) {
+                eprintln!("LingoHub webquota secrets persist failed: {}", err);
+            }
         }
         let loaded_limit_creds = secrets_store
             .load_limit_credentials()
@@ -669,7 +679,9 @@ impl AppRuntimeState {
             read_only,
             last_used_unix: now_unix_secs(),
         });
-        let _ = cfg.save(&paths.config_file);
+        if let Err(err) = cfg.save(&paths.config_file) {
+            log_vault.emit_log("WARN", "config", &format!("启动初始化配置落盘失败: {}", err));
+        }
         gate.sync_workspace_policies(&cfg.workspace_policies);
 
         let auth = Arc::new(AuthContext::new(
@@ -726,9 +738,11 @@ impl AppRuntimeState {
             secrets,
             limit_credentials,
             needs_reauth_notice: needs_reauth,
-            active_workspace_id: RwLock::new(ws_id),
-            active_workspace_readonly: RwLock::new(read_only),
-            path_guard: RwLock::new(guard),
+            active_workspace: RwLock::new(Arc::new(ActiveWorkspace {
+                workspace_id: ws_id,
+                path_guard: guard,
+                read_only,
+            })),
             approval_gate: gate,
             checkpoints,
             jobs,
@@ -771,19 +785,25 @@ impl AppRuntimeState {
         folder_name: &str,
         tool: &str,
     ) -> McpClientConnectedEvent {
-        let is_first = {
-            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+        let is_first = match self.try_update_config_if(|cfg| {
             let mut pol = cfg.policy_for_workspace(ws_id);
             let first = !pol.first_connected_announced;
             if first {
                 pol.first_connected_announced = true;
                 cfg.set_workspace_policy(ws_id, pol);
             }
-            first
+            Ok((first, first))
+        }) {
+            Ok(first) => first,
+            Err(err) => {
+                self.log_vault.emit_log(
+                    "WARN",
+                    "config",
+                    &format!("记录首次 MCP 连接状态保存失败: {}", err),
+                );
+                false
+            }
         };
-        if is_first {
-            self.persist_config();
-        }
         let ev = McpClientConnectedEvent {
             workspace_id: ws_id.to_string(),
             workspace_name: folder_name.to_string(),
@@ -816,11 +836,17 @@ impl AppRuntimeState {
             .tunnel_kind
     }
 
+    pub fn active_workspace(&self) -> Arc<ActiveWorkspace> {
+        Arc::clone(
+            &self
+                .active_workspace
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
     pub fn active_workspace_id(&self) -> String {
-        self.active_workspace_id
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.active_workspace().workspace_id.clone()
     }
 
     pub fn approval_gate(&self) -> &ApprovalGate {
@@ -832,7 +858,7 @@ impl AppRuntimeState {
     }
 
     pub fn path_guard(&self) -> Arc<PathGuard> {
-        Arc::clone(&self.path_guard.read().unwrap_or_else(|p| p.into_inner()))
+        Arc::clone(&self.active_workspace().path_guard)
     }
 
     pub fn auth(&self) -> &Arc<AuthContext> {
@@ -852,9 +878,9 @@ impl AppRuntimeState {
     }
 
     pub fn get_workspace_rules(&self) -> Result<WorkspaceRulesPayload, AppError> {
-        let ws_id = self.active_workspace_id();
-        let guard = self.path_guard();
-        let root = guard.canonical_root().to_path_buf();
+        let ws = self.active_workspace();
+        let ws_id = ws.workspace_id.clone();
+        let root = ws.path_guard.canonical_root().to_path_buf();
         let workspace_name = root
             .file_name()
             .and_then(|n| n.to_str())
@@ -903,14 +929,25 @@ impl AppRuntimeState {
         rules_text: &str,
     ) -> Result<WorkspaceRulesPayload, AppError> {
         let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let guard = self.path_guard();
-        let root = guard.canonical_root().to_path_buf();
+        let current_ws = self.active_workspace();
+        let root = current_ws.path_guard.canonical_root().to_path_buf();
         let lingo_dir = root.join(".lingo");
         std::fs::create_dir_all(&lingo_dir)?;
         crate::config::atomic_write_bytes(&lingo_dir.join("ignore"), ignore_text.as_bytes())?;
-        let new_guard = build_guard(&root, &self.config.read().unwrap_or_else(|p| p.into_inner()),
-            self.paths.as_ref().map(|p| p.root.as_path()), false)?;
-        *self.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_guard);
+        let new_guard = build_guard(
+            &root,
+            &self.config.read().unwrap_or_else(|p| p.into_inner()),
+            self.paths.as_ref().map(|p| p.root.as_path()),
+            false,
+        )?;
+        *self
+            .active_workspace
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(ActiveWorkspace {
+            workspace_id: current_ws.workspace_id.clone(),
+            path_guard: Arc::clone(&new_guard),
+            read_only: current_ws.read_only,
+        });
         self.mcp_service.hot_swap_path_guard(new_guard);
 
         crate::config::atomic_write_bytes(&lingo_dir.join("rules.md"), rules_text.as_bytes())?;
@@ -921,11 +958,9 @@ impl AppRuntimeState {
 
     pub fn snapshot(&self) -> AppStateSnapshot {
         let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let ws_id = self.active_workspace_id();
-        let ro = *self
-            .active_workspace_readonly
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let active_ws = self.active_workspace();
+        let ws_id = active_ws.workspace_id.clone();
+        let ro = active_ws.read_only;
         let theme = cfg.normalized_theme();
         let ws_policy = cfg.policy_for_workspace(&ws_id);
         let port = *self.mcp_port.read().unwrap_or_else(|p| p.into_inner());
@@ -1098,41 +1133,41 @@ impl AppRuntimeState {
         workspace_id: Option<&str>,
         enabled: bool,
     ) -> Result<(String, bool), String> {
-        let active_ws = self.active_workspace_id();
+        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let current_ws = self.active_workspace();
+        let active_ws = current_ws.workspace_id.clone();
         let explicit_ws = workspace_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let sync_all_extra = explicit_ws.is_none();
         let ws_id = explicit_ws.unwrap_or_else(|| active_ws.clone());
-        let is_active_ro = ws_id == active_ws
-            && *self
-                .active_workspace_readonly
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-        let extra_ws_ids = {
-            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
-            let mut pol = cfg.policy_for_workspace(&ws_id);
-            if enabled && (pol.read_only || is_active_ro) {
-                return Err("当前工作区为只读模式，无法开启全自动审批".to_string());
-            }
-            pol.full_auto = enabled;
-            if enabled {
-                pol.trusted_auto_approve = true;
-            }
-            let extra_ws_ids = if sync_all_extra {
-                sync_extra_workspaces_full_auto(&mut cfg, &active_ws, &ws_id, enabled).0
-            } else {
-                Vec::new()
-            };
-            cfg.set_workspace_policy(&ws_id, pol);
-            extra_ws_ids
-        };
+        let is_active_ro = ws_id == active_ws && current_ws.read_only;
+        let extra_ws_ids = self
+            .try_update_config(|cfg| {
+                let mut pol = cfg.policy_for_workspace(&ws_id);
+                if enabled && (pol.read_only || is_active_ro) {
+                    return Err(AppError::State(
+                        "当前工作区为只读模式，无法开启全自动审批".to_string(),
+                    ));
+                }
+                pol.full_auto = enabled;
+                if enabled {
+                    pol.trusted_auto_approve = true;
+                }
+                let extra_ws_ids = if sync_all_extra {
+                    sync_extra_workspaces_full_auto(cfg, &active_ws, &ws_id, enabled).0
+                } else {
+                    Vec::new()
+                };
+                cfg.set_workspace_policy(&ws_id, pol);
+                Ok(extra_ws_ids)
+            })
+            .map_err(|e| e.to_string())?;
         self.approval_gate.set_workspace_full_auto(&ws_id, enabled);
         for extra_id in extra_ws_ids {
             self.approval_gate.set_workspace_full_auto(&extra_id, enabled);
         }
-        self.persist_config();
         let now_full_auto = self.approval_gate.is_workspace_full_auto(&ws_id);
         Ok((ws_id, now_full_auto))
     }
@@ -1165,12 +1200,80 @@ impl AppRuntimeState {
         Ok(self.owner_notes.enqueue(clean_tag, message, mode_str, "owner"))
     }
 
-    fn persist_config(&self) {
-        let _guard = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(ref paths) = self.paths {
-            let cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
-            let _ = cfg.save(&paths.config_file);
+    pub fn try_update_config_if<R>(
+        &self,
+        mutate: impl FnOnce(&mut AppConfig) -> Result<(bool, R), AppError>,
+    ) -> Result<R, AppError> {
+        let _persist = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next_cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let (changed, res) = mutate(&mut next_cfg)?;
+        if changed {
+            if let Some(ref paths) = self.paths {
+                next_cfg.save(&paths.config_file)?;
+            }
+            *self.config.write().unwrap_or_else(|p| p.into_inner()) = next_cfg;
         }
+        Ok(res)
+    }
+
+    pub fn try_update_config<R>(
+        &self,
+        mutate: impl FnOnce(&mut AppConfig) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        self.try_update_config_if(|cfg| mutate(cfg).map(|res| (true, res)))
+    }
+
+    pub fn update_config<R>(&self, mutate: impl FnOnce(&mut AppConfig) -> R) -> Result<R, AppError> {
+        self.try_update_config(|cfg| Ok(mutate(cfg)))
+    }
+
+    pub fn set_active_workspace_readonly(
+        &self,
+        read_only: bool,
+    ) -> Result<(String, bool, usize), AppError> {
+        let ws_id = {
+            let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let current = self.active_workspace();
+            let ws_id = current.workspace_id.clone();
+            self.update_config(|cfg| {
+                let mut pol = cfg.policy_for_workspace(&ws_id);
+                pol.read_only = read_only;
+                if read_only {
+                    pol.full_auto = false;
+                }
+                cfg.set_workspace_policy(&ws_id, pol);
+                if let Some(bm) = cfg
+                    .recent_workspaces
+                    .iter_mut()
+                    .find(|b| b.workspace_id == ws_id)
+                {
+                    bm.read_only = read_only;
+                }
+            })?;
+            *self
+                .active_workspace
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Arc::new(ActiveWorkspace {
+                workspace_id: ws_id.clone(),
+                path_guard: Arc::clone(&current.path_guard),
+                read_only,
+            });
+            self.mcp_service.set_read_only(read_only);
+            ws_id
+        };
+        let denied = if read_only {
+            self.approval_gate.deny_all_and_clear_passes()
+        } else {
+            0
+        };
+        let latest_policies = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_policies
+            .clone();
+        self.approval_gate.sync_workspace_policies(&latest_policies);
+        Ok((ws_id, read_only, denied))
     }
 
     fn persist_secrets(&self) -> Result<(), AppError> {
@@ -1287,89 +1390,124 @@ impl AppRuntimeState {
     }
 }
 
+pub fn switch_workspace_sync(
+    state: &AppRuntimeState,
+    new_root: &Path,
+    terminate_old_jobs: bool,
+) -> Result<SwitchWorkspaceOutcome, AppError> {
+    let outcome = {
+        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let canonical = PathGuard::new(new_root)?.canonical_root().to_owned();
+        PathGuard::check_project_root(&canonical)?;
+        let old_ws_id = state.active_workspace().workspace_id.clone();
+
+        let mut settings = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        settings
+            .extra_workspaces
+            .retain(|p| compute_workspace_id(p) != compute_workspace_id(&canonical));
+        let new_guard = build_guard(
+            &canonical,
+            &settings,
+            state.paths.as_ref().map(|p| p.root.as_path()),
+            false,
+        )?;
+        let new_ws_id = compute_workspace_id(new_guard.canonical_root());
+
+        let target_path = Some(new_guard.canonical_root().to_string_lossy().into_owned());
+        let active_jobs = state.jobs.active_job_count(&old_ws_id);
+        if active_jobs > 0 && !terminate_old_jobs {
+            return Ok(SwitchWorkspaceOutcome {
+                switched: false,
+                requires_job_confirm: true,
+                active_job_count: active_jobs,
+                workspace_id: old_ws_id,
+                previous_workspace_id: None,
+                target_path,
+            });
+        }
+
+        if active_jobs > 0 && terminate_old_jobs {
+            let _ = state.jobs.kill_workspace_jobs(&old_ws_id);
+        }
+
+        let new_extra = settings.extra_workspaces;
+        let canonical_root = new_guard.canonical_root().to_path_buf();
+        let ws_policy = state.update_config(|cfg| {
+            let pol = cfg.policy_for_workspace(&new_ws_id);
+            cfg.extra_workspaces = new_extra;
+            cfg.active_workspace = Some(canonical_root.clone());
+            cfg.set_workspace_policy(&new_ws_id, pol.clone());
+            cfg.record_workspace(WorkspaceBookmark {
+                workspace_id: new_ws_id.clone(),
+                path: canonical_root,
+                read_only: pol.read_only,
+                last_used_unix: now_unix_secs(),
+            });
+            pol
+        })?;
+        let read_only = ws_policy.read_only;
+
+        // Always clear session whitelist & deny pending approvals in old workspace on switch; preserve tunnel & MCP token!
+        state.approval_gate.deny_all_and_clear_passes();
+        state.approval_gate.clear_session_whitelist();
+        *state
+            .last_mcp_connected
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        *state
+            .active_workspace
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(ActiveWorkspace {
+            workspace_id: new_ws_id.clone(),
+            path_guard: Arc::clone(&new_guard),
+            read_only,
+        });
+
+        state
+            .mcp_service
+            .swap_workspace(new_guard, new_ws_id.clone(), read_only);
+        state.mcp_service.update_policy(McpToolsPolicy {
+            auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
+            auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
+        });
+
+        SwitchWorkspaceOutcome {
+            switched: true,
+            requires_job_confirm: false,
+            active_job_count: 0,
+            workspace_id: new_ws_id,
+            previous_workspace_id: Some(old_ws_id),
+            target_path,
+        }
+    };
+    let latest_policies = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .workspace_policies
+        .clone();
+    state.approval_gate.sync_workspace_policies(&latest_policies);
+
+    Ok(outcome)
+}
+
+async fn switch_workspace_async(
+    state: Arc<AppRuntimeState>,
+    new_root: PathBuf,
+    terminate_old_jobs: bool,
+) -> Result<SwitchWorkspaceOutcome, AppError> {
+    tokio::task::spawn_blocking(move || switch_workspace_sync(&state, &new_root, terminate_old_jobs))
+        .await
+        .map_err(|e| AppError::Platform(format!("切换工作区任务异常终止: {}", e)))?
+}
+
 pub async fn switch_workspace(
     state: &AppRuntimeState,
     new_root: &Path,
     terminate_old_jobs: bool,
 ) -> Result<SwitchWorkspaceOutcome, AppError> {
-    let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let canonical = PathGuard::new(new_root)?.canonical_root().to_owned();
-    PathGuard::check_project_root(&canonical)?;
-    let mut settings = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
-    settings.extra_workspaces.retain(|p| compute_workspace_id(p) != compute_workspace_id(&canonical));
-    let new_guard = build_guard(&canonical, &settings, state.paths.as_ref().map(|p| p.root.as_path()), false)?;
-    let new_ws_id = compute_workspace_id(new_guard.canonical_root());
-    let old_ws_id = state.active_workspace_id();
-
-    let target_path = Some(new_guard.canonical_root().to_string_lossy().into_owned());
-    let active_jobs = state.jobs.active_job_count(&old_ws_id);
-    if active_jobs > 0 && !terminate_old_jobs {
-        return Ok(SwitchWorkspaceOutcome {
-            switched: false,
-            requires_job_confirm: true,
-            active_job_count: active_jobs,
-            workspace_id: old_ws_id,
-            previous_workspace_id: None,
-            target_path,
-        });
-    }
-
-    if active_jobs > 0 && terminate_old_jobs {
-        let _ = state.jobs.kill_workspace_jobs(&old_ws_id);
-    }
-
-    // Always clear session whitelist & deny pending approvals in old workspace on switch; preserve tunnel & MCP token!
-    state.approval_gate.deny_all_and_clear_passes();
-    state.approval_gate.clear_session_whitelist();
-    *state
-        .last_mcp_connected
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = None;
-
-    let (ws_policy, all_policies) = {
-        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-        let pol = cfg.policy_for_workspace(&new_ws_id);
-        cfg.extra_workspaces = settings.extra_workspaces;
-        cfg.active_workspace = Some(new_guard.canonical_root().to_path_buf());
-        cfg.set_workspace_policy(&new_ws_id, pol.clone());
-        cfg.record_workspace(WorkspaceBookmark {
-            workspace_id: new_ws_id.clone(),
-            path: new_guard.canonical_root().to_path_buf(),
-            read_only: pol.read_only,
-            last_used_unix: now_unix_secs(),
-        });
-        (pol, cfg.workspace_policies.clone())
-    };
-    let read_only = ws_policy.read_only;
-    state.approval_gate.sync_workspace_policies(&all_policies);
-
-    *state.path_guard.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&new_guard);
-    *state
-        .active_workspace_id
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = new_ws_id.clone();
-    *state
-        .active_workspace_readonly
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = read_only;
-
-    state
-        .mcp_service
-        .swap_workspace(new_guard, new_ws_id.clone(), read_only);
-    state.mcp_service.update_policy(McpToolsPolicy {
-        auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
-        auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
-    });
-    state.persist_config();
-
-    Ok(SwitchWorkspaceOutcome {
-        switched: true,
-        requires_job_confirm: false,
-        active_job_count: 0,
-        workspace_id: new_ws_id,
-        previous_workspace_id: Some(old_ws_id),
-        target_path,
-    })
+    switch_workspace_sync(state, new_root, terminate_old_jobs)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2074,11 +2212,15 @@ fn show_or_create_window_bg(
                     app.try_state::<Arc<AppRuntimeState>>(),
                     crate::platform::capture_window_bounds(&existing),
                 ) {
-                    {
-                        let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                    if let Err(err) = st.update_config(|cfg| {
                         cfg.panel_bounds = Some(bounds);
+                    }) {
+                        st.log_vault.emit_log(
+                            "WARN",
+                            "config",
+                            &format!("隐藏主面板时保存窗口位置失败: {}", err),
+                        );
                     }
-                    st.persist_config();
                 }
             }
             let _ = existing.hide();
@@ -2310,8 +2452,7 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
             if !check_cloud_allowed_or_warn(&app, &state) {
                 return;
             }
-            let (chosen, proxy_mode) = {
-                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let (chosen, proxy_mode) = match state.update_config(|cfg| {
                 let kind = cfg.tunnel_kind;
                 cfg.last_active_tunnel_kind = if kind == TunnelKind::None {
                     None
@@ -2319,8 +2460,18 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
                     Some(kind)
                 };
                 (kind, cfg.proxy_mode.clone())
+            }) {
+                Ok(v) => v,
+                Err(err) => {
+                    state.log_vault.emit_log(
+                        "WARN",
+                        "config",
+                        &format!("保存通道启动配置失败: {}", err),
+                    );
+                    let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+                    (cfg.tunnel_kind, cfg.proxy_mode.clone())
+                }
             };
-            state.persist_config();
             let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
             let provider = state.build_tunnel_provider(chosen);
             let _ = state
@@ -2328,11 +2479,15 @@ fn trigger_tunnel_toggle_async(app: AppHandle, state: Arc<AppRuntimeState>) {
                 .start_with_provider(chosen, port, proxy_mode, provider, Some(cb))
                 .await;
         } else {
-            {
-                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            if let Err(err) = state.update_config(|cfg| {
                 cfg.last_active_tunnel_kind = None;
+            }) {
+                state.log_vault.emit_log(
+                    "WARN",
+                    "config",
+                    &format!("保存通道关闭状态失败: {}", err),
+                );
             }
-            state.persist_config();
             let _ = state.tunnel_manager.stop(Some(cb)).await;
         }
     });
@@ -2374,14 +2529,19 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
                 if let Some((bx, by)) = crate::platform::default_ball_position(&ball_win) {
                     crate::platform::set_window_pos_physical(&ball_win, bx, by);
                     if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                        {
-                            let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
-                            cfg.show_ball = true;
-                            cfg.ball_position = Some((bx, by));
-                        }
                         let st_bg = Arc::clone(st.inner());
-                        let _ =
-                            tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = st_bg.update_config(|cfg| {
+                                cfg.show_ball = true;
+                                cfg.ball_position = Some((bx, by));
+                            }) {
+                                st_bg.log_vault.emit_log(
+                                    "WARN",
+                                    "config",
+                                    &format!("重置悬浮球位置保存失败: {}", err),
+                                );
+                            }
+                        });
                     }
                 }
                 let _ = ball_win.show();
@@ -2390,10 +2550,19 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
         }
         "toggle_ball" => {
             if let Some(st) = app.try_state::<Arc<AppRuntimeState>>() {
-                let next_show = {
-                    let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
+                let next_show = match st.update_config(|cfg| {
                     cfg.show_ball = !cfg.show_ball;
                     cfg.show_ball
+                }) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        st.log_vault.emit_log(
+                            "WARN",
+                            "config",
+                            &format!("切换悬浮球显示状态保存失败: {}", err),
+                        );
+                        st.config.read().unwrap_or_else(|p| p.into_inner()).show_ball
+                    }
                 };
                 if let Some(ball_win) = app.get_webview_window("ball") {
                     if next_show {
@@ -2402,8 +2571,6 @@ fn handle_menu_action(app: &AppHandle, id: &str) {
                         let _ = ball_win.hide();
                     }
                 }
-                let st_bg = Arc::clone(st.inner());
-                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
                 let _ = app.emit(EVENT_BALL_VISIBILITY, next_show);
             }
         }
@@ -2713,14 +2880,10 @@ pub(crate) fn resolve_approval_core(
 
     let ok = if full_auto_req {
         let is_ro = {
-            let active_ws = state.active_workspace_id();
-            let active_ro = *state
-                .active_workspace_readonly
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
+            let active_ws_snap = state.active_workspace();
             let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
             cfg.policy_for_workspace(&target_ws_id).read_only
-                || (target_ws_id == active_ws && active_ro)
+                || (target_ws_id == active_ws_snap.workspace_id && active_ws_snap.read_only)
         };
         if is_ro || !state.approval_gate.resolve_with_full_auto(id, true) {
             return Ok(ResolveApprovalOutcome {
@@ -2758,63 +2921,63 @@ pub(crate) fn resolve_approval_core(
     let latest_prefixes = state
         .approval_gate
         .list_allowed_command_prefixes(&target_ws_id);
-    let active_ws = state.active_workspace_id();
-    let active_ro = *state
-        .active_workspace_readonly
-        .read()
-        .unwrap_or_else(|p| p.into_inner());
-    let mut policy_dirty = false;
-    let mut linked_full_auto_ws_ids = Vec::new();
-    {
-        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-        let mut pol = cfg.policy_for_workspace(&target_ws_id);
-        if now_full_auto {
-            if !pol.full_auto {
-                pol.full_auto = true;
-                policy_dirty = true;
+    let active_ws_snap = state.active_workspace();
+    let active_ws = active_ws_snap.workspace_id.clone();
+    let active_ro = active_ws_snap.read_only;
+    let (policy_dirty, linked_full_auto_ws_ids) = state
+        .try_update_config_if(|cfg| {
+            let mut policy_dirty = false;
+            let mut linked_full_auto_ws_ids = Vec::new();
+            let mut pol = cfg.policy_for_workspace(&target_ws_id);
+            if now_full_auto {
+                if !pol.full_auto {
+                    pol.full_auto = true;
+                    policy_dirty = true;
+                }
+                if !pol.trusted_auto_approve {
+                    pol.trusted_auto_approve = true;
+                    policy_dirty = true;
+                }
             }
-            if !pol.trusted_auto_approve {
+            if now_trusted && !pol.trusted_auto_approve {
                 pol.trusted_auto_approve = true;
                 policy_dirty = true;
             }
-        }
-        if now_trusted && !pol.trusted_auto_approve {
-            pol.trusted_auto_approve = true;
-            policy_dirty = true;
-        }
-        if pol.allowed_command_prefixes != latest_prefixes {
-            pol.allowed_command_prefixes = latest_prefixes;
-            policy_dirty = true;
-        }
-        if policy_dirty {
-            cfg.set_workspace_policy(&target_ws_id, pol);
-        }
-        if now_full_auto {
-            if active_ws != target_ws_id {
-                let mut active_pol = cfg.policy_for_workspace(&active_ws);
-                if !active_ro && !active_pol.read_only {
-                    if !active_pol.full_auto || !active_pol.trusted_auto_approve {
-                        active_pol.full_auto = true;
-                        active_pol.trusted_auto_approve = true;
-                        cfg.set_workspace_policy(&active_ws, active_pol);
-                        policy_dirty = true;
-                    }
-                    linked_full_auto_ws_ids.push(active_ws.clone());
-                }
-            }
-            let (extra_ids, extra_changed) =
-                sync_extra_workspaces_full_auto(&mut cfg, &active_ws, &target_ws_id, true);
-            if extra_changed {
+            if pol.allowed_command_prefixes != latest_prefixes {
+                pol.allowed_command_prefixes = latest_prefixes;
                 policy_dirty = true;
             }
-            linked_full_auto_ws_ids.extend(extra_ids);
-            if target_ws_id != active_ws {
-                let active_after = cfg.policy_for_workspace(&active_ws);
-                cfg.auto_approve_readonly_cmds = active_after.auto_approve_readonly_cmds;
-                cfg.auto_approve_normal_writes = active_after.auto_approve_normal_writes;
+            if policy_dirty {
+                cfg.set_workspace_policy(&target_ws_id, pol);
             }
-        }
-    }
+            if now_full_auto {
+                if active_ws != target_ws_id {
+                    let mut active_pol = cfg.policy_for_workspace(&active_ws);
+                    if !active_ro && !active_pol.read_only {
+                        if !active_pol.full_auto || !active_pol.trusted_auto_approve {
+                            active_pol.full_auto = true;
+                            active_pol.trusted_auto_approve = true;
+                            cfg.set_workspace_policy(&active_ws, active_pol);
+                            policy_dirty = true;
+                        }
+                        linked_full_auto_ws_ids.push(active_ws.clone());
+                    }
+                }
+                let (extra_ids, extra_changed) =
+                    sync_extra_workspaces_full_auto(cfg, &active_ws, &target_ws_id, true);
+                if extra_changed {
+                    policy_dirty = true;
+                }
+                linked_full_auto_ws_ids.extend(extra_ids);
+                if target_ws_id != active_ws {
+                    let active_after = cfg.policy_for_workspace(&active_ws);
+                    cfg.auto_approve_readonly_cmds = active_after.auto_approve_readonly_cmds;
+                    cfg.auto_approve_normal_writes = active_after.auto_approve_normal_writes;
+                }
+            }
+            Ok((policy_dirty, (policy_dirty, linked_full_auto_ws_ids)))
+        })
+        .map_err(|e| e.to_string())?;
     for ws_id in linked_full_auto_ws_ids {
         state.approval_gate.set_workspace_full_auto(&ws_id, true);
     }
@@ -2845,6 +3008,45 @@ mod commands {
         }
     }
 
+    trait FromJoinError {
+        fn from_join_error(err: tokio::task::JoinError) -> Self;
+    }
+
+    impl FromJoinError for AppError {
+        fn from_join_error(err: tokio::task::JoinError) -> Self {
+            AppError::Platform(format!("后台任务异常终止: {}", err))
+        }
+    }
+
+    impl FromJoinError for crate::webquota::client_tx::FusionError {
+        fn from_join_error(err: tokio::task::JoinError) -> Self {
+            crate::webquota::client_tx::ferr(
+                crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                &format!("后台任务异常终止: {}", err),
+                true,
+                "retry_later",
+            )
+        }
+    }
+
+    impl FromJoinError for String {
+        fn from_join_error(err: tokio::task::JoinError) -> Self {
+            format!("后台任务异常终止: {}", err)
+        }
+    }
+
+    async fn spawn_blocking_ipc<T, E, F>(f: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: FromJoinError + Send + 'static,
+        F: FnOnce() -> Result<T, E> + Send + 'static,
+    {
+        match tokio::task::spawn_blocking(f).await {
+            Ok(res) => res,
+            Err(join_err) => Err(E::from_join_error(join_err)),
+        }
+    }
+
     #[tauri::command]
     pub fn get_app_state(state: State<'_, Arc<AppRuntimeState>>) -> AppStateSnapshot {
         state.snapshot()
@@ -2856,9 +3058,12 @@ mod commands {
         new_root: String,
         terminate_old_jobs: bool,
     ) -> Result<SwitchWorkspaceOutcome, AppError> {
-        let outcome =
-            super::switch_workspace(state.inner(), Path::new(&new_root), terminate_old_jobs)
-                .await?;
+        let outcome = super::switch_workspace_async(
+            Arc::clone(state.inner()),
+            PathBuf::from(&new_root),
+            terminate_old_jobs,
+        )
+        .await?;
         emit_ball_state(&app, state.inner(), "");
         if outcome.switched {
             let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.workspace_id);
@@ -2871,37 +3076,16 @@ mod commands {
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
         read_only: bool,
-    ) -> bool {
-        *state
-            .active_workspace_readonly
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = read_only;
-        state.mcp_service.set_read_only(read_only);
-        let ws_id = state.active_workspace_id();
-        if read_only {
-            let denied = state.approval_gate.deny_all_and_clear_passes();
-            if denied > 0 && state.approval_gate.next_pending_request().is_none() {
-                if let Some(win) = app.get_webview_window("approve") {
-                    let _ = win.destroy();
-                }
+    ) -> Result<bool, AppError> {
+        let (ws_id, actual_ro, denied) = state.set_active_workspace_readonly(read_only)?;
+        if actual_ro && denied > 0 && state.approval_gate.next_pending_request().is_none() {
+            if let Some(win) = app.get_webview_window("approve") {
+                let _ = win.destroy();
             }
         }
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            let mut pol = cfg.policy_for_workspace(&ws_id);
-            pol.read_only = read_only;
-            if read_only {
-                pol.full_auto = false;
-            }
-            cfg.set_workspace_policy(&ws_id, pol);
-            state
-                .approval_gate
-                .sync_workspace_policies(&cfg.workspace_policies);
-        }
-        state.persist_config();
         let _ = app.emit(EVENT_WORKSPACE_CHANGED, &ws_id);
         emit_ball_state(&app, state.inner(), "");
-        read_only
+        Ok(actual_ro)
     }
 
     pub async fn trigger_kill_switch(
@@ -2934,14 +3118,12 @@ mod commands {
         kind: Option<TunnelKind>,
     ) -> Result<TunnelState, AppError> {
         state.ensure_cloud_connection_allowed()?;
-        let chosen = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let chosen = state.update_config(|cfg| {
             let k = kind.unwrap_or(cfg.tunnel_kind);
             cfg.tunnel_kind = k;
             cfg.last_active_tunnel_kind = if k == TunnelKind::None { None } else { Some(k) };
             k
-        };
-        state.persist_config();
+        })?;
 
         let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
         let proxy_mode = state
@@ -2967,15 +3149,13 @@ mod commands {
         app: AppHandle,
         state: Arc<AppRuntimeState>,
     ) -> Result<TunnelState, AppError> {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.last_active_tunnel_kind = None;
-        }
+        })?;
         *state
             .last_mcp_connected
             .write()
             .unwrap_or_else(|p| p.into_inner()) = None;
-        state.persist_config();
         let app_cb = app.clone();
         let state_cb = Arc::clone(state.inner());
         let cb = Arc::new(move |ts: &TunnelState| {
@@ -2990,127 +3170,175 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         payload: SaveSettingsPayload,
     ) -> Result<AppStateSnapshot, AppError> {
-        let mut tunnel_kind_changed = false;
-        let mut skin_changed = false;
-        let mut theme_dark_opt: Option<bool> = None;
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(k) = payload.tunnel_kind {
+        let SaveSettingsPayload {
+            tunnel_kind,
+            proxy_mode,
+            port,
+            auto_approve_readonly_cmds,
+            auto_approve_normal_writes,
+            skin,
+            theme,
+            ngrok_domain,
+            custom_tunnel_url,
+            custom_tunnel_kind,
+            custom_tunnel_bin,
+            custom_tunnel_server,
+            custom_tunnel_config,
+            cf_named_tunnel,
+            auto_connect,
+            show_ball,
+            daily_budget_amount,
+            daily_budget_currency,
+            task_watchdog_enabled,
+            task_watchdog_sound,
+            ball_opacity,
+            ball_size,
+            ball_menu_shortcuts,
+            ngrok_authtoken,
+            cloudflare_token,
+            custom_token,
+            keep_awake_on_tunnel,
+            lan_gate_pin,
+            pinky_bridge_enabled,
+        } = payload;
+
+        let active_ws_snap = state.active_workspace();
+        let ws_id = active_ws_snap.workspace_id.clone();
+        let ro = active_ws_snap.read_only;
+
+        struct SaveSettingsEffects {
+            tunnel_kind_changed: bool,
+            skin_changed: bool,
+            theme_dark_opt: Option<bool>,
+            proxy_mode_updated: Option<crate::config::ProxyMode>,
+            pinky_bridge_updated: Option<bool>,
+            show_ball_updated: Option<bool>,
+            task_watchdog_enabled: Option<bool>,
+            task_watchdog_sound: Option<bool>,
+            ball_size_updated: Option<String>,
+            prefs_payload: Option<BallPrefsPayload>,
+            ws_policy: WorkspaceSafetyPolicy,
+            all_policies: HashMap<String, WorkspaceSafetyPolicy>,
+        }
+
+        let effects = state.update_config(|cfg| {
+            let mut tunnel_kind_changed = false;
+            let mut skin_changed = false;
+            let mut theme_dark_opt: Option<bool> = None;
+            let mut proxy_mode_updated = None;
+            let mut pinky_bridge_updated = None;
+            let mut show_ball_updated = None;
+            let mut wd_enabled_updated = None;
+            let mut wd_sound_updated = None;
+            let mut ball_size_updated = None;
+
+            if let Some(k) = tunnel_kind {
                 if cfg.tunnel_kind != k {
                     tunnel_kind_changed = true;
                 }
                 cfg.tunnel_kind = k;
             }
-            if let Some(pm) = payload.proxy_mode {
+            if let Some(pm) = proxy_mode {
                 cfg.proxy_mode = pm.clone();
-                state.tunnel_manager.set_proxy_mode(pm);
+                proxy_mode_updated = Some(pm);
             }
-            if let Some(ka) = payload.keep_awake_on_tunnel {
+            if let Some(ka) = keep_awake_on_tunnel {
                 cfg.keep_awake_on_tunnel = ka;
             }
-            if let Some(pin) = payload.lan_gate_pin {
+            if let Some(pin) = lan_gate_pin {
                 let t = pin.trim().chars().take(12).collect::<String>();
                 cfg.lan_gate_pin = if t.is_empty() { None } else { Some(t) };
             }
-            if let Some(p) = payload.port {
+            if let Some(p) = port {
                 cfg.port = p;
             }
-            if let Some(v) = payload.auto_approve_readonly_cmds {
+            if let Some(v) = auto_approve_readonly_cmds {
                 cfg.auto_approve_readonly_cmds = v;
             }
-            if let Some(v) = payload.auto_approve_normal_writes {
+            if let Some(v) = auto_approve_normal_writes {
                 cfg.auto_approve_normal_writes = v;
             }
-            if let Some(s) = payload.skin {
+            if let Some(s) = skin {
                 cfg.skin = s;
                 skin_changed = true;
             }
-            if let Some(t) = payload.theme {
+            if let Some(t) = theme {
                 let norm = t.trim().to_ascii_lowercase();
                 if norm == "light" || norm == "dark" || norm == "obsidian" {
                     theme_dark_opt = Some(norm != "light");
                     cfg.theme = norm;
                 }
             }
-            if let Some(dom) = payload.ngrok_domain {
+            if let Some(dom) = ngrok_domain {
                 cfg.ngrok_domain = crate::tunnel::ngrok_native::normalize_ngrok_domain(&dom);
             }
-            if let Some(u) = payload.custom_tunnel_url {
+            if let Some(u) = custom_tunnel_url {
                 let t = u.trim().to_string();
                 cfg.custom_tunnel_url = if t.is_empty() { None } else { Some(t) };
             }
-            if let Some(k) = payload.custom_tunnel_kind {
+            if let Some(k) = custom_tunnel_kind {
                 let t = k.trim().to_string();
                 cfg.custom_tunnel_kind = if t.is_empty() { None } else { Some(t) };
             }
-            if let Some(b) = payload.custom_tunnel_bin {
+            if let Some(b) = custom_tunnel_bin {
                 let t = b.to_string_lossy().trim().to_string();
                 cfg.custom_tunnel_bin = if t.is_empty() { None } else { Some(PathBuf::from(t)) };
             }
-            if let Some(s) = payload.custom_tunnel_server {
+            if let Some(s) = custom_tunnel_server {
                 let t = s.trim().to_string();
                 cfg.custom_tunnel_server = if t.is_empty() { None } else { Some(t) };
             }
-            if let Some(c) = payload.custom_tunnel_config {
+            if let Some(c) = custom_tunnel_config {
                 let t = c.to_string_lossy().trim().to_string();
                 cfg.custom_tunnel_config = if t.is_empty() { None } else { Some(PathBuf::from(t)) };
             }
-            if let Some(v) = payload.cf_named_tunnel {
+            if let Some(v) = cf_named_tunnel {
                 cfg.cf_named_tunnel = v;
             }
-            if let Some(v) = payload.auto_connect {
+            if let Some(v) = auto_connect {
                 cfg.auto_connect = v;
             }
-            if let Some(v) = payload.pinky_bridge_enabled {
+            if let Some(v) = pinky_bridge_enabled {
                 cfg.pinky_bridge_enabled = v;
-                state.pinky_proxy.set_enabled(v);
+                pinky_bridge_updated = Some(v);
             }
-            if let Some(v) = payload.show_ball {
+            if let Some(v) = show_ball {
                 cfg.show_ball = v;
-                if let Some(ball_win) = app.get_webview_window("ball") {
-                    if v {
-                        let _ = ball_win.show();
-                    } else {
-                        let _ = ball_win.hide();
-                    }
-                }
-                let _ = app.emit(EVENT_BALL_VISIBILITY, v);
+                show_ball_updated = Some(v);
             }
             let mut prefs_dirty = false;
-            if let Some(v) = payload.daily_budget_amount {
+            if let Some(v) = daily_budget_amount {
                 cfg.daily_budget_amount = v.min(1_000_000);
                 prefs_dirty = true;
             }
-            if let Some(cur) = payload.daily_budget_currency {
+            if let Some(cur) = daily_budget_currency {
                 let c = cur.trim().to_ascii_uppercase();
                 if c == "CNY" || c == "USD" {
                     cfg.daily_budget_currency = c;
                     prefs_dirty = true;
                 }
             }
-            if let Some(v) = payload.task_watchdog_enabled {
+            if let Some(v) = task_watchdog_enabled {
                 cfg.task_watchdog_enabled = v;
-                state.task_watchdog.set_enabled(v);
+                wd_enabled_updated = Some(v);
                 prefs_dirty = true;
             }
-            if let Some(v) = payload.task_watchdog_sound {
+            if let Some(v) = task_watchdog_sound {
                 cfg.task_watchdog_sound = v;
-                state.task_watchdog.set_sound(v);
+                wd_sound_updated = Some(v);
                 prefs_dirty = true;
             }
-            if let Some(v) = payload.ball_opacity {
+            if let Some(v) = ball_opacity {
                 cfg.ball_opacity = v.clamp(25, 100);
                 prefs_dirty = true;
             }
-            if let Some(sz) = payload.ball_size {
+            if let Some(sz) = ball_size {
                 let norm = crate::config::normalize_ball_size(&sz);
                 cfg.ball_size = norm.clone();
-                if let Some(ball_win) = app.get_webview_window("ball") {
-                    crate::platform::set_ball_size_tier(&ball_win, &norm);
-                }
+                ball_size_updated = Some(norm);
                 prefs_dirty = true;
             }
-            if let Some(items) = payload.ball_menu_shortcuts {
+            if let Some(items) = ball_menu_shortcuts {
                 let mut cleaned: Vec<crate::config::BallMenuShortcut> = items
                     .into_iter()
                     .filter_map(|mut it| {
@@ -3132,56 +3360,92 @@ mod commands {
                 crate::config::migrate_ball_menu_shortcuts(&mut cleaned);
                 cfg.ball_menu_shortcuts = cleaned;
             }
-            if prefs_dirty {
-                let _ = app.emit(
-                    EVENT_BALL_PREFS_UPDATED,
-                    BallPrefsPayload {
-                        daily_budget_amount: cfg.daily_budget_amount,
-                        daily_budget_currency: cfg.daily_budget_currency.clone(),
-                        task_watchdog_enabled: cfg.task_watchdog_enabled,
-                        task_watchdog_sound: cfg.task_watchdog_sound,
-                        ball_opacity: cfg.ball_opacity,
-                        ball_size: cfg.ball_size.clone(),
-                    },
-                );
-            }
-            let ws_id = state.active_workspace_id();
-            let ro = *state
-                .active_workspace_readonly
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
+            let prefs_payload = prefs_dirty.then(|| BallPrefsPayload {
+                daily_budget_amount: cfg.daily_budget_amount,
+                daily_budget_currency: cfg.daily_budget_currency.clone(),
+                task_watchdog_enabled: cfg.task_watchdog_enabled,
+                task_watchdog_sound: cfg.task_watchdog_sound,
+                ball_opacity: cfg.ball_opacity,
+                ball_size: cfg.ball_size.clone(),
+            });
             let mut ws_policy = cfg.policy_for_workspace(&ws_id);
             ws_policy.read_only = ro;
             ws_policy.auto_approve_readonly_cmds = cfg.auto_approve_readonly_cmds;
             ws_policy.auto_approve_normal_writes = cfg.auto_approve_normal_writes;
             cfg.set_workspace_policy(&ws_id, ws_policy.clone());
-            state
-                .approval_gate
-                .sync_workspace_policies(&cfg.workspace_policies);
-            state.mcp_service.update_policy(McpToolsPolicy {
-                auto_approve_readonly_cmds: ws_policy.auto_approve_readonly_cmds,
-                auto_approve_normal_writes: ws_policy.auto_approve_normal_writes,
-            });
+            let all_policies = cfg.workspace_policies.clone();
+            SaveSettingsEffects {
+                tunnel_kind_changed,
+                skin_changed,
+                theme_dark_opt,
+                proxy_mode_updated,
+                pinky_bridge_updated,
+                show_ball_updated,
+                task_watchdog_enabled: wd_enabled_updated,
+                task_watchdog_sound: wd_sound_updated,
+                ball_size_updated,
+                prefs_payload,
+                ws_policy,
+                all_policies,
+            }
+        })?;
+
+        if let Some(pm) = effects.proxy_mode_updated {
+            state.tunnel_manager.set_proxy_mode(pm);
         }
+        if let Some(v) = effects.pinky_bridge_updated {
+            state.pinky_proxy.set_enabled(v);
+        }
+        if let Some(v) = effects.show_ball_updated {
+            if let Some(ball_win) = app.get_webview_window("ball") {
+                if v {
+                    let _ = ball_win.show();
+                } else {
+                    let _ = ball_win.hide();
+                }
+            }
+            let _ = app.emit(EVENT_BALL_VISIBILITY, v);
+        }
+        if let Some(v) = effects.task_watchdog_enabled {
+            state.task_watchdog.set_enabled(v);
+        }
+        if let Some(v) = effects.task_watchdog_sound {
+            state.task_watchdog.set_sound(v);
+        }
+        if let Some(norm) = effects.ball_size_updated {
+            if let Some(ball_win) = app.get_webview_window("ball") {
+                crate::platform::set_ball_size_tier(&ball_win, &norm);
+            }
+        }
+        if let Some(prefs) = effects.prefs_payload {
+            let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
+        }
+        state
+            .approval_gate
+            .sync_workspace_policies(&effects.all_policies);
+        state.mcp_service.update_policy(McpToolsPolicy {
+            auto_approve_readonly_cmds: effects.ws_policy.auto_approve_readonly_cmds,
+            auto_approve_normal_writes: effects.ws_policy.auto_approve_normal_writes,
+        });
 
         let mut secrets_changed = false;
         {
             let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(tok) = payload.ngrok_authtoken.filter(|s| !s.trim().is_empty()) {
+            if let Some(tok) = ngrok_authtoken.filter(|s| !s.trim().is_empty()) {
                 sec.ngrok_authtoken = Some(tok);
                 secrets_changed = true;
             }
-            if let Some(tok) = payload.cloudflare_token.filter(|s| !s.trim().is_empty()) {
+            if let Some(tok) = cloudflare_token.filter(|s| !s.trim().is_empty()) {
                 sec.cloudflare_token = Some(tok);
                 secrets_changed = true;
             }
-            if let Some(tok) = payload.custom_token.filter(|s| !s.trim().is_empty()) {
+            if let Some(tok) = custom_token.filter(|s| !s.trim().is_empty()) {
                 sec.custom_token = Some(tok);
                 secrets_changed = true;
             }
         }
 
-        if tunnel_kind_changed {
+        if effects.tunnel_kind_changed {
             let app_cb = app.clone();
             let state_cb = Arc::clone(state.inner());
             let cb = Arc::new(move |ts: &TunnelState| {
@@ -3189,10 +3453,10 @@ mod commands {
             });
             state.tunnel_manager.clear_error_state(Some(cb));
         }
-        if skin_changed {
+        if effects.skin_changed {
             let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
         }
-        if let Some(_is_dark) = theme_dark_opt {
+        if let Some(_is_dark) = effects.theme_dark_opt {
             for label in ["main", "approve", "dashboard"] {
                 if let Some(win) = app.get_webview_window(label) {
                     apply_surface_appearance(&win, state.inner());
@@ -3208,7 +3472,6 @@ mod commands {
             );
         }
 
-        state.persist_config();
         sync_keep_awake(state.inner());
         if secrets_changed {
             state.persist_secrets()?;
@@ -3385,7 +3648,6 @@ mod commands {
             return Ok(false);
         }
         if outcome.policy_dirty {
-            state.persist_config();
             let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.target_ws_id);
         }
         if let Some(next_req) = state.approval_gate.next_pending_request() {
@@ -3422,28 +3684,26 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         workspace_id: String,
         prefix: String,
-    ) -> bool {
+    ) -> Result<bool, AppError> {
         let removed = state
             .approval_gate
             .revoke_command_prefix(&workspace_id, &prefix);
         let latest = state
             .approval_gate
             .list_allowed_command_prefixes(&workspace_id);
-        let mut changed = false;
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let changed = state.try_update_config_if(|cfg| {
             let mut pol = cfg.policy_for_workspace(&workspace_id);
-            if pol.allowed_command_prefixes != latest {
+            let dirty = pol.allowed_command_prefixes != latest;
+            if dirty {
                 pol.allowed_command_prefixes = latest;
                 cfg.set_workspace_policy(&workspace_id, pol);
-                changed = true;
             }
-        }
+            Ok((dirty || removed, dirty))
+        })?;
         if changed || removed {
-            state.persist_config();
             let _ = app.emit(EVENT_WORKSPACE_CHANGED, &workspace_id);
         }
-        removed
+        Ok(removed)
     }
 
     #[tauri::command]
@@ -3456,7 +3716,7 @@ mod commands {
         app: AppHandle,
         state: State<'_, Arc<AppRuntimeState>>,
         trusted: bool,
-    ) -> bool {
+    ) -> Result<bool, AppError> {
         let ws_id = state.active_workspace_id();
         if trusted {
             state.approval_gate.trust_workspace(&ws_id);
@@ -3469,19 +3729,17 @@ mod commands {
             state.approval_gate.revoke_workspace_trust(&ws_id);
         }
         let now_trusted = state.approval_gate.is_workspace_trusted(&ws_id);
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             let mut pol = cfg.policy_for_workspace(&ws_id);
             pol.trusted_auto_approve = now_trusted;
             if !trusted {
                 pol.full_auto = false;
             }
             cfg.set_workspace_policy(&ws_id, pol);
-        }
-        state.persist_config();
+        })?;
         let _ = app.emit(EVENT_WORKSPACE_CHANGED, ws_id);
         emit_ball_state(&app, state.inner(), "");
-        now_trusted
+        Ok(now_trusted)
     }
 
     #[tauri::command]
@@ -3513,35 +3771,40 @@ mod commands {
         focus_or_open_approval(&app, state.inner())
     }
 
-    #[tauri::command]
-    pub fn undo_checkpoint(
-        state: State<'_, Arc<AppRuntimeState>>,
+    pub async fn undo_checkpoint(
+        state: Arc<AppRuntimeState>,
         checkpoint_id: Option<String>,
         recent_minutes: Option<u64>,
     ) -> Result<Vec<String>, AppError> {
-        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        if *state.active_workspace_readonly.read().unwrap_or_else(|p| p.into_inner()) {
-            return Err(AppError::Security("只读模式下无法恢复快照".into()));
-        }
-        let guard = state.path_guard();
-        let store = state.checkpoints.scoped(Arc::clone(&guard));
-        let mins = recent_minutes.unwrap_or(5).clamp(1, 1440);
-        let mut restored_count = 0;
-        for g in guard.roots().filter(|g| !g.read_only) {
-            let ws_id = compute_workspace_id(g.canonical_root());
-            if let Some(id) = &checkpoint_id {
-                if store.contains_id(&ws_id, id) {
-                    let restored = store.undo_single(&ws_id, id)?;
-                    return Ok(vec![restored.display().to_string()]);
-                }
-            } else {
-                restored_count += store.undo_recent_minutes(&ws_id, mins)?;
+        spawn_blocking_ipc(move || {
+            let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let ws = state.active_workspace();
+            if ws.read_only {
+                return Err(AppError::Security("只读模式下无法恢复快照".into()));
             }
-        }
-        if checkpoint_id.is_some() { return Err(AppError::Security("快照不在可写工作区".into())); }
-        Ok((0..restored_count)
-            .map(|i| format!("restored_item_{}", i + 1))
-            .collect())
+            let guard = Arc::clone(&ws.path_guard);
+            let store = state.checkpoints.scoped(Arc::clone(&guard));
+            let mins = recent_minutes.unwrap_or(5).clamp(1, 1440);
+            let mut restored_count = 0;
+            for g in guard.roots().filter(|g| !g.read_only) {
+                let ws_id = compute_workspace_id(g.canonical_root());
+                if let Some(id) = &checkpoint_id {
+                    if store.contains_id(&ws_id, id) {
+                        let restored = store.undo_single(&ws_id, id)?;
+                        return Ok(vec![restored.display().to_string()]);
+                    }
+                } else {
+                    restored_count += store.undo_recent_minutes(&ws_id, mins)?;
+                }
+            }
+            if checkpoint_id.is_some() {
+                return Err(AppError::Security("快照不在可写工作区".into()));
+            }
+            Ok((0..restored_count)
+                .map(|i| format!("restored_item_{}", i + 1))
+                .collect())
+        })
+        .await
     }
 
     #[tauri::command]
@@ -3550,11 +3813,9 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         stealth: StealthConfig,
     ) -> Result<StealthConfig, AppError> {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.stealth = stealth.clone();
-        }
-        state.persist_config();
+        })?;
         for label in ["ball", "main", "approve", "dashboard", "ball-menu", "edge-dock"] {
             if let Some(w) = app.get_webview_window(label) {
                 let _ = state.driver.set_capture_stealth(&w, stealth.capture_stealth);
@@ -3600,11 +3861,15 @@ mod commands {
                 if was_dragged {
                     if let Some((x, y)) = final_pos {
                         let save_x = crate::platform::adjust_ball_pos_for_save(x);
-                        {
-                            let mut cfg = st_fin.config.write().unwrap_or_else(|p| p.into_inner());
+                        if let Err(err) = st_fin.update_config(|cfg| {
                             cfg.ball_position = Some((save_x, y));
+                        }) {
+                            st_fin.log_vault.emit_log(
+                                "WARN",
+                                "config",
+                                &format!("拖动悬浮球保存位置失败: {}", err),
+                            );
                         }
-                        st_fin.persist_config();
                     }
                 } else if st_fin.approval_gate.pending_count() > 0 {
                     focus_or_open_approval(&app_fin, &st_fin);
@@ -3635,11 +3900,9 @@ mod commands {
         let final_pos = crate::platform::end_ball_drag(&ball_win);
         if let Some((x, y)) = final_pos {
             let save_x = crate::platform::adjust_ball_pos_for_save(x);
-            {
-                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            state.update_config(|cfg| {
                 cfg.ball_position = Some((save_x, y));
-            }
-            state.persist_config();
+            })?;
         }
         Ok(final_pos)
     }
@@ -3751,8 +4014,7 @@ mod commands {
         }
         if let Some(sz) = act.strip_prefix("size:") {
             let norm = crate::config::normalize_ball_size(sz);
-            let prefs = {
-                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            let prefs = state.update_config(|cfg| {
                 cfg.ball_size = norm.clone();
                 BallPrefsPayload {
                     daily_budget_amount: cfg.daily_budget_amount,
@@ -3762,12 +4024,10 @@ mod commands {
                     ball_opacity: cfg.ball_opacity,
                     ball_size: cfg.ball_size.clone(),
                 }
-            };
+            })?;
             if let Some(ball_win) = app.get_webview_window("ball") {
                 crate::platform::set_ball_size_tier(&ball_win, &norm);
             }
-            let st_bg = Arc::clone(state.inner());
-            let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
             let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
             return Ok(());
         }
@@ -3778,12 +4038,9 @@ mod commands {
                 }
                 _ => "prism".to_string(),
             };
-            {
-                let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+            state.update_config(|cfg| {
                 cfg.skin = clean_skin;
-            }
-            let st_bg = Arc::clone(state.inner());
-            let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+            })?;
             let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
             emit_ball_state(&app, state.inner(), "");
             return Ok(());
@@ -3830,10 +4087,8 @@ mod commands {
                 }
             }
             "toggle_watchdog" => {
-                let prefs = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                let prefs = state.update_config(|cfg| {
                     cfg.task_watchdog_enabled = !cfg.task_watchdog_enabled;
-                    state.task_watchdog.set_enabled(cfg.task_watchdog_enabled);
                     BallPrefsPayload {
                         daily_budget_amount: cfg.daily_budget_amount,
                         daily_budget_currency: cfg.daily_budget_currency.clone(),
@@ -3842,10 +4097,9 @@ mod commands {
                         ball_opacity: cfg.ball_opacity,
                         ball_size: cfg.ball_size.clone(),
                     }
-                };
-                let st_bg = Arc::clone(state.inner());
-                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                })?;
                 let enabled = prefs.task_watchdog_enabled;
+                state.task_watchdog.set_enabled(enabled);
                 let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
                 emit_ball_progress(
                     &app,
@@ -3877,8 +4131,7 @@ mod commands {
                     ("daylight-crystal", "light", "日光晶透"),
                     ("smoked-glass", "dark", "烟雾玻璃"),
                 ];
-                let (next_theme, next_appearance, label_zh) = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                let (next_theme, next_appearance, label_zh) = state.update_config(|cfg| {
                     let cur_idx = PRESETS
                         .iter()
                         .position(|(id, _, _)| id.eq_ignore_ascii_case(&cfg.appearance.theme_preset))
@@ -3887,9 +4140,7 @@ mod commands {
                     cfg.appearance.theme_preset = next_id.to_string();
                     cfg.theme = next_mode.to_string();
                     (cfg.normalized_theme(), cfg.appearance.clone(), zh)
-                };
-                let st_bg = Arc::clone(state.inner());
-                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
+                })?;
                 for label in ["main", "dashboard", "approve"] {
                     if let Some(win) = app.get_webview_window(label) {
                         apply_surface_appearance(&win, state.inner());
@@ -3973,8 +4224,7 @@ mod commands {
                 );
             }
             "toggle_currency" => {
-                let (next_cur, next_cny) = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                let (next_cur, next_cny) = state.update_config(|cfg| {
                     let is_cny = matches!(cfg.monitor.currency, crate::config::CurrencyCode::CNY);
                     let cur = if is_cny {
                         crate::config::CurrencyCode::USD
@@ -3983,10 +4233,8 @@ mod commands {
                     };
                     cfg.monitor.currency = cur;
                     (cur, !is_cny)
-                };
+                })?;
                 state.monitor.set_currency(next_cur);
-                let st_bg = Arc::clone(state.inner());
-                let _ = tauri::async_runtime::spawn_blocking(move || st_bg.persist_config());
                 let snap = state.monitor.get_snapshot();
                 let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
                 emit_ball_progress(
@@ -4298,7 +4546,8 @@ mod commands {
         let path_buf = file_path
             .into_path()
             .map_err(|e| AppError::Platform(e.to_string()))?;
-        let outcome = super::switch_workspace(state.inner(), &path_buf, false).await?;
+        let outcome =
+            super::switch_workspace_async(Arc::clone(state.inner()), path_buf, false).await?;
         emit_ball_state(&app, state.inner(), "");
         if outcome.switched {
             let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.workspace_id);
@@ -4352,30 +4601,32 @@ mod commands {
         let mut workspace_applied = false;
         if let Some(ref ws) = loaded.preview.workspace {
             if ws.is_dir() {
-                if let Ok(out) = super::switch_workspace(state.inner(), ws, false).await {
+                if let Ok(out) =
+                    super::switch_workspace_async(Arc::clone(state.inner()), ws.clone(), false)
+                        .await
+                {
                     workspace_applied = out.switched;
                 }
             }
         }
 
-        let mut tunnel_applied = false;
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let tunnel_applied = state.update_config(|cfg| {
+            let mut applied = false;
             if let Some(kind) = loaded.preview.tunnel_kind {
                 cfg.tunnel_kind = kind;
-                tunnel_applied = true;
+                applied = true;
             }
             if let Some(ref dom) = loaded.preview.ngrok_domain {
                 cfg.ngrok_domain = Some(dom.clone());
-                tunnel_applied = true;
+                applied = true;
             }
             if let Some(ref skin) = loaded.preview.skin {
                 if matches!(skin.as_str(), "prism" | "bridge" | "plasma" | "galaxy" | "glass" | "caustic" | "light") {
                     cfg.skin = skin.clone();
                 }
             }
-        }
-        state.persist_config();
+            applied
+        })?;
 
         let mut secrets_imported = false;
         {
@@ -4527,13 +4778,14 @@ mod commands {
         state: Arc<AppRuntimeState>,
         enabled: bool,
     ) -> Result<MonitorSnapshot, AppError> {
-        let cfg = {
-            let mut g = state.config.write().unwrap_or_else(|p| p.into_inner());
-            g.monitor.fast_scan_recent_only = enabled;
-            g.clone()
-        };
         let st_persist = Arc::clone(state.inner());
-        let _ = tauri::async_runtime::spawn_blocking(move || st_persist.persist_config()).await;
+        let cfg = spawn_blocking_ipc(move || {
+            st_persist.update_config(|g| {
+                g.monitor.fast_scan_recent_only = enabled;
+                g.clone()
+            })
+        })
+        .await?;
         state.monitor.reset_scan_cache_state();
         let lb_stats = state.token_stats.snapshot();
         let snap = state.monitor.refresh_usage(true, &cfg, &lb_stats).await;
@@ -4551,19 +4803,20 @@ mod commands {
         if pid.is_empty() {
             return Err(AppError::Config("providerId 不能为空".into()));
         }
-        let cfg = {
-            let mut g = state.config.write().unwrap_or_else(|p| p.into_inner());
-            if muted {
-                if !g.monitor.muted_limit_providers.contains(&pid) {
-                    g.monitor.muted_limit_providers.push(pid);
-                }
-            } else {
-                g.monitor.muted_limit_providers.retain(|p| p != &pid);
-            }
-            g.clone()
-        };
         let st_persist = Arc::clone(state.inner());
-        let _ = tauri::async_runtime::spawn_blocking(move || st_persist.persist_config()).await;
+        let cfg = spawn_blocking_ipc(move || {
+            st_persist.update_config(|g| {
+                if muted {
+                    if !g.monitor.muted_limit_providers.contains(&pid) {
+                        g.monitor.muted_limit_providers.push(pid);
+                    }
+                } else {
+                    g.monitor.muted_limit_providers.retain(|p| p != &pid);
+                }
+                g.clone()
+            })
+        })
+        .await?;
         let lb_stats = state.token_stats.snapshot();
         let snap = state
             .monitor
@@ -4673,11 +4926,9 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         behavior: WindowBehavior,
     ) -> Result<AppStateSnapshot, AppError> {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.window_behavior = behavior;
-        }
-        state.persist_config();
+        })?;
         if let Some(main_win) = app.get_webview_window("main") {
             crate::platform::apply_window_behavior(&main_win, behavior)?;
         }
@@ -4690,14 +4941,11 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         appearance: AppearancePatch,
     ) -> Result<AppStateSnapshot, AppError> {
-        let (theme, updated_appearance) = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let (theme, updated_appearance) = state.update_config(|cfg| {
             cfg.apply_appearance_patch(appearance);
             (cfg.normalized_theme(), cfg.appearance.clone())
-        };
+        })?;
         let ui_zoom = updated_appearance.ui_zoom;
-        let st = Arc::clone(state.inner());
-        let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
 
         for label in ["main", "dashboard", "approve"] {
             if let Some(win) = app.get_webview_window(label) {
@@ -4721,17 +4969,15 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         patch: MonitorConfigPatch,
     ) -> Result<AppStateSnapshot, AppError> {
-        let cfg_snapshot = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let cfg_snapshot = state.update_config(|cfg| {
             cfg.monitor.apply_patch(patch);
             cfg.clone()
-        };
+        })?;
         let app_snap = state.snapshot();
         let st = Arc::clone(state.inner());
         let lb_stats = state.token_stats.snapshot();
         let app_bg = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            st.persist_config();
             let snap = st
                 .monitor
                 .rebuild_from_cached_sources(&cfg_snapshot, &lb_stats);
@@ -4792,11 +5038,9 @@ mod commands {
             }
         }
 
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.toggle_panel_shortcut = trimmed;
-        }
-        state.persist_config();
+        })?;
         Ok(state.snapshot())
     }
 
@@ -4807,8 +5051,7 @@ mod commands {
         enabled: bool,
         side: Option<String>,
     ) -> Result<AppStateSnapshot, AppError> {
-        let final_side = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let final_side = state.update_config(|cfg| {
             cfg.edge_dock_enabled = enabled;
             if let Some(s) = side {
                 if s.eq_ignore_ascii_case("left") {
@@ -4818,8 +5061,7 @@ mod commands {
                 }
             }
             cfg.edge_dock_side.clone()
-        };
-        state.persist_config();
+        })?;
 
         if enabled {
             show_or_create_window_bg(app.clone(), "edge-dock", false, None);
@@ -4839,12 +5081,10 @@ mod commands {
         state: State<'_, Arc<AppRuntimeState>>,
         enabled: bool,
     ) -> Result<AppStateSnapshot, AppError> {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.auto_reconnect_tunnel = enabled;
-        }
+        })?;
         state.tunnel_manager.set_auto_reconnect(enabled);
-        state.persist_config();
         Ok(state.snapshot())
     }
 
@@ -4944,14 +5184,16 @@ mod commands {
         crate::fingerprint::list_endpoint_models_with_proxy(request, &proxy_mode).await
     }
 
-    #[tauri::command]
-    pub fn list_fingerprint_baselines(
-        state: State<'_, Arc<AppRuntimeState>>,
-    ) -> Vec<crate::fingerprint::FingerprintBaseline> {
-        match state.paths.as_ref() {
-            Some(paths) => crate::fingerprint::load_baselines(&paths.root),
-            None => Vec::new(),
-        }
+    pub async fn list_fingerprint_baselines(
+        state: Arc<AppRuntimeState>,
+    ) -> Result<Vec<crate::fingerprint::FingerprintBaseline>, AppError> {
+        spawn_blocking_ipc(move || {
+            Ok(match state.paths.as_ref() {
+                Some(paths) => crate::fingerprint::load_baselines(&paths.root),
+                None => Vec::new(),
+            })
+        })
+        .await
     }
 
     pub async fn run_model_fingerprint(
@@ -5157,31 +5399,35 @@ mod commands {
         Ok(list.iter().map(crate::config::SavedRelayRecord::to_info).collect())
     }
 
-    #[tauri::command]
-    pub fn save_fingerprint_baseline(
-        state: State<'_, Arc<AppRuntimeState>>,
+    pub async fn save_fingerprint_baseline(
+        state: Arc<AppRuntimeState>,
         name: String,
         report: crate::fingerprint::FingerprintReport,
     ) -> Result<crate::fingerprint::FingerprintBaseline, AppError> {
-        let data_dir = state
-            .paths
-            .as_ref()
-            .map(|p| p.root.clone())
-            .ok_or_else(|| AppError::Config("便携数据目录未就绪".into()))?;
-        crate::fingerprint::save_baseline(&data_dir, name, &report)
+        spawn_blocking_ipc(move || {
+            let data_dir = state
+                .paths
+                .as_ref()
+                .map(|p| p.root.clone())
+                .ok_or_else(|| AppError::Config("便携数据目录未就绪".into()))?;
+            crate::fingerprint::save_baseline(&data_dir, name, &report)
+        })
+        .await
     }
 
-    #[tauri::command]
-    pub fn delete_fingerprint_baseline(
-        state: State<'_, Arc<AppRuntimeState>>,
+    pub async fn delete_fingerprint_baseline(
+        state: Arc<AppRuntimeState>,
         baseline_id: String,
     ) -> Result<Vec<crate::fingerprint::FingerprintBaseline>, AppError> {
-        let data_dir = state
-            .paths
-            .as_ref()
-            .map(|p| p.root.clone())
-            .ok_or_else(|| AppError::Config("便携数据目录未就绪".into()))?;
-        crate::fingerprint::delete_baseline(&data_dir, &baseline_id)
+        spawn_blocking_ipc(move || {
+            let data_dir = state
+                .paths
+                .as_ref()
+                .map(|p| p.root.clone())
+                .ok_or_else(|| AppError::Config("便携数据目录未就绪".into()))?;
+            crate::fingerprint::delete_baseline(&data_dir, &baseline_id)
+        })
+        .await
     }
 
     pub async fn check_fingerprint_endpoints_health(
@@ -5227,28 +5473,34 @@ mod commands {
         .map_err(|e| format!("读取会话记录异常: {}", e))
     }
 
-    #[tauri::command]
-    pub fn rollback_session(
-        state: State<'_, Arc<AppRuntimeState>>,
+    pub async fn rollback_session(
+        state: Arc<AppRuntimeState>,
         checkpoint_ids: Vec<String>,
-    ) -> RollbackSessionResult {
-        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let guard = state.path_guard();
-        let store = state.checkpoints.scoped(Arc::clone(&guard));
-        let (mut restored, mut errors) = (0, Vec::new());
-        let mut pending = checkpoint_ids;
-        if !*state.active_workspace_readonly.read().unwrap_or_else(|p| p.into_inner()) {
-            for g in guard.roots().filter(|g| !g.read_only) {
-                let ws = compute_workspace_id(g.canonical_root());
-                let (found, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|id| store.contains_id(&ws, id));
-                pending = rest;
-                let (n, errs) = store.undo_batch(&ws, &found);
-                restored += n;
-                errors.extend(errs);
+    ) -> Result<RollbackSessionResult, AppError> {
+        spawn_blocking_ipc(move || {
+            let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let ws = state.active_workspace();
+            let guard = Arc::clone(&ws.path_guard);
+            let store = state.checkpoints.scoped(Arc::clone(&guard));
+            let (mut restored, mut errors) = (0, Vec::new());
+            let mut pending = checkpoint_ids;
+            if !ws.read_only {
+                for g in guard.roots().filter(|g| !g.read_only) {
+                    let ws_id = compute_workspace_id(g.canonical_root());
+                    let (found, rest): (Vec<_>, Vec<_>) =
+                        pending.into_iter().partition(|id| store.contains_id(&ws_id, id));
+                    pending = rest;
+                    let (n, errs) = store.undo_batch(&ws_id, &found);
+                    restored += n;
+                    errors.extend(errs);
+                }
             }
-        }
-        if !pending.is_empty() { errors.push("部分快照不在可写工作区".to_string()); }
-        RollbackSessionResult { restored, errors }
+            if !pending.is_empty() {
+                errors.push("部分快照不在可写工作区".to_string());
+            }
+            Ok(RollbackSessionResult { restored, errors })
+        })
+        .await
     }
 
     pub async fn export_usage_report(
@@ -5431,11 +5683,9 @@ mod commands {
                 clean.insert(0, muse);
             }
         }
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.hub_services = clean.clone();
-        }
-        state.persist_config();
+        })?;
         crate::hub::invalidate_hub_env_cache();
         Ok(clean)
     }
@@ -5474,12 +5724,10 @@ mod commands {
                     return Err(AppError::Config("仅云电脑连接支持切换免费备用线路".into()));
                 }
                 check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
-                {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                state.update_config(|cfg| {
                     cfg.tunnel_kind = TunnelKind::Cloudflare;
                     cfg.last_active_tunnel_kind = Some(TunnelKind::Cloudflare);
-                }
-                state.persist_config();
+                })?;
                 start_tunnel_kind_async(app, Arc::clone(state.inner()), TunnelKind::Cloudflare);
                 Ok(crate::hub::HubActionResult {
                     ok: true,
@@ -5491,9 +5739,10 @@ mod commands {
             "start_local" => {
                 if prof.kind == "builtin_mcp" {
                     check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
-                    let chosen = {
-                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                        let ts = crate::hub::inspect_tailscale_env();
+                    let ts = tokio::task::spawn_blocking(crate::hub::inspect_tailscale_env)
+                        .await
+                        .map_err(|e| AppError::Io(e.to_string()))?;
+                    let chosen = state.update_config(|cfg| {
                         let k = if ts.installed && ts.logged_in {
                             TunnelKind::Tailscale
                         } else if matches!(cfg.tunnel_kind, TunnelKind::None | TunnelKind::Tailscale) {
@@ -5504,8 +5753,7 @@ mod commands {
                         cfg.tunnel_kind = k;
                         cfg.last_active_tunnel_kind = Some(k);
                         k
-                    };
-                    state.persist_config();
+                    })?;
                     start_tunnel_kind_async(app, Arc::clone(state.inner()), chosen);
                     let label = match chosen {
                         TunnelKind::Tailscale => "Tailscale 稳定线路",
@@ -5542,12 +5790,10 @@ mod commands {
                     check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
                 }
                 if is_builtin_mcp && mode == "funnel" {
-                    {
-                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    state.update_config(|cfg| {
                         cfg.tunnel_kind = TunnelKind::Tailscale;
                         cfg.last_active_tunnel_kind = Some(TunnelKind::Tailscale);
-                    }
-                    state.persist_config();
+                    })?;
                 }
                 let id = prof.id.clone();
                 let _operation = state.lan_gate.lock_tunnel(&id).await;
@@ -5599,11 +5845,9 @@ mod commands {
                     state.auth.set_allowed_tunnel_host(None);
                     state.pinky_proxy.set_allowed_tunnel_host(None);
                     state.webquota_remote.set_cloudflare_only(false);
-                    {
-                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+                    state.update_config(|cfg| {
                         cfg.last_active_tunnel_kind = None;
-                    }
-                    state.persist_config();
+                    })?;
                 }
                 Ok(res)
             }
@@ -5910,35 +6154,39 @@ mod commands {
         entries
     }
 
-    #[tauri::command]
-    pub fn copy_portable_to_desktop_cmd(
-        state: State<'_, Arc<AppRuntimeState>>,
+    pub async fn copy_portable_to_desktop_cmd(
+        state: Arc<AppRuntimeState>,
     ) -> Result<String, AppError> {
-        let data_root = state.paths.as_ref().map(|p| p.root.as_path());
-        crate::diagnostics::copy_portable_to_desktop(data_root)
+        spawn_blocking_ipc(move || {
+            let data_root = state.paths.as_ref().map(|p| p.root.as_path());
+            crate::diagnostics::copy_portable_to_desktop(data_root)
+        })
+        .await
     }
 
-    #[tauri::command]
-    pub fn export_redacted_diagnostics_cmd(
-        state: State<'_, Arc<AppRuntimeState>>,
+    pub async fn export_redacted_diagnostics_cmd(
+        state: Arc<AppRuntimeState>,
         net_diag_note: Option<String>,
-    ) -> String {
-        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
-        let phase = state.tunnel_manager.state().phase_name().to_string();
-        let logs = state.log_vault.recent_logs();
-        let is_portable = state.paths.as_ref().is_some_and(|p| p.is_portable);
-        let in_temp = crate::diagnostics::detect_running_in_temp();
-        crate::diagnostics::build_redacted_diagnostics(
-            &phase,
-            &format!("{:?}", cfg.tunnel_kind),
-            &format!("{:?}", cfg.proxy_mode),
-            port,
-            is_portable,
-            in_temp,
-            &logs,
-            net_diag_note.as_deref().unwrap_or(""),
-        )
+    ) -> Result<String, AppError> {
+        spawn_blocking_ipc(move || {
+            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let port = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner());
+            let phase = state.tunnel_manager.state().phase_name().to_string();
+            let logs = state.log_vault.recent_logs();
+            let is_portable = state.paths.as_ref().is_some_and(|p| p.is_portable);
+            let in_temp = crate::diagnostics::detect_running_in_temp();
+            Ok(crate::diagnostics::build_redacted_diagnostics(
+                &phase,
+                &format!("{:?}", cfg.tunnel_kind),
+                &format!("{:?}", cfg.proxy_mode),
+                port,
+                is_portable,
+                in_temp,
+                &logs,
+                net_diag_note.as_deref().unwrap_or(""),
+            ))
+        })
+        .await
     }
 
     pub async fn check_app_update_cmd(
@@ -6033,14 +6281,11 @@ mod commands {
             None
         };
 
-        let (theme, updated_appearance) = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let (theme, updated_appearance) = state.update_config(|cfg| {
             cfg.appearance.background_image_rev = next_rev;
             (cfg.normalized_theme(), cfg.appearance.clone())
-        };
+        })?;
         let snap = state.snapshot();
-        let st = Arc::clone(state.inner());
-        let _ = tauri::async_runtime::spawn_blocking(move || st.persist_config());
 
         for label in ["main", "dashboard", "approve"] {
             if let Some(win) = app.get_webview_window(label) {
@@ -6235,12 +6480,10 @@ mod commands {
         state: Arc<AppRuntimeState>,
         enabled: bool,
     ) -> Result<crate::hub::PinkyStatus, AppError> {
-        {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        state.update_config(|cfg| {
             cfg.pinky_bridge_enabled = enabled;
-        }
+        })?;
         state.pinky_proxy.set_enabled(enabled);
-        state.persist_config();
         get_pinky_status(state).await
     }
 
@@ -6350,12 +6593,10 @@ mod commands {
         enabled: bool,
     ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
-        let (wq_cfg, strict_scrub) = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let (wq_cfg, strict_scrub) = state.update_config(|cfg| {
             cfg.webquota.enabled = enabled;
             (cfg.webquota.clone(), cfg.env_shield.strict_media_scrub)
-        };
-        state.persist_config();
+        })?;
         let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
         state.webquota_remote.set_cloudflare_only(cf_only);
         let mut status = if enabled {
@@ -6453,12 +6694,10 @@ mod commands {
         enabled: bool,
     ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
         let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
-        let wq_cfg = {
-            let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
+        let wq_cfg = state.update_config(|cfg| {
             cfg.webquota.remote_enabled = enabled;
             cfg.webquota.clone()
-        };
-        state.persist_config();
+        })?;
         let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
         state
             .webquota
@@ -6479,71 +6718,75 @@ mod commands {
             .map_err(AppError::State)
     }
 
-    #[tauri::command]
-    pub fn client_preview(
+    pub async fn client_preview(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         target: crate::webquota::client_tx::ClientTargetId,
         action: crate::webquota::client_tx::ClientAction,
         route_ref: Option<String>,
     ) -> Result<crate::webquota::client_tx::PreviewPlan, crate::webquota::client_tx::FusionError>
     {
         crate::webquota::client_tx::verify_client_command_window(&window)?;
-        let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target)?;
-        let attach_cfg = if matches!(
-            action,
-            crate::webquota::client_tx::ClientAction::Attach
-                | crate::webquota::client_tx::ClientAction::Update
-        ) {
-            let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
-                crate::webquota::client_tx::ferr(
-                    crate::webquota::client_tx::FusionErrorCode::Unavailable,
-                    &e.to_string(),
-                    false,
-                    "retry_later",
-                )
-            })?;
-            let wq_cfg = state
-                .config
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .webquota
-                .clone();
-            let relay_port = state.webquota.current_relay_port(&wq_cfg);
-            Some(crate::webquota::client_tx::ClientAttachConfig {
-                relay_base_v1: format!("http://127.0.0.1:{}/v1", relay_port),
-                api_key: wq_secrets.local_key,
-                models: state.webquota.cached_models(),
-            })
-        } else {
-            None
-        };
-        let plan = state.webquota.client_tx().preview(
-            &paths,
-            action,
-            attach_cfg.as_ref(),
-            route_ref.as_deref(),
-            None,
-            None,
-        )?;
-        Ok(plan.preview)
+        spawn_blocking_ipc(move || {
+            let paths = crate::webquota::client_tx::ClientTargetPaths::resolve_default(target)?;
+            let attach_cfg = if matches!(
+                action,
+                crate::webquota::client_tx::ClientAction::Attach
+                    | crate::webquota::client_tx::ClientAction::Update
+            ) {
+                let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
+                    crate::webquota::client_tx::ferr(
+                        crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                        &e.to_string(),
+                        false,
+                        "retry_later",
+                    )
+                })?;
+                let wq_cfg = state
+                    .config
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .webquota
+                    .clone();
+                let relay_port = state.webquota.current_relay_port(&wq_cfg);
+                Some(crate::webquota::client_tx::ClientAttachConfig {
+                    relay_base_v1: format!("http://127.0.0.1:{}/v1", relay_port),
+                    api_key: wq_secrets.local_key,
+                    models: state.webquota.cached_models(),
+                })
+            } else {
+                None
+            };
+            let plan = state.webquota.client_tx().preview(
+                &paths,
+                action,
+                attach_cfg.as_ref(),
+                route_ref.as_deref(),
+                None,
+                None,
+            )?;
+            Ok(plan.preview)
+        })
+        .await
     }
 
-    #[tauri::command]
-    pub fn client_commit(
+    pub async fn client_commit(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         plan_id: String,
         request_id: String,
     ) -> Result<crate::webquota::client_tx::CommitResult, crate::webquota::client_tx::FusionError>
     {
         crate::webquota::client_tx::verify_client_command_window(&window)?;
-        let details = state.webquota.client_tx().commit_with_receipt(
-            &state.approval_gate,
-            &plan_id,
-            &request_id,
-        )?;
-        Ok(details.result)
+        spawn_blocking_ipc(move || {
+            let details = state.webquota.client_tx().commit_with_receipt(
+                &state.approval_gate,
+                &plan_id,
+                &request_id,
+            )?;
+            Ok(details.result)
+        })
+        .await
     }
 
     pub async fn client_request_approval(
@@ -6712,18 +6955,20 @@ async fn commit_client_plan_with_approval(
         })
     }
 
-    #[tauri::command]
-    pub fn webquota_preview_revert_antigravity(
+    pub async fn webquota_preview_revert_antigravity(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         target: String,
     ) -> Result<crate::webquota::connect::WebQuotaRevertPlan, AppError> {
         let (_, paths) = resolve_verified_client_target(&window, &target)?;
-        crate::webquota::connect::preview_revert_antigravity_with_coord(
-            state.webquota.client_tx(),
-            &paths,
-        )
-        .map_err(|e| AppError::Io(e.message))
+        spawn_blocking_ipc(move || {
+            crate::webquota::connect::preview_revert_antigravity_with_coord(
+                state.webquota.client_tx(),
+                &paths,
+            )
+            .map_err(|e| AppError::Io(e.message))
+        })
+        .await
     }
 
     pub async fn webquota_revert_antigravity(
@@ -6902,12 +7147,19 @@ async fn commit_client_plan_with_approval(
         match plan.action {
             crate::webquota::metrics::WqAction::Start
             | crate::webquota::metrics::WqAction::Connect => {
-                let wq_cfg = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                    cfg.webquota.enabled = true;
-                    cfg.webquota.clone()
-                };
-                state.persist_config();
+                let wq_cfg = state
+                    .update_config(|cfg| {
+                        cfg.webquota.enabled = true;
+                        cfg.webquota.clone()
+                    })
+                    .map_err(|e| {
+                        crate::webquota::client_tx::ferr(
+                            crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                            &e.to_string(),
+                            false,
+                            "retry_later",
+                        )
+                    })?;
                 let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
                 state.webquota_remote.set_cloudflare_only(cf_only);
                 let _ = state
@@ -6917,12 +7169,19 @@ async fn commit_client_plan_with_approval(
             }
             crate::webquota::metrics::WqAction::Stop
             | crate::webquota::metrics::WqAction::Disconnect => {
-                let wq_cfg = {
-                    let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                    cfg.webquota.enabled = false;
-                    cfg.webquota.clone()
-                };
-                state.persist_config();
+                let wq_cfg = state
+                    .update_config(|cfg| {
+                        cfg.webquota.enabled = false;
+                        cfg.webquota.clone()
+                    })
+                    .map_err(|e| {
+                        crate::webquota::client_tx::ferr(
+                            crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                            &e.to_string(),
+                            false,
+                            "retry_later",
+                        )
+                    })?;
                 let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
                 state.webquota_remote.set_cloudflare_only(cf_only);
                 let _ = state.webquota.disable(&wq_cfg, tunnel_url.as_deref()).await;
@@ -6957,28 +7216,33 @@ async fn commit_client_plan_with_approval(
                     }
                 }
                 if !succeeded_accounts.is_empty() {
-                    let changed = {
-                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                        let mut dirty = false;
-                        if enable_acc {
-                            let before = cfg.webquota.disabled_accounts.len();
-                            cfg.webquota
-                                .disabled_accounts
-                                .retain(|d| !succeeded_accounts.iter().any(|a| a == d));
-                            dirty = cfg.webquota.disabled_accounts.len() != before;
-                        } else {
-                            for acc in &succeeded_accounts {
-                                if !cfg.webquota.disabled_accounts.iter().any(|d| d == acc) {
-                                    cfg.webquota.disabled_accounts.push(acc.clone());
-                                    dirty = true;
+                    state
+                        .try_update_config_if(|cfg| {
+                            let mut dirty = false;
+                            if enable_acc {
+                                let before = cfg.webquota.disabled_accounts.len();
+                                cfg.webquota
+                                    .disabled_accounts
+                                    .retain(|d| !succeeded_accounts.iter().any(|a| a == d));
+                                dirty = cfg.webquota.disabled_accounts.len() != before;
+                            } else {
+                                for acc in &succeeded_accounts {
+                                    if !cfg.webquota.disabled_accounts.iter().any(|d| d == acc) {
+                                        cfg.webquota.disabled_accounts.push(acc.clone());
+                                        dirty = true;
+                                    }
                                 }
                             }
-                        }
-                        dirty
-                    };
-                    if changed {
-                        state.persist_config();
-                    }
+                            Ok((dirty, ()))
+                        })
+                        .map_err(|e| {
+                            crate::webquota::client_tx::ferr(
+                                crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                                &e.to_string(),
+                                false,
+                                "retry_later",
+                            )
+                        })?;
                 }
                 state
                     .webquota
@@ -6990,9 +7254,18 @@ async fn commit_client_plan_with_approval(
                 if let Some(ref preset) = plan.preset_ref {
                     if preset == "reuse_external" || preset == "managed_only" {
                         let reuse = preset == "reuse_external";
-                        let mut cfg = state.config.write().unwrap_or_else(|p| p.into_inner());
-                        cfg.webquota.reuse_existing = reuse;
-                        state.persist_config();
+                        state
+                            .update_config(|cfg| {
+                                cfg.webquota.reuse_existing = reuse;
+                            })
+                            .map_err(|e| {
+                                crate::webquota::client_tx::ferr(
+                                    crate::webquota::client_tx::FusionErrorCode::Unavailable,
+                                    &e.to_string(),
+                                    false,
+                                    "retry_later",
+                                )
+                            })?;
                     }
                 }
             }
@@ -7022,30 +7295,32 @@ async fn commit_client_plan_with_approval(
             .build_wq_snapshot(&wq_cfg, &instance.instance_id)
     }
 
-    #[tauri::command]
-    pub fn wq_check(
+    pub async fn wq_check(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
         instance: crate::webquota::metrics::InstanceRef,
     ) -> Result<Vec<crate::webquota::health::WebQuotaCheckItem>, crate::webquota::client_tx::FusionError>
     {
         crate::webquota::metrics::verify_dashboard_command_window(&window)?;
-        let wq_cfg = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .webquota
-            .clone();
-        let kill_switched = state.approval_gate.is_kill_switched();
-        let permission_epoch_valid = state.approval_gate.permission_epoch() > 0;
-        let host_healthy = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner()) > 0;
-        state.webquota.run_wq_health_check(
-            &wq_cfg,
-            &instance.instance_id,
-            host_healthy,
-            kill_switched,
-            permission_epoch_valid,
-        )
+        spawn_blocking_ipc(move || {
+            let wq_cfg = state
+                .config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .webquota
+                .clone();
+            let kill_switched = state.approval_gate.is_kill_switched();
+            let permission_epoch_valid = state.approval_gate.permission_epoch() > 0;
+            let host_healthy = *state.mcp_port.read().unwrap_or_else(|p| p.into_inner()) > 0;
+            state.webquota.run_wq_health_check(
+                &wq_cfg,
+                &instance.instance_id,
+                host_healthy,
+                kill_switched,
+                permission_epoch_valid,
+            )
+        })
+        .await
     }
 
     fn verify_env_shield_window_app_err(window: &tauri::WebviewWindow) -> Result<(), AppError> {
@@ -7163,25 +7438,28 @@ async fn commit_client_plan_with_approval(
         )
     }
 
-    pub fn env_shield_snapshot(
+    pub async fn env_shield_snapshot(
         window: tauri::WebviewWindow,
-        state: State<'_, Arc<AppRuntimeState>>,
+        state: Arc<AppRuntimeState>,
     ) -> Result<crate::env_shield::EnvShieldSnapshotDto, crate::webquota::client_tx::FusionError>
     {
         crate::env_shield::verify_env_shield_command_window(&window)?;
-        let preferred_iface = state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .env_shield
-            .preferred_physical_iface
-            .clone();
-        let mut snap = state.env_shield.snapshot(preferred_iface.as_deref());
-        let cached_rq = state.webquota.real_quota_governor().cached_snapshot();
-        if !cached_rq.is_empty() {
-            snap.real_quotas = Some(cached_rq);
-        }
-        Ok(snap)
+        spawn_blocking_ipc(move || {
+            let preferred_iface = state
+                .config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .env_shield
+                .preferred_physical_iface
+                .clone();
+            let mut snap = state.env_shield.snapshot(preferred_iface.as_deref());
+            let cached_rq = state.webquota.real_quota_governor().cached_snapshot();
+            if !cached_rq.is_empty() {
+                snap.real_quotas = Some(cached_rq);
+            }
+            Ok(snap)
+        })
+        .await
     }
 
     pub async fn env_shield_save_node_or_chain(
@@ -7338,15 +7616,11 @@ impl NativeControlBackend for LingoNativeBackend {
             .map(crate::native_host::owner_note_item_to_json)
             .collect();
         let tunnel = self.state.tunnel_manager.state();
-        let ws_id = self.state.active_workspace_id();
-        let ws_ro = *self
-            .state
-            .active_workspace_readonly
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let ws_name = self
-            .state
-            .path_guard()
+        let active_ws = self.state.active_workspace();
+        let ws_id = active_ws.workspace_id.clone();
+        let ws_ro = active_ws.read_only;
+        let ws_name = active_ws
+            .path_guard
             .canonical_root()
             .file_name()
             .and_then(|n| n.to_str())
@@ -7738,7 +8012,7 @@ pub fn run() {
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| -> bool {
                 match invoke.message.command() {
                     "get_app_state" => sync_arm!(invoke, "get_app_state", val, commands::get_app_state, s),
-                    "toggle_workspace_readonly" => sync_arm!(invoke, "toggle_workspace_readonly", val, commands::toggle_workspace_readonly, a, s, (jbool "readOnly")),
+                    "toggle_workspace_readonly" => sync_arm!(invoke, "toggle_workspace_readonly", res, commands::toggle_workspace_readonly, a, s, (jbool "readOnly")),
                     "release_kill_switch" => sync_arm!(invoke, "release_kill_switch", val, commands::release_kill_switch, a, s),
                     "save_settings" => sync_arm!(invoke, "save_settings", res, commands::save_settings, a, s, (j "payload")),
                     "start_oauth_pairing" => sync_arm!(invoke, "start_oauth_pairing", val, commands::start_oauth_pairing, s, (j "ttlSecs")),
@@ -7747,10 +8021,10 @@ pub fn run() {
                     "clear_ball_custom_skin" => sync_arm!(invoke, "clear_ball_custom_skin", val, commands::clear_ball_custom_skin, a),
                     "set_ball_custom_skin" => sync_arm!(invoke, "set_ball_custom_skin", res, commands::set_ball_custom_skin, a, (jstr "dataUrl")),
                     "resolve_approval" => sync_arm!(invoke, "resolve_approval", res, commands::resolve_approval, a, s, (jstr "id"), (jbool "approved"), (jbool "rememberSession"), (jostr "editedCommand"), (j "trustWorkspace"), (jostr "allowSimilarPrefix"), (jostr "grantMode")),
-                    "set_workspace_trust" => sync_arm!(invoke, "set_workspace_trust", val, commands::set_workspace_trust, a, s, (jbool "trusted")),
+                    "set_workspace_trust" => sync_arm!(invoke, "set_workspace_trust", res, commands::set_workspace_trust, a, s, (jbool "trusted")),
                     "set_workspace_full_auto" => sync_arm!(invoke, "set_workspace_full_auto", res, commands::set_workspace_full_auto, a, s, (jbool "enabled"), (jostr "workspaceId")),
                     "focus_approval_window" => sync_arm!(invoke, "focus_approval_window", val, commands::focus_approval_window, a, s),
-                    "undo_checkpoint" => sync_arm!(invoke, "undo_checkpoint", res, commands::undo_checkpoint, s, (jostr "checkpointId"), (j "recentMinutes")),
+                    "undo_checkpoint" => async_arm!(invoke, "undo_checkpoint", commands::undo_checkpoint, s, (jostr "checkpointId"), (j "recentMinutes")),
                     "set_ball_stealth_options" => sync_arm!(invoke, "set_ball_stealth_options", res, commands::set_ball_stealth_options, a, s, (j "stealth")),
                     "begin_ball_drag" => sync_arm!(invoke, "begin_ball_drag", res, commands::begin_ball_drag, a, s),
                     "update_ball_drag" => sync_arm!(invoke, "update_ball_drag", res, commands::update_ball_drag, a, (j "dx"), (j "dy")),
@@ -7775,14 +8049,14 @@ pub fn run() {
                     "set_auto_reconnect_tunnel" => sync_arm!(invoke, "set_auto_reconnect_tunnel", res, commands::set_auto_reconnect_tunnel, s, (jbool "enabled")),
                     "open_dashboard_window" => sync_arm!(invoke, "open_dashboard_window", res, commands::open_dashboard_window, a, (jostr "initialTab"), (jostr "modelHint")),
                     "close_dashboard_window" => sync_arm!(invoke, "close_dashboard_window", res, commands::close_dashboard_window, a),
-                    "list_fingerprint_baselines" => sync_arm!(invoke, "list_fingerprint_baselines", val, commands::list_fingerprint_baselines, s),
-                    "save_fingerprint_baseline" => sync_arm!(invoke, "save_fingerprint_baseline", res, commands::save_fingerprint_baseline, s, (jstr "name"), (j "report")),
-                    "delete_fingerprint_baseline" => sync_arm!(invoke, "delete_fingerprint_baseline", res, commands::delete_fingerprint_baseline, s, (jstr "baselineId")),
+                    "list_fingerprint_baselines" => async_arm!(invoke, "list_fingerprint_baselines", commands::list_fingerprint_baselines, s),
+                    "save_fingerprint_baseline" => async_arm!(invoke, "save_fingerprint_baseline", commands::save_fingerprint_baseline, s, (jstr "name"), (j "report")),
+                    "delete_fingerprint_baseline" => async_arm!(invoke, "delete_fingerprint_baseline", commands::delete_fingerprint_baseline, s, (jstr "baselineId")),
                     "list_saved_relays" => sync_arm!(invoke, "list_saved_relays", val, commands::list_saved_relays, s),
                     "save_relay_station" => sync_arm!(invoke, "save_relay_station", res, commands::save_relay_station, s, (jostr "id"), (jstr "name"), (jostr "protocol"), (jstr "baseUrl"), (jostr "apiKey"), (jostr "defaultModel")),
                     "delete_saved_relay" => sync_arm!(invoke, "delete_saved_relay", res, commands::delete_saved_relay, s, (jstr "id")),
                     "record_saved_relay_result" => sync_arm!(invoke, "record_saved_relay_result", res, commands::record_saved_relay_result, s, (jstr "id"), (jstr "verdict"), (j "score"), (jstr "model")),
-                    "rollback_session" => sync_arm!(invoke, "rollback_session", val, commands::rollback_session, s, (j "checkpointIds")),
+                    "rollback_session" => async_arm!(invoke, "rollback_session", commands::rollback_session, s, (j "checkpointIds")),
                     "get_bridge_quiz_prompt" => sync_arm!(invoke, "get_bridge_quiz_prompt", val, commands::get_bridge_quiz_prompt, s, (jostr "targetName")),
                     "get_ball_menu_state" => sync_arm!(invoke, "get_ball_menu_state", val, commands::get_ball_menu_state, s),
                     "run_ball_menu_action" => sync_arm!(invoke, "run_ball_menu_action", res, commands::run_ball_menu_action, a, s, (jstr "action")),
@@ -7791,12 +8065,12 @@ pub fn run() {
                     "copy_text_clipboard" => sync_arm!(invoke, "copy_text_clipboard", res, commands::copy_text_clipboard, (jstr "text")),
                     "open_external_url" => sync_arm!(invoke, "open_external_url", res, commands::open_external_url, a, (jstr "url")),
                     "list_recent_checkpoints" => sync_arm!(invoke, "list_recent_checkpoints", val, commands::list_recent_checkpoints, s, (j "limit")),
-                    "copy_portable_to_desktop_cmd" => sync_arm!(invoke, "copy_portable_to_desktop_cmd", res, commands::copy_portable_to_desktop_cmd, s),
-                    "export_redacted_diagnostics_cmd" => sync_arm!(invoke, "export_redacted_diagnostics_cmd", val, commands::export_redacted_diagnostics_cmd, s, (jostr "netDiagNote")),
+                    "copy_portable_to_desktop_cmd" => async_arm!(invoke, "copy_portable_to_desktop_cmd", commands::copy_portable_to_desktop_cmd, s),
+                    "export_redacted_diagnostics_cmd" => async_arm!(invoke, "export_redacted_diagnostics_cmd", commands::export_redacted_diagnostics_cmd, s, (jostr "netDiagNote")),
                     "get_remote_config_state" => sync_arm!(invoke, "get_remote_config_state", val, commands::get_remote_config_state, s),
                     "get_background_image" => sync_arm!(invoke, "get_background_image", res, commands::get_background_image, s),
                     "set_background_image" => sync_arm!(invoke, "set_background_image", res, commands::set_background_image, a, s, (jostr "dataUrl")),
-                    "revoke_command_prefix" => sync_arm!(invoke, "revoke_command_prefix", val, commands::revoke_command_prefix, a, s, (jstr "workspaceId"), (jstr "prefix")),
+                    "revoke_command_prefix" => sync_arm!(invoke, "revoke_command_prefix", res, commands::revoke_command_prefix, a, s, (jstr "workspaceId"), (jstr "prefix")),
                     "show_main_panel" => sync_arm!(invoke, "show_main_panel", val, commands::show_main_panel, a),
                     "get_gemini_bridge_status" => sync_arm!(invoke, "get_gemini_bridge_status", val, commands::get_gemini_bridge_status, s),
                     "issue_gemini_path_token" => sync_arm!(invoke, "issue_gemini_path_token", res, commands::issue_gemini_path_token, s),
@@ -7810,13 +8084,13 @@ pub fn run() {
                     "webquota_copy_remote_url" => sync_arm!(invoke, "webquota_copy_remote_url", res, commands::webquota_copy_remote_url, s),
                     "webquota_rotate_key" => sync_arm!(invoke, "webquota_rotate_key", res, commands::webquota_rotate_key, s, (jstr "kind")),
                     "webquota_set_remote" => sync_arm!(invoke, "webquota_set_remote", res, commands::webquota_set_remote, s, (jbool "enabled")),
-                    "client_preview" => sync_arm!(invoke, "client_preview", res, commands::client_preview, w, s, (j "target"), (j "action"), (jostr "routeRef")),
-                    "client_commit" => sync_arm!(invoke, "client_commit", res, commands::client_commit, w, s, (jstr "planId"), (jstr "requestId")),
+                    "client_preview" => async_arm!(invoke, "client_preview", commands::client_preview, w, s, (j "target"), (j "action"), (jostr "routeRef")),
+                    "client_commit" => async_arm!(invoke, "client_commit", commands::client_commit, w, s, (jstr "planId"), (jstr "requestId")),
                     "wq_plan" => sync_arm!(invoke, "wq_plan", res, commands::wq_plan, w, s, (j "instance"), (j "action"), (j "accountRefs"), (jostr "componentRef"), (jostr "presetRef")),
                     "wq_snapshot" => sync_arm!(invoke, "wq_snapshot", res, commands::wq_snapshot, w, s, (j "instance")),
-                    "wq_check" => sync_arm!(invoke, "wq_check", res, commands::wq_check, w, s, (j "instance")),
-                    "webquota_preview_revert_antigravity" => sync_arm!(invoke, "webquota_preview_revert_antigravity", res, commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
-                    "env_shield_snapshot" => sync_arm!(invoke, "env_shield_snapshot", res, commands::env_shield_snapshot, w, s),
+                    "wq_check" => async_arm!(invoke, "wq_check", commands::wq_check, w, s, (j "instance")),
+                    "webquota_preview_revert_antigravity" => async_arm!(invoke, "webquota_preview_revert_antigravity", commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
+                    "env_shield_snapshot" => async_arm!(invoke, "env_shield_snapshot", commands::env_shield_snapshot, w, s),
                     "dismiss_last_crash_cmd" => sync_arm!(invoke, "dismiss_last_crash_cmd", res, commands::dismiss_last_crash_cmd, w, s),
                     "env_shield_open_slot_capsule" => sync_arm!(invoke, "env_shield_open_slot_capsule", res, commands::env_shield_open_slot_capsule, w, s, (jostr "slotId"), (jostr "slot_id"), (jstr "kind")),
                     #[cfg(all(windows, feature = "fusion-p1"))] "cage_candidate" => sync_arm!(invoke, "cage_candidate", res, commands::cage_candidate, w),
@@ -7894,15 +8168,12 @@ pub fn run() {
                     app.get_webview_window("main"),
                 ) {
                     if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
-                        let changed = {
-                            let mut cfg = st.config.write().unwrap_or_else(|p| p.into_inner());
-                            if cfg.panel_bounds != Some(bounds) {
-                                cfg.panel_bounds = Some(bounds);
-                                true
-                            } else {
-                                false
-                            }
-                        };
+                        let changed = st
+                            .config
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .panel_bounds
+                            != Some(bounds);
                         if changed {
                             let now_ms = crate::monitor::limits::now_unix_ms();
                             let prev = PANEL_BOUNDS_LAST_SAVED_MS.load(Ordering::Relaxed);
@@ -7916,7 +8187,15 @@ pub fn run() {
                                     )
                                     .is_ok()
                             {
-                                st.persist_config();
+                                if let Err(err) = st.update_config(|cfg| {
+                                    cfg.panel_bounds = Some(bounds);
+                                }) {
+                                    st.log_vault.emit_log(
+                                        "WARN",
+                                        "config",
+                                        &format!("保存主面板窗口尺寸失败: {}", err),
+                                    );
+                                }
                             }
                         }
                     }
@@ -7931,12 +8210,15 @@ pub fn run() {
                         app.get_webview_window("main"),
                     ) {
                         if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
-                            {
-                                let mut cfg =
-                                    st.config.write().unwrap_or_else(|p| p.into_inner());
+                            if let Err(err) = st.update_config(|cfg| {
                                 cfg.panel_bounds = Some(bounds);
+                            }) {
+                                st.log_vault.emit_log(
+                                    "WARN",
+                                    "config",
+                                    &format!("关闭主面板时保存窗口尺寸失败: {}", err),
+                                );
                             }
-                            st.persist_config();
                         }
                         // Hide & natively suspend main panel for <10ms instant reopen at 0% idle cost
                         api.prevent_close();
@@ -9887,7 +10169,7 @@ mod bundle_integrity_tests {
         assert!(!st.config.read().unwrap().policy_for_workspace(&ws_id).full_auto);
 
         // Read-only workspace rejects enabling full_auto
-        *st.active_workspace_readonly.write().unwrap() = true;
+        st.set_active_workspace_readonly(true).unwrap();
         let err = st.apply_workspace_full_auto(None, true).unwrap_err();
         assert!(err.contains("只读"));
         assert!(!st.snapshot().workspace_full_auto);
@@ -10476,5 +10758,199 @@ mod multi_root_tests {
         assert!(st.approval_gate.is_workspace_full_auto(&extra_rw_id));
         assert!(matches!(h_rev_extra.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
         assert!(matches!(h_rev_main.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
+    }
+
+    #[test]
+    fn update_config_surfaces_save_error_and_never_reenters() {
+        let app_dir = tempfile::tempdir().unwrap();
+        std::fs::write(app_dir.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(app_dir.path()).unwrap();
+        let config_file = paths.config_file.clone();
+
+        let st = AppRuntimeState::init_for_app(paths).unwrap();
+        let initial_port = st.config.read().unwrap().port;
+        let initial_skin = st.config.read().unwrap().skin.clone();
+
+        // 1. Copy-on-write allows reading live config inside mutate closure without re-entrant write-lock deadlock
+        let updated_port = st
+            .update_config(|cfg| {
+                let live_port = st.config.read().unwrap().port;
+                assert_eq!(live_port, initial_port);
+                cfg.port = initial_port.saturating_add(1);
+                cfg.port
+            })
+            .unwrap();
+        assert_eq!(updated_port, initial_port.saturating_add(1));
+        assert_eq!(st.config.read().unwrap().port, updated_port);
+        assert_eq!(
+            AppConfig::load_or_default(&config_file).unwrap().port,
+            updated_port
+        );
+
+        // 2. Replace config.json with a non-empty directory so save() fails deterministically on all OSes
+        let saved_bytes = std::fs::read(&config_file).unwrap();
+        std::fs::remove_file(&config_file).unwrap();
+        std::fs::create_dir_all(config_file.join("blocking_subdir")).unwrap();
+
+        let save_err = st
+            .update_config(|cfg| {
+                cfg.port = 59999;
+                cfg.skin = "broken-skin".to_string();
+            })
+            .unwrap_err();
+        assert!(
+            !save_err.to_string().is_empty(),
+            "save failure must surface an explicit error"
+        );
+        // Live memory must remain intact (rolled back / never committed on save error)
+        {
+            let live = st.config.read().unwrap();
+            assert_eq!(live.port, updated_port);
+            assert_eq!(live.skin, initial_skin);
+        }
+
+        // 3. Closure error in try_update_config aborts without mutating live memory
+        let abort_err = st
+            .try_update_config::<()>(|cfg| {
+                cfg.port = 58888;
+                Err(AppError::Config("aborted".into()))
+            })
+            .unwrap_err();
+        assert!(abort_err.to_string().contains("aborted"));
+        assert_eq!(st.config.read().unwrap().port, updated_port);
+
+        // 4. Restore writable config file and verify subsequent updates succeed
+        std::fs::remove_dir_all(&config_file).unwrap();
+        std::fs::write(&config_file, saved_bytes).unwrap();
+        st.update_config(|cfg| {
+            cfg.port = initial_port;
+        })
+        .unwrap();
+        assert_eq!(st.config.read().unwrap().port, initial_port);
+        assert_eq!(
+            AppConfig::load_or_default(&config_file).unwrap().port,
+            initial_port
+        );
+    }
+
+    #[test]
+    fn concurrent_workspace_switch_and_readonly_toggle_never_cross_contaminates() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let app_dir = tempfile::tempdir().unwrap();
+        std::fs::write(app_dir.path().join("portable.flag"), b"").unwrap();
+        let paths = AppDataPaths::resolve_from_exe_dir(app_dir.path()).unwrap();
+        let config_file = paths.config_file.clone();
+
+        let ws_root = tempfile::tempdir().unwrap();
+        let ws_a = ws_root.path().join("ws_a");
+        let ws_b = ws_root.path().join("ws_b");
+        std::fs::create_dir(&ws_a).unwrap();
+        std::fs::create_dir(&ws_b).unwrap();
+        let ws_a_canon = PathGuard::new(&ws_a).unwrap().canonical_root().to_owned();
+        let ws_b_canon = PathGuard::new(&ws_b).unwrap().canonical_root().to_owned();
+        let ws_a_id = compute_workspace_id(&ws_a_canon);
+        let ws_b_id = compute_workspace_id(&ws_b_canon);
+
+        let st = Arc::new(AppRuntimeState::init_for_app(paths).unwrap());
+        switch_workspace_sync(&st, &ws_a, true).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicUsize::new(0));
+
+        let st_switch = Arc::clone(&st);
+        let ws_a_t = ws_a.clone();
+        let ws_b_t = ws_b.clone();
+        let t_switch = std::thread::spawn(move || {
+            for i in 0..40 {
+                let target = if i % 2 == 0 { &ws_b_t } else { &ws_a_t };
+                let out = switch_workspace_sync(&st_switch, target, true).unwrap();
+                assert!(out.switched);
+            }
+        });
+
+        let st_toggle = Arc::clone(&st);
+        let t_toggle = std::thread::spawn(move || {
+            for i in 0..40 {
+                let target_ro = i % 2 == 0;
+                let (_ws_id, actual_ro, _) = st_toggle
+                    .set_active_workspace_readonly(target_ro)
+                    .unwrap();
+                assert_eq!(actual_ro, target_ro);
+            }
+        });
+
+        let st_obs = Arc::clone(&st);
+        let done_obs = Arc::clone(&done);
+        let obs_count = Arc::clone(&observed);
+        let id_a = ws_a_id.clone();
+        let id_b = ws_b_id.clone();
+        let t_obs = std::thread::spawn(move || {
+            while !done_obs.load(Ordering::Relaxed) {
+                let snap = st_obs.active_workspace();
+                let derived_id = compute_workspace_id(snap.path_guard.canonical_root());
+                assert_eq!(
+                    derived_id, snap.workspace_id,
+                    "active_workspace triple tore between path_guard and workspace_id"
+                );
+                assert!(
+                    snap.workspace_id == id_a || snap.workspace_id == id_b,
+                    "unexpected workspace id: {}",
+                    snap.workspace_id
+                );
+                obs_count.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        });
+
+        t_switch.join().unwrap();
+        t_toggle.join().unwrap();
+        done.store(true, Ordering::Release);
+        t_obs.join().unwrap();
+
+        assert!(observed.load(Ordering::Relaxed) > 0);
+
+        // Verify exact parity between active_workspace snapshot, live config, and persisted config.json
+        let final_ws = st.active_workspace();
+        assert_eq!(
+            compute_workspace_id(final_ws.path_guard.canonical_root()),
+            final_ws.workspace_id
+        );
+        let mem_cfg = st.config.read().unwrap().clone();
+        let disk_cfg = AppConfig::load_or_default(&config_file).unwrap();
+        for id in [&ws_a_id, &ws_b_id] {
+            assert_eq!(
+                mem_cfg.policy_for_workspace(id).read_only,
+                disk_cfg.policy_for_workspace(id).read_only,
+                "live config and persisted config diverged for {}",
+                id
+            );
+        }
+        assert_eq!(
+            final_ws.read_only,
+            mem_cfg.policy_for_workspace(&final_ws.workspace_id).read_only
+        );
+        assert_eq!(
+            final_ws.read_only,
+            disk_cfg.policy_for_workspace(&final_ws.workspace_id).read_only
+        );
+        assert_eq!(
+            disk_cfg.active_workspace.as_deref(),
+            Some(final_ws.path_guard.canonical_root())
+        );
+
+        // Deterministic isolation check: setting ws_a readonly=true and ws_b readonly=false never cross-contaminates
+        switch_workspace_sync(&st, &ws_a, true).unwrap();
+        st.set_active_workspace_readonly(true).unwrap();
+        switch_workspace_sync(&st, &ws_b, true).unwrap();
+        st.set_active_workspace_readonly(false).unwrap();
+        switch_workspace_sync(&st, &ws_a, true).unwrap();
+
+        let after_ws = st.active_workspace();
+        assert_eq!(after_ws.workspace_id, ws_a_id);
+        assert!(after_ws.read_only);
+        let final_disk = AppConfig::load_or_default(&config_file).unwrap();
+        assert!(final_disk.policy_for_workspace(&ws_a_id).read_only);
+        assert!(!final_disk.policy_for_workspace(&ws_b_id).read_only);
     }
 }

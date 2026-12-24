@@ -18,7 +18,7 @@ const LOCALIZED_UNITS = [
   { divisor: 1e8, suffix: '亿' },
 ] as const;
 
-export const USAGE_PERIOD_OPTIONS: ReadonlyArray<{ key: UsagePeriodKey; label: string; shortLabel: string }> = [
+const USAGE_PERIOD_OPTIONS: ReadonlyArray<{ key: UsagePeriodKey; label: string; shortLabel: string }> = [
   { key: 'today', label: '今日', shortLabel: '今日' },
   { key: 'week', label: '本周', shortLabel: '本周' },
   { key: 'last7d', label: '近 7 天', shortLabel: '7天' },
@@ -51,7 +51,7 @@ function decimalsFor(
   return 1;
 }
 
-export function formatCompactValue(
+function formatCompactValue(
   value: number,
   unitSystem: CompactUnitSystem = 'western',
   options: CompactFormatOptions = {},
@@ -107,16 +107,16 @@ export function formatExactTokens(value: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
-export function normalizeCurrency(value: string | null | undefined, fallback: CurrencyCode = 'CNY'): CurrencyCode {
+function normalizeCurrency(value: string | null | undefined, fallback: CurrencyCode = 'CNY'): CurrencyCode {
   return String(value || '').trim().toUpperCase() === 'USD' ? 'USD' : fallback === 'USD' ? 'USD' : 'CNY';
 }
 
-export function convertUsd(usd: number, currency: CurrencyCode, usdToCny = 7.2): number {
+function convertUsd(usd: number, currency: CurrencyCode, usdToCny = 7.2): number {
   const rate = currency === 'CNY' ? (Number.isFinite(usdToCny) && usdToCny > 0 ? usdToCny : 7.2) : 1;
   return Number((finiteNumber(usd, 0) * rate).toFixed(6));
 }
 
-export function currencySymbol(currency: CurrencyCode): string {
+function currencySymbol(currency: CurrencyCode): string {
   return currency === 'CNY' ? '¥' : '$';
 }
 
@@ -548,7 +548,7 @@ export function normalizeListQuery(value: string | null | undefined): string {
   return String(value ?? '').trim().toLocaleLowerCase();
 }
 
-export function listTextMatches(text: string | null | undefined, query: string | null | undefined): boolean {
+function listTextMatches(text: string | null | undefined, query: string | null | undefined): boolean {
   const normalized = normalizeListQuery(query);
   if (!normalized) return true;
   return String(text ?? '').toLocaleLowerCase().includes(normalized);
@@ -599,3 +599,137 @@ export function resolveWorkspaceLabel(
   }
   return `文件夹 #${raw.slice(0, 6)}`;
 }
+
+export function localTodayKey(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function formatBurnEta(
+  burnRatePerHour: number | null | undefined,
+  remainingPercent: number,
+  maxHours = 48,
+  compact = true,
+): string | null {
+  if (burnRatePerHour == null || burnRatePerHour <= 0 || remainingPercent <= 0) return null;
+  const etaHrs = remainingPercent / burnRatePerHour;
+  if (etaHrs >= maxHours) return null;
+  if (compact) {
+    return etaHrs < 1
+      ? `约 ${Math.max(1, Math.round(etaHrs * 60))}m 耗尽`
+      : `约 ${etaHrs.toFixed(1)}h 耗尽`;
+  }
+  return etaHrs < 1
+    ? `预计 ${Math.max(1, Math.round(etaHrs * 60))} 分钟耗尽`
+    : `预计 ${etaHrs.toFixed(1)}h 后耗尽`;
+}
+
+export function byId(id: string): HTMLElement | null {
+  return document.getElementById(id);
+}
+
+export function domEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+export function domBtn(
+  className: string,
+  text?: string,
+  onClick?: (ev: MouseEvent) => void,
+  disabled = false,
+): HTMLButtonElement {
+  const btn = domEl('button', className, text);
+  btn.type = 'button';
+  btn.disabled = disabled;
+  if (onClick) btn.addEventListener('click', onClick);
+  return btn;
+}
+
+export function evOn<K extends keyof WindowEventMap>(
+  el: Window,
+  type: K,
+  handler: (ev: WindowEventMap[K]) => void,
+  options?: boolean | AddEventListenerOptions,
+): void;
+export function evOn<K extends keyof DocumentEventMap>(
+  el: Document,
+  type: K,
+  handler: (ev: DocumentEventMap[K]) => void,
+  options?: boolean | AddEventListenerOptions,
+): void;
+export function evOn<K extends keyof HTMLElementEventMap>(
+  el: EventTarget | null | undefined,
+  type: K,
+  handler: (ev: HTMLElementEventMap[K]) => void,
+  options?: boolean | AddEventListenerOptions,
+): void;
+export function evOn(
+  el: EventTarget | null | undefined,
+  type: string,
+  handler: EventListenerOrEventListenerObject,
+  options?: boolean | AddEventListenerOptions,
+): void;
+export function evOn(
+  el: EventTarget | null | undefined,
+  type: string,
+  handler: EventListenerOrEventListenerObject | ((ev: never) => void),
+  options?: boolean | AddEventListenerOptions,
+): void {
+  el?.addEventListener(type, handler as EventListenerOrEventListenerObject, options);
+}
+
+export function setAttr(
+  el: Element | null | undefined,
+  name: string,
+  value: string,
+): void {
+  el?.setAttribute(name, value);
+}
+
+const HTML_ESC_MAP: Readonly<Record<string, string>> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+export function escapeHtml(raw: string): string {
+  return raw.replace(/[&<>"']/g, (ch) => HTML_ESC_MAP[ch] ?? ch);
+}
+
+export function closestEl<T extends Element = HTMLElement>(ev: Event, selector: string): T | null {
+  return typeof Element !== 'undefined' && ev.target instanceof Element ? ev.target.closest<T>(selector) : null;
+}
+
+export function togglePressed(
+  root: ParentNode,
+  selector: string,
+  isActive: (el: HTMLElement) => boolean,
+): void {
+  root.querySelectorAll(selector).forEach((node) => {
+    if (typeof HTMLElement !== 'undefined' ? node instanceof HTMLElement : Boolean(node && 'dataset' in node)) {
+      const el = node as HTMLElement;
+      const on = isActive(el);
+      el.classList?.toggle('active', on);
+      el.setAttribute?.('aria-pressed', String(on));
+    }
+  });
+}
+
+export const ACTIVITY_STATUS_LABELS: Readonly<Record<string, string>> = {
+  Running: '执行中',
+  Success: '成功',
+  Denied: '已拒绝',
+  Unchanged: '未变更',
+  Failed: '失败',
+};

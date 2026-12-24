@@ -4,9 +4,10 @@ use crate::security::approval::{
     VerifiedApprovalFacts,
 };
 use crate::security::cmd_guard::RiskLevel;
+use crate::security::window_origin::{verify_app_command_window, verify_app_window_origin};
 use crate::webquota::client_tx::{
-    ferr, ferr_d, verify_app_command_window, verify_app_window_origin, CommitOutcomeState,
-    CommitResult, FusionError, FusionErrorCode, PreviewPlan, SanitizedChange,
+    ferr, ferr_d, CommitOutcomeState, CommitResult, FusionError, FusionErrorCode, PreviewPlan,
+    SanitizedChange,
 };
 use crate::webquota::instance::sanitize_instance_id;
 use crate::webquota::real_quota::{AccountRealQuota, AccountTierGroup};

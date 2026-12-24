@@ -36,8 +36,8 @@ const DEFAULT_RIM_SELECTOR = [
   '.approve-card',
 ].join(', ');
 
-export const MAX_RIM_TEXTURE_DIM = 1024;
-export const MAX_RIM_ASPECT_RATIO = 12;
+const MAX_RIM_TEXTURE_DIM = 1024;
+const MAX_RIM_ASPECT_RATIO = 12;
 
 export function shouldUseCssRimFallback(width: number, height: number): boolean {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return true;
@@ -84,7 +84,7 @@ export function isReducedMotion(win: Window | null | undefined = typeof window !
   }
 }
 
-export function isReducedTransparency(win: Window | null | undefined = typeof window !== 'undefined' ? window : null): boolean {
+function isReducedTransparency(win: Window | null | undefined = typeof window !== 'undefined' ? window : null): boolean {
   try {
     return Boolean(win && typeof win.matchMedia === 'function' && win.matchMedia('(prefers-reduced-transparency: reduce)').matches);
   } catch {

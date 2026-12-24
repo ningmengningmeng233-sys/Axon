@@ -1,4 +1,4 @@
-import { localTodayKey } from '../shared/analytics.ts';
+import { localTodayKey } from '../shared/format.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';

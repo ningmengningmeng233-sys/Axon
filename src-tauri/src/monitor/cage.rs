@@ -3,8 +3,9 @@ use crate::monitor::cage_trust::{
     FileIdentity, OwnedWinHandle, TrustFailureReason,
 };
 use crate::monitor::limits::now_unix_ms;
+use crate::security::window_origin::{verify_app_command_window, verify_app_window_origin};
 use crate::token_stats::days_from_civil;
-use crate::webquota::client_tx::{FusionError, FusionErrorCode};
+use lingo_core::ipc_error::{FusionError, FusionErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
@@ -1284,7 +1285,7 @@ pub fn verify_cage_label_and_url(
     url_str: &str,
     is_dev: bool,
 ) -> Result<(), FusionError> {
-    crate::webquota::client_tx::verify_app_window_origin(
+    verify_app_window_origin(
         label,
         url_str,
         is_dev,
@@ -1295,7 +1296,7 @@ pub fn verify_cage_label_and_url(
 }
 
 pub fn verify_cage_command_window(window: &tauri::WebviewWindow) -> Result<(), FusionError> {
-    crate::webquota::client_tx::verify_app_command_window(
+    verify_app_command_window(
         window,
         false,
         "当前窗口无权读取本机环境状态，仅限本机仪表板使用",

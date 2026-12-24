@@ -1,6 +1,8 @@
 pub mod crypto_util;
+pub mod ipc_error;
 pub mod net_hygiene;
 pub mod proxy;
+pub mod quota_types;
 pub mod redact;
 pub mod zcode_discovery;
 

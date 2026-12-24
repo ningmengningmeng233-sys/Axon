@@ -10,16 +10,23 @@ import type {
   UsagePeriodKey,
 } from '../shared/ipc.ts';
 import {
+  domEl as mk,
+  evOn,
   formatCompactTokens,
+  formatExactTokens,
   formatReadableMoneyFromUsd,
   getThemeChartPalette,
   getUsageIntensityGradient,
   getUsagePeriodLabel,
   getVendorColor,
   getVendorLabel,
+  setAttr,
 } from '../shared/format.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
-import { attachSlidingIndicator } from '../shared/ui_moments.ts';
+
+const sortUsage = <T extends { total_tokens: number; cost_usd: number }>(items: readonly T[], by: 'tokens' | 'cost'): T[] =>
+  [...items].sort((a, b) => (by === 'cost' ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd));
+import { attachSlidingIndicator, bindGroupKeyNav } from '../shared/ui_moments.ts';
 import {
   buildAreaSplineModel,
   buildRichTrendChartModel,
@@ -31,65 +38,21 @@ import {
   formatWorkspaceProjectName,
   localTodayKey,
   middleEllipsisModel,
+  resolveDeepItemExpanded,
+  resolveUsageViewState,
   shortDateMd,
+  toggleDeepItemExpanded,
   type PeriodComparison,
   type RichTrendPoint,
   type TrendMetric,
+  type UsageViewStateInfo,
 } from '../shared/analytics.ts';
+export { resolveDeepItemExpanded, resolveUsageViewState, toggleDeepItemExpanded };
+export type { UsageViewStateInfo };
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const splineDisposers = new WeakMap<HTMLElement, () => void>();
 const trendDisposers = new WeakMap<HTMLElement, () => void>();
-
-export interface UsageViewStateInfo {
-  kind: 'uncollected' | 'loading' | 'empty_zero' | 'ready' | 'error_with_snapshot' | 'error_no_snapshot';
-  hasSnapshot: boolean;
-  totalTokens: number;
-  costUsd: number;
-  lastScanMs: number;
-}
-
-export function resolveUsageViewState(
-  monitor: MonitorSnapshot,
-  period: UsagePeriodKey,
-): UsageViewStateInfo {
-  const stats = monitor.periods[period] ?? monitor.periods.today;
-  const totalTokens = Math.max(0, stats?.total_tokens ?? 0);
-  const costUsd = Math.max(0, stats?.cost_usd ?? 0);
-  const messageCount = Math.max(0, stats?.message_count ?? 0);
-  const allStats = monitor.periods.all;
-  const hasHistory = monitor.daily_history.some(
-    (d) => (d.total_tokens ?? 0) > 0 || (d.cost_usd ?? 0) > 0 || (d.message_count ?? 0) > 0,
-  );
-  const hasSnapshot =
-    monitor.last_scan_ms > 0 ||
-    hasHistory ||
-    totalTokens > 0 ||
-    costUsd > 0 ||
-    messageCount > 0 ||
-    (allStats?.total_tokens ?? 0) > 0 ||
-    (allStats?.message_count ?? 0) > 0;
-
-  if (monitor.loading) {
-    return { kind: 'loading', hasSnapshot, totalTokens, costUsd, lastScanMs: monitor.last_scan_ms };
-  }
-  if (monitor.last_error) {
-    return {
-      kind: hasSnapshot ? 'error_with_snapshot' : 'error_no_snapshot',
-      hasSnapshot,
-      totalTokens,
-      costUsd,
-      lastScanMs: monitor.last_scan_ms,
-    };
-  }
-  if (!hasSnapshot) {
-    return { kind: 'uncollected', hasSnapshot: false, totalTokens: 0, costUsd: 0, lastScanMs: 0 };
-  }
-  if (totalTokens === 0 && costUsd === 0) {
-    return { kind: 'empty_zero', hasSnapshot: true, totalTokens: 0, costUsd: 0, lastScanMs: monitor.last_scan_ms };
-  }
-  return { kind: 'ready', hasSnapshot: true, totalTokens, costUsd, lastScanMs: monitor.last_scan_ms };
-}
 
 function formatSnapshotStamp(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '上次快照';
@@ -119,33 +82,6 @@ export interface ProjectsViewState {
   collapsedProjectKeys?: ReadonlySet<string>;
 }
 
-export function resolveDeepItemExpanded(
-  id: string,
-  totalCount: number,
-  expandedId: string | null,
-  collapsedIds?: ReadonlySet<string>,
-): boolean {
-  if (totalCount > 0 && totalCount <= 3) {
-    return !collapsedIds?.has(id);
-  }
-  return expandedId === id;
-}
-
-export function toggleDeepItemExpanded(
-  id: string,
-  totalCount: number,
-  expandedId: string | null,
-  collapsedIds: ReadonlySet<string> = new Set(),
-): { expandedId: string | null; collapsedIds: Set<string> } {
-  const nextCollapsed = new Set(collapsedIds);
-  if (totalCount > 0 && totalCount <= 3) {
-    if (nextCollapsed.has(id)) nextCollapsed.delete(id);
-    else nextCollapsed.add(id);
-    return { expandedId, collapsedIds: nextCollapsed };
-  }
-  return { expandedId: expandedId === id ? null : id, collapsedIds: nextCollapsed };
-}
-
 export interface ModelsViewState {
   sortBy: 'tokens' | 'cost';
 }
@@ -157,31 +93,18 @@ const QUICK_PERIODS: ReadonlyArray<{ key: UsagePeriodKey; label: string }> = [
   { key: 'all', label: '全部' },
 ];
 
-function mk<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  cls?: string,
-  txt?: string,
-): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  if (cls) el.className = cls;
-  if (txt !== undefined) el.textContent = txt;
-  return el;
-}
-
 function mkSvg<K extends keyof SVGElementTagNameMap>(
   tag: K,
   attrs: Record<string, string | number>,
 ): SVGElementTagNameMap[K] {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
-    el.setAttribute(k, String(v));
+    setAttr(el, k, String(v));
   }
   return el;
 }
 
-function formatExactNum(n: number): string {
-  return !Number.isFinite(n) || n <= 0 ? '0' : Math.round(n).toLocaleString('en-US');
-}
+const formatExactNum = formatExactTokens;
 
 function formatSignedCostDiff(deltaUsd: number, currency: CurrencyCode, usdToCny: number): string {
   if (!Number.isFinite(deltaUsd) || Math.abs(deltaUsd) < 0.005) return '持平';
@@ -257,39 +180,17 @@ function mkPillGroup<T extends string | number>(
   ariaLabel = '选项切换',
 ): HTMLElement {
   const seg = mk('div', 'period-pills');
-  seg.setAttribute('role', 'group');
-  seg.setAttribute('aria-label', ariaLabel);
-  const buttons: HTMLButtonElement[] = [];
+  setAttr(seg, 'role', 'group');
+  setAttr(seg, 'aria-label', ariaLabel);
   for (const it of items) {
     const isAct = active === it.id;
     const b = mk('button', `period-pill${isAct ? ' active' : ''}`, it.label);
     b.type = 'button';
-    b.setAttribute('aria-pressed', String(isAct));
-    b.addEventListener('click', () => onSelect(it.id));
+    setAttr(b, 'aria-pressed', String(isAct));
+    evOn(b, 'click', () => onSelect(it.id));
     seg.append(b);
-    buttons.push(b);
   }
-  seg.addEventListener('keydown', (ev) => {
-    const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
-    if (!target) return;
-    const idx = buttons.indexOf(target);
-    if (idx < 0 || buttons.length === 0) return;
-    const n = buttons.length;
-    const nextIdx =
-      ev.key === 'ArrowLeft'
-        ? (idx + n - 1) % n
-        : ev.key === 'ArrowRight'
-          ? (idx + 1) % n
-          : ev.key === 'Home'
-            ? 0
-            : ev.key === 'End'
-              ? n - 1
-              : -1;
-    if (nextIdx < 0) return;
-    ev.preventDefault();
-    buttons[nextIdx].focus();
-    buttons[nextIdx].click();
-  });
+  bindGroupKeyNav(seg, '.period-pill');
   return seg;
 }
 
@@ -347,11 +248,11 @@ function buildQuickPeriodToolbar(
   const right = mk('div', 'card-toolbar-actions');
   const sortBtn = mk('button', 'micro-btn', sortBy === 'tokens' ? '按用量 ↓' : '按费用 ↓');
   sortBtn.type = 'button';
-  sortBtn.addEventListener('click', () => onChangeSort(sortBy === 'tokens' ? 'cost' : 'tokens'));
+  evOn(sortBtn, 'click', () => onChangeSort(sortBy === 'tokens' ? 'cost' : 'tokens'));
 
   const dashLink = mk('button', 'mini-link', '用量统计 ›');
   dashLink.type = 'button';
-  dashLink.addEventListener('click', () => onOpenWideDashboard());
+  evOn(dashLink, 'click', () => onOpenWideDashboard());
 
   right.append(sortBtn, dashLink);
   bar.append(pSeg, right);
@@ -386,7 +287,7 @@ export function renderHomeTrendSpline(
       if (!ev.repeat) onOpenTrends();
     };
     plotHost.onkeydown = activate;
-    plotHost.setAttribute('aria-label', '打开趋势对比');
+    setAttr(plotHost, 'aria-label', '打开趋势对比');
     if (metaEl) metaEl.removeAttribute('title');
 
     const todayStats = monitor.periods.today;
@@ -460,32 +361,32 @@ export function renderHomeTrendSpline(
 
     let selected = -1;
     const plotLabel = '近 45 天走势，用左右方向键查看每日明细，回车打开趋势对比';
-    plotHost.setAttribute('aria-label', plotLabel);
+    setAttr(plotHost, 'aria-label', plotLabel);
     const showDay = (idx: number) => {
       const pt = model.points[idx];
       if (!pt || idx === selected) return;
       selected = idx;
-      hoverLine.setAttribute('x1', String(pt.x));
-      hoverLine.setAttribute('x2', String(pt.x));
-      hoverLine.setAttribute('opacity', '1');
-      hoverDot.setAttribute('cx', String(pt.x));
-      hoverDot.setAttribute('cy', String(pt.y));
-      hoverDot.setAttribute('opacity', '1');
+      setAttr(hoverLine, 'x1', String(pt.x));
+      setAttr(hoverLine, 'x2', String(pt.x));
+      setAttr(hoverLine, 'opacity', '1');
+      setAttr(hoverDot, 'cx', String(pt.x));
+      setAttr(hoverDot, 'cy', String(pt.y));
+      setAttr(hoverDot, 'opacity', '1');
 
       const money = formatReadableMoneyFromUsd(pt.costUsd, currency, monitor.usd_to_cny);
       const toolHint = pt.topClientId ? ` · ${getVendorLabel(pt.topClientId)}` : '';
       readout.textContent = `${pt.date} · ${formatCompactTokens(pt.tokens)} · ${money}${toolHint}`;
       readout.classList.add('is-active');
-      plotHost.setAttribute('aria-label', readout.textContent + '，回车打开趋势对比');
+      setAttr(plotHost, 'aria-label', readout.textContent + '，回车打开趋势对比');
       if (metaEl) metaEl.textContent = `${shortDateMd(pt.date)} ${formatCompactTokens(pt.tokens)}`;
     };
 
     const onLeave = () => {
       if (selected < 0) return;
       selected = -1;
-      plotHost.setAttribute('aria-label', plotLabel);
-      hoverLine.setAttribute('opacity', '0');
-      hoverDot.setAttribute('opacity', '0');
+      setAttr(plotHost, 'aria-label', plotLabel);
+      setAttr(hoverLine, 'opacity', '0');
+      setAttr(hoverDot, 'opacity', '0');
       readout.textContent = '悬停查看每日明细 · 点击进入趋势视图';
       readout.classList.remove('is-active');
       if (metaEl) metaEl.textContent = defaultMetaText;
@@ -728,7 +629,7 @@ export function renderTrendsCompareView(
     );
     const scanBtn = mk('button', 'ctrl-btn ctrl-accent', usageState.kind === 'error_no_snapshot' ? '重试' : '立即扫描');
     scanBtn.type = 'button';
-    scanBtn.addEventListener('click', () => callbacks.onForceScan());
+    evOn(scanBtn, 'click', () => callbacks.onForceScan());
     empty.append(scanBtn);
     host.append(empty);
     return;
@@ -739,7 +640,7 @@ export function renderTrendsCompareView(
     notice.append(mk('span', 'monitor-status-text', `上次采集于 ${formatSnapshotStamp(monitor.last_scan_ms)} · 本次刷新失败`));
     const retryBtn = mk('button', 'mini-link', '重新扫描');
     retryBtn.type = 'button';
-    retryBtn.addEventListener('click', () => callbacks.onForceScan());
+    evOn(retryBtn, 'click', () => callbacks.onForceScan());
     notice.append(retryBtn);
     host.append(notice);
   }
@@ -986,9 +887,6 @@ export function renderTrendsCompareView(
         if (chartModel.areaPath) {
           plotGroup.append(mkSvg('path', { class: 'trend-area-fill', d: chartModel.areaPath, fill: 'url(#lb-trend-area-grad)' }));
         }
-        if (chartModel.ma7Path) {
-          plotGroup.append(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
-        }
         if (chartModel.linePath) {
           plotGroup.append(mkSvg('path', { class: 'trend-stroke', d: chartModel.linePath, stroke: 'url(#lb-trend-stroke-grad)' }));
         }
@@ -1018,9 +916,9 @@ export function renderTrendsCompareView(
           else flushSegment();
         }
         flushSegment();
-        if (chartModel.ma7Path) {
-          plotGroup.append(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
-        }
+      }
+      if (chartModel.ma7Path) {
+        plotGroup.append(mkSvg('path', { class: 'trend-ma7-line', d: chartModel.ma7Path, stroke: cPal.ma }));
       }
 
       if (chartModel.peakPoint) {
@@ -1104,8 +1002,8 @@ export function renderTrendsCompareView(
           width: slotW.toFixed(1),
           height: innerH,
         });
-        hit.addEventListener('mouseenter', () => showPointAt(i));
-        hit.addEventListener('click', () => callbacks.onOpenWideDashboard());
+        evOn(hit, 'mouseenter', () => showPointAt(i));
+        evOn(hit, 'click', () => callbacks.onOpenWideDashboard());
         plotGroup.append(hit);
       }
       plotGroup.append(crosshair, hoverDot);
@@ -1126,21 +1024,21 @@ export function renderTrendsCompareView(
       const pt = chartModel.points[clampedIdx];
       if (!pt) return;
       activeIdx = clampedIdx;
-      crosshair.setAttribute('x1', String(pt.x));
-      crosshair.setAttribute('x2', String(pt.x));
+      setAttr(crosshair, 'x1', String(pt.x));
+      setAttr(crosshair, 'x2', String(pt.x));
       crosshair.classList.add('is-active');
       if (viewState.chartMode === 'area') {
-        hoverDot.setAttribute('cx', String(pt.x));
-        hoverDot.setAttribute('cy', String(pt.y));
+        setAttr(hoverDot, 'cx', String(pt.x));
+        setAttr(hoverDot, 'cy', String(pt.y));
         hoverDot.classList.add('is-active');
       }
       setHoverReadout(pt);
-      svg.setAttribute('aria-valuenow', String(clampedIdx));
-      svg.setAttribute('aria-valuetext', `${pt.date} ${rTokens.textContent ?? ''}`);
+      setAttr(svg, 'aria-valuenow', String(clampedIdx));
+      setAttr(svg, 'aria-valuetext', `${pt.date} ${rTokens.textContent ?? ''}`);
     };
 
     if (viewState.chartMode === 'area') {
-      svg.addEventListener('mousemove', (ev) => {
+      evOn(svg, 'mousemove', (ev) => {
         const rect = svg.getBoundingClientRect();
         if (rect.width <= 0 || chartModel.points.length === 0) return;
         const svgX = ((ev.clientX - rect.left) / rect.width) * svgTotalWidth;
@@ -1148,11 +1046,11 @@ export function renderTrendsCompareView(
         const ratio = Math.max(0, Math.min(1, (svgX - plotLeftOffset - 4) / innerSpan));
         showPointAt(Math.round(ratio * (chartModel.points.length - 1)));
       });
-      svg.addEventListener('click', () => callbacks.onOpenWideDashboard());
+      evOn(svg, 'click', () => callbacks.onOpenWideDashboard());
     }
-    svg.addEventListener('mouseleave', clearHover);
-    svg.addEventListener('blur', clearHover);
-    svg.addEventListener('keydown', (ev) => {
+    evOn(svg, 'mouseleave', clearHover);
+    evOn(svg, 'blur', clearHover);
+    evOn(svg, 'keydown', (ev) => {
       const last = chartModel.points.length - 1;
       if (last < 0) return;
       if (ev.key === 'Escape') {
@@ -1341,11 +1239,7 @@ export function renderToolsDeepView(
     ),
   );
 
-  const clients = [...stats.clients].sort((a, b) =>
-    viewState.sortBy === 'cost'
-      ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
-      : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd,
-  );
+  const clients = sortUsage(stats.clients, viewState.sortBy);
   if (clients.length === 0) {
     host.append(mk('div', 'empty-quiet', `${getUsagePeriodLabel(period)}暂无软件使用记录`));
     return;
@@ -1367,7 +1261,7 @@ export function renderToolsDeepView(
     );
     const color = getVendorColor(client.id);
     const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
-    row.setAttribute('aria-expanded', String(isExp));
+    setAttr(row, 'aria-expanded', String(isExp));
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
@@ -1410,7 +1304,7 @@ export function renderToolsDeepView(
     inner.append(content);
     acc.append(inner);
     row.append(head, bar, acc);
-    row.addEventListener('click', () => callbacks.onToggleExpand(client.id));
+    evOn(row, 'click', () => callbacks.onToggleExpand(client.id));
     list.append(row);
   }
   host.append(list);
@@ -1467,17 +1361,13 @@ export function renderProjectsDeepView(
     empty.append(mk('span', undefined, `${getUsagePeriodLabel(period)}暂未归类到具体项目目录`));
     const scanBtn = mk('button', 'ctrl-btn ctrl-accent', '立即扫描');
     scanBtn.type = 'button';
-    scanBtn.addEventListener('click', () => callbacks.onForceScan());
+    evOn(scanBtn, 'click', () => callbacks.onForceScan());
     empty.append(scanBtn);
     host.append(empty);
     return;
   }
 
-  const projects = [...rawProjects].sort((a, b) =>
-    viewState.sortBy === 'cost'
-      ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
-      : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd,
-  );
+  const projects = sortUsage(rawProjects, viewState.sortBy);
   const maxMetric = Math.max(
     1,
     ...projects.map((p) => (viewState.sortBy === 'cost' ? p.cost_usd : p.total_tokens)),
@@ -1494,7 +1384,7 @@ export function renderProjectsDeepView(
     );
     const primaryColor = project.clients[0] ? getVendorColor(project.clients[0].id) : 'var(--accent)';
     const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
-    row.setAttribute('aria-expanded', String(isExp));
+    setAttr(row, 'aria-expanded', String(isExp));
     const head = mk('div', 'bd-head');
 
     const left = mk('div', 'bd-name');
@@ -1558,7 +1448,7 @@ export function renderProjectsDeepView(
     inner.append(content);
     acc.append(inner);
     row.append(head, bar, acc);
-    row.addEventListener('click', () => callbacks.onToggleExpand(project.key));
+    evOn(row, 'click', () => callbacks.onToggleExpand(project.key));
     list.append(row);
   }
   host.append(list);
@@ -1602,11 +1492,7 @@ export function renderModelsDeepView(
     ),
   );
 
-  const models = [...stats.models].sort((a, b) =>
-    viewState.sortBy === 'cost'
-      ? b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens
-      : b.total_tokens - a.total_tokens || b.cost_usd - a.cost_usd,
-  );
+  const models = sortUsage(stats.models, viewState.sortBy);
   if (models.length === 0) {
     host.append(mk('div', 'empty-quiet', `${getUsagePeriodLabel(period)}暂无模型记录`));
     return;
@@ -1653,7 +1539,7 @@ export function renderModelsDeepView(
       const fpBtn = mk('button', 'model-fp-btn', '模型验真 ↗');
       fpBtn.type = 'button';
       fpBtn.title = `前往用量统计对「${m.model}」进行模型验真`;
-      fpBtn.addEventListener('click', (ev) => {
+      evOn(fpBtn, 'click', (ev) => {
         ev.stopPropagation();
         callbacks.onOpenFingerprint?.(m.model, m.provider);
       });

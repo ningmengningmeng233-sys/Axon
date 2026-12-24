@@ -1,10 +1,10 @@
 //! 安卓手机 ADB 探测、同 Wi-Fi 无线调试连接与官方 Platform-Tools 按需下载。
 
-use super::exec::{find_adb_bin, find_in_path, run_cmd_bytes_timeout, run_cmd_timeout};
+use crate::config::ProxyMode;
+use crate::infra::exec::{find_adb_bin, find_in_path, run_cmd_bytes_timeout, run_cmd_timeout};
+use crate::infra::http::{build_http_client, proxy_candidates_for_url};
 use super::services::is_local_port_open;
 use super::{AdbDeviceInfo, HubActionResult, PhoneAdbStatus};
-use crate::config::ProxyMode;
-use crate::tunnel::net_diag::{build_http_client, proxy_candidates_for_url};
 use crate::AppError;
 use serde::{Deserialize, Serialize};
 use std::path::Path;

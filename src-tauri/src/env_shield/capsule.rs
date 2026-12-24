@@ -398,7 +398,7 @@ pub fn discover_local_chromium_binary() -> Option<PathBuf> {
             }
         }
     }
-    crate::hub::exec::find_in_path(&[
+    crate::infra::exec::find_in_path(&[
         "google-chrome",
         "chromium",
         "chromium-browser",

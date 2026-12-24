@@ -1852,7 +1852,7 @@ export function askConfirm(msg: string, okLabel = '确定', title?: string): Pro
 const z = <T>(cmd: string) => () => invokeCmd<T>(cmd);
 const c = invokeCmd;
 
-export function createEmptyPeriodStats(period: UsagePeriodKey): PeriodMonitorStats {
+function createEmptyPeriodStats(period: UsagePeriodKey): PeriodMonitorStats {
   return {
     period,
     total_tokens: 0,
@@ -2205,6 +2205,34 @@ export const envShieldSaveNodeOrChain = ipc.envShieldSaveNodeOrChain;
 export const envShieldOpenSlotCapsule = ipc.envShieldOpenSlotCapsule;
 export const envShieldRunCheck = ipc.envShieldRunCheck;
 export const webquotaRefreshRealQuota = ipc.webquotaRefreshRealQuota;
+
+export function extractDriftAlert(
+  a: SlotSyncAlertDto | null | undefined,
+): { expected: string; observed: string } | null {
+  if (!a || typeof a !== 'object') return null;
+  if ('kind' in a && a.kind === 'IdentityOrTierDrift') return { expected: a.expected, observed: a.observed };
+  if ('IdentityOrTierDrift' in a && a.IdentityOrTierDrift) return a.IdentityOrTierDrift;
+  return null;
+}
+
+export async function writeClipboardText(text: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      if (await ipc.copyTextClipboard(text)) return true;
+    } catch {
+      // Fallback to browser clipboard API below.
+    }
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 type RawPhysPos = { x: number; y: number } | { Physical: { x: number; y: number } };
 type RawPhysSize = { width: number; height: number } | { Physical: { width: number; height: number } };

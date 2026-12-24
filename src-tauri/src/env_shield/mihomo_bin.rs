@@ -1,5 +1,5 @@
 use super::EnvShieldError;
-use crate::hub::exec::{run_cmd_bytes_timeout, run_cmd_timeout};
+use crate::infra::exec::{run_cmd_bytes_timeout, run_cmd_timeout};
 use crate::monitor::tokscale::download_verified_binary;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -98,7 +98,7 @@ impl CloudflareProvider {
     }
 
     pub async fn ensure_binary(&self) -> Result<PathBuf, AppError> {
-        if let Some(existing) = crate::hub::find_cloudflared_bin(Some(&self.bin_dir)) {
+        if let Some(existing) = crate::infra::exec::find_cloudflared_bin(Some(&self.bin_dir)) {
             return Ok(existing);
         }
         fs::create_dir_all(&self.bin_dir)?;
@@ -111,13 +111,13 @@ impl CloudflareProvider {
         let (official_url, pinned_sha256) = official_cloudflared_release_urls();
         let candidate_urls = build_cloudflared_download_urls(official_url);
         let proxy_candidates =
-            crate::tunnel::net_diag::proxy_candidates_for_url(official_url, &self.proxy_mode).await;
+            crate::infra::http::proxy_candidates_for_url(official_url, &self.proxy_mode).await;
 
         let mut downloaded: Option<Vec<u8>> = None;
         let mut last_err = String::from("download cloudflared failed");
         'outer: for dl_url in &candidate_urls {
             for px_opt in &proxy_candidates {
-                let client = match crate::tunnel::net_diag::build_http_client(
+                let client = match crate::infra::http::build_http_client(
                     px_opt.as_deref(),
                     Duration::from_secs(10),
                     Duration::from_secs(90),

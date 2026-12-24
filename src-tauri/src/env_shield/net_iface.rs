@@ -1,5 +1,5 @@
 use super::EnvShieldError;
-use crate::hub::proxy_gate::is_virtual_adapter_name;
+use crate::infra::net::is_virtual_adapter_name;
 
 fn is_meta_token_match(lower: &str) -> bool {
     lower == "meta"
@@ -141,7 +141,7 @@ pub fn select_physical_outbound_iface(
 pub fn enumerate_host_network_interfaces() -> Vec<(String, bool, bool)> {
     #[cfg(windows)]
     {
-        use crate::hub::proxy_gate::is_valid_lan_ipv4;
+        use crate::infra::net::is_valid_lan_ipv4;
         use std::net::Ipv4Addr;
         use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
         use windows::Win32::NetworkManagement::IpHelper::{
@@ -233,7 +233,7 @@ pub fn enumerate_host_network_interfaces() -> Vec<(String, bool, bool)> {
         let mut default_route_iface = String::new();
         #[cfg(target_os = "macos")]
         {
-            if let Ok(out) = crate::hub::exec::run_cmd_timeout(
+            if let Ok(out) = crate::infra::exec::run_cmd_timeout(
                 std::path::Path::new("/sbin/route"),
                 &["-n", "get", "default"],
                 std::time::Duration::from_secs(2),

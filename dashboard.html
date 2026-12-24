@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/src/dashboard/dashboard.css" />
 </head>
 <body>
+  <svg hidden aria-hidden="true"><symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></symbol></svg>
   <div id="dashShell" class="shell dash-shell">
     <header class="dash-header" data-tauri-drag-region>
       <div class="dash-brand" data-tauri-drag-region>
@@ -55,7 +56,7 @@
         </div>
         <button id="refreshBtn" class="icon-button" type="button" title="立即扫描并刷新额度" aria-label="立即扫描并刷新额度">↻</button>
         <button id="minBtn" class="icon-button" type="button" title="最小化" aria-label="最小化">−</button>
-        <button id="maxBtn" class="icon-button" type="button" title="最大化窗口" aria-label="最大化窗口"><svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg></button>
+        <button id="maxBtn" class="icon-button" type="button" title="最大化窗口" aria-label="最大化窗口"><svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg></button>
         <button id="closeBtn" class="icon-button close-btn" type="button" title="关闭用量统计" aria-label="关闭用量统计">×</button>
       </div>
     </header>
@@ -248,7 +249,7 @@
             <span id="fpAutoSummary" class="fp-kh">贴入任意中转站 URL + 密钥即可一键验真与测速（支持自动识别协议与思考签名/缓存核验）</span>
           </div>
           <div class="fp-hda">
-            <button id="fpAutoAllBtn" class="dash-mini-btn" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>一键体检本机渠道</span></button>
+            <button id="fpAutoAllBtn" class="dash-mini-btn" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#i-bolt"/></svg><span>一键体检本机渠道</span></button>
             <button id="fpManualToggle" class="dash-mini-btn" type="button">收起验真台 ▴</button>
             <button id="fpRediscoverBtn" class="dash-mini-btn" type="button">重扫本机</button>
             <button id="fpGotoBridgeBtn" class="dash-mini-btn" type="button">远端会话与评估 ↗</button>
@@ -291,9 +292,9 @@
               <input id="fpModel" class="fp-in" type="text" list="fpModelList" placeholder="模型名（留空自动选，或拉取后多选）" />
               <datalist id="fpModelList"></datalist>
               <button id="fpFetchModelsBtn" class="dash-mini-btn" type="button">拉取模型</button>
-              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.2 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.6l6-.9L12 3.2Z"/></svg><span>加密收藏</span></button>
-              <button id="fpSpeedBtn" class="fp-rb hidden" type="button" hidden title="流式 SSE 测速：TTFT、按输出块统计 Decode TPS、ITL 抖动与速率曲线"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg><span>开始测速</span></button>
-              <button id="fpRunBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></svg><span>开始验真</span></button>
+              <button id="fpSaveRelayBtn" class="dash-mini-btn" type="button" title="加密存入本机系统加密保险库，下次一键复检防降智"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m12 3.2 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6L3.3 9.6l6-.9L12 3.2Z"/></svg><span>加密收藏</span></button>
+              <button id="fpSpeedBtn" class="fp-rb hidden" type="button" hidden title="流式 SSE 测速：TTFT、按输出块统计 Decode TPS、ITL 抖动与速率曲线"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg><span>开始测速</span></button>
+              <button id="fpRunBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#i-bolt"/></svg><span>开始验真</span></button>
             </div>
             <div id="fpTaskHint" class="fp-task-hint">行为采样与协议核验无法直接证明底层精确型号，未覆盖项将单独列出。</div>
             <div id="fpModelChips" class="fp-chips-bar hidden"></div>
@@ -359,14 +360,14 @@
               </div>
               <div class="bfp-quiz-bar">
                 <input id="bfpTargetInput" class="fp-in bfp-target" type="text" value="" placeholder="被测对象名称（留空自动识别）" />
-                <button id="bfpCopyPromptBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>复制动态评测题</span></button>
+                <button id="bfpCopyPromptBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>复制动态评测题</span></button>
                 <button id="bfpTogglePasteBtn" class="dash-mini-btn" type="button">粘贴答卷研判 ▾</button>
               </div>
               <div id="bfpPasteBox" class="bfp-paste hidden">
                 <textarea id="bfpAnswerInput" class="bfp-ta" rows="4" placeholder="将任意远端 AI 或网页端 AI 的完整回复粘贴到这里（自动提取结果并逐项核验）…"></textarea>
                 <div class="bfp-paste-act">
                   <span class="bfp-hint">已连接智枢 MCP 的 AI 可自动交卷；未连接时将对方回复粘贴到上方点研判即可</span>
-                  <button id="bfpEvalBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-4.2-4.2"/></svg><span>立即研判</span></button>
+                  <button id="bfpEvalBtn" class="fp-rb" type="button"><svg class="lg-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-4.2-4.2"/></svg><span>立即研判</span></button>
                 </div>
               </div>
               <div id="bfpReportsHost" class="bfp-reports"></div>

@@ -68,8 +68,16 @@ export default defineConfig({
         chunkFileNames: 'a/[name].js',
         assetFileNames: 'a/[name][extname]',
         manualChunks(id) {
-          if (id.includes('@tauri-apps') || id.includes('src/shared') || id.includes('src\\shared')) {
-            return 's';
+          const nid = id.replace(/\\/g, '/');
+          if (
+            nid.includes('/src/shared/analytics.') ||
+            nid.includes('/src/shared/brand_icons.') ||
+            nid.includes('/src/shared/prism_fx.')
+          ) {
+            return 's-charts';
+          }
+          if (nid.includes('@tauri-apps') || nid.includes('/src/shared/')) {
+            return 's-core';
           }
           return undefined;
         },

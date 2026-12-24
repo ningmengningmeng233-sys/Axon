@@ -1,6 +1,20 @@
 /* Zero-React Glisse Liquid Glass Tokens, Concentric Radii, Shadows & Accessibility */
 
 :root {
+  color-scheme: dark;
+  --overlay-rgb: 255, 255, 255;
+  --line-rgb: 232, 238, 244;
+  --panel-rgb: 16, 21, 30;
+  --sunken-rgb: 4, 8, 13;
+  --accent: #b7ead4;
+  --accent-rgb: 183, 234, 212;
+  --success: #b7ead4;
+  --success-rgb: 183, 234, 212;
+  --blue: #73bdf5;
+  --orange: #f4a073;
+  --yellow: #f1d973;
+  --red: #f47788;
+  --ui-zoom: 1;
   --lg-glass: rgba(255, 255, 255, 0.06);
   --lg-blur: 18px;
   --lg-glass-bend: 0.4;
@@ -561,3 +575,38 @@ html[data-theme="light"] .lg-confirm-btn.is-danger{--lc-a:#dc2626}
 @keyframes lg-cp{from{opacity:0;transform:scale(.95) translateY(6px)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){.lg-confirm-ov,.lg-confirm-box{animation:none!important}.lg-confirm-btn:active{transform:none!important}}
 @media (prefers-contrast:more){.lg-confirm-box,.lg-confirm-btn{border:1.5px solid currentColor}}
+
+/* Shared base resets & cross-window components (panel / dashboard / approve) */
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:0;-webkit-font-smoothing:antialiased}
+*{box-sizing:border-box}
+[hidden],.hidden{display:none!important}
+button:disabled{opacity:.45;cursor:not-allowed}
+button,input,select,textarea{font:inherit;color:inherit}
+.lg-icon{display:inline-block;flex-shrink:0;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.prism-rim-cv{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none}
+.prism-rim-shell{z-index:60}
+.prism-rim-card{z-index:8}
+.brand-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;color:var(--text)}
+.brand-icon svg{width:100%;height:100%;display:block;shape-rendering:geometricPrecision}
+.runtime-chip{display:inline-flex;align-items:center;border-radius:999px;font-size:12px;white-space:nowrap;flex-shrink:0}
+.seg-btn{border:0;background:0;color:var(--muted);font-size:12px;font-weight:600;cursor:pointer}
+.heat{transition:fill .14s,stroke .14s}
+.heat.lvl-0{fill:var(--h0,rgba(var(--overlay-rgb),.04))}
+.heat.lvl-1{fill:var(--h1,rgba(90,170,255,.2))}
+.heat.lvl-2{fill:var(--h2,rgba(120,190,255,.46))}
+.heat.lvl-3{fill:var(--h3,rgba(150,210,255,.8))}
+.heat.lvl-4{fill:var(--h4,rgba(180,230,255,1))}
+.heat:hover{stroke:rgba(var(--line-rgb),.9);stroke-width:1}
+html[data-theme="light"] .heat:hover{stroke:rgba(15,23,42,.55)}
+.diff-box{padding:5px 7px;border-radius:6px;font-size:12px;overflow-x:auto}
+.diff-line{white-space:pre;padding:1px 3px}
+.diff-add{color:#b7ead4;background:rgba(183,234,212,.14)}
+.diff-del{color:#f47788;background:rgba(244,119,136,.14)}
+.diff-hunk{color:#73bdf5}
+html[data-theme="light"] .diff-box{background:rgba(15,23,42,.045);border-color:rgba(15,23,42,.12);color:var(--text)}
+html[data-theme="light"] .diff-add{color:#15803d;background:rgba(21,128,61,.12)}
+html[data-theme="light"] .diff-del{color:#b91c1c;background:rgba(185,28,28,.1)}
+html[data-theme="light"] .diff-hunk{color:#1d4ed8}
+.tech-details{margin-top:4px}
+.tech-details summary{cursor:pointer;font-size:12px;color:var(--muted);user-select:none}
+.tech-details pre{margin:4px 0 0;padding:6px;border-radius:6px;background:rgba(var(--sunken-rgb),.55);border:1px solid var(--ln,var(--line));font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:110px;overflow:auto;user-select:text}

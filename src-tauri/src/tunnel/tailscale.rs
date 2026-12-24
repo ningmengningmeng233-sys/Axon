@@ -44,7 +44,7 @@ impl TailscaleFunnelProvider {
         if self.active_port.take().is_some() {
             let bin_opt = match self.resolved_bin.clone() {
                 Some(b) => Some(b),
-                None => tokio::task::spawn_blocking(Self::find_tailscale_bin)
+                None => tokio::task::spawn_blocking(crate::infra::exec::find_tailscale_bin)
                     .await
                     .ok()
                     .flatten(),
@@ -53,10 +53,6 @@ impl TailscaleFunnelProvider {
                 let _ = run_off(&bin, &["funnel", "--https=443", "off"]);
             }
         }
-    }
-
-    pub fn find_tailscale_bin() -> Option<PathBuf> {
-        crate::hub::find_tailscale_bin()
     }
 
     pub fn parse_status_https_url(status_json: &str) -> Result<String, AppError> {
@@ -264,7 +260,7 @@ const TAILSCALE_MISSING_MSG: &str =
 #[async_trait]
 impl TunnelProvider for TailscaleFunnelProvider {
     async fn connect(&mut self, local_port: u16) -> Result<String, AppError> {
-        let bin = tokio::task::spawn_blocking(Self::find_tailscale_bin)
+        let bin = tokio::task::spawn_blocking(crate::infra::exec::find_tailscale_bin)
             .await
             .map_err(|e| AppError::Tunnel(e.to_string()))?
             .ok_or_else(|| AppError::Tunnel(TAILSCALE_MISSING_MSG.into()))?;
@@ -336,7 +332,7 @@ impl TunnelProvider for TailscaleFunnelProvider {
         if let Some(port) = self.active_port.take() {
             let bin_opt = match self.resolved_bin.clone() {
                 Some(b) => Some(b),
-                None => tokio::task::spawn_blocking(Self::find_tailscale_bin)
+                None => tokio::task::spawn_blocking(crate::infra::exec::find_tailscale_bin)
                     .await
                     .ok()
                     .flatten(),

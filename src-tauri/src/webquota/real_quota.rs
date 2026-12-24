@@ -17,39 +17,8 @@ pub const FREE_TIER_7D_CAPACITY: u64 = 12_096;
 
 const QUOTA_TRANSIENT_BACKOFF_MS: [u64; 3] = [15 * 60_000, 30 * 60_000, 60 * 60_000];
 
-/// 跨模块共享套餐档位分组（与前端 IPC `'ultra' | 'pro' | 'free' | 'unknown'` 及防串号槽位对齐）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountTierGroup {
-    Ultra,
-    Pro,
-    Free,
-    #[default]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccountRealQuota {
-    #[serde(alias = "accountId")]
-    pub account_id: i64,
-    #[serde(alias = "tierGroup")]
-    pub tier_group: AccountTierGroup,
-    #[serde(alias = "remain5hPct")]
-    pub remain_5h_pct: Option<u8>,
-    #[serde(alias = "remain5hText")]
-    pub remain_5h_text: String,
-    #[serde(alias = "remain7dPct")]
-    pub remain_7d_pct: Option<u8>,
-    #[serde(alias = "remain7dText")]
-    pub remain_7d_text: String,
-    pub credits: Option<u32>,
-    #[serde(alias = "isStale")]
-    pub is_stale: bool,
-    #[serde(alias = "observedAtMs")]
-    pub observed_at_ms: u64,
-    #[serde(alias = "errorCode")]
-    pub error_code: Option<String>,
-}
+/// 跨模块共享套餐档位分组与真实额度 DTO（统一定义于 `lingo_core::quota_types`）。
+pub use lingo_core::quota_types::{AccountRealQuota, TierGroup as AccountTierGroup};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QuotaRateLedger {

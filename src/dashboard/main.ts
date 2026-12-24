@@ -3,19 +3,30 @@ import {
   computePeriodComparison,
   computeRangeWindowComparison,
   decodeWorkspaceSlug,
+  filterEntriesByPeriod,
   formatDeltaBadgeText,
   formatWorkspaceProjectName,
   isUnassignedWorkspace,
-  localTodayKey,
+  longDateZh,
   middleEllipsisModel,
+  periodStartKey,
+  shortDateMd,
 } from '../shared/analytics.ts';
 import { parseUnifiedDiffLines } from '../shared/diff.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { initGlisseGlass, isReducedMotion } from '../shared/glisse_glass.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
+  ACTIVITY_STATUS_LABELS,
+  basenameOfPath,
+  byId,
+  closestEl,
+  domBtn,
+  domEl,
+  evOn,
   filterListItems,
   formatActivityTime,
+  formatBurnEta,
   formatCompactTokens,
   formatExactTokens,
   formatReadableMoneyFromUsd,
@@ -27,6 +38,9 @@ import {
   getUsagePeriodLabel,
   getVendorColor,
   getVendorLabel,
+  localTodayKey,
+  setAttr,
+  togglePressed,
 } from '../shared/format.ts';
 import {
   askConfirm,
@@ -63,6 +77,7 @@ import {
   animateRollingText,
   attachHoldToConfirm,
   attachSlidingIndicator,
+  bindGroupKeyNav,
 } from '../shared/ui_moments.ts';
 import {
   applyAppearanceToDocument,
@@ -170,13 +185,7 @@ const RANGE_OPTIONS: ReadonlyArray<{ key: TrendRange; label: string }> = [
   { key: 'all', label: '全部' },
 ];
 
-const STATUS_TEXT: Readonly<Record<string, string>> = {
-  Running: '执行中',
-  Success: '成功',
-  Denied: '已拒绝',
-  Unchanged: '未变更',
-  Failed: '失败',
-};
+const STATUS_TEXT = ACTIVITY_STATUS_LABELS;
 
 const SOURCE_TEXT: Readonly<Record<string, string>> = {
   tokscale: '本地扫描',
@@ -237,6 +246,8 @@ function ensureFpCtrl(): Promise<FingerprintController> {
   return fpCtrlPromise;
 }
 
+function refreshBridgeFp(): void { void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh()); }
+
 function ensureBridgeFpCtrl(): Promise<BridgeFingerprintController> {
   if (bridgeFpCtrl) return Promise.resolve(bridgeFpCtrl);
   if (!bridgeFpCtrlPromise) {
@@ -250,10 +261,6 @@ function ensureBridgeFpCtrl(): Promise<BridgeFingerprintController> {
   return bridgeFpCtrlPromise;
 }
 
-function byId(id: string): HTMLElement | null {
-  return document.getElementById(id);
-}
-
 function renderDashSkinMenu(): void {
   const menu = byId('dashSkinMenu');
   if (!menu) return;
@@ -261,59 +268,41 @@ function renderDashSkinMenu(): void {
   menu.replaceChildren();
 
   for (const preset of THEME_PRESETS) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `dash-skin-option${preset.id === activeId ? ' active' : ''}`;
-    btn.dataset.presetId = preset.id;
-
-    const swatch = document.createElement('span');
-    swatch.className = 'dash-skin-swatch';
+    const swatch = domEl('span', 'dash-skin-swatch');
     swatch.style.background = preset.surface.floor;
-    const dot = document.createElement('span');
-    dot.className = 'dash-skin-dot';
+    const dot = domEl('span', 'dash-skin-dot');
     dot.style.background = preset.colors.accent;
     dot.style.boxShadow = `0 0 7px ${preset.colors.accent}`;
     swatch.append(dot);
 
-    const text = document.createElement('span');
-    text.className = 'dash-skin-text';
-    const name = document.createElement('span');
-    name.className = 'dash-skin-name';
-    name.textContent = preset.label;
-    const tagline = document.createElement('span');
-    tagline.className = 'dash-skin-tagline';
-    tagline.textContent = `${preset.tagline} · ${preset.surfaceStyle === 'optical' ? '光学' : '玻璃'}`;
-    text.append(name, tagline);
+    const text = domEl('span', 'dash-skin-text');
+    text.append(
+      domEl('span', 'dash-skin-name', preset.label),
+      domEl('span', 'dash-skin-tagline', `${preset.tagline} · ${preset.surfaceStyle === 'optical' ? '光学' : '玻璃'}`),
+    );
 
-    const check = document.createElement('span');
-    check.className = 'dash-skin-check';
+    const check = domEl('span', 'dash-skin-check');
     check.replaceChildren(renderIcon('check', { size: 14 }));
 
-    btn.append(swatch, text, check);
-    btn.addEventListener('click', (ev) => {
+    const btn = domBtn(`dash-skin-option${preset.id === activeId ? ' active' : ''}`, undefined, (ev) => {
       ev.stopPropagation();
       void applySkinPreset(preset);
     });
+    btn.dataset.presetId = preset.id;
+    btn.append(swatch, text, check);
     menu.appendChild(btn);
   }
 
-  const divider = document.createElement('div');
-  divider.className = 'dash-skin-divider';
-  menu.appendChild(divider);
+  menu.appendChild(domEl('div', 'dash-skin-divider'));
 
-  const ballBtn = document.createElement('button');
-  ballBtn.type = 'button';
-  ballBtn.className = `dash-skin-ball-toggle${currentShowBall ? ' is-on' : ''}`;
-  const ballLabel = document.createElement('span');
-  ballLabel.textContent = '桌面悬浮球';
-  const ballPill = document.createElement('span');
-  ballPill.className = 'dash-skin-ball-state';
-  ballPill.textContent = currentShowBall ? '已开启' : '已隐藏';
-  ballBtn.append(ballLabel, ballPill);
-  ballBtn.addEventListener('click', (ev) => {
+  const ballBtn = domBtn(`dash-skin-ball-toggle${currentShowBall ? ' is-on' : ''}`, undefined, (ev) => {
     ev.stopPropagation();
     void toggleBallVisibilityFromDash();
   });
+  ballBtn.append(
+    domEl('span', undefined, '桌面悬浮球'),
+    domEl('span', 'dash-skin-ball-state', currentShowBall ? '已开启' : '已隐藏'),
+  );
   menu.appendChild(ballBtn);
 }
 
@@ -347,7 +336,7 @@ async function applySkinPreset(preset: ThemePreset): Promise<void> {
   const menu = byId('dashSkinMenu');
   const btn = byId('dashSkinBtn');
   if (menu) menu.hidden = true;
-  btn?.setAttribute('aria-expanded', 'false');
+  setAttr(btn, 'aria-expanded', 'false');
 
   if (!isTauriRuntime()) return;
   try {
@@ -427,48 +416,18 @@ function formatMetricVal(value: number, metric: ChartMetric): string {
   return formatCompactTokens(value);
 }
 
-function shortDate(key: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(key);
-  return m ? `${Number(m[2])}/${Number(m[3])}` : key;
-}
-
-function longDate(key: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(key);
-  return m ? `${m[1]}年${Number(m[2])}月${Number(m[3])}日` : key;
-}
-
 function formatBucketShort(key: string): string {
   const month = /^(\d{4})-(\d{2})$/.exec(key);
   if (month) return `${Number(month[2])}月`;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${shortDate(key)}周`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${shortDateMd(key)}周`;
   return key;
 }
 
 function formatBucketLong(key: string): string {
   const month = /^(\d{4})-(\d{2})$/.exec(key);
   if (month) return `${month[1]}年${Number(month[2])}月`;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${longDate(key)} 起当周`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(key)) return `${longDateZh(key)} 起当周`;
   return key;
-}
-
-function periodStartKey(period: UsagePeriodKey, today: string): string | null {
-  if (period === 'all') return null;
-  if (period === 'month') return `${today.slice(0, 7)}-01`;
-  if (period === 'week') return weekStartKey(today);
-  const span = period === 'today' ? 0 : period === 'last7d' ? 6 : 29;
-  const ms = Date.parse(`${today}T00:00:00Z`) - span * 86_400_000;
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-function filterEntriesByPeriod(
-  entries: readonly DailyChartEntry[],
-  period: UsagePeriodKey,
-  today: string = localDayKey(),
-): DailyChartEntry[] {
-  if (period === 'all') return [...entries];
-  const start = periodStartKey(period, today);
-  if (!start) return [...entries];
-  return entries.filter((entry) => entry.date >= start && entry.date <= today);
 }
 
 function buildDailyEntries(): DailyChartEntry[] {
@@ -583,7 +542,7 @@ function updateHeaderStatus(): void {
     for (const btn of currencyBtn.querySelectorAll<HTMLButtonElement>('[data-currency]')) {
       const on = btn.dataset.currency === state.snapshot.currency;
       btn.classList.toggle('active', on);
-      btn.setAttribute('aria-pressed', String(on));
+      setAttr(btn, 'aria-pressed', String(on));
     }
   }
 
@@ -676,7 +635,7 @@ function renderOverview(): void {
   const prefix = PERIOD_LABELS[state.overviewPeriod] ?? '累计';
 
   const dailyEntries = buildDailyEntries();
-  const periodEntries = filterEntriesByPeriod(dailyEntries, state.overviewPeriod);
+  const periodEntries = filterEntriesByPeriod(dailyEntries, state.overviewPeriod, localDayKey(), weekStartKey);
   const activeDays = periodEntries.filter(
     (entry) => entry.tokens > 0 || entry.cost > 0,
   ).length;
@@ -927,12 +886,8 @@ function renderLimitCard(provider: LimitProviderStatus): string {
           if (win.balance_text) extraParts.push(win.balance_text);
           if (win.burn_rate_per_hour != null && win.burn_rate_per_hour > 0) {
             extraParts.push(`燃烧 ${win.burn_rate_per_hour.toFixed(1)}%/h`);
-            if (win.remaining_percent > 0) {
-              const etaHrs = win.remaining_percent / win.burn_rate_per_hour;
-              if (etaHrs < 72) {
-                extraParts.push(etaHrs < 1 ? `预计 ${Math.max(1, Math.round(etaHrs * 60))} 分钟耗尽` : `预计 ${etaHrs.toFixed(1)}h 后耗尽`);
-              }
-            }
+            const eta = formatBurnEta(win.burn_rate_per_hour, win.remaining_percent, 72, false);
+            if (eta) extraParts.push(eta);
           }
           const subRight = extraParts.length ? `${extraParts.join(' · ')} · ${resetLabel}` : resetLabel;
           return (
@@ -977,8 +932,8 @@ function bindHeatmapSpotlight(wrap: HTMLElement): void {
   const current = { x: -200, y: -200 };
 
   const setSpotlight = (x: number, y: number): void => {
-    gradient?.setAttribute('cx', String(Math.round(x * 10) / 10));
-    gradient?.setAttribute('cy', String(Math.round(y * 10) / 10));
+    setAttr(gradient, 'cx', String(Math.round(x * 10) / 10));
+    setAttr(gradient, 'cy', String(Math.round(y * 10) / 10));
   };
 
   const schedule = (): void => {
@@ -1031,7 +986,7 @@ function bindHeatmapSpotlight(wrap: HTMLElement): void {
     if (activeCell !== hit) {
       activeCell?.removeAttribute('data-active');
       activeCell = hit;
-      activeCell.setAttribute('data-active', 'true');
+      setAttr(activeCell, 'data-active', 'true');
     }
     const date = hit.getAttribute('data-d') ?? '';
     const day = state.dayMap.get(date);
@@ -1052,8 +1007,8 @@ function bindHeatmapSpotlight(wrap: HTMLElement): void {
     hideTooltip();
   };
 
-  svg.addEventListener('mousemove', onMove);
-  svg.addEventListener('mouseleave', onLeave);
+  evOn(svg, 'mousemove', onMove);
+  evOn(svg, 'mouseleave', onLeave);
   spotlightCleanup = () => {
     if (frame) window.cancelAnimationFrame(frame);
     svg.removeEventListener('mousemove', onMove);
@@ -1071,24 +1026,13 @@ function renderTrends(): void {
   // Keep the focused range button when live statistics refresh.
   if (!rangeEl.querySelector('.range-btn')) {
     for (const range of RANGE_OPTIONS) {
-      const button = document.createElement('button');
-      button.className = 'range-btn';
-      button.type = 'button';
+      const button = domBtn('range-btn', range.label);
       button.dataset.range = range.key;
-      button.textContent = range.label;
       rangeEl.appendChild(button);
     }
   }
-  for (const button of rangeEl.querySelectorAll<HTMLButtonElement>('.range-btn')) {
-    const selected = button.dataset.range === state.range;
-    button.classList.toggle('active', selected);
-    button.setAttribute('aria-pressed', String(selected));
-  }
-  for (const item of document.querySelectorAll<HTMLElement>('[data-control="trendBucket"] .seg-btn')) {
-    const selected = item.dataset.bucket === state.trendBucket;
-    item.classList.toggle('active', selected);
-    item.setAttribute('aria-pressed', String(selected));
-  }
+  togglePressed(rangeEl, '.range-btn', (b) => b.dataset.range === state.range);
+  togglePressed(document, '[data-control="trendBucket"] .seg-btn', (n) => n.dataset.bucket === state.trendBucket);
 
   const stackGroup = document.querySelector('[data-control="stack"]');
   if (stackGroup instanceof HTMLElement) {
@@ -1111,9 +1055,9 @@ function renderTrends(): void {
   state.trendEntries = daily;
 
   const axisLabelOf = (label: string): string =>
-    state.trendBucket === 'day' ? shortDate(label) : formatBucketShort(label);
+    state.trendBucket === 'day' ? shortDateMd(label) : formatBucketShort(label);
   const longLabelOf = (label: string): string =>
-    state.trendBucket === 'day' ? longDate(label) : formatBucketLong(label);
+    state.trendBucket === 'day' ? longDateZh(label) : formatBucketLong(label);
 
   const cmpStrip = byId('dashTrendsCompare');
   if (cmpStrip) {
@@ -1330,16 +1274,16 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
   let hoverIndex = -1;
 
   if (!chartEl.hasAttribute('tabindex')) chartEl.tabIndex = 0;
-  chartEl.setAttribute('role', 'slider');
-  chartEl.setAttribute('aria-label', '趋势图表，用左右方向键、Home 和 End 查看明细');
-  chartEl.setAttribute('aria-valuemin', '0');
-  chartEl.setAttribute('aria-valuemax', String(Math.max(0, hits.length - 1)));
+  setAttr(chartEl, 'role', 'slider');
+  setAttr(chartEl, 'aria-label', '趋势图表，用左右方向键、Home 和 End 查看明细');
+  setAttr(chartEl, 'aria-valuemin', '0');
+  setAttr(chartEl, 'aria-valuemax', String(Math.max(0, hits.length - 1)));
   chartEl.removeAttribute('aria-valuenow');
   chartEl.removeAttribute('aria-valuetext');
 
   const clearFocus = (): void => {
     hoverIndex = -1;
-    if (crosshair instanceof SVGElement) crosshair.setAttribute('hidden', '');
+    if (crosshair instanceof SVGElement) setAttr(crosshair, 'hidden', '');
     chartEl.removeAttribute('aria-valuenow');
     chartEl.removeAttribute('aria-valuetext');
     hideTooltip();
@@ -1369,10 +1313,10 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
 
     if (crosshair instanceof SVGElement && vLine && hLine) {
       crosshair.removeAttribute('hidden');
-      vLine.setAttribute('x1', cxStr);
-      vLine.setAttribute('x2', cxStr);
-      hLine.setAttribute('y1', String(Math.round(svgY * 10) / 10));
-      hLine.setAttribute('y2', String(Math.round(svgY * 10) / 10));
+      setAttr(vLine, 'x1', cxStr);
+      setAttr(vLine, 'x2', cxStr);
+      setAttr(hLine, 'y1', String(Math.round(svgY * 10) / 10));
+      setAttr(hLine, 'y2', String(Math.round(svgY * 10) / 10));
     }
 
     const clientPt = pointerEv ?? {
@@ -1407,8 +1351,8 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
         hideTooltip();
       }
     }
-    chartEl.setAttribute('aria-valuenow', String(clamped));
-    if (labelText) chartEl.setAttribute('aria-valuetext', labelText);
+    setAttr(chartEl, 'aria-valuenow', String(clamped));
+    if (labelText) setAttr(chartEl, 'aria-valuetext', labelText);
   };
 
   const onMove = (ev: MouseEvent): void => {
@@ -1442,10 +1386,10 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
     focusAt(nextIdx);
   };
 
-  svg.addEventListener('mousemove', onMove);
-  svg.addEventListener('mouseleave', clearFocus);
-  chartEl.addEventListener('keydown', onKeyDown);
-  chartEl.addEventListener('blur', clearFocus);
+  evOn(svg, 'mousemove', onMove);
+  evOn(svg, 'mouseleave', clearFocus);
+  evOn(chartEl, 'keydown', onKeyDown);
+  evOn(chartEl, 'blur', clearFocus);
   chartHoverCleanup = () => {
     svg.removeEventListener('mousemove', onMove);
     svg.removeEventListener('mouseleave', clearFocus);
@@ -1576,19 +1520,18 @@ function projectGradientSegments(project: ProjectUsageItem): Array<{ id: string;
 
 function renderProjectDetail(project: ProjectUsageItem): string {
   const total = Math.max(1, project.total_tokens);
+  const tip = (name: string, tok: number, cost: number) =>
+    escapeXml(`${name} · ${formatExactTokens(tok)} 字数单位 · ${formatCost(cost)}`);
   const clientRows = [...project.clients]
     .sort((a, b) => b.total_tokens - a.total_tokens)
-    .map((c) => {
-      const share = ((c.total_tokens / total) * 100).toFixed(1);
-      return (
-        `<div class="dash-proj-detail-row" title="${escapeXml(`${c.label} · ${formatExactTokens(c.total_tokens)} 字数单位 · ${formatCost(c.cost_usd)}`)}">`
-        + `<span class="dash-bd-name">${renderBrandIconHtml(c.id, { label: c.label, size: 18 })}<span>${escapeXml(getVendorLabel(c.id, c.label))}</span></span>`
-        + `<span class="dash-proj-detail-share">${share}%</span>`
-        + `<span class="dash-proj-detail-val">${escapeXml(formatCompactTokens(c.total_tokens))}</span>`
-        + `<span class="dash-proj-detail-cost">${escapeXml(formatCost(c.cost_usd))}</span>`
-        + `</div>`
-      );
-    })
+    .map((c) => (
+      `<div class="dash-proj-detail-row" title="${tip(c.label, c.total_tokens, c.cost_usd)}">`
+      + `<span class="dash-bd-name">${renderBrandIconHtml(c.id, { label: c.label, size: 18 })}<span>${escapeXml(getVendorLabel(c.id, c.label))}</span></span>`
+      + `<span class="dash-proj-detail-share">${((c.total_tokens / total) * 100).toFixed(1)}%</span>`
+      + `<span class="dash-proj-detail-val">${escapeXml(formatCompactTokens(c.total_tokens))}</span>`
+      + `<span class="dash-proj-detail-cost">${escapeXml(formatCost(c.cost_usd))}</span>`
+      + `</div>`
+    ))
     .join('');
 
   const models = [...mergeModelUsageItems(project.models)].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 10);
@@ -1599,7 +1542,7 @@ function renderProjectDetail(project: ProjectUsageItem): string {
       const ratio = maxModel > 0 ? (m.total_tokens / maxModel).toFixed(4) : '0';
       const barBg = getUsageIntensityGradient(m.total_tokens / total, isLight, m.total_tokens, 'all');
       return (
-        `<div class="dash-bd-row" title="${escapeXml(`${m.model} (${m.provider}) · ${formatExactTokens(m.total_tokens)} 字数单位 · ${formatCost(m.cost_usd)}`)}">`
+        `<div class="dash-bd-row" title="${tip(`${m.model} (${m.provider})`, m.total_tokens, m.cost_usd)}">`
         + `<span class="dash-bd-name">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 18 })}<span>${escapeXml(middleEllipsisModel(m.model, 26))}</span></span>`
         + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
         + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(m.total_tokens))}</span>`
@@ -1785,22 +1728,15 @@ function renderProjects(): void {
   applyBarScales(listEl);
 }
 
-function extractBasename(path: string | null | undefined): string {
-  const trimmed = String(path ?? '').trim().replace(/[\\/]+$/, '');
-  if (!trimmed) return '';
-  const parts = trimmed.split(/[\\/]/);
-  return parts[parts.length - 1] || trimmed;
-}
-
 function syncWorkspaceMap(appState: AppStateSnapshot): void {
   const map = new Map<string, { name: string; path: string }>();
   if (appState.active_workspace_id && appState.config.active_workspace) {
     const path = appState.config.active_workspace;
-    map.set(appState.active_workspace_id, { name: extractBasename(path) || path, path });
+    map.set(appState.active_workspace_id, { name: basenameOfPath(path) || path, path });
   }
   for (const ws of appState.config.recent_workspaces) {
     if (!ws.workspace_id || !ws.path || map.has(ws.workspace_id)) continue;
-    map.set(ws.workspace_id, { name: extractBasename(ws.path) || ws.path, path: ws.path });
+    map.set(ws.workspace_id, { name: basenameOfPath(ws.path) || ws.path, path: ws.path });
   }
   state.workspaceMap = map;
 }
@@ -1907,7 +1843,7 @@ function renderSessions(): void {
     + stepsHtml
     + loadMoreBtn;
 
-  byId('loadMoreStepsBtn')?.addEventListener('click', () => {
+  evOn(byId('loadMoreStepsBtn'), 'click', () => {
     sessionStepLimit += 80;
     renderSessions();
   });
@@ -1984,7 +1920,7 @@ function showHeatTooltip(date: string, day: { tokens: number; cost: number } | u
   const tokens = day?.tokens ?? 0;
   const cost = day?.cost ?? 0;
   tt.innerHTML =
-    `<div class="tt-head">${escapeXml(longDate(date))}</div>`
+    `<div class="tt-head">${escapeXml(longDateZh(date))}</div>`
     + `<div class="tt-row"><span class="tt-name">用量</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
     + `<div class="tt-row"><span class="tt-name">费用</span><span class="tt-val">${escapeXml(formatCost(cost))}</span></div>`;
   positionTooltip(ev);
@@ -2007,7 +1943,7 @@ function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: { clientX:
       );
     })
     .join('');
-  const head = state.trendBucket === 'day' ? longDate(bar.label) : formatBucketLong(bar.label);
+  const head = state.trendBucket === 'day' ? longDateZh(bar.label) : formatBucketLong(bar.label);
   tt.innerHTML = `<div class="tt-head">${escapeXml(head)} · ${escapeXml(formatMetricVal(bar.total, state.trendMetric))}</div>${rows}`;
   applyBarScales(tt);
   positionTooltip(ev);
@@ -2016,7 +1952,7 @@ function showBarTooltip(bar: DailyBarsChartModel['bars'][number], ev: { clientX:
 function showCandleTooltip(c: CandleChartModel['candles'][number], ev: { clientX: number; clientY: number }): void {
   const tt = byId('dashTooltip');
   if (!tt) return;
-  const short = (key: string): string => (state.trendBucket === 'day' ? shortDate(key) : formatBucketShort(key));
+  const short = (key: string): string => (state.trendBucket === 'day' ? shortDateMd(key) : formatBucketShort(key));
   const head = c.endKey && c.endKey !== c.key ? `${short(c.key)} – ${short(c.endKey)}` : short(c.key);
   const ohlc: Array<[string, number]> = [
     ['起始', c.open],
@@ -2062,7 +1998,7 @@ function showAreaTooltip(point: AreaPoint, index: number, ev: { clientX: number;
     ? `<div class="tt-row"><span class="tt-name">${maUnit}</span><span class="tt-val">${escapeXml(maText)}</span><span class="tt-badge ${diffClass}">${escapeXml(diffText)}</span></div>`
     : '';
 
-  const pointHead = state.trendBucket === 'day' ? longDate(point.label) : formatBucketLong(point.label);
+  const pointHead = state.trendBucket === 'day' ? longDateZh(point.label) : formatBucketLong(point.label);
   tt.innerHTML =
     `<div class="tt-head">${escapeXml(pointHead)}</div>`
     + `<div class="tt-row"><span class="tt-name">用量</span><span class="tt-val">${escapeXml(formatExactTokens(tokens))}</span></div>`
@@ -2079,7 +2015,7 @@ function renderAll(): void {
   for (const tabBtn of document.querySelectorAll('.dash-tab')) {
     if (tabBtn instanceof HTMLElement) {
       tabBtn.classList.toggle('active', tabBtn.dataset.tab === state.tab);
-      tabBtn.setAttribute('aria-pressed', String(tabBtn.dataset.tab === state.tab));
+      setAttr(tabBtn, 'aria-pressed', String(tabBtn.dataset.tab === state.tab));
     }
   }
 
@@ -2184,7 +2120,7 @@ async function handleExport(format: ExportFormat): Promise<void> {
   state.exportMenuOpen = false;
   const menu = byId('exportMenu');
   if (menu) menu.hidden = true;
-  byId('exportMenuBtn')?.setAttribute('aria-expanded', 'false');
+  setAttr(byId('exportMenuBtn'), 'aria-expanded', 'false');
 
   if (!isTauriRuntime()) {
     showToast('导出账单需在桌面运行时调用系统保存对话框');
@@ -2273,7 +2209,7 @@ function runBtnTask(btn: HTMLElement | null, failPrefix: string, task: () => Pro
 
 function bindEvents(): void {
   const errorBar = byId('dashErrorBar') ?? byId('dashWarningBanner');
-  errorBar?.addEventListener('click', (ev) => {
+  evOn(errorBar, 'click', (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target) return;
     if (target.closest('[data-dismiss-fallback]')) {
@@ -2286,7 +2222,7 @@ function bindEvents(): void {
     if (kind) void runRecoveryAction(kind, actionBtn ?? undefined);
   });
 
-  byId('dashLimitsGrid')?.addEventListener('click', (ev) => {
+  evOn(byId('dashLimitsGrid'), 'click', (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target) return;
     const enableBtn = target.closest<HTMLElement>('#btn-dash-enable-cred-scan');
@@ -2322,22 +2258,18 @@ function bindEvents(): void {
   });
 
   for (const btn of document.querySelectorAll('.dash-tab')) {
-    btn.addEventListener('click', () => {
+    evOn(btn, 'click', () => {
       if (!(btn instanceof HTMLElement)) return;
       const tab = btn.dataset.tab;
       if (!isDashboardTab(tab) || state.tab === tab) return;
       state.tab = tab;
       renderAll();
       document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
-      if (tab === 'sessions') {
-        void loadSessions();
-        void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
-        bridgeFpPending = false;
-      }
+      if (tab === 'sessions') openSessionsSync();
     });
   }
 
-  byId('currencyToggle')?.addEventListener('click', (ev) => {
+  evOn(byId('currencyToggle'), 'click', (ev) => {
     const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-currency]');
     const next = target?.dataset.currency;
     if (next === 'CNY' || next === 'USD') void applyCurrency(next);
@@ -2345,7 +2277,7 @@ function bindEvents(): void {
 
   const exportBtn = byId('exportMenuBtn');
   const exportMenu = byId('exportMenu');
-  exportBtn?.addEventListener('click', (ev) => {
+  evOn(exportBtn, 'click', (ev) => {
     ev.stopPropagation();
     state.exportMenuOpen = !state.exportMenuOpen;
     if (exportMenu) {
@@ -2353,8 +2285,7 @@ function bindEvents(): void {
       if (state.exportMenuOpen) {
         let note = exportMenu.querySelector('.dash-export-period');
         if (!note) {
-          note = document.createElement('span');
-          note.className = 'dash-export-period';
+          note = domEl('span', 'dash-export-period');
           exportMenu.prepend(note);
         }
         const period = resolveExportPeriod();
@@ -2363,51 +2294,51 @@ function bindEvents(): void {
           : '导出范围 · ' + getUsagePeriodLabel(period);
         const skin = byId('dashSkinMenu');
         if (skin) skin.hidden = true;
-        byId('dashSkinBtn')?.setAttribute('aria-expanded', 'false');
+        setAttr(byId('dashSkinBtn'), 'aria-expanded', 'false');
       }
     }
-    exportBtn.setAttribute('aria-expanded', String(state.exportMenuOpen));
+    setAttr(exportBtn, 'aria-expanded', String(state.exportMenuOpen));
   });
 
   const skinBtn = byId('dashSkinBtn');
   const skinMenu = byId('dashSkinMenu');
-  skinBtn?.addEventListener('click', (ev) => {
+  evOn(skinBtn, 'click', (ev) => {
     ev.stopPropagation();
     if (!skinMenu) return;
     const willOpen = skinMenu.hidden;
     if (exportMenu) exportMenu.hidden = true;
-    exportBtn?.setAttribute('aria-expanded', 'false');
+    setAttr(exportBtn, 'aria-expanded', 'false');
     state.exportMenuOpen = false;
     skinMenu.hidden = !willOpen;
-    skinBtn.setAttribute('aria-expanded', String(willOpen));
+    setAttr(skinBtn, 'aria-expanded', String(willOpen));
   });
 
-  exportMenu?.addEventListener('click', (ev) => {
+  evOn(exportMenu, 'click', (ev) => {
     const target = ev.target instanceof Element ? ev.target.closest('[data-export-format]') : null;
     if (!(target instanceof HTMLElement)) return;
     const fmt = target.dataset.exportFormat;
     if (isExportFormat(fmt)) void handleExport(fmt);
   });
 
-  document.addEventListener('click', () => {
+  evOn(document, 'click', () => {
     if (state.exportMenuOpen) {
       state.exportMenuOpen = false;
       if (exportMenu) exportMenu.hidden = true;
-      exportBtn?.setAttribute('aria-expanded', 'false');
+      setAttr(exportBtn, 'aria-expanded', 'false');
     }
     if (skinMenu && !skinMenu.hidden) {
       skinMenu.hidden = true;
-      skinBtn?.setAttribute('aria-expanded', 'false');
+      setAttr(skinBtn, 'aria-expanded', 'false');
     }
   });
 
-  byId('refreshBtn')?.addEventListener('click', () => {
+  evOn(byId('refreshBtn'), 'click', () => {
     void triggerRefresh(true);
   });
-  byId('emptyScanBtn')?.addEventListener('click', () => {
+  evOn(byId('emptyScanBtn'), 'click', () => {
     void triggerRefresh(true);
   });
-  byId('emptyLimitsBtn')?.addEventListener('click', async () => {
+  evOn(byId('emptyLimitsBtn'), 'click', async () => {
     if (!isTauriRuntime()) return;
     state.refreshing = true;
     updateHeaderStatus();
@@ -2431,8 +2362,8 @@ function bindEvents(): void {
       const mb = byId('maxBtn');
       if (mb) {
         mb.innerHTML = maxed
-          ? '<svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="8" width="10" height="10" rx="1.5"/><path d="M9 8V6.5A1.5 1.5 0 0 1 10.5 5H17.5A1.5 1.5 0 0 1 19 6.5V13.5A1.5 1.5 0 0 1 17.5 15H16"/></svg>'
-          : '<svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg>';
+          ? '<svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="6" y="8" width="10" height="10" rx="1.5"/><path d="M9 8V6.5A1.5 1.5 0 0 1 10.5 5H17.5A1.5 1.5 0 0 1 19 6.5V13.5A1.5 1.5 0 0 1 17.5 15H16"/></svg>'
+          : '<svg class="lg-icon" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg>';
         mb.title = maxed ? '还原窗口大小' : '最大化窗口';
       }
     } catch {}
@@ -2445,15 +2376,15 @@ function bindEvents(): void {
       await syncMaxUi();
     } catch {}
   };
-  byId('maxBtn')?.addEventListener('click', () => void toggleDashboardMaximize());
+  evOn(byId('maxBtn'), 'click', () => void toggleDashboardMaximize());
   document.querySelector('.dash-header')?.addEventListener('dblclick', (ev) => {
     if (ev.target instanceof Element && ev.target.closest('button, input, select, .dash-tabs, .dash-header-actions')) return;
     void toggleDashboardMaximize();
   });
-  window.addEventListener('resize', () => void syncMaxUi());
+  evOn(window, 'resize', () => void syncMaxUi());
   void syncMaxUi();
 
-  byId('minBtn')?.addEventListener('click', async () => {
+  evOn(byId('minBtn'), 'click', async () => {
     if (!isTauriRuntime()) return;
     try {
       await tauriWin.minimize();
@@ -2461,109 +2392,74 @@ function bindEvents(): void {
       await ipc.closeDashboardWindow();
     }
   });
-  byId('closeBtn')?.addEventListener('click', () => {
+  evOn(byId('closeBtn'), 'click', () => {
     if (isTauriRuntime()) void ipc.closeDashboardWindow();
   });
 
-  // Overview period switcher (drives KPI cards + TOP breakdown + heatmap meta)
-  document.querySelector('[data-control="overviewPeriod"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const period = btn.dataset.period;
-    if (!isUsagePeriod(period) || state.overviewPeriod === period) return;
-    state.overviewPeriod = period;
-    for (const item of document.querySelectorAll('[data-control="overviewPeriod"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const active = item.dataset.period === period;
-        item.classList.toggle('active', active);
-        item.setAttribute('aria-pressed', String(active));
-      }
-    }
-    renderOverview();
-  });
+  const bindSeg = (control: string, onClick: (btn: HTMLElement) => string | undefined, attr?: string) => {
+    const host = document.querySelector(`[data-control="${control}"]`);
+    evOn(host, 'click', (ev) => {
+      const btn = closestEl(ev, '.seg-btn');
+      if (!(btn instanceof HTMLElement)) return;
+      const val = onClick(btn);
+      if (val !== undefined && attr && host) togglePressed(host, '.seg-btn', (item) => item.dataset[attr] === val);
+    });
+  };
 
-  // Overview heatmap metric toggle
-  document.querySelector('[data-control="heatmapMetric"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
+  bindSeg('overviewPeriod', (btn) => {
+    const p = btn.dataset.period;
+    if (!isUsagePeriod(p) || state.overviewPeriod === p) return undefined;
+    state.overviewPeriod = p;
+    renderOverview();
+    return p;
+  }, 'period');
+
+  bindSeg('heatmapMetric', (btn) => {
     const val = btn.dataset.val === 'tokens' ? 'tokens' : 'cost';
-    if (state.heatmapMetric === val) return;
+    if (state.heatmapMetric === val) return undefined;
     state.heatmapMetric = val;
-    for (const item of document.querySelectorAll('[data-control="heatmapMetric"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const active = item.dataset.val === val;
-        item.classList.toggle('active', active);
-        item.setAttribute('aria-pressed', String(active));
-      }
-    }
     renderOverview();
-  });
+    return val;
+  }, 'val');
 
-  // Trends aggregation bucket (day / week / month)
-  document.querySelector('[data-control="trendBucket"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
+  bindSeg('trendBucket', (btn) => {
     const raw = btn.dataset.bucket;
     const next: TrendBucket = raw === 'week' ? 'week' : raw === 'month' ? 'month' : 'day';
-    if (state.trendBucket === next) return;
+    if (state.trendBucket === next) return undefined;
     state.trendBucket = next;
     if (next === 'month' && (state.range === '7' || state.range === '14' || state.range === '30')) state.range = '365';
     else if (next === 'week' && state.range === '7') state.range = '90';
     renderTrends();
+    return next;
   });
 
-  // Trends controls
-  document.querySelector('[data-control="mode"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const rawMode = btn.dataset.mode;
-    const mode: TrendMode = rawMode === 'kline' ? 'kline' : rawMode === 'area' ? 'area' : 'bars';
-    if (state.trendMode === mode) return;
+  bindSeg('mode', (btn) => {
+    const raw = btn.dataset.mode;
+    const mode: TrendMode = raw === 'kline' ? 'kline' : raw === 'area' ? 'area' : 'bars';
+    if (state.trendMode === mode) return undefined;
     state.trendMode = mode;
-    for (const item of document.querySelectorAll('[data-control="mode"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.mode === mode;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
     renderTrends();
-  });
+    return mode;
+  }, 'mode');
 
-  document.querySelector('[data-control="metric"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
+  bindSeg('metric', (btn) => {
     const metric: ChartMetric = btn.dataset.metric === 'cost' ? 'cost' : 'tokens';
-    if (state.trendMetric === metric) return;
+    if (state.trendMetric === metric) return undefined;
     state.trendMetric = metric;
-    for (const item of document.querySelectorAll('[data-control="metric"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.metric === metric;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
     renderTrends();
-  });
+    return metric;
+  }, 'metric');
 
-  document.querySelector('[data-control="stack"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
+  bindSeg('stack', (btn) => {
     const stackBy: StackByMode = btn.dataset.stack === 'model' ? 'model' : 'client';
-    if (state.stackBy === stackBy) return;
+    if (state.stackBy === stackBy) return undefined;
     state.stackBy = stackBy;
-    for (const item of document.querySelectorAll('[data-control="stack"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.stack === stackBy;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
     renderTrends();
-  });
+    return stackBy;
+  }, 'stack');
 
-  byId('rangeSelect')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.range-btn') : null;
+  evOn(byId('rangeSelect'), 'click', (ev) => {
+    const btn = closestEl(ev, '.range-btn');
     if (!(btn instanceof HTMLElement)) return;
     const range = btn.dataset.range;
     if (!isTrendRange(range) || state.range === range) return;
@@ -2577,7 +2473,7 @@ function bindEvents(): void {
 
   // Clients & Models controls
   let clientsSearchTimer = 0;
-  byId('clientsSearchInput')?.addEventListener('input', (ev) => {
+  evOn(byId('clientsSearchInput'), 'input', (ev) => {
     if (ev.target instanceof HTMLInputElement) {
       const value = ev.target.value;
       window.clearTimeout(clientsSearchTimer);
@@ -2588,41 +2484,25 @@ function bindEvents(): void {
     }
   });
 
-  document.querySelector('[data-control="clientsPeriod"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const period = btn.dataset.period;
-    if (!isUsagePeriod(period) || state.clientsPeriod === period) return;
-    state.clientsPeriod = period;
-    for (const item of document.querySelectorAll('[data-control="clientsPeriod"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.period === period;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
+  bindSeg('clientsPeriod', (btn) => {
+    const p = btn.dataset.period;
+    if (!isUsagePeriod(p) || state.clientsPeriod === p) return undefined;
+    state.clientsPeriod = p;
     renderClients();
-  });
+    return p;
+  }, 'period');
 
-  document.querySelector('[data-control="clientsSort"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const sort = btn.dataset.sort;
-    if (!isClientSort(sort) || state.clientsSort === sort) return;
-    state.clientsSort = sort;
-    for (const item of document.querySelectorAll('[data-control="clientsSort"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.sort === sort;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
+  bindSeg('clientsSort', (btn) => {
+    const s = btn.dataset.sort;
+    if (!isClientSort(s) || state.clientsSort === s) return undefined;
+    state.clientsSort = s;
     renderClients();
-  });
+    return s;
+  }, 'sort');
 
   // Projects controls
   let projectsSearchTimer = 0;
-  byId('projectsSearchInput')?.addEventListener('input', (ev) => {
+  evOn(byId('projectsSearchInput'), 'input', (ev) => {
     if (ev.target instanceof HTMLInputElement) {
       const value = ev.target.value;
       window.clearTimeout(projectsSearchTimer);
@@ -2633,39 +2513,23 @@ function bindEvents(): void {
     }
   });
 
-  document.querySelector('[data-control="projectsPeriod"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const period = btn.dataset.period;
-    if (!isUsagePeriod(period) || state.projectsPeriod === period) return;
-    state.projectsPeriod = period;
-    for (const item of document.querySelectorAll('[data-control="projectsPeriod"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.period === period;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
+  bindSeg('projectsPeriod', (btn) => {
+    const p = btn.dataset.period;
+    if (!isUsagePeriod(p) || state.projectsPeriod === p) return undefined;
+    state.projectsPeriod = p;
     renderProjects();
-  });
+    return p;
+  }, 'period');
 
-  document.querySelector('[data-control="projectsSort"]')?.addEventListener('click', (ev) => {
-    const btn = ev.target instanceof Element ? ev.target.closest('.seg-btn') : null;
-    if (!(btn instanceof HTMLElement)) return;
-    const sort = btn.dataset.sort;
-    if (!isProjectSort(sort) || state.projectsSort === sort) return;
-    state.projectsSort = sort;
-    for (const item of document.querySelectorAll('[data-control="projectsSort"] .seg-btn')) {
-      if (item instanceof HTMLElement) {
-        const on = item.dataset.sort === sort;
-        item.classList.toggle('active', on);
-        item.setAttribute('aria-pressed', String(on));
-      }
-    }
+  bindSeg('projectsSort', (btn) => {
+    const s = btn.dataset.sort;
+    if (!isProjectSort(s) || state.projectsSort === s) return undefined;
+    state.projectsSort = s;
     renderProjects();
-  });
+    return s;
+  }, 'sort');
 
-  byId('projectsList')?.addEventListener('click', (ev) => {
+  evOn(byId('projectsList'), 'click', (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target) return;
     if (target.closest('[data-projects-scan]')) {
@@ -2682,7 +2546,7 @@ function bindEvents(): void {
     else state.expandedProjects.delete(key);
     if (card instanceof HTMLElement) {
       card.classList.toggle('is-open', nowOpen);
-      toggle.setAttribute('aria-expanded', String(nowOpen));
+      setAttr(toggle, 'aria-expanded', String(nowOpen));
       const caret = card.querySelector('.dash-proj-caret');
       if (caret) caret.textContent = nowOpen ? '收起明细 ▴' : '查看明细 ▾';
       const existing = card.querySelector('.dash-proj-detail');
@@ -2690,7 +2554,7 @@ function bindEvents(): void {
         if (!existing) {
           const project = (state.snapshot.periods[state.projectsPeriod].projects ?? []).find((p) => p.key === key);
           if (project) {
-            const wrapper = document.createElement('div');
+            const wrapper = domEl('div');
             wrapper.innerHTML = renderProjectDetail(project);
             const detail = wrapper.firstElementChild;
             if (detail instanceof HTMLElement) {
@@ -2706,19 +2570,10 @@ function bindEvents(): void {
   });
 
   // Sessions controls
-  byId('fpGotoBridgeBtn')?.addEventListener('click', () => {
-    state.tab = 'sessions';
-    renderAll();
-    void loadSessions();
-    void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
-    bridgeFpPending = false;
-  });
-  byId('refreshSessionsBtn')?.addEventListener('click', () => {
-    void loadSessions();
-    void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
-    bridgeFpPending = false;
-  });
-  byId('sessionsList')?.addEventListener('click', (ev) => {
+  const openSessionsSync = () => { void loadSessions(); refreshBridgeFp(); bridgeFpPending = false; };
+  evOn(byId('fpGotoBridgeBtn'), 'click', () => { state.tab = 'sessions'; renderAll(); openSessionsSync(); });
+  evOn(byId('refreshSessionsBtn'), 'click', openSessionsSync);
+  evOn(byId('sessionsList'), 'click', (ev) => {
     const item = ev.target instanceof Element ? ev.target.closest('[data-session-id]') : null;
     if (!(item instanceof HTMLElement)) return;
     const nextId = item.dataset.sessionId ?? null;
@@ -2728,7 +2583,7 @@ function bindEvents(): void {
   });
 
   let resizeTimer = 0;
-  window.addEventListener('resize', () => {
+  evOn(window, 'resize', () => {
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
       if (state.tab === 'overview') renderOverview();
@@ -2741,13 +2596,13 @@ async function boot(): Promise<void> {
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
   const overviewPane = byId('overviewPane');
   if (overviewPane && !byId('dashWebQuotaHost')) {
-    const wqHost = document.createElement('div');
+    const wqHost = domEl('div');
     wqHost.id = 'dashWebQuotaHost';
     overviewPane.appendChild(wqHost);
     wqDashCtrl = createDashboardWebQuotaSection(wqHost, { showToast });
   }
   if (overviewPane && !byId('dashCageHost')) {
-    const cageHost = document.createElement('div');
+    const cageHost = domEl('div');
     cageHost.id = 'dashCageHost';
     cageHost.hidden = true;
     overviewPane.appendChild(cageHost);
@@ -2760,35 +2615,10 @@ async function boot(): Promise<void> {
       attachSlidingIndicator(seg, '.seg-btn', 'active'),
     ),
   ];
-  const bindDashGroupKeyNav = (host: Element | null, selector: string): void => {
-    host?.addEventListener('keydown', (ev) => {
-      if (!(ev instanceof KeyboardEvent)) return;
-      const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
-      if (!target) return;
-      const items = Array.from(host.querySelectorAll<HTMLButtonElement>(selector)).filter((b) => !b.hidden && !b.disabled);
-      const idx = items.indexOf(target);
-      if (idx < 0 || items.length === 0) return;
-      const n = items.length;
-      const nextIdx =
-        ev.key === 'Home'
-          ? 0
-          : ev.key === 'End'
-            ? n - 1
-            : ev.key === 'ArrowLeft'
-              ? (idx + n - 1) % n
-              : ev.key === 'ArrowRight'
-                ? (idx + 1) % n
-                : -1;
-      if (nextIdx < 0) return;
-      ev.preventDefault();
-      items[nextIdx].focus();
-      items[nextIdx].click();
-    });
-  };
-  bindDashGroupKeyNav(document.querySelector('.dash-tabs'), '.dash-tab');
-  bindDashGroupKeyNav(byId('rangeSelect'), '.range-btn');
+  bindGroupKeyNav(document.querySelector('.dash-tabs'), '.dash-tab');
+  bindGroupKeyNav(byId('rangeSelect'), '.range-btn');
   for (const seg of document.querySelectorAll('.seg')) {
-    bindDashGroupKeyNav(seg, '.seg-btn');
+    bindGroupKeyNav(seg, '.seg-btn');
   }
   currentAppearance = {};
   applyAppearanceToDocument(DEFAULT_APPEARANCE_CONFIG, 'obsidian', document);
@@ -2798,7 +2628,7 @@ async function boot(): Promise<void> {
 
   if (!isTauriRuntime()) {
     renderAll();
-    window.addEventListener('beforeunload', () => {
+    evOn(window, 'beforeunload', () => {
       disposeGlisse();
       disposePrism();
       disposeAllDashboard();
@@ -2885,7 +2715,7 @@ async function boot(): Promise<void> {
         document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
         if (payload.tab === 'sessions') {
           void loadSessions();
-          void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
+          refreshBridgeFp();
           bridgeFpPending = false;
         }
         if (payload.tab === 'fingerprint' && payload.model_hint) {
@@ -2906,7 +2736,7 @@ async function boot(): Promise<void> {
     }),
     listenEvent(TAURI_EVENTS.BRIDGE_FINGERPRINT_UPDATED, () => {
       if (state.tab === 'sessions' && !document.hidden) {
-        void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
+        refreshBridgeFp();
         bridgeFpPending = false;
       } else {
         bridgeFpPending = true;
@@ -2956,7 +2786,7 @@ async function boot(): Promise<void> {
       }
       if (bridgeFpPending && state.tab === 'sessions') {
         bridgeFpPending = false;
-        void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh());
+        refreshBridgeFp();
       }
       const nowKey = localTodayKey();
       const nowMs = Date.now();
@@ -2967,15 +2797,15 @@ async function boot(): Promise<void> {
       }
     }
   };
-  document.addEventListener('visibilitychange', onVisibilityChange);
+  evOn(document, 'visibilitychange', onVisibilityChange);
   const onError = (ev: ErrorEvent) => {
     console.error('[LingoHub dashboard error]', ev.message);
   };
   const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
     console.error('[LingoHub dashboard rejection]', ev.reason);
   };
-  window.addEventListener('error', onError);
-  window.addEventListener('unhandledrejection', onUnhandledRejection);
+  evOn(window, 'error', onError);
+  evOn(window, 'unhandledrejection', onUnhandledRejection);
 
   window.addEventListener(
     'beforeunload',

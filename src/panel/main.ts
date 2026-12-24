@@ -14,23 +14,15 @@ import {
   computePeriodComparison,
   computeToolTokenSplit,
   formatDeltaBadgeText,
-  localTodayKey,
   middleEllipsisModel,
-} from '../shared/analytics.ts';
-import {
-  appendTokenSplitRail,
-  renderHomeTrendSpline,
-  renderModelsDeepView,
-  renderModelSubRows,
-  renderProjectsDeepView,
-  renderToolsDeepView,
-  renderTrendsCompareView,
   resolveUsageViewState,
   toggleDeepItemExpanded,
-  type ModelsViewState,
-  type ProjectsViewState,
-  type ToolsViewState,
-  type TrendsViewState,
+} from '../shared/analytics.ts';
+import type {
+  ModelsViewState,
+  ProjectsViewState,
+  ToolsViewState,
+  TrendsViewState,
 } from './analytics_views.ts';
 import type { HubTabId, HubWizardController } from './hub_wizard.ts';
 import type { EnginesCenterController } from './engines_view.ts';
@@ -45,11 +37,7 @@ import {
   type CommandPaletteItem,
   type ToolboxStateInput,
 } from './toolbox_view.ts';
-import {
-  createWebQuotaView,
-  renderWebQuotaHomeCard,
-  type WebQuotaController,
-} from './webquota_view.ts';
+import type { WebQuotaController } from './webquota_view.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
@@ -66,6 +54,7 @@ import {
   isTauriRuntime,
   listenEvent,
   TAURI_EVENTS,
+  writeClipboardText,
   type ActivityEvent,
   type ActivitySessionGroup,
   type AppearanceConfig,
@@ -100,11 +89,19 @@ import {
   animateRollingText,
   attachHoldToConfirm,
   attachSlidingIndicator,
+  bindGroupKeyNav,
   flashCopySuccess,
 } from '../shared/ui_moments.ts';
 import {
+  ACTIVITY_STATUS_LABELS,
+  basenameOfPath,
+  byId,
   createVerticalDragSnapshot,
+  domBtn,
+  domEl as mk,
   edgeScrollDelta,
+  evOn,
+  formatBurnEta,
   formatCompactTokens,
   formatMoneyFromUsd,
   formatReadableMoneyFromUsd,
@@ -117,10 +114,13 @@ import {
   getVendorColor,
   getVendorLabel,
   HOME_MODULE_META,
+  localTodayKey,
   normalizeHomeModules,
   reorderHomeModules,
   resolveVerticalDrag,
   resolveWorkspaceLabel,
+  setAttr,
+  togglePressed,
 } from '../shared/format.ts';
 import {
   applyAppearanceToDocument,
@@ -223,14 +223,6 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   run_command: '跑命令',
   manage_job: '后台任务',
 };
-const STATUS_LABELS: Readonly<Record<string, string>> = {
-  Running: '执行中',
-  Success: '成功',
-  Denied: '已拒绝',
-  Unchanged: '未变更',
-  Failed: '失败',
-};
-
 const CH_META: ReadonlyArray<readonly [TunnelKind, string, string]> = [
   ['ngrok', '固定域名', '固定域名 · 连接密码'],
   ['cloudflare', '免注册线路', '10 秒就通'],
@@ -268,54 +260,30 @@ function isActivePanelView(value: string | undefined): value is ActivePanelView 
 }
 
 function mkBtn(className: string, text?: string, disabled = false): HTMLButtonElement {
-  const b = mk('button', className, text);
-  b.type = 'button';
-  if (disabled) b.disabled = true;
-  return b;
-}
-const evOn = (el: EventTarget | null | undefined, ev: string, fn: (e: any) => void): void => { el?.addEventListener(ev, fn as EventListener); };
-
-function mk<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  if (className) el.className = className;
-  if (text !== undefined) el.textContent = text;
-  return el;
-}
-
-function byId(id: string): HTMLElement | null {
-  return document.getElementById(id);
+  return domBtn(className, text, undefined, disabled);
 }
 
 function inputById(id: string): HTMLInputElement | null {
-  const el = document.getElementById(id);
+  const el = byId(id);
   return el instanceof HTMLInputElement ? el : null;
 }
 
 function selectById(id: string): HTMLSelectElement | null {
-  const el = document.getElementById(id);
+  const el = byId(id);
   return el instanceof HTMLSelectElement ? el : null;
 }
 
 function textareaById(id: string): HTMLTextAreaElement | null {
-  const el = document.getElementById(id);
+  const el = byId(id);
   return el instanceof HTMLTextAreaElement ? el : null;
 }
 
 function buttonById(id: string): HTMLButtonElement | null {
-  const el = document.getElementById(id);
+  const el = byId(id);
   return el instanceof HTMLButtonElement ? el : null;
 }
 
-function basenameOf(p: string | null | undefined): string {
-  if (!p) return '未选文件夹';
-  const clean = p.replace(/[\\/]+$/, '');
-  const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
-  return idx >= 0 ? clean.slice(idx + 1) || clean : clean;
-}
+const basenameOf = basenameOfPath;
 
 export function bindExtraWorkspaces(
   addButton: HTMLButtonElement | null,
@@ -342,7 +310,7 @@ export function bindExtraWorkspaces(
       button.disabled = false;
     }
   };
-  addButton?.addEventListener('click', () => change(addButton));
+  if (addButton) evOn(addButton, 'click', () => change(addButton));
 
   // 后台状态刷新时保留原按钮的焦点和操作中的禁用状态。
   let displayed: readonly string[] = [];
@@ -357,7 +325,7 @@ export function bindExtraWorkspaces(
       const chip = mk('span', 'ws-exc-chip');
       chip.title = path;
       const remove = mkBtn('ws-exc-revoke', '×');
-      remove.setAttribute('aria-label', `移除授权目录 ${path}`);
+      setAttr(remove, 'aria-label', `移除授权目录 ${path}`);
       evOn(remove, 'click', () => change(remove, path));
       chip.append(mk('span', 'ws-exc-text', basenameOf(path)), remove);
       bar.append(chip);
@@ -410,7 +378,7 @@ function initPanelUi(): void {
     if (el) el.checked = checked;
   };
   const onClick = (id: string, fn: (ev: MouseEvent) => void) => {
-    byId(id)?.addEventListener('click', fn);
+    evOn(byId(id), 'click', fn);
   };
 
   const chQuickMenu = byId('ch-quick-menu');
@@ -524,6 +492,32 @@ function initPanelUi(): void {
   let currentEnvShield: EnvShieldSnapshotDto | null = null;
   let currentHubSnap: HubSnapshot | null = null;
   let webQuotaView: WebQuotaController | null = null;
+  type WebQuotaMod = typeof import('./webquota_view.ts');
+  type AnalyticsMod = typeof import('./analytics_views.ts');
+  let webQuotaModPromise: Promise<WebQuotaMod | null> | null = null;
+  let analyticsModPromise: Promise<AnalyticsMod | null> | null = null;
+  const loadLazy = <T>(
+    get: () => Promise<T | null> | null,
+    set: (p: Promise<T | null> | null) => void,
+    load: () => Promise<T>,
+    errLabel: string,
+  ): Promise<T | null> =>
+    get() ??
+    (() => {
+      const p = load().catch((err) => {
+        set(null);
+        failMsg(errLabel)(err);
+        return null;
+      });
+      set(p);
+      return p;
+    })();
+  const ensureWebQuotaMod = () =>
+    loadLazy(() => webQuotaModPromise, (p) => { webQuotaModPromise = p; }, () => import('./webquota_view.ts'), '加载网页额度模块失败');
+  const ensureAnalyticsViews = () =>
+    loadLazy(() => analyticsModPromise, (p) => { analyticsModPromise = p; }, () => import('./analytics_views.ts'), '加载用量分析模块失败');
+  const withAnalytics = (fn: (m: AnalyticsMod) => void): void =>
+    void ensureAnalyticsViews().then((m) => { if (m) fn(m); });
   let stateReqSeq = 0;
   let currencyReqSeq = 0;
   let monitorReqSeq = 0;
@@ -623,6 +617,9 @@ function initPanelUi(): void {
     }, 2600);
   };
   const failMsg = (prefix: string) => (err: unknown) => showToast(`${prefix}：${formatIpcError(err)}`);
+  const isWsStale = (reqWsId: string) => Boolean(reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId);
+  const runSnap = (p: Promise<AppStateSnapshot>, toast?: string, errPrefix?: string) =>
+    void p.then(commitSnapshot).then(() => { if (toast) showToast(toast); }).catch(errPrefix ? failMsg(errPrefix) : fail);
   const fail = (err: unknown) => showToast(formatIpcError(err));
 
   const closeMenus = () => {
@@ -630,7 +627,7 @@ function initPanelUi(): void {
       if (m) m.hidden = true;
     }
     for (const b of [statusPillBtn, btnCopyMenu, wsSelectTrigger, btnWsMore, btnViewMenu, btnSkinPicker]) {
-      b?.setAttribute('aria-expanded', 'false');
+      setAttr(b, 'aria-expanded', 'false');
     }
     btnViewMenu?.classList.remove('is-open');
   };
@@ -646,7 +643,7 @@ function initPanelUi(): void {
     shell.classList.toggle('is-xl-panel', w >= 900);
   };
   syncMiniCardMode();
-  window.addEventListener('resize', syncMiniCardMode);
+  evOn(window, 'resize', syncMiniCardMode);
   if (typeof ResizeObserver !== 'undefined') {
     const shellRo = new ResizeObserver(() => {
       syncMiniCardMode();
@@ -766,7 +763,7 @@ function initPanelUi(): void {
       fresh.width = 256;
       fresh.height = 256;
       fresh.hidden = orbPreviewCanvas.hidden;
-      fresh.setAttribute('aria-hidden', 'true');
+      setAttr(fresh, 'aria-hidden', 'true');
       orbPreviewCanvas.replaceWith(fresh);
       orbPreviewCanvas = fresh;
     }
@@ -813,7 +810,7 @@ function initPanelUi(): void {
     orbUsageDemoWrap?.querySelectorAll<HTMLButtonElement>('.orb-tier-btn').forEach((btn) => {
       const on = btn.dataset.tier === previewDemoTier;
       btn.classList.toggle('active', on);
-      btn.setAttribute('aria-pressed', String(on));
+      setAttr(btn, 'aria-pressed', String(on));
     });
   };
 
@@ -822,7 +819,7 @@ function initPanelUi(): void {
       const on = tier.id === previewDemoTier;
       const btn = mkBtn(`orb-tier-btn${on ? ' active' : ''}`);
       btn.dataset.tier = tier.id;
-      btn.setAttribute('aria-pressed', String(on));
+      setAttr(btn, 'aria-pressed', String(on));
       btn.style.setProperty('--tier-dot', tier.dotColor);
       btn.title = `预览今日用量达到 ${tier.range} 时的悬浮球变色效果`;
       const dot = mk('span', 'orb-tier-dot');
@@ -836,7 +833,7 @@ function initPanelUi(): void {
     }
   }
 
-  orbPreviewStage?.addEventListener('pointermove', (e) => {
+  if (orbPreviewStage) evOn(orbPreviewStage, 'pointermove', (e) => {
     if (!previewOrb) return;
     const r = orbPreviewStage.getBoundingClientRect();
     previewOrb.setPointer(((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2, ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2, true);
@@ -852,7 +849,7 @@ function initPanelUi(): void {
     });
     obs.observe(settingsDrawer, { attributes: true, attributeFilter: ['hidden'] });
   }
-  window.addEventListener('beforeunload', () => {
+  evOn(window, 'beforeunload', () => {
     disposePreviewOrb();
     disposeGlisse();
     disposePrism();
@@ -878,7 +875,7 @@ function initPanelUi(): void {
     document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
       const on = btn.dataset.ballSize === currentBallSize;
       btn.classList.toggle('active', on);
-      btn.setAttribute('aria-pressed', String(on));
+      setAttr(btn, 'aria-pressed', String(on));
     });
   };
   document.querySelectorAll<HTMLButtonElement>('#seg-ball-size [data-ball-size]').forEach((btn) => {
@@ -923,7 +920,7 @@ function initPanelUi(): void {
     customOrbImgInput.click();
   };
 
-  customOrbImgInput?.addEventListener('change', () => {
+  if (customOrbImgInput) evOn(customOrbImgInput, 'change', () => {
     const file = customOrbImgInput.files?.[0];
     if (!file) return;
     if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
@@ -1055,14 +1052,14 @@ function initPanelUi(): void {
     skinPickerPopover.append(skinBallToggleBtn);
   }
 
-  btnSkinPicker?.addEventListener('click', (ev) => {
+  evOn(btnSkinPicker, 'click', (ev) => {
     ev.stopPropagation();
     if (!skinPickerPopover) return;
     const willOpen = skinPickerPopover.hidden;
     closeMenus();
     if (willOpen) hydrateOrbSkinThumbnails();
     skinPickerPopover.hidden = !willOpen;
-    btnSkinPicker.setAttribute('aria-expanded', String(willOpen));
+    setAttr(btnSkinPicker, 'aria-expanded', String(willOpen));
   });
 
   // 初始化 7 款悬浮球皮肤 + 本地选图卡片（4×2 对齐网格，悬停即联动上方 104×104 高清大球预览）
@@ -1155,7 +1152,7 @@ function initPanelUi(): void {
     if (appearanceSaveTimer !== null) window.clearTimeout(appearanceSaveTimer);
     appearanceSaveTimer = window.setTimeout(() => {
       if (!isTauriRuntime()) return;
-      void ipc.updateAppearance(next).then(commitSnapshot).catch(failMsg('保存外观失败'));
+      runSnap(ipc.updateAppearance(next), undefined, '保存外观失败');
     }, 120);
   };
 
@@ -1203,7 +1200,7 @@ function initPanelUi(): void {
     applyHomeModulesLayout(next);
     renderModulePrefsList();
     if (!isTauriRuntime()) return;
-    void ipc.updateMonitorConfig({ home_modules: next }).then(commitSnapshot).catch(failMsg('保存模块布局失败'));
+    runSnap(ipc.updateMonitorConfig({ home_modules: next }), undefined, '保存模块布局失败');
   };
 
   const renderModulePrefsList = () => {
@@ -1255,7 +1252,7 @@ function initPanelUi(): void {
         persistModulePrefs(next);
       });
 
-      handle.addEventListener('pointerdown', (ev) => {
+      evOn(handle, 'pointerdown', (ev) => {
         if (ev.button !== 0) return;
         ev.preventDefault();
         const rows = Array.from(list.querySelectorAll<HTMLElement>('.module-pref-row'));
@@ -1307,9 +1304,9 @@ function initPanelUi(): void {
         };
 
         const onUp = () => cleanup();
-        handle.addEventListener('pointermove', onMove);
-        handle.addEventListener('pointerup', onUp);
-        handle.addEventListener('pointercancel', onUp);
+        evOn(handle, 'pointermove', onMove);
+        evOn(handle, 'pointerup', onUp);
+        evOn(handle, 'pointercancel', onUp);
       });
 
       row.append(handle, cb, label, upBtn, downBtn);
@@ -1354,7 +1351,7 @@ function initPanelUi(): void {
     heatmapWrap.innerHTML = `<svg class="heatmap-svg" viewBox="0 0 ${width} ${totalH}" aria-label="22 周活跃热力图">${defs}${rects}${labels}</svg>`;
   };
 
-  heatmapWrap?.addEventListener('pointermove', (ev) => {
+  evOn(heatmapWrap, 'pointermove', (ev) => {
     if (!heatmapTip) return;
     const target = ev.target;
     if (!(target instanceof SVGElement) || !target.classList.contains('heat')) {
@@ -1383,7 +1380,7 @@ function initPanelUi(): void {
     const b = mkBtn(primary ? 'mini-link err-act-primary' : 'mini-link', label);
     evOn(b, 'click', async () => {
       if (row?.getAttribute('aria-busy') === 'true') return;
-      row?.setAttribute('aria-busy', 'true');
+      setAttr(row, 'aria-busy', 'true');
       const btns = row ? Array.from(row.querySelectorAll('button')) : [b];
       btns.forEach((btn) => { btn.disabled = true; });
       try {
@@ -1526,7 +1523,7 @@ function initPanelUi(): void {
       wrap.querySelectorAll<HTMLButtonElement>('[data-currency]').forEach((btn) => {
         const on = btn.dataset.currency === currentCurrency;
         btn.classList.toggle('active', on);
-        btn.setAttribute('aria-pressed', String(on));
+        setAttr(btn, 'aria-pressed', String(on));
       });
     }
     if (selCurrency) selCurrency.value = currentCurrency;
@@ -1672,11 +1669,7 @@ function initPanelUi(): void {
 
     syncCurrencyToggle();
 
-    document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {
-      const on = btn.dataset.period === currentPeriod;
-      btn.classList.toggle('active', on);
-      btn.setAttribute('aria-pressed', String(on));
-    });
+    togglePressed(document, '.period-pill[data-period]', (btn) => btn.dataset.period === currentPeriod);
   };
 
   const renderLimitsCard = () => {
@@ -1786,12 +1779,8 @@ function initPanelUi(): void {
           const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
           const valParts = [`余 ${rem}%`];
           if (win.balance_text) valParts.push(win.balance_text);
-          if (win.burn_rate_per_hour != null && win.burn_rate_per_hour > 0 && win.remaining_percent > 0) {
-            const etaHrs = win.remaining_percent / win.burn_rate_per_hour;
-            if (etaHrs < 48) {
-              valParts.push(etaHrs < 1 ? `约 ${Math.max(1, Math.round(etaHrs * 60))}m 耗尽` : `约 ${etaHrs.toFixed(1)}h 耗尽`);
-            }
-          }
+          const eta = formatBurnEta(win.burn_rate_per_hour, win.remaining_percent, 48, true);
+          if (eta) valParts.push(eta);
           row.append(lbl, mk('span', 'limit-window-val', valParts.join(' · ')));
 
           const track = mk('div', 'limit-track');
@@ -1884,17 +1873,23 @@ function initPanelUi(): void {
       const inner = mk('div', 'row-accordion-inner');
       const content = mk('div', 'acc-content');
 
-      appendTokenSplitRail(content, color, computeToolTokenSplit(client));
-      renderModelSubRows(
-        content,
-        client.models,
-        currentCurrency,
-        currentMonitor.usd_to_cny,
-        8,
-        (model) =>
-          `${model.provider} / ${model.model} | 输入 ${formatHeroTokens(model.input_tokens)} · 输出 ${formatHeroTokens(model.output_tokens)} · 缓存 ${formatHeroTokens(model.cache_read_tokens)}`,
-        true,
-      );
+      if (isExp) {
+        withAnalytics(({ appendTokenSplitRail, renderModelSubRows }) => {
+          if (!content.isConnected) return;
+          content.replaceChildren();
+          appendTokenSplitRail(content, color, computeToolTokenSplit(client));
+          renderModelSubRows(
+            content,
+            client.models,
+            currentCurrency,
+            currentMonitor.usd_to_cny,
+            8,
+            (model) =>
+              `${model.provider} / ${model.model} | 输入 ${formatHeroTokens(model.input_tokens)} · 输出 ${formatHeroTokens(model.output_tokens)} · 缓存 ${formatHeroTokens(model.cache_read_tokens)}`,
+            true,
+          );
+        });
+      }
 
       inner.append(content);
       acc.append(inner);
@@ -1929,6 +1924,13 @@ function initPanelUi(): void {
     }
   };
 
+  const refreshAllLive = () => Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
+  const runConfirmUndo = async (ev: MouseEvent, msg: string, title: string, op: () => Promise<void>, errPrefix: string) => {
+    ev.stopPropagation();
+    if (!(await askConfirm(msg, title))) return;
+    void op().then(() => refreshAllLive()).catch(failMsg(errPrefix));
+  };
+
   const executeTimedUndo = async (mins: 5 | 15, skipConfirm = false) => {
     const undo = countCombinedUndoableCheckpoints(currentSnap?.recent_activities ?? [], currentCheckpoints);
     const cnt = mins === 5 ? undo.m5 : undo.m15;
@@ -1945,7 +1947,7 @@ function initPanelUi(): void {
     try {
       const restored = await ipc.undoCheckpoint(undefined, mins);
       showToast(`已撤回 ${restored.length} 项改动`);
-      await Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
+      await refreshAllLive();
     } catch (err) {
       fail(err);
     }
@@ -2014,21 +2016,22 @@ function initPanelUi(): void {
           );
           rbBtn.type = 'button';
           rbBtn.disabled = activeCpIds.length === 0;
-          evOn(rbBtn, 'click', async (ev) => {
-            ev.stopPropagation();
-            if (!(await askConfirm(`确定要一次撤回这 ${activeCpIds.length} 处改动，把文件恢复到操作前的样子吗？`, '确认撤回'))) return;
-            void ipc
-              .rollbackSession(activeCpIds)
-              .then((res) => {
+          evOn(rbBtn, 'click', (ev) =>
+            void runConfirmUndo(
+              ev,
+              `确定要一次撤回这 ${activeCpIds.length} 处改动，把文件恢复到操作前的样子吗？`,
+              '确认撤回',
+              async () => {
+                const res = await ipc.rollbackSession(activeCpIds);
                 showToast(
                   res.errors.length > 0
                     ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败：${formatIpcError(res.errors[0])}`
                     : `已整段撤回 ${res.restored} 处改动`,
                 );
-                return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
-              })
-              .catch(failMsg('整段撤回失败'));
-          });
+              },
+              '整段撤回失败',
+            ),
+          );
           actions.append(rbBtn);
         }
         head.append(main, actions);
@@ -2044,23 +2047,24 @@ function initPanelUi(): void {
         for (const step of group.events) {
           const stepEl = mk('div', 'session-step');
           const stepHead = mk('div', 'session-step-head');
-          const left = mk('span', undefined, `${TOOL_LABELS[step.tool] ?? step.tool} · ${STATUS_LABELS[step.status] ?? step.status} · ${formatActivityTime(step.ts_unix_ms)}`);
+          const left = mk('span', undefined, `${TOOL_LABELS[step.tool] ?? step.tool} · ${ACTIVITY_STATUS_LABELS[step.status] ?? step.status} · ${formatActivityTime(step.ts_unix_ms)}`);
           stepHead.append(left);
           if (step.checkpoint_id) {
             const cid = step.checkpoint_id;
             const isUndone = undoneIds.has(cid);
             const undoStep = mkBtn('micro-btn', isUndone ? '已还原' : '撤销', isUndone);
-            evOn(undoStep, 'click', async (ev) => {
-              ev.stopPropagation();
-              if (!(await askConfirm('确定要把这步改动恢复到修改前的样子吗？当前文件里的新改动会被覆盖。', '确认撤回'))) return;
-              void ipc
-                .undoCheckpoint(cid)
-                .then((restored) => {
+            evOn(undoStep, 'click', (ev) =>
+              void runConfirmUndo(
+                ev,
+                '确定要把这步改动恢复到修改前的样子吗？当前文件里的新改动会被覆盖。',
+                '确认撤回',
+                async () => {
+                  const restored = await ipc.undoCheckpoint(cid);
                   showToast(`已撤销 ${restored.length} 个文件改动`);
-                  return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
-                })
-                .catch(failMsg('撤销失败'));
-            });
+                },
+                '撤销失败',
+              ),
+            );
             stepHead.append(undoStep);
           }
           const sumEl = mk('div', 'small', step.summary);
@@ -2102,17 +2106,18 @@ function initPanelUi(): void {
           main.append(titleEl, subEl);
           const actions = mk('div', 'session-actions');
           const btn = mkBtn('micro-btn', cp.undone ? '已还原' : '还原', cp.undone);
-          evOn(btn, 'click', async (ev) => {
-            ev.stopPropagation();
-            if (!(await askConfirm(`确定要把「${cp.target_name}」恢复到 AI 改之前的样子吗？当前文件里的新改动会被覆盖。`, '确认还原'))) return;
-            void ipc
-              .undoCheckpoint(cp.id)
-              .then(() => {
+          evOn(btn, 'click', (ev) =>
+            void runConfirmUndo(
+              ev,
+              `确定要把「${cp.target_name}」恢复到 AI 改之前的样子吗？当前文件里的新改动会被覆盖。`,
+              '确认还原',
+              async () => {
+                await ipc.undoCheckpoint(cp.id);
                 showToast(`已还原「${cp.target_name}」`);
-                return Promise.allSettled([refreshState(), refreshSessions(), loadCheckpoints()]);
-              })
-              .catch(failMsg('还原失败'));
-          });
+              },
+              '还原失败',
+            ),
+          );
           actions.append(btn);
           head.append(main, actions);
           card.append(head);
@@ -2162,7 +2167,7 @@ function initPanelUi(): void {
     const btn = buttonById('btn-bridge-toggle');
     if (bar) bar.hidden = false;
     if (btn) {
-      btn.setAttribute('aria-expanded', 'true');
+      setAttr(btn, 'aria-expanded', 'true');
       btn.classList.add('is-open');
     }
   };
@@ -2328,23 +2333,50 @@ function initPanelUi(): void {
       window.requestAnimationFrame(() => window.setTimeout(spotlight, 60));
     };
 
+  const ensureWebQuotaView = async (): Promise<WebQuotaController | null> => {
+    if (webQuotaView) return webQuotaView;
+    const webquotaStage = byId('panel-webquota-view');
+    if (!webquotaStage) return null;
+    const mod = await ensureWebQuotaMod();
+    if (!mod) return null;
+    const { createWebQuotaView } = mod;
+    if (!webQuotaView) {
+      webQuotaView = createWebQuotaView(webquotaStage, {
+        showToast,
+        onStatusChange: (next) => {
+          currentWebQuota = next;
+          renderHomeWebQuotaCard();
+        },
+        onEnvShieldChange: (next) => {
+          currentEnvShield = next;
+          renderAllToolboxes();
+        },
+        onOpenNetDiag: () => openSettingsGroup('bridge'),
+        onOpenGeminiWizard: () => openHubWizard('gemini'),
+      });
+    }
+    return webQuotaView;
+  };
+
   const renderHomeWebQuotaCard = () => {
-    renderWebQuotaHomeCard(byId('card-webquota'), currentWebQuota, {
-      onOpenManage: () => switchPanelView('webquota'),
-      onEnableAndOpen: () => {
-        switchPanelView('webquota');
-        if (isTauriRuntime()) {
-          void ipc
-            .webquotaEnable(true)
-            .then((next) => {
-              currentWebQuota = next;
-              renderHomeWebQuotaCard();
-              void webQuotaView?.refresh();
-            })
-            .catch(failMsg('开启网页额度失败'));
-        }
-      },
-      showToast,
+    void ensureWebQuotaMod().then((mod) => {
+      mod?.renderWebQuotaHomeCard(byId('card-webquota'), currentWebQuota, {
+        onOpenManage: () => switchPanelView('webquota'),
+        onEnableAndOpen: () => {
+          switchPanelView('webquota');
+          if (isTauriRuntime()) {
+            void ipc
+              .webquotaEnable(true)
+              .then((next) => {
+                currentWebQuota = next;
+                renderHomeWebQuotaCard();
+                void ensureWebQuotaView().then((v) => v?.refresh());
+              })
+              .catch(failMsg('开启网页额度失败'));
+          }
+        },
+        showToast,
+      });
     });
     renderAllToolboxes();
   };
@@ -2423,114 +2455,126 @@ function initPanelUi(): void {
     const srcSvg = viewSwitcherMenu?.querySelector(`[data-panel-view="${activePanelView}"] svg`);
     if (cycleIcon && srcSvg) {
       const cloned = srcSvg.cloneNode(true) as SVGElement;
-      cloned.setAttribute('width', '12');
-      cloned.setAttribute('height', '12');
+      setAttr(cloned, 'width', '12');
+      setAttr(cloned, 'height', '12');
       cycleIcon.replaceChildren(cloned);
     }
 
     document.querySelectorAll<HTMLButtonElement>('[data-panel-view]').forEach((btn) => {
       const active = btn.dataset.panelView === activePanelView;
       btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
+      setAttr(btn, 'aria-selected', String(active));
       if (btn.classList.contains('quick-pill')) btn.hidden = active;
     });
 
     syncBridgeBarVisibility();
 
     if (activePanelView === 'trends') {
-      renderTrendsCompareView(byId('panel-trends-view'), currentMonitor, currentCurrency, trendsViewState, {
-        onChangeDays: (days) => {
-          trendsViewState = { ...trendsViewState, days };
-          renderActiveSubview();
-        },
-        onChangeMetric: (metric) => {
-          trendsViewState = { ...trendsViewState, metric };
-          renderActiveSubview();
-        },
-        onChangeChartMode: (chartMode) => {
-          trendsViewState = { ...trendsViewState, chartMode };
-          renderActiveSubview();
-        },
-        onOpenWideDashboard: () => openDashboard('trends'),
-        onForceScan: () => triggerForceScan(),
-        workspaceLabel: currentWorkspaceMetaLabel(),
+      withAnalytics(({ renderTrendsCompareView }) => {
+        if (activePanelView !== 'trends') return;
+        renderTrendsCompareView(byId('panel-trends-view'), currentMonitor, currentCurrency, trendsViewState, {
+          onChangeDays: (days) => {
+            trendsViewState = { ...trendsViewState, days };
+            renderActiveSubview();
+          },
+          onChangeMetric: (metric) => {
+            trendsViewState = { ...trendsViewState, metric };
+            renderActiveSubview();
+          },
+          onChangeChartMode: (chartMode) => {
+            trendsViewState = { ...trendsViewState, chartMode };
+            renderActiveSubview();
+          },
+          onOpenWideDashboard: () => openDashboard('trends'),
+          onForceScan: () => triggerForceScan(),
+          workspaceLabel: currentWorkspaceMetaLabel(),
+        });
       });
     } else if (activePanelView === 'tools') {
-      renderToolsDeepView(byId('panel-tools-view'), currentMonitor, currentPeriod, currentCurrency, toolsViewState, {
-        onChangePeriod: (period) => {
-          userSelectedPeriod = true;
-          currentPeriod = period;
-          renderOverviewCard();
-          renderClientsCard();
-          renderActiveSubview();
-        },
-        onChangeSort: (sortBy) => {
-          toolsViewState = { ...toolsViewState, sortBy };
-          renderActiveSubview();
-        },
-        onToggleExpand: (clientId) => {
-          const count = (currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today).clients.length;
-          const next = toggleDeepItemExpanded(
-            clientId,
-            count,
-            toolsViewState.expandedToolId,
-            toolsViewState.collapsedToolIds,
-          );
-          toolsViewState = {
-            ...toolsViewState,
-            expandedToolId: next.expandedId,
-            collapsedToolIds: next.collapsedIds,
-          };
-          renderActiveSubview();
-        },
-        onOpenWideDashboard: () => openDashboard('clients'),
+      withAnalytics(({ renderToolsDeepView }) => {
+        if (activePanelView !== 'tools') return;
+        renderToolsDeepView(byId('panel-tools-view'), currentMonitor, currentPeriod, currentCurrency, toolsViewState, {
+          onChangePeriod: (period) => {
+            userSelectedPeriod = true;
+            currentPeriod = period;
+            renderOverviewCard();
+            renderClientsCard();
+            renderActiveSubview();
+          },
+          onChangeSort: (sortBy) => {
+            toolsViewState = { ...toolsViewState, sortBy };
+            renderActiveSubview();
+          },
+          onToggleExpand: (clientId) => {
+            const count = (currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today).clients.length;
+            const next = toggleDeepItemExpanded(
+              clientId,
+              count,
+              toolsViewState.expandedToolId,
+              toolsViewState.collapsedToolIds,
+            );
+            toolsViewState = {
+              ...toolsViewState,
+              expandedToolId: next.expandedId,
+              collapsedToolIds: next.collapsedIds,
+            };
+            renderActiveSubview();
+          },
+          onOpenWideDashboard: () => openDashboard('clients'),
+        });
       });
     } else if (activePanelView === 'projects') {
-      renderProjectsDeepView(byId('panel-projects-view'), currentMonitor, currentPeriod, currentCurrency, projectsViewState, {
-        onChangePeriod: (period) => {
-          userSelectedPeriod = true;
-          currentPeriod = period;
-          renderOverviewCard();
-          renderClientsCard();
-          renderActiveSubview();
-        },
-        onChangeSort: (sortBy) => {
-          projectsViewState = { ...projectsViewState, sortBy };
-          renderActiveSubview();
-        },
-        onToggleExpand: (projectKey) => {
-          const count = ((currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today).projects ?? []).length;
-          const next = toggleDeepItemExpanded(
-            projectKey,
-            count,
-            projectsViewState.expandedProjectKey,
-            projectsViewState.collapsedProjectKeys,
-          );
-          projectsViewState = {
-            ...projectsViewState,
-            expandedProjectKey: next.expandedId,
-            collapsedProjectKeys: next.collapsedIds,
-          };
-          renderActiveSubview();
-        },
-        onOpenWideDashboard: () => openDashboard('projects'),
-        onForceScan: () => triggerForceScan(),
+      withAnalytics(({ renderProjectsDeepView }) => {
+        if (activePanelView !== 'projects') return;
+        renderProjectsDeepView(byId('panel-projects-view'), currentMonitor, currentPeriod, currentCurrency, projectsViewState, {
+          onChangePeriod: (period) => {
+            userSelectedPeriod = true;
+            currentPeriod = period;
+            renderOverviewCard();
+            renderClientsCard();
+            renderActiveSubview();
+          },
+          onChangeSort: (sortBy) => {
+            projectsViewState = { ...projectsViewState, sortBy };
+            renderActiveSubview();
+          },
+          onToggleExpand: (projectKey) => {
+            const count = ((currentMonitor.periods[currentPeriod] ?? currentMonitor.periods.today).projects ?? []).length;
+            const next = toggleDeepItemExpanded(
+              projectKey,
+              count,
+              projectsViewState.expandedProjectKey,
+              projectsViewState.collapsedProjectKeys,
+            );
+            projectsViewState = {
+              ...projectsViewState,
+              expandedProjectKey: next.expandedId,
+              collapsedProjectKeys: next.collapsedIds,
+            };
+            renderActiveSubview();
+          },
+          onOpenWideDashboard: () => openDashboard('projects'),
+          onForceScan: () => triggerForceScan(),
+        });
       });
     } else if (activePanelView === 'models') {
-      renderModelsDeepView(byId('panel-models-view'), currentMonitor, currentPeriod, currentCurrency, modelsViewState, {
-        onChangePeriod: (period) => {
-          userSelectedPeriod = true;
-          currentPeriod = period;
-          renderOverviewCard();
-          renderClientsCard();
-          renderActiveSubview();
-        },
-        onChangeSort: (sortBy) => {
-          modelsViewState = { ...modelsViewState, sortBy };
-          renderActiveSubview();
-        },
-        onOpenWideDashboard: () => openDashboard('clients'),
-        onOpenFingerprint: (model) => openDashboard('fingerprint', model),
+      withAnalytics(({ renderModelsDeepView }) => {
+        if (activePanelView !== 'models') return;
+        renderModelsDeepView(byId('panel-models-view'), currentMonitor, currentPeriod, currentCurrency, modelsViewState, {
+          onChangePeriod: (period) => {
+            userSelectedPeriod = true;
+            currentPeriod = period;
+            renderOverviewCard();
+            renderClientsCard();
+            renderActiveSubview();
+          },
+          onChangeSort: (sortBy) => {
+            modelsViewState = { ...modelsViewState, sortBy };
+            renderActiveSubview();
+          },
+          onOpenWideDashboard: () => openDashboard('clients'),
+          onOpenFingerprint: (model) => openDashboard('fingerprint', model),
+        });
       });
     } else if (activePanelView === 'sessions') {
       renderSessionsCard();
@@ -2565,7 +2609,7 @@ function initPanelUi(): void {
     renderActiveSubview();
     syncWebQuotaPolling();
     if (view === 'webquota') {
-      void webQuotaView?.refresh();
+      void ensureWebQuotaView().then((v) => { if (activePanelView === 'webquota') v?.refresh(); });
     }
     document.querySelectorAll<HTMLElement>('.view-stage').forEach((el) => {
       el.scrollTop = 0;
@@ -2680,14 +2724,7 @@ function initPanelUi(): void {
     renderLimitsCard();
     renderClientsCard();
     renderHeatmap();
-    renderHomeTrendSpline(
-      byId('home-trend-plot'),
-      byId('home-trend-meta'),
-      byId('home-trend-dates'),
-      currentMonitor,
-      currentCurrency,
-      openTrendsWithContext,
-    );
+    paintHomeTrend();
     renderLimitCredsList();
     renderActiveSubview();
 
@@ -2706,20 +2743,18 @@ function initPanelUi(): void {
     renderAllToolboxes();
   };
 
+  const paintHomeTrend = () =>
+    withAnalytics(({ renderHomeTrendSpline }) =>
+      renderHomeTrendSpline(byId('home-trend-plot'), byId('home-trend-meta'), byId('home-trend-dates'), currentMonitor, currentCurrency, openTrendsWithContext),
+    );
+
   const applyCurrency = (next: CurrencyCode) => {
     currentCurrency = next;
     syncCurrencyToggle();
     renderOverviewCard();
     renderClientsCard();
     renderHeatmap();
-    renderHomeTrendSpline(
-      byId('home-trend-plot'),
-      byId('home-trend-meta'),
-      byId('home-trend-dates'),
-      currentMonitor,
-      currentCurrency,
-      openTrendsWithContext,
-    );
+    paintHomeTrend();
     renderActiveSubview();
     if (isTauriRuntime()) {
       const reqSeq = ++currencyReqSeq;
@@ -2909,9 +2944,9 @@ function initPanelUi(): void {
 
   const renderWindowBehaviorIcon = (behavior: WindowBehavior): SVGSVGElement => {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '13');
-    svg.setAttribute('height', '13');
+    setAttr(svg, 'viewBox', '0 0 24 24');
+    setAttr(svg, 'width', '13');
+    setAttr(svg, 'height', '13');
     svg.innerHTML =
       behavior === 'topmost'
         ? '<path d="M12 19V5M6 11l6-6 6 6M5 3h14"/>'
@@ -2934,7 +2969,7 @@ function initPanelUi(): void {
     document.querySelectorAll<HTMLButtonElement>('[data-win-behavior]').forEach((b) => {
       const on = b.dataset.winBehavior === behavior;
       b.classList.toggle('active', on);
-      b.setAttribute('aria-pressed', String(on));
+      setAttr(b, 'aria-pressed', String(on));
     });
   };
 
@@ -3048,14 +3083,14 @@ function initPanelUi(): void {
     const setPill = (el: HTMLElement | null, on: boolean, onLabel: string, offLabel: string, cls: string) => {
       if (!el) return;
       el.textContent = on ? onLabel : offLabel;
-      el.setAttribute('aria-pressed', String(on));
+      setAttr(el, 'aria-pressed', String(on));
       el.classList.toggle(cls, on);
     };
     setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
     const isReadonly = Boolean(snap.active_workspace_readonly);
     const isFullAuto = Boolean(snap.workspace_full_auto) && !isReadonly;
     if (btnWsFullAuto) {
-      btnWsFullAuto.setAttribute('aria-pressed', String(isFullAuto));
+      setAttr(btnWsFullAuto, 'aria-pressed', String(isFullAuto));
       btnWsFullAuto.classList.toggle('is-fa', isFullAuto);
       btnWsFullAuto.disabled = isReadonly;
       const faTitle = byId('fa-pill-title');
@@ -3268,7 +3303,7 @@ function initPanelUi(): void {
         ipc.listRecentCheckpoints(20),
       ]);
       if (reqSeq !== sessionsReqSeq) return;
-      if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
+      if (isWsStale(reqWsId)) return;
       if (sessRes.status === 'fulfilled') currentSessions = sessRes.value;
       if (cpRes.status === 'fulfilled') {
         currentCheckpoints = cpRes.value;
@@ -3297,12 +3332,12 @@ function initPanelUi(): void {
         renderOverviewCard();
         const snap = await ipc.refreshMonitorUsage(true);
         if (reqSeq !== monitorReqSeq) return;
-        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
+        if (isWsStale(reqWsId)) return;
         renderMonitorSnapshot(snap);
       } else {
         const snap = await ipc.getMonitorSnapshot();
         if (reqSeq !== monitorReqSeq) return;
-        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
+        if (isWsStale(reqWsId)) return;
         renderMonitorSnapshot(snap);
       }
     } catch (err) {
@@ -3328,7 +3363,7 @@ function initPanelUi(): void {
       .refreshLimits(null)
       .then((limits) => {
         if (limSeq !== limitsReqSeq) return;
-        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
+        if (isWsStale(reqWsId)) return;
         currentMonitor = { ...currentMonitor, limits };
         renderLimitsCard();
         renderLimitCredsList();
@@ -3353,18 +3388,7 @@ function initPanelUi(): void {
   };
 
   const activeMcpUrl = () => currentSnap?.mcp_endpoint_url || currentSnap?.mcp_local_url || '';
-  const writeClipboard = async (text: string): Promise<boolean> => {
-    if (isTauriRuntime()) {
-      try {
-        if (await ipc.copyTextClipboard(text)) return true;
-      } catch {}
-    }
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-    return false;
-  };
+  const writeClipboard = writeClipboardText;
   const announceCopyStatus = (msg: string) => {
     const live = byId('sr-live-polite');
     if (live) live.textContent = msg;
@@ -3405,7 +3429,7 @@ function initPanelUi(): void {
   const setGroupExpanded = (groupEl: Element, expanded: boolean) => {
     groupEl.classList.toggle('expanded', expanded);
     const btn = groupEl.querySelector('.settings-section-toggle');
-    btn?.setAttribute('aria-expanded', String(expanded));
+    setAttr(btn, 'aria-expanded', String(expanded));
     const body = groupEl.querySelector('.accordion-animated-container');
     body?.classList.toggle('hidden', !expanded);
   };
@@ -3415,7 +3439,7 @@ function initPanelUi(): void {
     document.querySelectorAll<HTMLButtonElement>('.settings-nav-item[data-settings-nav]').forEach((nav) => {
       const on = nav.dataset.settingsNav === groupId;
       nav.classList.toggle('active', on);
-      nav.setAttribute('aria-current', on ? 'page' : 'false');
+      setAttr(nav, 'aria-current', on ? 'page' : 'false');
     });
     const isSearching = Boolean(settingsDrawer?.classList.contains('is-searching'));
     if (isSearching) return;
@@ -3529,9 +3553,9 @@ function initPanelUi(): void {
     }
   };
 
-  window.addEventListener('resize', () => syncSettingsSplitState(activeSettingsGroup));
+  evOn(window, 'resize', () => syncSettingsSplitState(activeSettingsGroup));
 
-  settingsSearchInput?.addEventListener('input', () => applySettingsSearch(settingsSearchInput.value));
+  if (settingsSearchInput) evOn(settingsSearchInput, 'input', () => applySettingsSearch(settingsSearchInput.value));
   evOn(btnClearSearch, 'click', () => {
     if (settingsSearchInput) settingsSearchInput.value = '';
     applySettingsSearch('');
@@ -3545,7 +3569,7 @@ function initPanelUi(): void {
     const meta = getWindowBehaviorMeta(next);
     showToast(`窗口模式：${meta.label}`);
     if (isTauriRuntime()) {
-      void ipc.setWindowBehavior(next).then(commitSnapshot).catch(failMsg('切换窗口模式失败'));
+      runSnap(ipc.setWindowBehavior(next), undefined, '切换窗口模式失败');
     }
   });
 
@@ -3555,7 +3579,7 @@ function initPanelUi(): void {
       if (!isWindowBehavior(mode)) return;
       syncWindowBehaviorUi(mode);
       if (isTauriRuntime()) {
-        void ipc.setWindowBehavior(mode).then(commitSnapshot).catch(failMsg('切换窗口模式失败'));
+        runSnap(ipc.setWindowBehavior(mode), undefined, '切换窗口模式失败');
       }
     });
   });
@@ -3599,12 +3623,12 @@ function initPanelUi(): void {
     closeMenus();
     switchPanelView(next);
   });
-  btnViewMenu?.addEventListener('click', (ev) => {
+  if (btnViewMenu) evOn(btnViewMenu, 'click', (ev) => {
     ev.stopPropagation();
     const willOpen = viewSwitcherMenu?.hidden ?? false;
     closeMenus();
     if (viewSwitcherMenu) viewSwitcherMenu.hidden = !willOpen;
-    btnViewMenu.setAttribute('aria-expanded', String(willOpen));
+    setAttr(btnViewMenu, 'aria-expanded', String(willOpen));
     btnViewMenu.classList.toggle('is-open', willOpen);
   });
   onClick('btn-bridge-toggle', (ev) => {
@@ -3656,7 +3680,7 @@ function initPanelUi(): void {
       const wasOpen = !menu.hidden;
       closeMenus();
       menu.hidden = wasOpen;
-      btn?.setAttribute('aria-expanded', String(!wasOpen));
+      setAttr(btn, 'aria-expanded', String(!wasOpen));
     });
   };
 
@@ -3872,7 +3896,7 @@ function initPanelUi(): void {
       .refreshLimits(null)
       .then((limits) => {
         if (limSeq !== limitsReqSeq) return;
-        if (reqWsId && currentSnap?.active_workspace_id && currentSnap.active_workspace_id !== reqWsId) return;
+        if (isWsStale(reqWsId)) return;
         currentMonitor = { ...currentMonitor, limits };
         renderLimitsCard();
         renderLimitCredsList();
@@ -3923,32 +3947,6 @@ function initPanelUi(): void {
     attachSlidingIndicator(byId('settings-nav-list'), '.settings-nav-item', 'active'),
   );
 
-  const bindGroupKeyNav = (host: HTMLElement | null, selector: string, vertical = false) => {
-    host?.addEventListener('keydown', (ev) => {
-      const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
-      if (!target) return;
-      const items = Array.from(host.querySelectorAll<HTMLButtonElement>(selector)).filter((b) => !b.hidden && !b.disabled);
-      const idx = items.indexOf(target);
-      if (idx < 0 || items.length === 0) return;
-      const prevKey = vertical ? 'ArrowUp' : 'ArrowLeft';
-      const nextKey = vertical ? 'ArrowDown' : 'ArrowRight';
-      const n = items.length;
-      const nextIdx =
-        ev.key === 'Home'
-          ? 0
-          : ev.key === 'End'
-            ? n - 1
-            : ev.key === prevKey
-              ? (idx + n - 1) % n
-              : ev.key === nextKey
-                ? (idx + 1) % n
-                : -1;
-      if (nextIdx < 0) return;
-      ev.preventDefault();
-      items[nextIdx].focus();
-      items[nextIdx].click();
-    });
-  };
   bindGroupKeyNav(byId('period-tabs'), '.period-pill');
   bindGroupKeyNav(byId('btn-toggle-currency'), '.currency-seg-btn');
   bindGroupKeyNav(byId('window-behavior-seg'), '.seg-btn');
@@ -3968,25 +3966,25 @@ function initPanelUi(): void {
       .catch(failMsg('快捷键设置失败'));
   });
 
-  selDefaultPeriod?.addEventListener('change', () => {
+  if (selDefaultPeriod) evOn(selDefaultPeriod, 'change', () => {
     const val = selDefaultPeriod.value;
     if (!isUsagePeriodKey(val)) return;
     currentPeriod = val;
     renderOverviewCard();
     renderClientsCard();
-    if (isTauriRuntime()) void ipc.updateMonitorConfig({ default_period: val }).then(commitSnapshot).catch(fail);
+    if (isTauriRuntime()) runSnap(ipc.updateMonitorConfig({ default_period: val }));
   });
 
-  selCurrency?.addEventListener('change', () => {
+  if (selCurrency) evOn(selCurrency, 'change', () => {
     const val: CurrencyCode = selCurrency.value === 'USD' ? 'USD' : 'CNY';
     applyCurrency(val);
   });
 
-  selRefreshInterval?.addEventListener('change', () => {
+  if (selRefreshInterval) evOn(selRefreshInterval, 'change', () => {
     const sec = Number(selRefreshInterval.value) || 60;
-    if (isTauriRuntime()) void ipc.updateMonitorConfig({ refresh_interval_sec: sec }).then(commitSnapshot).catch(fail);
+    if (isTauriRuntime()) runSnap(ipc.updateMonitorConfig({ refresh_interval_sec: sec }));
   });
-  selRelayPercent?.addEventListener('change', () => {
+  if (selRelayPercent) evOn(selRelayPercent, 'change', () => {
     const pct = Number(selRelayPercent.value) || 100;
     if (isTauriRuntime()) {
       void ipc
@@ -3999,7 +3997,7 @@ function initPanelUi(): void {
         .catch(fail);
     }
   });
-  optCredScan?.addEventListener('change', () => {
+  if (optCredScan) evOn(optCredScan, 'change', () => {
     const allow = optCredScan.checked;
     if (isTauriRuntime()) {
       void ipc
@@ -4023,42 +4021,31 @@ function initPanelUi(): void {
     }
   });
 
-  optEdgeDock?.addEventListener('change', () => {
+  if (optEdgeDock) evOn(optEdgeDock, 'change', () => {
     const enabled = optEdgeDock.checked;
     setHid('edge-dock-side-row', !enabled);
     const side: 'left' | 'right' = selEdgeDockSide?.value === 'left' ? 'left' : 'right';
     if (isTauriRuntime()) {
-      void ipc.setEdgeDock(enabled, side).then(commitSnapshot).then(() => showToast(enabled ? '已开启侧边停靠条' : '已关闭侧边停靠条')).catch(fail);
+      runSnap(ipc.setEdgeDock(enabled, side), enabled ? '已开启侧边停靠条' : '已关闭侧边停靠条');
     }
   });
 
-  selEdgeDockSide?.addEventListener('change', () => {
+  if (selEdgeDockSide) evOn(selEdgeDockSide, 'change', () => {
     const side: 'left' | 'right' = selEdgeDockSide.value === 'left' ? 'left' : 'right';
-    if (isTauriRuntime()) void ipc.setEdgeDock(optEdgeDock?.checked ?? false, side).then(commitSnapshot).catch(fail);
+    if (isTauriRuntime()) runSnap(ipc.setEdgeDock(optEdgeDock?.checked ?? false, side));
   });
 
-  sliderGlassOpacity?.addEventListener('input', () => {
-    previewAndSaveAppearance({ glass_opacity: Number(sliderGlassOpacity.value) });
-  });
-  sliderGlassBlur?.addEventListener('input', () => {
-    previewAndSaveAppearance({ glass_blur: Number(sliderGlassBlur.value) });
-  });
-  sliderUiZoom?.addEventListener('input', () => {
-    previewAndSaveAppearance({ ui_zoom: Number(sliderUiZoom.value) });
-  });
-  selWindowsBackdrop?.addEventListener('change', () => {
-    const val: WindowsBackdrop = selWindowsBackdrop.value === 'blur' ? 'blur' : 'acrylic';
-    previewAndSaveAppearance({ windows_backdrop: val });
-  });
-  inputAccentColor?.addEventListener('input', () => {
-    previewAndSaveAppearance({ accent_color: inputAccentColor.value });
-  });
-  onClick('btn-reset-accent', () => {
-    previewAndSaveAppearance({ accent_color: null });
-  });
-  sliderBgOpacity?.addEventListener('input', () => {
-    previewAndSaveAppearance({ background_opacity: Number(sliderBgOpacity.value) });
-  });
+  for (const [el, key] of [
+    [sliderGlassOpacity, 'glass_opacity'],
+    [sliderGlassBlur, 'glass_blur'],
+    [sliderUiZoom, 'ui_zoom'],
+    [sliderBgOpacity, 'background_opacity'],
+  ] as const) {
+    if (el) evOn(el, 'input', () => previewAndSaveAppearance({ [key]: Number(el.value) }));
+  }
+  if (selWindowsBackdrop) evOn(selWindowsBackdrop, 'change', () => previewAndSaveAppearance({ windows_backdrop: selWindowsBackdrop.value === 'blur' ? 'blur' : 'acrylic' }));
+  if (inputAccentColor) evOn(inputAccentColor, 'input', () => previewAndSaveAppearance({ accent_color: inputAccentColor.value }));
+  onClick('btn-reset-accent', () => previewAndSaveAppearance({ accent_color: null }));
   const compressBgImage = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -4087,10 +4074,10 @@ function initPanelUi(): void {
       reader.readAsDataURL(file);
     });
 
-  inputBgImage?.addEventListener('click', () => {
+  if (inputBgImage) evOn(inputBgImage, 'click', () => {
     if (inputBgImage) inputBgImage.value = '';
   });
-  inputBgImage?.addEventListener('change', () => {
+  if (inputBgImage) evOn(inputBgImage, 'change', () => {
     const file = inputBgImage.files?.[0];
     inputBgImage.value = '';
     if (!file) return;
@@ -4120,14 +4107,7 @@ function initPanelUi(): void {
   onClick('btn-clear-bg-image', () => {
     if (inputBgImage) inputBgImage.value = '';
     clearBackgroundCache();
-    if (!isTauriRuntime()) return;
-    void ipc
-      .setBackgroundImage(null)
-      .then((snap) => {
-        commitSnapshot(snap);
-        showToast('已清除自定义背景图');
-      })
-      .catch(failMsg('清除背景图失败'));
+    if (isTauriRuntime()) runSnap(ipc.setBackgroundImage(null), '已清除自定义背景图', '清除背景图失败');
   });
 
   onClick('btn-reset-modules', () => {
@@ -4137,14 +4117,7 @@ function initPanelUi(): void {
 
   // 隧道配置 & 规矩 & 日志 & 账单导出
   const saveLegacySettings = (p: Parameters<typeof ipc.saveSettings>[0], msg?: string) => {
-    if (!isTauriRuntime()) return;
-    void ipc
-      .saveSettings(p)
-      .then((s) => {
-        commitSnapshot(s);
-        if (msg) showToast(msg);
-      })
-      .catch(fail);
+    if (isTauriRuntime()) runSnap(ipc.saveSettings(p), msg);
   };
 
   const needsCreds = (k: TunnelKind): boolean => {
@@ -4209,10 +4182,12 @@ function initPanelUi(): void {
     }
   }
 
-  evOn(inputNgrokDomain, 'input', () => { domainDirty = true; });
-  evOn(inputCfPublicUrl, 'input', () => { cfUrlDirty = true; });
-  evOn(inputCustomUrl, 'input', () => { customUrlDirty = true; });
-  evOn(inputCustomCfg, 'input', () => { customCfgDirty = true; });
+  for (const [el, fn] of [
+    [inputNgrokDomain, () => { domainDirty = true; }],
+    [inputCfPublicUrl, () => { cfUrlDirty = true; }],
+    [inputCustomUrl, () => { customUrlDirty = true; }],
+    [inputCustomCfg, () => { customCfgDirty = true; }],
+  ] as const) evOn(el, 'input', fn);
 
   onClick('btn-save-ngrok', () => {
     const pm = selProxyMode?.value;
@@ -4230,7 +4205,7 @@ function initPanelUi(): void {
     domainDirty = false;
   });
 
-  chkCfNamed?.addEventListener('change', () => {
+  if (chkCfNamed) evOn(chkCfNamed, 'change', () => {
     setHid('cf-token-row', !chkCfNamed.checked);
     saveLegacySettings({ cf_named_tunnel: chkCfNamed.checked });
   });
@@ -4287,7 +4262,7 @@ function initPanelUi(): void {
     rulesDirty = true;
     syncRulesSaveBtn();
   });
-  byId('rules-accordion')?.addEventListener('toggle', (ev) => {
+  evOn(byId('rules-accordion'), 'toggle', (ev) => {
     const details = ev.currentTarget;
     if (details instanceof HTMLDetailsElement && details.open && isTauriRuntime()) {
       void rulesLoader.load(!rulesDirty);
@@ -4382,7 +4357,7 @@ function initPanelUi(): void {
     if (lastClashRules) copyTextWithToast(lastClashRules, '已复制代理直连规则', false, byId('btn-copy-clash'));
   });
 
-  byId('log-details')?.addEventListener('toggle', (ev) => {
+  evOn(byId('log-details'), 'toggle', (ev) => {
     const details = ev.currentTarget;
     if (details instanceof HTMLDetailsElement && details.open) void refreshLogs();
   });
@@ -4433,17 +4408,18 @@ function initPanelUi(): void {
       sub.title = cp.target_path;
       left.append(title, sub);
       const btn = mkBtn('micro-btn', cp.undone ? '已还原' : '还原', cp.undone);
-      evOn(btn, 'click', async () => {
-        if (!(await askConfirm(`确定要将「${cp.target_name}」恢复到此前的备份版本吗？`, '确认还原'))) return;
-        void ipc
-          .undoCheckpoint(cp.id)
-          .then(() => {
+      evOn(btn, 'click', (ev) =>
+        void runConfirmUndo(
+          ev,
+          `确定要将「${cp.target_name}」恢复到此前的备份版本吗？`,
+          '确认还原',
+          async () => {
+            await ipc.undoCheckpoint(cp.id);
             showToast(`已还原「${cp.target_name}」`);
-            void loadCheckpoints();
-            void refreshState();
-          })
-          .catch(failMsg('还原失败'));
-      });
+          },
+          '还原失败',
+        ),
+      );
       row.append(left, btn);
       box.append(row);
     }
@@ -4462,7 +4438,7 @@ function initPanelUi(): void {
       if (showError) failMsg('加载还原点列表失败')(err);
     }
   };
-  byId('checkpoints-details')?.addEventListener('toggle', (ev) => {
+  evOn(byId('checkpoints-details'), 'toggle', (ev) => {
     if (ev.currentTarget instanceof HTMLDetailsElement && ev.currentTarget.open) void loadCheckpoints(true);
   });
   onClick('btn-refresh-checkpoints', () => void loadCheckpoints(true));
@@ -4482,7 +4458,7 @@ function initPanelUi(): void {
   onClick('btn-401-dismiss', () => setHid('mcp-401-banner', true));
 
   const bindBoolCfg = (el: HTMLInputElement | null, key: 'auto_approve_readonly_cmds' | 'auto_approve_normal_writes' | 'auto_connect' | 'show_ball' | 'task_watchdog_enabled' | 'task_watchdog_sound' | 'keep_awake_on_tunnel') => {
-    el?.addEventListener('change', () => saveLegacySettings({ [key]: el.checked }));
+    if (el) evOn(el, 'change', () => saveLegacySettings({ [key]: el.checked }));
   };
   bindBoolCfg(optKeepAwake, 'keep_awake_on_tunnel');
   bindBoolCfg(optAutoRo, 'auto_approve_readonly_cmds');
@@ -4596,26 +4572,18 @@ function initPanelUi(): void {
           ico.innerHTML = ccIconSvg(item);
           const lb = mk('span', 'cc-tile-label', item.label);
           const ctrls = mk('div', 'cc-tile-ctrls');
-          if (idx > 0) {
-            const left = mkBtn('cc-mini-act', '‹');
-            left.title = '前移';
-            evOn(left, 'click', () => {
+          const addSwap = (dir: -1 | 1, glyph: string, ttl: string) => {
+            const b = mkBtn('cc-mini-act', glyph);
+            b.title = ttl;
+            evOn(b, 'click', () => {
               const copy = [...currentMenuShortcuts];
-              [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+              [copy[idx + dir], copy[idx]] = [copy[idx], copy[idx + dir]];
               saveMenuShortcuts(copy);
             });
-            ctrls.append(left);
-          }
-          if (idx < currentMenuShortcuts.length - 1) {
-            const right = mkBtn('cc-mini-act', '›');
-            right.title = '后移';
-            evOn(right, 'click', () => {
-              const copy = [...currentMenuShortcuts];
-              [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
-              saveMenuShortcuts(copy);
-            });
-            ctrls.append(right);
-          }
+            ctrls.append(b);
+          };
+          if (idx > 0) addSwap(-1, '‹', '前移');
+          if (idx < currentMenuShortcuts.length - 1) addSwap(1, '›', '后移');
           const del = mkBtn('cc-mini-act is-del', '×');
           del.title = '从右键菜单移除';
           evOn(del, 'click', () => {
@@ -4685,7 +4653,7 @@ function initPanelUi(): void {
   onClick('btn-cc-pick-app', () => pickLocalShortcut('app'));
   onClick('btn-cc-pick-folder', () => pickLocalShortcut('folder'));
 
-  btnCcToggleUrl?.addEventListener('click', () => {
+  if (btnCcToggleUrl) evOn(btnCcToggleUrl, 'click', () => {
     if (!ccUrlDrawer) return;
     const willOpen = ccUrlDrawer.hidden;
     ccUrlDrawer.hidden = !willOpen;
@@ -4727,10 +4695,10 @@ function initPanelUi(): void {
     showToast(`已加入网址「${finalLabel}」`);
   });
 
-  optAutoReconnect?.addEventListener('change', () => {
-    if (isTauriRuntime()) void ipc.setAutoReconnectTunnel(optAutoReconnect.checked).then(commitSnapshot).catch(fail);
+  if (optAutoReconnect) evOn(optAutoReconnect, 'change', () => {
+    if (isTauriRuntime()) runSnap(ipc.setAutoReconnectTunnel(optAutoReconnect.checked));
   });
-  optAutostart?.addEventListener('change', () => {
+  if (optAutostart) evOn(optAutostart, 'change', () => {
     void ipc
       .setAutostart(optAutostart.checked)
       .then((en) => {
@@ -4785,8 +4753,8 @@ function initPanelUi(): void {
   }
 
   evOn(document, 'click', closeMenus);
-  window.addEventListener('blur', closeMenus);
-  document.querySelector('.titlebar')?.addEventListener('pointerdown', (ev) => {
+  evOn(window, 'blur', closeMenus);
+  evOn(document.querySelector('.titlebar'), 'pointerdown', (ev) => {
     if (ev.target instanceof Element && ev.target.closest('.skin-picker-wrap')) return;
     closeMenus();
   });
@@ -4821,7 +4789,7 @@ function initPanelUi(): void {
     closeMenus();
     closeSettingsDrawer();
   });
-  window.addEventListener('storage', (e) => {
+  evOn(window, 'storage', (e) => {
     if (e.key === CUSTOM_SKIN_KEY) syncCustomSkinButton();
   });
 
@@ -5079,23 +5047,6 @@ function initPanelUi(): void {
     void webQuotaView?.refresh(true);
   }));
 
-  const webquotaStage = byId('panel-webquota-view');
-  if (webquotaStage) {
-    webQuotaView = createWebQuotaView(webquotaStage, {
-      showToast,
-      onStatusChange: (next) => {
-        currentWebQuota = next;
-        renderHomeWebQuotaCard();
-      },
-      onEnvShieldChange: (next) => {
-        currentEnvShield = next;
-        renderAllToolboxes();
-      },
-      onOpenNetDiag: () => openSettingsGroup('bridge'),
-      onOpenGeminiWizard: () => hubWizard?.open('gemini'),
-    });
-  }
-
   // 初始渲染（支持无 Tauri 静态预览零报错）
   applyHomeModulesLayout(currentModulePrefs);
   renderModulePrefsList();
@@ -5134,7 +5085,7 @@ function initPanelUi(): void {
         quiet(refreshMonitor(false));
       }
     }, 60_000);
-    document.addEventListener('visibilitychange', () => {
+    evOn(document, 'visibilitychange', () => {
       syncWebQuotaPolling();
       if (document.visibilityState !== 'visible') {
         if (reconnectTimer !== null) window.clearInterval(reconnectTimer);
@@ -5161,10 +5112,10 @@ function initPanelUi(): void {
     });
   }
 
-  window.addEventListener('error', (ev) => {
+  evOn(window, 'error', (ev) => {
     console.error('[LingoHub panel error]', ev.message);
   });
-  window.addEventListener('unhandledrejection', (ev) => {
+  evOn(window, 'unhandledrejection', (ev) => {
     console.error('[LingoHub panel rejection]', ev.reason);
   });
 }
@@ -5174,6 +5125,6 @@ if (typeof document !== 'undefined') {
     initPanelUi();
     installBrandGuard({ brandSelector: '.brand-mark', expectedTokens: ['智枢'] });
   };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  if (document.readyState === 'loading') evOn(document, 'DOMContentLoaded', start);
   else start();
 }

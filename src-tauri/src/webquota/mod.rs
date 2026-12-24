@@ -35,7 +35,10 @@ use crate::webquota::metrics::{
     now_utc_unix_ms, sanitize_account_alias, AccountRowState, CapabilityFlags, EffectiveConfigView,
     WebQuotaSnapshot, WqAction, WqPlanCoordinator,
 };
-use crate::webquota::real_quota::{AccountRealQuota, RealQuotaGovernor};
+use crate::webquota::real_quota::RealQuotaGovernor;
+pub use lingo_core::quota_types::{
+    AccountRealQuota, SlotAlertSummaryDto, SlotSyncAlert, TierGroup as AccountTierGroup,
+};
 #[cfg(feature = "fusion-b04")]
 use crate::webquota::metrics::{
     compute_12h_hourly_trend, compute_5h_breakdown, ingest_epoch_guarded_event,
@@ -137,7 +140,7 @@ pub struct WebQuotaStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub real_quotas: Option<Vec<AccountRealQuota>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot_alerts: Option<Vec<crate::env_shield::SlotAlertSummaryDto>>,
+    pub slot_alerts: Option<Vec<SlotAlertSummaryDto>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

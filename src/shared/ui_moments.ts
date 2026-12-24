@@ -308,3 +308,31 @@ export function flashCopySuccess(b: El, ms=1400): void {
     ct.delete(b);
   },ms));
 }
+
+export function bindGroupKeyNav(host: Element | null, selector: string, vertical = false): void {
+  host?.addEventListener('keydown', (ev) => {
+    if (!(ev instanceof KeyboardEvent)) return;
+    const target = ev.target instanceof HTMLButtonElement ? ev.target : null;
+    if (!target) return;
+    const items = Array.from(host.querySelectorAll<HTMLButtonElement>(selector)).filter((b) => !b.hidden && !b.disabled);
+    const idx = items.indexOf(target);
+    if (idx < 0 || items.length === 0) return;
+    const prevKey = vertical ? 'ArrowUp' : 'ArrowLeft';
+    const nextKey = vertical ? 'ArrowDown' : 'ArrowRight';
+    const n = items.length;
+    const nextIdx =
+      ev.key === 'Home'
+        ? 0
+        : ev.key === 'End'
+          ? n - 1
+          : ev.key === prevKey
+            ? (idx + n - 1) % n
+            : ev.key === nextKey
+              ? (idx + 1) % n
+              : -1;
+    if (nextIdx < 0) return;
+    ev.preventDefault();
+    items[nextIdx].focus();
+    items[nextIdx].click();
+  });
+}

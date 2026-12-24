@@ -1,8 +1,16 @@
 import { computeCacheHitRate, middleEllipsisModel } from '../shared/analytics.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
-import { formatCompactTokens, formatReadableMoneyFromUsd, getVendorLabel } from '../shared/format.ts';
+import {
+  byId,
+  closestEl,
+  evOn,
+  formatCompactTokens,
+  formatReadableMoneyFromUsd,
+  getVendorLabel,
+  togglePressed,
+} from '../shared/format.ts';
 import { renderIconHtml, type IconName } from '../shared/icons.ts';
-import { extractErrorParts, formatIpcError, ipc, isTauriRuntime } from '../shared/ipc.ts';
+import { extractErrorParts, formatIpcError, ipc, isTauriRuntime, writeClipboardText } from '../shared/ipc.ts';
 import type {
   DiscoveredEndpoint,
   EndpointHealthResult,
@@ -15,8 +23,14 @@ import type {
   SpeedTestReport,
   SpeedWindowPoint,
 } from '../shared/ipc.ts';
-import { flashCopySuccess } from '../shared/ui_moments.ts';
+import { bindGroupKeyNav, flashCopySuccess } from '../shared/ui_moments.ts';
 import { escapeXml as x } from './charts.ts';
+
+const techDet = (detail?: string | null, flexFull = false) =>
+  detail ? `<details class="tech-details"${flexFull ? ' style="flex-basis:100%"' : ''}><summary>技术详情</summary><pre>${x(detail)}</pre></details>` : '';
+
+const fpErrBanner = (tone: string, badge: string, titleTxt: string, msg: string, closeBtn: string, detail?: string | null) =>
+  `<div class="fp-vb is-${tone}"><div class="fp-vm"><span class="fp-vp is-${tone}">${badge}</span><strong class="fp-vt">${x(titleTxt)}</strong></div>${closeBtn}<span class="fp-kh" style="flex-basis:100%">${x(msg)}</span>${techDet(detail, true)}</div>`;
 
 export interface FingerprintController {
   render: (snapshot: MonitorSnapshot) => void;
@@ -388,20 +402,7 @@ export function speedTimelineSvg(
   );
 }
 
-export async function copyClipboardText(text: string): Promise<boolean> {
-  try {
-    if (isTauriRuntime() && (await ipc.copyTextClipboard(text)) === true) {
-      return true;
-    }
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
+export const copyClipboardText = writeClipboardText;
 const HIDDEN_STORE_KEY = 'lingohub.fp.hiddenEndpoints';
 const DEAD_STATUSES = ['disabled_in_app', 'auth_failed', 'quota_exhausted', 'unreachable', 'offline_local'];
 const AUTH_FAIL_RE = /401|403|invalid_api_key|invalid api key|authentication|unauthorized|expired|revoked|密钥无效|未授权|授权\s*token/i;
@@ -470,8 +471,10 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   let focusTimer: ReturnType<typeof setTimeout> | null = null;
   let speedResizeObserver: ResizeObserver | null = null;
 
-  const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
+  const $ = <T extends HTMLElement = HTMLElement>(id: string) => byId(id) as T | null;
 
+  const needDesktop = (): boolean => { if (isTauriRuntime()) return true; showToast('需在桌面客户端运行'); return false; };
+  const isProbingBusy = (): boolean => { if (!probing) return false; showToast('正在执行模型验真，请稍候…'); return true; };
   const copyWithFeedback = (btnId: string, text: string, okMsg: string) => {
     void (async () => {
       const ok = await copyClipboardText(text);
@@ -530,33 +533,14 @@ export function createFingerprintController(showToast: (msg: string) => void): F
 
   const syncTaskUi = () => {
     if (!viewActive) { dirtyWhileHidden = true; return; }
-    document.querySelectorAll('[data-control="fpTask"] .seg-btn').forEach((n) => {
-      if (isHtmlEl(n)) {
-        const active = n.dataset.task === task;
-        n.classList.toggle('active', active);
-        if (typeof n.setAttribute === 'function') n.setAttribute('aria-pressed', String(active));
-      }
-    });
-    const modeSeg = document.querySelector('[data-control="fpMode"]');
-    if (isHtmlEl(modeSeg)) {
-      modeSeg.classList.toggle('hidden', task !== 'verify');
-      modeSeg.hidden = task !== 'verify';
-    }
-    const roundsSeg = document.querySelector('[data-control="fpSpeedRounds"]');
-    if (isHtmlEl(roundsSeg)) {
-      roundsSeg.classList.toggle('hidden', task !== 'speed');
-      roundsSeg.hidden = task !== 'speed';
-    }
-    const runBtn = $('fpRunBtn');
-    if (runBtn) {
-      runBtn.classList.toggle('hidden', task !== 'verify');
-      runBtn.hidden = task !== 'verify';
-    }
-    const speedBtn = $('fpSpeedBtn');
-    if (speedBtn) {
-      speedBtn.classList.toggle('hidden', task !== 'speed');
-      speedBtn.hidden = task !== 'speed';
-    }
+    togglePressed(document, '[data-control="fpTask"] .seg-btn', (n) => n.dataset.task === task);
+    const setVis = (el: Element | null, show: boolean) => {
+      if (isHtmlEl(el)) { el.classList.toggle('hidden', !show); el.hidden = !show; }
+    };
+    setVis(document.querySelector('[data-control="fpMode"]'), task === 'verify');
+    setVis(document.querySelector('[data-control="fpSpeedRounds"]'), task === 'speed');
+    setVis($('fpRunBtn'), task === 'verify');
+    setVis($('fpSpeedBtn'), task === 'speed');
     const hint = $('fpTaskHint');
     if (hint) {
       hint.textContent = task === 'speed'
@@ -803,7 +787,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const reason = healthOf(e).reason;
       const reasonParts = reason ? extractErrorParts(reason) : null;
       const reasonHtml = reasonParts
-        ? `<span class="fp-fail-reason">${x(reasonParts.message)}</span>${reasonParts.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${x(reasonParts.detail)}</pre></details>` : ''}`
+        ? `<span class="fp-fail-reason">${x(reasonParts.message)}</span>${techDet(reasonParts.detail)}`
         : '';
       const acts = hiddenIds.has(e.id)
         ? B(`data-fp-unhide="${x(e.id)}"`, '恢复')
@@ -908,7 +892,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     host.hidden = false;
     const closeBtn = `<span class="fp-cact">${B('id="fpCloseSpeedBtn"', '收起')}</span>`;
     const bindClose = () => {
-      $('fpCloseSpeedBtn')?.addEventListener('click', () => {
+      evOn($('fpCloseSpeedBtn'), 'click', () => {
         activeSpeedReport = null;
         speedError = null;
         paintSpeedReport();
@@ -925,10 +909,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
 
     if (speedError) {
       host.classList.remove('hidden');
-      const detailHtml = speedError.detail
-        ? `<details class="tech-details" style="flex-basis:100%"><summary>技术详情</summary><pre>${x(speedError.detail)}</pre></details>`
-        : '';
-      host.innerHTML = `<div class="fp-vb is-err"><div class="fp-vm"><span class="fp-vp is-err">测速失败</span><strong class="fp-vt">${x(speedError.title)}</strong></div>${closeBtn}<span class="fp-kh" style="flex-basis:100%">${x(speedError.message)}</span>${detailHtml}</div>`;
+      host.innerHTML = fpErrBanner('err', '测速失败', speedError.title, speedError.message, closeBtn, speedError.detail);
       bindClose();
       return;
     }
@@ -1078,7 +1059,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     host.innerHTML = reportHtml + leaderboardHtml;
     bindClose();
 
-    $('fpSpeedCopyBtn')?.addEventListener('click', () => {
+    evOn($('fpSpeedCopyBtn'), 'click', () => {
       if (!activeSpeedReport) return;
       const r = activeSpeedReport;
       if (!isRankableSpeedReport(r)) {
@@ -1098,12 +1079,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       ].join('\n'), '测速结果已复制');
     });
 
-    $('fpSpeedCompareCopyBtn')?.addEventListener('click', () => {
+    evOn($('fpSpeedCompareCopyBtn'), 'click', () => {
       const txt = formatSpeedComparisonMarkdown(ranked);
       if (txt) copyWithFeedback('fpSpeedCompareCopyBtn', txt, '多站测速横向对比摘要已复制');
     });
 
-    $('fpSpeedClearHistoryBtn')?.addEventListener('click', () => {
+    evOn($('fpSpeedClearHistoryBtn'), 'click', () => {
       speedHistory = [];
       activeSpeedReport = null;
       paintSpeedReport();
@@ -1165,7 +1146,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const saveBaseline = async (r: FingerprintReport) => {
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (!needDesktop()) return;
     try {
       const s = await ipc.saveFingerprintBaseline(`${r.metadata.requested_model || r.metadata.returned_model || '模型'} (${r.host_hint})`, r);
       bases = [s, ...bases.filter((b) => b.id !== s.id)];
@@ -1177,9 +1158,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
 
   const bindReportActions = (r: FingerprintReport) => {
     const req = batch[activeIdx]?.req;
-    $('fpDeepBtn')?.addEventListener('click', () => { if (req) void runOne({ ...req, mode: 'deep', title: `${req.model || r.metadata.requested_model} 深度复检` }); });
-    $('fpSaveBaselineBtn')?.addEventListener('click', () => void saveBaseline(r));
-    $('fpCopyBtn')?.addEventListener('click', () => copyReport(r));
+    evOn($('fpDeepBtn'), 'click', () => { if (req) void runOne({ ...req, mode: 'deep', title: `${req.model || r.metadata.requested_model} 深度复检` }); });
+    evOn($('fpSaveBaselineBtn'), 'click', () => void saveBaseline(r));
+    evOn($('fpCopyBtn'), 'click', () => copyReport(r));
   };
 
   const paintReport = () => {
@@ -1197,7 +1178,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     host.hidden = false;
     const closeBtn = `<span class="fp-cact">${B('id="fpCloseReportBtn"', '收起')}</span>`;
     const bindClose = () => {
-      $('fpCloseReportBtn')?.addEventListener('click', () => { batch = []; report = null; paintReport(); });
+      evOn($('fpCloseReportBtn'), 'click', () => { batch = []; report = null; paintReport(); });
     };
     if (probing) {
       const elapsedSec = timers.probe.start ? Math.max(0, Math.floor((Date.now() - timers.probe.start) / 1000)) : 0;
@@ -1219,10 +1200,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     const err = active?.error;
     if (err) {
       const isSkip = err === '本地服务未启动（已跳过）';
-      const detailHtml = !isSkip && active?.errorDetail
-        ? `<details class="tech-details" style="flex-basis:100%"><summary>技术详情</summary><pre>${x(active.errorDetail)}</pre></details>`
-        : '';
-      host.innerHTML = `${bHtml}<div class="fp-vb is-${isSkip ? 'info' : 'err'}"><div class="fp-vm"><span class="fp-vp is-${isSkip ? 'info' : 'err'}">${isSkip ? '未启动' : '连接失败'}</span><strong class="fp-vt">${x(active.label)}</strong></div>${closeBtn}<span class="fp-kh" style="flex-basis:100%">${x(err)}</span>${detailHtml}</div>`;
+      host.innerHTML = bHtml + fpErrBanner(isSkip ? 'info' : 'err', isSkip ? '未启动' : '连接失败', active.label, err, closeBtn, isSkip ? null : active?.errorDetail);
       bindClose();
       return;
     }
@@ -1348,8 +1326,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const runOne = async (o: RunReq & { mode: 'quick' | 'deep'; title: string }) => {
-    if (probing) return showToast('正在执行模型验真，请稍候…');
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (isProbingBusy()) return;
+    if (!needDesktop()) return;
     if (task !== 'verify') {
       task = 'verify';
       syncTaskUi();
@@ -1410,7 +1388,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     title: string;
   }) => {
     if (speedBusy) return showToast('正在执行流式测速，请稍候…');
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (!needDesktop()) return;
     if (task !== 'speed') {
       task = 'speed';
       syncTaskUi();
@@ -1472,8 +1450,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const runAll = async () => {
-    if (probing) return showToast('正在执行模型验真，请稍候…');
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (isProbingBusy()) return;
+    if (!needDesktop()) return;
     if (task !== 'verify') {
       task = 'verify';
       syncTaskUi();
@@ -1531,7 +1509,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const fetchManualModels = async () => {
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (!needDesktop()) return;
     const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
     const baseRaw = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
     const key = $<HTMLInputElement>('fpApiKey')?.value.trim() || null;
@@ -1573,8 +1551,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const runManualBatch = async (modelsToTest: string[]) => {
-    if (probing) return showToast('正在执行模型验真，请稍候…');
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (isProbingBusy()) return;
+    if (!needDesktop()) return;
     if (task !== 'verify') {
       task = 'verify';
       syncTaskUi();
@@ -1626,7 +1604,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const saveCurrentRelay = async () => {
-    if (!isTauriRuntime()) return showToast('需在桌面客户端运行');
+    if (!needDesktop()) return;
     const base = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
     const key = $<HTMLInputElement>('fpApiKey')?.value.trim() || '';
     const proto = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
@@ -1710,38 +1688,17 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     }
 
     const bindSegKeyNav = (controlAttr: string) => {
-      const groupEl = document.querySelector(`[data-control="${controlAttr}"]`);
-      groupEl?.addEventListener('keydown', (e) => {
-        if (typeof KeyboardEvent === 'undefined' || !(e instanceof KeyboardEvent)) return;
-        const btns = Array.from(groupEl.querySelectorAll<HTMLButtonElement>('.seg-btn'));
-        if (!btns.length) return;
-        const idx = typeof HTMLButtonElement !== 'undefined' && e.target instanceof HTMLButtonElement ? btns.indexOf(e.target) : -1;
-        if (idx < 0) return;
-        const nextIdx = e.key === 'Home'
-          ? 0
-          : e.key === 'End'
-            ? btns.length - 1
-            : e.key === 'ArrowLeft'
-              ? (idx - 1 + btns.length) % btns.length
-              : e.key === 'ArrowRight'
-                ? (idx + 1) % btns.length
-                : -1;
-        if (nextIdx >= 0) {
-          e.preventDefault();
-          btns[nextIdx].focus();
-          btns[nextIdx].click();
-        }
-      });
+      bindGroupKeyNav(document.querySelector(`[data-control="${controlAttr}"]`), '.seg-btn');
     };
 
-    $('fpAutoAllBtn')?.addEventListener('click', () => void runAll());
-    $('fpManualToggle')?.addEventListener('click', () => toggleManual());
-    $<HTMLSelectElement>('fpProtocol')?.addEventListener('change', (e) => {
+    evOn($('fpAutoAllBtn'), 'click', () => void runAll());
+    evOn($('fpManualToggle'), 'click', () => toggleManual());
+    evOn($<HTMLSelectElement>('fpProtocol'), 'change', (e) => {
       const u = $<HTMLInputElement>('fpBaseUrl');
       if (u && !u.value.trim() && typeof HTMLSelectElement !== 'undefined' && e.target instanceof HTMLSelectElement) u.value = urlOf(e.target.value);
     });
-    document.querySelector('[data-control="fpTask"]')?.addEventListener('click', (e) => {
-      const b = typeof Element !== 'undefined' && e.target instanceof Element ? e.target.closest<HTMLElement>('.seg-btn') : null;
+    evOn(document.querySelector('[data-control="fpTask"]'), 'click', (e) => {
+      const b = closestEl(e, '.seg-btn');
       if (!b) return;
       const nextTask = b.dataset.task === 'speed' ? 'speed' : 'verify';
       if (nextTask === task) return;
@@ -1751,36 +1708,24 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       paintReport();
       paintSpeedReport();
     });
-    document.querySelector('[data-control="fpMode"]')?.addEventListener('click', (e) => {
-      const b = typeof Element !== 'undefined' && e.target instanceof Element ? e.target.closest<HTMLElement>('.seg-btn') : null;
+    evOn(document.querySelector('[data-control="fpMode"]'), 'click', (e) => {
+      const b = closestEl(e, '.seg-btn');
       if (!b) return;
       mode = b.dataset.mode === 'deep' ? 'deep' : 'quick';
-      document.querySelectorAll('[data-control="fpMode"] .seg-btn').forEach((n) => {
-        if (isHtmlEl(n)) {
-          const active = n.dataset.mode === mode;
-          n.classList.toggle('active', active);
-          if (typeof n.setAttribute === 'function') n.setAttribute('aria-pressed', String(active));
-        }
-      });
+      togglePressed(document, '[data-control="fpMode"] .seg-btn', (n) => n.dataset.mode === mode);
     });
-    document.querySelector('[data-control="fpSpeedRounds"]')?.addEventListener('click', (e) => {
-      const b = typeof Element !== 'undefined' && e.target instanceof Element ? e.target.closest<HTMLElement>('.seg-btn') : null;
+    evOn(document.querySelector('[data-control="fpSpeedRounds"]'), 'click', (e) => {
+      const b = closestEl(e, '.seg-btn');
       if (!b) return;
       speedRounds = b.dataset.rounds === '3' ? 3 : 1;
-      document.querySelectorAll('[data-control="fpSpeedRounds"] .seg-btn').forEach((n) => {
-        if (isHtmlEl(n)) {
-          const active = n.dataset.rounds === String(speedRounds);
-          n.classList.toggle('active', active);
-          if (typeof n.setAttribute === 'function') n.setAttribute('aria-pressed', String(active));
-        }
-      });
+      togglePressed(document, '[data-control="fpSpeedRounds"] .seg-btn', (n) => n.dataset.rounds === String(speedRounds));
     });
     bindSegKeyNav('fpTask');
     bindSegKeyNav('fpMode');
     bindSegKeyNav('fpSpeedRounds');
     syncTaskUi();
-    $('fpFetchModelsBtn')?.addEventListener('click', () => void fetchManualModels());
-    $('fpSaveRelayBtn')?.addEventListener('click', () => void saveCurrentRelay());
+    evOn($('fpFetchModelsBtn'), 'click', () => void fetchManualModels());
+    evOn($('fpSaveRelayBtn'), 'click', () => void saveCurrentRelay());
 
     const handleSmartPaste = (ev: ClipboardEvent) => {
       const raw = ev.clipboardData?.getData('text') ?? '';
@@ -1799,26 +1744,14 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         showToast('已自动识别并拆分中转站网址与密钥');
       }
     };
-    $<HTMLInputElement>('fpBaseUrl')?.addEventListener('paste', handleSmartPaste);
-    $<HTMLInputElement>('fpApiKey')?.addEventListener('paste', handleSmartPaste);
-    $<HTMLInputElement>('fpBaseUrl')?.addEventListener('input', () => {
-      if (activeSavedRelayId) {
-        activeSavedRelayId = '';
-        paintSavedRelays();
-      }
-    });
-    $<HTMLInputElement>('fpModel')?.addEventListener('input', () => {
-      if (activeSavedRelayId) {
-        activeSavedRelayId = '';
-        paintSavedRelays();
-      }
-    });
-    $<HTMLInputElement>('fpApiKey')?.addEventListener('input', (e) => {
+    evOn($<HTMLInputElement>('fpBaseUrl'), 'paste', handleSmartPaste);
+    evOn($<HTMLInputElement>('fpApiKey'), 'paste', handleSmartPaste);
+    const clearSavedRelay = () => { if (activeSavedRelayId) { activeSavedRelayId = ''; paintSavedRelays(); } };
+    evOn($<HTMLInputElement>('fpBaseUrl'), 'input', clearSavedRelay);
+    evOn($<HTMLInputElement>('fpModel'), 'input', () => { if (activeSavedRelayId) { activeSavedRelayId = ''; paintSavedRelays(); } });
+    evOn($<HTMLInputElement>('fpApiKey'), 'input', (e) => {
       const val = (e.target as HTMLInputElement).value.trim();
-      if (!val && activeSavedRelayId) {
-        activeSavedRelayId = '';
-        paintSavedRelays();
-      }
+      if (!val && activeSavedRelayId) { activeSavedRelayId = ''; paintSavedRelays(); }
     });
 
     const readManualReq = () => {
@@ -1830,7 +1763,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       return { p, baseRaw, keyRaw, savedEp, m };
     };
 
-    $('fpRunBtn')?.addEventListener('click', () => {
+    evOn($('fpRunBtn'), 'click', () => {
       if (selectedManualModels.size > 1) {
         void runManualBatch([...selectedManualModels]);
         return;
@@ -1849,7 +1782,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       });
     });
 
-    $('fpSpeedBtn')?.addEventListener('click', () => {
+    evOn($('fpSpeedBtn'), 'click', () => {
       const { p, baseRaw, keyRaw, savedEp, m } = readManualReq();
       if (!baseRaw && !savedEp) return showToast('请先粘贴中转站网址（如 https://api.xxx.com/v1）');
       void runSpeedTest({
@@ -1862,13 +1795,12 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       });
     });
 
-    $('fpModelChips')?.addEventListener('click', (e) => {
-      const el = e.target instanceof Element ? e.target : null;
-      if (el?.closest('#fpBatchManualBtn')) {
+    evOn($('fpModelChips'), 'click', (e) => {
+      if (closestEl(e, '#fpBatchManualBtn')) {
         void runManualBatch([...selectedManualModels]);
         return;
       }
-      const chip = el?.closest<HTMLElement>('[data-fp-mchip]');
+      const chip = closestEl<HTMLElement>(e, '[data-fp-mchip]');
       if (!chip) return;
       const m = chip.dataset.fpMchip ?? '';
       if (!m) return;
@@ -1883,9 +1815,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       paintManualChips();
     });
 
-    $('fpSavedRelaysBar')?.addEventListener('click', (e) => {
-      const el = e.target instanceof Element ? e.target : null;
-      const speedBtn = el?.closest<HTMLElement>('[data-fp-sr-speed]');
+    evOn($('fpSavedRelaysBar'), 'click', (e) => {
+      const speedBtn = closestEl<HTMLElement>(e, '[data-fp-sr-speed]');
       if (speedBtn) {
         const sr = savedRelays.find((r) => r.id === speedBtn.dataset.fpSrSpeed);
         if (!sr) return;
@@ -1900,7 +1831,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         });
         return;
       }
-      const runBtn = el?.closest<HTMLElement>('[data-fp-sr-run]');
+      const runBtn = closestEl<HTMLElement>(e, '[data-fp-sr-run]');
       if (runBtn) {
         const sr = savedRelays.find((r) => r.id === runBtn.dataset.fpSrRun);
         if (!sr) return;
@@ -1917,7 +1848,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         });
         return;
       }
-      const loadBtn = el?.closest<HTMLElement>('[data-fp-sr-load]');
+      const loadBtn = closestEl<HTMLElement>(e, '[data-fp-sr-load]');
       if (loadBtn) {
         const sr = savedRelays.find((r) => r.id === loadBtn.dataset.fpSrLoad);
         if (!sr) return;
@@ -1934,7 +1865,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         showToast(`已载入「${sr.name}」，直接点「一键验真」或「专项测速」即可`);
         return;
       }
-      const delBtn = el?.closest<HTMLElement>('[data-fp-sr-del]');
+      const delBtn = closestEl<HTMLElement>(e, '[data-fp-sr-del]');
       if (delBtn && isTauriRuntime()) {
         const id = delBtn.dataset.fpSrDel ?? '';
         void ipc.deleteSavedRelay(id).then((list) => {
@@ -1945,18 +1876,17 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         }).catch((err) => showToast(`删除失败：${formatIpcError(err)}`));
       }
     });
-    $('fpRediscoverBtn')?.addEventListener('click', () => { loaded = false; void ensureLoaded(true, true); });
-    $('fpChannelsBar')?.addEventListener('change', (e) => {
-      const sel = e.target instanceof Element ? e.target.closest<HTMLSelectElement>('[data-fp-sel]') : null;
+    evOn($('fpRediscoverBtn'), 'click', () => { loaded = false; void ensureLoaded(true, true); });
+    evOn($('fpChannelsBar'), 'change', (e) => {
+      const sel = closestEl<HTMLSelectElement>(e, '[data-fp-sel]');
       if (!sel) return;
       const id = sel.dataset.fpSel ?? '';
       if (id) epSelectedModel.set(id, sel.value);
     });
-    $('fpChannelsBar')?.addEventListener('click', (e) => {
-      const el = e.target instanceof Element ? e.target : null;
-      const lm = el?.closest<HTMLElement>('[data-fp-lm]');
+    evOn($('fpChannelsBar'), 'click', (e) => {
+      const lm = closestEl<HTMLElement>(e, '[data-fp-lm]');
       if (lm) { const ep = eps.find((k) => k.id === lm.dataset.fpLm); if (ep) void fetchModelsFor(ep, false); return; }
-      const hb = el?.closest<HTMLElement>('[data-fp-hide]');
+      const hb = closestEl<HTMLElement>(e, '[data-fp-hide]');
       if (hb) {
         const id = hb.dataset.fpHide ?? '';
         if (id) {
@@ -1968,7 +1898,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         }
         return;
       }
-      const ub = el?.closest<HTMLElement>('[data-fp-unhide]');
+      const ub = closestEl<HTMLElement>(e, '[data-fp-unhide]');
       if (ub) {
         const id = ub.dataset.fpUnhide ?? '';
         if (id) {
@@ -1980,9 +1910,9 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         }
         return;
       }
-      const ot = el?.closest<HTMLElement>('[data-fp-oauth-test]');
+      const ot = closestEl<HTMLElement>(e, '[data-fp-oauth-test]');
       if (ot) { const ep = eps.find((k) => k.id === ot.dataset.fpOauthTest); if (ep) openOauthRelay(ep); return; }
-      const spd = el?.closest<HTMLElement>('[data-fp-speed-ep]');
+      const spd = closestEl<HTMLElement>(e, '[data-fp-speed-ep]');
       if (spd) {
         const ep = eps.find((k) => k.id === spd.dataset.fpSpeedEp);
         if (!ep) return;
@@ -1990,33 +1920,32 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         void runSpeedTest({ epId: ep.id, protocol: ep.protocol, base_url: ep.base_url, api_key: null, model: m, title: epTitle(ep, m) });
         return;
       }
-      const b = el?.closest<HTMLElement>('[data-fp-ep]');
+      const b = closestEl<HTMLElement>(e, '[data-fp-ep]');
       if (!b) return;
       const ep = eps.find((k) => k.id === b.dataset.fpEp);
       if (!ep) return;
       const m = epSelectedModel.get(ep.id) ?? bestModel(ep);
       void runOne({ epId: ep.id, protocol: ep.protocol, base_url: ep.base_url, api_key: null, model: m, mode: 'quick', title: epTitle(ep, m) });
     });
-    $('fpReportHost')?.addEventListener('click', (e) => {
-      const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-fp-bi]') : null;
+    evOn($('fpReportHost'), 'click', (e) => {
+      const b = closestEl<HTMLElement>(e, '[data-fp-bi]');
       if (!b) return;
       const i = Number(b.dataset.fpBi);
       if (batch[i]) { activeIdx = i; report = batch[i].report ?? null; paintReport(); }
     });
-    $('fpArchiveFilter')?.addEventListener('click', (e) => {
-      const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-fp-af]') : null;
+    evOn($('fpArchiveFilter'), 'click', (e) => {
+      const b = closestEl<HTMLElement>(e, '[data-fp-af]');
       if (!b) return;
       archiveFilter = b.dataset.fpAf ?? 'all';
       paintArchiveSection();
     });
-    $('fpArchiveGrid')?.addEventListener('click', (e) => {
-      const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-fp-m]') : null;
+    evOn($('fpArchiveGrid'), 'click', (e) => {
+      const b = closestEl<HTMLElement>(e, '[data-fp-m]');
       if (b) pickModel(b.dataset.fpM ?? '', b.dataset.fpP ?? '', b.dataset.fpC ?? '');
     });
-    $('fpBaselinesList')?.addEventListener('click', (e) => {
-      const el = e.target instanceof Element ? e.target : null;
-      const u = el?.closest<HTMLElement>('[data-fp-u]');
-      const d = el?.closest<HTMLElement>('[data-fp-d]');
+    evOn($('fpBaselinesList'), 'click', (e) => {
+      const u = closestEl<HTMLElement>(e, '[data-fp-u]');
+      const d = closestEl<HTMLElement>(e, '[data-fp-d]');
       if (u) {
         baseId = u.dataset.fpU ?? '';
         $('fpBaselinesList')?.querySelectorAll<HTMLElement>('.fp-bi').forEach((node) => {

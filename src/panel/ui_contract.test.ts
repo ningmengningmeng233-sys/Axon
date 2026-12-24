@@ -3991,6 +3991,8 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
     const builtMainCss = readFileSync('dist/a/main.css', 'utf8');
     assert.doesNotMatch(builtMainCss, /rgba?\(\s*var\(--[a-z0-9-]+\)\s*\//i);
     assert.match(builtMainCss, /\.menu-editor-modal\{background:rgba\(var\(--panel-rgb\),\.96\)/);
+    const builtCoreCss = readFileSync('dist/a/s-core.css', 'utf8');
+    assert.match(builtCoreCss, /html,body\{[^}]*margin:0[^}]*height:100%[^}]*overflow:hidden[^}]*background:(?:transparent|0(?:\s+0)?)/);
   } catch {}
 
   assert.equal(engineStatusMeta({

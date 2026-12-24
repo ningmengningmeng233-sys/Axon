@@ -2,8 +2,9 @@
 //! Directly absorbs MIT-licensed spline/sparkline/cache-split algorithms from Token-Monitor
 //! (`usageCharts.js`, `homeOverview.js`, `toolDetails.js`).
 
-import type { ClientUsageItem, DailyUsageBucket, UsagePeriodKey } from './ipc.ts';
-import { getVendorLabel } from './format.ts';
+import type { ClientUsageItem, DailyUsageBucket, MonitorSnapshot, UsagePeriodKey } from './ipc.ts';
+import { getVendorLabel, localTodayKey } from './format.ts';
+export { localTodayKey };
 
 export type TrendMetric = 'tokens' | 'cost';
 
@@ -167,13 +168,6 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
-export function localTodayKey(now: Date = new Date()): string {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
 export function parseDateKeyUtcMs(dateKey: string): number | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateKey.trim());
   if (!m) return null;
@@ -186,7 +180,7 @@ export function parseDateKeyUtcMs(dateKey: string): number | null {
   return new Date(ms).toISOString().slice(0, 10) === m[0] ? ms : null;
 }
 
-export function shiftDateKey(dateKey: string, deltaDays: number): string {
+function shiftDateKey(dateKey: string, deltaDays: number): string {
   const ms = parseDateKeyUtcMs(dateKey);
   if (ms === null) return dateKey;
   const d = new Date(ms + deltaDays * 86_400_000);
@@ -200,6 +194,113 @@ export function shortDateMd(dateKey: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateKey);
   if (!m) return dateKey;
   return `${Number(m[2])}/${Number(m[3])}`;
+}
+
+export function longDateZh(dateKey: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateKey);
+  return m ? `${m[1]}年${Number(m[2])}月${Number(m[3])}日` : dateKey;
+}
+
+export function periodStartKey(
+  period: UsagePeriodKey,
+  today: string,
+  weekStartFn?: (day: string) => string,
+): string | null {
+  if (period === 'all') return null;
+  if (period === 'month') return `${today.slice(0, 7)}-01`;
+  if (period === 'week' && weekStartFn) return weekStartFn(today);
+  const span = period === 'today' ? 0 : period === 'last7d' ? 6 : 29;
+  const ms = Date.parse(`${today}T00:00:00Z`) - span * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function filterEntriesByPeriod<T extends { date: string }>(
+  entries: readonly T[],
+  period: UsagePeriodKey,
+  today: string = localTodayKey(),
+  weekStartFn?: (day: string) => string,
+): T[] {
+  if (period === 'all') return [...entries];
+  const start = periodStartKey(period, today, weekStartFn);
+  if (!start) return [...entries];
+  return entries.filter((entry) => entry.date >= start && entry.date <= today);
+}
+
+export interface UsageViewStateInfo {
+  kind: 'uncollected' | 'loading' | 'empty_zero' | 'ready' | 'error_with_snapshot' | 'error_no_snapshot';
+  hasSnapshot: boolean;
+  totalTokens: number;
+  costUsd: number;
+  lastScanMs: number;
+}
+
+export function resolveUsageViewState(
+  monitor: MonitorSnapshot,
+  period: UsagePeriodKey,
+): UsageViewStateInfo {
+  const stats = monitor.periods[period] ?? monitor.periods.today;
+  const totalTokens = Math.max(0, stats?.total_tokens ?? 0);
+  const costUsd = Math.max(0, stats?.cost_usd ?? 0);
+  const messageCount = Math.max(0, stats?.message_count ?? 0);
+  const allStats = monitor.periods.all;
+  const hasHistory = monitor.daily_history.some(
+    (d) => (d.total_tokens ?? 0) > 0 || (d.cost_usd ?? 0) > 0 || (d.message_count ?? 0) > 0,
+  );
+  const hasSnapshot =
+    monitor.last_scan_ms > 0 ||
+    hasHistory ||
+    totalTokens > 0 ||
+    costUsd > 0 ||
+    messageCount > 0 ||
+    (allStats?.total_tokens ?? 0) > 0 ||
+    (allStats?.message_count ?? 0) > 0;
+
+  if (monitor.loading) {
+    return { kind: 'loading', hasSnapshot, totalTokens, costUsd, lastScanMs: monitor.last_scan_ms };
+  }
+  if (monitor.last_error) {
+    return {
+      kind: hasSnapshot ? 'error_with_snapshot' : 'error_no_snapshot',
+      hasSnapshot,
+      totalTokens,
+      costUsd,
+      lastScanMs: monitor.last_scan_ms,
+    };
+  }
+  if (!hasSnapshot) {
+    return { kind: 'uncollected', hasSnapshot: false, totalTokens: 0, costUsd: 0, lastScanMs: 0 };
+  }
+  if (totalTokens === 0 && costUsd === 0) {
+    return { kind: 'empty_zero', hasSnapshot: true, totalTokens: 0, costUsd: 0, lastScanMs: monitor.last_scan_ms };
+  }
+  return { kind: 'ready', hasSnapshot: true, totalTokens, costUsd, lastScanMs: monitor.last_scan_ms };
+}
+
+export function resolveDeepItemExpanded(
+  id: string,
+  totalCount: number,
+  expandedId: string | null,
+  collapsedIds?: ReadonlySet<string>,
+): boolean {
+  if (totalCount > 0 && totalCount <= 3) {
+    return !collapsedIds?.has(id);
+  }
+  return expandedId === id;
+}
+
+export function toggleDeepItemExpanded(
+  id: string,
+  totalCount: number,
+  expandedId: string | null,
+  collapsedIds: ReadonlySet<string> = new Set(),
+): { expandedId: string | null; collapsedIds: Set<string> } {
+  const nextCollapsed = new Set(collapsedIds);
+  if (totalCount > 0 && totalCount <= 3) {
+    if (nextCollapsed.has(id)) nextCollapsed.delete(id);
+    else nextCollapsed.add(id);
+    return { expandedId, collapsedIds: nextCollapsed };
+  }
+  return { expandedId: expandedId === id ? null : id, collapsedIds: nextCollapsed };
 }
 
 function resolveTopClient(byClient: Record<string, number>, totalTokens: number): { id: string | null; share: number } {
@@ -220,7 +321,7 @@ function resolveTopClient(byClient: Record<string, number>, totalTokens: number)
  * Builds a Map<YYYY-MM-DD, CalendarDayPoint> with today's live headline numbers patched in
  * (mirroring Token-Monitor's `patchDailyToday` so heatmap, spline and comparison never lag).
  */
-export function buildPatchedDailyMap(
+function buildPatchedDailyMap(
   dailyHistory: ReadonlyArray<DailyUsageBucket>,
   liveTodayTokens = 0,
   liveTodayCostUsd = 0,
@@ -271,7 +372,7 @@ export function buildPatchedDailyMap(
 }
 
 /** Returns a dense ascending calendar series covering the last `days` calendar days ending at `todayKey`. */
-export function buildDenseCalendarSeries(
+function buildDenseCalendarSeries(
   dailyHistory: ReadonlyArray<DailyUsageBucket>,
   days: number,
   liveTodayTokens = 0,
@@ -909,7 +1010,7 @@ export function middleEllipsisModel(name: string | null | undefined, maxLen = 22
   return `${clean.slice(0, headLen)}…${clean.slice(clean.length - tailLen)}`;
 }
 
-export const UNASSIGNED_WORKSPACE_KEY = '__unassigned_workspace__';
+const UNASSIGNED_WORKSPACE_KEY = '__unassigned_workspace__';
 
 export function isUnassignedWorkspace(value: string | null | undefined): boolean {
   const clean = String(value ?? '').trim().toLowerCase();

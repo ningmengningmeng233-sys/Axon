@@ -1,12 +1,14 @@
-import { formatCompactTokens, formatRelativeTime } from '../shared/format.ts';
+import { byId, domBtn as mkBtn, domEl as mk, evOn, formatCompactTokens, formatRelativeTime, setAttr } from '../shared/format.ts';
 import { renderIcon, type IconName } from '../shared/icons.ts';
 import {
   classifyActionableError,
   createEmptyWebQuotaStatus,
+  extractDriftAlert,
   extractErrorParts,
   formatIpcError,
   ipc,
   isTauriRuntime,
+  writeClipboardText,
   type AccountRealQuotaDto,
   type EnvShieldSnapshotDto,
   type WebQuotaAntigravityTarget,
@@ -17,11 +19,7 @@ import {
   type WebQuotaTestPromptResult,
 } from '../shared/ipc.ts';
 import { attachHoldToConfirm, flashCopySuccess } from '../shared/ui_moments.ts';
-import {
-  createEnvShieldSection,
-  extractDriftAlert,
-  renderRealQuotaBarsHtml,
-} from './env_shield_view.ts';
+import { createEnvShieldSection, renderRealQuotaBarsHtml } from './env_shield_view.ts';
 
 export type WebQuotaUiState = 'loading' | 'empty' | 'error' | 'normal';
 
@@ -65,30 +63,17 @@ const KEY_PLACEHOLDER = '<请点上方「复制本地密钥」粘贴到这里>';
 const NO_PROXY_MSG = '需要能访问 gemini.google.com 的网络环境';
 const LOGIN_TITLE = '请在浏览器登录 gemini.google.com';
 const CLIP_FAIL = '复制失败，请检查系统剪贴板权限';
+const ACT_DIAG: { kind: WebQuotaBannerActionKind; label: string } = { kind: 'open_net_diag', label: '网络自诊' };
+const ACT_EXT: { kind: WebQuotaBannerActionKind; label: string } = { kind: 'open_extension_dir', label: '打开扩展目录' };
+const ACT_GEM: { kind: WebQuotaBannerActionKind; label: string } = { kind: 'open_gemini', label: '去登录 Gemini' };
 
 const CP = 'ctrl-btn wq-btn-primary', CD = 'ctrl-btn wq-btn-danger', CB = 'ctrl-btn', SC = 'subview-card wq-card', WBR = 'wq-btn-row', WIC = 'wq-inline-ico', WCT = 'wq-card-title', WTG = 'wq-title-group';
-function mk<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  if (className) el.className = className;
-  if (text !== undefined) el.textContent = text;
-  return el;
-}
-
-function mkBtn(
-  cls: string,
-  label: string,
-  onClick: (ev: MouseEvent) => void,
-  disabled = false,
-): HTMLButtonElement {
-  const btn = mk('button', cls, label);
-  btn.type = 'button';
-  btn.disabled = disabled;
-  btn.addEventListener('click', onClick);
-  return btn;
+function mkHead(icon: IconName, title: string, right?: HTMLElement, size = 14, icoCls = WIC): HTMLElement {
+  const h = mk('div', 'wq-card-head'), t = mk('div', WTG);
+  t.append(createIconBadge(icon, size, icoCls), mk('span', WCT, title));
+  h.append(t);
+  if (right) h.append(right);
+  return h;
 }
 
 function createIconBadge(name: IconName, size = 14, className = 'wq-ico'): HTMLElement {
@@ -169,7 +154,7 @@ export function classifyWebQuotaBannerError(
       title: NO_PROXY_MSG,
       detail: '未检测到可用网络代理，网页额度引擎无法连上 Google 服务。请先开启代理后重试。',
       rawDetail: raw || null,
-      primaryAction: { kind: 'open_net_diag', label: '网络自诊' },
+      primaryAction: ACT_DIAG,
       secondaryAction: { kind: 'enable', label: '重新检测' },
     };
   }
@@ -183,7 +168,7 @@ export function classifyWebQuotaBannerError(
       detail: parts.message || '网关进程连续异常退出，正在按退避间隔保护性冷却。',
       rawDetail: parts.detail || raw || null,
       primaryAction: { kind: 'enable', label: '立即重试' },
-      secondaryAction: { kind: 'open_net_diag', label: '网络自诊' },
+      secondaryAction: ACT_DIAG,
     };
   }
 
@@ -193,8 +178,8 @@ export function classifyWebQuotaBannerError(
       title: LOGIN_TITLE,
       detail: '尚未收到浏览器的 Google 登录状态，请在扩展里打开同步并确认网页端已登录。',
       rawDetail: extractErrorParts(raw).detail,
-      primaryAction: { kind: 'open_gemini', label: '去登录 Gemini' },
-      secondaryAction: { kind: 'open_extension_dir', label: '打开扩展目录' },
+      primaryAction: ACT_GEM,
+      secondaryAction: ACT_EXT,
     };
   }
 
@@ -206,7 +191,7 @@ export function classifyWebQuotaBannerError(
       detail: hint.title || '请检查网络或代理后重新下载引擎。',
       rawDetail: hint.detail || raw,
       primaryAction: { kind: 'enable', label: '重新下载' },
-      secondaryAction: { kind: 'open_net_diag', label: '网络自诊' },
+      secondaryAction: ACT_DIAG,
     };
   }
 
@@ -216,7 +201,7 @@ export function classifyWebQuotaBannerError(
       title: NO_PROXY_MSG,
       detail: '本地代理端口不可达或 Google 请求超时，请先检查代理软件状态。',
       rawDetail: extractErrorParts(raw).detail || raw,
-      primaryAction: { kind: 'open_net_diag', label: '网络自诊' },
+      primaryAction: ACT_DIAG,
       secondaryAction: { kind: 'enable', label: '重试' },
     };
   }
@@ -229,7 +214,7 @@ export function classifyWebQuotaBannerError(
       detail: parts.detail,
       rawDetail: parts.detail,
       primaryAction: { kind: fetchError ? 'retry_refresh' : 'enable', label: '重试' },
-      secondaryAction: { kind: 'open_net_diag', label: '网络自诊' },
+      secondaryAction: ACT_DIAG,
     };
   }
 
@@ -244,8 +229,8 @@ export function classifyWebQuotaBannerError(
       title: LOGIN_TITLE,
       detail: '引擎已启动，但还没有同步到已登录的 Google 账号。请完成向导第 2 步。',
       rawDetail: null,
-      primaryAction: { kind: 'open_gemini', label: '去登录 Gemini' },
-      secondaryAction: { kind: 'open_extension_dir', label: '打开扩展目录' },
+      primaryAction: ACT_GEM,
+      secondaryAction: ACT_EXT,
     };
   }
 
@@ -270,7 +255,7 @@ function mkCopyButton(cls: string, label: string): HTMLButtonElement {
   const btn = mk('button', `${cls} lg-copy-btn`);
   btn.type = 'button';
   const ico = mk('span', 'lg-copy-ico');
-  ico.setAttribute('aria-hidden', 'true');
+  setAttr(ico, 'aria-hidden', 'true');
   ico.append(renderIcon('copy', { size: 14 }));
   btn.append(ico, mk('span', undefined, label));
   return btn;
@@ -278,7 +263,7 @@ function mkCopyButton(cls: string, label: string): HTMLButtonElement {
 
 function announcePolite(msg: string, showToast?: (message: string) => void): void {
   if (typeof document !== 'undefined') {
-    const live = document.getElementById('sr-live-polite');
+    const live = byId('sr-live-polite');
     if (live) live.textContent = msg;
   }
   showToast?.(msg);
@@ -345,7 +330,7 @@ export function renderWebQuotaHomeCard(
 
   const actionRow = mk('div', 'wq-home-actions');
   const bindCopyOp = (btn: HTMLButtonElement, runFn: () => Promise<boolean>, okMsg: string, failMsg: string, previewMsg: string) => {
-    btn.addEventListener('click', (ev) => {
+    evOn(btn, 'click', (ev) => {
       ev.stopPropagation();
       if (!isTauriRuntime()) return announcePolite(previewMsg, options.showToast);
       void runFn()
@@ -370,7 +355,7 @@ export function renderWebQuotaHomeCard(
     actionRow.append(
       bindCopyOp(
         mkCopyButton(CP, '复制接入地址'),
-        () => ipc.copyTextClipboard(effective.local_base_url),
+        () => writeClipboardText(effective.local_base_url),
         '已复制本地接入地址，进入管理页可一键复制密钥或接入软件',
         CLIP_FAIL,
         '预览模式下暂不支持剪贴板写入',
@@ -472,7 +457,7 @@ export function createWebQuotaView(
   };
 
   const copyPlainText = (text: string, btn: HTMLElement, successMsg: string) =>
-    runCopy(btn, '预览模式暂不支持剪贴板写入', () => ipc.copyTextClipboard(text), successMsg, CLIP_FAIL);
+    runCopy(btn, '预览模式暂不支持剪贴板写入', () => writeClipboardText(text), successMsg, CLIP_FAIL);
 
   const copySecretKey = (kind: WebQuotaKeyKind, btn: HTMLElement) =>
     runCopy(
@@ -522,7 +507,7 @@ export function createWebQuotaView(
 
   const renderErrorBanner = (banner: WebQuotaBannerError): HTMLElement => {
     const box = mk('section', `wq-error-banner is-${banner.kind}`);
-    box.setAttribute('role', 'alert');
+    setAttr(box, 'role', 'alert');
     const head = mk('div', 'wq-error-head');
     head.append(createIconBadge('warning', 15, WIC), mk('span', 'wq-error-title', banner.title));
     box.append(head);
@@ -695,13 +680,8 @@ export function createWebQuotaView(
     const badgeInfo = getStageBadgeInfo(cur);
     const isOnline = cur.stage === 'running' || cur.stage === 'reusing_external';
 
-    const head = mk('div', 'wq-card-head');
-    const left = mk('div', WTG);
-    left.append(
-      createIconBadge('gemini', 16, 'wq-brand-ico'),
-      mk('span', WCT, '网页额度服务'),
-      mk('span', `wq-status-pill is-${badgeInfo.tone}`, badgeInfo.text),
-    );
+    const head = mkHead('gemini', '网页额度服务', undefined, 16, 'wq-brand-ico');
+    head.firstElementChild?.append(mk('span', `wq-status-pill is-${badgeInfo.tone}`, badgeInfo.text));
     const right = mk('div', WBR);
     right.append(
       mkBtn(
@@ -722,7 +702,7 @@ export function createWebQuotaView(
         if (isTauriRuntime()) void ipc.openDashboardWindow('overview');
       }),
     );
-    head.append(left, right);
+    head.append(right);
     const intro = mk('p', 'wq-card-desc', '把浏览器里已登录的 Gemini 免费/会员额度转成本地接口，直接填进 IDE 或聊天软件。');
 
     const kpiGrid = mk('div', 'wq-kpi-grid');
@@ -743,12 +723,12 @@ export function createWebQuotaView(
     const addrActions = mk('div', WBR);
     const copyAddrBtn = mkCopyButton(CP, '复制接入地址');
     copyAddrBtn.disabled = !cur.local_base_url;
-    copyAddrBtn.addEventListener('click', () => {
+    evOn(copyAddrBtn, 'click', () => {
       if (cur.local_base_url) void copyPlainText(cur.local_base_url, copyAddrBtn, '已复制本机接入地址');
     });
     const copyLocalKeyBtn = mkCopyButton(CB, '复制本地密钥');
     copyLocalKeyBtn.disabled = !isOnline && !cur.enabled;
-    copyLocalKeyBtn.addEventListener('click', () => void copySecretKey('local', copyLocalKeyBtn));
+    evOn(copyLocalKeyBtn, 'click', () => void copySecretKey('local', copyLocalKeyBtn));
 
     const rotateLocalBtn = mkBtn(CD, '重置本地密钥', () => {}, !cur.enabled || Boolean(busyAction));
     holdCleanups.push(
@@ -774,9 +754,7 @@ export function createWebQuotaView(
 
   const renderAccountsAndModels = (cur: WebQuotaStatus): HTMLElement => {
     const card = mk('section', SC);
-    const head = mk('div', 'wq-card-head');
-    const titleWrap = mk('div', WTG);
-    titleWrap.append(createIconBadge('apps', 14, WIC), mk('span', WCT, '账号与可用模型'));
+    const head = mkHead('apps', '账号与可用模型');
     const accSummary =
       cur.stage === 'reusing_external' && cur.accounts.length === 0
         ? `本机托管 · ${cur.models.length} 模型`
@@ -797,7 +775,7 @@ export function createWebQuotaView(
         Boolean(busyAction),
       ),
     );
-    head.append(titleWrap, headRight);
+    head.append(headRight);
     card.append(head);
 
     const driftAlerts = (cur.slot_alerts ?? [])
@@ -805,7 +783,7 @@ export function createWebQuotaView(
       .filter((x): x is { label: string; drift: { expected: string; observed: string } } => x.drift !== null);
     if (driftAlerts.length > 0) {
       const alertBox = mk('div', 'wq-error-banner');
-      alertBox.setAttribute('role', 'alert');
+      setAttr(alertBox, 'role', 'alert');
       alertBox.append(
         mk('div', 'wq-error-title', '检测到账号串位或套餐掉为免费档，已自动冻结防覆盖'),
         mk(
@@ -860,7 +838,7 @@ export function createWebQuotaView(
         sw.checked = !isDisabled;
         sw.disabled = true;
         sw.title = roHint;
-        sw.setAttribute('aria-label', `${acc.label || acc.authuser} 状态（只读，由浏览器伴侣扩展管理）`);
+        setAttr(sw, 'aria-label', `${acc.label || acc.authuser} 状态（只读，由浏览器伴侣扩展管理）`);
         right.append(roBadge, sw);
         row.append(info, right);
         accList.append(row);
@@ -887,10 +865,7 @@ export function createWebQuotaView(
 
   const renderClientIntegration = (cur: WebQuotaStatus): HTMLElement => {
     const card = mk('section', SC);
-    const head = mk('div', 'wq-card-head');
-    const titleWrap = mk('div', WTG);
-    titleWrap.append(createIconBadge('link', 14, WIC), mk('span', WCT, '一键接入客户端'));
-    head.append(titleWrap, mk('span', 'wq-muted-meta', '改前自动备份'));
+    const head = mkHead('link', '一键接入客户端', mk('span', 'wq-muted-meta', '改前自动备份'));
     card.append(head);
 
     const clearRevertState = () => {
@@ -951,8 +926,8 @@ export function createWebQuotaView(
       const { target, label, plan } = revertPreview;
       if (plan.legacy_backup_only) {
         const legacyBox = mk('div', 'wq-error-banner is-general');
-        legacyBox.setAttribute('role', 'region');
-        legacyBox.setAttribute('aria-label', `${label} 旧版备份恢复确认`);
+        setAttr(legacyBox, 'role', 'region');
+        setAttr(legacyBox, 'aria-label', `${label} 旧版备份恢复确认`);
         const legacyHead = mk('div', 'wq-error-head');
         legacyHead.append(createIconBadge('warning', 15, WIC), mk('span', 'wq-error-title', `${label} 仅检测到旧版整份备份`));
         legacyBox.append(
@@ -965,7 +940,7 @@ export function createWebQuotaView(
         armCheck.type = 'checkbox';
         armCheck.checked = legacyRestoreArmed;
         armCheck.disabled = Boolean(busyAction);
-        armCheck.addEventListener('change', () => {
+        evOn(armCheck, 'change', () => {
           legacyRestoreArmed = armCheck.checked;
           render();
         });
@@ -999,8 +974,8 @@ export function createWebQuotaView(
         card.append(legacyBox);
       } else {
         const previewBox = mk('div', 'wq-test-result is-warn');
-        previewBox.setAttribute('role', 'region');
-        previewBox.setAttribute('aria-label', `${label} 移除本次接入预览`);
+        setAttr(previewBox, 'role', 'region');
+        setAttr(previewBox, 'aria-label', `${label} 移除本次接入预览`);
         previewBox.append(
           mk('div', 'wq-step-title', `${label} · 移除本次接入预览`),
           mk('div', 'wq-test-reply', `将移除 ${plan.to_remove.length} 项，保留 ${plan.to_keep_user_count} 项，${plan.conflicts.length} 项需要确认`),
@@ -1016,7 +991,7 @@ export function createWebQuotaView(
             cb.type = 'checkbox';
             cb.checked = selectedConflictIds.has(conflict.id);
             cb.disabled = Boolean(busyAction);
-            cb.addEventListener('change', () => {
+            evOn(cb, 'change', () => {
               if (cb.checked) selectedConflictIds.add(conflict.id);
               else selectedConflictIds.delete(conflict.id);
               render();
@@ -1103,11 +1078,11 @@ export function createWebQuotaView(
       const snippet = buildWebQuotaClientSnippet(g.id, cur.local_base_url, firstModel);
       const copyRow = mk('div', WBR);
       const copyCfgBtn = mkCopyButton(CB, '一键复制配置');
-      copyCfgBtn.addEventListener('click', () =>
+      evOn(copyCfgBtn, 'click', () =>
         void copyPlainText(snippet, copyCfgBtn, `已复制 ${g.title.replace('接入教程', '')} 配置片段，请顺手点「复制本地密钥」替换占位符`),
       );
       const copyOnlyKeyBtn = mkCopyButton('micro-btn', '复制本地密钥');
-      copyOnlyKeyBtn.addEventListener('click', () => void copySecretKey('local', copyOnlyKeyBtn));
+      evOn(copyOnlyKeyBtn, 'click', () => void copySecretKey('local', copyOnlyKeyBtn));
       copyRow.append(copyCfgBtn, copyOnlyKeyBtn);
       body.append(mk('pre', 'code-box wq-snippet-box', snippet), copyRow);
       det.append(body);
@@ -1120,17 +1095,15 @@ export function createWebQuotaView(
 
   const renderRemoteSection = (cur: WebQuotaStatus): HTMLElement => {
     const card = mk('section', SC);
-    const head = mk('div', 'wq-card-head');
-    const titleWrap = mk('div', WTG);
-    titleWrap.append(createIconBadge('globe', 14, WIC), mk('span', WCT, '远程访问（仅安全隧道）'));
+    const head = mkHead('globe', '远程访问（仅安全隧道）');
 
     const toggleLabel = mk('label', 'wq-switch-label');
     const toggle = mk('input', 'ios-switch');
     toggle.type = 'checkbox';
     toggle.checked = cur.remote_enabled;
     toggle.disabled = Boolean(busyAction);
-    toggle.setAttribute('aria-label', '允许远程设备访问网页额度');
-    toggle.addEventListener('change', () => {
+    setAttr(toggle, 'aria-label', '允许远程设备访问网页额度');
+    evOn(toggle, 'change', () => {
       if (!isTauriRuntime()) {
         toggle.checked = cur.remote_enabled;
         return toast('请在桌面端切换远程访问');
@@ -1143,7 +1116,7 @@ export function createWebQuotaView(
       });
     });
     toggleLabel.append(mk('span', 'wq-muted-meta', cur.remote_enabled ? '已开启' : '已关闭'), toggle);
-    head.append(titleWrap, toggleLabel);
+    head.append(toggleLabel);
     card.append(
       head,
       mk('p', 'wq-card-desc', '默认关闭。开启后可通过 Tailscale 等非匿名稳连线路把路径挂在现有安全端口下；匿名 Cloudflare 临时通道会自动拒绝访问。'),
@@ -1158,7 +1131,7 @@ export function createWebQuotaView(
         const urlBox = mk('div', 'wq-endpoint-box');
         urlBox.append(mk('code', 'wq-code-inline', visibleRemoteUrl));
         const copyRemoteBtn = mkCopyButton(CP, '复制远程地址');
-        copyRemoteBtn.addEventListener('click', () =>
+        evOn(copyRemoteBtn, 'click', () =>
           void runCopy(
             copyRemoteBtn,
             '预览模式暂不支持剪贴板写入',
@@ -1175,7 +1148,7 @@ export function createWebQuotaView(
 
       const keyActions = mk('div', WBR);
       const copyRemoteKeyBtn = mkCopyButton(CB, '复制专用密钥');
-      copyRemoteKeyBtn.addEventListener('click', () => void copySecretKey('remote', copyRemoteKeyBtn));
+      evOn(copyRemoteKeyBtn, 'click', () => void copySecretKey('remote', copyRemoteKeyBtn));
       const rotateRemoteBtn = mkBtn(CD, '作废并重新生成', () => {}, Boolean(busyAction));
       holdCleanups.push(
         attachHoldToConfirm(rotateRemoteBtn, {
@@ -1230,10 +1203,7 @@ export function createWebQuotaView(
 
     if (uiState === 'empty') {
       const hero = mk('section', 'subview-card wq-card wq-empty-hero');
-      const heroHead = mk('div', 'wq-card-head');
-      const titleGroup = mk('div', WTG);
-      titleGroup.append(createIconBadge('gemini', 16, 'wq-brand-ico'), mk('span', WCT, '用你自己的 Gemini 网页额度'));
-      heroHead.append(titleGroup, mk('span', 'wq-status-pill is-idle', '未启用'));
+      const heroHead = mkHead('gemini', '用你自己的 Gemini 网页额度', mk('span', 'wq-status-pill is-idle', '未启用'), 16, 'wq-brand-ico');
       hero.append(
         heroHead,
         mk('p', 'wq-card-desc', '免额外买 API Key，把浏览器里已登录的 Gemini 网页额度转成本地 OpenAI 兼容接口，直接接进 Antigravity、Cherry Studio 或 Chatbox。'),

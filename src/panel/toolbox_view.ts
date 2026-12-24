@@ -1,18 +1,11 @@
 import { renderIcon, type IconName } from '../shared/icons.ts';
-import type {
-  AppStateSnapshot,
-  EnvShieldSnapshotDto,
-  HubSnapshot,
-  SlotSyncAlertDto,
-  WebQuotaStatus,
+import {
+  extractDriftAlert,
+  type AppStateSnapshot,
+  type EnvShieldSnapshotDto,
+  type HubSnapshot,
+  type WebQuotaStatus,
 } from '../shared/ipc.ts';
-
-function extractDriftAlert(a: SlotSyncAlertDto | null | undefined): { expected: string; observed: string } | null {
-  if (!a || typeof a !== 'object') return null;
-  if ('kind' in a && a.kind === 'IdentityOrTierDrift') return { expected: a.expected, observed: a.observed };
-  if ('IdentityOrTierDrift' in a && a.IdentityOrTierDrift) return a.IdentityOrTierDrift;
-  return null;
-}
 
 export type ToolboxCardId =
   | 'local-gateways'

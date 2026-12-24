@@ -1154,7 +1154,13 @@ impl AppConfig {
                     migrated = true;
                 }
                 if migrated {
-                    let _ = cfg.save(path);
+                    if let Err(err) = cfg.save(path) {
+                        eprintln!(
+                            "LingoHub config migration save failed ({}): {}",
+                            path.display(),
+                            err
+                        );
+                    }
                 }
                 Ok(cfg)
             }

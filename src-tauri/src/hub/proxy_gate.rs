@@ -84,47 +84,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     bool::from(ha.ct_eq(&hb))
 }
 
-pub fn is_virtual_adapter_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "clash",
-        "mihomo",
-        "sing-box",
-        "wintun",
-        "tailscale",
-        "zerotier",
-        "wireguard",
-        "vmware",
-        "virtualbox",
-        "vbox",
-        "vethernet",
-        "hyper-v",
-        "wsl",
-        "docker",
-        "npcap",
-        "loopback",
-        "bluetooth",
-        "pseudo",
-        "tun",
-        "tap-",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-}
-
-pub fn is_valid_lan_ipv4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
-        return false;
-    }
-    // Reject CGNAT / Clash Fake-IP (198.18.0.0/15, 100.64.0.0/10)
-    if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-    {
-        return false;
-    }
-    o[0] == 192 && o[1] == 168 || o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1]))
-}
+pub use crate::infra::net::{is_valid_lan_ipv4, is_virtual_adapter_name};
 
 /// Detects physical LAN IPv4 addresses on Windows while skipping Clash TUN (198.18.x.x),
 /// Tailscale CGNAT (100.64.x.x), VMware, Hyper-V, WSL, and Loopback virtual adapters.

@@ -1,6 +1,7 @@
 import { renderIconHtml } from '../shared/icons.ts';
 import {
   askConfirm,
+  extractDriftAlert,
   formatIpcError,
   ipc,
   isTauriRuntime,
@@ -9,7 +10,6 @@ import {
   type EnvCheckItemDto,
   type EnvShieldSnapshotDto,
   type SaveNodeChainReq,
-  type SlotSyncAlertDto,
 } from '../shared/ipc.ts';
 
 export type EnvShieldFormMode = 'none' | 'sub' | 'add';
@@ -49,15 +49,6 @@ export function createEmptyEnvShieldSnapshot(): EnvShieldSnapshotDto {
     nodes: [],
     slots: [],
   };
-}
-
-export function extractDriftAlert(
-  a: SlotSyncAlertDto | null | undefined,
-): { expected: string; observed: string } | null {
-  if (!a || typeof a !== 'object') return null;
-  if ('kind' in a && a.kind === 'IdentityOrTierDrift') return { expected: a.expected, observed: a.observed };
-  if ('IdentityOrTierDrift' in a && a.IdentityOrTierDrift) return a.IdentityOrTierDrift;
-  return null;
 }
 
 export function renderRealQuotaBarsHtml(q: AccountRealQuotaDto): string {

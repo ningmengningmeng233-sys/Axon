@@ -634,7 +634,9 @@ impl OAuthPairingState {
         if let (Some(store), Some(bundle_lock)) = (&self.secrets_store, &self.secrets_bundle) {
             let mut bundle = bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
             bundle.oauth_clients = clients.to_vec();
-            let _ = store.save(&bundle);
+            if let Err(err) = store.save(&bundle) {
+                eprintln!("LingoHub oauth clients persist failed: {}", err);
+            }
         }
     }
 }
@@ -811,7 +813,9 @@ impl AuthContext {
             let mut bundle = bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
             bundle.gemini_token_hash = Some(hash);
             if let Some(ref store) = self.secrets_store {
-                let _ = store.save(&bundle);
+                if let Err(err) = store.save(&bundle) {
+                    eprintln!("LingoHub gemini token issue persist failed: {}", err);
+                }
             }
         }
         raw_token
@@ -826,7 +830,9 @@ impl AuthContext {
             let mut bundle = bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
             bundle.gemini_token_hash = None;
             if let Some(ref store) = self.secrets_store {
-                let _ = store.save(&bundle);
+                if let Err(err) = store.save(&bundle) {
+                    eprintln!("LingoHub gemini token revoke persist failed: {}", err);
+                }
             }
         }
     }

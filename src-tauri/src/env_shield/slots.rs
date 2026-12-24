@@ -55,56 +55,11 @@ pub const SNAPSHOT_NONCE_LEN: usize = 12;
 pub const SLOT_PORT_BASE: u16 = 17901;
 pub const SLOT_PORT_MAX: u16 = 17960;
 
-/// Independent serializable tier group enum aligned 1:1 with `webquota::real_quota::AccountTierGroup`
-/// and frontend `AccountTierGroup` (`"ultra" | "pro" | "free" | "unknown"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ShieldTierGroup {
-    Ultra,
-    Pro,
-    Free,
-    #[default]
-    Unknown,
-}
-
-impl ShieldTierGroup {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Ultra => "ultra",
-            Self::Pro => "pro",
-            Self::Free => "free",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn is_paid_tier(&self) -> bool {
-        matches!(self, Self::Ultra | Self::Pro)
-    }
-}
-
-impl From<crate::webquota::real_quota::AccountTierGroup> for ShieldTierGroup {
-    fn from(value: crate::webquota::real_quota::AccountTierGroup) -> Self {
-        match value {
-            crate::webquota::real_quota::AccountTierGroup::Ultra => Self::Ultra,
-            crate::webquota::real_quota::AccountTierGroup::Pro => Self::Pro,
-            crate::webquota::real_quota::AccountTierGroup::Free => Self::Free,
-            crate::webquota::real_quota::AccountTierGroup::Unknown => Self::Unknown,
-        }
-    }
-}
-
-impl From<ShieldTierGroup> for crate::webquota::real_quota::AccountTierGroup {
-    fn from(value: ShieldTierGroup) -> Self {
-        match value {
-            ShieldTierGroup::Ultra => Self::Ultra,
-            ShieldTierGroup::Pro => Self::Pro,
-            ShieldTierGroup::Free => Self::Free,
-            ShieldTierGroup::Unknown => Self::Unknown,
-        }
-    }
-}
-
-pub type AccountTierGroup = ShieldTierGroup;
+/// Unified serializable tier group & slot sync alert re-exports from `lingo_core::quota_types`
+/// (`"ultra" | "pro" | "free" | "unknown"`), keeping legacy `ShieldTierGroup` & `AccountTierGroup` aliases.
+pub use lingo_core::quota_types::{
+    SlotSyncAlert, TierGroup as AccountTierGroup, TierGroup as ShieldTierGroup,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,15 +68,6 @@ pub enum SlotPlatform {
     Codex,
     GeminiWeb,
     GeminiCli,
-}
-
-/// Tagged sync alert serialized as `{ "kind": "IdentityOrTierDrift", "expected": "...", "observed": "..." }`
-/// or `{ "kind": "NodeMissingOrBlocked" }` to match frontend `SlotSyncAlertDto`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind")]
-pub enum SlotSyncAlert {
-    IdentityOrTierDrift { expected: String, observed: String },
-    NodeMissingOrBlocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

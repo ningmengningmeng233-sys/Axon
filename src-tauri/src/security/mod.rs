@@ -3,6 +3,7 @@ pub mod approval_input;
 pub mod checkpoint;
 pub mod cmd_guard;
 pub mod path_guard;
+pub mod window_origin;
 pub mod write_policy;
 
 #[cfg(test)]
