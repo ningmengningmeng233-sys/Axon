@@ -1742,25 +1742,7 @@ fn record_json_chat_usage(
 }
 
 fn should_strip_request_header(lower: &str, connection_tokens: &[String]) -> bool {
-    matches!(
-        lower,
-        "connection"
-            | "keep-alive"
-            | "host"
-            | "content-length"
-            | "authorization"
-            | "x-api-key"
-            | "x-goog-api-key"
-            | "accept-encoding"
-            | "transfer-encoding"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "upgrade"
-            | "x-lingo-token"
-            | "cookie"
-    ) || lower.starts_with("proxy-")
-        || connection_tokens.iter().any(|t| t == lower)
+    lingo_core::net_hygiene::should_strip_relay_request_header(lower, connection_tokens)
 }
 
 fn is_hop_by_hop_resp_header(lower: &str) -> bool {

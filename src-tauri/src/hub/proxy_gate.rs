@@ -10,7 +10,7 @@ use axum::{
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -362,9 +362,13 @@ impl LanGatekeeperManager {
             }
         }
 
-        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-            .await
+        let std_listener = lingo_core::net_hygiene::bind_exclusive_v4([0, 0, 0, 0], 0)
             .map_err(|e| AppError::Tunnel(format!("启动局域网安全网关失败: {}", e)))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| AppError::Tunnel(format!("设置局域网安全网关非阻塞失败: {}", e)))?;
+        let listener = TcpListener::from_std(std_listener)
+            .map_err(|e| AppError::Tunnel(format!("初始化局域网安全网关监听失败: {}", e)))?;
         let gate_port = listener
             .local_addr()
             .map_err(|e| AppError::Tunnel(e.to_string()))?
@@ -939,12 +943,19 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
         .request(req_method, &upstream_url)
         .body(body_bytes);
 
+    let conn_tokens: Vec<String> = parts
+        .headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     for (name, val) in parts.headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "connection" | "content-length" | "transfer-encoding"
-        ) {
+        if lingo_core::net_hygiene::should_strip_gatekeeper_request_header(&lower, &conn_tokens) {
             continue;
         }
         if lower == "cookie" {
@@ -974,7 +985,17 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
             let mut out = Response::builder().status(status);
             for (k, v) in up.headers().iter() {
                 let lower = k.as_str().to_ascii_lowercase();
-                if matches!(lower.as_str(), "transfer-encoding" | "connection") {
+                if matches!(
+                    lower.as_str(),
+                    "transfer-encoding"
+                        | "connection"
+                        | "keep-alive"
+                        | "proxy-connection"
+                        | "te"
+                        | "trailer"
+                        | "trailers"
+                        | "upgrade"
+                ) {
                     continue;
                 }
                 if let (Ok(hn), Ok(hv)) = (

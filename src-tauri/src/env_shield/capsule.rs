@@ -153,6 +153,23 @@ pub fn build_sanitized_slot_env(
     cli_home_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
     let strip_cli_homes = cli_home_dir.is_some();
+    let existing_no_proxy: Option<String> = {
+        let vals: Vec<&str> = base_env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("NO_PROXY"))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.join(","))
+        }
+    };
+    let merged_no_proxy = lingo_core::net_hygiene::merge_no_proxy(
+        existing_no_proxy.as_deref(),
+        &["127.0.0.1", "localhost"],
+    );
     let mut env_out: Vec<(String, String)> = base_env
         .iter()
         .filter(|(k, _)| {
@@ -179,7 +196,7 @@ pub fn build_sanitized_slot_env(
     env_out.push(("HTTP_PROXY".to_string(), proxy_url.clone()));
     env_out.push(("HTTPS_PROXY".to_string(), proxy_url.clone()));
     env_out.push(("ALL_PROXY".to_string(), proxy_url.clone()));
-    env_out.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
+    env_out.push(("NO_PROXY".to_string(), merged_no_proxy.clone()));
 
     if let Some(root) = cli_home_dir {
         env_out.push((
@@ -197,7 +214,7 @@ pub fn build_sanitized_slot_env(
         env_out.push(("http_proxy".to_string(), proxy_url.clone()));
         env_out.push(("https_proxy".to_string(), proxy_url.clone()));
         env_out.push(("all_proxy".to_string(), proxy_url));
-        env_out.push(("no_proxy".to_string(), "127.0.0.1,localhost".to_string()));
+        env_out.push(("no_proxy".to_string(), merged_no_proxy));
     }
 
     env_out
@@ -600,6 +617,21 @@ mod tests {
         );
         assert_eq!(lookup("NO_PROXY").as_deref(), Some("127.0.0.1,localhost"));
         assert_eq!(lookup("PATH").as_deref(), Some("/usr/bin"));
+
+        // Preserves existing user NO_PROXY entries (e.g. Tailscale / Clash LAN rules) without duplicates
+        let with_custom_no_proxy = build_sanitized_child_env(
+            &[
+                ("NO_PROXY".into(), "localhost,*.ts.net,192.168.0.0/16".into()),
+                ("PATH".into(), "/usr/bin".into()),
+            ],
+            17901,
+            &cap,
+        );
+        let merged_val = with_custom_no_proxy
+            .iter()
+            .find(|(k, _)| k == "NO_PROXY")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(merged_val, Some("127.0.0.1,localhost,*.ts.net,192.168.0.0/16"));
 
         for forbidden in [
             "LINGOHUB_TOKEN",

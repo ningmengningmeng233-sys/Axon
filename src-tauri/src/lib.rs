@@ -1,5 +1,6 @@
 pub mod config;
 pub mod crash_guard;
+pub mod graceful_exit;
 pub use lingo_core::crypto_util;
 pub mod diagnostics;
 pub mod engines;
@@ -1971,7 +1972,7 @@ fn focus_or_open_approval(app: &AppHandle, state: &AppRuntimeState) -> bool {
     }
 }
 
-fn request_graceful_exit(app: &AppHandle) {
+pub(crate) fn request_graceful_exit(app: &AppHandle) {
     if SHUTDOWN_DONE.load(Ordering::SeqCst) {
         app.exit(0);
         return;
@@ -7467,6 +7468,13 @@ impl NativeControlBackend for LingoNativeBackend {
 }
 
 pub fn run() {
+    if std::env::args().any(|a| a == "--signal-exit") {
+        let _ = crate::graceful_exit::signal_named_exit_event(
+            crate::graceful_exit::GRACEFUL_EXIT_EVENT_NAME,
+        );
+        return;
+    }
+
     let paths = match AppDataPaths::resolve_current() {
         Ok(p) => {
             p.apply_webview2_env();
@@ -8023,6 +8031,7 @@ pub fn run() {
                 }
             };
             app.manage(Arc::clone(&state_for_setup));
+            crate::graceful_exit::spawn_graceful_exit_listener(app.handle().clone());
             {
                 let app_handle_for_shield = app.handle().clone();
                 state_for_setup.env_shield.watchdog().set_trip_hook(move |ch, reason| {

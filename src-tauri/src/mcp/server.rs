@@ -315,10 +315,15 @@ pub async fn start_mcp_http_server_with_runtimes(
     })
 }
 
+fn bind_exclusive_tokio_loopback(port: u16) -> std::io::Result<TcpListener> {
+    let std_listener = lingo_core::net_hygiene::bind_exclusive_v4([127, 0, 0, 1], port)?;
+    std_listener.set_nonblocking(true)?;
+    TcpListener::from_std(std_listener)
+}
+
 async fn bind_with_fallback(preferred_port: u16) -> Result<TcpListener, AppError> {
     if preferred_port == 0 {
-        return TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .await
+        return bind_exclusive_tokio_loopback(0)
             .map_err(|e| AppError::Mcp(format!("bind ephemeral port failed: {}", e)));
     }
     for offset in 0..=32u16 {
@@ -327,14 +332,13 @@ async fn bind_with_fallback(preferred_port: u16) -> Result<TcpListener, AppError
             continue;
         }
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        match TcpListener::bind(addr).await {
+        match bind_exclusive_tokio_loopback(port) {
             Ok(listener) => return Ok(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
             Err(e) => return Err(AppError::Mcp(format!("bind {} failed: {}", addr, e))),
         }
     }
-    TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .await
+    bind_exclusive_tokio_loopback(0)
         .map_err(|e| AppError::Mcp(format!("bind fallback :0 failed: {}", e)))
 }
 

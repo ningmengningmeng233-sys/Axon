@@ -1,4 +1,5 @@
 pub mod crypto_util;
+pub mod net_hygiene;
 pub mod proxy;
 pub mod redact;
 pub mod zcode_discovery;
