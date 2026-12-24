@@ -4027,9 +4027,9 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
             status: 'outdated', sha256_verified: false, can_upgrade: true, note: '可升级',
           },
           {
-            id: 'mihomo', name: 'Mihomo 节点内核', role: '隔离代理', installed: true, source: 'managed',
-            installed_version: '1.19.35', pinned_version: '1.19.35', pinned_tag: 'v1.19.35',
-            status: 'up_to_date', sha256_verified: true, can_upgrade: true, note: '最新',
+            id: 'mihomo', name: 'Mihomo 节点内核', role: '隔离代理', installed: false, source: 'missing',
+            installed_version: null, pinned_version: 'v1.19.35', pinned_tag: 'v1.19.35',
+            status: 'not_installed', sha256_verified: false, can_upgrade: true, note: '未安装',
           },
         ],
       },
@@ -4043,6 +4043,8 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
     );
     const walk = (n: typeof host): Array<typeof host> => [n, ...n.children.flatMap(walk)];
     const nodes = walk(host);
+    assert.equal(nodes.some((n) => (n.textContent || '').includes('vv1.19.35')), false, 'must not render double vv prefix');
+    assert.equal(nodes.some((n) => (n.textContent || '').includes('锁定 v1.19.35')), true);
     const refreshBtn = nodes.find((n) => n.dataset.engAct === 'refresh');
     const exportBtn = nodes.find((n) => n.dataset.engAct === 'export');
     const dismissBtn = nodes.find((n) => n.dataset.engAct === 'dismiss-crash');

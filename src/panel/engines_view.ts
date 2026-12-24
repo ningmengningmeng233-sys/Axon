@@ -39,6 +39,12 @@ function sourceLabel(src: string): string {
   return '按需下载';
 }
 
+function fmtVer(v: string | null | undefined): string {
+  const s = (v ?? '').trim();
+  if (!s) return '?';
+  return /^[vV]/.test(s) ? s : `v${s}`;
+}
+
 function el(doc: Document, tag: string, cls?: string, text?: string): HTMLElement {
   const node = doc.createElement(tag);
   if (cls) node.className = cls;
@@ -131,13 +137,13 @@ export function renderEngineCenter(
     if (item.installed) {
       verParts.push(
         item.status === 'outdated'
-          ? `v${item.installed_version ?? '?'} → v${item.pinned_version}`
-          : `v${item.installed_version ?? item.pinned_version}`,
+          ? `${fmtVer(item.installed_version)} → ${fmtVer(item.pinned_version)}`
+          : fmtVer(item.installed_version ?? item.pinned_version),
       );
       verParts.push(sourceLabel(item.source));
       if (item.sha256_verified) verParts.push('SHA-256 ✓');
     } else {
-      verParts.push(`未安装 · 锁定 v${item.pinned_version}`);
+      verParts.push(`未安装 · 锁定 ${fmtVer(item.pinned_version)}`);
     }
     const ver = el(doc, 'div', 'eng-ver', verParts.join(' · '));
     ver.title = item.note;

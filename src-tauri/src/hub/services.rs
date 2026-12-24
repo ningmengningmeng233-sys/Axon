@@ -177,8 +177,21 @@ fn detect_service_executable_with_roots(
             let mut candidates: Vec<PathBuf> = Vec::new();
             let mut budget = SHALLOW_SCAN_MAX_DIRS;
             if let Some(desk) = desktop_dir {
-                if let Some(found) = find_shallow_file_capped(desk, hints, 4, &mut budget) {
-                    candidates.push(found);
+                let hark_lnk_dir = desk.join("hark");
+                if hark_lnk_dir.is_dir() {
+                    if let Some(found) = find_lnk_target_in_dir(&hark_lnk_dir, hints, 16) {
+                        candidates.push(found);
+                    }
+                }
+                if candidates.is_empty() {
+                    if let Some(found) = find_lnk_target_in_dir(desk, hints, 32) {
+                        candidates.push(found);
+                    }
+                }
+                if candidates.is_empty() {
+                    if let Some(found) = find_shallow_file_capped(desk, hints, 5, &mut budget) {
+                        candidates.push(found);
+                    }
                 }
             }
             if candidates.is_empty() {

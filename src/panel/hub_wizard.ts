@@ -1683,16 +1683,35 @@ export function initHubWizard(opts: {
         );
         row.append(bCheck, bFix, bTerm);
       } else {
-        const bOne = el(
-          'button',
-          'ctrl-btn ctrl-accent',
+        if (svc.local_online && svc.local_url) {
+          const bOpen = mkBtn(CA, '打开管理面板');
+          onClick(bOpen, () =>
+            void ipc.openExternalUrl(svc.local_url!).catch((e) => opts.showToast(formatIpcError(e))),
+          );
+          row.append(bOpen);
+        } else {
+          const bStart = mkBtn(CA, busyKey === `start-${prof.id}` ? '启动中…' : '启动并打开');
+          onClick(bStart, () =>
+            void runBusy(`start-${prof.id}`, async () => {
+              const r = await ipc.hubServiceAction(prof.id, 'start_local');
+              opts.showToast(r.message);
+              const openUrl = r.url || (prof.port > 0 ? `http://127.0.0.1:${prof.port}` : null);
+              if (r.ok && openUrl) {
+                void ipc.openExternalUrl(openUrl).catch(() => {});
+              }
+            }),
+          );
+          row.append(bStart);
+        }
+
+        const bOne = mkBtn(
+          CB,
           busyKey === `one-${prof.id}`
             ? '正在自动打开并出码…'
             : svc.tailscale_exposed
               ? '看手机二维码'
               : '一键出手机扫码',
         );
-        bOne.type = 'button';
         onClick(bOne, () => {
           if (svc.tailscale_exposed && svc.tailscale_url) {
             void showDirectQr(prof.name, svc.tailscale_url, svc.tailscale_mode === 'funnel', svc.local_url);
@@ -1740,14 +1759,6 @@ export function initHubWizard(opts: {
             }),
           );
           row.append(bStopGate);
-        }
-
-        if (svc.local_online && svc.local_url) {
-          const bOpen = mkBtn(MB, '本机打开');
-          onClick(bOpen, () =>
-            void ipc.openExternalUrl(svc.local_url!).catch((e) => opts.showToast(formatIpcError(e))),
-          );
-          row.append(bOpen);
         }
 
         const bPick = mkBtn(MB, '选程序文件');
