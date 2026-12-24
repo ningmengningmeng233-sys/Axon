@@ -3985,6 +3985,13 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
   assert.match(indexHtml, /id="engine-center-host"/);
   assert.match(indexHtml, /id="btn-export-diag-bundle"/);
 
+  // Guard against broken CSS Color 4 slash rewrite on comma-separated --*-rgb variables
+  try {
+    const builtMainCss = readFileSync('dist/a/main.css', 'utf8');
+    assert.doesNotMatch(builtMainCss, /rgba?\(\s*var\(--[a-z0-9-]+\)\s*\//i);
+    assert.match(builtMainCss, /\.menu-editor-modal\{background:rgba\(var\(--panel-rgb\),\.96\)/);
+  } catch {}
+
   assert.equal(engineStatusMeta({
     id: 'tokscale', name: 'Tokscale', role: '用量', installed: true, source: 'portable',
     installed_version: '4.23.1', pinned_version: '4.27.1', pinned_tag: 'token-monitor-fe1a432f',

@@ -28,24 +28,15 @@ export default defineConfig({
           .replace(/ \/>/g, '/>')
           .replace(/ xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '')
           .replace(/ (?:crossorigin|type="button"|title="")/g, '')
-          .replace(/\b(?!(?:src|href|d|points)=)([a-zA-Z_:][\w:-]*)="([A-Za-z0-9_.:-]+)"(?=[\s>])/g, '$1=$2')
           .trim(),
       generateBundle(_, bundle) {
         for (const item of Object.values(bundle)) {
           if (item.type === 'asset' && item.fileName.endsWith('.css') && typeof item.source === 'string') {
             item.source = item.source
               .replace(/-webkit-(?:backdrop-filter|user-select):[^;}]+;?/g, '')
-              .replace(/#([0-9a-fA-F])\1([0-9a-fA-F])\2([0-9a-fA-F])\3\b/g, '#$1$2$3')
-              .replace(/rgba\(var\((--[a-z0-9-]+)\),([0-9.]+)\)/g, 'rgb(var($1)/$2)')
-              .replace(/,\s+/g, ',')
               .replace(/([: ,])0px\b/g, '$10')
               .replace(/([: ,(])0(\.\d+)/g, '$1$2')
               .replace(/;}/g, '}');
-          } else if (item.type === 'chunk' && item.fileName.endsWith('.js') && typeof item.code === 'string') {
-            item.code = item.code
-              .replace(/>[ \t]*\r?\n[ \t]+</g, '><')
-              .replace(/>[ \t]*\r?\n[ \t]+(?=\$\{)/g, '>')
-              .replace(/(\})[ \t]*\r?\n[ \t]+</g, '$1<');
           }
         }
       },

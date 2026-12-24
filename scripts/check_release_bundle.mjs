@@ -69,6 +69,13 @@ for (const file of distFiles) {
     `forbidden fusion boundary asset leaked into dist/: ${rel}`,
   );
   const txt = fs.readFileSync(file, 'utf8');
+  if (file.endsWith('.css')) {
+    assert.doesNotMatch(
+      txt,
+      /rgba?\(\s*var\(--[a-z0-9-]+\)\s*\//i,
+      `invalid CSS Color 4 slash syntax with comma-separated --*-rgb var in ${file}`,
+    );
+  }
   for (const marker of forbiddenMarkers) {
     assert.ok(!txt.includes(marker), `forbidden marker "${marker}" leaked into ${file}`);
   }
@@ -88,6 +95,13 @@ const htmlEntryFiles = ['index.html', 'dashboard.html', 'approve.html', 'ball.ht
 const nonTestSrcFiles = scanFiles(path.join(root, 'src'), ['.ts', '.css']).filter((f) => !f.endsWith('.test.ts'));
 for (const file of [...htmlEntryFiles, ...nonTestSrcFiles]) {
   const txt = fs.readFileSync(file, 'utf8');
+  if (file.endsWith('.css')) {
+    assert.doesNotMatch(
+      txt,
+      /rgba?\(\s*var\(--[a-z0-9-]+\)\s*\//i,
+      `invalid CSS Color 4 slash syntax with comma-separated --*-rgb var in ${file}`,
+    );
+  }
   for (const marker of forbiddenMarkers) {
     assert.ok(!txt.includes(marker), `forbidden marker "${marker}" found in ${file}`);
   }
