@@ -5,26 +5,113 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
-pub(crate) static MAIN_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
-pub(crate) static APPROVE_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
-pub(crate) static DASHBOARD_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
-pub(crate) static DASHBOARD_CLOSE_GEN: AtomicU64 = AtomicU64::new(0);
-pub(crate) static EDGE_DOCK_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
-pub(crate) static BALL_MENU_WINDOW_CREATING: AtomicBool = AtomicBool::new(false);
-pub(crate) static BALL_MENU_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static PANEL_BOUNDS_LAST_SAVED_MS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
-pub(crate) static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+#[derive(Debug, Default)]
+pub struct WindowRegistry {
+    main_creating: AtomicBool,
+    approve_creating: AtomicBool,
+    dashboard_creating: AtomicBool,
+    dashboard_close_gen: AtomicU64,
+    edge_dock_creating: AtomicBool,
+    ball_menu_creating: AtomicBool,
+    ball_menu_shown_at_ms: AtomicU64,
+    panel_bounds_last_saved_ms: AtomicU64,
+    shutdown_started: AtomicBool,
+    shutdown_done: AtomicBool,
+}
+
+impl WindowRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn creating_flag(&self, label: &str) -> &AtomicBool {
+        match label {
+            "approve" => &self.approve_creating,
+            "dashboard" => &self.dashboard_creating,
+            "edge-dock" => &self.edge_dock_creating,
+            "ball-menu" => &self.ball_menu_creating,
+            _ => &self.main_creating,
+        }
+    }
+
+    pub fn try_begin_creating(&self, label: &str) -> bool {
+        self.creating_flag(label)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn finish_creating(&self, label: &str) {
+        self.creating_flag(label).store(false, Ordering::SeqCst);
+    }
+
+    pub fn bump_dashboard_close_gen(&self) -> u64 {
+        self.dashboard_close_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn dashboard_close_gen(&self) -> u64 {
+        self.dashboard_close_gen.load(Ordering::SeqCst)
+    }
+
+    pub fn record_ball_menu_shown(&self, now_ms: u64) {
+        self.ball_menu_shown_at_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    pub fn ball_menu_shown_at_ms(&self) -> u64 {
+        self.ball_menu_shown_at_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn try_mark_panel_bounds_saved(&self, now_ms: u64, min_interval_ms: u64) -> bool {
+        let prev = self.panel_bounds_last_saved_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(prev) >= min_interval_ms
+            && self
+                .panel_bounds_last_saved_ms
+                .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    pub fn try_begin_shutdown(&self) -> bool {
+        self.shutdown_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn mark_shutdown_done(&self) {
+        self.shutdown_done.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutdown_done(&self) -> bool {
+        self.shutdown_done.load(Ordering::SeqCst)
+    }
+}
+
+struct CreatingGuard {
+    registry: Option<Arc<WindowRegistry>>,
+    label: &'static str,
+}
+
+impl Drop for CreatingGuard {
+    fn drop(&mut self) {
+        if let Some(ref reg) = self.registry {
+            reg.finish_creating(self.label);
+        }
+    }
+}
 
 pub(crate) fn hide_and_schedule_dashboard_reclaim(app: &AppHandle, win: &tauri::WebviewWindow) {
     let _ = win.hide();
     crate::platform::suspend_hidden_webview(win);
     crate::platform::trim_working_set();
-    let gen = DASHBOARD_CLOSE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(reg) = app
+        .try_state::<Arc<AppRuntimeState>>()
+        .map(|s| Arc::clone(&s.windows))
+    else {
+        return;
+    };
+    let gen = reg.bump_dashboard_close_gen();
     let app_reclaim = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        if DASHBOARD_CLOSE_GEN.load(Ordering::SeqCst) != gen {
+        if reg.dashboard_close_gen() != gen {
             return;
         }
         if let Some(dwin) = app_reclaim.get_webview_window("dashboard") {
@@ -38,42 +125,45 @@ pub(crate) fn hide_and_schedule_dashboard_reclaim(app: &AppHandle, win: &tauri::
 }
 
 pub(crate) fn request_graceful_exit(app: &AppHandle) {
-    if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+    let Some(st) = app
+        .try_state::<Arc<AppRuntimeState>>()
+        .map(|s| Arc::clone(s.inner()))
+    else {
+        crate::platform::set_keep_awake(false);
+        app.exit(0);
+        return;
+    };
+    if st.windows.is_shutdown_done() {
         app.exit(0);
         return;
     }
-    if SHUTDOWN_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    if !st.windows.try_begin_shutdown() {
         return;
     }
     let app_clone = app.clone();
-    let state_opt = app.try_state::<Arc<AppRuntimeState>>().map(|s| Arc::clone(s.inner()));
+    let reg = Arc::clone(&st.windows);
     tauri::async_runtime::spawn(async move {
         crate::platform::set_keep_awake(false);
-        if let Some(st) = state_opt {
-            let _ = tokio::time::timeout(Duration::from_secs(4), async move {
-                st.task_watchdog.stop();
-                st.approval_gate.trigger_kill_switch();
-                let _ = st.jobs.kill_all_jobs();
-                st.lan_gate.stop_all().await;
-                #[cfg(feature = "private-ext")]
-                st.env_shield.watchdog().stop().await;
-                let _ = st.tunnel_manager.stop(None).await;
-                if let Some(srv) = st.mcp_server.lock().await.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), srv.shutdown()).await;
-                }
-                if let Some(nc) = st.native_control.lock().await.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), nc.shutdown()).await;
-                }
-                #[cfg(feature = "private-ext")]
-                let _ = tokio::time::timeout(Duration::from_secs(2), st.webquota.shutdown()).await;
-                let _ = st.token_stats.flush_if_dirty();
-            })
-            .await;
-        }
-        SHUTDOWN_DONE.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(Duration::from_secs(4), async move {
+            st.task_watchdog.stop();
+            st.approval_gate.trigger_kill_switch();
+            let _ = st.jobs.kill_all_jobs();
+            st.lan_gate.stop_all().await;
+            #[cfg(feature = "private-ext")]
+            st.env_shield.watchdog().stop().await;
+            let _ = st.tunnel_manager.stop(None).await;
+            if let Some(srv) = st.mcp_server.lock().await.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), srv.shutdown()).await;
+            }
+            if let Some(nc) = st.native_control.lock().await.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(1), nc.shutdown()).await;
+            }
+            #[cfg(feature = "private-ext")]
+            let _ = tokio::time::timeout(Duration::from_secs(2), st.webquota.shutdown()).await;
+            let _ = st.token_stats.flush_if_dirty();
+        })
+        .await;
+        reg.mark_shutdown_done();
         app_clone.exit(0);
     });
 }
@@ -96,7 +186,11 @@ pub(crate) fn apply_surface_appearance(win: &tauri::WebviewWindow, state: &AppRu
         (
             cfg.appearance.windows_backdrop,
             cfg.appearance.glass_opacity,
-            theme != "light" && !cfg.appearance.theme_preset.eq_ignore_ascii_case("daylight-crystal"),
+            theme != "light"
+                && !cfg
+                    .appearance
+                    .theme_preset
+                    .eq_ignore_ascii_case("daylight-crystal"),
             is_glass_surface_preset(&cfg.appearance.theme_preset, &theme),
         )
     };
@@ -125,6 +219,10 @@ pub(crate) fn show_or_create_window_bg(
     toggle_if_visible: bool,
     after_ready: Option<Box<dyn FnOnce(&AppHandle) + Send>>,
 ) {
+    let reg_opt = app
+        .try_state::<Arc<AppRuntimeState>>()
+        .map(|s| Arc::clone(&s.windows));
+
     if let Some(existing) = app.get_webview_window(label) {
         let should_hide = if toggle_if_visible {
             if label == "main" {
@@ -162,7 +260,9 @@ pub(crate) fn show_or_create_window_bg(
             return;
         }
         if label == "dashboard" {
-            DASHBOARD_CLOSE_GEN.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref reg) = reg_opt {
+                reg.bump_dashboard_close_gen();
+            }
         }
         crate::platform::resume_webview(&existing, label == "edge-dock");
         if label == "main" {
@@ -184,7 +284,9 @@ pub(crate) fn show_or_create_window_bg(
             );
             crate::platform::apply_ui_zoom(&existing, zoom_u8);
         } else if label == "ball-menu" {
-            BALL_MENU_SHOWN_AT_MS.store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
+            if let Some(ref reg) = reg_opt {
+                reg.record_ball_menu_shown(crate::monitor::limits::now_unix_ms());
+            }
             let menu_h = app
                 .try_state::<Arc<AppRuntimeState>>()
                 .map(|st| ball_menu_home_height(st.inner()))
@@ -234,25 +336,22 @@ pub(crate) fn show_or_create_window_bg(
         return;
     }
 
-    let flag = match label {
-        "approve" => &APPROVE_WINDOW_CREATING,
-        "dashboard" => &DASHBOARD_WINDOW_CREATING,
-        "edge-dock" => &EDGE_DOCK_WINDOW_CREATING,
-        "ball-menu" => &BALL_MENU_WINDOW_CREATING,
-        _ => &MAIN_WINDOW_CREATING,
-    };
-    if flag
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+    if let Some(ref reg) = reg_opt {
+        if !reg.try_begin_creating(label) {
+            return;
+        }
     }
+    let reg_on_err = reg_opt.clone();
 
     // CRITICAL on Windows WebView2: WebviewWindowBuilder::build() MUST run off the main UI thread
     // (never inside a sync command / menu / tray callback) or COM STA deadlocks permanently.
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name(format!("lingoball-create-{}", label))
         .spawn(move || {
+            let _creating_guard = CreatingGuard {
+                registry: reg_opt,
+                label,
+            };
             let created = (|| -> Option<tauri::WebviewWindow> {
                 let cfg = app
                     .config()
@@ -304,10 +403,8 @@ pub(crate) fn show_or_create_window_bg(
                             crate::platform::center_window_inside_work_area(&built);
                         }
                         "ball-menu" => {
-                            BALL_MENU_SHOWN_AT_MS.store(
-                                crate::monitor::limits::now_unix_ms(),
-                                Ordering::SeqCst,
-                            );
+                            st.windows
+                                .record_ball_menu_shown(crate::monitor::limits::now_unix_ms());
                             let menu_h = ball_menu_home_height(st.inner());
                             let ball_win = app.get_webview_window("ball");
                             crate::platform::position_popup_near_ball(
@@ -340,7 +437,7 @@ pub(crate) fn show_or_create_window_bg(
                 Some(built)
             })();
 
-            flag.store(false, Ordering::SeqCst);
+            drop(_creating_guard);
 
             if created.is_some() {
                 if let Some(cb) = after_ready {
@@ -348,6 +445,12 @@ pub(crate) fn show_or_create_window_bg(
                 }
             }
         });
+    if spawn_res.is_err() {
+        // CreatingGuard was never moved into a running thread if spawn failed.
+        if let Some(ref reg) = reg_on_err {
+            reg.finish_creating(label);
+        }
+    }
 }
 
 pub(crate) fn ball_menu_home_height(state: &AppRuntimeState) -> f64 {
@@ -367,4 +470,40 @@ pub(crate) fn toggle_main_panel(app: &AppHandle) {
 
 pub(crate) fn open_or_focus_main_panel(app: &AppHandle) {
     show_or_create_window_bg(app.clone(), "main", false, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowRegistry;
+
+    #[test]
+    fn window_registry_isolates_instances_and_guards_lifecycle() {
+        let a = WindowRegistry::new();
+        let b = WindowRegistry::new();
+
+        assert!(a.try_begin_creating("main"));
+        assert!(!a.try_begin_creating("main"));
+        assert!(b.try_begin_creating("main"));
+        a.finish_creating("main");
+        assert!(a.try_begin_creating("main"));
+
+        assert_eq!(a.bump_dashboard_close_gen(), 1);
+        assert_eq!(a.bump_dashboard_close_gen(), 2);
+        assert_eq!(b.dashboard_close_gen(), 0);
+
+        a.record_ball_menu_shown(12_345);
+        assert_eq!(a.ball_menu_shown_at_ms(), 12_345);
+        assert_eq!(b.ball_menu_shown_at_ms(), 0);
+
+        assert!(a.try_mark_panel_bounds_saved(1_000, 500));
+        assert!(!a.try_mark_panel_bounds_saved(1_200, 500));
+        assert!(a.try_mark_panel_bounds_saved(1_500, 500));
+
+        assert!(!a.is_shutdown_done());
+        assert!(a.try_begin_shutdown());
+        assert!(!a.try_begin_shutdown());
+        a.mark_shutdown_done();
+        assert!(a.is_shutdown_done());
+        assert!(!b.is_shutdown_done());
+    }
 }

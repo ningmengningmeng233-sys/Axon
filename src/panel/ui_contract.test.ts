@@ -175,6 +175,18 @@ function readRustLimitsSources(): string {
   return parts.join('\n');
 }
 
+function readRustMcpToolsSources(): string {
+  const single = new URL('src-tauri/src/mcp/tools.rs', REPO_ROOT_URL);
+  const parts: string[] = existsSync(single) ? [readFileSync(single, 'utf8')] : [];
+  const dirUrl = new URL('src-tauri/src/mcp/tools/', REPO_ROOT_URL);
+  if (existsSync(dirUrl)) {
+    for (const ent of readdirSync(dirUrl, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (ent.isFile() && ent.name.endsWith('.rs')) parts.push(readFileSync(new URL(ent.name, dirUrl), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+}
+
 function collectSrcRelPaths(relDir: string): string[] {
   const dirUrl = new URL(`${relDir}/`, REPO_ROOT_URL);
   if (!existsSync(dirUrl)) return [];
@@ -1365,7 +1377,7 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
 
   const wizardSrc = readFileSync(new URL('../panel/hub_wizard.ts', import.meta.url), 'utf8');
   const limitsRs = readRustLimitsSources();
-  const toolsRs = readFileSync(new URL('src-tauri/src/mcp/tools.rs', root), 'utf8');
+  const toolsRs = readRustMcpToolsSources();
   const serverRs = readFileSync(new URL('src-tauri/src/mcp/server.rs', root), 'utf8');
   const libRs = readRustLibSources();
   const cfRs = readFileSync(new URL('src-tauri/src/tunnel/cloudflare.rs', root), 'utf8');

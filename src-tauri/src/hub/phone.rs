@@ -996,6 +996,7 @@ pub(crate) fn build_phone_input_adb_args(
     ])
 }
 
+#[cfg(feature = "private-ext")]
 pub(crate) fn validate_adb_serial_token(raw: &str) -> Result<String, AppError> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 80 || s.starts_with('-') {

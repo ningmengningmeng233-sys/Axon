@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, CmdStateExt};
+use super::spawn_blocking_ipc;
 use crate::config::{MonitorConfigPatch, StoredLimitCredential, UsagePeriodKey};
 use crate::dto::{AppStateSnapshot, ExportUsageReportResult};
 use crate::events::EVENT_MONITOR_UPDATED;
@@ -9,12 +9,10 @@ use crate::AppError;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
-#[tauri::command]
 pub fn get_token_stats(state: State<'_, Arc<AppRuntimeState>>) -> TokenStatsSnapshot {
     state.token_stats.snapshot()
 }
 
-#[tauri::command]
 pub fn get_monitor_snapshot(state: State<'_, Arc<AppRuntimeState>>) -> MonitorSnapshot {
     state.monitor.get_snapshot()
 }
@@ -61,7 +59,7 @@ pub async fn set_monitor_fast_scan_mode(
     state: Arc<AppRuntimeState>,
     enabled: bool,
 ) -> Result<MonitorSnapshot, AppError> {
-    let st_persist = Arc::clone(state.inner());
+    let st_persist = Arc::clone(&state);
     let cfg = spawn_blocking_ipc(move || {
         st_persist.update_config(|g| {
             g.monitor.fast_scan_recent_only = enabled;
@@ -86,7 +84,7 @@ pub async fn mute_limit_provider(
     if pid.is_empty() {
         return Err(AppError::Config("providerId 不能为空".into()));
     }
-    let st_persist = Arc::clone(state.inner());
+    let st_persist = Arc::clone(&state);
     let cfg = spawn_blocking_ipc(move || {
         st_persist.update_config(|g| {
             if muted {
@@ -203,7 +201,6 @@ pub async fn set_limit_credential(
     Ok(updated)
 }
 
-#[tauri::command]
 pub fn update_monitor_config(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -296,7 +293,6 @@ pub async fn export_usage_report(
 }
 
 #[cfg(all(windows, feature = "fusion-p1"))]
-#[tauri::command]
 pub fn cage_candidate(
     window: tauri::WebviewWindow,
 ) -> Result<bool, lingo_core::ipc_error::FusionError> {
@@ -310,7 +306,7 @@ pub async fn cage_status_once(
     state: Arc<AppRuntimeState>,
 ) -> Result<crate::monitor::cage::CageView, lingo_core::ipc_error::FusionError> {
     crate::monitor::cage::verify_cage_command_window(&window)?;
-    let st = Arc::clone(state.inner());
+    let st = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
         crate::monitor::cage::query_cage_status_once(&st.cage_coordinator)
     })

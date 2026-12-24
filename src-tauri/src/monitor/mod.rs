@@ -31,7 +31,9 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "private-ext")]
+use std::sync::Arc;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 const SELF_SYNC_THROTTLE_MS: u64 = 600_000;

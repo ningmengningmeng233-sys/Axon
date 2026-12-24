@@ -1,6 +1,4 @@
-use crate::state::AppRuntimeState;
 use crate::AppError;
-use std::sync::Arc;
 
 pub(crate) mod app;
 pub(crate) mod approval;
@@ -33,16 +31,6 @@ pub use tunnel::*;
 #[cfg(feature = "private-ext")]
 pub use webquota::*;
 pub use workspace::*;
-
-pub(crate) trait CmdStateExt {
-    fn inner(&self) -> &Arc<AppRuntimeState>;
-}
-impl CmdStateExt for Arc<AppRuntimeState> {
-    #[inline(always)]
-    fn inner(&self) -> &Arc<AppRuntimeState> {
-        self
-    }
-}
 
 pub(crate) trait FromJoinError {
     fn from_join_error(err: tokio::task::JoinError) -> Self;

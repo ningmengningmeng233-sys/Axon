@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, verify_env_shield_window_app_err, CmdStateExt};
+use super::{spawn_blocking_ipc, verify_env_shield_window_app_err};
 use crate::approval_flow::approval_payload_from_request;
 use crate::ball::copy_text_to_clipboard_hidden;
 use crate::config::TunnelKind;
@@ -39,12 +39,12 @@ fn current_webquota_tunnel_context(state: &AppRuntimeState) -> (Option<String>, 
 pub async fn get_webquota_status(
     state: Arc<AppRuntimeState>,
 ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
-    let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+    let wq_secrets = ensure_webquota_secrets_in_state(&state)?;
     let (wq_cfg, strict_scrub) = {
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
         (cfg.webquota.clone(), cfg.env_shield.strict_media_scrub)
     };
-    let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+    let (tunnel_url, cf_only) = current_webquota_tunnel_context(&state);
     state.webquota_remote.set_cloudflare_only(cf_only);
     state
         .webquota
@@ -67,12 +67,12 @@ pub async fn webquota_enable(
     state: Arc<AppRuntimeState>,
     enabled: bool,
 ) -> Result<crate::webquota::WebQuotaStatus, AppError> {
-    let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+    let wq_secrets = ensure_webquota_secrets_in_state(&state)?;
     let (wq_cfg, strict_scrub) = state.update_config(|cfg| {
         cfg.webquota.enabled = enabled;
         (cfg.webquota.clone(), cfg.env_shield.strict_media_scrub)
     })?;
-    let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+    let (tunnel_url, cf_only) = current_webquota_tunnel_context(&state);
     state.webquota_remote.set_cloudflare_only(cf_only);
     let mut status = if enabled {
         let s = state
@@ -96,7 +96,6 @@ pub async fn webquota_enable(
     Ok(status)
 }
 
-#[tauri::command]
 pub fn webquota_copy_key(
     state: State<'_, Arc<AppRuntimeState>>,
     kind: String,
@@ -113,7 +112,6 @@ pub fn webquota_copy_key(
     Ok(copy_text_to_clipboard_hidden(&key_val))
 }
 
-#[tauri::command]
 pub fn webquota_copy_remote_url(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<bool, AppError> {
@@ -136,7 +134,6 @@ pub fn webquota_copy_remote_url(
     Ok(copy_text_to_clipboard_hidden(&full_url))
 }
 
-#[tauri::command]
 pub fn webquota_rotate_key(
     state: State<'_, Arc<AppRuntimeState>>,
     kind: String,
@@ -163,7 +160,6 @@ pub fn webquota_rotate_key(
         .build_status(&wq_cfg, tunnel_url.as_deref()))
 }
 
-#[tauri::command]
 pub fn webquota_set_remote(
     state: State<'_, Arc<AppRuntimeState>>,
     enabled: bool,
@@ -185,7 +181,7 @@ pub fn webquota_set_remote(
 pub async fn webquota_test_prompt(
     state: Arc<AppRuntimeState>,
 ) -> Result<crate::webquota::WebQuotaTestPromptResult, AppError> {
-    let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+    let wq_secrets = ensure_webquota_secrets_in_state(&state)?;
     state
         .webquota
         .test_prompt(&wq_secrets.local_key)
@@ -209,7 +205,7 @@ pub async fn client_preview(
             crate::webquota::client_tx::ClientAction::Attach
                 | crate::webquota::client_tx::ClientAction::Update
         ) {
-            let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
+            let wq_secrets = ensure_webquota_secrets_in_state(&state).map_err(|e| {
                 crate::webquota::client_tx::ferr(
                     crate::webquota::client_tx::FusionErrorCode::Unavailable,
                     &e.to_string(),
@@ -387,7 +383,7 @@ pub async fn webquota_connect_antigravity(
     target: String,
 ) -> Result<crate::webquota::connect::WebQuotaConnectResult, AppError> {
     let (target_id, paths) = resolve_verified_client_target(&window, &target)?;
-    let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+    let wq_secrets = ensure_webquota_secrets_in_state(&state)?;
     let wq_cfg = state
         .config
         .read()
@@ -414,7 +410,7 @@ pub async fn webquota_connect_antigravity(
         .map_err(|e| AppError::Io(e.message))?;
     let details = commit_client_plan_with_approval(
         app,
-        Arc::clone(state.inner()),
+        Arc::clone(&state),
         plan,
         format!("一键接入 {} 客户端配置", target_id.folder_name()),
         format!(
@@ -469,7 +465,7 @@ pub async fn webquota_revert_antigravity(
         .map_err(|e| AppError::Io(e.message))?;
     let details = commit_client_plan_with_approval(
         app,
-        Arc::clone(state.inner()),
+        Arc::clone(&state),
         plan,
         format!("撤回 {} 网页额度接入配置", target_id.folder_name()),
         format!(
@@ -511,7 +507,7 @@ pub async fn webquota_restore_legacy_backup(
     }
     let details = commit_client_plan_with_approval(
         app,
-        Arc::clone(state.inner()),
+        Arc::clone(&state),
         plan,
         format!("整份恢复 {} 旧版配置备份", target_id.folder_name()),
         format!(
@@ -528,7 +524,6 @@ pub async fn webquota_restore_legacy_backup(
     ))
 }
 
-#[tauri::command]
 pub fn wq_plan(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -570,7 +565,7 @@ pub async fn wq_request_approval(
         .webquota
         .wq_planner()
         .build_approval_binding(&plan_id)?;
-    let sink = make_client_approval_sink(app, Arc::clone(state.inner()));
+    let sink = make_client_approval_sink(app, Arc::clone(&state));
     let decision = state
         .approval_gate
         .request_plan_approval(req, binding, Duration::from_secs(120), sink.as_ref())
@@ -610,7 +605,7 @@ pub async fn wq_apply(
         current_epoch,
     )?;
 
-    let wq_secrets = ensure_webquota_secrets_in_state(state.inner()).map_err(|e| {
+    let wq_secrets = ensure_webquota_secrets_in_state(&state).map_err(|e| {
         crate::webquota::client_tx::ferr(
             crate::webquota::client_tx::FusionErrorCode::Unavailable,
             &e.to_string(),
@@ -635,7 +630,7 @@ pub async fn wq_apply(
                         "retry_later",
                     )
                 })?;
-            let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+            let (tunnel_url, cf_only) = current_webquota_tunnel_context(&state);
             state.webquota_remote.set_cloudflare_only(cf_only);
             let _ = state
                 .webquota
@@ -657,7 +652,7 @@ pub async fn wq_apply(
                         "retry_later",
                     )
                 })?;
-            let (tunnel_url, cf_only) = current_webquota_tunnel_context(state.inner());
+            let (tunnel_url, cf_only) = current_webquota_tunnel_context(&state);
             state.webquota_remote.set_cloudflare_only(cf_only);
             let _ = state.webquota.disable(&wq_cfg, tunnel_url.as_deref()).await;
         }
@@ -751,7 +746,6 @@ pub async fn wq_apply(
     ))
 }
 
-#[tauri::command]
 pub fn wq_snapshot(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -804,7 +798,7 @@ pub async fn webquota_refresh_real_quota(
 ) -> Result<Vec<crate::webquota::real_quota::AccountRealQuota>, AppError> {
     verify_env_shield_window_app_err(&window)?;
     let panel_visible = window.is_visible().unwrap_or(true);
-    let wq_secrets = ensure_webquota_secrets_in_state(state.inner())?;
+    let wq_secrets = ensure_webquota_secrets_in_state(&state)?;
     let wq_cfg = state
         .config
         .read()

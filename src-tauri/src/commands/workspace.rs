@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, CmdStateExt};
+use super::spawn_blocking_ipc;
 use crate::approval_flow::approval_payload_from_request;
 use crate::config::compute_workspace_id;
 use crate::dto::{RollbackSessionResult, SwitchWorkspaceOutcome, WorkspaceRulesPayload};
@@ -17,19 +17,18 @@ pub async fn switch_workspace(
     terminate_old_jobs: bool,
 ) -> Result<SwitchWorkspaceOutcome, AppError> {
     let outcome = crate::workspace::switch_workspace_async(
-        Arc::clone(state.inner()),
+        Arc::clone(&state),
         PathBuf::from(&new_root),
         terminate_old_jobs,
     )
     .await?;
-    emit_ball_state(&app, state.inner(), "");
+    emit_ball_state(&app, &state, "");
     if outcome.switched {
         let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.workspace_id);
     }
     Ok(outcome)
 }
 
-#[tauri::command]
 pub fn toggle_workspace_readonly(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -46,7 +45,6 @@ pub fn toggle_workspace_readonly(
     Ok(actual_ro)
 }
 
-#[tauri::command]
 pub fn set_workspace_trust(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -77,7 +75,6 @@ pub fn set_workspace_trust(
     Ok(now_trusted)
 }
 
-#[tauri::command]
 pub fn set_workspace_full_auto(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -149,7 +146,6 @@ pub async fn add_workspace_folder(
     Ok(true)
 }
 
-#[tauri::command]
 pub fn remove_workspace_folder(
     app: AppHandle, state: State<'_, Arc<AppRuntimeState>>, path: PathBuf,
 ) -> Result<(), AppError> {
@@ -194,15 +190,14 @@ pub async fn pick_workspace_folder(
         .into_path()
         .map_err(|e| AppError::Platform(e.to_string()))?;
     let outcome =
-        crate::workspace::switch_workspace_async(Arc::clone(state.inner()), path_buf, false).await?;
-    emit_ball_state(&app, state.inner(), "");
+        crate::workspace::switch_workspace_async(Arc::clone(&state), path_buf, false).await?;
+    emit_ball_state(&app, &state, "");
     if outcome.switched {
         let _ = app.emit(EVENT_WORKSPACE_CHANGED, &outcome.workspace_id);
     }
     Ok(Some(outcome))
 }
 
-#[tauri::command]
 pub fn open_path_in_explorer(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -230,14 +225,12 @@ pub fn open_path_in_explorer(
         .map_err(|e| AppError::Platform(e.to_string()))
 }
 
-#[tauri::command]
 pub fn get_workspace_rules(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<WorkspaceRulesPayload, AppError> {
     state.get_workspace_rules()
 }
 
-#[tauri::command(rename_all = "snake_case")]
 pub fn save_workspace_rules(
     state: State<'_, Arc<AppRuntimeState>>,
     ignore_text: String,
@@ -250,7 +243,7 @@ pub async fn get_activity_sessions(
     state: Arc<AppRuntimeState>,
     limit: Option<usize>,
 ) -> Result<Vec<ActivitySessionGroup>, String> {
-    let st = Arc::clone(state.inner());
+    let st = Arc::clone(&state);
     let cap = limit.unwrap_or(50).clamp(1, 200);
     tokio::task::spawn_blocking(move || {
         let ws_id = st.active_workspace_id();
@@ -290,7 +283,6 @@ pub async fn rollback_session(
     .await
 }
 
-#[tauri::command]
 pub fn list_recent_checkpoints(
     state: State<'_, Arc<AppRuntimeState>>,
     limit: Option<usize>,

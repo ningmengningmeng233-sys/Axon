@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::Arc;
 use tauri::State;
 
-#[tauri::command]
 pub fn get_recent_logs(state: State<'_, Arc<AppRuntimeState>>) -> Vec<String> {
     let mut logs = state.log_vault.recent_logs();
     if logs.len() > 80 {

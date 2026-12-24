@@ -1,4 +1,3 @@
-use super::CmdStateExt;
 use crate::approval_flow::{
     approval_payload_from_request, focus_or_open_approval, release_kill_switch_and_sync,
     resolve_approval_core, trigger_kill_switch_ui,
@@ -17,11 +16,10 @@ pub async fn trigger_kill_switch(
     state
         .log_vault
         .emit_log("WARN", "kill_switch", "Kill Switch triggered by user");
-    trigger_kill_switch_ui(&app, state.inner());
+    trigger_kill_switch_ui(&app, &state);
     Ok(())
 }
 
-#[tauri::command]
 pub fn release_kill_switch(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -34,7 +32,6 @@ pub fn release_kill_switch(
     emit_ball_done(&app, "已恢复", 1500);
 }
 
-#[tauri::command]
 pub fn get_pending_approval(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Option<ApprovalRequestEventPayload> {
@@ -44,7 +41,6 @@ pub fn get_pending_approval(
         .map(|r| approval_payload_from_request(&r))
 }
 
-#[tauri::command]
 pub fn resolve_approval(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -116,7 +112,6 @@ pub fn resolve_approval(
     Ok(outcome.resolved)
 }
 
-#[tauri::command]
 pub fn revoke_command_prefix(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -144,7 +139,6 @@ pub fn revoke_command_prefix(
     Ok(removed)
 }
 
-#[tauri::command]
 pub fn focus_approval_window(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,

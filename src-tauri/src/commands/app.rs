@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, validate_external_http_url, CmdStateExt};
+use super::{spawn_blocking_ipc, validate_external_http_url};
 use crate::ball::copy_text_to_clipboard_hidden;
 use crate::config::{
     generate_mcp_token_192bit, AppearancePatch, BackgroundImagePayload, WindowBehavior,
@@ -27,12 +27,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-#[tauri::command]
 pub fn get_app_state(state: State<'_, Arc<AppRuntimeState>>) -> AppStateSnapshot {
     state.snapshot()
 }
 
-#[tauri::command]
 pub fn save_settings(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -348,7 +346,6 @@ pub fn save_settings(
     Ok(state.snapshot())
 }
 
-#[tauri::command]
 pub fn start_oauth_pairing(
     state: State<'_, Arc<AppRuntimeState>>,
     ttl_secs: Option<u64>,
@@ -361,7 +358,6 @@ pub fn start_oauth_pairing(
     }
 }
 
-#[tauri::command]
 pub fn revoke_oauth_client(
     state: State<'_, Arc<AppRuntimeState>>,
     client_id: String,
@@ -369,7 +365,6 @@ pub fn revoke_oauth_client(
     state.auth.oauth().revoke_client(&client_id)
 }
 
-#[tauri::command]
 pub fn show_main_panel(app: AppHandle) {
     open_or_focus_main_panel(&app);
 }
@@ -393,7 +388,7 @@ pub async fn apply_legacy_import(
     if let Some(ref ws) = loaded.preview.workspace {
         if ws.is_dir() {
             if let Ok(out) =
-                crate::workspace::switch_workspace_async(Arc::clone(state.inner()), ws.clone(), false)
+                crate::workspace::switch_workspace_async(Arc::clone(&state), ws.clone(), false)
                     .await
             {
                 workspace_applied = out.switched;
@@ -435,7 +430,7 @@ pub async fn apply_legacy_import(
         state.persist_secrets()?;
     }
 
-    emit_ball_state(&app, state.inner(), "");
+    emit_ball_state(&app, &state, "");
     if workspace_applied {
         let _ = app.emit(EVENT_WORKSPACE_CHANGED, state.active_workspace_id());
     }
@@ -448,7 +443,6 @@ pub async fn apply_legacy_import(
     })
 }
 
-#[tauri::command]
 pub fn reset_mcp_token(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -467,13 +461,11 @@ pub fn reset_mcp_token(
     Ok(state.snapshot())
 }
 
-#[tauri::command]
 pub fn get_autostart(app: AppHandle) -> bool {
     use tauri_plugin_autostart::ManagerExt;
     app.autolaunch().is_enabled().unwrap_or(false)
 }
 
-#[tauri::command]
 pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, AppError> {
     use tauri_plugin_autostart::ManagerExt;
     let mgr = app.autolaunch();
@@ -485,14 +477,12 @@ pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, AppError> {
     Ok(mgr.is_enabled().unwrap_or(enabled))
 }
 
-#[tauri::command]
 pub fn quit_app(app: AppHandle) {
     request_graceful_exit(&app);
 }
 
 // === LingoBall × Token-Monitor 二合一新增命令 ===
 
-#[tauri::command]
 pub fn set_window_behavior(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -507,7 +497,6 @@ pub fn set_window_behavior(
     Ok(state.snapshot())
 }
 
-#[tauri::command]
 pub fn update_appearance(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -535,7 +524,6 @@ pub fn update_appearance(
     Ok(state.snapshot())
 }
 
-#[tauri::command]
 pub fn set_toggle_shortcut(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -593,7 +581,6 @@ pub fn set_toggle_shortcut(
     Ok(state.snapshot())
 }
 
-#[tauri::command]
 pub fn set_edge_dock(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -625,7 +612,6 @@ pub fn set_edge_dock(
     Ok(state.snapshot())
 }
 
-#[tauri::command]
 pub fn open_dashboard_window(
     app: AppHandle,
     initial_tab: Option<String>,
@@ -663,7 +649,6 @@ pub fn open_dashboard_window(
     Ok(())
 }
 
-#[tauri::command]
 pub fn close_dashboard_window(app: AppHandle) -> Result<(), AppError> {
     if let Some(win) = app.get_webview_window("dashboard") {
         hide_and_schedule_dashboard_reclaim(&app, &win);
@@ -671,12 +656,10 @@ pub fn close_dashboard_window(app: AppHandle) -> Result<(), AppError> {
     Ok(())
 }
 
-#[tauri::command]
 pub fn copy_text_clipboard(text: String) -> Result<bool, AppError> {
     Ok(copy_text_to_clipboard_hidden(&text))
 }
 
-#[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> Result<(), AppError> {
     let safe_url = validate_external_http_url(&url)?;
     use tauri_plugin_opener::OpenerExt;
@@ -716,7 +699,6 @@ pub async fn check_app_update_cmd(
     Ok(crate::diagnostics::release_check_from_remote_snapshot(&snap))
 }
 
-#[tauri::command]
 pub fn get_remote_config_state(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> crate::remote_config::RemoteConfigStateSnapshot {
@@ -744,7 +726,6 @@ pub async fn refresh_remote_config(
     Ok(snap)
 }
 
-#[tauri::command]
 pub fn get_background_image(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<Option<BackgroundImagePayload>, AppError> {
@@ -764,7 +745,6 @@ pub fn get_background_image(
     crate::config::read_background_image_payload(paths, rev.as_deref())
 }
 
-#[tauri::command]
 pub fn set_background_image(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,

@@ -1,4 +1,3 @@
-use super::CmdStateExt;
 use crate::config::TunnelKind;
 use crate::events::emit_tunnel_lifecycle;
 use crate::hub::proxy_gate::GateConsumer;
@@ -153,7 +152,6 @@ pub async fn get_hub_snapshot(
     Ok(snap)
 }
 
-#[tauri::command]
 pub fn save_hub_services(
     state: State<'_, Arc<AppRuntimeState>>,
     services: Vec<crate::config::HubServiceProfile>,
@@ -225,12 +223,12 @@ pub async fn hub_service_action(
             if prof.kind != "builtin_mcp" {
                 return Err(AppError::Config("仅云电脑连接支持切换免费备用线路".into()));
             }
-            check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
+            check_hub_service_action_gate(&state, &prof.kind, &act)?;
             state.update_config(|cfg| {
                 cfg.tunnel_kind = TunnelKind::Cloudflare;
                 cfg.last_active_tunnel_kind = Some(TunnelKind::Cloudflare);
             })?;
-            start_tunnel_kind_async(app, Arc::clone(state.inner()), TunnelKind::Cloudflare);
+            start_tunnel_kind_async(app, Arc::clone(&state), TunnelKind::Cloudflare);
             Ok(crate::hub::HubActionResult {
                 ok: true,
                 message: "正在打开免注册线路，约 5~10 秒就绪…".to_string(),
@@ -240,7 +238,7 @@ pub async fn hub_service_action(
         }
         "start_local" => {
             if prof.kind == "builtin_mcp" {
-                check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
+                check_hub_service_action_gate(&state, &prof.kind, &act)?;
                 let ts = tokio::task::spawn_blocking(crate::hub::inspect_tailscale_env)
                     .await
                     .map_err(|e| AppError::Io(e.to_string()))?;
@@ -256,7 +254,7 @@ pub async fn hub_service_action(
                     cfg.last_active_tunnel_kind = Some(k);
                     k
                 })?;
-                start_tunnel_kind_async(app, Arc::clone(state.inner()), chosen);
+                start_tunnel_kind_async(app, Arc::clone(&state), chosen);
                 let label = match chosen {
                     TunnelKind::Tailscale => "Tailscale 稳定线路",
                     TunnelKind::Cloudflare => "免注册备用线路",
@@ -289,7 +287,7 @@ pub async fn hub_service_action(
             };
             let is_builtin_mcp = prof.kind == "builtin_mcp";
             if is_builtin_mcp {
-                check_hub_service_action_gate(state.inner(), &prof.kind, &act)?;
+                check_hub_service_action_gate(&state, &prof.kind, &act)?;
             }
             if is_builtin_mcp && mode == "funnel" {
                 state.update_config(|cfg| {
@@ -323,7 +321,7 @@ pub async fn hub_service_action(
             let is_builtin_mcp = prof.kind == "builtin_mcp";
             if is_builtin_mcp {
                 let app_cb = app.clone();
-                let state_cb = Arc::clone(state.inner());
+                let state_cb = Arc::clone(&state);
                 let cb = Arc::new(move |ts: &TunnelState| {
                     emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
                 });
@@ -584,7 +582,6 @@ pub async fn hub_probe_url(
     Ok(crate::hub::probe_hub_url(&url, &proxy_mode).await)
 }
 
-#[tauri::command]
 pub fn generate_qr_svg_cmd(content: String) -> Result<String, AppError> {
     crate::hub::generate_qr_svg(&content)
 }

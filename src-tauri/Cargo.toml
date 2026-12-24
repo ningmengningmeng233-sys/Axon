@@ -27,7 +27,7 @@ tauri-build = { version = "2", features = [] }
 
 [features]
 default = ["private-ext"]
-private-ext = []
+private-ext = ["dep:lingo-media-scrub"]
 custom-protocol = ["tauri/custom-protocol"]
 e2e-test-hooks = []
 fusion-b04 = []
@@ -35,7 +35,7 @@ fusion-p1 = []
 
 [dependencies]
 lingo-core = { path = "crates/lingo-core" }
-lingo-media-scrub = { path = "crates/lingo-media-scrub" }
+lingo-media-scrub = { path = "crates/lingo-media-scrub", optional = true }
 lingo-fingerprint = { path = "crates/lingo-fingerprint" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
@@ -122,6 +122,14 @@ libc = "0.2"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
 
 [profile.release]
 opt-level = "z"

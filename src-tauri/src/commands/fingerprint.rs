@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, CmdStateExt};
+use super::spawn_blocking_ipc;
 use crate::events::EVENT_BRIDGE_FINGERPRINT_UPDATED;
 use crate::mcp::bridge_fingerprint::{BridgePeerProfile, BridgeQuizReport};
 use crate::state::AppRuntimeState;
@@ -49,7 +49,7 @@ pub async fn list_fingerprint_models(
     mut request: crate::fingerprint::EndpointModelsRequest,
 ) -> Result<crate::fingerprint::EndpointModelsResponse, AppError> {
     inject_saved_relay_if_needed(
-        state.inner(),
+        &state,
         &request.endpoint_id,
         &mut request.protocol,
         &mut request.base_url,
@@ -81,7 +81,7 @@ pub async fn run_model_fingerprint(
     mut request: crate::fingerprint::FingerprintProbeRequest,
 ) -> Result<crate::fingerprint::FingerprintReport, AppError> {
     inject_saved_relay_if_needed(
-        state.inner(),
+        &state,
         &request.endpoint_id,
         &mut request.protocol,
         &mut request.base_url,
@@ -110,7 +110,7 @@ pub async fn run_model_speed_test(
     mut req: crate::fingerprint::SpeedTestRequest,
 ) -> Result<crate::fingerprint::SpeedTestReport, String> {
     inject_saved_relay_if_needed(
-        state.inner(),
+        &state,
         &req.endpoint_id,
         &mut req.protocol,
         &mut req.base_url,
@@ -189,7 +189,6 @@ pub async fn get_bridge_peers(
     Ok(state.bridge_fp.list_peers())
 }
 
-#[tauri::command]
 pub fn get_bridge_quiz_prompt(
     state: State<'_, Arc<AppRuntimeState>>,
     target_name: Option<String>,

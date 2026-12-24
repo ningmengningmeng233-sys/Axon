@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::State;
 
-#[tauri::command]
 pub fn get_gemini_bridge_status(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> crate::native_host::GeminiBridgeStatus {
@@ -25,7 +24,6 @@ pub fn get_gemini_bridge_status(
     )
 }
 
-#[tauri::command]
 pub fn issue_gemini_path_token(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<GeminiTokenIssueResult, AppError> {
@@ -47,13 +45,11 @@ pub fn issue_gemini_path_token(
     })
 }
 
-#[tauri::command]
 pub fn revoke_gemini_path_token(state: State<'_, Arc<AppRuntimeState>>) -> bool {
     state.auth.revoke_gemini_token();
     true
 }
 
-#[tauri::command]
 pub fn register_gemini_extension_host(
     browser: String,
     extension_id: String,
@@ -61,24 +57,20 @@ pub fn register_gemini_extension_host(
     crate::native_host::register_gemini_extension_host(&browser, &extension_id)
 }
 
-#[tauri::command]
 pub fn open_gemini_extension_folder() -> Result<(), AppError> {
     crate::native_host::open_gemini_extension_folder()
 }
 
-#[tauri::command]
 pub fn list_owner_notes(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Vec<crate::mcp::owner_notes::OwnerNoteItem> {
     state.owner_notes.list_recent(50)
 }
 
-#[tauri::command]
 pub fn cancel_owner_note(state: State<'_, Arc<AppRuntimeState>>, id: String) -> bool {
     state.owner_notes.cancel(&id)
 }
 
-#[tauri::command]
 pub fn enqueue_owner_note(
     state: State<'_, Arc<AppRuntimeState>>,
     client_tag: Option<String>,

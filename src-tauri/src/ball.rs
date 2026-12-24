@@ -5,10 +5,9 @@ use crate::events::{
 };
 use crate::state::AppRuntimeState;
 use crate::tunnel::TunnelState;
-use crate::windows::{open_or_focus_main_panel, show_or_create_window_bg, BALL_MENU_SHOWN_AT_MS};
+use crate::windows::{open_or_focus_main_panel, show_or_create_window_bg};
 use crate::workspace::switch_workspace;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -236,8 +235,10 @@ pub(crate) fn handle_ball_native_drop(app: AppHandle, dropped_path: PathBuf) {
             false,
             Some(Box::new(move |app_ready| {
                 if let Some(menu_win) = app_ready.get_webview_window("ball-menu") {
-                    BALL_MENU_SHOWN_AT_MS
-                        .store(crate::monitor::limits::now_unix_ms(), Ordering::SeqCst);
+                    if let Some(st) = app_ready.try_state::<Arc<AppRuntimeState>>() {
+                        st.windows
+                            .record_ball_menu_shown(crate::monitor::limits::now_unix_ms());
+                    }
                     let ball_win = app_ready.get_webview_window("ball");
                     crate::platform::position_popup_near_ball(
                         &menu_win,

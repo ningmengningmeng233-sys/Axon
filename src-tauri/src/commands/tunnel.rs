@@ -1,4 +1,3 @@
-use super::CmdStateExt;
 use crate::config::TunnelKind;
 use crate::dto::AppStateSnapshot;
 use crate::events::emit_tunnel_lifecycle;
@@ -30,7 +29,7 @@ pub async fn start_tunnel(
         .clone();
     let provider = state.build_tunnel_provider(chosen);
     let app_cb = app.clone();
-    let state_cb = Arc::clone(state.inner());
+    let state_cb = Arc::clone(&state);
     let cb = Arc::new(move |ts: &TunnelState| {
         emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
     });
@@ -53,7 +52,7 @@ pub async fn stop_tunnel(
         .write()
         .unwrap_or_else(|p| p.into_inner()) = None;
     let app_cb = app.clone();
-    let state_cb = Arc::clone(state.inner());
+    let state_cb = Arc::clone(&state);
     let cb = Arc::new(move |ts: &TunnelState| {
         emit_tunnel_lifecycle(&app_cb, &state_cb, ts);
     });
@@ -72,7 +71,6 @@ pub async fn run_net_diag(
     Ok(exec_net_diag(&mode).await)
 }
 
-#[tauri::command]
 pub fn set_auto_reconnect_tunnel(
     state: State<'_, Arc<AppRuntimeState>>,
     enabled: bool,

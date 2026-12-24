@@ -3,7 +3,6 @@ use crate::AppError;
 use std::sync::Arc;
 use tauri::State;
 
-#[tauri::command]
 pub fn list_saved_relays(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Vec<crate::config::SavedRelayInfo> {
@@ -17,7 +16,6 @@ pub fn list_saved_relays(
         .collect()
 }
 
-#[tauri::command]
 pub fn save_relay_station(
     state: State<'_, Arc<AppRuntimeState>>,
     id: Option<String>,
@@ -108,7 +106,6 @@ pub fn save_relay_station(
     Ok(list.iter().map(crate::config::SavedRelayRecord::to_info).collect())
 }
 
-#[tauri::command]
 pub fn delete_saved_relay(
     state: State<'_, Arc<AppRuntimeState>>,
     id: String,
@@ -123,7 +120,6 @@ pub fn delete_saved_relay(
     Ok(list.iter().map(crate::config::SavedRelayRecord::to_info).collect())
 }
 
-#[tauri::command]
 pub fn record_saved_relay_result(
     state: State<'_, Arc<AppRuntimeState>>,
     id: String,

@@ -18,8 +18,7 @@ use crate::tray::{handle_menu_action, start_tunnel_kind_async, trigger_tunnel_to
 use crate::windows::{
     apply_surface_appearance, apply_window_app_icon, embedded_app_icon,
     hide_and_schedule_dashboard_reclaim, open_or_focus_main_panel, request_graceful_exit,
-    show_or_create_window_bg, toggle_main_panel, BALL_MENU_SHOWN_AT_MS, PANEL_BOUNDS_LAST_SAVED_MS,
-    SHUTDOWN_DONE,
+    show_or_create_window_bg, toggle_main_panel,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -114,17 +113,7 @@ pub(crate) fn run() {
                             != Some(bounds);
                         if changed {
                             let now_ms = crate::monitor::limits::now_unix_ms();
-                            let prev = PANEL_BOUNDS_LAST_SAVED_MS.load(Ordering::Relaxed);
-                            if now_ms.saturating_sub(prev) >= 500
-                                && PANEL_BOUNDS_LAST_SAVED_MS
-                                    .compare_exchange(
-                                        prev,
-                                        now_ms,
-                                        Ordering::SeqCst,
-                                        Ordering::Relaxed,
-                                    )
-                                    .is_ok()
-                            {
+                            if st.windows.try_mark_panel_bounds_saved(now_ms, 500) {
                                 if let Err(err) = st.update_config(|cfg| {
                                     cfg.panel_bounds = Some(bounds);
                                 }) {
@@ -193,8 +182,12 @@ pub(crate) fn run() {
                 }
             }
             WindowEvent::Focused(false) if window.label() == "ball-menu" => {
-                let elapsed = crate::monitor::limits::now_unix_ms()
-                    .saturating_sub(BALL_MENU_SHOWN_AT_MS.load(Ordering::SeqCst));
+                let shown_at = window
+                    .app_handle()
+                    .try_state::<Arc<AppRuntimeState>>()
+                    .map(|st| st.windows.ball_menu_shown_at_ms())
+                    .unwrap_or(0);
+                let elapsed = crate::monitor::limits::now_unix_ms().saturating_sub(shown_at);
                 if elapsed > 400 {
                     if let Some(mw) = window.app_handle().get_webview_window("ball-menu") {
                         crate::platform::hide_popup_window(&mw);
@@ -708,7 +701,7 @@ pub(crate) fn run() {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     loop {
-                        if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                        if st_rc.windows.is_shutdown_done() {
                             break;
                         }
                         let mode = st_rc
@@ -728,7 +721,7 @@ pub(crate) fn run() {
                         let total_secs = crate::remote_config::REMOTE_CONFIG_REFRESH_INTERVAL.as_secs();
                         let mut waited = 0u64;
                         while waited < total_secs {
-                            if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                            if st_rc.windows.is_shutdown_done() {
                                 return;
                             }
                             let step = (total_secs - waited).min(30);
@@ -948,7 +941,7 @@ pub(crate) fn run() {
                 let mut last_cursor: Option<(i32, i32)> = None;
                 let mut cursor_idle_ticks: u32 = 0;
                 loop {
-                    if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                    if st_avoid.windows.is_shutdown_done() {
                         break;
                     }
                     let (avoid_enabled, ball_enabled) = {
@@ -1008,15 +1001,18 @@ pub(crate) fn run() {
         Ok(app) => {
             app.run(move |app_handle, event| match event {
                 RunEvent::ExitRequested { api, .. } => {
-                    if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                    let should_graceful = app_handle
+                        .try_state::<Arc<AppRuntimeState>>()
+                        .is_some_and(|st| !st.windows.is_shutdown_done());
+                    if should_graceful {
                         api.prevent_exit();
                         request_graceful_exit(app_handle);
                     }
                 }
                 RunEvent::Exit => {
                     crate::platform::set_keep_awake(false);
-                    if !SHUTDOWN_DONE.load(Ordering::SeqCst) {
-                        if let Some(st_ref) = app_handle.try_state::<Arc<AppRuntimeState>>() {
+                    if let Some(st_ref) = app_handle.try_state::<Arc<AppRuntimeState>>() {
+                        if !st_ref.windows.is_shutdown_done() {
                             let st = Arc::clone(st_ref.inner());
                             st.task_watchdog.stop();
                             st.approval_gate.trigger_kill_switch();

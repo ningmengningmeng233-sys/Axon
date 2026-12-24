@@ -1,5 +1,5 @@
 use super::app::open_dashboard_window;
-use super::{validate_external_http_url, CmdStateExt};
+use super::validate_external_http_url;
 use crate::approval_flow::{
     focus_or_open_approval, release_kill_switch_and_sync, trigger_kill_switch_ui,
 };
@@ -17,22 +17,18 @@ use crate::tray::{handle_menu_action, trigger_tunnel_toggle_async};
 use crate::tunnel::TunnelState;
 use crate::windows::{
     apply_surface_appearance, ball_menu_home_height, show_or_create_window_bg, toggle_main_panel,
-    BALL_MENU_SHOWN_AT_MS,
 };
 use crate::AppError;
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-#[tauri::command]
 pub fn clear_ball_custom_skin(app: AppHandle) {
     let _ = app.emit(EVENT_BALL_CUSTOM_SKIN, "");
 }
 
-#[tauri::command]
 pub fn set_ball_custom_skin(app: AppHandle, data_url: String) -> Result<(), AppError> {
     let trimmed = data_url.trim();
     if trimmed.is_empty() {
@@ -110,7 +106,6 @@ pub async fn pick_shortcut_target(
     }))
 }
 
-#[tauri::command]
 pub fn set_ball_stealth_options(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -136,7 +131,7 @@ pub async fn expand_ball_window(
 ) -> Result<(), AppError> {
     if toggle_panel.unwrap_or(false) {
         if state.approval_gate.pending_count() > 0 {
-            focus_or_open_approval(&app, state.inner());
+            focus_or_open_approval(&app, &state);
         } else {
             toggle_main_panel(&app);
         }
@@ -148,7 +143,6 @@ pub async fn expand_ball_window(
     Ok(())
 }
 
-#[tauri::command]
 pub fn begin_ball_drag(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -184,7 +178,6 @@ pub fn begin_ball_drag(
     )
 }
 
-#[tauri::command]
 pub fn update_ball_drag(app: AppHandle, dx: i32, dy: i32) -> Result<(), AppError> {
     let Some(ball_win) = app.get_webview_window("ball") else {
         return Ok(());
@@ -192,7 +185,6 @@ pub fn update_ball_drag(app: AppHandle, dx: i32, dy: i32) -> Result<(), AppError
     crate::platform::update_ball_drag(&ball_win, dx, dy)
 }
 
-#[tauri::command]
 pub fn end_ball_drag(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -210,12 +202,10 @@ pub fn end_ball_drag(
     Ok(final_pos)
 }
 
-#[tauri::command]
 pub fn get_ball_menu_state(state: State<'_, Arc<AppRuntimeState>>) -> BallMenuState {
     build_ball_menu_state(state.inner())
 }
 
-#[tauri::command]
 pub fn show_ball_context_menu(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -274,7 +264,6 @@ fn open_main_settings_tab(app: &AppHandle, tab: &'static str, double_retry: bool
     );
 }
 
-#[tauri::command]
 pub fn run_ball_menu_action(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -291,10 +280,9 @@ pub fn run_ball_menu_action(
     }
     if let Some(mode) = act.strip_prefix("menu_mode:") {
         if let Some(menu_win) = app.get_webview_window("ball-menu") {
-            BALL_MENU_SHOWN_AT_MS.store(
-                crate::monitor::limits::now_unix_ms(),
-                Ordering::SeqCst,
-            );
+            state
+                .windows
+                .record_ball_menu_shown(crate::monitor::limits::now_unix_ms());
             let ball_win = app.get_webview_window("ball");
             let (w, h) = match mode.trim() {
                 "skins" => (268.0, 322.0),
