@@ -279,6 +279,7 @@ const TOOL_ALIASES: Record<string, string[]> = {
   'cmdc-pak': ['cmdc-pak', 'pak'],
   'hark-gateway': ['hark-gateway', 'hark'],
   'cmdc-pool': ['cmdc-pool', 'cmdc'],
+  'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'],
 };
 
 function resolveToolDownloadInfo(prof: HubServiceProfile, rc: RemoteConfigState | null): { url: string | null; desc: string } {
@@ -452,12 +453,25 @@ export const EXTRA_GATEWAY_PRESETS: readonly HubServiceProfile[] = [
     guide_url: null,
     pinned_in_menu: false,
   },
+  {
+    id: 'antigravity-usage-monitor',
+    name: 'Antigravity 用量监控',
+    kind: 'local_http',
+    port: 8788,
+    launch_path: null,
+    launch_args: [],
+    exposure: 'none',
+    tailscale_port: 0,
+    description: 'Antigravity 实时速率/上下文/5h与周配额面板（仅本机 8788）',
+    guide_url: 'https://github.com/yuhuan-dev/antigravity-usage-monitor',
+    pinned_in_menu: false,
+  },
 ];
 
 export function mergeHubPresets(base: readonly HubServiceProfile[] = []): HubServiceProfile[] {
   const out = [...base];
   for (const p of EXTRA_GATEWAY_PRESETS) {
-    if (!out.some((x) => x.id === p.id || x.port === p.port)) out.push(p);
+    if (!out.some((x) => x.id === p.id)) out.push(p);
   }
   return out;
 }

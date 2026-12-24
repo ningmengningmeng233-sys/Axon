@@ -978,6 +978,19 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: true,
         },
+        HubServiceProfile {
+            id: "antigravity-usage-monitor".to_string(),
+            name: "Antigravity 用量监控".to_string(),
+            kind: "local_http".to_string(),
+            port: 8788,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "none".to_string(),
+            tailscale_port: 0,
+            description: "Antigravity 实时速率/上下文/5h与周配额独立监控面板（默认端口 8788，仅本机使用）".to_string(),
+            guide_url: Some("https://github.com/yuhuan-dev/antigravity-usage-monitor".to_string()),
+            pinned_in_menu: false,
+        },
     ]
 }
 

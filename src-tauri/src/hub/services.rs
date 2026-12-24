@@ -76,6 +76,7 @@ pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
         ],
         "c1-proxy" => &["StarTokenC1Connect.exe"],
         "magpie-codex" => &["magpie-windows-amd64.exe", "magpie.exe"],
+        "antigravity-usage-monitor" => &["standalone.mjs"],
         _ => &[],
     }
 }
@@ -278,8 +279,116 @@ fn detect_service_executable_with_roots(
                 .find(|p| p.is_file())
                 .or_else(|| find_in_path_var(hints, path_var))
         }
+        "antigravity-usage-monitor" => {
+            let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+            let home = dirs::home_dir();
+            detect_usage_monitor_standalone_with_roots(
+                roaming.as_deref(),
+                home.as_deref(),
+                desktop_dir,
+                doc_dir,
+            )
+        }
         _ => None,
     }
+}
+
+pub(crate) fn detect_usage_monitor_standalone_with_roots(
+    roaming_app_data: Option<&Path>,
+    home_dir: Option<&Path>,
+    desktop_dir: Option<&Path>,
+    doc_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(roaming) = roaming_app_data {
+        candidates.push(
+            roaming
+                .join("AGY Lab")
+                .join("gemini")
+                .join("config")
+                .join("plugins")
+                .join("usage-monitor")
+                .join("sidecars")
+                .join("panel")
+                .join("standalone.mjs"),
+        );
+    }
+    if let Some(home) = home_dir {
+        candidates.push(
+            home.join(".gemini")
+                .join("config")
+                .join("plugins")
+                .join("usage-monitor")
+                .join("sidecars")
+                .join("panel")
+                .join("standalone.mjs"),
+        );
+        candidates.push(
+            home.join(".gemini")
+                .join("antigravity")
+                .join("plugins")
+                .join("usage-monitor")
+                .join("sidecars")
+                .join("panel")
+                .join("standalone.mjs"),
+        );
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    for root in [desktop_dir, doc_dir].into_iter().flatten() {
+        for sub in ["antigravity-usage-monitor", "usage-monitor"] {
+            let direct = root
+                .join(sub)
+                .join("sidecars")
+                .join("panel")
+                .join("standalone.mjs");
+            if direct.is_file() {
+                return Some(direct);
+            }
+        }
+        let mut budget = SHALLOW_SCAN_MAX_DIRS / 2;
+        if let Some(found) = find_shallow_file_capped(root, &["standalone.mjs"], 4, &mut budget) {
+            let norm = found.to_string_lossy().to_ascii_lowercase();
+            if norm.contains("usage-monitor") {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn usage_monitor_launch_args_for(
+    script_path: &Path,
+    port: u16,
+    roaming_app_data: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec!["--port".to_string(), port.to_string()];
+    if let Some(roaming) = roaming_app_data {
+        let agy_gemini = roaming.join("AGY Lab").join("gemini");
+        let agy_lab = agy_gemini.join("agy-lab");
+        let under_agy_lab = script_path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("agy lab");
+        if under_agy_lab || agy_lab.is_dir() {
+            args.push("--app-data-dir".to_string());
+            args.push(agy_lab.to_string_lossy().to_string());
+            args.push("--gemini-dir".to_string());
+            args.push(agy_gemini.to_string_lossy().to_string());
+            args.push("--data-dir".to_string());
+            args.push(
+                agy_lab
+                    .join("sidecar_data")
+                    .join("usage-monitor")
+                    .join("panel")
+                    .join("data")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+    }
+    args
 }
 
 fn auto_detect_service_path_uncached(profile: &HubServiceProfile) -> Option<PathBuf> {
@@ -526,6 +635,19 @@ pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: false,
         },
+        HubServiceProfile {
+            id: "antigravity-usage-monitor".into(),
+            name: "Antigravity 用量监控".into(),
+            kind: "local_http".into(),
+            port: 8788,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "none".into(),
+            tailscale_port: 0,
+            description: "Antigravity 实时速率/上下文/5h与周配额独立监控面板（默认端口 8788，仅本机使用）".into(),
+            guide_url: Some("https://github.com/yuhuan-dev/antigravity-usage-monitor".into()),
+            pinned_in_menu: false,
+        },
     ]
 }
 
@@ -572,6 +694,7 @@ pub fn build_fast_service_lights(
                         "cmdc-pool" => "cmdc".to_string(),
                         "c1-proxy" => "c1".to_string(),
                         "magpie-codex" => "magpie".to_string(),
+                        "antigravity-usage-monitor" => "用量".to_string(),
                         _ => prof.name.chars().take(4).collect(),
                     };
                     if prof.kind == "builtin_mcp" {
@@ -674,7 +797,7 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
     }
     let Some(path) = auto_detect_service_path(profile) else {
         return Err(AppError::Config(format!(
-            "还没找到「{}」的程序位置，请先点右侧「指定程序」选中它的 .exe 或 .py 文件。",
+            "还没找到「{}」的程序位置，请先点右侧「指定程序」选中它的 .exe、.py 或 .mjs 文件。",
             profile.name
         )));
     };
@@ -693,6 +816,13 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
         let mut c = hidden_command(&py);
         c.arg(&path);
         c
+    } else if ext == "mjs" || ext == "js" {
+        let node = find_in_path(&["node.exe", "node"]).ok_or_else(|| {
+            AppError::Config("未检测到 Node.js，请先安装 Node.js 22+ 后再启动该监控面板".into())
+        })?;
+        let mut c = hidden_command(&node);
+        c.arg(&path);
+        c
     } else if ext == "cmd" || ext == "bat" {
         let mut c = hidden_command_str("cmd");
         c.arg("/C").arg(&path);
@@ -703,6 +833,13 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
 
     if !profile.launch_args.is_empty() {
         cmd.args(&profile.launch_args);
+    } else if profile.id == "antigravity-usage-monitor" && profile.port > 0 {
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+        cmd.args(usage_monitor_launch_args_for(
+            &path,
+            profile.port,
+            roaming.as_deref(),
+        ));
     }
     if let Some(dir) = parent {
         cmd.current_dir(dir);
@@ -848,6 +985,7 @@ fn resolve_remote_tool_aliases(id: &str) -> &'static [&'static str] {
         "cmdc-pool" => &["cmdc-pool", "cmdc"],
         "c1-proxy" => &["c1-proxy", "c1"],
         "magpie-codex" => &["magpie-codex", "magpie"],
+        "antigravity-usage-monitor" => &["antigravity-usage-monitor", "usage-monitor", "aum"],
         _ => &[],
     }
 }
@@ -1083,5 +1221,69 @@ mod tests {
         assert_eq!(magpie.port, 3425);
         assert_eq!(magpie.kind, "local_http");
         assert_eq!(magpie.exposure, "none");
+
+        let aum = presets
+            .iter()
+            .find(|p| p.id == "antigravity-usage-monitor")
+            .unwrap();
+        assert_eq!(aum.port, 8788);
+        assert_eq!(aum.kind, "local_http");
+        assert_eq!(aum.exposure, "none");
+        assert!(aum
+            .guide_url
+            .as_deref()
+            .is_some_and(|u| u.contains("yuhuan-dev/antigravity-usage-monitor")));
+    }
+
+    #[test]
+    fn detect_usage_monitor_standalone_prefers_agy_lab_then_home_and_builds_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roaming = tmp.path().join("Roaming");
+        let home = tmp.path().join("Home");
+        let agy_script = roaming
+            .join("AGY Lab")
+            .join("gemini")
+            .join("config")
+            .join("plugins")
+            .join("usage-monitor")
+            .join("sidecars")
+            .join("panel")
+            .join("standalone.mjs");
+        let home_script = home
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("usage-monitor")
+            .join("sidecars")
+            .join("panel")
+            .join("standalone.mjs");
+
+        std::fs::create_dir_all(home_script.parent().unwrap()).unwrap();
+        std::fs::write(&home_script, "// standalone").unwrap();
+        let found_home = detect_usage_monitor_standalone_with_roots(
+            Some(&roaming),
+            Some(&home),
+            None,
+            None,
+        );
+        assert_eq!(found_home.as_deref(), Some(home_script.as_path()));
+
+        // When AGY Lab plugin exists, prefer AGY Lab copy and build aligned AGY Lab args.
+        std::fs::create_dir_all(agy_script.parent().unwrap()).unwrap();
+        std::fs::write(&agy_script, "// standalone").unwrap();
+        let found_agy = detect_usage_monitor_standalone_with_roots(
+            Some(&roaming),
+            Some(&home),
+            None,
+            None,
+        );
+        assert_eq!(found_agy.as_deref(), Some(agy_script.as_path()));
+
+        let args = usage_monitor_launch_args_for(&agy_script, 8788, Some(&roaming));
+        assert_eq!(args[0], "--port");
+        assert_eq!(args[1], "8788");
+        assert!(args.iter().any(|a| a == "--app-data-dir"));
+        assert!(args.iter().any(|a| a == "--gemini-dir"));
+        assert!(args.iter().any(|a| a == "--data-dir"));
     }
 }

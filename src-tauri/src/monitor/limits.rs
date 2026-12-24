@@ -5,7 +5,7 @@ use futures_util::future::join_all;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LIMIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1227,7 +1227,545 @@ fn classify_antigravity_probe_miss(attempted_classic_ide_rpc: bool) -> LimitProv
     }
 }
 
+const USAGE_MONITOR_CACHE_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
+const ANTIGRAVITY_PROBE_META_BODY: &str =
+    r#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonHubEntry {
+    https_port: Option<u16>,
+    http_port: Option<u16>,
+    csrf_token: String,
+    mtime_secs: u64,
+}
+
+fn discover_usage_monitor_data_dirs_with_roots(
+    roaming_app_data: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    if let Ok(explicit) = std::env::var("USAGE_MONITOR_DATA_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            dirs_out.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(roaming) = roaming_app_data {
+        let agy_gemini = roaming.join("AGY Lab").join("gemini");
+        dirs_out.push(
+            agy_gemini
+                .join("agy-lab")
+                .join("sidecar_data")
+                .join("usage-monitor")
+                .join("panel")
+                .join("data"),
+        );
+        dirs_out.push(
+            agy_gemini
+                .join("config")
+                .join("plugins")
+                .join("usage-monitor")
+                .join("sidecars")
+                .join("panel")
+                .join(".data"),
+        );
+    }
+    if let Some(home) = home_dir {
+        let gem = home.join(".gemini");
+        for product in ["antigravity", "antigravity-ide", "antigravity-cli"] {
+            dirs_out.push(
+                gem.join(product)
+                    .join("sidecar_data")
+                    .join("usage-monitor")
+                    .join("panel")
+                    .join("data"),
+            );
+        }
+        dirs_out.push(
+            gem.join("config")
+                .join("plugins")
+                .join("usage-monitor")
+                .join("sidecars")
+                .join("panel")
+                .join(".data"),
+        );
+    }
+    dirs_out
+}
+
+fn discover_usage_monitor_ports(data_dirs: &[PathBuf]) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    let mut push_unique = |p: u16| {
+        if p > 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    };
+    if let Ok(raw) = std::env::var("USAGE_MONITOR_STANDALONE_PORT") {
+        if let Ok(p) = raw.trim().parse::<u16>() {
+            push_unique(p);
+        }
+    }
+    for dir in data_dirs {
+        let settings = dir.join("settings.json");
+        if let Ok(raw) = fs::read_to_string(&settings) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(p) = v
+                    .get("standalonePort")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u16::try_from(n).ok())
+                {
+                    push_unique(p);
+                }
+            }
+        }
+    }
+    push_unique(8788);
+    push_unique(8787);
+    ports
+}
+
+fn format_usage_monitor_plan(
+    tier_name: Option<&str>,
+    tier_multiplier: Option<&str>,
+    plan_name: Option<&str>,
+) -> Option<String> {
+    let tn = tier_name.map(str::trim).filter(|s| !s.is_empty());
+    let tm = tier_multiplier.map(str::trim).filter(|s| !s.is_empty());
+    let pn = plan_name.map(str::trim).filter(|s| !s.is_empty());
+    match (tn, tm) {
+        (Some(t), Some(m)) => {
+            if t.to_ascii_lowercase().contains(&m.to_ascii_lowercase()) {
+                Some(t.to_string())
+            } else {
+                Some(format!("{} {}", t, m))
+            }
+        }
+        (Some(t), None) => Some(t.to_string()),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => pn.map(str::to_string),
+    }
+}
+
+fn append_usage_monitor_pool_windows(
+    pool: &Value,
+    out: &mut Vec<LimitWindowItem>,
+    seen_labels: &mut HashSet<String>,
+) {
+    let Some(obj) = pool.as_object() else {
+        return;
+    };
+    if obj.get("isAvailable").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let raw_label = obj
+        .get("poolLabel")
+        .or_else(|| obj.get("poolKey"))
+        .or_else(|| obj.get("family"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_label.is_empty() || raw_label.eq_ignore_ascii_case("unknown") {
+        return;
+    }
+
+    // 5h window
+    if obj.get("has5h").and_then(|v| v.as_bool()) != Some(false) {
+        let rem_5h = num_f64(obj.get("remainingPct").or_else(|| obj.get("remaining5hPct")))
+            .or_else(|| num_f64(obj.get("remainingFraction")).map(|f| f * 100.0))
+            .or_else(|| num_f64(obj.get("usedPct")).map(|u| 100.0 - u));
+        if let Some(rem) = rem_5h {
+            let label_5h = format!("{} 5h", raw_label);
+            if seen_labels.insert(label_5h.to_ascii_lowercase()) {
+                let used = (100.0 - rem).clamp(0.0, 100.0);
+                let reset = parse_timestamp_to_unix_secs(
+                    obj.get("resetTime").or_else(|| obj.get("reset5h")),
+                );
+                out.push(make_window(&label_5h, used, reset, None, None));
+            }
+        }
+    }
+
+    // Weekly window
+    if obj.get("hasWeekly").and_then(|v| v.as_bool()) != Some(false) {
+        let rem_wk = num_f64(
+            obj.get("weeklyRemainingPct")
+                .or_else(|| obj.get("remainingWeeklyPct")),
+        )
+        .or_else(|| num_f64(obj.get("weeklyRemainingFraction")).map(|f| f * 100.0))
+        .or_else(|| num_f64(obj.get("weeklyUsedPct")).map(|u| 100.0 - u));
+        if let Some(rem) = rem_wk {
+            let label_wk = format!("{} 周", raw_label);
+            if seen_labels.insert(label_wk.to_ascii_lowercase()) {
+                let used = (100.0 - rem).clamp(0.0, 100.0);
+                let reset = parse_timestamp_to_unix_secs(
+                    obj.get("weeklyResetTime").or_else(|| obj.get("resetWeekly")),
+                );
+                out.push(make_window(&label_wk, used, reset, None, None));
+            }
+        }
+    }
+}
+
+fn parse_usage_monitor_telemetry_status(
+    body: &Value,
+    extra_history_pools: Option<&[Value]>,
+) -> Option<LimitProviderStatus> {
+    let quotas = body.get("quotas")?.as_object()?;
+    let mut windows = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(pools) = quotas.get("pools").and_then(|v| v.as_array()) {
+        for p in pools {
+            append_usage_monitor_pool_windows(p, &mut windows, &mut seen);
+        }
+    }
+    if let Some(active) = quotas.get("activePool") {
+        append_usage_monitor_pool_windows(active, &mut windows, &mut seen);
+    }
+    if let Some(extra) = extra_history_pools {
+        for p in extra {
+            append_usage_monitor_pool_windows(p, &mut windows, &mut seen);
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+
+    let acct = body.get("account");
+    let plan = format_usage_monitor_plan(
+        acct.and_then(|a| a.get("tierName")).and_then(|v| v.as_str()),
+        acct.and_then(|a| a.get("tierMultiplier"))
+            .and_then(|v| v.as_str()),
+        acct.and_then(|a| a.get("planName")).and_then(|v| v.as_str()),
+    )
+    .or_else(|| Some("Usage Monitor".into()));
+
+    Some(finish_status(
+        "antigravity",
+        "Antigravity",
+        "local_auto".into(),
+        "subscription",
+        plan,
+        windows,
+        "",
+        None,
+        None,
+        None,
+    ))
+}
+
+fn parse_usage_monitor_history_snapshot(
+    body: &Value,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Option<(u64, Option<String>, Vec<Value>)> {
+    let accounts = body.get("accounts")?.as_object()?;
+    let mut best: Option<(u64, Option<String>, Vec<Value>)> = None;
+    for acct in accounts.values() {
+        let Some(snap) = acct.get("latestSnapshot").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let fetched_at = snap
+            .get("fetchedAt")
+            .and_then(|v| v.as_u64())
+            .or_else(|| body.get("updatedAt").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+        if fetched_at > 0 && now_ms > fetched_at && now_ms - fetched_at > max_age_ms {
+            continue;
+        }
+        let Some(pools) = snap.get("pools").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if pools.is_empty() {
+            continue;
+        }
+        let plan = format_usage_monitor_plan(
+            snap.get("tierName").and_then(|v| v.as_str()),
+            snap.get("tierMultiplier").and_then(|v| v.as_str()),
+            snap.get("planName").and_then(|v| v.as_str()),
+        );
+        if best.as_ref().is_none_or(|b| fetched_at >= b.0) {
+            best = Some((fetched_at, plan, pools.clone()));
+        }
+    }
+    best
+}
+
+fn load_freshest_usage_monitor_cache_in_dirs(
+    data_dirs: &[PathBuf],
+    now_ms: u64,
+) -> Option<(Option<String>, Vec<Value>)> {
+    let mut best_hist: Option<(u64, Option<String>, Vec<Value>)> = None;
+    for dir in data_dirs {
+        let hist_path = dir.join("account_quota_history.json");
+        if let Ok(raw) = fs::read_to_string(&hist_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(cand) =
+                    parse_usage_monitor_history_snapshot(&v, now_ms, USAGE_MONITOR_CACHE_MAX_AGE_MS)
+                {
+                    if best_hist.as_ref().is_none_or(|b| cand.0 >= b.0) {
+                        best_hist = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, plan, pools)) = best_hist {
+        return Some((plan, pools));
+    }
+
+    // Fallback: cli-status-snapshot.json
+    let mut best_cli: Option<(u64, Value)> = None;
+    for dir in data_dirs {
+        let snap_path = dir.join("cli-status-snapshot.json");
+        if let Ok(raw) = fs::read_to_string(&snap_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let ts = v
+                    .pointer("/quotas/meta/fetchedAtMs")
+                    .or_else(|| v.get("updatedAtMs"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                if ts > 0 && now_ms > ts && now_ms - ts > USAGE_MONITOR_CACHE_MAX_AGE_MS {
+                    continue;
+                }
+                if let Some(pool) = v.pointer("/quotas/activePool") {
+                    if best_cli.as_ref().is_none_or(|b| ts >= b.0) {
+                        best_cli = Some((ts, pool.clone()));
+                    }
+                }
+            }
+        }
+    }
+    best_cli.map(|(_, pool)| (Some("Usage Monitor".into()), vec![pool]))
+}
+
+async fn probe_antigravity_via_usage_monitor_http(data_dirs: &[PathBuf]) -> Option<LimitProviderStatus> {
+    let ports = discover_usage_monitor_ports(data_dirs);
+    let cli = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(3500))
+        .no_proxy()
+        .build()
+        .ok()?;
+    let cached_pools =
+        load_freshest_usage_monitor_cache_in_dirs(data_dirs, now_unix_ms()).map(|(_, p)| p);
+
+    for port in ports {
+        if !crate::hub::services::is_local_port_open(port) {
+            continue;
+        }
+        let url = format!("http://127.0.0.1:{}/api/telemetry?scope=conversation", port);
+        let Ok(resp) = cli.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = crate::crypto_util::read_json_value(resp).await else {
+            continue;
+        };
+        if let Some(status) = parse_usage_monitor_telemetry_status(&body, cached_pools.as_deref()) {
+            return Some(status);
+        }
+    }
+    None
+}
+
+fn probe_antigravity_via_usage_monitor_cache(data_dirs: &[PathBuf]) -> Option<LimitProviderStatus> {
+    let (plan, pools) = load_freshest_usage_monitor_cache_in_dirs(data_dirs, now_unix_ms())?;
+    let mut windows = Vec::new();
+    let mut seen = HashSet::new();
+    for p in &pools {
+        append_usage_monitor_pool_windows(p, &mut windows, &mut seen);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(finish_status(
+        "antigravity",
+        "Antigravity",
+        "local_auto".into(),
+        "subscription",
+        plan.or_else(|| Some("Usage Monitor".into())),
+        windows,
+        "",
+        None,
+        None,
+        None,
+    ))
+}
+
+fn discover_antigravity_daemon_hubs_in_dirs(daemon_dirs: &[PathBuf]) -> Vec<DaemonHubEntry> {
+    let mut out = Vec::new();
+    for dir in daemon_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !(name.starts_with("hub_") && name.ends_with(".json")) {
+                continue;
+            }
+            let mtime_secs = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let csrf = v
+                .get("csrfToken")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let https_port = v
+                .get("httpsPort")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&port| port > 0);
+            let http_port = v
+                .get("httpPort")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&port| port > 0);
+            if https_port.is_none() && http_port.is_none() {
+                continue;
+            }
+            out.push(DaemonHubEntry {
+                https_port,
+                http_port,
+                csrf_token: csrf,
+                mtime_secs,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.mtime_secs.cmp(&a.mtime_secs));
+    out
+}
+
+async fn probe_antigravity_via_daemon_hubs(
+    roaming_app_data: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<LimitProviderStatus> {
+    let mut daemon_dirs = Vec::new();
+    if let Some(roaming) = roaming_app_data {
+        daemon_dirs.push(roaming.join("AGY Lab").join("gemini").join("agy-lab").join("daemon"));
+    }
+    if let Some(home) = home_dir {
+        let gem = home.join(".gemini");
+        for product in ["antigravity", "antigravity-ide", "antigravity-cli"] {
+            daemon_dirs.push(gem.join(product).join("daemon"));
+        }
+    }
+    let hubs = discover_antigravity_daemon_hubs_in_dirs(&daemon_dirs);
+    if hubs.is_empty() {
+        return None;
+    }
+
+    let local_cli = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1200))
+        .no_proxy()
+        .build()
+        .ok()?;
+
+    let mut probed = 0usize;
+    for hub in hubs {
+        if probed >= 4 {
+            break;
+        }
+        let mut candidates: Vec<(&'static str, u16)> = Vec::new();
+        if let Some(hp) = hub.https_port {
+            if crate::hub::services::is_local_port_open(hp) {
+                candidates.push(("https", hp));
+            }
+        }
+        if let Some(p) = hub.http_port {
+            if crate::hub::services::is_local_port_open(p) {
+                candidates.push(("http", p));
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        probed += 1;
+        for (scheme, port) in &candidates {
+            if let Some(body) = call_antigravity_rpc(
+                &local_cli,
+                scheme,
+                *port,
+                &hub.csrf_token,
+                "RetrieveUserQuotaSummary",
+                r#"{"forceRefresh":false}"#,
+            )
+            .await
+            {
+                let windows = parse_antigravity_quota_windows(&body);
+                if !windows.is_empty() {
+                    let plan = call_antigravity_rpc(
+                        &local_cli,
+                        scheme,
+                        *port,
+                        &hub.csrf_token,
+                        "GetUserStatus",
+                        ANTIGRAVITY_PROBE_META_BODY,
+                    )
+                    .await
+                    .and_then(|st| extract_antigravity_plan(&st))
+                    .or_else(|| Some("Local RPC".into()));
+                    return Some(finish_status(
+                        "antigravity",
+                        "Antigravity",
+                        "local_auto".into(),
+                        "subscription",
+                        plan,
+                        windows,
+                        "",
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn probe_antigravity() -> LimitProviderStatus {
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = dirs::home_dir();
+    let um_dirs = discover_usage_monitor_data_dirs_with_roots(roaming.as_deref(), home.as_deref());
+
+    // Tier 0: Live local usage-monitor standalone HTTP API (8788 / 8787 / configured standalonePort)
+    if let Some(status) = probe_antigravity_via_usage_monitor_http(&um_dirs).await {
+        return status;
+    }
+
+    // Tier 1: Millisecond native Antigravity 2.x daemon/hub_*.json discovery (zero PowerShell, cross-platform)
+    if let Some(status) =
+        probe_antigravity_via_daemon_hubs(roaming.as_deref(), home.as_deref()).await
+    {
+        return status;
+    }
+
+    // Tier 2: Zero-latency usage-monitor local plugin snapshot (works even without standalone HTTP)
+    if let Some(status) = probe_antigravity_via_usage_monitor_cache(&um_dirs) {
+        return status;
+    }
+
+    // Tier 3: Legacy Windows language_server CLI --csrf_token RPC fallback
     #[cfg(windows)]
     {
         if !has_antigravity_process_fast() {
@@ -1407,7 +1945,6 @@ async fn probe_antigravity_inner() -> LimitProviderStatus {
     }
 }
 
-#[cfg(windows)]
 async fn call_antigravity_rpc(
     client: &reqwest::Client,
     scheme: &str,
@@ -1435,7 +1972,6 @@ async fn call_antigravity_rpc(
     crate::crypto_util::read_json_value(resp).await.ok()
 }
 
-#[cfg(windows)]
 fn extract_antigravity_plan(body: &Value) -> Option<String> {
     let candidates = [
         body.pointer("/userStatus/userTier/name"),
@@ -1495,7 +2031,6 @@ fn parse_antigravity_model_config_pools(configs: Option<&Value>) -> Vec<LimitWin
     out
 }
 
-#[cfg(windows)]
 fn parse_antigravity_quota_windows(body: &Value) -> Vec<LimitWindowItem> {
     let summary = body
         .get("response")
@@ -1504,6 +2039,7 @@ fn parse_antigravity_quota_windows(body: &Value) -> Vec<LimitWindowItem> {
     let Some(groups) = summary.get("groups").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
+    let now_s = now_unix_secs();
     let mut out = Vec::new();
     for g in groups {
         let gname = g
@@ -1518,10 +2054,14 @@ fn parse_antigravity_quota_windows(body: &Value) -> Vec<LimitWindowItem> {
             if b.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
                 continue;
             }
-            let frac = num_f64(b.get("remainingFraction")).or_else(|| {
-                b.get("remaining")
-                    .and_then(|r| num_f64(r.get("remainingFraction").or_else(|| r.get("value"))))
-            });
+            let reset = parse_timestamp_to_unix_secs(b.get("resetTime"));
+            let frac = num_f64(b.get("remainingFraction"))
+                .or_else(|| {
+                    b.get("remaining")
+                        .and_then(|r| num_f64(r.get("remainingFraction").or_else(|| r.get("value"))))
+                })
+                // Proto3 omits numeric 0.0 when a quota bucket is fully exhausted; treat a valid future resetTime as 0% remaining.
+                .or_else(|| reset.filter(|&ts| ts > now_s).map(|_| 0.0));
             let Some(rem_frac) = frac else {
                 continue;
             };
@@ -1531,7 +2071,6 @@ fn parse_antigravity_quota_windows(body: &Value) -> Vec<LimitWindowItem> {
                 .or_else(|| b.get("window"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("窗口");
-            let reset = parse_timestamp_to_unix_secs(b.get("resetTime"));
             out.push(make_window(
                 &format!("{} {}", gname, b_label),
                 used,
@@ -3712,5 +4251,117 @@ mod tests {
         assert_eq!(resp2.text().await.unwrap(), "direct-ok");
 
         srv.abort();
+    }
+
+    #[test]
+    fn parse_usage_monitor_telemetry_and_history_handles_multi_pool_and_rejects_unrelated_json() {
+        // Non-usage-monitor response (e.g. cmdc-pak on 8787) must be ignored cleanly
+        let unrelated = serde_json::json!({ "ok": true, "service": "cmdc-pak" });
+        assert!(parse_usage_monitor_telemetry_status(&unrelated, None).is_none());
+
+        let telemetry = serde_json::json!({
+            "account": {
+                "status": "signedIn",
+                "tierName": "Google AI Ultra",
+                "tierMultiplier": "20x",
+                "planName": "20x"
+            },
+            "quotas": {
+                "activePool": {
+                    "poolKey": "Gemini",
+                    "poolLabel": "Gemini",
+                    "isAvailable": true,
+                    "has5h": true,
+                    "hasWeekly": true,
+                    "remainingPct": 84.6,
+                    "weeklyRemainingPct": 50.1,
+                    "resetTime": "2026-12-24T11:27:12Z",
+                    "weeklyResetTime": "2026-12-29T05:10:50Z"
+                }
+            }
+        });
+        let extra = vec![serde_json::json!({
+            "poolKey": "Claude & GPT",
+            "poolLabel": "Claude & GPT",
+            "remainingPct": 0.0,
+            "weeklyRemainingPct": 25.0,
+            "weeklyResetTime": "2026-12-25T14:26:10.000Z"
+        })];
+
+        let st = parse_usage_monitor_telemetry_status(&telemetry, Some(&extra))
+            .expect("expected parsed usage-monitor status");
+        assert_eq!(st.id, "antigravity");
+        assert_eq!(st.credential_source, "local_auto");
+        assert_eq!(st.plan_label.as_deref(), Some("Google AI Ultra 20x"));
+        assert_eq!(st.windows.len(), 4);
+        assert_eq!(st.windows[0].label, "Gemini 5h");
+        assert!((st.windows[0].used_percent - 15.4).abs() < 0.05);
+        assert_eq!(st.windows[1].label, "Gemini 周");
+        assert!((st.windows[1].used_percent - 49.9).abs() < 0.05);
+        assert_eq!(st.windows[2].label, "Claude & GPT 5h");
+        assert!((st.windows[2].used_percent - 100.0).abs() < 0.05);
+        assert_eq!(st.windows[3].label, "Claude & GPT 周");
+        assert!((st.windows[3].used_percent - 75.0).abs() < 0.05);
+
+        // Fresh vs stale history snapshots
+        let now_ms = 2_000_000_000_000u64;
+        let hist = serde_json::json!({
+            "accounts": {
+                "stale@example.com": {
+                    "latestSnapshot": {
+                        "fetchedAt": now_ms - (30 * 3600 * 1000),
+                        "tierName": "Old Tier",
+                        "pools": [{ "poolKey": "Gemini", "remainingPct": 10.0 }]
+                    }
+                },
+                "active@example.com": {
+                    "latestSnapshot": {
+                        "fetchedAt": now_ms - 60_000,
+                        "tierName": "Google AI Ultra",
+                        "tierMultiplier": "20x",
+                        "pools": [{ "poolKey": "Gemini", "remainingPct": 80.0, "weeklyRemainingPct": 60.0 }]
+                    }
+                }
+            }
+        });
+        let parsed_hist =
+            parse_usage_monitor_history_snapshot(&hist, now_ms, USAGE_MONITOR_CACHE_MAX_AGE_MS)
+                .expect("expected fresh snapshot");
+        assert_eq!(parsed_hist.1.as_deref(), Some("Google AI Ultra 20x"));
+        assert_eq!(parsed_hist.2.len(), 1);
+    }
+
+    #[test]
+    fn parse_antigravity_quota_windows_handles_proto3_omitted_zero_and_daemon_hub_discovery() {
+        let future_ts = now_unix_secs() + 7200;
+        let rpc_body = serde_json::json!({
+            "groups": [{
+                "displayName": "Claude & GPT",
+                "buckets": [{
+                    "displayName": "5h",
+                    "resetTime": future_ts
+                }]
+            }]
+        });
+        let windows = parse_antigravity_quota_windows(&rpc_body);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].label, "Claude & GPT 5h");
+        assert!((windows[0].used_percent - 100.0).abs() < 0.01);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("daemon");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("hub_19010.json"),
+            r#"{"pid":1234,"httpsPort":19009,"httpPort":19010,"csrfToken":"tok_abc"}"#,
+        )
+        .unwrap();
+        fs::write(d.join("unrelated.json"), r#"{"httpPort":9999}"#).unwrap();
+
+        let hubs = discover_antigravity_daemon_hubs_in_dirs(&[d]);
+        assert_eq!(hubs.len(), 1);
+        assert_eq!(hubs[0].https_port, Some(19009));
+        assert_eq!(hubs[0].http_port, Some(19010));
+        assert_eq!(hubs[0].csrf_token, "tok_abc");
     }
 }
