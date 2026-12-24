@@ -26,6 +26,8 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [features]
+default = ["private-ext"]
+private-ext = []
 custom-protocol = ["tauri/custom-protocol"]
 e2e-test-hooks = []
 fusion-b04 = []

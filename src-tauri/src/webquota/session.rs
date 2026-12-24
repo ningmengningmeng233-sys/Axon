@@ -52,7 +52,7 @@ pub fn is_google_cookie_domain(domain: &str) -> bool {
     d == "google.com" || d.ends_with(".google.com")
 }
 
-pub fn sanitize_session_payload(
+pub(crate) fn sanitize_session_payload(
     mut p: WebQuotaSessionPayload,
 ) -> Result<WebQuotaSessionPayload, String> {
     p.label = p.label.trim().to_string();
@@ -95,7 +95,7 @@ pub fn sanitize_session_payload(
 /// Computes a privacy-safe deterministic 24-hex identity fingerprint from the stable normalized
 /// account identifier (`label`/email or `authuser` fallback) instead of volatile session cookie
 /// values that rotate on re-login. Still verifies primary Google session cookie presence.
-pub fn derive_session_account_fingerprint(
+pub(crate) fn derive_session_account_fingerprint(
     payload: &WebQuotaSessionPayload,
 ) -> Result<String, String> {
     let has_primary = payload
@@ -121,36 +121,6 @@ pub fn derive_session_account_fingerprint(
     let material = format!("lingohub.wq.account.fp.v2:{}", stable_identity);
     let digest = crate::crypto_util::sha256_hex(material.as_bytes());
     Ok(format!("wqfp_{}", &digest[..24]))
-}
-
-/// Sanitizes incoming browser cookies and enforces the one-account-one-slot anti-mixup guard
-/// before allowing existing WebQuota credentials to be overwritten.
-pub fn verify_and_sanitize_slot_session_sync(
-    payload: WebQuotaSessionPayload,
-    slot: &mut crate::env_shield::slots::AccountSlot,
-    explicit_fingerprint: Option<&str>,
-    incoming_tier: crate::env_shield::slots::ShieldTierGroup,
-) -> Result<WebQuotaSessionPayload, String> {
-    let clean = sanitize_session_payload(payload)?;
-    let fp = match explicit_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => explicit.to_string(),
-        None => derive_session_account_fingerprint(&clean)?,
-    };
-    crate::env_shield::slots::verify_webquota_slot_sync_guard(slot, &fp, incoming_tier).map_err(
-        |alert| match alert {
-            crate::env_shield::slots::SlotSyncAlert::IdentityOrTierDrift { expected, observed } => {
-                format!(
-                    "防掉档/身份变更保护已冻结覆盖：槽位「{}」原绑定身份/档位为 {}，本次同步实测为 {}，已保留旧有效凭证并触发告警",
-                    slot.label, expected, observed
-                )
-            }
-            crate::env_shield::slots::SlotSyncAlert::NodeMissingOrBlocked => format!(
-                "槽位「{}」专属出口节点缺失或处于阻断保护态，已暂停同步凭证",
-                slot.label
-            ),
-        },
-    )?;
-    Ok(clean)
 }
 
 #[cfg(test)]
@@ -246,97 +216,5 @@ mod tests {
         assert!(!dbg_payload.contains(secret_val));
         assert!(dbg_cookie.contains("__Secure-1PSID"));
         assert!(dbg_cookie.contains(".google.com"));
-    }
-
-    #[test]
-    fn slot_session_sync_freezes_on_account_mixup_or_ultra_to_free_drop() {
-        use crate::env_shield::slots::{AccountSlot, ShieldTierGroup, SlotPlatform, SlotSyncAlert};
-
-        let mut slot = AccountSlot {
-            slot_id: "gemini_slot_1".to_string(),
-            platform: SlotPlatform::GeminiWeb,
-            label: "Gemini Ultra#1".to_string(),
-            bound_node_id: Some("us_res".to_string()),
-            dedicated_port: 17901,
-            expected_account_fingerprint: None,
-            last_known_tier: ShieldTierGroup::Unknown,
-            active_alert: None,
-        };
-
-        let acc_a = WebQuotaSessionPayload {
-            authuser: 0,
-            label: "账号 1".to_string(),
-            account_id: Some("alice@gmail.com".to_string()),
-            cookies: vec![
-                mk_cookie("__Secure-1PSID", "psid_account_a", ".google.com"),
-                mk_cookie("SAPISID", "sapisid_account_a", ".google.com"),
-            ],
-        };
-        let clean_a = verify_and_sanitize_slot_session_sync(
-            acc_a.clone(),
-            &mut slot,
-            None,
-            ShieldTierGroup::Ultra,
-        )
-        .expect("initial Ultra bind must succeed");
-        assert_eq!(clean_a.cookies.len(), 2);
-        assert_eq!(slot.last_known_tier, ShieldTierGroup::Ultra);
-        assert!(slot.active_alert.is_none());
-        let bound_fp = slot.expected_account_fingerprint.clone().unwrap();
-        assert!(!bound_fp.contains("sapisid_account_a"));
-
-        // R2-1: Same ordinal label ("账号 1") but swapped real Google account_id -> MUST freeze!
-        let acc_b = WebQuotaSessionPayload {
-            authuser: 0,
-            label: "账号 1".to_string(),
-            account_id: Some("bob@gmail.com".to_string()),
-            cookies: vec![
-                mk_cookie("__Secure-1PSID", "psid_account_b", ".google.com"),
-                mk_cookie("SAPISID", "sapisid_account_b", ".google.com"),
-            ],
-        };
-        let err_mixup =
-            verify_and_sanitize_slot_session_sync(acc_b, &mut slot, None, ShieldTierGroup::Ultra)
-                .expect_err("different account_id under same ordinal label must be blocked");
-        assert!(err_mixup.contains("已冻结覆盖"));
-        assert!(matches!(
-            slot.active_alert,
-            Some(SlotSyncAlert::IdentityOrTierDrift { .. })
-        ));
-        assert_eq!(
-            slot.expected_account_fingerprint.as_deref(),
-            Some(bound_fp.as_str())
-        );
-
-        // Same account A suddenly downgraded from Ultra to Free -> blocked & alert raised!
-        slot.active_alert = None;
-        let err_drop =
-            verify_and_sanitize_slot_session_sync(acc_a.clone(), &mut slot, None, ShieldTierGroup::Free)
-                .expect_err("Ultra -> Free tier drop must freeze overwrite");
-        assert!(err_drop.contains("已冻结覆盖"));
-        assert_eq!(slot.last_known_tier, ShieldTierGroup::Ultra);
-        assert!(matches!(
-            slot.active_alert,
-            Some(SlotSyncAlert::IdentityOrTierDrift { .. })
-        ));
-
-        // Same account A with rotated cookies & case-changed account_id -> MUST succeed!
-        slot.active_alert = None;
-        let acc_a_rotated = WebQuotaSessionPayload {
-            authuser: 0,
-            label: "账号 1".to_string(),
-            account_id: Some("  ALICE@GMAIL.COM ".to_string()),
-            cookies: vec![
-                mk_cookie("__Secure-1PSID", "psid_rotated_new_val", ".google.com"),
-                mk_cookie("APISID", "apisid_rotated_new_val", ".google.com"),
-            ],
-        };
-        assert!(verify_and_sanitize_slot_session_sync(
-            acc_a_rotated,
-            &mut slot,
-            None,
-            ShieldTierGroup::Ultra,
-        )
-        .is_ok());
     }
 }

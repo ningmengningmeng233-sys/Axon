@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import {
   attachGlissePress,
   attachSwitchPulse,
@@ -208,7 +208,16 @@ test('glisse.css, prism_fx.ts, THIRD_PARTY_NOTICES.md and ipc.ts satisfy Glisse 
   const themesSrc = readFileSync(new URL('src/shared/themes.ts', root), 'utf8');
   assert.doesNotMatch(themesSrc, /body\.style\.zoom\s*=/);
 
-  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  const ipcDir = new URL('src/shared/ipc', root);
+  const ipcSrc = [
+    existsSync(new URL('src/shared/ipc.ts', root)) ? readFileSync(new URL('src/shared/ipc.ts', root), 'utf8') : '',
+    ...(existsSync(ipcDir)
+      ? readdirSync(ipcDir)
+          .filter((n) => n.endsWith('.ts') && !n.endsWith('.test.ts'))
+          .sort()
+          .map((n) => readFileSync(new URL(`src/shared/ipc/${n}`, root), 'utf8'))
+      : []),
+  ].join('\n');
   assert.doesNotMatch(ipcSrc, /急停/);
   assert.match(ipcSrc, /allow_similar_prefix/);
   assert.match(ipcSrc, /OAuthPairing/);

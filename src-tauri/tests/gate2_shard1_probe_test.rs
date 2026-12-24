@@ -10,7 +10,6 @@ use lingoball_v2_lib::security::approval::{ApprovalGate, ApprovalRequest};
 use lingoball_v2_lib::security::checkpoint::CheckpointStore;
 use lingoball_v2_lib::security::cmd_guard::{CmdGuard, RiskLevel};
 use lingoball_v2_lib::security::path_guard::PathGuard;
-use lingoball_v2_lib::webquota::relay::WebQuotaRemoteGate;
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
@@ -130,7 +129,7 @@ async fn parent_directory_delete_and_move_must_not_bypass_require_single_approva
         Arc::clone(&auth),
         1,
         Arc::new(PinkyProxyRuntime::default()),
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
     .unwrap();
@@ -219,7 +218,7 @@ async fn edit_file_aborts_on_concurrent_external_drift_during_approval() {
         Arc::clone(&auth),
         1,
         Arc::new(PinkyProxyRuntime::default()),
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
     .unwrap();

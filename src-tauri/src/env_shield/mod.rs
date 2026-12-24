@@ -4,6 +4,7 @@ pub mod diagnostic;
 pub use lingo_media_scrub as meta_scrub;
 pub mod mihomo_bin;
 pub mod net_iface;
+pub mod phone_check;
 pub mod slots;
 pub mod watchdog;
 
@@ -1343,7 +1344,7 @@ impl EnvShieldManager {
             st.slots.len() - 1
         };
 
-        let res = crate::webquota::session::verify_and_sanitize_slot_session_sync(
+        let res = slots::verify_and_sanitize_slot_session_sync(
             payload,
             &mut st.slots[slot_idx],
             None,
@@ -2289,7 +2290,7 @@ impl EnvShieldManager {
         data_dir: Option<&Path>,
     ) -> Result<Vec<EnvCheckItem>, AppError> {
         if target.trim().eq_ignore_ascii_case("phone") {
-            let items = crate::hub::phone::inspect_phone_env_shield_readonly(
+            let items = phone_check::inspect_phone_env_shield_readonly(
                 exe_dir,
                 data_dir,
                 None,

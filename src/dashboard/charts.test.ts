@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import {
   aggregateDailyEntries,
   areaTrendChart,
@@ -493,7 +493,11 @@ test('Track 2D dashboard contracts: Glisse, zero Emoji, units, range=all, cache 
   const root = new URL('../../', import.meta.url);
   const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
   const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
-  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const dashMain = readdirSync(new URL('src/dashboard', root))
+    .filter((n) => n.endsWith('.ts') && !n.endsWith('.test.ts'))
+    .sort()
+    .map((n) => readFileSync(new URL(`src/dashboard/${n}`, root), 'utf8'))
+    .join('\n');
   const fpSrc = readFileSync(new URL('src/dashboard/fingerprint_view.ts', root), 'utf8');
   const bfpSrc = readFileSync(new URL('src/dashboard/bridge_fp_view.ts', root), 'utf8');
 
@@ -1125,7 +1129,11 @@ test('M4 & m7: speed test blocks non-rankable promotion/overwrite and pauses/res
 test('honest bridge evaluation rendering, restrained naming, and no-leakage contracts', () => {
   const root = new URL('../../', import.meta.url);
   const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
-  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const dashMain = readdirSync(new URL('src/dashboard', root))
+    .filter((n) => n.endsWith('.ts') && !n.endsWith('.test.ts'))
+    .sort()
+    .map((n) => readFileSync(new URL(`src/dashboard/${n}`, root), 'utf8'))
+    .join('\n');
   const bfpSrc = readFileSync(new URL('src/dashboard/bridge_fp_view.ts', root), 'utf8');
 
   assert.match(dashHtml, /data-tab="fingerprint"[^>]*>模型验真</);

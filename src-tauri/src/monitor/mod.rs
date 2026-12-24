@@ -316,6 +316,7 @@ pub struct MonitorEngine {
     last_lingoball_today_tokens: AtomicU64,
     first_scan_done: AtomicBool,
     pending_force_rescan: AtomicBool,
+    #[cfg(feature = "private-ext")]
     webquota_usage: RwLock<Option<Arc<crate::webquota::usage::WebQuotaUsageStore>>>,
 }
 
@@ -403,10 +404,12 @@ impl MonitorEngine {
             last_lingoball_today_tokens: AtomicU64::new(initial_lb_tokens),
             first_scan_done: AtomicBool::new(false),
             pending_force_rescan: AtomicBool::new(false),
+            #[cfg(feature = "private-ext")]
             webquota_usage: RwLock::new(None),
         }
     }
 
+    #[cfg(feature = "private-ext")]
     pub fn set_webquota_usage(&self, store: Arc<crate::webquota::usage::WebQuotaUsageStore>) {
         *self
             .webquota_usage
@@ -415,12 +418,19 @@ impl MonitorEngine {
     }
 
     fn webquota_daily_records(&self) -> Vec<DailyClientModelRecord> {
-        self.webquota_usage
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|s| s.to_daily_records())
-            .unwrap_or_default()
+        #[cfg(feature = "private-ext")]
+        {
+            self.webquota_usage
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|s| s.to_daily_records())
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "private-ext"))]
+        {
+            Vec::new()
+        }
     }
 
     pub fn new_in_memory(currency: CurrencyCode) -> Self {
@@ -3027,6 +3037,7 @@ fn main() {{
         assert!(snap.scan_fallback_note.is_none());
     }
 
+    #[cfg(feature = "private-ext")]
     #[test]
     fn monitor_merges_webquota_records() {
         let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);

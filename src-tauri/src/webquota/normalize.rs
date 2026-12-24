@@ -786,7 +786,7 @@ pub fn normalize_chat_request_body_with_media_scrub(
     }
 
     if scrub_media {
-        match crate::env_shield::meta_scrub::scrub_chat_payload_inline_media(
+        match lingo_media_scrub::scrub_chat_payload_inline_media(
             &mut payload,
             strict_media_scrub,
         ) {

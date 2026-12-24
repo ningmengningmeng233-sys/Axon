@@ -161,6 +161,210 @@ impl WebQuotaRemoteGate {
     }
 }
 
+#[derive(Clone)]
+struct WebQuotaRemoteRouteState {
+    gate: Arc<WebQuotaRemoteGate>,
+    auth: Arc<crate::mcp::auth::AuthContext>,
+    service: Arc<crate::mcp::tools::LingoMcpService>,
+}
+
+/// Pluggable HTTP extension mounting `/webquota/{key}` and `/webquota/{key}/{*rest}`
+/// onto the core MCP axum router without creating any core -> webquota dependency.
+pub struct WebQuotaRemoteExtension {
+    gate: Arc<WebQuotaRemoteGate>,
+    auth: Arc<crate::mcp::auth::AuthContext>,
+    service: Arc<crate::mcp::tools::LingoMcpService>,
+}
+
+impl WebQuotaRemoteExtension {
+    pub fn new(
+        gate: Arc<WebQuotaRemoteGate>,
+        auth: Arc<crate::mcp::auth::AuthContext>,
+        service: Arc<crate::mcp::tools::LingoMcpService>,
+    ) -> Self {
+        Self {
+            gate,
+            auth,
+            service,
+        }
+    }
+}
+
+impl crate::mcp::server::HttpExtension for WebQuotaRemoteExtension {
+    fn mount(&self, router: Router) -> Router {
+        let ext_state = WebQuotaRemoteRouteState {
+            gate: Arc::clone(&self.gate),
+            auth: Arc::clone(&self.auth),
+            service: Arc::clone(&self.service),
+        };
+        let ext_router = Router::new()
+            .route("/webquota/{key}", any(webquota_remote_root_handler))
+            .route("/webquota/{key}/{*rest}", any(webquota_remote_subpath_handler))
+            .with_state(ext_state);
+        router.merge(ext_router)
+    }
+}
+
+async fn webquota_remote_root_handler(
+    State(state): State<WebQuotaRemoteRouteState>,
+    axum::extract::Path(key): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    handle_webquota_remote(state, key, None, req).await
+}
+
+async fn webquota_remote_subpath_handler(
+    State(state): State<WebQuotaRemoteRouteState>,
+    axum::extract::Path((key, rest)): axum::extract::Path<(String, String)>,
+    req: Request,
+) -> Response {
+    handle_webquota_remote(state, key, Some(rest), req).await
+}
+
+fn webquota_404() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn handle_webquota_remote(
+    state: WebQuotaRemoteRouteState,
+    path_key: String,
+    subpath: Option<String>,
+    req: Request,
+) -> Response {
+    use crate::mcp::auth::CorsDecision;
+    use crate::mcp::server::{
+        apply_cors_headers, extract_client_ip, has_tunnel_forward_headers, header_str,
+    };
+
+    let redacted_path = if subpath.is_some() {
+        "/webquota/[REDACTED]/..."
+    } else {
+        "/webquota/[REDACTED]"
+    };
+
+    // 1. Duplicate Host / DNS Rebinding protection
+    if req.headers().get_all(header::HOST).iter().count() > 1 {
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {} blocked: multiple Host headers", req.method(), redacted_path),
+        );
+        return webquota_404();
+    }
+
+    let (host, origin, req_cors_hdrs, has_tunnel_fwd, client_ip) = {
+        let headers = req.headers();
+        (
+            header_str(headers, header::HOST).map(ToString::to_string),
+            header_str(headers, header::ORIGIN).map(ToString::to_string),
+            header_str(headers, header::ACCESS_CONTROL_REQUEST_HEADERS).map(ToString::to_string),
+            has_tunnel_forward_headers(headers),
+            extract_client_ip(headers, &state.auth),
+        )
+    };
+
+    let cors = state.auth.check_host_and_cors(
+        host.as_deref(),
+        origin.as_deref(),
+        has_tunnel_fwd,
+        true,
+    );
+    if let CorsDecision::RejectDnsRebinding(reason) = cors {
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {} blocked: {}", req.method(), redacted_path, reason),
+        );
+        return webquota_404();
+    }
+
+    // 2. Kill switch
+    if state.service.inner().approval_gate.is_kill_switched() {
+        return webquota_404();
+    }
+
+    // 3. Reject Cloudflare quick-tunnel / Cf-Connecting-Ip anonymous tunnel requests
+    if req.headers().contains_key("cf-connecting-ip") || state.gate.is_cloudflare_only() {
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {} blocked: cloudflare tunnel rejected", req.method(), redacted_path),
+        );
+        return webquota_404();
+    }
+
+    // 4. Rate limit
+    if state.auth.is_auth_rate_limited(&client_ip) {
+        return webquota_404();
+    }
+
+    // 5. Gate enabled + relay present + constant-time key verification
+    let enabled = state.gate.is_enabled();
+    let relay_opt = state.gate.relay();
+    let key_ok = state.gate.matches_key(&path_key);
+    let Some(relay) = relay_opt.filter(|_| enabled && key_ok) else {
+        state.auth.record_auth_failure(&client_ip);
+        state.service.inner().log_vault.emit_log(
+            "WARN",
+            "webquota_remote",
+            &format!("404 {} {}", req.method(), redacted_path),
+        );
+        return webquota_404();
+    };
+
+    if *req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if origin.is_some() {
+            apply_cors_headers(
+                resp.headers_mut(),
+                origin.as_deref(),
+                req_cors_hdrs.as_deref(),
+            );
+        }
+        return resp;
+    }
+
+    let content_length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if content_length.is_some_and(|n| n > MAX_RELAY_BODY_BYTES as u64) {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds limit").into_response();
+    }
+
+    let base_sub = match subpath {
+        Some(rest) if !rest.is_empty() => format!("/{}", rest.trim_start_matches('/')),
+        _ => "/".to_string(),
+    };
+    let forward_path = match req.uri().query() {
+        Some(q) if !q.is_empty() => format!("{}?{}", base_sub, q),
+        _ => base_sub,
+    };
+
+    let (parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, MAX_RELAY_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds limit").into_response();
+        }
+    };
+
+    let mut resp = relay
+        .forward_authorized(parts.method, forward_path, parts.headers, body_bytes)
+        .await;
+    if matches!(cors, CorsDecision::AllowTunnelCors)
+        || (matches!(cors, CorsDecision::AllowLocal) && origin.is_some())
+    {
+        apply_cors_headers(
+            resp.headers_mut(),
+            origin.as_deref(),
+            req_cors_hdrs.as_deref(),
+        );
+    }
+    resp
+}
+
 pub const DEFAULT_LOCAL_INFLIGHT_LIMIT: usize = 16;
 pub const DEFAULT_LOCAL_RPM_LIMIT: usize = 60;
 pub const DEFAULT_LOCAL_RPH_LIMIT: usize = 1200;

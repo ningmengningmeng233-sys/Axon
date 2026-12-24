@@ -1,0 +1,1132 @@
+mod antigravity;
+mod claude;
+mod codex;
+mod http;
+mod keyed;
+mod local;
+mod newapi;
+mod zai;
+
+use crate::config::StoredLimitCredential;
+use crate::infra::http::is_loopback_url;
+use crate::log_vault::LogVault;
+use crate::monitor::{LimitProviderStatus, LimitWindowItem};
+use futures_util::future::join_all;
+use http::{build_http_client, build_short_http_client};
+use newapi::probe_dsh_endpoint;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct ProviderDescriptor {
+    id: &'static str,
+    label: &'static str,
+}
+
+const PROVIDERS: &[ProviderDescriptor] = &[
+    ProviderDescriptor { id: "claude", label: "Claude Code" },
+    ProviderDescriptor { id: "codex", label: "Codex" },
+    ProviderDescriptor { id: "antigravity", label: "Antigravity" },
+    ProviderDescriptor { id: "cursor", label: "Cursor" },
+    ProviderDescriptor { id: "copilot", label: "GitHub Copilot" },
+    ProviderDescriptor { id: "deepseek", label: "DeepSeek" },
+    ProviderDescriptor { id: "minimax", label: "MiniMax" },
+    ProviderDescriptor { id: "kimi", label: "Kimi" },
+    ProviderDescriptor { id: "zai", label: "Z.ai / GLM" },
+    ProviderDescriptor { id: "openrouter", label: "OpenRouter" },
+    ProviderDescriptor { id: "ollama", label: "Ollama" },
+    ProviderDescriptor { id: "thirdparty", label: "第三方中转 API" },
+];
+
+pub fn default_unconfigured_limits() -> Vec<LimitProviderStatus> {
+    PROVIDERS.iter().map(|p| unconfigured(p.id, p.label)).collect()
+}
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn now_unix_secs() -> i64 {
+    (now_unix_ms() / 1000) as i64
+}
+
+pub fn format_reset_countdown(reset_at_unix: Option<i64>, now_secs: i64) -> String {
+    let Some(target) = reset_at_unix else {
+        return String::new();
+    };
+    let diff = target - now_secs;
+    if diff <= 60 {
+        return "即将重置".to_string();
+    }
+    let days = diff / 86400;
+    let hours = (diff % 86400) / 3600;
+    let mins = (diff % 3600) / 60;
+    if days > 0 {
+        format!("{}d {}h 后重置", days, hours)
+    } else if hours > 0 {
+        format!("{}h {}m 后重置", hours, mins)
+    } else {
+        format!("{}m 后重置", mins)
+    }
+}
+
+fn estimate_burn_rate_per_hour(
+    used_percent: f64,
+    reset_at_unix: Option<i64>,
+    window_secs: Option<i64>,
+    now_secs: i64,
+) -> Option<f64> {
+    let (reset, span) = (reset_at_unix?, window_secs?);
+    if span <= 0 || used_percent <= 0.0 {
+        return None;
+    }
+    let start = reset - span;
+    let elapsed = now_secs - start;
+    if elapsed < 60 || (elapsed < 300 && used_percent < 2.0) {
+        return None;
+    }
+    let hours = elapsed as f64 / 3600.0;
+    let rate = used_percent / hours;
+    if rate.is_finite() && rate > 0.0 {
+        Some((rate * 10.0).round() / 10.0)
+    } else {
+        None
+    }
+}
+
+fn parse_timestamp_to_unix_secs(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        if n <= 0 {
+            return None;
+        }
+        return Some(if n > 20_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() || f <= 0.0 {
+            return None;
+        }
+        let n = f as i64;
+        return Some(if n > 20_000_000_000 { n / 1000 } else { n });
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        if n > 0 {
+            return Some(if n > 20_000_000_000 { n / 1000 } else { n });
+        }
+    }
+    parse_iso8601_utc_secs(s)
+}
+
+/// Parses ISO-8601 UTC / offset timestamps like `2026-11-28T15:30:00Z` or `+08:00`.
+pub fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
+    let raw = s.trim();
+    if raw.len() < 10 {
+        return None;
+    }
+    let y: i64 = raw.get(0..4)?.parse().ok()?;
+    let mo: u32 = raw.get(5..7)?.parse().ok()?;
+    let d: u32 = raw.get(8..10)?.parse().ok()?;
+    let days = crate::token_stats::days_from_civil(y, mo, d);
+    if raw.len() == 10 {
+        return Some(days * 86400);
+    }
+    let rest = raw.get(11..)?;
+    let hh: i64 = rest.get(0..2)?.parse().ok()?;
+    let mm: i64 = rest.get(3..5)?.parse().ok()?;
+    let mut after_hm = rest.get(5..).unwrap_or("");
+    let ss: i64 = if after_hm.starts_with(':') {
+        let s_val = after_hm.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
+        after_hm = after_hm.get(3..).unwrap_or("");
+        s_val
+    } else {
+        0
+    };
+    let mut tz_offset_secs: i64 = 0;
+    if let Some(tz_pos) = after_hm.find(['+', '-']) {
+        let tz = &after_hm[tz_pos..];
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let digits: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 2 {
+            let th: i64 = digits[0..2].parse().unwrap_or(0);
+            let tm: i64 = digits.get(2..4).and_then(|x| x.parse().ok()).unwrap_or(0);
+            tz_offset_secs = sign * (th * 3600 + tm * 60);
+        }
+    }
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss - tz_offset_secs)
+}
+
+fn num_f64(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    if let Some(f) = v.as_f64() {
+        return f.is_finite().then_some(f);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<f64>().ok().filter(|f| f.is_finite());
+    }
+    None
+}
+
+
+fn env_nonempty(keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Ok(v) = std::env::var(k) {
+            let trimmed = v.trim().trim_matches(['"', '\'']);
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_stored_or_env(
+    provider_id: &str,
+    env_keys: &[&str],
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> Option<(String, Option<String>, String)> {
+    if let Some(c) = stored.get(provider_id) {
+        let sec = c.secret.trim();
+        if !sec.is_empty() {
+            return Some((sec.to_string(), c.base_url.clone(), c.source.clone()));
+        }
+    }
+    if let Some(sec) = env_nonempty(env_keys) {
+        return Some((sec, None, "local_auto".to_string()));
+    }
+    None
+}
+
+fn make_window(
+    label: &str,
+    used_percent: f64,
+    reset_at_unix: Option<i64>,
+    window_secs: Option<i64>,
+    balance_text: Option<String>,
+) -> LimitWindowItem {
+    let used = used_percent.clamp(0.0, 100.0);
+    let rem = (100.0 - used).clamp(0.0, 100.0);
+    let now_s = now_unix_secs();
+    LimitWindowItem {
+        label: label.to_string(),
+        used_percent: (used * 10.0).round() / 10.0,
+        remaining_percent: (rem * 10.0).round() / 10.0,
+        reset_at_unix,
+        reset_text: format_reset_countdown(reset_at_unix, now_s),
+        balance_text,
+        burn_rate_per_hour: estimate_burn_rate_per_hour(used, reset_at_unix, window_secs, now_s),
+    }
+}
+
+fn fallback_with_cache(
+    fresh: LimitProviderStatus,
+    previous: Option<&LimitProviderStatus>,
+) -> LimitProviderStatus {
+    if fresh.status == "error" {
+        if let Some(prev) = previous {
+            if (prev.status == "ok" || prev.status == "cached") && !prev.windows.is_empty() {
+                return LimitProviderStatus {
+                    id: fresh.id,
+                    label: fresh.label,
+                    status: "cached".to_string(),
+                    plan_label: prev.plan_label.clone(),
+                    windows: prev.windows.clone(),
+                    error_message: fresh.error_message,
+                    updated_at_ms: prev.updated_at_ms,
+                    has_credential: fresh.has_credential,
+                    credential_source: fresh.credential_source,
+                    unavailable_reason: prev.unavailable_reason.clone(),
+                    billing_mode: prev.billing_mode.clone(),
+                    native_balance: prev.native_balance,
+                    native_currency: prev.native_currency.clone(),
+                    cred_fingerprint: fresh.cred_fingerprint.or_else(|| prev.cred_fingerprint.clone()),
+                };
+            }
+        }
+    }
+    fresh
+}
+
+fn key_fingerprint(raw: &str) -> String {
+    let hex = crate::crypto_util::sha256_hex(raw.trim().as_bytes());
+    hex[..16].to_string()
+}
+
+fn cred_fingerprint_for(key: &str, base_url: Option<&str>) -> String {
+    let mut h = crate::crypto_util::sha256_context();
+    h.update(key.trim().as_bytes());
+    h.update(b"\0");
+    h.update(
+        base_url
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
+    let hex = crate::crypto_util::hex_encode(h.finish().as_ref());
+    hex[..16].to_string()
+}
+
+fn extract_host_from_url(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+fn normalize_provider_base_url(raw: Option<&str>, default_base: &str) -> String {
+    let mut u = raw.unwrap_or("").trim().trim_end_matches('/');
+    if let Some(stripped) = u.strip_suffix("/v1").or_else(|| u.strip_suffix("/V1")) {
+        u = stripped.trim_end_matches('/');
+    }
+    if u.starts_with("http://") || u.starts_with("https://") {
+        u.to_string()
+    } else {
+        default_base.to_string()
+    }
+}
+
+fn unavailable_dsh_status(
+    id: &str,
+    label: &str,
+    has_credential: bool,
+    reason: &str,
+) -> LimitProviderStatus {
+    let mut st = make_status(id, label, "unavailable", has_credential, "local_auto".into(), "unknown");
+    st.unavailable_reason = Some(reason.to_string());
+    st
+}
+
+pub fn sort_limits_soonest_first(limits: &mut [LimitProviderStatus], usd_to_cny: f64) {
+    let fx = if usd_to_cny.is_finite() && usd_to_cny > 0.1 {
+        usd_to_cny
+    } else {
+        7.20
+    };
+    let now_s = now_unix_secs();
+    let key_for = |lim: &LimitProviderStatus| -> (u8, f64) {
+        if lim.status == "unconfigured" {
+            return (6, 0.0);
+        }
+        if lim.status == "unavailable" || lim.unavailable_reason.is_some() {
+            return (5, 0.0);
+        }
+        if lim.status == "error" {
+            return (4, 0.0);
+        }
+        if lim.billing_mode == "unlimited" {
+            return (3, 0.0);
+        }
+
+        // Tier 0: Exhausted
+        let bal_exhausted = lim.native_balance.is_some_and(|b| b <= 0.0);
+        let win_exhausted = lim.windows.iter().any(|w| {
+            w.remaining_percent <= 0.0
+                && !w.balance_text.as_deref().is_some_and(|t| t.contains("无限"))
+        });
+        if bal_exhausted || win_exhausted {
+            return (0, 0.0);
+        }
+
+        // Tier 1: Imminent burn-rate ETA that will actually exhaust before reset
+        // (high-remaining or post-reset ETAs fall through to Tier 2 so they don't
+        // outrank low-remaining pay-as-you-go channels lacking burn-rate telemetry).
+        let min_eta = lim
+            .windows
+            .iter()
+            .filter_map(|w| {
+                let rate = w.burn_rate_per_hour?;
+                if rate > 0.0 && w.remaining_percent > 0.0 {
+                    let eta_hours = w.remaining_percent / rate;
+                    let exhausts_before_reset = match w.reset_at_unix {
+                        Some(reset_s) if reset_s > now_s => {
+                            eta_hours <= ((reset_s - now_s) as f64) / 3600.0
+                        }
+                        Some(_) => false,
+                        None => true,
+                    };
+                    (exhausts_before_reset && eta_hours <= 24.0 && w.remaining_percent <= 50.0)
+                        .then_some(eta_hours)
+                } else {
+                    None
+                }
+            })
+            .reduce(f64::min);
+        if let Some(eta) = min_eta {
+            return (1, eta);
+        }
+
+        // Tier 2: Low balance / low remaining percentage urgency
+        let min_win_rem = lim
+            .windows
+            .iter()
+            .map(|w| w.remaining_percent.clamp(0.0, 100.0))
+            .reduce(f64::min);
+        let bal_urgency = if lim.billing_mode == "payg" {
+            lim.native_balance.map(|bal| {
+                let bal_cny = if lim
+                    .native_currency
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("USD"))
+                {
+                    bal * fx
+                } else {
+                    bal
+                };
+                (bal_cny * 5.0).clamp(0.01, 99.9)
+            })
+        } else {
+            None
+        };
+        let score = match (min_win_rem, bal_urgency) {
+            (Some(w), Some(b)) => {
+                if lim.billing_mode == "payg" && (w - 100.0).abs() < 0.01 {
+                    b
+                } else {
+                    w.min(b)
+                }
+            }
+            (Some(w), None) => w,
+            (None, Some(b)) => b,
+            (None, None) => 100.0,
+        };
+        (2, score)
+    };
+
+    limits.sort_by(|a, b| {
+        let ka = key_for(a);
+        let kb = key_for(b);
+        ka.0.cmp(&kb.0)
+            .then_with(|| ka.1.total_cmp(&kb.1))
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+pub async fn refresh_all_limits(
+    stored: &HashMap<String, StoredLimitCredential>,
+    previous: &[LimitProviderStatus],
+    target_provider: Option<&str>,
+    enabled_providers: &[String],
+    proxy_mode: &crate::config::ProxyMode,
+) -> Vec<LimitProviderStatus> {
+    refresh_all_limits_with_options(
+        stored,
+        previous,
+        target_provider,
+        enabled_providers,
+        proxy_mode,
+        true,
+    )
+    .await
+}
+
+fn should_retry_direct_for_provider(
+    id: &str,
+    has_proxy: bool,
+    fresh_status: &str,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> bool {
+    if !has_proxy || fresh_status != "error" {
+        return false;
+    }
+    if id == "antigravity" {
+        return false;
+    }
+    if id == "ollama" {
+        let has_cloud_cookie = resolve_stored_or_env(
+            "ollama",
+            &["OLLAMA_COOKIE", "TOKEN_MONITOR_OLLAMA_COOKIE"],
+            stored,
+        )
+        .map(|(_, base, _)| !base.as_deref().is_some_and(is_loopback_url))
+        .unwrap_or(false);
+        if !has_cloud_cookie {
+            return false;
+        }
+    }
+    if stored
+        .get(id)
+        .and_then(|c| c.base_url.as_deref())
+        .is_some_and(is_loopback_url)
+    {
+        return false;
+    }
+    true
+}
+
+pub async fn refresh_all_limits_with_options(
+    stored: &HashMap<String, StoredLimitCredential>,
+    previous: &[LimitProviderStatus],
+    target_provider: Option<&str>,
+    enabled_providers: &[String],
+    proxy_mode: &crate::config::ProxyMode,
+    allow_cred_scan: bool,
+) -> Vec<LimitProviderStatus> {
+    let pm = proxy_mode.clone();
+    let proxy_url = tokio::task::spawn_blocking(move || {
+        crate::infra::http::resolve_proxy_url(&pm)
+    })
+    .await
+    .ok()
+    .flatten();
+    let client = build_http_client(proxy_url.as_deref());
+    let direct_client = build_http_client(None);
+    let short_client = build_short_http_client(proxy_url.as_deref());
+    let short_direct_client = build_short_http_client(None);
+    let has_proxy = proxy_url.is_some();
+    let prev_map: HashMap<&str, &LimitProviderStatus> =
+        previous.iter().map(|p| (p.id.as_str(), p)).collect();
+    let enabled_set: std::collections::HashSet<String> = enabled_providers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut tasks = Vec::new();
+    for desc in PROVIDERS {
+        let should_run = match target_provider {
+            Some(target) if !target.trim().is_empty() => desc.id == target.trim(),
+            _ => enabled_set.is_empty() || enabled_set.contains(desc.id),
+        };
+        let cli = client.clone();
+        let d_cli = direct_client.clone();
+        let s_cli = short_client.clone();
+        let s_d_cli = short_direct_client.clone();
+        let stored_clone = stored.clone();
+        let prev_opt = prev_map.get(desc.id).copied().cloned();
+        let id = desc.id;
+        let label = desc.label;
+
+        tasks.push(async move {
+            if !should_run {
+                if let Some(prev) = prev_opt {
+                    return prev;
+                }
+                return unconfigured(id, label);
+            }
+            if !allow_cred_scan
+                && !stored_clone.contains_key(id)
+                && !matches!(id, "antigravity" | "ollama" | "thirdparty")
+            {
+                let mut uncfg = unconfigured(id, label);
+                uncfg.error_message = Some(
+                    "已保护隐私：请在设置「AI 监控与额度账号」开启自动查找，或手动填入连接密码".into(),
+                );
+                return uncfg;
+            }
+            let mut fresh = probe_single_provider(&cli, &s_cli, id, label, &stored_clone).await;
+            if should_retry_direct_for_provider(id, has_proxy, &fresh.status, &stored_clone) {
+                let direct_retry =
+                    probe_single_provider(&d_cli, &s_d_cli, id, label, &stored_clone).await;
+                if direct_retry.status != "error" {
+                    fresh = direct_retry;
+                }
+            }
+            fallback_with_cache(fresh, prev_opt.as_ref())
+        });
+    }
+
+    let targeted = target_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let want_dsh = allow_cred_scan
+        && match targeted {
+            Some(t) => t.starts_with("dsh-"),
+            None => enabled_set.is_empty()
+                || enabled_set.contains("dsh")
+                || enabled_set.iter().any(|s| s.starts_with("dsh-")),
+        };
+
+    // Build seen_host_keys synchronously up front (in-memory/env only) so DSH probing
+    // runs concurrently with built-in providers via tokio::join!.
+    let seen_host_keys: HashSet<(String, String)> = if want_dsh {
+        let mut keys = HashSet::new();
+        if let Some((k, _, _)) =
+            resolve_stored_or_env("deepseek", &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], stored)
+        {
+            keys.insert(("api.deepseek.com".into(), key_fingerprint(&k)));
+        }
+        if let Some((k, _, _)) = resolve_stored_or_env(
+            "openrouter",
+            &["TOKEN_MONITOR_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
+            stored,
+        ) {
+            keys.insert(("openrouter.ai".into(), key_fingerprint(&k)));
+        }
+        if let Some((k, _, _)) =
+            resolve_stored_or_env("minimax", &["MINIMAX_CODING_API_KEY"], stored)
+        {
+            keys.insert(("api.minimaxi.com".into(), key_fingerprint(&k)));
+            keys.insert(("api.minimax.io".into(), key_fingerprint(&k)));
+        }
+        if let Some((k, _, _)) =
+            resolve_stored_or_env("kimi", &["KIMI_CODE_API_KEY", "KIMI_AUTH_TOKEN"], stored)
+        {
+            keys.insert(("api.kimi.com".into(), key_fingerprint(&k)));
+        }
+        keys
+    } else {
+        HashSet::new()
+    };
+
+    let dsh_fut = async {
+        if !want_dsh {
+            return Vec::new();
+        }
+        let mut seen_host_keys = seen_host_keys;
+        let dsh_eps =
+            tokio::task::spawn_blocking(crate::fingerprint::discover_dsh_endpoints_for_limits)
+                .await
+                .unwrap_or_default();
+        let mut dsh_tasks = Vec::new();
+        for ep in dsh_eps {
+            let info = ep.info();
+            if info.id == "dsh-agy-link" {
+                continue;
+            }
+            if let Some(t) = targeted {
+                if info.id != t {
+                    continue;
+                }
+            } else if !enabled_set.is_empty()
+                && !enabled_set.contains(&info.id.to_ascii_lowercase())
+                && !enabled_set.contains("dsh")
+            {
+                continue;
+            }
+            let host = extract_host_from_url(&info.base_url);
+            let raw_key = ep.raw_key().trim().to_string();
+            if !raw_key.is_empty() && !host.is_empty() {
+                if !seen_host_keys.insert((host.clone(), key_fingerprint(&raw_key))) {
+                    continue;
+                }
+            }
+            let cli = client.clone();
+            let d_cli = direct_client.clone();
+            let s_cli = short_client.clone();
+            let s_d_cli = short_direct_client.clone();
+            let prev_opt = prev_map.get(info.id.as_str()).copied().cloned();
+            let id = info.id.clone();
+            let label = info.label.clone();
+            let base_url = info.base_url.clone();
+            let is_local = info.is_local;
+            let has_key = info.has_key;
+            dsh_tasks.push(async move {
+                let mut fresh = probe_dsh_endpoint(
+                    &cli, &s_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
+                )
+                .await;
+                if has_proxy && !is_local && !is_loopback_url(&base_url) && fresh.status == "error"
+                {
+                    let direct_retry = probe_dsh_endpoint(
+                        &d_cli, &s_d_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
+                    )
+                    .await;
+                    if direct_retry.status != "error" {
+                        fresh = direct_retry;
+                    }
+                }
+                fallback_with_cache(fresh, prev_opt.as_ref())
+            });
+        }
+        join_all(dsh_tasks).await
+    };
+
+    let (mut results, dsh_results) = tokio::join!(join_all(tasks), dsh_fut);
+    results.extend(dsh_results);
+
+    if allow_cred_scan {
+        let seen_ids: HashSet<String> = results.iter().map(|r| r.id.clone()).collect();
+        for prev in previous {
+            if !prev.id.starts_with("dsh-") || seen_ids.contains(&prev.id) {
+                continue;
+            }
+            let skipped_by_scope = match targeted {
+                Some(t) => prev.id != t,
+                None => {
+                    !want_dsh
+                        || (!enabled_set.is_empty()
+                            && !enabled_set.contains("dsh")
+                            && !enabled_set.contains(&prev.id.to_ascii_lowercase()))
+                }
+            };
+            if skipped_by_scope {
+                results.push(prev.clone());
+            }
+        }
+    }
+
+    sort_limits_soonest_first(&mut results, 7.20);
+    results
+}
+
+fn probe_single_provider<'a>(
+    client: &'a reqwest::Client,
+    short_client: &'a reqwest::Client,
+    id: &'a str,
+    label: &'a str,
+    stored: &'a HashMap<String, StoredLimitCredential>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = LimitProviderStatus> + Send + 'a>> {
+    match id {
+        "claude" => Box::pin(claude::probe_claude(client, stored)),
+        "codex" => Box::pin(codex::probe_codex(client, stored)),
+        "antigravity" => Box::pin(antigravity::probe_antigravity()),
+        "cursor" => Box::pin(local::probe_cursor(client, stored)),
+        "copilot" => Box::pin(local::probe_copilot(client, stored)),
+        "deepseek" => Box::pin(keyed::probe_deepseek(client, stored)),
+        "minimax" => Box::pin(keyed::probe_minimax(client, stored)),
+        "kimi" => Box::pin(keyed::probe_kimi(client, stored)),
+        "zai" => Box::pin(zai::probe_zai(client, stored)),
+        "openrouter" => Box::pin(keyed::probe_openrouter(client, stored)),
+        "ollama" => Box::pin(local::probe_ollama(client, stored)),
+        "thirdparty" => Box::pin(newapi::probe_thirdparty(short_client, stored)),
+        _ => Box::pin(std::future::ready(unconfigured(id, label))),
+    }
+}
+
+#[inline(never)]
+fn make_status(
+    id: &str,
+    label: &str,
+    status: &str,
+    has_credential: bool,
+    credential_source: String,
+    billing_mode: &str,
+) -> LimitProviderStatus {
+    LimitProviderStatus {
+        id: id.into(),
+        label: label.into(),
+        status: status.into(),
+        plan_label: None,
+        windows: Vec::new(),
+        error_message: None,
+        updated_at_ms: now_unix_ms(),
+        has_credential,
+        credential_source,
+        unavailable_reason: None,
+        billing_mode: billing_mode.into(),
+        native_balance: None,
+        native_currency: None,
+        cred_fingerprint: None,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_status(
+    id: &str,
+    label: &str,
+    source: String,
+    billing_mode: &str,
+    plan_label: Option<String>,
+    windows: Vec<LimitWindowItem>,
+    empty_err: &str,
+    native_balance: Option<f64>,
+    native_currency: Option<String>,
+    cred_fingerprint: Option<String>,
+) -> LimitProviderStatus {
+    let ok = !windows.is_empty();
+    let mut st = make_status(id, label, if ok { "ok" } else { "error" }, true, source, billing_mode);
+    st.plan_label = plan_label;
+    st.error_message = if ok { None } else { Some(empty_err.into()) };
+    st.windows = windows;
+    st.native_balance = native_balance;
+    st.native_currency = native_currency;
+    st.cred_fingerprint = cred_fingerprint;
+    st
+}
+
+
+#[inline(never)]
+fn unconfigured(id: &str, label: &str) -> LimitProviderStatus {
+    make_status(id, label, "unconfigured", false, "none".into(), "unknown")
+}
+
+#[inline(never)]
+fn error_status(id: &str, label: &str, source: String, msg: String) -> LimitProviderStatus {
+    let mut st = make_status(id, label, "error", true, source, "unknown");
+    st.error_message = Some(LogVault::redact(&msg));
+    st
+}
+
+
+#[cfg(test)]
+pub(self) mod tests {
+    use super::*;
+    use super::antigravity::parse_antigravity_ps_line;
+    use super::keyed::{probe_deepseek_with_key, probe_openrouter_with_key};
+    use super::newapi::probe_newapi_with_key;
+
+    pub(super) fn mk_test_lim(
+        id: &str,
+        label: &str,
+        status: &str,
+        billing_mode: &str,
+        rem_pct: Option<f64>,
+        burn: Option<f64>,
+        bal: Option<f64>,
+        cur: Option<&str>,
+    ) -> LimitProviderStatus {
+        let windows = rem_pct
+            .map(|r| {
+                vec![LimitWindowItem {
+                    label: "额度".into(),
+                    used_percent: 100.0 - r,
+                    remaining_percent: r,
+                    reset_at_unix: None,
+                    reset_text: String::new(),
+                    balance_text: None,
+                    burn_rate_per_hour: burn,
+                }]
+            })
+            .unwrap_or_default();
+        LimitProviderStatus {
+            id: id.into(),
+            label: label.into(),
+            status: status.into(),
+            plan_label: None,
+            windows,
+            error_message: None,
+            updated_at_ms: 1000,
+            has_credential: status != "unconfigured",
+            credential_source: "local_auto".into(),
+            unavailable_reason: (status == "unavailable")
+                .then(|| "这个渠道暂时查不到余额".to_string()),
+            billing_mode: billing_mode.into(),
+            native_balance: bal,
+            native_currency: cur.map(|s| s.to_string()),
+            cred_fingerprint: None,
+        }
+    }
+
+
+    #[test]
+    fn sort_limits_soonest_first_orders_exhausted_eta_low_balance_unlimited_err_unavail_uncfg() {
+        let mut items = vec![
+            mk_test_lim("uncfg", "未配置", "unconfigured", "unknown", None, None, None, None),
+            mk_test_lim("unavail", "OpenAI", "unavailable", "unknown", None, None, None, None),
+            mk_test_lim("err", "坏掉的", "error", "unknown", None, None, None, None),
+            mk_test_lim("ollama", "Ollama", "ok", "unlimited", Some(100.0), None, None, None),
+            mk_test_lim("zai", "ZCode", "ok", "subscription", Some(80.0), None, None, None),
+            mk_test_lim("ds_low", "DeepSeek", "ok", "payg", Some(100.0), None, Some(1.5), Some("CNY")),
+            mk_test_lim("claude_slow", "Claude", "ok", "subscription", Some(40.0), Some(5.0), None, None), // 8h
+            mk_test_lim("codex_fast", "Codex", "ok", "subscription", Some(20.0), Some(20.0), None, None), // 1h
+            mk_test_lim("empty", "耗尽", "ok", "subscription", Some(0.0), None, None, None),
+        ];
+
+        sort_limits_soonest_first(&mut items, 7.2);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "empty",
+                "codex_fast",
+                "claude_slow",
+                "ds_low",
+                "zai",
+                "ollama",
+                "err",
+                "unavail",
+                "uncfg"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_limits_soonest_first_demotes_post_reset_and_high_remaining_windows_below_low_payg() {
+        let now = now_unix_secs();
+        let mut zai = mk_test_lim(
+            "zai",
+            "Z.ai / GLM",
+            "ok",
+            "subscription",
+            Some(65.0),
+            Some(11.7),
+            None,
+            None,
+        );
+        zai.windows[0].reset_at_unix = Some(now + 2 * 3600);
+
+        let mut claude_weekly = mk_test_lim(
+            "claude_weekly",
+            "Claude Code",
+            "ok",
+            "subscription",
+            Some(80.0),
+            Some(1.2),
+            None,
+            None,
+        );
+        claude_weekly.windows[0].reset_at_unix = Some(now + 150 * 3600);
+
+        let openrouter = mk_test_lim(
+            "dsh-prov-openrouter-main",
+            "DSH · OpenRouter",
+            "ok",
+            "payg",
+            Some(20.0),
+            None,
+            Some(20.0),
+            Some("USD"),
+        );
+
+        let mut items = vec![claude_weekly, zai, openrouter];
+        sort_limits_soonest_first(&mut items, 7.2);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        let or_idx = ids.iter().position(|&id| id == "dsh-prov-openrouter-main").unwrap();
+        let zai_idx = ids.iter().position(|&id| id == "zai").unwrap();
+        let claude_idx = ids.iter().position(|&id| id == "claude_weekly").unwrap();
+        assert!(or_idx < zai_idx, "openrouter must rank before zai: {:?}", ids);
+        assert!(
+            or_idx < claude_idx,
+            "openrouter must rank before claude_weekly: {:?}",
+            ids
+        );
+        assert_eq!(ids, vec!["dsh-prov-openrouter-main", "zai", "claude_weekly"]);
+
+        // Imminent low-remaining window that truly exhausts before reset stays in Tier 1.
+        let mut codex_imminent = mk_test_lim(
+            "codex_imminent",
+            "Codex",
+            "ok",
+            "subscription",
+            Some(15.0),
+            Some(10.0),
+            None,
+            None,
+        );
+        codex_imminent.windows[0].reset_at_unix = Some(now + 3 * 3600);
+        items.push(codex_imminent);
+        sort_limits_soonest_first(&mut items, 7.2);
+        let ids_with_imminent: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids_with_imminent,
+            vec![
+                "codex_imminent",
+                "dsh-prov-openrouter-main",
+                "zai",
+                "claude_weekly"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_refresh_preserves_unprobed_dsh_when_scan_enabled_and_clears_when_disabled() {
+        let previous = vec![
+            mk_test_lim("deepseek", "DeepSeek", "ok", "payg", Some(80.0), None, Some(12.5), Some("CNY")),
+            mk_test_lim("dsh-prov-demo", "DSH · Demo", "ok", "payg", Some(60.0), None, Some(8.0), Some("CNY")),
+        ];
+        let stored = HashMap::new();
+
+        let kept = refresh_all_limits_with_options(
+            &stored,
+            &previous,
+            Some("deepseek"),
+            &[],
+            &crate::config::ProxyMode::Direct,
+            true,
+        )
+        .await;
+        let demo_kept = kept.iter().find(|p| p.id == "dsh-prov-demo");
+        assert!(demo_kept.is_some(), "expected dsh-prov-demo to be preserved during targeted deepseek refresh");
+        assert_eq!(demo_kept.unwrap().native_balance, Some(8.0));
+
+        let cleared_targeted = refresh_all_limits_with_options(
+            &stored,
+            &previous,
+            Some("deepseek"),
+            &[],
+            &crate::config::ProxyMode::Direct,
+            false,
+        )
+        .await;
+        assert!(
+            cleared_targeted.iter().all(|p| p.id != "dsh-prov-demo"),
+            "expected dsh-prov-demo to be cleared when allow_cred_scan is false"
+        );
+
+        let cleared_enabled = refresh_all_limits_with_options(
+            &stored,
+            &previous,
+            None,
+            &["deepseek".to_string()],
+            &crate::config::ProxyMode::Direct,
+            false,
+        )
+        .await;
+        assert!(
+            cleared_enabled.iter().all(|p| p.id != "dsh-prov-demo"),
+            "expected dsh-prov-demo to be cleared on full/scoped refresh when allow_cred_scan is false"
+        );
+    }
+
+    #[test]
+    fn normalize_provider_base_url_strips_v1_and_falls_back() {
+        assert_eq!(
+            normalize_provider_base_url(Some("http://127.0.0.1:9001/v1/"), "https://api.deepseek.com"),
+            "http://127.0.0.1:9001"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("https://relay.example.com/V1"), "https://openrouter.ai"),
+            "https://relay.example.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("not-a-url"), "https://api.deepseek.com"),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            normalize_provider_base_url(None, "https://openrouter.ai"),
+            "https://openrouter.ai"
+        );
+        // Multibyte UTF-8 characters near tail must never panic on byte slicing
+        assert_eq!(
+            normalize_provider_base_url(Some("https://api.example.com/中1"), "https://api.deepseek.com"),
+            "https://api.example.com/中1"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("https://api.example.com/\u{1F680}"), "https://api.deepseek.com"),
+            "https://api.example.com/\u{1F680}"
+        );
+        assert_eq!(
+            normalize_provider_base_url(Some("https://api.example.com/中/V1/"), "https://api.deepseek.com"),
+            "https://api.example.com/中"
+        );
+    }
+
+    #[tokio::test]
+    async fn nan_and_negative_balances_do_not_clamp_to_zero_or_corrupt_spend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ds_mode = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ds_mode_srv = Arc::clone(&ds_mode);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = ds_mode_srv.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/user/balance" {
+                        match mode {
+                            0 => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"100.000"}]}"#,
+                            1 => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"NaN"}]}"#,
+                            2 => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"-5.00"}]}"#,
+                            _ => r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"0.00"}]}"#,
+                        }
+                    } else if path == "/api/status" {
+                        r#"{"success":true,"data":{"quota_per_unit":500000}}"#
+                    } else if path == "/api/usage/token/" {
+                        r#"{"code":true,"data":{"unlimited_quota":false,"total_available":-500000,"total_used":100}}"#
+                    } else if path == "/api/v1/credits" {
+                        r#"{"data":{"total_credits":10.0,"total_usage":15.0}}"#
+                    } else if path == "/api/v1/key" {
+                        r#"{"data":{"is_free_tier":false,"limit":10.0,"limit_remaining":-2.0}}"#
+                    } else {
+                        r#"{"error":"not found"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cli = build_http_client(None);
+        let short_cli = build_short_http_client(None);
+        let base = format!("http://{}/v1", addr);
+        let mut tracker = crate::monitor::DailySpendTracker::load_or_init(None, "2026-12-07");
+
+        // Baseline 100.000
+        let ok100 = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(ok100.status, "ok");
+        assert_eq!(ok100.native_balance, Some(100.0));
+        tracker.ingest_limits_for_date(&[ok100], "2026-12-07", 1000);
+
+        // NaN must error and NOT update accumulated_spend
+        ds_mode.store(1, Ordering::Relaxed);
+        let nan_res = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(nan_res.status, "error");
+        assert_eq!(nan_res.native_balance, None);
+        tracker.ingest_limits_for_date(&[nan_res], "2026-12-07", 2000);
+
+        // Negative must error and NOT update accumulated_spend
+        ds_mode.store(2, Ordering::Relaxed);
+        let neg_res = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(neg_res.status, "error");
+        assert_eq!(neg_res.native_balance, None);
+        tracker.ingest_limits_for_date(&[neg_res], "2026-12-07", 3000);
+
+        let rec = tracker.disk().channels.get("dsh-ds").unwrap();
+        assert_eq!(rec.last_observed_amount, 100.0);
+        assert_eq!(rec.accumulated_spend, 0.0);
+
+        // Genuine 0.00 still reports ok
+        ds_mode.store(3, Ordering::Relaxed);
+        let zero_res = probe_deepseek_with_key(&cli, "dsh-ds", "DS", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(zero_res.status, "ok");
+        assert_eq!(zero_res.native_balance, Some(0.0));
+
+        // NewAPI negative total_available -> None
+        let na_neg = probe_newapi_with_key(&short_cli, "dsh-na", "NA", "local_auto", "sk-1", &base).await;
+        assert!(na_neg.is_none());
+
+        // OpenRouter over-used / negative remaining -> error
+        let or_neg = probe_openrouter_with_key(&cli, "dsh-or", "OR", "local_auto".into(), "sk-1", Some(&base)).await;
+        assert_eq!(or_neg.status, "error");
+        assert_eq!(or_neg.native_balance, None);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn should_retry_direct_skips_local_probes_and_loopback_urls() {
+        let mut stored = HashMap::new();
+        assert!(!should_retry_direct_for_provider("antigravity", true, "error", &stored));
+        assert!(!should_retry_direct_for_provider("ollama", true, "error", &stored));
+        assert!(should_retry_direct_for_provider("deepseek", true, "error", &stored));
+        assert!(!should_retry_direct_for_provider("deepseek", false, "error", &stored));
+        assert!(!should_retry_direct_for_provider("deepseek", true, "ok", &stored));
+
+        stored.insert(
+            "deepseek".to_string(),
+            StoredLimitCredential {
+                secret: "sk-local".to_string(),
+                base_url: Some("http://127.0.0.1:18080/v1".to_string()),
+                source: "manual".to_string(),
+            },
+        );
+        assert!(!should_retry_direct_for_provider("deepseek", true, "error", &stored));
+
+        let parsed = parse_antigravity_ps_line(
+            r#"20004|28849|"C:\Program Files\Antigravity\language_server.exe" --standalone --override_ide_name antigravity --read_host_bridge_token_from_stdin"#,
+        )
+        .expect("expected stdin bridge AgProc");
+        assert!(parsed.0.has_stdin_bridge_token);
+        assert!(parsed.0.csrf.is_empty());
+        assert!(parsed.0.ext_port.is_none());
+    }
+}

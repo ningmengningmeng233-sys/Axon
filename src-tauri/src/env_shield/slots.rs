@@ -263,6 +263,32 @@ pub fn verify_webquota_slot_sync_guard(
     Ok(())
 }
 
+/// Sanitizes incoming browser cookies and enforces the one-account-one-slot anti-mixup guard
+/// before allowing existing WebQuota credentials to be overwritten.
+pub fn verify_and_sanitize_slot_session_sync(
+    payload: crate::webquota::session::WebQuotaSessionPayload,
+    slot: &mut AccountSlot,
+    explicit_fingerprint: Option<&str>,
+    incoming_tier: ShieldTierGroup,
+) -> Result<crate::webquota::session::WebQuotaSessionPayload, String> {
+    let clean = crate::webquota::session::sanitize_session_payload(payload)?;
+    let fp = match explicit_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => crate::webquota::session::derive_session_account_fingerprint(&clean)?,
+    };
+    verify_webquota_slot_sync_guard(slot, &fp, incoming_tier).map_err(|alert| match alert {
+        SlotSyncAlert::IdentityOrTierDrift { expected, observed } => format!(
+            "防掉档/身份变更保护已冻结覆盖：槽位「{}」原绑定身份/档位为 {}，本次同步实测为 {}，已保留旧有效凭证并触发告警",
+            slot.label, expected, observed
+        ),
+        SlotSyncAlert::NodeMissingOrBlocked => format!(
+            "槽位「{}」专属出口节点缺失或处于阻断保护态，已暂停同步凭证",
+            slot.label
+        ),
+    })?;
+    Ok(clean)
+}
+
 /// Strict whitelist of volatile CLI login/credential files eligible for deletion during reset.
 /// Subdirectories (such as `projects/`, `sessions/`, `todos/`, `skills/`) and non-whitelisted files
 /// (such as `history.jsonl`, `config.toml`, `CLAUDE.md`) are NEVER deleted.
@@ -785,5 +811,108 @@ mod tests {
             orig_settings
         );
         assert!(claude_home.join(".credentials.json").is_file());
+    }
+
+    #[test]
+    fn slot_session_sync_freezes_on_account_mixup_or_ultra_to_free_drop() {
+        use crate::webquota::session::{SessionCookie, WebQuotaSessionPayload};
+
+        let mk_cookie = |name: &str, value: &str, domain: &str| SessionCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain: domain.to_string(),
+            path: "/".to_string(),
+        };
+
+        let mut slot = AccountSlot {
+            slot_id: "gemini_slot_1".to_string(),
+            platform: SlotPlatform::GeminiWeb,
+            label: "Gemini Ultra#1".to_string(),
+            bound_node_id: Some("us_res".to_string()),
+            dedicated_port: 17901,
+            expected_account_fingerprint: None,
+            last_known_tier: ShieldTierGroup::Unknown,
+            active_alert: None,
+        };
+
+        let acc_a = WebQuotaSessionPayload {
+            authuser: 0,
+            label: "账号 1".to_string(),
+            account_id: Some("alice@gmail.com".to_string()),
+            cookies: vec![
+                mk_cookie("__Secure-1PSID", "psid_account_a", ".google.com"),
+                mk_cookie("SAPISID", "sapisid_account_a", ".google.com"),
+            ],
+        };
+        let clean_a = verify_and_sanitize_slot_session_sync(
+            acc_a.clone(),
+            &mut slot,
+            None,
+            ShieldTierGroup::Ultra,
+        )
+        .expect("initial Ultra bind must succeed");
+        assert_eq!(clean_a.cookies.len(), 2);
+        assert_eq!(slot.last_known_tier, ShieldTierGroup::Ultra);
+        assert!(slot.active_alert.is_none());
+        let bound_fp = slot.expected_account_fingerprint.clone().unwrap();
+        assert!(!bound_fp.contains("sapisid_account_a"));
+
+        // R2-1: Same ordinal label ("账号 1") but swapped real Google account_id -> MUST freeze!
+        let acc_b = WebQuotaSessionPayload {
+            authuser: 0,
+            label: "账号 1".to_string(),
+            account_id: Some("bob@gmail.com".to_string()),
+            cookies: vec![
+                mk_cookie("__Secure-1PSID", "psid_account_b", ".google.com"),
+                mk_cookie("SAPISID", "sapisid_account_b", ".google.com"),
+            ],
+        };
+        let err_mixup =
+            verify_and_sanitize_slot_session_sync(acc_b, &mut slot, None, ShieldTierGroup::Ultra)
+                .expect_err("different account_id under same ordinal label must be blocked");
+        assert!(err_mixup.contains("已冻结覆盖"));
+        assert!(matches!(
+            slot.active_alert,
+            Some(SlotSyncAlert::IdentityOrTierDrift { .. })
+        ));
+        assert_eq!(
+            slot.expected_account_fingerprint.as_deref(),
+            Some(bound_fp.as_str())
+        );
+
+        // Same account A suddenly downgraded from Ultra to Free -> blocked & alert raised!
+        slot.active_alert = None;
+        let err_drop = verify_and_sanitize_slot_session_sync(
+            acc_a.clone(),
+            &mut slot,
+            None,
+            ShieldTierGroup::Free,
+        )
+        .expect_err("Ultra -> Free tier drop must freeze overwrite");
+        assert!(err_drop.contains("已冻结覆盖"));
+        assert_eq!(slot.last_known_tier, ShieldTierGroup::Ultra);
+        assert!(matches!(
+            slot.active_alert,
+            Some(SlotSyncAlert::IdentityOrTierDrift { .. })
+        ));
+
+        // Same account A with rotated cookies & case-changed account_id -> MUST succeed!
+        slot.active_alert = None;
+        let acc_a_rotated = WebQuotaSessionPayload {
+            authuser: 0,
+            label: "账号 1".to_string(),
+            account_id: Some("  ALICE@GMAIL.COM ".to_string()),
+            cookies: vec![
+                mk_cookie("__Secure-1PSID", "psid_rotated_new_val", ".google.com"),
+                mk_cookie("APISID", "apisid_rotated_new_val", ".google.com"),
+            ],
+        };
+        assert!(verify_and_sanitize_slot_session_sync(
+            acc_a_rotated,
+            &mut slot,
+            None,
+            ShieldTierGroup::Ultra,
+        )
+        .is_ok());
     }
 }

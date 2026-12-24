@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import {
   computeCageOpenRemainingMs,
   createDashboardCageSection,
@@ -392,7 +392,10 @@ test('helper predicates, 4-theme CSS variables >=12px, sanitization, and no 7th 
 
   const root = new URL('../../', import.meta.url);
   const cageSrc = readFileSync(new URL('src/dashboard/cage.ts', root), 'utf8');
-  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const dashMain = readdirSync(new URL('src/dashboard', root))
+    .filter((n) => n.endsWith('.ts') && !n.endsWith('.test.ts'))
+    .map((n) => readFileSync(new URL(`src/dashboard/${n}`, root), 'utf8'))
+    .join('\n');
   const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
   const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
 

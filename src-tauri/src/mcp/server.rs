@@ -1,6 +1,5 @@
 use crate::mcp::auth::{is_loopback_host, AuthContext, AuthResult, CorsDecision, OAuthError};
 use crate::mcp::tools::LingoMcpService;
-use crate::webquota::relay::{WebQuotaRemoteGate, MAX_RELAY_BODY_BYTES};
 use crate::AppError;
 use axum::{
     body::Body,
@@ -119,6 +118,10 @@ fn normalize_tunnel_host_authority(raw: &str) -> Option<String> {
     })
 }
 
+pub trait HttpExtension: Send + Sync {
+    fn mount(&self, router: Router) -> Router;
+}
+
 pub struct McpServerHandle {
     pub bound_addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -143,7 +146,6 @@ struct ServerState {
     sse_keepalive: Option<Duration>,
     ct: CancellationToken,
     pinky_proxy: Arc<PinkyProxyRuntime>,
-    webquota_remote: Arc<WebQuotaRemoteGate>,
     http_client: reqwest::Client,
 }
 
@@ -222,7 +224,7 @@ pub async fn start_mcp_http_server_with_pinky(
         auth,
         sse_keepalive_secs,
         pinky_proxy,
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
 }
@@ -233,7 +235,7 @@ pub async fn start_mcp_http_server_with_runtimes(
     auth: Arc<AuthContext>,
     sse_keepalive_secs: u64,
     pinky_proxy: Arc<PinkyProxyRuntime>,
-    webquota_remote: Arc<WebQuotaRemoteGate>,
+    http_extension: Option<Arc<dyn HttpExtension>>,
 ) -> Result<McpServerHandle, AppError> {
     let listener = bind_with_fallback(preferred_port).await?;
     let bound_addr = listener
@@ -259,7 +261,6 @@ pub async fn start_mcp_http_server_with_runtimes(
         sse_keepalive: keep_alive,
         ct: ct.clone(),
         pinky_proxy,
-        webquota_remote,
         http_client,
     };
 
@@ -274,8 +275,6 @@ pub async fn start_mcp_http_server_with_runtimes(
         .route("/pinky-mcp/{token}", any(pinky_mcp_token_handler))
         .route("/pinky-mcp/{token}/", any(pinky_mcp_token_handler))
         .route("/pinky-mcp/{token}/{*rest}", any(pinky_mcp_token_subpath_handler))
-        .route("/webquota/{key}", any(webquota_remote_root_handler))
-        .route("/webquota/{key}/{*rest}", any(webquota_remote_subpath_handler))
         .route("/upload", any(pinky_bad_ot_handler))
         .route("/upload/", any(pinky_bad_ot_handler))
         .route("/upload/{*rest}", any(pinky_upload_handler))
@@ -294,6 +293,12 @@ pub async fn start_mcp_http_server_with_runtimes(
         .route("/authorize", any(oauth_authorize_handler))
         .route("/token", any(oauth_token_handler))
         .with_state(state);
+
+    let app = if let Some(ext) = http_extension {
+        ext.mount(app)
+    } else {
+        app
+    };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let ct_bg = ct.clone();
@@ -1768,7 +1773,7 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn extract_client_ip(headers: &HeaderMap, auth: &AuthContext) -> String {
+pub(crate) fn extract_client_ip(headers: &HeaderMap, auth: &AuthContext) -> String {
     let host = header_str(headers, header::HOST);
     if !auth.matches_active_tunnel_host(host) {
         return "local".to_string();
@@ -1788,7 +1793,7 @@ fn extract_client_ip(headers: &HeaderMap, auth: &AuthContext) -> String {
         .unwrap_or_else(|| "tunnel".to_string())
 }
 
-fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+pub(crate) fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
@@ -1805,7 +1810,7 @@ fn accept_header_contains(headers: &HeaderMap, media_type: &str) -> bool {
     })
 }
 
-fn has_tunnel_forward_headers(headers: &HeaderMap) -> bool {
+pub(crate) fn has_tunnel_forward_headers(headers: &HeaderMap) -> bool {
     headers.contains_key("x-forwarded-host")
         || headers.contains_key("x-forwarded-proto")
         || headers.contains_key("forwarded")
@@ -1815,7 +1820,7 @@ fn has_tunnel_forward_headers(headers: &HeaderMap) -> bool {
         || headers.contains_key("tailscale-user-login")
 }
 
-fn apply_cors_headers(
+pub(crate) fn apply_cors_headers(
     headers: &mut HeaderMap,
     origin: Option<&str>,
     requested_headers: Option<&str>,
@@ -1842,169 +1847,13 @@ fn apply_cors_headers(
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
 }
 
-async fn webquota_remote_root_handler(
-    State(state): State<ServerState>,
-    AxumPath(key): AxumPath<String>,
-    req: Request,
-) -> Response {
-    handle_webquota_remote(state, key, None, req).await
-}
-
-async fn webquota_remote_subpath_handler(
-    State(state): State<ServerState>,
-    AxumPath((key, rest)): AxumPath<(String, String)>,
-    req: Request,
-) -> Response {
-    handle_webquota_remote(state, key, Some(rest), req).await
-}
-
-fn webquota_404() -> Response {
-    (StatusCode::NOT_FOUND, "not found").into_response()
-}
-
-async fn handle_webquota_remote(
-    state: ServerState,
-    path_key: String,
-    subpath: Option<String>,
-    req: Request,
-) -> Response {
-    let redacted_path = if subpath.is_some() {
-        "/webquota/[REDACTED]/..."
-    } else {
-        "/webquota/[REDACTED]"
-    };
-
-    // 1. Duplicate Host / DNS Rebinding protection
-    if req.headers().get_all(header::HOST).iter().count() > 1 {
-        state.service.inner().log_vault.emit_log(
-            "WARN",
-            "webquota_remote",
-            &format!("404 {} {} blocked: multiple Host headers", req.method(), redacted_path),
-        );
-        return webquota_404();
-    }
-
-    let (host, origin, req_cors_hdrs, has_tunnel_fwd, client_ip) = {
-        let headers = req.headers();
-        (
-            header_str(headers, header::HOST).map(ToString::to_string),
-            header_str(headers, header::ORIGIN).map(ToString::to_string),
-            header_str(headers, header::ACCESS_CONTROL_REQUEST_HEADERS).map(ToString::to_string),
-            has_tunnel_forward_headers(headers),
-            extract_client_ip(headers, &state.auth),
-        )
-    };
-
-    let cors = state.auth.check_host_and_cors(
-        host.as_deref(),
-        origin.as_deref(),
-        has_tunnel_fwd,
-        true,
-    );
-    if let CorsDecision::RejectDnsRebinding(reason) = cors {
-        state.service.inner().log_vault.emit_log(
-            "WARN",
-            "webquota_remote",
-            &format!("404 {} {} blocked: {}", req.method(), redacted_path, reason),
-        );
-        return webquota_404();
-    }
-
-    // 2. Kill switch
-    if state.service.inner().approval_gate.is_kill_switched() {
-        return webquota_404();
-    }
-
-    // 3. Reject Cloudflare quick-tunnel / Cf-Connecting-Ip anonymous tunnel requests
-    if req.headers().contains_key("cf-connecting-ip") || state.webquota_remote.is_cloudflare_only()
-    {
-        state.service.inner().log_vault.emit_log(
-            "WARN",
-            "webquota_remote",
-            &format!("404 {} {} blocked: cloudflare tunnel rejected", req.method(), redacted_path),
-        );
-        return webquota_404();
-    }
-
-    // 4. Rate limit
-    if state.auth.is_auth_rate_limited(&client_ip) {
-        return webquota_404();
-    }
-
-    // 5. Gate enabled + relay present + constant-time key verification
-    let enabled = state.webquota_remote.is_enabled();
-    let relay_opt = state.webquota_remote.relay();
-    let key_ok = state.webquota_remote.matches_key(&path_key);
-    let Some(relay) = relay_opt.filter(|_| enabled && key_ok) else {
-        state.auth.record_auth_failure(&client_ip);
-        state.service.inner().log_vault.emit_log(
-            "WARN",
-            "webquota_remote",
-            &format!("404 {} {}", req.method(), redacted_path),
-        );
-        return webquota_404();
-    };
-
-    if *req.method() == Method::OPTIONS {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        if origin.is_some() {
-            apply_cors_headers(
-                resp.headers_mut(),
-                origin.as_deref(),
-                req_cors_hdrs.as_deref(),
-            );
-        }
-        return resp;
-    }
-
-    let content_length = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    if content_length.is_some_and(|n| n > MAX_RELAY_BODY_BYTES as u64) {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds limit").into_response();
-    }
-
-    let base_sub = match subpath {
-        Some(rest) if !rest.is_empty() => format!("/{}", rest.trim_start_matches('/')),
-        _ => "/".to_string(),
-    };
-    let forward_path = match req.uri().query() {
-        Some(q) if !q.is_empty() => format!("{}?{}", base_sub, q),
-        _ => base_sub,
-    };
-
-    let (parts, body) = req.into_parts();
-    let body_bytes = match axum::body::to_bytes(body, MAX_RELAY_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(_) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "request payload exceeds limit").into_response();
-        }
-    };
-
-    let mut resp = relay
-        .forward_authorized(parts.method, forward_path, parts.headers, body_bytes)
-        .await;
-    if matches!(cors, CorsDecision::AllowTunnelCors)
-        || (matches!(cors, CorsDecision::AllowLocal) && origin.is_some())
-    {
-        apply_cors_headers(
-            resp.headers_mut(),
-            origin.as_deref(),
-            req_cors_hdrs.as_deref(),
-        );
-    }
-    resp
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "private-ext"))]
 mod tests {
     use super::*;
     use crate::log_vault::LogVault;
     use crate::security::approval::{ApprovalGate, ApprovalRequest};
     use crate::security::checkpoint::CheckpointStore;
-    use crate::webquota::relay::RelayRuntime;
+    use crate::webquota::relay::{RelayRuntime, WebQuotaRemoteExtension, WebQuotaRemoteGate};
     use crate::webquota::usage::WebQuotaUsageStore;
     use std::sync::Mutex as StdMutex;
 
@@ -2051,13 +1900,18 @@ mod tests {
         let remote_gate = Arc::new(WebQuotaRemoteGate::new(false, "remote-secret-123".into()));
         remote_gate.set_relay(Some(rt));
 
+        let ext: Arc<dyn HttpExtension> = Arc::new(WebQuotaRemoteExtension::new(
+            Arc::clone(&remote_gate),
+            Arc::clone(&auth),
+            Arc::clone(&svc),
+        ));
         let srv = start_mcp_http_server_with_runtimes(
             0,
             Arc::clone(&svc),
             Arc::clone(&auth),
             1,
             Arc::new(PinkyProxyRuntime::default()),
-            Arc::clone(&remote_gate),
+            Some(ext),
         )
         .await
         .unwrap();
@@ -2161,13 +2015,18 @@ mod tests {
         let remote_gate = Arc::new(WebQuotaRemoteGate::new(true, "remote-valid-key-abc".into()));
         remote_gate.set_relay(Some(rt));
 
+        let ext: Arc<dyn HttpExtension> = Arc::new(WebQuotaRemoteExtension::new(
+            Arc::clone(&remote_gate),
+            Arc::clone(&auth),
+            Arc::clone(&svc),
+        ));
         let srv = start_mcp_http_server_with_runtimes(
             0,
             Arc::clone(&svc),
             Arc::clone(&auth),
             1,
             Arc::new(PinkyProxyRuntime::default()),
-            Arc::clone(&remote_gate),
+            Some(ext),
         )
         .await
         .unwrap();

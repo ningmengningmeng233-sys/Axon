@@ -155,7 +155,7 @@ impl CageQueryCoordinator {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(crate::webquota::client_tx::ferr(
+            return Err(FusionError::new(
                 FusionErrorCode::Busy,
                 "Cage 状态查询正在进行中，请稍候再试",
                 true,

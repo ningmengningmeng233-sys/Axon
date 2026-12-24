@@ -3,7 +3,7 @@ import { tunnelRetryDelaySeconds } from './logic.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import {
   bindExtraWorkspaces,
   buildHeatmapModel,
@@ -96,6 +96,96 @@ import {
   THEME_PRESETS,
 } from '../shared/themes.ts';
 import { renderBrandIconHtml, resolveBrandIconKey } from '../shared/brand_icons.ts';
+
+const REPO_ROOT_URL = new URL('../../', import.meta.url);
+
+function readDirTsSources(
+  relDir: string,
+  opts: { includeSubdirs?: boolean; exclude?: ReadonlyArray<string> } = {},
+): string {
+  const dirUrl = new URL(`${relDir}/`, REPO_ROOT_URL);
+  if (!existsSync(dirUrl)) return '';
+  const excludeSet = new Set(opts.exclude ?? []);
+  const parts: string[] = [];
+  for (const ent of readdirSync(dirUrl, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (ent.isDirectory()) {
+      if (opts.includeSubdirs) parts.push(readDirTsSources(`${relDir}/${ent.name}`, opts));
+    } else if (ent.name.endsWith('.ts') && !ent.name.endsWith('.test.ts') && !excludeSet.has(ent.name)) {
+      parts.push(readFileSync(new URL(ent.name, dirUrl), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+}
+
+function readPanelSources(exclude?: ReadonlyArray<string>): string {
+  return readDirTsSources('src/panel', { exclude });
+}
+
+function readDashboardSources(): string {
+  return readDirTsSources('src/dashboard');
+}
+
+function readIpcSources(): string {
+  const topUrl = new URL('src/shared/ipc.ts', REPO_ROOT_URL);
+  return [
+    existsSync(topUrl) ? readFileSync(topUrl, 'utf8') : '',
+    readDirTsSources('src/shared/ipc', { includeSubdirs: true }),
+  ].join('\n');
+}
+
+function readRustLibSources(): string {
+  const srcUrl = new URL('src-tauri/src/', REPO_ROOT_URL);
+  const parts: string[] = [];
+  for (const name of [
+    'lib.rs',
+    'ipc.rs',
+    'bootstrap.rs',
+    'dto.rs',
+    'state.rs',
+    'workspace.rs',
+    'ball.rs',
+    'events.rs',
+    'windows.rs',
+    'tray.rs',
+    'approval_flow.rs',
+    'native_backend.rs',
+    'integrity.rs',
+  ]) {
+    const u = new URL(name, srcUrl);
+    if (existsSync(u)) parts.push(readFileSync(u, 'utf8'));
+  }
+  const cmdsUrl = new URL('commands/', srcUrl);
+  if (existsSync(cmdsUrl)) {
+    for (const ent of readdirSync(cmdsUrl, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (ent.isFile() && ent.name.endsWith('.rs')) parts.push(readFileSync(new URL(ent.name, cmdsUrl), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+}
+
+function readRustLimitsSources(): string {
+  const single = new URL('src-tauri/src/monitor/limits.rs', REPO_ROOT_URL);
+  const parts: string[] = existsSync(single) ? [readFileSync(single, 'utf8')] : [];
+  const dirUrl = new URL('src-tauri/src/monitor/limits/', REPO_ROOT_URL);
+  if (existsSync(dirUrl)) {
+    for (const ent of readdirSync(dirUrl, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (ent.isFile() && ent.name.endsWith('.rs')) parts.push(readFileSync(new URL(ent.name, dirUrl), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+}
+
+function collectSrcRelPaths(relDir: string): string[] {
+  const dirUrl = new URL(`${relDir}/`, REPO_ROOT_URL);
+  if (!existsSync(dirUrl)) return [];
+  const out: string[] = [];
+  for (const ent of readdirSync(dirUrl, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = `${relDir}/${ent.name}`;
+    if (ent.isDirectory()) out.push(...collectSrcRelPaths(rel));
+    else if (ent.name.endsWith('.ts') || ent.name.endsWith('.css')) out.push(rel);
+  }
+  return out;
+}
 
 test('panel defines 4 clean period scopes, 5 home modules, heatmap levels, and unified diff lines', () => {
   assert.deepEqual([...PERIOD_SCOPES], ['today', 'last7d', 'last30d', 'all']);
@@ -246,8 +336,8 @@ test('TAURI_EVENTS exposes workspace://changed and merge events for panel/backen
 test('workspace grants connect the panel to IPC and stay hidden in both mini layouts', () => {
   const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
   const css = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
-  const panel = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
-  const shared = readFileSync(new URL('../shared/ipc.ts', import.meta.url), 'utf8');
+  const panel = readPanelSources();
+  const shared = readIpcSources();
   assert.match(html, /class="ws-actions"[^]*?<button id="btn-add-ws"/);
   assert.match(html, /id="ws-extra-bar"[^>]*hidden><\/div>\s*<div id="ws-exceptions-bar"/);
   assert.match(shared, /extra_workspaces\?: string\[\]/);
@@ -1045,8 +1135,8 @@ test('M3 approval window DOM, no-timeout, XSS safety, font sizes >= 12/13px, fir
   }
 
   // Rollback session surfaces first formatted error (e.g. OS trash restore guidance) in panel & dashboard
-  const panelMainTs = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
-  const dashMainTs = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const panelMainTs = readPanelSources();
+  const dashMainTs = readDashboardSources();
   assert.match(panelMainTs, /rollbackSession[\s\S]{0,300}formatIpcError\(res\.errors\[0\]\)/);
   assert.match(dashMainTs, /rollbackSession[\s\S]{0,300}formatIpcError\(res\.errors\[0\]\)/);
 
@@ -1161,8 +1251,8 @@ test('M4 quota defaults, privacy caption, unavailable channel fallback, and ball
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const ballHtml = readFileSync(new URL('ball.html', root), 'utf8');
-  const panelSrc = readFileSync(new URL('../panel/main.ts', import.meta.url), 'utf8');
-  const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
+  const panelSrc = readPanelSources();
+  const dashSrc = readDashboardSources();
 
   assert.match(indexHtml, /本机读取 DSH、Z Code 等配置查余额，绝不上传或保存任何账号密码/);
   assert.doesNotMatch(ballHtml, /id="orb-spend-chip"/);
@@ -1248,9 +1338,9 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
 
   const ballSrc = readFileSync(new URL('../ball/main.ts', import.meta.url), 'utf8');
   const ballCss = readFileSync(new URL('../ball/ball.css', import.meta.url), 'utf8');
-  const panelSrc = readFileSync(new URL('../panel/main.ts', import.meta.url), 'utf8');
+  const panelSrc = readPanelSources(['webquota_view.ts']);
   const logicSrc = readFileSync(new URL('../panel/logic.ts', import.meta.url), 'utf8');
-  const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
+  const dashSrc = readDashboardSources();
   const fpSrc = readFileSync(new URL('../dashboard/fingerprint_view.ts', import.meta.url), 'utf8');
   const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
@@ -1274,10 +1364,10 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
   assert.doesNotMatch(sockHang.message, /[A-Za-z]/);
 
   const wizardSrc = readFileSync(new URL('../panel/hub_wizard.ts', import.meta.url), 'utf8');
-  const limitsRs = readFileSync(new URL('src-tauri/src/monitor/limits.rs', root), 'utf8');
+  const limitsRs = readRustLimitsSources();
   const toolsRs = readFileSync(new URL('src-tauri/src/mcp/tools.rs', root), 'utf8');
   const serverRs = readFileSync(new URL('src-tauri/src/mcp/server.rs', root), 'utf8');
-  const libRs = readFileSync(new URL('src-tauri/src/lib.rs', root), 'utf8');
+  const libRs = readRustLibSources();
   const cfRs = readFileSync(new URL('src-tauri/src/tunnel/cloudflare.rs', root), 'utf8');
 
   assert.doesNotMatch(panelSrc, /已急停 \(只读\)|'只读'|'读写'|粘贴 ngrok 连接密钥|ngrok 已保存|\?\?\s*'ngrok'|\['ngrok',\s*'ngrok'|急停/);
@@ -1304,9 +1394,9 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
 test('M6B Tier 2 fixes: version block banner copy & shared askConfirm modal replaces window.confirm', async () => {
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
-  const ipcSrc = readFileSync(new URL('../shared/ipc.ts', import.meta.url), 'utf8');
-  const panelSrc = readFileSync(new URL('../panel/main.ts', import.meta.url), 'utf8');
-  const dashSrc = readFileSync(new URL('../dashboard/main.ts', import.meta.url), 'utf8');
+  const ipcSrc = readIpcSources();
+  const panelSrc = readPanelSources();
+  const dashSrc = readDashboardSources();
 
   assert.match(indexHtml, /id="version-block-text"[^>]*>这个版本有严重问题，请下载新版/);
   assert.match(ipcSrc, /export function askConfirm\(/);
@@ -1454,7 +1544,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources(['engines_view.ts']);
   const analyticsViews = readFileSync(new URL('src/panel/analytics_views.ts', root), 'utf8');
   const hubWizard = readFileSync(new URL('src/panel/hub_wizard.ts', root), 'utf8');
 
@@ -1472,7 +1562,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
     indexHtml,
     /<link\s+rel="stylesheet"\s+href="\/src\/shared\/glisse\.css"\s*\/>\s*<link\s+rel="stylesheet"\s+href="\/src\/panel\/panel\.css"\s*\/>/,
   );
-  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  const ipcSrc = readIpcSources();
   assert.match(ipcSrc, /askConfirm[\s\S]*z-index:\s*120/);
   const wqViewSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
   assert.match(wqViewSrc, /wq-ro-badge['"],\s*'只读'/);
@@ -1560,8 +1650,11 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
 
 test('reconnect uses the watchdog schedule and never rebuilds controls in its timer', () => {
   assert.deepEqual([1, 2, 3, 4, 20].map(tunnelRetryDelaySeconds), [2, 5, 10, 30, 30]);
-  const src = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
-  const tick = src.slice(src.indexOf('const updateStatusText ='), src.indexOf('window.setInterval(updateStatusText'));
+  const src = readPanelSources();
+  const startIdx = src.indexOf('const updateStatusText =');
+  const endIdx = src.indexOf('window.setInterval(updateStatusText', startIdx);
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'updateStatusText interval must be intact');
+  const tick = src.slice(startIdx, endIdx);
   assert.match(tick, /retryCaption\.textContent/);
   assert.doesNotMatch(tick, /replaceChildren|renderTechErrorBox|appendChild|addEventListener/);
   assert.match(src, /bannerKey !== nextBannerKey/);
@@ -1640,7 +1733,7 @@ test('2026-12-14 contracts: actionable error classification, wide-screen layouts
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources(['engines_view.ts']);
   const analyticsViews = readFileSync(new URL('src/panel/analytics_views.ts', root), 'utf8');
   const uiMomentsSrc = readFileSync(new URL('../shared/ui_moments.ts', import.meta.url), 'utf8');
 
@@ -1693,7 +1786,7 @@ test('ui_moments is readable', () => {
 test('webquota module card registered', () => {
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources();
 
   assert.match(indexHtml, /<section[^>]*class="[^"]*home-card[^"]*"[^>]*data-module-id="webquota"/);
   assert.match(indexHtml, /id="panel-webquota-view"/);
@@ -1828,7 +1921,7 @@ test('status object never rendered with key fields', () => {
   const src = readFileSync(new URL('./webquota_view.ts', import.meta.url), 'utf8');
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources(['engines_view.ts']);
 
   const keyFieldRe = new RegExp('local' + '_key|remote' + '_key|gateway' + '_api_key|admin' + '_token');
   assert.doesNotMatch(src, keyFieldRe, 'webquota_view.ts must never reference or render raw key fields');
@@ -1899,8 +1992,8 @@ test('watermark runtime, codec, storage key, and wm-verify toolchain are complet
   const gitignore = readFileSync(new URL('.gitignore', root), 'utf8');
   assert.doesNotMatch(gitignore, /tools\/wm-verify\/dist/);
 
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
-  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const panelMain = readPanelSources();
+  const dashMain = readDashboardSources();
   const fpView = readFileSync(new URL('src/dashboard/fingerprint_view.ts', root), 'utf8');
 
   for (const [label, src] of [
@@ -1924,7 +2017,7 @@ test('watermark runtime, codec, storage key, and wm-verify toolchain are complet
 test('M4 & m7 contracts: segmented verify/speed controls, rankable probe gate, legacy fallback, and timer pause', () => {
   const root = new URL('../../', import.meta.url);
   const dashHtml = readFileSync(new URL('dashboard.html', root), 'utf8');
-  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const dashMain = readDashboardSources();
   const fpView = readFileSync(new URL('src/dashboard/fingerprint_view.ts', root), 'utf8');
 
   // Segmented task switcher with role="group" and aria-pressed
@@ -1960,39 +2053,7 @@ test('frontend sources and built dist contain zero watermark terms, surface grai
     'ball.html',
     'ball-menu.html',
     'edge-dock.html',
-    'src/approve/approve.css',
-    'src/approve/main.ts',
-    'src/ball-menu/main.ts',
-    'src/ball-menu/menu.css',
-    'src/ball/ball.css',
-    'src/ball/main.ts',
-    'src/ball/orb_canvas.ts',
-    'src/dashboard/bridge_fp_view.ts',
-    'src/dashboard/charts.ts',
-    'src/dashboard/dashboard.css',
-    'src/dashboard/fingerprint_view.ts',
-    'src/dashboard/main.ts',
-    'src/edge-dock/dock.css',
-    'src/edge-dock/main.ts',
-    'src/panel/analytics_views.ts',
-    'src/panel/hub_wizard.ts',
-    'src/panel/logic.ts',
-    'src/panel/main.ts',
-    'src/panel/panel.css',
-    'src/panel/ui_contract.test.ts',
-    'src/panel/webquota_view.ts',
-    'src/shared/analytics.ts',
-    'src/shared/brand_guard.ts',
-    'src/shared/brand_icons.ts',
-    'src/shared/diff.ts',
-    'src/shared/format.ts',
-    'src/shared/glisse.css',
-    'src/shared/glisse_glass.ts',
-    'src/shared/icons.ts',
-    'src/shared/ipc.ts',
-    'src/shared/prism_fx.ts',
-    'src/shared/themes.ts',
-    'src/shared/ui_moments.ts',
+    ...collectSrcRelPaths('src'),
   ];
   for (const rel of relPaths) {
     const content = readFileSync(new URL(rel, root), 'utf8');
@@ -2049,9 +2110,9 @@ test('frontend sources and built dist contain zero watermark terms, surface grai
 test('panel workspace bar exposes full_auto Glisse toggle bar, polished buttons, semantic toast & respects readonly guard', async () => {
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources();
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
-  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  const ipcSrc = readIpcSources();
   const { classifyToastTone } = await import('./main.ts');
 
   assert.match(indexHtml, /id="btn-ws-full-auto"[^>]*class="[^"]*\bfa-pill\b/);
@@ -2528,7 +2589,7 @@ test('M2: attachHoldToConfirm cancels on disable/remove/Esc/hidden/pointer-leave
     for (const d of disposers) d();
   });
 
-  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const panelMain = readPanelSources();
   assert.match(panelMain, /disposeSessionsStageHolds\(\);\s*\}[\s\S]{0,80}sessionsStage\.replaceChildren\(\)/);
 });
 
@@ -2565,7 +2626,7 @@ test('m1 & m2: sliding indicator subpixel math/disposal, non-shifting copy icon,
   const root = new URL('../../', import.meta.url);
   const glisseCss = readFileSync(new URL('src/shared/glisse.css', root), 'utf8');
   const wqSrc = readFileSync(new URL('./webquota_view.ts', import.meta.url), 'utf8');
-  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const panelMain = readPanelSources();
   assert.doesNotMatch(glisseCss, /\.is-copy-ok::after/);
   assert.match(glisseCss, /\.lg-copy-ico\s*\{[^}]*width:\s*16px/);
   assert.match(wqSrc, /复制失败，请检查系统剪贴板权限/);
@@ -2576,7 +2637,7 @@ test('m1 & m2: sliding indicator subpixel math/disposal, non-shifting copy icon,
 test('m3, m4, m5, m6 contracts: single hero number, collapsed webquota, 6 usage states, independent settings state, and readable tier labels', async () => {
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
-  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const panelMain = readPanelSources();
   const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
   const { resolveUsageViewState, renderTrendsCompareView } = await import('./analytics_views.ts');
   const { renderWebQuotaHomeCard } = await import('./webquota_view.ts');
@@ -2647,8 +2708,8 @@ test('m3, m4, m5, m6 contracts: single hero number, collapsed webquota, 6 usage 
 
 test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, panel shortcuts, and muse brand/format', () => {
   const wizardSrc = readFileSync(new URL('./hub_wizard.ts', import.meta.url), 'utf8');
-  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
-  const ipcSrc = readFileSync(new URL('../shared/ipc.ts', import.meta.url), 'utf8');
+  const panelMain = readPanelSources();
+  const ipcSrc = readIpcSources();
 
   // 1. readyCloudEndpoint rejects non-Online, kill-switched, and mismatched URLs
   assert.equal(
@@ -2768,7 +2829,7 @@ test('M-REL / n1 contracts: v2.2.0 version alignment, MiB size units, and releas
   const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
   const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
   const cargoToml = readFileSync(new URL('src-tauri/Cargo.toml', root), 'utf8');
-  const panelMain = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
+  const panelMain = readPanelSources();
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const winPkg = readFileSync(new URL('scripts/package_release.mjs', root), 'utf8');
   const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
@@ -2804,7 +2865,7 @@ test('M-REL / n1 contracts: v2.2.0 version alignment, MiB size units, and releas
 
 test('R6 live audit fixes: webquota reusing_external, full-auto readiness/dedup, status bar hydration, smooth zero-day curve & wide panel layout', async () => {
   const root = new URL('../../', import.meta.url);
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources();
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
   const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
   const bridgeFp = readFileSync(new URL('src/dashboard/bridge_fp_view.ts', root), 'utf8');
@@ -2874,7 +2935,7 @@ test('B03 contracts: dashboard webquota L1 UI, 12-item check counts, CSS vars & 
   const root = new URL('../../', import.meta.url);
   const wqDashSrc = readFileSync(new URL('src/dashboard/webquota.ts', root), 'utf8');
   const dashCss = readFileSync(new URL('src/dashboard/dashboard.css', root), 'utf8');
-  const dashMain = readFileSync(new URL('src/dashboard/main.ts', root), 'utf8');
+  const dashMain = readDashboardSources();
 
   for (const fn of [ipc.wqPlan, ipc.wqRequestApproval, ipc.wqApply, ipc.wqSnapshot, ipc.wqCheck]) {
     assert.equal(typeof fn, 'function');
@@ -3112,7 +3173,7 @@ test('B04 contracts: 12h trend, breakdown, batch controls, Attached readonly, L1
 
 test('env_shield_three_step_ui_uses_plain_chinese_and_exposes_drift_freeze_alert', async () => {
   const root = new URL('../../', import.meta.url);
-  const ipcSrc = readFileSync(new URL('src/shared/ipc.ts', root), 'utf8');
+  const ipcSrc = readIpcSources();
   const esSrc = readFileSync(new URL('src/panel/env_shield_view.ts', root), 'utf8');
   const wqPanelSrc = readFileSync(new URL('src/panel/webquota_view.ts', root), 'utf8');
   const wqDashSrc = readFileSync(new URL('src/dashboard/webquota.ts', root), 'utf8');
@@ -3399,7 +3460,7 @@ test('env_shield_form_preserves_input_on_silent_refresh_and_buttons_stay_compact
 
 test('M7 regression: webquota_view refresh(true) preserves envShieldHost DOM when form open or focused', async () => {
   const root = new URL('../../', import.meta.url);
-  const mainSrc = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const mainSrc = readPanelSources();
   assert.match(mainSrc, /webQuotaView\?\.refresh\(true\)/, '5s polling must call refresh(true)');
 
   const wqMod = await import('./webquota_view.ts');
@@ -3623,7 +3684,7 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
   const notices = readFileSync(new URL('THIRD_PARTY_NOTICES.md', root), 'utf8');
   const setupPs1 = readFileSync(new URL('scripts/setup_tokscale.ps1', root), 'utf8');
   const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
-  const mainSrc = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const mainSrc = readPanelSources();
 
   assert.match(dashHtml, /placeholder="搜索项目名称、路径或工具（如 智枢、lingohub、claude）…"/);
   assert.doesNotMatch(dashHtml, /placeholder="[^"]*lingoball/i);
@@ -3638,7 +3699,7 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
   const root = new URL('../../', import.meta.url);
   const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
-  const panelMain = readFileSync(new URL('src/panel/main.ts', root), 'utf8');
+  const panelMain = readPanelSources();
   const hubWizardSrc = readFileSync(new URL('src/panel/hub_wizard.ts', root), 'utf8');
   const {
     buildToolboxHealth,
@@ -3972,8 +4033,8 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
 
 test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral DOM', async () => {
   const { renderEngineCenter, engineStatusMeta } = await import('./engines_view.ts');
-  const panelSrc = readFileSync('src/panel/main.ts', 'utf8');
-  const dashSrc = readFileSync('src/dashboard/main.ts', 'utf8');
+  const panelSrc = readPanelSources();
+  const dashSrc = readDashboardSources();
   const tbSrc = readFileSync('src/panel/toolbox_view.ts', 'utf8');
   const indexHtml = readFileSync('index.html', 'utf8');
 

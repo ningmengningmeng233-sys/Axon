@@ -72,6 +72,7 @@ pub trait NativeControlBackend: Send + Sync + 'static {
     fn enqueue_note(&self, client_tag: Option<&str>, text: String, mode: &str, from: &str)
         -> Value;
     fn cancel_note(&self, id: &str) -> bool;
+    #[cfg(feature = "private-ext")]
     fn sync_webquota_session(
         &self,
         _payload: crate::webquota::session::WebQuotaSessionPayload,
@@ -386,6 +387,10 @@ pub fn build_approval_item_json(
 }
 
 pub fn is_allowed_v1_native_op(op: &str) -> bool {
+    #[cfg(feature = "private-ext")]
+    if op == "webquota.sync_session" {
+        return true;
+    }
     matches!(
         op,
         "dashboard.get"
@@ -394,7 +399,6 @@ pub fn is_allowed_v1_native_op(op: &str) -> bool {
             | "calls.stop"
             | "notes.enqueue"
             | "notes.cancel"
-            | "webquota.sync_session"
     )
 }
 
@@ -505,6 +509,7 @@ pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) 
                 },
             }))
         }
+        #[cfg(feature = "private-ext")]
         "webquota.sync_session" => {
             let raw_payload = obj
                 .get("payload")
@@ -1693,6 +1698,7 @@ mod tests {
         assert!(created_at.ends_with('Z') && created_at.contains('T'));
     }
 
+    #[cfg(feature = "private-ext")]
     #[test]
     fn sync_op_is_whitelisted_and_dispatched() {
         use crate::webquota::session::WebQuotaSessionPayload;

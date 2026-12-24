@@ -11,7 +11,7 @@ use crate::monitor::cage_trust::{
     classify_trust_error, open_locked_regular_file, read_file_identity_no_reparse,
     verify_cage_executable_trust, verify_cert_subject_oids, FileIdentity, TrustFailureReason,
 };
-use crate::webquota::client_tx::FusionErrorCode;
+use lingo_core::ipc_error::FusionErrorCode;
 use serde_json::json;
 use std::cell::RefCell;
 use std::fs;

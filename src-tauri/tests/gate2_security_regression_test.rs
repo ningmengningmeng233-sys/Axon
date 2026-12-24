@@ -11,7 +11,6 @@ use lingoball_v2_lib::security::approval::{
 use lingoball_v2_lib::security::checkpoint::CheckpointStore;
 use lingoball_v2_lib::security::cmd_guard::{CmdGuard, RiskLevel};
 use lingoball_v2_lib::security::path_guard::PathGuard;
-use lingoball_v2_lib::webquota::relay::WebQuotaRemoteGate;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -84,7 +83,7 @@ async fn full_auto_run_command_blocks_git_hook_traversal_and_lingo_config() {
         Arc::clone(&auth),
         1,
         Arc::new(PinkyProxyRuntime::default()),
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
     .unwrap();
@@ -167,7 +166,7 @@ async fn move_path_from_git_hook_requires_redline_approval_even_when_trusted() {
         Arc::clone(&auth),
         1,
         Arc::new(PinkyProxyRuntime::default()),
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
     .unwrap();
@@ -298,7 +297,7 @@ async fn full_auto_blocks_delete_git_dir_and_move_into_git_dir() {
         Arc::clone(&auth),
         1,
         Arc::new(PinkyProxyRuntime::default()),
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
     .unwrap();

@@ -10,7 +10,6 @@ use lingoball_v2_lib::security::approval::ApprovalGate;
 use lingoball_v2_lib::security::checkpoint::CheckpointStore;
 use lingoball_v2_lib::security::cmd_guard::{CmdGuard, RiskLevel};
 use lingoball_v2_lib::security::path_guard::PathGuard;
-use lingoball_v2_lib::webquota::relay::WebQuotaRemoteGate;
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
@@ -177,7 +176,7 @@ async fn recheck_deep_subdir_mismatched_etag_and_junction_drift_pass() {
         Arc::clone(&auth),
         1,
         Arc::new(PinkyProxyRuntime::default()),
-        Arc::new(WebQuotaRemoteGate::default()),
+        None,
     )
     .await
     .unwrap();

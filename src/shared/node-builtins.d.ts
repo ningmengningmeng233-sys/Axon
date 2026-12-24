@@ -1,5 +1,13 @@
 declare module 'node:fs' {
+  export interface DirentEntry {
+    name: string;
+    isFile(): boolean;
+    isDirectory(): boolean;
+  }
+  export function existsSync(path: string | URL): boolean;
   export function readFileSync(path: string | URL, encoding: 'utf8'): string;
+  export function readdirSync(path: string | URL): string[];
+  export function readdirSync(path: string | URL, options: { withFileTypes: true }): DirentEntry[];
 }
 
 declare module 'node:crypto' {

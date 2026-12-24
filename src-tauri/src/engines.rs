@@ -1,5 +1,6 @@
 use crate::crash_guard::{read_last_crash, LastCrashSummary};
 use crate::crypto_util::sha256_hex;
+#[cfg(feature = "private-ext")]
 use crate::env_shield::mihomo_bin::{
     download_and_install_mihomo_from_url, locate_mihomo_binary, mihomo_binary_name,
     mihomo_release_asset, MIHOMO_PINNED_TAG,
@@ -11,6 +12,7 @@ use crate::monitor::tokscale::{
 use crate::tunnel::cloudflare::{
     build_cloudflared_download_urls, official_cloudflared_release_urls, CLOUDFLARED_PINNED_TAG,
 };
+#[cfg(feature = "private-ext")]
 use crate::webquota::gateway_bin::{
     gateway_binary_name, gateway_release_asset, locate_gateway_binary, PINNED_GATEWAY_TAG,
 };
@@ -102,6 +104,7 @@ fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
     sha256_hex(&bytes).eq_ignore_ascii_case(expected_hex.trim())
 }
 
+#[cfg(feature = "private-ext")]
 fn file_matches_sidecar_sha256(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
@@ -186,6 +189,7 @@ async fn inspect_tokscale(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> En
     }
 }
 
+#[cfg(feature = "private-ext")]
 async fn inspect_gateway(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> EngineStatusItem {
     let asset = gateway_release_asset();
     let expected_sha = asset.map(|(_, _, sha)| sha);
@@ -249,6 +253,7 @@ async fn inspect_gateway(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Eng
     }
 }
 
+#[cfg(feature = "private-ext")]
 async fn inspect_mihomo(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> EngineStatusItem {
     let asset = mihomo_release_asset();
     let pinned_ver = MIHOMO_PINNED_TAG.to_string();
@@ -389,13 +394,24 @@ pub async fn inspect_engine_center(
     logs_dir: Option<&Path>,
     is_portable: bool,
 ) -> EngineCenterSnapshot {
-    let (tok, gw, mh, cf) = tokio::join!(
-        inspect_tokscale(exe_dir, data_dir),
-        inspect_gateway(exe_dir, data_dir),
-        inspect_mihomo(exe_dir, data_dir),
-        inspect_cloudflared(exe_dir, data_dir),
-    );
-    let engines = vec![tok, gw, mh, cf];
+    #[cfg(feature = "private-ext")]
+    let engines = {
+        let (tok, gw, mh, cf) = tokio::join!(
+            inspect_tokscale(exe_dir, data_dir),
+            inspect_gateway(exe_dir, data_dir),
+            inspect_mihomo(exe_dir, data_dir),
+            inspect_cloudflared(exe_dir, data_dir),
+        );
+        vec![tok, gw, mh, cf]
+    };
+    #[cfg(not(feature = "private-ext"))]
+    let engines = {
+        let (tok, cf) = tokio::join!(
+            inspect_tokscale(exe_dir, data_dir),
+            inspect_cloudflared(exe_dir, data_dir),
+        );
+        vec![tok, cf]
+    };
     let outdated_count = engines.iter().filter(|e| e.status == "outdated").count();
     let last_crash = logs_dir.and_then(read_last_crash);
     EngineCenterSnapshot {
@@ -482,6 +498,7 @@ pub async fn upgrade_engine_binary(
             let _ = fs::write(target_dir.join("tokscale.pinned_tag"), tag);
             Ok(inspect_tokscale(exe_dir, data_dir).await)
         }
+        #[cfg(feature = "private-ext")]
         "gemini-web2api-go" => {
             let (tag, asset, sha) = gateway_release_asset()
                 .ok_or_else(|| AppError::Platform("当前平台暂无预编译网页额度网关".into()))?;
@@ -497,6 +514,7 @@ pub async fn upgrade_engine_binary(
                 .map_err(|e| map_busy_upgrade_error("Gemini 网页额度网关", e))?;
             Ok(inspect_gateway(exe_dir, data_dir).await)
         }
+        #[cfg(feature = "private-ext")]
         "mihomo" => {
             let (tag, asset, archive_kind, sha) = mihomo_release_asset()
                 .ok_or_else(|| AppError::Platform("当前平台暂无预编译 mihomo 内核".into()))?;
@@ -588,10 +606,12 @@ mod tests {
             true,
         )
         .await;
-        assert_eq!(snap.engines.len(), 4);
         assert!(snap.last_crash.is_none());
         let ids: Vec<&str> = snap.engines.iter().map(|e| e.id.as_str()).collect();
+        #[cfg(feature = "private-ext")]
         assert_eq!(ids, vec!["tokscale", "gemini-web2api-go", "mihomo", "cloudflared"]);
+        #[cfg(not(feature = "private-ext"))]
+        assert_eq!(ids, vec!["tokscale", "cloudflared"]);
 
         let err = upgrade_engine_binary("evil-engine", Some(tmp.path()), Some(tmp.path()), None)
             .await
