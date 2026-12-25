@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { deepBinaryPrivacyScan } from './scan_binary_privacy.mjs';
 
 const root = process.cwd();
 const isWin = process.platform === 'win32';
@@ -40,6 +40,11 @@ assert.equal(
   publicConf?.build?.frontendDist,
   '../dist-public',
   'src-tauri/tauri.public.conf.json must set build.frontendDist = "../dist-public"',
+);
+assert.equal(
+  publicConf?.build?.beforeBuildCommand,
+  '',
+  'src-tauri/tauri.public.conf.json must set build.beforeBuildCommand = ""',
 );
 
 const targetDir = path.resolve(
@@ -93,54 +98,6 @@ function buildSanitizedRustflags(env) {
     addRemap(cargoHome, '/c');
   }
   return [baseFlags, ...extras].filter(Boolean).join(' ');
-}
-
-function deepBinaryPrivacyScan(binPath) {
-  const buf = fs.readFileSync(binPath);
-  const ascii = buf.toString('latin1').toLowerCase();
-  const utf16 = buf.toString('utf16le').toLowerCase();
-
-  let username = '';
-  try {
-    username = (os.userInfo().username || '').toLowerCase();
-  } catch {
-    username = '';
-  }
-
-  const needles = [
-    username && username.length >= 4 && !/^(root|user|admin|runner)$/i.test(username) ? username : '',
-    `c:${'\\'}users${'\\'}`,
-    'c:/users/',
-    `f:${'\\'}ai`,
-    'f:/ai',
-    'target-lingoball',
-    'startokenc1connect',
-    'startoken',
-    'hark-gateway',
-    'cmdc-pak',
-    'cmdc-pool',
-    'magpie-codex',
-    'magpie-windows-amd64',
-    'haoran168',
-    'dafeiyu',
-    'ningmeng',
-    'e2e-test-hooks',
-  ].filter(Boolean);
-
-  const leaks = [];
-  for (const needle of needles) {
-    const ia = ascii.indexOf(needle);
-    const iu = utf16.indexOf(needle);
-    if (ia >= 0 || iu >= 0) {
-      leaks.push({ needle, asciiOffset: ia, utf16Offset: iu });
-    }
-  }
-  assert.equal(
-    leaks.length,
-    0,
-    `DEEP BINARY PRIVACY LEAK in ${binPath}: ${JSON.stringify(leaks)}`,
-  );
-  console.log(`[release_public] deep binary privacy scan PASS (0 leaks across ${needles.length} needles)`);
 }
 
 function sha256File(filePath) {

@@ -17,13 +17,13 @@ jobs:
         include:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
-            args: "--target x86_64-pc-windows-msvc --features custom-protocol"
+            args: "--target x86_64-pc-windows-msvc --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2"
           - platform: macos-latest
             target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin --features custom-protocol"
+            args: "--target aarch64-apple-darwin --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2"
           - platform: macos-latest
             target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin --features custom-protocol"
+            args: "--target x86_64-apple-darwin --config src-tauri/tauri.public.conf.json -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2"
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -40,18 +40,29 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install frontend dependencies
-        run: npm ci || npm install
+      - name: Install frontend dependencies & matched Tauri v2.12 CLI
+        shell: bash
+        run: |
+          npm ci || npm install
+          npm install --no-save --no-package-lock @tauri-apps/api@2.12 @tauri-apps/cli@2.12
 
-      - name: Run frontend typecheck, unit tests, Gemini extension & 720 KiB bundle checks
+      - name: Run frontend typecheck, unit tests, Gemini extension & 840 KiB public bundle checks
+        shell: bash
+        env:
+          VITE_PUBLIC_DIST: "1"
+          VITE_FUSION_TIER: "L3"
+          VITE_ENABLE_B04: "1"
+          VITE_ENABLE_P1: "1"
         run: |
           npx tsc --noEmit
           npm test
-          node --test src/shared/glisse_glass.test.ts src/approve/approve.test.ts src/ball-menu/ball_menu.test.ts
+          node --test scripts/scan_binary_privacy.test.mjs
+          node scripts/check_version_ssot.mjs
+          node gemini-extension/build_overlay.mjs --check
           node gemini-extension/build.mjs
           node gemini-extension/test_frontend.mjs
           npm run build
-          node scripts/check_release_bundle.mjs
+          node scripts/check_release_bundle.mjs --dir=dist-public --channel=public
 
       - name: Privacy and e2e-test-hooks compliance gate
         shell: bash
@@ -89,8 +100,13 @@ jobs:
           '
 
       - name: Run Rust test suite (without e2e-test-hooks)
+        shell: bash
         working-directory: src-tauri
-        run: cargo test -- --test-threads=4
+        env:
+          TAURI_CONFIG: '{"build":{"frontendDist":"../dist-public"}}'
+        run: |
+          cargo test -j 2 -- --test-threads=4
+          cargo test -j 2 --no-default-features --features private-ext,fusion-b04,fusion-p1 -- --test-threads=4
 
       - name: Configure dynamic --remap-path-prefix RUSTFLAGS
         shell: bash
@@ -98,16 +114,35 @@ jobs:
           RUSTFLAGS_VAL="$(node scripts/package_release.mjs --print-rustflags)"
           echo "RUSTFLAGS=${RUSTFLAGS_VAL}" >> "$GITHUB_ENV"
 
+      - name: Build & verify sanitized binary before release upload
+        shell: bash
+        env:
+          VITE_PUBLIC_DIST: "1"
+          VITE_FUSION_TIER: "L3"
+          VITE_ENABLE_B04: "1"
+          VITE_ENABLE_P1: "1"
+        run: |
+          BIN_EXT=""
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            BIN_EXT=".exe"
+          fi
+          npx tauri build --config src-tauri/tauri.public.conf.json --no-bundle --target ${{ matrix.target }} -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2
+          node scripts/scan_binary_privacy.mjs "src-tauri/target/${{ matrix.target }}/release/LingoHub${BIN_EXT}"
+
       - name: Build and sign Tauri release artifacts (Ed25519)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VITE_PUBLIC_DIST: "1"
+          VITE_FUSION_TIER: "L3"
+          VITE_ENABLE_B04: "1"
+          VITE_ENABLE_P1: "1"
         with:
           tagName: v__VERSION__
-          releaseName: "LingoBall-v2 v__VERSION__"
-          releaseBody: "Cross-platform signed release for Windows x64 and macOS arm64/x64."
+          releaseName: "智枢 LingoHub v__VERSION__"
+          releaseBody: "智枢 LingoHub v__VERSION__ 公开全能力脱敏版（Windows x64 与 macOS arm64/x64）。完整更新说明、8 卡工具箱清单、安装指引与 SHA-256 校验值请参阅 [docs/RELEASE-NOTES-v2.3.0.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RELEASE-NOTES-v2.3.0.md)。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

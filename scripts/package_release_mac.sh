@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.2.0'")}"
+VERSION="${RELEASE_VERSION:-$(node -p "const v = require('${ROOT_DIR}/package.json').version; v && v !== '2.0.0' ? v : '2.3.0'")}"
 TARGET_MODE="${TARGET_MODE:-universal}"
 
 if [[ -n "${APP_BUNDLE_PATH:-}" ]]; then
@@ -41,8 +41,12 @@ if [[ ! -f "${THIRD_PARTY_FILE}" ]]; then
   echo "ERROR: Missing ${THIRD_PARTY_FILE}" >&2
   exit 1
 fi
-if ! grep -q "MIT License" "${THIRD_PARTY_FILE}" || ! grep -q "0kzh/glisse" "${THIRD_PARTY_FILE}" || ! grep -q "Sword-New-New/Gemini-Bridge" "${THIRD_PARTY_FILE}" || ! grep -q "zexadev/gemini-web2api-go" "${THIRD_PARTY_FILE}"; then
-  echo "ERROR: THIRD_PARTY_NOTICES.md missing required MIT notices" >&2
+if ! grep -q "MIT License" "${THIRD_PARTY_FILE}" \
+  || ! grep -q "0kzh/glisse" "${THIRD_PARTY_FILE}" \
+  || ! grep -q "Sword-New-New/Gemini-Bridge" "${THIRD_PARTY_FILE}" \
+  || ! grep -q "zexadev/gemini-web2api-go" "${THIRD_PARTY_FILE}" \
+  || ! grep -qiE "lucianlabs|Seokwoooo/lucian-uxui-prompt" "${THIRD_PARTY_FILE}"; then
+  echo "ERROR: THIRD_PARTY_NOTICES.md missing required MIT notices (including lucianlabs)" >&2
   exit 1
 fi
 
@@ -63,11 +67,8 @@ if [[ "${TARGET_MODE}" == "universal" ]]; then
   echo "${LIPO_INFO}" | grep -q "x86_64" || { echo "ERROR: universal binary missing x86_64" >&2; exit 1; }
 fi
 
-echo "==> Verifying path scrubbing & anti-rip markers"
-if strings -a "${MAIN_BIN}" | grep -qiE "/Users/runner|C:\\\\Users\\\\|/home/runner|e2e-test-hooks"; then
-  echo "ERROR: build machine user path or e2e-test-hooks leaked into release binary!" >&2
-  exit 1
-fi
+echo "==> Verifying path scrubbing & anti-rip / private-gateway markers (ASCII + UTF-16LE even/odd)"
+node "${ROOT_DIR}/scripts/scan_binary_privacy.mjs" "${MAIN_BIN}"
 echo "    PATH_SCRUB_OK=true"
 
 OUT_DIR="${ROOT_DIR}/release-dist-mac"
@@ -163,13 +164,20 @@ cat > "${README_TXT}" << EOF
   方法 B（macOS 15+ 系统设置放行）：
     先双击一次「智枢试验版.app」，弹窗提示后点击「完成」（旧版系统点「取消」）-> 打开「系统设置」->「隐私与安全性」-> 滑到最下方找到拦截提示 -> 点「仍要打开」-> 再次弹窗确认点「仍要打开」（按提示输入开机密码即可）。
 
+【v${VERSION} 全能力脱敏版核心亮点】
+- 工具箱 8 大常用能力：本地网关、网页额度中继、环境隔离与沙盒、远程连接、模型校验与测速、任务完成提醒、变更历史与撤回、外观与访问规则。
+- 网页额度中继（WebQuota，内置媒体隐私清洗）：本地合规接入并统一调度网页端 AI 额度，内置本地离线媒体 EXIF / 隐写元数据清洗能力（独立网关按需下载，不塞入轻量安装包）。
+- 环境隔离与沙盒（EnvShield）：为各 AI 账号分配独立网络出口与隔离浏览器环境，降低多号串号与风控风险。
+- 4 大引擎中心：支持多类本地与云端 AI 引擎统一连接、状态巡检与快捷切换。
+- 6 款灵珠皮肤 + Lucian UI：2 倍超采样清透液态玻璃悬浮球与全新无依赖交互组件，支持原生界面缩放。
+
 【3 步上手核心功能】
-1. 启动后屏幕右上角会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」（支持 4 套液态玻璃皮肤与原生界面缩放），点击即可打开主面板。
+1. 启动后屏幕右上角会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」（支持 6 款灵珠皮肤与原生界面缩放），点击即可打开主面板。
 2. 点「选文件夹」挑选一个给 AI 的文件夹 -> 点连接条里的「开始连接」（默认启用免注册连接线路，首次会自动按需下载对应芯片的官方组件，几秒变绿）。
    * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「不同意」「始终允许此文件夹 / 允许同类命令」「同意这一次」），45 秒内点同意同轮直出结果。
    * 需要立刻暂停远程操作时，点「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。
 3. 点「复制」，将生成的连接地址粘贴到你的云电脑（如 Muse）或桌面 AI 客户端即可！
-   * 微信 / Gemini / 手机控制：点「连接向导」，支持把 Muse 接进微信（附出门防卡自检）、连接 Gemini 网页版/官方桌面端（附带独立「智枢-Gemini网页伴侣扩展.zip」，免装 Python），以及按需安装 Pinky 控制 iPhone 与安卓手机（未塞入轻量安装包）。
+   * 更多进阶能力：在主面板「工具箱」按需开启「本地网关」「网页额度中继（含媒体隐私清洗）」「环境隔离与沙盒」「远程连接」「模型校验与测速」「任务完成提醒」「变更历史与撤回」「外观与访问规则」，以及「4 大引擎中心」；配套提供独立「智枢-Gemini网页伴侣扩展.zip」（免装 Python），Pinky 手机控制与 WebQuota 网关均按需下载不塞入轻量包。
 
 【授权声明与防盗说明】
 - 本软件为「智枢 试验版」内部测试授权版，仅限受邀人员直接运行体验；
@@ -221,7 +229,8 @@ DMG_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-安装包.dmg"
 EXT_FOLDER_NAME="智枢-Gemini网页伴侣扩展"
 EXT_ZIP_NAME="${EXT_FOLDER_NAME}.zip"
 
-echo "==> Building standalone Gemini companion extension ZIP: ${EXT_ZIP_NAME}"
+echo "==> Verifying Gemini companion extension overlay & building ZIP: ${EXT_ZIP_NAME}"
+node "${ROOT_DIR}/gemini-extension/build_overlay.mjs" --check
 node "${ROOT_DIR}/gemini-extension/build.mjs"
 EXT_STAGE="${OUT_DIR}/_ext_stage"
 rm -rf "${EXT_STAGE}"

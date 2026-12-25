@@ -58,17 +58,23 @@ jobs:
           npm ci || npm install
           npm install --no-save --no-package-lock @tauri-apps/api@2.12 @tauri-apps/cli@2.12
 
-      - name: Frontend typecheck, unit tests, Gemini extension & 840 KiB bundle audit
+      - name: Frontend typecheck, unit tests, Gemini extension & 840 KiB public bundle audit
+        env:
+          VITE_PUBLIC_DIST: "1"
+          VITE_FUSION_TIER: "L3"
+          VITE_ENABLE_B04: "1"
+          VITE_ENABLE_P1: "1"
         run: |
           npx tsc --noEmit
           npm test
-          node --experimental-strip-types --test src/approve/approve.test.ts
-          node --test src/shared/glisse_glass.test.ts src/approve/approve.test.ts src/ball-menu/ball_menu.test.ts
+          node --test scripts/scan_binary_privacy.test.mjs
+          node scripts/check_version_ssot.mjs
+          node gemini-extension/build_overlay.mjs --check
           node --test gemini-extension/tests/session_sync.test.mjs
           node gemini-extension/build.mjs
           node gemini-extension/test_frontend.mjs
           npm run build
-          node scripts/check_release_bundle.mjs
+          node scripts/check_release_bundle.mjs --dir=dist-public --channel=public
 
       - name: Privacy, e2e-test-hooks & legacy wording compliance gate
         run: |
@@ -108,12 +114,19 @@ jobs:
         working-directory: src-tauri
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo test -- --test-threads=4
+          TAURI_CONFIG: '{"build":{"frontendDist":"../dist-public"}}'
+        run: |
+          cargo test -- --test-threads=4
+          cargo test --no-default-features --features private-ext,fusion-b04,fusion-p1 -- --test-threads=4
 
       - name: Build macOS hardened release bundle
         env:
           TARGET_MODE: ${{ inputs.target_mode || 'universal' }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          VITE_PUBLIC_DIST: "1"
+          VITE_FUSION_TIER: "L3"
+          VITE_ENABLE_B04: "1"
+          VITE_ENABLE_P1: "1"
         run: |
           CARGO_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           RUSTUP_DIR="${RUSTUP_HOME:-${HOME}/.rustup}"
@@ -126,7 +139,7 @@ jobs:
             x64)       TAURI_TARGET="x86_64-apple-darwin" ;;
             *) echo "Invalid TARGET_MODE=${TARGET_MODE}" >&2; exit 1 ;;
           esac
-          npx tauri build --target "${TAURI_TARGET}" --bundles app --features custom-protocol
+          npx tauri build --target "${TAURI_TARGET}" --bundles app --config src-tauri/tauri.public.conf.json -- --no-default-features --features "custom-protocol,fusion-b04,fusion-p1,private-ext"
 
       - name: Package macOS DMG + ZIP + Gemini extension with ad-hoc signature & Gatekeeper helper
         env:
