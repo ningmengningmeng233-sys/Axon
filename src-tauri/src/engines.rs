@@ -1,10 +1,5 @@
 use crate::crash_guard::{read_last_crash, LastCrashSummary};
 use crate::crypto_util::sha256_hex;
-#[cfg(feature = "private-ext")]
-use crate::env_shield::mihomo_bin::{
-    download_and_install_mihomo_from_url, locate_mihomo_binary, mihomo_binary_name,
-    mihomo_release_asset, MIHOMO_PINNED_TAG,
-};
 use crate::infra::download::download_verified_binary;
 use crate::infra::time::now_unix_ms;
 use crate::monitor::tokscale::{
@@ -13,10 +8,6 @@ use crate::monitor::tokscale::{
 };
 use crate::tunnel::cloudflare::{
     build_cloudflared_download_urls, official_cloudflared_release_urls, CLOUDFLARED_PINNED_TAG,
-};
-#[cfg(feature = "private-ext")]
-use crate::webquota::gateway_bin::{
-    gateway_binary_name, gateway_release_asset, locate_gateway_binary, PINNED_GATEWAY_TAG,
 };
 use crate::AppError;
 use serde::{Deserialize, Serialize};
@@ -78,7 +69,7 @@ pub fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
     None
 }
 
-fn classify_binary_source(bin: &Path, exe_dir: Option<&Path>, data_dir: Option<&Path>) -> String {
+pub(crate) fn classify_binary_source(bin: &Path, exe_dir: Option<&Path>, data_dir: Option<&Path>) -> String {
     if let Some(ed) = exe_dir {
         if bin.starts_with(ed) {
             return "portable".to_string();
@@ -92,27 +83,14 @@ fn classify_binary_source(bin: &Path, exe_dir: Option<&Path>, data_dir: Option<&
     "path".to_string()
 }
 
-fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
+pub(crate) fn file_matches_sha256(path: &Path, expected_hex: &str) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return false;
     };
     sha256_hex(&bytes).eq_ignore_ascii_case(expected_hex.trim())
 }
 
-#[cfg(feature = "private-ext")]
-fn file_matches_sidecar_sha256(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let sidecar = path.with_file_name(format!("{}.sha256", name));
-    let Ok(expected) = fs::read_to_string(sidecar) else {
-        return false;
-    };
-    let clean = expected.trim();
-    clean.len() == 64 && file_matches_sha256(path, clean)
-}
-
-async fn probe_cli_version_line(bin: &Path, args: &[&str]) -> Option<String> {
+pub(crate) async fn probe_cli_version_line(bin: &Path, args: &[&str]) -> Option<String> {
     let out = run_hidden_command_stdout(bin, args, Duration::from_secs(3))
         .await
         .ok()?;
@@ -177,127 +155,6 @@ async fn inspect_tokscale(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> En
         installed_version: ver_opt,
         pinned_version: pinned_ver,
         pinned_tag,
-        status: status.into(),
-        sha256_verified: sha_ok,
-        can_upgrade: asset.is_some(),
-        note,
-    }
-}
-
-#[cfg(feature = "private-ext")]
-async fn inspect_gateway(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> EngineStatusItem {
-    let asset = gateway_release_asset();
-    let expected_sha = asset.map(|(_, _, sha)| sha);
-    let pinned_ver = PINNED_GATEWAY_TAG.to_string();
-    let Some(bin) = locate_gateway_binary(exe_dir, data_dir) else {
-        return EngineStatusItem {
-            id: "gemini-web2api-go".into(),
-            name: "Gemini 网页额度网关".into(),
-            role: "将浏览器 Gemini 额度转为本地 OpenAI 接口".into(),
-            installed: false,
-            source: "missing".into(),
-            installed_version: None,
-            pinned_version: pinned_ver.clone(),
-            pinned_tag: pinned_ver,
-            status: "not_installed".into(),
-            sha256_verified: false,
-            can_upgrade: asset.is_some(),
-            note: "按需未下载，开启网页额度或点击一键安装".into(),
-        };
-    };
-
-    let source = classify_binary_source(&bin, exe_dir, data_dir);
-    let sha_ok = expected_sha.is_some_and(|sha| file_matches_sha256(&bin, sha));
-    let probed = probe_cli_version_line(&bin, &["--version"]).await;
-    let ver_display = probed
-        .as_deref()
-        .and_then(parse_semver_tuple)
-        .map(|(a, b, c)| format!("v{}.{}.{}", a, b, c))
-        .or_else(|| sha_ok.then(|| PINNED_GATEWAY_TAG.to_string()));
-    let pinned_tuple = parse_semver_tuple(PINNED_GATEWAY_TAG).unwrap_or((4, 37, 0));
-    let status = if sha_ok {
-        "up_to_date"
-    } else if let Some(cur) = ver_display.as_deref().and_then(parse_semver_tuple) {
-        if cur >= pinned_tuple {
-            "up_to_date"
-        } else {
-            "outdated"
-        }
-    } else {
-        "unknown"
-    };
-    let note = match status {
-        "up_to_date" if sha_ok => "官方 SHA-256 校验通过，已是最新锁定版".into(),
-        "up_to_date" => "版本已满足要求".into(),
-        "outdated" => format!("当前版本偏旧，建议升级至 {}（支持真额度与 o200k 计数）", PINNED_GATEWAY_TAG),
-        _ => "已检测到本地网关，无法通过 --version 读取版本".into(),
-    };
-    EngineStatusItem {
-        id: "gemini-web2api-go".into(),
-        name: "Gemini 网页额度网关".into(),
-        role: "将浏览器 Gemini 额度转为本地 OpenAI 接口".into(),
-        installed: true,
-        source,
-        installed_version: ver_display,
-        pinned_version: pinned_ver.clone(),
-        pinned_tag: pinned_ver,
-        status: status.into(),
-        sha256_verified: sha_ok,
-        can_upgrade: asset.is_some(),
-        note,
-    }
-}
-
-#[cfg(feature = "private-ext")]
-async fn inspect_mihomo(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> EngineStatusItem {
-    let asset = mihomo_release_asset();
-    let pinned_ver = MIHOMO_PINNED_TAG.to_string();
-    let Some(bin) = locate_mihomo_binary(exe_dir, data_dir) else {
-        return EngineStatusItem {
-            id: "mihomo".into(),
-            name: "Mihomo 独立代理内核".into(),
-            role: "可信环境防风控链式出口与断流保护（独立进程）".into(),
-            installed: false,
-            source: "missing".into(),
-            installed_version: None,
-            pinned_version: pinned_ver.clone(),
-            pinned_tag: pinned_ver,
-            status: "not_installed".into(),
-            sha256_verified: false,
-            can_upgrade: asset.is_some(),
-            note: "仅在开启防封沙盒时按需下载".into(),
-        };
-    };
-
-    let source = classify_binary_source(&bin, exe_dir, data_dir);
-    let sha_ok = file_matches_sidecar_sha256(&bin);
-    let probed = probe_cli_version_line(&bin, &["-v"]).await;
-    let ver_display = probed
-        .as_deref()
-        .and_then(parse_semver_tuple)
-        .map(|(a, b, c)| format!("v{}.{}.{}", a, b, c));
-    let pinned_tuple = parse_semver_tuple(MIHOMO_PINNED_TAG).unwrap_or((1, 19, 35));
-    let status = match ver_display.as_deref().and_then(parse_semver_tuple) {
-        Some(cur) if cur >= pinned_tuple => "up_to_date",
-        Some(_) => "outdated",
-        None if sha_ok => "up_to_date",
-        None => "unknown",
-    };
-    let note = match status {
-        "up_to_date" if sha_ok => "侧车 SHA-256 校验通过，已是最新锁定版".into(),
-        "up_to_date" => "版本已满足要求".into(),
-        "outdated" => format!("检测到旧版内核，建议一键升级至 {}", MIHOMO_PINNED_TAG),
-        _ => "已检测到 mihomo 内核，未能读取版本号".into(),
-    };
-    EngineStatusItem {
-        id: "mihomo".into(),
-        name: "Mihomo 独立代理内核".into(),
-        role: "可信环境防风控链式出口与断流保护（独立进程）".into(),
-        installed: true,
-        source,
-        installed_version: ver_display,
-        pinned_version: pinned_ver.clone(),
-        pinned_tag: pinned_ver,
         status: status.into(),
         sha256_verified: sha_ok,
         can_upgrade: asset.is_some(),
@@ -389,24 +246,15 @@ pub async fn inspect_engine_center(
     logs_dir: Option<&Path>,
     is_portable: bool,
 ) -> EngineCenterSnapshot {
-    #[cfg(feature = "private-ext")]
-    let engines = {
-        let (tok, gw, mh, cf) = tokio::join!(
-            inspect_tokscale(exe_dir, data_dir),
-            inspect_gateway(exe_dir, data_dir),
-            inspect_mihomo(exe_dir, data_dir),
-            inspect_cloudflared(exe_dir, data_dir),
-        );
-        vec![tok, gw, mh, cf]
-    };
-    #[cfg(not(feature = "private-ext"))]
-    let engines = {
-        let (tok, cf) = tokio::join!(
-            inspect_tokscale(exe_dir, data_dir),
-            inspect_cloudflared(exe_dir, data_dir),
-        );
-        vec![tok, cf]
-    };
+    let (tok, private_engines, cf) = tokio::join!(
+        inspect_tokscale(exe_dir, data_dir),
+        crate::ext::collect_private_engines(exe_dir, data_dir),
+        inspect_cloudflared(exe_dir, data_dir),
+    );
+    let mut engines = Vec::with_capacity(2 + private_engines.len());
+    engines.push(tok);
+    engines.extend(private_engines);
+    engines.push(cf);
     let outdated_count = engines.iter().filter(|e| e.status == "outdated").count();
     let last_crash = logs_dir.and_then(read_last_crash);
     EngineCenterSnapshot {
@@ -435,7 +283,7 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
-fn choose_upgrade_bin_dir(
+pub(crate) fn choose_upgrade_bin_dir(
     current: Option<&Path>,
     exe_dir: Option<&Path>,
     data_dir: Option<&Path>,
@@ -453,7 +301,7 @@ fn choose_upgrade_bin_dir(
     Ok(managed_bin)
 }
 
-fn map_busy_upgrade_error(engine_name: &str, raw: String) -> AppError {
+pub(crate) fn map_busy_upgrade_error(engine_name: &str, raw: String) -> AppError {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("os error 32")
         || lower.contains("os error 5")
@@ -493,47 +341,6 @@ pub async fn upgrade_engine_binary(
             let _ = fs::write(target_dir.join("tokscale.pinned_tag"), tag);
             Ok(inspect_tokscale(exe_dir, data_dir).await)
         }
-        #[cfg(feature = "private-ext")]
-        "gemini-web2api-go" => {
-            let (tag, asset, sha) = gateway_release_asset()
-                .ok_or_else(|| AppError::Platform("当前平台暂无预编译网页额度网关".into()))?;
-            let current = locate_gateway_binary(exe_dir, data_dir);
-            let target_dir = choose_upgrade_bin_dir(current.as_deref(), exe_dir, data_dir)?;
-            let dest = target_dir.join(gateway_binary_name());
-            let url = format!(
-                "https://github.com/zexadev/gemini-web2api-go/releases/download/{}/{}",
-                tag, asset
-            );
-            download_verified_binary(&url, sha, &dest, proxy_url)
-                .await
-                .map_err(|e| map_busy_upgrade_error("Gemini 网页额度网关", e))?;
-            Ok(inspect_gateway(exe_dir, data_dir).await)
-        }
-        #[cfg(feature = "private-ext")]
-        "mihomo" => {
-            let (tag, asset, archive_kind, sha) = mihomo_release_asset()
-                .ok_or_else(|| AppError::Platform("当前平台暂无预编译 mihomo 内核".into()))?;
-            let current = locate_mihomo_binary(exe_dir, data_dir);
-            let base_bin = choose_upgrade_bin_dir(current.as_deref(), exe_dir, data_dir)?;
-            let mihomo_root = base_bin.parent().unwrap_or(&base_bin);
-            let dest = base_bin.join("mihomo").join(mihomo_binary_name());
-            let url = format!(
-                "https://github.com/MetaCubeX/mihomo/releases/download/{}/{}",
-                tag, asset
-            );
-            download_and_install_mihomo_from_url(
-                &url,
-                asset,
-                archive_kind,
-                sha,
-                mihomo_root,
-                proxy_url,
-            )
-            .await
-            .map_err(|e| map_busy_upgrade_error("Mihomo 代理内核", e.to_string()))?;
-            let _ = dest;
-            Ok(inspect_mihomo(exe_dir, data_dir).await)
-        }
         "cloudflared" => {
             let (official_url, sha) = official_cloudflared_release_urls();
             if official_url.ends_with(".tgz") {
@@ -565,7 +372,14 @@ pub async fn upgrade_engine_binary(
             }
             Ok(inspect_cloudflared(exe_dir, data_dir).await)
         }
-        other => Err(AppError::Config(format!("未知引擎标识: {}", other))),
+        other => {
+            if let Some(res) =
+                crate::ext::upgrade_private_engine(other, exe_dir, data_dir, proxy_url).await
+            {
+                return res;
+            }
+            Err(AppError::Config(format!("未知引擎标识: {}", other)))
+        }
     }
 }
 
@@ -603,10 +417,11 @@ mod tests {
         .await;
         assert!(snap.last_crash.is_none());
         let ids: Vec<&str> = snap.engines.iter().map(|e| e.id.as_str()).collect();
-        #[cfg(feature = "private-ext")]
-        assert_eq!(ids, vec!["tokscale", "gemini-web2api-go", "mihomo", "cloudflared"]);
-        #[cfg(not(feature = "private-ext"))]
-        assert_eq!(ids, vec!["tokscale", "cloudflared"]);
+        if crate::ext::IS_PRIVATE_EXT {
+            assert_eq!(ids, vec!["tokscale", "gemini-web2api-go", "mihomo", "cloudflared"]);
+        } else {
+            assert_eq!(ids, vec!["tokscale", "cloudflared"]);
+        }
 
         let err = upgrade_engine_binary("evil-engine", Some(tmp.path()), Some(tmp.path()), None)
             .await

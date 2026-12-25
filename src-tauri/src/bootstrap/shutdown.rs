@@ -38,8 +38,7 @@ pub(super) fn handle_run_event(
                     let _ = st.jobs.kill_all_jobs();
                     tauri::async_runtime::block_on(async move {
                         let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                            #[cfg(feature = "private-ext")]
-                            st.env_shield.watchdog().stop().await;
+                            crate::ext::shutdown_private_pre_tunnel(&st).await;
                             let _ = st.tunnel_manager.stop(None).await;
                             if let Some(srv) = st.mcp_server.lock().await.take() {
                                 srv.shutdown().await;
@@ -47,8 +46,7 @@ pub(super) fn handle_run_event(
                             if let Some(nc) = st.native_control.lock().await.take() {
                                 nc.shutdown().await;
                             }
-                            #[cfg(feature = "private-ext")]
-                            st.webquota.shutdown().await;
+                            crate::ext::shutdown_private_post_mcp(&st).await;
                         })
                         .await;
                     });

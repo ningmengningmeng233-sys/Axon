@@ -1,4 +1,10 @@
 /* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
+import {
+  IS_PUBLIC_DIST,
+  formatLocalGatewaysBadge,
+  getLocalGatewaysCardDesc,
+  getToolboxCmdkPlaceholder,
+} from '../shared/channel.ts';
 import { renderIcon, type IconName } from '../shared/icons.ts';
 import {
   extractDriftAlert,
@@ -120,11 +126,9 @@ export function pulseCmdkKeycaps(target?: HTMLElement | null): void {
   window.setTimeout(() => btn.classList.remove('is-hit'), 360);
 }
 
-const IS_PUBLIC_DIST = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
-
 const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = IS_PUBLIC_DIST
   ? [
-      ['local-gateways', 'apps', '本地网关', '本地网关', '统一管理本机 API 网关与常用服务启停状态', 'sky'],
+      ['local-gateways', 'apps', '本地网关', '本地网关', getLocalGatewaysCardDesc(), 'sky'],
       ['hub-wizard', 'tunnel', '远程连接', '远程连接', '通过微信、手机或云端环境安全接入本机', 'sky'],
       ['fingerprint', 'status', '模型校验与测速', '模型校验', '检测中转接口模型一致性与实测生成速度', 'indigo'],
       ['watchdog', 'bolt', '任务完成提醒', '完成提醒', '长任务结束后自动推送桌面通知与提示音', 'emerald'],
@@ -132,7 +136,7 @@ const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, st
       ['orb-rules', 'sparkle', '外观与访问规则', '外观与规则', '自定义界面主题、悬浮球样式与敏感路径保护规则', 'violet'],
     ]
   : [
-      ['local-gateways', 'apps', '本地网关', '本地网关', '统一管理 hark / pak / cmdc / C1 / Magpie 服务与状态', 'sky'],
+      ['local-gateways', 'apps', '本地网关', '本地网关', getLocalGatewaysCardDesc(), 'sky'],
       ['webquota', 'gemini', '网页额度中继', '网页额度', '将浏览器 Gemini 网页额度转为本地 API 供 IDE 调用', 'emerald'],
       ['env-shield', 'shield', '环境隔离与沙盒', '环境隔离', '为各 AI 账号分配独立网络出口与隔离浏览器环境', 'teal'],
       ['hub-wizard', 'tunnel', '远程连接', '远程连接', '通过微信、手机或云端环境安全接入本机', 'sky'],
@@ -144,12 +148,7 @@ const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, st
 
 export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
   const gw = (i.hubSnap?.services ?? []).filter((s) => s.profile.kind !== 'builtin_mcp' && s.local_online);
-  const harkOn = !IS_PUBLIC_DIST && gw.some((s) => s.profile.id === 'hark-gateway');
-  const gwSt: [string, ToolboxTone] = !IS_PUBLIC_DIST && harkOn
-    ? [gw.length > 1 ? `hark 等 ${gw.length} 项在线` : 'hark 在线', 'ok']
-    : gw.length > 0
-      ? [`${gw.length} 项在线`, 'ok']
-      : ['未启动', 'idle'];
+  const gwSt: [string, ToolboxTone] = formatLocalGatewaysBadge(gw);
 
   const wq = i.webQuota;
   const wqAcc = wq ? wq.accounts.filter((a) => a.health !== 'disabled').length : 0;
@@ -526,9 +525,7 @@ export function createCommandPalette(
       sIco.append(renderIcon('search', { size: 14 }));
       input = mk('input', 'cmdk-input');
       input.type = 'text';
-      input.placeholder = IS_PUBLIC_DIST
-        ? '搜本地网关 / 远程连接 / 模型校验 / 任务提醒 / 换肤…'
-        : '搜 hark / C1 / Magpie / 网页额度 / 防封 / 验真 / 换肤…';
+      input.placeholder = getToolboxCmdkPlaceholder();
       input.autocomplete = 'off';
       top.append(sIco, input, mk('kbd', 'cmdk-esc', 'Esc'));
       const body = mk('div', 'cmdk-body');

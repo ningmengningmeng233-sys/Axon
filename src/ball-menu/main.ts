@@ -9,6 +9,11 @@ import {
   type OrbSkinId,
 } from '../ball/orb_canvas.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
+import {
+  IS_PUBLIC_DIST,
+  formatBallQrTabLabel,
+  hasActiveBallMenuApp,
+} from '../shared/channel.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
@@ -207,10 +212,7 @@ function renderServiceLights(lights: BallServiceLight[]): void {
     : Boolean(currentState?.tunnel_running) && (!phase || phase === 'Online');
   const bridgeConnecting =
     !bridgeOn && (phase === 'Starting' || phase === 'Probing' || phase === 'DegradedReconnecting');
-  const isPublicDist = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
-  const anyAppAlive = isPublicDist
-    ? lights.some((l) => l.id !== 'tailscale' && l.id !== 'muse-mcp' && (l.state === 'online' || l.state === 'exposed'))
-    : lights.some((l) => (l.id === 'cmdc-pak' || l.id === 'hark-gateway') && (l.state === 'online' || l.state === 'exposed'));
+  const anyAppAlive = hasActiveBallMenuApp(lights);
 
   const wizardBtn = document.createElement('button');
   wizardBtn.type = 'button';
@@ -279,14 +281,9 @@ async function renderQrPanel(): Promise<void> {
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = `bm-qr-tab${svc.profile.id === activeQrTargetId ? ' is-active' : ''}`;
-    const isPublicDist = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
     tab.textContent = svc.profile.id === 'muse-mcp'
       ? '云电脑'
-      : !isPublicDist && svc.profile.id === 'cmdc-pak'
-        ? 'pak 工具'
-        : !isPublicDist && svc.profile.id === 'hark-gateway'
-          ? 'hark 工具'
-          : svc.profile.name.slice(0, 4);
+      : formatBallQrTabLabel(svc.profile.id, svc.profile.name);
     tab.addEventListener('click', () => {
       activeQrTargetId = svc.profile.id;
       void renderQrPanel();
@@ -670,7 +667,7 @@ function init(): void {
     void ipc.runBallMenuAction(`drop_send_muse:${activeDroppedFile.path}`);
   });
   const dropCmdcBtn = $('bmDropCmdcBtn');
-  if (typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__) {
+  if (IS_PUBLIC_DIST) {
     if (dropCmdcBtn) dropCmdcBtn.hidden = true;
   } else {
     dropCmdcBtn?.addEventListener('click', () => {

@@ -4,7 +4,7 @@ use crate::config::compute_workspace_id;
 use crate::dto::{RollbackSessionResult, SwitchWorkspaceOutcome, WorkspaceRulesPayload};
 use crate::events::{emit_ball_state, EVENT_APPROVAL_REQUEST, EVENT_WORKSPACE_CHANGED};
 use crate::log_vault::ActivitySessionGroup;
-use crate::state::{AppRuntimeState, ROOT_CHANGE_LOCK};
+use crate::state::AppRuntimeState;
 use crate::AppError;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,7 +101,7 @@ pub async fn undo_checkpoint(
     recent_minutes: Option<u64>,
 ) -> Result<Vec<String>, AppError> {
     spawn_blocking_ipc(move || {
-        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _change = state.lock_workspace_change();
         let ws = state.active_workspace();
         if ws.read_only {
             return Err(AppError::Security("只读模式下无法恢复快照".into()));
@@ -258,7 +258,7 @@ pub async fn rollback_session(
     checkpoint_ids: Vec<String>,
 ) -> Result<RollbackSessionResult, AppError> {
     spawn_blocking_ipc(move || {
-        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _change = state.lock_workspace_change();
         let ws = state.active_workspace();
         let guard = Arc::clone(&ws.path_guard);
         let store = state.checkpoints.scoped(Arc::clone(&guard));

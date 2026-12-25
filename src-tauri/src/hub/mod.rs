@@ -28,8 +28,6 @@ pub use pinky::{
 };
 pub use probe::{generate_qr_svg, probe_hub_url};
 pub use proxy_gate::{detect_lan_ipv4_addrs, GateInfo, LanGatekeeperManager};
-#[cfg(feature = "private-ext")]
-pub use services::run_cmdc_quick_action;
 pub use services::{
     auto_detect_service_path, beginner_service_presets, build_fast_service_lights,
     detect_service_executable, is_local_port_open, service_process_hints, start_local_service,
@@ -604,7 +602,22 @@ pub fn one_click_connect_service(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::default_hub_services;
+
+    fn sample_local_http_service() -> HubServiceProfile {
+        HubServiceProfile {
+            id: "sample-local-gateway".to_string(),
+            name: "测试本地网关".to_string(),
+            kind: "local_http".to_string(),
+            port: 8791,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 10000,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        }
+    }
 
     #[test]
     fn generates_valid_offline_qr_svg() {
@@ -653,11 +666,10 @@ mod tests {
             .iter()
             .any(|r| r.https_port == 8443 && r.local_port == Some(8787) && !r.funnel_public));
 
-        let defaults = default_hub_services();
-        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap();
-        let assigned = choose_tailscale_port(hark, 8791, "funnel", &routes).expect("port 10000");
+        let sample = sample_local_http_service();
+        let assigned = choose_tailscale_port(&sample, 8791, "funnel", &routes).expect("port 10000");
         assert_eq!(assigned, 10000);
-        let serve_p = choose_tailscale_port(hark, 8791, "serve", &routes).expect("serve 8791");
+        let serve_p = choose_tailscale_port(&sample, 8791, "serve", &routes).expect("serve 8791");
         assert_eq!(serve_p, 8791);
     }
 
@@ -690,10 +702,9 @@ mod tests {
 
     #[test]
     fn gate_port_mismatch_resolves_tailscale_route_and_unexpose_ports() {
-        let defaults = default_hub_services();
-        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap().clone();
+        let svc = sample_local_http_service();
         let gate_port: u16 = 54321;
-        assert_ne!(hark.port, gate_port);
+        assert_ne!(svc.port, gate_port);
 
         let routes = vec![TailscaleRouteInfo {
             https_port: 8791,
@@ -703,9 +714,9 @@ mod tests {
             url: "https://pc.tail123.ts.net:8791".to_string(),
         }];
         let gates = vec![GateInfo {
-            service_id: hark.id.clone(),
+            service_id: svc.id.clone(),
             gate_port,
-            target_port: hark.port,
+            target_port: svc.port,
             pin: "246810".to_string(),
             ticket: "tok123".to_string(),
             lan_urls: Vec::new(),
@@ -713,8 +724,8 @@ mod tests {
         }];
 
         let statuses = build_hub_service_statuses(
-            std::slice::from_ref(&hark),
-            &[(hark.port, None, true)],
+            std::slice::from_ref(&svc),
+            &[(svc.port, None, true)],
             "mcp_tok",
             None,
             &routes,
@@ -729,7 +740,7 @@ mod tests {
         assert_eq!(statuses[0].tailscale_port, 8791);
 
         let close_ports =
-            collect_tailscale_ports_to_close(&hark, hark.port, Some(gate_port), &routes);
+            collect_tailscale_ports_to_close(&svc, svc.port, Some(gate_port), &routes);
         assert!(close_ports.contains(&8791));
     }
 
@@ -766,8 +777,7 @@ mod tests {
 
     #[test]
     fn existing_tailscale_route_matches_expose_gate_port_while_preserving_target_local_url() {
-        let defaults = default_hub_services();
-        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap().clone();
+        let svc = sample_local_http_service();
         let gate_port: u16 = 54322;
         let routes = vec![TailscaleRouteInfo {
             https_port: 8791,
@@ -776,22 +786,27 @@ mod tests {
             funnel_public: false,
             url: "https://pc.tail123.ts.net:8791".to_string(),
         }];
-        let matched = match_existing_tailscale_route_result(&hark, hark.port, gate_port, false, &routes)
+        let matched = match_existing_tailscale_route_result(&svc, svc.port, gate_port, false, &routes)
             .expect("existing route mapped to gate_port must match");
         assert!(matched.ok);
         assert_eq!(matched.step, "ready");
         assert_eq!(matched.url.as_deref(), Some("https://pc.tail123.ts.net:8791"));
         assert_eq!(
             matched.local_url.as_deref(),
-            Some(format!("http://127.0.0.1:{}", hark.port).as_str())
+            Some(format!("http://127.0.0.1:{}", svc.port).as_str())
         );
     }
 
     #[test]
     fn exposure_none_blocks_tailscale_connect_and_port_allocation() {
+        let target = if crate::ext::IS_PRIVATE_EXT {
+            "c1-proxy"
+        } else {
+            "antigravity-usage-monitor"
+        };
         let c1 = beginner_service_presets()
             .into_iter()
-            .find(|p| p.id == "c1-proxy")
+            .find(|p| p.id == target)
             .unwrap();
         assert_eq!(c1.exposure, "none");
         assert!(choose_tailscale_port(&c1, c1.port, "serve", &[]).is_err());
@@ -802,7 +817,7 @@ mod tests {
         assert_eq!(connect_res.step, "error");
         assert_eq!(
             connect_res.local_url.as_deref(),
-            Some("http://127.0.0.1:18080")
+            Some(format!("http://127.0.0.1:{}", c1.port).as_str())
         );
     }
 }

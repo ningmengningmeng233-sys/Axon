@@ -1,24 +1,12 @@
-use crate::config::{compute_workspace_id, AppConfig, WorkspaceBookmark};
+use crate::config::{compute_workspace_id, WorkspaceBookmark};
 use crate::dto::SwitchWorkspaceOutcome;
 use crate::mcp::tools::McpToolsPolicy;
 use crate::security::path_guard::PathGuard;
-use crate::state::{now_unix_secs, ActiveWorkspace, AppRuntimeState, ROOT_CHANGE_LOCK};
+pub(crate) use crate::security::workspace_store::{build_guard, sync_extra_workspaces_full_auto};
+use crate::state::{now_unix_secs, ActiveWorkspace, AppRuntimeState};
 use crate::AppError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-pub(crate) fn build_guard(root: &Path, cfg: &AppConfig, data: Option<&Path>, startup: bool) -> Result<Arc<PathGuard>, AppError> {
-    let mut guard = PathGuard::new(root)?;
-    if let Some(path) = data { guard.protect_data(path); }
-    for p in &cfg.extra_workspaces {
-        let pol = cfg.policy_for_workspace(&compute_workspace_id(p));
-        if let Err(e) = guard.add_root(p, pol.read_only, pol.auto_approve_normal_writes, pol.auto_approve_readonly_cmds) {
-            // An unplugged drive must not prevent startup or widen access.
-            if !startup { return Err(e); }
-        }
-    }
-    Ok(Arc::new(guard))
-}
 
 pub fn switch_workspace_sync(
     state: &AppRuntimeState,
@@ -26,7 +14,7 @@ pub fn switch_workspace_sync(
     terminate_old_jobs: bool,
 ) -> Result<SwitchWorkspaceOutcome, AppError> {
     let outcome = {
-        let _change = ROOT_CHANGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _change = state.lock_workspace_change();
         let canonical = PathGuard::new(new_root)?.canonical_root().to_owned();
         PathGuard::check_project_root(&canonical)?;
         let old_ws_id = state.active_workspace().workspace_id.clone();
@@ -85,10 +73,7 @@ pub fn switch_workspace_sync(
             .write()
             .unwrap_or_else(|p| p.into_inner()) = None;
 
-        *state
-            .active_workspace
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = Arc::new(ActiveWorkspace {
+        state.swap_active_workspace(ActiveWorkspace {
             workspace_id: new_ws_id.clone(),
             path_guard: Arc::clone(&new_guard),
             read_only,
@@ -138,42 +123,6 @@ pub async fn switch_workspace(
     terminate_old_jobs: bool,
 ) -> Result<SwitchWorkspaceOutcome, AppError> {
     switch_workspace_sync(state, new_root, terminate_old_jobs)
-}
-
-pub(crate) fn sync_extra_workspaces_full_auto(
-    cfg: &mut AppConfig,
-    active_ws: &str,
-    exclude_ws: &str,
-    enabled: bool,
-) -> (Vec<String>, bool) {
-    let mut synced_ids = Vec::new();
-    let mut changed = false;
-    let extra_paths = cfg.extra_workspaces.clone();
-    for extra_path in extra_paths {
-        let extra_id = compute_workspace_id(&extra_path);
-        if extra_id == exclude_ws || extra_id == active_ws {
-            continue;
-        }
-        let mut extra_pol = cfg.policy_for_workspace(&extra_id);
-        if extra_pol.read_only {
-            continue;
-        }
-        if extra_pol.full_auto != enabled || (enabled && !extra_pol.trusted_auto_approve) {
-            extra_pol.full_auto = enabled;
-            if enabled {
-                extra_pol.trusted_auto_approve = true;
-            }
-            cfg.set_workspace_policy(&extra_id, extra_pol);
-            changed = true;
-        }
-        synced_ids.push(extra_id);
-    }
-    if changed {
-        let active_pol = cfg.policy_for_workspace(active_ws);
-        cfg.auto_approve_readonly_cmds = active_pol.auto_approve_readonly_cmds;
-        cfg.auto_approve_normal_writes = active_pol.auto_approve_normal_writes;
-    }
-    (synced_ids, changed)
 }
 
 #[cfg(test)]

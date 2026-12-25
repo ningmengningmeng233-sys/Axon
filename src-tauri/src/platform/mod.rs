@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(not(windows))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
+pub mod registry;
+
 #[cfg(windows)]
 pub mod win;
 

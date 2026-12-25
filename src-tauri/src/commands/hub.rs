@@ -211,13 +211,6 @@ pub async fn hub_service_action(
     } else {
         prof.port
     };
-    #[cfg(feature = "private-ext")]
-    let ws_dir = state
-        .config
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .active_workspace
-        .clone();
 
     match act.as_str() {
         "start_cloudflare" => {
@@ -313,8 +306,7 @@ pub async fn hub_service_action(
             if is_builtin_mcp && res.ok {
                 state.auth.set_allowed_tunnel_host(res.url.as_deref());
                 state.pinky_proxy.set_allowed_tunnel_host(res.url.as_deref());
-                #[cfg(feature = "private-ext")]
-                state.webquota_remote.set_cloudflare_only(false);
+                crate::ext::set_webquota_cloudflare_only(&state, false);
             }
             Ok(res)
         }
@@ -346,28 +338,34 @@ pub async fn hub_service_action(
             if is_builtin_mcp && res.ok {
                 state.auth.set_allowed_tunnel_host(None);
                 state.pinky_proxy.set_allowed_tunnel_host(None);
-                #[cfg(feature = "private-ext")]
-                state.webquota_remote.set_cloudflare_only(false);
+                crate::ext::set_webquota_cloudflare_only(&state, false);
                 state.update_config(|cfg| {
                     cfg.last_active_tunnel_kind = None;
                 })?;
             }
             Ok(res)
         }
-        #[cfg(feature = "private-ext")]
-        "cmdc_status" | "cmdc_reset" | "cmdc_terminal" => {
-            let sub = match act.as_str() {
-                "cmdc_status" => "status",
-                "cmdc_reset" => "reset",
-                _ => "open_terminal",
-            };
-            tokio::task::spawn_blocking(move || {
-                crate::hub::run_cmdc_quick_action(sub, ws_dir.as_deref())
+        other => {
+            if !crate::ext::is_private_hub_action(other) {
+                return Err(AppError::Config(format!("不支持的服务操作：{}", act)));
+            }
+            let action_owned = other.to_string();
+            let ws_dir = state
+                .config
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_workspace
+                .clone();
+            let handled = tokio::task::spawn_blocking(move || {
+                crate::ext::try_run_private_hub_service_action(&action_owned, ws_dir.as_deref())
             })
             .await
-            .map_err(|e| AppError::Io(e.to_string()))?
+            .map_err(|e| AppError::Io(e.to_string()))?;
+            if let Some(res) = handled {
+                return res;
+            }
+            Err(AppError::Config(format!("不支持的服务操作：{}", act)))
         }
-        _ => Err(AppError::Config(format!("不支持的服务操作：{}", act))),
     }
 }
 
@@ -625,8 +623,7 @@ pub async fn hub_one_click_connect(
     if is_builtin_mcp && res.ok {
         state.auth.set_allowed_tunnel_host(res.url.as_deref());
         state.pinky_proxy.set_allowed_tunnel_host(res.url.as_deref());
-        #[cfg(feature = "private-ext")]
-        state.webquota_remote.set_cloudflare_only(false);
+        crate::ext::set_webquota_cloudflare_only(&state, false);
     }
     Ok(res)
 }

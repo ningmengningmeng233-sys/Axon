@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, verify_env_shield_window_app_err};
+use crate::commands::{spawn_blocking_ipc, verify_env_shield_window_app_err};
 use crate::approval_flow::approval_payload_from_request;
 use crate::ball::copy_text_to_clipboard_hidden;
 use crate::config::TunnelKind;

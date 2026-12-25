@@ -27,6 +27,7 @@ mod commands;
 mod config_writer;
 mod dto;
 mod events;
+pub(crate) mod ext;
 mod integrity;
 mod ipc;
 mod native_backend;

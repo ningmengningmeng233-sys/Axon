@@ -6,8 +6,6 @@ use crate::state::AppRuntimeState;
 use crate::windows::{apply_surface_appearance, apply_window_app_icon, show_or_create_window_bg};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
-#[cfg(feature = "private-ext")]
-use tauri::Emitter;
 use tokio::sync::watch;
 
 struct StartupSnapshot {
@@ -70,16 +68,7 @@ pub(super) fn run_setup(
     app.manage(Arc::clone(&state));
     crate::graceful_exit::spawn_graceful_exit_listener(app.handle().clone());
 
-    #[cfg(feature = "private-ext")]
-    {
-        let app_handle_for_shield = app.handle().clone();
-        state.env_shield.watchdog().set_trip_hook(move |ch, reason| {
-            let _ = app_handle_for_shield.emit(
-                "env-shield-tripped",
-                serde_json::json!({ "channel_id": ch, "reason": reason }),
-            );
-        });
-    }
+    crate::ext::setup_private_hooks(app.handle(), &state);
 
     // Self-heal Windows autostart registry path if user moved the portable folder
     {

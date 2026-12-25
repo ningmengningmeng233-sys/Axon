@@ -139,6 +139,14 @@ assert.ok(
 
 const forbiddenTerm = '\u6c34\u5370';
 const forbiddenMarkers = [forbiddenTerm, 'wm-verify', 'lh-surface-grain', 'lingohub.wm.d'];
+const publicForbiddenPrivateTokens = [
+  'hark-gateway',
+  'cmdc-pak',
+  'cmdc-pool',
+  'c1-proxy',
+  'magpie-codex',
+  'StarTokenC1Connect',
+];
 const distFiles = scanFiles(distDir, ['.html', '.js', '.css']);
 assert.ok(distFiles.length > 0, `${distDirRel}/ must contain built frontend assets`);
 for (const file of distFiles) {
@@ -158,6 +166,15 @@ for (const file of distFiles) {
   }
   for (const marker of forbiddenMarkers) {
     assert.ok(!txt.includes(marker), `forbidden marker "${marker}" leaked into ${file}`);
+  }
+  if (expectedChannel === 'public' && (file.endsWith('.js') || file.endsWith('.html'))) {
+    const lowerTxt = txt.toLowerCase();
+    for (const token of publicForbiddenPrivateTokens) {
+      assert.ok(
+        !lowerTxt.includes(token.toLowerCase()),
+        `private token "${token}" leaked into public bundle ${distDirRel}/${rel}`,
+      );
+    }
   }
 }
 

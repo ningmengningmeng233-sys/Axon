@@ -1,0 +1,156 @@
+import type { BallServiceLight, HubServiceProfile } from './ipc/types.ts';
+
+/**
+ * 前端构建渠道单一真源（全前端唯一允许读取 `__LINGO_PUBLIC_DIST__` 的模块）。
+ * Vite `define` 在构建期将其折叠为布尔常量以支持死代码消除（DCE）。
+ */
+export const IS_PUBLIC_DIST: boolean =
+  typeof __LINGO_PUBLIC_DIST__ !== 'undefined' && __LINGO_PUBLIC_DIST__;
+
+export function isPrivateServiceId(serviceId: string): boolean {
+  if (IS_PUBLIC_DIST) return false;
+  return (
+    serviceId === 'cmdc-pak'
+    || serviceId === 'hark-gateway'
+    || serviceId === 'cmdc-pool'
+    || serviceId === 'c1-proxy'
+    || serviceId === 'magpie-codex'
+  );
+}
+
+export function isPublicHiddenView(viewId: string): boolean {
+  return IS_PUBLIC_DIST && (viewId === 'webquota' || viewId === 'env-shield');
+}
+
+export function filterBallMenuForChannel<T extends { id: string }>(items: readonly T[]): T[] {
+  if (!IS_PUBLIC_DIST) return [...items];
+  return items.filter((item) => !isPrivateServiceId(item.id));
+}
+
+export function hasActiveBallMenuApp(lights: readonly BallServiceLight[]): boolean {
+  if (IS_PUBLIC_DIST) {
+    return lights.some(
+      (l) => l.id !== 'tailscale' && l.id !== 'muse-mcp' && (l.state === 'online' || l.state === 'exposed'),
+    );
+  }
+  return lights.some(
+    (l) => (l.id === 'cmdc-pak' || l.id === 'hark-gateway') && (l.state === 'online' || l.state === 'exposed'),
+  );
+}
+
+export function formatBallQrTabLabel(serviceId: string, fallbackName: string): string {
+  if (serviceId === 'muse-mcp') return '云电脑';
+  if (!IS_PUBLIC_DIST) {
+    if (serviceId === 'cmdc-pak') return 'pak 工具';
+    if (serviceId === 'hark-gateway') return 'hark 工具';
+  }
+  return fallbackName.slice(0, 4);
+}
+
+export function getHubToolAliases(): Record<string, string[]> {
+  return IS_PUBLIC_DIST
+    ? { 'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'] }
+    : {
+        'cmdc-pak': ['cmdc-pak', 'pak'],
+        'hark-gateway': ['hark-gateway', 'hark'],
+        'cmdc-pool': ['cmdc-pool', 'cmdc'],
+        'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'],
+      };
+}
+
+const ANTIGRAVITY_PRESET: HubServiceProfile = {
+  id: 'antigravity-usage-monitor',
+  name: 'Antigravity 用量监控',
+  kind: 'local_http',
+  port: 8788,
+  launch_path: null,
+  launch_args: [],
+  exposure: 'none',
+  tailscale_port: 0,
+  description: 'Antigravity 实时速率/上下文/5h与周配额面板（仅本机 8788）',
+  guide_url: 'https://github.com/yuhuan-dev/antigravity-usage-monitor',
+  pinned_in_menu: false,
+};
+
+export function getExtraGatewayPresets(): readonly HubServiceProfile[] {
+  return IS_PUBLIC_DIST
+    ? [ANTIGRAVITY_PRESET]
+    : [
+        {
+          id: 'c1-proxy',
+          name: '绿 C1 代理网关',
+          kind: 'local_http',
+          port: 18080,
+          launch_path: null,
+          launch_args: [],
+          exposure: 'none',
+          tailscale_port: 0,
+          description: '本机 StarTokenC1Connect 代理状态监控与一键启动（仅本机 18080）',
+          guide_url: null,
+          pinned_in_menu: false,
+        },
+        {
+          id: 'magpie-codex',
+          name: 'Magpie Codex 网关',
+          kind: 'local_http',
+          port: 3425,
+          launch_path: null,
+          launch_args: [],
+          exposure: 'none',
+          tailscale_port: 0,
+          description: '本机 Magpie Codex 代理状态监控与一键启动（仅本机 3425）',
+          guide_url: null,
+          pinned_in_menu: false,
+        },
+        ANTIGRAVITY_PRESET,
+      ];
+}
+
+export function getHubAppsCardSubtitle(): string {
+  return IS_PUBLIC_DIST
+    ? '统一管理本机常用网关与自定义端口启停及手机访问。'
+    : '统一看 hark / pak / cmdc / C1 / Magpie 启停与手机访问。';
+}
+
+export function getLocalGatewaysCardDesc(): string {
+  return IS_PUBLIC_DIST
+    ? '统一管理本机 API 网关与常用服务启停状态'
+    : '统一管理 hark / pak / cmdc / C1 / Magpie 服务与状态';
+}
+
+export function formatLocalGatewaysBadge(
+  onlineServices: ReadonlyArray<{ profile: { id: string } }>,
+): [string, 'ok' | 'idle'] {
+  if (!IS_PUBLIC_DIST && onlineServices.some((s) => s.profile.id === 'hark-gateway')) {
+    return [onlineServices.length > 1 ? `hark 等 ${onlineServices.length} 项在线` : 'hark 在线', 'ok'];
+  }
+  return onlineServices.length > 0 ? [`${onlineServices.length} 项在线`, 'ok'] : ['未启动', 'idle'];
+}
+
+export function getToolboxCmdkPlaceholder(): string {
+  return IS_PUBLIC_DIST
+    ? '搜本地网关 / 远程连接 / 模型校验 / 任务提醒 / 换肤…'
+    : '搜 hark / C1 / Magpie / 网页额度 / 防封 / 验真 / 换肤…';
+}
+
+export function getToolboxCmdkKeywords(): Record<string, string> {
+  return IS_PUBLIC_DIST
+    ? {
+        'local-gateways': 'gateway 代理 端口 本地服务',
+        'hub-wizard': 'hub wizard tailscale muse 配对',
+        fingerprint: 'fingerprint',
+        watchdog: 'watchdog 开关',
+        'undo-sessions': 'undo sessions 记录',
+        'orb-rules': 'orb rules 规矩 ignore 窗口',
+      }
+    : {
+        'local-gateways': 'gateway 代理 端口 18080 3425',
+        webquota: 'webquota',
+        'env-shield': 'env shield 可信网络',
+        'hub-wizard': 'hub wizard tailscale muse 配对',
+        fingerprint: 'fingerprint',
+        watchdog: 'watchdog 开关',
+        'undo-sessions': 'undo sessions 记录',
+        'orb-rules': 'orb rules 规矩 ignore 窗口',
+      };
+}

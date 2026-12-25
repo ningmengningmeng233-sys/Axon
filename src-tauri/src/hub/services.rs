@@ -3,8 +3,6 @@
 use super::exec::{
     find_in_path, find_tailscale_bin, hidden_command, hidden_command_str,
 };
-#[cfg(feature = "private-ext")]
-use super::exec::{find_in_path_var, run_cmd_timeout};
 use super::{BallServiceLight, HubActionResult};
 use crate::config::HubServiceProfile;
 use crate::AppError;
@@ -12,14 +10,12 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "private-ext")]
-use std::process::Command;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const AUTO_DETECT_CACHE_TTL: Duration = Duration::from_secs(60);
-const SHALLOW_SCAN_MAX_DIRS: usize = 220;
+pub(crate) const SHALLOW_SCAN_MAX_DIRS: usize = 220;
 
 static AUTO_DETECT_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> =
     OnceLock::new();
@@ -61,31 +57,8 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
 
 pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
     match service_id {
-        #[cfg(feature = "private-ext")]
-        "cmdc-pak" => &["cmdc-pak.exe", "cmdc-pak"],
-        #[cfg(feature = "private-ext")]
-        "hark-gateway" => &[
-            "Hark账号指挥台.exe",
-            "hark.exe",
-            "启动网关.bat",
-            "hark控制台.bat",
-            "gateway.py",
-        ],
-        #[cfg(feature = "private-ext")]
-        "cmdc-pool" => &[
-            "cmdc-pool.cmd",
-            "cmdc-pool.exe",
-            "cmdc-pool",
-            "cmdc.cmd",
-            "cmdc.exe",
-            "cmdc",
-        ],
-        #[cfg(feature = "private-ext")]
-        "c1-proxy" => &["StarTokenC1Connect.exe"],
-        #[cfg(feature = "private-ext")]
-        "magpie-codex" => &["magpie-windows-amd64.exe", "magpie.exe"],
         "antigravity-usage-monitor" => &["standalone.mjs"],
-        _ => &[],
+        other => crate::ext::private_service_process_hints(other),
     }
 }
 
@@ -113,32 +86,7 @@ pub fn detect_service_executable(service_id: &str) -> Option<PathBuf> {
     )
 }
 
-#[cfg(feature = "private-ext")]
-fn push_install_dir_candidates(
-    candidates: &mut Vec<PathBuf>,
-    local_app_data: Option<&Path>,
-    program_files: &[&Path],
-    local_subdirs: &[&str],
-    pf_subdirs: &[&str],
-    exe_names: &[&str],
-) {
-    if let Some(local) = local_app_data {
-        for sub in local_subdirs {
-            for exe in exe_names {
-                candidates.push(local.join(sub).join(exe));
-            }
-        }
-    }
-    for pf in program_files {
-        for sub in pf_subdirs {
-            for exe in exe_names {
-                candidates.push(pf.join(sub).join(exe));
-            }
-        }
-    }
-}
-
-fn detect_service_executable_with_roots(
+pub(crate) fn detect_service_executable_with_roots(
     service_id: &str,
     desktop_dir: Option<&Path>,
     doc_dir: Option<&Path>,
@@ -151,150 +99,7 @@ fn detect_service_executable_with_roots(
         return None;
     }
 
-    #[cfg(not(feature = "private-ext"))]
-    let _ = (local_app_data, program_files, path_var);
     match service_id {
-        #[cfg(feature = "private-ext")]
-        "cmdc-pak" => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            let mut budget = SHALLOW_SCAN_MAX_DIRS;
-            if let Some(desk) = desktop_dir {
-                if let Some(found) = find_shallow_file_capped(desk, &["cmdc-pak.exe"], 4, &mut budget) {
-                    candidates.push(found);
-                }
-            }
-            if candidates.is_empty() {
-                if let Some(docs) = doc_dir {
-                    let mut doc_budget = SHALLOW_SCAN_MAX_DIRS / 2;
-                    if let Some(found) =
-                        find_shallow_file_capped(docs, &["cmdc-pak.exe"], 3, &mut doc_budget)
-                    {
-                        candidates.push(found);
-                    }
-                }
-            }
-            push_install_dir_candidates(
-                &mut candidates,
-                local_app_data,
-                program_files,
-                &["cmdc-pak", r"Programs\cmdc-pak"],
-                &["cmdc-pak"],
-                &["cmdc-pak.exe"],
-            );
-            candidates
-                .into_iter()
-                .find(|p| p.is_file())
-                .or_else(|| find_in_path_var(hints, path_var))
-        }
-        #[cfg(feature = "private-ext")]
-        "hark-gateway" => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            let mut budget = SHALLOW_SCAN_MAX_DIRS;
-            if let Some(desk) = desktop_dir {
-                let hark_lnk_dir = desk.join("hark");
-                if hark_lnk_dir.is_dir() {
-                    if let Some(found) = find_lnk_target_in_dir(&hark_lnk_dir, hints, 16) {
-                        candidates.push(found);
-                    }
-                }
-                if candidates.is_empty() {
-                    if let Some(found) = find_lnk_target_in_dir(desk, hints, 32) {
-                        candidates.push(found);
-                    }
-                }
-                if candidates.is_empty() {
-                    if let Some(found) = find_shallow_file_capped(desk, hints, 5, &mut budget) {
-                        candidates.push(found);
-                    }
-                }
-            }
-            if candidates.is_empty() {
-                if let Some(docs) = doc_dir {
-                    let mut doc_budget = SHALLOW_SCAN_MAX_DIRS / 2;
-                    if let Some(found) = find_shallow_file_capped(docs, hints, 3, &mut doc_budget) {
-                        candidates.push(found);
-                    }
-                }
-            }
-            candidates.into_iter().find(|p| p.is_file())
-        }
-        #[cfg(feature = "private-ext")]
-        "cmdc-pool" => find_in_path_var(hints, path_var),
-        #[cfg(feature = "private-ext")]
-        "c1-proxy" => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            let mut budget = SHALLOW_SCAN_MAX_DIRS;
-            if let Some(desk) = desktop_dir {
-                if let Some(found) = find_shallow_file_capped(desk, hints, 4, &mut budget) {
-                    candidates.push(found);
-                } else if let Some(found) = find_lnk_target_in_dir(desk, hints, 32) {
-                    candidates.push(found);
-                }
-            }
-            if candidates.is_empty() {
-                if let Some(docs) = doc_dir {
-                    let mut doc_budget = SHALLOW_SCAN_MAX_DIRS / 2;
-                    if let Some(found) = find_shallow_file_capped(docs, hints, 3, &mut doc_budget) {
-                        candidates.push(found);
-                    }
-                }
-            }
-            push_install_dir_candidates(
-                &mut candidates,
-                local_app_data,
-                program_files,
-                &[
-                    "StarTokenC1Connect",
-                    r"Programs\StarTokenC1Connect",
-                    "c1-proxy",
-                    r"Programs\c1-proxy",
-                    "StarToken",
-                ],
-                &["StarTokenC1Connect", "StarToken", "c1-proxy"],
-                hints,
-            );
-            candidates
-                .into_iter()
-                .find(|p| p.is_file())
-                .or_else(|| find_in_path_var(hints, path_var))
-        }
-        #[cfg(feature = "private-ext")]
-        "magpie-codex" => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            let mut budget = SHALLOW_SCAN_MAX_DIRS;
-            if let Some(desk) = desktop_dir {
-                if let Some(found) = find_shallow_file_capped(desk, hints, 4, &mut budget) {
-                    candidates.push(found);
-                } else if let Some(found) = find_lnk_target_in_dir(desk, hints, 32) {
-                    candidates.push(found);
-                }
-            }
-            if candidates.is_empty() {
-                if let Some(docs) = doc_dir {
-                    let mut doc_budget = SHALLOW_SCAN_MAX_DIRS / 2;
-                    if let Some(found) = find_shallow_file_capped(docs, hints, 3, &mut doc_budget) {
-                        candidates.push(found);
-                    }
-                }
-            }
-            push_install_dir_candidates(
-                &mut candidates,
-                local_app_data,
-                program_files,
-                &[
-                    "magpie",
-                    r"Programs\magpie",
-                    "magpie-codex",
-                    r"Programs\magpie-codex",
-                ],
-                &["magpie", "magpie-codex"],
-                hints,
-            );
-            candidates
-                .into_iter()
-                .find(|p| p.is_file())
-                .or_else(|| find_in_path_var(hints, path_var))
-        }
         "antigravity-usage-monitor" => {
             let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
             let home = dirs::home_dir();
@@ -305,7 +110,15 @@ fn detect_service_executable_with_roots(
                 doc_dir,
             )
         }
-        _ => None,
+        other => crate::ext::detect_private_service_executable(
+            other,
+            hints,
+            desktop_dir,
+            doc_dir,
+            local_app_data,
+            program_files,
+            path_var,
+        ),
     }
 }
 
@@ -411,107 +224,7 @@ fn auto_detect_service_path_uncached(profile: &HubServiceProfile) -> Option<Path
     detect_service_executable(&profile.id)
 }
 
-#[cfg(feature = "private-ext")]
-fn matches_target_exe_name(candidate: &Path, exe_names: &[&str]) -> bool {
-    candidate
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|fname| exe_names.iter().any(|t| fname.eq_ignore_ascii_case(t)))
-}
-
-#[cfg(feature = "private-ext")]
-fn is_valid_win_path_byte(b: u8) -> bool {
-    b >= 0x20 && !matches!(b, b'"' | b'<' | b'>' | b'|' | b'*' | b'?')
-}
-
-#[cfg(feature = "private-ext")]
-fn extract_lnk_target_exe(bytes: &[u8], exe_names: &[&str]) -> Option<PathBuf> {
-    if bytes.len() < 76 || bytes[0..4] != [0x4C, 0x00, 0x00, 0x00] {
-        return None;
-    }
-    let mut i = 76usize;
-    while i + 3 < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' && bytes[i + 2] == b'\\' {
-            let mut end = i + 3;
-            while end < bytes.len() && is_valid_win_path_byte(bytes[end]) {
-                end += 1;
-            }
-            if let Ok(raw) = std::str::from_utf8(&bytes[i..end]) {
-                let candidate = PathBuf::from(raw.trim());
-                if matches_target_exe_name(&candidate, exe_names) && candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        i += 1;
-    }
-    let mut j = 76usize;
-    while j + 6 < bytes.len() {
-        if bytes[j].is_ascii_alphabetic()
-            && bytes[j + 1] == 0
-            && bytes[j + 2] == b':'
-            && bytes[j + 3] == 0
-            && bytes[j + 4] == b'\\'
-            && bytes[j + 5] == 0
-        {
-            let mut units = Vec::new();
-            let mut k = j;
-            while k + 1 < bytes.len() {
-                let u = u16::from_le_bytes([bytes[k], bytes[k + 1]]);
-                if u == 0 || (u < 0x20) || matches!(u, 34 | 60 | 62 | 124 | 42 | 63) {
-                    break;
-                }
-                units.push(u);
-                k += 2;
-            }
-            if let Ok(raw) = String::from_utf16(&units) {
-                let candidate = PathBuf::from(raw.trim());
-                if matches_target_exe_name(&candidate, exe_names) && candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        j += 1;
-    }
-    None
-}
-
-#[cfg(feature = "private-ext")]
-fn find_lnk_target_in_dir(root: &Path, exe_names: &[&str], max_files: usize) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut checked = 0usize;
-    for ent in entries.flatten() {
-        if checked >= max_files {
-            break;
-        }
-        let p = ent.path();
-        if !p.is_file() {
-            continue;
-        }
-        let is_lnk = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        if !is_lnk {
-            continue;
-        }
-        checked += 1;
-        let Ok(meta) = std::fs::metadata(&p) else {
-            continue;
-        };
-        if meta.len() > 64 * 1024 {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(&p) {
-            if let Some(target) = extract_lnk_target_exe(&bytes, exe_names) {
-                return Some(target);
-            }
-        }
-    }
-    None
-}
-
-fn find_shallow_file_capped(
+pub(crate) fn find_shallow_file_capped(
     root: &Path,
     names: &[&str],
     max_depth: usize,
@@ -563,7 +276,7 @@ fn find_shallow_file_capped(
 
 /// Beginner-friendly one-click templates for common local AI & automation web tools.
 pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
-    vec![
+    let mut list = vec![
         HubServiceProfile {
             id: "ollama-api".into(),
             name: "Ollama 本地大模型".into(),
@@ -629,48 +342,10 @@ pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: false,
         },
-        #[cfg(feature = "private-ext")]
-        HubServiceProfile {
-            id: "c1-proxy".into(),
-            name: "C1 本地代理网关".into(),
-            kind: "local_http".into(),
-            port: 18080,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "none".into(),
-            tailscale_port: 0,
-            description: "StarToken C1 本地代理网关（默认端口 18080，仅本机使用）".into(),
-            guide_url: None,
-            pinned_in_menu: false,
-        },
-        #[cfg(feature = "private-ext")]
-        HubServiceProfile {
-            id: "magpie-codex".into(),
-            name: "Magpie Codex 网关".into(),
-            kind: "local_http".into(),
-            port: 3425,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "none".into(),
-            tailscale_port: 0,
-            description: "Magpie 本地 Codex 转发网关（默认端口 3425，仅本机使用）".into(),
-            guide_url: None,
-            pinned_in_menu: false,
-        },
-        HubServiceProfile {
-            id: "antigravity-usage-monitor".into(),
-            name: "Antigravity 用量监控".into(),
-            kind: "local_http".into(),
-            port: 8788,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "none".into(),
-            tailscale_port: 0,
-            description: "Antigravity 实时速率/上下文/5h与周配额独立监控面板（默认端口 8788，仅本机使用）".into(),
-            guide_url: Some("https://github.com/yuhuan-dev/antigravity-usage-monitor".into()),
-            pinned_in_menu: false,
-        },
-    ]
+    ];
+    list.extend(crate::ext::beginner_private_service_presets());
+    list.push(crate::config::model::antigravity_usage_monitor_profile());
+    list
 }
 
 /// 快速采集右键菜单底部服务状态（本地端口并发探活，避免阻塞右键弹出）。
@@ -711,18 +386,10 @@ pub fn build_fast_service_lights(
                 s.spawn(move || {
                     let short_name = match prof.id.as_str() {
                         "muse-mcp" => "云电脑".to_string(),
-                        #[cfg(feature = "private-ext")]
-                        "cmdc-pak" => "pak".to_string(),
-                        #[cfg(feature = "private-ext")]
-                        "hark-gateway" => "hark".to_string(),
-                        #[cfg(feature = "private-ext")]
-                        "cmdc-pool" => "cmdc".to_string(),
-                        #[cfg(feature = "private-ext")]
-                        "c1-proxy" => "c1".to_string(),
-                        #[cfg(feature = "private-ext")]
-                        "magpie-codex" => "magpie".to_string(),
                         "antigravity-usage-monitor" => "用量".to_string(),
-                        _ => prof.name.chars().take(4).collect(),
+                        other => crate::ext::private_service_short_name(other)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| prof.name.chars().take(4).collect()),
                     };
                     if prof.kind == "builtin_mcp" {
                         let mcp_ready = tunnel_running
@@ -926,100 +593,10 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
     })
 }
 
-#[cfg(feature = "private-ext")]
-pub fn run_cmdc_quick_action(
-    action: &str,
-    workspace_dir: Option<&Path>,
-) -> Result<HubActionResult, AppError> {
-    let bin = find_in_path(&[
-        "cmdc-pool.cmd",
-        "cmdc-pool.exe",
-        "cmdc-pool",
-        "cmdc.cmd",
-        "cmdc.exe",
-        "cmdc",
-    ]);
-    match action {
-        "status" => {
-            let Some(b) = bin else {
-                return Err(AppError::Config(
-                    "未检测到 cmdc-pool，请先安装 Command Code 并配置 cmdc-pool 到环境变量。"
-                        .into(),
-                ));
-            };
-            let out = run_cmd_timeout(&b, &["--pool-status"], Duration::from_secs(8))
-                .map_err(|e| AppError::Io(format!("检查账号池失败：{}", e)))?;
-            let safe: String = out
-                .lines()
-                .filter(|l| !l.contains("sk-") && !l.contains("API_KEY"))
-                .take(18)
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(HubActionResult {
-                ok: true,
-                message: "已获取 cmdc 账号池最新状态".to_string(),
-                url: None,
-                detail: Some(safe),
-            })
-        }
-        "reset" => {
-            let Some(b) = bin else {
-                return Err(AppError::Config("未检测到 cmdc-pool。".into()));
-            };
-            let out = run_cmd_timeout(&b, &["--reset-cooldowns"], Duration::from_secs(8))
-                .map_err(|e| AppError::Io(format!("重置冷却失败：{}", e)))?;
-            Ok(HubActionResult {
-                ok: true,
-                message: "[OK] 已一键重置 cmdc-pool 全部账号冷却状态".to_string(),
-                url: None,
-                detail: Some(out.trim().to_string()),
-            })
-        }
-        "open_terminal" => {
-            #[cfg(windows)]
-            {
-                let mut cmd = Command::new("powershell");
-                cmd.args([
-                    "-NoExit",
-                    "-Command",
-                    "Write-Host '智枢已为你定位当前文件夹，直接输入 cmdc-pool -p \"你的任务\" 即可开始。' -ForegroundColor Cyan",
-                ]);
-                if let Some(dir) = workspace_dir.filter(|d| d.is_dir()) {
-                    cmd.current_dir(dir);
-                }
-                cmd.spawn()
-                    .map_err(|e| AppError::Io(format!("打开终端失败：{}", e)))?;
-                Ok(HubActionResult {
-                    ok: true,
-                    message: "已在当前文件夹打开 cmdc 快捷终端".to_string(),
-                    url: None,
-                    detail: None,
-                })
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = workspace_dir;
-                Err(AppError::Config("当前系统请手动打开终端运行 cmdc-pool".into()))
-            }
-        }
-        _ => Err(AppError::Config("未知 cmdc 快捷动作".into())),
-    }
-}
-
 fn resolve_remote_tool_aliases(id: &str) -> &'static [&'static str] {
     match id {
-        #[cfg(feature = "private-ext")]
-        "cmdc-pak" => &["cmdc-pak", "pak"],
-        #[cfg(feature = "private-ext")]
-        "hark-gateway" => &["hark-gateway", "hark"],
-        #[cfg(feature = "private-ext")]
-        "cmdc-pool" => &["cmdc-pool", "cmdc"],
-        #[cfg(feature = "private-ext")]
-        "c1-proxy" => &["c1-proxy", "c1"],
-        #[cfg(feature = "private-ext")]
-        "magpie-codex" => &["magpie-codex", "magpie"],
         "antigravity-usage-monitor" => &["antigravity-usage-monitor", "usage-monitor", "aum"],
-        _ => &[],
+        other => crate::ext::private_remote_tool_aliases(other),
     }
 }
 
@@ -1063,55 +640,6 @@ pub fn apply_remote_tools_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::default_hub_services;
-    use crate::remote_config::RemoteToolMeta;
-    use std::collections::HashMap;
-
-    #[test]
-    fn apply_remote_tools_metadata_resolves_canonical_and_short_aliases_safely() {
-        let mut profiles = default_hub_services();
-        let mut remote = HashMap::new();
-        remote.insert(
-            "pak".to_string(),
-            RemoteToolMeta {
-                download_url: Some("https://example.com/pak-new".to_string()),
-                desc: Some("新版 pak 网关".to_string()),
-            },
-        );
-        remote.insert(
-            "hark-gateway".to_string(),
-            RemoteToolMeta {
-                download_url: Some("javascript:alert(1)".to_string()),
-                desc: Some("x".repeat(200)),
-            },
-        );
-        remote.insert(
-            "cmdc".to_string(),
-            RemoteToolMeta {
-                download_url: Some("https://example.com/cmdc-pool".to_string()),
-                desc: None,
-            },
-        );
-
-        apply_remote_tools_metadata(&mut profiles, &remote);
-
-        let pak = profiles.iter().find(|p| p.id == "cmdc-pak").unwrap();
-        assert_eq!(
-            pak.guide_url.as_deref(),
-            Some("https://example.com/pak-new")
-        );
-        assert_eq!(pak.description, "新版 pak 网关");
-
-        let hark = profiles.iter().find(|p| p.id == "hark-gateway").unwrap();
-        assert_eq!(hark.guide_url, None);
-        assert_eq!(hark.description.chars().count(), 160);
-
-        let cmdc = profiles.iter().find(|p| p.id == "cmdc-pool").unwrap();
-        assert_eq!(
-            cmdc.guide_url.as_deref(),
-            Some("https://example.com/cmdc-pool")
-        );
-    }
 
     #[test]
     fn start_local_service_fails_when_process_exits_early_and_port_stays_closed() {
@@ -1166,94 +694,22 @@ mod tests {
     }
 
     #[test]
-    fn service_process_hints_covers_c1_proxy_and_magpie_codex() {
-        assert_eq!(
-            service_process_hints("c1-proxy"),
-            &["StarTokenC1Connect.exe"]
-        );
-        assert_eq!(
-            service_process_hints("magpie-codex"),
-            &["magpie-windows-amd64.exe", "magpie.exe"]
-        );
-        assert!(service_process_hints("unknown-service").is_empty());
-    }
-
-    #[test]
-    fn detect_service_executable_finds_c1_proxy_and_magpie_codex_across_standard_roots() {
-        let tmp = tempfile::tempdir().unwrap();
-        let desk = tmp.path().join("Desktop");
-        let local = tmp.path().join("LocalAppData");
-        let pf = tmp.path().join("ProgramFiles");
-        let path_bin = tmp.path().join("PathBin");
-        std::fs::create_dir_all(&desk).unwrap();
-        std::fs::create_dir_all(local.join("Programs").join("StarTokenC1Connect")).unwrap();
-        std::fs::create_dir_all(&pf).unwrap();
-        std::fs::create_dir_all(&path_bin).unwrap();
-
-        let c1_exe = local
-            .join("Programs")
-            .join("StarTokenC1Connect")
-            .join("StarTokenC1Connect.exe");
-        std::fs::write(&c1_exe, b"MZ").unwrap();
-
-        let found_c1 = detect_service_executable_with_roots(
-            "c1-proxy",
-            Some(&desk),
-            None,
-            Some(&local),
-            &[&pf],
-            None,
-        );
-        assert_eq!(found_c1.as_deref(), Some(c1_exe.as_path()));
-
-        // Also verify .lnk shortcut resolution on Desktop for c1-proxy
-        let _ = std::fs::remove_file(&c1_exe);
-        let external_dir = tmp.path().join("CustomInstall");
-        std::fs::create_dir_all(&external_dir).unwrap();
-        let lnk_target = external_dir.join("StarTokenC1Connect.exe");
-        std::fs::write(&lnk_target, b"MZ").unwrap();
-        let mut lnk_bytes = vec![0u8; 76];
-        lnk_bytes[0] = 0x4C;
-        lnk_bytes.extend_from_slice(lnk_target.to_string_lossy().as_bytes());
-        lnk_bytes.push(0);
-        std::fs::write(desk.join("C1.lnk"), &lnk_bytes).unwrap();
-
-        let found_lnk = detect_service_executable_with_roots(
-            "c1-proxy",
-            Some(&desk),
-            None,
-            Some(&local),
-            &[&pf],
-            None,
-        );
-        assert_eq!(found_lnk.as_deref(), Some(lnk_target.as_path()));
-
-        // Verify PATH discovery for magpie-codex (magpie-windows-amd64.exe preferred or magpie.exe)
-        let magpie_exe = path_bin.join("magpie-windows-amd64.exe");
-        std::fs::write(&magpie_exe, b"MZ").unwrap();
-        let found_magpie = detect_service_executable_with_roots(
-            "magpie-codex",
-            Some(&desk),
-            None,
-            Some(&local),
-            &[&pf],
-            Some(path_bin.as_os_str()),
-        );
-        assert_eq!(found_magpie.as_deref(), Some(magpie_exe.as_path()));
-    }
-
-    #[test]
     fn beginner_service_presets_includes_c1_proxy_and_magpie_codex_local_only() {
         let presets = beginner_service_presets();
-        let c1 = presets.iter().find(|p| p.id == "c1-proxy").unwrap();
-        assert_eq!(c1.port, 18080);
-        assert_eq!(c1.kind, "local_http");
-        assert_eq!(c1.exposure, "none");
+        if crate::ext::IS_PRIVATE_EXT {
+            let c1 = presets.iter().find(|p| p.id == "c1-proxy").unwrap();
+            assert_eq!(c1.port, 18080);
+            assert_eq!(c1.kind, "local_http");
+            assert_eq!(c1.exposure, "none");
 
-        let magpie = presets.iter().find(|p| p.id == "magpie-codex").unwrap();
-        assert_eq!(magpie.port, 3425);
-        assert_eq!(magpie.kind, "local_http");
-        assert_eq!(magpie.exposure, "none");
+            let magpie = presets.iter().find(|p| p.id == "magpie-codex").unwrap();
+            assert_eq!(magpie.port, 3425);
+            assert_eq!(magpie.kind, "local_http");
+            assert_eq!(magpie.exposure, "none");
+        } else {
+            assert!(!presets.iter().any(|p| p.id == "c1-proxy"));
+            assert!(!presets.iter().any(|p| p.id == "magpie-codex"));
+        }
 
         let aum = presets
             .iter()

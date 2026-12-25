@@ -102,239 +102,266 @@ pub(crate) fn is_ipc_request_allowed(
     false
 }
 
+pub(crate) trait IntoIpcErr {
+    fn into_ipc_err(self) -> tauri::ipc::InvokeError;
+}
+
+impl IntoIpcErr for AppError {
+    #[inline(never)]
+    fn into_ipc_err(self) -> tauri::ipc::InvokeError {
+        self.into()
+    }
+}
+
+impl IntoIpcErr for String {
+    #[inline(never)]
+    fn into_ipc_err(self) -> tauri::ipc::InvokeError {
+        self.into()
+    }
+}
+
+impl IntoIpcErr for lingo_core::ipc_error::FusionError {
+    #[inline(never)]
+    fn into_ipc_err(self) -> tauri::ipc::InvokeError {
+        self.into()
+    }
+}
+
+#[inline(never)]
+pub(crate) fn ipc_body<T: tauri::ipc::IpcResponse>(
+    v: T,
+) -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+    v.body().map_err(Into::into)
+}
+
+#[inline(always)]
+pub(crate) fn ipc_finish<T: tauri::ipc::IpcResponse, E: IntoIpcErr>(
+    res: Result<T, E>,
+) -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+    match res {
+        Ok(v) => ipc_body(v),
+        Err(e) => Err(e.into_ipc_err()),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn respond_async_boxed(
+    resolver: tauri::ipc::InvokeResolver<tauri::Wry>,
+    fut: std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError>,
+                > + Send,
+        >,
+    >,
+) {
+    resolver.respond_async_serialized(fut);
+}
+
+#[inline(never)]
+pub(crate) fn respond_sync_boxed(
+    resolver: tauri::ipc::InvokeResolver<tauri::Wry>,
+    res: Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError>,
+) {
+    resolver.respond(res);
+}
+
+#[inline(never)]
+pub(crate) fn cmd_err_key(key: &'static str) -> tauri::ipc::InvokeError {
+    tauri::ipc::InvokeError::from(key)
+}
+
+#[inline(never)]
+pub(crate) fn cmd_state<'a>(
+    message: &'a tauri::ipc::InvokeMessage<tauri::Wry>,
+) -> Result<tauri::State<'a, Arc<AppRuntimeState>>, tauri::ipc::InvokeError> {
+    message
+        .webview_ref()
+        .try_state()
+        .ok_or_else(|| cmd_err_key("state"))
+}
+
+#[inline(never)]
+pub(crate) fn cmd_state_arc(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+) -> Result<Arc<AppRuntimeState>, tauri::ipc::InvokeError> {
+    cmd_state(message).map(|s| Arc::clone(s.inner()))
+}
+
+#[inline(never)]
+pub(crate) fn cmd_app(message: &tauri::ipc::InvokeMessage<tauri::Wry>) -> AppHandle {
+    message.webview().app_handle().clone()
+}
+
+#[inline(never)]
+pub(crate) fn cmd_win(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+) -> Result<tauri::WebviewWindow, tauri::ipc::InvokeError> {
+    let empty_acl = None;
+    tauri::ipc::CommandArg::from_command(tauri::ipc::CommandItem {
+        plugin: None,
+        name: "",
+        key: "window",
+        message,
+        acl: &empty_acl,
+    })
+}
+
+#[inline(never)]
+pub(crate) fn cmd_json_val<'a>(
+    message: &'a tauri::ipc::InvokeMessage<tauri::Wry>,
+    key: &'static str,
+) -> Result<&'a serde_json::Value, tauri::ipc::InvokeError> {
+    match message.payload() {
+        tauri::ipc::InvokeBody::Json(v) => Ok(v.get(key).unwrap_or(&serde_json::Value::Null)),
+        tauri::ipc::InvokeBody::Raw(_) => {
+            Err(tauri::ipc::InvokeError::from("expected json payload"))
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn verify_ipc_window_acl(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    cmd: &'static str,
+    policy: AllowWin,
+) -> Result<(), tauri::ipc::InvokeError> {
+    let label = message.webview_ref().label();
+    let settings_payload = if cmd == "save_settings" && label == "ball" {
+        cmd_json_val(message, "payload").ok()
+    } else {
+        None
+    };
+    if is_ipc_request_allowed(label, cmd, policy, settings_payload) {
+        return Ok(());
+    }
+    Err(
+        AppError::Security(format!("窗口 '{}' 无权调用命令 '{}'", label, cmd))
+            .into_ipc_err(),
+    )
+}
+
+#[inline(never)]
+pub(crate) fn cmd_de_err(e: serde_json::Error) -> tauri::ipc::InvokeError {
+    tauri::ipc::InvokeError::from_error(e)
+}
+
+#[inline(never)]
+pub(crate) fn cmd_json_bytes(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    key: &'static str,
+) -> Result<Vec<u8>, tauri::ipc::InvokeError> {
+    serde_json::to_vec(cmd_json_val(message, key)?).map_err(cmd_de_err)
+}
+
+pub(crate) fn cmd_arg<T: serde::de::DeserializeOwned>(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    key: &'static str,
+) -> Result<T, tauri::ipc::InvokeError> {
+    serde_json::from_slice(&cmd_json_bytes(message, key)?).map_err(cmd_de_err)
+}
+
+#[inline(never)]
+pub(crate) fn cmd_str(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    key: &'static str,
+) -> Result<String, tauri::ipc::InvokeError> {
+    cmd_json_val(message, key)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| cmd_err_key(key))
+}
+
+#[inline(never)]
+pub(crate) fn cmd_ostr(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    key: &'static str,
+) -> Result<Option<String>, tauri::ipc::InvokeError> {
+    match cmd_json_val(message, key)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(cmd_err_key(key)),
+    }
+}
+
+#[inline(never)]
+pub(crate) fn cmd_bool(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    key: &'static str,
+) -> Result<bool, tauri::ipc::InvokeError> {
+    cmd_json_val(message, key)?
+        .as_bool()
+        .ok_or_else(|| cmd_err_key(key))
+}
+
+macro_rules! cmd_val_expr {
+    ($msg:ident, $cmd:literal, s) => { $crate::ipc::cmd_state(&$msg)? };
+    ($msg:ident, $cmd:literal, a) => { $crate::ipc::cmd_app(&$msg) };
+    ($msg:ident, $cmd:literal, w) => { $crate::ipc::cmd_win(&$msg)? };
+    ($msg:ident, $cmd:literal, (jstr $k:literal)) => { $crate::ipc::cmd_str(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (jostr $k:literal)) => { $crate::ipc::cmd_ostr(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (jbool $k:literal)) => { $crate::ipc::cmd_bool(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (j $k:literal)) => { $crate::ipc::cmd_arg(&$msg, $k)? };
+}
+
+macro_rules! sync_arm {
+    ($invoke:ident, $cmd:literal, $policy:expr, res, $func:path $(, $arg:tt)*) => {{
+        #[allow(unused_variables)]
+        let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
+        let out = (|| -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+            $crate::ipc::verify_ipc_window_acl(&message, $cmd, $policy)?;
+            let res = $func($($crate::ipc::cmd_val_expr!(message, $cmd, $arg),)*);
+            $crate::ipc::ipc_finish(res)
+        })();
+        $crate::ipc::respond_sync_boxed(resolver, out);
+        return true;
+    }};
+    ($invoke:ident, $cmd:literal, $policy:expr, val, $func:path $(, $arg:tt)*) => {{
+        #[allow(unused_variables)]
+        let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
+        let out = (|| -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
+            $crate::ipc::verify_ipc_window_acl(&message, $cmd, $policy)?;
+            let v = $func($($crate::ipc::cmd_val_expr!(message, $cmd, $arg),)*);
+            $crate::ipc::ipc_body(v)
+        })();
+        $crate::ipc::respond_sync_boxed(resolver, out);
+        return true;
+    }};
+}
+
+macro_rules! cmd_async_expr {
+    ($msg:ident, $cmd:literal, s) => { $crate::ipc::cmd_state_arc(&$msg)? };
+    ($msg:ident, $cmd:literal, a) => { $crate::ipc::cmd_app(&$msg) };
+    ($msg:ident, $cmd:literal, w) => { $crate::ipc::cmd_win(&$msg)? };
+    ($msg:ident, $cmd:literal, (jstr $k:literal)) => { $crate::ipc::cmd_str(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (jostr $k:literal)) => { $crate::ipc::cmd_ostr(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (jbool $k:literal)) => { $crate::ipc::cmd_bool(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (j $k:literal)) => { $crate::ipc::cmd_arg(&$msg, $k)? };
+}
+
+macro_rules! async_arm {
+    ($invoke:ident, $cmd:literal, $policy:expr, $func:path $(, $arg:tt)*) => {{
+        #[allow(unused_variables)]
+        let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
+        match (|| -> Result<_, tauri::ipc::InvokeError> {
+            $crate::ipc::verify_ipc_window_acl(&message, $cmd, $policy)?;
+            Ok($func($($crate::ipc::cmd_async_expr!(message, $cmd, $arg),)*))
+        })() {
+            Ok(fut) => $crate::ipc::respond_async_boxed(
+                resolver,
+                Box::pin(async move { $crate::ipc::ipc_finish(fut.await) }),
+            ),
+            Err(err) => $crate::ipc::respond_sync_boxed(resolver, Err(err)),
+        }
+        return true;
+    }};
+}
+
+#[allow(unused_imports)]
+pub(crate) use {async_arm, cmd_async_expr, cmd_val_expr, sync_arm};
+
 pub(crate) fn invoke_handler(
 ) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
-    trait IntoIpcErr {
-        fn into_ipc_err(self) -> tauri::ipc::InvokeError;
-    }
-    impl IntoIpcErr for AppError {
-        #[inline(never)]
-        fn into_ipc_err(self) -> tauri::ipc::InvokeError {
-            self.into()
-        }
-    }
-    impl IntoIpcErr for String {
-        #[inline(never)]
-        fn into_ipc_err(self) -> tauri::ipc::InvokeError {
-            self.into()
-        }
-    }
-    #[cfg(any(feature = "private-ext", all(windows, feature = "fusion-p1")))]
-    impl IntoIpcErr for lingo_core::ipc_error::FusionError {
-        #[inline(never)]
-        fn into_ipc_err(self) -> tauri::ipc::InvokeError {
-            self.into()
-        }
-    }
-    #[inline(never)]
-    fn ipc_body<T: tauri::ipc::IpcResponse>(
-        v: T,
-    ) -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
-        v.body().map_err(Into::into)
-    }
-    #[inline(always)]
-    fn ipc_finish<T: tauri::ipc::IpcResponse, E: IntoIpcErr>(
-        res: Result<T, E>,
-    ) -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
-        match res {
-            Ok(v) => ipc_body(v),
-            Err(e) => Err(e.into_ipc_err()),
-        }
-    }
-    #[inline(never)]
-    fn respond_async_boxed(
-        resolver: tauri::ipc::InvokeResolver<tauri::Wry>,
-        fut: std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError>,
-                    > + Send,
-            >,
-        >,
-    ) {
-        resolver.respond_async_serialized(fut);
-    }
-    #[inline(never)]
-    fn respond_sync_boxed(
-        resolver: tauri::ipc::InvokeResolver<tauri::Wry>,
-        res: Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError>,
-    ) {
-        resolver.respond(res);
-    }
-    #[inline(never)]
-    fn cmd_err_key(key: &'static str) -> tauri::ipc::InvokeError {
-        tauri::ipc::InvokeError::from(key)
-    }
-    #[inline(never)]
-    fn cmd_state<'a>(
-        message: &'a tauri::ipc::InvokeMessage<tauri::Wry>,
-    ) -> Result<tauri::State<'a, Arc<AppRuntimeState>>, tauri::ipc::InvokeError> {
-        message
-            .webview_ref()
-            .try_state()
-            .ok_or_else(|| cmd_err_key("state"))
-    }
-    #[inline(never)]
-    fn cmd_state_arc(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-    ) -> Result<Arc<AppRuntimeState>, tauri::ipc::InvokeError> {
-        cmd_state(message).map(|s| Arc::clone(s.inner()))
-    }
-    #[inline(never)]
-    fn cmd_app(message: &tauri::ipc::InvokeMessage<tauri::Wry>) -> AppHandle {
-        message.webview().app_handle().clone()
-    }
-    #[inline(never)]
-    fn cmd_win(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-    ) -> Result<tauri::WebviewWindow, tauri::ipc::InvokeError> {
-        let empty_acl = None;
-        tauri::ipc::CommandArg::from_command(tauri::ipc::CommandItem {
-            plugin: None,
-            name: "",
-            key: "window",
-            message,
-            acl: &empty_acl,
-        })
-    }
-    #[inline(never)]
-    fn cmd_json_val<'a>(
-        message: &'a tauri::ipc::InvokeMessage<tauri::Wry>,
-        key: &'static str,
-    ) -> Result<&'a serde_json::Value, tauri::ipc::InvokeError> {
-        match message.payload() {
-            tauri::ipc::InvokeBody::Json(v) => Ok(v.get(key).unwrap_or(&serde_json::Value::Null)),
-            tauri::ipc::InvokeBody::Raw(_) => {
-                Err(tauri::ipc::InvokeError::from("expected json payload"))
-            }
-        }
-    }
-    #[inline(never)]
-    fn verify_ipc_window_acl(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-        cmd: &'static str,
-        policy: AllowWin,
-    ) -> Result<(), tauri::ipc::InvokeError> {
-        let label = message.webview_ref().label();
-        let settings_payload = if cmd == "save_settings" && label == "ball" {
-            cmd_json_val(message, "payload").ok()
-        } else {
-            None
-        };
-        if is_ipc_request_allowed(label, cmd, policy, settings_payload) {
-            return Ok(());
-        }
-        Err(
-            AppError::Security(format!("窗口 '{}' 无权调用命令 '{}'", label, cmd))
-                .into_ipc_err(),
-        )
-    }
-    #[inline(never)]
-    fn cmd_de_err(e: serde_json::Error) -> tauri::ipc::InvokeError {
-        tauri::ipc::InvokeError::from_error(e)
-    }
-    #[inline(never)]
-    fn cmd_json_bytes(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-        key: &'static str,
-    ) -> Result<Vec<u8>, tauri::ipc::InvokeError> {
-        serde_json::to_vec(cmd_json_val(message, key)?).map_err(cmd_de_err)
-    }
-    fn cmd_arg<T: serde::de::DeserializeOwned>(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-        key: &'static str,
-    ) -> Result<T, tauri::ipc::InvokeError> {
-        serde_json::from_slice(&cmd_json_bytes(message, key)?).map_err(cmd_de_err)
-    }
-    #[inline(never)]
-    fn cmd_str(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-        key: &'static str,
-    ) -> Result<String, tauri::ipc::InvokeError> {
-        cmd_json_val(message, key)?
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| cmd_err_key(key))
-    }
-    #[inline(never)]
-    fn cmd_ostr(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-        key: &'static str,
-    ) -> Result<Option<String>, tauri::ipc::InvokeError> {
-        match cmd_json_val(message, key)? {
-            serde_json::Value::Null => Ok(None),
-            serde_json::Value::String(s) => Ok(Some(s.clone())),
-            _ => Err(cmd_err_key(key)),
-        }
-    }
-    #[inline(never)]
-    fn cmd_bool(
-        message: &tauri::ipc::InvokeMessage<tauri::Wry>,
-        key: &'static str,
-    ) -> Result<bool, tauri::ipc::InvokeError> {
-        cmd_json_val(message, key)?
-            .as_bool()
-            .ok_or_else(|| cmd_err_key(key))
-    }
-    macro_rules! cmd_val_expr {
-        ($msg:ident, $cmd:literal, s) => { cmd_state(&$msg)? };
-        ($msg:ident, $cmd:literal, a) => { cmd_app(&$msg) };
-        ($msg:ident, $cmd:literal, w) => { cmd_win(&$msg)? };
-        ($msg:ident, $cmd:literal, (jstr $k:literal)) => { cmd_str(&$msg, $k)? };
-        ($msg:ident, $cmd:literal, (jostr $k:literal)) => { cmd_ostr(&$msg, $k)? };
-        ($msg:ident, $cmd:literal, (jbool $k:literal)) => { cmd_bool(&$msg, $k)? };
-        ($msg:ident, $cmd:literal, (j $k:literal)) => { cmd_arg(&$msg, $k)? };
-    }
-    macro_rules! sync_arm {
-        ($invoke:ident, $cmd:literal, $policy:expr, res, $func:path $(, $arg:tt)*) => {{
-            #[allow(unused_variables)]
-            let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
-            let out = (|| -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
-                verify_ipc_window_acl(&message, $cmd, $policy)?;
-                let res = $func($(cmd_val_expr!(message, $cmd, $arg),)*);
-                ipc_finish(res)
-            })();
-            respond_sync_boxed(resolver, out);
-            return true;
-        }};
-        ($invoke:ident, $cmd:literal, $policy:expr, val, $func:path $(, $arg:tt)*) => {{
-            #[allow(unused_variables)]
-            let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
-            let out = (|| -> Result<tauri::ipc::InvokeResponseBody, tauri::ipc::InvokeError> {
-                verify_ipc_window_acl(&message, $cmd, $policy)?;
-                let v = $func($(cmd_val_expr!(message, $cmd, $arg),)*);
-                ipc_body(v)
-            })();
-            respond_sync_boxed(resolver, out);
-            return true;
-        }};
-    }
-    macro_rules! cmd_async_expr {
-        ($msg:ident, $cmd:literal, s) => { cmd_state_arc(&$msg)? };
-        ($msg:ident, $cmd:literal, a) => { cmd_app(&$msg) };
-        ($msg:ident, $cmd:literal, w) => { cmd_win(&$msg)? };
-        ($msg:ident, $cmd:literal, (jstr $k:literal)) => { cmd_str(&$msg, $k)? };
-        ($msg:ident, $cmd:literal, (jostr $k:literal)) => { cmd_ostr(&$msg, $k)? };
-        ($msg:ident, $cmd:literal, (jbool $k:literal)) => { cmd_bool(&$msg, $k)? };
-        ($msg:ident, $cmd:literal, (j $k:literal)) => { cmd_arg(&$msg, $k)? };
-    }
-    macro_rules! async_arm {
-        ($invoke:ident, $cmd:literal, $policy:expr, $func:path $(, $arg:tt)*) => {{
-            #[allow(unused_variables)]
-            let tauri::ipc::Invoke { message, resolver, acl: _ } = $invoke;
-            match (|| -> Result<_, tauri::ipc::InvokeError> {
-                verify_ipc_window_acl(&message, $cmd, $policy)?;
-                Ok($func($(cmd_async_expr!(message, $cmd, $arg),)*))
-            })() {
-                Ok(fut) => respond_async_boxed(
-                    resolver,
-                    Box::pin(async move { ipc_finish(fut.await) }),
-                ),
-                Err(err) => respond_sync_boxed(resolver, Err(err)),
-            }
-            return true;
-        }};
-    }
     move |invoke: tauri::ipc::Invoke<tauri::Wry>| -> bool {
         match invoke.message.command() {
             "get_app_state" => sync_arm!(invoke, "get_app_state", AllowWin::AnyAppWindow, val, commands::get_app_state, s),
@@ -406,19 +433,7 @@ pub(crate) fn invoke_handler(
             "list_owner_notes" => sync_arm!(invoke, "list_owner_notes", AllowWin::MainOnly, val, commands::list_owner_notes, s),
             "cancel_owner_note" => sync_arm!(invoke, "cancel_owner_note", AllowWin::MainOnly, val, commands::cancel_owner_note, s, (jstr "id")),
             "enqueue_owner_note" => sync_arm!(invoke, "enqueue_owner_note", AllowWin::MainOnly, res, commands::enqueue_owner_note, s, (jostr "clientTag"), (jstr "message"), (jostr "mode")),
-            #[cfg(feature = "private-ext")] "webquota_copy_key" => sync_arm!(invoke, "webquota_copy_key", AllowWin::MainOnly, res, commands::webquota_copy_key, s, (jstr "kind")),
-            #[cfg(feature = "private-ext")] "webquota_copy_remote_url" => sync_arm!(invoke, "webquota_copy_remote_url", AllowWin::MainOnly, res, commands::webquota_copy_remote_url, s),
-            #[cfg(feature = "private-ext")] "webquota_rotate_key" => sync_arm!(invoke, "webquota_rotate_key", AllowWin::MainOnly, res, commands::webquota_rotate_key, s, (jstr "kind")),
-            #[cfg(feature = "private-ext")] "webquota_set_remote" => sync_arm!(invoke, "webquota_set_remote", AllowWin::MainOnly, res, commands::webquota_set_remote, s, (jbool "enabled")),
-            #[cfg(feature = "private-ext")] "client_preview" => async_arm!(invoke, "client_preview", AllowWin::MainOrDash, commands::client_preview, w, s, (j "target"), (j "action"), (jostr "routeRef")),
-            #[cfg(feature = "private-ext")] "client_commit" => async_arm!(invoke, "client_commit", AllowWin::MainOrDash, commands::client_commit, w, s, (jstr "planId"), (jstr "requestId")),
-            #[cfg(feature = "private-ext")] "wq_plan" => sync_arm!(invoke, "wq_plan", AllowWin::DashOnly, res, commands::wq_plan, w, s, (j "instance"), (j "action"), (j "accountRefs"), (jostr "componentRef"), (jostr "presetRef")),
-            #[cfg(feature = "private-ext")] "wq_snapshot" => sync_arm!(invoke, "wq_snapshot", AllowWin::DashOnly, res, commands::wq_snapshot, w, s, (j "instance")),
-            #[cfg(feature = "private-ext")] "wq_check" => async_arm!(invoke, "wq_check", AllowWin::DashOnly, commands::wq_check, w, s, (j "instance")),
-            #[cfg(feature = "private-ext")] "webquota_preview_revert_antigravity" => async_arm!(invoke, "webquota_preview_revert_antigravity", AllowWin::MainOnly, commands::webquota_preview_revert_antigravity, w, s, (jstr "target")),
-            #[cfg(feature = "private-ext")] "env_shield_snapshot" => async_arm!(invoke, "env_shield_snapshot", AllowWin::MainOnly, commands::env_shield_snapshot, w, s),
             "dismiss_last_crash_cmd" => sync_arm!(invoke, "dismiss_last_crash_cmd", AllowWin::MainOnly, res, commands::dismiss_last_crash_cmd, w, s),
-            #[cfg(feature = "private-ext")] "env_shield_open_slot_capsule" => sync_arm!(invoke, "env_shield_open_slot_capsule", AllowWin::MainOnly, res, commands::env_shield_open_slot_capsule, w, s, (jostr "slotId"), (jostr "slot_id"), (jstr "kind")),
             #[cfg(all(windows, feature = "fusion-p1"))] "cage_candidate" => sync_arm!(invoke, "cage_candidate", AllowWin::DashOnly, res, commands::cage_candidate, w),
             "switch_workspace" => async_arm!(invoke, "switch_workspace", AllowWin::MainOnly, commands::switch_workspace, a, s, (jstr "newRoot"), (jbool "terminateOldJobs")),
             "trigger_kill_switch" => async_arm!(invoke, "trigger_kill_switch", AllowWin::MainOrBall, commands::trigger_kill_switch, a, s),
@@ -463,23 +478,11 @@ pub(crate) fn invoke_handler(
             "set_pinky_bridge_enabled" => async_arm!(invoke, "set_pinky_bridge_enabled", AllowWin::MainOnly, commands::set_pinky_bridge_enabled, s, (jbool "enabled")),
             "save_pinky_agent_token" => async_arm!(invoke, "save_pinky_agent_token", AllowWin::MainOnly, commands::save_pinky_agent_token, s, (jstr "token")),
             "launch_pinky_app" => async_arm!(invoke, "launch_pinky_app", AllowWin::MainOnly, commands::launch_pinky_app),
-            #[cfg(feature = "private-ext")] "get_webquota_status" => async_arm!(invoke, "get_webquota_status", AllowWin::MainOnly, commands::get_webquota_status, s),
-            #[cfg(feature = "private-ext")] "webquota_enable" => async_arm!(invoke, "webquota_enable", AllowWin::MainOnly, commands::webquota_enable, s, (jbool "enabled")),
-            #[cfg(feature = "private-ext")] "webquota_test_prompt" => async_arm!(invoke, "webquota_test_prompt", AllowWin::MainOnly, commands::webquota_test_prompt, s),
-            #[cfg(feature = "private-ext")] "webquota_connect_antigravity" => async_arm!(invoke, "webquota_connect_antigravity", AllowWin::MainOnly, commands::webquota_connect_antigravity, w, a, s, (jstr "target")),
-            #[cfg(feature = "private-ext")] "webquota_revert_antigravity" => async_arm!(invoke, "webquota_revert_antigravity", AllowWin::MainOnly, commands::webquota_revert_antigravity, w, a, s, (jstr "target"), (j "confirmConflicts"), (jostr "expectedSnapshotToken")),
-            #[cfg(feature = "private-ext")] "webquota_restore_legacy_backup" => async_arm!(invoke, "webquota_restore_legacy_backup", AllowWin::MainOnly, commands::webquota_restore_legacy_backup, w, a, s, (jstr "target")),
-            #[cfg(feature = "private-ext")] "wq_request_approval" => async_arm!(invoke, "wq_request_approval", AllowWin::DashOnly, commands::wq_request_approval, w, a, s, (jstr "planId")),
-            #[cfg(feature = "private-ext")] "client_request_approval" => async_arm!(invoke, "client_request_approval", AllowWin::MainOrDash, commands::client_request_approval, w, a, s, (jstr "planId")),
-            #[cfg(feature = "private-ext")] "wq_apply" => async_arm!(invoke, "wq_apply", AllowWin::DashOnly, commands::wq_apply, w, s, (jstr "planId"), (jstr "requestId")),
-            #[cfg(feature = "private-ext")] "env_shield_save_node_or_chain" => async_arm!(invoke, "env_shield_save_node_or_chain", AllowWin::MainOnly, commands::env_shield_save_node_or_chain, w, s, (j "req")),
-            #[cfg(feature = "private-ext")] "env_shield_run_check" => async_arm!(invoke, "env_shield_run_check", AllowWin::MainOnly, commands::env_shield_run_check, w, s, (jstr "target"), (jostr "targetCountry"), (jostr "target_country")),
-            #[cfg(feature = "private-ext")] "webquota_refresh_real_quota" => async_arm!(invoke, "webquota_refresh_real_quota", AllowWin::MainOrDash, commands::webquota_refresh_real_quota, w, s),
             "get_engine_versions_cmd" => async_arm!(invoke, "get_engine_versions_cmd", AllowWin::MainOnly, commands::get_engine_versions_cmd, w, s),
             "upgrade_engine_binary_cmd" => async_arm!(invoke, "upgrade_engine_binary_cmd", AllowWin::MainOnly, commands::upgrade_engine_binary_cmd, w, s, (jstr "engineId")),
             "export_diagnostic_bundle_cmd" => async_arm!(invoke, "export_diagnostic_bundle_cmd", AllowWin::MainOnly, commands::export_diagnostic_bundle_cmd, w, s, (jostr "netDiagNote")),
             #[cfg(all(windows, feature = "fusion-p1"))] "cage_status_once" => async_arm!(invoke, "cage_status_once", AllowWin::DashOnly, commands::cage_status_once, w, s),
-            _ => false,
+            _ => crate::ext::dispatch_ipc(invoke),
         }
     }
 }
@@ -510,24 +513,26 @@ mod tests {
     }
 
     fn declared_dispatch_policies() -> HashMap<String, AllowWin> {
-        let src = include_str!("ipc.rs");
+        let sources = [include_str!("ipc.rs"), include_str!("ext/real/ipc.rs")];
         let mut map = HashMap::new();
-        for line in src.lines() {
-            let trimmed = line.trim();
-            let arm_body = if let Some(idx) = trimmed.find("sync_arm!(invoke, \"") {
-                &trimmed[idx + "sync_arm!(invoke, \"".len()..]
-            } else if let Some(idx) = trimmed.find("async_arm!(invoke, \"") {
-                &trimmed[idx + "async_arm!(invoke, \"".len()..]
-            } else {
-                continue;
-            };
-            let Some((cmd, rest)) = arm_body.split_once('"') else {
-                continue;
-            };
-            let rest = rest.trim_start().trim_start_matches(',').trim_start();
-            let policy_tok = rest.split(',').next().expect("policy token after command name");
-            let prev = map.insert(cmd.to_string(), parse_policy(policy_tok));
-            assert!(prev.is_none(), "duplicate IPC arm for command '{}'", cmd);
+        for src in sources {
+            for line in src.lines() {
+                let trimmed = line.trim();
+                let arm_body = if let Some(idx) = trimmed.find("sync_arm!(invoke, \"") {
+                    &trimmed[idx + "sync_arm!(invoke, \"".len()..]
+                } else if let Some(idx) = trimmed.find("async_arm!(invoke, \"") {
+                    &trimmed[idx + "async_arm!(invoke, \"".len()..]
+                } else {
+                    continue;
+                };
+                let Some((cmd, rest)) = arm_body.split_once('"') else {
+                    continue;
+                };
+                let rest = rest.trim_start().trim_start_matches(',').trim_start();
+                let policy_tok = rest.split(',').next().expect("policy token after command name");
+                let prev = map.insert(cmd.to_string(), parse_policy(policy_tok));
+                assert!(prev.is_none(), "duplicate IPC arm for command '{}'", cmd);
+            }
         }
         map
     }

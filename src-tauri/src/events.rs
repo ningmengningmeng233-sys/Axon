@@ -1,5 +1,3 @@
-#[cfg(feature = "private-ext")]
-use crate::config::TunnelKind;
 use crate::log_vault::LogVault;
 use crate::mcp::tools::BallProgressPayload;
 use crate::state::AppRuntimeState;
@@ -78,15 +76,7 @@ fn online_log_follows_route_and_recovery_not_latency() {
 pub(crate) fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts: &TunnelState) {
     state.auth.set_allowed_tunnel_host(ts.public_url());
     state.pinky_proxy.set_allowed_tunnel_host(ts.public_url());
-    #[cfg(feature = "private-ext")]
-    {
-        let cf_only = ts.public_url().is_some_and(|u| {
-            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-            u.contains("trycloudflare.com")
-                || (cfg.tunnel_kind == TunnelKind::Cloudflare && !cfg.cf_named_tunnel)
-        });
-        state.webquota_remote.set_cloudflare_only(cf_only);
-    }
+    crate::ext::on_tunnel_lifecycle_update(state, ts);
     let log_online = {
         let mut last = state.last_logged_online.lock().unwrap_or_else(|p| p.into_inner());
         online_log_transition(&mut last, ts)

@@ -1,4 +1,4 @@
-use super::{spawn_blocking_ipc, verify_env_shield_window_app_err};
+use crate::commands::{spawn_blocking_ipc, verify_env_shield_window_app_err};
 use crate::state::AppRuntimeState;
 use crate::AppError;
 use std::path::Path;

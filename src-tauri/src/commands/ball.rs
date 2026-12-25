@@ -636,21 +636,7 @@ pub fn run_ball_menu_action(
                 );
                 return Ok(());
             }
-            #[cfg(feature = "private-ext")]
-            if let Some(path_str) = other.strip_prefix("drop_send_cmdc:") {
-                let p = path_str.trim();
-                let cmd_text = format!("cmdc-pool -p \"请分析并处理文件：{}\"", p);
-                let _ = copy_text_to_clipboard_hidden(&cmd_text);
-                let parent = Path::new(p).parent().map(Path::to_path_buf);
-                let _ = crate::hub::run_cmdc_quick_action("open_terminal", parent.as_deref());
-                let _ = app.emit(
-                    EVENT_BALL_PROGRESS,
-                    BallProgressPayload {
-                        label: "已复制 cmdc 指令并打开终端".to_string(),
-                        kind: "done".to_string(),
-                        ttl_ms: 2600,
-                    },
-                );
+            if crate::ext::try_handle_private_ball_action(&app, other) {
                 return Ok(());
             }
             if let Some(path_str) = other.strip_prefix("drop_apply_skin:") {

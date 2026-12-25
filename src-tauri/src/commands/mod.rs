@@ -4,32 +4,24 @@ pub(crate) mod app;
 pub(crate) mod approval;
 pub(crate) mod ball;
 pub(crate) mod diagnostics;
-#[cfg(feature = "private-ext")]
-pub(crate) mod env_shield;
 pub(crate) mod fingerprint;
 pub(crate) mod gemini_bridge;
 pub(crate) mod hub;
 pub(crate) mod monitor;
 pub(crate) mod relay;
 pub(crate) mod tunnel;
-#[cfg(feature = "private-ext")]
-pub(crate) mod webquota;
 pub(crate) mod workspace;
 
 pub use app::*;
 pub use approval::*;
 pub use ball::*;
 pub use diagnostics::*;
-#[cfg(feature = "private-ext")]
-pub use env_shield::*;
 pub use fingerprint::*;
 pub use gemini_bridge::*;
 pub use hub::*;
 pub use monitor::*;
 pub use relay::*;
 pub use tunnel::*;
-#[cfg(feature = "private-ext")]
-pub use webquota::*;
 pub use workspace::*;
 
 pub(crate) trait FromJoinError {

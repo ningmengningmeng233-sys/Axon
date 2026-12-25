@@ -58,7 +58,7 @@ import {
   setCurView,
 } from './ctx.ts';
 
-const IS_PUBLIC_DIST = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
+import { IS_PUBLIC_DIST, getToolboxCmdkKeywords } from '../shared/channel.ts';
 
 export type WebQuotaMod = typeof import('./webquota_view.ts');
 export type AnalyticsMod = typeof import('./analytics_views.ts');
@@ -246,25 +246,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   const cmdPalette = createCommandPalette((): CommandPaletteItem[] => {
     const tbItems = buildToolboxItems(getToolboxInput());
     const a = getToolboxActions();
-    const kw: Record<string, string> = IS_PUBLIC_DIST
-      ? {
-          'local-gateways': 'gateway 代理 端口 本地服务',
-          'hub-wizard': 'hub wizard tailscale muse 配对',
-          fingerprint: 'fingerprint',
-          watchdog: 'watchdog 开关',
-          'undo-sessions': 'undo sessions 记录',
-          'orb-rules': 'orb rules 规矩 ignore 窗口',
-        }
-      : {
-          'local-gateways': 'gateway 代理 端口 18080 3425',
-          webquota: 'webquota',
-          'env-shield': 'env shield 可信网络',
-          'hub-wizard': 'hub wizard tailscale muse 配对',
-          fingerprint: 'fingerprint',
-          watchdog: 'watchdog 开关',
-          'undo-sessions': 'undo sessions 记录',
-          'orb-rules': 'orb rules 规矩 ignore 窗口',
-        };
+    const kw = getToolboxCmdkKeywords();
     const isLight = s.app.theme_preset === 'daylight-crystal';
     return [
       ...tbItems.map((it) => ({

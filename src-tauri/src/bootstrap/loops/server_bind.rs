@@ -20,49 +20,6 @@ pub(in crate::bootstrap) struct ServerBindOptions {
     pub launched_via_autostart: bool,
 }
 
-#[cfg(feature = "private-ext")]
-pub(super) fn spawn_webquota_autostart(
-    state: Arc<AppRuntimeState>,
-    stop_rx: watch::Receiver<bool>,
-) {
-    tauri::async_runtime::spawn(async move {
-        if is_stopped(&stop_rx) {
-            return;
-        }
-        let (wq_cfg, cf_only) = {
-            let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-            (
-                cfg.webquota.clone(),
-                cfg.tunnel_kind == TunnelKind::Cloudflare && !cfg.cf_named_tunnel,
-            )
-        };
-        if !wq_cfg.enabled {
-            return;
-        }
-        let (wq_secrets, changed) = {
-            let mut sec = state.secrets.lock().unwrap_or_else(|p| p.into_inner());
-            let changed = crate::config::ensure_webquota_secrets(&mut sec);
-            (crate::webquota::WebQuotaSecrets::from_bundle(&sec), changed)
-        };
-        if changed {
-            let _ = state.persist_secrets();
-        }
-        if is_stopped(&stop_rx) {
-            return;
-        }
-        state.webquota_remote.set_cloudflare_only(cf_only);
-        let tunnel_url = state
-            .tunnel_manager
-            .state()
-            .public_url()
-            .map(str::to_string);
-        let _ = state
-            .webquota
-            .enable(&wq_cfg, &wq_secrets, tunnel_url.as_deref())
-            .await;
-    });
-}
-
 pub(super) fn spawn_native_control_plane(
     app: AppHandle,
     state: Arc<AppRuntimeState>,

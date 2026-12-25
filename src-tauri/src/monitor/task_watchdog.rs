@@ -335,11 +335,7 @@ pub fn is_foreground_matching_tool(tool_id: &str, fg: Option<&(String, String)>)
         }
         "codex" => title.contains("codex"),
         "commandcode" => {
-            #[cfg(feature = "private-ext")]
-            let hit = title.contains("cmdc") || title.contains("command code");
-            #[cfg(not(feature = "private-ext"))]
-            let hit = title.contains("command code");
-            hit
+            title.contains("command code") || crate::ext::matches_private_commandcode_title(title)
         }
         _ => false,
     }

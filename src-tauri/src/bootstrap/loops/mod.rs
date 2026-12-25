@@ -18,8 +18,7 @@ pub(super) fn spawn_all(
     bind_opts: ServerBindOptions,
     stop_rx: watch::Receiver<bool>,
 ) {
-    #[cfg(feature = "private-ext")]
-    server_bind::spawn_webquota_autostart(Arc::clone(&state), stop_rx.clone());
+    crate::ext::spawn_private_autostart(Arc::clone(&state), stop_rx.clone());
     server_bind::spawn_native_control_plane(handle.clone(), Arc::clone(&state), stop_rx.clone());
     server_bind::spawn_server_bind(handle.clone(), Arc::clone(&state), bind_opts, stop_rx.clone());
     remote_config::spawn(handle.clone(), Arc::clone(&state), stop_rx.clone());

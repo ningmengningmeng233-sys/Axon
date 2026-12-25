@@ -1,7 +1,6 @@
 declare global {
   const __FUSION_ENABLE_B04__: boolean | undefined;
   const __FUSION_ENABLE_P1__: boolean | undefined;
-  const __LINGO_PUBLIC_DIST__: boolean | undefined;
   interface ImportMeta {
     readonly env: {
       readonly VITE_FUSION_TIER?: string;

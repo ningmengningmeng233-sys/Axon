@@ -584,9 +584,20 @@ mod revoke_tests {
         assert_eq!(remaining.len(), 2);
         assert!(!remaining.iter().any(|r| r.https_port == 8443));
 
-        let defaults = crate::config::default_hub_services();
-        let hark = defaults.iter().find(|s| s.id == "hark-gateway").unwrap();
-        let chosen = choose_tailscale_port(hark, 19999, "funnel", &remaining)
+        let sample_svc = HubServiceProfile {
+            id: "sample-gateway".to_string(),
+            name: "测试网关".to_string(),
+            kind: "local_http".to_string(),
+            port: 8791,
+            launch_path: None,
+            launch_args: Vec::new(),
+            exposure: "serve".to_string(),
+            tailscale_port: 10000,
+            description: String::new(),
+            guide_url: None,
+            pinned_in_menu: false,
+        };
+        let chosen = choose_tailscale_port(&sample_svc, 19999, "funnel", &remaining)
             .expect("reclaimed 8443 should be available");
         assert_eq!(chosen, 8443);
     }

@@ -47,7 +47,7 @@ struct ChannelManifest {
 
 #[cfg(test)]
 pub(crate) fn expected_build_channel() -> &'static str {
-    if cfg!(feature = "private-ext") {
+    if crate::ext::IS_PRIVATE_EXT {
         "private"
     } else {
         "public"
@@ -94,7 +94,7 @@ pub(crate) fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), St
     let Some(channel_asset) = resolver.get("channel.json".to_string()) else {
         return Err("缺失核心内置渠道清单：channel.json".to_string());
     };
-    verify_channel_manifest_bytes(channel_asset.bytes(), cfg!(feature = "private-ext"))?;
+    verify_channel_manifest_bytes(channel_asset.bytes(), crate::ext::IS_PRIVATE_EXT)?;
     Ok(())
 }
 
@@ -1026,7 +1026,7 @@ mod bundle_integrity_tests {
         assert!(verify_channel_manifest_bytes(pub_raw, false).is_ok());
         assert_eq!(
             expected_build_channel(),
-            if cfg!(feature = "private-ext") { "private" } else { "public" }
+            if crate::ext::IS_PRIVATE_EXT { "private" } else { "public" }
         );
     }
 

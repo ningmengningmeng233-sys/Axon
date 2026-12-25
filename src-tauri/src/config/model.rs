@@ -233,77 +233,39 @@ fn default_hub_exposure() -> String {
     "serve".to_string()
 }
 
+pub(crate) fn antigravity_usage_monitor_profile() -> HubServiceProfile {
+    HubServiceProfile {
+        id: "antigravity-usage-monitor".to_string(),
+        name: "Antigravity 用量监控".to_string(),
+        kind: "local_http".to_string(),
+        port: 8788,
+        launch_path: None,
+        launch_args: Vec::new(),
+        exposure: "none".to_string(),
+        tailscale_port: 0,
+        description: "Antigravity 实时速率/上下文/5h与周配额独立监控面板（默认端口 8788，仅本机使用）".to_string(),
+        guide_url: Some("https://github.com/yuhuan-dev/antigravity-usage-monitor".to_string()),
+        pinned_in_menu: false,
+    }
+}
+
 pub fn default_hub_services() -> Vec<HubServiceProfile> {
-    vec![
-        HubServiceProfile {
-            id: "muse-mcp".to_string(),
-            name: "Muse / 云电脑连接".to_string(),
-            kind: "builtin_mcp".to_string(),
-            port: 0,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "funnel".to_string(),
-            tailscale_port: 443,
-            description: "把给 AI 的文件夹和手机能力安全连给 Muse 等云电脑".to_string(),
-            guide_url: Some("https://tailscale.com/download/windows".to_string()),
-            pinned_in_menu: true,
-        },
-        #[cfg(feature = "private-ext")]
-        HubServiceProfile {
-            id: "cmdc-pak".to_string(),
-            name: "pak 工具网关".to_string(),
-            kind: "local_http".to_string(),
-            port: 8787,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "serve".to_string(),
-            tailscale_port: 8443,
-            description: "本地常用 AI 辅助面板与工具网关（默认端口 8787）".to_string(),
-            guide_url: None,
-            pinned_in_menu: true,
-        },
-        #[cfg(feature = "private-ext")]
-        HubServiceProfile {
-            id: "hark-gateway".to_string(),
-            name: "hark 账号网关".to_string(),
-            kind: "local_http".to_string(),
-            port: 8791,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "serve".to_string(),
-            tailscale_port: 10000,
-            description: "hark 多账号额度面板与调度网关（默认端口 8791），支持一键启停与远程访问".to_string(),
-            guide_url: None,
-            pinned_in_menu: true,
-        },
-        #[cfg(feature = "private-ext")]
-        HubServiceProfile {
-            id: "cmdc-pool".to_string(),
-            name: "cmdc 命令行工具".to_string(),
-            kind: "cli_tool".to_string(),
-            port: 0,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "none".to_string(),
-            tailscale_port: 0,
-            description: "Command Code 多账号轮换命令行工具，可一键查剩余号池与重置".to_string(),
-            guide_url: None,
-            pinned_in_menu: true,
-        },
-        HubServiceProfile {
-            id: "antigravity-usage-monitor".to_string(),
-            name: "Antigravity 用量监控".to_string(),
-            kind: "local_http".to_string(),
-            port: 8788,
-            launch_path: None,
-            launch_args: Vec::new(),
-            exposure: "none".to_string(),
-            tailscale_port: 0,
-            description: "Antigravity 实时速率/上下文/5h与周配额独立监控面板（默认端口 8788，仅本机使用）".to_string(),
-            guide_url: Some("https://github.com/yuhuan-dev/antigravity-usage-monitor".to_string()),
-            pinned_in_menu: false,
-        },
-    ]
+    let mut services = vec![HubServiceProfile {
+        id: "muse-mcp".to_string(),
+        name: "Muse / 云电脑连接".to_string(),
+        kind: "builtin_mcp".to_string(),
+        port: 0,
+        launch_path: None,
+        launch_args: Vec::new(),
+        exposure: "funnel".to_string(),
+        tailscale_port: 443,
+        description: "把给 AI 的文件夹和手机能力安全连给 Muse 等云电脑".to_string(),
+        guide_url: Some("https://tailscale.com/download/windows".to_string()),
+        pinned_in_menu: true,
+    }];
+    services.extend(crate::ext::default_private_hub_services());
+    services.push(antigravity_usage_monitor_profile());
+    services
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

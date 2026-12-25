@@ -2,7 +2,8 @@
 
 use super::capsule::capsule_for_country;
 use super::diagnostic::EnvCheckItem;
-use crate::hub::phone::{parse_adb_devices_output, validate_adb_serial_token};
+use crate::ext::validate_adb_serial_token;
+use crate::hub::phone::parse_adb_devices_output;
 use crate::infra::exec::{find_adb_bin, run_cmd_timeout};
 use crate::AppError;
 use std::path::Path;

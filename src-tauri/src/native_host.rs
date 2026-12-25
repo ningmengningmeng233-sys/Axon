@@ -72,12 +72,8 @@ pub trait NativeControlBackend: Send + Sync + 'static {
     fn enqueue_note(&self, client_tag: Option<&str>, text: String, mode: &str, from: &str)
         -> Value;
     fn cancel_note(&self, id: &str) -> bool;
-    #[cfg(feature = "private-ext")]
-    fn sync_webquota_session(
-        &self,
-        _payload: crate::webquota::session::WebQuotaSessionPayload,
-    ) -> Result<Value, String> {
-        Err("网页额度引擎未启动，请在智枢里打开网页额度".to_string())
+    fn handle_private_native_op(&self, _op: &str, _payload: Value) -> Result<Value, String> {
+        Err("当前扩展功能未启用".to_string())
     }
 }
 
@@ -225,7 +221,7 @@ fn registrations_file_path() -> PathBuf {
         .join("registrations.json")
 }
 
-fn native_error(code: &str, message: &str) -> Value {
+pub(crate) fn native_error(code: &str, message: &str) -> Value {
     json!({
         "v": 1,
         "ok": false,
@@ -236,7 +232,7 @@ fn native_error(code: &str, message: &str) -> Value {
     })
 }
 
-fn native_ok(data: Value) -> Value {
+pub(crate) fn native_ok(data: Value) -> Value {
     json!({
         "v": 1,
         "ok": true,
@@ -387,19 +383,16 @@ pub fn build_approval_item_json(
 }
 
 pub fn is_allowed_v1_native_op(op: &str) -> bool {
-    #[cfg(feature = "private-ext")]
-    if op == "webquota.sync_session" {
-        return true;
-    }
-    matches!(
-        op,
-        "dashboard.get"
-            | "approvals.list"
-            | "approvals.decide"
-            | "calls.stop"
-            | "notes.enqueue"
-            | "notes.cancel"
-    )
+    crate::ext::is_private_native_op(op)
+        || matches!(
+            op,
+            "dashboard.get"
+                | "approvals.list"
+                | "approvals.decide"
+                | "calls.stop"
+                | "notes.enqueue"
+                | "notes.cancel"
+        )
 }
 
 pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) -> Value {
@@ -509,35 +502,12 @@ pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) 
                 },
             }))
         }
-        #[cfg(feature = "private-ext")]
-        "webquota.sync_session" => {
-            let raw_payload = obj
-                .get("payload")
-                .filter(|v| v.is_object())
-                .unwrap_or(req);
-            let Ok(parsed) =
-                serde_json::from_value::<crate::webquota::session::WebQuotaSessionPayload>(
-                    raw_payload.clone(),
-                )
-            else {
-                return native_error("invalid_request", "无效的网页额度会话同步数据");
-            };
-            let clean = match crate::webquota::session::sanitize_session_payload(parsed) {
-                Ok(p) => p,
-                Err(msg) => return native_error("invalid_request", &msg),
-            };
-            match backend.sync_webquota_session(clean) {
-                Ok(val) => native_ok(val),
-                Err(msg) => {
-                    if msg.contains("未启动") || msg.contains("未运行") {
-                        native_error("unavailable", &msg)
-                    } else {
-                        native_error("invalid_request", &msg)
-                    }
-                }
+        other => {
+            if let Some(reply) = crate::ext::dispatch_private_native_op(other, obj, req, backend) {
+                return reply;
             }
+            native_error("unsupported", "智枢首版安全边界暂不支持此远程操作")
         }
-        _ => native_error("unsupported", "智枢首版安全边界暂不支持此远程操作"),
     }
 }
 
@@ -1696,94 +1666,5 @@ mod tests {
         assert_eq!(enq["data"]["note"]["status"], "queued");
         let created_at = enq["data"]["note"]["createdAt"].as_str().unwrap();
         assert!(created_at.ends_with('Z') && created_at.contains('T'));
-    }
-
-    #[cfg(feature = "private-ext")]
-    #[test]
-    fn sync_op_is_whitelisted_and_dispatched() {
-        use crate::webquota::session::WebQuotaSessionPayload;
-
-        assert!(is_allowed_v1_native_op("webquota.sync_session"));
-
-        struct SyncMockBackend {
-            received: Mutex<Option<WebQuotaSessionPayload>>,
-        }
-        impl NativeControlBackend for SyncMockBackend {
-            fn dashboard_data(&self) -> Value {
-                json!({})
-            }
-            fn list_pending_approvals(&self) -> Vec<ApprovalRequest> {
-                Vec::new()
-            }
-            fn is_hard_redline_request(&self, _req: &ApprovalRequest) -> bool {
-                false
-            }
-            fn resolve_approval_decision(&self, _id: &str, _approved: bool) -> bool {
-                false
-            }
-            fn stop_call(&self, _id: &str) -> Result<bool, String> {
-                Ok(false)
-            }
-            fn enqueue_note(
-                &self,
-                _client_tag: Option<&str>,
-                _text: String,
-                _mode: &str,
-                _from: &str,
-            ) -> Value {
-                json!({})
-            }
-            fn cancel_note(&self, _id: &str) -> bool {
-                false
-            }
-            fn sync_webquota_session(
-                &self,
-                payload: WebQuotaSessionPayload,
-            ) -> Result<Value, String> {
-                *self.received.lock().unwrap() = Some(payload);
-                Ok(json!({ "ok": true, "action": "updated" }))
-            }
-        }
-
-        let backend = SyncMockBackend {
-            received: Mutex::new(None),
-        };
-        let req = json!({
-            "v": 1,
-            "op": "webquota.sync_session",
-            "authuser": 1,
-            "label": "acc1",
-            "cookies": [
-                {"name": "__Secure-1PSID", "value": "psid_secret", "domain": ".google.com", "path": "/"},
-                {"name": "bad", "value": "x", "domain": "evil.example", "path": "/"}
-            ]
-        });
-        let resp = dispatch_native_request(&req, &backend);
-        assert_eq!(resp["ok"], true);
-        assert_eq!(resp["data"]["ok"], true);
-        assert_eq!(resp["data"]["action"], "updated");
-
-        let captured = backend
-            .received
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("backend should receive sanitized payload");
-        assert_eq!(captured.authuser, 1);
-        assert_eq!(captured.label, "acc1");
-        assert_eq!(captured.cookies.len(), 1);
-        assert_eq!(captured.cookies[0].name, "__Secure-1PSID");
-
-        // Missing primary session cookie -> invalid_request error
-        let missing_req = json!({
-            "v": 1,
-            "op": "webquota.sync_session",
-            "authuser": 0,
-            "label": "acc0",
-            "cookies": [{"name": "SID", "value": "v", "domain": ".google.com", "path": "/"}]
-        });
-        let err_resp = dispatch_native_request(&missing_req, &backend);
-        assert_eq!(err_resp["ok"], false);
-        assert_eq!(err_resp["error"]["code"], "invalid_request");
     }
 }

@@ -105,50 +105,11 @@ impl NativeControlBackend for LingoNativeBackend {
         self.state.owner_notes.cancel(id)
     }
 
-    #[cfg(feature = "private-ext")]
-    fn sync_webquota_session(
+    fn handle_private_native_op(
         &self,
-        payload: crate::webquota::session::WebQuotaSessionPayload,
+        op: &str,
+        payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let payload = if self.state.env_shield.is_enabled() {
-            let observed_tier: crate::env_shield::slots::ShieldTierGroup = self
-                .state
-                .webquota
-                .observed_tier_for_label(&payload.label)
-                .into();
-            self.state
-                .env_shield
-                .verify_gemini_web_session_sync(payload, observed_tier)?
-        } else {
-            crate::webquota::session::sanitize_session_payload(payload)?
-        };
-
-        let disabled = self
-            .state
-            .config
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .webquota
-            .disabled_accounts
-            .clone();
-        let admin_token = self
-            .state
-            .secrets
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .webquota_admin_token
-            .clone()
-            .unwrap_or_default();
-        let webquota = Arc::clone(&self.state.webquota);
-        let handle = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("创建同步运行时失败: {}", e))?;
-            rt.block_on(webquota.sync_session(payload, &disabled, &admin_token))
-        });
-        handle
-            .join()
-            .map_err(|_| "网页额度会话同步线程异常退出".to_string())?
+        crate::ext::handle_private_native_op(&self.state, op, payload)
     }
 }
