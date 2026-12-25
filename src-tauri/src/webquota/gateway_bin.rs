@@ -1,4 +1,4 @@
-use crate::monitor::tokscale::download_verified_binary;
+use crate::infra::download::download_verified_binary;
 use std::path::{Path, PathBuf};
 
 pub fn gateway_binary_name() -> &'static str {
@@ -393,7 +393,7 @@ mod tests {
         std::fs::write(&dest, b"gateway-old-v1").unwrap();
         std::fs::write(&part, b"gateway-new-v2").unwrap();
 
-        let err = crate::monitor::tokscale::commit_staged_binary_with(&part, &dest, |_, _| {
+        let err = crate::infra::download::commit_staged_binary_with(&part, &dest, |_, _| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "simulated rename failure",

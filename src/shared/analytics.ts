@@ -4,6 +4,7 @@
 
 import type { ClientUsageItem, DailyUsageBucket, MonitorSnapshot, UsagePeriodKey } from './ipc.ts';
 import { getVendorLabel, localTodayKey } from './format.ts';
+import { closedAreaPath, smoothLinePath, svgRound as round2 } from './chart_core.ts';
 export { localTodayKey };
 
 export type TrendMetric = 'tokens' | 'cost';
@@ -162,10 +163,6 @@ export interface ToolTokenSplit {
 
 function safeNum(v: number | undefined | null): number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
-}
-
-function round2(v: number): number {
-  return Math.round(v * 100) / 100;
 }
 
 export function parseDateKeyUtcMs(dateKey: string): number | null {
@@ -639,30 +636,6 @@ export function formatDeltaBadgeText(deltaPercent: number | null, previousLabel:
   };
 }
 
-/**
- * Catmull-Rom smooth Bezier curve path ported directly from Token-Monitor `usageCharts.js`.
- */
-function buildSmoothLinePath(points: ReadonlyArray<{ x: number; y: number }>, minY: number, maxY: number): string {
-  if (points.length === 0) return '';
-  if (points.length < 3) {
-    return points.map((p, i) => `${i === 0 ? 'M' : 'L'}${round2(p.x)},${round2(p.y)}`).join(' ');
-  }
-  const clampY = (y: number) => Math.max(minY, Math.min(maxY, y));
-  let path = `M${round2(points[0].x)},${round2(points[0].y)}`;
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const p0 = points[Math.max(0, i - 1)];
-    const p1 = points[i];
-    const p2 = points[i + 1];
-    const p3 = points[Math.min(points.length - 1, i + 2)];
-    const c1x = p1.x + (p2.x - p0.x) / 6;
-    const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
-    const c2x = p2.x - (p3.x - p1.x) / 6;
-    const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
-    path += ` C${round2(c1x)},${round2(c1y)} ${round2(c2x)},${round2(c2y)} ${round2(p2.x)},${round2(p2.y)}`;
-  }
-  return path;
-}
-
 export function buildAreaSplineModel(
   dailyHistory: ReadonlyArray<DailyUsageBucket>,
   options: {
@@ -727,11 +700,8 @@ export function buildAreaSplineModel(
     };
   });
 
-  const linePath = maxValue > 0 ? buildSmoothLinePath(points, padTop, baselineY) : '';
-  const areaPath =
-    linePath && points.length > 0
-      ? `${linePath} L${round2(points[points.length - 1].x)},${round2(baselineY)} L${round2(points[0].x)},${round2(baselineY)} Z`
-      : '';
+  const linePath = maxValue > 0 ? smoothLinePath(points, { minY: padTop, maxY: baselineY }) : '';
+  const areaPath = closedAreaPath(linePath, points, baselineY);
 
   const axisDates: [string, string, string] | [] =
     points.length > 0
@@ -919,17 +889,13 @@ export function buildRichTrendChartModel(
     };
   });
 
-  const linePath = maxValue > 0 ? buildSmoothLinePath(points, padTop, baselineY) : '';
-  const areaPath =
-    linePath && points.length > 0
-      ? `${linePath} L${round2(points[points.length - 1].x)},${round2(baselineY)} L${round2(points[0].x)},${round2(baselineY)} Z`
-      : '';
+  const linePath = maxValue > 0 ? smoothLinePath(points, { minY: padTop, maxY: baselineY }) : '';
+  const areaPath = closedAreaPath(linePath, points, baselineY);
   const ma7Path =
     maxValue > 0
-      ? buildSmoothLinePath(
+      ? smoothLinePath(
           points.map((p) => ({ x: p.x, y: p.ma7Y })),
-          padTop,
-          baselineY,
+          { minY: padTop, maxY: baselineY },
         )
       : '';
 

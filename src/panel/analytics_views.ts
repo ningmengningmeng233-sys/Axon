@@ -22,6 +22,7 @@ import {
   getVendorLabel,
   setAttr,
 } from '../shared/format.ts';
+import { bindDebouncedResize, mkSvg, resolveSliderNavIndex } from '../shared/chart_core.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
 
 const sortUsage = <T extends { total_tokens: number; cost_usd: number }>(items: readonly T[], by: 'tokens' | 'cost'): T[] =>
@@ -50,7 +51,6 @@ import {
 export { resolveDeepItemExpanded, resolveUsageViewState, toggleDeepItemExpanded };
 export type { UsageViewStateInfo };
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const splineDisposers = new WeakMap<HTMLElement, () => void>();
 const trendDisposers = new WeakMap<HTMLElement, () => void>();
 interface TrendsToolbarCtrl {
@@ -104,17 +104,6 @@ const QUICK_PERIODS: ReadonlyArray<{ key: UsagePeriodKey; label: string }> = [
   { key: 'last30d', label: '近30天' },
   { key: 'all', label: '全部' },
 ];
-
-function mkSvg<K extends keyof SVGElementTagNameMap>(
-  tag: K,
-  attrs: Record<string, string | number>,
-): SVGElementTagNameMap[K] {
-  const el = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    setAttr(el, k, String(v));
-  }
-  return el;
-}
 
 const formatExactNum = formatExactTokens;
 
@@ -204,44 +193,6 @@ function mkPillGroup<T extends string | number>(
   }
   bindGroupKeyNav(seg, '.period-pill');
   return seg;
-}
-
-function bindDebouncedResize(
-  el: HTMLElement,
-  store: WeakMap<HTMLElement, () => void>,
-  minDelta: number,
-  delayMs: number,
-  measure: () => number,
-  initialW: number,
-  onResize: (nextW: number) => void,
-  extraDisposers: Array<() => void> = [],
-): void {
-  let curW = initialW;
-  let timer = 0;
-  if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(() => {
-      if (timer) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = 0;
-        if (!el.isConnected || el.clientWidth <= 0) return;
-        const nextW = measure();
-        if (Math.abs(nextW - curW) >= minDelta) {
-          curW = nextW;
-          onResize(curW);
-        }
-      }, delayMs);
-    });
-    ro.observe(el);
-    extraDisposers.push(() => {
-      if (timer) window.clearTimeout(timer);
-      ro.disconnect();
-    });
-  }
-  if (extraDisposers.length > 0) {
-    store.set(el, () => {
-      for (const d of extraDisposers) d();
-    });
-  }
 }
 
 function buildQuickPeriodToolbar(
@@ -411,14 +362,14 @@ export function renderHomeTrendSpline(
       showDay(Math.round(ratio * (model.points.length - 1)));
     };
     plotHost.onkeydown = (ev) => {
-      const last = model.points.length - 1;
-      if (ev.key === 'Escape') return onLeave();
-      if (ev.key === 'Home') showDay(0);
-      else if (ev.key === 'End') showDay(last);
-      else if (ev.key === 'ArrowLeft') showDay(selected < 0 ? last : Math.max(0, selected - 1));
-      else if (ev.key === 'ArrowRight') showDay(Math.min(last, selected + 1));
-      else return activate(ev);
+      const next = resolveSliderNavIndex(ev.key, selected, model.points.length);
+      if (next === 'escape') {
+        ev.preventDefault();
+        return onLeave();
+      }
+      if (next === null) return activate(ev);
       ev.preventDefault();
+      showDay(next);
     };
     plotHost.onmouseleave = onLeave;
     plotHost.onblur = onLeave;

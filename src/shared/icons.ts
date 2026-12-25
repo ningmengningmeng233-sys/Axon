@@ -43,6 +43,8 @@ export type IconName =
   | 'chevronDown'
   | 'external';
 
+import { escapeHtml } from './format.ts';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const ICON_PATHS: Readonly<Record<IconName, string>> = {
@@ -90,12 +92,6 @@ const ICON_PATHS: Readonly<Record<IconName, string>> = {
   external: '<path d="M14 4.5h5.5V10"/><path d="M10 14 19.5 4.5"/><path d="M19 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 18.5v-12A1.5 1.5 0 0 1 5.5 5H10"/>',
 };
 
-function escapeAttr(val: string): string {
-  return val.replace(/[&"'<>]/g, (ch) =>
-    ch === '&' ? '&amp;' : ch === '"' ? '&quot;' : ch === "'" ? '&#39;' : ch === '<' ? '&lt;' : '&gt;',
-  );
-}
-
 export function renderIcon(
   name: IconName,
   opts: { size?: number; label?: string; className?: string } = {},
@@ -131,9 +127,9 @@ export function renderIconHtml(
   opts: { size?: number; label?: string; className?: string } = {},
 ): string {
   const size = Math.max(10, Math.min(64, Math.round(opts.size ?? 16)));
-  const cls = opts.className ? `lg-icon ${escapeAttr(opts.className)}` : 'lg-icon';
+  const cls = opts.className ? `lg-icon ${escapeHtml(opts.className)}` : 'lg-icon';
   const label = opts.label?.trim();
-  const a11y = label ? `role="img" aria-label="${escapeAttr(label)}"` : 'aria-hidden="true"';
+  const a11y = label ? `role="img" aria-label="${escapeHtml(label)}"` : 'aria-hidden="true"';
   const body = ICON_PATHS[name] ?? ICON_PATHS.info;
   return `<svg class="${cls}" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" ${a11y}>${body}</svg>`;
 }

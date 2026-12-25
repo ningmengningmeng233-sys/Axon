@@ -1,3 +1,4 @@
+import { renderSettingsSections } from './settings_schema.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
   askConfirm,
@@ -112,7 +113,14 @@ const ccIconSvg = (item: Pick<MenuShortcutItem, 'kind' | 'target'>): string =>
     { size: 14, className: 'cc-ico' },
   );
 
+const hydrateSettingsHost = () => renderSettingsSections(byId('settings-sections-host'));
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') evOn(document, 'DOMContentLoaded', hydrateSettingsHost);
+  else hydrateSettingsHost();
+}
+
 export function initSettingsCtrl(ctx: PanelCtx): void {
+  hydrateSettingsHost();
   const { shell, s } = ctx;
   const chQuickMenu = byId('ch-quick-menu');
   const statusPillBtn = buttonById('status-latency-pill');
@@ -663,17 +671,23 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     toast('已恢复默认 4 项实用快捷菜单');
   });
 
+  const appendMenuShortcut = (kind: 'path' | 'url', label: string, target: string): boolean => {
+    if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
+      toast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，请先点 × 移除一项`);
+      return false;
+    }
+    saveMenuShortcuts([
+      ...currentMenuShortcuts,
+      { id: `${kind === 'path' ? 'p' : 'u'}_${Date.now().toString(36)}`, label, kind, target },
+    ]);
+    return true;
+  };
   const pickLocalShortcut = (mode: 'app' | 'folder') => {
     if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
       return toast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，请先点 × 移除一项`);
     }
     void ipc.pickShortcutTarget(mode).then((picked) => {
-      if (!picked) return;
-      saveMenuShortcuts([
-        ...currentMenuShortcuts,
-        { id: `p_${Date.now().toString(36)}`, label: picked.label, kind: 'path', target: picked.path },
-      ]);
-      toast(`已加入「${picked.label}」`);
+      if (picked && appendMenuShortcut('path', picked.label, picked.path)) toast(`已加入「${picked.label}」`);
     }).catch(fail);
   };
   onClick('btn-cc-pick-app', () => pickLocalShortcut('app'));
@@ -697,9 +711,6 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   });
 
   onClick('btn-cc-save-url', () => {
-    if (currentMenuShortcuts.length >= MAX_MENU_SHORTCUTS) {
-      return toast(`右键菜单最多放 ${MAX_MENU_SHORTCUTS} 项，请先点 × 移除一项`);
-    }
     const lbIn = byId('input-cc-url-label') as HTMLInputElement | null;
     const hrefIn = byId('input-cc-url-href') as HTMLInputElement | null;
     const label = (lbIn?.value ?? '').trim();
@@ -707,10 +718,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     if (!href) return toast('请先粘贴或点选一个网址');
     if (!/^https?:\/\//i.test(href)) href = `https://${href}`;
     const finalLabel = label || href.replace(/^https?:\/\/(www\.)?/i, '').split('/')[0].slice(0, 12);
-    saveMenuShortcuts([
-      ...currentMenuShortcuts,
-      { id: `u_${Date.now().toString(36)}`, label: finalLabel, kind: 'url', target: href },
-    ]);
+    if (!appendMenuShortcut('url', finalLabel, href)) return;
     if (lbIn) lbIn.value = '';
     if (hrefIn) hrefIn.value = '';
     if (ccUrlDrawer) ccUrlDrawer.hidden = true;

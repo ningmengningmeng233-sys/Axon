@@ -24,7 +24,7 @@ import type {
   SpeedWindowPoint,
 } from '../shared/ipc.ts';
 import { bindGroupKeyNav, flashCopySuccess } from '../shared/ui_moments.ts';
-import { escapeXml as x } from './charts.ts';
+import { escapeXml as x, renderEmptyChartBoxSvg, svgLinearGrad, yAxisGridSvg } from '../shared/chart_core.ts';
 
 const techDet = (detail?: string | null, flexFull = false) =>
   detail ? `<details class="tech-details"${flexFull ? ' style="flex-basis:100%"' : ''}><summary>技术详情</summary><pre>${x(detail)}</pre></details>` : '';
@@ -307,13 +307,16 @@ export function speedTimelineSvg(
 
   const valid = timeline.filter((p) => Number.isFinite(p.sec) && Number.isFinite(p.tps));
   if (!valid.length) {
-    const emptyText = opts.emptyLabel || '本次未采集到完整分段流式时序（未估算曲线）';
-    return (
-      `<svg class="fp-speed-svg fp-speed-svg--empty" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="暂无流式速率曲线">`
-      + `<rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="8" class="chart-empty-frame"/>`
-      + `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" class="chart-empty-label">${x(emptyText)}</text>`
-      + `</svg>`
-    );
+    return renderEmptyChartBoxSvg({
+      width,
+      height,
+      message: opts.emptyLabel || '本次未采集到完整分段流式时序（未估算曲线）',
+      svgClass: 'fp-speed-svg fp-speed-svg--empty',
+      ariaLabel: '暂无流式速率曲线',
+      rx: 8,
+      frame: { x: padL, y: padT, w: plotW, h: plotH },
+      includeHeight: false,
+    });
   }
 
   const minSec = valid[0].sec;
@@ -346,14 +349,12 @@ export function speedTimelineSvg(
       ? `${linePath} L${coords[coords.length - 1].x},${baseY} L${coords[0].x},${baseY} Z`
       : '';
 
-  const yTicks = [0, 0.5, 1].map((ratio) => {
-    const val = yMax * ratio;
-    const y = Number(toY(val).toFixed(2));
-    return (
-      `<line x1="${padL}" y1="${y}" x2="${padL + plotW}" y2="${y}" class="grid-line"/>`
-      + `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" class="axis-label">${Math.round(val)}</text>`
-    );
-  }).join('');
+  const yTicks = yAxisGridSvg(padL, padT, plotW, plotH, yMax, 2, (v) => String(Math.round(v)), {
+    labelXOffset: 6,
+    labelYOffset: 4,
+    labelClass: 'axis-label',
+    ratios: [0, 0.5, 1],
+  });
 
   const xTickIndices =
     coords.length <= 4
@@ -386,10 +387,7 @@ export function speedTimelineSvg(
 
   return (
     `<svg class="fp-speed-svg" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="1秒滑动窗口实时生成速率曲线">`
-    + `<defs><linearGradient id="fpSpeedGrad" x1="0" y1="0" x2="0" y2="1">`
-    + `<stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34"/>`
-    + `<stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>`
-    + `</linearGradient></defs>`
+    + `<defs>${svgLinearGrad('fpSpeedGrad', 'x1="0" y1="0" x2="0" y2="1"', [['0%', 'var(--accent)', 0.34], ['100%', 'var(--accent)', 0.02]])}</defs>`
     + yTicks
     + `<line x1="${padL}" y1="${baseY}" x2="${padL + plotW}" y2="${baseY}" class="axis-base"/>`
     + (areaPath ? `<path d="${areaPath}" fill="url(#fpSpeedGrad)"/>` : '')
@@ -420,6 +418,20 @@ function loadHiddenIds(): Set<string> {
   }
   return ids;
 }
+
+const FAIL_BADGE: Record<string, [string, string]> = {
+  disabled_in_app: ['软件内已停用', 'muted'],
+  auth_failed: ['未授权 / 密钥失效', 'err'],
+  quota_exhausted: ['余额不足 / 已到期', 'warn'],
+  unreachable: ['无法连接', 'err'],
+  offline_local: ['本地未启动', 'muted'],
+};
+const roundModeText: Record<string, string> = {
+  non_stream: '非流式',
+  timeout: '超时中断',
+};
+const fmtNum = (v: number | null | undefined, digits: number, suf = '') => (v != null ? `${v.toFixed(digits)}${suf}` : '未测');
+const fmtInt = (v: number | null | undefined, suf = '') => (v != null ? `${v}${suf}` : '未测');
 
 export function createFingerprintController(showToast: (msg: string) => void): FingerprintController {
   let loaded = false;
@@ -632,17 +644,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (route.includes('官网直连') || route.includes('官方套餐')) return ['官网直连', 'info'];
     return ['在线中转', 'info'];
   };
-  const failBadge = (e: DiscoveredEndpoint): [string, string] => {
-    if (hiddenIds.has(e.id)) return ['已隐藏', 'muted'];
-    switch (healthOf(e).status) {
-      case 'disabled_in_app': return ['软件内已停用', 'muted'];
-      case 'auth_failed': return ['未授权 / 密钥失效', 'err'];
-      case 'quota_exhausted': return ['余额不足 / 已到期', 'warn'];
-      case 'unreachable': return ['无法连接', 'err'];
-      case 'offline_local': return ['本地未启动', 'muted'];
-      default: return ['已失效', 'muted'];
-    }
-  };
+  const failBadge = (e: DiscoveredEndpoint): [string, string] =>
+    hiddenIds.has(e.id) ? ['已隐藏', 'muted'] : (FAIL_BADGE[healthOf(e).status] ?? ['已失效', 'muted']);
 
   const epFor = (cid: string, model: string) => {
     const cLow = cid.toLowerCase();
@@ -877,48 +880,52 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     }
   };
 
-  const paintSpeedReport = () => {
-    const host = $('fpSpeedHost');
-    if (!host) return;
-    if (!viewActive) {
-      dirtyWhileHidden = true;
-      return;
-    }
-    if (task !== 'speed') {
-      host.classList.add('hidden');
-      host.hidden = true;
-      return;
-    }
+  const hideHost = (host: HTMLElement, hide = true) => {
+    host.classList.toggle('hidden', hide);
+    host.hidden = hide;
+    if (hide && !host.classList.contains('hidden')) host.innerHTML = '';
+  };
+  const clearHost = (host: HTMLElement) => {
+    host.classList.add('hidden');
+    host.innerHTML = '';
+  };
+  const beginHostRender = (
+    hostId: string,
+    expectedTask: 'verify' | 'speed',
+    closeId: string,
+    onClose: () => void,
+  ): { host: HTMLElement; closeBtn: string; bindClose: () => void } | null => {
+    const host = $(hostId);
+    if (!host) return null;
+    if (!viewActive) { dirtyWhileHidden = true; return null; }
+    if (task !== expectedTask) { hideHost(host, true); return null; }
     host.hidden = false;
-    const closeBtn = `<span class="fp-cact">${B('id="fpCloseSpeedBtn"', '收起')}</span>`;
-    const bindClose = () => {
-      evOn($('fpCloseSpeedBtn'), 'click', () => {
-        activeSpeedReport = null;
-        speedError = null;
-        paintSpeedReport();
-      });
-    };
+    const closeBtn = `<span class="fp-cact">${B(`id="${closeId}"`, '收起')}</span>`;
+    const bindClose = () => evOn($(closeId), 'click', onClose);
+    return { host, closeBtn, bindClose };
+  };
+
+  const paintSpeedReport = () => {
+    const gate = beginHostRender('fpSpeedHost', 'speed', 'fpCloseSpeedBtn', () => {
+      activeSpeedReport = null;
+      speedError = null;
+      paintSpeedReport();
+    });
+    if (!gate) return;
+    const { host, closeBtn, bindClose } = gate;
 
     if (speedBusy) {
       const elapsedSec = timers.speed.start ? Math.max(0, Math.floor((Date.now() - timers.speed.start) / 1000)) : 0;
       host.classList.remove('hidden');
       host.innerHTML = `<div class="fp-ld"><span>正在流式测速「${x(speedTitle)}」· 已用时 <strong id="fpSpeedElapsed">${elapsedSec}</strong>s · 采集 SSE 首字延迟与纯生成速率（${speedRounds} 轮，按输出块统计）…</span>${closeBtn}</div>`;
-      bindClose();
-      return;
+      return bindClose();
     }
-
     if (speedError) {
       host.classList.remove('hidden');
       host.innerHTML = fpErrBanner('err', '测速失败', speedError.title, speedError.message, closeBtn, speedError.detail);
-      bindClose();
-      return;
+      return bindClose();
     }
-
-    if (!activeSpeedReport && !speedHistory.length) {
-      host.classList.add('hidden');
-      host.innerHTML = '';
-      return;
-    }
+    if (!activeSpeedReport && !speedHistory.length) return clearHost(host);
 
     host.classList.remove('hidden');
     let reportHtml = '';
@@ -928,95 +935,59 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const rankable = isRankableSpeedReport(r);
       const kind = r.sample_kind || (rankable ? 'complete_stream' : 'legacy');
       const gradeCls = rankable && r.smoothness_grade ? (SMOOTH_CLASS[r.smoothness_grade] ?? 'info') : 'warn';
-      const statusBadge = isLegacy
-        ? '历史记录，指标不完整'
-        : kind === 'non_stream'
-          ? '非流式响应'
-          : kind === 'timeout'
-            ? '流式测速超时中断'
-            : kind === 'partial_stream'
-              ? (r.sample_count === 1 ? '单块流响应（样本不足）' : '流式响应中断')
-              : kind === 'failed'
-                ? '测速未完成'
-                : `流式测速 · ${r.smoothness_grade ?? '未评级'}`;
-      const roundMeta = rankable
-        ? `${r.rounds_succeeded}/${r.rounds_requested} 轮完整流式`
-        : '不参与排行 · 未评级';
-      const svgWidth = Math.max(360, (host.clientWidth || 720) - 36);
+      const statusMap: Record<string, string> = {
+        non_stream: '非流式响应',
+        timeout: '流式测速超时中断',
+        partial_stream: r.sample_count === 1 ? '单块流响应（样本不足）' : '流式响应中断',
+        failed: '测速未完成',
+      };
+      const statusBadge = isLegacy ? '历史记录，指标不完整' : (statusMap[kind] ?? `流式测速 · ${r.smoothness_grade ?? '未评级'}`);
+      const roundMeta = rankable ? `${r.rounds_succeeded}/${r.rounds_requested} 轮完整流式` : '不参与排行 · 未评级';
       const curveSvg = speedTimelineSvg(r.timeline, {
-        width: svgWidth,
+        width: Math.max(360, (host.clientWidth || 720) - 36),
         height: 176,
         avgTps: r.decode_tps_avg,
         peakTps: r.peak_tps,
         emptyLabel: kind === 'non_stream'
           ? '非流式整包响应，无分段流式时序（不参与排行）'
-          : isLegacy
-            ? '历史记录，指标不完整（未保存时序）'
-            : '采样未完整结束，未生成分段速率曲线（不参与排行）',
+          : isLegacy ? '历史记录，指标不完整（未保存时序）' : '采样未完整结束，未生成分段速率曲线（不参与排行）',
       });
 
       const metricsHtml = kind === 'non_stream'
-        ? (
-          M('总耗时', r.total_ms != null ? `${(r.total_ms / 1000).toFixed(2)} s` : '未测', '整包返回（无分块时间戳）')
-          + M('整体吞吐 Overall TPS', r.overall_tps != null ? `${r.overall_tps.toFixed(1)} tok/s` : '未测', '包含首字等待时间')
+        ? M('总耗时', r.total_ms != null ? `${(r.total_ms / 1000).toFixed(2)} s` : '未测', '整包返回（无分块时间戳）')
+          + M('整体吞吐 Overall TPS', fmtNum(r.overall_tps, 1, ' tok/s'), '包含首字等待时间')
           + M('首字延迟 TTFT', '未测', '非流式响应无首块时间')
           + M('生成速度 / 停顿', '未测', '未测 Decode TPS、ITL 抖动与流畅度')
-        )
         : !rankable
-          ? (
-            M(
-              '已接收输出',
-              `${r.sample_count ?? 0} 个输出块`,
-              r.total_ms != null
-                ? `已用时 ${(r.total_ms / 1000).toFixed(2)} s · ${r.protocol_eof_observed ? '已见结束信号' : '未见结束信号'}`
-                : '数据不完整',
-            )
-            + M('首字延迟 TTFT', r.ttft_p50_ms != null ? `${r.ttft_p50_ms} ms` : '未测', r.ttft_p50_ms != null ? '首个输出块到达（按输出块统计）' : '未观测到有效首块')
+          ? M('已接收输出', `${r.sample_count ?? 0} 个输出块`, r.total_ms != null ? `已用时 ${(r.total_ms / 1000).toFixed(2)} s · ${r.protocol_eof_observed ? '已见结束信号' : '未见结束信号'}` : '数据不完整')
+            + M('首字延迟 TTFT', fmtInt(r.ttft_p50_ms, ' ms'), r.ttft_p50_ms != null ? '首个输出块到达（按输出块统计）' : '未观测到有效首块')
             + M('纯生成速度 Decode TPS', '未测', r.sample_count === 1 ? '仅 1 个输出块，样本不足' : '未完整收尾，不估算纯生成速度')
             + M('卡顿与流畅度', '未评级', r.sample_count === 1 ? '单块流不估算 ITL 抖动/停顿' : '不完整轮次不评级且不参与排行')
-          )
-          : (
-            M('首字延迟 TTFT', r.ttft_p50_ms != null ? `${r.ttft_p50_ms} ms` : '未测', `P50 · P95 ${r.ttft_p95_ms ?? r.ttft_p50_ms ?? '未测'} ms（按输出块统计）`)
-            + M('纯生成速度 Decode TPS', r.decode_tps_avg != null ? `${r.decode_tps_avg.toFixed(1)} tok/s` : '未测', `峰值 ${r.peak_tps != null ? r.peak_tps.toFixed(1) : '未测'} tok/s（已扣 TTFT，按输出块统计）`)
-            + M('单字间隔 TPOT', r.tpot_avg_ms != null ? `${r.tpot_avg_ms.toFixed(1)} ms/tok` : '未测', '首块至尾块平均（按输出块统计）')
-            + M('块间隔抖动 ITL / Stutter', r.itl_jitter_ms != null ? `${r.itl_jitter_ms.toFixed(1)} ms` : '未测', r.max_stutter_ms != null ? `最大单次停顿 ${r.max_stutter_ms} ms（按输出块统计）` : '样本间隔不足，未估算方差')
-          );
+          : M('首字延迟 TTFT', fmtInt(r.ttft_p50_ms, ' ms'), `P50 · P95 ${r.ttft_p95_ms ?? r.ttft_p50_ms ?? '未测'} ms（按输出块统计）`)
+            + M('纯生成速度 Decode TPS', fmtNum(r.decode_tps_avg, 1, ' tok/s'), `峰值 ${fmtNum(r.peak_tps, 1)} tok/s（已扣 TTFT，按输出块统计）`)
+            + M('单字间隔 TPOT', fmtNum(r.tpot_avg_ms, 1, ' ms/tok'), '首块至尾块平均（按输出块统计）')
+            + M('块间隔抖动 ITL / Stutter', fmtNum(r.itl_jitter_ms, 1, ' ms'), r.max_stutter_ms != null ? `最大单次停顿 ${r.max_stutter_ms} ms（按输出块统计）` : '样本间隔不足，未估算方差');
 
       const unratedNotice = !rankable
         ? `<div class="fp-speed-unrated">${x(isLegacy ? '历史记录，指标不完整（不参与当前排行榜）。' : r.unrated_reason || '本次采样未满足完整多块流式条件，不参与排行。')}</div>`
         : '';
 
-      const roundsHtml =
-        r.rounds.length > 1
-          ? `<div class="fp-speed-rounds">${r.rounds.map((rd) => {
-              if (rd.error) {
-                return `<div class="fp-speed-round is-err"><span>第 ${rd.round} 轮</span><span>失败：${x(rd.error)}</span></div>`;
-              }
-              if (rd.rankable !== true) {
-                const rdTag = rd.sample_kind === 'non_stream'
-                  ? '非流式'
-                  : rd.sample_kind === 'timeout'
-                    ? '超时中断'
-                    : rd.sample_count === 1
-                      ? '单块不足'
-                      : '未完整流';
-                const ov = rd.overall_tps != null ? ` · 整体吞吐 ${rd.overall_tps.toFixed(1)} tok/s` : '';
-                return `<div class="fp-speed-round is-err"><span>第 ${rd.round} 轮 · ${rdTag}</span><span>已收 ${rd.sample_count ?? 0} 块 · ${rd.total_ms}ms${ov} · 不参与排行</span></div>`;
-              }
-              return `<div class="fp-speed-round"><span>第 ${rd.round} 轮</span><span>TTFT ${rd.ttft_ms ?? '未测'}ms</span><span>Decode ${rd.decode_tps != null ? rd.decode_tps.toFixed(1) : '未测'} tok/s</span><span>峰值 ${rd.peak_tps != null ? rd.peak_tps.toFixed(1) : '未测'}</span><span>输出 ${rd.output_tokens} tok</span><span>最大停顿 ${rd.max_stutter_ms != null ? `${rd.max_stutter_ms}ms` : '未测'}</span></div>`;
-            }).join('')}</div>`
-          : '';
+      const roundsHtml = r.rounds.length > 1
+        ? `<div class="fp-speed-rounds">${r.rounds.map((rd) => {
+            if (rd.error) return `<div class="fp-speed-round is-err"><span>第 ${rd.round} 轮</span><span>失败：${x(rd.error)}</span></div>`;
+            if (rd.rankable !== true) {
+              const rdTag = roundModeText[rd.sample_kind ?? ''] ?? (rd.sample_count === 1 ? '单块不足' : '未完整流');
+              const ov = rd.overall_tps != null ? ` · 整体吞吐 ${rd.overall_tps.toFixed(1)} tok/s` : '';
+              return `<div class="fp-speed-round is-err"><span>第 ${rd.round} 轮 · ${rdTag}</span><span>已收 ${rd.sample_count ?? 0} 块 · ${rd.total_ms}ms${ov} · 不参与排行</span></div>`;
+            }
+            return `<div class="fp-speed-round"><span>第 ${rd.round} 轮</span><span>TTFT ${rd.ttft_ms ?? '未测'}ms</span><span>Decode ${fmtNum(rd.decode_tps, 1)} tok/s</span><span>峰值 ${fmtNum(rd.peak_tps, 1)}</span><span>输出 ${rd.output_tokens} tok</span><span>最大停顿 ${fmtInt(rd.max_stutter_ms, 'ms')}</span></div>`;
+          }).join('')}</div>`
+        : '';
       reportHtml =
-        `<div class="fp-speed-card">`
-        + `<div class="fp-vb is-${gradeCls}">`
+        `<div class="fp-speed-card"><div class="fp-vb is-${gradeCls}">`
         + `<div class="fp-vm"><span class="fp-vp is-${gradeCls}">${x(statusBadge)}</span><strong class="fp-vt">${x(r.host_hint)} · ${x(r.model)}</strong><span class="fp-ot">${x(r.protocol.toUpperCase())} · ${x(roundMeta)}</span></div>`
         + `<div class="fp-va">${B('id="fpSpeedCopyBtn"', `${renderIconHtml('copy', { size: 12 })}<span>复制测速结果</span>`)}${closeBtn}</div>`
-        + `</div>`
-        + unratedNotice
-        + `<div class="fp-mg">${metricsHtml}</div>`
-        + `<div class="fp-speed-chart-box">${curveSvg}</div>`
-        + roundsHtml
-        + `</div>`;
+        + `</div>${unratedNotice}<div class="fp-mg">${metricsHtml}</div><div class="fp-speed-chart-box">${curveSvg}</div>${roundsHtml}</div>`;
     }
 
     const ranked = rankSpeedTestReports(speedHistory);
@@ -1024,36 +995,17 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     if (ranked.length > 0) {
       const rows = ranked.map((item, idx) => {
         const cls = item.smoothness_grade ? (SMOOTH_CLASS[item.smoothness_grade] ?? 'info') : 'warn';
-        const isCurrent =
-          activeSpeedReport
-          && isRankableSpeedReport(activeSpeedReport)
-          && item.host_hint === activeSpeedReport.host_hint
-          && item.model === activeSpeedReport.model
-          && item.protocol === activeSpeedReport.protocol;
-        return (
-          `<tr class="${isCurrent ? 'is-current' : ''}">`
-          + `<td class="num">#${idx + 1}</td>`
-          + `<td><strong>${x(item.host_hint)}</strong><div class="fp-speed-sub">${x(middleEllipsisModel(item.model, 28))}</div></td>`
-          + `<td>${x(item.protocol)}</td>`
-          + `<td class="num"><strong>${item.decode_tps_avg != null ? item.decode_tps_avg.toFixed(1) : '未测'}</strong> <small>/ ${item.peak_tps != null ? item.peak_tps.toFixed(1) : '未测'}</small></td>`
-          + `<td class="num">${item.ttft_p50_ms != null ? `${item.ttft_p50_ms}ms` : '未测'} <small>/ ${item.ttft_p95_ms != null ? `${item.ttft_p95_ms}ms` : '未测'}</small></td>`
-          + `<td class="num">${item.tpot_avg_ms != null ? `${item.tpot_avg_ms.toFixed(1)}ms` : '未测'}</td>`
-          + `<td class="num">${item.itl_jitter_ms != null ? `${item.itl_jitter_ms.toFixed(1)}ms` : '未测'} / ${item.max_stutter_ms != null ? `${item.max_stutter_ms}ms` : '未测'}</td>`
-          + `<td>${T(cls, item.smoothness_grade ?? '未评级')}</td>`
-          + `</tr>`
-        );
+        const isCurrent = activeSpeedReport && isRankableSpeedReport(activeSpeedReport)
+          && item.host_hint === activeSpeedReport.host_hint && item.model === activeSpeedReport.model && item.protocol === activeSpeedReport.protocol;
+        return `<tr class="${isCurrent ? 'is-current' : ''}"><td class="num">#${idx + 1}</td><td><strong>${x(item.host_hint)}</strong><div class="fp-speed-sub">${x(middleEllipsisModel(item.model, 28))}</div></td><td>${x(item.protocol)}</td><td class="num"><strong>${fmtNum(item.decode_tps_avg, 1)}</strong> <small>/ ${fmtNum(item.peak_tps, 1)}</small></td><td class="num">${fmtInt(item.ttft_p50_ms, 'ms')} <small>/ ${fmtInt(item.ttft_p95_ms, 'ms')}</small></td><td class="num">${fmtNum(item.tpot_avg_ms, 1, 'ms')}</td><td class="num">${fmtNum(item.itl_jitter_ms, 1, 'ms')} / ${fmtInt(item.max_stutter_ms, 'ms')}</td><td>${T(cls, item.smoothness_grade ?? '未评级')}</td></tr>`;
       }).join('');
       leaderboardHtml =
-        `<div class="fp-speed-board">`
-        + `<div class="dash-section-head">`
+        `<div class="fp-speed-board"><div class="dash-section-head">`
         + `<span class="dash-section-title">多站测速横向对比榜（仅计入完整流式，已测 ${ranked.length} 站 · 按输出块统计）</span>`
         + `<div class="fp-va">${B('id="fpSpeedCompareCopyBtn"', `${renderIconHtml('copy', { size: 12 })}<span>复制对比摘要</span>`)}${B('id="fpSpeedClearHistoryBtn"', '清空对比榜')}</div>`
-        + `</div>`
-        + `<div class="fp-speed-table-wrap"><table class="dash-table fp-speed-table">`
+        + `</div><div class="fp-speed-table-wrap"><table class="dash-table fp-speed-table">`
         + `<thead><tr><th class="num">排名</th><th>站点 / 模型</th><th>协议</th><th class="num">Decode / 峰值 (tok/s)</th><th class="num">TTFT P50 / P95</th><th class="num">TPOT</th><th class="num">ITL 抖动 / 最大停顿</th><th>流畅度</th></tr></thead>`
-        + `<tbody>${rows}</tbody>`
-        + `</table></div>`
-        + `</div>`;
+        + `<tbody>${rows}</tbody></table></div></div>`;
     }
 
     host.innerHTML = reportHtml + leaderboardHtml;
@@ -1062,33 +1014,26 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     evOn($('fpSpeedCopyBtn'), 'click', () => {
       if (!activeSpeedReport) return;
       const r = activeSpeedReport;
-      if (!isRankableSpeedReport(r)) {
-        copyWithFeedback('fpSpeedCopyBtn', [
-          `【智枢测速记录（不参与排行）】${r.host_hint} · ${r.model} (${r.protocol})`,
-          `状态：${r.sample_kind || '历史记录'} | 总耗时：${r.total_ms != null ? `${r.total_ms}ms` : '未测'} | 整体吞吐：${r.overall_tps != null ? `${r.overall_tps.toFixed(1)} tok/s` : '未测'}`,
-          `说明：${r.unrated_reason || '指标不完整，未测 TTFT 与停顿'}`,
-        ].join('\n'), '测速记录已复制');
-        return;
-      }
-      copyWithFeedback('fpSpeedCopyBtn', [
-        `【智枢 SSE 专项测速（按输出块统计）】${r.host_hint} · ${r.model} (${r.protocol})`,
-        `流畅度：${r.smoothness_grade ?? '未评级'} | 完整流式：${r.rounds_succeeded}/${r.rounds_requested} 轮`,
-        `TTFT：P50 ${r.ttft_p50_ms}ms / P95 ${r.ttft_p95_ms ?? r.ttft_p50_ms}ms`,
-        `Decode TPS：${r.decode_tps_avg?.toFixed(1) ?? '未测'} tok/s（峰值 ${r.peak_tps?.toFixed(1) ?? '未测'} tok/s，已扣 TTFT）`,
-        `TPOT：${r.tpot_avg_ms != null ? `${r.tpot_avg_ms.toFixed(1)} ms/tok` : '未测'} | ITL 抖动：${r.itl_jitter_ms != null ? `${r.itl_jitter_ms.toFixed(1)} ms` : '未测'} | 最大停顿：${r.max_stutter_ms != null ? `${r.max_stutter_ms} ms` : '未测'}`,
-      ].join('\n'), '测速结果已复制');
+      const lines = !isRankableSpeedReport(r)
+        ? [
+            `【智枢测速记录（不参与排行）】${r.host_hint} · ${r.model} (${r.protocol})`,
+            `状态：${r.sample_kind || '历史记录'} | 总耗时：${fmtInt(r.total_ms, 'ms')} | 整体吞吐：${fmtNum(r.overall_tps, 1, ' tok/s')}`,
+            `说明：${r.unrated_reason || '指标不完整，未测 TTFT 与停顿'}`,
+          ]
+        : [
+            `【智枢 SSE 专项测速（按输出块统计）】${r.host_hint} · ${r.model} (${r.protocol})`,
+            `流畅度：${r.smoothness_grade ?? '未评级'} | 完整流式：${r.rounds_succeeded}/${r.rounds_requested} 轮`,
+            `TTFT：P50 ${r.ttft_p50_ms}ms / P95 ${r.ttft_p95_ms ?? r.ttft_p50_ms}ms`,
+            `Decode TPS：${fmtNum(r.decode_tps_avg, 1)} tok/s（峰值 ${fmtNum(r.peak_tps, 1)} tok/s，已扣 TTFT）`,
+            `TPOT：${fmtNum(r.tpot_avg_ms, 1, ' ms/tok')} | ITL 抖动：${fmtNum(r.itl_jitter_ms, 1, ' ms')} | 最大停顿：${fmtInt(r.max_stutter_ms, ' ms')}`,
+          ];
+      copyWithFeedback('fpSpeedCopyBtn', lines.join('\n'), isRankableSpeedReport(r) ? '测速结果已复制' : '测速记录已复制');
     });
-
     evOn($('fpSpeedCompareCopyBtn'), 'click', () => {
       const txt = formatSpeedComparisonMarkdown(ranked);
       if (txt) copyWithFeedback('fpSpeedCompareCopyBtn', txt, '多站测速横向对比摘要已复制');
     });
-
-    evOn($('fpSpeedClearHistoryBtn'), 'click', () => {
-      speedHistory = [];
-      activeSpeedReport = null;
-      paintSpeedReport();
-    });
+    evOn($('fpSpeedClearHistoryBtn'), 'click', () => { speedHistory = []; activeSpeedReport = null; paintSpeedReport(); });
   };
 
   const paintAll = () => {
@@ -1164,30 +1109,16 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const paintReport = () => {
-    const host = $('fpReportHost');
-    if (!host) return;
-    if (!viewActive) {
-      dirtyWhileHidden = true;
-      return;
-    }
-    if (task !== 'verify') {
-      host.classList.add('hidden');
-      host.hidden = true;
-      return;
-    }
-    host.hidden = false;
-    const closeBtn = `<span class="fp-cact">${B('id="fpCloseReportBtn"', '收起')}</span>`;
-    const bindClose = () => {
-      evOn($('fpCloseReportBtn'), 'click', () => { batch = []; report = null; paintReport(); });
-    };
+    const gate = beginHostRender('fpReportHost', 'verify', 'fpCloseReportBtn', () => { batch = []; report = null; paintReport(); });
+    if (!gate) return;
+    const { host, closeBtn, bindClose } = gate;
     if (probing) {
       const elapsedSec = timers.probe.start ? Math.max(0, Math.floor((Date.now() - timers.probe.start) / 1000)) : 0;
       host.classList.remove('hidden');
       host.innerHTML = `<div class="fp-ld"><span>正在验真「${x(title)}」· 已用时 <strong id="fpProbeElapsed">${elapsedSec}</strong>s · 并发执行协议/分词/工具/思考/分布探针…</span>${closeBtn}</div>`;
-      bindClose();
-      return;
+      return bindClose();
     }
-    if (!batch.length && !report) { host.classList.add('hidden'); host.innerHTML = ''; return; }
+    if (!batch.length && !report) return clearHost(host);
     host.classList.remove('hidden');
     const bHtml = batch.length > 1
       ? `<div class="fp-bs">${batch.map((it, i) => {
@@ -1325,51 +1256,25 @@ export function createFingerprintController(showToast: (msg: string) => void): F
     }
   };
 
-  const runOne = async (o: RunReq & { mode: 'quick' | 'deep'; title: string }) => {
-    if (isProbingBusy()) return;
-    if (!needDesktop()) return;
-    if (task !== 'verify') {
-      task = 'verify';
-      syncTaskUi();
-    }
+  const recordSavedRelay = async (srId: string | undefined, r: FingerprintReport, fallbackModel: string) => {
+    if (!srId) return;
+    try { savedRelays = await ipc.recordSavedRelayResult(srId, r.verdict, r.confidence_score, r.metadata.returned_model || r.metadata.requested_model || fallbackModel); } catch {}
+  };
+
+  const withProbeSession = async (epId: string, initialTitle: string, body: () => Promise<void>) => {
+    if (isProbingBusy() || !needDesktop()) return;
+    if (task !== 'verify') { task = 'verify'; syncTaskUi(); }
     probing = true;
-    probingEpId = o.epId || '';
-    title = o.title;
+    probingEpId = epId;
+    title = initialTitle;
     batch = [];
     activeIdx = 0;
     report = null;
     startProbeTimer();
     paintAll();
     scrollTopTo('fpReportHost');
-    showToast(`正在验真「${o.title}」…`);
     try {
-      const r = await ipc.runModelFingerprint({
-        protocol: o.protocol,
-        base_url: o.base_url,
-        api_key: o.api_key,
-        endpoint_id: o.epId || null,
-        model: o.model,
-        mode: o.mode,
-        baseline_id: baseId || null,
-      });
-      report = r;
-      batch = [{ label: o.title, report: r, req: { epId: o.epId, protocol: o.protocol, base_url: o.base_url, api_key: o.api_key, model: o.model } }];
-      const promoted = promoteOnProbeSuccess(o.epId, r.metadata.ttft_ms);
-      remember(r.metadata.returned_model || o.model || o.epId, r);
-      await autoSave(r);
-      const srId = o.savedRelayId || (o.epId.startsWith('saved:') ? o.epId.slice(6) : '');
-      if (srId) {
-        try {
-          savedRelays = await ipc.recordSavedRelayResult(srId, r.verdict, r.confidence_score, r.metadata.returned_model || r.metadata.requested_model || o.model);
-        } catch {}
-      }
-      showToast(`验真完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)${promoted ? '，已自动恢复至可用区' : ''}`);
-    } catch (e) {
-      const parts = extractErrorParts(e);
-      batch = [{ label: o.title, error: parts.message, errorDetail: parts.detail }];
-      report = null;
-      const demoted = demoteOnProbeFailure(o.epId, `${parts.message}\n${parts.detail ?? ''}`);
-      showToast(demoted ? '该配置余额不足或未授权，已移入底部「已失效配置」折叠区' : `验真失败：${parts.message}`);
+      await body();
     } finally {
       stopProbeTimer();
       probing = false;
@@ -1378,6 +1283,30 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       scrollTopTo('fpReportHost');
     }
   };
+
+  const runOne = (o: RunReq & { mode: 'quick' | 'deep'; title: string }) =>
+    withProbeSession(o.epId || '', o.title, async () => {
+      showToast(`正在验真「${o.title}」…`);
+      try {
+        const r = await ipc.runModelFingerprint({
+          protocol: o.protocol, base_url: o.base_url, api_key: o.api_key,
+          endpoint_id: o.epId || null, model: o.model, mode: o.mode, baseline_id: baseId || null,
+        });
+        report = r;
+        batch = [{ label: o.title, report: r, req: { epId: o.epId, protocol: o.protocol, base_url: o.base_url, api_key: o.api_key, model: o.model } }];
+        const promoted = promoteOnProbeSuccess(o.epId, r.metadata.ttft_ms);
+        remember(r.metadata.returned_model || o.model || o.epId, r);
+        await autoSave(r);
+        await recordSavedRelay(o.savedRelayId || (o.epId.startsWith('saved:') ? o.epId.slice(6) : ''), r, o.model);
+        showToast(`验真完成：${(VM[r.verdict] ?? VM.collected)[0]} (${r.confidence_score}分)${promoted ? '，已自动恢复至可用区' : ''}`);
+      } catch (e) {
+        const parts = extractErrorParts(e);
+        batch = [{ label: o.title, error: parts.message, errorDetail: parts.detail }];
+        report = null;
+        const demoted = demoteOnProbeFailure(o.epId, `${parts.message}\n${parts.detail ?? ''}`);
+        showToast(demoted ? '该配置余额不足或未授权，已移入底部「已失效配置」折叠区' : `验真失败：${parts.message}`);
+      }
+    });
 
   const runSpeedTest = async (o: {
     epId: string;
@@ -1450,24 +1379,11 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const runAll = async () => {
-    if (isProbingBusy()) return;
-    if (!needDesktop()) return;
-    if (task !== 'verify') {
-      task = 'verify';
-      syncTaskUi();
-    }
     const live = liveApiEps();
     if (!live.length) { toggleManual(true); return showToast('暂无可用渠道，已展开手动验真台'); }
-    probing = true;
-    probingEpId = '';
-    batch = [];
-    activeIdx = 0;
-    report = null;
-    startProbeTimer();
-    scrollTopTo('fpReportHost');
-    showToast(`开始依次验真 ${live.length} 个可用配置…`);
-    let demotedCount = 0;
-    try {
+    await withProbeSession('', '', async () => {
+      showToast(`开始依次验真 ${live.length} 个可用配置…`);
+      let demotedCount = 0;
       for (const ep of live) {
         const m = bestModel(ep) || '';
         const lbl = epTitle(ep, m);
@@ -1484,28 +1400,15 @@ export function createFingerprintController(showToast: (msg: string) => void): F
         } catch (e) {
           const parts = extractErrorParts(e);
           const msg = friendlyError(ep, e);
-          batch.push({
-            label: lbl,
-            error: msg,
-            errorDetail: msg === '本地服务未启动（已跳过）' ? null : parts.detail,
-            req,
-          });
+          batch.push({ label: lbl, error: msg, errorDetail: msg === '本地服务未启动（已跳过）' ? null : parts.detail, req });
           if (demoteOnProbeFailure(ep.id, `${parts.message}\n${parts.detail ?? ''}`)) demotedCount += 1;
         }
       }
       const firstOk = batch.findIndex((b) => b.report);
       activeIdx = firstOk >= 0 ? firstOk : 0;
       report = batch[activeIdx]?.report ?? null;
-      const okCount = batch.filter((b) => b.report).length;
-      const demotedHint = demotedCount ? `，${demotedCount} 个失效配置已自动折叠` : '';
-      showToast(`一键体检完成：${okCount}/${batch.length} 渠道通过${demotedHint}`);
-    } finally {
-      stopProbeTimer();
-      probing = false;
-      probingEpId = '';
-      paintAll();
-      scrollTopTo('fpReportHost');
-    }
+      showToast(`一键体检完成：${batch.filter((b) => b.report).length}/${batch.length} 渠道通过${demotedCount ? `，${demotedCount} 个失效配置已自动折叠` : ''}`);
+    });
   };
 
   const fetchManualModels = async () => {
@@ -1551,28 +1454,14 @@ export function createFingerprintController(showToast: (msg: string) => void): F
   };
 
   const runManualBatch = async (modelsToTest: string[]) => {
-    if (isProbingBusy()) return;
-    if (!needDesktop()) return;
-    if (task !== 'verify') {
-      task = 'verify';
-      syncTaskUi();
-    }
     const p = ($<HTMLSelectElement>('fpProtocol')?.value as Proto) || 'auto';
     const base = $<HTMLInputElement>('fpBaseUrl')?.value.trim() || '';
     const key = $<HTMLInputElement>('fpApiKey')?.value.trim() || null;
     const epId = !key && activeSavedRelayId ? `saved:${activeSavedRelayId}` : '';
     if (!base && !epId) return showToast('请先贴入中转站网址');
     const list = modelsToTest.slice(0, 6);
-    probing = true;
-    probingEpId = epId;
-    batch = [];
-    activeIdx = 0;
-    report = null;
-    startProbeTimer();
-    paintAll();
-    scrollTopTo('fpReportHost');
-    showToast(`开始批量验真 ${list.length} 个模型…`);
-    try {
+    await withProbeSession(epId, '', async () => {
+      showToast(`开始批量验真 ${list.length} 个模型…`);
       for (const m of list) {
         title = m;
         paintAll();
@@ -1582,9 +1471,7 @@ export function createFingerprintController(showToast: (msg: string) => void): F
           batch.push({ label: m, report: r, req });
           remember(r.metadata.returned_model || m, r);
           await autoSave(r);
-          if (activeSavedRelayId) {
-            try { savedRelays = await ipc.recordSavedRelayResult(activeSavedRelayId, r.verdict, r.confidence_score, r.metadata.returned_model || m); } catch {}
-          }
+          await recordSavedRelay(activeSavedRelayId, r, m);
         } catch (e) {
           batch.push({ label: m, error: formatIpcError(e), req });
         }
@@ -1592,15 +1479,8 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       const firstOk = batch.findIndex((b) => b.report);
       activeIdx = firstOk >= 0 ? firstOk : 0;
       report = batch[activeIdx]?.report ?? null;
-      const okCount = batch.filter((b) => b.report).length;
-      showToast(`批量验真完成：${okCount}/${list.length} 个模型已出报告`);
-    } finally {
-      stopProbeTimer();
-      probing = false;
-      probingEpId = '';
-      paintAll();
-      scrollTopTo('fpReportHost');
-    }
+      showToast(`批量验真完成：${batch.filter((b) => b.report).length}/${list.length} 个模型已出报告`);
+    });
   };
 
   const saveCurrentRelay = async () => {
@@ -1687,42 +1567,34 @@ export function createFingerprintController(showToast: (msg: string) => void): F
       speedResizeObserver.observe(speedHostEl);
     }
 
-    const bindSegKeyNav = (controlAttr: string) => {
-      bindGroupKeyNav(document.querySelector(`[data-control="${controlAttr}"]`), '.seg-btn');
+    const bindSeg = (ctrl: string, onPick: (b: HTMLElement) => void) => {
+      const el = document.querySelector(`[data-control="${ctrl}"]`);
+      bindGroupKeyNav(el, '.seg-btn');
+      evOn(el, 'click', (e) => { const b = closestEl(e, '.seg-btn'); if (b) onPick(b); });
     };
-
     evOn($('fpAutoAllBtn'), 'click', () => void runAll());
     evOn($('fpManualToggle'), 'click', () => toggleManual());
     evOn($<HTMLSelectElement>('fpProtocol'), 'change', (e) => {
       const u = $<HTMLInputElement>('fpBaseUrl');
       if (u && !u.value.trim() && typeof HTMLSelectElement !== 'undefined' && e.target instanceof HTMLSelectElement) u.value = urlOf(e.target.value);
     });
-    evOn(document.querySelector('[data-control="fpTask"]'), 'click', (e) => {
-      const b = closestEl(e, '.seg-btn');
-      if (!b) return;
-      const nextTask = b.dataset.task === 'speed' ? 'speed' : 'verify';
-      if (nextTask === task) return;
-      task = nextTask;
+    bindSeg('fpTask', (b) => {
+      const next = b.dataset.task === 'speed' ? 'speed' : 'verify';
+      if (next === task) return;
+      task = next;
       syncTaskUi();
       paintManualChips();
       paintReport();
       paintSpeedReport();
     });
-    evOn(document.querySelector('[data-control="fpMode"]'), 'click', (e) => {
-      const b = closestEl(e, '.seg-btn');
-      if (!b) return;
+    bindSeg('fpMode', (b) => {
       mode = b.dataset.mode === 'deep' ? 'deep' : 'quick';
       togglePressed(document, '[data-control="fpMode"] .seg-btn', (n) => n.dataset.mode === mode);
     });
-    evOn(document.querySelector('[data-control="fpSpeedRounds"]'), 'click', (e) => {
-      const b = closestEl(e, '.seg-btn');
-      if (!b) return;
+    bindSeg('fpSpeedRounds', (b) => {
       speedRounds = b.dataset.rounds === '3' ? 3 : 1;
       togglePressed(document, '[data-control="fpSpeedRounds"] .seg-btn', (n) => n.dataset.rounds === String(speedRounds));
     });
-    bindSegKeyNav('fpTask');
-    bindSegKeyNav('fpMode');
-    bindSegKeyNav('fpSpeedRounds');
     syncTaskUi();
     evOn($('fpFetchModelsBtn'), 'click', () => void fetchManualModels());
     evOn($('fpSaveRelayBtn'), 'click', () => void saveCurrentRelay());

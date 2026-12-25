@@ -1,12 +1,13 @@
 use crate::config::atomic_write_bytes;
-use crate::monitor::tokscale::DailyClientModelRecord;
+use crate::infra::time::now_unix_ms;
+use crate::monitor::ports::{DailyClientModelRecord, ExternalUsageSource};
 use crate::token_stats::current_local_stamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const FLUSH_THROTTLE: Duration = Duration::from_secs(5);
 const MAX_STORED_DAYS: usize = 370;
@@ -72,10 +73,7 @@ pub fn event_dedup_key(
 }
 
 fn now_utc_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    now_unix_ms() as i64
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +519,12 @@ impl WebQuotaUsageStore {
     }
 }
 
+impl ExternalUsageSource for WebQuotaUsageStore {
+    fn to_daily_records(&self) -> Vec<DailyClientModelRecord> {
+        WebQuotaUsageStore::to_daily_records(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +616,16 @@ mod tests {
             "requests",
             &events[0].event_id
         ));
+    }
+
+    #[test]
+    fn usage_store_implements_external_usage_source_port() {
+        let store = std::sync::Arc::new(WebQuotaUsageStore::load_or_init(None));
+        store.record("gemini-4-neon", 1200, 300);
+        let port: std::sync::Arc<dyn ExternalUsageSource> = store;
+        let recs = port.to_daily_records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].client_id, "webquota");
+        assert_eq!(recs[0].total_tokens, 1500);
     }
 }

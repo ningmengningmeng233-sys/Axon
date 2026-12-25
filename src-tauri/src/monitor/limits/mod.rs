@@ -16,7 +16,8 @@ use http::{build_http_client, build_short_http_client};
 use newapi::probe_dsh_endpoint;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use crate::infra::time::now_unix_ms;
 
 struct ProviderDescriptor {
     id: &'static str,
@@ -42,15 +43,8 @@ pub fn default_unconfigured_limits() -> Vec<LimitProviderStatus> {
     PROVIDERS.iter().map(|p| unconfigured(p.id, p.label)).collect()
 }
 
-pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn now_unix_secs() -> i64 {
-    (now_unix_ms() / 1000) as i64
+    crate::infra::time::now_unix_secs() as i64
 }
 
 pub fn format_reset_countdown(reset_at_unix: Option<i64>, now_secs: i64) -> String {

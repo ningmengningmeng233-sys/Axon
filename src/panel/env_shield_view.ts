@@ -1,4 +1,5 @@
 import { renderIconHtml } from '../shared/icons.ts';
+import { escapeXml as esc } from '../shared/chart_core.ts';
 import {
   askConfirm,
   extractDriftAlert,
@@ -25,10 +26,6 @@ const TIERS: Record<AccountTierGroup, string> = {
   free: '免费档',
   unknown: '待识别',
 };
-
-const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const esc = (v: string | number | null | undefined): string =>
-  String(v ?? '').replace(/[&<>"']/g, (c) => ESC[c]);
 
 const clamp = (v: number | null | undefined): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : null;
@@ -235,18 +232,20 @@ export function createEnvShieldSection(
       return;
     }
     if (act === 'stop') return mut('stop', { action: 'stop_channels' }, '专属通道已停用');
-    if (act === 'del') {
-      const id = selVal('l');
-      if (!id) return toast('请先选择要删除的落地节点');
-      const nm = snap.nodes.find((n) => n.id === id)?.name || id;
-      if (!(await askConfirm(`确定删除节点「${nm}」？已绑槽位将解除绑定。`, '删除'))) return;
-      return mut('del', { action: 'delete_node', landing_node_id: id }, '已删除节点');
+    if (act === 'del' || act === 'rst') {
+      if (act === 'del') {
+        const id = selVal('l');
+        if (!id) return toast('请先选择要删除的落地节点');
+        const nm = snap.nodes.find((n) => n.id === id)?.name || id;
+        if (await askConfirm(`确定删除节点「${nm}」？已绑槽位将解除绑定。`, '删除')) {
+          mut('del', { action: 'delete_node', landing_node_id: id }, '已删除节点');
+        }
+      } else if (sid && await askConfirm('将先加密备份再仅清理该槽位专属终端登录凭证，保留历史与配置，不改动全局登录，继续？', '重置')) {
+        mut('rst', { action: 'reset_cli_preserve_assets', slot_id: sid }, '已备份并清理登录凭证');
+      }
+      return;
     }
     if (act === 'uf' && sid) return mut('uf', { action: 'unfreeze_slot', slot_id: sid }, '已解除冻结');
-    if (act === 'rst' && sid) {
-      if (!(await askConfirm('将先加密备份再仅清理该槽位专属终端登录凭证，保留历史与配置，不改动全局登录，继续？', '重置'))) return;
-      return mut('rst', { action: 'reset_cli_preserve_assets', slot_id: sid }, '已备份并清理登录凭证');
-    }
     if (act === 'bind') {
       const landing = selVal('l');
       if (!landing) return toast('请先选择落地节点');

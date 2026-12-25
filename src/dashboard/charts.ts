@@ -5,7 +5,21 @@
  */
 
 import { parseDateKeyUtcMs } from '../shared/analytics.ts';
+import {
+  closedAreaPath,
+  escapeXml,
+  movingAverageSeries,
+  renderEmptyChartBoxSvg,
+  smoothLinePath,
+  straightLinePath,
+  svgBaselineAndCrosshair,
+  svgLinearGrad,
+  svgRound,
+  yAxisGridSvg,
+} from '../shared/chart_core.ts';
+import { VENDOR_COLORS as SHARED_VENDOR_COLORS } from '../shared/format.ts';
 import type { ModelUsageItem, MonitorSnapshot } from '../shared/ipc.ts';
+export { escapeXml, movingAverageSeries, smoothLinePath, straightLinePath, svgRound };
 
 export type ChartMetric = 'tokens' | 'cost';
 export type StackByMode = 'client' | 'model';
@@ -574,54 +588,6 @@ export function rollingYearHeatmap(
   });
 }
 
-export function straightLinePath(points: readonly AreaPoint[]): string {
-  return points.length
-    ? points.map((p, i) => `${i === 0 ? 'M' : 'L'}${svgRound(p.x)},${svgRound(p.y)}`).join(' ')
-    : '';
-}
-
-export function smoothLinePath(
-  points: readonly AreaPoint[],
-  bounds?: { minY: number; maxY: number },
-): string {
-  if (!points.length) return '';
-  if (points.length < 3) return straightLinePath(points);
-  const clampY = (val: number) =>
-    bounds ? Math.max(bounds.minY, Math.min(bounds.maxY, val)) : val;
-  let path = `M${svgRound(points[0].x)},${svgRound(points[0].y)}`;
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const p0 = points[Math.max(0, i - 1)];
-    const p1 = points[i];
-    const p2 = points[i + 1];
-    const p3 = points[Math.min(points.length - 1, i + 2)];
-    const c1x = p1.x + (p2.x - p0.x) / 6;
-    const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
-    const c2x = p2.x - (p3.x - p1.x) / 6;
-    const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
-    path += ` C${svgRound(c1x)},${svgRound(c1y)} ${svgRound(c2x)},${svgRound(c2y)} ${svgRound(p2.x)},${svgRound(p2.y)}`;
-  }
-  return path;
-}
-
-/** Trailing moving average; early points average the days available so far. */
-export function movingAverageSeries(values: readonly number[], window = 7): number[] {
-  const w = Math.max(1, Math.round(finiteNumber(window, 7)));
-  const out: number[] = [];
-  let sum = 0;
-  for (let i = 0; i < values.length; i += 1) {
-    const cur = Math.max(0, n(values[i]));
-    sum += cur;
-    if (i >= w) sum -= Math.max(0, n(values[i - w]));
-    out.push(Math.max(0, sum / Math.min(i + 1, w)));
-  }
-  return out;
-}
-
-function finiteNumber(value: unknown, fallback: number): number {
-  const x = Number(value);
-  return Number.isFinite(x) ? x : fallback;
-}
-
 export function areaTrendChart(
   daily: readonly DailyChartEntry[],
   options: AreaTrendChartOptions = {},
@@ -665,9 +631,7 @@ export function areaTrendChart(
 
   const yBounds = { minY: padTop, maxY: baseline };
   const linePath = smoothLinePath(points, yBounds);
-  const areaPath = points.length
-    ? `${linePath} L${svgRound(points[points.length - 1].x)},${svgRound(baseline)} L${svgRound(points[0].x)},${svgRound(baseline)} Z`
-    : '';
+  const areaPath = closedAreaPath(linePath, points, baseline);
 
   let peak: AreaPoint | null = null;
   let peakIndex = -1;
@@ -694,59 +658,28 @@ export function areaTrendChart(
 }
 
 export const VENDOR_COLORS: Readonly<Record<string, string>> = Object.freeze({
-  claude: '#cc7c5e',
-  codex: '#49a3b0',
+  ...SHARED_VENDOR_COLORS,
   opencode: '#8e98a6',
-  hermes: '#d4af37',
-  openclaw: '#ff4d4d',
   cursor: '#93a2b8',
-  antigravity: '#4285f4',
-  cline: '#9d4edd',
-  amp: '#f34e3f',
   droid: '#8c96a4',
   kimi: '#6e7e99',
-  qwen: '#615ced',
   grok: '#a6b1c2',
   copilot: '#7f92ad',
   omp: '#ed4abf',
-  zed: '#4173e7',
   kilo: '#f8f676',
   commandcode: '#8c4edd',
   mimo: '#ff6900',
-  muse: '#0866ff',
   zcode: '#7b8fa8',
-  kiro: '#9046ff',
-  codebuddy: '#6c4dff',
-  workbuddy: '#0dc8a5',
-  qodercn: '#2adb5c',
-  qoder: '#2adb5c',
   reasonix: '#4d6bfe',
-  dsh: '#4d6bfe',
-  cherrystudio: '#ea5e5d',
-  lmstudio: '#6c5ce7',
   unsloth: '#40b85a',
-  openrouter: '#6566f1',
-  gemini: '#4285f4',
-  deepseek: '#4d6bfe',
   xai: '#9ba6b8',
-  meta: '#1d65c1',
-  mistral: '#fa520f',
   moonshot: '#6e7e99',
   zai: '#6b85a8',
   cohere: '#39594d',
   xiaomi: '#ff6900',
-  minimax: '#f23f5d',
-  doubao: '#5064ff',
-  hunyuan: '#277de3',
   volcengine: '#006eff',
   ollama: '#5fbf8a',
-  trae: '#32f08c',
-  alibaba: '#615ced',
   stepfun: '#58b8d6',
-  nvidia: '#74b71b',
-  thirdparty: '#8090a6',
-  lingoball: '#b7ead4',
-  default: '#6ab4f0',
 });
 
 const FALLBACK_MODEL_COLORS = ['#6ab4f0', '#5fbf8a', '#a57df0', '#d97bc4', '#f0d66a', '#f06a7b'];
@@ -1146,20 +1079,6 @@ function mergeMetricMap(
   }
 }
 
-export function svgRound(v: number): number {
-  return Math.round(v * 100) / 100;
-}
-
-export function escapeXml(value: unknown): string {
-  return String(value ?? '').replace(/[<>&"']/g, (c) => {
-    if (c === '<') return '&lt;';
-    if (c === '>') return '&gt;';
-    if (c === '&') return '&amp;';
-    if (c === '"') return '&quot;';
-    return '&#39;';
-  });
-}
-
 function axisText(label: string, x: number, y: number): string {
   return label
     ? `<text class="axis-label" x="${svgRound(x)}" y="${svgRound(y)}" text-anchor="middle">${escapeXml(label)}</text>`
@@ -1172,15 +1091,7 @@ function yAxisSvg(
   ticks: number,
   formatTick: (v: number) => string,
 ): string {
-  if (!(ticks > 0)) return '';
-  let out = '';
-  for (let i = 0; i <= ticks; i += 1) {
-    const value = (maxVal * i) / ticks;
-    const y = p.y + p.h - (p.h * i) / ticks;
-    out += `<line class="grid-line" x1="${svgRound(p.x)}" y1="${svgRound(y)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(y)}"></line>`;
-    out += `<text class="axis-label y-axis" x="${svgRound(p.x - 8)}" y="${svgRound(y + 3)}" text-anchor="end">${escapeXml(formatTick(value))}</text>`;
-  }
-  return out;
+  return yAxisGridSvg(p.x, p.y, p.w, p.h, maxVal, ticks, formatTick);
 }
 
 function topRoundedPath(x: number, y: number, w: number, h: number, r: number): string {
@@ -1244,10 +1155,7 @@ export function barsChartSvg(
       return stack + hover + label;
     })
     .join('');
-  const baseline = `<line class="axis-base" x1="${svgRound(p.x)}" y1="${svgRound(p.y + p.h)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(p.y + p.h)}"></line>`;
-  const crosshair = withCrosshair
-    ? `<g class="chart-crosshair" hidden><line class="crosshair-line crosshair-v" x1="0" y1="${svgRound(p.y)}" x2="0" y2="${svgRound(p.y + p.h)}"></line><line class="crosshair-line crosshair-h" x1="${svgRound(p.x)}" y1="0" x2="${svgRound(p.x + p.w)}" y2="0"></line></g>`
-    : '';
+  const [baseline, crosshair] = svgBaselineAndCrosshair(p.x, p.y, p.w, p.h, withCrosshair);
 
   return `<svg class="dash-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${grid}${baseline}${parts}${crosshair}</svg>`;
 }
@@ -1294,10 +1202,7 @@ export function candleChartSvg(
     })
     .join('');
 
-  const baseline = `<line class="axis-base" x1="${svgRound(p.x)}" y1="${svgRound(p.y + p.h)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(p.y + p.h)}"></line>`;
-  const crosshair = withCrosshair
-    ? `<g class="chart-crosshair" hidden><line class="crosshair-line crosshair-v" x1="0" y1="${svgRound(p.y)}" x2="0" y2="${svgRound(p.y + p.h)}"></line><line class="crosshair-line crosshair-h" x1="${svgRound(p.x)}" y1="0" x2="${svgRound(p.x + p.w)}" y2="0"></line></g>`
-    : '';
+  const [baseline, crosshair] = svgBaselineAndCrosshair(p.x, p.y, p.w, p.h, withCrosshair);
 
   return `<svg class="dash-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${grid}${baseline}${parts}${crosshair}</svg>`;
 }
@@ -1341,33 +1246,19 @@ export function areaTrendChartSvg(
   const p = model.plot;
   const yTop = svgRound(p.y);
   const yBot = svgRound(p.y + p.h);
+  const uAttr = `gradientUnits="userSpaceOnUse" x1="0" y1="${yTop}" x2="0" y2="${yBot}"`;
   const defs =
     `<defs>`
-    + `<linearGradient id="${escapeXml(gid)}Fill" gradientUnits="userSpaceOnUse" x1="0" y1="${yTop}" x2="0" y2="${yBot}">`
-    + `<stop offset="0%" stop-color="${escapeXml(pal.peak)}" stop-opacity="0.38"></stop>`
-    + `<stop offset="35%" stop-color="${escapeXml(pal.midHigh)}" stop-opacity="0.24"></stop>`
-    + `<stop offset="70%" stop-color="${escapeXml(pal.midLow)}" stop-opacity="0.11"></stop>`
-    + `<stop offset="100%" stop-color="${escapeXml(pal.low)}" stop-opacity="0.01"></stop>`
-    + `</linearGradient>`
-    + `<linearGradient id="${escapeXml(gid)}Line" gradientUnits="userSpaceOnUse" x1="0" y1="${yTop}" x2="0" y2="${yBot}">`
-    + `<stop offset="0%" stop-color="${escapeXml(pal.peak)}"></stop>`
-    + `<stop offset="34%" stop-color="${escapeXml(pal.midHigh)}"></stop>`
-    + `<stop offset="68%" stop-color="${escapeXml(pal.midLow)}"></stop>`
-    + `<stop offset="100%" stop-color="${escapeXml(pal.low)}"></stop>`
-    + `</linearGradient>`
-    + `<linearGradient id="${escapeXml(gid)}LegendLine" x1="0" y1="0" x2="1" y2="0">`
-    + `<stop offset="0%" stop-color="${escapeXml(pal.low)}"></stop>`
-    + `<stop offset="45%" stop-color="${escapeXml(pal.midLow)}"></stop>`
-    + `<stop offset="78%" stop-color="${escapeXml(pal.midHigh)}"></stop>`
-    + `<stop offset="100%" stop-color="${escapeXml(pal.peak)}"></stop>`
-    + `</linearGradient>`
+    + svgLinearGrad(`${gid}Fill`, uAttr, [['0%', pal.peak, 0.38], ['35%', pal.midHigh, 0.24], ['70%', pal.midLow, 0.11], ['100%', pal.low, 0.01]])
+    + svgLinearGrad(`${gid}Line`, uAttr, [['0%', pal.peak], ['34%', pal.midHigh], ['68%', pal.midLow], ['100%', pal.low]])
+    + svgLinearGrad(`${gid}LegendLine`, 'x1="0" y1="0" x2="1" y2="0"', [['0%', pal.low], ['45%', pal.midLow], ['78%', pal.midHigh], ['100%', pal.peak]])
     + `<filter id="${escapeXml(gid)}Glow" x="-120%" y="-120%" width="340%" height="340%" color-interpolation-filters="sRGB">`
     + `<feDropShadow dx="0" dy="0" stdDeviation="3.4" flood-color="${escapeXml(pal.peak)}" flood-opacity="0.88"></feDropShadow>`
     + `</filter>`
     + `</defs>`;
 
   const grid = yAxisSvg(p, model.maxVal, yTicks, formatTick);
-  const baseline = `<line class="axis-base" x1="${svgRound(p.x)}" y1="${svgRound(p.y + p.h)}" x2="${svgRound(p.x + p.w)}" y2="${svgRound(p.y + p.h)}"></line>`;
+  const [baseline, crosshair] = svgBaselineAndCrosshair(p.x, p.y, p.w, p.h, withCrosshair);
 
   const fill = model.areaPath
     ? `<path class="area-fill" d="${model.areaPath}" fill="url(#${escapeXml(gid)}Fill)"></path>`
@@ -1416,10 +1307,6 @@ export function areaTrendChartSvg(
     + `<line class="area-legend-ma" x1="9" y1="29" x2="23" y2="29" stroke="${escapeXml(pal.ma)}"></line>`
     + `<text class="area-legend-text" x="28" y="33">${escapeXml(maLabel)}</text>`
     + `</g>`;
-
-  const crosshair = withCrosshair
-    ? `<g class="chart-crosshair" hidden><line class="crosshair-line crosshair-v" x1="0" y1="${svgRound(p.y)}" x2="0" y2="${svgRound(p.y + p.h)}"></line><line class="crosshair-line crosshair-h" x1="${svgRound(p.x)}" y1="0" x2="${svgRound(p.x + p.w)}" y2="0"></line></g>`
-    : '';
 
   return `<svg class="dash-chart dash-area-chart" viewBox="0 0 ${model.width} ${model.height}" width="100%" height="100%">${defs}${grid}${baseline}${fill}${line}${maLine}${peakSvg}${hovers}${legend}${crosshair}</svg>`;
 }
@@ -1519,14 +1406,7 @@ export function heatmapSvg(model: HeatmapModel, options: HeatmapSvgOptions = {})
 }
 
 export function renderEmptyChartSvg(width: number, height: number, message: string): string {
-  const w = Math.max(240, Math.round(width));
-  const h = Math.max(96, Math.round(height));
-  return (
-    `<svg class="dash-chart dash-chart--empty" viewBox="0 0 ${w} ${h}" width="100%" height="100%" role="img" aria-label="${escapeXml(message)}">`
-    + `<rect x="1" y="1" width="${w - 2}" height="${h - 2}" rx="10" class="chart-empty-frame"></rect>`
-    + `<text x="${w / 2}" y="${h / 2}" text-anchor="middle" dominant-baseline="middle" class="chart-empty-label">${escapeXml(message)}</text>`
-    + `</svg>`
-  );
+  return renderEmptyChartBoxSvg({ width, height, message });
 }
 
 export function statCardColumnWidths(

@@ -462,17 +462,13 @@ function bindBdMeters(root: HTMLElement, panels: readonly Record<number, BdTip>[
   }
 }
 
+const LIMIT_BADGES: Record<string, string> = { ok: '实时', cached: '缓存', error: '异常' };
+const techDet = (detail?: string | null) =>
+  detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(detail)}</pre></details>` : '';
+
 function renderLimitCard(provider: LimitProviderStatus): string {
   const isUnavail = provider.status === 'unavailable' || Boolean(provider.unavailable_reason);
-  const badgeText = isUnavail
-    ? '暂不可查'
-    : provider.status === 'ok'
-      ? '实时'
-      : provider.status === 'cached'
-        ? '缓存'
-        : provider.status === 'error'
-          ? '异常'
-          : '未接入';
+  const badgeText = isUnavail ? '暂不可查' : (LIMIT_BADGES[provider.status] ?? '未接入');
   const badgeClass = isUnavail || provider.status === 'unconfigured' ? '' : provider.status;
 
   const limitHint = buildLimitCardErrorHint(provider);
@@ -488,9 +484,7 @@ function renderLimitCard(provider: LimitProviderStatus): string {
       + `<div class="dash-limit-acts">`
       + `<button class="dash-mini-btn" type="button" data-limit-retry="${escapeXml(provider.id)}">重测额度</button>`
       + `<button class="dash-mini-btn" type="button" data-limit-mute="${escapeXml(provider.id)}">暂不提醒</button>`
-      + `</div>`
-      + (limitHint.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(limitHint.detail)}</pre></details>` : '')
-      + `</div>`
+      + `</div>${techDet(limitHint.detail)}</div>`
     : '';
   const windowsHtml = provider.windows.length
     ? provider.windows
@@ -517,8 +511,7 @@ function renderLimitCard(provider: LimitProviderStatus): string {
         .join('') + (limitHint ? inlineRecoveryHtml : '')
     : limitHint
       ? inlineRecoveryHtml
-      : `<div class="dash-sub-meta" title="${escapeXml(errParts.message)}">${escapeXml(errParts.message)}</div>`
-        + (errParts.detail ? `<details class="tech-details"><summary>技术详情</summary><pre>${escapeXml(errParts.detail)}</pre></details>` : '');
+      : `<div class="dash-sub-meta" title="${escapeXml(errParts.message)}">${escapeXml(errParts.message)}</div>${techDet(errParts.detail)}`;
 
   return (
     `<div class="dash-limit-card">`

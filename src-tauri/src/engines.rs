@@ -5,9 +5,11 @@ use crate::env_shield::mihomo_bin::{
     download_and_install_mihomo_from_url, locate_mihomo_binary, mihomo_binary_name,
     mihomo_release_asset, MIHOMO_PINNED_TAG,
 };
+use crate::infra::download::download_verified_binary;
+use crate::infra::time::now_unix_ms;
 use crate::monitor::tokscale::{
-    download_verified_binary, locate_tokscale_binary, query_tokscale_version,
-    run_hidden_command_stdout, tokscale_release_asset, PINNED_TOKSCALE_TAG,
+    locate_tokscale_binary, query_tokscale_version, run_hidden_command_stdout,
+    tokscale_release_asset, PINNED_TOKSCALE_TAG,
 };
 use crate::tunnel::cloudflare::{
     build_cloudflared_download_urls, official_cloudflared_release_urls, CLOUDFLARED_PINNED_TAG,
@@ -20,7 +22,7 @@ use crate::AppError;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub const TOKSCALE_PINNED_SEMVER: (u32, u32, u32) = (4, 27, 1);
 pub const TOKSCALE_PINNED_DISPLAY: &str = "4.27.1";
@@ -53,13 +55,6 @@ pub struct EngineCenterSnapshot {
     pub outdated_count: usize,
     pub last_crash: Option<LastCrashSummary>,
     pub checked_at_ms: u64,
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 pub fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {

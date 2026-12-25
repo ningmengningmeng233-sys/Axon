@@ -1,5 +1,5 @@
 // Pixel-grid-aligned 20x20 brand icons for AI clients & models (crisp at 18-20px on dark & light surfaces).
-import { getVendorColor } from './format.ts';
+import { escapeHtml, getVendorColor } from './format.ts';
 
 export type BrandIconKey =
   | 'antigravity' | 'commandcode' | 'lingoball' | 'zcode' | 'claude' | 'codex' | 'cherrystudio'
@@ -7,9 +7,6 @@ export type BrandIconKey =
   | 'kimi' | 'minimax' | 'zhipu' | 'openrouter' | 'copilot' | 'windsurf' | 'trae' | 'opencode' | 'generic';
 
 let gradSeq = 0;
-
-const escAttr = (s: string) =>
-  s.replace(/[&"'<>]/g, (c) => (c === '&' ? '&amp;' : c === '"' ? '&quot;' : c === "'" ? '&#39;' : c === '<' ? '&lt;' : '&gt;'));
 
 const BRAND_RULES: ReadonlyArray<readonly [BrandIconKey, RegExp, RegExp?]> = [
   ['antigravity', /^antigravity/, /antigravity/],
@@ -84,8 +81,8 @@ function buildBrandSvg(key: BrandIconKey, label?: string, fallbackId?: string): 
     } else if (key === 'minimax') {
       body = `<defs><linearGradient id="mm-${n}" x1="2" y1="10" x2="18" y2="10" gradientUnits="userSpaceOnUse"><stop stop-color="#EC4899"/><stop offset="1" stop-color="#FB7185"/></linearGradient></defs><rect x="2" y="8" width="2.4" height="5" rx="1.2" fill="url(#mm-${n})"/><rect x="6" y="4" width="2.4" height="12" rx="1.2" fill="url(#mm-${n})"/><rect x="10" y="2" width="2.4" height="16" rx="1.2" fill="url(#mm-${n})"/><rect x="14" y="5" width="2.4" height="10" rx="1.2" fill="url(#mm-${n})"/>`;
     } else {
-      const bg = escAttr(getVendorColor(fallbackId));
-      const ch = escAttr(((label || fallbackId || 'A').trim().replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '')[0] || 'A').toUpperCase());
+      const bg = escapeHtml(getVendorColor(fallbackId));
+      const ch = escapeHtml(((label || fallbackId || 'A').trim().replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '')[0] || 'A').toUpperCase());
       body = `<rect x="1" y="1" width="18" height="18" rx="4" fill="${bg}" fill-opacity=".22" stroke="${bg}" stroke-opacity=".65" stroke-width="1"/><text x="10" y="14" text-anchor="middle" font-size="11" font-weight="700" font-family="system-ui,sans-serif" fill="${bg}">${ch}</text>`;
     }
   }
@@ -99,7 +96,7 @@ export function renderBrandIconHtml(
   const key = resolveBrandIconKey(idOrModel, options?.provider);
   const size = options?.size ?? 18;
   const cls = options?.className ? `brand-icon ${options.className}` : 'brand-icon';
-  return `<span class="${escAttr(cls)}" data-brand="${key}" style="width:${size}px;height:${size}px">${buildBrandSvg(key, options?.label, idOrModel ?? undefined)}</span>`;
+  return `<span class="${escapeHtml(cls)}" data-brand="${key}" style="width:${size}px;height:${size}px">${buildBrandSvg(key, options?.label, idOrModel ?? undefined)}</span>`;
 }
 
 export function createBrandIconElement(

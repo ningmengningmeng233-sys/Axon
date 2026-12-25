@@ -17,7 +17,7 @@ pub mod supervisor;
 pub mod usage;
 
 use crate::config::{QuotaSourceMode, SecretsBundle, WebQuotaConfig};
-use crate::monitor::limits::now_unix_ms;
+use crate::infra::time::now_unix_ms;
 use crate::webquota::client_tx::{
     build_local_http_client, ferr, fmt_err, ClientTxCoordinator, FusionError, FusionErrorCode,
 };

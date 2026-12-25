@@ -1,5 +1,12 @@
 import { isCloudEndpointPublic, readyCloudEndpoint } from './hub_wizard.ts';
 import { bindExtraWorkspaces } from './bridge_ctrl.ts';
+import { renderSettingsSections } from './settings_schema.ts';
+
+function renderSettingsMarkup(): string {
+  const host = { firstElementChild: null, innerHTML: '' };
+  renderSettingsSections(host as unknown as HTMLElement);
+  return host.innerHTML;
+}
 import { formatActivityTime, formatCompactTokens } from '../shared/format.ts';
 import {
   buildHeatmapModel,
@@ -865,7 +872,7 @@ test('panel and dashboard markup expose the one-click skin switchers', () => {
 
   assert.match(indexHtml, /id="btn-skin-picker"/);
   assert.match(indexHtml, /id="skin-picker-popover"/);
-  assert.match(indexHtml, /id="theme-preset-chips"/);
+  assert.match(indexHtml + renderSettingsMarkup(), /id="theme-preset-chips"/);
 
   assert.match(dashboardHtml, /id="dashSkinBtn"/);
   assert.match(dashboardHtml, /id="dashSkinMenu"/);
@@ -988,10 +995,11 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.match(ballHtml, /id="btn-island-fp"/);
 
   const panelHtml = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
-  assert.match(panelHtml, /id="seg-ball-size"/);
-  assert.match(panelHtml, /id="orb-preview-studio"/);
-  assert.match(panelHtml, /id="orb-preview-canvas"/);
-  assert.match(panelHtml, /id="orb-usage-demo"/);
+  const panelSettingsHtml = panelHtml + renderSettingsMarkup();
+  assert.match(panelSettingsHtml, /id="seg-ball-size"/);
+  assert.match(panelSettingsHtml, /id="orb-preview-studio"/);
+  assert.match(panelSettingsHtml, /id="orb-preview-canvas"/);
+  assert.match(panelSettingsHtml, /id="orb-usage-demo"/);
   assert.doesNotMatch(panelHtml, /id="onboarding-strip"/);
   assert.match(panelHtml, /id="hub-wizard-modal"/);
   assert.match(panelHtml, /id="btn-open-hub-wizard"/);
@@ -1018,16 +1026,16 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
 
   // 2026-12 Beginner UX + Hardening contracts
   assert.match(panelHtml, /智枢 · 试验版/);
-  assert.match(panelHtml, /value="Ctrl\+Shift\+Space"/);
+  assert.match(panelSettingsHtml, /value="Ctrl\+Shift\+Space"/);
   assert.match(panelHtml, /id="temp-dir-banner"/);
   assert.match(panelHtml, /id="mcp-401-banner"/);
-  assert.match(panelHtml, /id="opt-keep-awake"/);
-  assert.match(panelHtml, /id="sel-relay-percent"/);
-  assert.match(panelHtml, /id="opt-cred-scan"/);
-  assert.match(panelHtml, /id="input-cf-public-url"/);
-  assert.match(panelHtml, /id="checkpoint-undo-list"/);
-  assert.match(panelHtml, /id="btn-copy-diag"/);
-  assert.match(panelHtml, /id="btn-check-update"/);
+  assert.match(panelSettingsHtml, /id="opt-keep-awake"/);
+  assert.match(panelSettingsHtml, /id="sel-relay-percent"/);
+  assert.match(panelSettingsHtml, /id="opt-cred-scan"/);
+  assert.match(panelSettingsHtml, /id="input-cf-public-url"/);
+  assert.match(panelSettingsHtml, /id="checkpoint-undo-list"/);
+  assert.match(panelSettingsHtml, /id="btn-copy-diag"/);
+  assert.match(panelSettingsHtml, /id="btn-check-update"/);
   assert.match(panelCss, /\.hub-wizard-modal\s*\{\s*z-index:\s*38/);
 
   const e401 = formatIpcError('HTTP 401 Unauthorized');
@@ -1265,7 +1273,7 @@ test('M4 quota defaults, privacy caption, unavailable channel fallback, and ball
   const panelSrc = readPanelSources();
   const dashSrc = readDashboardSources();
 
-  assert.match(indexHtml, /本机读取 DSH、Z Code 等配置查余额，绝不上传或保存任何账号密码/);
+  assert.match(indexHtml + renderSettingsMarkup(), /本机读取 DSH、Z Code 等配置查余额，绝不上传或保存任何账号密码/);
   assert.doesNotMatch(ballHtml, /id="orb-spend-chip"/);
   assert.match(panelSrc, /这个渠道暂时查不到余额/);
   assert.match(dashSrc, /这个渠道暂时查不到余额/);
@@ -1386,7 +1394,7 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
   assert.match(panelSrc, /立刻断开云端连接/);
   assert.match(panelSrc, /\['ngrok',\s*'固定域名'/);
   assert.doesNotMatch(wizardSrc, /安全读写/);
-  assert.doesNotMatch(indexHtml, /只读导入文件夹|低危只读命令自动放行|ngrok 固定线路|粘贴 ngrok 连接密钥/);
+  assert.doesNotMatch(indexHtml + readFileSync(new URL('../panel/settings_schema.ts', import.meta.url), 'utf8'), /只读导入文件夹|低危只读命令自动放行|ngrok 固定线路|粘贴 ngrok 连接密钥/);
   assert.doesNotMatch(limitsRs, /API Key 限额|"会话额度"|中转站 Base URL/);
   assert.doesNotMatch(toolsRs, /只读查看命令/);
   assert.doesNotMatch(serverRs, /6 位配对码（PIN）|仅允许查看文件（只读）/);
@@ -1606,6 +1614,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
   for (const [label, src] of [
     ['index.html', indexHtml],
+    ['panel/settings_schema.ts', readFileSync(new URL('src/panel/settings_schema.ts', root), 'utf8')],
     ['panel.css', panelCss],
     ['panel/main.ts', panelMain],
     ['panel/analytics_views.ts', analyticsViews],
@@ -1758,7 +1767,8 @@ test('2026-12-14 contracts: actionable error classification, wide-screen layouts
 
   // 4. Responsive trend chart & yellow-bar false-positive removal
   assert.doesNotMatch(analyticsViews, /const svgTotalWidth\s*=\s*326/);
-  assert.match(analyticsViews, /ResizeObserver/);
+  const chartCoreSrc = readFileSync(new URL('../shared/chart_core.ts', import.meta.url), 'utf8');
+  assert.match(analyticsViews + chartCoreSrc, /ResizeObserver/);
   assert.match(analyticsViews, /host\.clientWidth/);
   assert.match(analyticsViews, /ratioPct\s*>\s*999/);
   assert.doesNotMatch(panelMain, /hasCachedLimit/);
@@ -1942,6 +1952,7 @@ test('status object never rendered with key fields', () => {
   for (const [label, text] of [
     ['webquota_view.ts', src],
     ['index.html', indexHtml],
+    ['panel/settings_schema.ts', readFileSync(new URL('src/panel/settings_schema.ts', root), 'utf8')],
     ['panel.css', panelCss],
     ['panel/main.ts', panelMain],
   ] as const) {
@@ -4048,6 +4059,7 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
   const dashSrc = readDashboardSources();
   const tbSrc = readFileSync('src/panel/toolbox_view.ts', 'utf8');
   const indexHtml = readFileSync('index.html', 'utf8');
+  const panelSettingsHtml = indexHtml + renderSettingsMarkup();
 
   // Dynamic lazy chunk imports (avoid eager initial bundle parse of heavy views)
   assert.match(panelSrc, /import\('\.\/hub_wizard\.ts'\)/);
@@ -4055,8 +4067,8 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
   assert.match(dashSrc, /import\('\.\/fingerprint_view\.ts'\)/);
   assert.match(dashSrc, /import\('\.\/bridge_fp_view\.ts'\)/);
   assert.doesNotMatch(tbSrc, /from '\.\/env_shield_view\.ts'/);
-  assert.match(indexHtml, /id="engine-center-host"/);
-  assert.match(indexHtml, /id="btn-export-diag-bundle"/);
+  assert.match(panelSettingsHtml, /id="engine-center-host"/);
+  assert.match(panelSettingsHtml, /id="btn-export-diag-bundle"/);
 
   // Guard against broken CSS Color 4 slash rewrite on comma-separated --*-rgb variables
   try {

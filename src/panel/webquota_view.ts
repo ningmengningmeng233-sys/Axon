@@ -269,6 +269,35 @@ function announcePolite(msg: string, showToast?: (message: string) => void): voi
   showToast?.(msg);
 }
 
+const mkRow = (...nodes: Array<Node | string>) => { const r = mk('div', WBR); r.append(...nodes); return r; };
+const mkCard = (cls: string, ...nodes: Array<Node | string>) => { const c = mk('section', cls); c.append(...nodes); return c; };
+const mkCopyBtn = (cls: string, label: string, onClick?: (btn: HTMLButtonElement) => void) => {
+  const b = mkCopyButton(cls, label);
+  if (onClick) evOn(b, 'click', (ev) => { ev.stopPropagation(); onClick(b); });
+  return b;
+};
+
+function execCopy(
+  btn: HTMLElement,
+  previewMsg: string,
+  op: () => Promise<boolean>,
+  okMsg: string,
+  failMsg: string,
+  notify: (msg: string) => void,
+  isCurrent: () => boolean = () => true,
+): void {
+  if (!isTauriRuntime()) return notify(previewMsg);
+  void op().then((ok) => {
+    if (!isCurrent()) return;
+    if (ok) { flashCopySuccess(btn); notify(okMsg); }
+    else { btn.classList.remove('is-copy-ok'); notify(failMsg); }
+  }).catch((err: unknown) => {
+    if (!isCurrent()) return;
+    btn.classList.remove('is-copy-ok');
+    notify(formatIpcError(err));
+  });
+}
+
 export function renderWebQuotaHomeCard(
   card: HTMLElement | null,
   status: WebQuotaStatus | null,
@@ -329,44 +358,12 @@ export function renderWebQuotaHomeCard(
   );
 
   const actionRow = mk('div', 'wq-home-actions');
-  const bindCopyOp = (btn: HTMLButtonElement, runFn: () => Promise<boolean>, okMsg: string, failMsg: string, previewMsg: string) => {
-    evOn(btn, 'click', (ev) => {
-      ev.stopPropagation();
-      if (!isTauriRuntime()) return announcePolite(previewMsg, options.showToast);
-      void runFn()
-        .then((ok) => {
-          if (ok) {
-            flashCopySuccess(btn);
-            announcePolite(okMsg, options.showToast);
-          } else {
-            btn.classList.remove('is-copy-ok');
-            announcePolite(failMsg, options.showToast);
-          }
-        })
-        .catch((err: unknown) => {
-          btn.classList.remove('is-copy-ok');
-          announcePolite(formatIpcError(err), options.showToast);
-        });
-    });
-    return btn;
-  };
+  const notifyHome = (msg: string) => announcePolite(msg, options.showToast);
 
   if (isOnline && effective.local_base_url) {
     actionRow.append(
-      bindCopyOp(
-        mkCopyButton(CP, '复制接入地址'),
-        () => writeClipboardText(effective.local_base_url),
-        '已复制本地接入地址，进入管理页可一键复制密钥或接入软件',
-        CLIP_FAIL,
-        '预览模式下暂不支持剪贴板写入',
-      ),
-      bindCopyOp(
-        mkCopyButton(CB, '复制密钥'),
-        () => ipc.webquotaCopyKey('local'),
-        '本地接入密钥已复制到剪贴板',
-        '密钥暂不可用，请先启用网页额度',
-        '预览模式下暂不支持复制密钥',
-      ),
+      mkCopyBtn(CP, '复制接入地址', (btn) => execCopy(btn, '预览模式下暂不支持剪贴板写入', () => writeClipboardText(effective.local_base_url), '已复制本地接入地址，进入管理页可一键复制密钥或接入软件', CLIP_FAIL, notifyHome)),
+      mkCopyBtn(CB, '复制密钥', (btn) => execCopy(btn, '预览模式下暂不支持复制密钥', () => ipc.webquotaCopyKey('local'), '本地接入密钥已复制到剪贴板', '密钥暂不可用，请先启用网页额度', notifyHome)),
     );
   } else {
     actionRow.append(
@@ -436,24 +433,9 @@ export function createWebQuotaView(
     options.onStatusChange?.(next);
   };
 
-  const runCopy = async (btn: HTMLElement, previewMsg: string, op: () => Promise<boolean>, okMsg: string, failMsg: string) => {
+  const runCopy = (btn: HTMLElement, previewMsg: string, op: () => Promise<boolean>, okMsg: string, failMsg: string) => {
     const seq = ++copyReqSeq;
-    if (!isTauriRuntime()) return toast(previewMsg);
-    try {
-      const ok = await op();
-      if (seq !== copyReqSeq || disposed) return;
-      if (ok) {
-        flashCopySuccess(btn);
-        toast(okMsg);
-      } else {
-        btn.classList.remove('is-copy-ok');
-        toast(failMsg);
-      }
-    } catch (err) {
-      if (seq !== copyReqSeq || disposed) return;
-      btn.classList.remove('is-copy-ok');
-      toast(formatIpcError(err));
-    }
+    execCopy(btn, previewMsg, op, okMsg, failMsg, toast, () => seq === copyReqSeq && !disposed);
   };
 
   const copyPlainText = (text: string, btn: HTMLElement, successMsg: string) =>
@@ -472,14 +454,36 @@ export function createWebQuotaView(
     if (busyAction || disposed) return;
     busyAction = key;
     render();
-    try {
-      await fn();
-    } catch (err) {
-      toast(formatIpcError(err));
-    } finally {
+    try { await fn(); } catch (err) { toast(formatIpcError(err)); } finally {
       busyAction = '';
       if (!disposed) render();
     }
+  };
+  const runDesktopBusy = (key: string, previewMsg: string, fn: () => Promise<void>) => {
+    if (!isTauriRuntime()) { if (previewMsg) toast(previewMsg); return; }
+    void runBusy(key, fn);
+  };
+  const mkHoldRotateBtn = (label: string, durationMs: number, holdLabel: string, kind: WebQuotaKeyKind, okMsg: string, disabled: boolean) => {
+    const b = mkBtn(CD, label, () => {}, disabled);
+    holdCleanups.push(attachHoldToConfirm(b, {
+      durationMs,
+      holdLabel,
+      onConfirm: () => runDesktopBusy(`rotate-${kind}`, '', async () => {
+        setStatus(await ipc.webquotaRotateKey(kind));
+        toast(okMsg);
+      }),
+    }));
+    return b;
+  };
+  const mkCheckRow = (text: string, checked: boolean, onChange: (checked: boolean) => void) => {
+    const lbl = mk('label', 'wq-switch-label');
+    const cb = mk('input');
+    cb.type = 'checkbox';
+    cb.checked = checked;
+    cb.disabled = Boolean(busyAction);
+    evOn(cb, 'change', () => onChange(cb.checked));
+    lbl.append(cb, mk('span', 'wq-guide-step', text));
+    return lbl;
   };
 
   const openGemUrl = () => {
@@ -576,34 +580,20 @@ export function createWebQuotaView(
       return row;
     };
 
-    const s1Actions = mk('div', WBR);
-    const isWorking1 = busyAction === 'enable' || cur.stage === 'downloading' || cur.stage === 'starting';
-    const step1BtnLabel =
-      cur.stage === 'downloading'
-        ? '正在下载并校验引擎…'
-        : cur.stage === 'starting'
-          ? '正在启动引擎…'
-          : step1Done
-            ? '重新检查引擎'
-            : cur.stage === 'error' || cur.stage === 'backoff'
-              ? '重试下载 / 启动'
-              : '下载并开启引擎';
-    s1Actions.append(
+    const s1Actions = mkRow(
       mkBtn(
-        step1Done ? 'ctrl-btn' : 'ctrl-btn wq-btn-primary',
-        step1BtnLabel,
-        () => {
-          if (!isTauriRuntime()) return toast('请在桌面客户端内开启网页额度引擎');
-          void runBusy('enable', async () => {
-            const next = await ipc.webquotaEnable(true);
-            setStatus(next);
-            toast(next.stage === 'reusing_external' ? '检测到本机已有服务，已自动复用' : '引擎已就绪');
-          });
-        },
+        step1Done ? CB : CP,
+        cur.stage === 'downloading' ? '正在下载并校验引擎…' : cur.stage === 'starting' ? '正在启动引擎…' : step1Done ? '重新检查引擎' : cur.stage === 'error' || cur.stage === 'backoff' ? '重试下载 / 启动' : '下载并开启引擎',
+        () => runDesktopBusy('enable', '请在桌面客户端内开启网页额度引擎', async () => {
+          const next = await ipc.webquotaEnable(true);
+          setStatus(next);
+          toast(next.stage === 'reusing_external' ? '检测到本机已有服务，已自动复用' : '引擎已就绪');
+        }),
         Boolean(busyAction) || cur.stage === 'downloading' || cur.stage === 'starting',
       ),
     );
 
+    const isWorking1 = busyAction === 'enable' || cur.stage === 'downloading' || cur.stage === 'starting';
     let s1Extra: HTMLElement | undefined;
     if (isWorking1) {
       s1Extra = mk('div', 'wq-progress-wrap');
@@ -617,14 +607,11 @@ export function createWebQuotaView(
       : '首次使用自动下载官方网关（SHA-256 校验），不额外占桌面安装包体积。';
     bodyWrap.append(mkStepRow(1, step1Done, '第 1 步：下载并启动引擎', step1Desc, s1Actions, s1Extra));
 
-    const s2Actions = mk('div', WBR);
-    s2Actions.append(
+    const s2Actions = mkRow(
       mkBtn(step2Done || !step1Done ? CB : CP, '打开扩展目录', openExtDir, Boolean(busyAction)),
       mkBtn(CB, '去登录 Gemini', openGemUrl),
     );
-    if (options.onOpenGeminiWizard) {
-      s2Actions.append(mkBtn('mini-link', '扩展安装说明 ›', () => options.onOpenGeminiWizard?.()));
-    }
+    if (options.onOpenGeminiWizard) s2Actions.append(mkBtn('mini-link', '扩展安装说明 ›', () => options.onOpenGeminiWizard?.()));
     const syncHint =
       cur.stage === 'reusing_external' && cur.accounts.length === 0
         ? '已复用本机中继服务（8084），登录态由本机原有中继管理，无需重复同步。'
@@ -633,27 +620,23 @@ export function createWebQuotaView(
           : '装好扩展后，打开 gemini.google.com 登录并开启扩展内的「网页额度同步」。';
     bodyWrap.append(mkStepRow(2, step2Done, '第 2 步：安装扩展并登录 Gemini', syncHint, s2Actions));
 
-    const s3Actions = mk('div', WBR);
-    s3Actions.append(
+    const s3Actions = mkRow(
       mkBtn(
-        step1Done && step2Done && !step3Done ? 'ctrl-btn wq-btn-primary' : 'ctrl-btn',
+        step1Done && step2Done && !step3Done ? CP : CB,
         busyAction === 'test' ? '正在发送测试…' : '发一句话测通',
-        () => {
-          if (!isTauriRuntime()) return toast('请在桌面端执行对话测通');
-          void runBusy('test', async () => {
-            testError = null;
-            try {
-              const res = await ipc.webquotaTestPrompt();
-              testResult = res;
-              toast(res.ok ? `测通成功（${res.latency_ms}ms）` : '已收到回复，但内容未通过校验');
-              await refresh(true);
-            } catch (err) {
-              testResult = null;
-              testError = formatIpcError(err);
-              toast(testError);
-            }
-          });
-        },
+        () => runDesktopBusy('test', '请在桌面端执行对话测通', async () => {
+          testError = null;
+          try {
+            const res = await ipc.webquotaTestPrompt();
+            testResult = res;
+            toast(res.ok ? `测通成功（${res.latency_ms}ms）` : '已收到回复，但内容未通过校验');
+            await refresh(true);
+          } catch (err) {
+            testResult = null;
+            testError = formatIpcError(err);
+            toast(testError);
+          }
+        }),
         Boolean(busyAction) || !step1Done,
       ),
     );
@@ -720,34 +703,12 @@ export function createWebQuotaView(
     );
 
     const addrBar = mk('div', 'wq-endpoint-box');
-    const addrActions = mk('div', WBR);
-    const copyAddrBtn = mkCopyButton(CP, '复制接入地址');
+    const copyAddrBtn = mkCopyBtn(CP, '复制接入地址', (b) => { if (cur.local_base_url) copyPlainText(cur.local_base_url, b, '已复制本机接入地址'); });
     copyAddrBtn.disabled = !cur.local_base_url;
-    evOn(copyAddrBtn, 'click', () => {
-      if (cur.local_base_url) void copyPlainText(cur.local_base_url, copyAddrBtn, '已复制本机接入地址');
-    });
-    const copyLocalKeyBtn = mkCopyButton(CB, '复制本地密钥');
+    const copyLocalKeyBtn = mkCopyBtn(CB, '复制本地密钥', (b) => copySecretKey('local', b));
     copyLocalKeyBtn.disabled = !isOnline && !cur.enabled;
-    evOn(copyLocalKeyBtn, 'click', () => void copySecretKey('local', copyLocalKeyBtn));
-
-    const rotateLocalBtn = mkBtn(CD, '重置本地密钥', () => {}, !cur.enabled || Boolean(busyAction));
-    holdCleanups.push(
-      attachHoldToConfirm(rotateLocalBtn, {
-        durationMs: 700,
-        holdLabel: '长按作废并重生成',
-        onConfirm: () => {
-          if (!isTauriRuntime()) return;
-          void runBusy('rotate-local', async () => {
-            const next = await ipc.webquotaRotateKey('local');
-            setStatus(next);
-            toast('本地密钥已重置，请重新复制或一键更新客户端配置');
-          });
-        },
-      }),
-    );
-
-    addrActions.append(copyAddrBtn, copyLocalKeyBtn, rotateLocalBtn);
-    addrBar.append(mk('code', 'wq-code-inline', cur.local_base_url || '尚未启动本机监听地址'), addrActions);
+    const rotateLocalBtn = mkHoldRotateBtn('重置本地密钥', 700, '长按作废并重生成', 'local', '本地密钥已重置，请重新复制或一键更新客户端配置', !cur.enabled || Boolean(busyAction));
+    addrBar.append(mk('code', 'wq-code-inline', cur.local_base_url || '尚未启动本机监听地址'), mkRow(copyAddrBtn, copyLocalKeyBtn, rotateLocalBtn));
     card.append(head, intro, kpiGrid, addrBar);
     return card;
   };
@@ -935,42 +896,16 @@ export function createWebQuotaView(
           mk('p', 'wq-error-desc', '该配置缺少本次接入清单元数据，无法做安全差量移除。继续「整份恢复旧备份」将直接覆盖接入后新增或修改的全部模型，默认已禁用自动覆盖。'),
         );
 
-        const armLabel = mk('label', 'wq-switch-label');
-        const armCheck = mk('input');
-        armCheck.type = 'checkbox';
-        armCheck.checked = legacyRestoreArmed;
-        armCheck.disabled = Boolean(busyAction);
-        evOn(armCheck, 'change', () => {
-          legacyRestoreArmed = armCheck.checked;
-          render();
-        });
-        armLabel.append(armCheck, mk('span', 'wq-guide-step', '我已知晓会整份覆盖当前模型配置，仍要恢复旧备份'));
-        legacyBox.append(armLabel);
-
-        const legacyActions = mk('div', WBR);
-        legacyActions.append(
-          mkBtn(
-            'ctrl-btn wq-btn-danger',
-            '整份恢复旧备份',
-            () =>
-              void runBusy(`legacy-restore-${target}`, async () => {
-                const ok = await ipc.webquotaRestoreLegacyBackup(target);
-                clearRevertState();
-                if (ok) {
-                  connectResult = null;
-                  toast(`已按你的显式确认将 ${label} 整份恢复为旧版备份`);
-                } else {
-                  toast(`未找到 ${label} 的可用旧版备份`);
-                }
-              }),
-            Boolean(busyAction) || !legacyRestoreArmed,
-          ),
-          mkBtn(CB, '取消', () => {
+        legacyBox.append(mkCheckRow('我已知晓会整份覆盖当前模型配置，仍要恢复旧备份', legacyRestoreArmed, (v) => { legacyRestoreArmed = v; render(); }));
+        legacyBox.append(mkRow(
+          mkBtn(CD, '整份恢复旧备份', () => void runBusy(`legacy-restore-${target}`, async () => {
+            const ok = await ipc.webquotaRestoreLegacyBackup(target);
             clearRevertState();
-            render();
-          }, Boolean(busyAction)),
-        );
-        legacyBox.append(legacyActions);
+            if (ok) { connectResult = null; toast(`已按你的显式确认将 ${label} 整份恢复为旧版备份`); }
+            else toast(`未找到 ${label} 的可用旧版备份`);
+          }), Boolean(busyAction) || !legacyRestoreArmed),
+          mkBtn(CB, '取消', () => { clearRevertState(); render(); }, Boolean(busyAction)),
+        ));
         card.append(legacyBox);
       } else {
         const previewBox = mk('div', 'wq-test-result is-warn');
@@ -986,47 +921,28 @@ export function createWebQuotaView(
         if (plan.conflicts.length > 0) {
           previewBox.append(mk('div', 'wq-guide-step', '以下受管条目在接入后被手工修改过，默认保留不覆盖；如需一并移除或还原，请勾选确认：'));
           for (const conflict of plan.conflicts) {
-            const row = mk('label', 'wq-switch-label');
-            const cb = mk('input');
-            cb.type = 'checkbox';
-            cb.checked = selectedConflictIds.has(conflict.id);
-            cb.disabled = Boolean(busyAction);
-            evOn(cb, 'change', () => {
-              if (cb.checked) selectedConflictIds.add(conflict.id);
-              else selectedConflictIds.delete(conflict.id);
-              render();
-            });
-            row.append(cb, mk('span', 'wq-guide-step', conflict.model ? `${conflict.id}（${conflict.model}：${conflict.reason}）` : `${conflict.id}（${conflict.reason}）`));
-            previewBox.append(row);
+            previewBox.append(mkCheckRow(
+              conflict.model ? `${conflict.id}（${conflict.model}：${conflict.reason}）` : `${conflict.id}（${conflict.reason}）`,
+              selectedConflictIds.has(conflict.id),
+              (checked) => { if (checked) selectedConflictIds.add(conflict.id); else selectedConflictIds.delete(conflict.id); render(); },
+            ));
           }
         }
 
-        const previewActions = mk('div', WBR);
         const hasPendingChange = plan.to_remove.length > 0 || selectedConflictIds.size > 0;
-        previewActions.append(
-          mkBtn(
-            selectedConflictIds.size > 0 ? 'ctrl-btn wq-btn-danger' : 'ctrl-btn wq-btn-primary',
-            '确认移除本次接入',
-            () =>
-              void runBusy(`revert-${target}`, async () => {
-                const res = await ipc.webquotaRevertAntigravity(target, Array.from(selectedConflictIds), plan.snapshot_token);
-                clearRevertState();
-                if (res.legacy_backup_only) toast(`${label} 仅存在旧版备份，未执行自动覆盖`);
-                else if (res.unchanged || !res.applied) toast(`${label} 配置未发生变更（已保留冲突或无待移除项）`);
-                else {
-                  connectResult = null;
-                  const note = res.preserved_conflicts.length > 0 ? `，保留 ${res.preserved_conflicts.length} 项已修改冲突` : '';
-                  toast(`已安全移除 ${label} 的 ${res.removed.length} 项接入（保留 ${res.kept_user_count} 项用户配置${note}）`);
-                }
-              }),
-            Boolean(busyAction) || !hasPendingChange,
-          ),
-          mkBtn(CB, '取消', () => {
+        previewBox.append(mkRow(
+          mkBtn(selectedConflictIds.size > 0 ? CD : CP, '确认移除本次接入', () => void runBusy(`revert-${target}`, async () => {
+            const res = await ipc.webquotaRevertAntigravity(target, Array.from(selectedConflictIds), plan.snapshot_token);
             clearRevertState();
-            render();
-          }, Boolean(busyAction)),
-        );
-        previewBox.append(previewActions);
+            if (res.legacy_backup_only) toast(`${label} 仅存在旧版备份，未执行自动覆盖`);
+            else if (res.unchanged || !res.applied) toast(`${label} 配置未发生变更（已保留冲突或无待移除项）`);
+            else {
+              connectResult = null;
+              toast(`已安全移除 ${label} 的 ${res.removed.length} 项接入（保留 ${res.kept_user_count} 项用户配置${res.preserved_conflicts.length > 0 ? `，保留 ${res.preserved_conflicts.length} 项已修改冲突` : ''}）`);
+            }
+          }), Boolean(busyAction) || !hasPendingChange),
+          mkBtn(CB, '取消', () => { clearRevertState(); render(); }, Boolean(busyAction)),
+        ));
         card.append(previewBox);
       }
     }
@@ -1076,14 +992,10 @@ export function createWebQuotaView(
       const body = mk('div', 'wq-guide-body');
       for (const s of g.steps) body.append(mk('div', 'wq-guide-step', s));
       const snippet = buildWebQuotaClientSnippet(g.id, cur.local_base_url, firstModel);
-      const copyRow = mk('div', WBR);
-      const copyCfgBtn = mkCopyButton(CB, '一键复制配置');
-      evOn(copyCfgBtn, 'click', () =>
-        void copyPlainText(snippet, copyCfgBtn, `已复制 ${g.title.replace('接入教程', '')} 配置片段，请顺手点「复制本地密钥」替换占位符`),
+      const copyRow = mkRow(
+        mkCopyBtn(CB, '一键复制配置', (b) => copyPlainText(snippet, b, `已复制 ${g.title.replace('接入教程', '')} 配置片段，请顺手点「复制本地密钥」替换占位符`)),
+        mkCopyBtn('micro-btn', '复制本地密钥', (b) => copySecretKey('local', b)),
       );
-      const copyOnlyKeyBtn = mkCopyButton('micro-btn', '复制本地密钥');
-      evOn(copyOnlyKeyBtn, 'click', () => void copySecretKey('local', copyOnlyKeyBtn));
-      copyRow.append(copyCfgBtn, copyOnlyKeyBtn);
       body.append(mk('pre', 'code-box wq-snippet-box', snippet), copyRow);
       det.append(body);
       guidesWrap.append(det);
@@ -1129,43 +1041,19 @@ export function createWebQuotaView(
     if (cur.remote_enabled) {
       if (visibleRemoteUrl) {
         const urlBox = mk('div', 'wq-endpoint-box');
-        urlBox.append(mk('code', 'wq-code-inline', visibleRemoteUrl));
-        const copyRemoteBtn = mkCopyButton(CP, '复制远程地址');
-        evOn(copyRemoteBtn, 'click', () =>
-          void runCopy(
-            copyRemoteBtn,
-            '预览模式暂不支持剪贴板写入',
-            () => ipc.webquotaCopyRemoteUrl(),
-            '完整远程接入地址（含专用密钥）已复制到剪贴板',
-            '远程地址暂不可用，请确认稳连线路在线',
-          ),
+        urlBox.append(
+          mk('code', 'wq-code-inline', visibleRemoteUrl),
+          mkCopyBtn(CP, '复制远程地址', (b) => runCopy(b, '预览模式暂不支持剪贴板写入', () => ipc.webquotaCopyRemoteUrl(), '完整远程接入地址（含专用密钥）已复制到剪贴板', '远程地址暂不可用，请确认稳连线路在线')),
         );
-        urlBox.append(copyRemoteBtn);
         remotePanel.append(urlBox);
       } else {
         remotePanel.append(mk('div', 'wq-remote-hint', '远程开关已打开，但当前未检测到 Tailscale 等可用非匿名稳连线路。'));
       }
 
-      const keyActions = mk('div', WBR);
-      const copyRemoteKeyBtn = mkCopyButton(CB, '复制专用密钥');
-      evOn(copyRemoteKeyBtn, 'click', () => void copySecretKey('remote', copyRemoteKeyBtn));
-      const rotateRemoteBtn = mkBtn(CD, '作废并重新生成', () => {}, Boolean(busyAction));
-      holdCleanups.push(
-        attachHoldToConfirm(rotateRemoteBtn, {
-          durationMs: 750,
-          holdLabel: '长按作废旧链接并重生成',
-          onConfirm: () => {
-            if (!isTauriRuntime()) return;
-            void runBusy('rotate-remote', async () => {
-              const next = await ipc.webquotaRotateKey('remote');
-              setStatus(next);
-              toast('远程专用密钥已作废并重新生成');
-            });
-          },
-        }),
-      );
-      keyActions.append(copyRemoteKeyBtn, rotateRemoteBtn);
-      remotePanel.append(keyActions);
+      remotePanel.append(mkRow(
+        mkCopyBtn(CB, '复制专用密钥', (b) => copySecretKey('remote', b)),
+        mkHoldRotateBtn('作废并重新生成', 750, '长按作废旧链接并重生成', 'remote', '远程专用密钥已作废并重新生成', Boolean(busyAction)),
+      ));
     }
 
     card.append(remotePanel);

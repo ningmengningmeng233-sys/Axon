@@ -24,6 +24,7 @@ import {
   basenameOfPath,
   byId,
   createVerticalDragSnapshot,
+  domBtn,
   domEl as mk,
   edgeScrollDelta,
   evOn,
@@ -874,6 +875,34 @@ export function initHomeCards(ctx: PanelCtx): void {
     }
   };
 
+  const mkSessionRow = (titleText: string, titleAttr: string, subText: string, subAttr: string, btnEl: HTMLElement | null, exp?: boolean) => {
+    const card = mk('div', `session-card${exp ? ' expanded' : ''}`);
+    const head = mk('div', 'session-head');
+    const main = mk('div', 'session-main');
+    const tEl = mk('span', 'session-title', titleText);
+    if (titleAttr) tEl.title = titleAttr;
+    const sEl = mk('span', 'session-sub', subText);
+    if (subAttr) sEl.title = subAttr;
+    main.append(tEl, sEl);
+    const acts = mk('div', 'session-actions');
+    if (btnEl) acts.append(btnEl);
+    head.append(main, acts);
+    card.append(head);
+    return { card, head };
+  };
+
+  const refreshAllLimits = (okMsg: string, errMsg: string) => {
+    const limSeq = ++s.lSeq;
+    const reqWsId = appSnap?.active_workspace_id ?? '';
+    void ipc.refreshLimits(null).then((limits) => {
+      if (limSeq !== s.lSeq || isStale(reqWsId)) return;
+      setMonSnap({ ...monSnap, limits });
+      renderLimitsCard();
+      renderLimitCredsList();
+      toast(okMsg);
+    }).catch(failMsg(errMsg));
+  };
+
   const renderSessionsCard = () => {
     const rawEvents = appSnap?.recent_activities ?? [];
     const groups = s.sess.length > 0 ? s.sess : groupActivitiesFallback(rawEvents, appSnap?.active_workspace_id ?? '');
@@ -910,46 +939,33 @@ export function initHomeCards(ctx: PanelCtx): void {
 
       for (const group of groups.slice(0, maxGroups)) {
         const isExp = expandedSessionId === group.session_id;
-        const card = mk('div', `session-card${isExp ? ' expanded' : ''}`);
-        const head = mk('div', 'session-head');
-
-        const main = mk('div', 'session-main');
+        const activeCpIds = group.checkpoint_ids.filter((id) => !undoneIds.has(id));
+        const rbBtn = group.checkpoint_ids.length > 0
+          ? domBtn('micro-btn', activeCpIds.length > 0 ? `整段撤回 (${activeCpIds.length})` : '已整段撤回', (ev) =>
+              void confirmUndo(
+                ev,
+                `确定要一次撤回这 ${activeCpIds.length} 处改动，把文件恢复到操作前的样子吗？`,
+                '确认撤回',
+                async () => {
+                  const res = await ipc.rollbackSession(activeCpIds);
+                  toast(res.errors.length > 0
+                    ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败：${formatIpcError(res.errors[0])}`
+                    : `已整段撤回 ${res.restored} 处改动`);
+                },
+                '整段撤回失败',
+              ), activeCpIds.length === 0)
+          : null;
         const wsLabel = resolveWorkspaceLabel(group.workspace_id, appSnap);
-        const titleText = `${wsLabel} · ${group.total_steps} 步${group.mutating_steps > 0 ? ` (${group.mutating_steps} 处改动)` : ''}`;
-        const titleEl = mk('span', 'session-title', titleText);
-        titleEl.title = [wsLabel, ...group.files_touched].join('\n');
-
         const timeRange = `${formatActivityTime(group.started_at_ms, true)}–${formatActivityTime(group.ended_at_ms, true)}`;
         const filesSummary = group.files_touched.length > 0 ? ` · ${group.files_touched.slice(0, 2).map(basenameOfPath).join(', ')}` : '';
-        const subEl = mk('span', 'session-sub', `${timeRange}${filesSummary}${group.failed_steps > 0 ? ` · ${group.failed_steps} 失败` : ''}`);
-        subEl.title = group.files_touched.join(', ');
-        main.append(titleEl, subEl);
-
-        const actions = mk('div', 'session-actions');
-        const activeCpIds = group.checkpoint_ids.filter((id) => !undoneIds.has(id));
-        if (group.checkpoint_ids.length > 0) {
-          const rbBtn = mk('button', 'micro-btn', activeCpIds.length > 0 ? `整段撤回 (${activeCpIds.length})` : '已整段撤回');
-          rbBtn.type = 'button';
-          rbBtn.disabled = activeCpIds.length === 0;
-          evOn(rbBtn, 'click', (ev) =>
-            void confirmUndo(
-              ev,
-              `确定要一次撤回这 ${activeCpIds.length} 处改动，把文件恢复到操作前的样子吗？`,
-              '确认撤回',
-              async () => {
-                const res = await ipc.rollbackSession(activeCpIds);
-                toast(
-                  res.errors.length > 0
-                    ? `已撤回 ${res.restored} 处，${res.errors.length} 项失败：${formatIpcError(res.errors[0])}`
-                    : `已整段撤回 ${res.restored} 处改动`,
-                );
-              },
-              '整段撤回失败',
-            ),
-          );
-          actions.append(rbBtn);
-        }
-        head.append(main, actions);
+        const { card, head } = mkSessionRow(
+          `${wsLabel} · ${group.total_steps} 步${group.mutating_steps > 0 ? ` (${group.mutating_steps} 处改动)` : ''}`,
+          [wsLabel, ...group.files_touched].join('\n'),
+          `${timeRange}${filesSummary}${group.failed_steps > 0 ? ` · ${group.failed_steps} 失败` : ''}`,
+          group.files_touched.join(', '),
+          rbBtn,
+          isExp,
+        );
         evOn(head, 'click', () => {
           expandedSessionId = expandedSessionId === group.session_id ? null : group.session_id;
           renderSessionsCard();
@@ -1006,31 +1022,18 @@ export function initHomeCards(ctx: PanelCtx): void {
       if (diskFallback.length > 0) {
         if (groups.length > 0) list.append(mk('div', 'sessions-section-sep', '本机文件改前备份（可随时还原）'));
         for (const cp of diskFallback.slice(0, Math.max(5, maxGroups))) {
-          const card = mk('div', 'session-card');
-          const head = mk('div', 'session-head');
-          const main = mk('div', 'session-main');
           const opLabel = cp.op === 'delete' ? '删掉的' : cp.op === 'move' ? '移动的' : '改过的';
-          const titleEl = mk('span', 'session-title', `${opLabel} ${cp.target_name}`);
-          titleEl.title = cp.target_path;
-          const subEl = mk('span', 'session-sub', `${formatRelativeTime(cp.ts_unix_secs * 1000)}${cp.undone ? ' · 已还原' : ' · 来自本机备份'}`);
-          main.append(titleEl, subEl);
-          const actions = mk('div', 'session-actions');
-          const btn = mkBtn('micro-btn', cp.undone ? '已还原' : '还原', cp.undone);
-          evOn(btn, 'click', (ev) =>
-            void confirmUndo(
-              ev,
-              `确定要把「${cp.target_name}」恢复到 AI 改之前的样子吗？当前文件里的新改动会被覆盖。`,
-              '确认还原',
-              async () => {
+          const { card } = mkSessionRow(
+            `${opLabel} ${cp.target_name}`,
+            cp.target_path,
+            `${formatRelativeTime(cp.ts_unix_secs * 1000)}${cp.undone ? ' · 已还原' : ' · 来自本机备份'}`,
+            '',
+            domBtn('micro-btn', cp.undone ? '已还原' : '还原', (ev) =>
+              void confirmUndo(ev, `确定要把「${cp.target_name}」恢复到 AI 改之前的样子吗？当前文件里的新改动会被覆盖。`, '确认还原', async () => {
                 await ipc.undoCheckpoint(cp.id);
                 toast(`已还原「${cp.target_name}」`);
-              },
-              '还原失败',
-            ),
+              }, '还原失败'), cp.undone),
           );
-          actions.append(btn);
-          head.append(main, actions);
-          card.append(head);
           list.append(card);
         }
       }
@@ -1117,38 +1120,27 @@ export function initHomeCards(ctx: PanelCtx): void {
         }
         form.append(secretInput);
 
-        const row = mk('div', 'row-actions');
-        const saveBtn = mkBtn('btn-pri', '加密保存');
-        evOn(saveBtn, 'click', () => {
-          const secret = secretInput.value.trim();
-          if (!secret) {
-            toast('请先输入凭据密钥；如需删除请点击「清除」');
-            secretInput.focus();
-            return;
-          }
-          const baseUrl = baseUrlInput?.value.trim() || null;
-          try {
-            if (baseUrl) localStorage.setItem(baseUrlStorageKey, baseUrl);
-            else localStorage.removeItem(baseUrlStorageKey);
-          } catch {}
+        const updateCred = (secret: string, baseUrl: string | null, okMsg: string, errMsg: string) =>
           void ipc.setLimitCredential(item.id, secret, baseUrl).then((limits) => {
             setMonSnap({ ...monSnap, limits });
             renderLimitsCard();
             renderLimitCredsList();
-            toast(`${item.label} 凭据已加密保存并刷新`);
-          }).catch(failMsg('保存凭据失败'));
-        });
-        const clearBtn = mkBtn('micro-btn', '清除');
-        evOn(clearBtn, 'click', () => {
-          try { localStorage.removeItem(baseUrlStorageKey); } catch {}
-          void ipc.setLimitCredential(item.id, '', null).then((limits) => {
-            setMonSnap({ ...monSnap, limits });
-            renderLimitsCard();
-            renderLimitCredsList();
-            toast(`已清除 ${item.label} 手动凭据`);
-          }).catch(failMsg('清除凭据失败'));
-        });
-        row.append(saveBtn, clearBtn);
+            toast(okMsg);
+          }).catch(failMsg(errMsg));
+        const row = mk('div', 'row-actions');
+        row.append(
+          domBtn('btn-pri', '加密保存', () => {
+            const secret = secretInput.value.trim();
+            if (!secret) { toast('请先输入凭据密钥；如需删除请点击「清除」'); secretInput.focus(); return; }
+            const baseUrl = baseUrlInput?.value.trim() || null;
+            try { if (baseUrl) localStorage.setItem(baseUrlStorageKey, baseUrl); else localStorage.removeItem(baseUrlStorageKey); } catch {}
+            updateCred(secret, baseUrl, `${item.label} 凭据已加密保存并刷新`, '保存凭据失败');
+          }),
+          domBtn('micro-btn', '清除', () => {
+            try { localStorage.removeItem(baseUrlStorageKey); } catch {}
+            updateCred('', null, `已清除 ${item.label} 手动凭据`, '清除凭据失败');
+          }),
+        );
         form.append(row);
         box.append(form);
       }
@@ -1299,32 +1291,13 @@ export function initHomeCards(ctx: PanelCtx): void {
     if (!isTauriRuntime()) return toast('浏览器预览模式无法执行本机扫描');
     if (monitorScanInFlight) return;
     void refreshMonitor(true);
-    const limSeq = ++s.lSeq;
-    const reqWsId = appSnap?.active_workspace_id ?? '';
-    void ipc.refreshLimits(null).then((limits) => {
-      if (limSeq !== s.lSeq || isStale(reqWsId)) return;
-      setMonSnap({ ...monSnap, limits });
-      renderLimitsCard();
-      renderLimitCredsList();
-      toast('已完成全机 AI 用量与额度刷新');
-    }).catch(failMsg('额度刷新失败'));
+    refreshAllLimits('已完成全机 AI 用量与额度刷新', '额度刷新失败');
   };
 
   onClick('btn-monitor-retry', triggerForceScan);
   onClick('btn-refresh-monitor', triggerForceScan);
   onClick('btn-force-scan', triggerForceScan);
-  onClick('btn-refresh-limits', () => {
-    if (!isTauriRuntime()) return;
-    const limSeq = ++s.lSeq;
-    const reqWsId = appSnap?.active_workspace_id ?? '';
-    void ipc.refreshLimits(null).then((limits) => {
-      if (limSeq !== s.lSeq || isStale(reqWsId)) return;
-      setMonSnap({ ...monSnap, limits });
-      renderLimitsCard();
-      renderLimitCredsList();
-      toast('套餐额度已刷新');
-    }).catch(failMsg('刷新额度失败'));
-  });
+  onClick('btn-refresh-limits', () => { if (isTauriRuntime()) refreshAllLimits('套餐额度已刷新', '刷新额度失败'); });
   onClick('btn-config-limits', () => openSetGroup('monitor'));
 
   document.querySelectorAll<HTMLButtonElement>('.period-pill[data-period]').forEach((btn) => {

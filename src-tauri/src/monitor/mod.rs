@@ -7,6 +7,7 @@ pub mod cage_trust;
 pub mod daily_spend;
 pub mod export;
 pub mod limits;
+pub mod ports;
 pub mod task_watchdog;
 pub mod tokscale;
 pub use lingo_core::zcode_discovery;
@@ -16,6 +17,7 @@ pub use crate::monitor::daily_spend::{
     DailySpendChannelRecord, DailySpendDisk, DailySpendSnapshot, DailySpendTracker,
 };
 use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms, sort_limits_soonest_first};
+use crate::monitor::ports::ExternalUsageSource;
 use crate::monitor::tokscale::{
     client_display_label, ensure_tokscale_binary,
     is_tokscale_timeout_error, normalize_project_identity, parse_tokscale_graph_json,
@@ -31,9 +33,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-#[cfg(feature = "private-ext")]
-use std::sync::Arc;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 const SELF_SYNC_THROTTLE_MS: u64 = 600_000;
@@ -318,8 +318,7 @@ pub struct MonitorEngine {
     last_lingoball_today_tokens: AtomicU64,
     first_scan_done: AtomicBool,
     pending_force_rescan: AtomicBool,
-    #[cfg(feature = "private-ext")]
-    webquota_usage: RwLock<Option<Arc<crate::webquota::usage::WebQuotaUsageStore>>>,
+    webquota_usage: RwLock<Option<Arc<dyn ExternalUsageSource>>>,
 }
 
 impl MonitorEngine {
@@ -406,13 +405,11 @@ impl MonitorEngine {
             last_lingoball_today_tokens: AtomicU64::new(initial_lb_tokens),
             first_scan_done: AtomicBool::new(false),
             pending_force_rescan: AtomicBool::new(false),
-            #[cfg(feature = "private-ext")]
             webquota_usage: RwLock::new(None),
         }
     }
 
-    #[cfg(feature = "private-ext")]
-    pub fn set_webquota_usage(&self, store: Arc<crate::webquota::usage::WebQuotaUsageStore>) {
+    pub fn set_webquota_usage<S: ExternalUsageSource + 'static>(&self, store: Arc<S>) {
         *self
             .webquota_usage
             .write()
@@ -420,19 +417,12 @@ impl MonitorEngine {
     }
 
     fn webquota_daily_records(&self) -> Vec<DailyClientModelRecord> {
-        #[cfg(feature = "private-ext")]
-        {
-            self.webquota_usage
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .map(|s| s.to_daily_records())
-                .unwrap_or_default()
-        }
-        #[cfg(not(feature = "private-ext"))]
-        {
-            Vec::new()
-        }
+        self.webquota_usage
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|s| s.to_daily_records())
+            .unwrap_or_default()
     }
 
     pub fn new_in_memory(currency: CurrencyCode) -> Self {
@@ -3039,12 +3029,32 @@ fn main() {{
         assert!(snap.scan_fallback_note.is_none());
     }
 
-    #[cfg(feature = "private-ext")]
     #[test]
     fn monitor_merges_webquota_records() {
+        struct StubExternalUsage(Vec<DailyClientModelRecord>);
+        impl ExternalUsageSource for StubExternalUsage {
+            fn to_daily_records(&self) -> Vec<DailyClientModelRecord> {
+                self.0.clone()
+            }
+        }
+
         let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
-        let store = Arc::new(crate::webquota::usage::WebQuotaUsageStore::load_or_init(None));
-        store.record("gemini-4-neon", 1200, 300);
+        let today_date = current_local_stamp().date;
+        let store = Arc::new(StubExternalUsage(vec![DailyClientModelRecord {
+            date: today_date,
+            client_id: "webquota".to_string(),
+            model: "gemini-4-neon".to_string(),
+            provider: "google".to_string(),
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 1500,
+            cost_usd: 0.0,
+            message_count: 1,
+            source: "lingoball".to_string(),
+        }]));
         engine.set_webquota_usage(Arc::clone(&store));
 
         let cfg = AppConfig::default();

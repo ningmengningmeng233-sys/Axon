@@ -43,16 +43,14 @@ export function renderClients(): void {
     return `${c.id} ${c.label} ${c.source} ${modelText}`;
   });
 
-  const sortedClients = [...filteredClients].sort((a, b) => {
-    if (state.cs === 'cost') return b.cost_usd - a.cost_usd;
-    if (state.cs === 'calls') return b.message_count - a.message_count;
-    if (state.cs === 'speed') {
-      const sa = a.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
-      const sb = b.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
-      return sa - sb;
-    }
-    return b.total_tokens - a.total_tokens;
-  });
+  const cmpItems = <T extends { cost_usd: number; message_count: number; ms_per_1k_tokens?: number | null; total_tokens: number }>(arr: readonly T[]) =>
+    [...arr].sort((a, b) => {
+      if (state.cs === 'cost') return b.cost_usd - a.cost_usd;
+      if (state.cs === 'calls') return b.message_count - a.message_count;
+      if (state.cs === 'speed') return (a.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY) - (b.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY);
+      return b.total_tokens - a.total_tokens;
+    });
+  const sortedClients = cmpItems(filteredClients);
 
   if (!sortedClients.length) {
     tbody.innerHTML = `<tr><td colspan="9" class="dash-sub-meta" style="text-align:center;padding:22px;">${
@@ -61,51 +59,34 @@ export function renderClients(): void {
     return;
   }
 
+  const numCells = (it: { input_tokens: number; output_tokens: number; cache_read_tokens: number; total_tokens: number; message_count: number; ms_per_1k_tokens?: number | null; cost_usd: number }) =>
+    `<td class="num">${escapeXml(formatCompactTokens(it.input_tokens))}</td>`
+    + `<td class="num">${escapeXml(formatCompactTokens(it.output_tokens))}</td>`
+    + `<td class="num">${escapeXml(formatCompactTokens(it.cache_read_tokens))}</td>`
+    + `<td class="num" title="${escapeXml(formatExactTokens(it.total_tokens))}">${escapeXml(formatCompactTokens(it.total_tokens))}</td>`
+    + `<td class="num">${escapeXml(formatExactTokens(it.message_count))}</td>`
+    + `<td class="num">${escapeXml(it.ms_per_1k_tokens != null ? `${Math.round(it.ms_per_1k_tokens)} ms/1k` : '—')}</td>`
+    + `<td class="num">${escapeXml(formatCost(it.cost_usd))}</td></tr>`;
+
   const rowsHtml: string[] = [];
   for (const client of sortedClients) {
-    const speedText = client.ms_per_1k_tokens != null ? `${Math.round(client.ms_per_1k_tokens)} ms/1k` : '—';
     rowsHtml.push(
       `<tr class="client-group-row">`
       + `<td title="${escapeXml(`${client.label} (${client.id})`)}"><span class="ellipsis-cell">${renderBrandIconHtml(client.id, { label: client.label, size: 20 })}<span>${escapeXml(client.label)}</span></span></td>`
       + `<td>${escapeXml(SOURCE_TEXT[client.source] ?? client.source)}</td>`
-      + `<td class="num">${escapeXml(formatCompactTokens(client.input_tokens))}</td>`
-      + `<td class="num">${escapeXml(formatCompactTokens(client.output_tokens))}</td>`
-      + `<td class="num">${escapeXml(formatCompactTokens(client.cache_read_tokens))}</td>`
-      + `<td class="num" title="${escapeXml(formatExactTokens(client.total_tokens))}">${escapeXml(formatCompactTokens(client.total_tokens))}</td>`
-      + `<td class="num">${escapeXml(formatExactTokens(client.message_count))}</td>`
-      + `<td class="num">${escapeXml(speedText)}</td>`
-      + `<td class="num">${escapeXml(formatCost(client.cost_usd))}</td>`
-      + `</tr>`,
+      + numCells(client),
     );
 
     const mergedClientModels = mergeModelUsageItems(client.models);
     const matchingModels = filterListItems(mergedClientModels, state.cq, (m) => `${m.model} ${m.provider} ${client.label}`);
-    const modelsToShow = matchingModels.length > 0 ? matchingModels : mergedClientModels;
-    const sortedModels = [...modelsToShow].sort((a, b) => {
-      if (state.cs === 'cost') return b.cost_usd - a.cost_usd;
-      if (state.cs === 'calls') return b.message_count - a.message_count;
-      if (state.cs === 'speed') {
-        const sa = a.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
-        const sb = b.ms_per_1k_tokens ?? Number.POSITIVE_INFINITY;
-        return sa - sb;
-      }
-      return b.total_tokens - a.total_tokens;
-    });
+    const sortedModels = cmpItems(matchingModels.length > 0 ? matchingModels : mergedClientModels);
 
     for (const m of sortedModels) {
-      const mSpeed = m.ms_per_1k_tokens != null ? `${Math.round(m.ms_per_1k_tokens)} ms/1k` : '—';
       rowsHtml.push(
         `<tr class="model-sub-row">`
         + `<td title="${escapeXml(`${m.model} · ${m.provider}`)}"><span class="ellipsis-cell">${renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 16 })}<span>${escapeXml(middleEllipsisModel(m.model, 34))}</span></span></td>`
         + `<td>${escapeXml(m.provider)}</td>`
-        + `<td class="num">${escapeXml(formatCompactTokens(m.input_tokens))}</td>`
-        + `<td class="num">${escapeXml(formatCompactTokens(m.output_tokens))}</td>`
-        + `<td class="num">${escapeXml(formatCompactTokens(m.cache_read_tokens))}</td>`
-        + `<td class="num" title="${escapeXml(formatExactTokens(m.total_tokens))}">${escapeXml(formatCompactTokens(m.total_tokens))}</td>`
-        + `<td class="num">${escapeXml(formatExactTokens(m.message_count))}</td>`
-        + `<td class="num">${escapeXml(mSpeed)}</td>`
-        + `<td class="num">${escapeXml(formatCost(m.cost_usd))}</td>`
-        + `</tr>`,
+        + numCells(m),
       );
     }
   }
@@ -348,61 +329,22 @@ export function renderProjects(): void {
 }
 
 export function bindClientsProjectsEvents(): void {
-  let clientsSearchTimer = 0;
-  evOn(byId('clientsSearchInput'), 'input', (ev) => {
-    if (ev.target instanceof HTMLInputElement) {
-      const value = ev.target.value;
-      window.clearTimeout(clientsSearchTimer);
-      clientsSearchTimer = window.setTimeout(() => {
-        state.cq = value;
-        renderClients();
-      }, 120);
-    }
-  });
+  const bindSearch = (id: string, onQuery: (q: string) => void) => {
+    let t = 0;
+    evOn(byId(id), 'input', (ev) => {
+      if (!(ev.target instanceof HTMLInputElement)) return;
+      const v = ev.target.value;
+      window.clearTimeout(t);
+      t = window.setTimeout(() => onQuery(v), 120);
+    });
+  };
+  bindSearch('clientsSearchInput', (q) => { state.cq = q; renderClients(); });
+  bindSearch('projectsSearchInput', (q) => { state.pq = q; renderProjects(); });
 
-  bindSeg('clientsPeriod', (btn) => {
-    const p = btn.dataset.period;
-    if (!isUsagePeriod(p) || state.cp === p) return undefined;
-    state.cp = p;
-    renderClients();
-    return p;
-  }, 'period');
-
-  bindSeg('clientsSort', (btn) => {
-    const s = btn.dataset.sort;
-    if (!isClientSort(s) || state.cs === s) return undefined;
-    state.cs = s;
-    renderClients();
-    return s;
-  }, 'sort');
-
-  let projectsSearchTimer = 0;
-  evOn(byId('projectsSearchInput'), 'input', (ev) => {
-    if (ev.target instanceof HTMLInputElement) {
-      const value = ev.target.value;
-      window.clearTimeout(projectsSearchTimer);
-      projectsSearchTimer = window.setTimeout(() => {
-        state.pq = value;
-        renderProjects();
-      }, 120);
-    }
-  });
-
-  bindSeg('projectsPeriod', (btn) => {
-    const p = btn.dataset.period;
-    if (!isUsagePeriod(p) || state.pp === p) return undefined;
-    state.pp = p;
-    renderProjects();
-    return p;
-  }, 'period');
-
-  bindSeg('projectsSort', (btn) => {
-    const s = btn.dataset.sort;
-    if (!isProjectSort(s) || state.ps === s) return undefined;
-    state.ps = s;
-    renderProjects();
-    return s;
-  }, 'sort');
+  bindSeg('clientsPeriod', (b) => { const p = b.dataset.period; if (isUsagePeriod(p) && state.cp !== p) { state.cp = p; renderClients(); return p; } return undefined; }, 'period');
+  bindSeg('clientsSort', (b) => { const s = b.dataset.sort; if (isClientSort(s) && state.cs !== s) { state.cs = s; renderClients(); return s; } return undefined; }, 'sort');
+  bindSeg('projectsPeriod', (b) => { const p = b.dataset.period; if (isUsagePeriod(p) && state.pp !== p) { state.pp = p; renderProjects(); return p; } return undefined; }, 'period');
+  bindSeg('projectsSort', (b) => { const s = b.dataset.sort; if (isProjectSort(s) && state.ps !== s) { state.ps = s; renderProjects(); return s; } return undefined; }, 'sort');
 
   evOn(byId('projectsList'), 'click', (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;

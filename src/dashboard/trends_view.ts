@@ -1,3 +1,4 @@
+import { initChartSliderAria, resolveSliderNavIndex } from '../shared/chart_core.ts';
 import {
   computePeriodComparison,
   computeRangeWindowComparison,
@@ -311,13 +312,7 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
   const hits = Array.from(svg.querySelectorAll('.bar-hover'));
   let hoverIndex = -1;
 
-  if (!chartEl.hasAttribute('tabindex')) chartEl.tabIndex = 0;
-  setAttr(chartEl, 'role', 'slider');
-  setAttr(chartEl, 'aria-label', '趋势图表，用左右方向键、Home 和 End 查看明细');
-  setAttr(chartEl, 'aria-valuemin', '0');
-  setAttr(chartEl, 'aria-valuemax', String(Math.max(0, hits.length - 1)));
-  chartEl.removeAttribute('aria-valuenow');
-  chartEl.removeAttribute('aria-valuetext');
+  initChartSliderAria(chartEl, '趋势图表，用左右方向键、Home 和 End 查看明细', hits.length);
 
   const clearFocus = (): void => {
     hoverIndex = -1;
@@ -404,22 +399,9 @@ function bindChartCrosshair(chartEl: HTMLElement): void {
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
-    if (hits.length === 0) return;
-    if (ev.key === 'Escape') {
-      clearFocus();
-      return;
-    }
-    const nextIdx =
-      ev.key === 'Home'
-        ? 0
-        : ev.key === 'End'
-          ? hits.length - 1
-          : ev.key === 'ArrowLeft'
-            ? (hoverIndex < 0 ? hits.length - 1 : Math.max(0, hoverIndex - 1))
-            : ev.key === 'ArrowRight'
-              ? (hoverIndex < 0 ? 0 : Math.min(hits.length - 1, hoverIndex + 1))
-              : -1;
-    if (nextIdx < 0) return;
+    const nextIdx = resolveSliderNavIndex(ev.key, hoverIndex, hits.length);
+    if (nextIdx === 'escape') return clearFocus();
+    if (nextIdx === null) return;
     ev.preventDefault();
     focusAt(nextIdx);
   };
