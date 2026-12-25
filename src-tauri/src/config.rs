@@ -939,6 +939,7 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
             guide_url: Some("https://tailscale.com/download/windows".to_string()),
             pinned_in_menu: true,
         },
+        #[cfg(feature = "private-ext")]
         HubServiceProfile {
             id: "cmdc-pak".to_string(),
             name: "pak 工具网关".to_string(),
@@ -952,6 +953,7 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: true,
         },
+        #[cfg(feature = "private-ext")]
         HubServiceProfile {
             id: "hark-gateway".to_string(),
             name: "hark 账号网关".to_string(),
@@ -965,6 +967,7 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: true,
         },
+        #[cfg(feature = "private-ext")]
         HubServiceProfile {
             id: "cmdc-pool".to_string(),
             name: "cmdc 命令行工具".to_string(),

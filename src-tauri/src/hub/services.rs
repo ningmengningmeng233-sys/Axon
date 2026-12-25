@@ -1,9 +1,10 @@
 //! 本机软件/网关探测、无黑框启动、cmdc 快捷运维与右键状态灯。
 
 use super::exec::{
-    find_in_path, find_in_path_var, find_tailscale_bin, hidden_command, hidden_command_str,
-    run_cmd_timeout,
+    find_in_path, find_tailscale_bin, hidden_command, hidden_command_str,
 };
+#[cfg(feature = "private-ext")]
+use super::exec::{find_in_path_var, run_cmd_timeout};
 use super::{BallServiceLight, HubActionResult};
 use crate::config::HubServiceProfile;
 use crate::AppError;
@@ -11,7 +12,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(feature = "private-ext")]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,7 +61,9 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
 
 pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
     match service_id {
+        #[cfg(feature = "private-ext")]
         "cmdc-pak" => &["cmdc-pak.exe", "cmdc-pak"],
+        #[cfg(feature = "private-ext")]
         "hark-gateway" => &[
             "Hark账号指挥台.exe",
             "hark.exe",
@@ -66,6 +71,7 @@ pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
             "hark控制台.bat",
             "gateway.py",
         ],
+        #[cfg(feature = "private-ext")]
         "cmdc-pool" => &[
             "cmdc-pool.cmd",
             "cmdc-pool.exe",
@@ -74,7 +80,9 @@ pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
             "cmdc.exe",
             "cmdc",
         ],
+        #[cfg(feature = "private-ext")]
         "c1-proxy" => &["StarTokenC1Connect.exe"],
+        #[cfg(feature = "private-ext")]
         "magpie-codex" => &["magpie-windows-amd64.exe", "magpie.exe"],
         "antigravity-usage-monitor" => &["standalone.mjs"],
         _ => &[],
@@ -105,6 +113,7 @@ pub fn detect_service_executable(service_id: &str) -> Option<PathBuf> {
     )
 }
 
+#[cfg(feature = "private-ext")]
 fn push_install_dir_candidates(
     candidates: &mut Vec<PathBuf>,
     local_app_data: Option<&Path>,
@@ -142,7 +151,10 @@ fn detect_service_executable_with_roots(
         return None;
     }
 
+    #[cfg(not(feature = "private-ext"))]
+    let _ = (local_app_data, program_files, path_var);
     match service_id {
+        #[cfg(feature = "private-ext")]
         "cmdc-pak" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             let mut budget = SHALLOW_SCAN_MAX_DIRS;
@@ -174,6 +186,7 @@ fn detect_service_executable_with_roots(
                 .find(|p| p.is_file())
                 .or_else(|| find_in_path_var(hints, path_var))
         }
+        #[cfg(feature = "private-ext")]
         "hark-gateway" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             let mut budget = SHALLOW_SCAN_MAX_DIRS;
@@ -205,7 +218,9 @@ fn detect_service_executable_with_roots(
             }
             candidates.into_iter().find(|p| p.is_file())
         }
+        #[cfg(feature = "private-ext")]
         "cmdc-pool" => find_in_path_var(hints, path_var),
+        #[cfg(feature = "private-ext")]
         "c1-proxy" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             let mut budget = SHALLOW_SCAN_MAX_DIRS;
@@ -243,6 +258,7 @@ fn detect_service_executable_with_roots(
                 .find(|p| p.is_file())
                 .or_else(|| find_in_path_var(hints, path_var))
         }
+        #[cfg(feature = "private-ext")]
         "magpie-codex" => {
             let mut candidates: Vec<PathBuf> = Vec::new();
             let mut budget = SHALLOW_SCAN_MAX_DIRS;
@@ -395,6 +411,7 @@ fn auto_detect_service_path_uncached(profile: &HubServiceProfile) -> Option<Path
     detect_service_executable(&profile.id)
 }
 
+#[cfg(feature = "private-ext")]
 fn matches_target_exe_name(candidate: &Path, exe_names: &[&str]) -> bool {
     candidate
         .file_name()
@@ -402,10 +419,12 @@ fn matches_target_exe_name(candidate: &Path, exe_names: &[&str]) -> bool {
         .is_some_and(|fname| exe_names.iter().any(|t| fname.eq_ignore_ascii_case(t)))
 }
 
+#[cfg(feature = "private-ext")]
 fn is_valid_win_path_byte(b: u8) -> bool {
     b >= 0x20 && !matches!(b, b'"' | b'<' | b'>' | b'|' | b'*' | b'?')
 }
 
+#[cfg(feature = "private-ext")]
 fn extract_lnk_target_exe(bytes: &[u8], exe_names: &[&str]) -> Option<PathBuf> {
     if bytes.len() < 76 || bytes[0..4] != [0x4C, 0x00, 0x00, 0x00] {
         return None;
@@ -457,6 +476,7 @@ fn extract_lnk_target_exe(bytes: &[u8], exe_names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "private-ext")]
 fn find_lnk_target_in_dir(root: &Path, exe_names: &[&str], max_files: usize) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     let mut checked = 0usize;
@@ -609,6 +629,7 @@ pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: false,
         },
+        #[cfg(feature = "private-ext")]
         HubServiceProfile {
             id: "c1-proxy".into(),
             name: "C1 本地代理网关".into(),
@@ -622,6 +643,7 @@ pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
             guide_url: None,
             pinned_in_menu: false,
         },
+        #[cfg(feature = "private-ext")]
         HubServiceProfile {
             id: "magpie-codex".into(),
             name: "Magpie Codex 网关".into(),
@@ -689,10 +711,15 @@ pub fn build_fast_service_lights(
                 s.spawn(move || {
                     let short_name = match prof.id.as_str() {
                         "muse-mcp" => "云电脑".to_string(),
+                        #[cfg(feature = "private-ext")]
                         "cmdc-pak" => "pak".to_string(),
+                        #[cfg(feature = "private-ext")]
                         "hark-gateway" => "hark".to_string(),
+                        #[cfg(feature = "private-ext")]
                         "cmdc-pool" => "cmdc".to_string(),
+                        #[cfg(feature = "private-ext")]
                         "c1-proxy" => "c1".to_string(),
+                        #[cfg(feature = "private-ext")]
                         "magpie-codex" => "magpie".to_string(),
                         "antigravity-usage-monitor" => "用量".to_string(),
                         _ => prof.name.chars().take(4).collect(),
@@ -899,6 +926,7 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
     })
 }
 
+#[cfg(feature = "private-ext")]
 pub fn run_cmdc_quick_action(
     action: &str,
     workspace_dir: Option<&Path>,
@@ -980,10 +1008,15 @@ pub fn run_cmdc_quick_action(
 
 fn resolve_remote_tool_aliases(id: &str) -> &'static [&'static str] {
     match id {
+        #[cfg(feature = "private-ext")]
         "cmdc-pak" => &["cmdc-pak", "pak"],
+        #[cfg(feature = "private-ext")]
         "hark-gateway" => &["hark-gateway", "hark"],
+        #[cfg(feature = "private-ext")]
         "cmdc-pool" => &["cmdc-pool", "cmdc"],
+        #[cfg(feature = "private-ext")]
         "c1-proxy" => &["c1-proxy", "c1"],
+        #[cfg(feature = "private-ext")]
         "magpie-codex" => &["magpie-codex", "magpie"],
         "antigravity-usage-monitor" => &["antigravity-usage-monitor", "usage-monitor", "aum"],
         _ => &[],

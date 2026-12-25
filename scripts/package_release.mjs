@@ -82,6 +82,9 @@ const exePath = exeOverride
   : path.join(root, 'release-portable', 'LingoHub.exe');
 assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
 
+const publicDistAudit = process.argv.includes('--public-dist') || process.env.VITE_PUBLIC_DIST === '1';
+const allowL3Size = process.argv.includes('--allow-l3-size') || process.env.ALLOW_L3_SIZE === '1';
+
 function auditReleaseBinary(binPath) {
   const buf = fs.readFileSync(binPath);
   const ascii = buf.toString('latin1');
@@ -114,6 +117,23 @@ function auditReleaseBinary(binPath) {
   if (runtimeUser && runtimeUser.length >= 4 && !/^(root|user|admin|runner)$/i.test(runtimeUser)) {
     forbiddenNeedles.push({ label: 'runtime_username', value: runtimeUser, ci: false });
   }
+  if (publicDistAudit) {
+    for (const token of [
+      'StarTokenC1Connect',
+      'StarToken',
+      'Hark账号指挥台',
+      'hark-gateway',
+      'cmdc-pak',
+      'cmdc-pool',
+      'magpie-codex',
+      'magpie-windows-amd64',
+      'lingo-media-scrub',
+      'haoran168',
+      'dafeiyu',
+    ]) {
+      forbiddenNeedles.push({ label: `public_dist_${token}`, value: token, ci: true });
+    }
+  }
 
   for (const item of forbiddenNeedles) {
     const needle = item.ci ? item.value.toLowerCase() : item.value;
@@ -135,8 +155,9 @@ assert.ok(
   /MIT License/.test(thirdPartyText)
     && /0kzh\/glisse/.test(thirdPartyText)
     && /Sword-New-New\/Gemini-Bridge/.test(thirdPartyText)
-    && /zexadev\/gemini-web2api-go/.test(thirdPartyText),
-  'THIRD_PARTY_NOTICES.md must preserve MIT license notices for 0kzh/glisse, Sword-New-New/Gemini-Bridge, and zexadev/gemini-web2api-go',
+    && /zexadev\/gemini-web2api-go/.test(thirdPartyText)
+    && /Seokwoooo\/lucian-uxui-prompt/.test(thirdPartyText),
+  'THIRD_PARTY_NOTICES.md must preserve MIT license notices for 0kzh/glisse, Sword-New-New/Gemini-Bridge, zexadev/gemini-web2api-go, and Seokwoooo/lucian-uxui-prompt',
 );
 
 const outDirOverride = getCliArgValue('--out-dir');
@@ -171,8 +192,8 @@ const quickStartTxt = [
   '',
   '【3 步上手核心功能】',
   '1. 启动后桌面会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」，点击即可打开主面板（支持 4 套液态玻璃皮肤与原生缩放）。',
-  '2. 点「选文件夹」挑选一个你想交给 AI 处理的文件夹（默认「改文件前先问我」，也可切到「只让 AI 看」）。',
-  '   * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「不同意」「始终允许此文件夹 / 允许同类命令」「同意这一次」），45 秒内点同意同轮直出结果。',
+  '2. 点「选文件夹」挑选一个你想交给 AI 处理的文件夹（默认「写入前确认」，也可切到「仅只读」或按需开启「自动批准写入」/「全自动模式」）。',
+  '   * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「拒绝」「始终允许此文件夹 / 允许同类命令」「仅本次允许」），45 秒内点允许同轮直出结果。',
   '   * 想随时暂停全部远程连接，点击主面板或菜单里的「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。',
   '3. 点「连接向导」即可按需接入：',
   '   * 连 Muse 云电脑：可选「装 Tailscale（网址固定最稳）」或「免注册线路（10 秒就通）」，连绿后一键复制连接地址；',
@@ -184,7 +205,7 @@ const quickStartTxt = [
   '【安全、便携与排障说明】',
   '- 本软件为「智枢 试验版」内部受邀体验版，仅限受邀人员直接运行体验；',
   '- 已开启防调试、防拆包改造及核心资源完整性校验，严禁反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发。',
-  '- 同目录下的 portable.flag 代表绿色便携模式：所有配置、本地加密凭据与「后悔药」快照都存在同级 data 文件夹里，不写入系统注册表；不想用了直接删掉整个文件夹即可。',
+  '- 同目录下的 portable.flag 代表绿色便携模式：所有配置、本地加密凭据与「变更历史与撤回」快照都存在同级 data 文件夹里，不写入系统注册表；不想用了直接删掉整个文件夹即可。',
   '- 切勿把你自己运行后生成的配置或加密凭据文件发给他人，以免个人配置与连接密码外泄。',
   '- 本机读取 DSH / Z Code / Pinky 密钥仅在本机加密存储与本地调用，不上传无关第三方、不写日志。',
   '- 遇到连不上时，可先对照 docs/新手教程/4-连不上怎么办-8条自查表.txt，或在主面板「设置 -> 常规与快捷键 -> 运行日志（已脱敏）」点「复制脱敏诊断摘要」（会自动隐藏全部密码与密钥）发给提供方排障。',
@@ -416,7 +437,7 @@ zipDir(liteStage, liteZip);
 const liteEntries = assertCleanZip(liteZip, { allowCloudflaredBin: false, allowExtensionDir: false });
 const liteZipBytes = fs.statSync(liteZip).size;
 assert.ok(
-  liteZipBytes > 0 && liteZipBytes <= MAX_LITE_ZIP_BYTES,
+  liteZipBytes > 0 && (allowL3Size || liteZipBytes <= MAX_LITE_ZIP_BYTES),
   `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (> ${MAX_LITE_ZIP_BYTES} bytes / 5 MiB limit)`,
 );
 

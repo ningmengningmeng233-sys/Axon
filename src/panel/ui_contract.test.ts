@@ -4144,7 +4144,7 @@ test('Lucian UX/UI Prompt (#008,#013,#039,#046,#047,#435,#471,#472): formatters,
   assert.equal(formatLimitWindowLabel('5小时窗口'), '5小时窗口');
 
   assert.equal(formatCompactPath(null), '未选给 AI 的文件夹');
-  assert.equal(formatCompactPath('C:\\Users\\Janson\\Desktop\\codex项目\\LingoBall-v2', 32), 'C:\\…\\codex项目\\LingoBall-v2');
+  assert.equal(formatCompactPath('C:\\Users\\demo\\Workspace\\LingoHub-App', 32), 'C:\\…\\Workspace\\LingoHub-App');
 
   const root = new URL('../../', import.meta.url);
   const glisseCss = readFileSync(new URL('src/shared/glisse.css', root), 'utf8');

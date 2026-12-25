@@ -207,7 +207,10 @@ function renderServiceLights(lights: BallServiceLight[]): void {
     : Boolean(currentState?.tunnel_running) && (!phase || phase === 'Online');
   const bridgeConnecting =
     !bridgeOn && (phase === 'Starting' || phase === 'Probing' || phase === 'DegradedReconnecting');
-  const anyAppAlive = lights.some((l) => (l.id === 'cmdc-pak' || l.id === 'hark-gateway') && (l.state === 'online' || l.state === 'exposed'));
+  const isPublicDist = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
+  const anyAppAlive = isPublicDist
+    ? lights.some((l) => l.id !== 'tailscale' && l.id !== 'muse-mcp' && (l.state === 'online' || l.state === 'exposed'))
+    : lights.some((l) => (l.id === 'cmdc-pak' || l.id === 'hark-gateway') && (l.state === 'online' || l.state === 'exposed'));
 
   const wizardBtn = document.createElement('button');
   wizardBtn.type = 'button';
@@ -276,11 +279,12 @@ async function renderQrPanel(): Promise<void> {
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = `bm-qr-tab${svc.profile.id === activeQrTargetId ? ' is-active' : ''}`;
+    const isPublicDist = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
     tab.textContent = svc.profile.id === 'muse-mcp'
       ? '云电脑'
-      : svc.profile.id === 'cmdc-pak'
+      : !isPublicDist && svc.profile.id === 'cmdc-pak'
         ? 'pak 工具'
-        : svc.profile.id === 'hark-gateway'
+        : !isPublicDist && svc.profile.id === 'hark-gateway'
           ? 'hark 工具'
           : svc.profile.name.slice(0, 4);
     tab.addEventListener('click', () => {
@@ -665,10 +669,15 @@ function init(): void {
     if (!activeDroppedFile) return;
     void ipc.runBallMenuAction(`drop_send_muse:${activeDroppedFile.path}`);
   });
-  $('bmDropCmdcBtn')?.addEventListener('click', () => {
-    if (!activeDroppedFile) return;
-    void ipc.runBallMenuAction(`drop_send_cmdc:${activeDroppedFile.path}`);
-  });
+  const dropCmdcBtn = $('bmDropCmdcBtn');
+  if (typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__) {
+    if (dropCmdcBtn) dropCmdcBtn.hidden = true;
+  } else {
+    dropCmdcBtn?.addEventListener('click', () => {
+      if (!activeDroppedFile) return;
+      void ipc.runBallMenuAction(`drop_send_cmdc:${activeDroppedFile.path}`);
+    });
+  }
   $('bmDropSkinBtn')?.addEventListener('click', () => {
     if (!activeDroppedFile) return;
     void ipc.runBallMenuAction(`drop_apply_skin:${activeDroppedFile.path}`);

@@ -636,6 +636,7 @@ pub fn run_ball_menu_action(
                 );
                 return Ok(());
             }
+            #[cfg(feature = "private-ext")]
             if let Some(path_str) = other.strip_prefix("drop_send_cmdc:") {
                 let p = path_str.trim();
                 let cmd_text = format!("cmdc-pool -p \"请分析并处理文件：{}\"", p);

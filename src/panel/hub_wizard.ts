@@ -278,12 +278,16 @@ function isSafeDlUrl(raw?: string | null): raw is string {
   }
 }
 
-const TOOL_ALIASES: Record<string, string[]> = {
-  'cmdc-pak': ['cmdc-pak', 'pak'],
-  'hark-gateway': ['hark-gateway', 'hark'],
-  'cmdc-pool': ['cmdc-pool', 'cmdc'],
-  'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'],
-};
+const IS_PUBLIC_DIST = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
+
+const TOOL_ALIASES: Record<string, string[]> = IS_PUBLIC_DIST
+  ? { 'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'] }
+  : {
+      'cmdc-pak': ['cmdc-pak', 'pak'],
+      'hark-gateway': ['hark-gateway', 'hark'],
+      'cmdc-pool': ['cmdc-pool', 'cmdc'],
+      'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'],
+    };
 
 function resolveToolDownloadInfo(prof: HubServiceProfile, rc: RemoteConfigState | null): { url: string | null; desc: string } {
   let url = isSafeDlUrl(prof.guide_url) ? prof.guide_url : null;
@@ -411,47 +415,63 @@ function normalizeView(raw?: HubTabId): HubViewId {
   return 'home';
 }
 
-export const EXTRA_GATEWAY_PRESETS: readonly HubServiceProfile[] = [
-  {
-    id: 'c1-proxy',
-    name: '绿 C1 代理网关',
-    kind: 'local_http',
-    port: 18080,
-    launch_path: null,
-    launch_args: [],
-    exposure: 'none',
-    tailscale_port: 0,
-    description: '本机 StarTokenC1Connect 代理状态监控与一键启动（仅本机 18080）',
-    guide_url: null,
-    pinned_in_menu: false,
-  },
-  {
-    id: 'magpie-codex',
-    name: 'Magpie Codex 网关',
-    kind: 'local_http',
-    port: 3425,
-    launch_path: null,
-    launch_args: [],
-    exposure: 'none',
-    tailscale_port: 0,
-    description: '本机 Magpie Codex 代理状态监控与一键启动（仅本机 3425）',
-    guide_url: null,
-    pinned_in_menu: false,
-  },
-  {
-    id: 'antigravity-usage-monitor',
-    name: 'Antigravity 用量监控',
-    kind: 'local_http',
-    port: 8788,
-    launch_path: null,
-    launch_args: [],
-    exposure: 'none',
-    tailscale_port: 0,
-    description: 'Antigravity 实时速率/上下文/5h与周配额面板（仅本机 8788）',
-    guide_url: 'https://github.com/yuhuan-dev/antigravity-usage-monitor',
-    pinned_in_menu: false,
-  },
-];
+export const EXTRA_GATEWAY_PRESETS: readonly HubServiceProfile[] = IS_PUBLIC_DIST
+  ? [
+      {
+        id: 'antigravity-usage-monitor',
+        name: 'Antigravity 用量监控',
+        kind: 'local_http',
+        port: 8788,
+        launch_path: null,
+        launch_args: [],
+        exposure: 'none',
+        tailscale_port: 0,
+        description: 'Antigravity 实时速率/上下文/5h与周配额面板（仅本机 8788）',
+        guide_url: 'https://github.com/yuhuan-dev/antigravity-usage-monitor',
+        pinned_in_menu: false,
+      },
+    ]
+  : [
+      {
+        id: 'c1-proxy',
+        name: '绿 C1 代理网关',
+        kind: 'local_http',
+        port: 18080,
+        launch_path: null,
+        launch_args: [],
+        exposure: 'none',
+        tailscale_port: 0,
+        description: '本机 StarTokenC1Connect 代理状态监控与一键启动（仅本机 18080）',
+        guide_url: null,
+        pinned_in_menu: false,
+      },
+      {
+        id: 'magpie-codex',
+        name: 'Magpie Codex 网关',
+        kind: 'local_http',
+        port: 3425,
+        launch_path: null,
+        launch_args: [],
+        exposure: 'none',
+        tailscale_port: 0,
+        description: '本机 Magpie Codex 代理状态监控与一键启动（仅本机 3425）',
+        guide_url: null,
+        pinned_in_menu: false,
+      },
+      {
+        id: 'antigravity-usage-monitor',
+        name: 'Antigravity 用量监控',
+        kind: 'local_http',
+        port: 8788,
+        launch_path: null,
+        launch_args: [],
+        exposure: 'none',
+        tailscale_port: 0,
+        description: 'Antigravity 实时速率/上下文/5h与周配额面板（仅本机 8788）',
+        guide_url: 'https://github.com/yuhuan-dev/antigravity-usage-monitor',
+        pinned_in_menu: false,
+      },
+    ];
 
 export function mergeHubPresets(base: readonly HubServiceProfile[] = []): HubServiceProfile[] {
   const out = [...base];
@@ -679,7 +699,7 @@ export function initHubWizard(opts: {
       mkTaskCard(
         'apps',
         '本机网关与常用工具',
-        '统一看 hark / pak / cmdc / C1 / Magpie 启停与手机访问。',
+        IS_PUBLIC_DIST ? '统一管理本机常用网关与自定义端口启停及手机访问。' : '统一看 hark / pak / cmdc / C1 / Magpie 启停与手机访问。',
         runningApps.length > 0 ? `${runningApps.length} 项在线` : '一键管理',
         runningApps.length > 0 ? 'is-ok' : '',
         'apps',
@@ -1624,7 +1644,13 @@ export function initHubWizard(opts: {
 
   const renderAppsView = (snap: HubSnapshot, root: HTMLElement) => {
     root.append(
-      el('p', 'hub-lead', '统一查看 hark、pak、cmdc、C1、Magpie 等本机端口红绿灯，支持一键启停或转发给手机访问。'),
+      el(
+        'p',
+        'hub-lead',
+        IS_PUBLIC_DIST
+          ? '统一查看本机 HTTP 网关与自定义端口状态，支持一键启停或转发给手机安全访问。'
+          : '统一查看 hark、pak、cmdc、C1、Magpie 等本机端口红绿灯，支持一键启停或转发给手机访问。',
+      ),
     );
 
     if (activeQrRes) renderInlineQrBanner(root);
@@ -1654,7 +1680,7 @@ export function initHubWizard(opts: {
       if (dlInfo.desc) card.append(el('p', HH, dlInfo.desc));
 
       const row = el('div', HR);
-      if (prof.kind === 'cli_tool') {
+      if (!IS_PUBLIC_DIST && prof.kind === 'cli_tool') {
         const runCmdc = (id: string, action: string, keepOut: boolean) => async () => {
           const r = await ipc.hubServiceAction(prof.id, action);
           if (keepOut) cmdcOut = r.detail || r.message;

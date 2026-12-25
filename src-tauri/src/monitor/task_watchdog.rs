@@ -334,7 +334,13 @@ pub fn is_foreground_matching_tool(tool_id: &str, fg: Option<&(String, String)>)
                 || (is_terminal_exe(exe) && title.contains("claude"))
         }
         "codex" => title.contains("codex"),
-        "commandcode" => title.contains("cmdc") || title.contains("command code"),
+        "commandcode" => {
+            #[cfg(feature = "private-ext")]
+            let hit = title.contains("cmdc") || title.contains("command code");
+            #[cfg(not(feature = "private-ext"))]
+            let hit = title.contains("command code");
+            hit
+        }
         _ => false,
     }
 }

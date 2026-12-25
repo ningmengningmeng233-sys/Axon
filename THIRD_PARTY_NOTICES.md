@@ -243,3 +243,35 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## 10. Lucian UX/UI Prompt (`Seokwoooo/lucian-uxui-prompt`)
+
+- **Repository**: https://github.com/Seokwoooo/lucian-uxui-prompt (Web: https://lucianlabs.dev/uxui-prompt/)
+- **License**: MIT License
+- **Usage in LingoHub**: Zero-dependency interaction craft patterns (`#008` copy-to-check SVG morph, `#013` elastic stretchy switch, `#039` sliding pill tabs, `#046` highlighted command palette, `#047` period segmented control, `#435` stacking interactive progress toasts, `#455` tool call security approval dialog craft, `#471` tactile 3D keycaps, and `#472` hover-swell segmented breakdown meter) adapted into LingoHub's design tokens across `src/shared/glisse.css`, `src/shared/ui_moments.ts`, `src/panel/`, `src/dashboard/`, and `src/approve/`.
+
+```text
+MIT License
+
+Copyright (c) 2026 Seokwoooo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

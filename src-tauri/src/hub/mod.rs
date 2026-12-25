@@ -28,10 +28,11 @@ pub use pinky::{
 };
 pub use probe::{generate_qr_svg, probe_hub_url};
 pub use proxy_gate::{detect_lan_ipv4_addrs, GateInfo, LanGatekeeperManager};
+#[cfg(feature = "private-ext")]
+pub use services::run_cmdc_quick_action;
 pub use services::{
     auto_detect_service_path, beginner_service_presets, build_fast_service_lights,
-    detect_service_executable, is_local_port_open, run_cmdc_quick_action, service_process_hints,
-    start_local_service,
+    detect_service_executable, is_local_port_open, service_process_hints, start_local_service,
 };
 pub use tailscale::{
     choose_tailscale_port, collect_tailscale_ports_to_close, expose_service_tailscale,

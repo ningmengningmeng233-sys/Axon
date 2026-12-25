@@ -6,15 +6,18 @@ const enableB04Raw = process.env.VITE_ENABLE_B04 ?? (fusionTier === 'L2' || fusi
 const enableP1Raw = process.env.VITE_ENABLE_P1 ?? (fusionTier === 'L3' ? '1' : '0');
 const enableB04 = enableB04Raw === '1' || enableB04Raw === 'true';
 const enableP1 = enableP1Raw === '1' || enableP1Raw === 'true';
+const publicDist = process.env.VITE_PUBLIC_DIST === '1' || process.env.VITE_PUBLIC_DIST === 'true';
 
 export default defineConfig({
   clearScreen: false,
   define: {
     __FUSION_ENABLE_B04__: JSON.stringify(enableB04),
     __FUSION_ENABLE_P1__: JSON.stringify(enableP1),
+    __LINGO_PUBLIC_DIST__: JSON.stringify(publicDist),
     'import.meta.env.VITE_FUSION_TIER': JSON.stringify(fusionTier),
     'import.meta.env.VITE_ENABLE_B04': JSON.stringify(enableB04),
     'import.meta.env.VITE_ENABLE_P1': JSON.stringify(enableP1),
+    'import.meta.env.VITE_PUBLIC_DIST': JSON.stringify(publicDist),
   },
   esbuild: { legalComments: 'none', drop: ['console', 'debugger'] },
   plugins: [

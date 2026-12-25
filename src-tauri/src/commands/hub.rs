@@ -211,6 +211,7 @@ pub async fn hub_service_action(
     } else {
         prof.port
     };
+    #[cfg(feature = "private-ext")]
     let ws_dir = state
         .config
         .read()
@@ -353,6 +354,7 @@ pub async fn hub_service_action(
             }
             Ok(res)
         }
+        #[cfg(feature = "private-ext")]
         "cmdc_status" | "cmdc_reset" | "cmdc_terminal" => {
             let sub = match act.as_str() {
                 "cmdc_status" => "status",

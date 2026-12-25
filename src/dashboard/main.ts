@@ -329,7 +329,8 @@ async function boot(): Promise<void> {
 
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
   const overviewPane = byId('overviewPane');
-  if (overviewPane && !byId('dashWebQuotaHost')) {
+  const isPublicDist = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
+  if (!isPublicDist && overviewPane && !byId('dashWebQuotaHost')) {
     const wqHost = domEl('div');
     wqHost.id = 'dashWebQuotaHost';
     overviewPane.appendChild(wqHost);

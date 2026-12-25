@@ -58,6 +58,8 @@ import {
   setCurView,
 } from './ctx.ts';
 
+const IS_PUBLIC_DIST = typeof __LINGO_PUBLIC_DIST__ === 'boolean' && __LINGO_PUBLIC_DIST__;
+
 export type WebQuotaMod = typeof import('./webquota_view.ts');
 export type AnalyticsMod = typeof import('./analytics_views.ts');
 
@@ -83,7 +85,9 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   let watchdogBusy = false;
 
   const ensureWebQuotaMod = () =>
-    loadLazy(() => webQuotaModPromise, (p) => { webQuotaModPromise = p; }, () => import('./webquota_view.ts'), '加载网页额度模块失败', failMsg);
+    IS_PUBLIC_DIST
+      ? Promise.resolve(null)
+      : loadLazy(() => webQuotaModPromise, (p) => { webQuotaModPromise = p; }, () => import('./webquota_view.ts'), '加载网页额度模块失败', failMsg);
   const ensureAnalyticsViews = () =>
     loadLazy(() => analyticsModPromise, (p) => { analyticsModPromise = p; }, () => import('./analytics_views.ts'), '加载用量分析模块失败', failMsg);
   const withAnalytics = (fn: (m: AnalyticsMod) => void): void => {
@@ -242,16 +246,25 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   const cmdPalette = createCommandPalette((): CommandPaletteItem[] => {
     const tbItems = buildToolboxItems(getToolboxInput());
     const a = getToolboxActions();
-    const kw: Record<string, string> = {
-      'local-gateways': 'gateway 代理 端口 18080 3425',
-      webquota: 'webquota',
-      'env-shield': 'env shield 可信网络',
-      'hub-wizard': 'hub wizard tailscale muse 配对',
-      fingerprint: 'fingerprint',
-      watchdog: 'watchdog 开关',
-      'undo-sessions': 'undo sessions 记录',
-      'orb-rules': 'orb rules 规矩 ignore 窗口',
-    };
+    const kw: Record<string, string> = IS_PUBLIC_DIST
+      ? {
+          'local-gateways': 'gateway 代理 端口 本地服务',
+          'hub-wizard': 'hub wizard tailscale muse 配对',
+          fingerprint: 'fingerprint',
+          watchdog: 'watchdog 开关',
+          'undo-sessions': 'undo sessions 记录',
+          'orb-rules': 'orb rules 规矩 ignore 窗口',
+        }
+      : {
+          'local-gateways': 'gateway 代理 端口 18080 3425',
+          webquota: 'webquota',
+          'env-shield': 'env shield 可信网络',
+          'hub-wizard': 'hub wizard tailscale muse 配对',
+          fingerprint: 'fingerprint',
+          watchdog: 'watchdog 开关',
+          'undo-sessions': 'undo sessions 记录',
+          'orb-rules': 'orb rules 规矩 ignore 窗口',
+        };
     const isLight = s.app.theme_preset === 'daylight-crystal';
     return [
       ...tbItems.map((it) => ({
@@ -327,6 +340,12 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   };
 
   const renderHomeWebQuotaCard = () => {
+    if (IS_PUBLIC_DIST) {
+      const card = byId('card-webquota');
+      if (card) card.hidden = true;
+      renderAllToolboxes();
+      return;
+    }
     void ensureWebQuotaMod().then((mod) => {
       mod?.renderWebQuotaHomeCard(byId('card-webquota'), s.wq, {
         onOpenManage: () => switchPanelView('webquota'),
@@ -347,6 +366,12 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   };
 
   const refreshHomeWebQuota = async () => {
+    if (IS_PUBLIC_DIST) {
+      const card = byId('card-webquota');
+      if (card) card.hidden = true;
+      renderAllToolboxes();
+      return;
+    }
     const seq = ++webquotaReqSeq;
     try {
       const [wqRes, esRes] = await Promise.allSettled([ipc.getWebQuotaStatus(), ipc.envShieldSnapshot()]);
