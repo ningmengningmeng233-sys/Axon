@@ -799,25 +799,27 @@ mod tests {
 
     #[test]
     fn exposure_none_blocks_tailscale_connect_and_port_allocation() {
-        let target = if crate::ext::IS_PERSONAL_CHANNEL {
-            "c1-proxy"
-        } else {
-            "antigravity-usage-monitor"
-        };
-        let c1 = beginner_service_presets()
-            .into_iter()
-            .find(|p| p.id == target)
-            .unwrap();
-        assert_eq!(c1.exposure, "none");
-        assert!(choose_tailscale_port(&c1, c1.port, "serve", &[]).is_err());
-        assert!(choose_tailscale_port(&c1, c1.port, "funnel", &[]).is_err());
-        assert!(expose_service_tailscale(&c1, c1.port, "serve").is_err());
-        let connect_res = connect_service_tailscale_stage(&c1, c1.port, c1.port, true);
-        assert!(!connect_res.ok);
-        assert_eq!(connect_res.step, "error");
-        assert_eq!(
-            connect_res.local_url.as_deref(),
-            Some(format!("http://127.0.0.1:{}", c1.port).as_str())
-        );
+        let mut targets = vec!["antigravity-usage-monitor", "dreamskin-prism"];
+        if crate::ext::IS_PERSONAL_CHANNEL {
+            targets.push("c1-proxy");
+        }
+        let presets = beginner_service_presets();
+        for target in targets {
+            let svc = presets
+                .iter()
+                .find(|p| p.id == target)
+                .unwrap_or_else(|| panic!("missing preset: {}", target));
+            assert_eq!(svc.exposure, "none", "preset {} must be exposure=none", target);
+            assert!(choose_tailscale_port(svc, svc.port, "serve", &[]).is_err());
+            assert!(choose_tailscale_port(svc, svc.port, "funnel", &[]).is_err());
+            assert!(expose_service_tailscale(svc, svc.port, "serve").is_err());
+            let connect_res = connect_service_tailscale_stage(svc, svc.port, svc.port, true);
+            assert!(!connect_res.ok);
+            assert_eq!(connect_res.step, "error");
+            assert_eq!(
+                connect_res.local_url.as_deref(),
+                Some(format!("http://127.0.0.1:{}", svc.port).as_str())
+            );
+        }
     }
 }

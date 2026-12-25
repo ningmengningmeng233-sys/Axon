@@ -249,6 +249,23 @@ pub(crate) fn antigravity_usage_monitor_profile() -> HubServiceProfile {
     }
 }
 
+pub(crate) fn dreamskin_prism_profile() -> HubServiceProfile {
+    HubServiceProfile {
+        id: "dreamskin-prism".to_string(),
+        name: "梦境换肤 Prism".to_string(),
+        kind: "local_http".to_string(),
+        port: 17420,
+        launch_path: None,
+        launch_args: Vec::new(),
+        exposure: "none".to_string(),
+        tailscale_port: 0,
+        description: "跨 13 端动态壁纸、液态玻璃、莱茵终端与护眼换肤独立伴侣工作台（仅本机 17420）"
+            .to_string(),
+        guide_url: None,
+        pinned_in_menu: false,
+    }
+}
+
 pub fn default_hub_services() -> Vec<HubServiceProfile> {
     let mut services = vec![HubServiceProfile {
         id: "muse-mcp".to_string(),
@@ -265,6 +282,7 @@ pub fn default_hub_services() -> Vec<HubServiceProfile> {
     }];
     services.extend(crate::ext::default_private_hub_services());
     services.push(antigravity_usage_monitor_profile());
+    services.push(dreamskin_prism_profile());
     services
 }
 

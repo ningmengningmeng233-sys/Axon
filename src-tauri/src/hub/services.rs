@@ -58,6 +58,8 @@ pub fn auto_detect_service_path(profile: &HubServiceProfile) -> Option<PathBuf> 
 pub fn service_process_hints(service_id: &str) -> &'static [&'static str] {
     match service_id {
         "antigravity-usage-monitor" => &["standalone.mjs"],
+        // 仅用于 detect_service_executable_with_roots 的非空门控；实际路径探测走 detect_dreamskin_prism_entry_with_roots
+        "dreamskin-prism" => &["main.mjs", "studio-daemon.mjs", "install.mjs"],
         other => crate::ext::private_service_process_hints(other),
     }
 }
@@ -104,6 +106,16 @@ pub(crate) fn detect_service_executable_with_roots(
             let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
             let home = dirs::home_dir();
             detect_usage_monitor_standalone_with_roots(
+                roaming.as_deref(),
+                home.as_deref(),
+                desktop_dir,
+                doc_dir,
+            )
+        }
+        "dreamskin-prism" => {
+            let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+            let home = dirs::home_dir();
+            detect_dreamskin_prism_entry_with_roots(
                 roaming.as_deref(),
                 home.as_deref(),
                 desktop_dir,
@@ -220,6 +232,238 @@ pub(crate) fn usage_monitor_launch_args_for(
     args
 }
 
+fn is_prism_studio_main(path: &Path) -> bool {
+    let file_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("main.mjs"));
+    let parent_ok = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("prism_studio"));
+    let grand_ok = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("sidecars"));
+    file_ok && parent_ok && grand_ok
+}
+
+fn collect_dreamskin_candidate_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .take(SHALLOW_SCAN_MAX_DIRS / 2)
+        .flatten()
+        .filter(|ent| {
+            ent.file_type().is_ok_and(|t| t.is_dir())
+                && ent
+                    .file_name()
+                    .to_str()
+                    .map(|n| n.to_ascii_lowercase())
+                    .is_some_and(|lower| {
+                        lower == "dreamskin-prism"
+                            || lower == "mengjinghuanfu"
+                            || lower.starts_with("dreamskin-prism-")
+                            || lower.starts_with("mengjinghuanfu-")
+                    })
+        })
+        .map(|ent| ent.path())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+pub(crate) fn detect_dreamskin_prism_entry_with_roots(
+    roaming_app_data: Option<&Path>,
+    home_dir: Option<&Path>,
+    desktop_dir: Option<&Path>,
+    doc_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut plugin_roots: Vec<PathBuf> = Vec::new();
+    if let Some(roaming) = roaming_app_data {
+        plugin_roots.push(
+            roaming
+                .join("AGY Lab")
+                .join("gemini")
+                .join("config")
+                .join("plugins")
+                .join("dreamskin-prism"),
+        );
+    }
+    if let Some(home) = home_dir {
+        plugin_roots.push(
+            home.join(".gemini")
+                .join("config")
+                .join("plugins")
+                .join("dreamskin-prism"),
+        );
+        plugin_roots.push(
+            home.join(".gemini")
+                .join("antigravity")
+                .join("plugins")
+                .join("dreamskin-prism"),
+        );
+    }
+
+    // 1. 优先三处标准插件目录下的 sidecars/prism_studio/main.mjs（内置单守护防脑裂反代）
+    for root in &plugin_roots {
+        let sidecar = root.join("sidecars").join("prism_studio").join("main.mjs");
+        if sidecar.is_file() {
+            return Some(sidecar);
+        }
+    }
+    // 2. 其次以上三目录下 src/studio-daemon.mjs
+    for root in &plugin_roots {
+        let daemon = root.join("src").join("studio-daemon.mjs");
+        if daemon.is_file() {
+            return Some(daemon);
+        }
+    }
+    // 3. desktop_dir / doc_dir 直接目录名与候选子目录有界浅扫（sidecar 优先于 studio-daemon，不受无关目录短路）
+    let user_roots: Vec<&Path> = [desktop_dir, doc_dir].into_iter().flatten().collect();
+    for root in &user_roots {
+        for sub in ["dreamskin-prism", "mengjinghuanfu"] {
+            let direct_sidecar = root
+                .join(sub)
+                .join("sidecars")
+                .join("prism_studio")
+                .join("main.mjs");
+            if direct_sidecar.is_file() {
+                return Some(direct_sidecar);
+            }
+        }
+    }
+    let mut shared_budget = SHALLOW_SCAN_MAX_DIRS / 2;
+    let candidate_dirs: Vec<PathBuf> = user_roots
+        .iter()
+        .flat_map(|root| collect_dreamskin_candidate_dirs(root))
+        .collect();
+    for cand in &candidate_dirs {
+        let direct_sidecar = cand.join("sidecars").join("prism_studio").join("main.mjs");
+        if direct_sidecar.is_file() {
+            return Some(direct_sidecar);
+        }
+        if shared_budget > 0 {
+            if let Some(found) = find_shallow_file_matching_capped(
+                cand,
+                &["main.mjs"],
+                4,
+                &mut shared_budget,
+                is_prism_studio_main,
+            ) {
+                return Some(found);
+            }
+        }
+    }
+    for root in &user_roots {
+        for sub in ["dreamskin-prism", "mengjinghuanfu"] {
+            let direct_daemon = root.join(sub).join("src").join("studio-daemon.mjs");
+            if direct_daemon.is_file() {
+                return Some(direct_daemon);
+            }
+        }
+    }
+    for cand in &candidate_dirs {
+        let direct_daemon = cand.join("src").join("studio-daemon.mjs");
+        if direct_daemon.is_file() {
+            return Some(direct_daemon);
+        }
+        if shared_budget > 0 {
+            if let Some(found) = find_shallow_file_matching_capped(
+                cand,
+                &["studio-daemon.mjs"],
+                4,
+                &mut shared_budget,
+                |_| true,
+            ) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn dreamskin_launch_plan_for(
+    script_path: &Path,
+    port: u16,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let port_str = port.to_string();
+    let file_name = script_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match file_name.as_str() {
+        "main.mjs" => (
+            Vec::new(),
+            vec![
+                ("PORT", port_str.clone()),
+                ("ANTIGRAVITY_SIDECAR_PORT", port_str),
+            ],
+        ),
+        "studio-daemon.mjs" => (
+            vec!["--port".to_string(), port_str.clone()],
+            vec![("DREAMSKIN_STUDIO_PORT", port_str)],
+        ),
+        "install.mjs" => (
+            vec![
+                "studio".to_string(),
+                "--port".to_string(),
+                port_str,
+                "--no-open".to_string(),
+            ],
+            Vec::new(),
+        ),
+        // 用户自定义或改名入口脚本兜底：默认沿用 sidecar 端口环境变量约定
+        _ => (
+            Vec::new(),
+            vec![
+                ("PORT", port_str.clone()),
+                ("ANTIGRAVITY_SIDECAR_PORT", port_str),
+            ],
+        ),
+    }
+}
+
+pub(crate) fn dreamskin_effective_launch(
+    script_path: &Path,
+    port: u16,
+    custom_args: &[String],
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let (mut default_args, envs) = dreamskin_launch_plan_for(script_path, port);
+    let args = if custom_args.is_empty() {
+        default_args
+    } else {
+        let is_install_mjs = script_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("install.mjs"));
+        if is_install_mjs {
+            let has_explicit_port = custom_args
+                .iter()
+                .any(|arg| arg == "--port" || arg.starts_with("--port="));
+            if has_explicit_port {
+                custom_args.to_vec()
+            } else {
+                let extra = if custom_args.first().is_some_and(|a| a == "studio") {
+                    &custom_args[1..]
+                } else {
+                    custom_args
+                };
+                default_args.extend(extra.iter().cloned());
+                default_args
+            }
+        } else {
+            custom_args.to_vec()
+        }
+    };
+    (args, envs)
+}
+
 fn auto_detect_service_path_uncached(profile: &HubServiceProfile) -> Option<PathBuf> {
     detect_service_executable(&profile.id)
 }
@@ -230,6 +474,19 @@ pub(crate) fn find_shallow_file_capped(
     max_depth: usize,
     dir_budget: &mut usize,
 ) -> Option<PathBuf> {
+    find_shallow_file_matching_capped(root, names, max_depth, dir_budget, |_| true)
+}
+
+fn find_shallow_file_matching_capped<F>(
+    root: &Path,
+    names: &[&str],
+    max_depth: usize,
+    dir_budget: &mut usize,
+    predicate: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool + Copy,
+{
     if max_depth == 0 || *dir_budget == 0 || !root.is_dir() {
         return None;
     }
@@ -240,7 +497,7 @@ pub(crate) fn find_shallow_file_capped(
         let p = ent.path();
         if p.is_file() {
             if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                if names.iter().any(|target| fname.eq_ignore_ascii_case(target)) {
+                if names.iter().any(|target| fname.eq_ignore_ascii_case(target)) && predicate(&p) {
                     return Some(p);
                 }
             }
@@ -267,7 +524,9 @@ pub(crate) fn find_shallow_file_capped(
         if *dir_budget == 0 {
             break;
         }
-        if let Some(found) = find_shallow_file_capped(&sub, names, max_depth - 1, dir_budget) {
+        if let Some(found) =
+            find_shallow_file_matching_capped(&sub, names, max_depth - 1, dir_budget, predicate)
+        {
             return Some(found);
         }
     }
@@ -345,6 +604,7 @@ pub fn beginner_service_presets() -> Vec<HubServiceProfile> {
     ];
     list.extend(crate::ext::beginner_private_service_presets());
     list.push(crate::config::model::antigravity_usage_monitor_profile());
+    list.push(crate::config::model::dreamskin_prism_profile());
     list
 }
 
@@ -387,6 +647,7 @@ pub fn build_fast_service_lights(
                     let short_name = match prof.id.as_str() {
                         "muse-mcp" => "云电脑".to_string(),
                         "antigravity-usage-monitor" => "用量".to_string(),
+                        "dreamskin-prism" => "换肤".to_string(),
                         other => crate::ext::private_service_short_name(other)
                             .map(str::to_string)
                             .unwrap_or_else(|| prof.name.chars().take(4).collect()),
@@ -512,7 +773,7 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
         c
     } else if ext == "mjs" || ext == "js" {
         let node = find_in_path(&["node.exe", "node"]).ok_or_else(|| {
-            AppError::Config("未检测到 Node.js，请先安装 Node.js 22+ 后再启动该监控面板".into())
+            AppError::Config("未检测到 Node.js，请先安装 Node.js 22+ 后再启动该服务".into())
         })?;
         let mut c = hidden_command(&node);
         c.arg(&path);
@@ -525,7 +786,13 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
         hidden_command(&path)
     };
 
-    if !profile.launch_args.is_empty() {
+    if profile.id == "dreamskin-prism" && profile.port > 0 {
+        let (args, envs) = dreamskin_effective_launch(&path, profile.port, &profile.launch_args);
+        cmd.args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+    } else if !profile.launch_args.is_empty() {
         cmd.args(&profile.launch_args);
     } else if profile.id == "antigravity-usage-monitor" && profile.port > 0 {
         let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
@@ -596,6 +863,7 @@ pub fn start_local_service(profile: &HubServiceProfile) -> Result<HubActionResul
 fn resolve_remote_tool_aliases(id: &str) -> &'static [&'static str] {
     match id {
         "antigravity-usage-monitor" => &["antigravity-usage-monitor", "usage-monitor", "aum"],
+        "dreamskin-prism" => &["dreamskin-prism", "dreamskin", "prism"],
         other => crate::ext::private_remote_tool_aliases(other),
     }
 }
@@ -774,5 +1042,293 @@ mod tests {
         assert!(args.iter().any(|a| a == "--app-data-dir"));
         assert!(args.iter().any(|a| a == "--gemini-dir"));
         assert!(args.iter().any(|a| a == "--data-dir"));
+    }
+
+    #[test]
+    fn beginner_presets_and_fast_lights_include_dreamskin_prism_local_only() {
+        let presets = beginner_service_presets();
+        let ds = presets
+            .iter()
+            .find(|p| p.id == "dreamskin-prism")
+            .expect("dreamskin-prism preset");
+        assert_eq!(ds.name, "梦境换肤 Prism");
+        assert_eq!(ds.kind, "local_http");
+        assert_eq!(ds.port, 17420);
+        assert_eq!(ds.exposure, "none");
+        assert_eq!(ds.tailscale_port, 0);
+        assert_eq!(ds.guide_url, None);
+        assert!(!ds.pinned_in_menu);
+
+        let mut pinned_ds = ds.clone();
+        pinned_ds.pinned_in_menu = true;
+        let lights = build_fast_service_lights(&[pinned_ds], false, 3927, None);
+        let light = lights
+            .iter()
+            .find(|l| l.id == "dreamskin-prism")
+            .expect("dreamskin light");
+        assert_eq!(light.short_name, "换肤");
+
+        let mut profiles = vec![ds.clone()];
+        let mut remote = HashMap::new();
+        remote.insert(
+            "prism".to_string(),
+            crate::remote_config::RemoteToolMeta {
+                download_url: Some("https://example.com/dreamskin".to_string()),
+                desc: Some("远程说明".to_string()),
+            },
+        );
+        apply_remote_tools_metadata(&mut profiles, &remote);
+        assert_eq!(
+            profiles[0].guide_url.as_deref(),
+            Some("https://example.com/dreamskin")
+        );
+        assert_eq!(profiles[0].description, "远程说明");
+    }
+
+    #[test]
+    fn detect_dreamskin_prism_entry_priority_table() {
+        struct Case {
+            name: &'static str,
+            create_files: &'static [&'static str],
+            expected_rel: Option<&'static str>,
+        }
+
+        let cases = [
+            Case {
+                name: "missing_returns_none",
+                create_files: &[],
+                expected_rel: None,
+            },
+            Case {
+                name: "desktop_mengjinghuanfu_daemon_fallback",
+                create_files: &["Desktop/mengjinghuanfu/src/studio-daemon.mjs"],
+                expected_rel: Some("Desktop/mengjinghuanfu/src/studio-daemon.mjs"),
+            },
+            Case {
+                name: "desktop_sidecar_beats_desktop_daemon",
+                create_files: &[
+                    "Desktop/mengjinghuanfu/src/studio-daemon.mjs",
+                    "Desktop/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                ],
+                expected_rel: Some("Desktop/dreamskin-prism/sidecars/prism_studio/main.mjs"),
+            },
+            Case {
+                name: "plugin_daemon_beats_desktop_sidecar",
+                create_files: &[
+                    "Desktop/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                    "Home/.gemini/antigravity/plugins/dreamskin-prism/src/studio-daemon.mjs",
+                ],
+                expected_rel: Some(
+                    "Home/.gemini/antigravity/plugins/dreamskin-prism/src/studio-daemon.mjs",
+                ),
+            },
+            Case {
+                name: "home_config_sidecar_beats_agy_lab_daemon",
+                create_files: &[
+                    "Roaming/AGY Lab/gemini/config/plugins/dreamskin-prism/src/studio-daemon.mjs",
+                    "Home/.gemini/config/plugins/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                ],
+                expected_rel: Some(
+                    "Home/.gemini/config/plugins/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                ),
+            },
+            Case {
+                name: "agy_lab_sidecar_has_highest_priority",
+                create_files: &[
+                    "Home/.gemini/antigravity/plugins/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                    "Home/.gemini/config/plugins/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                    "Roaming/AGY Lab/gemini/config/plugins/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                ],
+                expected_rel: Some(
+                    "Roaming/AGY Lab/gemini/config/plugins/dreamskin-prism/sidecars/prism_studio/main.mjs",
+                ),
+            },
+            Case {
+                name: "desktop_shallow_scan_ignores_unrelated_main_mjs_and_finds_versioned_dir",
+                create_files: &[
+                    "Desktop/aaa-other-app/main.mjs",
+                    "Desktop/dreamskin-prism-v5/unrelated/main.mjs",
+                    "Desktop/dreamskin-prism-v5/sidecars/prism_studio/main.mjs",
+                ],
+                expected_rel: Some("Desktop/dreamskin-prism-v5/sidecars/prism_studio/main.mjs"),
+            },
+            Case {
+                name: "doc_dir_candidate_hits_sidecar_over_desktop_daemon",
+                create_files: &[
+                    "Desktop/other-project/main.mjs",
+                    "Desktop/mengjinghuanfu/src/studio-daemon.mjs",
+                    "Documents/dreamskin-prism-v5/release/sidecars/prism_studio/main.mjs",
+                ],
+                expected_rel: Some(
+                    "Documents/dreamskin-prism-v5/release/sidecars/prism_studio/main.mjs",
+                ),
+            },
+            Case {
+                name: "doc_dir_direct_daemon_hit",
+                create_files: &[
+                    "Desktop/unrelated/studio-daemon.mjs",
+                    "Documents/dreamskin-prism/src/studio-daemon.mjs",
+                ],
+                expected_rel: Some("Documents/dreamskin-prism/src/studio-daemon.mjs"),
+            },
+            Case {
+                name: "ignores_third_party_fork_dirs_without_exact_prefix",
+                create_files: &[
+                    "Desktop/my-dreamskin-fork/sidecars/prism_studio/main.mjs",
+                    "Documents/other-mengjinghuanfu-backup/src/studio-daemon.mjs",
+                ],
+                expected_rel: None,
+            },
+            Case {
+                name: "ignores_third_party_fork_and_hits_versioned_dreamskin_prism",
+                create_files: &[
+                    "Desktop/aaa-my-dreamskin-fork/sidecars/prism_studio/main.mjs",
+                    "Desktop/dreamskin-prism-v5/sidecars/prism_studio/main.mjs",
+                ],
+                expected_rel: Some("Desktop/dreamskin-prism-v5/sidecars/prism_studio/main.mjs"),
+            },
+        ];
+
+        for c in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path();
+            let roaming = base.join("Roaming");
+            let home = base.join("Home");
+            let desktop = base.join("Desktop");
+            let docs = base.join("Documents");
+            for rel in c.create_files {
+                let full = base.join(rel);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(&full, "// test\n").unwrap();
+            }
+            let got = detect_dreamskin_prism_entry_with_roots(
+                Some(&roaming),
+                Some(&home),
+                Some(&desktop),
+                Some(&docs),
+            );
+            let expected = c.expected_rel.map(|rel| base.join(rel));
+            assert_eq!(got, expected, "case failed: {}", c.name);
+        }
+    }
+
+    #[test]
+    fn dreamskin_launch_plan_covers_all_three_entrypoints() {
+        let cases: &[(&str, u16, &[&str], &[(&str, &str)])] = &[
+            (
+                "sidecars/prism_studio/main.mjs",
+                17420,
+                &[],
+                &[("PORT", "17420"), ("ANTIGRAVITY_SIDECAR_PORT", "17420")],
+            ),
+            (
+                "src/studio-daemon.mjs",
+                17421,
+                &["--port", "17421"],
+                &[("DREAMSKIN_STUDIO_PORT", "17421")],
+            ),
+            (
+                "install.mjs",
+                17422,
+                &["studio", "--port", "17422", "--no-open"],
+                &[],
+            ),
+        ];
+
+        for (path, port, exp_args, exp_envs) in cases {
+            let (args, envs) = dreamskin_launch_plan_for(Path::new(path), *port);
+            let exp_args_vec: Vec<String> = exp_args.iter().map(|s| (*s).to_string()).collect();
+            let exp_envs_vec: Vec<(&'static str, String)> =
+                exp_envs.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
+            assert_eq!(args, exp_args_vec, "args mismatch for {}", path);
+            assert_eq!(envs, exp_envs_vec, "envs mismatch for {}", path);
+        }
+    }
+
+    #[test]
+    fn dreamskin_effective_launch_preserves_custom_args_while_keeping_port_envs() {
+        let custom = vec!["--verbose".to_string(), "--lang".to_string(), "zh".to_string()];
+
+        let (main_args, main_envs) =
+            dreamskin_effective_launch(Path::new("sidecars/prism_studio/main.mjs"), 17420, &custom);
+        assert_eq!(main_args, custom);
+        assert_eq!(
+            main_envs,
+            vec![
+                ("PORT", "17420".to_string()),
+                ("ANTIGRAVITY_SIDECAR_PORT", "17420".to_string()),
+            ]
+        );
+
+        let (daemon_args, daemon_envs) =
+            dreamskin_effective_launch(Path::new("src/studio-daemon.mjs"), 17425, &custom);
+        assert_eq!(daemon_args, custom);
+        assert_eq!(
+            daemon_envs,
+            vec![("DREAMSKIN_STUDIO_PORT", "17425".to_string())]
+        );
+
+        let (default_daemon_args, default_daemon_envs) =
+            dreamskin_effective_launch(Path::new("src/studio-daemon.mjs"), 17425, &[]);
+        assert_eq!(
+            default_daemon_args,
+            vec!["--port".to_string(), "17425".to_string()]
+        );
+        assert_eq!(
+            default_daemon_envs,
+            vec![("DREAMSKIN_STUDIO_PORT", "17425".to_string())]
+        );
+
+        let (install_appended_args, install_appended_envs) =
+            dreamskin_effective_launch(Path::new("install.mjs"), 17422, &custom);
+        assert_eq!(
+            install_appended_args,
+            vec![
+                "studio".to_string(),
+                "--port".to_string(),
+                "17422".to_string(),
+                "--no-open".to_string(),
+                "--verbose".to_string(),
+                "--lang".to_string(),
+                "zh".to_string(),
+            ]
+        );
+        assert!(install_appended_envs.is_empty());
+
+        let studio_prefixed = vec!["studio".to_string(), "--verbose".to_string()];
+        let (install_dedup_studio_args, install_dedup_studio_envs) =
+            dreamskin_effective_launch(Path::new("install.mjs"), 17422, &studio_prefixed);
+        assert_eq!(
+            install_dedup_studio_args,
+            vec![
+                "studio".to_string(),
+                "--port".to_string(),
+                "17422".to_string(),
+                "--no-open".to_string(),
+                "--verbose".to_string(),
+            ]
+        );
+        assert!(install_dedup_studio_envs.is_empty());
+
+        let explicit_port = vec![
+            "studio".to_string(),
+            "--port".to_string(),
+            "19000".to_string(),
+            "--verbose".to_string(),
+        ];
+        let (install_explicit_args, install_explicit_envs) =
+            dreamskin_effective_launch(Path::new("install.mjs"), 17422, &explicit_port);
+        assert_eq!(install_explicit_args, explicit_port);
+        assert!(install_explicit_envs.is_empty());
+
+        let explicit_port_eq = vec![
+            "studio".to_string(),
+            "--port=19001".to_string(),
+            "--no-open".to_string(),
+        ];
+        let (install_explicit_eq_args, install_explicit_eq_envs) =
+            dreamskin_effective_launch(Path::new("install.mjs"), 17422, &explicit_port_eq);
+        assert_eq!(install_explicit_eq_args, explicit_port_eq);
+        assert!(install_explicit_eq_envs.is_empty());
     }
 }

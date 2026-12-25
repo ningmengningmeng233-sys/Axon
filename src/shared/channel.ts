@@ -49,12 +49,16 @@ export function formatBallQrTabLabel(serviceId: string, fallbackName: string): s
 
 export function getHubToolAliases(): Record<string, string[]> {
   return IS_PUBLIC_DIST
-    ? { 'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'] }
+    ? {
+        'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'],
+        'dreamskin-prism': ['dreamskin-prism', 'dreamskin', 'prism'],
+      }
     : {
         'cmdc-pak': ['cmdc-pak', 'pak'],
         'hark-gateway': ['hark-gateway', 'hark'],
         'cmdc-pool': ['cmdc-pool', 'cmdc'],
         'antigravity-usage-monitor': ['antigravity-usage-monitor', 'usage-monitor', 'aum'],
+        'dreamskin-prism': ['dreamskin-prism', 'dreamskin', 'prism'],
       };
 }
 
@@ -72,9 +76,23 @@ const ANTIGRAVITY_PRESET: HubServiceProfile = {
   pinned_in_menu: false,
 };
 
+const DREAMSKIN_PRESET: HubServiceProfile = {
+  id: 'dreamskin-prism',
+  name: '梦境换肤 Prism',
+  kind: 'local_http',
+  port: 17420,
+  launch_path: null,
+  launch_args: [],
+  exposure: 'none',
+  tailscale_port: 0,
+  description: '跨 13 端动态壁纸、液态玻璃、莱茵终端与护眼换肤独立伴侣工作台（仅本机 17420）',
+  guide_url: null,
+  pinned_in_menu: false,
+};
+
 export function getExtraGatewayPresets(): readonly HubServiceProfile[] {
   return IS_PUBLIC_DIST
-    ? [ANTIGRAVITY_PRESET]
+    ? [ANTIGRAVITY_PRESET, DREAMSKIN_PRESET]
     : [
         {
           id: 'c1-proxy',
@@ -103,6 +121,7 @@ export function getExtraGatewayPresets(): readonly HubServiceProfile[] {
           pinned_in_menu: false,
         },
         ANTIGRAVITY_PRESET,
+        DREAMSKIN_PRESET,
       ];
 }
 

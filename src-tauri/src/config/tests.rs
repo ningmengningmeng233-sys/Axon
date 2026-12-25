@@ -478,3 +478,19 @@ fn empty_new_lingohub_dir_does_not_shadow_legacy_lingoball_v2_data() {
     std::fs::write(new_dir.join("secrets.enc"), b"enc").unwrap();
     assert_eq!(resolve_non_portable_data_root(base.path()), new_dir);
 }
+
+#[test]
+fn default_hub_services_includes_dreamskin_prism_local_only_without_guide_url() {
+    let services = default_hub_services();
+    let ds = services
+        .iter()
+        .find(|s| s.id == "dreamskin-prism")
+        .expect("dreamskin-prism must be present in default_hub_services");
+    assert_eq!(ds.name, "梦境换肤 Prism");
+    assert_eq!(ds.kind, "local_http");
+    assert_eq!(ds.port, 17420);
+    assert_eq!(ds.exposure, "none");
+    assert_eq!(ds.tailscale_port, 0);
+    assert_eq!(ds.guide_url, None);
+    assert!(!ds.pinned_in_menu);
+}

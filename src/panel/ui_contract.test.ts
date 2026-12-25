@@ -3777,10 +3777,15 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       ['c1-proxy', 18080, 'none', 0, null],
       ['magpie-codex', 3425, 'none', 0, null],
       ['antigravity-usage-monitor', 8788, 'none', 0, null],
+      ['dreamskin-prism', 17420, 'none', 0, null],
     ],
   );
+  const dreamSkinPreset = EXTRA_GATEWAY_PRESETS.find((p) => p.id === 'dreamskin-prism');
+  assert.equal(dreamSkinPreset?.guide_url, null);
+  const { getHubToolAliases } = await import('../shared/channel.ts');
+  assert.deepEqual(getHubToolAliases()['dreamskin-prism'], ['dreamskin-prism', 'dreamskin', 'prism']);
   const mergedPresets = mergeHubPresets([EXTRA_GATEWAY_PRESETS[0]]);
-  assert.equal(mergedPresets.length, 3);
+  assert.equal(mergedPresets.length, 4);
   assert.match(panelMain, /onOpenLocalGateways:\s*\(\)\s*=>\s*(?:hubWizard\?\.open|openHubWizard)\('apps'\)/);
   assert.match(panelMain, /saveSettings\(\{\s*task_watchdog_enabled:\s*next\s*\}\)/);
   assert.match(panelMain, /已开启「AI 完工提醒」/);
