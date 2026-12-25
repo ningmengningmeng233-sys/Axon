@@ -98,7 +98,7 @@ impl Drop for CreatingGuard {
 }
 
 pub(crate) fn hide_and_schedule_dashboard_reclaim(app: &AppHandle, win: &tauri::WebviewWindow) {
-    let _ = win.hide();
+    crate::platform::hide_window_native(win);
     crate::platform::suspend_hidden_webview(win);
     crate::platform::trim_working_set();
     let Some(reg) = app
@@ -250,10 +250,10 @@ pub(crate) fn show_or_create_window_bg(
                     }
                 }
             }
-            let _ = existing.hide();
             if label == "dashboard" {
                 hide_and_schedule_dashboard_reclaim(&app, &existing);
             } else {
+                crate::platform::hide_window_native(&existing);
                 crate::platform::suspend_hidden_webview(&existing);
                 crate::platform::trim_working_set();
             }
@@ -274,6 +274,9 @@ pub(crate) fn show_or_create_window_bg(
                 })
                 .unwrap_or((WindowBehavior::Normal, None, 100));
             let zoom_u8 = ui_zoom.clamp(75, 150) as u8;
+            if behavior != WindowBehavior::Desktop {
+                let _ = existing.show();
+            }
             let ball_win = app.get_webview_window("ball");
             crate::platform::present_panel_window_with_behavior(
                 &existing,

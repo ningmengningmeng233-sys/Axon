@@ -559,7 +559,8 @@ export function initHomeCards(ctx: PanelCtx): void {
       const savedBadge = byId('etag-saved-badge');
       if (savedBadge) {
         savedBadge.hidden = savedTokens <= 0;
-        savedBadge.textContent = savedTokens > 0 ? `智枢帮你省了 ${formatCompactTokens(savedTokens)} 字数` : '';
+        savedBadge.textContent = savedTokens > 0 ? `${formatCompactTokens(savedTokens)} 字数` : '';
+        savedBadge.title = savedTokens > 0 ? `智枢帮你省了 ${formatCompactTokens(savedTokens)} 字数` : '';
       }
 
       const hitPct = Math.round(Math.max(0, Math.min(1, stats.cache_hit_ratio)) * 100);

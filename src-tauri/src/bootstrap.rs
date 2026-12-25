@@ -149,7 +149,7 @@ pub(crate) fn run() {
                         }
                         // Hide & natively suspend main panel for <10ms instant reopen at 0% idle cost
                         api.prevent_close();
-                        let _ = main_win.hide();
+                        crate::platform::hide_window_native(&main_win);
                         crate::platform::suspend_hidden_webview(&main_win);
                         crate::platform::trim_working_set();
                     } else {

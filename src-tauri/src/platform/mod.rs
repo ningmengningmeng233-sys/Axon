@@ -1089,6 +1089,17 @@ pub fn set_webview_low_memory(window: &tauri::WebviewWindow, low: bool) {
     }
 }
 
+pub fn hide_window_native(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        win::hide_window_native(window);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window.hide();
+    }
+}
+
 pub fn suspend_hidden_webview(window: &tauri::WebviewWindow) {
     #[cfg(windows)]
     {

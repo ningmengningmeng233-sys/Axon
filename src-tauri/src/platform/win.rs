@@ -1319,9 +1319,30 @@ pub fn set_webview_low_memory(window: &tauri::WebviewWindow, low: bool) {
     });
 }
 
+/// Synchronously hides a Win32 top-level window before calling Tauri's `hide()` so tao's cached
+/// visibility state can never skip `SW_HIDE` and leave a suspended blank frame on screen.
+pub fn hide_window_native(window: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    let _ = window.hide();
+}
+
 /// Freezes a hidden WebView2 document via native `TrySuspend` + `LOW` memory target so it consumes
 /// 0% CPU and releases idle V8/Skia/GPU caches while keeping instant (<10ms) resume.
 pub fn suspend_hidden_webview(window: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            if IsWindowVisible(hwnd).as_bool() {
+                return;
+            }
+        }
+    }
     let _ = window.with_webview(|wv| unsafe {
         let ctrl = wv.controller();
         let _ = ctrl.SetIsVisible(false);

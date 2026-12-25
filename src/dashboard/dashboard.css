@@ -271,13 +271,13 @@ html[data-theme="light"] .dash-tab[aria-selected="true"]{color:var(--accent)}
 .is-hl .bd-seg.is-on{opacity:1}
 .bd-seg.is-on::before{height:18px;margin-top:-9px;border-radius:5px}
 .bd-rows{display:flex;flex-direction:column;gap:2px}
-.dash-bd-row{grid-template-columns:minmax(116px,200px) 1fr auto auto 44px;min-height:24px;gap:10px}
+.dash-bd-row{grid-template-columns:minmax(116px,226px) 1fr auto auto 44px;min-height:24px;gap:10px}
 button.dash-bd-row{width:100%;padding:3px 6px;margin:0 -6px;border:0;border-radius:7px;background:0;color:inherit;font:inherit;font-size:12px;text-align:left;cursor:pointer;transition:background-color .16s,opacity .2s}
 .bd-pip{transition:transform .3s cubic-bezier(.34,1.8,.5,1)}
 button.dash-bd-row.is-on{background:rgba(var(--overlay-rgb),.06)}
 button.dash-bd-row.is-on .bd-pip{transform:scale(1.35)}
 .is-hl button.dash-bd-row:not(.is-on){opacity:.72}
-.dash-bd-name{gap:7px}
+.dash-bd-name{gap:7px}.dash-bd-name>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .dash-legend-swatch,
 .tt-dot {
