@@ -4,10 +4,18 @@
 
 ## 1. 技术栈与目录分层职责
 
-- **技术底座**：
-  - 后端：Rust + Tauri v2 (`src-tauri/`)，管理 Windows 底层材质、全局快捷键、进程隔离、加密凭据、`tokscale` 监控聚合引擎与通道自动重连。
-  - 前端：Vite 6 + TypeScript 5.8+（原生 ESM，零前端重量框架运行时），前端 `dist/` 体积门禁为 **840 KiB**（`dist <= 860,160 bytes`，见 `scripts/check_release_bundle.mjs`），Windows 轻量精简版 ZIP 门禁为 **5 MB**（`<= 5,242,880 bytes`）。
-  - 核心共享层：`src/shared/`（所有多窗口共用的类型定义、IPC 封装、格式化工具、主题引擎、Diff 解析器）。
+- **技术底座与双轨物理隔离**：
+  - 版本号单一真源（SSOT **`2.3.0`**）：通过 `scripts/check_version_ssot.mjs` 校验全仓版本一致，公开版发布由 `scripts/release_public.mjs` 驱动。
+  - 后端：Rust + Tauri v2 (`src-tauri/`) Strict DAG 分层架构，管理 Windows 底层材质、全局快捷键、进程隔离、加密凭据、`tokscale` 监控聚合与隧道自动重连。
+  - 前端：Vite 6 + TypeScript 5.8+（原生 ESM，零重量框架运行时）。个人版构建至 `dist/`（**820.80 KiB**，门禁 `<= 840 KiB` / `860,160 bytes`），公开版构建至 `dist-public/`（**771.56 KiB**），两者均生成 `channel.json` 在启动期与后端互校；Windows 轻量精简版 ZIP 门禁为 **5 MB**（`<= 5,242,880 bytes`，见 `scripts/check_release_bundle.mjs`）。
+  - 核心共享层与渠道真源：`src/shared/`（类型、IPC、`format.ts`、`themes.ts`、`diff.ts`、`chart_core.ts`）；`src/shared/channel.ts` 是全前端唯一允许读取 `__LINGO_PUBLIC_DIST__` 的单点真源（配合 Vite `define` DCE 消除私有分支）；面板设置采用声明式 `src/panel/settings_schema.ts`。
+- **后端 Strict DAG 分层（`src-tauri/src/`）**：
+  - `bootstrap/`：启动装配、窗口事件、`loops/` 与统一 `tokio::sync::watch` 停机总闸（`shutdown.rs`）。
+  - `config/` & `state/` & `config_writer.rs`：配置模型与路径拆分子模块（`model.rs`、`paths.rs`、`persist.rs`、`subconfigs.rs`、`secrets_iface.rs`），搭配两档写盘策略。
+  - `ext/{mod,real,stub}`：私有扩展收口至 **9 处** `private-ext` 特征门控边界；`env_shield` 整体归入 `ext/real/env_shield/`。
+  - `infra/{time,download,http,net,exec}`：统一时间源与 `.part` 流式校验下载底座。
+  - `platform/win/`：事件驱动低唤醒（`power.rs`）、合并通知队列（`notify.rs`）与三态窗口/磁吸控制。
+  - `mcp/server/`：模块化为 `routes_mcp.rs`、`routes_files.rs`、`routes_oauth.rs`、`routes_pinky.rs` 与 `middleware.rs`，共 **6 域 21 路由**。
 - **多窗口架构（5 大 Entry Points）**：
   1. `main` (`index.html` + `src/panel/`)：一屏整合流主面板，包含快捷桥接条、模块化用量流（拖拽排序/显隐）与设置页。
   2. `ball` (`ball.html` + `src/ball/`)：桌面悬浮灵珠（WebGL / Canvas 动画 + 边缘停靠），默认常驻。
@@ -20,7 +28,7 @@
 - **IPC 通信唯一收拢**：所有与后端的通信必须通过 `src/shared/ipc.ts` 导出的 `ipc` 对象与 `listenEvent`，严禁在业务组件中直接引入 `@tauri-apps/api/core` 的裸 `invoke`。
 - **配置持久化与向下兼容**：
   - 后端 `AppConfig` 的所有新增字段必须标记 `#[serde(default = "...")]`，确保旧版本 `config.json` 能够无损平滑升级。
-  - 窗口尺寸与位置变动使用 500ms 节流防抖调用 `persist_config()`，并在关闭或隐藏时强刷落盘。
+  - 窗口尺寸与位置变动等高频配置更新严禁在 UI 回调中同步持全局锁写盘，统一走 `update_config_deferred`（**400ms 尾缘防抖 + `spawn_blocking` + 退出 `flush`**），并严守锁序 `workspace_store.change_lock -> CONFIG_PERSIST_LOCK -> config`。
 - **实时事件规范（`TAURI_EVENTS`）**：
   - `lingoball://appearance-updated`：外观参数（透明度、预设、模糊度、壁纸）全窗广播更新。
   - `lingoball://monitor-updated`：用量快照与额度刷新事件广播。
@@ -62,3 +70,8 @@
   - 仅 `Command(RiskLevel::Red)`、`OAuthPairing`、`PhoneSensitive`、`WindowScreenshot` 以及 `RiskLevel::Red` / `.lingo` / `.git/hooks` 目标路径属于绝对红线，在 `full_auto` 下仍强制弹窗；其余常规文件写删移、工作区脚本与 `Yellow`/`Green` 命令静默放行并立即排空待审队列。
 - **审批窗视觉秩序**（`approve.html`, `src/approve/main.ts`）：
   - `#btn-full-auto`（「以后全自动（别再问我）」）使用次级玻璃样式 `.b1`，严格保留 `.b2`（「同意这一次」）作为唯一实心主按钮，仅在非编辑命令且非绝对红线时显示。
+
+## 7. 伴侣扩展 Overlay 模块化规范（`gemini-extension/src/overlay/`）
+
+- **模块边界**：拆分为 **12 个 ESM 模块** + `overlay.css` + `overlay.d.ts`，全量开启 `@ts-check` 且保持零 `any`。
+- **构建校验门禁**：`bridge_overlay.js` 为包含 **14 个命名导出** 与 **3 个外部单例** 的 ESM 产物；修改 `src/overlay/*` 后必须运行 `build_overlay.mjs --check`（已接入 `npm test`），校验产物无漂移且 `overlay.css` 逐字节一致。

@@ -37,3 +37,15 @@
 9. **[Release/Packaging] 840 KiB 前端门禁与 5 MB 轻量包边界**：
    - 禁止：将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入 Windows 轻量精简版 / macOS 压缩包；开箱即用版预置网关时禁止放入 `data/`（应放在 `<app>/bin/`）。
    - 必须：保持 `dist/` ≤ `860,160` 字节（840 KiB）、轻量精简版 ZIP ≤ `5,242,880` 字节（5 MB），并由 `tools/wm-verify/verify.test.ts` 与打包脚本双层拦截。
+
+10. **[Build/DualChannel] 双轨构建物理隔离与渠道互校**：
+    - Why: 双版本共用 `dist/` 或在单测中靠运行时 early-return 伪装通过，会导致私有网关名/内部逻辑残留在公开产物中并掩盖真实回归。
+    - Rule: 严禁双版本共用 `dist/` 或靠运行时 early-return 伪装单测通过；必须坚持 `dist/` vs `dist-public/` 物理隔离 + `channel.json` 启动互校 + 公开版前端自动防私有网关名泄漏扫描。
+
+11. **[Rust/UI-Thread] 窗口事件禁持全局锁同步写盘与严格锁序**：
+    - Why: 在 `WindowEvent::Moved/Resized` 回调里同步持全局锁写盘会直接阻塞 Tauri/Windows UI 消息泵，且反向加锁极易引发死锁。
+    - Rule: 严禁在 `WindowEvent::Moved/Resized` 回调里同步持全局锁写盘；高频配置更新必须走 `update_config_deferred`（400ms 尾缘防抖 + `spawn_blocking` + 退出 `flush`）并严守锁序 `workspace_store.change_lock -> CONFIG_PERSIST_LOCK -> config`。
+
+12. **[Extension/Build] 伴侣扩展 Overlay 构建防漂移与测试卫生**：
+    - Why: `bridge_overlay.js` 导出契约或 `overlay.css` 漂移会破坏扩展注入，而依赖 `git show HEAD` 的测试在工作区未提交/浅克隆下会自毁，JSDoc `any` 会破坏 `@ts-check` 类型防线。
+    - Rule: 伴侣扩展 `bridge_overlay.js` 为带 14 命名导出与 3 外部单例的 ESM 模块，修改 `src/overlay/*` 必须走 `build_overlay.mjs --check` 防漂移，严禁写依赖 `git show HEAD` 的自毁测试或 JSDoc `any`。
