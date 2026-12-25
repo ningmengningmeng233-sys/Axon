@@ -743,7 +743,7 @@ input[type="radio"] {
 @media (min-width:600px){.cmp-stack{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (min-width:900px){.cmp-stack{grid-template-columns:repeat(3,minmax(0,1fr))}}
 .cmp-card { position:relative; gap:8px; padding:11px 13px; border-radius:12px; background:rgba(var(--overlay-rgb),.045); border:1px solid transparent; box-shadow:var(--shadow-border); }
-.cmp-title { letter-spacing:.01em; }
+.cmp-title { letter-spacing:.01em; white-space:nowrap; }
 .cmp-hero-row { gap:10px; }
 .cmp-hero-val { font-size:16px; line-height:1.1; }
 
@@ -1169,6 +1169,8 @@ html[data-theme="light"] .hub-modal-box{background:var(--surface-popover)}
 .shell.is-xl-panel .ws-exc-chip{padding:1px 7px}
 .shell.is-xl-panel .panel-workspace{display:grid;grid-template-columns:minmax(0,1fr) 316px;gap:12px;align-items:stretch}
 @media (min-width:1200px){.shell.is-xl-panel .panel-workspace{grid-template-columns:minmax(0,1fr) 336px}}
+.shell.is-xl-panel .panel-workspace:has(#panel-toolbox-view:not([hidden])){grid-template-columns:minmax(0,1fr)}
+.shell.is-xl-panel .panel-workspace:has(#panel-toolbox-view:not([hidden])) .toolbox-rail{display:none}
 .shell.is-xl-panel .toolbox-rail{display:flex;flex-direction:column;gap:8px;min-height:0;overflow:hidden auto;padding:10px 10px 10px 11px;border-radius:14px;background:var(--sc);box-shadow:var(--shadow-border),inset 0 1px 0 var(--specular-top)}
 .tb-rail-head,.tb-top,.tb-rail-title-grp,.cmdk-head,.cmdk-item{display:flex;align-items:center;gap:6px;min-width:0}
 .tb-rail-head,.tb-top{justify-content:space-between}

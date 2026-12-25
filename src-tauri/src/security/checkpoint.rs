@@ -334,7 +334,7 @@ impl CheckpointStore {
             .find(|e| e.id == checkpoint_id && e.workspace_id == workspace_id)
         else {
             return Err(AppError::Security(format!(
-                "找不到这条后悔药记录\n[技术详情] checkpoint {} not found in workspace {}",
+                "找不到这条变更快照记录\n[技术详情] checkpoint {} not found in workspace {}",
                 checkpoint_id, workspace_id
             )));
         };
@@ -350,7 +350,7 @@ impl CheckpointStore {
             .find(|e| e.id == checkpoint_id && e.workspace_id == workspace_id)
         else {
             return Err(AppError::Security(format!(
-                "找不到这条后悔药记录\n[技术详情] checkpoint {} not found in workspace {}",
+                "找不到这条变更快照记录\n[技术详情] checkpoint {} not found in workspace {}",
                 checkpoint_id, workspace_id
             )));
         };
@@ -409,13 +409,13 @@ impl CheckpointStore {
 
         for id in &wanted {
             if !matched.contains(*id) {
-                errors.push(format!("未找到后悔药记录 {}", id));
+                errors.push(format!("未找到变更快照记录 {}", id));
             }
         }
 
         if restored > 0 {
             if let Err(e) = self.save_index(workspace_id, &index) {
-                errors.push(format!("保存后悔药记录失败: {}", e));
+                errors.push(format!("保存变更快照记录失败: {}", e));
             }
         }
 

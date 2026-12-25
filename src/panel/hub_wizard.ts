@@ -141,9 +141,9 @@ export function evaluateWechatAwayReadiness(
         id: 'workspaceAccess',
         title: T_WS,
         status: 'warn',
-        detail: '当前文件夹设为「只让 AI 看」，出门用微信让 Muse 改文件会被直接拦下。',
+        detail: '当前工作区设为「仅只读」，远程通过微信让 Muse 修改文件会被自动拦截。',
         actionId: 'enable_write',
-        actionLabel: '设为允许 AI 改文件',
+        actionLabel: '设为允许写入',
       }
     : !isTrusted
       ? {
@@ -1282,7 +1282,7 @@ export function initHubWizard(opts: {
       el(
         'p',
         'hub-hint',
-        '由开源项目 Pinky 负责真实手机画面与触控（不把 20MB 程序塞进智枢安装包），智枢自动加锁转发给云端 AI；「断开」或当前文件夹「只让 AI 看」时会自动拦下手机写入。',
+        '由开源项目 Pinky 负责真实手机画面与触控（不把 20MB 程序塞进智枢安装包），智枢自动加锁转发给云端 AI；「断开」或当前工作区「仅只读」时会自动拦截手机写入。',
       ),
       pGrid,
     );

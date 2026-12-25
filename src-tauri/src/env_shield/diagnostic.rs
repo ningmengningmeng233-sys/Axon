@@ -192,14 +192,14 @@ pub async fn run_host_env_diagnostic_with_browser(
                 format!("已锁定真实物理网卡「{}」直出", phys)
             } else {
                 format!(
-                    "已锁定物理网卡「{}」直出，自动穿透本机 {} 虚拟网卡防套娃",
+                    "已锁定物理网卡「{}」直出，自动绕过本机 {} 虚拟网卡代理循环",
                     phys,
                     active_tuns.join("/")
                 )
             };
             items.push(EnvCheckItem {
                 id: "physical_nic_bypass",
-                title: "真实物理网卡直绑与防 Clash 套娃".to_string(),
+                title: "物理网卡直连与代理隔离".to_string(),
                 passed: true,
                 severity: "ok",
                 summary: bypass_note,
@@ -209,7 +209,7 @@ pub async fn run_host_env_diagnostic_with_browser(
         Err(_) => {
             items.push(EnvCheckItem {
                 id: "physical_nic_bypass",
-                title: "真实物理网卡直绑与防 Clash 套娃".to_string(),
+                title: "物理网卡直连与代理隔离".to_string(),
                 passed: false,
                 severity: "block",
                 summary: "未识别到可用物理网卡（当前仅存在虚拟网卡或网络已断开）".to_string(),

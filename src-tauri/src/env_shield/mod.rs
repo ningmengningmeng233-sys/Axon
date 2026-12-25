@@ -41,9 +41,9 @@ const DEFAULT_HOST_STUN_PROBE_ADDR: &str = "74.125.250.129:19302";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum EnvShieldError {
-    #[error("未找到可用的真实物理网卡（当前仅检测到虚拟网卡或物理网络已断开），为防止流量落入本机 Clash TUN 套娃或直连泄露，已阻止通道启动")]
+    #[error("未找到可用的真实物理网卡（当前仅检测到虚拟网卡或物理网络已断开），为防止流量落入本机代理循环或直连泄露，已阻止通道启动")]
     NoPhysicalInterface,
-    #[error("检测到本机已有活跃虚拟网卡（{0}），无法同时开启增强型 TUN 模式，请继续使用默认的独立端口防套娃模式")]
+    #[error("检测到本机已有活跃虚拟网卡（{0}），无法同时开启增强型 TUN 模式，请继续使用默认的独立端口模式")]
     ActiveTunConflict(String),
     #[error("链式代理存在环路：{0}")]
     DialerCycle(String),

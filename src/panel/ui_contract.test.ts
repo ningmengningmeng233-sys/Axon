@@ -2136,9 +2136,9 @@ test('panel workspace bar exposes full_auto Glisse toggle bar, polished buttons,
   assert.match(ipcSrc, /setWorkspaceFullAuto:\s*\(enabled:\s*boolean,\s*workspaceId\?:\s*string\)/);
   assert.match(panelMain, /btn-ws-full-auto/);
   assert.match(panelMain, /setWorkspaceFullAuto/);
-  assert.match(panelMain, /全自动放行 · 已开启/);
-  assert.match(panelMain, /切回先问我/);
-  assert.doesNotMatch(panelMain, /例外：全自动放行/);
+  assert.match(panelMain, /全自动模式 · 已开启/);
+  assert.match(panelMain, /切回先确认/);
+  assert.doesNotMatch(panelMain, /例外：全自动模式/);
   assert.match(panelMain, /btnWsFullAuto\.disabled\s*=\s*isReadonly/);
   assert.match(panelCss, /\.fa-pill\.is-fa\s*\{[^}]*var\(--lg-on,\s*var\(--lg-fill\)\)/);
   // Must not introduce hardcoded hex/rgb colors in .fa-pill.is-fa
@@ -2147,9 +2147,9 @@ test('panel workspace bar exposes full_auto Glisse toggle bar, polished buttons,
   // Secondary workspace buttons must no longer hide borders into black blobs
   assert.doesNotMatch(panelCss, /\.ws-actions\s+\.micro-btn:not\([^)]*\)\s*\{\s*border-color:\s*transparent/);
   // Semantic Liquid Glass toast + tone classifier
-  assert.equal(classifyToastTone('已开启「全自动放行」（高危红线仍弹窗）'), 'ok');
-  assert.equal(classifyToastTone('已切回「先问我」'), 'ok');
-  assert.equal(classifyToastTone('只读模式下不可开启全自动放行'), 'err');
+  assert.equal(classifyToastTone('已开启「全自动模式」（高危红线仍弹窗）'), 'ok');
+  assert.equal(classifyToastTone('已切回「先确认」'), 'ok');
+  assert.equal(classifyToastTone('只读模式下不可开启全自动模式'), 'err');
   assert.equal(classifyToastTone('未找到该放行规则'), 'warn');
   assert.equal(classifyToastTone('连接失败：超时'), 'err');
   assert.equal(classifyToastTone('正在切换至备用线路…'), 'info');
@@ -3304,7 +3304,7 @@ test('env_shield_three_step_ui_uses_plain_chinese_and_exposes_drift_freeze_alert
   const html = esMod.renderEnvShieldThreeStepCard(sampleSnap);
   assert.match(html, /可信网络与账号环境/);
   assert.match(html, /3 条专属通道受保护/);
-  assert.match(html, /已绕过本机 Clash 套娃/);
+  assert.match(html, /已绕过本机代理循环/);
   assert.match(html, /第一步：节点与低延迟链/);
   assert.match(html, /第二步：我的 AI 账号沙盒/);
   assert.match(html, /第三步：防风控一键真体检/);
@@ -3784,7 +3784,7 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       ['未启用', 'idle'],
       ['按需开启', 'idle'],
       ['待配对', 'idle'],
-      ['辨真假 · 测速', 'info'],
+      ['校验 · 测速', 'info'],
       ['已开启', 'ok'],
       ['待机', 'idle'],
       ['黑曜光学', 'info'],
@@ -3868,7 +3868,7 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
       ['运行中 · 2 账号', 'ok'],
       ['保护中', 'ok'],
       ['已在线', 'ok'],
-      ['辨真假 · 测速', 'info'],
+      ['校验 · 测速', 'info'],
       ['已开启', 'ok'],
       ['3 组可回看', 'ok'],
       ['白昼冷晶', 'info'],
@@ -4002,11 +4002,11 @@ test('widescreen 2-column workspace, slim 2-row bridge bar, 8-card real-time too
     // Ctrl+K command palette search + ArrowDown + Enter + Escape
     const cmdHits: string[] = [];
     const cmdItems = [
-      { id: 'gw', icon: 'apps' as const, title: '本机网关（hark 等）', desc: 'hark / C1 / Magpie', keywords: 'hark c1 magpie', run: () => cmdHits.push('gw') },
-      { id: 'wd', icon: 'bolt' as const, title: 'AI 完工叫我', desc: '完工提醒开关', keywords: 'watchdog 完工', run: () => cmdHits.push('wd') },
+      { id: 'gw', icon: 'apps' as const, title: '本地网关', desc: 'hark / C1 / Magpie', keywords: 'hark c1 magpie', run: () => cmdHits.push('gw') },
+      { id: 'wd', icon: 'bolt' as const, title: '任务完成提醒', desc: '任务完成提醒开关', keywords: 'watchdog 完成 提醒', run: () => cmdHits.push('wd') },
     ];
     assert.deepEqual(filterCommandItems(cmdItems, 'magpie').map((x) => x.id), ['gw']);
-    assert.deepEqual(filterCommandItems(cmdItems, '完工').map((x) => x.id), ['wd']);
+    assert.deepEqual(filterCommandItems(cmdItems, '提醒').map((x) => x.id), ['wd']);
     const pal = createCommandPalette(() => cmdItems, doc.body as unknown as HTMLElement);
     pal.open();
     assert.equal(pal.isOpen(), true);

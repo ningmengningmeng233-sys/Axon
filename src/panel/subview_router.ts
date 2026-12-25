@@ -257,7 +257,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
         run: () => fireToolboxCard(it.id, a),
       })),
       {
-        id: 'toggle-full-auto', icon: 'bolt', title: '切换全自动放行',
+        id: 'toggle-full-auto', icon: 'bolt', title: '切换全自动模式',
         desc: appSnap?.workspace_full_auto ? '已开启 · 点击关闭' : '关闭中 · 点击开启免常规弹窗',
         keywords: 'full auto 审批', badge: appSnap?.workspace_full_auto ? '开启' : '关闭',
         run: () => byId('btn-ws-full-auto')?.click(),

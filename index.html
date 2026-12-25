@@ -98,8 +98,8 @@
         </div>
         <div class="ws-actions">
           <button id="btn-pick-ws" class="micro-btn" type="button" title="选择给 AI 的文件夹">选文件夹</button>
-          <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换「允许 AI 改文件 / 只让 AI 看」">允许 AI 改文件</button>
-          <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换「改文件前先问我 / 不问直接改」">改文件前先问我</button>
+          <button id="btn-ws-readonly" class="micro-btn ro-pill" type="button" aria-pressed="false" title="切换「允许写入 / 仅只读」">允许写入</button>
+          <button id="btn-ws-trust" class="micro-btn tr-pill" type="button" aria-pressed="false" title="切换「写入前确认 / 自动批准写入」">写入前确认</button>
           <div class="ws-more-split">
             <button id="btn-ws-more" class="micro-btn" type="button" aria-expanded="false" title="更多文件夹操作">更多 ▾</button>
             <div id="ws-more-menu" class="glass-menu ws-more-menu" hidden>
@@ -108,11 +108,11 @@
             </div>
           </div>
         </div>
-        <button id="btn-ws-full-auto" class="fa-pill lg-interactive" type="button" aria-pressed="false" title="点击开启全自动放行：工作区内常规修改、脚本与开发命令不再弹窗（高危红线仍拦截）">
+        <button id="btn-ws-full-auto" class="fa-pill lg-interactive" type="button" aria-pressed="false" title="点击开启全自动模式：工作区内常规修改、脚本与开发命令不再弹窗（高危红线仍拦截）">
           <span class="fa-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg></span>
           <span class="fa-copy">
-            <span id="fa-pill-title" class="fa-title">全自动放行</span>
-            <span id="fa-pill-desc" class="fa-desc">关闭中 · 常规命令与改动会先问你</span>
+            <span id="fa-pill-title" class="fa-title">全自动模式</span>
+            <span id="fa-pill-desc" class="fa-desc">关闭中 · 常规命令与改动会先确认</span>
           </span>
           <span class="fa-switch" aria-hidden="true"><span class="fa-thumb"></span></span>
         </button>
@@ -753,8 +753,8 @@
                 <ul id="oauth-client-list" class="mini-list"></ul>
               </details>
 
-              <details id="checkpoints-details" class="settings-item sub-details" data-search-item="bridge" data-search-keywords="后悔药 撤回 还原 checkpoint 文件">
-                <summary class="details-summary">后悔药：AI 刚改的文件一键还原</summary>
+              <details id="checkpoints-details" class="settings-item sub-details" data-search-item="bridge" data-search-keywords="快照 撤回 还原 checkpoint 文件 变更历史">
+                <summary class="details-summary">文件快照：按步骤还原最近修改</summary>
                 <div class="row-between" style="margin-top:6px">
                   <span class="muted small">点击对应记录可恢复改动前内容</span>
                   <button id="btn-refresh-checkpoints" class="micro-btn" type="button">刷新</button>

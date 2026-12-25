@@ -105,7 +105,7 @@ impl LingoMcpService {
             } else if is_protected {
                 "涉及可执行脚本文件，移入回收站前请先确认".to_string()
             } else {
-                "会把目标移入电脑回收站（可在回收站或后悔药中找回）".to_string()
+                "会将目标移入系统回收站（可在回收站或变更历史中恢复）".to_string()
             },
             raw_command: None,
             raw_diff: None,

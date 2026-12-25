@@ -95,7 +95,7 @@ export function renderEnvShieldThreeStepCard(
   const stTxt = snap.tripped_reason
     ? `出口变动已断流：${snap.tripped_reason}`
     : snap.enabled && snap.protected_channels > 0
-      ? `${snap.protected_channels} 条专属通道受保护${snap.clash_bypass_active ? '（已绕过本机 Clash 套娃）' : ''}`
+      ? `${snap.protected_channels} 条专属通道受保护${snap.clash_bypass_active ? '（已绕过本机代理循环）' : ''}`
       : '按需开启（不抢代理 · 不改时间）';
 
   const drifts = snap.slots
@@ -163,7 +163,7 @@ export function renderEnvShieldThreeStepCard(
     1,
     snap.nodes.length > 0,
     '第一步：节点与低延迟链',
-    '前置带住宅 IP，直走网卡绕开 Clash 套娃。',
+    '前置连接住宅 IP，直走物理网卡避免代理循环。',
     `<div class="wq-btn-row">${btn('data-ea="ts"', '导入订阅')}${btn('data-ea="ta"', '+ 静态住宅 IP')}${delBtn}</div>${formHtml}<div class="es-chain-row"><span class="wq-muted-meta">前置加速</span><select class="es-sel" aria-label="前置" data-er="f"${dis}>${optsOf(snap.active_front_node_id, '不挂前置', false)}</select><span class="wq-muted-meta">→ 落地</span><select class="es-sel" aria-label="落地" data-er="l"${dis}>${optsOf(snap.active_landing_node_id, '选落地节点', true)}</select>${btn('data-ea="bind"', '保存链路')}</div>`,
   )}${step(
     2,

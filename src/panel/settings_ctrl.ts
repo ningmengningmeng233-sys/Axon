@@ -839,7 +839,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
         const li = mk('li', 'row-between');
         const revBtn = mkBtn('micro-btn', '吊销');
         evOn(revBtn, 'click', () => void ipc.revokeOAuthClient(client.client_id).then(() => refresh()).catch(fail));
-        li.append(mk('span', 'small', `${client.name} (${client.read_only ? '只让 AI 看' : '允许 AI 改文件'})`), revBtn);
+        li.append(mk('span', 'small', `${client.name} (${client.read_only ? '仅只读' : '允许写入'})`), revBtn);
         oauthList.append(li);
       }
     }

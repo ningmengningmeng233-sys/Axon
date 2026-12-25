@@ -289,7 +289,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     const updateStatusText = () => {
       const countdown = remainingSeconds();
       const statusText = kill
-        ? '● 已断开 (只让 AI 看)'
+        ? '● 已断开 (仅只读)'
         : ph === 'Online'
           ? `● ${lbl} · ${st.latency_ms}ms`
           : ph === 'Starting'
@@ -416,7 +416,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
       setAttr(el, 'aria-pressed', String(on));
       el.classList.toggle(cls, on);
     };
-    setPill(btnWsTrust, Boolean(snap.workspace_trusted), '不问直接改', '改文件前先问我', 'is-tr');
+    setPill(btnWsTrust, Boolean(snap.workspace_trusted), '自动批准写入', '写入前确认', 'is-tr');
     const isReadonly = Boolean(snap.active_workspace_readonly);
     const isFullAuto = Boolean(snap.workspace_full_auto) && !isReadonly;
     if (btnWsFullAuto) {
@@ -425,21 +425,21 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
       btnWsFullAuto.disabled = isReadonly;
       const faTitle = byId('fa-pill-title');
       const faDesc = byId('fa-pill-desc');
-      if (faTitle) faTitle.textContent = isFullAuto ? '全自动放行 · 已开启' : '全自动放行';
+      if (faTitle) faTitle.textContent = isFullAuto ? '全自动模式 · 已开启' : '全自动模式';
       if (faDesc) {
         faDesc.textContent = isReadonly
           ? '只读模式下不可开启'
           : isFullAuto
             ? '常规改写与命令自动放行 · 仅拦红线'
-            : '关闭中 · 常规命令与改动会先问你';
+            : '关闭中 · 常规命令与改动会先确认';
       }
       btnWsFullAuto.title = isReadonly
-        ? '只读模式下不可开启全自动放行'
+        ? '只读模式下不可开启全自动模式'
         : isFullAuto
-          ? '已开启全自动放行（点击切回先问我）'
-          : '点击开启全自动放行（高危红线仍会弹窗）';
+          ? '已开启全自动模式（点击切回先确认）'
+          : '点击开启全自动模式（高危红线仍会弹窗）';
     }
-    setPill(btnWsReadonly, isReadonly, '只让 AI 看', '允许 AI 改文件', 'is-ro');
+    setPill(btnWsReadonly, isReadonly, '仅只读', '允许写入', 'is-ro');
 
     const extras = cfg.extra_workspaces ?? [];
     renderExtraWorkspaces(extras);
@@ -450,7 +450,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
         const btn = mkBtn(`ws-menu-item${isCur ? ' active' : ''}`);
         const top = mk('div', 'ws-menu-top');
         top.append(
-          mk('span', 'ws-menu-name', `${basenameOfPath(bm.path)}${bm.read_only ? ' · 只让 AI 看' : ''}`),
+          mk('span', 'ws-menu-name', `${basenameOfPath(bm.path)}${bm.read_only ? ' · 仅只读' : ''}`),
           mk('small', undefined, isCur ? '当前' : extras.includes(bm.path) ? '同时授权中' : ''),
         );
         btn.append(top, mk('span', 'ws-menu-path', bm.path));
@@ -638,22 +638,22 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   onClick('btn-open-ws', () => void ipc.openPathInExplorer('workspace').catch(fail));
   onClick('btn-ws-trust', () => {
     void ipc.setWorkspaceTrust(!(appSnap?.workspace_trusted ?? false)).then((ok) => {
-      toast(ok ? '已切为「不问直接改」（高危红线仍弹窗）' : '已切为「改文件前先问我」');
+      toast(ok ? '已切为「自动批准写入」（高危红线仍弹窗）' : '已切为「写入前确认」');
       return refresh();
     }).catch(fail);
   });
   evOn(btnWsFullAuto, 'click', () => {
-    if (appSnap?.active_workspace_readonly) return toast('只读模式下不可开启全自动放行');
+    if (appSnap?.active_workspace_readonly) return toast('只读模式下不可开启全自动模式');
     const next = !(appSnap?.workspace_full_auto ?? false);
     void ipc.setWorkspaceFullAuto(next).then((ok) => {
-      toast(ok ? '已开启「全自动放行」（高危红线仍弹窗）' : '已切回「先问我」');
+      toast(ok ? '已开启「全自动模式」（高危红线仍弹窗）' : '已切回「先确认」');
       return refresh();
     }).catch(fail);
   });
   onClick('btn-ws-readonly', () => {
     const nextRo = !(appSnap?.active_workspace_readonly ?? false);
     void ipc.toggleWorkspaceReadonly(nextRo).then(() => {
-      toast(nextRo ? '已设为「只让 AI 看」' : '已设为「允许 AI 改文件」');
+      toast(nextRo ? '已设为「仅只读」' : '已设为「允许写入」');
       return refresh();
     }).catch(fail);
   });

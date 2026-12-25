@@ -94,14 +94,14 @@ const mkBtn = (cls: string, txt?: string) => {
 };
 
 const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = [
-  ['local-gateways', 'apps', '本机网关（hark 等）', 'hark 网关', '统一看 hark / pak / cmdc / C1 / Magpie 启停与号池', 'sky'],
-  ['webquota', 'gemini', '白嫖网页版额度', '网页额度', '把浏览器 Gemini 免费/会员额度转给 IDE 直接调', 'emerald'],
-  ['env-shield', 'shield', '账号防封与沙盒', '防封沙盒', '每个 AI 账号锁独立住宅 IP 与干净浏览器防串号', 'teal'],
-  ['hub-wizard', 'tunnel', '手机与云电脑远程连', '远程连接', '用微信 / 手机 / 云端 AI 远程操作你这台电脑', 'sky'],
-  ['fingerprint', 'status', '模型验真与测速', '模型验真', '揪出中转站掺水假模型，顺手测真实吐字速度', 'indigo'],
-  ['watchdog', 'bolt', 'AI 完工叫我', '完工提醒', 'AI 跑长任务完成后自动弹窗和响铃叫你回来', 'emerald'],
-  ['undo-sessions', 'refresh', '后悔药与撤回', '后悔药', 'AI 改坏文件别慌，按步骤对比并一键退回修改前', 'amber'],
-  ['orb-rules', 'sparkle', '外观换肤与 AI 禁区', '皮肤与禁区', '换 3D 悬浮球皮肤 · 设绝不让 AI 碰的敏感文件', 'violet'],
+  ['local-gateways', 'apps', '本地网关', '本地网关', '统一管理 hark / pak / cmdc / C1 / Magpie 服务与状态', 'sky'],
+  ['webquota', 'gemini', '网页额度中继', '网页额度', '将浏览器 Gemini 网页额度转为本地 API 供 IDE 调用', 'emerald'],
+  ['env-shield', 'shield', '环境隔离与沙盒', '环境隔离', '为各 AI 账号分配独立网络出口与隔离浏览器环境', 'teal'],
+  ['hub-wizard', 'tunnel', '远程连接', '远程连接', '通过微信、手机或云端环境安全接入本机', 'sky'],
+  ['fingerprint', 'status', '模型校验与测速', '模型校验', '检测中转接口模型一致性与实测生成速度', 'indigo'],
+  ['watchdog', 'bolt', '任务完成提醒', '完成提醒', '长任务结束后自动推送桌面通知与提示音', 'emerald'],
+  ['undo-sessions', 'refresh', '变更历史与撤回', '变更撤回', '按步骤对比文件改动，随时一键恢复至修改前', 'amber'],
+  ['orb-rules', 'sparkle', '外观与访问规则', '外观与规则', '自定义界面主题、悬浮球样式与敏感路径保护规则', 'violet'],
 ];
 
 export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
@@ -155,7 +155,7 @@ export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
     wqSt,
     esSt,
     hubSt,
-    ['辨真假 · 测速', 'info'],
+    ['校验 · 测速', 'info'],
     (i.appSnap?.config?.task_watchdog_enabled ?? true) ? ['已开启', 'ok'] : ['已关闭', 'idle'],
     i.sessionGroupsCount > 0
       ? [`${i.sessionGroupsCount} 组可回看`, 'ok']
@@ -181,7 +181,7 @@ export function buildToolboxHealth(
     issues.push(['hub-wizard', i.appSnap?.kill_switched ? '远程连接已断开' : '远程隧道异常']);
   }
   if (items.some((x) => x.id === 'webquota' && x.tone === 'warn')) issues.push(['webquota', '网页额度需排查']);
-  if (items.some((x) => x.id === 'env-shield' && x.tone === 'warn')) issues.push(['env-shield', '防封沙盒需留意']);
+  if (items.some((x) => x.id === 'env-shield' && x.tone === 'warn')) issues.push(['env-shield', '环境隔离需留意']);
   if (issues.length > 0) {
     return {
       tone: 'warn',
