@@ -3,6 +3,7 @@
 pub(super) mod cmd_env_shield;
 pub(super) mod cmd_webquota;
 mod engines;
+pub mod env_shield;
 mod ipc;
 mod services;
 

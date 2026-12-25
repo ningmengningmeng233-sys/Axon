@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildOverlay } from "./build_overlay.mjs";
 
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.join(EXT_DIR, "src");
@@ -113,6 +114,7 @@ if (list.length === 0) {
   process.exit(1);
 }
 
+await buildOverlay({ quiet: true });
 fs.mkdirSync(DIST_DIR, { recursive: true });
 
 for (const target of list) {

@@ -3,6 +3,8 @@ mod fs_mutate;
 mod fs_write;
 mod phone;
 mod test_support;
+#[cfg(test)]
+mod validation_tests;
 
 use crate::config::compute_workspace_id;
 use crate::fs_ops::{

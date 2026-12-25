@@ -2566,3 +2566,7 @@ pub fn build_fingerprint_checks(
 
     checks
 }
+
+#[cfg(test)]
+#[path = "probe_tests.rs"]
+mod probe_parse_tests;
