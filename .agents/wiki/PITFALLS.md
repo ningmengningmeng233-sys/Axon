@@ -49,3 +49,7 @@
 12. **[Extension/Build] 伴侣扩展 Overlay 构建防漂移与测试卫生**：
     - Why: `bridge_overlay.js` 导出契约或 `overlay.css` 漂移会破坏扩展注入，而依赖 `git show HEAD` 的测试在工作区未提交/浅克隆下会自毁，JSDoc `any` 会破坏 `@ts-check` 类型防线。
     - Rule: 伴侣扩展 `bridge_overlay.js` 为带 14 命名导出与 3 外部单例的 ESM 模块，修改 `src/overlay/*` 必须走 `build_overlay.mjs --check` 防漂移，严禁写依赖 `git show HEAD` 的自毁测试或 JSDoc `any`。
+
+13. **[CI/Release-Sanitization] 单一隐私深扫真源、上传前扫描与 Windows CI Bash 规范**：
+    - Why: 多处复制敏感词表会漂移，`set -euo pipefail` 下 `strings | grep -q` 会触发 SIGPIPE (141) 静默放行泄漏，在 `tauri-action` 之后扫描会先上传泄漏包，且 `windows-latest` 缺 `shell: bash` 会吞掉中途失败命令、全新 CI 无 `dist/` 会使 `cargo test` 崩于 `generate_context!()`。
+    - Rule: 全部公开构建（`release_public.mjs` / `package_release_mac.sh` / `release.yml`）必须复用唯一真源 `scripts/scan_binary_privacy.mjs` 并在发布上传前完成 0 命中扫描；`release.yml` 全步骤声明 `shell: bash`、全量 `cargo test` 强制 `-j 2` 且注入 `TAURI_CONFIG` 指向 `../dist-public`；`tauri.public.conf.json` 固定 `"beforeBuildCommand": ""` 防止打包覆盖已审计产物。
