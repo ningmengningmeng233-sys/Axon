@@ -44,7 +44,7 @@ pub(crate) fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), St
         ("index.html", unmask_anchor(&xor_anchor!("智枢 · 试验版"))),
         ("dashboard.html", unmask_anchor(&xor_anchor!("智枢 试验版 · 使用仪表板"))),
         ("ball.html", unmask_anchor(&xor_anchor!("智枢 试验版 · 悬浮球"))),
-        ("a/s.js", unmask_anchor(&xor_anchor!("智枢 试验版完整性校验失败"))),
+        ("a/s-core.js", unmask_anchor(&xor_anchor!("智枢 试验版完整性校验失败"))),
     ];
     for (asset_path, needle) in checks {
         let Some(asset) = resolver.get((*asset_path).to_string()) else {

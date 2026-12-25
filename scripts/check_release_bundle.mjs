@@ -52,6 +52,16 @@ for (const [rel, anchor] of brandAnchors) {
   assert.ok(txt.includes(anchor), `missing brand integrity anchor "${anchor}" in ${rel}`);
 }
 
+const integrityRs = fs.readFileSync(path.join(root, 'src-tauri/src/integrity.rs'), 'utf8');
+const rustAnchors = [...integrityRs.matchAll(/\("([^"]+)",\s*unmask_anchor\(&xor_anchor!\("([^"]+)"\)\)\)/g)];
+assert.ok(rustAnchors.length >= 4, `expected >= 4 embedded integrity anchors in integrity.rs, got ${rustAnchors.length}`);
+for (const [, distRel, anchor] of rustAnchors) {
+  const builtPath = path.join(root, 'dist', distRel);
+  assert.ok(fs.existsSync(builtPath), `integrity.rs requires missing dist asset: dist/${distRel}`);
+  const builtTxt = fs.readFileSync(builtPath, 'utf8');
+  assert.ok(builtTxt.includes(anchor), `integrity.rs anchor "${anchor}" missing in dist/${distRel}`);
+}
+
 assert.ok(
   !fs.existsSync(path.join(root, 'tools', 'wm-verify')),
   'removed tools/wm-verify directory must not exist',
