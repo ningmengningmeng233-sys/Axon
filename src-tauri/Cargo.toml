@@ -7,12 +7,16 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "2.3.0"
+edition = "2021"
+
 [package]
 name = "lingoball-v2"
-version = "2.2.0"
-description = "智枢 试验版 (LingoHub Experimental)：内部测试专用版，严禁反编译或二次改造分发"
+version.workspace = true
+description = "智枢 (LingoHub)：本地优先的 AI 工作区安全代理与云端协同桌面终端"
 publish = false
-edition = "2021"
+edition.workspace = true
 
 [lib]
 name = "lingoball_v2_lib"
@@ -109,7 +113,6 @@ objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 keyring = { version = "3", features = ["apple-native"] }
-reqwest = { version = "0.12", default-features = false, features = ["socks"] }
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]

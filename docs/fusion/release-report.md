@@ -4,7 +4,7 @@
 - **目标分支**：`fusion/v2.2.0`（评估基线提交 `82ad24f34b60e98924f35c6c92404914616790e6`，切自 `dev/web-edits@afff907`）
 - **发布版本**：`v2.2.0`（Windows x64 隔离验证；macOS 仅静态代码核对，见 [`macos-verification-checklist.md`](./macos-verification-checklist.md)）
 - **工具链环境**：Node `v24.19.0`、Rust `rustc 1.100.0` / `cargo 1.100.0`、`RUSTFLAGS` 含 10 个 `--remap-path-prefix` 路径脱敏映射
-- **隔离执行声明**：全程未修改任何产品/测试源码、未触碰 `main` 分支、桌面「智枢-使用版」、`release-portable/`、`release-dist/`、`Claude-Cage` 仓库、`F:\AI\tools\gemini-web2api-go` 与真实 `%APPDATA%`；三轮 `L3` 与 `L2`/`L1` 参考构建均输出至隔离目录 `<isolated-out>`。
+- **隔离执行声明**：全程未修改任何产品/测试源码、未触碰 `main` 分支、桌面「智枢-使用版」、`release-portable/`、`release-dist/`、`Claude-Cage` 仓库、`<EXTERNAL_TOOLS_DIR>\gemini-web2api-go` 与真实 `%APPDATA%`；三轮 `L3` 与 `L2`/`L1` 参考构建均输出至隔离目录 `<isolated-out>`。
 
 ---
 
@@ -130,4 +130,4 @@
 - `git rev-parse main`：`bcec943e0cf59b39f130a429be3a4a7a28d344a3`（未移动、未切换、未推送）
 - `git tag`：`v2.1.0-stable`（无新增标签、未推送远端）
 - `Claude-Cage` 仓库：`git status --short` 为空（干净无修改）
-- `F:\AI\tools\gemini-web2api-go`、`release-portable/`、`release-dist/` 与桌面「智枢-使用版」：本轮 `R01` 完全未触碰；原有 6 项历史未跟踪草稿文档原样保留。
+- `<EXTERNAL_TOOLS_DIR>\gemini-web2api-go`、`release-portable/`、`release-dist/` 与桌面「智枢-使用版」：本轮 `R01` 完全未触碰；原有 6 项历史未跟踪草稿文档原样保留。

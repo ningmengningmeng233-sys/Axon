@@ -3,6 +3,22 @@ fn skeleton_conf_windows_assets_and_error_contract() {
     let conf: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.conf.json")).unwrap()
     ).unwrap();
+    let conf_version = conf["version"].as_str().unwrap();
+    let resolved_version = if conf_version == "../package.json" {
+        let pkg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../package.json")).unwrap()
+        ).unwrap();
+        pkg["version"].as_str().unwrap().to_string()
+    } else {
+        conf_version.to_string()
+    };
+    assert_eq!(resolved_version, env!("CARGO_PKG_VERSION"));
+
+    let pub_conf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.public.conf.json")).unwrap()
+    ).unwrap();
+    assert_eq!(pub_conf["build"]["frontendDist"], "../dist-public");
+
     let labels: Vec<&str> = conf["app"]["windows"].as_array().unwrap()
         .iter().map(|w| w["label"].as_str().unwrap()).collect();
     assert_eq!(labels, vec!["ball", "main", "approve", "dashboard", "edge-dock", "ball-menu"]);

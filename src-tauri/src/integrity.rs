@@ -37,6 +37,43 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
+#[derive(Debug, serde::Deserialize)]
+struct ChannelManifest {
+    channel: String,
+    #[serde(default)]
+    version: String,
+}
+
+#[cfg(test)]
+pub(crate) fn expected_build_channel() -> &'static str {
+    if cfg!(feature = "private-ext") {
+        "private"
+    } else {
+        "public"
+    }
+}
+
+#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
+pub(crate) fn verify_channel_manifest_bytes(
+    raw: &[u8],
+    is_private_ext: bool,
+) -> Result<(), String> {
+    let expected = if is_private_ext { "private" } else { "public" };
+    let manifest: ChannelManifest = serde_json::from_slice(raw)
+        .map_err(|e| format!("内置渠道清单 channel.json 解析失败：{}", e))?;
+    let actual = manifest.channel.trim();
+    if actual != expected {
+        return Err(format!(
+            "构建渠道不匹配：当前二进制为 {} 渠道，但内嵌前端资源为 {} 渠道（version={}），已拒绝启动以防串味",
+            expected,
+            if actual.is_empty() { "<empty>" } else { actual },
+            manifest.version
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(not(debug_assertions), feature = "custom-protocol"))]
 pub(crate) fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), String> {
     let resolver = app.asset_resolver();
@@ -54,6 +91,10 @@ pub(crate) fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), St
             return Err(format!("内置界面资源签名异常：{}", asset_path));
         }
     }
+    let Some(channel_asset) = resolver.get("channel.json".to_string()) else {
+        return Err("缺失核心内置渠道清单：channel.json".to_string());
+    };
+    verify_channel_manifest_bytes(channel_asset.bytes(), cfg!(feature = "private-ext"))?;
     Ok(())
 }
 
@@ -975,5 +1016,35 @@ mod bundle_integrity_tests {
         let err = st.apply_workspace_full_auto(None, true).unwrap_err();
         assert!(err.contains("只读"));
         assert!(!st.snapshot().workspace_full_auto);
+    }
+
+    #[test]
+    fn channel_manifest_accepts_matching_private_and_public_pairs() {
+        let priv_raw = br#"{"channel":"private","version":"2.3.0","gitSha":"abc1234"}"#;
+        let pub_raw = br#"{"channel":"public","version":"2.3.0","gitSha":"abc1234"}"#;
+        assert!(verify_channel_manifest_bytes(priv_raw, true).is_ok());
+        assert!(verify_channel_manifest_bytes(pub_raw, false).is_ok());
+        assert_eq!(
+            expected_build_channel(),
+            if cfg!(feature = "private-ext") { "private" } else { "public" }
+        );
+    }
+
+    #[test]
+    fn channel_manifest_rejects_mismatched_or_invalid_channel_pairs() {
+        let priv_raw = br#"{"channel":"private","version":"2.3.0"}"#;
+        let pub_raw = br#"{"channel":"public","version":"2.3.0"}"#;
+
+        let err_priv_with_pub = verify_channel_manifest_bytes(pub_raw, true)
+            .expect_err("private binary must reject public frontend");
+        assert!(err_priv_with_pub.contains("渠道不匹配"));
+
+        let err_pub_with_priv = verify_channel_manifest_bytes(priv_raw, false)
+            .expect_err("public binary must reject private frontend");
+        assert!(err_pub_with_priv.contains("渠道不匹配"));
+
+        assert!(verify_channel_manifest_bytes(br#"{"channel":""}"#, true).is_err());
+        assert!(verify_channel_manifest_bytes(br#"{"channel":"staging"}"#, false).is_err());
+        assert!(verify_channel_manifest_bytes(b"not-json", true).is_err());
     }
 }

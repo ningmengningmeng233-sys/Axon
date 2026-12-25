@@ -2584,7 +2584,7 @@ dependencies = [
 
 [[package]]
 name = "lingo-core"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
  "dirs 7.0.0",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "lingo-fingerprint"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "lingo-media-scrub"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "lingoball-v2"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "async-trait",
  "axum",

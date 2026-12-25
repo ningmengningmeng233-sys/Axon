@@ -113,17 +113,10 @@ pub(crate) fn run() {
                             != Some(bounds);
                         if changed {
                             let now_ms = crate::monitor::limits::now_unix_ms();
-                            if st.windows.try_mark_panel_bounds_saved(now_ms, 500) {
-                                if let Err(err) = st.update_config(|cfg| {
-                                    cfg.panel_bounds = Some(bounds);
-                                }) {
-                                    st.log_vault.emit_log(
-                                        "WARN",
-                                        "config",
-                                        &format!("保存主面板窗口尺寸失败: {}", err),
-                                    );
-                                }
-                            }
+                            let _ = st.windows.try_mark_panel_bounds_saved(now_ms, 0);
+                            st.update_config_deferred(|cfg| {
+                                cfg.panel_bounds = Some(bounds);
+                            });
                         }
                     }
                 }
@@ -137,15 +130,9 @@ pub(crate) fn run() {
                         app.get_webview_window("main"),
                     ) {
                         if let Some(bounds) = crate::platform::capture_window_bounds(&main_win) {
-                            if let Err(err) = st.update_config(|cfg| {
+                            st.update_config_deferred(|cfg| {
                                 cfg.panel_bounds = Some(bounds);
-                            }) {
-                                st.log_vault.emit_log(
-                                    "WARN",
-                                    "config",
-                                    &format!("关闭主面板时保存窗口尺寸失败: {}", err),
-                                );
-                            }
+                            });
                         }
                         // Hide & natively suspend main panel for <10ms instant reopen at 0% idle cost
                         api.prevent_close();
@@ -1034,6 +1021,13 @@ pub(crate) fn run() {
                                 })
                                 .await;
                             });
+                        }
+                        if let Err(err) = st_ref.flush_deferred_config() {
+                            st_ref.log_vault.emit_log(
+                                "WARN",
+                                "config",
+                                &format!("退出前刷新延迟配置失败: {}", err),
+                            );
                         }
                     }
                 }

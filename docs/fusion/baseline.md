@@ -3,7 +3,7 @@
 - **基线日期**：2026-12-15
 - **工作分支**：`fusion/v2.2.0`（切自 `dev/web-edits@afff9078cb81531972211a2efd1654ad5eb76869`；`main` 位于 `bcec943`，严禁触碰）
 - **工具链版本**：Node `v24.19.0`、Rust `rustc 1.100.0` / `cargo 1.100.0`
-- **Rust 编译环境**：`. 'F:\AI\tools\rust\env.ps1'` 与 `$env:CARGO_TARGET_DIR = 'F:\AI\tools\rust\target-lingoball'`
+- **Rust 编译环境**：`. '<RUST_TOOLS_DIR>\env.ps1'` 与 `$env:CARGO_TARGET_DIR = '<RUST_TARGET_DIR>'`
 
 ---
 
@@ -16,7 +16,7 @@
   4. `docs/HANDOFF-v2.1.0-交接文档.md`
   5. `docs/REVIEW-v2.1.0-web-edits.md`
   6. `文档/柠檬/设计/`
-- 严禁修改对象：`main` 分支、桌面「智枢-使用版」、`Claude-Cage` 仓库、`F:\AI\tools\gemini-web2api-go` 独立版及其运行配置/DB/密钥、以及用户真实 `%APPDATA%\AGY Lab` / `%APPDATA%\Antigravity`。
+- 严禁修改对象：`main` 分支、桌面「智枢-使用版」、`Claude-Cage` 仓库、`<EXTERNAL_TOOLS_DIR>\gemini-web2api-go` 独立版及其运行配置/DB/密钥、以及用户真实 `%APPDATA%\AGY Lab` / `%APPDATA%\Antigravity`。
 
 ---
 

@@ -1,5 +1,6 @@
 /* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 /* Zero-React Glisse Liquid Glass Tokens, Concentric Radii, Shadows & Accessibility */
+@import './surface_shared.css';
 
 :root {
   color-scheme: dark;
@@ -110,11 +111,7 @@ html.is-theme-switching *::after {
 
 /* Inner controls & cards adopt squircle progressively where supported */
 @supports (corner-shape: squircle) {
-  .lg-squircle,
   .lg-glass,
-  .lg-btn,
-  .lg-card,
-  .lg-pill,
   .ctrl-btn,
   .micro-btn,
   .period-pill,
@@ -236,8 +233,6 @@ summary:focus-visible,
 /* Contain scroll chaining inside modals, drawers, and lists */
 .lg-scroll,
 .view-stage,
-.dash-main,
-.settings-body,
 .settings-sidebar,
 .toolbox-rail,
 .glass-menu,
@@ -253,6 +248,7 @@ pre {
 
 /* Unified dark & light thin scrollbars (never bright white native Windows bar) */
 * {
+  box-sizing: border-box;
   scrollbar-width: thin;
   scrollbar-color: rgba(var(--overlay-rgb, 255, 255, 255), 0.18) transparent;
 }
@@ -591,7 +587,6 @@ html[data-theme="light"] .lg-confirm-btn.is-danger{--lc-a:#dc2626}
 
 /* Shared base resets & cross-window components (panel / dashboard / approve) */
 html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:0;-webkit-font-smoothing:antialiased}
-*{box-sizing:border-box}
 [hidden],.hidden{display:none!important}
 button:disabled{opacity:.45;cursor:not-allowed}
 button,input,select,textarea{font:inherit;color:inherit}

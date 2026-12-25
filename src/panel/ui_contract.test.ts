@@ -1,11 +1,7 @@
 import { isCloudEndpointPublic, readyCloudEndpoint } from './hub_wizard.ts';
-import { tunnelRetryDelaySeconds } from './logic.ts';
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { bindExtraWorkspaces } from './bridge_ctrl.ts';
+import { formatActivityTime, formatCompactTokens } from '../shared/format.ts';
 import {
-  bindExtraWorkspaces,
   buildHeatmapModel,
   buildMcpConfigSnippet,
   buildMiniCardViewModel,
@@ -17,9 +13,7 @@ import {
   countUndoableCheckpoints,
   countUndoableFromDiskCheckpoints,
   createWorkspaceRulesLoader,
-  formatActivityTime,
   formatCloudConnectedBanner,
-  formatCompactTokens,
   formatTunnelRetryStatus,
   formatVersionBlockText,
   formatVersionUpdateText,
@@ -36,7 +30,12 @@ import {
   shouldShowUpdateBanner,
   splitMcpEndpointAndToken,
   toggleIgnorePresetText,
-} from './main.ts';
+  tunnelRetryDelaySeconds,
+} from './logic.ts';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import {
   canonicalizeJson,
   signRemoteConfigObject,
@@ -1596,7 +1595,7 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.match(indexHtml, /<title>智枢 · 试验版<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
-  assert.match(indexHtml, /v2\.2\.0/);
+  assert.match(indexHtml, /v2\.3\.0/);
   assert.match(panelMain, /installBrandGuard\(\{\s*brandSelector:\s*'\.brand-mark',\s*expectedTokens:\s*\['智枢'\]\s*\}\)/);
   assert.match(panelMain, /initGlisseGlass/);
   assert.match(panelMain, /revokeCommandPrefix/);
@@ -2125,7 +2124,7 @@ test('panel workspace bar exposes full_auto Glisse toggle bar, polished buttons,
   const panelMain = readPanelSources();
   const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
   const ipcSrc = readIpcSources();
-  const { classifyToastTone } = await import('./main.ts');
+  const { classifyToastTone } = await import('./ctx.ts');
 
   assert.match(indexHtml, /id="btn-ws-full-auto"[^>]*class="[^"]*\bfa-pill\b/);
   assert.match(indexHtml, /id="fa-pill-title"/);
@@ -2836,7 +2835,7 @@ test('R5 Muse linkage contracts: wizard readiness/isPublic, IPC owner notes, pan
   assert.equal(getVendorColor('muse'), '#0866ff');
 });
 
-test('M-REL / n1 contracts: v2.2.0 version alignment, MiB size units, and release bundle hygiene', () => {
+test('M-REL / n1 contracts: v2.3.0 version alignment, MiB size units, and release bundle hygiene', () => {
   const root = new URL('../../', import.meta.url);
   const pkgRaw = readFileSync(new URL('package.json', root), 'utf8');
   const tauriConfRaw = readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8');
@@ -2847,13 +2846,13 @@ test('M-REL / n1 contracts: v2.2.0 version alignment, MiB size units, and releas
   const macPkg = readFileSync(new URL('scripts/package_release_mac.sh', root), 'utf8');
   const bundleGate = readFileSync(new URL('scripts/check_release_bundle.mjs', root), 'utf8');
 
-  assert.match(pkgRaw, /"version"\s*:\s*"2\.2\.0"/);
-  assert.match(tauriConfRaw, /"version"\s*:\s*"2\.2\.0"/);
-  assert.match(cargoToml, /^version\s*=\s*"2\.2\.0"/m);
-  assert.match(panelMain, /智枢 试验版 v2\.2\.0/);
+  assert.match(pkgRaw, /"version"\s*:\s*"2\.3\.0"/);
+  assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.3\.0)"/);
+  assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.3\.0"|true)/m);
+  assert.match(panelMain, /__APP_VERSION__|智枢 试验版 v2\.3\.0/);
   assert.doesNotMatch(panelMain, /v2\.1\.0/);
-  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 试验版 v2\.2\.0</);
-  assert.match(indexHtml, /id="ver-label">智枢 试验版 v2\.2\.0</);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 试验版 v2\.3\.0</);
+  assert.match(indexHtml, /id="ver-label">智枢 试验版 v2\.3\.0</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
   assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*5\s*\*\s*1024\s*\*\s*1024/);

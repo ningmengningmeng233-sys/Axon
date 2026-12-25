@@ -3,6 +3,7 @@ use crate::config::{
     load_or_rotate_secrets, AppConfig, AppDataPaths, CurrencyCode, SecretsBundle, SecretsStore,
     StoredLimitCredential, TunnelKind, WorkspaceBookmark, WorkspaceSafetyPolicy,
 };
+use crate::config_writer::ConfigWriter;
 use crate::dto::{
     AppStateSnapshot, BallStatePayload, McpClientConnectedEvent, OAuthClientSummary,
     WorkspaceRulesPayload,
@@ -49,7 +50,8 @@ pub struct ActiveWorkspace {
 
 pub struct AppRuntimeState {
     pub(crate) paths: Option<AppDataPaths>,
-    pub(crate) config: RwLock<AppConfig>,
+    pub(crate) config: Arc<RwLock<AppConfig>>,
+    pub(crate) config_writer: ConfigWriter,
     pub(crate) secrets_store: Option<Arc<dyn SecretsStore>>,
     pub(crate) secrets: Arc<Mutex<SecretsBundle>>,
     pub(crate) limit_credentials: Arc<Mutex<HashMap<String, StoredLimitCredential>>>,
@@ -90,6 +92,17 @@ pub struct AppRuntimeState {
     pub(crate) cage_coordinator: crate::monitor::cage::CageQueryCoordinator,
 }
 
+/// 全局配置与工作区加锁顺序（严禁逆序获取，否则可能引发死锁）：
+///   `ROOT_CHANGE_LOCK -> CONFIG_PERSIST_LOCK -> config(RwLock)`
+///
+/// 持锁纪律：
+/// - 持有 `config` 写锁期间严禁执行任何磁盘 IO；
+/// - 同步写盘路径（`try_update_config_if` / `try_update_config` / `update_config`）先持
+///   `CONFIG_PERSIST_LOCK`，读克隆配置并在释放读锁后执行修改与原子写盘，最后极短持有
+///   `config` 写锁提交；
+/// - 延迟写盘路径（`update_config_deferred`）不抢 `CONFIG_PERSIST_LOCK`，仅极短持有
+///   `config` 写锁更新内存并触发 `ConfigWriter` 400ms 尾缘防抖；后台落盘时按上述锁序先持
+///   `CONFIG_PERSIST_LOCK` 再实时读取最新 `config` 快照落盘。
 pub(crate) static CONFIG_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) static ROOT_CHANGE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -240,9 +253,13 @@ impl AppRuntimeState {
             last_used_unix: now_unix_secs(),
         });
 
+        let config = Arc::new(RwLock::new(cfg));
+        let config_writer = ConfigWriter::new(Arc::clone(&config), None, Some(log_vault.clone()));
+
         Self {
             paths: None,
-            config: RwLock::new(cfg),
+            config,
+            config_writer,
             secrets_store: None,
             secrets,
             limit_credentials: Arc::new(Mutex::new(HashMap::new())),
@@ -432,9 +449,15 @@ impl AppRuntimeState {
             cfg.task_watchdog_sound,
         ));
 
+        let config_file = paths.config_file.clone();
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        let config_writer =
+            ConfigWriter::new(Arc::clone(&config), Some(config_file), Some(log_vault.clone()));
+
         Ok(Self {
             paths: Some(paths),
-            config: RwLock::new(cfg.clone()),
+            config,
+            config_writer,
             secrets_store: Some(secrets_store),
             secrets,
             limit_credentials,
@@ -911,13 +934,26 @@ impl AppRuntimeState {
         mutate: impl FnOnce(&mut AppConfig) -> Result<(bool, R), AppError>,
     ) -> Result<R, AppError> {
         let _persist = CONFIG_PERSIST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let gen_before = self.config_writer.current_dirty_gen();
         let mut next_cfg = self.config.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let orig_panel_bounds = next_cfg.panel_bounds;
         let (changed, res) = mutate(&mut next_cfg)?;
         if changed {
             if let Some(ref paths) = self.paths {
                 next_cfg.save(&paths.config_file)?;
             }
-            *self.config.write().unwrap_or_else(|p| p.into_inner()) = next_cfg;
+            {
+                let mut live = self.config.write().unwrap_or_else(|p| p.into_inner());
+                // 若同步写盘期间发生并发延迟窗口坐标更新且本次同步修改未触碰 panel_bounds，
+                // 保留内存最新坐标，且 gen_before 低于新 dirty_gen，后台防抖会随后补落盘。
+                if next_cfg.panel_bounds == orig_panel_bounds
+                    && live.panel_bounds != orig_panel_bounds
+                {
+                    next_cfg.panel_bounds = live.panel_bounds;
+                }
+                *live = next_cfg;
+            }
+            self.config_writer.mark_persisted_up_to(gen_before);
         }
         Ok(res)
     }
@@ -931,6 +967,24 @@ impl AppRuntimeState {
 
     pub fn update_config<R>(&self, mutate: impl FnOnce(&mut AppConfig) -> R) -> Result<R, AppError> {
         self.try_update_config(|cfg| Ok(mutate(cfg)))
+    }
+
+    /// 延迟落盘档：极短持有 `config` 写锁更新内存（零磁盘 IO、不抢 `CONFIG_PERSIST_LOCK`），
+    /// 交由后台 `ConfigWriter` 按 400ms 尾缘防抖合并落盘。
+    pub(crate) fn update_config_deferred<F>(&self, f: F)
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        {
+            let mut cfg = self.config.write().unwrap_or_else(|p| p.into_inner());
+            f(&mut cfg);
+        }
+        self.config_writer.schedule_save();
+    }
+
+    /// 阻塞刷新所有未落盘的延迟配置（优雅退出前与测试调用）。
+    pub(crate) fn flush_deferred_config(&self) -> Result<(), AppError> {
+        self.config_writer.flush()
     }
 
     pub fn set_active_workspace_readonly(

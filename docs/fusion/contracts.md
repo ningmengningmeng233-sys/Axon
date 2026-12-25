@@ -1,6 +1,6 @@
 # 智枢（LingoHub）v2.2.0 外部协议与实仓契约取证（`docs/fusion/contracts.md`）
 
-> 本文档基于对 `F:\AI\tools\gemini-web2api-go`（`v4.34.1`）、`Claude-Cage`（`v0.2.6` 源码及安装包 `Cage-0.2.6-windows-amd64-setup.exe`）与 `web-quota-monitor` 插件的只读核查与实测编写，未修改任何外部仓库或运行实例。
+> 本文档基于对 `<EXTERNAL_TOOLS_DIR>\gemini-web2api-go`（`v4.34.1`）、`Claude-Cage`（`v0.2.6` 源码及安装包 `Cage-0.2.6-windows-amd64-setup.exe`）与 `web-quota-monitor` 插件的只读核查与实测编写，未修改任何外部仓库或运行实例。
 
 ---
 

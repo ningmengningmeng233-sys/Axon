@@ -1,5 +1,17 @@
 import { defineConfig } from 'vite';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+
+const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as { version: string };
+const appVersion = String(pkg.version || '').trim();
+const gitSha = (() => {
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: __dirname }).toString('utf8').trim() || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
 
 const fusionTier = (process.env.VITE_FUSION_TIER || 'L3').trim();
 const enableB04Raw = process.env.VITE_ENABLE_B04 ?? (fusionTier === 'L2' || fusionTier === 'L3' ? '1' : '0');
@@ -7,10 +19,12 @@ const enableP1Raw = process.env.VITE_ENABLE_P1 ?? (fusionTier === 'L3' ? '1' : '
 const enableB04 = enableB04Raw === '1' || enableB04Raw === 'true';
 const enableP1 = enableP1Raw === '1' || enableP1Raw === 'true';
 const publicDist = process.env.VITE_PUBLIC_DIST === '1' || process.env.VITE_PUBLIC_DIST === 'true';
+const buildChannel = publicDist ? 'public' : 'private';
 
 export default defineConfig({
   clearScreen: false,
   define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
     __FUSION_ENABLE_B04__: JSON.stringify(enableB04),
     __FUSION_ENABLE_P1__: JSON.stringify(enableP1),
     __LINGO_PUBLIC_DIST__: JSON.stringify(publicDist),
@@ -42,6 +56,16 @@ export default defineConfig({
               .replace(/;}/g, '}');
           }
         }
+        this.emitFile({
+          type: 'asset',
+          fileName: 'channel.json',
+          source: JSON.stringify({
+            channel: buildChannel,
+            version: appVersion,
+            gitSha,
+            builtAt: new Date().toISOString(),
+          }),
+        });
       },
     },
   ],
@@ -50,7 +74,7 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
-    outDir: 'dist',
+    outDir: publicDist ? 'dist-public' : 'dist',
     emptyOutDir: true,
     sourcemap: false,
     target: 'es2022',

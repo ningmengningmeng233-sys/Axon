@@ -18,45 +18,11 @@ import {
   type TokenStatsSnapshot,
   type TunnelState,
 } from '../shared/ipc.ts';
-import { basenameOfPath, byId, evOn, formatCompactTokens, localTodayKey } from '../shared/format.ts';
-import {
-  buildHeatmapModel,
-  buildMcpConfigSnippet,
-  buildMiniCardViewModel,
-  buildTrendPaths,
-  buildUniversalCopyPayload,
-  completeWorkspaceSwitch,
-  computeSettingsSearchVisibility,
-  countCombinedUndoableCheckpoints,
-  countUndoableCheckpoints,
-  countUndoableFromDiskCheckpoints,
-  createWorkspaceRulesLoader,
-  formatActivityTime,
-  formatCloudConnectedBanner,
-  formatHeroTokens,
-  formatTunnelRetryStatus,
-  formatVersionBlockText,
-  formatVersionUpdateText,
-  getWindowBehaviorMeta,
-  groupActivitiesFallback,
-  isLocalFallbackState,
-  isMiniCardViewport,
-  isSafeHttpUrl,
-  nextWindowBehavior,
-  PANEL_VIEWS,
-  parseIgnorePatternSet,
-  parseUnifiedDiffLines,
-  PERIOD_SCOPES,
-  selectDiskFallbackCheckpoints,
-  shouldShowUpdateBanner,
-  splitMcpEndpointAndToken,
-  toggleIgnorePresetText,
-} from './logic.ts';
+import { basenameOfPath, byId, evOn, localTodayKey } from '../shared/format.ts';
 import {
   applyLook,
   applyMods,
   applyRc,
-  classifyToastTone,
   closeHub,
   closeMenuEd,
   closeMenus,
@@ -117,47 +83,9 @@ import {
 } from './ctx.ts';
 import { initAppearanceCtrl } from './appearance_ctrl.ts';
 import { initHomeCards } from './home_cards.ts';
-import { bindExtraWorkspaces, initBridgeCtrl } from './bridge_ctrl.ts';
+import { initBridgeCtrl } from './bridge_ctrl.ts';
 import { initSubviewRouter } from './subview_router.ts';
 import { initSettingsCtrl } from './settings_ctrl.ts';
-
-export {
-  bindExtraWorkspaces,
-  buildHeatmapModel,
-  buildMcpConfigSnippet,
-  buildMiniCardViewModel,
-  buildTrendPaths,
-  buildUniversalCopyPayload,
-  classifyToastTone,
-  completeWorkspaceSwitch,
-  computeSettingsSearchVisibility,
-  countCombinedUndoableCheckpoints,
-  countUndoableCheckpoints,
-  countUndoableFromDiskCheckpoints,
-  createWorkspaceRulesLoader,
-  formatActivityTime,
-  formatCloudConnectedBanner,
-  formatCompactTokens,
-  formatHeroTokens,
-  formatTunnelRetryStatus,
-  formatVersionBlockText,
-  formatVersionUpdateText,
-  getWindowBehaviorMeta,
-  groupActivitiesFallback,
-  isLocalFallbackState,
-  isMiniCardViewport,
-  isSafeHttpUrl,
-  nextWindowBehavior,
-  PANEL_VIEWS,
-  parseIgnorePatternSet,
-  parseUnifiedDiffLines,
-  PERIOD_SCOPES,
-  selectDiskFallbackCheckpoints,
-  shouldShowUpdateBanner,
-  splitMcpEndpointAndToken,
-  toggleIgnorePresetText,
-};
-export type { DiffLine } from './logic.ts';
 
 function initPanelUi(): void {
   const shell = byId('app-shell');
@@ -189,7 +117,8 @@ function initPanelUi(): void {
     syncBallToggle(cfg.show_ball);
     syncBallSize(cfg.ball_size);
 
-    const verText = snap.is_portable ? '智枢 试验版 v2.2.0（绿色便携）' : '智枢 试验版 v2.2.0';
+    const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.3.0';
+    const verText = snap.is_portable ? `智枢 试验版 v${appVer}（绿色便携）` : `智枢 试验版 v${appVer}`;
     setTxt('ver-label', verText);
     setTxt('sidebar-ver-label', verText);
 

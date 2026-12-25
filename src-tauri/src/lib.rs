@@ -24,6 +24,7 @@ mod approval_flow;
 mod ball;
 mod bootstrap;
 mod commands;
+mod config_writer;
 mod dto;
 mod events;
 mod integrity;
