@@ -6,9 +6,11 @@ import {
   buildToolboxItems,
   createCommandPalette,
   fireToolboxCard,
+  pulseCmdkKeycaps,
   renderToolboxHomeCard,
   renderToolboxRail,
   renderToolboxView,
+  syncCmdkKeycapButton,
   type CommandPaletteItem,
   type ToolboxStateInput,
 } from './toolbox_view.ts';
@@ -536,7 +538,8 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   });
 
   onClick('pending-approvals-badge', () => { if (isTauriRuntime()) void ipc.focusApprovalWindow().catch(fail); });
-  onClick('btn-open-cmdk', () => cmdPalette.open());
+  syncCmdkKeycapButton(byId('btn-open-cmdk'));
+  onClick('btn-open-cmdk', () => { pulseCmdkKeycaps(byId('btn-open-cmdk')); cmdPalette.open(); });
   onClick('btn-open-hub-wizard', () => openHubWizard('home'));
 
   regRouter(
@@ -558,7 +561,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
     () => { pendingHub401 = true; hubWizard?.onUnauthorized(); },
     ensureEnginesCenter,
     runExportDiagnosticBundle,
-    () => cmdPalette.toggle(),
+    () => { pulseCmdkKeycaps(); cmdPalette.toggle(); },
     () => cmdPalette.isOpen(),
     () => cmdPalette.close(),
     () => {

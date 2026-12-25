@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #039,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { filterEntriesByPeriod, middleEllipsisModel } from '../shared/analytics.ts';
 import { renderBrandIconHtml } from '../shared/brand_icons.ts';
 import {
@@ -22,20 +23,20 @@ import {
   ipc,
   isTauriRuntime,
   type ActionableErrorHint,
-  type ClientUsageItem,
   type LimitProviderStatus,
-  type ModelUsageItem,
   type MonitorSnapshot,
   type RecoveryActionKind,
 } from '../shared/ipc.ts';
 import { animateRollingText } from '../shared/ui_moments.ts';
 import {
+  clientColor,
+  displayColor,
   escapeXml,
   heatmapSvg,
   localDayKey,
   mergeModelUsageItems,
+  modelColor,
   rollingYearHeatmap,
-  statCardColumnWidths,
   weekStartKey,
   type DailyChartEntry,
 } from './charts.ts';
@@ -285,86 +286,35 @@ export function renderOverview(): void {
   const topClient = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens)[0];
   const topModel = [...mergedBucketModels].sort((a, b) => b.total_tokens - a.total_tokens)[0];
 
-  const kpiList: Array<{ label: string; value: string; tip: string }> = [
-    {
-      label: `${prefix}消耗用量`,
-      value: formatCompactTokens(bucket.total_tokens),
-      tip: `精确值：${formatExactTokens(bucket.total_tokens)} 字数单位`,
-    },
-    {
-      label: `${prefix}费用 (${state.sn.currency})`,
-      value: formatCost(bucket.cost_usd),
-      tip: `精确费用：${formatCost(bucket.cost_usd)}`,
-    },
-    {
-      label: `${prefix}活跃天数`,
-      value: `${activeDays} 天`,
-      tip: `${prefix}消息/调用 ${formatExactTokens(bucket.message_count)} 次`,
-    },
-    {
-      label: '当前连续',
-      value: `${kpis.current_streak} 天`,
-      tip: `最长连续 ${kpis.longest_streak} 天`,
-    },
-    {
-      label: `${prefix}单日峰值`,
-      value: formatCompactTokens(peakDayEntry?.tokens ?? 0),
-      tip: peakDayEntry ? `峰值日期：${peakDayEntry.date}` : '暂无峰值记录',
-    },
-    {
-      label: `${prefix}主力工具`,
-      value: topClient ? topClient.label || getVendorLabel(topClient.id, '—') : '—',
-      tip: topClient ? `${topClient.label || topClient.id} · ${formatExactTokens(topClient.total_tokens)} 字数单位` : '暂无主力工具',
-    },
-    {
-      label: `${prefix}主力模型`,
-      value: topModel ? middleEllipsisModel(topModel.model, 24) : '—',
-      tip: topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} 字数单位` : '暂无模型记录',
-    },
-    {
-      label: '智枢帮你省下',
-      value: `${formatCompactTokens(kpis.lingoball_saved_tokens)} Tokens`,
-      tip: `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} Tokens（${kpis.lingoball_calls} 次重复读取省流）`,
-    },
+  const kpiRows: Array<[string, string, string]> = [
+    [`${prefix}消耗用量`, formatCompactTokens(bucket.total_tokens), `精确值：${formatExactTokens(bucket.total_tokens)} 字数单位`],
+    [`${prefix}费用 (${state.sn.currency})`, formatCost(bucket.cost_usd), `精确费用：${formatCost(bucket.cost_usd)}`],
+    [`${prefix}活跃天数`, `${activeDays} 天`, `${prefix}消息/调用 ${formatExactTokens(bucket.message_count)} 次`],
+    [`${prefix}单日峰值`, formatCompactTokens(peakDayEntry?.tokens ?? 0), peakDayEntry ? `峰值日期：${peakDayEntry.date}` : '暂无峰值记录'],
+    ['当前连续', `${kpis.current_streak} 天`, `最长连续 ${kpis.longest_streak} 天`],
+    [`${prefix}主力工具`, topClient ? topClient.label || getVendorLabel(topClient.id, '—') : '—', topClient ? `${topClient.label || topClient.id} · ${formatExactTokens(topClient.total_tokens)} 字数单位` : '暂无主力工具'],
+    [`${prefix}主力模型`, topModel ? middleEllipsisModel(topModel.model, 36) : '—', topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} 字数单位` : '暂无模型记录'],
+    ['智枢帮你省下', `${formatCompactTokens(kpis.lingoball_saved_tokens)} Tokens`, `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} Tokens（${kpis.lingoball_calls} 次重复读取省流）`],
   ];
 
   const existingCards = Array.from(cardsEl.children).filter(
     (node): node is HTMLElement => node instanceof HTMLElement && node.classList.contains('dash-card'),
   );
-  if (existingCards.length === kpiList.length) {
-    kpiList.forEach((item, idx) => {
+  if (existingCards.length === kpiRows.length) {
+    kpiRows.forEach(([label, value, tip], idx) => {
       const card = existingCards[idx];
-      card.title = item.tip;
+      card.title = tip;
       const vEl = card.querySelector<HTMLElement>('.dash-card-v');
       const kEl = card.querySelector<HTMLElement>('.dash-card-k');
-      if (vEl) animateRollingText(vEl, item.value);
-      if (kEl && kEl.textContent !== item.label) kEl.textContent = item.label;
+      if (vEl) { vEl.title = tip; animateRollingText(vEl, value); }
+      if (kEl && kEl.textContent !== label) kEl.textContent = label;
     });
   } else {
-    cardsEl.innerHTML = kpiList
-      .map(
-        (item) =>
-          `<div class="dash-card" title="${escapeXml(item.tip)}">`
-          + `<span class="dash-card-v">${escapeXml(item.value)}</span>`
-          + `<span class="dash-card-k">${escapeXml(item.label)}</span>`
-          + `</div>`,
-      )
+    cardsEl.innerHTML = kpiRows
+      .map(([label, value, tip]) => `<div class="dash-card" title="${escapeXml(tip)}"><span class="dash-card-v" title="${escapeXml(tip)}">${escapeXml(value)}</span><span class="dash-card-k">${escapeXml(label)}</span></div>`)
       .join('');
   }
-
-  const cardNodes = Array.from(cardsEl.querySelectorAll('.dash-card'));
-  const totalWidth = cardsEl.clientWidth;
-  if (cardNodes.length > 0 && totalWidth >= 680) {
-    const widths = statCardColumnWidths(
-      cardNodes.map((node) => Math.max(84, node.scrollWidth)),
-      { totalWidth, minWidth: 86, safety: 8 },
-    );
-    if (widths.length === cardNodes.length) {
-      cardsEl.style.gridTemplateColumns = widths.map((w) => `${w}px`).join(' ');
-    }
-  } else {
-    cardsEl.style.gridTemplateColumns = '';
-  }
+  cardsEl.style.gridTemplateColumns = '';
 
   state.dm = new Map(dailyEntries.map((d) => [d.date, { tokens: d.tokens, cost: d.cost }]));
 
@@ -411,53 +361,17 @@ export function renderOverview(): void {
   const topTools = [...bucket.clients].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
   const topModels = [...mergedBucketModels].sort((a, b) => b.total_tokens - a.total_tokens).slice(0, 6);
   const grandTokens = Math.max(1, bucket.total_tokens);
-
   const isLight = document.documentElement.dataset.theme === 'light';
-  const renderClientRow = (item: ClientUsageItem, maxVal: number): string => {
-    const shareRatio = item.total_tokens / grandTokens;
-    const share = (shareRatio * 100).toFixed(1);
-    const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
-    const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
-    const iconHtml = renderBrandIconHtml(item.id, { label: item.label, size: 20 });
-    return (
-      `<div class="dash-bd-row" title="${escapeXml(`${item.label} (${item.id}) · ${formatExactTokens(item.total_tokens)} 字数单位 · ${formatCost(item.cost_usd)}`)}">`
-      + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(item.label)}</span></span>`
-      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
-      + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
-      + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
-      + `<span class="dash-bd-pct">${share}%</span>`
-      + `</div>`
-    );
-  };
 
-  const renderModelRow = (item: ModelUsageItem, maxVal: number): string => {
-    const shareRatio = item.total_tokens / grandTokens;
-    const share = (shareRatio * 100).toFixed(1);
-    const ratio = maxVal > 0 ? (item.total_tokens / maxVal).toFixed(4) : '0';
-    const barBg = getUsageIntensityGradient(shareRatio, isLight, item.total_tokens, 'all');
-    const iconHtml = renderBrandIconHtml(item.model, { provider: item.provider, label: item.model, size: 20 });
-    return (
-      `<div class="dash-bd-row" title="${escapeXml(`${item.model} (${item.provider}) · ${formatExactTokens(item.total_tokens)} 字数单位 · ${formatCost(item.cost_usd)}`)}">`
-      + `<span class="dash-bd-name">${iconHtml}<span>${escapeXml(middleEllipsisModel(item.model, 26))}</span></span>`
-      + `<div class="dash-bd-bar-bg"><div class="dash-bd-bar-fill" data-bar-w="${ratio}" data-color="${escapeXml(barBg)}"></div></div>`
-      + `<span class="dash-bd-val">${escapeXml(formatCompactTokens(item.total_tokens))}</span>`
-      + `<span class="dash-bd-cost">${escapeXml(formatCost(item.cost_usd))}</span>`
-      + `<span class="dash-bd-pct">${share}%</span>`
-      + `</div>`
-    );
-  };
-
-  const maxTool = topTools.length ? topTools[0].total_tokens : 1;
-  const maxModel = topModels.length ? topModels[0].total_tokens : 1;
-
-  breakdownEl.innerHTML =
-    `<div class="dash-breakdown-col"><div class="dash-breakdown-title">${escapeXml(prefix)} TOP 模型分布</div>`
-    + (topModels.length ? topModels.map((m) => renderModelRow(m, maxModel)).join('') : '<div class="dash-sub-meta">暂无模型用量数据</div>')
-    + `</div>`
-    + `<div class="dash-breakdown-col"><div class="dash-breakdown-title">${escapeXml(prefix)} TOP AI 客户端分布</div>`
-    + (topTools.length ? topTools.map((c) => renderClientRow(c, maxTool)).join('') : '<div class="dash-sub-meta">暂无工具用量数据</div>')
-    + `</div>`;
+  const mPanel = renderBdCol(`${prefix} TOP 模型分布`, 0, topModels, grandTokens, bucket.cost_usd, isLight, '暂无模型用量数据', (m) => [
+    middleEllipsisModel(m.model, 34), m.model, m.provider, renderBrandIconHtml(m.model, { provider: m.provider, label: m.model, size: 20 }), displayColor(modelColor(m.model)), m.total_tokens, m.cost_usd,
+  ]);
+  const cPanel = renderBdCol(`${prefix} TOP AI 客户端分布`, 1, topTools, grandTokens, bucket.cost_usd, isLight, '暂无工具用量数据', (c) => [
+    c.label, c.label, c.id, renderBrandIconHtml(c.id, { label: c.label, size: 20 }), displayColor(clientColor(c.id)), c.total_tokens, c.cost_usd,
+  ]);
+  breakdownEl.innerHTML = mPanel.html + cPanel.html;
   applyBarScales(breakdownEl);
+  bindBdMeters(breakdownEl, [mPanel.meta, cPanel.meta]);
 
   if (limitsMeta) {
     const configuredCount = limits.filter((l) => l.has_credential).length;
@@ -478,6 +392,74 @@ export function renderOverview(): void {
 
   limitsEl.innerHTML = optInCardHtml + limits.map((provider) => renderLimitCard(provider)).join('');
   applyBarScales(limitsEl);
+}
+
+const BD_COLORS = ['#669df6', '#22c3a6', '#f08a24', '#8b6cff', '#f06a7b', '#eab308'];
+type BdTip = [string, string, string, string];
+
+function renderBdCol<T>(
+  title: string, pIdx: number, list: readonly T[], grandTok: number, grandCost: number, isLight: boolean, empty: string,
+  mapFn: (v: T) => [string, string, string, string, string, number, number],
+): { html: string; meta: Record<number, BdTip> } {
+  const meta: Record<number, BdTip> = {};
+  if (!list.length) return { html: `<div class="dash-breakdown-col"><div class="bd-hd"><span class="dash-breakdown-title">${escapeXml(title)}</span></div><div class="dash-sub-meta">${escapeXml(empty)}</div></div>`, meta };
+  const rows = list.map(mapFn);
+  const maxV = Math.max(1, rows[0][5]);
+  const used = new Set<string>();
+  const topSum = rows.reduce((s, r) => s + r[5], 0);
+  const restTok = Math.max(0, grandTok - topSum);
+  const restPct = ((restTok / grandTok) * 100).toFixed(1);
+  const hasRest = restTok > 0 && Number(restPct) >= 0.5;
+  const denom = Math.max(1, hasRest ? grandTok : topSum);
+  let segs = '';
+  let listHtml = '';
+  rows.forEach(([label, full, sub, icon, rawC, tok, cost], i) => {
+    const c = used.has(rawC) ? (BD_COLORS.find((x) => !used.has(x)) ?? rawC) : rawC;
+    used.add(c);
+    const sr = tok / grandTok;
+    const share = `${(sr * 100).toFixed(1)}%`;
+    const tip = escapeXml(`${full} (${sub}) · ${formatExactTokens(tok)} 字数单位 · ${formatCost(cost)}`);
+    meta[i] = [full, `${formatCompactTokens(tok)} · ${formatCost(cost)}`, share, c];
+    segs += `<button type="button" class="bd-seg" data-i="${i}" style="--sw:${Math.max(0.5, (tok / denom) * 100).toFixed(2)};--sc:${escapeXml(c)}" title="${tip}" aria-label="${escapeXml(`${full} ${share}`)}"></button>`;
+    listHtml += `<button type="button" class="dash-bd-row" data-i="${i}" title="${tip}"><span class="dash-bd-name"><i class="bd-pip" style="background:${escapeXml(c)}" aria-hidden="true"></i>${icon}<span>${escapeXml(label)}</span></span><span class="dash-bd-bar-bg"><span class="dash-bd-bar-fill" data-bar-w="${(tok / maxV).toFixed(4)}" data-color="${escapeXml(getUsageIntensityGradient(sr, isLight, tok, 'all'))}"></span></span><span class="dash-bd-val">${escapeXml(formatCompactTokens(tok))}</span><span class="dash-bd-cost">${escapeXml(formatCost(cost))}</span><span class="dash-bd-pct">${share}</span></button>`;
+  });
+  if (hasRest) {
+    meta[-2] = ['其余项', formatCompactTokens(restTok), `${restPct}%`, 'var(--muted)'];
+    segs += `<button type="button" class="bd-seg is-rest" data-i="-2" style="--sw:${Math.max(0.5, (restTok / denom) * 100).toFixed(2)}" title="其余项 · ${escapeXml(formatExactTokens(restTok))} (${restPct}%)" aria-label="其余项 ${restPct}%"></button>`;
+  }
+  return {
+    meta,
+    html: `<div class="dash-breakdown-col" data-p="${pIdx}"><div class="bd-hd"><span class="dash-breakdown-title">${escapeXml(title)}</span><div class="bd-sw" aria-live="polite"><p class="bd-sum"><b>${escapeXml(formatCompactTokens(grandTok))}</b><span>· ${escapeXml(formatCost(grandCost))}</span></p><p class="bd-si" aria-hidden="true"><i class="bd-dot"></i><span class="bd-tl"></span><b class="bd-tv"></b><em class="bd-tp"></em></p></div></div><div class="bd-bar" role="group" aria-label="${escapeXml(title)}分段图">${segs}</div><div class="bd-rows">${listHtml}</div></div>`,
+  };
+}
+
+function bindBdMeters(root: HTMLElement, panels: readonly Record<number, BdTip>[]): void {
+  const rm = isReducedMotion();
+  for (const col of root.querySelectorAll<HTMLElement>('.dash-breakdown-col[data-p]')) {
+    const meta = panels[Number(col.dataset.p)];
+    const si = col.querySelector<HTMLElement>('.bd-si');
+    if (!meta || !si || si.children.length < 4) continue;
+    const [dot, tl, tv, tp] = Array.from(si.children) as HTMLElement[];
+    const targets = col.querySelectorAll<HTMLElement>('[data-i]');
+    let cur = -1;
+    const show = (idx: number): void => {
+      if (idx === cur) return;
+      const was = cur; cur = idx;
+      for (const el of targets) el.classList.toggle('is-on', Number(el.dataset.i) === idx);
+      col.classList.toggle('is-hl', idx !== -1);
+      const it = meta[idx];
+      if (!it) return;
+      dot.style.background = it[3]; tl.textContent = it[0]; tv.textContent = it[1]; tp.textContent = it[2];
+      if (was !== -1 && !rm) { si.classList.remove('is-tick'); void si.offsetWidth; si.classList.add('is-tick'); }
+    };
+    const pick = (e: Event): number => Number(e.target instanceof Element ? e.target.closest<HTMLElement>('[data-i]')?.dataset.i ?? -1 : -1);
+    const clear = (): void => { if (!col.contains(document.activeElement)) show(-1); };
+    evOn(col, 'pointerover', (e) => { const idx = pick(e); if (idx !== -1) show(idx); });
+    evOn(col, 'pointerleave', clear);
+    evOn(col, 'focusin', (e) => { const idx = pick(e); if (idx !== -1) show(idx); });
+    evOn(col, 'focusout', () => setTimeout(clear, 0));
+    evOn(col, 'click', (e) => { const idx = pick(e); if (idx !== -1) show(idx); });
+  }
 }
 
 function renderLimitCard(provider: LimitProviderStatus): string {

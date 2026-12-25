@@ -131,7 +131,8 @@ test('approve window integrates Glisse appearance, scroll resets, and beforeunlo
   assert.match(html, /id="btn-similar"/);
   assert.match(html, /id="btn-trust"/);
   assert.doesNotMatch(html, /id="more-options"/);
-  assert.match(html, /不同意此项/);
+  assert.match(html, /操作审批确认[\s\S]*拒绝此项[\s\S]*AI 操作说明[\s\S]*>拒绝<[\s\S]*仅本次允许/);
+  assert.match(css, /#455[\s\S]*\.pb\.is-busy/);
 
   assert.match(ts, /applyAppearanceToDocument/);
   assert.match(ts, /initGlisseGlass/);
@@ -205,7 +206,7 @@ test('resolveApproveSubmission sets remember=false for allow_similar and remembe
 test('showFullAuto exposes #btn-full-auto for Yellow commands/interpreters/workspace scripts and blocks absolute redlines', () => {
   const html = readFileSync(new URL('../../approve.html', import.meta.url), 'utf8');
   assert.match(html, /id="btn-full-auto"[^>]*class="[^"]*\bb1\b/);
-  assert.match(html, /以后全自动（别再问我）/);
+  assert.match(html, /开启全自动模式/);
 
   // Yellow interpreter command (even with allow_session_grant=false) shows full-auto button
   const pyReq = makeReq({

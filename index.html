@@ -158,6 +158,7 @@
             <button class="period-pill" type="button" data-period="last30d" aria-pressed="false">近30天</button>
             <button class="period-pill" type="button" data-period="all" aria-pressed="false">全部</button>
           </div>
+          <div id="hero-snapshot-time" class="hero-snapshot-time" hidden></div>
           <div class="card-toolbar-actions">
             <div id="btn-toggle-currency" class="currency-seg" role="group" aria-label="切换计价币种" title="切换人民币 / 美元显示">
               <button class="currency-seg-btn" data-currency="CNY" type="button" aria-pressed="true">¥</button>
@@ -167,7 +168,6 @@
           </div>
         </div>
         <div id="overview-body" class="overview-body">
-          <div id="hero-snapshot-time" class="hero-snapshot-time" hidden></div>
           <div id="overview-empty-state" class="overview-empty-state" hidden></div>
           <div id="overview-main-row" class="overview-main-row">
             <div class="overview-numbers">
@@ -277,7 +277,7 @@
         <div class="tb-rail-head">
           <div class="tb-rail-title-grp">
             <span class="micro-label">工具箱</span>
-            <button id="btn-open-cmdk" class="tb-cmdk-btn" type="button" title="快捷指令面板 (Ctrl+K)">Ctrl+K</button>
+            <button id="btn-open-cmdk" class="tb-cmdk-btn" type="button" title="快捷指令面板 (Ctrl+K)" aria-keyshortcuts="Control+K"><kbd class="tb-keycap is-wide"><span class="tb-keytop">Ctrl</span></kbd><kbd class="tb-keycap"><span class="tb-keytop">K</span></kbd></button>
           </div>
           <button id="tb-rail-meta" class="tb-health-pill" type="button">8 项能力</button>
         </div>

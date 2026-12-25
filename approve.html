@@ -10,15 +10,15 @@
 <body>
 <div id="approve-shell" class="sh approve-shell lg-glass" data-risk="Yellow" data-glisse-backdrop>
 <header class="hd" data-tauri-drag-region>
-<div class="hl" data-tauri-drag-region><span class="rd"></span><strong id="req-title" class="tt">需要你点头确认</strong><span id="risk-badge" class="badge risk-yellow" data-risk="Yellow">需要确认</span></div>
-<div class="hr"><span class="wt">45 秒内有效 · 超时待决</span><button id="btn-close" class="xb approve-btn lg-interactive" type="button" title="不同意此项" aria-label="不同意此项"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg></button></div>
+<div class="hl" data-tauri-drag-region><span class="tl" aria-hidden="true" data-tauri-drag-region><svg viewBox="0 0 24 24"><path d="m6.5 8 4 4-4 4M12.5 16.5h5"/></svg></span><strong id="req-title" class="tt">操作审批确认</strong><span id="risk-badge" class="badge risk-yellow" data-risk="Yellow">需要确认</span></div>
+<div class="hr"><span class="wt">45 秒内有效 · 超时待决</span><button id="btn-close" class="xb approve-btn lg-interactive" type="button" title="拒绝此项" aria-label="拒绝此项"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg></button></div>
 </header>
 <div id="approve-body" class="bd lg-scroll">
-<section class="card approve-card ai-card" aria-label="AI 说明的理由">
-<div class="sec-k">AI 自己说的（仅供参考）</div>
+<section class="card approve-card ai-card" aria-label="AI 操作说明">
+<div class="sec-k">AI 操作说明</div>
 <div id="ai-reason-text" class="ai-txt"></div>
 </section>
-<section class="card approve-card fact-card" aria-label="智枢核实的客观事实">
+<section id="fact-card" class="card approve-card fact-card" aria-label="智枢核实的客观事实">
 <div class="sec-k fact-k">智枢核实的客观事实</div>
 <div class="fact-row"><span class="fk">操作类型</span><strong id="fact-action" class="fv"></strong></div>
 <div class="fact-row"><span class="fk">风险评估</span><span id="fact-risk" class="fv"></span></div>
@@ -42,11 +42,11 @@
 <div class="ac-auto">
 <button id="btn-trust" class="pb approve-btn lg-interactive b1" type="button" hidden>始终允许此文件夹</button>
 <button id="btn-similar" class="pb approve-btn lg-interactive b1" type="button" hidden>允许同类命令</button>
-<button id="btn-full-auto" class="pb approve-btn lg-interactive b1 b1-fa" type="button" hidden><svg class="pb-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg><span>以后全自动（别再问我）</span></button>
+<button id="btn-full-auto" class="pb approve-btn lg-interactive b1 b1-fa" type="button" hidden><svg class="pb-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5h6.5L10 22l9.5-12h-6.5L13 2Z"/></svg><span>开启全自动模式</span></button>
 </div>
 <div class="ac-main">
-<button id="btn-deny" class="pb approve-btn lg-interactive b0" type="button">不同意</button>
-<button id="btn-allow" class="pb approve-btn lg-interactive b2" type="button">同意这一次</button>
+<button id="btn-deny" class="pb approve-btn lg-interactive b0" type="button">拒绝</button>
+<button id="btn-allow" class="pb approve-btn lg-interactive b2" type="button">仅本次允许</button>
 </div>
 </footer>
 </div>

@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import type { AnalyticsMod } from './subview_router.ts';
 import type {
   ModelsViewState,
@@ -270,12 +271,16 @@ export function createInitialPanelState(): PanelState {
   };
 }
 
-let toastTimer: number | null = null;
+interface ToastItem { el: HTMLElement; tm: number | null; t0: number; left: number; gone: boolean; }
+const toastQueue: ToastItem[] = [];
+let toastOpen = false, toastPaused = false, toastLeaveTm: number | null = null;
+
 export function clearToastTimer(): void {
-  if (toastTimer !== null) {
-    window.clearTimeout(toastTimer);
-    toastTimer = null;
-  }
+  if (toastLeaveTm !== null) { window.clearTimeout(toastLeaveTm); toastLeaveTm = null; }
+  for (const t of toastQueue) { if (t.tm !== null) window.clearTimeout(t.tm); t.gone = true; t.el.remove(); }
+  toastQueue.length = 0; toastOpen = false; toastPaused = false;
+  const host = byId('toast-bar');
+  if (host) { host.hidden = true; host.classList.remove('is-paused'); }
 }
 
 export function classifyToastTone(msg: string): 'ok' | 'warn' | 'err' | 'info' {
@@ -285,20 +290,81 @@ export function classifyToastTone(msg: string): 'ok' | 'warn' | 'err' | 'info' {
   return 'info';
 }
 
+const TOAST_ICONS: Readonly<Record<'ok' | 'warn' | 'err' | 'info', string>> = {
+  ok: 'm6 12.5 4 4 8-9', warn: 'M12 8v5M12 16.5h.01', err: 'M8 8l8 8M16 8l-8 8', info: 'M12 11v5.5M12 7.5h.01',
+};
+function mkToastSvg(d: string, cls?: string): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true');
+  if (cls) s.setAttribute('class', cls);
+  p.setAttribute('d', d); s.appendChild(p); return s;
+}
+function layoutToasts(host: HTMLElement): void {
+  const live = toastQueue.filter((t) => !t.gone), n = live.length;
+  live.forEach((t, k) => {
+    const i = n - 1 - k, h = t.el.offsetHeight || 40;
+    t.el.style.setProperty('--ty', `${toastOpen ? -i * (h + 8) : -i * 9}px`);
+    t.el.style.setProperty('--ts', (toastOpen ? 1 : 1 - i * 0.045).toFixed(3));
+    t.el.style.setProperty('--to', i < 3 ? '1' : '0');
+    t.el.style.zIndex = String(20 - i);
+    t.el.classList.toggle('is-back', !toastOpen && i > 0);
+  });
+  host.hidden = n === 0;
+}
+function dismissToast(t: ToastItem, host: HTMLElement): void {
+  if (t.gone) return;
+  t.gone = true;
+  if (t.tm !== null) { window.clearTimeout(t.tm); t.tm = null; }
+  t.el.style.pointerEvents = 'none';
+  t.el.classList.remove('is-in');
+  t.el.classList.add('is-out');
+  const fin = () => { t.el.remove(); const i = toastQueue.indexOf(t); if (i >= 0) toastQueue.splice(i, 1); layoutToasts(host); };
+  if (window.matchMedia?.('(prefers-reduced-motion:reduce)').matches) fin(); else window.setTimeout(fin, 180);
+  layoutToasts(host);
+}
+function startToastTimer(t: ToastItem, host: HTMLElement): void {
+  if (t.tm !== null) window.clearTimeout(t.tm);
+  t.t0 = Date.now();
+  if (!toastPaused) t.tm = window.setTimeout(() => dismissToast(t, host), t.left);
+}
+
 export function toast(msg: string): void {
-  const toastBar = byId('toast-bar');
-  if (!toastBar) return;
-  toastBar.dataset.tone = classifyToastTone(msg);
-  toastBar.textContent = msg;
-  toastBar.hidden = false;
-  toastBar.classList.remove('is-in');
-  void toastBar.offsetWidth;
-  toastBar.classList.add('is-in');
-  if (toastTimer !== null) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    toastBar.hidden = true;
-    toastBar.classList.remove('is-in');
-  }, 2600);
+  const host = byId('toast-bar');
+  if (!host) return;
+  host.className = `toast-stack${toastPaused ? ' is-paused' : ''}`;
+  if (!host.dataset.stackBound) {
+    host.dataset.stackBound = '1';
+    const setOpen = (v: boolean) => {
+      if (toastOpen === v) return;
+      toastOpen = v; toastPaused = v; host.classList.toggle('is-paused', v);
+      for (const it of toastQueue) {
+        if (it.gone) continue;
+        if (v) { if (it.tm !== null) { window.clearTimeout(it.tm); it.tm = null; } it.left = Math.max(600, it.left - (Date.now() - it.t0)); }
+        else startToastTimer(it, host);
+      }
+      layoutToasts(host);
+    };
+    evOn(host, 'pointerenter', () => { if (toastLeaveTm !== null) { window.clearTimeout(toastLeaveTm); toastLeaveTm = null; } setOpen(true); });
+    evOn(host, 'pointerleave', () => { if (toastLeaveTm !== null) window.clearTimeout(toastLeaveTm); toastLeaveTm = window.setTimeout(() => { if (!host.contains(document.activeElement)) setOpen(false); }, 120); });
+    evOn(host, 'focusin', () => setOpen(true));
+    evOn(host, 'focusout', (e: FocusEvent) => { if (!host.contains(e.relatedTarget as Node | null)) setOpen(false); });
+  }
+  const tone = classifyToastTone(msg), life = tone === 'err' ? 4200 : 3000;
+  const el = mk('div', 'toast has-ic is-in');
+  el.dataset.tone = tone; setAttr(el, 'role', 'status');
+  const ic = mk('span', `toast-ic is-${tone}`); setAttr(ic, 'aria-hidden', 'true');
+  ic.append(mkToastSvg(TOAST_ICONS[tone], tone === 'ok' ? 'toast-chk' : undefined));
+  const x = mkBtn('toast-x'); setAttr(x, 'aria-label', '关闭提示'); x.append(mkToastSvg('M6 6l12 12M18 6 6 18'));
+  const pb = mk('span', 'toast-pb'), pbI = mk('i'); setAttr(pb, 'aria-hidden', 'true');
+  pbI.style.animationDuration = `${life}ms`; pb.append(pbI);
+  el.append(ic, mk('span', 'toast-tx', msg), x, pb);
+  const item: ToastItem = { el, tm: null, t0: Date.now(), left: life, gone: false };
+  evOn(x, 'click', (e) => { e.stopPropagation(); dismissToast(item, host); });
+  evOn(el, 'click', () => dismissToast(item, host));
+  toastQueue.push(item); host.append(el);
+  const live = toastQueue.filter((it) => !it.gone);
+  if (live.length > 3) dismissToast(live[0], host);
+  startToastTimer(item, host); layoutToasts(host);
 }
 
 export function fail(err: unknown): void { toast(formatIpcError(err)); }

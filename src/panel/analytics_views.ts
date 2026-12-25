@@ -53,6 +53,18 @@ export type { UsageViewStateInfo };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const splineDisposers = new WeakMap<HTMLElement, () => void>();
 const trendDisposers = new WeakMap<HTMLElement, () => void>();
+interface TrendsToolbarCtrl {
+  el: HTMLElement;
+  sync: (
+    days: 7 | 14 | 30 | 90,
+    chartMode: 'area' | 'stacked',
+    metric: TrendMetric,
+    currency: CurrencyCode,
+    cb: { onChangeDays: (d: 7 | 14 | 30 | 90) => void; onChangeChartMode: (m: 'area' | 'stacked') => void; onChangeMetric: (m: TrendMetric) => void },
+  ) => void;
+  dispose: () => void;
+}
+const trendToolbars = new WeakMap<HTMLElement, TrendsToolbarCtrl>();
 
 function formatSnapshotStamp(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '上次快照';
@@ -557,7 +569,70 @@ export function renderTrendsCompareView(
   if (!host) return;
   trendDisposers.get(host)?.();
   trendDisposers.delete(host);
-  host.replaceChildren();
+
+  let tbCtrl = trendToolbars.get(host);
+  if (!tbCtrl || tbCtrl.el.parentNode !== host) {
+    tbCtrl?.dispose();
+    let curCb = {
+      onChangeDays: callbacks.onChangeDays,
+      onChangeChartMode: callbacks.onChangeChartMode,
+      onChangeMetric: callbacks.onChangeMetric,
+    };
+    const toolbar = mk('div', 'subview-toolbar trend-single-toolbar');
+    const rangeSeg = mkPillGroup(
+      ([7, 14, 30, 90] as const).map((days) => ({ id: days, label: `${days}天` })),
+      viewState.days,
+      (d) => curCb.onChangeDays(d),
+      '趋势周期',
+    );
+    const controlsRight = mk('div', 'trend-toolbar-controls');
+    const modeSeg = mkPillGroup(
+      [
+        { id: 'area' as const, label: '曲线均线' },
+        { id: 'stacked' as const, label: '软件堆叠' },
+      ],
+      viewState.chartMode,
+      (m) => curCb.onChangeChartMode(m),
+      '图表样式',
+    );
+    const metricSeg = mkPillGroup(
+      [
+        { id: 'tokens' as const, label: '用量' },
+        { id: 'cost' as const, label: currency === 'CNY' ? '费用 ¥' : '费用 $' },
+      ],
+      viewState.metric,
+      (m) => curCb.onChangeMetric(m),
+      '查看指标',
+    );
+    controlsRight.append(modeSeg, metricSeg);
+    toolbar.append(rangeSeg, controlsRight);
+    const d1 = attachSlidingIndicator(rangeSeg, '.period-pill', 'active');
+    const d2 = attachSlidingIndicator(modeSeg, '.period-pill', 'active');
+    const d3 = attachSlidingIndicator(metricSeg, '.period-pill', 'active');
+    const syncSeg = (seg: HTMLElement, activeIdx: number) => {
+      seg.querySelectorAll<HTMLButtonElement>('.period-pill').forEach((btn, idx) => {
+        const on = idx === activeIdx;
+        btn.classList.toggle('active', on);
+        setAttr(btn, 'aria-pressed', String(on));
+      });
+    };
+    tbCtrl = {
+      el: toolbar,
+      sync: (days, chartMode, metric, cur, nextCb) => {
+        curCb = nextCb;
+        syncSeg(rangeSeg, ([7, 14, 30, 90] as const).indexOf(days));
+        syncSeg(modeSeg, chartMode === 'stacked' ? 1 : 0);
+        syncSeg(metricSeg, metric === 'cost' ? 1 : 0);
+        const costBtn = metricSeg.querySelectorAll<HTMLButtonElement>('.period-pill')[1];
+        if (costBtn) costBtn.textContent = cur === 'CNY' ? '费用 ¥' : '费用 $';
+      },
+      dispose: () => { d1(); d2(); d3(); },
+    };
+    trendToolbars.set(host, tbCtrl);
+  } else {
+    tbCtrl.sync(viewState.days, viewState.chartMode, viewState.metric, currency, callbacks);
+  }
+  host.replaceChildren(tbCtrl.el);
 
   const localDisposers: Array<() => void> = [];
   const todayStats = monitor.periods.today;
@@ -566,44 +641,6 @@ export function renderTrendsCompareView(
   const todayKey = localTodayKey();
   const usageState = resolveUsageViewState(monitor, 'all');
   const observedSet = buildObservedDateSet(monitor, todayKey);
-
-  const toolbar = mk('div', 'subview-toolbar trend-single-toolbar');
-  const rangeSeg = mkPillGroup(
-    ([7, 14, 30, 90] as const).map((days) => ({ id: days, label: `${days}天` })),
-    viewState.days,
-    callbacks.onChangeDays,
-    '趋势周期',
-  );
-  const controlsRight = mk('div', 'trend-toolbar-controls');
-  const modeSeg = mkPillGroup(
-    [
-      { id: 'area' as const, label: '曲线均线' },
-      { id: 'stacked' as const, label: '软件堆叠' },
-    ],
-    viewState.chartMode,
-    callbacks.onChangeChartMode,
-    '图表样式',
-  );
-  const metricSeg = mkPillGroup(
-    [
-      { id: 'tokens' as const, label: '用量' },
-      { id: 'cost' as const, label: currency === 'CNY' ? '费用 ¥' : '费用 $' },
-    ],
-    viewState.metric,
-    callbacks.onChangeMetric,
-    '查看指标',
-  );
-  controlsRight.append(modeSeg, metricSeg);
-  toolbar.append(rangeSeg, controlsRight);
-  host.append(toolbar);
-  localDisposers.push(
-    attachSlidingIndicator(rangeSeg, '.period-pill', 'active'),
-    attachSlidingIndicator(modeSeg, '.period-pill', 'active'),
-    attachSlidingIndicator(metricSeg, '.period-pill', 'active'),
-  );
-  trendDisposers.set(host, () => {
-    for (const d of localDisposers) d();
-  });
 
   if (callbacks.workspaceLabel) {
     host.append(mk('div', 'subview-meta-strip', `当前工作区：${callbacks.workspaceLabel} · 近 ${viewState.days} 天`));

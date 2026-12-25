@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 type El=HTMLElement|null;
 interface RollEntry { gen: number; target: string; anims: Animation[]; }
 const rollMap=new WeakMap<object,RollEntry>(), ct=new WeakMap<object,number>(), iconMap=new WeakMap<object,Node[]>();
@@ -56,12 +57,17 @@ export function attachSlidingIndicator(c: El, sel: string, cls='active'): () => 
     if (shouldAnim&&oldRect&&oldRect.width>0&&oldRect.height>0) {
       const ox=oldRect.left-cr.left-(c.clientLeft||0)+(c.scrollLeft||0);
       const oy=oldRect.top-cr.top-(c.clientTop||0)+(c.scrollTop||0);
+      const dx=x-ox, stretch=Math.min(18,Math.abs(dx)*0.22);
+      const midX=dx>=0?ox+dx*0.32:x+Math.abs(dx)*0.18;
+      const midY=(oy+y)*0.5;
+      const midW=Math.max(oldRect.width,ar.width)+stretch;
       pillAnim=p.animate(
         [
           { transform:`translate(${ox}px,${oy}px)`, width:`${oldRect.width}px`, height:`${oldRect.height}px` },
+          { transform:`translate(${midX}px,${midY}px)`, width:`${midW}px`, height:`${(oldRect.height+ar.height)*0.5}px`, offset:0.38 },
           { transform:`translate(${x}px,${y}px)`, width:`${ar.width}px`, height:`${ar.height}px` },
         ],
-        { duration: 210, easing: 'cubic-bezier(.22,.85,.28,1)' },
+        { duration: 320, easing: 'cubic-bezier(.34,1.38,.64,1)' },
       );
     }
   };
@@ -298,7 +304,13 @@ export function flashCopySuccess(b: El, ms=1400): void {
   const slot=typeof b.querySelector==='function'?b.querySelector<HTMLElement>('.lg-copy-ico'):null;
   if (slot&&typeof document!=='undefined'&&typeof slot.replaceChildren==='function') {
     if (!iconMap.has(slot)) iconMap.set(slot,Array.from(slot.childNodes,n=>n.cloneNode(true)));
-    slot.replaceChildren(makeCheckSvg());
+    const origWrap=document.createElement('span');
+    origWrap.className='lg-cp-orig';
+    for (const n of iconMap.get(slot) ?? []) origWrap.appendChild(n.cloneNode(true));
+    const okWrap=document.createElement('span');
+    okWrap.className='lg-cp-ok';
+    okWrap.appendChild(makeCheckSvg());
+    slot.replaceChildren(origWrap,okWrap);
   }
   void b.offsetWidth;
   l.add('is-copy-ok');

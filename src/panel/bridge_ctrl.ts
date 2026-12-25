@@ -10,7 +10,7 @@ import {
   type TunnelState,
 } from '../shared/ipc.ts';
 import { attachHoldToConfirm, flashCopySuccess } from '../shared/ui_moments.ts';
-import { basenameOfPath, byId, domEl as mk, evOn, setAttr } from '../shared/format.ts';
+import { basenameOfPath, byId, domEl as mk, evOn, formatCompactPath, setAttr } from '../shared/format.ts';
 import {
   buildUniversalCopyPayload,
   completeWorkspaceSwitch,
@@ -397,7 +397,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     setTxt('ws-name', basenameOfPath(cfg.active_workspace));
     const wsPathEl = byId('ws-path');
     if (wsPathEl) {
-      wsPathEl.textContent = cfg.active_workspace ?? '未选给 AI 的文件夹';
+      wsPathEl.textContent = formatCompactPath(cfg.active_workspace, 32);
       wsPathEl.title = cfg.active_workspace ?? '';
     }
     const bridgeBarEl = byId('bridge-bar');
@@ -642,8 +642,17 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
       return refresh();
     }).catch(fail);
   });
+  let faStretchTm: number | null = null;
   evOn(btnWsFullAuto, 'click', () => {
     if (appSnap?.active_workspace_readonly) return toast('只读模式下不可开启全自动模式');
+    if (btnWsFullAuto && !window.matchMedia?.('(prefers-reduced-motion:reduce)').matches) {
+      btnWsFullAuto.classList.add('is-stretch');
+      if (faStretchTm !== null) window.clearTimeout(faStretchTm);
+      faStretchTm = window.setTimeout(() => {
+        btnWsFullAuto.classList.remove('is-stretch');
+        faStretchTm = null;
+      }, 170);
+    }
     const next = !(appSnap?.workspace_full_auto ?? false);
     void ipc.setWorkspaceFullAuto(next).then((ok) => {
       toast(ok ? '已开启「全自动模式」（高危红线仍弹窗）' : '已切回「先确认」');

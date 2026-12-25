@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #039,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { installBrandGuard } from '../shared/brand_guard.ts';
 import {
   byId,
@@ -8,6 +9,7 @@ import {
   setAttr,
 } from '../shared/format.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
+import { isReducedMotion } from '../shared/glisse_glass.ts';
 import {
   DEFAULT_APPEARANCE_CONFIG,
   formatIpcError,
@@ -63,6 +65,20 @@ let cageDashCtrl: DashboardCageController | null = null;
 let bridgeFpPending = false;
 let sessionReloadTimer = 0;
 let lastMonitorSig = '';
+let pillReady = false;
+
+function syncDashTabPill(anim: boolean): void {
+  const pill = document.querySelector<HTMLElement>('.dash-tab-pill');
+  const active = document.querySelector<HTMLElement>('.dash-tab.active');
+  if (!pill || !active || active.offsetWidth <= 0) return;
+  const off = !anim || !pillReady || isReducedMotion();
+  if (off) pill.style.transition = 'none';
+  pill.style.setProperty('--x', `${active.offsetLeft}px`);
+  pill.style.setProperty('--w', `${active.offsetWidth}px`);
+  pill.classList.add('is-ready');
+  pillReady = true;
+  if (off) { void pill.offsetWidth; pill.style.transition = ''; }
+}
 
 function ensureFpCtrl(): Promise<FingerprintController> {
   if (fpCtrl) return Promise.resolve(fpCtrl);
@@ -97,10 +113,13 @@ function renderAll(): void {
 
   for (const tabBtn of document.querySelectorAll('.dash-tab')) {
     if (tabBtn instanceof HTMLElement) {
-      tabBtn.classList.toggle('active', tabBtn.dataset.tab === state.tab);
-      setAttr(tabBtn, 'aria-pressed', String(tabBtn.dataset.tab === state.tab));
+      const on = tabBtn.dataset.tab === state.tab;
+      tabBtn.classList.toggle('active', on);
+      setAttr(tabBtn, 'aria-selected', String(on));
+      tabBtn.tabIndex = on ? 0 : -1;
     }
   }
+  syncDashTabPill(pillReady);
 
   byId('overviewPane')?.classList.toggle('hidden', state.tab !== 'overview');
   byId('trendsPane')?.classList.toggle('hidden', state.tab !== 'trends');
@@ -291,8 +310,10 @@ function bindEvents(): void {
 
   let resizeTimer = 0;
   evOn(window, 'resize', () => {
+    syncDashTabPill(false);
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
+      syncDashTabPill(false);
       if (state.tab === 'overview') renderOverview();
       else if (state.tab === 'trends') renderTrends();
     }, 120);
@@ -322,13 +343,15 @@ async function boot(): Promise<void> {
     cageDashCtrl = createDashboardCageSection(cageHost);
   }
   bindEvents();
+  const tabsEl = document.querySelector<HTMLElement>('.dash-tabs');
+  const tabsRo = typeof ResizeObserver < 'u' && tabsEl ? new ResizeObserver(() => syncDashTabPill(false)) : null;
+  tabsRo?.observe(tabsEl!);
+  void document.fonts?.ready?.then(() => syncDashTabPill(false));
   uiMomentDisposers = [
-    attachSlidingIndicator(document.querySelector<HTMLElement>('.dash-tabs'), '.dash-tab', 'active'),
-    ...Array.from(document.querySelectorAll<HTMLElement>('.seg')).map((seg) =>
-      attachSlidingIndicator(seg, '.seg-btn', 'active'),
-    ),
+    () => { tabsRo?.disconnect(); pillReady = false; },
+    ...Array.from(document.querySelectorAll<HTMLElement>('.seg')).map((s) => attachSlidingIndicator(s, '.seg-btn', 'active')),
   ];
-  bindGroupKeyNav(document.querySelector('.dash-tabs'), '.dash-tab');
+  bindGroupKeyNav(tabsEl, '.dash-tab');
   bindGroupKeyNav(byId('rangeSelect'), '.range-btn');
   for (const seg of document.querySelectorAll('.seg')) bindGroupKeyNav(seg, '.seg-btn');
 

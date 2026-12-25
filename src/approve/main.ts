@@ -373,7 +373,7 @@ const reasonZh = (detail: string, risk: RiskLevel) => {
   const raw = detail.match(/\((.+)\)\s*$/)?.[1]?.trim() ?? '';
   for (const [re, zh] of REASONS) if (re.test(raw)) return zh;
   if (raw && /[\u4e00-\u9fff]/.test(raw)) return raw;
-  return risk === 'Red' ? '触及高危安全红线，需要你仔细确认' : '需要你点头确认后才会执行';
+  return risk === 'Red' ? '触及高危安全红线，需要你仔细确认' : '需要操作审批确认后才会执行';
 };
 
 export interface FactsViewModel {
@@ -427,9 +427,13 @@ function initApproveUi(): void {
   const unlisteners: Array<() => void> = [];
   const disposeGlisse = initGlisseGlass(document);
 
-  const setActionButtonsDisabled = (disabled: boolean) => {
+  const setActionButtonsDisabled = (disabled: boolean, busyBtn?: HTMLButtonElement | null) => {
     for (const b of [btnDeny, btnAllow, btnTrust, btnSimilar, btnFullAuto, btnClose]) {
-      if (b) b.disabled = disabled;
+      if (!b) continue;
+      const busy = disabled && b === busyBtn;
+      b.disabled = disabled;
+      b.classList.toggle('is-busy', busy);
+      b.toggleAttribute('aria-busy', busy);
     }
   };
 
@@ -502,8 +506,8 @@ function initApproveUi(): void {
     btnAllow.textContent = !cmdCheck.ok
       ? '命令校验未通过（点击将拒批）'
       : edited
-        ? '按修改后同意这一次'
-        : '同意这一次';
+        ? '按修改后仅本次允许'
+        : '仅本次允许';
     if (hint) {
       hint.textContent = !cmdCheck.ok
         ? '含禁止字符或超出 4096 字节上限'
@@ -527,7 +531,7 @@ function initApproveUi(): void {
     }
   };
 
-  const submit = (ok: boolean, grantChoice: ApproveGrantChoice = 'none') => {
+  const submit = (ok: boolean, grantChoice: ApproveGrantChoice = 'none', triggerBtn?: HTMLButtonElement | null) => {
     if (submitGuard.isSubmitting()) return;
     if (!cur) {
       if (!ok && submitGuard.shouldHideWhenEmpty()) {
@@ -541,10 +545,9 @@ function initApproveUi(): void {
     if (!submitGuard.tryBegin()) return;
     const req = cur;
     const sub = resolveApproveSubmission(req, ok, grantChoice, cmdEdit?.value ?? '');
-
     cur = null;
-    setActionButtonsDisabled(true);
     resetFormState();
+    setActionButtonsDisabled(true, triggerBtn ?? (ok ? btnAllow : btnDeny));
     void ipc.resolveApproval(
       req.id,
       sub.approved,
@@ -590,7 +593,7 @@ function initApproveUi(): void {
     badge.textContent = vm.riskBadge;
     badge.dataset.risk = vm.riskLevel;
     badge.className = `badge risk-${vm.riskLevel.toLowerCase()}`;
-    title.textContent = '需要你点头确认';
+    title.textContent = '操作审批确认';
 
     aiReasonEl.textContent = formatAiReason(req.ai_reason);
     factAction.textContent = vm.actionLabel;
@@ -610,18 +613,24 @@ function initApproveUi(): void {
 
     const rawCmd = req.editable_command ?? req.verified_facts?.raw_command ?? null;
     const hasCmd = Boolean(req.editable_command);
+    const isCmd = isCommandApproval(req);
     if (meta && rChip) {
       meta.hidden = !hasCmd;
       rChip.textContent = hasCmd ? vm.riskReason : '';
       rChip.title = hasCmd ? vm.riskReason : '';
     }
     detail.hidden = hasCmd || (!req.detail && !rawCmd);
+    detail.toggleAttribute('data-cmd', isCmd && !hasCmd);
     detail.replaceChildren();
     let sawPreviewMarkers = false;
     if (!hasCmd) {
       sawPreviewMarkers = appendMarkedText(detail, rawCmd || req.detail || '', true);
     }
-    if (editWrap && cmdEdit) { editWrap.hidden = !hasCmd; cmdEdit.value = req.editable_command ?? ''; }
+    if (editWrap && cmdEdit) {
+      editWrap.hidden = !hasCmd;
+      editWrap.toggleAttribute('data-cmd', hasCmd && isCmd);
+      cmdEdit.value = req.editable_command ?? '';
+    }
     syncEdit();
 
     const diffRaw = req.diff_preview ?? req.verified_facts?.raw_diff ?? null;
@@ -648,12 +657,12 @@ function initApproveUi(): void {
   };
 
   cmdEdit?.addEventListener('input', syncEdit);
-  btnAllow?.addEventListener('click', () => submit(true, 'none'));
-  btnTrust?.addEventListener('click', () => submit(true, 'trust_workspace'));
-  btnSimilar?.addEventListener('click', () => submit(true, 'allow_similar'));
-  btnFullAuto?.addEventListener('click', () => submit(true, 'full_auto'));
-  btnDeny?.addEventListener('click', () => submit(false));
-  btnClose?.addEventListener('click', () => submit(false));
+  btnAllow?.addEventListener('click', () => submit(true, 'none', btnAllow));
+  btnTrust?.addEventListener('click', () => submit(true, 'trust_workspace', btnTrust));
+  btnSimilar?.addEventListener('click', () => submit(true, 'allow_similar', btnSimilar));
+  btnFullAuto?.addEventListener('click', () => submit(true, 'full_auto', btnFullAuto));
+  btnDeny?.addEventListener('click', () => submit(false, 'none', btnDeny));
+  btnClose?.addEventListener('click', () => submit(false, 'none', btnClose));
 
   const onKeydown = (e: KeyboardEvent) => {
     if (!cur) return;

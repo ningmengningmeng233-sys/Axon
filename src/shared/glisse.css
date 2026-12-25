@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 /* Zero-React Glisse Liquid Glass Tokens, Concentric Radii, Shadows & Accessibility */
 
 :root {
@@ -37,6 +38,15 @@
   --lg-r-md: 10px;
   --lg-r-lg: 14px;
   --lg-ease: cubic-bezier(0.2, 0, 0, 1);
+  --ux-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ux-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --ux-line: var(--hl, var(--ln, rgba(var(--line-rgb), 0.13)));
+  --ux-line-2: var(--ls, rgba(var(--line-rgb), 0.24));
+  --ux-accent: var(--accent, var(--lg-fill, #669df6));
+  --ux-accent-soft: var(--as, color-mix(in srgb, var(--accent, #669df6) 14%, transparent));
+  --ux-mint: var(--lg-on, var(--success, #b7ead4));
+  --ux-warn: var(--yellow, #f1d973);
+  --ux-danger: var(--lg-destructive, var(--red, #f47788));
   --shadow-border: 0 0 0 1px oklch(1 0 0 / 0.08);
   --shadow-border-hover: 0 0 0 1px oklch(1 0 0 / 0.13);
   --image-outline: oklch(1 0 0 / 0.1);
@@ -228,6 +238,11 @@ summary:focus-visible,
 .view-stage,
 .dash-main,
 .settings-body,
+.settings-sidebar,
+.toolbox-rail,
+.glass-menu,
+.view-switcher-menu,
+.cmdk-body,
 .hub-wizard-body,
 .bm-body,
 .bd,
@@ -362,7 +377,8 @@ pre {
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--lg-on, #30d158) 70%, rgba(255, 255, 255, 0.28)),
     inset 0 1px 2px rgba(0, 0, 0, 0.18),
-    inset 0 -0.5px 0 rgba(255, 255, 255, 0.22);
+    inset 0 -0.5px 0 rgba(255, 255, 255, 0.22),
+    0 4px 12px -6px color-mix(in srgb, var(--lg-on, #30d158) 65%, transparent);
 }
 
 .ios-switch::after {
@@ -510,13 +526,12 @@ html[data-theme="light"] .ios-switch.is-switching:not(:disabled)::after {
   animation: lg-copy-pop 260ms var(--lg-ease) both;
 }
 
-.lg-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-}
+.lg-copy-btn{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.lg-copy-btn::before{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 20%,color-mix(in srgb,var(--ux-mint) 32%,transparent) 50%,transparent 80%);transform:translateX(-115%);pointer-events:none}
+.lg-copy-btn.is-copy-ok::before{animation:lg-copy-gleam 640ms var(--ux-ease)}
+@keyframes lg-copy-gleam{to{transform:translateX(115%)}}
 .lg-copy-ico {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -524,16 +539,14 @@ html[data-theme="light"] .ios-switch.is-switching:not(:disabled)::after {
   height: 16px;
   flex: 0 0 16px;
 }
-.lg-copy-ico svg {
-  width: 14px;
-  height: 14px;
-  display: block;
-}
-.is-copy-ok {
-  color: var(--lg-on, #30d158) !important;
-  border-color: color-mix(in srgb, var(--lg-on, #30d158) 48%, transparent) !important;
-  background: color-mix(in srgb, var(--lg-on, #30d158) 14%, transparent) !important;
-}
+.lg-copy-ico svg{width:14px;height:14px;display:block}
+.lg-copy-ico>.lg-cp-orig,.lg-copy-ico>.lg-cp-ok{position:absolute;inset:0;display:grid;place-items:center;transition:opacity 220ms var(--ux-ease),transform 420ms var(--ux-spring)}
+.lg-copy-ico>.lg-cp-ok{opacity:0;transform:scale(.45) rotate(-28deg)}
+.lg-copy-ico>.lg-cp-ok path{stroke-width:2.1;stroke-dasharray:22;stroke-dashoffset:22;transition:stroke-dashoffset 360ms var(--ux-ease) 90ms}
+.is-copy-ok .lg-copy-ico>.lg-cp-orig{opacity:0;transform:scale(.45) rotate(28deg)}
+.is-copy-ok .lg-copy-ico>.lg-cp-ok{opacity:1;transform:none}
+.is-copy-ok .lg-copy-ico>.lg-cp-ok path{stroke-dashoffset:0}
+.is-copy-ok{color:var(--lg-on,#30d158)!important;border-color:color-mix(in srgb,var(--lg-on,#30d158) 48%,transparent)!important;background:color-mix(in srgb,var(--lg-on,#30d158) 14%,transparent)!important}
 @keyframes lg-copy-pop {
   0% { transform: scale(0.94); }
   45% { transform: scale(1.04); }

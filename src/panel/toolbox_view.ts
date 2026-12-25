@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { renderIcon, type IconName } from '../shared/icons.ts';
 import {
   extractDriftAlert,
@@ -92,6 +93,32 @@ const mkBtn = (cls: string, txt?: string) => {
   b.type = 'button';
   return b;
 };
+
+const isMac = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
+function fillKeycaps(btn: HTMLButtonElement): void {
+  const mac = isMac();
+  btn.title = mac ? '快捷指令面板 (⌘K)' : '快捷指令面板 (Ctrl+K)';
+  btn.setAttribute('aria-keyshortcuts', mac ? 'Meta+K' : 'Control+K');
+  const k1 = mk('kbd', mac ? 'tb-keycap' : 'tb-keycap is-wide'), k2 = mk('kbd', 'tb-keycap');
+  k1.append(mk('span', 'tb-keytop', mac ? '⌘' : 'Ctrl')); k2.append(mk('span', 'tb-keytop', 'K'));
+  btn.replaceChildren(k1, k2);
+}
+export function mkCmdkKeycapBtn(onClick: () => void): HTMLButtonElement {
+  const btn = mkBtn('tb-cmdk-btn'); fillKeycaps(btn);
+  btn.addEventListener('click', () => { pulseCmdkKeycaps(btn); onClick(); });
+  return btn;
+}
+export function syncCmdkKeycapButton(btn: HTMLElement | null): void {
+  if (btn && btn.tagName === 'BUTTON') fillKeycaps(btn as HTMLButtonElement);
+}
+export function pulseCmdkKeycaps(target?: HTMLElement | null): void {
+  const btn = target ?? (typeof document !== 'undefined' ? document.getElementById('btn-open-cmdk') : null);
+  if (!btn || typeof window === 'undefined') return;
+  const caps = Array.from(btn.querySelectorAll<HTMLElement>('.tb-keycap'));
+  btn.classList.add('is-hit'); caps.forEach((c) => c.classList.add('is-down'));
+  window.setTimeout(() => caps.forEach((c) => c.classList.remove('is-down')), 150);
+  window.setTimeout(() => btn.classList.remove('is-hit'), 360);
+}
 
 const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = [
   ['local-gateways', 'apps', '本地网关', '本地网关', '统一管理 hark / pak / cmdc / C1 / Magpie 服务与状态', 'sky'],
@@ -307,9 +334,7 @@ export function renderToolboxHomeCard(
   left.append(mk('span', 'micro-label', '整合工具箱'), pill);
   const right = mk('div', 'module-head-actions');
   if (actions.onOpenCmdK) {
-    const kb = mkBtn('tb-cmdk-btn', 'Ctrl+K');
-    kb.addEventListener('click', () => actions.onOpenCmdK?.());
-    right.append(kb);
+    right.append(mkCmdkKeycapBtn(() => actions.onOpenCmdK?.()));
   }
   const allBtn = mkBtn('mini-link', '全部 ›');
   allBtn.addEventListener('click', () => actions.onOpenToolboxView?.());
@@ -346,9 +371,7 @@ export function renderToolboxView(
   const left = mk('div', 'module-title-left');
   left.append(mk('span', 'micro-label', '工具箱 · 8 大常用能力'));
   if (actions.onOpenCmdK) {
-    const kb = mkBtn('tb-cmdk-btn', 'Ctrl+K');
-    kb.addEventListener('click', () => actions.onOpenCmdK?.());
-    left.append(kb);
+    left.append(mkCmdkKeycapBtn(() => actions.onOpenCmdK?.()));
   }
   const pill = mkBtn('tb-health-pill');
   applyHealthPill(pill, health ?? defHealth(items), actions);
@@ -373,6 +396,29 @@ export function filterCommandItems(items: ReadonlyArray<CommandPaletteItem>, que
       });
 }
 
+function appendHighlighted(host: HTMLElement, text: string, terms: readonly string[]): void {
+  if (!terms.length || !text) { host.textContent = text; return; }
+  const low = text.toLowerCase(), spans: Array<[number, number]> = [];
+  for (const t of terms) {
+    for (let p = 0; t && p < low.length; ) {
+      const i = low.indexOf(t, p);
+      if (i < 0) break;
+      spans.push([i, i + t.length]); p = i + t.length;
+    }
+  }
+  if (!spans.length) { host.textContent = text; return; }
+  spans.sort((a, b) => a[0] - b[0]);
+  let cur = 0;
+  for (const [a, b] of spans) {
+    const s = Math.max(cur, a);
+    if (s >= b) continue;
+    if (s > cur) host.append(mk('span', undefined, text.slice(cur, s)));
+    host.append(mk('mark', undefined, text.slice(s, b)));
+    cur = b;
+  }
+  if (cur < text.length) host.append(mk('span', undefined, text.slice(cur)));
+}
+
 export function createCommandPalette(
   getItems: () => CommandPaletteItem[],
   mount: HTMLElement = document.body,
@@ -384,6 +430,7 @@ export function createCommandPalette(
   let backdrop: HTMLElement | null = null;
   let input: HTMLInputElement | null = null;
   let list: HTMLElement | null = null;
+  let hl: HTMLElement | null = null;
 
   const close = () => {
     if (!openState) return;
@@ -393,29 +440,65 @@ export function createCommandPalette(
     prevFocus = null;
   };
 
+  const syncHighlight = (instant = false) => {
+    if (!list) return;
+    const rows = Array.from(list.querySelectorAll<HTMLElement>('.cmdk-item'));
+    rows.forEach((n, j) => {
+      const on = j === activeIdx;
+      n.classList.toggle('is-active', on);
+      n.setAttribute('aria-selected', String(on));
+    });
+    if (!hl) return;
+    const target = rows[activeIdx];
+    if (!target) {
+      hl.style.opacity = '0';
+      return;
+    }
+    hl.style.opacity = '1';
+    const top = (typeof target.offsetTop === 'number' ? target.offsetTop : 0) + 6;
+    const height = typeof target.offsetHeight === 'number' && target.offsetHeight > 0 ? target.offsetHeight : 44;
+    if (instant) hl.style.transition = 'none';
+    hl.style.setProperty('--y', `${top}px`);
+    hl.style.setProperty('--h', `${height}px`);
+    if (instant) {
+      void hl.offsetWidth;
+      hl.style.transition = '';
+    }
+  };
+
   const renderList = () => {
     if (!list) return;
     list.replaceChildren();
     if (filtered.length === 0) {
+      if (hl) hl.style.opacity = '0';
       list.append(mk('div', 'cmdk-empty', '没有匹配的快捷指令'));
       return;
     }
     if (activeIdx >= filtered.length) activeIdx = 0;
+    const terms = (input?.value ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     filtered.forEach((it, idx) => {
       const row = mkBtn(`cmdk-item${idx === activeIdx ? ' is-active' : ''}`);
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(idx === activeIdx));
       const ico = mk('span', 'cmdk-ico');
       ico.append(renderIcon(it.icon, { size: 14 }));
       const cp = mk('span', 'cmdk-copy');
-      cp.append(mk('span', 'cmdk-title', it.title), mk('span', 'cmdk-desc', it.desc));
+      const titleEl = mk('span', 'cmdk-title');
+      appendHighlighted(titleEl, it.title, terms);
+      const descEl = mk('span', 'cmdk-desc');
+      appendHighlighted(descEl, it.desc, terms);
+      cp.append(titleEl, descEl);
       row.append(ico, cp);
       if (it.badge) row.append(mk('span', 'cmdk-badge', it.badge));
       row.addEventListener('mouseenter', () => {
+        if (activeIdx === idx) return;
         activeIdx = idx;
-        list?.querySelectorAll('.cmdk-item').forEach((n, j) => n.classList.toggle('is-active', j === idx));
+        syncHighlight(false);
       });
       row.addEventListener('click', () => { close(); it.run(); });
       list!.append(row);
     });
+    syncHighlight(true);
   };
 
   const open = () => {
@@ -434,8 +517,23 @@ export function createCommandPalette(
       input.placeholder = '搜 hark / C1 / Magpie / 网页额度 / 防封 / 验真 / 换肤…';
       input.autocomplete = 'off';
       top.append(sIco, input, mk('kbd', 'cmdk-esc', 'Esc'));
+      const body = mk('div', 'cmdk-body');
+      hl = mk('span', 'cmdk-hl');
+      hl.setAttribute('aria-hidden', 'true');
       list = mk('div', 'cmdk-list');
-      panel.append(top, list);
+      list.setAttribute('role', 'listbox');
+      body.append(hl, list);
+      const foot = mk('div', 'cmdk-foot');
+      foot.setAttribute('aria-hidden', 'true');
+      const addHint = (keyTxt: string, label: string) => {
+        const sp = mk('span', 'cmdk-fh');
+        sp.append(mk('kbd', 'cmdk-fk', keyTxt), mk('span', undefined, label));
+        foot.append(sp);
+      };
+      addHint('↑↓', '移动');
+      addHint('↵', '执行');
+      addHint('Esc', '关闭');
+      panel.append(top, body, foot);
       backdrop.append(panel);
       backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
       input.addEventListener('input', () => {
@@ -449,7 +547,7 @@ export function createCommandPalette(
           if (!filtered.length) return;
           e.preventDefault();
           activeIdx = (activeIdx + (e.key === 'ArrowDown' ? 1 : filtered.length - 1)) % filtered.length;
-          renderList();
+          syncHighlight(false);
           list?.children[activeIdx]?.scrollIntoView?.({ block: 'nearest' });
         } else if (e.key === 'Enter' && filtered.length) {
           e.preventDefault();
@@ -465,8 +563,8 @@ export function createCommandPalette(
     activeIdx = 0;
     if (input) input.value = '';
     filtered = filterCommandItems(getItems(), '');
-    renderList();
     backdrop.hidden = false;
+    renderList();
     input?.focus?.();
   };
 

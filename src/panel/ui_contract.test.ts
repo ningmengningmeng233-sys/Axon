@@ -1131,13 +1131,13 @@ test('M3 approval window DOM, no-timeout, XSS safety, font sizes >= 12/13px, fir
   assert.doesNotMatch(approveHtml, /countdown-label|countdown-bar/i);
   assert.doesNotMatch(approveHtml, /\bchecked\b/i);
   assert.match(approveHtml, /id="ai-reason-text"/);
-  assert.match(approveHtml, /AI 自己说的（仅供参考）/);
+  assert.match(approveHtml, /AI 操作说明/);
   assert.match(approveHtml, /智枢核实的客观事实/);
   assert.match(approveHtml, /id="tech-details"/);
   assert.match(approveHtml, /id="btn-trust"/);
   assert.match(approveHtml, /id="btn-similar"/);
-  assert.match(approveHtml, /同意这一次/);
-  assert.match(approveHtml, /不同意/);
+  assert.match(approveHtml, /仅本次允许/);
+  assert.match(approveHtml, /拒绝/);
 
   // Approve CSS: base >= 13px, no font-size < 12px, and .fact-files > .fk clears vertical 56px basis
   assert.match(approveCss, /font:\s*13px/);
@@ -4131,5 +4131,51 @@ test('P0-1/P0-2: lazy chunk boundaries + Engine Center & crash banner behavioral
     dismissBtn.dispatch('click');
     upgradeBtn.dispatch('click');
     assert.deepEqual(calls, ['refresh', 'export', 'dismiss', 'upgrade:tokscale']);
+  });
+});
+
+test('Lucian UX/UI Prompt (#008,#013,#039,#046,#047,#435,#471,#472): formatters, command palette highlight, 3D keycaps & CSS contracts', async () => {
+  const { formatCompactPath, formatLimitWindowLabel } = await import('../shared/format.ts');
+  const { createCommandPalette } = await import('./toolbox_view.ts');
+
+  assert.equal(formatLimitWindowLabel('Gemini Models Weekly Limit Remaining'), 'Gemini · 周配额');
+  assert.equal(formatLimitWindowLabel('Gemini Models Five Hour Limit Remaining'), 'Gemini · 5h 配额');
+  assert.equal(formatLimitWindowLabel('Claude and GPT models Weekly Limit Remaining'), 'Claude / GPT · 周配额');
+  assert.equal(formatLimitWindowLabel('5小时窗口'), '5小时窗口');
+
+  assert.equal(formatCompactPath(null), '未选给 AI 的文件夹');
+  assert.equal(formatCompactPath('C:\\Users\\Janson\\Desktop\\codex项目\\LingoBall-v2', 32), 'C:\\…\\codex项目\\LingoBall-v2');
+
+  const root = new URL('../../', import.meta.url);
+  const glisseCss = readFileSync(new URL('src/shared/glisse.css', root), 'utf8');
+  const panelCss = readFileSync(new URL('src/panel/panel.css', root), 'utf8');
+  const indexHtml = readFileSync(new URL('index.html', root), 'utf8');
+
+  assert.match(glisseCss, /--ux-ease:\s*cubic-bezier/);
+  assert.match(glisseCss, /--ux-spring:\s*cubic-bezier/);
+  assert.match(glisseCss, /\.lg-cp-ok/);
+  assert.match(indexHtml, /id="btn-open-cmdk"[\s\S]*class="tb-keycap/);
+  assert.match(panelCss, /\.toast-stack\s*>/);
+  assert.match(panelCss, /\.cli-meter-seg::before/);
+  assert.match(panelCss, /\.cmdk-hl\s*\{/);
+  assert.match(panelCss, /\.tb-keytop\s*\{/);
+  assert.match(panelCss, /\.fa-pill\.is-stretch/);
+
+  await withDomEnv({}, ({ doc }) => {
+    const pal = createCommandPalette(
+      () => [
+        { id: 'gw', icon: 'apps', title: '本地网关', desc: 'hark / C1 / Magpie', keywords: 'magpie', run: () => {} },
+      ],
+      doc.body as unknown as HTMLElement,
+    );
+    pal.open();
+    assert.ok(doc.body.querySelector('.cmdk-hl'), 'command palette must render sliding highlight bar');
+    assert.ok(doc.body.querySelector('.cmdk-foot'), 'command palette must render shortcut footer');
+    const inp = doc.body.querySelector('.cmdk-input') as FakeDomNode & { value?: string };
+    inp.value = 'Magpie';
+    inp.dispatch('input');
+    const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
+    assert.ok(walk(doc.body).some((n) => n.tagName === 'MARK' && n.textContent === 'Magpie'), 'matched term must be wrapped in <mark>');
+    pal.close();
   });
 });

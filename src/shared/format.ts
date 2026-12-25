@@ -564,6 +564,39 @@ export function filterListItems<T>(
   return items.filter((item) => listTextMatches(toText(item), normalized));
 }
 
+export function formatLimitWindowLabel(rawLabel: string): string {
+  const s = String(rawLabel ?? '').trim();
+  if (!s) return '配额';
+  const low = s.toLowerCase();
+  const per = /\b(?:five[\s-]*hour|5[\s-]*h(?:our)?s?)\b/.test(low) ? '5h 配额'
+    : /\b(?:weekly|7[\s-]*d(?:ay)?s?|week)\b/.test(low) ? '周配额'
+    : /\b(?:daily|24[\s-]*h(?:our)?s?|day)\b/.test(low) ? '日配额'
+    : /\b(?:monthly|30[\s-]*d(?:ay)?s?|month)\b/.test(low) ? '月配额' : '';
+  if (per) {
+    if (/gemini/.test(low)) return `Gemini · ${per}`;
+    if (/claude/.test(low) && /\bgpt\b/.test(low)) return `Claude / GPT · ${per}`;
+    if (/claude/.test(low)) return `Claude · ${per}`;
+    if (/\b(?:gpt|codex|openai)\b/.test(low)) return `Codex · ${per}`;
+  }
+  return s.replace(/\b(?:limit\s+remaining|remaining|limit|models?)\b/gi, '').replace(/\bfive[\s-]*hour\b/gi, '5h')
+    .replace(/\bweekly\b/gi, '周配额').replace(/\bdaily\b/gi, '日配额').replace(/\bmonthly\b/gi, '月配额')
+    .replace(/\band\b/gi, '/').replace(/\s+/g, ' ').trim() || s;
+}
+
+export function formatCompactPath(rawPath: string | null | undefined, maxLen = 30): string {
+  const s = String(rawPath ?? '').trim();
+  if (!s) return '未选给 AI 的文件夹';
+  if (s.length <= maxLen) return s;
+  const sep = s.includes('\\') ? '\\' : '/';
+  const parts = s.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return `${s.slice(0, Math.max(6, maxLen - 10))}…${s.slice(-9)}`;
+  const root = s.startsWith('/') ? `/${parts[0]}` : parts[0];
+  const cand = `${root}${sep}…${sep}${parts[parts.length - 2]}${sep}${parts[parts.length - 1]}`;
+  if (cand.length <= maxLen + 4) return cand;
+  const tail = `${root}${sep}…${sep}${parts[parts.length - 1]}`;
+  return tail.length <= maxLen + 6 ? tail : `…${sep}${parts[parts.length - 1]}`;
+}
+
 export function basenameOfPath(path: string | null | undefined): string {
   if (!path) return '未选文件夹';
   const clean = path.replace(/[\\/]+$/, '');

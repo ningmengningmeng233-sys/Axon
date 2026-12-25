@@ -1,3 +1,4 @@
+/* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import {
   computePeriodComparison,
   computeToolTokenSplit,
@@ -28,6 +29,7 @@ import {
   evOn,
   formatBurnEta,
   formatCompactTokens,
+  formatLimitWindowLabel,
   formatMoneyFromUsd,
   formatReadableMoneyFromUsd,
   formatRelativeTime,
@@ -598,7 +600,11 @@ export function initHomeCards(ctx: PanelCtx): void {
         !(mutedIds.has(p.id) && p.status !== 'ok') &&
         (p.status !== 'unconfigured' || p.windows.length > 0 || Boolean(p.unavailable_reason)),
     );
-    setTxt('limits-meta', activeLimits.length > 0 ? `${activeLimits.length} 家已接入 · 按最快用完排序` : '未配置');
+    const limitsMetaEl = byId('limits-meta');
+    if (limitsMetaEl) {
+      limitsMetaEl.textContent = activeLimits.length > 0 ? `${activeLimits.length} 家已接入` : '未配置';
+      limitsMetaEl.title = activeLimits.length > 0 ? `${activeLimits.length} 家已接入 · 按最快用完排序` : '';
+    }
     if (cardEl) cardEl.classList.toggle('is-compact-empty', activeLimits.length === 0);
 
     if (activeLimits.length === 0) {
@@ -682,7 +688,8 @@ export function initHomeCards(ctx: PanelCtx): void {
           const item = mk('div', 'limit-window-item');
           const row = mk('div', 'limit-window-row');
           const resetInfo = win.reset_at_unix ? formatResetCountdown(win.reset_at_unix, win.reset_text) : win.reset_text;
-          const lbl = mk('span', 'limit-window-lbl', `${win.label} · ${resetInfo}`);
+          const shortLbl = formatLimitWindowLabel(win.label);
+          const lbl = mk('span', 'limit-window-lbl', `${shortLbl} · ${resetInfo}`);
           lbl.title = `${win.label} (${resetInfo})`;
           const rem = Math.max(0, Math.min(100, Math.round(win.remaining_percent)));
           const valParts = [`余 ${rem}%`];
@@ -744,10 +751,49 @@ export function initHomeCards(ctx: PanelCtx): void {
     const totalTok = Math.max(1, stats.total_tokens);
     const maxClientTok = Math.max(1, ...clients.map((c) => c.total_tokens));
 
-    for (const client of clients) {
+    // Lucian #472 Hover-Swell Segmented Breakdown Meter
+    const meterWrap = mk('div', 'cli-meter');
+    const meterInfo = mk('div', 'cli-meter-info');
+    const defaultMeterTxt = clients.length > 1 ? `共 ${clients.length} 款工具占比 · 悬停查看` : `${clients[0].label || getVendorLabel(clients[0].id)} · 100%`;
+    meterInfo.textContent = defaultMeterTxt;
+    const meterBar = mk('div', 'cli-meter-bar');
+    setAttr(meterBar, 'aria-hidden', 'true');
+    const segEls: HTMLElement[] = [];
+    const rowEls: HTMLElement[] = [];
+    const setMeterHighlight = (activeIdx: number) => {
+      meterWrap.classList.toggle('is-hl', activeIdx >= 0);
+      segEls.forEach((sg, k) => sg.classList.toggle('is-on', k === activeIdx));
+      rowEls.forEach((rw, k) => rw.classList.toggle('is-meter-on', k === activeIdx));
+      if (activeIdx < 0 || !clients[activeIdx]) {
+        meterInfo.textContent = defaultMeterTxt;
+        meterInfo.classList.remove('is-active');
+        return;
+      }
+      const c = clients[activeIdx];
+      const share = Math.round((c.total_tokens / totalTok) * 100);
+      meterInfo.textContent = `${c.label || getVendorLabel(c.id)} · ${formatCompactTokens(c.total_tokens)} · ${formatReadableMoneyFromUsd(c.cost_usd, curCur, monSnap.usd_to_cny)} · ${share}%`;
+      meterInfo.classList.add('is-active');
+    };
+    clients.forEach((c, idx) => {
+      const seg = mk('span', 'cli-meter-seg');
+      const pctRaw = (c.total_tokens / totalTok) * 100;
+      seg.style.flexGrow = String(Math.max(2, pctRaw));
+      seg.style.setProperty('--seg-c', getVendorColor(c.id));
+      evOn(seg, 'pointerenter', () => setMeterHighlight(idx));
+      segEls.push(seg);
+      meterBar.append(seg);
+    });
+    evOn(meterBar, 'pointerleave', () => setMeterHighlight(-1));
+    meterWrap.append(meterBar, meterInfo);
+    list.append(meterWrap);
+
+    clients.forEach((client, idx) => {
       const isExp = expandedClientId === client.id;
       const color = getVendorColor(client.id);
       const row = mk('div', `bd-row${isExp ? ' expanded' : ''}`);
+      rowEls.push(row);
+      evOn(row, 'pointerenter', () => setMeterHighlight(idx));
+      evOn(row, 'pointerleave', () => setMeterHighlight(-1));
       const head = mk('div', 'bd-head');
       const left = mk('div', 'bd-name');
       const icon = createBrandIconElement(client.id, { label: client.label, size: 20 });
@@ -805,7 +851,7 @@ export function initHomeCards(ctx: PanelCtx): void {
         renderClientsCard();
       });
       list.append(row);
-    }
+    });
   };
 
   const executeTimedUndo = async (mins: 5 | 15, skipConfirm = false) => {
