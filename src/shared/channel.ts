@@ -18,8 +18,8 @@ export function isPrivateServiceId(serviceId: string): boolean {
   );
 }
 
-export function isPublicHiddenView(viewId: string): boolean {
-  return IS_PUBLIC_DIST && (viewId === 'webquota' || viewId === 'env-shield');
+export function isPublicHiddenView(_viewId: string): boolean {
+  return false;
 }
 
 export function filterBallMenuForChannel<T extends { id: string }>(items: readonly T[]): T[] {
@@ -129,7 +129,7 @@ export function formatLocalGatewaysBadge(
 
 export function getToolboxCmdkPlaceholder(): string {
   return IS_PUBLIC_DIST
-    ? '搜本地网关 / 远程连接 / 模型校验 / 任务提醒 / 换肤…'
+    ? '搜本地网关 / 网页额度 / 环境隔离 / 远程连接 / 模型校验 / 换肤…'
     : '搜 hark / C1 / Magpie / 网页额度 / 防封 / 验真 / 换肤…';
 }
 
@@ -137,6 +137,8 @@ export function getToolboxCmdkKeywords(): Record<string, string> {
   return IS_PUBLIC_DIST
     ? {
         'local-gateways': 'gateway 代理 端口 本地服务',
+        webquota: 'webquota 网页额度 账号池',
+        'env-shield': 'env shield 环境隔离 可信网络',
         'hub-wizard': 'hub wizard tailscale muse 配对',
         fingerprint: 'fingerprint',
         watchdog: 'watchdog 开关',

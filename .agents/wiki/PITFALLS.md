@@ -34,9 +34,9 @@
    - 禁止：在 `read_only` 工作区开启 `full_auto`，或在取消工作区信任（`set_workspace_trust(false)`）后残留 `full_auto` 状态；禁止将 `#btn-full-auto` 做成第二个实心主按钮（`.b2`）。
    - 必须：`revoke_workspace_trust` 同步清除 `full_auto_workspaces`，`ApprovalGate::is_absolute_redline` 严守红线，`#btn-full-auto` 固定使用次级玻璃样式 `.b1`。
 
-9. **[Release/Packaging] 840 KiB 前端门禁与 5 MB 轻量包边界**：
+9. **[Release/Packaging] 840 KiB 前端门禁与 6 MiB 轻量全能力包边界**：
    - 禁止：将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入 Windows 轻量精简版 / macOS 压缩包；开箱即用版预置网关时禁止放入 `data/`（应放在 `<app>/bin/`）。
-   - 必须：保持 `dist/` ≤ `860,160` 字节（840 KiB）、轻量精简版 ZIP ≤ `5,242,880` 字节（5 MB），并由 `tools/wm-verify/verify.test.ts` 与打包脚本双层拦截。
+   - 必须：保持 `dist/` 与 `dist-public/` ≤ `860,160` 字节（840 KiB）、对外全能力轻量精简版 ZIP ≤ `6,291,456` 字节（6 MiB），对外全能力版开启 `private-ext` 但严格关闭 `personal-gateways`。
 
 10. **[Build/DualChannel] 双轨构建物理隔离与渠道互校**：
     - Why: 双版本共用 `dist/` 或在单测中靠运行时 early-return 伪装通过，会导致私有网关名/内部逻辑残留在公开产物中并掩盖真实回归。

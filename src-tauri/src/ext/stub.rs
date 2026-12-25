@@ -14,9 +14,6 @@ use std::sync::Arc;
 use tauri::AppHandle;
 use tokio::sync::watch;
 
-#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
-pub(crate) const IS_PRIVATE_EXT: bool = false;
-
 #[inline]
 pub(crate) fn dispatch_ipc(_invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     false

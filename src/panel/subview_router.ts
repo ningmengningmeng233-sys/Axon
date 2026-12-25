@@ -58,7 +58,7 @@ import {
   setCurView,
 } from './ctx.ts';
 
-import { IS_PUBLIC_DIST, getToolboxCmdkKeywords } from '../shared/channel.ts';
+import { getToolboxCmdkKeywords } from '../shared/channel.ts';
 
 export type WebQuotaMod = typeof import('./webquota_view.ts');
 export type AnalyticsMod = typeof import('./analytics_views.ts');
@@ -85,9 +85,7 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   let watchdogBusy = false;
 
   const ensureWebQuotaMod = () =>
-    IS_PUBLIC_DIST
-      ? Promise.resolve(null)
-      : loadLazy(() => webQuotaModPromise, (p) => { webQuotaModPromise = p; }, () => import('./webquota_view.ts'), '加载网页额度模块失败', failMsg);
+    loadLazy(() => webQuotaModPromise, (p) => { webQuotaModPromise = p; }, () => import('./webquota_view.ts'), '加载网页额度模块失败', failMsg);
   const ensureAnalyticsViews = () =>
     loadLazy(() => analyticsModPromise, (p) => { analyticsModPromise = p; }, () => import('./analytics_views.ts'), '加载用量分析模块失败', failMsg);
   const withAnalytics = (fn: (m: AnalyticsMod) => void): void => {
@@ -322,12 +320,6 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   };
 
   const renderHomeWebQuotaCard = () => {
-    if (IS_PUBLIC_DIST) {
-      const card = byId('card-webquota');
-      if (card) card.hidden = true;
-      renderAllToolboxes();
-      return;
-    }
     void ensureWebQuotaMod().then((mod) => {
       mod?.renderWebQuotaHomeCard(byId('card-webquota'), s.wq, {
         onOpenManage: () => switchPanelView('webquota'),
@@ -348,12 +340,6 @@ export function initSubviewRouter(ctx: PanelCtx): void {
   };
 
   const refreshHomeWebQuota = async () => {
-    if (IS_PUBLIC_DIST) {
-      const card = byId('card-webquota');
-      if (card) card.hidden = true;
-      renderAllToolboxes();
-      return;
-    }
     const seq = ++webquotaReqSeq;
     try {
       const [wqRes, esRes] = await Promise.allSettled([ipc.getWebQuotaStatus(), ipc.envShieldSnapshot()]);

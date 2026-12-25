@@ -5,16 +5,41 @@ pub(super) mod cmd_webquota;
 mod engines;
 pub mod env_shield;
 mod ipc;
+#[cfg(feature = "personal-gateways")]
 mod services;
+#[cfg(not(feature = "personal-gateways"))]
+mod services_stub;
 
 pub(crate) use engines::{collect_private_engines, upgrade_private_engine};
 pub(crate) use ipc::dispatch_ipc;
+#[cfg(feature = "personal-gateways")]
 pub(crate) use services::{
     beginner_private_service_presets, default_private_hub_services,
     detect_private_service_executable, is_private_hub_action, private_remote_tool_aliases,
     private_service_process_hints, private_service_short_name, try_handle_private_ball_action,
-    try_run_private_hub_service_action, validate_adb_serial_token,
+    try_run_private_hub_service_action,
 };
+#[cfg(not(feature = "personal-gateways"))]
+pub(crate) use services_stub::{
+    beginner_private_service_presets, default_private_hub_services,
+    detect_private_service_executable, is_private_hub_action, private_remote_tool_aliases,
+    private_service_process_hints, private_service_short_name, try_handle_private_ball_action,
+    try_run_private_hub_service_action,
+};
+
+pub(crate) fn validate_adb_serial_token(raw: &str) -> Result<String, crate::AppError> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 80 || s.starts_with('-') {
+        return Err(crate::AppError::Config("手机序列号格式无效".into()));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+    {
+        return Err(crate::AppError::Security("手机序列号包含非法字符".into()));
+    }
+    Ok(s.to_string())
+}
 
 use crate::config::TunnelKind;
 use crate::native_host::{native_error, native_ok, NativeControlBackend};
@@ -24,9 +49,6 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
-
-#[cfg(any(test, all(not(debug_assertions), feature = "custom-protocol")))]
-pub(crate) const IS_PRIVATE_EXT: bool = true;
 
 pub(crate) fn setup_private_hooks(app: &AppHandle, state: &Arc<AppRuntimeState>) {
     let app_handle_for_shield = app.clone();
@@ -103,7 +125,15 @@ pub(crate) fn on_tunnel_lifecycle_update(state: &AppRuntimeState, ts: &TunnelSta
 
 #[inline]
 pub(crate) fn matches_private_commandcode_title(title: &str) -> bool {
-    title.contains("cmdc")
+    #[cfg(feature = "personal-gateways")]
+    {
+        title.contains("cmdc")
+    }
+    #[cfg(not(feature = "personal-gateways"))]
+    {
+        let _ = title;
+        false
+    }
 }
 
 #[inline]

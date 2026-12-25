@@ -127,7 +127,6 @@ function auditReleaseBinary(binPath) {
       'cmdc-pool',
       'magpie-codex',
       'magpie-windows-amd64',
-      'lingo-media-scrub',
       'haoran168',
       'dafeiyu',
     ]) {
@@ -174,7 +173,7 @@ for (const entry of fs.readdirSync(outDir)) {
 
 const APP_FOLDER_NAME = '智枢试验版';
 const EXT_FOLDER_NAME = '智枢-Gemini网页伴侣扩展';
-const MAX_LITE_ZIP_BYTES = 5 * 1024 * 1024; // 5,242,880 bytes (5 MiB)
+const MAX_LITE_ZIP_BYTES = 6 * 1024 * 1024; // 6,291,456 bytes (6 MiB, full-capability public portable)
 const TUTORIAL_SRC_DIR = path.join(root, 'docs', '新手教程');
 const TUTORIAL_ALLOWED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.txt']);
 
@@ -409,7 +408,7 @@ function stageGeminiExtensionFolder(destParentDir) {
     `智枢 Gemini 网页伴侣扩展（v${version} · 独立附件包）`,
     '====================================================',
     '',
-    '本扩展与 5 MiB 轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
+    '本扩展与 6 MiB 全能力轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
     '',
     '【安装步骤】',
     '1. 打开浏览器扩展管理页面（Chrome: chrome://extensions / Edge: edge://extensions），开启右上角「开发者模式」。',
@@ -422,7 +421,7 @@ function stageGeminiExtensionFolder(destParentDir) {
   return destExtDir;
 }
 
-// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory, <= 5 MiB / 5,242,880 bytes, no Pinky/Gemini ext/React/WebP encoder)
+// 1. Build LITE clean portable zip (clean 智枢试验版/ root directory, <= 6 MiB / 6,291,456 bytes, full-capability public binary without external bins/ext)
 const liteStage = path.join(stageRoot, 'lite');
 const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
 fs.mkdirSync(liteAppDir, { recursive: true });
@@ -438,7 +437,7 @@ const liteEntries = assertCleanZip(liteZip, { allowCloudflaredBin: false, allowE
 const liteZipBytes = fs.statSync(liteZip).size;
 assert.ok(
   liteZipBytes > 0 && (allowL3Size || liteZipBytes <= MAX_LITE_ZIP_BYTES),
-  `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (> ${MAX_LITE_ZIP_BYTES} bytes / 5 MiB limit)`,
+  `LITE ZIP SIZE VIOLATION: ${liteZipName} is ${liteZipBytes} bytes (> ${MAX_LITE_ZIP_BYTES} bytes / 6 MiB limit)`,
 );
 
 const sums = [
@@ -446,7 +445,7 @@ const sums = [
   writePerArtifactSha256(liteZip),
 ];
 console.log(
-  `PACKAGED LITE: ${liteZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(3)} MiB <= 5 MiB [${MAX_LITE_ZIP_BYTES} B], ${liteEntries.length} entries, ${liteTutCopied.length} tutorial files)`,
+  `PACKAGED LITE: ${liteZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(3)} MiB <= 6 MiB [${MAX_LITE_ZIP_BYTES} B], ${liteEntries.length} entries, ${liteTutCopied.length} tutorial files)`,
 );
 
 // 2. Build standalone Gemini companion extension ZIP (智枢-Gemini网页伴侣扩展.zip)

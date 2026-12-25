@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn beginner_service_presets_includes_c1_proxy_and_magpie_codex_local_only() {
         let presets = beginner_service_presets();
-        if crate::ext::IS_PRIVATE_EXT {
+        if crate::ext::IS_PERSONAL_CHANNEL {
             let c1 = presets.iter().find(|p| p.id == "c1-proxy").unwrap();
             assert_eq!(c1.port, 18080);
             assert_eq!(c1.kind, "local_http");

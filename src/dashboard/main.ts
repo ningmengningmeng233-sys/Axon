@@ -1,6 +1,5 @@
 /* Lucian UX/UI Prompt #039,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { installBrandGuard } from '../shared/brand_guard.ts';
-import { IS_PUBLIC_DIST } from '../shared/channel.ts';
 import {
   byId,
   domEl,
@@ -330,7 +329,7 @@ async function boot(): Promise<void> {
 
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
   const overviewPane = byId('overviewPane');
-  if (!IS_PUBLIC_DIST && overviewPane && !byId('dashWebQuotaHost')) {
+  if (overviewPane && !byId('dashWebQuotaHost')) {
     const wqHost = domEl('div');
     wqHost.id = 'dashWebQuotaHost';
     overviewPane.appendChild(wqHost);

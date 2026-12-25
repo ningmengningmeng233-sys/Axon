@@ -1,6 +1,5 @@
 /* Lucian UX/UI Prompt #008,#013,#039,#046,#047,#435,#471,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import {
-  IS_PUBLIC_DIST,
   formatLocalGatewaysBadge,
   getLocalGatewaysCardDesc,
   getToolboxCmdkPlaceholder,
@@ -126,25 +125,16 @@ export function pulseCmdkKeycaps(target?: HTMLElement | null): void {
   window.setTimeout(() => btn.classList.remove('is-hit'), 360);
 }
 
-const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = IS_PUBLIC_DIST
-  ? [
-      ['local-gateways', 'apps', '本地网关', '本地网关', getLocalGatewaysCardDesc(), 'sky'],
-      ['hub-wizard', 'tunnel', '远程连接', '远程连接', '通过微信、手机或云端环境安全接入本机', 'sky'],
-      ['fingerprint', 'status', '模型校验与测速', '模型校验', '检测中转接口模型一致性与实测生成速度', 'indigo'],
-      ['watchdog', 'bolt', '任务完成提醒', '完成提醒', '长任务结束后自动推送桌面通知与提示音', 'emerald'],
-      ['undo-sessions', 'refresh', '变更历史与撤回', '变更撤回', '按步骤对比文件改动，随时一键恢复至修改前', 'amber'],
-      ['orb-rules', 'sparkle', '外观与访问规则', '外观与规则', '自定义界面主题、悬浮球样式与敏感路径保护规则', 'violet'],
-    ]
-  : [
-      ['local-gateways', 'apps', '本地网关', '本地网关', getLocalGatewaysCardDesc(), 'sky'],
-      ['webquota', 'gemini', '网页额度中继', '网页额度', '将浏览器 Gemini 网页额度转为本地 API 供 IDE 调用', 'emerald'],
-      ['env-shield', 'shield', '环境隔离与沙盒', '环境隔离', '为各 AI 账号分配独立网络出口与隔离浏览器环境', 'teal'],
-      ['hub-wizard', 'tunnel', '远程连接', '远程连接', '通过微信、手机或云端环境安全接入本机', 'sky'],
-      ['fingerprint', 'status', '模型校验与测速', '模型校验', '检测中转接口模型一致性与实测生成速度', 'indigo'],
-      ['watchdog', 'bolt', '任务完成提醒', '完成提醒', '长任务结束后自动推送桌面通知与提示音', 'emerald'],
-      ['undo-sessions', 'refresh', '变更历史与撤回', '变更撤回', '按步骤对比文件改动，随时一键恢复至修改前', 'amber'],
-      ['orb-rules', 'sparkle', '外观与访问规则', '外观与规则', '自定义界面主题、悬浮球样式与敏感路径保护规则', 'violet'],
-    ];
+const CARDS: ReadonlyArray<readonly [ToolboxCardId, IconName, string, string, string, ToolboxTint]> = [
+  ['local-gateways', 'apps', '本地网关', '本地网关', getLocalGatewaysCardDesc(), 'sky'],
+  ['webquota', 'gemini', '网页额度中继', '网页额度', '将浏览器 Gemini 网页额度转为本地 API 供 IDE 调用', 'emerald'],
+  ['env-shield', 'shield', '环境隔离与沙盒', '环境隔离', '为各 AI 账号分配独立网络出口与隔离浏览器环境', 'teal'],
+  ['hub-wizard', 'tunnel', '远程连接', '远程连接', '通过微信、手机或云端环境安全接入本机', 'sky'],
+  ['fingerprint', 'status', '模型校验与测速', '模型校验', '检测中转接口模型一致性与实测生成速度', 'indigo'],
+  ['watchdog', 'bolt', '任务完成提醒', '完成提醒', '长任务结束后自动推送桌面通知与提示音', 'emerald'],
+  ['undo-sessions', 'refresh', '变更历史与撤回', '变更撤回', '按步骤对比文件改动，随时一键恢复至修改前', 'amber'],
+  ['orb-rules', 'sparkle', '外观与访问规则', '外观与规则', '自定义界面主题、悬浮球样式与敏感路径保护规则', 'violet'],
+];
 
 export function buildToolboxItems(i: ToolboxStateInput): ToolboxItemState[] {
   const gw = (i.hubSnap?.services ?? []).filter((s) => s.profile.kind !== 'builtin_mcp' && s.local_online);

@@ -523,20 +523,6 @@ pub(crate) fn try_handle_private_ball_action(app: &AppHandle, action: &str) -> b
     true
 }
 
-pub(crate) fn validate_adb_serial_token(raw: &str) -> Result<String, AppError> {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > 80 || s.starts_with('-') {
-        return Err(AppError::Config("手机序列号格式无效".into()));
-    }
-    if !s
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
-    {
-        return Err(AppError::Security("手机序列号包含非法字符".into()));
-    }
-    Ok(s.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

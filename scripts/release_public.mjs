@@ -121,7 +121,6 @@ function deepBinaryPrivacyScan(binPath) {
     'cmdc-pool',
     'magpie-codex',
     'magpie-windows-amd64',
-    'lingo-media-scrub',
     'haoran168',
     'dafeiyu',
     'ningmeng',
@@ -215,7 +214,7 @@ if (frontendOnly) {
   process.exit(0);
 }
 
-// Step 4: Compile public Rust binary (--no-default-features + tauri.public.conf.json + remap-path-prefix)
+// Step 4: Compile full-capability sanitized public Rust binary (private-ext enabled, personal-gateways disabled + tauri.public.conf.json + remap-path-prefix)
 const rustEnv = {
   ...process.env,
   CARGO_TARGET_DIR: targetDir,
@@ -248,7 +247,7 @@ if (useTauriCli) {
       '--locked',
       '--no-default-features',
       '--features',
-      'custom-protocol,fusion-b04,fusion-p1',
+      'custom-protocol,fusion-b04,fusion-p1,private-ext',
       '-j',
       '2',
     ],
@@ -263,7 +262,7 @@ if (useTauriCli) {
       '--locked',
       '--no-default-features',
       '--features',
-      'custom-protocol,fusion-b04,fusion-p1',
+      'custom-protocol,fusion-b04,fusion-p1,private-ext',
       '-j',
       '2',
     ],

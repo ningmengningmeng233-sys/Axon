@@ -2880,8 +2880,8 @@ test('M-REL / n1 contracts: v2.3.0 version alignment, MiB size units, and releas
   assert.match(indexHtml, /id="ver-label">智枢 试验版 v2\.3\.0</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
-  assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*5\s*\*\s*1024\s*\*\s*1024/);
-  assert.match(winPkg, /5 MiB/);
+  assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*6\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(winPkg, /6 MiB/);
   assert.doesNotMatch(winPkg, /\b5\s*MB\b/);
   assert.doesNotMatch(winPkg, /toFixed\(\d+\)\s*MB\b/);
   assert.match(winPkg, /commit=\$\{gitCommit\}/);

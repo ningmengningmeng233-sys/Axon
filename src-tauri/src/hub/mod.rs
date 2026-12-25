@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn exposure_none_blocks_tailscale_connect_and_port_allocation() {
-        let target = if crate::ext::IS_PRIVATE_EXT {
+        let target = if crate::ext::IS_PERSONAL_CHANNEL {
             "c1-proxy"
         } else {
             "antigravity-usage-monitor"
