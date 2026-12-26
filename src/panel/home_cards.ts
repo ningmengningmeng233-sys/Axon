@@ -19,8 +19,10 @@ import {
   type CustomApiPlanMode,
   type CustomApiPlanUnit,
   type CustomApiPlanView,
+  type CustomPlanDeleteSource,
   type CustomPlanTestResult,
   type HomeModulePref,
+  type LimitProviderStatus,
   type MonitorSnapshot,
   type RecoveryActionKind,
 } from '../shared/ipc.ts';
@@ -57,6 +59,7 @@ import {
   togglePressed,
 } from '../shared/format.ts';
 import { createBrandIconElement } from '../shared/brand_icons.ts';
+import { disposeHomeTrendLite, renderHomeTrendLite } from './home_trend_lite.ts';
 import {
   buildHeatmapModel,
   countCombinedUndoableCheckpoints,
@@ -200,10 +203,34 @@ export function initHomeCards(ctx: PanelCtx): void {
   let expandedClientId: string | null = null;
   let expandedSessionId: string | null = null;
   let expandedCredProviderId: string | null = null;
+  let homeTrendDirty = false;
+  let credsDirty = false;
+  let credsWrapRef: HTMLElement | null = null;
+  let credsCatalogSig = '';
+  interface LimitCredRowNodes {
+    box: HTMLElement;
+    statusTag: HTMLElement;
+    form: HTMLElement | null;
+    secretInput: HTMLInputElement | null;
+    baseUrlInput: HTMLInputElement | null;
+  }
+  const credsRows = new Map<string, LimitCredRowNodes>();
+  let drawerObserver: MutationObserver | null = null;
   let dragActive = false;
   let currencyReqSeq = 0;
   let monitorScanInFlight = false;
   let sessionsStageHoldDisposers: Array<() => void> = [];
+
+  const isSettingsDrawerHidden = (): boolean => {
+    const drawer = byId('settings-drawer');
+    return Boolean(drawer && drawer.hidden);
+  };
+
+  const isHeatmapHidden = (): boolean => {
+    if (s.mods.some((m) => m.id === 'heatmap' && !m.visible)) return true;
+    const card = modulesFlow.querySelector<HTMLElement>('.home-card[data-module-id="heatmap"]');
+    return Boolean(card?.hidden);
+  };
 
   const disposeSessionsStageHolds = () => {
     for (const fn of sessionsStageHoldDisposers) {
@@ -237,6 +264,7 @@ export function initHomeCards(ctx: PanelCtx): void {
       else if (webquotaCard) modulesFlow.append(toolboxCard);
       else modulesFlow.prepend(toolboxCard);
     }
+    if (homeTrendDirty && !isHeatmapHidden()) paintHomeTrend();
   };
 
   const persistModulePrefs = (next: HomeModulePref[]) => {
@@ -816,18 +844,18 @@ export function initHomeCards(ctx: PanelCtx): void {
         inlineActs.append(openBtn);
       }
       if (isPush) {
-        const pushUnbindHint = '若网页桥仍绑定该站，请在扩展内解绑以停止自动同步';
+        const pushRevokeHint = '等待网页桥确认停采，旧扩展请在扩展内解绑';
         const rmBtn = mkBusyBtn('移除', false, async () => {
           try {
-            const limits = await ipc.deleteCustomApiPlan(provider.id);
+            const limits = await ipc.deleteCustomApiPlan(provider.id, { source: 'browser_push' });
             setMonSnap({ ...monSnap, limits });
-            if (cpCache) cpCache = cpCache.filter((x) => x.plan.id !== provider.id);
+            if (cpCache) cpCache = cpCache.filter((x) => !(x.plan.id === provider.id && x.plan.mode === 'browser_push'));
             renderLimitsCard();
             renderLimitCredsList();
-            toast(`已移除「${provider.label || provider.id}」（${pushUnbindHint}）`);
+            toast(`已移除「${provider.label || provider.id}」并停止本机接收（${pushRevokeHint}）`);
           } catch (err) { failMsg('移除失败')(err); }
         }, inlineActs);
-        rmBtn.title = `移除卡片（${pushUnbindHint}）`;
+        rmBtn.title = `停止本机接收并移除卡片（${pushRevokeHint}）`;
         inlineActs.append(rmBtn);
       }
       if (inlineActs.children.length > 0) card.append(inlineActs);
@@ -1196,77 +1224,142 @@ export function initHomeCards(ctx: PanelCtx): void {
     }
   };
 
+  const getCredSourceLabel = (live: LimitProviderStatus | undefined): string =>
+    live?.credential_source === 'local_auto'
+      ? '本地探测'
+      : live?.credential_source === 'imported'
+        ? '已导入'
+        : live?.credential_source === 'manual'
+          ? '已配置'
+          : '未配置';
+
+  const closeCredForm = (nodes: LimitCredRowNodes) => {
+    if (nodes.secretInput) nodes.secretInput.value = '';
+    if (nodes.baseUrlInput) nodes.baseUrlInput.value = '';
+    if (nodes.form) {
+      nodes.form.remove();
+      nodes.form = null;
+    }
+    nodes.secretInput = null;
+    nodes.baseUrlInput = null;
+  };
+
+  const openCredForm = (item: (typeof LIMIT_PROVIDER_CATALOG)[number], nodes: LimitCredRowNodes) => {
+    if (nodes.form) return;
+    const form = mk('div', 'limit-cred-form');
+    const secretInput = mk('input');
+    secretInput.type = 'password';
+    secretInput.placeholder = item.placeholder;
+    const baseUrlStorageKey = `lingohub.v2.limitBaseUrl.${item.id}`;
+    let baseUrlInput: HTMLInputElement | null = null;
+    if (item.needsBaseUrl) {
+      baseUrlInput = mk('input');
+      baseUrlInput.type = 'text';
+      baseUrlInput.placeholder = '接口网址（如 https://api.example.com）';
+      try { baseUrlInput.value = localStorage.getItem(baseUrlStorageKey) ?? ''; } catch {}
+      form.append(baseUrlInput);
+    }
+    form.append(secretInput);
+
+    const updateCred = (secret: string, baseUrl: string | null, okMsg: string, errMsg: string) =>
+      void ipc.setLimitCredential(item.id, secret, baseUrl).then((limits) => {
+        if (nodes.secretInput) nodes.secretInput.value = '';
+        setMonSnap({ ...monSnap, limits });
+        renderLimitsCard();
+        renderLimitCredsList();
+        toast(okMsg);
+      }).catch(failMsg(errMsg));
+    const row = mk('div', 'row-actions');
+    row.append(
+      domBtn('btn-pri', '加密保存', () => {
+        const secret = secretInput.value.trim();
+        if (!secret) { toast('请先输入凭据密钥；如需删除请点击「清除」'); secretInput.focus(); return; }
+        const baseUrl = baseUrlInput?.value.trim() || null;
+        try { if (baseUrl) localStorage.setItem(baseUrlStorageKey, baseUrl); else localStorage.removeItem(baseUrlStorageKey); } catch {}
+        updateCred(secret, baseUrl, `${item.label} 凭据已加密保存并刷新`, '保存凭据失败');
+      }),
+      domBtn('micro-btn', '清除', () => {
+        try { localStorage.removeItem(baseUrlStorageKey); } catch {}
+        updateCred('', null, `已清除 ${item.label} 手动凭据`, '清除凭据失败');
+      }),
+      domBtn('micro-btn', '取消', () => {
+        expandedCredProviderId = null;
+        closeCredForm(nodes);
+      }),
+    );
+    form.append(row);
+    nodes.form = form;
+    nodes.secretInput = secretInput;
+    nodes.baseUrlInput = baseUrlInput;
+    nodes.box.append(form);
+  };
+
+  const syncCredExpandedForms = () => {
+    for (const item of LIMIT_PROVIDER_CATALOG) {
+      const nodes = credsRows.get(item.id);
+      if (!nodes) continue;
+      if (expandedCredProviderId === item.id) {
+        if (!nodes.form) openCredForm(item, nodes);
+      } else if (nodes.form) {
+        closeCredForm(nodes);
+      }
+    }
+  };
+
   const renderLimitCredsList = () => {
     const wrap = byId('limit-creds-list');
     if (!wrap) return;
-    wrap.replaceChildren();
+    if (isSettingsDrawerHidden()) {
+      credsDirty = true;
+      return;
+    }
+    credsDirty = false;
 
     const statusById = new Map(monSnap.limits.map((l) => [l.id, l]));
-    for (const item of LIMIT_PROVIDER_CATALOG) {
-      const live = statusById.get(item.id);
-      const isExp = expandedCredProviderId === item.id;
-      const box = mk('div', 'limit-cred-item');
+    const nextSig = LIMIT_PROVIDER_CATALOG.map((item) => item.id).join('|');
+    const needsBuild =
+      credsWrapRef !== wrap ||
+      credsCatalogSig !== nextSig ||
+      credsRows.size !== LIMIT_PROVIDER_CATALOG.length ||
+      wrap.children.length !== LIMIT_PROVIDER_CATALOG.length ||
+      LIMIT_PROVIDER_CATALOG.some((item) => credsRows.get(item.id)?.box.parentNode !== wrap);
 
-      const head = mk('div', 'limit-cred-head');
-      const left = mk('div', 'bd-name');
-      left.append(createBrandIconElement(item.id, { label: item.label, size: 18 }), mk('span', 'small bold', item.label));
+    if (needsBuild) {
+      for (const old of credsRows.values()) closeCredForm(old);
+      credsRows.clear();
+      wrap.replaceChildren();
+      credsWrapRef = wrap;
+      credsCatalogSig = nextSig;
 
-      const sourceLabel =
-        live?.credential_source === 'local_auto'
-          ? '本地探测'
-          : live?.credential_source === 'imported'
-            ? '已导入'
-            : live?.credential_source === 'manual'
-              ? '已配置'
-              : '未配置';
-      head.append(left, mk('span', 'limit-status-tag', `${sourceLabel} ▾`));
-      evOn(head, 'click', () => {
-        expandedCredProviderId = expandedCredProviderId === item.id ? null : item.id;
-        renderLimitCredsList();
-      });
-      box.append(head);
+      for (const item of LIMIT_PROVIDER_CATALOG) {
+        const live = statusById.get(item.id);
+        const box = mk('div', 'limit-cred-item');
+        box.dataset.credProviderId = item.id;
 
-      if (isExp) {
-        const form = mk('div', 'limit-cred-form');
-        const secretInput = mk('input');
-        secretInput.type = 'password';
-        secretInput.placeholder = item.placeholder;
-        const baseUrlStorageKey = `lingohub.v2.limitBaseUrl.${item.id}`;
-        let baseUrlInput: HTMLInputElement | null = null;
-        if (item.needsBaseUrl) {
-          baseUrlInput = mk('input');
-          baseUrlInput.type = 'text';
-          baseUrlInput.placeholder = '接口网址（如 https://api.example.com）';
-          try { baseUrlInput.value = localStorage.getItem(baseUrlStorageKey) ?? ''; } catch {}
-          form.append(baseUrlInput);
-        }
-        form.append(secretInput);
+        const head = mk('div', 'limit-cred-head');
+        const left = mk('div', 'bd-name');
+        left.append(createBrandIconElement(item.id, { label: item.label, size: 18 }), mk('span', 'small bold', item.label));
 
-        const updateCred = (secret: string, baseUrl: string | null, okMsg: string, errMsg: string) =>
-          void ipc.setLimitCredential(item.id, secret, baseUrl).then((limits) => {
-            setMonSnap({ ...monSnap, limits });
-            renderLimitsCard();
-            renderLimitCredsList();
-            toast(okMsg);
-          }).catch(failMsg(errMsg));
-        const row = mk('div', 'row-actions');
-        row.append(
-          domBtn('btn-pri', '加密保存', () => {
-            const secret = secretInput.value.trim();
-            if (!secret) { toast('请先输入凭据密钥；如需删除请点击「清除」'); secretInput.focus(); return; }
-            const baseUrl = baseUrlInput?.value.trim() || null;
-            try { if (baseUrl) localStorage.setItem(baseUrlStorageKey, baseUrl); else localStorage.removeItem(baseUrlStorageKey); } catch {}
-            updateCred(secret, baseUrl, `${item.label} 凭据已加密保存并刷新`, '保存凭据失败');
-          }),
-          domBtn('micro-btn', '清除', () => {
-            try { localStorage.removeItem(baseUrlStorageKey); } catch {}
-            updateCred('', null, `已清除 ${item.label} 手动凭据`, '清除凭据失败');
-          }),
-        );
-        form.append(row);
-        box.append(form);
+        const statusTag = mk('span', 'limit-status-tag', `${getCredSourceLabel(live)} ▾`);
+        head.append(left, statusTag);
+        const nodes: LimitCredRowNodes = { box, statusTag, form: null, secretInput: null, baseUrlInput: null };
+        evOn(head, 'click', () => {
+          expandedCredProviderId = expandedCredProviderId === item.id ? null : item.id;
+          syncCredExpandedForms();
+        });
+        box.append(head);
+        credsRows.set(item.id, nodes);
+        wrap.append(box);
       }
-      wrap.append(box);
+      syncCredExpandedForms();
+    } else {
+      for (const item of LIMIT_PROVIDER_CATALOG) {
+        const nodes = credsRows.get(item.id);
+        if (!nodes) continue;
+        const nextText = `${getCredSourceLabel(statusById.get(item.id))} ▾`;
+        if (nodes.statusTag.textContent !== nextText) nodes.statusTag.textContent = nextText;
+      }
+      syncCredExpandedForms();
     }
     renderCustomPlansHost(wrap);
   };
@@ -1287,8 +1380,10 @@ export function initHomeCards(ctx: PanelCtx): void {
   let cpErr: string | null = null;
   let cpTBtn: HTMLButtonElement | null = null;
   let cpListEl: HTMLElement | null = null;
+  let cpListSig = '';
   let cpGuideEl: HTMLElement | null = null;
   let cpFormHost: HTMLElement | null = null;
+  let cpPwInput: HTMLInputElement | null = null;
 
   const openExternalSafe = async (url: string) => {
     if (!isSafeConsoleUrl(url)) return toast('控制台地址不安全');
@@ -1306,6 +1401,8 @@ export function initHomeCards(ctx: PanelCtx): void {
   const syncPlanUi = () => { renderLimitsCard(); void loadCustomPlans(); void refresh().catch(() => {}); };
 
   const resetCp = (open: boolean, view: CustomApiPlanView | null = null) => {
+    if (cpPwInput) cpPwInput.value = '';
+    cpPwInput = null;
     cpOpen = open; cpEdit = view;
     cpDraft = view ? { ...view.plan, extra_headers: { ...view.plan.extra_headers } } : createEmptyCustomPlan();
     cpCurl = ''; cpSec = ''; cpClr = false; cpTest = null; cpErr = null; cpUrlPh = '';
@@ -1327,8 +1424,10 @@ export function initHomeCards(ctx: PanelCtx): void {
     if (cpTBtn) { cpTBtn.textContent = cpOpen ? '收起' : '+ 添加套餐'; cpTBtn.disabled = busy; }
     if (cpGuideEl) cpGuideEl.hidden = !cpGuideOpen;
     const views = cpCache ?? (!isTauriRuntime() ? (appSnap?.config.monitor?.custom_api_plans ?? []).map((plan) => ({ plan, has_secret: false })) : []);
+    const nextCpListSig = `${cpListState}|${cpListErr ?? ''}|${busy ? '1' : '0'}|${views.map((v) => `${v.plan.id}:${v.plan.label}:${v.plan.mode}:${v.plan.auth_kind}:${v.has_secret ? '1' : '0'}`).join(',')}`;
 
-    if (cpListEl) {
+    if (cpListEl && (nextCpListSig !== cpListSig || cpListEl.children.length === 0)) {
+      cpListSig = nextCpListSig;
       cpListEl.replaceChildren();
       if (cpListState === 'loading' && !cpCache) {
         cpListEl.append(mk('div', 'muted small', '加载中…'));
@@ -1355,12 +1454,22 @@ export function initHomeCards(ctx: PanelCtx): void {
             mk('span', `limit-status-tag${has_secret ? ' ok' : ''}`, plan.mode === 'browser_push' || plan.auth_kind === 'none' ? '免密' : has_secret ? '已存密' : '未存密'),
             domBtn('micro-btn', '编辑', () => { resetCp(true, view); cpRender(true); }, busy),
             domBtn('micro-btn', '删除', async () => {
-              if (await askConfirm(`删除「${lb}」？`, '确认删除')) {
+              const delSource: CustomPlanDeleteSource = plan.mode === 'browser_push' ? 'browser_push' : 'custom_plan';
+              const confirmMsg = delSource === 'browser_push' ? `停止本机接收并移除「${lb}」？` : `删除「${lb}」？`;
+              if (await askConfirm(confirmMsg, '确认删除')) {
                 await runCp('del', async () => {
-                  setMonSnap({ ...monSnap, limits: await ipc.deleteCustomApiPlan(plan.id) });
-                  if (cpCache) cpCache = cpCache.filter((x) => x.plan.id !== plan.id);
-                  if (cpEdit?.plan.id === plan.id) resetCp(false);
-                  toast(`已删除「${lb}」`);
+                  setMonSnap({ ...monSnap, limits: await ipc.deleteCustomApiPlan(plan.id, { source: delSource }) });
+                  if (cpCache) {
+                    cpCache = cpCache.filter((x) => !(x.plan.id === plan.id && (x.plan.mode === 'browser_push') === (delSource === 'browser_push')));
+                  }
+                  if (cpEdit?.plan.id === plan.id && (cpEdit.plan.mode === 'browser_push') === (delSource === 'browser_push')) {
+                    resetCp(false);
+                  }
+                  toast(
+                    delSource === 'browser_push'
+                      ? `已移除「${lb}」并停止本机接收（等待网页桥确认停采，旧扩展请在扩展内解绑）`
+                      : `已删除「${lb}」`,
+                  );
                   syncPlanUi();
                 });
               }
@@ -1374,6 +1483,8 @@ export function initHomeCards(ctx: PanelCtx): void {
     }
 
     if (!withForm || !cpFormHost) return;
+    if (cpPwInput) cpPwInput.value = '';
+    cpPwInput = null;
     cpFormHost.replaceChildren();
     if (!cpOpen) return;
 
@@ -1431,6 +1542,7 @@ export function initHomeCards(ctx: PanelCtx): void {
         pwEl.type = 'password'; pwEl.value = cpSec;
         pwEl.placeholder = cpEdit?.has_secret ? '留空保留原密' : 'API Key / Cookie';
         evOn(pwEl, 'input', () => { cpSec = pwEl!.value; });
+        cpPwInput = pwEl;
         form.append(pwEl);
       }
       if (cpEdit?.has_secret) {
@@ -1558,10 +1670,21 @@ export function initHomeCards(ctx: PanelCtx): void {
     cpRender(false);
   };
 
-  const paintHomeTrend = () =>
-    withAnalytics(({ renderHomeTrendSpline }) =>
-      renderHomeTrendSpline(byId('home-trend-plot'), byId('home-trend-meta'), byId('home-trend-dates'), monSnap, curCur, () => openTrends()),
+  const paintHomeTrend = () => {
+    if (isHeatmapHidden()) {
+      homeTrendDirty = true;
+      return;
+    }
+    homeTrendDirty = false;
+    renderHomeTrendLite(
+      byId('home-trend-plot'),
+      byId('home-trend-meta'),
+      byId('home-trend-dates'),
+      monSnap,
+      curCur,
+      () => openTrends(),
     );
+  };
 
   const renderMonitorSnapshot = (snap: MonitorSnapshot) => {
     monitorHydrated = true;
@@ -1742,7 +1865,22 @@ export function initHomeCards(ctx: PanelCtx): void {
   });
   onClick('btn-refresh-checkpoints', () => void loadCheckpoints(true));
 
+  const settingsDrawer = byId('settings-drawer');
+  if (settingsDrawer && typeof MutationObserver !== 'undefined') {
+    drawerObserver = new MutationObserver(() => {
+      if (!settingsDrawer.hidden && credsDirty) renderLimitCredsList();
+    });
+    drawerObserver.observe(settingsDrawer, { attributes: true, attributeFilter: ['hidden'] });
+  }
+
   if (isTauriRuntime()) void loadCustomPlans();
+
+  const disposeHome = () => {
+    disposeSessionsStageHolds();
+    disposeHomeTrendLite(byId('home-trend-plot'));
+    drawerObserver?.disconnect();
+    drawerObserver = null;
+  };
 
   regHome(
     applyHomeModulesLayout,
@@ -1761,6 +1899,6 @@ export function initHomeCards(ctx: PanelCtx): void {
     refreshSessions,
     triggerForceScan,
     loadCheckpoints,
-    disposeSessionsStageHolds,
+    disposeHome,
   );
 }

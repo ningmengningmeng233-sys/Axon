@@ -22,6 +22,7 @@ import type {
   CustomApiPlanView,
   CustomPlanTestResult,
   DashboardTab,
+  DeleteCustomApiPlanOptions,
   DiagnosticBundleExport,
   DiscoveredEndpoint,
   EndpointHealthResult,
@@ -264,8 +265,12 @@ export const ipc = {
       clearSecret,
       curlText: curlText ?? null,
     }),
-  deleteCustomApiPlan: (planId: string) =>
-    c<LimitProviderStatus[]>('delete_custom_api_plan', { planId }),
+  deleteCustomApiPlan: (planId: string, opts?: DeleteCustomApiPlanOptions) =>
+    c<LimitProviderStatus[]>('delete_custom_api_plan', {
+      planId,
+      ...(opts?.source ? { source: opts.source } : {}),
+      ...(opts?.bindingId !== undefined ? { bindingId: opts.bindingId } : {}),
+    }),
   testCustomApiPlan: (
     plan: CustomApiPlanConfig,
     secret?: string | null,

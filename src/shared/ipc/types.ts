@@ -90,6 +90,12 @@ export interface MonitorConfig {
 export type CustomApiPlanMode = 'auto' | 'json' | 'browser_push';
 export type CustomApiPlanAuthKind = 'bearer' | 'header' | 'cookie' | 'none';
 export type CustomApiPlanUnit = 'auto' | 'percent' | 'usd' | 'cny' | 'credits' | 'times';
+export type CustomPlanDeleteSource = 'custom_plan' | 'browser_push';
+
+export interface DeleteCustomApiPlanOptions {
+  source?: CustomPlanDeleteSource;
+  bindingId?: string | null;
+}
 
 export interface CustomApiPlanConfig {
   id: string;

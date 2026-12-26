@@ -4503,20 +4503,23 @@ test('console_url guard, home 控制台/移除 buttons, and settings 快捷预�
       assert.equal(openBtns.length, 1, 'only safe console_url renders 控制台 button');
       assert.equal(openBtns[0].title, '打开原站控制台查看明细/充值');
       assert.equal(removeBtns.length, 1, 'only browser_push card renders 移除 button');
-      assert.match(removeBtns[0].title, /若网页桥仍绑定该站，请在扩展内解绑以停止自动同步/);
+      assert.match(removeBtns[0].title, /停止本机接收并移除卡片（等待网页桥确认停采，旧扩展请在扩展内解绑）/);
 
       // Click 控制台 -> invokes open_external_url
       openBtns[0].dispatch('click');
       await new Promise((r) => setTimeout(r, 5));
       assert.deepEqual(openedUrls, ['https://open-design.ai/cloud/dashboard?workspaceId=ws1']);
 
-      // Click 移除 twice while in-flight -> double-click guard sends only 1 delete_custom_api_plan
+      // Click 移除 twice while in-flight -> double-click guard sends only 1 delete_custom_api_plan with source=browser_push
       removeBtns[0].dispatch('click');
       removeBtns[0].dispatch('click');
       await new Promise((r) => setTimeout(r, 5));
       assert.equal(removeBtns[0].disabled, true);
       assert.equal(invokeCalls.filter((c) => c.cmd === 'delete_custom_api_plan').length, 1);
-      assert.equal(invokeCalls.find((c) => c.cmd === 'delete_custom_api_plan')?.args?.planId, 'webplan-opendesign');
+      assert.deepEqual(invokeCalls.find((c) => c.cmd === 'delete_custom_api_plan')?.args, {
+        planId: 'webplan-opendesign',
+        source: 'browser_push',
+      });
       (resolveDelete as ((v: unknown) => void) | null)?.([snap.limits[1]]);
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(walk(limitsList).filter((n) => n.textContent === '移除').length, 0);
@@ -4561,6 +4564,681 @@ test('console_url guard, home 控制台/移除 buttons, and settings 快捷预�
       delete win.__TAURI_INTERNALS__;
       if (prevOption === undefined) delete globals.Option;
       else globals.Option = prevOption;
+      if (prevSel === undefined) delete globals.HTMLSelectElement;
+      else globals.HTMLSelectElement = prevSel;
+      if (prevBtn === undefined) delete globals.HTMLButtonElement;
+      else globals.HTMLButtonElement = prevBtn;
+      if (prevDet === undefined) delete globals.HTMLDetailsElement;
+      else globals.HTMLDetailsElement = prevDet;
+    }
+  });
+});
+
+test('WO-04/05: deleteCustomApiPlan preserves single-arg compat and sends explicit source in settings list', async () => {
+  const { createEmptyCustomPlan, initHomeCards } = await import('./home_cards.ts');
+  const ctxMod = await import('./ctx.ts');
+
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const win = globals.window as Record<string, unknown>;
+    const prevSel = globals.HTMLSelectElement;
+    const prevBtn = globals.HTMLButtonElement;
+    const prevDet = globals.HTMLDetailsElement;
+    const invokeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const directPlan = { ...createEmptyCustomPlan(), id: 'plan-direct', label: '直连套餐', mode: 'auto' as const, endpoint_url: 'https://api.example.com' };
+    const pushPlan = { ...createEmptyCustomPlan(), id: 'webplan-sync', label: '网页同步套餐', mode: 'browser_push' as const, endpoint_url: '' };
+    let plansStore = [
+      { plan: directPlan, has_secret: true },
+      { plan: pushPlan, has_secret: false },
+    ];
+
+    const credsSection = new FakeDomNode('DIV');
+    credsSection.className = 'settings-item';
+    credsSection.classList.add('settings-item');
+    const credsWrap = new FakeDomNode('DIV');
+    credsWrap.className = 'limit-creds-list';
+    credsSection.append(credsWrap);
+    doc.body.append(credsSection);
+
+    const byIdMap = new Map<string, FakeDomNode>([['limit-creds-list', credsWrap]]);
+    (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+      byIdMap.get(id) ?? null;
+
+    const attachAfter = (node: FakeDomNode) => {
+      Object.defineProperty(node, 'parentElement', { get: () => node.parentNode, configurable: true });
+      (node as unknown as { after: (el: FakeDomNode) => void }).after = (el: FakeDomNode) => {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        el.parentNode = node.parentNode;
+        node.parentNode.children.splice(idx + 1, 0, el);
+      };
+    };
+    attachAfter(credsWrap);
+    attachAfter(credsSection);
+
+    const prevSnap = ctxMod.monSnap;
+    const prevRefresh = ctxMod.refresh;
+    try {
+      globals.HTMLSelectElement = FakeDomNode;
+      globals.HTMLButtonElement = FakeDomNode;
+      globals.HTMLDetailsElement = FakeDomNode;
+      win.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          invokeCalls.push({ cmd, args });
+          if (cmd === 'list_custom_api_plans') return plansStore;
+          if (cmd === 'delete_custom_api_plan') {
+            plansStore = plansStore.filter((v) => v.plan.id !== args?.planId);
+            return [];
+          }
+          return null;
+        },
+      };
+
+      // 1) IPC client direct calls: legacy 1-arg + source + bindingId
+      await ipc.deleteCustomApiPlan('plan-legacy');
+      await ipc.deleteCustomApiPlan('plan-only-ipc', { source: 'custom_plan' });
+      await ipc.deleteCustomApiPlan('webplan-only-ipc', { source: 'browser_push', bindingId: 'bind_42' });
+      assert.deepEqual(
+        invokeCalls.filter((c) => c.cmd === 'delete_custom_api_plan').map((c) => c.args),
+        [
+          { planId: 'plan-legacy' },
+          { planId: 'plan-only-ipc', source: 'custom_plan' },
+          { planId: 'webplan-only-ipc', source: 'browser_push', bindingId: 'bind_42' },
+        ],
+      );
+      invokeCalls.length = 0;
+
+      // 2) Settings custom plans list delete passes explicit source per plan mode
+      ctxMod.regCore(
+        () => {},
+        () => {},
+        async () => {},
+        async () => [],
+      );
+      initHomeCards({
+        shell: new FakeDomNode('DIV') as unknown as HTMLElement,
+        modulesFlow: new FakeDomNode('DIV') as unknown as HTMLElement,
+        heroTokens: new FakeDomNode('DIV') as unknown as HTMLElement,
+        s: ctxMod.createInitialPanelState(),
+        unlisteners: [],
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      ctxMod.renderCreds();
+
+      const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
+      const customSec = doc.body.children[doc.body.children.indexOf(credsSection) + 1];
+      const clickConfirmOk = () => {
+        const okBtn = walk(doc.body).find((n) => n.tagName === 'BUTTON' && n.textContent === '确认删除');
+        assert.ok(okBtn, 'confirm dialog button must exist');
+        okBtn.onclick?.();
+      };
+
+      // Delete first plan (direct custom_plan)
+      const delBtns1 = walk(customSec).filter((n) => n.tagName === 'BUTTON' && n.textContent === '删除');
+      assert.equal(delBtns1.length, 2);
+      delBtns1[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      clickConfirmOk();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Delete second plan (browser_push)
+      const delBtns2 = walk(customSec).filter((n) => n.tagName === 'BUTTON' && n.textContent === '删除');
+      assert.equal(delBtns2.length, 1);
+      delBtns2[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      clickConfirmOk();
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.deepEqual(
+        invokeCalls.filter((c) => c.cmd === 'delete_custom_api_plan').map((c) => c.args),
+        [
+          { planId: 'plan-direct', source: 'custom_plan' },
+          { planId: 'webplan-sync', source: 'browser_push' },
+        ],
+      );
+    } finally {
+      ctxMod.setMonSnap(prevSnap);
+      if (prevRefresh) ctxMod.regCore(ctxMod.runSnap, ctxMod.commit, prevRefresh, ctxMod.refreshAll);
+      delete win.__TAURI_INTERNALS__;
+      if (prevSel === undefined) delete globals.HTMLSelectElement;
+      else globals.HTMLSelectElement = prevSel;
+      if (prevBtn === undefined) delete globals.HTMLButtonElement;
+      else globals.HTMLButtonElement = prevBtn;
+      if (prevDet === undefined) delete globals.HTMLDetailsElement;
+      else globals.HTMLDetailsElement = prevDet;
+    }
+  });
+});
+
+test('WO-03B: ProxyMode::Custom survives ngrok save round-trip and System option copy is clear', async () => {
+  const { initBridgeCtrl, isCustomProxyMode, resolveProxyModeForSave, syncProxyModeSelect } = await import('./bridge_ctrl.ts');
+  const ctxMod = await import('./ctx.ts');
+
+  // 1) settings_schema copy check
+  const settingsHtml = renderSettingsMarkup();
+  assert.match(settingsHtml, /<option value="system">跟随系统代理（无代理时暂停套餐查询）<\/option>/);
+
+  // 2) Pure helper checks
+  assert.equal(isCustomProxyMode({ custom: 'http://127.0.0.1:7890' }), true);
+  assert.equal(isCustomProxyMode('auto'), false);
+  assert.deepEqual(
+    resolveProxyModeForSave('custom', { custom: 'http://127.0.0.1:7890' }),
+    { custom: 'http://127.0.0.1:7890' },
+  );
+  assert.equal(resolveProxyModeForSave('direct', { custom: 'http://127.0.0.1:7890' }), 'direct');
+  assert.equal(resolveProxyModeForSave('system', { custom: 'http://127.0.0.1:7890' }), 'system');
+  assert.equal(resolveProxyModeForSave('auto', { custom: 'http://127.0.0.1:7890' }), 'auto');
+
+  // 3) Behavioral DOM round-trip via initBridgeCtrl + renderWs + #btn-save-ngrok
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const win = globals.window as Record<string, unknown>;
+    const prevSel = globals.HTMLSelectElement;
+    const prevInp = globals.HTMLInputElement;
+    const prevBtn = globals.HTMLButtonElement;
+
+    const selProxy = new FakeDomNode('SELECT') as FakeDomNode & { value: string };
+    selProxy.value = 'auto';
+    for (const [v, t] of [
+      ['auto', '自动探测代理'],
+      ['direct', '强制直连'],
+      ['system', '跟随系统代理（无代理时暂停套餐查询）'],
+    ] as const) {
+      const opt = new FakeDomNode('OPTION') as FakeDomNode & { value: string };
+      opt.value = v;
+      opt.setAttribute('value', v);
+      opt.textContent = t;
+      selProxy.append(opt);
+    }
+    const inputToken = new FakeDomNode('INPUT') as FakeDomNode & { value: string; placeholder: string };
+    inputToken.value = '';
+    inputToken.placeholder = '';
+    const inputDomain = new FakeDomNode('INPUT') as FakeDomNode & { value: string };
+    inputDomain.value = '';
+    const btnSaveNgrok = new FakeDomNode('BUTTON');
+    doc.body.append(selProxy, inputToken, inputDomain, btnSaveNgrok);
+
+    const byIdMap = new Map<string, FakeDomNode>([
+      ['sel-proxy-mode', selProxy],
+      ['input-ngrok-token', inputToken],
+      ['input-ngrok-domain', inputDomain],
+      ['btn-save-ngrok', btnSaveNgrok],
+    ]);
+    (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+      byIdMap.get(id) ?? null;
+
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const prevAppSnap = ctxMod.appSnap;
+    const prevRunSnap = ctxMod.runSnap;
+    try {
+      globals.HTMLSelectElement = FakeDomNode;
+      globals.HTMLInputElement = FakeDomNode;
+      globals.HTMLButtonElement = FakeDomNode;
+      win.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === 'save_settings' && args?.payload && typeof args.payload === 'object') {
+            savedPayloads.push(args.payload as Record<string, unknown>);
+          }
+          return null;
+        },
+      };
+      ctxMod.regCore(
+        (p) => { void p.catch(() => {}); },
+        () => {},
+        async () => {},
+        async () => [],
+      );
+      initBridgeCtrl({
+        shell: new FakeDomNode('DIV') as unknown as HTMLElement,
+        modulesFlow: new FakeDomNode('DIV') as unknown as HTMLElement,
+        heroTokens: new FakeDomNode('DIV') as unknown as HTMLElement,
+        s: ctxMod.createInitialPanelState(),
+        unlisteners: [],
+      });
+
+      const makeSnap = (proxy_mode: 'auto' | 'direct' | 'system' | { custom: string }) => ({
+        config: {
+          active_workspace: null,
+          recent_workspaces: [],
+          tunnel_kind: 'ngrok' as const,
+          proxy_mode,
+          port: 7464,
+          auto_approve_readonly_cmds: false,
+          auto_approve_normal_writes: false,
+          kill_switch_shortcut: '',
+          stealth: { edge_peek: false, hide_fullscreen: true, capture_stealth: false },
+          skin: 'prism',
+          theme: 'dark' as const,
+          workspace_policies: {},
+          ngrok_domain: 'old.ngrok.app',
+          custom_tunnel_url: null,
+          custom_tunnel_kind: null,
+          custom_tunnel_bin: null,
+          custom_tunnel_server: null,
+          custom_tunnel_config: null,
+          cf_named_tunnel: false,
+          auto_connect: false,
+          show_ball: true,
+          ball_position: null,
+          window_behavior: 'normal' as const,
+          toggle_panel_shortcut: 'Ctrl+Shift+Space',
+          edge_dock_enabled: false,
+          edge_dock_side: 'right' as const,
+          auto_reconnect_tunnel: true,
+          last_active_tunnel_kind: null,
+          panel_bounds: null,
+          appearance: { ...DEFAULT_APPEARANCE_CONFIG },
+          monitor: { ...DEFAULT_MONITOR_CONFIG },
+        },
+        theme: 'dark' as const,
+        auto_approve_readonly_cmds: false,
+        auto_approve_normal_writes: false,
+        active_workspace_id: '',
+        active_workspace_readonly: false,
+        mcp_local_url: '',
+        mcp_endpoint_url: '',
+        mcp_token_masked: '',
+        tunnel_state: { phase: 'Off' as const },
+        kill_switched: false,
+        active_jobs_count: 0,
+        pending_approvals_count: 0,
+        oauth_window_open: false,
+        oauth_clients: [],
+        recent_activities: [],
+        is_portable: false,
+        needs_reauth_notice: false,
+        has_ngrok_token: true,
+        has_cf_token: false,
+        has_custom_token: false,
+      });
+
+      const customSnap = makeSnap({ custom: 'http://127.0.0.1:7890' });
+      ctxMod.setAppSnap(customSnap);
+      ctxMod.renderWs(customSnap);
+
+      // Select box must keep custom option selected and visible
+      assert.equal(selProxy.value, 'custom');
+      const customOpt = selProxy.children.find((c) => c.getAttribute('value') === 'custom');
+      assert.ok(customOpt, 'custom proxy option must be injected when backend sends ProxyMode::Custom');
+      assert.equal(customOpt.textContent, '自定义代理（配置中保留）');
+
+      // Save ngrok domain without changing proxy dropdown -> MUST preserve { custom: ... }
+      inputDomain.value = 'new.ngrok.app';
+      btnSaveNgrok.dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(savedPayloads.length, 1);
+      assert.deepEqual(savedPayloads[0].proxy_mode, { custom: 'http://127.0.0.1:7890' });
+      assert.equal(savedPayloads[0].ngrok_domain, 'new.ngrok.app');
+
+      // User explicitly switches to 'system' -> saves 'system' and next snapshot removes dynamic custom option
+      selProxy.value = 'system';
+      btnSaveNgrok.dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(savedPayloads.length, 2);
+      assert.equal(savedPayloads[1].proxy_mode, 'system');
+
+      const sysSnap = makeSnap('system');
+      ctxMod.setAppSnap(sysSnap);
+      syncProxyModeSelect(selProxy as unknown as HTMLSelectElement, sysSnap.config.proxy_mode);
+      assert.equal(selProxy.value, 'system');
+      assert.equal(selProxy.children.some((c) => c.getAttribute('value') === 'custom'), false);
+    } finally {
+      ctxMod.setAppSnap(prevAppSnap);
+      if (prevRunSnap) ctxMod.regCore(prevRunSnap, ctxMod.commit, ctxMod.refresh, ctxMod.refreshAll);
+      delete win.__TAURI_INTERNALS__;
+      if (prevSel === undefined) delete globals.HTMLSelectElement;
+      else globals.HTMLSelectElement = prevSel;
+      if (prevInp === undefined) delete globals.HTMLInputElement;
+      else globals.HTMLInputElement = prevInp;
+      if (prevBtn === undefined) delete globals.HTMLButtonElement;
+      else globals.HTMLButtonElement = prevBtn;
+    }
+  });
+});
+
+test('R7: 20x consecutive renderMon refreshes preserve cred input DOM identity, draft, focus & selection with zero secret persistence', async () => {
+  const { initHomeCards } = await import('./home_cards.ts');
+  const ctxMod = await import('./ctx.ts');
+
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const prevLocal = globals.localStorage;
+    const prevSession = globals.sessionStorage;
+    const prevSel = globals.HTMLSelectElement;
+    const prevBtn = globals.HTMLButtonElement;
+    const prevDet = globals.HTMLDetailsElement;
+    const localMap = new Map<string, string>();
+    const sessionMap = new Map<string, string>();
+    const mkStorage = (m: Map<string, string>) => ({
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => { m.set(k, String(v)); },
+      removeItem: (k: string) => { m.delete(k); },
+    });
+
+    const settingsDrawer = new FakeDomNode('DIV');
+    settingsDrawer.hidden = true;
+    const credsSection = new FakeDomNode('DIV');
+    credsSection.className = 'settings-item';
+    credsSection.classList.add('settings-item');
+    const credsWrap = new FakeDomNode('DIV');
+    credsWrap.className = 'limit-creds-list';
+    credsSection.append(credsWrap);
+    settingsDrawer.append(credsSection);
+    const limitsList = new FakeDomNode('DIV');
+    const clientsList = new FakeDomNode('DIV');
+    const heroTokens = new FakeDomNode('DIV');
+    const modulesFlow = new FakeDomNode('DIV');
+    doc.body.append(settingsDrawer, limitsList, clientsList, heroTokens, modulesFlow);
+
+    const byIdMap = new Map<string, FakeDomNode>([
+      ['settings-drawer', settingsDrawer],
+      ['limit-creds-list', credsWrap],
+      ['limits-list', limitsList],
+      ['clients-list', clientsList],
+      ['hero-tokens', heroTokens],
+    ]);
+    (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+      byIdMap.get(id) ?? null;
+
+    const attachAfter = (node: FakeDomNode) => {
+      Object.defineProperty(node, 'parentElement', { get: () => node.parentNode, configurable: true });
+      (node as unknown as { after: (el: FakeDomNode) => void }).after = (el: FakeDomNode) => {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        el.parentNode = node.parentNode;
+        node.parentNode.children.splice(idx + 1, 0, el);
+      };
+    };
+    attachAfter(credsWrap);
+    attachAfter(credsSection);
+
+    let activeEl: FakeDomNode | null = null;
+    const docWithFocus = doc as FakeDomNode & { activeElement?: FakeDomNode | null };
+    Object.defineProperty(docWithFocus, 'activeElement', { get: () => activeEl, configurable: true });
+    const origCreate = doc.createElement;
+    doc.createElement = (tag: string) => {
+      const el = origCreate(tag) as FakeDomNode & {
+        value?: string;
+        type?: string;
+        selectionStart?: number;
+        selectionEnd?: number;
+      };
+      el.focus = () => { activeEl = el; };
+      return el;
+    };
+
+    const prevSnap = ctxMod.monSnap;
+    try {
+      globals.localStorage = mkStorage(localMap);
+      globals.sessionStorage = mkStorage(sessionMap);
+      globals.HTMLSelectElement = FakeDomNode;
+      globals.HTMLButtonElement = FakeDomNode;
+      globals.HTMLDetailsElement = FakeDomNode;
+
+      initHomeCards({
+        shell: new FakeDomNode('DIV') as unknown as HTMLElement,
+        modulesFlow: modulesFlow as unknown as HTMLElement,
+        heroTokens: heroTokens as unknown as HTMLElement,
+        s: ctxMod.createInitialPanelState(),
+        unlisteners: [],
+      });
+
+      const makeMonSnap = (tick: number) => {
+        const snap = createEmptyMonitorSnapshot('CNY');
+        snap.last_scan_ms = Date.now() + tick * 1000;
+        snap.limits = [
+          {
+            id: 'deepseek',
+            label: 'DeepSeek',
+            status: 'ok',
+            plan_label: 'PAYG',
+            windows: [{
+              label: '余额',
+              used_percent: Math.min(99, tick * 2),
+              remaining_percent: Math.max(1, 100 - tick * 2),
+              reset_at_unix: null,
+              reset_text: '—',
+              balance_text: `¥${(50 - tick).toFixed(2)}`,
+              burn_rate_per_hour: null,
+            }],
+            error_message: null,
+            updated_at_ms: Date.now() + tick * 1000,
+            has_credential: tick >= 10,
+            credential_source: tick >= 10 ? 'local_auto' : 'none',
+          },
+          {
+            id: 'thirdparty',
+            label: '第三方中转 API (NewAPI)',
+            status: 'ok',
+            plan_label: null,
+            windows: [{
+              label: '余额',
+              used_percent: Math.min(95, 10 + tick),
+              remaining_percent: Math.max(5, 90 - tick),
+              reset_at_unix: null,
+              reset_text: '—',
+              balance_text: `$${(20 - tick * 0.5).toFixed(2)}`,
+              burn_rate_per_hour: null,
+            }],
+            error_message: null,
+            updated_at_ms: Date.now() + tick * 1000,
+            has_credential: false,
+            credential_source: 'none',
+          },
+        ];
+        return snap;
+      };
+
+      // 1) Drawer hidden -> renderMon marks dirty and skips DOM build
+      ctxMod.renderMon(makeMonSnap(0));
+      assert.equal(credsWrap.children.length, 0, 'hidden settings drawer must defer cred list rendering');
+
+      // 2) Open drawer and render -> builds provider rows
+      settingsDrawer.hidden = false;
+      ctxMod.renderCreds();
+      assert.ok(credsWrap.children.length >= 11, 'opening drawer must render provider list');
+
+      // 3) Expand thirdparty provider (has both text baseUrl input and password secret input)
+      const tpBox = credsWrap.children.find((c) => c.dataset.credProviderId === 'thirdparty');
+      assert.ok(tpBox, 'thirdparty cred row must exist');
+      const tpHead = tpBox.children.find((c) => c.className.includes('limit-cred-head'));
+      assert.ok(tpHead);
+      tpHead.dispatch('click');
+
+      const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
+      const tpInputs = walk(tpBox).filter((n) => n.tagName === 'INPUT') as Array<
+        FakeDomNode & { type?: string; value?: string; selectionStart?: number; selectionEnd?: number }
+      >;
+      const baseUrlInput = tpInputs.find((i) => i.type === 'text');
+      const secretInput = tpInputs.find((i) => i.type === 'password');
+      assert.ok(baseUrlInput && secretInput, 'expanded thirdparty form must contain text and password inputs');
+
+      const SECRET_DRAFT = 'sk-r7-live-draft-secret-001';
+      baseUrlInput.value = 'https://relay.r7.test';
+      secretInput.value = SECRET_DRAFT;
+      secretInput.focus();
+      secretInput.selectionStart = 4;
+      secretInput.selectionEnd = 12;
+      assert.equal(docWithFocus.activeElement, secretInput);
+
+      // 4) Fire 20 consecutive renderMon() updates with changing balances & deepseek source
+      for (let i = 1; i <= 20; i += 1) {
+        ctxMod.renderMon(makeMonSnap(i));
+      }
+
+      const tpInputsAfter = walk(tpBox).filter((n) => n.tagName === 'INPUT') as Array<
+        FakeDomNode & { type?: string; value?: string; selectionStart?: number; selectionEnd?: number }
+      >;
+      assert.equal(tpInputsAfter.find((i) => i.type === 'password'), secretInput, 'password input DOM node identity must survive 20x renderMon');
+      assert.equal(tpInputsAfter.find((i) => i.type === 'text'), baseUrlInput, 'text input DOM node identity must survive 20x renderMon');
+      assert.equal(secretInput.value, SECRET_DRAFT, 'password draft value must not be lost');
+      assert.equal(baseUrlInput.value, 'https://relay.r7.test', 'baseUrl draft value must not be lost');
+      assert.equal(docWithFocus.activeElement, secretInput, 'focus must stay on active input across 20x renderMon');
+      assert.equal(secretInput.selectionStart, 4);
+      assert.equal(secretInput.selectionEnd, 12);
+
+      // Status badge for deepseek must still have updated in place
+      const dsBox = credsWrap.children.find((c) => c.dataset.credProviderId === 'deepseek');
+      const dsTag = dsBox ? walk(dsBox).find((n) => n.className.includes('limit-status-tag')) : null;
+      assert.equal(dsTag?.textContent, '本地探测 ▾', 'status badge must update in place without rebuilding forms');
+
+      // Zero secret draft persistence in storage
+      for (const val of [...localMap.values(), ...sessionMap.values()]) {
+        assert.equal(val.includes(SECRET_DRAFT), false, 'secret draft must never be persisted to storage');
+      }
+
+      // 5) Clicking 取消 immediately clears secret draft and closes form
+      const cancelBtn = walk(tpBox).find((n) => n.tagName === 'BUTTON' && n.textContent === '取消');
+      assert.ok(cancelBtn, 'cancel button must exist in cred form');
+      cancelBtn.dispatch('click');
+      assert.equal(secretInput.value, '', 'cancelling cred edit must immediately clear secret input value');
+      assert.equal(walk(tpBox).filter((n) => n.className.includes('limit-cred-form')).length, 0);
+    } finally {
+      ctxMod.setMonSnap(prevSnap);
+      if (prevLocal === undefined) delete globals.localStorage;
+      else globals.localStorage = prevLocal;
+      if (prevSession === undefined) delete globals.sessionStorage;
+      else globals.sessionStorage = prevSession;
+      if (prevSel === undefined) delete globals.HTMLSelectElement;
+      else globals.HTMLSelectElement = prevSel;
+      if (prevBtn === undefined) delete globals.HTMLButtonElement;
+      else globals.HTMLButtonElement = prevBtn;
+      if (prevDet === undefined) delete globals.HTMLDetailsElement;
+      else globals.HTMLDetailsElement = prevDet;
+    }
+  });
+});
+
+test('WO-05: home_trend_lite decouples cold start from analytics_views.ts and skips hidden heatmap', async () => {
+  const { initHomeCards } = await import('./home_cards.ts');
+  const ctxMod = await import('./ctx.ts');
+  const liteSrc = readFileSync(new URL('./home_trend_lite.ts', import.meta.url), 'utf8');
+  const homeSrc = readFileSync(new URL('./home_cards.ts', import.meta.url), 'utf8');
+
+  assert.doesNotMatch(liteSrc, /analytics_views/);
+  assert.doesNotMatch(liteSrc, /\bany\b|@ts-ignore/);
+  assert.match(homeSrc, /renderHomeTrendLite/);
+  assert.doesNotMatch(homeSrc, /renderHomeTrendSpline/);
+
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const prevSel = globals.HTMLSelectElement;
+    const prevBtn = globals.HTMLButtonElement;
+    const prevDet = globals.HTMLDetailsElement;
+    const plotHost = new FakeDomNode('DIV');
+    const metaEl = new FakeDomNode('SPAN');
+    (metaEl as unknown as { removeAttribute: (k: string) => void }).removeAttribute = (k: string) => metaEl.attrs.delete(k);
+    const datesEl = new FakeDomNode('DIV');
+    const modulesFlow = new FakeDomNode('DIV');
+    const heatmapCard = new FakeDomNode('SECTION');
+    heatmapCard.className = 'home-card';
+    heatmapCard.dataset.moduleId = 'heatmap';
+    modulesFlow.append(heatmapCard);
+    doc.body.append(modulesFlow, plotHost, metaEl, datesEl);
+
+    const byIdMap = new Map<string, FakeDomNode>([
+      ['home-trend-plot', plotHost],
+      ['home-trend-meta', metaEl],
+      ['home-trend-dates', datesEl],
+    ]);
+    (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+      byIdMap.get(id) ?? null;
+
+    let analyticsLoads = 0;
+    const prevWithAnalytics = ctxMod.withAnalytics;
+    const prevSnap = ctxMod.monSnap;
+    try {
+      globals.HTMLSelectElement = FakeDomNode;
+      globals.HTMLButtonElement = FakeDomNode;
+      globals.HTMLDetailsElement = FakeDomNode;
+      ctxMod.regRouter(
+        () => { analyticsLoads += 1; },
+        ctxMod.renderToolboxes,
+        ctxMod.renderWqHome,
+        ctxMod.refreshWqHome,
+        ctxMod.refreshHub,
+        ctxMod.syncWqPoll,
+        ctxMod.refreshWq,
+        () => {},
+        () => {},
+        ctxMod.goView,
+        ctxMod.openHub,
+        ctxMod.closeHub,
+        ctxMod.isHubOpen,
+        ctxMod.onHubTun,
+        ctxMod.onHubRc,
+        ctxMod.onHub401,
+        ctxMod.ensureEng,
+        ctxMod.exportDiag,
+        ctxMod.cmdToggle,
+        ctxMod.cmdIsOpen,
+        ctxMod.cmdClose,
+        ctxMod.disposeNav,
+      );
+
+      const s = ctxMod.createInitialPanelState();
+      initHomeCards({
+        shell: new FakeDomNode('DIV') as unknown as HTMLElement,
+        modulesFlow: modulesFlow as unknown as HTMLElement,
+        heroTokens: new FakeDomNode('DIV') as unknown as HTMLElement,
+        s,
+        unlisteners: [],
+      });
+
+      const snap = createEmptyMonitorSnapshot('CNY');
+      snap.last_scan_ms = Date.now();
+      snap.periods.today.total_tokens = 12_500;
+      snap.periods.today.cost_usd = 0.85;
+      snap.daily_history = [
+        { date: '2026-12-24', weekday: 4, total_tokens: 5_000, input_tokens: 3_000, output_tokens: 2_000, cache_read_tokens: 0, cost_usd: 0.3, message_count: 3, by_client: { claude: 5_000 }, by_client_cost: { claude: 0.3 } },
+        { date: '2026-12-25', weekday: 5, total_tokens: 9_000, input_tokens: 6_000, output_tokens: 3_000, cache_read_tokens: 0, cost_usd: 0.6, message_count: 5, by_client: { claude: 9_000 }, by_client_cost: { claude: 0.6 } },
+      ];
+
+      ctxMod.renderMon(snap);
+      assert.equal(analyticsLoads, 0, 'cold start renderMon must NEVER eagerly load analytics_views.ts');
+      assert.ok(plotHost.children.some((c) => c.tagName === 'SVG'), 'home_trend_lite must render SVG spline');
+      assert.equal(datesEl.children.length, 3, 'home_trend_lite must render 3 axis dates');
+
+      // Hide heatmap module -> paintHomeTrend early-exits and skips DOM drawing
+      ctxMod.applyMods(s.mods.map((m) => (m.id === 'heatmap' ? { ...m, visible: false } : m)));
+      plotHost.replaceChildren();
+      datesEl.replaceChildren();
+      ctxMod.renderMon(snap);
+      assert.equal(plotHost.children.length, 0, 'hidden heatmap module must skip home trend drawing');
+      assert.equal(analyticsLoads, 0);
+
+      // Re-show heatmap module -> dirty flag flushes and renders immediately
+      ctxMod.applyMods(s.mods.map((m) => (m.id === 'heatmap' ? { ...m, visible: true } : m)));
+      assert.ok(plotHost.children.some((c) => c.tagName === 'SVG'), 're-showing heatmap must flush deferred trend render');
+      assert.equal(analyticsLoads, 0);
+    } finally {
+      ctxMod.setMonSnap(prevSnap);
+      if (prevWithAnalytics) {
+        ctxMod.regRouter(
+          prevWithAnalytics,
+          ctxMod.renderToolboxes,
+          ctxMod.renderWqHome,
+          ctxMod.refreshWqHome,
+          ctxMod.refreshHub,
+          ctxMod.syncWqPoll,
+          ctxMod.refreshWq,
+          ctxMod.openTrends,
+          ctxMod.renderSub,
+          ctxMod.goView,
+          ctxMod.openHub,
+          ctxMod.closeHub,
+          ctxMod.isHubOpen,
+          ctxMod.onHubTun,
+          ctxMod.onHubRc,
+          ctxMod.onHub401,
+          ctxMod.ensureEng,
+          ctxMod.exportDiag,
+          ctxMod.cmdToggle,
+          ctxMod.cmdIsOpen,
+          ctxMod.cmdClose,
+          ctxMod.disposeNav,
+        );
+      }
       if (prevSel === undefined) delete globals.HTMLSelectElement;
       else globals.HTMLSelectElement = prevSel;
       if (prevBtn === undefined) delete globals.HTMLButtonElement;

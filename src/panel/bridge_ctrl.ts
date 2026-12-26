@@ -5,7 +5,9 @@ import {
   isTauriRuntime,
   writeClipboardText,
   type AppStateSnapshot,
+  type ProxyMode,
   type RemoteConfigState,
+  type SaveSettingsPayload,
   type TunnelKind,
   type TunnelState,
 } from '../shared/ipc.ts';
@@ -54,6 +56,52 @@ import {
   toast,
   type PanelCtx,
 } from './ctx.ts';
+
+const CUSTOM_PROXY_OPT_VAL = 'custom';
+const CUSTOM_PROXY_OPT_LABEL = '自定义代理（配置中保留）';
+
+export function isCustomProxyMode(mode: ProxyMode | null | undefined): mode is { custom: string } {
+  return typeof mode === 'object' && mode !== null && 'custom' in mode && typeof mode.custom === 'string';
+}
+
+export function syncProxyModeSelect(sel: HTMLSelectElement | null, mode: ProxyMode | null | undefined): void {
+  if (!sel) return;
+  let customOpt: Element | null = null;
+  for (const child of Array.from(sel.children)) {
+    if (child.tagName === 'OPTION' && child.getAttribute('value') === CUSTOM_PROXY_OPT_VAL) {
+      customOpt = child;
+      break;
+    }
+  }
+  if (isCustomProxyMode(mode)) {
+    if (!customOpt) {
+      const opt = mk('option', undefined, CUSTOM_PROXY_OPT_LABEL);
+      opt.value = CUSTOM_PROXY_OPT_VAL;
+      setAttr(opt, 'value', CUSTOM_PROXY_OPT_VAL);
+      opt.dataset.customProxyOpt = '1';
+      sel.append(opt);
+    }
+    sel.value = CUSTOM_PROXY_OPT_VAL;
+  } else {
+    customOpt?.remove();
+    if (mode === 'auto' || mode === 'direct' || mode === 'system') {
+      sel.value = mode;
+    }
+  }
+}
+
+export function resolveProxyModeForSave(
+  selectValue: string | undefined,
+  currentMode: ProxyMode | null | undefined,
+): ProxyMode | undefined {
+  if (selectValue === 'auto' || selectValue === 'direct' || selectValue === 'system') {
+    return selectValue;
+  }
+  if (isCustomProxyMode(currentMode)) {
+    return { custom: currentMode.custom };
+  }
+  return selectValue === CUSTOM_PROXY_OPT_VAL ? undefined : 'auto';
+}
 
 export function bindExtraWorkspaces(
   addButton: HTMLButtonElement | null,
@@ -145,6 +193,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   let cfUrlDirty = false;
   let customUrlDirty = false;
   let customCfgDirty = false;
+  let lastSyncedProxyMode: ProxyMode | null = null;
 
   const stopReconnectTimer = () => {
     if (reconnectTimer !== null) {
@@ -514,7 +563,8 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
 
     if (inputNgrokToken) inputNgrokToken.placeholder = snap.has_ngrok_token ? '已保存（更换才填）' : '粘贴固定线路连接密码';
     if (inputNgrokDomain && !s.dDirty) inputNgrokDomain.value = cfg.ngrok_domain ?? '';
-    if (selProxyMode && typeof cfg.proxy_mode === 'string') selProxyMode.value = cfg.proxy_mode;
+    lastSyncedProxyMode = cfg.proxy_mode;
+    syncProxyModeSelect(selProxyMode, cfg.proxy_mode);
     setChk(chkCfNamed, cfg.cf_named_tunnel);
     setHid('cf-token-row', !cfg.cf_named_tunnel);
     if (inputCfToken) inputCfToken.placeholder = snap.has_cf_token ? '已保存' : '备用线路连接密码';
@@ -729,16 +779,14 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   ] as const) evOn(el, 'input', fn);
 
   onClick('btn-save-ngrok', () => {
-    const pm = selProxyMode?.value;
-    saveLegacySettings(
-      {
-        tunnel_kind: 'ngrok',
-        ngrok_authtoken: inputNgrokToken?.value.trim() || null,
-        ngrok_domain: inputNgrokDomain?.value.trim() ?? '',
-        proxy_mode: pm === 'direct' || pm === 'system' ? pm : 'auto',
-      },
-      '固定域名线路已保存',
-    );
+    const proxyMode = resolveProxyModeForSave(selProxyMode?.value, appSnap?.config.proxy_mode ?? lastSyncedProxyMode);
+    const payload: SaveSettingsPayload = {
+      tunnel_kind: 'ngrok',
+      ngrok_authtoken: inputNgrokToken?.value.trim() || null,
+      ngrok_domain: inputNgrokDomain?.value.trim() ?? '',
+    };
+    if (proxyMode !== undefined) payload.proxy_mode = proxyMode;
+    saveLegacySettings(payload, '固定域名线路已保存');
     if (inputNgrokToken) inputNgrokToken.value = '';
     s.dDirty = false;
   });

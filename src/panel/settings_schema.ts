@@ -125,7 +125,7 @@ const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
       ['raw', si('bridge', '连接 远程 线路 ngrok tailscale frpc bore 代理',
         lbl('连接线路设置')
         + radioOpt('ngrok', '固定域名线路', '内置直连')
-        + `<div id="box-ngrok" class="sub-box"><input id="input-ngrok-token" type="password" placeholder="粘贴固定线路连接密码" /><input id="input-ngrok-domain" type="text" placeholder="固定域名（可选）" /><div class="row-actions">${selHtml('sel-proxy-mode', [['auto', '自动探测代理'], ['direct', '强制直连'], ['system', '跟随系统代理']])}${bt('btn-save-ngrok', 'btn-pri nowrap', '保存')}</div></div>`
+        + `<div id="box-ngrok" class="sub-box"><input id="input-ngrok-token" type="password" placeholder="粘贴固定线路连接密码" /><input id="input-ngrok-domain" type="text" placeholder="固定域名（可选）" /><div class="row-actions">${selHtml('sel-proxy-mode', [['auto', '自动探测代理'], ['direct', '强制直连'], ['system', '跟随系统代理（无代理时暂停套餐查询）']])}${bt('btn-save-ngrok', 'btn-pri nowrap', '保存')}</div></div>`
         + radioOpt('cloudflare', '免注册备用线路', '10 秒直连或固定域名')
         + `<div id="box-cloudflare" class="sub-box" hidden><label class="switch-row"><input id="chk-cf-named" type="checkbox" /><span class="small">使用固定域名模式</span></label><div id="cf-token-row" class="cf-named-fields" hidden><input id="input-cf-token" type="password" placeholder="备用线路连接密码" /><div class="row-actions"><input id="input-cf-public-url" type="text" placeholder="固定域名，如 ai.yourdomain.com" />${bt('btn-save-cf', 'btn-pri nowrap', '保存')}</div></div></div>`
         + radioOpt('tailscale', 'Tailscale 加密线路', '本机零配置固定地址')
