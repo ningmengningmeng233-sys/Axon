@@ -37,10 +37,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.12
+
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: "pnpm"
 
       - name: Setup Rust stable with Apple targets
         uses: dtolnay/rust-toolchain@stable
@@ -53,10 +59,9 @@ jobs:
           workspaces: "src-tauri -> target"
           cache-on-failure: true
 
-      - name: Install frontend dependencies & matched Tauri v2.12 CLI
+      - name: Install frozen frontend dependencies & Tauri CLI
         run: |
-          npm ci || npm install
-          npm install --no-save --no-package-lock @tauri-apps/api@2.12 @tauri-apps/cli@2.12
+          pnpm install --frozen-lockfile
 
       - name: Frontend typecheck, unit tests, Gemini extension & 840 KiB public bundle audit
         env:
@@ -65,7 +70,7 @@ jobs:
           VITE_ENABLE_B04: "1"
           VITE_ENABLE_P1: "1"
         run: |
-          npx tsc --noEmit
+          pnpm exec tsc --noEmit
           npm test
           node --test scripts/scan_binary_privacy.test.mjs
           node scripts/check_version_ssot.mjs
@@ -139,7 +144,7 @@ jobs:
             x64)       TAURI_TARGET="x86_64-apple-darwin" ;;
             *) echo "Invalid TARGET_MODE=${TARGET_MODE}" >&2; exit 1 ;;
           esac
-          npx tauri build --target "${TAURI_TARGET}" --bundles app --config src-tauri/tauri.public.conf.json -- --no-default-features --features "custom-protocol,fusion-b04,fusion-p1,private-ext"
+          pnpm exec tauri build --target "${TAURI_TARGET}" --bundles app --config src-tauri/tauri.public.conf.json -- --no-default-features --features "custom-protocol,fusion-b04,fusion-p1,private-ext"
 
       - name: Package macOS DMG + ZIP + Gemini extension with ad-hoc signature & Gatekeeper helper
         env:

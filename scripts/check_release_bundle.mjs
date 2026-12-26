@@ -1,8 +1,170 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { verifyVersionSsot } from './check_version_ssot.mjs';
 
+const requiredPublicBuildArgsRe = /--config src-tauri\/tauri\.public\.conf\.json(?:\s+--no-bundle)?(?:\s+--target\s+\S+)?\s+--\s+(?:--locked\s+)?--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext"?(?:\s+-j\s+\d+)?/;
+const tauriBuildCmdRe = /(?:npx|pnpm\s+exec)\s+tauri\s+build/;
+
+function extractTauriPublicBuildSignature(cmdLine, label) {
+  const cfgMatch = cmdLine.match(/--config\s+(\S+)/);
+  const cargoSplit = cmdLine.split(/\s+--\s+/);
+  assert.ok(cfgMatch && cargoSplit.length === 2, `${label} must specify --config <path> and "-- <cargo-args>" (got: ${cmdLine})`);
+  const cargoPart = cargoSplit[1].trim();
+  const featMatch = cargoPart.match(/--features\s+"?([^"\s]+)"?/);
+  const jobsMatch = cargoPart.match(/(?:^|\s)-j\s+(\d+)(?:\s|$)/);
+  return {
+    config: cfgMatch[1],
+    locked: /(?:^|\s)--locked(?:\s|$)/.test(cargoPart),
+    noDefaultFeatures: /(?:^|\s)--no-default-features(?:\s|$)/.test(cargoPart),
+    features: featMatch ? featMatch[1] : '',
+    jobs: jobsMatch ? jobsMatch[1] : '',
+  };
+}
+
+export function verifyWorkflowContracts({ wf, macWf }) {
+  assert.match(wf, /windows-latest/);
+  assert.match(wf, /aarch64-apple-darwin/);
+  assert.match(wf, /x86_64-apple-darwin/);
+  assert.match(wf, /secrets\.TAURI_SIGNING_PRIVATE_KEY/);
+  assert.doesNotMatch(wf, /PRIVATE KEY-----/);
+  assert.doesNotMatch(wf, /personal-gateways/, 'release.yml must not enable or reference personal-gateways');
+  assert.match(wf, /pnpm install --frozen-lockfile/, 'release.yml must install dependencies via pnpm install --frozen-lockfile');
+  assert.doesNotMatch(wf, /npm ci\s*\|\|\s*npm install/, 'release.yml must not retain silent npm fallback installation');
+  assert.doesNotMatch(wf, /npm install\s+--no-save/, 'release.yml must not perform secondary --no-save Tauri CLI installation');
+
+  const releaseMatrixArgs = [...wf.matchAll(/^\s*args:\s*"([^"]+)"\s*$/gm)].map((m) => m[1]);
+  assert.equal(
+    releaseMatrixArgs.length,
+    3,
+    `release.yml matrix must define exactly 3 target args entries (got ${releaseMatrixArgs.length})`,
+  );
+  for (const argLine of releaseMatrixArgs) {
+    assert.match(
+      argLine,
+      requiredPublicBuildArgsRe,
+      `release.yml matrix args must pass tauri.public.conf.json + --no-default-features + full public features (got: ${argLine})`,
+    );
+  }
+  assert.match(wf, /VITE_PUBLIC_DIST:\s*"?1"?/, 'release.yml must set VITE_PUBLIC_DIST: "1" for public frontend build');
+  assert.match(wf, /--dir=dist-public\s+--channel=public/, 'release.yml must audit dist-public with --channel=public');
+  assert.doesNotMatch(wf, /720\s*KiB/i, 'release.yml must not retain outdated 720 KiB budget text');
+
+  // Verify release.yml step contracts: `shell: bash` on every `run:`, `TAURI_CONFIG -> ../dist-public` on `cargo test` step, and no redundant `TAURI_CONFIG` on tauri build/action steps
+  const releaseSteps = wf.split(/^\s*-\s+name:/m).slice(1);
+  assert.ok(releaseSteps.length >= 6, `expected >= 6 steps in release.yml (got ${releaseSteps.length})`);
+  let sawReleaseCargoTestStep = false;
+  for (const stepBlock of releaseSteps) {
+    const stepTitle = stepBlock.split(/\r?\n/)[0].trim();
+    if (/^\s*run:/m.test(stepBlock)) {
+      assert.match(
+        stepBlock,
+        /^\s*shell:\s*bash\s*$/m,
+        `release.yml run step "${stepTitle}" must explicitly set "shell: bash"`,
+      );
+    }
+    if (/^\s*cargo test\b/m.test(stepBlock)) {
+      sawReleaseCargoTestStep = true;
+      assert.match(
+        stepBlock,
+        /TAURI_CONFIG:.*\.\.\/dist-public/,
+        `release.yml cargo test step "${stepTitle}" must set TAURI_CONFIG pointing to ../dist-public for fresh CI checkouts`,
+      );
+    }
+    if (tauriBuildCmdRe.test(stepBlock) || /tauri-apps\/tauri-action/.test(stepBlock)) {
+      assert.doesNotMatch(
+        stepBlock,
+        /TAURI_CONFIG:/,
+        `release.yml build/upload step "${stepTitle}" must rely on --config src-tauri/tauri.public.conf.json without redundant TAURI_CONFIG`,
+      );
+    }
+  }
+  assert.ok(sawReleaseCargoTestStep, 'release.yml must include a cargo test step');
+
+  // Verify Windows OOM / pagefile guard (-j 2) on all cargo test invocations in release.yml
+  const cargoTestLines = [...wf.matchAll(/^\s*cargo test\b.*$/gm)].map((m) => m[0].trim());
+  assert.ok(cargoTestLines.length >= 2, `release.yml must run both default and public-feature cargo test suites (got ${cargoTestLines.length})`);
+  for (const line of cargoTestLines) {
+    assert.match(line, /\bcargo test\s+-j\s+2\b/, `release.yml cargo test must limit concurrency with "-j 2" (got: ${line})`);
+  }
+
+  // Verify binary build + scan_binary_privacy.mjs strictly precedes tauri-apps/tauri-action upload, and build signature matches matrix.args
+  const preUploadScanIdx = wf.indexOf('scripts/scan_binary_privacy.mjs');
+  const tauriActionIdx = wf.indexOf('tauri-apps/tauri-action');
+  assert.ok(preUploadScanIdx > 0, 'release.yml must invoke scripts/scan_binary_privacy.mjs');
+  assert.ok(tauriActionIdx > 0, 'release.yml must invoke tauri-apps/tauri-action');
+  assert.ok(
+    preUploadScanIdx < tauriActionIdx && wf.lastIndexOf('scan_binary_privacy.mjs') < tauriActionIdx,
+    'release.yml must run scripts/scan_binary_privacy.mjs strictly BEFORE tauri-apps/tauri-action uploads artifacts',
+  );
+  const preUploadBuildMatch = wf
+    .slice(0, tauriActionIdx)
+    .match(/^\s*((?:npx|pnpm\s+exec)\s+tauri\s+build[^\n]*--no-bundle[^\n]*)$/m);
+  assert.ok(
+    preUploadBuildMatch,
+    'release.yml must pre-build unbundled public binary before running scan_binary_privacy.mjs and tauri-action',
+  );
+  const preUploadSig = extractTauriPublicBuildSignature(preUploadBuildMatch[1], 'release.yml pre-upload tauri build');
+  assert.deepEqual(
+    {
+      config: preUploadSig.config,
+      noDefaultFeatures: preUploadSig.noDefaultFeatures,
+      features: preUploadSig.features,
+    },
+    {
+      config: 'src-tauri/tauri.public.conf.json',
+      noDefaultFeatures: true,
+      features: 'custom-protocol,fusion-b04,fusion-p1,private-ext',
+    },
+    'release.yml pre-upload tauri build must use public config, --no-default-features, and exact public features',
+  );
+  for (const argLine of releaseMatrixArgs) {
+    const matrixSig = extractTauriPublicBuildSignature(argLine, 'release.yml matrix.args');
+    assert.deepEqual(
+      matrixSig,
+      preUploadSig,
+      `release.yml matrix.args (${argLine}) must exactly match pre-upload tauri build flags (${preUploadBuildMatch[1].trim()}) so Cargo cache and audited binary stay 1:1`,
+    );
+  }
+
+  assert.doesNotMatch(macWf, /personal-gateways/, 'build-mac.yml must not enable or reference personal-gateways');
+  assert.match(macWf, /pnpm install --frozen-lockfile/, 'build-mac.yml must install dependencies via pnpm install --frozen-lockfile');
+  assert.doesNotMatch(macWf, /npm ci\s*\|\|\s*npm install/, 'build-mac.yml must not retain silent npm fallback installation');
+  assert.doesNotMatch(macWf, /npm install\s+--no-save/, 'build-mac.yml must not perform secondary --no-save Tauri CLI installation');
+  const macSteps = macWf.split(/^\s*-\s+name:/m).slice(1);
+  let sawMacCargoTestStep = false;
+  for (const stepBlock of macSteps) {
+    const stepTitle = stepBlock.split(/\r?\n/)[0].trim();
+    if (/^\s*cargo test\b/m.test(stepBlock)) {
+      sawMacCargoTestStep = true;
+      assert.match(
+        stepBlock,
+        /TAURI_CONFIG:.*\.\.\/dist-public/,
+        `build-mac.yml cargo test step "${stepTitle}" must set TAURI_CONFIG pointing to ../dist-public for fresh CI checkouts`,
+      );
+    }
+    if (tauriBuildCmdRe.test(stepBlock)) {
+      assert.doesNotMatch(
+        stepBlock,
+        /TAURI_CONFIG:/,
+        `build-mac.yml build step "${stepTitle}" must rely on --config src-tauri/tauri.public.conf.json without redundant TAURI_CONFIG`,
+      );
+    }
+  }
+  assert.ok(sawMacCargoTestStep, 'build-mac.yml must include a cargo test step');
+  assert.match(
+    macWf,
+    /(?:npx|pnpm\s+exec)\s+tauri\s+build[^\n]*--config src-tauri\/tauri\.public\.conf\.json\s+--\s+--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext"?/,
+    'build-mac.yml tauri build must pass tauri.public.conf.json + --no-default-features + full public features',
+  );
+  assert.match(macWf, /VITE_PUBLIC_DIST:\s*"?1"?/, 'build-mac.yml must set VITE_PUBLIC_DIST: "1" for public frontend build');
+  assert.match(macWf, /--dir=dist-public\s+--channel=public/, 'build-mac.yml must audit dist-public with --channel=public');
+  assert.match(macWf, /check_version_ssot\.mjs/, 'build-mac.yml must run check_version_ssot.mjs');
+  assert.match(macWf, /build_overlay\.mjs\s+--check/, 'build-mac.yml must run build_overlay.mjs --check');
+}
+
+function runBundleCheck() {
 const root = process.cwd();
 
 function getCliArgValue(flag) {
@@ -28,7 +190,12 @@ assert.ok(
 const reportOverride = getCliArgValue('--report');
 const reportPath = reportOverride
   ? path.resolve(root, reportOverride)
-  : path.join(root, 'release-dist', 'ASSET_REPORT.json');
+  : path.join(root, 'release-dist', `ASSET_REPORT.${expectedChannel}.json`);
+const relReportToDist = path.relative(distDir, reportPath);
+assert.ok(
+  relReportToDist.startsWith('..') || path.isAbsolute(relReportToDist),
+  `ASSET_REPORT path must be outside ${distDirRel}/ (got ${reportPath})`,
+);
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
@@ -58,157 +225,9 @@ assert.equal(
   'src-tauri/tauri.public.conf.json must set build.beforeBuildCommand = "" to prevent clobbering audited dist-public/',
 );
 
-const requiredPublicBuildArgsRe = /--config src-tauri\/tauri\.public\.conf\.json(?:\s+--no-bundle)?(?:\s+--target\s+\S+)?\s+--\s+(?:--locked\s+)?--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext"?(?:\s+-j\s+\d+)?/;
-
-function extractTauriPublicBuildSignature(cmdLine, label) {
-  const cfgMatch = cmdLine.match(/--config\s+(\S+)/);
-  const cargoSplit = cmdLine.split(/\s+--\s+/);
-  assert.ok(cfgMatch && cargoSplit.length === 2, `${label} must specify --config <path> and "-- <cargo-args>" (got: ${cmdLine})`);
-  const cargoPart = cargoSplit[1].trim();
-  const featMatch = cargoPart.match(/--features\s+"?([^"\s]+)"?/);
-  const jobsMatch = cargoPart.match(/(?:^|\s)-j\s+(\d+)(?:\s|$)/);
-  return {
-    config: cfgMatch[1],
-    locked: /(?:^|\s)--locked(?:\s|$)/.test(cargoPart),
-    noDefaultFeatures: /(?:^|\s)--no-default-features(?:\s|$)/.test(cargoPart),
-    features: featMatch ? featMatch[1] : '',
-    jobs: jobsMatch ? jobsMatch[1] : '',
-  };
-}
-
 const wf = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
-assert.match(wf, /windows-latest/);
-assert.match(wf, /aarch64-apple-darwin/);
-assert.match(wf, /x86_64-apple-darwin/);
-assert.match(wf, /secrets\.TAURI_SIGNING_PRIVATE_KEY/);
-assert.doesNotMatch(wf, /PRIVATE KEY-----/);
-assert.doesNotMatch(wf, /personal-gateways/, 'release.yml must not enable or reference personal-gateways');
-const releaseMatrixArgs = [...wf.matchAll(/^\s*args:\s*"([^"]+)"\s*$/gm)].map((m) => m[1]);
-assert.equal(
-  releaseMatrixArgs.length,
-  3,
-  `release.yml matrix must define exactly 3 target args entries (got ${releaseMatrixArgs.length})`,
-);
-for (const argLine of releaseMatrixArgs) {
-  assert.match(
-    argLine,
-    requiredPublicBuildArgsRe,
-    `release.yml matrix args must pass tauri.public.conf.json + --no-default-features + full public features (got: ${argLine})`,
-  );
-}
-assert.match(wf, /VITE_PUBLIC_DIST:\s*"?1"?/, 'release.yml must set VITE_PUBLIC_DIST: "1" for public frontend build');
-assert.match(wf, /--dir=dist-public\s+--channel=public/, 'release.yml must audit dist-public with --channel=public');
-assert.doesNotMatch(wf, /720\s*KiB/i, 'release.yml must not retain outdated 720 KiB budget text');
-
-// Verify release.yml step contracts: `shell: bash` on every `run:`, `TAURI_CONFIG -> ../dist-public` on `cargo test` step, and no redundant `TAURI_CONFIG` on tauri build/action steps
-const releaseSteps = wf.split(/^\s*-\s+name:/m).slice(1);
-assert.ok(releaseSteps.length >= 6, `expected >= 6 steps in release.yml (got ${releaseSteps.length})`);
-let sawReleaseCargoTestStep = false;
-for (const stepBlock of releaseSteps) {
-  const stepTitle = stepBlock.split(/\r?\n/)[0].trim();
-  if (/^\s*run:/m.test(stepBlock)) {
-    assert.match(
-      stepBlock,
-      /^\s*shell:\s*bash\s*$/m,
-      `release.yml run step "${stepTitle}" must explicitly set "shell: bash"`,
-    );
-  }
-  if (/^\s*cargo test\b/m.test(stepBlock)) {
-    sawReleaseCargoTestStep = true;
-    assert.match(
-      stepBlock,
-      /TAURI_CONFIG:.*\.\.\/dist-public/,
-      `release.yml cargo test step "${stepTitle}" must set TAURI_CONFIG pointing to ../dist-public for fresh CI checkouts`,
-    );
-  }
-  if (/npx tauri build|tauri-apps\/tauri-action/.test(stepBlock)) {
-    assert.doesNotMatch(
-      stepBlock,
-      /TAURI_CONFIG:/,
-      `release.yml build/upload step "${stepTitle}" must rely on --config src-tauri/tauri.public.conf.json without redundant TAURI_CONFIG`,
-    );
-  }
-}
-assert.ok(sawReleaseCargoTestStep, 'release.yml must include a cargo test step');
-
-// Verify Windows OOM / pagefile guard (-j 2) on all cargo test invocations in release.yml
-const cargoTestLines = [...wf.matchAll(/^\s*cargo test\b.*$/gm)].map((m) => m[0].trim());
-assert.ok(cargoTestLines.length >= 2, `release.yml must run both default and public-feature cargo test suites (got ${cargoTestLines.length})`);
-for (const line of cargoTestLines) {
-  assert.match(line, /\bcargo test\s+-j\s+2\b/, `release.yml cargo test must limit concurrency with "-j 2" (got: ${line})`);
-}
-
-// Verify binary build + scan_binary_privacy.mjs strictly precedes tauri-apps/tauri-action upload, and build signature matches matrix.args
-const preUploadScanIdx = wf.indexOf('scripts/scan_binary_privacy.mjs');
-const tauriActionIdx = wf.indexOf('tauri-apps/tauri-action');
-assert.ok(preUploadScanIdx > 0, 'release.yml must invoke scripts/scan_binary_privacy.mjs');
-assert.ok(tauriActionIdx > 0, 'release.yml must invoke tauri-apps/tauri-action');
-assert.ok(
-  preUploadScanIdx < tauriActionIdx && wf.lastIndexOf('scan_binary_privacy.mjs') < tauriActionIdx,
-  'release.yml must run scripts/scan_binary_privacy.mjs strictly BEFORE tauri-apps/tauri-action uploads artifacts',
-);
-const preUploadBuildMatch = wf
-  .slice(0, tauriActionIdx)
-  .match(/^\s*(npx tauri build[^\n]*--no-bundle[^\n]*)$/m);
-assert.ok(
-  preUploadBuildMatch,
-  'release.yml must pre-build unbundled public binary before running scan_binary_privacy.mjs and tauri-action',
-);
-const preUploadSig = extractTauriPublicBuildSignature(preUploadBuildMatch[1], 'release.yml pre-upload npx tauri build');
-assert.deepEqual(
-  {
-    config: preUploadSig.config,
-    noDefaultFeatures: preUploadSig.noDefaultFeatures,
-    features: preUploadSig.features,
-  },
-  {
-    config: 'src-tauri/tauri.public.conf.json',
-    noDefaultFeatures: true,
-    features: 'custom-protocol,fusion-b04,fusion-p1,private-ext',
-  },
-  'release.yml pre-upload npx tauri build must use public config, --no-default-features, and exact public features',
-);
-for (const argLine of releaseMatrixArgs) {
-  const matrixSig = extractTauriPublicBuildSignature(argLine, 'release.yml matrix.args');
-  assert.deepEqual(
-    matrixSig,
-    preUploadSig,
-    `release.yml matrix.args (${argLine}) must exactly match pre-upload npx tauri build flags (${preUploadBuildMatch[1].trim()}) so Cargo cache and audited binary stay 1:1`,
-  );
-}
-
 const macWf = fs.readFileSync(path.join(root, '.github/workflows/build-mac.yml'), 'utf8');
-assert.doesNotMatch(macWf, /personal-gateways/, 'build-mac.yml must not enable or reference personal-gateways');
-const macSteps = macWf.split(/^\s*-\s+name:/m).slice(1);
-let sawMacCargoTestStep = false;
-for (const stepBlock of macSteps) {
-  const stepTitle = stepBlock.split(/\r?\n/)[0].trim();
-  if (/^\s*cargo test\b/m.test(stepBlock)) {
-    sawMacCargoTestStep = true;
-    assert.match(
-      stepBlock,
-      /TAURI_CONFIG:.*\.\.\/dist-public/,
-      `build-mac.yml cargo test step "${stepTitle}" must set TAURI_CONFIG pointing to ../dist-public for fresh CI checkouts`,
-    );
-  }
-  if (/npx tauri build/.test(stepBlock)) {
-    assert.doesNotMatch(
-      stepBlock,
-      /TAURI_CONFIG:/,
-      `build-mac.yml build step "${stepTitle}" must rely on --config src-tauri/tauri.public.conf.json without redundant TAURI_CONFIG`,
-    );
-  }
-}
-assert.ok(sawMacCargoTestStep, 'build-mac.yml must include a cargo test step');
-assert.match(
-  macWf,
-  /npx tauri build[^\n]*--config src-tauri\/tauri\.public\.conf\.json\s+--\s+--no-default-features\s+--features\s+"?custom-protocol,fusion-b04,fusion-p1,private-ext"?/,
-  'build-mac.yml npx tauri build must pass tauri.public.conf.json + --no-default-features + full public features',
-);
-assert.match(macWf, /VITE_PUBLIC_DIST:\s*"?1"?/, 'build-mac.yml must set VITE_PUBLIC_DIST: "1" for public frontend build');
-assert.match(macWf, /--dir=dist-public\s+--channel=public/, 'build-mac.yml must audit dist-public with --channel=public');
-assert.match(macWf, /check_version_ssot\.mjs/, 'build-mac.yml must run check_version_ssot.mjs');
-assert.match(macWf, /build_overlay\.mjs\s+--check/, 'build-mac.yml must run build_overlay.mjs --check');
+verifyWorkflowContracts({ wf, macWf });
 
 const conf = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
 if (conf?.plugins?.updater) {
@@ -429,3 +448,9 @@ fs.writeFileSync(reportPath, `${JSON.stringify(assetReport, null, 2)}\n`, 'utf8'
 console.log(
   `check_release_bundle OK: channel=${expectedChannel}, dir=${distDirRel}, dist=${distBytes} bytes (${(distBytes / 1024).toFixed(2)} KiB <= 840 KiB [860160 B]), distFiles=${distFiles.length}, docsChecked=${fusionDocs.length}, scanned=${codeFiles.length} files, report=${path.relative(root, reportPath).replace(/\\/g, '/')}`,
 );
+}
+
+const isDirectRun = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  runBundleCheck();
+}
