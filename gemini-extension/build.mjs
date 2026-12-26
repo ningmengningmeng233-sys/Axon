@@ -28,6 +28,7 @@ const RUNTIME_FILES = [
   "locales/zh-CN.js",
   "index.html",
   "panel.js",
+  "plan_sync.js",
   "renderers.js",
   "session_sync.js",
   "style.css",

@@ -227,8 +227,9 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       group.hidden = false;
       setGroupExpanded(group, wide ? active : narrowExpandedGroups.has(gid));
     });
-    if (settingsDrawer && !settingsDrawer.hidden && groupId === 'general') {
-      ensureEng(false);
+    if (settingsDrawer && !settingsDrawer.hidden) {
+      if (groupId === 'general') ensureEng(false);
+      else if (groupId === 'monitor') renderCreds?.();
     }
   };
   syncSettingsSplitState(activeSettingsGroup);
@@ -851,6 +852,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
         oauthList.append(li);
       }
     }
+    renderCreds?.();
   };
   const invRules = (wsId: string) => {
     const wsChanged = wsId !== rulesLoader.getLoadedWsId();

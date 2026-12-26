@@ -12,6 +12,7 @@ export const ALLOWED_NATIVE_OPS = new Set([
   "notes.enqueue",
   "notes.cancel",
   "webquota.sync_session",
+  "plan_sync.push",
 ]);
 
 function unsupportedOpError(op) {
@@ -127,6 +128,196 @@ export const syncWebQuotaSession = (payload = {}) =>
     label: typeof payload?.label === "string" ? payload.label : String(payload?.label ?? ""),
     cookies: Array.isArray(payload?.cookies) ? payload.cookies : [],
   });
+
+const PLAN_PROVIDER_ID_RE = /^webplan-[a-z0-9_-]{1,40}$/;
+
+/**
+ * 将百分比数值限制在 `0..=100` 并保留最多两位小数；无效值返回 `NaN`。
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function clampPlanPercent(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return NaN;
+  const clamped = Math.min(100, Math.max(0, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * 将秒级/毫秒级时间戳或 ISO 日期字符串解析为秒级 Unix 时间戳。
+ * @param {unknown} rawValue
+ * @returns {number | null}
+ */
+export function parsePlanTimestampUnix(rawValue) {
+  if (typeof rawValue === "number" && Number.isFinite(rawValue) && rawValue > 0) {
+    return rawValue > 1e12 ? Math.floor(rawValue / 1000) : Math.floor(rawValue);
+  }
+  if (typeof rawValue === "string" && rawValue.trim()) {
+    const trimmed = rawValue.trim();
+    if (/^\d{10,13}$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return trimmed.length === 13 ? Math.floor(n / 1000) : Math.floor(n);
+    }
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms) && ms > 0) {
+      return Math.floor(ms / 1000);
+    }
+  }
+  return null;
+}
+
+/**
+ * 规范化主机名为小写 hostname（去除协议、端口与路径）。
+ * @param {unknown} rawHost
+ * @returns {string}
+ */
+export function normalizePlanHost(rawHost) {
+  const trimmed = String(rawHost ?? "").trim().toLowerCase();
+  if (!trimmed) return "";
+  try {
+    if (trimmed.includes("://")) {
+      return new URL(trimmed).hostname.toLowerCase();
+    }
+  } catch {}
+  return trimmed.replace(/\/.*$/, "").replace(/:\d+$/, "");
+}
+
+/**
+ * @typedef {Object} SanitizedPlanWindow
+ * @property {string} label
+ * @property {number} used_percent
+ * @property {number} [reset_at_unix]
+ * @property {number} [window_secs]
+ * @property {string} [display_value]
+ */
+
+/**
+ * @typedef {Object} SanitizedPlanPayload
+ * @property {string} provider_id
+ * @property {string} label
+ * @property {string} source_host
+ * @property {string} [plan_label]
+ * @property {"subscription" | "payg"} [billing_mode]
+ * @property {SanitizedPlanWindow[]} windows
+ * @property {number} [native_balance]
+ * @property {"USD" | "CNY"} [native_currency]
+ */
+
+/**
+ * 单一真源：防御性校验并脱敏 `plan_sync.push` 载荷。
+ * - `provider_id` 必须以 `webplan-` 开头且仅含 `[a-z0-9_-]`（<= 48 字符）
+ * - `used_percent` 有限且钳制 `0..=100`
+ * - 严格剥离一切非白名单字段（Cookie/Token/Headers/原文等）
+ * @param {Record<string, unknown>} raw
+ * @returns {SanitizedPlanPayload}
+ */
+export function sanitizePlanPushPayload(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw Object.assign(new Error("无效的套餐额度载荷对象"), { code: "invalid_payload" });
+  }
+
+  const providerId = typeof raw.provider_id === "string" ? raw.provider_id.trim().toLowerCase() : "";
+  if (!PLAN_PROVIDER_ID_RE.test(providerId)) {
+    throw Object.assign(
+      new Error("provider_id 必须以 webplan- 开头且仅包含 [a-z0-9_-]（不超过 48 字符）"),
+      { code: "invalid_payload" }
+    );
+  }
+
+  const sourceHost = normalizePlanHost(typeof raw.source_host === "string" ? raw.source_host : "");
+  if (!sourceHost || sourceHost.length > 128) {
+    throw Object.assign(new Error("缺少有效的 source_host"), { code: "invalid_payload" });
+  }
+
+  const rawLabel = typeof raw.label === "string" ? raw.label.trim() : "";
+  const label = (rawLabel || sourceHost).slice(0, 80);
+
+  if (!Array.isArray(raw.windows)) {
+    throw Object.assign(new Error("windows 必须为数组"), { code: "invalid_payload" });
+  }
+
+  /** @type {SanitizedPlanWindow[]} */
+  const windows = [];
+  for (const item of raw.windows) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const itemObj = /** @type {Record<string, unknown>} */ (item);
+    const winLabel = typeof itemObj.label === "string" ? itemObj.label.trim().slice(0, 48) : "";
+    if (!winLabel) continue;
+    const pct = clampPlanPercent(itemObj.used_percent);
+    if (!Number.isFinite(pct)) continue;
+
+    /** @type {SanitizedPlanWindow} */
+    const cleanWin = {
+      label: winLabel,
+      used_percent: pct,
+    };
+
+    const resetUnix = parsePlanTimestampUnix(itemObj.reset_at_unix);
+    if (resetUnix !== null) {
+      cleanWin.reset_at_unix = resetUnix;
+    }
+
+    if (itemObj.window_secs !== undefined && itemObj.window_secs !== null) {
+      const winSecs = Number(itemObj.window_secs);
+      if (Number.isFinite(winSecs) && winSecs > 0) {
+        cleanWin.window_secs = Math.floor(winSecs);
+      }
+    }
+
+    if (typeof itemObj.display_value === "string" && itemObj.display_value.trim()) {
+      cleanWin.display_value = itemObj.display_value.trim().slice(0, 48);
+    }
+
+    windows.push(cleanWin);
+    if (windows.length >= 6) break;
+  }
+
+  if (windows.length === 0) {
+    throw Object.assign(new Error("至少需要 1 个有效的额度窗口"), { code: "invalid_payload" });
+  }
+
+  /** @type {SanitizedPlanPayload} */
+  const clean = {
+    provider_id: providerId,
+    label,
+    source_host: sourceHost,
+    windows,
+  };
+
+  if (typeof raw.plan_label === "string" && raw.plan_label.trim()) {
+    clean.plan_label = raw.plan_label.trim().slice(0, 48);
+  }
+
+  if (raw.billing_mode === "subscription" || raw.billing_mode === "payg") {
+    clean.billing_mode = raw.billing_mode;
+  }
+
+  if (raw.native_balance !== undefined && raw.native_balance !== null && raw.native_balance !== "") {
+    const bal = Number(raw.native_balance);
+    if (Number.isFinite(bal) && bal >= 0) {
+      clean.native_balance = Math.round(bal * 10000) / 10000;
+    }
+  }
+
+  if (typeof raw.native_currency === "string") {
+    const cur = raw.native_currency.trim().toUpperCase();
+    if (cur === "USD" || cur === "CNY") {
+      clean.native_currency = cur;
+    }
+  }
+
+  return clean;
+}
+
+/**
+ * 严格校验并推送脱敏后的网页套餐额度快照（绝不发送任何 Cookie/Token/敏感字段）。
+ * @param {Record<string, unknown>} snapshot
+ * @returns {Promise<Record<string, unknown>>}
+ */
+export const pushPlanQuota = async (snapshot = {}) => {
+  const cleanPayload = sanitizePlanPushPayload(snapshot);
+  return request("plan_sync.push", cleanPayload);
+};
 
 // 以下远程写策略/增删目录/路径定位/会话与语言修改接口在智枢首版强制收口为 unsupported
 export const saveProjectPolicy = () => Promise.reject(unsupportedOpError("policy.save"));

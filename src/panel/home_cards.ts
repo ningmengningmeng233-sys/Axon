@@ -14,6 +14,12 @@ import {
   isTauriRuntime,
   type CheckpointSummary,
   type CurrencyCode,
+  type CustomApiPlanAuthKind,
+  type CustomApiPlanConfig,
+  type CustomApiPlanMode,
+  type CustomApiPlanUnit,
+  type CustomApiPlanView,
+  type CustomPlanTestResult,
   type HomeModulePref,
   type MonitorSnapshot,
   type RecoveryActionKind,
@@ -75,6 +81,7 @@ import {
   openHub,
   openSetGroup,
   openTrends,
+  refresh,
   refreshAll,
   regHome,
   renderSub,
@@ -96,6 +103,61 @@ import {
   setCurPer,
   setMonSnap,
 } from './ctx.ts';
+
+const CP_PATHS = ['remaining_path', 'total_path', 'used_path', 'used_percent_path', 'reset_at_path', 'plan_name_path'] as const;
+const normMode = (v: string): CustomApiPlanMode => (v === 'json' || v === 'browser_push' ? v : 'auto');
+const normMethod = (v: string): 'GET' | 'POST' => (v === 'POST' ? 'POST' : 'GET');
+const normAuth = (v: string): CustomApiPlanAuthKind => (v === 'header' || v === 'cookie' || v === 'none' ? v : 'bearer');
+const normUnit = (v: string): CustomApiPlanUnit =>
+  v === 'percent' || v === 'usd' || v === 'cny' || v === 'credits' || v === 'times' ? v : 'auto';
+
+export function createEmptyCustomPlan(): CustomApiPlanConfig {
+  return {
+    id: '', label: '', mode: 'auto', endpoint_url: '', http_method: 'GET', auth_kind: 'bearer',
+    auth_header: null, extra_headers: {}, request_body: null, plan_name_path: null, used_path: null,
+    remaining_path: null, total_path: null, used_percent_path: null, reset_at_path: null,
+    window_label: null, unit: 'auto', scale_divisor: null, enabled: true,
+  };
+}
+
+export function buildCustomPlanId(label: string, endpointUrl: string, existingIds?: ReadonlySet<string>): string {
+  let host = '';
+  try { if (endpointUrl.trim()) host = new URL(endpointUrl.trim()).hostname.replace(/^www\./, '').split('.')[0] ?? ''; } catch {}
+  const raw = (label || host || 'custom').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 34);
+  const base = `plan-${raw || Date.now().toString(36)}`;
+  if (!existingIds?.has(base)) return base;
+  let i = 2;
+  while (existingIds.has(`${base.slice(0, 44)}-${i}`)) i += 1;
+  return `${base.slice(0, 44)}-${i}`;
+}
+
+export function applyTestResultToDraft(
+  current: CustomApiPlanConfig,
+  res: CustomPlanTestResult,
+): { draft: CustomApiPlanConfig; autoSwitchedJson: boolean } {
+  const next: CustomApiPlanConfig = { ...current, extra_headers: { ...current.extra_headers } };
+  const d = res.parsed_draft;
+  if (d) {
+    if (!next.label.trim() && d.suggested_label) next.label = d.suggested_label;
+    next.endpoint_url = d.endpoint_url;
+    next.http_method = normMethod(d.http_method);
+    next.auth_kind = normAuth(d.auth_kind);
+    next.auth_header = d.auth_header;
+    next.extra_headers = { ...d.extra_headers };
+    next.request_body = d.request_body;
+  }
+  let autoSwitchedJson = false;
+  const df = res.detected_fields;
+  if (df) {
+    for (const k of CP_PATHS) if (!next[k] && df[k]) next[k] = df[k];
+    if (next.unit === 'auto' && df.unit && df.unit !== 'auto') next.unit = normUnit(df.unit);
+    if (!res.ok && next.mode === 'auto' && (df.remaining_path || df.used_percent_path || (df.used_path && df.total_path))) {
+      next.mode = 'json';
+      autoSwitchedJson = true;
+    }
+  }
+  return { draft: next, autoSwitchedJson };
+}
 
 export function initHomeCards(ctx: PanelCtx): void {
   const { modulesFlow, heroTokens, s } = ctx;
@@ -649,19 +711,27 @@ export function initHomeCards(ctx: PanelCtx): void {
       name.title = provider.label || provider.id;
       left.append(icon, name);
       if (provider.plan_label) left.append(mk('span', 'limit-plan-tag', provider.plan_label));
+      const isPush = provider.credential_source === 'browser_push';
+      if (isPush) left.append(mk('span', 'limit-plan-tag', '网页同步'));
 
       const isUnavail = provider.status === 'unavailable' || Boolean(provider.unavailable_reason);
+      const pushTime = isPush && provider.updated_at_ms > 0 ? formatRelativeTime(provider.updated_at_ms) : '';
+      const stalePush = Boolean(pushTime) && provider.status === 'ok' && Date.now() - provider.updated_at_ms > 1_800_000;
       const statusLabel = isUnavail
         ? '暂不可查'
-        : provider.status === 'ok'
-          ? '实时'
-          : provider.status === 'cached'
-            ? '离线缓存'
-            : provider.status === 'error'
-              ? '异常'
-              : '未配置';
-      const statusTag = mk('span', `limit-status-tag ${isUnavail ? 'cached' : provider.status}`, statusLabel);
-      const tipMsg = provider.unavailable_reason || provider.error_message;
+        : stalePush
+          ? '同步已过期'
+          : provider.status === 'ok'
+            ? '实时'
+            : provider.status === 'cached'
+              ? '离线缓存'
+              : provider.status === 'error'
+                ? '异常'
+                : '未配置';
+      const statusTag = mk('span', `limit-status-tag ${isUnavail || stalePush ? 'cached' : provider.status}`, statusLabel);
+      const tipMsg = stalePush
+        ? `同步已过期(${pushTime})，请用扩展重推`
+        : provider.unavailable_reason || provider.error_message || (pushTime ? `同步于 ${pushTime}` : '');
       if (tipMsg) statusTag.title = tipMsg;
       head.append(left, statusTag);
       card.append(head);
@@ -1146,6 +1216,240 @@ export function initHomeCards(ctx: PanelCtx): void {
       }
       wrap.append(box);
     }
+    renderCustomPlansHost(wrap);
+  };
+
+  let cpCache: CustomApiPlanView[] | null = null;
+  let cpListState: 'loading' | 'ready' | 'error' = isTauriRuntime() ? 'loading' : 'ready';
+  let cpListErr: string | null = null;
+  let cpOpen = false;
+  let cpEdit: CustomApiPlanView | null = null;
+  let cpDraft: CustomApiPlanConfig = createEmptyCustomPlan();
+  let cpCurl = '';
+  let cpSec = '';
+  let cpClr = false;
+  let cpBusy: 'test' | 'save' | 'del' | null = null;
+  let cpTest: CustomPlanTestResult | null = null;
+  let cpErr: string | null = null;
+  let cpTBtn: HTMLButtonElement | null = null;
+  let cpListEl: HTMLElement | null = null;
+  let cpFormHost: HTMLElement | null = null;
+
+  const loadCustomPlans = async () => {
+    cpListState = 'loading'; cpListErr = null; cpRender(false);
+    try { cpCache = await ipc.listCustomApiPlans(); cpListState = 'ready'; }
+    catch (err) { cpCache = null; cpListState = 'error'; cpListErr = formatIpcError(err); }
+    cpRender(false);
+  };
+
+  const syncPlanUi = () => { renderLimitsCard(); void loadCustomPlans(); void refresh().catch(() => {}); };
+
+  const resetCp = (open: boolean, view: CustomApiPlanView | null = null) => {
+    cpOpen = open; cpEdit = view;
+    cpDraft = view ? { ...view.plan, extra_headers: { ...view.plan.extra_headers } } : createEmptyCustomPlan();
+    cpCurl = ''; cpSec = ''; cpClr = false; cpTest = null; cpErr = null;
+  };
+
+  const runCp = async (kind: 'test' | 'save' | 'del', fn: () => Promise<void>) => {
+    if (cpBusy) return;
+    cpBusy = kind; cpErr = null; cpRender(true);
+    try { await fn(); }
+    catch (err) {
+      const msg = formatIpcError(err);
+      if (kind === 'del') toast(`删除失败：${msg}`); else cpErr = msg;
+    } finally { cpBusy = null; cpRender(true); }
+  };
+
+  const cpRender = (withForm: boolean) => {
+    const busy = cpBusy !== null;
+    if (cpTBtn) { cpTBtn.textContent = cpOpen ? '收起' : '+ 添加套餐'; cpTBtn.disabled = busy; }
+    const views = cpCache ?? (!isTauriRuntime() ? (appSnap?.config.monitor?.custom_api_plans ?? []).map((plan) => ({ plan, has_secret: false })) : []);
+
+    if (cpListEl) {
+      cpListEl.replaceChildren();
+      if (cpListState === 'loading' && !cpCache) {
+        cpListEl.append(mk('div', 'muted small', '加载中…'));
+      } else if (cpListState === 'error') {
+        const box = mk('div', 'err-banner row-between small');
+        box.append(mk('span', undefined, `加载失败：${cpListErr || '未知'}`), domBtn('micro-btn', '重试', () => void loadCustomPlans()));
+        cpListEl.append(box);
+      } else if (!views.length) {
+        cpListEl.append(mk('div', 'muted small', '暂无自定义套餐'));
+      } else {
+        for (const view of views) {
+          const { plan, has_secret } = view;
+          const lb = plan.label || plan.id;
+          const item = mk('div', 'limit-cred-item');
+          const head = mk('div', 'limit-cred-head');
+          const left = mk('div', 'bd-name');
+          left.append(
+            createBrandIconElement(plan.id, { label: lb, size: 16 }),
+            mk('span', 'small bold', lb),
+            mk('span', 'limit-status-tag', plan.mode === 'json' ? 'JSON' : plan.mode === 'browser_push' ? '网页同步' : '自动'),
+          );
+          const acts = mk('div', 'row-actions');
+          acts.append(
+            mk('span', `limit-status-tag${has_secret ? ' ok' : ''}`, plan.mode === 'browser_push' || plan.auth_kind === 'none' ? '免密' : has_secret ? '已存密' : '未存密'),
+            domBtn('micro-btn', '编辑', () => { resetCp(true, view); cpRender(true); }, busy),
+            domBtn('micro-btn', '删除', async () => {
+              if (await askConfirm(`删除「${lb}」？`, '确认删除')) {
+                await runCp('del', async () => {
+                  setMonSnap({ ...monSnap, limits: await ipc.deleteCustomApiPlan(plan.id) });
+                  if (cpCache) cpCache = cpCache.filter((x) => x.plan.id !== plan.id);
+                  if (cpEdit?.plan.id === plan.id) resetCp(false);
+                  toast(`已删除「${lb}」`);
+                  syncPlanUi();
+                });
+              }
+            }, busy),
+          );
+          head.append(left, acts);
+          item.append(head);
+          cpListEl.append(item);
+        }
+      }
+    }
+
+    if (!withForm || !cpFormHost) return;
+    cpFormHost.replaceChildren();
+    if (!cpOpen) return;
+
+    const cI = (k: 'label' | 'endpoint_url' | 'auth_header' | typeof CP_PATHS[number], ph: string) => {
+      const el = mk('input');
+      el.type = 'text'; el.value = cpDraft[k] ?? ''; el.placeholder = ph;
+      evOn(el, 'input', () => {
+        if (k === 'label' || k === 'endpoint_url') cpDraft[k] = el.value;
+        else cpDraft[k] = el.value.trim() || null;
+      });
+      return el;
+    };
+    const cS = (k: 'mode' | 'http_method' | 'auth_kind' | 'unit', spec: string, rerender = false) => {
+      const el = mk('select');
+      for (const pair of spec.split(',')) {
+        const [v, t] = pair.split(':');
+        el.append(new Option(t, v));
+      }
+      el.value = cpDraft[k] || el.options[0]?.value || '';
+      evOn(el, 'change', () => {
+        if (k === 'mode') cpDraft.mode = normMode(el.value);
+        else if (k === 'http_method') cpDraft.http_method = normMethod(el.value);
+        else if (k === 'auth_kind') cpDraft.auth_kind = normAuth(el.value);
+        else cpDraft.unit = normUnit(el.value);
+        if (rerender) { cpErr = null; cpRender(true); }
+      });
+      return el;
+    };
+
+    const form = mk('fieldset');
+    form.className = 'limit-cred-item cp-fs';
+    form.disabled = busy;
+    const area = mk('textarea');
+    area.rows = 2; area.spellcheck = false; area.value = cpCurl;
+    area.placeholder = '粘贴 cURL 试测';
+    evOn(area, 'input', () => { cpCurl = area.value; });
+
+    const r1 = mk('div', 'cp-grid');
+    r1.append(cI('label', '名称'), cS('mode', 'auto:自动识别,json:JSON路径,browser_push:网页同步', true));
+    const pushMode = cpDraft.mode === 'browser_push';
+    form.append(area, r1, cI('endpoint_url', pushMode ? '控制台 URL(可选)' : '查额 URL(https://...)'));
+
+    if (!pushMode) {
+      const r2 = mk('div', 'cp-grid');
+      r2.append(cS('http_method', 'GET:GET,POST:POST'), cS('auth_kind', 'bearer:Bearer,header:Header,cookie:Cookie,none:无认证', true));
+      form.append(r2);
+      if (cpDraft.auth_kind === 'header') form.append(cI('auth_header', 'X-API-Key'));
+      if (cpDraft.auth_kind !== 'none') {
+        const pw = mk('input');
+        pw.type = 'password'; pw.value = cpSec;
+        pw.placeholder = cpEdit?.has_secret ? '留空保留原密' : 'API Key / Cookie';
+        evOn(pw, 'input', () => { cpSec = pw.value; });
+        form.append(pw);
+      }
+      if (cpEdit?.has_secret) {
+        const lbl = mk('label', 'cp-chk small muted');
+        const cb = mk('input'); cb.type = 'checkbox'; cb.checked = cpClr;
+        evOn(cb, 'change', () => { cpClr = cb.checked; });
+        lbl.append(cb, mk('span', undefined, '清空已存密钥'));
+        form.append(lbl);
+      }
+    }
+
+    if (cpDraft.mode === 'json') {
+      const jg = mk('div', 'cp-grid');
+      for (const k of CP_PATHS) jg.append(cI(k, k));
+      form.append(jg, cS('unit', 'auto:自动,percent:%,usd:USD,cny:CNY,credits:积分,times:次数'));
+    }
+
+    if (cpErr) form.append(mk('div', 'err-banner small', cpErr));
+    if (cpTest) {
+      const pv = mk('div', 'limit-cred-item');
+      const ph = mk('div', 'row-between');
+      ph.append(
+        mk('span', `limit-status-tag ${cpTest.ok ? 'ok' : 'error'}`, cpTest.ok ? '试测成功' : '未识别'),
+        mk('span', 'small muted', cpTest.status.plan_label || cpTest.status.label),
+      );
+      pv.append(ph);
+      for (const w of cpTest.status.windows) {
+        pv.append(mk('div', 'small', [w.label, `余 ${Math.round(w.remaining_percent)}%`, w.balance_text, w.reset_text].filter(Boolean).join(' · ')));
+      }
+      if (cpTest.raw_json_preview) {
+        const det = mk('details');
+        det.append(mk('summary', undefined, '脱敏 JSON'), mk('pre', 'code-box cp-json', cpTest.raw_json_preview));
+        pv.append(det);
+      }
+      form.append(pv);
+    }
+
+    const runForm = (kind: 'test' | 'save') => {
+      if (!isTauriRuntime()) return void ((cpErr = '仅桌面端可用'), cpRender(true));
+      if (kind === 'test' && pushMode && !cpCurl.trim()) return void ((cpErr = '保存后扩展推送'), cpRender(true));
+      if (!pushMode && !cpCurl.trim() && !cpDraft.endpoint_url.trim()) return void ((cpErr = '请填 URL 或 cURL'), cpRender(true));
+      if (kind === 'save' && cpDraft.mode === 'json' && !CP_PATHS.slice(0, 4).some((k) => cpDraft[k])) {
+        return void ((cpErr = '至少填一个额度路径'), cpRender(true));
+      }
+      void runCp(kind, async () => {
+        if (kind === 'test') {
+          const res = await ipc.testCustomApiPlan({ ...cpDraft, id: cpEdit?.plan.id || cpDraft.id || 'plan-preview' }, cpSec.trim() || null, cpCurl.trim() || null);
+          cpTest = res;
+          const applied = applyTestResultToDraft(cpDraft, res);
+          cpDraft = applied.draft;
+          if (applied.autoSwitchedJson) cpErr = '已填推荐路径，请试测';
+          else if (!res.ok) cpErr = res.error_message || res.status.error_message || '未识别额度';
+        } else {
+          const id = cpEdit?.plan.id || buildCustomPlanId(cpDraft.label, cpDraft.endpoint_url, new Set(views.map((v) => v.plan.id)));
+          const plan: CustomApiPlanConfig = { ...cpDraft, id, label: cpDraft.label.trim() || id.slice(5) };
+          setMonSnap({ ...monSnap, limits: await ipc.saveCustomApiPlan(plan, cpSec.trim() || null, cpClr, cpCurl.trim() || null) });
+          resetCp(false);
+          toast(`已保存「${plan.label}」`);
+          syncPlanUi();
+        }
+      });
+    };
+
+    const acts = mk('div', 'row-actions');
+    acts.append(
+      domBtn('micro-btn', cpBusy === 'test' ? '试测中…' : '解析并试测', () => runForm('test')),
+      domBtn('btn-pri', cpBusy === 'save' ? '保存中…' : '加密保存', () => runForm('save')),
+      domBtn('micro-btn', '取消', () => { resetCp(false); cpRender(true); }),
+    );
+    form.append(acts);
+    cpFormHost.append(form);
+  };
+
+  const renderCustomPlansHost = (credsWrap: HTMLElement) => {
+    if (!cpListEl) {
+      const sec = mk('div', 'settings-item');
+      sec.dataset.searchItem = 'monitor';
+      const head = mk('div', 'row-between');
+      cpTBtn = domBtn('micro-btn', '+ 添加套餐', () => { if (!cpBusy) { resetCp(!cpOpen); cpRender(true); } });
+      head.append(mk('span', 'settings-item-label', '自定义 API Plan (cURL / JSON)'), cpTBtn);
+      cpListEl = mk('div', 'limit-creds-list');
+      cpFormHost = mk('div', 'limit-creds-list');
+      sec.append(head, mk('div', 'muted small', '网页台(open-design.ai / 火山方舟 / 阿里云百炼)打开后点伴侣扩展「同步当前页额度」实时推送'), cpListEl, cpFormHost);
+      const anchor = credsWrap.parentElement?.classList?.contains('settings-item') ? credsWrap.parentElement : credsWrap;
+      anchor.after(sec);
+    }
+    cpRender(false);
   };
 
   const paintHomeTrend = () =>
@@ -1331,6 +1635,8 @@ export function initHomeCards(ctx: PanelCtx): void {
     if (ev.currentTarget instanceof HTMLDetailsElement && ev.currentTarget.open) void loadCheckpoints(true);
   });
   onClick('btn-refresh-checkpoints', () => void loadCheckpoints(true));
+
+  if (isTauriRuntime()) void loadCustomPlans();
 
   regHome(
     applyHomeModulesLayout,

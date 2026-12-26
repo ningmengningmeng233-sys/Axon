@@ -84,6 +84,76 @@ export interface MonitorConfig {
   allow_third_party_cred_scan?: boolean;
   fast_scan_recent_only?: boolean;
   muted_limit_providers?: string[];
+  custom_api_plans?: CustomApiPlanConfig[];
+}
+
+export type CustomApiPlanMode = 'auto' | 'json' | 'browser_push';
+export type CustomApiPlanAuthKind = 'bearer' | 'header' | 'cookie' | 'none';
+export type CustomApiPlanUnit = 'auto' | 'percent' | 'usd' | 'cny' | 'credits' | 'times';
+
+export interface CustomApiPlanConfig {
+  id: string;
+  label: string;
+  mode: CustomApiPlanMode;
+  endpoint_url: string;
+  http_method: 'GET' | 'POST';
+  auth_kind: CustomApiPlanAuthKind;
+  auth_header: string | null;
+  extra_headers: Record<string, string>;
+  request_body: string | null;
+  plan_name_path: string | null;
+  used_path: string | null;
+  remaining_path: string | null;
+  total_path: string | null;
+  used_percent_path: string | null;
+  reset_at_path: string | null;
+  window_label: string | null;
+  unit: CustomApiPlanUnit;
+  scale_divisor: number | null;
+  enabled: boolean;
+}
+
+export interface CustomApiPlanView {
+  plan: CustomApiPlanConfig;
+  has_secret: boolean;
+}
+
+export interface ParsedCurlDraftPreview {
+  suggested_label: string;
+  endpoint_url: string;
+  http_method: string;
+  auth_kind: string;
+  auth_header: string | null;
+  has_secret: boolean;
+  extra_headers: Record<string, string>;
+  request_body: string | null;
+}
+
+export interface JsonFieldPreview {
+  path: string;
+  value_type: string;
+  sample: string;
+}
+
+export interface AutoDetectedJsonFields {
+  plan_name_path: string | null;
+  remaining_path: string | null;
+  used_path: string | null;
+  total_path: string | null;
+  used_percent_path: string | null;
+  reset_at_path: string | null;
+  unit: string;
+  detected_preset: string | null;
+  field_previews: JsonFieldPreview[];
+}
+
+export interface CustomPlanTestResult {
+  ok: boolean;
+  status: LimitProviderStatus;
+  parsed_draft: ParsedCurlDraftPreview | null;
+  detected_fields: AutoDetectedJsonFields | null;
+  raw_json_preview: string | null;
+  error_message: string | null;
 }
 
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
@@ -385,7 +455,7 @@ export interface LimitProviderStatus {
   error_message: string | null;
   updated_at_ms: number;
   has_credential: boolean;
-  credential_source: 'local_auto' | 'imported' | 'manual' | 'none';
+  credential_source: 'local_auto' | 'imported' | 'manual' | 'browser_push' | 'custom_plan' | 'none';
   unavailable_reason?: string | null;
   billing_mode?: 'payg' | 'subscription' | 'unlimited' | 'unknown' | string;
   native_balance?: number | null;

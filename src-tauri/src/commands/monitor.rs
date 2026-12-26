@@ -1,13 +1,28 @@
 use super::spawn_blocking_ipc;
-use crate::config::{MonitorConfigPatch, StoredLimitCredential, UsagePeriodKey};
+use crate::config::{
+    sanitize_custom_api_plans, sanitize_custom_plan_id, CustomApiPlanConfig, MonitorConfigPatch,
+    StoredLimitCredential, UsagePeriodKey, MAX_CUSTOM_API_PLANS, MAX_CUSTOM_PLAN_EXTRA_HEADERS,
+};
 use crate::dto::{AppStateSnapshot, ExportUsageReportResult};
 use crate::events::EVENT_MONITOR_UPDATED;
+use crate::monitor::limits::custom_plans::{
+    parse_curl_to_plan_draft, test_custom_api_plan_probe, validate_plan_probe_url,
+    CustomPlanTestResult, ParsedCurlDraft,
+};
 use crate::monitor::{LimitProviderStatus, MonitorSnapshot};
 use crate::state::AppRuntimeState;
 use crate::token_stats::TokenStatsSnapshot;
 use crate::AppError;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
+
+/// 前端展示用自定义 API Plan 视图（绝不包含明文凭据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomApiPlanView {
+    pub plan: CustomApiPlanConfig,
+    pub has_secret: bool,
+}
 
 pub fn get_token_stats(state: State<'_, Arc<AppRuntimeState>>) -> TokenStatsSnapshot {
     state.token_stats.snapshot()
@@ -116,30 +131,34 @@ pub async fn refresh_limits(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let (enabled_providers, proxy_mode, allow_cred_scan) = {
+    let (enabled_providers, proxy_mode, allow_cred_scan, custom_plans) = {
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
         (
             cfg.monitor.enabled_limit_providers.clone(),
             cfg.proxy_mode.clone(),
             cfg.monitor.allow_third_party_cred_scan,
+            cfg.monitor.custom_api_plans.clone(),
         )
     };
     let prev = state.monitor.get_snapshot().limits;
-    let updated = crate::monitor::limits::refresh_all_limits_with_options(
+    let pushed_plans = state.monitor.list_pushed_plan_limits();
+    let updated = crate::monitor::limits::refresh_all_limits_with_plans(
         &stored,
         &prev,
         provider_id.as_deref(),
         &enabled_providers,
         &proxy_mode,
         allow_cred_scan,
+        &custom_plans,
+        &pushed_plans,
     )
     .await;
     state
         .monitor
         .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
-    let snap = state.monitor.update_limits(updated.clone());
+    let snap = state.monitor.update_limits(updated);
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
-    Ok(updated)
+    Ok(snap.limits)
 }
 
 pub async fn set_limit_credential(
@@ -179,26 +198,478 @@ pub async fn set_limit_credential(
     };
     state.persist_limit_credentials()?;
 
-    let (proxy_mode, allow_cred_scan) = {
+    let (proxy_mode, allow_cred_scan, custom_plans) = {
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
-        (cfg.proxy_mode.clone(), cfg.monitor.allow_third_party_cred_scan)
+        (
+            cfg.proxy_mode.clone(),
+            cfg.monitor.allow_third_party_cred_scan,
+            cfg.monitor.custom_api_plans.clone(),
+        )
     };
     let prev = state.monitor.get_snapshot().limits;
-    let updated = crate::monitor::limits::refresh_all_limits_with_options(
+    let pushed_plans = state.monitor.list_pushed_plan_limits();
+    let updated = crate::monitor::limits::refresh_all_limits_with_plans(
         &stored_snapshot,
         &prev,
         Some(pid.as_str()),
         &[],
         &proxy_mode,
         allow_cred_scan,
+        &custom_plans,
+        &pushed_plans,
     )
     .await;
     state
         .monitor
         .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
-    let snap = state.monitor.update_limits(updated.clone());
+    let snap = state.monitor.update_limits(updated);
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
-    Ok(updated)
+    Ok(snap.limits)
+}
+
+pub fn list_custom_api_plans(state: State<'_, Arc<AppRuntimeState>>) -> Vec<CustomApiPlanView> {
+    let plans = {
+        let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
+        cfg.monitor.custom_api_plans.clone()
+    };
+    let creds = state
+        .limit_credentials
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    plans
+        .into_iter()
+        .map(|plan| {
+            let has_secret = creds
+                .get(&plan.id)
+                .is_some_and(|c| !c.secret.trim().is_empty());
+            CustomApiPlanView { plan, has_secret }
+        })
+        .collect()
+}
+
+fn merge_curl_draft_into_plan(
+    plan: &mut CustomApiPlanConfig,
+    draft: ParsedCurlDraft,
+    explicit_secret: Option<String>,
+    clear_secret: bool,
+) -> Option<String> {
+    let url_was_empty = plan.endpoint_url.trim().is_empty();
+    if url_was_empty {
+        plan.endpoint_url = draft.endpoint_url;
+    }
+    if plan.label.trim().is_empty() {
+        plan.label = draft.suggested_label;
+    }
+    if url_was_empty || plan.http_method.trim().is_empty() {
+        plan.http_method = draft.http_method;
+    }
+    if url_was_empty
+        || plan.auth_kind.trim().is_empty()
+        || (plan.auth_kind.eq_ignore_ascii_case("bearer")
+            && !draft.auth_kind.eq_ignore_ascii_case("bearer")
+            && explicit_secret.is_none())
+    {
+        plan.auth_kind = draft.auth_kind;
+    }
+    if plan
+        .auth_header
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+        && draft.auth_header.is_some()
+    {
+        plan.auth_header = draft.auth_header;
+    }
+    for (k, v) in draft.extra_headers {
+        if plan.extra_headers.len() >= MAX_CUSTOM_PLAN_EXTRA_HEADERS {
+            break;
+        }
+        let exists = plan
+            .extra_headers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&k));
+        if !exists {
+            plan.extra_headers.insert(k, v);
+        }
+    }
+    if plan
+        .request_body
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        plan.request_body = draft.request_body;
+    }
+
+    if clear_secret {
+        None
+    } else if explicit_secret.is_some() {
+        explicit_secret
+    } else {
+        draft
+            .secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn prepare_custom_api_plan_for_save(
+    mut plan: CustomApiPlanConfig,
+    secret: Option<String>,
+    clear_secret: bool,
+    curl_text: Option<&str>,
+) -> Result<(CustomApiPlanConfig, Option<String>), AppError> {
+    let explicit_secret = secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let effective_secret = if let Some(raw_curl) = curl_text.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let draft = parse_curl_to_plan_draft(raw_curl).map_err(AppError::Config)?;
+        merge_curl_draft_into_plan(&mut plan, draft, explicit_secret, clear_secret)
+    } else if clear_secret {
+        None
+    } else {
+        explicit_secret
+    };
+
+    let raw_mode = plan.mode.trim().to_ascii_lowercase();
+    if raw_mode != "browser_push" {
+        let validated_url = validate_plan_probe_url(&plan.endpoint_url).map_err(AppError::Config)?;
+        plan.endpoint_url = validated_url;
+    }
+
+    let clean_plan = plan.sanitized().ok_or_else(|| {
+        AppError::Config(
+            "套餐 ID 无效：必须以 plan- 或 webplan- 开头（仅允许小写字母、数字、-、_，最多 48 字符）"
+                .into(),
+        )
+    })?;
+
+    if clean_plan.mode != "browser_push" {
+        validate_plan_probe_url(&clean_plan.endpoint_url).map_err(AppError::Config)?;
+    }
+
+    Ok((clean_plan, effective_secret))
+}
+
+struct SavedPlanTxOutput {
+    custom_plans: Vec<CustomApiPlanConfig>,
+    proxy_mode: crate::config::ProxyMode,
+    allow_cred_scan: bool,
+    stored_snapshot: std::collections::HashMap<String, StoredLimitCredential>,
+}
+
+trait CustomPlanTxStore {
+    fn try_update_config<R>(
+        &self,
+        mutate: impl FnOnce(&mut crate::config::AppConfig) -> Result<R, AppError>,
+    ) -> Result<R, AppError>;
+
+    fn limit_credentials(
+        &self,
+    ) -> &std::sync::Mutex<std::collections::HashMap<String, StoredLimitCredential>>;
+
+    fn persist_limit_credentials(&self) -> Result<(), AppError>;
+}
+
+impl CustomPlanTxStore for AppRuntimeState {
+    fn try_update_config<R>(
+        &self,
+        mutate: impl FnOnce(&mut crate::config::AppConfig) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        AppRuntimeState::try_update_config(self, mutate)
+    }
+
+    fn limit_credentials(
+        &self,
+    ) -> &std::sync::Mutex<std::collections::HashMap<String, StoredLimitCredential>> {
+        &self.limit_credentials
+    }
+
+    fn persist_limit_credentials(&self) -> Result<(), AppError> {
+        AppRuntimeState::persist_limit_credentials(self)
+    }
+}
+
+fn rollback_plan_entry(
+    plans: &mut Vec<CustomApiPlanConfig>,
+    plan_id: &str,
+    prev_entry: Option<(usize, CustomApiPlanConfig)>,
+) {
+    match prev_entry {
+        Some((idx, old_plan)) => {
+            if let Some(existing) = plans.iter_mut().find(|p| p.id == plan_id) {
+                *existing = old_plan;
+            } else {
+                let insert_at = idx.min(plans.len());
+                plans.insert(insert_at, old_plan);
+            }
+        }
+        None => {
+            plans.retain(|p| p.id != plan_id);
+        }
+    }
+    *plans = sanitize_custom_api_plans(std::mem::take(plans));
+}
+
+fn restore_limit_credential(
+    creds_lock: &std::sync::Mutex<std::collections::HashMap<String, StoredLimitCredential>>,
+    plan_id: &str,
+    prev_cred: Option<StoredLimitCredential>,
+) {
+    let mut creds = creds_lock.lock().unwrap_or_else(|p| p.into_inner());
+    match prev_cred {
+        Some(old_cred) => {
+            creds.insert(plan_id.to_string(), old_cred);
+        }
+        None => {
+            creds.remove(plan_id);
+        }
+    }
+}
+
+fn commit_custom_plan_save_tx<S: CustomPlanTxStore>(
+    store: &S,
+    clean_plan: CustomApiPlanConfig,
+    effective_secret: Option<String>,
+    should_clear: bool,
+) -> Result<SavedPlanTxOutput, AppError> {
+    let plan_id = clean_plan.id.clone();
+    let (prev_entry, custom_plans, proxy_mode, allow_cred_scan) = store.try_update_config(|cfg| {
+        let prev_entry = cfg
+            .monitor
+            .custom_api_plans
+            .iter()
+            .position(|p| p.id == clean_plan.id)
+            .map(|idx| (idx, cfg.monitor.custom_api_plans[idx].clone()));
+        if let Some((idx, _)) = prev_entry {
+            cfg.monitor.custom_api_plans[idx] = clean_plan;
+        } else {
+            if cfg.monitor.custom_api_plans.len() >= MAX_CUSTOM_API_PLANS {
+                return Err(AppError::Config(format!(
+                    "自定义套餐数量已达上限（最多 {} 个）",
+                    MAX_CUSTOM_API_PLANS
+                )));
+            }
+            cfg.monitor.custom_api_plans.push(clean_plan);
+        }
+        cfg.monitor.custom_api_plans =
+            sanitize_custom_api_plans(std::mem::take(&mut cfg.monitor.custom_api_plans));
+        Ok((
+            prev_entry,
+            cfg.monitor.custom_api_plans.clone(),
+            cfg.proxy_mode.clone(),
+            cfg.monitor.allow_third_party_cred_scan,
+        ))
+    })?;
+
+    let (creds_dirty, prev_cred, stored_snapshot) = {
+        let mut creds = store
+            .limit_credentials()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (dirty, prev) = if should_clear {
+            let prev = creds.remove(&plan_id);
+            (prev.is_some(), prev)
+        } else if let Some(sec) = effective_secret {
+            let prev = creds.insert(
+                plan_id.clone(),
+                StoredLimitCredential {
+                    secret: sec,
+                    base_url: None,
+                    source: "custom_plan".to_string(),
+                },
+            );
+            (true, prev)
+        } else {
+            (false, None)
+        };
+        (dirty, prev, creds.clone())
+    };
+
+    if creds_dirty {
+        if let Err(cred_err) = store.persist_limit_credentials() {
+            restore_limit_credential(store.limit_credentials(), &plan_id, prev_cred);
+            let rb_res = store.try_update_config(|cfg| {
+                rollback_plan_entry(&mut cfg.monitor.custom_api_plans, &plan_id, prev_entry);
+                Ok(())
+            });
+            return match rb_res {
+                Ok(()) => Err(cred_err),
+                Err(rb_err) => Err(AppError::Io(format!(
+                    "{}（配置回滚也失败: {}）",
+                    cred_err, rb_err
+                ))),
+            };
+        }
+    }
+
+    Ok(SavedPlanTxOutput {
+        custom_plans,
+        proxy_mode,
+        allow_cred_scan,
+        stored_snapshot,
+    })
+}
+
+fn commit_custom_plan_delete_tx<S: CustomPlanTxStore>(
+    store: &S,
+    norm_id: &str,
+) -> Result<(), AppError> {
+    let prev_entry = store.try_update_config(|cfg| {
+        let prev_entry = cfg
+            .monitor
+            .custom_api_plans
+            .iter()
+            .position(|p| p.id == norm_id)
+            .map(|idx| (idx, cfg.monitor.custom_api_plans[idx].clone()));
+        cfg.monitor.custom_api_plans.retain(|p| p.id != norm_id);
+        Ok(prev_entry)
+    })?;
+
+    let prev_cred = {
+        let mut creds = store
+            .limit_credentials()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        creds.remove(norm_id)
+    };
+
+    if prev_cred.is_some() {
+        if let Err(cred_err) = store.persist_limit_credentials() {
+            restore_limit_credential(store.limit_credentials(), norm_id, prev_cred);
+            let rb_res = store.try_update_config(|cfg| {
+                rollback_plan_entry(&mut cfg.monitor.custom_api_plans, norm_id, prev_entry);
+                Ok(())
+            });
+            return match rb_res {
+                Ok(()) => Err(cred_err),
+                Err(rb_err) => Err(AppError::Io(format!(
+                    "{}（配置回滚也失败: {}）",
+                    cred_err, rb_err
+                ))),
+            };
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn save_custom_api_plan(
+    app: AppHandle,
+    state: Arc<AppRuntimeState>,
+    plan: CustomApiPlanConfig,
+    secret: Option<String>,
+    clear_secret: Option<bool>,
+    curl_text: Option<String>,
+) -> Result<Vec<LimitProviderStatus>, AppError> {
+    let should_clear = clear_secret.unwrap_or(false);
+    let (clean_plan, effective_secret) =
+        prepare_custom_api_plan_for_save(plan, secret, should_clear, curl_text.as_deref())?;
+    let plan_id = clean_plan.id.clone();
+
+    let st_tx = Arc::clone(&state);
+    let tx_out = spawn_blocking_ipc(move || {
+        commit_custom_plan_save_tx(st_tx.as_ref(), clean_plan, effective_secret, should_clear)
+    })
+    .await?;
+
+    let prev = state.monitor.get_snapshot().limits;
+    let pushed_plans = state.monitor.list_pushed_plan_limits();
+    let updated = crate::monitor::limits::refresh_all_limits_with_plans(
+        &tx_out.stored_snapshot,
+        &prev,
+        Some(plan_id.as_str()),
+        &[],
+        &tx_out.proxy_mode,
+        tx_out.allow_cred_scan,
+        &tx_out.custom_plans,
+        &pushed_plans,
+    )
+    .await;
+    state
+        .monitor
+        .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
+    let snap = state.monitor.update_limits(updated);
+    let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+    Ok(snap.limits)
+}
+
+pub async fn delete_custom_api_plan(
+    app: AppHandle,
+    state: Arc<AppRuntimeState>,
+    plan_id: String,
+) -> Result<Vec<LimitProviderStatus>, AppError> {
+    let norm_id = sanitize_custom_plan_id(&plan_id).ok_or_else(|| {
+        AppError::Config("仅允许删除 webplan- 或 plan- 前缀的自定义套餐".into())
+    })?;
+
+    let st_tx = Arc::clone(&state);
+    let id_for_tx = norm_id.clone();
+    spawn_blocking_ipc(move || commit_custom_plan_delete_tx(st_tx.as_ref(), &id_for_tx)).await?;
+
+    let _ = state.monitor.remove_pushed_plan_limit(&norm_id);
+
+    let mut remaining = state.monitor.get_snapshot().limits;
+    remaining.retain(|l| l.id != norm_id);
+    let snap = state.monitor.update_limits(remaining);
+    let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+    Ok(snap.limits)
+}
+
+pub async fn test_custom_api_plan(
+    state: Arc<AppRuntimeState>,
+    plan: CustomApiPlanConfig,
+    secret: Option<String>,
+    curl_text: Option<String>,
+) -> Result<CustomPlanTestResult, AppError> {
+    let explicit_secret = secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let curl_clean = curl_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let curl_has_secret = curl_clean
+        .and_then(|c| parse_curl_to_plan_draft(c).ok())
+        .and_then(|d| d.secret)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let effective_secret = if explicit_secret.is_some() {
+        explicit_secret
+    } else if curl_has_secret {
+        None
+    } else {
+        sanitize_custom_plan_id(&plan.id).and_then(|norm_id| {
+            state
+                .limit_credentials
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&norm_id)
+                .map(|c| c.secret.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    };
+
+    let proxy_mode = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .proxy_mode
+        .clone();
+
+    let res = test_custom_api_plan_probe(
+        &plan,
+        effective_secret.as_deref(),
+        curl_clean,
+        &proxy_mode,
+    )
+    .await;
+    Ok(res)
 }
 
 pub fn update_monitor_config(
@@ -319,4 +790,227 @@ pub async fn cage_status_once(
             "retry_later",
         )
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_custom_api_plan_merges_curl_and_isolates_secret() {
+        let base_plan = CustomApiPlanConfig {
+            id: "plan-sf-demo".into(),
+            ..Default::default()
+        };
+        let curl = r#"curl 'https://api.siliconflow.cn/v1/user/info' -H 'Authorization: Bearer sk-secret-12345' -H 'Accept: application/json'"#;
+
+        let (clean, sec) =
+            prepare_custom_api_plan_for_save(base_plan, None, false, Some(curl)).expect("save ok");
+        assert_eq!(clean.id, "plan-sf-demo");
+        assert_eq!(clean.endpoint_url, "https://api.siliconflow.cn/v1/user/info");
+        assert_eq!(clean.auth_kind, "bearer");
+        assert_eq!(sec.as_deref(), Some("sk-secret-12345"));
+        assert!(!clean.extra_headers.contains_key("Authorization"));
+
+        // Serialized view must never contain raw secret
+        let view = CustomApiPlanView {
+            plan: clean,
+            has_secret: sec.is_some(),
+        };
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("sk-secret-12345"));
+        assert!(serialized.contains("\"has_secret\":true"));
+    }
+
+    #[test]
+    fn prepare_custom_api_plan_enforces_id_and_ssrf_guard() {
+        // Reject built-in provider ID
+        let bad_id = CustomApiPlanConfig {
+            id: "claude".into(),
+            endpoint_url: "https://api.example.com/quota".into(),
+            ..Default::default()
+        };
+        assert!(prepare_custom_api_plan_for_save(bad_id, None, false, None).is_err());
+
+        // Reject private / metadata SSRF URL for auto/json mode
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://192.168.1.1/status",
+            "file:///etc/passwd",
+        ] {
+            let ssrf = CustomApiPlanConfig {
+                id: "plan-ssrf".into(),
+                mode: "auto".into(),
+                endpoint_url: bad_url.into(),
+                ..Default::default()
+            };
+            assert!(
+                prepare_custom_api_plan_for_save(ssrf, None, false, None).is_err(),
+                "expected SSRF rejection for {}",
+                bad_url
+            );
+        }
+
+        // browser_push mode allows empty or console URL without probe SSRF requirement
+        let bp = CustomApiPlanConfig {
+            id: "webplan-opendesign".into(),
+            label: "OpenDesign Cloud".into(),
+            mode: "browser_push".into(),
+            endpoint_url: String::new(),
+            ..Default::default()
+        };
+        let (clean, sec) = prepare_custom_api_plan_for_save(bp, None, true, None).expect("bp ok");
+        assert_eq!(clean.id, "webplan-opendesign");
+        assert_eq!(clean.mode, "browser_push");
+        assert!(sec.is_none());
+    }
+
+    struct MockTxStore {
+        cfg: std::sync::Mutex<crate::config::AppConfig>,
+        creds: std::sync::Mutex<std::collections::HashMap<String, StoredLimitCredential>>,
+        fail_cfg: std::sync::atomic::AtomicBool,
+        fail_cred_persist: std::sync::atomic::AtomicBool,
+        cred_persist_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockTxStore {
+        fn new() -> Self {
+            Self {
+                cfg: std::sync::Mutex::new(crate::config::AppConfig::default()),
+                creds: std::sync::Mutex::new(std::collections::HashMap::new()),
+                fail_cfg: std::sync::atomic::AtomicBool::new(false),
+                fail_cred_persist: std::sync::atomic::AtomicBool::new(false),
+                cred_persist_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CustomPlanTxStore for MockTxStore {
+        fn try_update_config<R>(
+            &self,
+            mutate: impl FnOnce(&mut crate::config::AppConfig) -> Result<R, AppError>,
+        ) -> Result<R, AppError> {
+            if self.fail_cfg.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(AppError::Io("simulated config write failure".into()));
+            }
+            let mut g = self.cfg.lock().unwrap();
+            let mut next = g.clone();
+            let out = mutate(&mut next)?;
+            *g = next;
+            Ok(out)
+        }
+
+        fn limit_credentials(
+            &self,
+        ) -> &std::sync::Mutex<std::collections::HashMap<String, StoredLimitCredential>> {
+            &self.creds
+        }
+
+        fn persist_limit_credentials(&self) -> Result<(), AppError> {
+            self.cred_persist_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .fail_cred_persist
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(AppError::Io("simulated secrets.enc write failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn custom_plan_save_and_delete_tx_rolls_back_atomically_on_credential_persist_failure() {
+        use std::sync::atomic::Ordering;
+
+        let store = MockTxStore::new();
+
+        // 1. New plan save fails on credential persist -> config & creds both rolled back cleanly
+        store.fail_cred_persist.store(true, Ordering::Relaxed);
+        let new_plan = CustomApiPlanConfig {
+            id: "plan-alpha".into(),
+            label: "Alpha".into(),
+            endpoint_url: "https://api.example.com/v1/quota".into(),
+            ..Default::default()
+        };
+        let err = commit_custom_plan_save_tx(
+            &store,
+            new_plan.clone(),
+            Some("sk-alpha-1".into()),
+            false,
+        )
+        .err()
+        .expect("expected cred persist failure");
+        assert!(err.to_string().contains("secrets.enc"));
+        assert!(store.cfg.lock().unwrap().monitor.custom_api_plans.is_empty());
+        assert!(!store.creds.lock().unwrap().contains_key("plan-alpha"));
+
+        // 2. Successful initial save commits both config and encrypted credential
+        store.fail_cred_persist.store(false, Ordering::Relaxed);
+        let out = commit_custom_plan_save_tx(&store, new_plan, Some("sk-alpha-1".into()), false)
+            .expect("initial save ok");
+        assert_eq!(out.custom_plans.len(), 1);
+        assert_eq!(out.custom_plans[0].label, "Alpha");
+        assert_eq!(
+            store.creds.lock().unwrap().get("plan-alpha").map(|c| c.secret.as_str()),
+            Some("sk-alpha-1")
+        );
+
+        // 3. Updating existing plan fails on credential persist -> old plan & old secret restored
+        store.fail_cred_persist.store(true, Ordering::Relaxed);
+        let updated_plan = CustomApiPlanConfig {
+            id: "plan-alpha".into(),
+            label: "Alpha Renamed".into(),
+            endpoint_url: "https://api.example.com/v2/quota".into(),
+            ..Default::default()
+        };
+        assert!(commit_custom_plan_save_tx(
+            &store,
+            updated_plan,
+            Some("sk-alpha-2".into()),
+            false,
+        )
+        .is_err());
+        {
+            let cfg = store.cfg.lock().unwrap();
+            assert_eq!(cfg.monitor.custom_api_plans.len(), 1);
+            assert_eq!(cfg.monitor.custom_api_plans[0].label, "Alpha");
+            assert_eq!(
+                cfg.monitor.custom_api_plans[0].endpoint_url,
+                "https://api.example.com/v1/quota"
+            );
+        }
+        assert_eq!(
+            store.creds.lock().unwrap().get("plan-alpha").map(|c| c.secret.as_str()),
+            Some("sk-alpha-1")
+        );
+
+        // 4. Delete fails on credential persist -> deleted plan & secret both restored (no orphan)
+        assert!(commit_custom_plan_delete_tx(&store, "plan-alpha").is_err());
+        assert_eq!(store.cfg.lock().unwrap().monitor.custom_api_plans.len(), 1);
+        assert_eq!(
+            store.creds.lock().unwrap().get("plan-alpha").map(|c| c.secret.as_str()),
+            Some("sk-alpha-1")
+        );
+
+        // 5. Config write failure never touches credential persistence
+        let calls_before = store.cred_persist_calls.load(Ordering::Relaxed);
+        store.fail_cred_persist.store(false, Ordering::Relaxed);
+        store.fail_cfg.store(true, Ordering::Relaxed);
+        let beta = CustomApiPlanConfig {
+            id: "plan-beta".into(),
+            label: "Beta".into(),
+            endpoint_url: "https://api.example.com/beta".into(),
+            ..Default::default()
+        };
+        assert!(commit_custom_plan_save_tx(&store, beta, Some("sk-beta".into()), false).is_err());
+        assert_eq!(store.cred_persist_calls.load(Ordering::Relaxed), calls_before);
+        assert!(!store.creds.lock().unwrap().contains_key("plan-beta"));
+
+        // 6. Happy-path delete removes both config and credential cleanly
+        store.fail_cfg.store(false, Ordering::Relaxed);
+        commit_custom_plan_delete_tx(&store, "plan-alpha").expect("delete ok");
+        assert!(store.cfg.lock().unwrap().monitor.custom_api_plans.is_empty());
+        assert!(!store.creds.lock().unwrap().contains_key("plan-alpha"));
+    }
 }

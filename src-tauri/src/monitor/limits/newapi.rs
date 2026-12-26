@@ -303,6 +303,28 @@ pub(super) async fn probe_dsh_endpoint(
         )
         .await;
     }
+    if host == "api.siliconflow.cn"
+        || host == "api.siliconflow.com"
+        || host.ends_with(".siliconflow.cn")
+        || host.ends_with(".siliconflow.com")
+        || id_lower.contains("siliconflow")
+        || label_lower.contains("siliconflow")
+    {
+        let res = super::custom_plans::probe_siliconflow_with_key(
+            client,
+            id,
+            label,
+            "local_auto".into(),
+            raw_key,
+            Some(base_url),
+        )
+        .await;
+        return if res.status == "ok" {
+            res
+        } else {
+            unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额")
+        };
+    }
 
     if let Some(ok_status) =
         probe_newapi_with_key(short_client, id, label, "local_auto", raw_key, base_url).await
@@ -540,6 +562,59 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("HTTP 401"), "expected HTTP 401 in error, got: {}", err);
         assert!(err.contains("invalid access token"), "expected reason in error, got: {}", err);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_dsh_endpoint_recognizes_siliconflow_balance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = if path == "/v1/user/info" {
+                    (
+                        "200 OK",
+                        r#"{"code":20000,"status":true,"data":{"balance":"14.00","chargeBalance":"50.00","totalBalance":"64.00"}}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cli = build_http_client(None);
+        let short_cli = build_short_http_client(None);
+        let base = format!("http://{}/v1", addr);
+        let sf = probe_dsh_endpoint(
+            &cli,
+            &short_cli,
+            "dsh-prov-siliconflow",
+            "DSH · SiliconFlow",
+            &base,
+            true,
+            true,
+            "sk-sf-dsh-1234",
+        )
+        .await;
+        assert_eq!(sf.status, "ok", "unexpected sf status: {:?}", sf);
+        assert_eq!(sf.native_balance, Some(64.0));
+        assert_eq!(sf.native_currency.as_deref(), Some("CNY"));
+
         srv.abort();
     }
 }

@@ -2359,3 +2359,43 @@ button:disabled {
   padding: 2px 8px;
   font-size: 11.5px;
 }
+
+.plan-sync-head {
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.plan-sync-head-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.plan-sync-btn {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.plan-sync-result {
+  padding: 7px 11px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.plan-sync-result[data-state="loading"] {
+  color: var(--warn);
+}
+
+.plan-sync-result[data-state="success"] {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.plan-sync-result[data-state="error"] {
+  color: var(--danger);
+  background: var(--danger-soft);
+}

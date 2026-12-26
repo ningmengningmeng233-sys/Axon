@@ -29,6 +29,7 @@ import {
   startDesktopService,
   stopCall,
   stopDesktopService,
+  syncActiveTabPlanQuota,
   syncWebQuotaNow,
 } from "./client.js";
 import {
@@ -136,6 +137,13 @@ const state = {
     error: null,
     warning: null,
     items: [],
+  },
+
+  planSyncState: {
+    status: "idle", // "idle" | "loading" | "success" | "error"
+    summary: "",
+    error: "",
+    updatedAt: null,
   },
 };
 
@@ -1237,6 +1245,62 @@ function renderWebQuotaSyncCard() {
   }
 }
 
+function renderPlanSyncCard() {
+  const card = $("plan-sync-card");
+  if (!card) return;
+  const en = getLang() === "en";
+  const ps = state.planSyncState;
+  const isLoading = ps.status === "loading";
+
+  const titleEl = $("plan-sync-title");
+  if (titleEl) titleEl.textContent = en ? "Plan Quota Sync" : "套餐额度同步";
+
+  const btnEl = $("plan-sync-now");
+  if (btnEl) {
+    btnEl.disabled = isLoading;
+    btnEl.textContent = isLoading
+      ? (en ? "Syncing…" : "同步中…")
+      : (en ? "Sync Current Page Plan" : "同步当前页套餐额度到智枢");
+  }
+
+  const badgeEl = $("plan-sync-badge");
+  if (badgeEl) {
+    if (isLoading) {
+      badgeEl.dataset.state = "starting";
+      badgeEl.textContent = en ? "Syncing…" : "同步中…";
+    } else if (ps.status === "success") {
+      badgeEl.dataset.state = "running";
+      badgeEl.textContent = en ? "Synced" : "已同步";
+    } else if (ps.status === "error") {
+      badgeEl.dataset.state = "error";
+      badgeEl.textContent = en ? "Failed" : "同步失败";
+    } else {
+      badgeEl.dataset.state = "stopped";
+      badgeEl.textContent = en ? "Ready" : "待同步";
+    }
+  }
+
+  const resultEl = $("plan-sync-result");
+  if (resultEl) {
+    resultEl.dataset.state = ps.status;
+    if (isLoading) {
+      resultEl.textContent = en
+        ? "Reading active tab quota and pushing to LingoHub…"
+        : "正在读取当前页套餐额度并安全推送到智枢…";
+    } else if (ps.status === "success") {
+      const clock = ps.updatedAt ? formatSyncClock(ps.updatedAt) : "";
+      const prefix = clock ? `[${clock}] ` : "";
+      resultEl.textContent = `${prefix}${ps.summary}`;
+    } else if (ps.status === "error") {
+      resultEl.textContent = ps.error || (en ? "Failed to sync active tab quota." : "同步当前页套餐额度失败");
+    } else {
+      resultEl.textContent = en
+        ? "Open OpenDesign, Bailian, or Ark console and click Sync (numeric quota only, zero cookies stored)."
+        : "打开 OpenDesign、百炼、火山方舟等控制台后点击同步（零 Cookie 落盘）";
+    }
+  }
+}
+
 async function refreshWebQuotaSyncState() {
   try {
     state.webquotaSyncState = await getWebQuotaSyncState();
@@ -1255,6 +1319,7 @@ function renderAll() {
   updateHeaderAndBanners();
   renderDesktopBar();
   renderWebQuotaSyncCard();
+  renderPlanSyncCard();
   renderApprovalsPanel($("panel-approvals"), state, handlers);
   renderPermissionsPanel($("panel-permissions"), state, handlers);
   renderOverviewPanel($("panel-overview"), state, handlers);
@@ -1532,6 +1597,39 @@ function setupControls() {
   $("webquota-sync-quick")?.addEventListener("click", (event) => {
     event.stopPropagation();
     runManualWebQuotaSync();
+  });
+
+  $("plan-sync-now")?.addEventListener("click", async () => {
+    if (state.planSyncState.status === "loading") return;
+    const en = getLang() === "en";
+    state.planSyncState = {
+      status: "loading",
+      summary: "",
+      error: "",
+      updatedAt: null,
+    };
+    renderPlanSyncCard();
+    try {
+      const res = await syncActiveTabPlanQuota();
+      state.planSyncState = {
+        status: "success",
+        summary: res?.summary || (en ? "Synced to LingoHub" : "已同步到本机智枢"),
+        error: "",
+        updatedAt: res?.updated_at_ms || Date.now(),
+      };
+      showToast(en ? "Plan quota synced to LingoHub" : "套餐额度已同步到智枢");
+    } catch (err) {
+      const msg = err?.message || (en ? "Failed to sync current page quota" : "同步当前页套餐额度失败");
+      state.planSyncState = {
+        status: "error",
+        summary: "",
+        error: msg,
+        updatedAt: null,
+      };
+      showToast(msg, "error");
+    } finally {
+      renderPlanSyncCard();
+    }
   });
 
   if (IS_DESKTOP) {

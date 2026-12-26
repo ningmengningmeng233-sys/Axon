@@ -18,6 +18,9 @@ import type {
   ClientTargetId,
   CommitResult,
   CurrencyCode,
+  CustomApiPlanConfig,
+  CustomApiPlanView,
+  CustomPlanTestResult,
   DashboardTab,
   DiagnosticBundleExport,
   DiscoveredEndpoint,
@@ -248,6 +251,31 @@ export const ipc = {
   refreshLimits: (providerId?: string | null) => c<LimitProviderStatus[]>('refresh_limits', { providerId: providerId ?? null }),
   setLimitCredential: (providerId: string, secret: string, baseUrl?: string | null) =>
     c<LimitProviderStatus[]>('set_limit_credential', { providerId, secret, baseUrl: baseUrl ?? null }),
+  listCustomApiPlans: z<CustomApiPlanView[]>('list_custom_api_plans'),
+  saveCustomApiPlan: (
+    plan: CustomApiPlanConfig,
+    secret?: string | null,
+    clearSecret = false,
+    curlText?: string | null,
+  ) =>
+    c<LimitProviderStatus[]>('save_custom_api_plan', {
+      plan,
+      secret: secret ?? null,
+      clearSecret,
+      curlText: curlText ?? null,
+    }),
+  deleteCustomApiPlan: (planId: string) =>
+    c<LimitProviderStatus[]>('delete_custom_api_plan', { planId }),
+  testCustomApiPlan: (
+    plan: CustomApiPlanConfig,
+    secret?: string | null,
+    curlText?: string | null,
+  ) =>
+    c<CustomPlanTestResult>('test_custom_api_plan', {
+      plan,
+      secret: secret ?? null,
+      curlText: curlText ?? null,
+    }),
   setWindowBehavior: (behavior: WindowBehavior) => c<AppStateSnapshot>('set_window_behavior', { behavior }),
   updateAppearance: (appearance: Partial<AppearanceConfig>) => c<AppStateSnapshot>('update_appearance', { appearance }),
   updateMonitorConfig: (patch: Partial<MonitorConfig>) => c<AppStateSnapshot>('update_monitor_config', { patch }),

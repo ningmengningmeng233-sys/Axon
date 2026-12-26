@@ -6,6 +6,7 @@
 use crate::config::atomic_write_bytes;
 use crate::hub::HubActionResult;
 use crate::mcp::owner_notes::OwnerNoteItem;
+use crate::monitor::{LimitProviderStatus, LimitWindowItem};
 use crate::security::approval::{ApprovalKind, ApprovalRequest};
 use crate::security::cmd_guard::RiskLevel;
 use crate::AppError;
@@ -72,6 +73,10 @@ pub trait NativeControlBackend: Send + Sync + 'static {
     fn enqueue_note(&self, client_tag: Option<&str>, text: String, mode: &str, from: &str)
         -> Value;
     fn cancel_note(&self, id: &str) -> bool;
+    /// 写入伴侣扩展推送的脱敏网页套餐额度快照，返回更新时间戳（毫秒）。
+    fn push_plan_quota(&self, _status: LimitProviderStatus) -> Result<u64, String> {
+        Err("当前环境未启用套餐额度推送写入".to_string())
+    }
     fn handle_private_native_op(&self, _op: &str, _payload: Value) -> Result<Value, String> {
         Err("当前扩展功能未启用".to_string())
     }
@@ -392,7 +397,180 @@ pub fn is_allowed_v1_native_op(op: &str) -> bool {
                 | "calls.stop"
                 | "notes.enqueue"
                 | "notes.cancel"
+                | "plan_sync.push"
         )
+}
+
+fn sanitize_plan_push_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+fn parse_plan_sync_push_payload(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<LimitProviderStatus, String> {
+    let raw_provider_id = obj
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let provider_id = raw_provider_id.to_ascii_lowercase();
+    if !crate::config::is_valid_plan_provider_id(&provider_id) {
+        return Err(
+            "provider_id 无效：仅允许 webplan- 或 plan- 前缀（小写字母/数字/-/_，不超过 48 字符）"
+                .into(),
+        );
+    }
+
+    let source_host = obj
+        .get("source_host")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_plan_push_text(s, 128).to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_plan_push_text(s, 64))
+        .filter(|s| !s.is_empty())
+        .or_else(|| source_host.clone())
+        .unwrap_or_else(|| provider_id.clone());
+
+    let plan_label = obj
+        .get("plan_label")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_plan_push_text(s, 48))
+        .filter(|s| !s.is_empty());
+
+    let Some(raw_windows) = obj.get("windows").and_then(Value::as_array) else {
+        return Err("缺少有效的 windows 数组".into());
+    };
+    if raw_windows.is_empty() || raw_windows.len() > 6 {
+        return Err("windows 数量必须在 1 到 6 条之间".into());
+    }
+
+    let now_ms = crate::monitor::limits::now_unix_ms();
+    let now_secs = (now_ms / 1000) as i64;
+    let mut windows = Vec::with_capacity(raw_windows.len());
+    for (idx, item) in raw_windows.iter().enumerate() {
+        let Some(wobj) = item.as_object() else {
+            return Err(format!("windows[{}] 必须为 JSON 对象", idx));
+        };
+        let win_label = wobj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_plan_push_text(s, 48))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("窗口 {}", idx + 1));
+
+        let Some(raw_used) = wobj.get("used_percent").and_then(Value::as_f64) else {
+            return Err(format!("windows[{}] 缺少有效的数值型 used_percent", idx));
+        };
+        if !raw_used.is_finite() {
+            return Err(format!("windows[{}].used_percent 必须为有限数值", idx));
+        }
+        let used_clamped = raw_used.clamp(0.0, 100.0);
+        let used_rounded = (used_clamped * 10.0).round() / 10.0;
+        let rem_rounded = ((100.0 - used_clamped).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+
+        let reset_at_unix = wobj
+            .get("reset_at_unix")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
+            .and_then(|n| {
+                if n <= 0 {
+                    None
+                } else {
+                    let secs = if n > 20_000_000_000 { n / 1000 } else { n };
+                    (secs <= 4_102_444_800).then_some(secs)
+                }
+            });
+
+        let window_secs = wobj
+            .get("window_secs")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
+            .filter(|&s| (60..=31_622_400).contains(&s));
+
+        let balance_text = wobj
+            .get("display_value")
+            .or_else(|| wobj.get("balance_text"))
+            .and_then(Value::as_str)
+            .map(|s| sanitize_plan_push_text(s, 64))
+            .filter(|s| !s.is_empty());
+
+        let burn_rate_per_hour = match (reset_at_unix, window_secs) {
+            (Some(reset), Some(span)) if span > 0 && used_clamped > 0.0 => {
+                let elapsed = now_secs - (reset - span);
+                if elapsed >= 60 && !(elapsed < 300 && used_clamped < 2.0) {
+                    let rate = used_clamped / (elapsed as f64 / 3600.0);
+                    (rate.is_finite() && rate > 0.0).then_some((rate * 10.0).round() / 10.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        windows.push(LimitWindowItem {
+            label: win_label,
+            used_percent: used_rounded,
+            remaining_percent: rem_rounded,
+            reset_at_unix,
+            reset_text: crate::monitor::limits::format_reset_countdown(reset_at_unix, now_secs),
+            balance_text,
+            burn_rate_per_hour,
+        });
+    }
+
+    let native_balance = obj
+        .get("native_balance")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1_000_000_000.0);
+
+    let native_currency = obj
+        .get("native_currency")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_plan_push_text(s, 8).to_ascii_uppercase())
+        .filter(|s| matches!(s.as_str(), "USD" | "CNY"));
+
+    let billing_mode = match obj
+        .get("billing_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("subscription") => "subscription".to_string(),
+        Some("payg") => "payg".to_string(),
+        Some("hybrid") => "hybrid".to_string(),
+        Some("unlimited") => "unlimited".to_string(),
+        _ => {
+            if native_balance.is_some() && windows.len() == 1 && windows[0].reset_at_unix.is_none()
+            {
+                "payg".to_string()
+            } else {
+                "subscription".to_string()
+            }
+        }
+    };
+
+    Ok(LimitProviderStatus {
+        id: provider_id,
+        label,
+        status: "ok".to_string(),
+        plan_label,
+        windows,
+        error_message: None,
+        updated_at_ms: now_ms,
+        has_credential: true,
+        credential_source: "browser_push".to_string(),
+        unavailable_reason: None,
+        billing_mode,
+        native_balance,
+        native_currency,
+        cred_fingerprint: None,
+    })
 }
 
 pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) -> Value {
@@ -501,6 +679,20 @@ pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) 
                     Value::Null
                 },
             }))
+        }
+        "plan_sync.push" => {
+            let status = match parse_plan_sync_push_payload(obj) {
+                Ok(st) => st,
+                Err(msg) => return native_error("invalid_request", &msg),
+            };
+            let provider_id = status.id.clone();
+            match backend.push_plan_quota(status) {
+                Ok(updated_at_ms) => native_ok(json!({
+                    "provider_id": provider_id,
+                    "updated_at_ms": updated_at_ms,
+                })),
+                Err(msg) => native_error("invalid_request", &msg),
+            }
         }
         other => {
             if let Some(reply) = crate::ext::dispatch_private_native_op(other, obj, req, backend) {
@@ -1212,6 +1404,7 @@ mod tests {
         pending: Mutex<Vec<ApprovalRequest>>,
         resolved: Mutex<Vec<(String, bool)>>,
         notes: Mutex<Vec<(String, String)>>,
+        pushed_plans: Mutex<Vec<LimitProviderStatus>>,
     }
 
     impl MockBackend {
@@ -1220,6 +1413,7 @@ mod tests {
                 pending: Mutex::new(reqs),
                 resolved: Mutex::new(Vec::new()),
                 notes: Mutex::new(Vec::new()),
+                pushed_plans: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1285,6 +1479,12 @@ mod tests {
 
         fn cancel_note(&self, id: &str) -> bool {
             id == "note_1"
+        }
+
+        fn push_plan_quota(&self, status: LimitProviderStatus) -> Result<u64, String> {
+            let ts = status.updated_at_ms;
+            self.pushed_plans.lock().unwrap().push(status);
+            Ok(ts)
         }
     }
 
@@ -1666,5 +1866,152 @@ mod tests {
         assert_eq!(enq["data"]["note"]["status"], "queued");
         let created_at = enq["data"]["note"]["createdAt"].as_str().unwrap();
         assert!(created_at.ends_with('Z') && created_at.contains('T'));
+    }
+
+    #[test]
+    fn plan_sync_push_accepts_valid_webplan_and_ignores_extra_sensitive_fields() {
+        assert!(is_allowed_v1_native_op("plan_sync.push"));
+
+        let backend = MockBackend::new(Vec::new());
+        let long_label = format!("OpenDesign {}", "X".repeat(120));
+        let long_win_label = format!("7天窗口\r\n{}", "Y".repeat(90));
+        let reply = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-opendesign",
+                "label": long_label,
+                "source_host": "open-design.ai",
+                "plan_label": "Plus",
+                "billing_mode": "subscription",
+                "windows": [
+                    {
+                        "label": long_win_label,
+                        "used_percent": 65.4,
+                        "reset_at_unix": 1_800_000_000_i64,
+                        "window_secs": 604_800_i64,
+                        "display_value": "69,200 / 200,000"
+                    },
+                    {
+                        "label": "API 钱包",
+                        "used_percent": 0.0,
+                        "display_value": "$6.75"
+                    }
+                ],
+                "native_balance": 6.75,
+                "native_currency": "USD",
+                "cookie": "session=TOP_SECRET_COOKIE_VALUE",
+                "authorization": "Bearer sk-should-never-store",
+                "token": "tok-leak-test",
+                "headers": { "Cookie": "sid=999" }
+            }),
+            &backend,
+        );
+        assert_eq!(reply["v"], 1);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["data"]["provider_id"], "webplan-opendesign");
+        assert!(reply["data"]["updated_at_ms"].as_u64().unwrap_or(0) > 0);
+
+        let stored = backend.pushed_plans.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        let st = &stored[0];
+        assert_eq!(st.id, "webplan-opendesign");
+        assert_eq!(st.status, "ok");
+        assert_eq!(st.credential_source, "browser_push");
+        assert!(st.has_credential);
+        assert_eq!(st.plan_label.as_deref(), Some("Plus"));
+        assert_eq!(st.billing_mode, "subscription");
+        assert_eq!(st.native_balance, Some(6.75));
+        assert_eq!(st.native_currency.as_deref(), Some("USD"));
+        assert!(st.label.chars().count() <= 64);
+        assert_eq!(st.windows.len(), 2);
+        assert!(st.windows[0].label.chars().count() <= 48);
+        assert!(!st.windows[0].label.contains('\n'));
+        assert_eq!(st.windows[0].used_percent, 65.4);
+        assert_eq!(st.windows[0].remaining_percent, 34.6);
+        assert_eq!(st.windows[0].balance_text.as_deref(), Some("69,200 / 200,000"));
+
+        // Verify no extra sensitive fields leaked into stored LimitProviderStatus
+        let dumped = serde_json::to_string(st).unwrap();
+        assert!(!dumped.contains("TOP_SECRET_COOKIE_VALUE"));
+        assert!(!dumped.contains("sk-should-never-store"));
+        assert!(!dumped.contains("tok-leak-test"));
+        assert!(!dumped.contains("sid=999"));
+    }
+
+    #[test]
+    fn plan_sync_push_rejects_builtin_ids_and_clamps_out_of_range_percent() {
+        let backend = MockBackend::new(Vec::new());
+
+        // Built-in or malformed IDs must be rejected
+        for bad_id in ["claude", "codex", "dsh-prov-1", "plan-", "webplan-", "webplan-a/b"] {
+            let res = dispatch_native_request(
+                &json!({
+                    "v": 1,
+                    "op": "plan_sync.push",
+                    "provider_id": bad_id,
+                    "label": "Hijack",
+                    "windows": [{ "label": "5h", "used_percent": 10.0 }]
+                }),
+                &backend,
+            );
+            assert_eq!(res["ok"], false, "expected rejection for {}", bad_id);
+            assert_eq!(res["error"]["code"], "invalid_request");
+        }
+
+        // Empty windows or >6 windows must be rejected
+        let empty_w = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-demo",
+                "windows": []
+            }),
+            &backend,
+        );
+        assert_eq!(empty_w["ok"], false);
+        assert_eq!(empty_w["error"]["code"], "invalid_request");
+
+        let too_many_w = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-demo",
+                "windows": [
+                    { "label": "w1", "used_percent": 10.0 },
+                    { "label": "w2", "used_percent": 20.0 },
+                    { "label": "w3", "used_percent": 30.0 },
+                    { "label": "w4", "used_percent": 40.0 },
+                    { "label": "w5", "used_percent": 50.0 },
+                    { "label": "w6", "used_percent": 60.0 },
+                    { "label": "w7", "used_percent": 70.0 }
+                ]
+            }),
+            &backend,
+        );
+        assert_eq!(too_many_w["ok"], false);
+        assert_eq!(too_many_w["error"]["code"], "invalid_request");
+
+        // Out-of-bounds used_percent must be clamped to 0.0..=100.0
+        let clamped = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-clamp",
+                "label": "Clamp Test",
+                "windows": [
+                    { "label": "Over", "used_percent": 185.7 },
+                    { "label": "Under", "used_percent": -42.5 }
+                ]
+            }),
+            &backend,
+        );
+        assert_eq!(clamped["ok"], true);
+        let stored = backend.pushed_plans.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].windows[0].used_percent, 100.0);
+        assert_eq!(stored[0].windows[0].remaining_percent, 0.0);
+        assert_eq!(stored[0].windows[1].used_percent, 0.0);
+        assert_eq!(stored[0].windows[1].remaining_percent, 100.0);
     }
 }

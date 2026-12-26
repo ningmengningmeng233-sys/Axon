@@ -73,13 +73,16 @@ pub(super) fn spawn(
                                 .unwrap_or_else(|p| p.into_inner())
                                 .clone();
                             let prev = st_mon.monitor.get_snapshot().limits;
-                            let lims = crate::monitor::limits::refresh_all_limits_with_options(
+                            let pushed_plans = st_mon.monitor.list_pushed_plan_limits();
+                            let lims = crate::monitor::limits::refresh_all_limits_with_plans(
                                 &stored,
                                 &prev,
                                 None,
                                 &cfg_snap.monitor.enabled_limit_providers,
                                 &cfg_snap.proxy_mode,
                                 cfg_snap.monitor.allow_third_party_cred_scan,
+                                &cfg_snap.monitor.custom_api_plans,
+                                &pushed_plans,
                             )
                             .await;
                             let snap2 = st_mon.monitor.update_limits(lims);

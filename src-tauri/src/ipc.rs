@@ -394,6 +394,7 @@ pub(crate) fn invoke_handler(
             "save_workspace_rules" => sync_arm!(invoke, "save_workspace_rules", AllowWin::MainOnly, res, commands::save_workspace_rules, s, (jstr "ignore_text"), (jstr "rules_text")),
             "quit_app" => sync_arm!(invoke, "quit_app", AllowWin::MainOnly, val, commands::quit_app, a),
             "get_monitor_snapshot" => sync_arm!(invoke, "get_monitor_snapshot", AllowWin::AnyNonApprove, val, commands::get_monitor_snapshot, s),
+            "list_custom_api_plans" => sync_arm!(invoke, "list_custom_api_plans", AllowWin::MainOrDash, val, commands::list_custom_api_plans, s),
             "set_window_behavior" => sync_arm!(invoke, "set_window_behavior", AllowWin::MainOnly, res, commands::set_window_behavior, a, s, (j "behavior")),
             "update_appearance" => sync_arm!(invoke, "update_appearance", AllowWin::MainOrDash, res, commands::update_appearance, a, s, (j "appearance")),
             "update_monitor_config" => sync_arm!(invoke, "update_monitor_config", AllowWin::MainOrDash, res, commands::update_monitor_config, a, s, (j "patch")),
@@ -452,6 +453,9 @@ pub(crate) fn invoke_handler(
             "mute_limit_provider" => async_arm!(invoke, "mute_limit_provider", AllowWin::MainOrDash, commands::mute_limit_provider, a, s, (jstr "providerId"), (jbool "muted")),
             "refresh_limits" => async_arm!(invoke, "refresh_limits", AllowWin::MainOrDash, commands::refresh_limits, a, s, (jostr "providerId")),
             "set_limit_credential" => async_arm!(invoke, "set_limit_credential", AllowWin::MainOnly, commands::set_limit_credential, a, s, (jstr "providerId"), (jstr "secret"), (jostr "baseUrl")),
+            "save_custom_api_plan" => async_arm!(invoke, "save_custom_api_plan", AllowWin::MainOnly, commands::save_custom_api_plan, a, s, (j "plan"), (jostr "secret"), (j "clearSecret"), (jostr "curlText")),
+            "delete_custom_api_plan" => async_arm!(invoke, "delete_custom_api_plan", AllowWin::MainOnly, commands::delete_custom_api_plan, a, s, (jstr "planId")),
+            "test_custom_api_plan" => async_arm!(invoke, "test_custom_api_plan", AllowWin::MainOnly, commands::test_custom_api_plan, s, (j "plan"), (jostr "secret"), (jostr "curlText")),
             "discover_fingerprint_endpoints" => async_arm!(invoke, "discover_fingerprint_endpoints", AllowWin::DashOnly, commands::discover_fingerprint_endpoints),
             "list_fingerprint_models" => async_arm!(invoke, "list_fingerprint_models", AllowWin::DashOnly, commands::list_fingerprint_models, s, (j "request")),
             "run_model_fingerprint" => async_arm!(invoke, "run_model_fingerprint", AllowWin::DashOnly, commands::run_model_fingerprint, s, (j "request")),
@@ -538,9 +542,9 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_table_attaches_explicit_window_policy_to_all_142_commands() {
+    fn dispatch_table_attaches_explicit_window_policy_to_all_146_commands() {
         let policies = declared_dispatch_policies();
-        assert_eq!(policies.len(), 142, "expected exactly 142 IPC commands with ACL policies");
+        assert_eq!(policies.len(), 146, "expected exactly 146 IPC commands with ACL policies");
     }
 
     #[test]
@@ -567,6 +571,9 @@ mod tests {
             "issue_gemini_path_token",
             "switch_workspace",
             "save_settings",
+            "save_custom_api_plan",
+            "delete_custom_api_plan",
+            "test_custom_api_plan",
         ];
 
         for cmd in restricted_cmds {
@@ -605,6 +612,9 @@ mod tests {
             "wq_apply",
             "revoke_oauth_client",
             "issue_gemini_path_token",
+            "save_custom_api_plan",
+            "delete_custom_api_plan",
+            "test_custom_api_plan",
         ] {
             let policy = policies[cmd];
             assert!(
@@ -696,6 +706,10 @@ mod tests {
                     "copy_text_clipboard",
                     "get_hub_snapshot",
                     "hub_one_click_connect",
+                    "list_custom_api_plans",
+                    "save_custom_api_plan",
+                    "delete_custom_api_plan",
+                    "test_custom_api_plan",
                 ],
             ),
             // 2. dashboard (src/dashboard/)
@@ -704,6 +718,7 @@ mod tests {
                 &[
                     "get_app_state",
                     "get_monitor_snapshot",
+                    "list_custom_api_plans",
                     "close_dashboard_window",
                     "run_model_fingerprint",
                     "wq_plan",

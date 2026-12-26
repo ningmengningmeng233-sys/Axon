@@ -4,6 +4,7 @@
 // - 仅普通网页本地预览（http/file）动态加载 ./mock_fixtures.js，正式扩展包无需打包假数据。
 
 import * as realApi from "./api.js";
+import { syncActiveTabPlanQuota as syncPlanFromActiveTab } from "./plan_sync.js";
 
 const PROTO = globalThis.location?.protocol ?? "";
 export const IS_EXTENSION = PROTO === "moz-extension:" || PROTO === "chrome-extension:";
@@ -237,4 +238,25 @@ export async function syncWebQuotaNow() {
     return structuredClone(previewSyncState);
   }
   return sendBackgroundSyncOp("webquota.sync_now");
+}
+
+export async function syncActiveTabPlanQuota() {
+  if (!IS_LIVE) {
+    return {
+      ok: true,
+      provider_id: "webplan-opendesign",
+      label: "OpenDesign Cloud",
+      plan_label: "Plus",
+      windows: [
+        { label: "7天窗口", used_percent: 100 },
+        { label: "5h 窗口", used_percent: 60 },
+        { label: "API 钱包", used_percent: 0, display_value: "$6.75" },
+      ],
+      native_balance: 6.75,
+      native_currency: "USD",
+      updated_at_ms: Date.now(),
+      summary: "OpenDesign Cloud (Plus) · 7天窗口 已用 100% / 5h 窗口 已用 60% / API 钱包 $6.75",
+    };
+  }
+  return syncPlanFromActiveTab();
 }

@@ -1268,3 +1268,8 @@ html[data-theme="light"] .hub-modal-box{background:var(--surface-popover)}
 .eng-crash-bar{padding:8px 10px;border-radius:10px;border:1px solid color-mix(in srgb,var(--orange) 42%,transparent);background:color-mix(in srgb,var(--orange) 10%,transparent)}
 .eng-crash-title{font-size:12px;font-weight:700;color:var(--orange)}
 .eng-up-btn{border-color:color-mix(in srgb,var(--accent) 45%,var(--ln))}
+.cp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.cp-chk,.cp-fs{display:flex;gap:5px}
+.cp-chk{align-items:center}
+.cp-json{max-height:110px;overflow:auto}
+.cp-fs{flex-direction:column;margin:0;min-width:0}

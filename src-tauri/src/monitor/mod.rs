@@ -319,6 +319,7 @@ pub struct MonitorEngine {
     first_scan_done: AtomicBool,
     pending_force_rescan: AtomicBool,
     webquota_usage: RwLock<Option<Arc<dyn ExternalUsageSource>>>,
+    pushed_plan_limits: Mutex<HashMap<String, LimitProviderStatus>>,
 }
 
 impl MonitorEngine {
@@ -384,6 +385,17 @@ impl MonitorEngine {
             .filter(|r| r.client_id != "lingoball" && r.client_id != "webquota")
             .collect();
 
+        let initial_pushed_plans: HashMap<String, LimitProviderStatus> = initial_snap
+            .limits
+            .iter()
+            .filter(|lim| {
+                crate::config::is_valid_plan_provider_id(&lim.id)
+                    && lim.credential_source == "browser_push"
+                    && lim.status == "ok"
+            })
+            .map(|lim| (lim.id.clone(), lim.clone()))
+            .collect();
+
         Self {
             snapshot: RwLock::new(initial_snap),
             last_live_records: RwLock::new(initial_live_records),
@@ -406,6 +418,7 @@ impl MonitorEngine {
             first_scan_done: AtomicBool::new(false),
             pending_force_rescan: AtomicBool::new(false),
             webquota_usage: RwLock::new(None),
+            pushed_plan_limits: Mutex::new(initial_pushed_plans),
         }
     }
 
@@ -458,7 +471,133 @@ impl MonitorEngine {
         self.last_self_sync_ms.store(0, Ordering::Relaxed);
     }
 
+    pub fn upsert_pushed_plan_limit(
+        &self,
+        mut status: LimitProviderStatus,
+    ) -> Result<MonitorSnapshot, String> {
+        let norm_id = status.id.trim().to_ascii_lowercase();
+        if !crate::config::is_valid_plan_provider_id(&norm_id) {
+            return Err(
+                "仅允许 webplan- 或 plan- 前缀的合法套餐 ID（限 48 字符内小写字母/数字/-/_）"
+                    .into(),
+            );
+        }
+        status.id = norm_id.clone();
+        if status.updated_at_ms == 0 {
+            status.updated_at_ms = now_unix_ms();
+        }
+
+        const MAX_PUSHED_PLANS: usize = 32;
+        let evicted_id: Option<String> = {
+            let mut map = self
+                .pushed_plan_limits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut evicted = None;
+            if !map.contains_key(&norm_id) && map.len() >= MAX_PUSHED_PLANS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                    evicted = Some(oldest_key);
+                }
+            }
+            map.insert(norm_id.clone(), status.clone());
+            evicted
+        };
+
+        let today_date = current_local_stamp().date;
+        let now_ms = now_unix_ms();
+        let lb_today_tokens = self.last_lingoball_today_tokens.load(Ordering::Relaxed);
+        let snap = {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            if let Some(ref ev) = evicted_id {
+                g.limits.retain(|l| l.id != *ev);
+            }
+            if let Some(existing) = g.limits.iter_mut().find(|l| l.id == norm_id) {
+                if existing.credential_source == "browser_push" {
+                    *existing = status;
+                }
+            } else {
+                g.limits.push(status);
+            }
+            let fx = g.usd_to_cny;
+            sort_limits_soonest_first(&mut g.limits, fx);
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let ds = {
+                let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
+                tr.ingest_limits_for_date(&g.limits, &today_date, now_ms);
+                tr.snapshot_for_date(&today_date, today_cost_usd, fx)
+            };
+            g.daily_spend = ds;
+            g.clone()
+        };
+        let mut disk_snap = snap.clone();
+        disk_snap.loading = false;
+        self.persist_cache(&disk_snap);
+        Ok(snap)
+    }
+
+    pub fn remove_pushed_plan_limit(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<LimitProviderStatus>, String> {
+        let norm_id = provider_id.trim().to_ascii_lowercase();
+        if !crate::config::is_valid_plan_provider_id(&norm_id) {
+            return Err("仅允许移除 webplan- 或 plan- 前缀的推送套餐 ID".into());
+        }
+        let removed = {
+            let mut map = self
+                .pushed_plan_limits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.remove(&norm_id)
+        };
+        if removed.is_some() {
+            let snap = {
+                let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+                g.limits.retain(|l| l.id != norm_id);
+                g.clone()
+            };
+            let mut disk_snap = snap;
+            disk_snap.loading = false;
+            self.persist_cache(&disk_snap);
+        }
+        Ok(removed)
+    }
+
+    pub fn list_pushed_plan_limits(&self) -> Vec<LimitProviderStatus> {
+        let map = self
+            .pushed_plan_limits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut items: Vec<LimitProviderStatus> = map.values().cloned().collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        items
+    }
+
     pub fn update_limits(&self, mut limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
+        let pushed_snapshot = self.list_pushed_plan_limits();
+        for pushed in pushed_snapshot {
+            if !crate::config::is_valid_plan_provider_id(&pushed.id) {
+                continue;
+            }
+            if let Some(existing) = limits.iter_mut().find(|l| l.id == pushed.id) {
+                // Only merge pushed snapshots onto browser_push entries; never overwrite
+                // configured non-browser_push probes (`custom_plan` / `manual` / `local_auto`).
+                if existing.credential_source == "browser_push"
+                    && (pushed.updated_at_ms >= existing.updated_at_ms
+                        || existing.status == "unavailable"
+                        || existing.status == "unconfigured")
+                {
+                    *existing = pushed;
+                }
+            } else {
+                limits.push(pushed);
+            }
+        }
         let today_date = current_local_stamp().date;
         let now_ms = now_unix_ms();
         let lb_today_tokens = self.last_lingoball_today_tokens.load(Ordering::Relaxed);
@@ -3622,4 +3761,117 @@ pub(crate) fn should_preserve_cached_snapshot(
         })
         .unwrap_or(false);
     has_daily || has_external_models
+}
+
+#[cfg(test)]
+mod pushed_plan_tests {
+    use super::*;
+
+    fn sample_pushed(id: &str, label: &str, bal: f64) -> LimitProviderStatus {
+        LimitProviderStatus {
+            id: id.into(),
+            label: label.into(),
+            status: "ok".into(),
+            plan_label: Some("Plus".into()),
+            windows: vec![LimitWindowItem {
+                label: "7天窗口".into(),
+                used_percent: 40.0,
+                remaining_percent: 60.0,
+                reset_at_unix: None,
+                reset_text: String::new(),
+                balance_text: Some(format!("${:.2}", bal)),
+                burn_rate_per_hour: None,
+            }],
+            error_message: None,
+            updated_at_ms: 1_700_000_000_000,
+            has_credential: true,
+            credential_source: "browser_push".into(),
+            unavailable_reason: None,
+            billing_mode: "subscription".into(),
+            native_balance: Some(bal),
+            native_currency: Some("USD".into()),
+            cred_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn pushed_plan_limits_enforces_prefix_and_survives_update_limits() {
+        let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
+
+        // Reject built-in or malformed IDs
+        assert!(engine
+            .upsert_pushed_plan_limit(sample_pushed("claude", "Bad", 1.0))
+            .is_err());
+        assert!(engine
+            .upsert_pushed_plan_limit(sample_pushed("dsh-prov-1", "Bad", 1.0))
+            .is_err());
+        assert!(engine
+            .upsert_pushed_plan_limit(sample_pushed("plan-", "Empty", 1.0))
+            .is_err());
+        assert!(engine
+            .upsert_pushed_plan_limit(sample_pushed("webplan-bad/id", "Slash", 1.0))
+            .is_err());
+        assert!(engine.remove_pushed_plan_limit("claude").is_err());
+
+        // Accept webplan- and plan-
+        let snap1 = engine
+            .upsert_pushed_plan_limit(sample_pushed("webplan-opendesign", "OpenDesign", 6.75))
+            .expect("upsert webplan");
+        assert!(snap1.limits.iter().any(|l| l.id == "webplan-opendesign"));
+
+        let snap2 = engine
+            .upsert_pushed_plan_limit(sample_pushed("plan-ark", "Ark", 20.0))
+            .expect("upsert plan");
+        assert_eq!(engine.list_pushed_plan_limits().len(), 2);
+        assert!(snap2.limits.iter().any(|l| l.id == "plan-ark"));
+
+        // update_limits preserves pushed plans even when caller doesn't include them
+        let after_update = engine.update_limits(default_unconfigured_limits());
+        assert!(after_update.limits.iter().any(|l| l.id == "webplan-opendesign"));
+        assert!(after_update.limits.iter().any(|l| l.id == "plan-ark"));
+
+        // Remove cleans both store and snapshot
+        let removed = engine
+            .remove_pushed_plan_limit("webplan-opendesign")
+            .expect("remove ok");
+        assert!(removed.is_some());
+        assert_eq!(engine.list_pushed_plan_limits().len(), 1);
+        assert!(engine
+            .get_snapshot()
+            .limits
+            .iter()
+            .all(|l| l.id != "webplan-opendesign"));
+
+        // Pushed plan must NOT overwrite an active non-browser_push custom_plan probe in update_limits
+        let mut custom_probe = sample_pushed("plan-ark", "Ark API Probe", 88.0);
+        custom_probe.credential_source = "custom_plan".into();
+        custom_probe.updated_at_ms = 1_600_000_000_000; // older than pushed
+        let after_probe = engine.update_limits(vec![custom_probe]);
+        let ark = after_probe
+            .limits
+            .iter()
+            .find(|l| l.id == "plan-ark")
+            .expect("ark present");
+        assert_eq!(ark.credential_source, "custom_plan");
+        assert_eq!(ark.native_balance, Some(88.0));
+
+        // Evicting oldest pushed plan at 32-item cap also removes it from snapshot.limits (no ghost card)
+        let evict_engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
+        for i in 0..33u64 {
+            let mut p = sample_pushed(&format!("webplan-site-{}", i), &format!("Site {}", i), 10.0);
+            p.updated_at_ms = 1_700_000_000_000 + i;
+            evict_engine.upsert_pushed_plan_limit(p).expect("upsert");
+        }
+        assert_eq!(evict_engine.list_pushed_plan_limits().len(), 32);
+        assert!(evict_engine
+            .get_snapshot()
+            .limits
+            .iter()
+            .all(|l| l.id != "webplan-site-0"));
+        assert!(evict_engine
+            .get_snapshot()
+            .limits
+            .iter()
+            .any(|l| l.id == "webplan-site-32"));
+    }
 }

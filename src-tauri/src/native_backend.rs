@@ -1,5 +1,6 @@
 use crate::approval_flow::approval_payload_from_request;
-use crate::events::{emit_ball_state, EVENT_APPROVAL_REQUEST};
+use crate::events::{emit_ball_state, EVENT_APPROVAL_REQUEST, EVENT_MONITOR_UPDATED};
+use crate::monitor::LimitProviderStatus;
 use crate::native_host::NativeControlBackend;
 use crate::security::approval::{ApprovalGate, ApprovalRequest};
 use crate::state::AppRuntimeState;
@@ -103,6 +104,18 @@ impl NativeControlBackend for LingoNativeBackend {
 
     fn cancel_note(&self, id: &str) -> bool {
         self.state.owner_notes.cancel(id)
+    }
+
+    fn push_plan_quota(&self, mut status: LimitProviderStatus) -> Result<u64, String> {
+        if status.updated_at_ms == 0 {
+            status.updated_at_ms = crate::monitor::limits::now_unix_ms();
+        }
+        let updated_at_ms = status.updated_at_ms;
+        let snap = self.state.monitor.upsert_pushed_plan_limit(status)?;
+        if let Some(ref app) = self.app {
+            let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        }
+        Ok(updated_at_ms)
     }
 
     fn handle_private_native_op(

@@ -4209,3 +4209,92 @@ test('Lucian UX/UI Prompt (#008,#013,#039,#046,#047,#435,#471,#472): formatters,
     pal.close();
   });
 });
+
+test('custom API plan IPC signatures, helpers, and browser_push/panel UI contracts', async () => {
+  const { applyTestResultToDraft, buildCustomPlanId, createEmptyCustomPlan } = await import('./home_cards.ts');
+  const typesSrc = readFileSync(new URL('../shared/ipc/types.ts', import.meta.url), 'utf8');
+  const clientSrc = readFileSync(new URL('../shared/ipc/client.ts', import.meta.url), 'utf8');
+  const homeCardsSrc = readFileSync(new URL('./home_cards.ts', import.meta.url), 'utf8');
+  const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
+
+  for (const method of [
+    ipc.listCustomApiPlans,
+    ipc.saveCustomApiPlan,
+    ipc.deleteCustomApiPlan,
+    ipc.testCustomApiPlan,
+  ]) {
+    assert.equal(typeof method, 'function');
+  }
+  assert.match(clientSrc, /list_custom_api_plans/);
+  assert.match(clientSrc, /save_custom_api_plan[\s\S]*clearSecret[\s\S]*curlText/);
+  assert.match(clientSrc, /delete_custom_api_plan[\s\S]*planId/);
+  assert.match(clientSrc, /test_custom_api_plan[\s\S]*curlText/);
+
+  for (const src of [typesSrc, clientSrc, homeCardsSrc]) {
+    assert.doesNotMatch(src, /\bany\b|@ts-ignore/);
+  }
+  assert.doesNotMatch(typesSrc, /CustomApiPlan(?:Mode|AuthKind|Unit)\s*\|\s*string/);
+  assert.doesNotMatch(typesSrc, /'GET'\s*\|\s*'POST'\s*\|\s*string/);
+  assert.match(homeCardsSrc, /cpListState:\s*'loading'\s*\|\s*'ready'\s*\|\s*'error'/);
+  assert.match(homeCardsSrc, /加载失败：/);
+  assert.match(homeCardsSrc, /'重试'/);
+  assert.match(homeCardsSrc, /网页同步/);
+  assert.match(homeCardsSrc, /同步已过期/);
+  assert.match(homeCardsSrc, /网页台\(open-design\.ai \/ 火山方舟 \/ 阿里云百炼\)/);
+  assert.doesNotMatch(panelCss.slice(panelCss.indexOf('.cp-grid')), /#[0-9a-fA-F]{3,8}\b|rgba?\(/);
+
+  // Helper unit tests
+  const id1 = buildCustomPlanId('OpenDesign Cloud', 'https://amr-api.open-design.ai/v1/snap');
+  assert.equal(id1, 'plan-opendesign-cloud');
+  const id2 = buildCustomPlanId('OpenDesign Cloud', 'https://amr-api.open-design.ai/v1/snap', new Set([id1]));
+  assert.equal(id2, 'plan-opendesign-cloud-2');
+  const cnId = buildCustomPlanId('火山方舟', '');
+  assert.match(cnId, /^plan-[a-z0-9_-]{1,43}$/);
+
+  const draft = createEmptyCustomPlan();
+  const applied = applyTestResultToDraft(draft, {
+    ok: false,
+    status: {
+      id: 'plan-preview',
+      label: 'Custom',
+      status: 'error',
+      plan_label: null,
+      windows: [],
+      error_message: '未识别协议',
+      updated_at_ms: 0,
+      has_credential: false,
+      credential_source: 'custom_plan',
+    },
+    parsed_draft: {
+      suggested_label: 'MyRelay',
+      endpoint_url: 'https://api.example.com/quota',
+      http_method: 'POST',
+      auth_kind: 'header',
+      auth_header: 'X-Api-Key',
+      has_secret: true,
+      extra_headers: { 'X-Workspace': 'ws1' },
+      request_body: '{"scope":"all"}',
+    },
+    detected_fields: {
+      plan_name_path: 'plan.tier',
+      remaining_path: 'data.remaining',
+      used_path: null,
+      total_path: 'data.limit',
+      used_percent_path: null,
+      reset_at_path: 'data.resetsAt',
+      unit: 'credits',
+      detected_preset: null,
+      field_previews: [],
+    },
+    raw_json_preview: '{"data":{"remaining":100}}',
+    error_message: '未识别协议',
+  });
+  assert.equal(applied.autoSwitchedJson, true);
+  assert.equal(applied.draft.mode, 'json');
+  assert.equal(applied.draft.label, 'MyRelay');
+  assert.equal(applied.draft.endpoint_url, 'https://api.example.com/quota');
+  assert.equal(applied.draft.http_method, 'POST');
+  assert.equal(applied.draft.auth_header, 'X-Api-Key');
+  assert.equal(applied.draft.remaining_path, 'data.remaining');
+  assert.equal(applied.draft.unit, 'credits');
+});

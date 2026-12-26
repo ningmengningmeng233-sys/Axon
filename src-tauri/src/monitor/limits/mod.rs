@@ -1,13 +1,14 @@
 mod antigravity;
 mod claude;
 mod codex;
+pub mod custom_plans;
 mod http;
 mod keyed;
 mod local;
 mod newapi;
 mod zai;
 
-use crate::config::StoredLimitCredential;
+use crate::config::{is_valid_plan_provider_id, CustomApiPlanConfig, StoredLimitCredential};
 use crate::infra::http::is_loopback_url;
 use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
@@ -464,6 +465,30 @@ pub async fn refresh_all_limits_with_options(
     proxy_mode: &crate::config::ProxyMode,
     allow_cred_scan: bool,
 ) -> Vec<LimitProviderStatus> {
+    refresh_all_limits_with_plans(
+        stored,
+        previous,
+        target_provider,
+        enabled_providers,
+        proxy_mode,
+        allow_cred_scan,
+        &[],
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_all_limits_with_plans(
+    stored: &HashMap<String, StoredLimitCredential>,
+    previous: &[LimitProviderStatus],
+    target_provider: Option<&str>,
+    enabled_providers: &[String],
+    proxy_mode: &crate::config::ProxyMode,
+    allow_cred_scan: bool,
+    custom_plans: &[CustomApiPlanConfig],
+    pushed_plans: &[LimitProviderStatus],
+) -> Vec<LimitProviderStatus> {
     let pm = proxy_mode.clone();
     let proxy_url = tokio::task::spawn_blocking(move || {
         crate::infra::http::resolve_proxy_url(&pm)
@@ -635,8 +660,157 @@ pub async fn refresh_all_limits_with_options(
         join_all(dsh_tasks).await
     };
 
-    let (mut results, dsh_results) = tokio::join!(join_all(tasks), dsh_fut);
+    let pushed_map: HashMap<&str, &LimitProviderStatus> = pushed_plans
+        .iter()
+        .filter(|p| is_valid_plan_provider_id(&p.id))
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+
+    let non_push_custom_ids: HashSet<String> = custom_plans
+        .iter()
+        .filter(|p| {
+            p.enabled
+                && is_valid_plan_provider_id(&p.id)
+                && !p.mode.eq_ignore_ascii_case("browser_push")
+        })
+        .map(|p| p.id.clone())
+        .collect();
+
+    // Lazily build SSRF-hardened clients only when at least one active non-browser_push custom plan exists.
+    let need_safe_clients = !non_push_custom_ids.is_empty();
+    let safe_clients: Option<Result<(reqwest::Client, reqwest::Client, reqwest::Client, reqwest::Client), String>> =
+        if need_safe_clients {
+            Some((|| {
+                let sc = custom_plans::build_safe_plan_http_client(
+                    proxy_url.as_deref(),
+                    std::time::Duration::from_secs(6),
+                    http::LIMIT_TIMEOUT,
+                )?;
+                let sdc = custom_plans::build_safe_plan_http_client(
+                    None,
+                    std::time::Duration::from_secs(6),
+                    http::LIMIT_TIMEOUT,
+                )?;
+                let ssc = custom_plans::build_safe_plan_http_client(
+                    proxy_url.as_deref(),
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(4),
+                )?;
+                let ssdc = custom_plans::build_safe_plan_http_client(
+                    None,
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(4),
+                )?;
+                Ok((sc, sdc, ssc, ssdc))
+            })())
+        } else {
+            None
+        };
+
+    let mut custom_tasks = Vec::new();
+    let mut seen_custom_ids: HashSet<String> = HashSet::new();
+    for plan in custom_plans {
+        if !plan.enabled || !is_valid_plan_provider_id(&plan.id) {
+            continue;
+        }
+        if !seen_custom_ids.insert(plan.id.clone()) {
+            continue;
+        }
+        let should_run = match targeted {
+            Some(t) => plan.id == t,
+            None => {
+                enabled_set.is_empty()
+                    || enabled_set.contains(&plan.id.to_ascii_lowercase())
+                    || enabled_set.contains("custom_plans")
+            }
+        };
+        let prev_opt = prev_map.get(plan.id.as_str()).copied().cloned();
+        let pushed_opt = pushed_map.get(plan.id.as_str()).copied().cloned();
+        let plan_clone = plan.clone();
+        let secret_opt = stored.get(&plan.id).map(|c| c.secret.clone());
+        let safe_clients_clone = safe_clients.clone();
+
+        custom_tasks.push(async move {
+            if plan_clone.mode.eq_ignore_ascii_case("browser_push") {
+                if let Some(mut pushed) = pushed_opt {
+                    if pushed.label.trim().is_empty() && !plan_clone.label.trim().is_empty() {
+                        pushed.label = plan_clone.label.clone();
+                    }
+                    return pushed;
+                }
+                let mut st = make_status(
+                    &plan_clone.id,
+                    if plan_clone.label.trim().is_empty() {
+                        plan_clone.id.as_str()
+                    } else {
+                        plan_clone.label.as_str()
+                    },
+                    "unavailable",
+                    false,
+                    "browser_push".into(),
+                    "unknown",
+                );
+                st.unavailable_reason = Some(
+                    "等待伴侣扩展同步网页额度（打开控制台后点击扩展「同步当前页套餐额度」）".into(),
+                );
+                return st;
+            }
+            if !should_run {
+                if let Some(prev) = prev_opt {
+                    return prev;
+                }
+                return unconfigured(&plan_clone.id, &plan_clone.label);
+            }
+            let (cli, d_cli, s_cli, s_d_cli) = match safe_clients_clone {
+                Some(Ok(tuple)) => tuple,
+                Some(Err(e)) => {
+                    return fallback_with_cache(
+                        error_status(&plan_clone.id, &plan_clone.label, "custom_plan".into(), e),
+                        prev_opt.as_ref(),
+                    );
+                }
+                None => {
+                    return fallback_with_cache(
+                        error_status(
+                            &plan_clone.id,
+                            &plan_clone.label,
+                            "custom_plan".into(),
+                            "安全探测客户端未就绪".into(),
+                        ),
+                        prev_opt.as_ref(),
+                    );
+                }
+            };
+            let mut fresh = custom_plans::probe_custom_api_plan(
+                &cli,
+                &s_cli,
+                &plan_clone,
+                secret_opt.as_deref(),
+            )
+            .await;
+            if has_proxy
+                && !is_loopback_url(&plan_clone.endpoint_url)
+                && fresh.status == "error"
+            {
+                let direct_retry = custom_plans::probe_custom_api_plan(
+                    &d_cli,
+                    &s_d_cli,
+                    &plan_clone,
+                    secret_opt.as_deref(),
+                )
+                .await;
+                if direct_retry.status != "error" {
+                    fresh = direct_retry;
+                }
+            }
+            fallback_with_cache(fresh, prev_opt.as_ref())
+        });
+    }
+
+    let (mut results, dsh_results, custom_results) =
+        tokio::join!(join_all(tasks), dsh_fut, join_all(custom_tasks));
     results.extend(dsh_results);
+    results.extend(custom_results);
 
     if allow_cred_scan {
         let seen_ids: HashSet<String> = results.iter().map(|r| r.id.clone()).collect();
@@ -656,6 +830,25 @@ pub async fn refresh_all_limits_with_options(
             if skipped_by_scope {
                 results.push(prev.clone());
             }
+        }
+    }
+
+    // Merge browser-pushed plan snapshots (only valid `webplan-`/`plan-` IDs;
+    // never overwrite built-ins or configured non-browser_push custom probes).
+    for pushed in pushed_plans {
+        if !is_valid_plan_provider_id(&pushed.id) || non_push_custom_ids.contains(&pushed.id) {
+            continue;
+        }
+        if let Some(existing) = results.iter_mut().find(|r| r.id == pushed.id) {
+            if existing.credential_source == "browser_push"
+                && (pushed.updated_at_ms >= existing.updated_at_ms
+                    || existing.status == "unavailable"
+                    || existing.status == "unconfigured")
+            {
+                *existing = pushed.clone();
+            }
+        } else {
+            results.push(pushed.clone());
         }
     }
 
@@ -1122,5 +1315,127 @@ pub(self) mod tests {
         assert!(parsed.0.has_stdin_bridge_token);
         assert!(parsed.0.csrf.is_empty());
         assert!(parsed.0.ext_port.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_all_limits_with_plans_probes_custom_and_merges_pushed_without_losing_dsh() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"code":20000,"status":true,"data":{"totalBalance":"88.00"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut stored = HashMap::new();
+        stored.insert(
+            "plan-sf-test".to_string(),
+            StoredLimitCredential {
+                secret: "sk-sf-123".to_string(),
+                base_url: None,
+                source: "manual".to_string(),
+            },
+        );
+        let previous = vec![mk_test_lim(
+            "dsh-prov-keep",
+            "DSH · Keep",
+            "ok",
+            "payg",
+            Some(50.0),
+            None,
+            Some(12.0),
+            Some("CNY"),
+        )];
+        let custom_plans = vec![
+            CustomApiPlanConfig {
+                id: "plan-sf-test".into(),
+                label: "SF Custom".into(),
+                mode: "auto".into(),
+                endpoint_url: format!("http://{}/v1/user/info", addr),
+                auth_kind: "bearer".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            CustomApiPlanConfig {
+                id: "webplan-od".into(),
+                label: "OpenDesign".into(),
+                mode: "browser_push".into(),
+                endpoint_url: "https://open-design.ai/billing".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let pushed_plans = vec![
+            mk_test_lim(
+                "webplan-od",
+                "OpenDesign Cloud",
+                "ok",
+                "subscription",
+                Some(25.0),
+                None,
+                Some(6.75),
+                Some("USD"),
+            ),
+            // Pushed snapshot with same ID as an active `auto` probe must NOT overwrite probe result
+            {
+                let mut spoof = mk_test_lim(
+                    "plan-sf-test",
+                    "Spoofed Push",
+                    "ok",
+                    "payg",
+                    Some(10.0),
+                    None,
+                    Some(999.0),
+                    Some("USD"),
+                );
+                spoof.updated_at_ms = u64::MAX;
+                spoof
+            },
+            // Malicious built-in overwrite attempt must be ignored
+            mk_test_lim("claude", "Hijacked", "ok", "subscription", Some(99.0), None, None, None),
+        ];
+
+        let res = refresh_all_limits_with_plans(
+            &stored,
+            &previous,
+            Some("plan-sf-test"),
+            &[],
+            &crate::config::ProxyMode::Direct,
+            true,
+            &custom_plans,
+            &pushed_plans,
+        )
+        .await;
+
+        let sf = res.iter().find(|r| r.id == "plan-sf-test").expect("sf present");
+        assert_eq!(sf.status, "ok");
+        assert_eq!(sf.native_balance, Some(88.0));
+
+        let od = res.iter().find(|r| r.id == "webplan-od").expect("pushed od present");
+        assert_eq!(od.status, "ok");
+        assert_eq!(od.native_balance, Some(6.75));
+
+        let dsh = res.iter().find(|r| r.id == "dsh-prov-keep").expect("dsh preserved");
+        assert_eq!(dsh.native_balance, Some(12.0));
+
+        let claude = res.iter().find(|r| r.id == "claude").expect("claude present");
+        assert_ne!(claude.label, "Hijacked");
+
+        srv.abort();
     }
 }
