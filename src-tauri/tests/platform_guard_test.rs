@@ -1,4 +1,4 @@
-use lingoball_v2_lib::platform::default_driver;
+use axon_desktop_lib::platform::default_driver;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -94,7 +94,7 @@ fn fullscreen_check_and_power_resume_registration_are_safe() {
 #[cfg(windows)]
 #[test]
 fn ball_expand_geometry_shifts_left_on_right_dock_restores_and_is_idempotent() {
-    use lingoball_v2_lib::platform::compute_ball_expand_geometry_for_tier;
+    use axon_desktop_lib::platform::compute_ball_expand_geometry_for_tier;
 
     let work = (0, 0, 1920, 1040);
 

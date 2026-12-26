@@ -91,9 +91,22 @@ impl AppRuntimeState {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| root.display().to_string());
-        let lingo_dir = root.join(".lingo");
-        let ignore_path = lingo_dir.join("ignore");
-        let rules_path = lingo_dir.join("rules.md");
+        let axon_dir = root.join(".axon");
+        let legacy_dir = root.join(".lingo");
+        let axon_ignore = axon_dir.join("ignore");
+        let legacy_ignore = legacy_dir.join("ignore");
+        let ignore_path = if axon_ignore.is_file() || !legacy_ignore.is_file() {
+            axon_ignore
+        } else {
+            legacy_ignore
+        };
+        let axon_rules = axon_dir.join("rules.md");
+        let legacy_rules = legacy_dir.join("rules.md");
+        let rules_path = if axon_rules.is_file() || !legacy_rules.is_file() {
+            axon_rules.clone()
+        } else {
+            legacy_rules.clone()
+        };
         let ignore_exists = ignore_path.is_file();
         let rules_exists = rules_path.is_file();
         let ignore_text = if ignore_exists {
@@ -107,7 +120,8 @@ impl AppRuntimeState {
             String::new()
         };
         let active_rules_source = [
-            (".lingo/rules.md", rules_path),
+            (".axon/rules.md", axon_rules),
+            (".lingo/rules.md", legacy_rules),
             ("AGENTS.md", root.join("AGENTS.md")),
             ("CLAUDE.md", root.join("CLAUDE.md")),
         ]
@@ -135,9 +149,9 @@ impl AppRuntimeState {
         let _change = self.lock_workspace_change();
         let current_ws = self.active_workspace();
         let root = current_ws.path_guard.canonical_root().to_path_buf();
-        let lingo_dir = root.join(".lingo");
-        std::fs::create_dir_all(&lingo_dir)?;
-        crate::config::atomic_write_bytes(&lingo_dir.join("ignore"), ignore_text.as_bytes())?;
+        let axon_dir = root.join(".axon");
+        std::fs::create_dir_all(&axon_dir)?;
+        crate::config::atomic_write_bytes(&axon_dir.join("ignore"), ignore_text.as_bytes())?;
         let new_guard = build_guard(
             &root,
             &self.config.read().unwrap_or_else(|p| p.into_inner()),
@@ -151,9 +165,9 @@ impl AppRuntimeState {
         });
         self.mcp_service.hot_swap_path_guard(new_guard);
 
-        crate::config::atomic_write_bytes(&lingo_dir.join("rules.md"), rules_text.as_bytes())?;
+        crate::config::atomic_write_bytes(&axon_dir.join("rules.md"), rules_text.as_bytes())?;
         self.log_vault
-            .emit_log("INFO", "rules", "Updated .lingo/ignore and .lingo/rules.md");
+            .emit_log("INFO", "rules", "Updated .axon/ignore and .axon/rules.md");
         self.get_workspace_rules()
     }
 

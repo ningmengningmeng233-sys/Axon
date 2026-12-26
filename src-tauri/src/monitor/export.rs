@@ -156,7 +156,7 @@ struct ExportJsonEnvelope<'a> {
 
 pub fn format_usage_json(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> String {
     let payload = ExportJsonEnvelope {
-        app: "LingoHub",
+        app: "Axon",
         period,
         currency: snapshot.currency,
         usd_to_cny: snapshot.usd_to_cny,
@@ -273,7 +273,7 @@ pub fn format_usage_html(snapshot: &MonitorSnapshot, period: UsagePeriodKey) -> 
       <tbody>{model_rows}</tbody>
     </table>
   </section>
-  <footer>由 智枢 (LingoHub) 本地生成 · 仅包含用量统计，不含任何密钥或对话内容</footer>
+  <footer>由 智枢 (Axon) 本地生成 · 仅包含用量统计，不含任何密钥或对话内容</footer>
 </div>
 </body>
 </html>
@@ -353,7 +353,7 @@ mod tests {
 
         let json_str = format_usage_json(&snap, UsagePeriodKey::Today);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["app"], "LingoHub");
+        assert_eq!(parsed["app"], "Axon");
         assert_eq!(parsed["summary"]["total_tokens"], 10000);
 
         let html = format_usage_html(&snap, UsagePeriodKey::Today);

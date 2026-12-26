@@ -20,7 +20,7 @@ pub struct ExternalRelayIdentity {
 /// Binds a `127.0.0.1:<port>` TCP listener with `SO_EXCLUSIVEADDRUSE` on Windows
 /// (preventing port hijacking / dual-bind) and without `SO_REUSEADDR` on Unix.
 pub fn bind_exclusive_loopback(port: u16) -> Result<TcpListener, String> {
-    lingo_core::net_hygiene::bind_exclusive_v4([127, 0, 0, 1], port)
+    axon_core::net_hygiene::bind_exclusive_v4([127, 0, 0, 1], port)
         .map_err(|e| format!("独占绑定 127.0.0.1:{} 失败: {}", port, e))
 }
 

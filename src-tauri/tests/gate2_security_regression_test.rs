@@ -1,16 +1,16 @@
-use lingoball_v2_lib::config::compute_workspace_id;
-use lingoball_v2_lib::log_vault::LogVault;
-use lingoball_v2_lib::mcp::auth::AuthContext;
-use lingoball_v2_lib::mcp::server::{
+use axon_desktop_lib::config::compute_workspace_id;
+use axon_desktop_lib::log_vault::LogVault;
+use axon_desktop_lib::mcp::auth::AuthContext;
+use axon_desktop_lib::mcp::server::{
     start_mcp_http_server_with_runtimes, PinkyProxyRuntime,
 };
-use lingoball_v2_lib::mcp::tools::{LingoMcpService, McpToolsPolicy};
-use lingoball_v2_lib::security::approval::{
+use axon_desktop_lib::mcp::tools::{AxonMcpService, McpToolsPolicy};
+use axon_desktop_lib::security::approval::{
     ApprovalGate, ApprovalKind, ApprovalRequest, VerifiedApprovalFacts,
 };
-use lingoball_v2_lib::security::checkpoint::CheckpointStore;
-use lingoball_v2_lib::security::cmd_guard::{CmdGuard, RiskLevel};
-use lingoball_v2_lib::security::path_guard::PathGuard;
+use axon_desktop_lib::security::checkpoint::CheckpointStore;
+use axon_desktop_lib::security::cmd_guard::{CmdGuard, RiskLevel};
+use axon_desktop_lib::security::path_guard::PathGuard;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,12 +34,12 @@ fn is_git_hook_and_is_absolute_redline_collapse_parent_traversal() {
 }
 
 #[tokio::test]
-async fn full_auto_run_command_blocks_git_hook_traversal_and_lingo_config() {
+async fn full_auto_run_command_blocks_git_hook_traversal_and_axon_config() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
     std::fs::create_dir_all(root.join(".git/sub")).unwrap();
-    std::fs::create_dir_all(root.join(".lingo")).unwrap();
+    std::fs::create_dir_all(root.join(".axon")).unwrap();
 
     let pg = PathGuard::new(root).unwrap();
     assert_eq!(
@@ -48,9 +48,9 @@ async fn full_auto_run_command_blocks_git_hook_traversal_and_lingo_config() {
         "command targeting .git/sub/../hooks/* must classify as Red"
     );
     assert_eq!(
-        CmdGuard::classify("echo evil > .lingo/ignore", &pg).level,
+        CmdGuard::classify("echo evil > .axon/ignore", &pg).level,
         RiskLevel::Red,
-        "command targeting .lingo/ignore must classify as Red"
+        "command targeting .axon/ignore must classify as Red"
     );
 
     let gate = ApprovalGate::new_for_test(
@@ -61,10 +61,10 @@ async fn full_auto_run_command_blocks_git_hook_traversal_and_lingo_config() {
     let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(|_| {});
     let lv = LogVault::new(&root.join("logs"), 100).unwrap();
     let cp = CheckpointStore::new(&root.join("cp"), 1024 * 1024).unwrap();
-    let drv = lingoball_v2_lib::platform::default_driver();
-    let jobs = lingoball_v2_lib::fs_ops::jobs::JobManager::new(drv);
+    let drv = axon_desktop_lib::platform::default_driver();
+    let jobs = axon_desktop_lib::fs_ops::jobs::JobManager::new(drv);
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             root,
             false,
             McpToolsPolicy::default(),
@@ -97,7 +97,7 @@ async fn full_auto_run_command_blocks_git_hook_traversal_and_lingo_config() {
 
     for (id, cmd) in [
         (1, "echo PWNED_HOOK > .git/sub/../hooks/pwned-hook"),
-        (2, "echo PWNED_LINGO > .lingo/ignore"),
+        (2, "echo PWNED_AXON > .axon/ignore"),
     ] {
         let _ = client
             .post(&mcp_url)
@@ -122,8 +122,8 @@ async fn full_auto_run_command_blocks_git_hook_traversal_and_lingo_config() {
         "full_auto must NOT auto-execute command writing .git/hooks via `..` traversal"
     );
     assert!(
-        !root.join(".lingo/ignore").exists(),
-        "full_auto must NOT auto-execute command writing .lingo/ignore"
+        !root.join(".axon/ignore").exists(),
+        "full_auto must NOT auto-execute command writing .axon/ignore"
     );
 
     srv.shutdown().await;
@@ -144,10 +144,10 @@ async fn move_path_from_git_hook_requires_redline_approval_even_when_trusted() {
     let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(|_| {});
     let lv = LogVault::new(&root.join("logs"), 100).unwrap();
     let cp = CheckpointStore::new(&root.join("cp"), 1024 * 1024).unwrap();
-    let drv = lingoball_v2_lib::platform::default_driver();
-    let jobs = lingoball_v2_lib::fs_ops::jobs::JobManager::new(drv);
+    let drv = axon_desktop_lib::platform::default_driver();
+    let jobs = axon_desktop_lib::fs_ops::jobs::JobManager::new(drv);
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             root,
             false,
             McpToolsPolicy::default(),
@@ -275,10 +275,10 @@ async fn full_auto_blocks_delete_git_dir_and_move_into_git_dir() {
     let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(|_| {});
     let lv = LogVault::new(&root.join("logs"), 100).unwrap();
     let cp = CheckpointStore::new(&root.join("cp"), 1024 * 1024).unwrap();
-    let drv = lingoball_v2_lib::platform::default_driver();
-    let jobs = lingoball_v2_lib::fs_ops::jobs::JobManager::new(drv);
+    let drv = axon_desktop_lib::platform::default_driver();
+    let jobs = axon_desktop_lib::fs_ops::jobs::JobManager::new(drv);
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             root,
             false,
             McpToolsPolicy::default(),

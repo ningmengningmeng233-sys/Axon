@@ -1,8 +1,9 @@
 //! Cross-process graceful exit handshake via Windows Named Kernel Event
-//! (`Local\LingoHubGracefulExit`), eliminating abrupt `taskkill /F` / `Stop-Process -Force`
+//! (`Local\AxonGracefulExit`), eliminating abrupt `taskkill /F` / `Stop-Process -Force`
 //! during portable hot-swaps, upgrades, and uninstalls.
 
-pub const GRACEFUL_EXIT_EVENT_NAME: &str = "Local\\LingoHubGracefulExit";
+pub const GRACEFUL_EXIT_EVENT_NAME: &str = "Local\\AxonGracefulExit";
+pub const LEGACY_GRACEFUL_EXIT_EVENT_NAME: &str = "Local\\LingoHubGracefulExit";
 
 #[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -41,9 +42,17 @@ pub fn signal_named_exit_event(event_name: &str) -> bool {
     }
 }
 
-/// Spawns a background listener thread waiting on `Local\LingoHubGracefulExit`.
+/// Signals both `Local\AxonGracefulExit` and legacy `Local\LingoHubGracefulExit` so hot-swaps
+/// across versions terminate running instances cleanly.
+pub fn signal_default_exit_events() -> bool {
+    let a = signal_named_exit_event(GRACEFUL_EXIT_EVENT_NAME);
+    let b = signal_named_exit_event(LEGACY_GRACEFUL_EXIT_EVENT_NAME);
+    a || b
+}
+
+/// Spawns a background listener thread waiting on `Local\AxonGracefulExit`.
 /// When signaled by an installer or hot-swap script, flushes config and triggers
-/// LingoHub's standard `request_graceful_exit` teardown path.
+/// Axon's standard `request_graceful_exit` teardown path.
 pub fn spawn_graceful_exit_listener(app: tauri::AppHandle) {
     #[cfg(windows)]
     {
@@ -54,7 +63,7 @@ pub fn spawn_graceful_exit_listener(app: tauri::AppHandle) {
         };
 
         std::thread::Builder::new()
-            .name("lingohub-graceful-exit".into())
+            .name("axon-graceful-exit".into())
             .spawn(move || {
                 let wide = to_wide_null(GRACEFUL_EXIT_EVENT_NAME);
                 let Ok(handle) =
@@ -98,7 +107,7 @@ mod tests {
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
         let event_name = format!(
-            "Local\\LingoHubGracefulExitTest_{}_{}",
+            "Local\\AxonGracefulExitTest_{}_{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         );

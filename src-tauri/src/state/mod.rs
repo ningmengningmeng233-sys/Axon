@@ -17,7 +17,7 @@ use crate::mcp::{
     bridge_fingerprint::BridgeFingerprintEngine,
     owner_notes::OwnerNotesQueue,
     server::{McpServerHandle, PinkyProxyRuntime},
-    tools::LingoMcpService,
+    tools::AxonMcpService,
 };
 use crate::monitor::MonitorEngine;
 use crate::native_host::NativeControlHandle;
@@ -53,7 +53,7 @@ pub struct AppRuntimeState {
     pub(crate) log_vault: LogVault,
     pub(crate) last_logged_online: Mutex<Option<String>>,
     pub(crate) auth: Arc<AuthContext>,
-    pub(crate) mcp_service: Arc<LingoMcpService>,
+    pub(crate) mcp_service: Arc<AxonMcpService>,
     pub(crate) bridge_fp: Arc<BridgeFingerprintEngine>,
     pub(crate) dropped_files: Arc<Mutex<Vec<crate::hub::DroppedFileItem>>>,
     pub(crate) mcp_port: RwLock<u16>,
@@ -151,7 +151,7 @@ impl AppRuntimeState {
         &self.auth
     }
 
-    pub fn mcp_service(&self) -> &Arc<LingoMcpService> {
+    pub fn mcp_service(&self) -> &Arc<AxonMcpService> {
         &self.mcp_service
     }
 

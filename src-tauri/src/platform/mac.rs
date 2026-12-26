@@ -75,7 +75,7 @@ pub fn send_system_notification(title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
     let _ = std::thread::Builder::new()
-        .name("lingo-mac-notify".to_string())
+        .name("axon-mac-notify".to_string())
         .spawn(move || {
             let _ = Command::new("/usr/bin/osascript")
                 .args([
@@ -141,7 +141,7 @@ impl WakeObserver {
     }
 }
 
-tauri_nspanel::panel!(LingoBallPanel {
+tauri_nspanel::panel!(AxonPanel {
     config: {
         can_become_key_window: false,
         can_become_main_window: false,
@@ -207,7 +207,7 @@ impl PlatformDriver for MacPlatformDriver {
             let panel = match window.get_webview_panel(window.label()) {
                 Ok(existing) => existing,
                 Err(_) => window
-                    .to_panel::<LingoBallPanel>()
+                    .to_panel::<AxonPanel>()
                     .map_err(|e| AppError::Platform(format!("to_panel failed: {:?}", e)))?,
             };
             panel

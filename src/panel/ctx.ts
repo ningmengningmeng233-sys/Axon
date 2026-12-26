@@ -38,8 +38,8 @@ import { byId, domBtn, domEl as mk, evOn, setAttr } from '../shared/format.ts';
 import type { ThemePreset } from '../shared/themes.ts';
 import type { McpCopyMode } from './logic.ts';
 
-export const CUSTOM_SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
-export const DISMISSED_VER_KEY = 'lingohub.v2.dismissedVer';
+export const CUSTOM_SKIN_KEY = 'axon.v2.customSkinDataUrl';
+export const DISMISSED_VER_KEY = 'axon.v2.dismissedVer';
 
 export const TOOL_LABELS: Readonly<Record<string, string>> = {
   workspace_info: '文件夹信息',

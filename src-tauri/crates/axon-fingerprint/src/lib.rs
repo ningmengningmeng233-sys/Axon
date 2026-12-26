@@ -224,7 +224,7 @@ pub struct FingerprintProbeRequest {
     pub mode: String, // "quick" | "deep"
     pub baseline_id: Option<String>,
     #[serde(default)]
-    pub proxy_mode: Option<lingo_core::ProxyMode>,
+    pub proxy_mode: Option<axon_core::ProxyMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn baseline_store_roundtrip_works_cleanly() {
-        let dir = std::env::temp_dir().join(format!("lingohub-fp-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("axon-fp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dummy = FingerprintReport {
             digest: "FP-AABB-CCDD".into(),
@@ -1414,7 +1414,7 @@ providers:
                 api_key: Some("sk-bad".into()),
                 endpoint_id: None,
             },
-            &lingo_core::ProxyMode::Direct,
+            &axon_core::ProxyMode::Direct,
         )
         .await
         .unwrap();
@@ -1453,7 +1453,7 @@ providers:
                 api_key: Some("sk-ok".into()),
                 endpoint_id: None,
             },
-            &lingo_core::ProxyMode::Direct,
+            &axon_core::ProxyMode::Direct,
         )
         .await
         .unwrap();
@@ -1505,7 +1505,7 @@ providers:
             "openai",
             &format!("http://{}/v1", addr),
             Duration::from_secs(5),
-            Some(&lingo_core::ProxyMode::Direct),
+            Some(&axon_core::ProxyMode::Direct),
         )
         .unwrap();
         let out = send_llm_probe(
@@ -1894,7 +1894,7 @@ providers:
             model: "gpt-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(lingo_core::ProxyMode::Direct),
+            proxy_mode: Some(axon_core::ProxyMode::Direct),
         })
         .await
         .expect("sse speed test");
@@ -1948,7 +1948,7 @@ providers:
             model: "claude-sonnet-4-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(lingo_core::ProxyMode::Direct),
+            proxy_mode: Some(axon_core::ProxyMode::Direct),
         })
         .await
         .expect("anthropic sse");
@@ -1985,7 +1985,7 @@ providers:
             model: "gemini-2.5-pro".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(lingo_core::ProxyMode::Direct),
+            proxy_mode: Some(axon_core::ProxyMode::Direct),
         })
         .await
         .expect("gemini sse");
@@ -2023,7 +2023,7 @@ providers:
             model: "gpt-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(lingo_core::ProxyMode::Direct),
+            proxy_mode: Some(axon_core::ProxyMode::Direct),
         })
         .await
         .expect("partial stream returns honest non-rankable report");
@@ -2060,7 +2060,7 @@ providers:
             model: "gpt-5".into(),
             rounds: Some(1),
             max_tokens: Some(64),
-            proxy_mode: Some(lingo_core::ProxyMode::Direct),
+            proxy_mode: Some(axon_core::ProxyMode::Direct),
         })
         .await
         .expect("non-stream response");
@@ -2091,7 +2091,7 @@ providers:
             "openai",
             &format!("http://{}/v1", addr_to),
             Duration::from_secs(5),
-            Some(&lingo_core::ProxyMode::Direct),
+            Some(&axon_core::ProxyMode::Direct),
         )
         .unwrap();
         let round_to = run_single_speed_round_with_timeout(

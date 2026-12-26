@@ -30,7 +30,7 @@ pub(super) fn run_setup(
     #[cfg(all(not(debug_assertions), feature = "custom-protocol"))]
     if let Err(reason) = crate::integrity::verify_embedded_bundle_integrity(app.handle()) {
         crate::platform::show_fatal_error(
-            "智枢 试验版完整性校验失败",
+            "智枢完整性校验失败",
             &format!(
                 "{}\n检测到程序资源或品牌标识已被篡改，请获取原版程序后运行。",
                 reason

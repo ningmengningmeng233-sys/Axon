@@ -59,7 +59,7 @@ test('scanBufferPrivacy table-driven matrix across ASCII, UTF-16LE even/odd offs
   const cases = [
     {
       name: 'clean binary buffer has 0 hits',
-      buf: makeAsciiBuf('LingoHub v2.3.0 /s/src-tauri/src/main.rs /h/.cargo/registry'),
+      buf: makeAsciiBuf('Axon v2.3.0 /s/src-tauri/src/main.rs /h/.cargo/registry'),
       expectOk: true,
       expectNeedles: [],
     },
@@ -171,7 +171,7 @@ test('scanBufferPrivacy table-driven matrix across ASCII, UTF-16LE even/odd offs
 });
 
 test('deepBinaryPrivacyScan and CLI print matched needle names on leak and pass on clean binary', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lingo-bin-privacy-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-bin-privacy-'));
   try {
     const cleanBin = path.join(tmpDir, 'clean.bin');
     fs.writeFileSync(cleanBin, Buffer.concat([

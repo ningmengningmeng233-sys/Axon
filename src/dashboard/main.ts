@@ -275,7 +275,7 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   Object.assign(hooks, { renderAll, triggerRefresh, loadSessions, updateHeader: updateHeaderStatus, openSessions: openSessionsSync });
-  installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
+  installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢'] });
 
   const overviewPane = byId('overviewPane');
   const mountHost = (id: string, hidden = false) => {
@@ -433,8 +433,8 @@ async function boot(): Promise<void> {
     }
   };
   evOn(document, 'visibilitychange', onVisibilityChange);
-  const onError = (ev: ErrorEvent) => console.error('[LingoHub dashboard error]', ev.message);
-  const onUnhandledRejection = (ev: PromiseRejectionEvent) => console.error('[LingoHub dashboard rejection]', ev.reason);
+  const onError = (ev: ErrorEvent) => console.error('[Axon dashboard error]', ev.message);
+  const onUnhandledRejection = (ev: PromiseRejectionEvent) => console.error('[Axon dashboard rejection]', ev.reason);
   evOn(window, 'error', onError);
   evOn(window, 'unhandledrejection', onUnhandledRejection);
 

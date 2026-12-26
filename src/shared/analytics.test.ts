@@ -191,10 +191,10 @@ test('middleEllipsisModel preserves tier suffixes, decodeWorkspaceSlug handles s
 
   assert.equal(isUnassignedWorkspace('__unassigned_workspace__'), true);
   assert.equal(isUnassignedWorkspace('Unknown Workspace'), true);
-  assert.equal(isUnassignedWorkspace('LingoBall-v2'), false);
+  assert.equal(isUnassignedWorkspace('Axon'), false);
 
   assert.equal(decodeWorkspaceSlug('__unassigned_workspace__'), '未归类文件夹');
-  assert.equal(decodeWorkspaceSlug('c-users-dev-desktop-lingoball-v2'), 'lingoball-v2');
+  assert.equal(decodeWorkspaceSlug('c-users-dev-desktop-axon-app'), 'axon-app');
   assert.equal(decodeWorkspaceSlug('C:\\Projects\\MyApp'), 'MyApp');
 
   const unassignedProj = formatWorkspaceProjectName('__unassigned_workspace__', '__unassigned_workspace__', null);

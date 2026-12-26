@@ -1,6 +1,6 @@
-use lingoball_v2_lib::hub::DroppedFileItem;
-use lingoball_v2_lib::mcp::{
-    auth::AuthContext, server::start_mcp_http_server, tools::LingoMcpService,
+use axon_desktop_lib::hub::DroppedFileItem;
+use axon_desktop_lib::mcp::{
+    auth::AuthContext, server::start_mcp_http_server, tools::AxonMcpService,
 };
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +27,7 @@ fn extract_mcp_json(content_type: &str, body: &str) -> serde_json::Value {
 async fn e2e_local_mcp_13_tools_sse_keepalive_and_manage_job() {
     let ws = tempfile::tempdir().unwrap();
     let svc = Arc::new(
-        LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
+        AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
     );
     let dropped_store = Arc::new(Mutex::new(vec![DroppedFileItem {
         path: ws.path().join("demo.png").display().to_string(),

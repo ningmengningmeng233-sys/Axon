@@ -303,9 +303,9 @@ impl ApprovalGate {
     }
 
     fn build_with_env(park: Duration, remind: Duration, ttl: Duration) -> Self {
-        let park_after = apply_test_duration_override("LINGOHUB_APPROVAL_PARK_MS", park);
-        let remind_after = apply_test_duration_override("LINGOHUB_APPROVAL_REMIND_MS", remind);
-        let pass_ttl = apply_test_duration_override("LINGOHUB_APPROVAL_PASS_TTL_MS", ttl);
+        let park_after = apply_test_duration_override("AXON_APPROVAL_PARK_MS", park);
+        let remind_after = apply_test_duration_override("AXON_APPROVAL_REMIND_MS", remind);
+        let pass_ttl = apply_test_duration_override("AXON_APPROVAL_PASS_TTL_MS", ttl);
         Self::new_for_test(park_after, remind_after, pass_ttl)
     }
 
@@ -1548,21 +1548,21 @@ impl ApprovalGate {
         PathGuard::is_executable_script_or_hook(path)
             || PathGuard::lexical_segments(path)
                 .iter()
-                .any(|part| part == ".lingo")
+                .any(|part| part == ".axon" || part == ".lingo")
             || crate::security::write_policy::is_single_approval_or_blocked_path(path, false)
     }
 
-    pub(crate) fn is_lingo_or_git_hook_path(path: &Path) -> bool {
+    pub(crate) fn is_axon_or_git_hook_path(path: &Path) -> bool {
         use crate::security::path_guard::PathGuard;
         PathGuard::is_git_hook(path)
             || PathGuard::is_git_dir_or_subpath(path)
             || PathGuard::lexical_segments(path)
                 .iter()
-                .any(|part| part == ".lingo")
+                .any(|part| part == ".axon" || part == ".lingo")
     }
 
     fn is_single_approval_or_blocked_path_for_kind(kind: &ApprovalKind, path: &Path) -> bool {
-        Self::is_lingo_or_git_hook_path(path)
+        Self::is_axon_or_git_hook_path(path)
             || crate::security::write_policy::is_single_approval_or_blocked_path(
                 path,
                 matches!(kind, ApprovalKind::Delete),
@@ -1574,8 +1574,8 @@ impl ApprovalGate {
             if let Some((src, dst)) = line.split_once(" -> ") {
                 let src_p = Path::new(src.trim());
                 let dst_p = Path::new(dst.trim());
-                return Self::is_lingo_or_git_hook_path(src_p)
-                    || Self::is_lingo_or_git_hook_path(dst_p)
+                return Self::is_axon_or_git_hook_path(src_p)
+                    || Self::is_axon_or_git_hook_path(dst_p)
                     || crate::security::write_policy::is_single_approval_or_blocked_path(src_p, true)
                     || crate::security::write_policy::is_single_approval_or_blocked_path(dst_p, false);
             }
@@ -1607,7 +1607,7 @@ impl ApprovalGate {
                     || target_path.is_some_and(|p| Self::is_single_approval_or_blocked_path_for_kind(kind, p))
                     || verified_facts.files_preview.iter().any(|f| {
                         let fp = Path::new(f);
-                        Self::is_lingo_or_git_hook_path(fp)
+                        Self::is_axon_or_git_hook_path(fp)
                             || crate::security::write_policy::is_single_approval_or_blocked_path(
                                 fp,
                                 preview_is_delete,
@@ -1645,7 +1645,7 @@ impl ApprovalGate {
             let preview_is_delete = matches!(req.kind, ApprovalKind::Delete | ApprovalKind::Move);
             if req.verified_facts.files_preview.iter().any(|f| {
                 let fp = Path::new(f);
-                Self::is_lingo_or_git_hook_path(fp)
+                Self::is_axon_or_git_hook_path(fp)
                     || crate::security::write_policy::is_single_approval_or_blocked_path(
                         fp,
                         preview_is_delete,
@@ -2146,7 +2146,11 @@ fn is_high_risk_copy_move_arg(raw_arg: &str) -> bool {
         return true;
     }
     if norm_slash.contains(".git/hooks")
+        || norm_slash.contains(".axonignore")
         || norm_slash.contains(".lingoignore")
+        || norm_slash == ".axon"
+        || norm_slash.starts_with(".axon/")
+        || norm_slash.contains("/.axon/")
         || norm_slash == ".lingo"
         || norm_slash.starts_with(".lingo/")
         || norm_slash.contains("/.lingo/")
@@ -3190,8 +3194,8 @@ mod tests {
         assert!(gate.resolve("seed-yellow", true, true));
         assert!(matches!(t_cmd.await.unwrap(), ApprovalDecision::ApprovedSession { .. }));
 
-        // 1. Protected binary targets (.git/hooks, .lingo, script) must NOT be auto-approved even when trusted
-        for (idx, rel) in [".git/hooks/pre-commit", ".lingo/rules.json", "deploy.ps1"].iter().enumerate() {
+        // 1. Protected binary targets (.git/hooks, .axon/.lingo, script) must NOT be auto-approved even when trusted
+        for (idx, rel) in [".git/hooks/pre-commit", ".axon/rules.json", ".lingo/rules.json", "deploy.ps1"].iter().enumerate() {
             let dec = gate
                 .request_with_target(
                     ApprovalRequest {
@@ -4245,6 +4249,7 @@ mod tests {
             "cp safe.txt /tmp/evil.txt",
             "cp safe.txt ~/.bashrc",
             "cp safe.txt .git/hooks/pre-commit",
+            "cp safe.txt .axonignore",
             "cp safe.txt .lingoignore",
             "cp safe.txt alias:x",
             "git tag --local-u keyid v1.0",
@@ -4961,7 +4966,21 @@ mod tests {
             ),
             (
                 ApprovalRequest {
-                    id: "red-lingo".into(),
+                    id: "red-axon".into(),
+                    workspace_id: ws.into(),
+                    kind: ApprovalKind::ScriptWrite,
+                    verified_facts: VerifiedApprovalFacts {
+                        risk_level: RiskLevel::Red,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(PathBuf::from("C:/proj/.axon/rules.md")),
+                "PathGuard::is_axon_config",
+            ),
+            (
+                ApprovalRequest {
+                    id: "red-lingo-compat".into(),
                     workspace_id: ws.into(),
                     kind: ApprovalKind::ScriptWrite,
                     verified_facts: VerifiedApprovalFacts {
@@ -4971,7 +4990,7 @@ mod tests {
                     ..Default::default()
                 },
                 Some(PathBuf::from("C:/proj/.lingo/rules.md")),
-                "PathGuard::is_lingo_config",
+                "PathGuard::is_axon_config(legacy .lingo)",
             ),
             (
                 ApprovalRequest {
@@ -5059,7 +5078,7 @@ mod tests {
         assert!(gate.is_workspace_full_auto(ws));
         assert!(gate.is_workspace_trusted(ws));
 
-        // 6. FileWrite / Delete / Move targeting .lingo, .git/hooks (including `..` traversal), or RiskLevel::Red
+        // 6. FileWrite / Delete / Move targeting .axon / .lingo, .git/hooks (including `..` traversal), or RiskLevel::Red
         // MUST NEVER fall back to `ws_trusted` / `kind_granted` under full_auto or trusted_workspace!
         for (idx, (kind, tpath, risk)) in [
             (
@@ -5069,7 +5088,7 @@ mod tests {
             ),
             (
                 ApprovalKind::Delete,
-                Some(PathBuf::from("C:/proj/.lingo/sub/../ignore")),
+                Some(PathBuf::from("C:/proj/.axon/sub/../ignore")),
                 RiskLevel::Yellow,
             ),
             (

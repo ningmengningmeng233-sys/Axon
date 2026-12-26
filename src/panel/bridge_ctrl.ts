@@ -558,7 +558,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
     }
 
     let legacyImported = false;
-    try { legacyImported = localStorage.getItem('lingohub.v2.legacyImported') === '1'; } catch {}
+    try { legacyImported = localStorage.getItem('axon.v2.legacyImported') === '1'; } catch {}
     setHid('legacy-banner', snap.has_ngrok_token || snap.has_cf_token || legacyImported);
     document.querySelectorAll<HTMLInputElement>('input[name="tunnel"]').forEach((r) => { r.checked = r.value === cfg.tunnel_kind; });
     document.querySelectorAll<HTMLButtonElement>('.ch-menu-item').forEach((b) => { b.classList.toggle('active', b.dataset.ch === cfg.tunnel_kind); });
@@ -829,7 +829,7 @@ export function initBridgeCtrl(ctx: PanelCtx): void {
   onClick('btn-import-legacy', () => {
     void ipc.applyLegacyImport().then((o) => {
       s.dDirty = false;
-      try { localStorage.setItem('lingohub.v2.legacyImported', '1'); } catch {}
+      try { localStorage.setItem('axon.v2.legacyImported', '1'); } catch {}
       commit(o.snapshot);
       const p = [o.workspace_applied && '文件夹', o.tunnel_applied && '连接线路', o.secrets_imported && '连接密码'].filter(Boolean);
       const msg = p.length ? `已导入：${p.join('、')}` : '未发现需覆盖项';

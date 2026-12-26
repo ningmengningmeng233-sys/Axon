@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const APP_FOLDER_NAME = '智枢试验版';
+export const APP_FOLDER_NAME = '智枢';
 export const EXT_FOLDER_NAME = '智枢-网页桥扩展';
 export const MAX_LITE_ZIP_BYTES = 6 * 1024 * 1024; // 6,291,456 bytes (6 MiB, full-capability public portable)
 const TUTORIAL_ALLOWED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.txt']);
@@ -37,7 +37,7 @@ export const FORBIDDEN_PATTERNS = [
 
 export const LITE_ONLY_FORBIDDEN_PATTERNS = [
   { name: 'pinky_in_lite', re: /(?:^|\/)pinky(?:\.exe|ctl|$|\/)/i },
-  { name: 'gemini_ext_in_lite', re: /(?:gemini-extension|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|lingohub-gemini|bridge_overlay\.js|manifest\.(?:chromium|firefox)\.json)/i },
+  { name: 'gemini_ext_in_lite', re: /(?:gemini-extension|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|axon-web-bridge|lingohub-gemini|bridge_overlay\.js|manifest\.(?:chromium|firefox)\.json)/i },
   { name: 'react_in_lite', re: /(?:^|\/)react(?:-dom)?(?:\.min|\.production)?\.js$/i },
   { name: 'webp_encoder_in_lite', re: /(?:cwebp|dwebp|libwebp|webp[-_]?enc)/i },
   { name: 'gemini_web2api_go_in_lite', re: /(?:^|\/)gemini-web2api-go(?:\.exe|$|\/)/i },
@@ -48,7 +48,7 @@ export const LITE_ONLY_FORBIDDEN_PATTERNS = [
 ];
 
 export function isLegacyReleaseArtifact(entryName) {
-  return /^(LingoBall-v2-.*|LingoHub-v.*-win-x64-portable-.*|智枢试验版-.*|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展)\.(zip|zip\.sha256)$/i.test(entryName);
+  return /^(LingoBall-v2-.*|LingoHub-.*|智枢试验版-.*|智枢-v.*-Windows.*|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展)\.(zip|zip\.sha256)$/i.test(entryName);
 }
 
 function buildDynamicRemapFlags(root) {
@@ -202,10 +202,10 @@ export function packageStagedBatch({
   let preserveStagingForBackup = false;
 
   try {
-    const sums = [`${sha256File(exePath, fsOps)}  LingoHub.exe`];
+    const sums = [`${sha256File(exePath, fsOps)}  Axon.exe`];
 
     // 1. Build & validate LITE ZIP inside same-volume staging dir
-    const liteZipName = `智枢试验版-v${version}-Windows轻量精简版.zip`;
+    const liteZipName = `智枢-v${version}-Windows轻量精简版.zip`;
     const liteZip = path.join(artifactsDir, liteZipName);
     const liteMeta = buildLiteZip({ workDir, zipPath: liteZip, zipName: liteZipName }) || {};
     const liteEntries = assertCleanZipFn(liteZip, { allowCloudflaredBin: false, allowExtensionDir: false });
@@ -241,7 +241,7 @@ export function packageStagedBatch({
     // 3. Build & validate optional FULL portable ZIP inside staging dir
     let fullZipName = null;
     if (buildFullZip) {
-      fullZipName = `智枢试验版-v${version}-Windows开箱即用版.zip`;
+      fullZipName = `智枢-v${version}-Windows开箱即用版.zip`;
       const fullZip = path.join(artifactsDir, fullZipName);
       const fullMeta = buildFullZip({ workDir, zipPath: fullZip, zipName: fullZipName }) || {};
       const fullEntries = verifyFullZipFn
@@ -329,7 +329,7 @@ function listZipEntries(zipPath) {
 function assertCleanZip(zipPath, { allowCloudflaredBin = false, allowExtensionDir = false } = {}) {
   const entries = listZipEntries(zipPath);
   const normEntries = entries.map((e) => e.replace(/\\/g, '/'));
-  assert.ok(normEntries.some((e) => e.endsWith('LingoHub.exe')), `${zipPath} missing LingoHub.exe`);
+  assert.ok(normEntries.some((e) => e.endsWith('Axon.exe')), `${zipPath} missing Axon.exe`);
   assert.ok(normEntries.some((e) => e.endsWith('portable.flag')), `${zipPath} missing portable.flag`);
   assert.ok(normEntries.some((e) => e.endsWith('使用说明.txt')), `${zipPath} missing 使用说明.txt`);
   assert.ok(normEntries.some((e) => e.endsWith('THIRD_PARTY_NOTICES.md')), `${zipPath} missing THIRD_PARTY_NOTICES.md`);
@@ -410,7 +410,7 @@ function runCli() {
   const exeOverride = getCliArgValue('--exe');
   const exePath = exeOverride
     ? path.resolve(root, exeOverride)
-    : path.join(root, 'release-portable', 'LingoHub.exe');
+    : path.join(root, 'release-portable', 'Axon.exe');
   assert.ok(fs.existsSync(exePath), `Missing built binary at ${exePath}`);
 
   const litePolicy = liteSizePolicy(process.argv, process.env, MAX_LITE_ZIP_BYTES);
@@ -497,16 +497,16 @@ function runCli() {
   const TUTORIAL_SRC_DIR = path.join(root, 'docs', '新手教程');
 
   const quickStartTxt = [
-    `智枢 试验版（LingoHub v${version} · Windows 64 位绿色轻量便携版）`,
+    `智枢（Axon v${version} · Windows 64 位绿色轻量便携版）`,
     '====================================================================',
     '',
     '【给新朋友的使用提示（收到压缩包后必看）】',
     '1. 请先把本压缩包「全部解压缩」到桌面或任意非系统盘文件夹（不要直接在压缩软件预览窗口里双击运行）。',
-    '2. 打开解压后的「智枢试验版」文件夹，双击运行里面的 LingoHub.exe 即可，无需安装、无需额外配置运行库。',
-    '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为内部试验版未购买商业签名证书，',
+    '2. 打开解压后的「智枢」文件夹，双击运行里面的 Axon.exe 即可，无需安装、无需额外配置运行库。',
+    '   * 若 Windows 弹出蓝框「Windows 已保护你的电脑」，因为软件暂未购买商业签名证书，',
     '     点击左下角「更多信息」->「仍要运行」即可。',
     '   * 极少数精简版 Windows 10 若提示缺少微软 WebView2 组件，按中文弹窗提示点「是」去官网安装一次即可。',
-    '   * 如遇 360 / 火绒 / 腾讯电脑管家拦截，可在弹窗点「信任/放行」，或将「智枢试验版」文件夹加入信任区。',
+    '   * 如遇 360 / 火绒 / 腾讯电脑管家拦截，可在弹窗点「信任/放行」，或将「智枢」文件夹加入信任区。',
     '',
     '【3 步上手核心功能】',
     '1. 启动后桌面会出现一颗 2 倍超采样清透液态玻璃「智枢悬浮球」，点击即可打开主面板（支持 4 套液态玻璃皮肤与原生缩放）。',
@@ -521,7 +521,7 @@ function runCli() {
     '   * 更多图文说明见同文件夹下的 docs/新手教程/（含 3 步打开、连 Muse/微信/Gemini/Pinky、看额度与花费、8 条自查表）。',
     '',
     '【安全、便携与排障说明】',
-    '- 本软件为「智枢 试验版」内部受邀体验版，仅限受邀人员直接运行体验；',
+    '- 本软件为「智枢（Axon）」桌面发行版，请勿反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发；',
     '- 已开启防调试、防拆包改造及核心资源完整性校验，严禁反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发。',
     '- 同目录下的 portable.flag 代表绿色便携模式：所有配置、本地加密凭据与「变更历史与撤回」快照都存在同级 data 文件夹里，不写入系统注册表；不想用了直接删掉整个文件夹即可。',
     '- 切勿把你自己运行后生成的配置或加密凭据文件发给他人，以免个人配置与连接密码外泄。',
@@ -629,7 +629,7 @@ function runCli() {
       const liteStage = path.join(workDir, 'lite');
       const liteAppDir = path.join(liteStage, APP_FOLDER_NAME);
       fs.mkdirSync(liteAppDir, { recursive: true });
-      fs.copyFileSync(exePath, path.join(liteAppDir, 'LingoHub.exe'));
+      fs.copyFileSync(exePath, path.join(liteAppDir, 'Axon.exe'));
       fs.writeFileSync(path.join(liteAppDir, 'portable.flag'), '');
       fs.writeFileSync(path.join(liteAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
       fs.copyFileSync(thirdPartyPath, path.join(liteAppDir, 'THIRD_PARTY_NOTICES.md'));
@@ -648,7 +648,7 @@ function runCli() {
           const fullAppDir = path.join(fullStage, APP_FOLDER_NAME);
           const fullBinDir = path.join(fullAppDir, 'data', 'bin');
           fs.mkdirSync(fullBinDir, { recursive: true });
-          fs.copyFileSync(exePath, path.join(fullAppDir, 'LingoHub.exe'));
+          fs.copyFileSync(exePath, path.join(fullAppDir, 'Axon.exe'));
           fs.writeFileSync(path.join(fullAppDir, 'portable.flag'), '');
           fs.writeFileSync(path.join(fullAppDir, '使用说明.txt'), quickStartTxt, 'utf8');
           fs.copyFileSync(thirdPartyPath, path.join(fullAppDir, 'THIRD_PARTY_NOTICES.md'));

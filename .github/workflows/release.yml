@@ -1,4 +1,4 @@
-name: Release LingoBall-v2
+name: Release Axon
 
 on:
   push:
@@ -132,7 +132,7 @@ jobs:
             BIN_EXT=".exe"
           fi
           pnpm exec tauri build --config src-tauri/tauri.public.conf.json --no-bundle --target ${{ matrix.target }} -- --locked --no-default-features --features custom-protocol,fusion-b04,fusion-p1,private-ext -j 2
-          node scripts/scan_binary_privacy.mjs "src-tauri/target/${{ matrix.target }}/release/LingoHub${BIN_EXT}"
+          node scripts/scan_binary_privacy.mjs "src-tauri/target/${{ matrix.target }}/release/Axon${BIN_EXT}"
 
       - name: Build and sign Tauri release artifacts (Ed25519)
         uses: tauri-apps/tauri-action@v0
@@ -146,8 +146,8 @@ jobs:
           VITE_ENABLE_P1: "1"
         with:
           tagName: v__VERSION__
-          releaseName: "智枢 LingoHub v__VERSION__"
-          releaseBody: "智枢 LingoHub v__VERSION__ 公开全能力脱敏版（Windows x64 与 macOS arm64/x64）。完整更新说明、8 卡工具箱清单、安装指引与 SHA-256 校验值请参阅 [docs/RELEASE-NOTES-v2.3.0.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RELEASE-NOTES-v2.3.0.md)。"
+          releaseName: "智枢 Axon v__VERSION__"
+          releaseBody: "智枢 Axon v__VERSION__ 公开全能力脱敏版（Windows x64 与 macOS arm64/x64）。完整更新说明、8 卡工具箱清单、安装指引与 SHA-256 校验值请参阅 [docs/RELEASE-NOTES-v2.3.0.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/RELEASE-NOTES-v2.3.0.md)。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

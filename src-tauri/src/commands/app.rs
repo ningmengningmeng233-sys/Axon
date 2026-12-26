@@ -481,7 +481,7 @@ pub fn quit_app(app: AppHandle) {
     request_graceful_exit(&app);
 }
 
-// === LingoBall × Token-Monitor 二合一新增命令 ===
+// === Axon 用量监控与面板扩展命令 ===
 
 pub fn set_window_behavior(
     app: AppHandle,

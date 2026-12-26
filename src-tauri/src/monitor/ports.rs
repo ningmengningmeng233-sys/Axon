@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyClientModelRecord {
     pub date: String,
+    #[serde(deserialize_with = "crate::monitor::deserialize_legacy_client_or_source")]
     pub client_id: String,
     pub model: String,
+    #[serde(deserialize_with = "crate::monitor::deserialize_legacy_client_or_source")]
     pub provider: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -16,6 +18,7 @@ pub struct DailyClientModelRecord {
     pub total_tokens: u64,
     pub cost_usd: f64,
     pub message_count: u64,
+    #[serde(deserialize_with = "crate::monitor::deserialize_legacy_client_or_source")]
     pub source: String,
 }
 

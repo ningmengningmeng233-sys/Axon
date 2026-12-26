@@ -37,7 +37,7 @@ fn hard_red_patterns() -> &'static Vec<(Regex, &'static str)> {
             (Regex::new(r"(?i)\badd-mppreference\b|\bset-mppreference\b").unwrap(), "Defender exclusion/policy tampering"),
             (Regex::new(r"(?i)\b(shutdown|reboot|restart-computer|stop-computer)\b").unwrap(), "system power control"),
             (Regex::new(r"(?i)\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b").unwrap(), "remote script pipe execution"),
-            (Regex::new(r"(?i)(~/\.ssh|\\\.ssh\\|/etc/passwd|/etc/shadow|appdata[\\/](?:roaming|local)[\\/]lingoball[\\/]|(?:c:[\\/]windows[\\/]system32[\\/](?:drivers[\\/]etc|config|sam))|(?:%(?:appdata|localappdata)%[\\/](?:lingoball|microsoft[\\/]credentials|gnupg|ssh)))").unwrap(), "access to sensitive external system/credential path"),
+            (Regex::new(r"(?i)(~/\.ssh|\\\.ssh\\|/etc/passwd|/etc/shadow|appdata[\\/](?:roaming|local)[\\/](?:axon|lingohub|lingoball(?:-v2)?)(?:[\\/]|$)|(?:c:[\\/]windows[\\/]system32[\\/](?:drivers[\\/]etc|config|sam))|(?:%(?:appdata|localappdata)%[\\/](?:axon|lingohub|lingoball(?:-v2)?|microsoft[\\/]credentials|gnupg|ssh)))").unwrap(), "access to sensitive external system/credential path"),
         ]
     })
 }
@@ -365,6 +365,7 @@ fn is_single_workspace_subpath_delete(seg: &str, path_guard: &PathGuard) -> bool
         }
         let norm = tok.replace('\\', "/").to_ascii_lowercase();
         if norm == ".git" || norm.starts_with(".git/") || norm.contains("/.git/")
+            || norm == ".axon" || norm.starts_with(".axon/") || norm.contains("/.axon/")
             || norm == ".lingo" || norm.starts_with(".lingo/") || norm.contains("/.lingo/")
             || classify_path_with_op(Path::new(&norm), WriteOpKind::Delete).tier != WritePolicyTier::Normal
         {
@@ -620,7 +621,7 @@ impl CmdGuard {
             }
         }
 
-        // Check if any token or compound/quoted subtoken references a .lingoignore sensitive file, .lingo config, or .git/hooks
+        // Check if any token or compound/quoted subtoken references an .axon/ignore sensitive file, .axon/.lingo config, or .git/hooks
         if let Some(red) = classify_sensitive_subtokens(trimmed, path_guard) {
             return red;
         }
@@ -813,12 +814,12 @@ fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option
                 allow_session_whitelist: false,
             });
         }
-        if PathGuard::is_lingo_config(collapsed_path)
-            || collapsed_segs.iter().any(|seg| seg == ".lingo")
+        if PathGuard::is_axon_config(collapsed_path)
+            || collapsed_segs.iter().any(|seg| seg == ".axon" || seg == ".lingo")
         {
             return Some(CmdClassification {
                 level: RiskLevel::Red,
-                reason: format!("references sensitive .lingo config path: {}", sub_tok),
+                reason: format!("references sensitive .axon config path: {}", sub_tok),
                 allow_session_whitelist: false,
             });
         }
@@ -867,7 +868,7 @@ fn classify_sensitive_subtokens(trimmed: &str, path_guard: &PathGuard) -> Option
         {
             return Some(CmdClassification {
                 level: RiskLevel::Red,
-                reason: format!("references sensitive .lingoignore path: {}", sub_tok),
+                reason: format!("references sensitive .axonignore path: {}", sub_tok),
                 allow_session_whitelist: false,
             });
         }

@@ -8,7 +8,7 @@ use super::paths::AppDataPaths;
 use crate::crypto_util::sha256_bytes;
 use crate::AppError;
 use base64::Engine as _;
-use lingo_core::atomic_write_bytes;
+use axon_core::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -192,7 +192,7 @@ impl AppConfig {
                 if migrated {
                     if let Err(err) = cfg.save(path) {
                         eprintln!(
-                            "LingoHub config migration save failed ({}): {}",
+                            "Axon config migration save failed ({}): {}",
                             path.display(),
                             err
                         );
@@ -205,7 +205,7 @@ impl AppConfig {
                 let backup = path.with_extension(format!("json.corrupt.{}.bak", ts));
                 let _ = fs::rename(path, &backup);
                 eprintln!(
-                    "LingoHub config.json corrupt ({}); backed up to {} and recovered defaults",
+                    "Axon config.json corrupt ({}); backed up to {} and recovered defaults",
                     err,
                     backup.display()
                 );

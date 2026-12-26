@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::Engine as _;
 use bytes::Bytes;
-use lingoball_v2_lib::{
+use axon_desktop_lib::{
     config::{BudgetMode, GuardMode, QuotaSourceMode},
     env_shield::{
         capsule::{
@@ -33,7 +33,7 @@ use lingoball_v2_lib::{
     mcp::{
         auth::AuthContext,
         server::start_mcp_http_server,
-        tools::{LingoMcpService, McpToolsPolicy},
+        tools::{AxonMcpService, McpToolsPolicy},
     },
     platform::default_driver,
     security::{approval::ApprovalGate, checkpoint::CheckpointStore},
@@ -692,7 +692,7 @@ fn e2e_capsule_isolates_tz_lang_blocks_local_dns_and_never_touches_host_clock() 
 
     let polluted_parent_env = vec![
         ("PATH".into(), "/usr/bin".into()),
-        ("LINGOHUB_DEV_TOKEN".into(), "secret_1".into()),
+        ("AXON_DEV_TOKEN".into(), "secret_1".into()),
         ("WEBQUOTA_LOCAL_KEY".into(), "secret_2".into()),
         ("CLASH_API_SECRET".into(), "secret_3".into()),
         ("CAGE_PIPE".into(), "secret_4".into()),
@@ -707,7 +707,7 @@ fn e2e_capsule_isolates_tz_lang_blocks_local_dns_and_never_touches_host_clock() 
         env_map.get("HTTPS_PROXY").map(String::as_str),
         Some("http://127.0.0.1:17901")
     );
-    assert!(!env_map.contains_key("LINGOHUB_DEV_TOKEN"));
+    assert!(!env_map.contains_key("AXON_DEV_TOKEN"));
     assert!(!env_map.contains_key("WEBQUOTA_LOCAL_KEY"));
     assert!(!env_map.contains_key("CLASH_API_SECRET"));
     assert!(!env_map.contains_key("CAGE_PIPE"));
@@ -934,11 +934,11 @@ async fn e2e_non_allowed_windows_and_remote_routes_cannot_invoke_env_shield_comm
     ));
     let gate = ApprovalGate::new_default();
     let checkpoints = CheckpointStore::new(&tmp.path().join("cp"), 4 * 1024 * 1024).unwrap();
-    let jobs = lingoball_v2_lib::fs_ops::jobs::JobManager::new(default_driver());
+    let jobs = axon_desktop_lib::fs_ops::jobs::JobManager::new(default_driver());
     let logs = LogVault::new(&tmp.path().join("logs"), 50).unwrap();
     let stats = Arc::new(TokenStatsEngine::new_in_memory());
     let mcp_service = Arc::new(
-        LingoMcpService::new_with_token_stats(
+        AxonMcpService::new_with_token_stats(
             &ws_dir,
             true,
             McpToolsPolicy::default(),

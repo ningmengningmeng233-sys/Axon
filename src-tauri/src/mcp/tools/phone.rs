@@ -11,11 +11,11 @@ use rmcp::{
 };
 
 use super::{
-    hash_serialized_args, normalize_ai_reason, LingoMcpService, PhoneControlArgs, PhoneScreenArgs,
+    hash_serialized_args, normalize_ai_reason, AxonMcpService, PhoneControlArgs, PhoneScreenArgs,
     WindowScreenshotArgs,
 };
 
-impl LingoMcpService {
+impl AxonMcpService {
     pub(super) async fn handle_phone_adb_status(&self) -> Result<CallToolResult, ErrorData> {
         let ws = self.current_workspace();
         self.notify_legal_tool_call(&ws, "phone_adb_status");

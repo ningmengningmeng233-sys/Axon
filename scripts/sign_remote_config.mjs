@@ -254,12 +254,16 @@ function runCli() {
     let privPem = '';
     if (typeof flags.key === 'string') {
       privPem = fs.readFileSync(flags.key, 'utf8');
+    } else if (process.env.AXON_CONFIG_SIGNING_KEY) {
+      privPem = process.env.AXON_CONFIG_SIGNING_KEY;
+    } else if (process.env.AXON_CONFIG_SIGNING_KEY_FILE) {
+      privPem = fs.readFileSync(process.env.AXON_CONFIG_SIGNING_KEY_FILE, 'utf8');
     } else if (process.env.LINGOHUB_CONFIG_SIGNING_KEY) {
       privPem = process.env.LINGOHUB_CONFIG_SIGNING_KEY;
     } else if (process.env.LINGOHUB_CONFIG_SIGNING_KEY_FILE) {
       privPem = fs.readFileSync(process.env.LINGOHUB_CONFIG_SIGNING_KEY_FILE, 'utf8');
     } else {
-      console.error('Missing signing key: pass --key <priv.pem> or set LINGOHUB_CONFIG_SIGNING_KEY');
+      console.error('Missing signing key: pass --key <priv.pem> or set AXON_CONFIG_SIGNING_KEY');
       process.exit(2);
     }
     const obj = JSON.parse(fs.readFileSync(inFile, 'utf8'));

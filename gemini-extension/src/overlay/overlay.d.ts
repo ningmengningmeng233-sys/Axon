@@ -567,4 +567,4 @@ declare var browser: ExtensionApiLike | undefined;
 // eslint-disable-next-line no-var
 declare var chrome: ExtensionApiLike | undefined;
 // eslint-disable-next-line no-var
-declare var __LINGOHUB_ACTIVE_DESTROY__: (() => void) | null | undefined;
+declare var __AXON_ACTIVE_DESTROY__: (() => void) | null | undefined;

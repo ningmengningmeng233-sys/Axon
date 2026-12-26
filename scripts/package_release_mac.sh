@@ -10,13 +10,13 @@ if [[ -n "${APP_BUNDLE_PATH:-}" ]]; then
 else
   case "${TARGET_MODE}" in
     universal)
-      SRC_APP="${ROOT_DIR}/src-tauri/target/universal-apple-darwin/release/bundle/macos/LingoHub.app"
+      SRC_APP="${ROOT_DIR}/src-tauri/target/universal-apple-darwin/release/bundle/macos/Axon.app"
       ;;
     arm64)
-      SRC_APP="${ROOT_DIR}/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/LingoHub.app"
+      SRC_APP="${ROOT_DIR}/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Axon.app"
       ;;
     x64)
-      SRC_APP="${ROOT_DIR}/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/LingoHub.app"
+      SRC_APP="${ROOT_DIR}/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Axon.app"
       ;;
     *)
       echo "ERROR: unsupported TARGET_MODE=${TARGET_MODE}" >&2
@@ -30,7 +30,7 @@ if [[ ! -d "${SRC_APP}" ]]; then
   exit 1
 fi
 
-MAIN_BIN="${SRC_APP}/Contents/MacOS/LingoHub"
+MAIN_BIN="${SRC_APP}/Contents/MacOS/Axon"
 if [[ ! -f "${MAIN_BIN}" ]]; then
   echo "ERROR: Main binary not found at ${MAIN_BIN}" >&2
   exit 1
@@ -76,7 +76,7 @@ STAGE_DIR="${OUT_DIR}/_stage"
 rm -rf "${OUT_DIR}"
 mkdir -p "${STAGE_DIR}"
 
-APP_DISPLAY_NAME="智枢试验版"
+APP_DISPLAY_NAME="智枢"
 TARGET_APP="${STAGE_DIR}/${APP_DISPLAY_NAME}.app"
 ditto "${SRC_APP}" "${TARGET_APP}"
 
@@ -99,12 +99,12 @@ cat > "${UNLOCK_SCRIPT}" << 'EOF'
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="智枢试验版.app"
+APP_NAME="智枢.app"
 SRC_APP="${SCRIPT_DIR}/${APP_NAME}"
 DEST_APP="/Applications/${APP_NAME}"
 
 echo "============================================================"
-echo "  智枢 试验版 · Mac 首次一键启动与解除苹果系统拦截工具"
+echo "  智枢 · Mac 首次一键启动与解除苹果系统拦截工具"
 echo "============================================================"
 echo ""
 
@@ -136,7 +136,7 @@ fi
 echo "正在移除 macOS 下载隔离标记（解决“无法验证开发者 / 已损坏”提示）..."
 xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
 
-echo "正在为你启动 智枢试验版 ..."
+echo "正在为你启动 智枢 ..."
 open "${TARGET_APP}"
 echo ""
 echo "完成！桌面右上角很快会出现「智枢悬浮球」，本窗口可以直接关闭。"
@@ -147,22 +147,22 @@ chmod +x "${UNLOCK_SCRIPT}"
 # Create beginner-friendly Mac quickstart & license guide
 README_TXT="${STAGE_DIR}/Mac使用说明.txt"
 cat > "${README_TXT}" << EOF
-智枢 试验版（LingoHub v${VERSION} · macOS 通用版，支持 M1/M2/M3/M4 与 Intel 芯片）
+智枢（Axon v${VERSION} · macOS 通用版，支持 M1/M2/M3/M4 与 Intel 芯片）
 ==========================================================================
 
 【收到后怎么打开？（超简单，2 步搞定）】
 1. 如果你拿到的是 .dmg 安装镜像：
-   - 双击打开镜像后，把「智枢试验版.app」直接拖到旁边的「Applications（应用程序）」文件夹里。
+   - 双击打开镜像后，把「智枢.app」直接拖到旁边的「Applications（应用程序）」文件夹里。
    - 也可以直接右键点击「首次打开点我（一键解除苹果拦截）.command」-> 选「打开」，它会自动帮你装进应用程序、解除系统拦截并启动！
 2. 如果你拿到的是 .zip 压缩包：
-   - 双击解压后，推荐把「智枢试验版.app」拖到「应用程序」文件夹，或在桌面运行。
+   - 双击解压后，推荐把「智枢.app」拖到「应用程序」文件夹，或在桌面运行。
 
 【如果提示「无法验证开发者」或「已损坏，无法打开」怎么办？】
-因为这是内部试验版、没有购买苹果商业开发者公证证书，macOS 对从微信/QQ/浏览器下载的软件会默认拦一下。任选下面一种方法即可（仅首次需要一次）：
+因为暂未购买苹果商业开发者公证证书，macOS 对从微信/QQ/浏览器下载的软件会默认拦一下。任选下面一种方法即可（仅首次需要一次）：
   方法 A（最省事，推荐）：
     右键点击同目录的「首次打开点我（一键解除苹果拦截）.command」-> 点「打开」-> 弹窗再点一次「打开」，自动解除拦截并启动！
   方法 B（macOS 15+ 系统设置放行）：
-    先双击一次「智枢试验版.app」，弹窗提示后点击「完成」（旧版系统点「取消」）-> 打开「系统设置」->「隐私与安全性」-> 滑到最下方找到拦截提示 -> 点「仍要打开」-> 再次弹窗确认点「仍要打开」（按提示输入开机密码即可）。
+    先双击一次「智枢.app」，弹窗提示后点击「完成」（旧版系统点「取消」）-> 打开「系统设置」->「隐私与安全性」-> 滑到最下方找到拦截提示 -> 点「仍要打开」-> 再次弹窗确认点「仍要打开」（按提示输入开机密码即可）。
 
 【v${VERSION} 全能力脱敏版核心亮点】
 - 工具箱 8 大常用能力：本地网关、网页额度中继、环境隔离与沙盒、远程连接、模型校验与测速、任务完成提醒、变更历史与撤回、外观与访问规则。
@@ -180,7 +180,7 @@ cat > "${README_TXT}" << EOF
    * 更多进阶能力：在主面板「工具箱」按需开启「本地网关」「网页额度中继（含媒体隐私清洗）」「环境隔离与沙盒」「远程连接」「模型校验与测速」「任务完成提醒」「变更历史与撤回」「外观与访问规则」，以及「4 大引擎中心」；配套提供独立「智枢-网页桥扩展.zip」（免装 Python），Pinky 手机控制与 WebQuota 网关均按需下载不塞入轻量包。
 
 【授权声明与防盗说明】
-- 本软件为「智枢 试验版」内部测试授权版，仅限受邀人员直接运行体验；
+- 本软件为「智枢（Axon）」桌面发行版，请勿反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发；
 - 已开启防调试、防拆包改造及核心资源完整性校验，严禁反编译、拆包修改、改名换壳或任何形式的二次开发与商业分发。
 - 个人配置与连接密码均保存在本机系统安全目录与钥匙串中；遇到连不上时，可在主面板「设置 -> 运行日志」点击「复制脱敏诊断摘要」（会自动隐藏全部密码与密钥）发给提供方排障。
 EOF
@@ -224,8 +224,8 @@ case "${TARGET_MODE}" in
     ;;
 esac
 
-ZIP_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-便携压缩包.zip"
-DMG_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-安装包.dmg"
+ZIP_NAME="智枢-v${VERSION}-${ARCH_TAG}-便携压缩包.zip"
+DMG_NAME="智枢-v${VERSION}-${ARCH_TAG}-安装包.dmg"
 EXT_FOLDER_NAME="智枢-网页桥扩展"
 EXT_ZIP_NAME="${EXT_FOLDER_NAME}.zip"
 
@@ -270,7 +270,7 @@ fi
 ditto -c -k --sequesterRsrc --keepParent "${ZIP_STAGE}/${APP_DISPLAY_NAME}" "${OUT_DIR}/${ZIP_NAME}"
 
 # Privacy & lightweight-boundary cleanliness check on zip
-if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
+if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|axon-web-bridge|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
   echo "ERROR: privacy file or disallowed component leaked into ${ZIP_NAME}!" >&2
   exit 1
 fi

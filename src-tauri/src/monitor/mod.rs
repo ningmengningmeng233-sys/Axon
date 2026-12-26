@@ -11,7 +11,7 @@ pub mod ports;
 pub mod pushed_store;
 pub mod task_watchdog;
 pub mod tokscale;
-pub use lingo_core::zcode_discovery;
+pub use axon_core::zcode_discovery;
 
 use crate::config::{AppConfig, CurrencyCode, CustomApiPlanConfig, UsagePeriodKey};
 pub use crate::monitor::daily_spend::{
@@ -58,10 +58,24 @@ const EXCHANGE_RATE_SOURCES: &[&str] = &[
     "https://latest.currency-api.pages.dev/v1/currencies/usd.json",
 ];
 
+pub(crate) fn deserialize_legacy_client_or_source<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if raw.eq_ignore_ascii_case("lingoball") {
+        Ok("axon".to_string())
+    } else {
+        Ok(raw)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelUsageItem {
     pub model: String,
+    #[serde(deserialize_with = "deserialize_legacy_client_or_source")]
     pub provider: String,
+    #[serde(deserialize_with = "deserialize_legacy_client_or_source")]
     pub client_id: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -75,6 +89,7 @@ pub struct ModelUsageItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientUsageItem {
+    #[serde(deserialize_with = "deserialize_legacy_client_or_source")]
     pub id: String,
     pub label: String,
     pub input_tokens: u64,
@@ -86,6 +101,7 @@ pub struct ClientUsageItem {
     pub cost_usd: f64,
     pub message_count: u64,
     pub ms_per_1k_tokens: Option<f64>,
+    #[serde(deserialize_with = "deserialize_legacy_client_or_source")]
     pub source: String,
     pub models: Vec<ModelUsageItem>,
 }
@@ -106,6 +122,7 @@ pub struct DailyUsageBucket {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectClientShare {
+    #[serde(deserialize_with = "deserialize_legacy_client_or_source")]
     pub id: String,
     pub label: String,
     pub total_tokens: u64,
@@ -328,8 +345,10 @@ pub struct MonitorSummaryKpis {
     pub top_client_id: Option<String>,
     pub top_client_label: Option<String>,
     pub top_model: Option<String>,
-    pub lingoball_saved_tokens: u64,
-    pub lingoball_calls: u64,
+    #[serde(default, alias = "lingoball_saved_tokens")]
+    pub axon_saved_tokens: u64,
+    #[serde(default, alias = "lingoball_calls")]
+    pub axon_calls: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,7 +569,7 @@ pub struct MonitorEngine {
     cached_tokscale_version: RwLock<Option<String>>,
     rate_state: RwLock<RateState>,
     daily_spend: Mutex<DailySpendTracker>,
-    last_lingoball_today_tokens: AtomicU64,
+    last_axon_today_tokens: AtomicU64,
     first_scan_done: AtomicBool,
     pending_force_rescan: AtomicBool,
     webquota_usage: RwLock<Option<Arc<dyn ExternalUsageSource>>>,
@@ -615,13 +634,24 @@ impl MonitorEngine {
             },
             fetched_at_ms: 0,
         };
+        if initial_snap.kpis.top_client_id.as_deref() == Some("lingoball") {
+            initial_snap.kpis.top_client_id = Some("axon".to_string());
+        }
+        for day in &mut initial_snap.daily_history {
+            if let Some(tok) = day.by_client.remove("lingoball") {
+                *day.by_client.entry("axon".to_string()).or_insert(0) += tok;
+            }
+            if let Some(cost) = day.by_client_cost.remove("lingoball") {
+                *day.by_client_cost.entry("axon".to_string()).or_insert(0.0) += cost;
+            }
+        }
         let today_date = current_local_stamp().date;
         let daily_spend_path = data_dir.as_ref().map(|d| d.join("daily_spend.json"));
         let tracker = DailySpendTracker::load_or_init(daily_spend_path, &today_date);
-        let initial_lb_tokens = initial_snap
+        let initial_axon_tokens = initial_snap
             .periods
             .get("today")
-            .and_then(|p| p.clients.iter().find(|c| c.id == "lingoball"))
+            .and_then(|p| p.clients.iter().find(|c| c.id == "axon"))
             .map(|c| c.total_tokens)
             .unwrap_or(0);
 
@@ -635,7 +665,7 @@ impl MonitorEngine {
         let initial_live_records: Vec<DailyClientModelRecord> = persisted_records
             .live_records
             .into_iter()
-            .filter(|r| r.client_id != "lingoball" && r.client_id != "webquota")
+            .filter(|r| r.client_id != "axon" && r.client_id != "lingoball" && r.client_id != "webquota")
             .collect();
 
         for lim in &mut initial_snap.limits {
@@ -667,7 +697,7 @@ impl MonitorEngine {
             initial_snap.last_error = Some(store_warn);
         }
 
-        let today_cost_usd = effective_today_estimated_usd(&initial_snap.periods, initial_lb_tokens);
+        let today_cost_usd = effective_today_estimated_usd(&initial_snap.periods, initial_axon_tokens);
         initial_snap.daily_spend =
             tracker.snapshot_for_date(&today_date, today_cost_usd, initial_rate.usd_to_cny);
 
@@ -690,7 +720,7 @@ impl MonitorEngine {
             cached_tokscale_version: RwLock::new(None),
             rate_state: RwLock::new(initial_rate),
             daily_spend: Mutex::new(tracker),
-            last_lingoball_today_tokens: AtomicU64::new(initial_lb_tokens),
+            last_axon_today_tokens: AtomicU64::new(initial_axon_tokens),
             first_scan_done: AtomicBool::new(false),
             pending_force_rescan: AtomicBool::new(false),
             webquota_usage: RwLock::new(None),
@@ -741,8 +771,8 @@ impl MonitorEngine {
         snap
     }
 
-    pub fn sync_lingoball_today_tokens(&self, today_tokens: u64) {
-        self.last_lingoball_today_tokens
+    pub fn sync_axon_today_tokens(&self, today_tokens: u64) {
+        self.last_axon_today_tokens
             .store(today_tokens, Ordering::Relaxed);
     }
 
@@ -838,7 +868,7 @@ impl MonitorEngine {
         );
         let today_date = current_local_stamp().date;
         let now_ms = now_unix_ms();
-        let lb_today_tokens = self.last_lingoball_today_tokens.load(Ordering::Relaxed);
+        let axon_today_tokens = self.last_axon_today_tokens.load(Ordering::Relaxed);
         let cache_ver = self.cache_version_seq.fetch_add(1, Ordering::AcqRel) + 1;
 
         let snap = {
@@ -857,7 +887,7 @@ impl MonitorEngine {
                     c
                 })
                 .collect();
-            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, axon_today_tokens);
             let ds = {
                 let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
                 tr.ingest_limits_for_date(&spend_limits, &today_date, now_ms);
@@ -1141,11 +1171,11 @@ impl MonitorEngine {
     pub fn rebuild_from_cached_sources(
         &self,
         cfg: &AppConfig,
-        lingoball_stats: &TokenStatsSnapshot,
+        axon_stats: &TokenStatsSnapshot,
     ) -> MonitorSnapshot {
         let stamp = current_local_stamp();
-        let lb_today_tokens = lingoball_stats.today.total_tokens;
-        self.sync_lingoball_today_tokens(lb_today_tokens);
+        let axon_today_tokens = axon_stats.today.total_tokens;
+        self.sync_axon_today_tokens(axon_today_tokens);
         self.sync_configured_custom_plans(&cfg.monitor.custom_api_plans);
 
         let webquota_records = self.webquota_daily_records();
@@ -1154,7 +1184,7 @@ impl MonitorEngine {
             let snap = {
                 let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
                 g.currency = cfg.monitor.currency;
-                let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+                let today_cost_usd = effective_today_estimated_usd(&g.periods, axon_today_tokens);
                 let fx = g.usd_to_cny;
                 let ds = {
                     let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
@@ -1183,7 +1213,7 @@ impl MonitorEngine {
             &live,
             &[],
             &today_samples,
-            lingoball_stats,
+            axon_stats,
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
@@ -1215,7 +1245,7 @@ impl MonitorEngine {
             g.periods = periods;
             g.daily_history = daily_history;
             g.kpis = kpis;
-            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, axon_today_tokens);
             let fx = g.usd_to_cny;
             let ds = {
                 let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
@@ -1235,10 +1265,10 @@ impl MonitorEngine {
         &self,
         force: bool,
         cfg: &AppConfig,
-        lingoball_stats: &TokenStatsSnapshot,
+        axon_stats: &TokenStatsSnapshot,
     ) -> MonitorSnapshot {
-        let lb_today_tokens = lingoball_stats.today.total_tokens;
-        self.sync_lingoball_today_tokens(lb_today_tokens);
+        let axon_today_tokens = axon_stats.today.total_tokens;
+        self.sync_axon_today_tokens(axon_today_tokens);
         if force {
             self.pending_force_rescan.store(true, Ordering::Release);
         }
@@ -1335,7 +1365,7 @@ impl MonitorEngine {
                 g.loading = false;
             }
             self.first_scan_done.store(true, Ordering::Release);
-            return self.rebuild_from_cached_sources(cfg, lingoball_stats);
+            return self.rebuild_from_cached_sources(cfg, axon_stats);
         }
 
         let last_sync = self.last_self_sync_ms.load(Ordering::Relaxed);
@@ -1813,7 +1843,7 @@ impl MonitorEngine {
             &effective_live,
             &[],
             &effective_samples,
-            lingoball_stats,
+            axon_stats,
             &cfg.monitor.enabled_clients,
             stamp.epoch_days,
         );
@@ -1863,7 +1893,7 @@ impl MonitorEngine {
             g.last_error = scan_err.or_else(|| self.pushed_store.store_warning());
             g.fast_scan_active = fast_scan_active;
             g.scan_fallback_note = scan_fallback_note;
-            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
+            let today_cost_usd = effective_today_estimated_usd(&g.periods, axon_today_tokens);
             let ds = {
                 let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
                 tr.rollover_if_needed(&stamp.date);
@@ -2452,7 +2482,7 @@ fn fallback_model_price_usd(model: &str, input: u64, output: u64, cache_read: u6
 
 fn effective_today_estimated_usd(
     periods: &HashMap<String, PeriodMonitorStats>,
-    lingoball_today_tokens: u64,
+    axon_today_tokens: u64,
 ) -> f64 {
     let period_cost_usd = periods
         .get("today")
@@ -2461,17 +2491,17 @@ fn effective_today_estimated_usd(
     if period_cost_usd > 0.0 {
         return period_cost_usd;
     }
-    let lb_tokens = if lingoball_today_tokens > 0 {
-        lingoball_today_tokens
+    let ax_tokens = if axon_today_tokens > 0 {
+        axon_today_tokens
     } else {
         periods
             .get("today")
-            .and_then(|p| p.clients.iter().find(|c| c.id == "lingoball"))
+            .and_then(|p| p.clients.iter().find(|c| c.id == "axon"))
             .map(|c| c.total_tokens)
             .unwrap_or(0)
     };
-    if lb_tokens > 0 {
-        fallback_model_price_usd("default", lb_tokens, 0, 0)
+    if ax_tokens > 0 {
+        fallback_model_price_usd("default", ax_tokens, 0, 0)
     } else {
         0.0
     }
@@ -2508,7 +2538,7 @@ fn apply_cost_adjustments(
     for stats in periods.values_mut() {
         let mut recomputed_total = 0.0f64;
         for c in &mut stats.clients {
-            if c.id == "lingoball" {
+            if c.id == "axon" {
                 continue;
             }
             if is_free_local_engine(&c.id, "") {
@@ -2536,7 +2566,7 @@ fn apply_cost_adjustments(
             recomputed_total += c.cost_usd;
         }
         for m in &mut stats.models {
-            if m.client_id == "lingoball" {
+            if m.client_id == "axon" {
                 continue;
             }
             if is_free_local_engine(&m.client_id, &m.provider) {
@@ -2554,7 +2584,7 @@ fn apply_cost_adjustments(
             let mut proj_cost = 0.0f64;
             let mut client_costs: HashMap<String, f64> = HashMap::new();
             for m in &mut proj.models {
-                if m.client_id == "lingoball" {
+                if m.client_id == "axon" {
                     continue;
                 }
                 if is_free_local_engine(&m.client_id, &m.provider) {
@@ -2571,7 +2601,7 @@ fn apply_cost_adjustments(
                 *client_costs.entry(m.client_id.clone()).or_insert(0.0) += m.cost_usd;
             }
             for pc in &mut proj.clients {
-                if pc.id == "lingoball" {
+                if pc.id == "axon" {
                     continue;
                 }
                 if is_free_local_engine(&pc.id, "") {
@@ -2617,7 +2647,7 @@ pub fn aggregate_monitor_data(
     live: &[DailyClientModelRecord],
     imported: &[DailyClientModelRecord],
     today_samples: &[ModelThroughputSample],
-    lingoball_stats: &TokenStatsSnapshot,
+    axon_stats: &TokenStatsSnapshot,
     enabled_clients: &[String],
     today_epoch: i64,
 ) -> (
@@ -2627,16 +2657,16 @@ pub fn aggregate_monitor_data(
 ) {
     let mut merged = merge_daily_records(live, imported);
 
-    // Overlay LingoBall's own MCP bridge daily heatmap into merged records
-    for day in &lingoball_stats.heatmap {
+    // Overlay Axon's own MCP bridge daily heatmap into merged records
+    for day in &axon_stats.heatmap {
         if day.tokens == 0 && day.calls == 0 {
             continue;
         }
         merged.push(DailyClientModelRecord {
             date: day.date.clone(),
-            client_id: "lingoball".to_string(),
+            client_id: "axon".to_string(),
             model: "mcp-bridge".to_string(),
-            provider: "lingoball".to_string(),
+            provider: "axon".to_string(),
             input_tokens: day.tokens,
             output_tokens: 0,
             cache_read_tokens: 0,
@@ -2645,7 +2675,7 @@ pub fn aggregate_monitor_data(
             total_tokens: day.tokens,
             cost_usd: 0.0,
             message_count: day.calls,
-            source: "lingoball".to_string(),
+            source: "axon".to_string(),
         });
     }
 
@@ -2725,8 +2755,8 @@ pub fn aggregate_monitor_data(
         periods.insert(pkey.as_str().to_string(), stats);
     }
 
-    // Build KPIs from daily_history + all-time stats + lingoball_stats
-    let kpis = compute_kpis(&daily_history, periods.get("all"), lingoball_stats, today_epoch);
+    // Build KPIs from daily_history + all-time stats + axon_stats
+    let kpis = compute_kpis(&daily_history, periods.get("all"), axon_stats, today_epoch);
 
     (periods, daily_history, kpis)
 }
@@ -2931,7 +2961,7 @@ fn build_period_stats(
 fn compute_kpis(
     daily: &[DailyUsageBucket],
     all_stats: Option<&PeriodMonitorStats>,
-    lingoball_stats: &TokenStatsSnapshot,
+    axon_stats: &TokenStatsSnapshot,
     today_epoch: i64,
 ) -> MonitorSummaryKpis {
     let mut active_epoch_days: Vec<i64> = Vec::new();
@@ -2998,8 +3028,8 @@ fn compute_kpis(
         top_client_id: top_client.map(|c| c.id.clone()),
         top_client_label: top_client.map(|c| c.label.clone()),
         top_model,
-        lingoball_saved_tokens: lingoball_stats.total.saved_tokens,
-        lingoball_calls: lingoball_stats.total.call_count,
+        axon_saved_tokens: axon_stats.total.saved_tokens,
+        axon_calls: axon_stats.total.call_count,
     }
 }
 
@@ -3098,7 +3128,7 @@ mod tests {
 
         let p_today = periods.get("today").unwrap();
         assert_eq!(p_today.total_tokens, 4500 + 550);
-        assert_eq!(p_today.clients.len(), 2); // claude + lingoball
+        assert_eq!(p_today.clients.len(), 2); // claude + axon
 
         let p_last7 = periods.get("last7d").unwrap();
         assert_eq!(p_last7.total_tokens, 4500 + 3400 + 550);
@@ -3111,8 +3141,8 @@ mod tests {
         assert_eq!(kpis.longest_streak, 2);
         assert_eq!(kpis.peak_day_date.as_deref(), Some("2026-10-10"));
         assert_eq!(kpis.peak_day_tokens, 10000);
-        assert_eq!(kpis.lingoball_saved_tokens, 200);
-        assert_eq!(kpis.lingoball_calls, 1);
+        assert_eq!(kpis.axon_saved_tokens, 200);
+        assert_eq!(kpis.axon_calls, 1);
     }
 
     #[test]
@@ -3267,9 +3297,9 @@ mod tests {
     }
 
     #[test]
-    fn lingoball_today_tokens_yields_estimated_cny_when_tokscale_cost_is_zero() {
+    fn axon_today_tokens_yields_estimated_cny_when_tokscale_cost_is_zero() {
         let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
-        engine.sync_lingoball_today_tokens(165_000);
+        engine.sync_axon_today_tokens(165_000);
         let snap = engine.update_limits(default_unconfigured_limits());
         assert_eq!(snap.daily_spend.actual_cny, 0.0);
         assert!(!snap.daily_spend.has_actual);
@@ -3688,8 +3718,8 @@ fn main() {{
                 "top_client_id": null,
                 "top_client_label": null,
                 "top_model": null,
-                "lingoball_saved_tokens": 0,
-                "lingoball_calls": 0
+                "lingoball_saved_tokens": 120,
+                "lingoball_calls": 5
             },
             "local_runtimes": [],
             "last_scan_ms": 0,
@@ -3698,6 +3728,8 @@ fn main() {{
         let snap: MonitorSnapshot = serde_json::from_value(legacy).unwrap();
         assert!(!snap.fast_scan_active);
         assert!(snap.scan_fallback_note.is_none());
+        assert_eq!(snap.kpis.axon_saved_tokens, 120);
+        assert_eq!(snap.kpis.axon_calls, 5);
     }
 
     #[test]
@@ -3724,7 +3756,7 @@ fn main() {{
             total_tokens: 1500,
             cost_usd: 0.0,
             message_count: 1,
-            source: "lingoball".to_string(),
+            source: "axon".to_string(),
         }]));
         engine.set_webquota_usage(Arc::clone(&store));
 
@@ -3741,7 +3773,7 @@ fn main() {{
         assert_eq!(wq.label, "网页额度");
         assert_eq!(wq.total_tokens, 1500);
         assert_eq!(wq.cost_usd, 0.0);
-        assert_eq!(wq.source, "lingoball");
+        assert_eq!(wq.source, "axon");
     }
 
     fn compile_mock_tokscale_history(dir: &Path) -> PathBuf {
@@ -4195,11 +4227,11 @@ fn synthesize_legacy_history_records_before(
         let non_internal_sum: u64 = bucket
             .by_client
             .iter()
-            .filter(|(cid, _)| cid.as_str() != "lingoball" && cid.as_str() != "webquota")
+            .filter(|(cid, _)| cid.as_str() != "axon" && cid.as_str() != "lingoball" && cid.as_str() != "webquota")
             .map(|(_, v)| *v)
             .sum();
         for (cid, &tokens) in &bucket.by_client {
-            if cid == "lingoball" || cid == "webquota" || tokens == 0 {
+            if cid == "axon" || cid == "lingoball" || cid == "webquota" || tokens == 0 {
                 continue;
             }
             let share = if non_internal_sum > 0 {
@@ -4289,7 +4321,7 @@ pub(crate) fn should_preserve_cached_snapshot(
         .map(|p| {
             p.models
                 .iter()
-                .any(|m| m.client_id != "lingoball" && m.total_tokens > 0)
+                .any(|m| m.client_id != "axon" && m.client_id != "lingoball" && m.total_tokens > 0)
         })
         .unwrap_or(false);
     has_daily || has_external_models

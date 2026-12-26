@@ -2,7 +2,7 @@
 import { escapeHtml, getVendorColor } from './format.ts';
 
 export type BrandIconKey =
-  | 'antigravity' | 'commandcode' | 'lingoball' | 'zcode' | 'claude' | 'codex' | 'cherrystudio'
+  | 'antigravity' | 'commandcode' | 'axon' | 'zcode' | 'claude' | 'codex' | 'cherrystudio'
   | 'muse' | 'gemini' | 'deepseek' | 'cursor' | 'ollama' | 'lmstudio' | 'qoder' | 'qwen'
   | 'kimi' | 'minimax' | 'zhipu' | 'openrouter' | 'copilot' | 'windsurf' | 'trae' | 'opencode' | 'generic';
 
@@ -11,7 +11,7 @@ let gradSeq = 0;
 const BRAND_RULES: ReadonlyArray<readonly [BrandIconKey, RegExp, RegExp?]> = [
   ['antigravity', /^antigravity/, /antigravity/],
   ['commandcode', /^(?:command-?code|cmdc)$/, /command ?code/],
-  ['lingoball', /lingoball|lingohub|智枢/, /lingoball|lingohub/],
+  ['axon', /axon|智枢/, /axon/],
   ['zcode', /^zcode$/, /zcode/],
   ['cherrystudio', /^cherry-?studio$/, /cherry/],
   ['muse', /muse/, /muse/],
@@ -45,7 +45,7 @@ export function resolveBrandIconKey(idOrModel: string | null | undefined, provid
 
 const STATIC_BODY: Partial<Record<BrandIconKey, string>> = {
   commandcode: '<path d="M7 7V5a2 2 0 1 0-2 2h10a2 2 0 1 0-2-2v10a2 2 0 1 0 2-2H5a2 2 0 1 0 2 2V7Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
-  lingoball: '<polygon points="10,2 2.5,15.5 6.2,15.5 10,8.2" fill="currentColor"/><polygon points="10,2 17.5,15.5 13.8,15.5 10,8.2" fill="currentColor" fill-opacity=".48"/><polygon points="10,12 13,15.5 10,18.5 7,15.5" fill="#10B981"/>',
+  axon: '<polygon points="10,2 2.5,15.5 6.2,15.5 10,8.2" fill="currentColor"/><polygon points="10,2 17.5,15.5 13.8,15.5 10,8.2" fill="currentColor" fill-opacity=".48"/><polygon points="10,12 13,15.5 10,18.5 7,15.5" fill="#10B981"/>',
   zcode: '<path d="M2.5 3h7.6L8 6H2.5V3ZM12.1 3h5.4L7.9 17H2.5L12.1 3ZM12 14h5.5v3H9.9L12 14Z" fill="currentColor"/>',
   cherrystudio: '<path d="M6.5 11.5C7 7.5 8.8 4.8 11 3c-.2 2.8 1.2 5.4 2.5 8.5" stroke="#4ADE80" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M11 3c2.4-.5 4.3.5 4.8 2.2-1.8.8-3.6.3-4.8-2.2Z" fill="#4ADE80"/><circle cx="6.2" cy="13.8" r="4.2" fill="#FF555E"/><circle cx="13.8" cy="13.8" r="4.2" fill="#FF4452"/><circle cx="4.8" cy="12.4" r="1.1" fill="#FFD6D9"/><circle cx="12.4" cy="12.4" r="1.1" fill="#FFD6D9"/>',
   claude: '<g stroke="#E27D60" stroke-width="1.85" stroke-linecap="round"><line x1="10" y1="2" x2="10" y2="18"/><line x1="14.7" y1="3.5" x2="5.3" y2="16.5"/><line x1="17.6" y1="7.5" x2="2.4" y2="12.5"/><line x1="17.6" y1="12.5" x2="2.4" y2="7.5"/><line x1="14.7" y1="16.5" x2="5.3" y2="3.5"/></g><circle cx="10" cy="10" r="2.6" fill="#E27D60"/>',

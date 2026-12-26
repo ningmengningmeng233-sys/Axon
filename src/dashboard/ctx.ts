@@ -75,7 +75,7 @@ export const STATUS_TEXT = ACTIVITY_STATUS_LABELS;
 export const SOURCE_TEXT: Readonly<Record<string, string>> = {
   tokscale: '本地扫描',
   local_runtime: '本地模型',
-  lingoball: '智枢连接',
+  axon: '智枢连接',
   imported: '导入历史',
 };
 

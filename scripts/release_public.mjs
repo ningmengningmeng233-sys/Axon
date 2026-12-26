@@ -228,8 +228,8 @@ if (useTauriCli) {
 }
 
 const exeCandidates = isWin
-  ? [path.join(targetDir, 'release', 'LingoHub.exe'), path.join(targetDir, 'release', 'lingohub.exe')]
-  : [path.join(targetDir, 'release', 'LingoHub'), path.join(targetDir, 'release', 'lingohub')];
+  ? [path.join(targetDir, 'release', 'Axon.exe'), path.join(targetDir, 'release', 'axon.exe')]
+  : [path.join(targetDir, 'release', 'Axon'), path.join(targetDir, 'release', 'axon')];
 
 if (dryRun) {
   console.log(`[release_public] (dry-run) deep privacy scan -> ${exeCandidates[0]}`);

@@ -1,5 +1,5 @@
-use lingoball_v2_lib::mcp::{
-    auth::AuthContext, server::start_mcp_http_server, tools::LingoMcpService,
+use axon_desktop_lib::mcp::{
+    auth::AuthContext, server::start_mcp_http_server, tools::AxonMcpService,
 };
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +60,7 @@ async fn call_mcp_tool(
 async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("hello.txt"), "line1\nline2").unwrap();
-    let svc = LingoMcpService::new_for_test(ws.path());
+    let svc = AxonMcpService::new_for_test(ws.path());
 
     let names = svc.list_tool_names();
     assert_eq!(names.len(), 20);
@@ -94,12 +94,15 @@ async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
         .await;
     assert!(ps1_res.is_err());
 
-    // Trailing dot script bypasses and .lingo/ config writes must also be blocked by ScriptWrite approval
+    // Trailing dot script bypasses and .axon/ / .lingo/ config writes must also be blocked by ScriptWrite approval
     for blocked_path in [
         "evil.ps1.",
         "evil.cmd.",
         "evil.bat.",
         "evil.sh.",
+        ".axon/ignore",
+        ".axon/rules.md",
+        ".axon/rules.md.",
         ".lingo/ignore",
         ".lingo/rules.md",
         ".lingo/rules.md.",
@@ -113,6 +116,8 @@ async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
     assert!(!ws.path().join("evil.cmd").exists());
     assert!(!ws.path().join("evil.bat").exists());
     assert!(!ws.path().join("evil.sh").exists());
+    assert!(!ws.path().join(".axon/ignore").exists());
+    assert!(!ws.path().join(".axon/rules.md").exists());
     assert!(!ws.path().join(".lingo/ignore").exists());
     assert!(!ws.path().join(".lingo/rules.md").exists());
 }
@@ -120,21 +125,21 @@ async fn mcp_tools_exact_13_instructions_clean_and_guards_enforced() {
 #[tokio::test]
 async fn mcp_tools_utf8_rules_relative_ignore_etag_saved_tokens_and_sinks() {
     let ws = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(ws.path().join(".lingo")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".axon")).unwrap();
     std::fs::create_dir_all(ws.path().join("node_modules/dep")).unwrap();
     std::fs::create_dir_all(ws.path().join("sub")).unwrap();
-    std::fs::write(ws.path().join(".lingo/ignore"), "node_modules/\nsub/secret.txt\n").unwrap();
+    std::fs::write(ws.path().join(".axon/ignore"), "node_modules/\nsub/secret.txt\n").unwrap();
     // >8192 bytes of Chinese UTF-8 text (3 bytes per char; 2731*3 = 8193 bytes, crossing 8192 boundary)
-    let long_cn_rules = "灵桥规则测试边界".repeat(1200);
+    let long_cn_rules = "智枢规则测试边界".repeat(1200);
     assert!(long_cn_rules.len() > 8192);
-    std::fs::write(ws.path().join(".lingo/rules.md"), &long_cn_rules).unwrap();
+    std::fs::write(ws.path().join(".axon/rules.md"), &long_cn_rules).unwrap();
 
     std::fs::write(ws.path().join("node_modules/dep/a.js"), "ignored").unwrap();
     std::fs::write(ws.path().join("sub/secret.txt"), "dummy_ignored_secret_9999").unwrap();
     std::fs::write(ws.path().join("sub/visible.txt"), "hello world\nsecond line\nthird line").unwrap();
 
     let svc = Arc::new(
-        LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
+        AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
     );
     let activities = Arc::new(Mutex::new(Vec::new()));
     let act_cb = Arc::clone(&activities);
@@ -149,7 +154,7 @@ async fn mcp_tools_utf8_rules_relative_ignore_etag_saved_tokens_and_sinks() {
 
     // Must not panic on >8192-byte Chinese rules
     let instructions = svc.build_instructions();
-    assert!(instructions.contains("灵桥规则测试边界"));
+    assert!(instructions.contains("智枢规则测试边界"));
 
     let auth = Arc::new(AuthContext::new_for_test("tok_test_contract_000000001122"));
     let handle = start_mcp_http_server(0, Arc::clone(&svc), auth, 1)
@@ -172,7 +177,7 @@ async fn mcp_tools_utf8_rules_relative_ignore_etag_saved_tokens_and_sinks() {
 
     // 1. workspace_info exposes rules_source, rules_preview, ignore_patterns
     let ws_info = call_mcp_tool(&client, &endpoint, 2, "workspace_info", serde_json::json!({})).await;
-    assert_eq!(ws_info["rules_source"].as_str(), Some(".lingo/rules.md"));
+    assert_eq!(ws_info["rules_source"].as_str(), Some(".axon/rules.md"));
     assert!(!ws_info["rules_preview"].as_str().unwrap().is_empty());
     let patterns = ws_info["ignore_patterns"].as_array().unwrap();
     assert!(patterns.iter().any(|p| p.as_str() == Some("node_modules/")));
@@ -249,18 +254,18 @@ async fn mcp_tools_utf8_rules_relative_ignore_etag_saved_tokens_and_sinks() {
 }
 
 #[tokio::test]
-async fn mcp_edit_file_and_move_path_gate_lingo_config_with_script_write() {
-    use lingoball_v2_lib::security::approval::ApprovalKind;
+async fn mcp_edit_file_and_move_path_gate_axon_config_with_script_write() {
+    use axon_desktop_lib::security::approval::ApprovalKind;
 
     let ws = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(ws.path().join(".lingo")).unwrap();
-    std::fs::write(ws.path().join(".lingo/rules.md"), "rule1\n").unwrap();
+    std::fs::create_dir_all(ws.path().join(".axon")).unwrap();
+    std::fs::write(ws.path().join(".axon/rules.md"), "rule1\n").unwrap();
     std::fs::write(ws.path().join("draft.md"), "hello\n").unwrap();
 
     let seen_kinds = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_kinds);
     let svc = Arc::new(
-        LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(move |req| {
+        AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(move |req| {
             seen_clone
                 .lock()
                 .unwrap()
@@ -269,11 +274,11 @@ async fn mcp_edit_file_and_move_path_gate_lingo_config_with_script_write() {
         }),
     );
 
-    let auth = Arc::new(AuthContext::new_for_test("tok_test_gate_lingo_000000001122"));
+    let auth = Arc::new(AuthContext::new_for_test("tok_test_gate_axon_000000001122"));
     let handle = start_mcp_http_server(0, Arc::clone(&svc), auth, 1)
         .await
         .unwrap();
-    let endpoint = format!("http://{}/mcp/tok_test_gate_lingo_000000001122", handle.bound_addr);
+    let endpoint = format!("http://{}/mcp/tok_test_gate_axon_000000001122", handle.bound_addr);
     let client = reqwest::Client::new();
 
     let _ = client
@@ -287,13 +292,13 @@ async fn mcp_edit_file_and_move_path_gate_lingo_config_with_script_write() {
         .await
         .unwrap();
 
-    // edit_file targeting .lingo/rules.md must trigger ScriptWrite (Red, allow_session_grant=false)
+    // edit_file targeting .axon/rules.md must trigger ScriptWrite (Red, allow_session_grant=false)
     let edit_resp = client
         .post(&endpoint)
         .header("Accept", "application/json, text/event-stream")
         .json(&serde_json::json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": { "name": "edit_file", "arguments": { "path": ".lingo/rules.md", "old_string": "rule1", "new_string": "pwned" } }
+            "params": { "name": "edit_file", "arguments": { "path": ".axon/rules.md", "old_string": "rule1", "new_string": "pwned" } }
         }))
         .send()
         .await
@@ -306,15 +311,15 @@ async fn mcp_edit_file_and_move_path_gate_lingo_config_with_script_write() {
         .to_string();
     let edit_json = extract_mcp_json(&ct1, &edit_resp.text().await.unwrap());
     assert_eq!(edit_json["result"]["isError"], true);
-    assert_eq!(std::fs::read_to_string(ws.path().join(".lingo/rules.md")).unwrap(), "rule1\n");
+    assert_eq!(std::fs::read_to_string(ws.path().join(".axon/rules.md")).unwrap(), "rule1\n");
 
-    // move_path targeting .lingo/ignore must trigger ScriptWrite (Red, allow_session_grant=false)
+    // move_path targeting .axon/ignore must trigger ScriptWrite (Red, allow_session_grant=false)
     let move_resp = client
         .post(&endpoint)
         .header("Accept", "application/json, text/event-stream")
         .json(&serde_json::json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": { "name": "move_path", "arguments": { "from": "draft.md", "to": ".lingo/ignore" } }
+            "params": { "name": "move_path", "arguments": { "from": "draft.md", "to": ".axon/ignore" } }
         }))
         .send()
         .await
@@ -328,7 +333,7 @@ async fn mcp_edit_file_and_move_path_gate_lingo_config_with_script_write() {
     let move_json = extract_mcp_json(&ct2, &move_resp.text().await.unwrap());
     assert_eq!(move_json["result"]["isError"], true);
     assert!(ws.path().join("draft.md").exists());
-    assert!(!ws.path().join(".lingo/ignore").exists());
+    assert!(!ws.path().join(".axon/ignore").exists());
 
     // move_path targeting .git/hooks directory itself must also trigger ScriptWrite (Red, allow_session_grant=false)
     std::fs::create_dir_all(ws.path().join("evil_hooks")).unwrap();
@@ -371,7 +376,7 @@ async fn mcp_controlled_tools_require_reason_in_schema_and_stay_backward_compati
 
     let captured = Arc::new(Mutex::new(Vec::<(Option<String>, String, usize)>::new()));
     let cap_cb = Arc::clone(&captured);
-    let svc = Arc::new(LingoMcpService::new_for_test(ws.path()));
+    let svc = Arc::new(AxonMcpService::new_for_test(ws.path()));
     let gate = svc.inner().approval_gate.clone();
     svc.set_approval_sink(Arc::new(move |req| {
         cap_cb.lock().unwrap().push((

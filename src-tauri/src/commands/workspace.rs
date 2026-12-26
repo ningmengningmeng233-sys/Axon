@@ -208,8 +208,15 @@ pub fn open_path_in_explorer(
         "logs" => state
             .paths
             .as_ref()
-            .map(|p| p.logs_dir.join("lingohub.log"))
+            .map(|p| p.logs_dir.join("axon.log"))
             .filter(|p| p.exists())
+            .or_else(|| {
+                state
+                    .paths
+                    .as_ref()
+                    .map(|p| p.logs_dir.join("lingohub.log"))
+                    .filter(|p| p.exists())
+            })
             .or_else(|| state.paths.as_ref().map(|p| p.logs_dir.clone()))
             .ok_or_else(|| AppError::Io("日志目录不可用".into()))?,
         _ => state

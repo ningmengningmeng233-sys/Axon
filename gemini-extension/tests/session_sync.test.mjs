@@ -281,14 +281,14 @@ test("background isAllowedSender allows internal UI pages only for whitelisted s
   };
 
   const stateRes = await mock.dispatchMessage(
-    { channel: "lingohub-gemini-v1", op: "webquota.sync_get_state" },
+    { channel: "axon-web-bridge-v1", op: "webquota.sync_get_state" },
     internalSender
   );
   assert.equal(stateRes?.ok, true);
   assert.equal(stateRes?.data?.enabled, false);
 
   const cfgRes = await mock.dispatchMessage(
-    { channel: "lingohub-gemini-v1", op: "webquota.sync_set_config", enabled: true, accounts: [0, 1] },
+    { channel: "axon-web-bridge-v1", op: "webquota.sync_set_config", enabled: true, accounts: [0, 1] },
     internalSender
   );
   assert.equal(cfgRes?.ok, true);
@@ -296,14 +296,14 @@ test("background isAllowedSender allows internal UI pages only for whitelisted s
   assert.deepEqual(cfgRes?.data?.accounts, [0, 1]);
 
   const nowRes = await mock.dispatchMessage(
-    { channel: "lingohub-gemini-v1", op: "webquota.sync_now" },
+    { channel: "axon-web-bridge-v1", op: "webquota.sync_now" },
     internalSender
   );
   assert.equal(nowRes?.ok, true);
 
   // Content scripts on gemini.google.com must NOT invoke internal sync ops
   const contentBlocked = await mock.dispatchMessage(
-    { channel: "lingohub-gemini-v1", op: "webquota.sync_now" },
+    { channel: "axon-web-bridge-v1", op: "webquota.sync_now" },
     contentSender
   );
   assert.equal(contentBlocked?.ok, false);
@@ -311,7 +311,7 @@ test("background isAllowedSender allows internal UI pages only for whitelisted s
 
   // External origins are always rejected
   const evilBlocked = await mock.dispatchMessage(
-    { channel: "lingohub-gemini-v1", op: "webquota.sync_get_state" },
+    { channel: "axon-web-bridge-v1", op: "webquota.sync_get_state" },
     evilSender
   );
   assert.equal(evilBlocked?.ok, false);
@@ -319,7 +319,7 @@ test("background isAllowedSender allows internal UI pages only for whitelisted s
 
   // Internal UI page cannot invoke arbitrary non-sync ops via background channel
   const internalNonSync = await mock.dispatchMessage(
-    { channel: "lingohub-gemini-v1", op: "approvals.decide", id: "x", decision: "allow_once" },
+    { channel: "axon-web-bridge-v1", op: "approvals.decide", id: "x", decision: "allow_once" },
     internalSender
   );
   assert.equal(internalNonSync?.ok, false);

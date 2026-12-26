@@ -13,10 +13,10 @@ use rmcp::{
 };
 
 use super::{
-    hash_serialized_args, normalize_ai_reason, LingoMcpService, ManageJobArgs, RunCommandArgs,
+    hash_serialized_args, normalize_ai_reason, AxonMcpService, ManageJobArgs, RunCommandArgs,
 };
 
-impl LingoMcpService {
+impl AxonMcpService {
     pub(super) async fn handle_run_command(
         &self,
         args: RunCommandArgs,
@@ -443,7 +443,7 @@ fn translate_cmd_risk_reason(level: RiskLevel, raw_reason: &str) -> String {
     if low.contains(".git/hooks") {
         return "涉及 Git 钩子目录，可能自动执行隐藏脚本".to_string();
     }
-    if low.contains(".lingoignore") {
+    if low.contains(".axonignore") || low.contains(".lingoignore") || low.contains(".axon/ignore") {
         return "涉及你设置过保护（忽略）的敏感文件".to_string();
     }
     if low.contains("whitelisted") || low.contains("read-only") {

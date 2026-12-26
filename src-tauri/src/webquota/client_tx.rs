@@ -35,7 +35,7 @@ const DEFAULT_FALLBACK_CHAT_MODELS: &[&str] = &[
 const PLAN_TTL_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_LOCK_WAIT_MS: u64 = 1_500;
 
-pub use lingo_core::ipc_error::{FusionError, FusionErrorCode};
+pub use axon_core::ipc_error::{FusionError, FusionErrorCode};
 
 #[inline(never)]
 pub(crate) fn ferr(
@@ -1475,7 +1475,7 @@ impl ClientTxCoordinator {
             }
         }
         for (_, bak_path) in &legacy_backups {
-            collect_lingohub_evidence_from_backup(bak_path, &mut evidenced_short_ids);
+            collect_managed_evidence_from_backup(bak_path, &mut evidenced_short_ids);
         }
 
         let epoch = self.current_epoch();
@@ -1912,7 +1912,7 @@ impl ClientTxCoordinator {
         let mut managed_entries = Vec::with_capacity(chosen_models.len());
 
         for model in &chosen_models {
-            let id = format!("lingohub-webquota-{}", model);
+            let id = format!("axon-webquota-{}", model);
             evidenced_short_ids.insert(derive_short_id12(&id).to_ascii_lowercase());
             let entry_val = json!({
                 "id": id,
@@ -2660,7 +2660,7 @@ fn split_managed_entries(
     let mut managed = Vec::new();
     for item in entries {
         if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id.starts_with("lingohub-webquota-") {
+            if id.starts_with("axon-webquota-") || id.starts_with("lingohub-webquota-") {
                 evidenced_short_ids.insert(derive_short_id12(id).to_ascii_lowercase());
                 managed.push(item.clone());
                 continue;
@@ -2962,16 +2962,32 @@ fn legacy_manifest_path(config_path: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("model-connections.json");
     match config_path.parent() {
+        Some(parent) => parent.join(format!("{}.axon-meta.json", file_name)),
+        None => PathBuf::from(format!("{}.axon-meta.json", file_name)),
+    }
+}
+
+fn legacy_lingohub_manifest_path(config_path: &Path) -> PathBuf {
+    let file_name = config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model-connections.json");
+    match config_path.parent() {
         Some(parent) => parent.join(format!("{}.lingohub-meta.json", file_name)),
         None => PathBuf::from(format!("{}.lingohub-meta.json", file_name)),
     }
 }
 
 fn read_legacy_manifest_readonly(config_path: &Path) -> Option<LegacyConnectManifest> {
-    let p = legacy_manifest_path(config_path);
-    if !p.is_file() {
+    let primary = legacy_manifest_path(config_path);
+    let fallback = legacy_lingohub_manifest_path(config_path);
+    let p = if primary.is_file() {
+        primary
+    } else if fallback.is_file() {
+        fallback
+    } else {
         return None;
-    }
+    };
     fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_slice::<LegacyConnectManifest>(s.as_bytes()).ok())
@@ -2987,8 +3003,10 @@ fn find_legacy_backups_readonly(config_path: &Path) -> Vec<(String, PathBuf)> {
     if !parent.is_dir() {
         return Vec::new();
     }
-    let prefix = format!("{}.bak-lingohub-", file_name);
-    let pre_revert_prefix = format!("{}.bak-lingohub-pre-revert-", file_name);
+    let axon_prefix = format!("{}.bak-axon-", file_name);
+    let axon_pre_revert = format!("{}.bak-axon-pre-revert-", file_name);
+    let legacy_prefix = format!("{}.bak-lingohub-", file_name);
+    let legacy_pre_revert = format!("{}.bak-lingohub-pre-revert-", file_name);
     let mut candidates = Vec::new();
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
@@ -2997,8 +3015,16 @@ fn find_legacy_backups_readonly(config_path: &Path) -> Vec<(String, PathBuf)> {
                 continue;
             }
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with(&prefix) && !name.starts_with(&pre_revert_prefix) {
-                    candidates.push((name.to_string(), p));
+                let is_axon_bak =
+                    name.starts_with(&axon_prefix) && !name.starts_with(&axon_pre_revert);
+                let is_legacy_bak =
+                    name.starts_with(&legacy_prefix) && !name.starts_with(&legacy_pre_revert);
+                if is_axon_bak {
+                    let sort_key = name[axon_prefix.len()..].to_string();
+                    candidates.push((sort_key, p));
+                } else if is_legacy_bak {
+                    let sort_key = name[legacy_prefix.len()..].to_string();
+                    candidates.push((sort_key, p));
                 }
             }
         }
@@ -3007,7 +3033,7 @@ fn find_legacy_backups_readonly(config_path: &Path) -> Vec<(String, PathBuf)> {
     candidates
 }
 
-fn collect_lingohub_evidence_from_backup(bak_path: &Path, out_short_ids: &mut HashSet<String>) {
+fn collect_managed_evidence_from_backup(bak_path: &Path, out_short_ids: &mut HashSet<String>) {
     let Ok(bytes) = fs::read(bak_path) else {
         return;
     };
@@ -3016,7 +3042,11 @@ fn collect_lingohub_evidence_from_backup(bak_path: &Path, out_short_ids: &mut Ha
     };
     for item in arr {
         if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id.starts_with("lingohub-webquota-") || id.starts_with("lingohubwebq") {
+            if id.starts_with("axon-webquota-")
+                || id.starts_with("axonwebquota")
+                || id.starts_with("lingohub-webquota-")
+                || id.starts_with("lingohubwebq")
+            {
                 out_short_ids.insert(derive_short_id12(id).to_ascii_lowercase());
             }
         }
@@ -3186,13 +3216,13 @@ mod tests {
             .unwrap();
         assert_eq!(attach_res.result.state, CommitOutcomeState::Applied);
 
-        // Verify no new .bak-lingohub-* or .lingohub-meta.json added to client dir
+        // Verify no new .bak-axon-* / .bak-lingohub-* or .axon-meta.json added to client dir
         let client_entries: Vec<String> = fs::read_dir(&client_dir)
             .unwrap()
             .flatten()
             .filter_map(|e| e.file_name().to_str().map(str::to_string))
             .collect();
-        assert!(!client_entries.iter().any(|n| n.contains(".bak-lingohub-")));
+        assert!(!client_entries.iter().any(|n| n.contains(".bak-axon-") || n.contains(".bak-lingohub-")));
 
         // Verify BOM & CRLF preserved in model-connections.json
         let h2_conn = fs::read(&conn_path).unwrap();
@@ -3613,8 +3643,8 @@ mod tests {
                 allowlisted_kind: "antigravity_lab".to_string(),
                 before_state: BeforeFileState::Bytes(b"[]\n".to_vec()),
                 old_sha256: Some(sha256_hex(b"[]\n")),
-                new_bytes: Some(b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n".to_vec()),
-                new_sha256: Some(sha256_hex(b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n")),
+                new_bytes: Some(b"[{\"id\":\"axon-webquota-gemini-4-neon\"}]\n".to_vec()),
+                new_sha256: Some(sha256_hex(b"[{\"id\":\"axon-webquota-gemini-4-neon\"}]\n")),
             },
             TxFileMutation {
                 path: slots_path.clone(),
@@ -3627,7 +3657,7 @@ mod tests {
         ];
 
         // Simulate a failed rollback that wrote TxStage::RecoveryRequired after half-write
-        fs::write(&conn_path, b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n").unwrap();
+        fs::write(&conn_path, b"[{\"id\":\"axon-webquota-gemini-4-neon\"}]\n").unwrap();
         let tx_plan = TxActionPlan {
             tx_id: "tx-sim-rollback-fail".to_string(),
             plan_id: "plan-rbrec".to_string(),
@@ -3673,7 +3703,7 @@ mod tests {
 
         // Once obstacle cleared, recover_unfinished_transactions MUST NOT skip RecoveryRequired and rolls back cleanly!
         fs::remove_dir(&conn_path).unwrap();
-        fs::write(&conn_path, b"[{\"id\":\"lingohub-webquota-gemini-4-neon\"}]\n").unwrap();
+        fs::write(&conn_path, b"[{\"id\":\"axon-webquota-gemini-4-neon\"}]\n").unwrap();
         let rep = coord.recover_unfinished_transactions().unwrap();
         assert_eq!(rep.rolled_back, 1);
         assert_eq!(fs::read(&conn_path).unwrap(), b"[]\n");

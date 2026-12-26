@@ -1,4 +1,4 @@
-use lingoball_v2_lib::mcp::auth::*;
+use axon_desktop_lib::mcp::auth::*;
 
 #[tokio::test]
 async fn auth_constant_time_cors_split_and_oauth_two_factor_window() {

@@ -935,7 +935,7 @@ export function buildPatchedDailyEntries(
       const clientSumCost = sumMetric(perClient, 'cost');
       if (targetTokens > clientSumTok || targetCost > clientSumCost) {
         const topClient =
-          Object.entries(perClient).sort((a, b) => b[1].tokens - a[1].tokens)[0]?.[0] ?? 'lingoball';
+          Object.entries(perClient).sort((a, b) => b[1].tokens - a[1].tokens)[0]?.[0] ?? 'axon';
         const prevTop = perClient[topClient] ?? { tokens: 0, cost: 0 };
         perClient[topClient] = {
           tokens: prevTop.tokens + Math.max(0, targetTokens - clientSumTok),
@@ -947,7 +947,7 @@ export function buildPatchedDailyEntries(
       const modelSumCost = sumMetric(perModel, 'cost');
       if (targetTokens > modelSumTok || targetCost > modelSumCost) {
         const topModel =
-          Object.entries(perModel).sort((a, b) => b[1].tokens - a[1].tokens)[0]?.[0] ?? 'lingoball';
+          Object.entries(perModel).sort((a, b) => b[1].tokens - a[1].tokens)[0]?.[0] ?? 'axon';
         const prevM = perModel[topModel] ?? { tokens: 0, cost: 0 };
         perModel[topModel] = {
           tokens: prevM.tokens + Math.max(0, targetTokens - modelSumTok),

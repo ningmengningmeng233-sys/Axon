@@ -17,8 +17,8 @@ pub const FREE_TIER_7D_CAPACITY: u64 = 12_096;
 
 const QUOTA_TRANSIENT_BACKOFF_MS: [u64; 3] = [15 * 60_000, 30 * 60_000, 60 * 60_000];
 
-/// 跨模块共享套餐档位分组与真实额度 DTO（统一定义于 `lingo_core::quota_types`）。
-pub use lingo_core::quota_types::{AccountRealQuota, TierGroup as AccountTierGroup};
+/// 跨模块共享套餐档位分组与真实额度 DTO（统一定义于 `axon_core::quota_types`）。
+pub use axon_core::quota_types::{AccountRealQuota, TierGroup as AccountTierGroup};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QuotaRateLedger {

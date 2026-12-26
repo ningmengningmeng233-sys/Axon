@@ -1,5 +1,5 @@
-use lingoball_v2_lib::mcp::{
-    auth::AuthContext, server::start_mcp_http_server, tools::LingoMcpService,
+use axon_desktop_lib::mcp::{
+    auth::AuthContext, server::start_mcp_http_server, tools::AxonMcpService,
 };
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ async fn streamable_http_health_initialize_tools_list_and_sse_keepalive() {
     let busy_port = occupied.local_addr().unwrap().port();
 
     let svc = Arc::new(
-        LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
+        AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
     );
     let auth = Arc::new(AuthContext::new_for_test(
         "tok_test_placeholder_000000003344",
@@ -166,11 +166,11 @@ async fn streamable_http_health_initialize_tools_list_and_sse_keepalive() {
 
 #[tokio::test]
 async fn oauth21_pkce_s256_and_dns_rebinding_http_enforcement() {
-    use lingoball_v2_lib::mcp::auth::compute_pkce_s256;
+    use axon_desktop_lib::mcp::auth::compute_pkce_s256;
 
     let ws = tempfile::tempdir().unwrap();
     let svc = Arc::new(
-        LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
+        AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_req| true),
     );
     let auth = Arc::new(AuthContext::new_for_test(
         "tok_test_oauth_master_0000000099",

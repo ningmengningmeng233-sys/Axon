@@ -4,7 +4,7 @@ use super::subconfigs::{
     base_theme_for_preset, default_true, AppearanceConfig, AppearancePatch, EnvShieldConfig,
     MonitorConfig, WebQuotaConfig,
 };
-use lingo_core::ProxyMode;
+use axon_core::ProxyMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;

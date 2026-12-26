@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 跨浏览器 MV3 后台代理（Firefox background.scripts 与 Chrome/Edge service_worker 通用）
 // 安全边界：
 // 1. 内容脚本消息严格校验来自本扩展在 https://gemini.google.com 顶层帧；
@@ -16,7 +16,7 @@ import { initPlanRadarSync } from "./plan_sync.js";
 import { initSessionSync, triggerManualSync } from "./session_sync.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
-const CHANNEL = "lingohub-gemini-v1";
+const CHANNEL = "axon-web-bridge-v1";
 const ALLOWED_ORIGIN = "https://gemini.google.com";
 const INTERNAL_SYNC_OPS = new Set([
   "webquota.sync_get_state",

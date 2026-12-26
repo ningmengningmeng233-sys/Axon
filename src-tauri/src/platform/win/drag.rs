@@ -201,7 +201,7 @@ pub fn begin_ball_drag(
         {
             let hwnd_raw = hwnd.0 as isize;
             let spawn_res = std::thread::Builder::new()
-                .name("lingoball-hw-drag".to_string())
+                .name("axon-hw-drag".to_string())
                 .spawn(move || {
                     struct HardwareDragGuard;
                     impl Drop for HardwareDragGuard {

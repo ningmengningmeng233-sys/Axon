@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LingoHub",
+  "productName": "Axon",
   "version": "../package.json",
-  "identifier": "com.lingohub.desktop",
+  "identifier": "com.axon.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -19,7 +19,7 @@
     "windows": [
       {
         "label": "ball",
-        "title": "智枢 试验版 · 悬浮球",
+        "title": "智枢 · 悬浮球",
         "url": "ball.html",
         "width": 72,
         "height": 72,
@@ -34,7 +34,7 @@
       },
       {
         "label": "main",
-        "title": "智枢 · 试验版",
+        "title": "智枢",
         "url": "index.html",
         "create": false,
         "width": 360,
@@ -48,7 +48,7 @@
       },
       {
         "label": "approve",
-        "title": "智枢 试验版 · 安全审批",
+        "title": "智枢 · 安全审批",
         "url": "approve.html",
         "create": false,
         "width": 436,
@@ -64,7 +64,7 @@
       },
       {
         "label": "dashboard",
-        "title": "智枢 试验版 · 使用仪表板",
+        "title": "智枢 · 使用仪表板",
         "url": "dashboard.html",
         "create": false,
         "width": 1140,
@@ -78,7 +78,7 @@
       },
       {
         "label": "edge-dock",
-        "title": "智枢 试验版 · 侧边停靠",
+        "title": "智枢 · 侧边停靠",
         "url": "edge-dock.html",
         "create": false,
         "width": 32,
@@ -94,7 +94,7 @@
       },
       {
         "label": "ball-menu",
-        "title": "智枢 试验版 · 快捷菜单",
+        "title": "智枢 · 快捷菜单",
         "url": "ball-menu.html",
         "create": false,
         "width": 256,

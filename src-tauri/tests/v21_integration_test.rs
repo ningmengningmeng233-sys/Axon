@@ -9,33 +9,33 @@ use axum::{
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::stream;
-use lingoball_v2_lib::config::{
+use axon_desktop_lib::config::{
     AppConfig, AppearancePatch, WorkspaceSafetyPolicy,
 };
-use lingoball_v2_lib::fingerprint::should_inject_saved_relay_key;
-use lingoball_v2_lib::hub::validate_pinky_one_time_token;
-use lingoball_v2_lib::mcp::auth::AuthContext;
-use lingoball_v2_lib::mcp::owner_notes::OwnerNotesQueue;
-use lingoball_v2_lib::mcp::server::{
+use axon_desktop_lib::fingerprint::should_inject_saved_relay_key;
+use axon_desktop_lib::hub::validate_pinky_one_time_token;
+use axon_desktop_lib::mcp::auth::AuthContext;
+use axon_desktop_lib::mcp::owner_notes::OwnerNotesQueue;
+use axon_desktop_lib::mcp::server::{
     start_mcp_http_server_with_pinky, PinkyProxyRuntime,
 };
-use lingoball_v2_lib::mcp::tools::LingoMcpService;
-use lingoball_v2_lib::native_host::{
+use axon_desktop_lib::mcp::tools::AxonMcpService;
+use axon_desktop_lib::native_host::{
     owner_note_item_to_json, start_native_control_plane_at, NativeControlBackend,
 };
-use lingoball_v2_lib::platform::ui_zoom_factor;
-use lingoball_v2_lib::security::approval::{
+use axon_desktop_lib::platform::ui_zoom_factor;
+use axon_desktop_lib::security::approval::{
     ApprovalDecision, ApprovalFingerprint, ApprovalGate, ApprovalKind, ApprovalRequest,
     VerifiedApprovalFacts,
 };
-use lingoball_v2_lib::security::cmd_guard::RiskLevel;
+use axon_desktop_lib::security::cmd_guard::RiskLevel;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 fn pkce_pair(verifier: &str) -> String {
-    let digest = lingoball_v2_lib::crypto_util::sha256_bytes(verifier.as_bytes());
+    let digest = axon_desktop_lib::crypto_util::sha256_bytes(verifier.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
@@ -161,7 +161,7 @@ async fn pinky_mcp_blocks_oauth_and_gemini_tokens_and_enforces_security_boundari
     });
 
     let ws = tempfile::tempdir().unwrap();
-    let svc = Arc::new(LingoMcpService::new_for_test(ws.path()));
+    let svc = Arc::new(AxonMcpService::new_for_test(ws.path()));
     let master_token = "master_tok_0000000000000000000000";
     let auth = Arc::new(AuthContext::new(master_token.to_string(), vec![], None, None));
     let gemini_token = auth.issue_gemini_token();
@@ -336,7 +336,7 @@ async fn pinky_mcp_blocks_oauth_and_gemini_tokens_and_enforces_security_boundari
 #[tokio::test]
 async fn mcp_post_body_over_512kb_returns_413_even_chunked() {
     let ws = tempfile::tempdir().unwrap();
-    let svc = Arc::new(LingoMcpService::new_for_test(ws.path()));
+    let svc = Arc::new(AxonMcpService::new_for_test(ws.path()));
     let tok = "tok_413_test_0000000000000000000";
     let auth = Arc::new(AuthContext::new(tok.to_string(), vec![], None, None));
     let srv = start_mcp_http_server_with_pinky(
@@ -536,7 +536,7 @@ async fn native_control_plane_enforces_headers_redlines_and_notes_contract() {
     let url = format!("http://127.0.0.1:{}/native", port);
     let client = reqwest::Client::new();
 
-    // 1. Missing X-Lingo-Native -> 401
+    // 1. Missing X-Axon-Native -> 401
     let no_hdr = client
         .post(&url)
         .json(&json!({"v":1,"op":"dashboard.get"}))
@@ -548,7 +548,7 @@ async fn native_control_plane_enforces_headers_redlines_and_notes_contract() {
     // 2. Origin header present -> 403
     let with_origin = client
         .post(&url)
-        .header("X-Lingo-Native", &token)
+        .header("X-Axon-Native", &token)
         .header(header::ORIGIN, "https://evil.example")
         .json(&json!({"v":1,"op":"dashboard.get"}))
         .send()
@@ -559,7 +559,7 @@ async fn native_control_plane_enforces_headers_redlines_and_notes_contract() {
     // 3. notes.enqueue -> note object with status=queued, createdAt ISO-8601
     let enq: Value = client
         .post(&url)
-        .header("X-Lingo-Native", &token)
+        .header("X-Axon-Native", &token)
         .json(&json!({"v":1,"op":"notes.enqueue","text":"先别改 config.rs","mode":"note","from":"owner"}))
         .send()
         .await
@@ -578,7 +578,7 @@ async fn native_control_plane_enforces_headers_redlines_and_notes_contract() {
     // 4. dashboard.get reflects normalized queued note
     let dash: Value = client
         .post(&url)
-        .header("X-Lingo-Native", &token)
+        .header("X-Axon-Native", &token)
         .json(&json!({"v":1,"op":"dashboard.get"}))
         .send()
         .await
@@ -593,7 +593,7 @@ async fn native_control_plane_enforces_headers_redlines_and_notes_contract() {
     // 5. notes.cancel returns cancelled note contract
     let cancel: Value = client
         .post(&url)
-        .header("X-Lingo-Native", &token)
+        .header("X-Axon-Native", &token)
         .json(&json!({"v":1,"op":"notes.cancel","id":note_id}))
         .send()
         .await
@@ -631,7 +631,7 @@ async fn native_control_plane_enforces_headers_redlines_and_notes_contract() {
 
     let decide_red: Value = client
         .post(&url)
-        .header("X-Lingo-Native", &token)
+        .header("X-Axon-Native", &token)
         .json(&json!({"v":1,"op":"approvals.decide","id":"red-web-block","decision":"allow_once"}))
         .send()
         .await
@@ -732,7 +732,7 @@ async fn http_mcp_preserves_read_only_scope_and_client_tag_across_spawn() {
     std::fs::write(ws.path().join("probe.txt"), "probe_ok").unwrap();
 
     // Auto-approve resolver so if read_only_scope is lost across tokio::spawn, write_file WOULD write disk.
-    let svc = Arc::new(LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_| true));
+    let svc = Arc::new(AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_| true));
     let notes = svc.owner_notes();
     notes.enqueue(None, "note_for_default".into(), "note", "owner");
     notes.enqueue(Some("gemini"), "note_for_gemini".into(), "steer", "owner");
@@ -893,7 +893,7 @@ async fn pinky_mcp_blocks_subpath_traversal_and_fixes_upstream_to_mcp() {
     });
 
     let ws = tempfile::tempdir().unwrap();
-    let svc = Arc::new(LingoMcpService::new_for_test(ws.path()));
+    let svc = Arc::new(AxonMcpService::new_for_test(ws.path()));
     let master_token = "master_pinky_trav_00000000000000";
     let auth = Arc::new(AuthContext::new(master_token.to_string(), vec![], None, None));
     let pinky_proxy = Arc::new(PinkyProxyRuntime::new(
@@ -982,7 +982,7 @@ fn approval_payload_uses_verified_facts_only_and_phone_sensitive_red() {
         allow_session_grant: true,
         ..Default::default()
     };
-    let payload = lingoball_v2_lib::approval_payload_from_request(&req);
+    let payload = axon_desktop_lib::approval_payload_from_request(&req);
     assert_eq!(payload.allow_similar_prefix, None);
 
     let legit = ApprovalRequest {
@@ -1001,7 +1001,7 @@ fn approval_payload_uses_verified_facts_only_and_phone_sensitive_red() {
         allow_session_grant: true,
         ..Default::default()
     };
-    let legit_payload = lingoball_v2_lib::approval_payload_from_request(&legit);
+    let legit_payload = axon_desktop_lib::approval_payload_from_request(&legit);
     assert_eq!(legit_payload.allow_similar_prefix.as_deref(), Some("npm test"));
 
     let phone = ApprovalRequest {
@@ -1018,7 +1018,7 @@ fn approval_payload_uses_verified_facts_only_and_phone_sensitive_red() {
         },
         ..Default::default()
     };
-    let phone_payload = lingoball_v2_lib::approval_payload_from_request(&phone);
+    let phone_payload = axon_desktop_lib::approval_payload_from_request(&phone);
     assert_eq!(phone_payload.risk_level, RiskLevel::Red);
     assert_eq!(phone_payload.allow_similar_prefix, None);
 }

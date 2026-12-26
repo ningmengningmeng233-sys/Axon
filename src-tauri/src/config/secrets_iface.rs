@@ -5,7 +5,7 @@ use crate::crypto_util::random_bytes;
 use crate::AppError;
 use base64::Engine as _;
 #[cfg(windows)]
-use lingo_core::atomic_write_bytes;
+use axon_core::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -285,7 +285,7 @@ pub fn default_secrets_store(paths: &AppDataPaths) -> Arc<dyn SecretsStore> {
     {
         let _ = paths;
         Arc::new(KeyringSecretsStore::new(
-            "com.lingobridge.lingoball.v2",
+            "com.axon.desktop",
             "secrets_bundle",
         ))
     }

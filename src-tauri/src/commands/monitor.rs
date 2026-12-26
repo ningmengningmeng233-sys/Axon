@@ -163,7 +163,7 @@ pub async fn refresh_limits(
         .clone();
     state
         .monitor
-        .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
+        .sync_axon_today_tokens(state.token_stats.snapshot().today.total_tokens);
     let snap = state
         .monitor
         .commit_limits_refresh(&ticket, updated, &latest_custom_plans);
@@ -240,7 +240,7 @@ pub async fn set_limit_credential(
         .clone();
     state
         .monitor
-        .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
+        .sync_axon_today_tokens(state.token_stats.snapshot().today.total_tokens);
     let snap = state
         .monitor
         .commit_limits_refresh(&ticket, updated, &latest_custom_plans);
@@ -661,7 +661,7 @@ pub async fn save_custom_api_plan(
         .clone();
     state
         .monitor
-        .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
+        .sync_axon_today_tokens(state.token_stats.snapshot().today.total_tokens);
     let snap = state
         .monitor
         .commit_limits_refresh(&ticket, updated, &latest_custom_plans);
@@ -902,7 +902,7 @@ pub async fn export_usage_report(
     };
 
     let stamp = crate::token_stats::current_local_stamp();
-    let default_name = format!("lingohub-usage-{}-{}.{}", period.as_str(), stamp.date, ext);
+    let default_name = format!("axon-usage-{}-{}.{}", period.as_str(), stamp.date, ext);
     let app_for_dialog = app.clone();
     let ext_owned = ext.to_string();
     let filter_owned = filter_name.to_string();
@@ -939,7 +939,7 @@ pub async fn export_usage_report(
 #[cfg(all(windows, feature = "fusion-p1"))]
 pub fn cage_candidate(
     window: tauri::WebviewWindow,
-) -> Result<bool, lingo_core::ipc_error::FusionError> {
+) -> Result<bool, axon_core::ipc_error::FusionError> {
     crate::monitor::cage::verify_cage_command_window(&window)?;
     Ok(crate::monitor::cage::has_cage_candidate())
 }
@@ -948,7 +948,7 @@ pub fn cage_candidate(
 pub async fn cage_status_once(
     window: tauri::WebviewWindow,
     state: Arc<AppRuntimeState>,
-) -> Result<crate::monitor::cage::CageView, lingo_core::ipc_error::FusionError> {
+) -> Result<crate::monitor::cage::CageView, axon_core::ipc_error::FusionError> {
     crate::monitor::cage::verify_cage_command_window(&window)?;
     let st = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
@@ -956,8 +956,8 @@ pub async fn cage_status_once(
     })
     .await
     .map_err(|_| {
-        lingo_core::ipc_error::FusionError::new(
-            lingo_core::ipc_error::FusionErrorCode::Unavailable,
+        axon_core::ipc_error::FusionError::new(
+            axon_core::ipc_error::FusionErrorCode::Unavailable,
             "读取本机状态任务异常终止",
             true,
             "retry_later",

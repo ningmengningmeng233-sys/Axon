@@ -1,5 +1,5 @@
 [package]
-name = "lingo-media-scrub"
+name = "axon-media-scrub"
 version.workspace = true
 edition.workspace = true
 publish = false

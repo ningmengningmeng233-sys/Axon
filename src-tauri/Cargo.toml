@@ -1,9 +1,9 @@
 [workspace]
 members = [
     ".",
-    "crates/lingo-core",
-    "crates/lingo-media-scrub",
-    "crates/lingo-fingerprint",
+    "crates/axon-core",
+    "crates/axon-media-scrub",
+    "crates/axon-fingerprint",
 ]
 resolver = "2"
 
@@ -12,18 +12,18 @@ version = "2.3.0"
 edition = "2021"
 
 [package]
-name = "lingoball-v2"
+name = "axon-desktop"
 version.workspace = true
-description = "智枢 (LingoHub)：本地优先的 AI 工作区安全代理与云端协同桌面终端"
+description = "智枢 (Axon)：本地优先的 AI 工作区安全代理与云端协同桌面终端"
 publish = false
 edition.workspace = true
 
 [lib]
-name = "lingoball_v2_lib"
+name = "axon_desktop_lib"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "LingoHub"
+name = "Axon"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -31,7 +31,7 @@ tauri-build = { version = "2", features = [] }
 
 [features]
 default = ["private-ext", "personal-gateways"]
-private-ext = ["dep:lingo-media-scrub"]
+private-ext = ["dep:axon-media-scrub"]
 personal-gateways = []
 custom-protocol = ["tauri/custom-protocol"]
 e2e-test-hooks = []
@@ -39,9 +39,9 @@ fusion-b04 = []
 fusion-p1 = []
 
 [dependencies]
-lingo-core = { path = "crates/lingo-core" }
-lingo-media-scrub = { path = "crates/lingo-media-scrub", optional = true }
-lingo-fingerprint = { path = "crates/lingo-fingerprint" }
+axon-core = { path = "crates/axon-core" }
+axon-media-scrub = { path = "crates/axon-media-scrub", optional = true }
+axon-fingerprint = { path = "crates/axon-fingerprint" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"

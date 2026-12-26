@@ -7,7 +7,7 @@ use crate::{
     build_protocol_endpoint, build_protocol_post, extract_host_hint, now_unix_ms,
     should_inject_saved_relay_key, EndpointModelsRequest,
 };
-use lingo_core::AppError;
+use axon_core::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ pub struct SpeedTestRequest {
     pub rounds: Option<u32>,
     pub max_tokens: Option<u32>,
     #[serde(default)]
-    pub proxy_mode: Option<lingo_core::ProxyMode>,
+    pub proxy_mode: Option<axon_core::ProxyMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1068,7 +1068,7 @@ pub(crate) async fn run_single_speed_round_with_timeout(
             use_mct,
         );
         let started = Instant::now();
-        let resp = match lingo_core::crypto_util::send_json_bytes(
+        let resp = match axon_core::crypto_util::send_json_bytes(
             req,
             serde_json::to_vec(&payload).unwrap_or_default(),
         )
@@ -1110,7 +1110,7 @@ pub(crate) async fn run_single_speed_round_with_timeout(
                 }
             }
             let preview: String = body.chars().take(160).collect();
-            last_err = Some(lingo_core::redact::redact_sensitive_text(&format!(
+            last_err = Some(axon_core::redact::redact_sensitive_text(&format!(
                 "HTTP {} — {}",
                 status.as_u16(),
                 preview
@@ -1158,7 +1158,7 @@ pub(crate) async fn run_single_speed_round_with_timeout(
                 }
                 Ok(None) => break 'sse_loop,
                 Ok(Some(Err(e))) => {
-                    stream_read_error = Some(lingo_core::redact::redact_sensitive_text(&e.to_string()));
+                    stream_read_error = Some(axon_core::redact::redact_sensitive_text(&e.to_string()));
                     break 'sse_loop;
                 }
                 Ok(Some(Ok(bytes))) => {
@@ -1462,7 +1462,7 @@ pub async fn run_speed_test(req: SpeedTestRequest) -> Result<SpeedTestReport, Ap
             },
             req.proxy_mode
                 .as_ref()
-                .unwrap_or(&lingo_core::ProxyMode::Auto),
+                .unwrap_or(&axon_core::ProxyMode::Auto),
         )
         .await?;
         if want_auto_proto {

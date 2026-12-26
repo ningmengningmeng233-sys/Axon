@@ -93,9 +93,9 @@ fn ensure_power_watcher_started() -> Result<(), AppError> {
     let res = POWER_WATCHER_INIT.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let spawn_res = std::thread::Builder::new()
-            .name("lingoball-power-watcher".to_string())
+            .name("axon-power-watcher".to_string())
             .spawn(move || unsafe {
-                let class_name = w!("LingoBallPowerWatcherClass");
+                let class_name = w!("AxonPowerWatcherClass");
                 let hmod = match GetModuleHandleW(None) {
                     Ok(m) => m,
                     Err(e) => {
@@ -120,7 +120,7 @@ fn ensure_power_watcher_started() -> Result<(), AppError> {
                 let hwnd = match CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class_name,
-                    w!("LingoBallPowerWatcher"),
+                    w!("AxonPowerWatcher"),
                     WS_OVERLAPPED,
                     0,
                     0,

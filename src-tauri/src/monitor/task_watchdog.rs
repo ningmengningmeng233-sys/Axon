@@ -492,7 +492,7 @@ impl TaskWatchdog {
                 let wd = Arc::clone(self);
                 let pcb = Arc::clone(&pulse_cb);
                 let _ = std::thread::Builder::new()
-                    .name(format!("lingo-watch-{}", tool_id))
+                    .name(format!("axon-watch-{}", tool_id))
                     .spawn(move || watch_directory_win32(&wd, tool_id, dir, pcb));
             }
         }

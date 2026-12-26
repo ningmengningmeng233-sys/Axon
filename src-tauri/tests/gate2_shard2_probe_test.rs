@@ -1,20 +1,20 @@
-use lingoball_v2_lib::config::WebQuotaConfig;
-use lingoball_v2_lib::security::approval::{
+use axon_desktop_lib::config::WebQuotaConfig;
+use axon_desktop_lib::security::approval::{
     ApprovalDecision, ApprovalGate, ApprovalKind, ApprovalRequest, PlanApprovalBinding,
     VerifiedApprovalFacts,
 };
-use lingoball_v2_lib::security::cmd_guard::RiskLevel;
-use lingoball_v2_lib::webquota::client_tx::{
+use axon_desktop_lib::security::cmd_guard::RiskLevel;
+use axon_desktop_lib::webquota::client_tx::{
     ClientAction, ClientAttachConfig, ClientTargetId, ClientTargetPaths, ClientTxCoordinator,
     FusionErrorCode, PreparedClientPlan,
 };
-use lingoball_v2_lib::webquota::metrics::{InstanceRef, WqAction};
-use lingoball_v2_lib::webquota::relay::WebQuotaRemoteGate;
-use lingoball_v2_lib::webquota::route::{
+use axon_desktop_lib::webquota::metrics::{InstanceRef, WqAction};
+use axon_desktop_lib::webquota::relay::WebQuotaRemoteGate;
+use axon_desktop_lib::webquota::route::{
     ReadyAcceptOutcome, ReadyRole, ReadyChannelState, ReadyV1, WebQuotaMode,
 };
-use lingoball_v2_lib::webquota::slots::all_slot_keys_for_short_id;
-use lingoball_v2_lib::webquota::WebQuotaManager;
+use axon_desktop_lib::webquota::slots::all_slot_keys_for_short_id;
+use axon_desktop_lib::webquota::WebQuotaManager;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,7 +90,7 @@ async fn partial_write_failure_on_withdraw_rolls_back_first_file_and_releases_lo
 
     let mut slots_obj = serde_json::Map::new();
     slots_obj.insert("officialSlots".into(), serde_json::json!({}));
-    for k in all_slot_keys_for_short_id("lingohubwebq") {
+    for k in all_slot_keys_for_short_id("axonwebquota") {
         slots_obj.insert(k, serde_json::json!({"model": "gemini-4-neon"}));
     }
     let slots_with_orphans = serde_json::to_vec_pretty(&serde_json::Value::Object(slots_obj)).unwrap();

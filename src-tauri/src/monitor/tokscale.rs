@@ -200,7 +200,7 @@ pub fn tokscale_release_asset() -> Option<(&'static str, &'static str, &'static 
 
 /// Ensures `tokscale` exists on a brand-new machine: returns an existing binary or
 /// downloads & SHA-256 verifies the pinned MIT fork release into `<data_dir>/bin/`.
-/// When a previously LingoHub-managed binary in `<data_dir>/bin/` carries an older
+/// When a previously Axon-managed binary in `<data_dir>/bin/` carries an older
 /// `.pinned_tag` marker, attempts a best-effort verified atomic upgrade while preserving
 /// offline fallback to the existing binary.
 pub async fn ensure_tokscale_binary(
@@ -575,7 +575,7 @@ pub fn normalize_client_id(raw: &str) -> String {
         "goose" => "goose".into(),
         "vibe" | "mistral-vibe" | "mistralvibe" => "vibe".into(),
         "muse-code" | "muse" => "muse".into(),
-        "lingoball" | "lingo-ball" => "lingoball".into(),
+        "axon" | "lingoball" | "lingo-ball" => "axon".into(),
         _ => {
             if lower.contains("claude") {
                 "claude".into()
@@ -664,7 +664,7 @@ pub fn client_display_label(id: &str) -> String {
         "fx" => "fx",
         "gemini" => "Gemini",
         "ollama" => "Ollama",
-        "lingoball" => "智枢 MCP",
+        "axon" | "lingoball" => "智枢 MCP",
         "trae" => "Trae",
         "roocode" => "Roo Code",
         "windsurf" => "Windsurf",
@@ -696,8 +696,8 @@ pub fn infer_provider_from_model(model: &str, client_id: &str) -> String {
         "xai".into()
     } else if m.contains("llama") || m.contains("mistral") || client_id == "ollama" || client_id == "lmstudio" {
         "local".into()
-    } else if client_id == "lingoball" {
-        "lingoball".into()
+    } else if client_id == "axon" || client_id == "lingoball" {
+        "axon".into()
     } else {
         "other".into()
     }

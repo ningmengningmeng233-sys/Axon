@@ -604,7 +604,7 @@ pub fn trim_working_set() {
     #[cfg(windows)]
     {
         let _ = std::thread::Builder::new()
-            .name("lingoball-trim-ws".to_string())
+            .name("axon-trim-ws".to_string())
             .spawn(win::trim_working_set);
     }
 }

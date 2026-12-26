@@ -93,6 +93,11 @@ export function verifyWorkflowContracts({ wf, macWf }) {
   const preUploadScanIdx = wf.indexOf('scripts/scan_binary_privacy.mjs');
   const tauriActionIdx = wf.indexOf('tauri-apps/tauri-action');
   assert.ok(preUploadScanIdx > 0, 'release.yml must invoke scripts/scan_binary_privacy.mjs');
+  assert.match(
+    wf,
+    /scripts\/scan_binary_privacy\.mjs\s+"src-tauri\/target\/\$\{\{\s*matrix\.target\s*\}\}\/release\/Axon\$\{BIN_EXT\}"/,
+    'release.yml must scan Axon binary with scripts/scan_binary_privacy.mjs',
+  );
   assert.ok(tauriActionIdx > 0, 'release.yml must invoke tauri-apps/tauri-action');
   assert.ok(
     preUploadScanIdx < tauriActionIdx && wf.lastIndexOf('scan_binary_privacy.mjs') < tauriActionIdx,
@@ -291,10 +296,10 @@ function scanFiles(dir, exts) {
 
 // 6. Brand & integrity.rs anchor checks
 const brandAnchors = [
-  ['index.html', '智枢 · 试验版'],
-  ['dashboard.html', '<title>智枢 试验版 · 使用仪表板</title>'],
-  ['ball.html', '<title>智枢 试验版 · 悬浮球</title>'],
-  ['src/shared/brand_guard.ts', '智枢 试验版完整性校验失败'],
+  ['index.html', '<title>智枢</title>'],
+  ['dashboard.html', '<title>智枢 · 使用仪表板</title>'],
+  ['ball.html', '<title>智枢 · 悬浮球</title>'],
+  ['src/shared/brand_guard.ts', '智枢完整性校验失败'],
 ];
 for (const [rel, anchor] of brandAnchors) {
   const txt = fs.readFileSync(path.join(root, rel), 'utf8');
@@ -317,7 +322,7 @@ assert.ok(
 );
 
 const forbiddenTerm = '\u6c34\u5370';
-const forbiddenMarkers = [forbiddenTerm, 'wm-verify', 'lh-surface-grain', 'lingohub.wm.d'];
+const forbiddenMarkers = [forbiddenTerm, 'wm-verify', 'lh-surface-grain', 'lingohub.wm.d', 'axon.wm.d'];
 const publicForbiddenPrivateTokens = [
   'hark-gateway',
   'cmdc-pak',

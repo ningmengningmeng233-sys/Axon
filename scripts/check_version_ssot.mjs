@@ -8,9 +8,9 @@ const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const HARDCODED_PANEL_VER_RE = /['"`][^'"`\r\n]*\bv\d+\.\d+\.\d+\b[^'"`\r\n]*['"`]/;
 
 const WORKSPACE_MEMBERS = [
-  'src-tauri/crates/lingo-core/Cargo.toml',
-  'src-tauri/crates/lingo-fingerprint/Cargo.toml',
-  'src-tauri/crates/lingo-media-scrub/Cargo.toml',
+  'src-tauri/crates/axon-core/Cargo.toml',
+  'src-tauri/crates/axon-fingerprint/Cargo.toml',
+  'src-tauri/crates/axon-media-scrub/Cargo.toml',
 ];
 
 function parseTomlSections(content) {
@@ -59,6 +59,9 @@ export function verifyVersionSsot(rootDir, opts = {}) {
   } else {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg.name !== 'axon') {
+        errors.push(`package.json name must be "axon" (got ${JSON.stringify(pkg.name)})`);
+      }
       pkgVersion = String(pkg.version || '').trim();
       if (!SEMVER_RE.test(pkgVersion)) {
         errors.push(`package.json version is not valid semver: "${pkgVersion}"`);
@@ -119,6 +122,9 @@ export function verifyVersionSsot(rootDir, opts = {}) {
   } else {
     try {
       const conf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
+      if (conf.productName !== 'Axon') {
+        errors.push(`src-tauri/tauri.conf.json productName must be "Axon" (got ${JSON.stringify(conf.productName)})`);
+      }
       if (conf.version !== '../package.json') {
         errors.push(`src-tauri/tauri.conf.json version must be "../package.json" (got ${JSON.stringify(conf.version)})`);
       }
@@ -159,26 +165,26 @@ export function verifyVersionSsot(rootDir, opts = {}) {
 
 function writeFixture(baseDir, overrides = {}) {
   const files = {
-    'package.json': JSON.stringify({ name: 'lingohub', version: '2.3.0' }, null, 2),
+    'package.json': JSON.stringify({ name: 'axon', version: '2.3.0' }, null, 2),
     'src-tauri/Cargo.toml': [
       '[workspace]',
-      'members = [".", "crates/lingo-core", "crates/lingo-fingerprint", "crates/lingo-media-scrub"]',
+      'members = [".", "crates/axon-core", "crates/axon-fingerprint", "crates/axon-media-scrub"]',
       '[workspace.package]',
       'version = "2.3.0"',
       'edition = "2021"',
       '[package]',
-      'name = "lingoball-v2"',
+      'name = "axon-desktop"',
       'version.workspace = true',
       'edition.workspace = true',
       '[target.\'cfg(target_os = "macos")\'.dependencies]',
       'tempfile = "3"',
     ].join('\n'),
-    'src-tauri/crates/lingo-core/Cargo.toml': '[package]\nname = "lingo-core"\nversion.workspace = true\nedition.workspace = true\n',
-    'src-tauri/crates/lingo-fingerprint/Cargo.toml': '[package]\nname = "lingo-fingerprint"\nversion.workspace = true\nedition.workspace = true\n',
-    'src-tauri/crates/lingo-media-scrub/Cargo.toml': '[package]\nname = "lingo-media-scrub"\nversion.workspace = true\nedition.workspace = true\n',
-    'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'LingoHub', version: '../package.json' }, null, 2),
+    'src-tauri/crates/axon-core/Cargo.toml': '[package]\nname = "axon-core"\nversion.workspace = true\nedition.workspace = true\n',
+    'src-tauri/crates/axon-fingerprint/Cargo.toml': '[package]\nname = "axon-fingerprint"\nversion.workspace = true\nedition.workspace = true\n',
+    'src-tauri/crates/axon-media-scrub/Cargo.toml': '[package]\nname = "axon-media-scrub"\nversion.workspace = true\nedition.workspace = true\n',
+    'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'Axon', version: '../package.json' }, null, 2),
     'src-tauri/tauri.public.conf.json': JSON.stringify({ build: { frontendDist: '../dist-public' } }, null, 2),
-    'src/panel/main.ts': 'const verText = `智枢 试验版 v${__APP_VERSION__}`;\n',
+    'src/panel/main.ts': 'const verText = `智枢 v${__APP_VERSION__}`;\n',
     ...overrides,
   };
   for (const [rel, content] of Object.entries(files)) {
@@ -189,7 +195,7 @@ function writeFixture(baseDir, overrides = {}) {
 }
 
 function runSelfTest() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lingo-ssot-test-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'axon-ssot-test-'));
   try {
     const cases = [
       {
@@ -204,7 +210,7 @@ function runSelfTest() {
             '[workspace.package]',
             'version = "2.2.0"',
             '[package]',
-            'name = "lingoball-v2"',
+            'name = "axon-desktop"',
             'version.workspace = true',
           ].join('\n'),
         },
@@ -218,7 +224,7 @@ function runSelfTest() {
             '[workspace.package]',
             'version = "2.3.0"',
             '[package]',
-            'name = "lingoball-v2"',
+            'name = "axon-desktop"',
             'version = "2.3.0"',
           ].join('\n'),
         },
@@ -228,15 +234,15 @@ function runSelfTest() {
       {
         name: 'rejects_member_hardcoded_version',
         overrides: {
-          'src-tauri/crates/lingo-core/Cargo.toml': '[package]\nname = "lingo-core"\nversion = "2.2.0"\n',
+          'src-tauri/crates/axon-core/Cargo.toml': '[package]\nname = "axon-core"\nversion = "2.2.0"\n',
         },
         expectOk: false,
-        expectErrRe: /lingo-core\/Cargo\.toml/,
+        expectErrRe: /axon-core\/Cargo\.toml/,
       },
       {
         name: 'rejects_tauri_conf_hardcoded_version',
         overrides: {
-          'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'LingoHub', version: '2.2.0' }),
+          'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'Axon', version: '2.2.0' }),
         },
         expectOk: false,
         expectErrRe: /tauri\.conf\.json version must be/,
@@ -244,7 +250,7 @@ function runSelfTest() {
       {
         name: 'rejects_panel_main_hardcoded_version',
         overrides: {
-          'src/panel/main.ts': "const verText = '智枢 试验版 v2.2.0';\n",
+          'src/panel/main.ts': "const verText = '智枢 v2.2.0';\n",
         },
         expectOk: false,
         expectErrRe: /src\/panel\/main\.ts contains hardcoded version literal/,
@@ -256,7 +262,7 @@ function runSelfTest() {
             '[workspace.package]',
             'version = "2.3.0"',
             '[package]',
-            'name = "lingoball-v2"',
+            'name = "axon-desktop"',
             'version.workspace = true',
             '[target.\'cfg(target_os = "macos")\'.dependencies]',
             'reqwest = { version = "0.12" }',
@@ -264,6 +270,15 @@ function runSelfTest() {
         },
         expectOk: false,
         expectErrRe: /duplicate reqwest/,
+      },
+      {
+        name: 'rejects_wrong_package_and_product_name',
+        overrides: {
+          'package.json': JSON.stringify({ name: 'lingohub', version: '2.3.0' }),
+          'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'LingoHub', version: '../package.json' }),
+        },
+        expectOk: false,
+        expectErrRe: /productName must be "Axon"/,
       },
     ];
 

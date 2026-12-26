@@ -123,7 +123,7 @@ fn json_err(code: &str, desc: impl Into<String>) -> Response {
 }
 
 async fn oauth_metadata_handler(State(state): State<ServerState>, req: Request) -> Response {
-    let closed = "OAuth pairing window is closed; open it from LingoHub desktop panel";
+    let closed = "OAuth pairing window is closed; open it from Axon desktop panel";
     let (_host, origin, cors_hdrs) = match require_open_window(&state, &req, &[Method::GET], closed)
     {
         Ok(meta) => meta,
@@ -147,7 +147,7 @@ async fn oauth_auth_server_metadata_handler(
     State(state): State<ServerState>,
     req: Request,
 ) -> Response {
-    let closed = "OAuth pairing window is closed; open it from LingoHub desktop panel";
+    let closed = "OAuth pairing window is closed; open it from Axon desktop panel";
     let (host, origin, cors_hdrs) = match require_open_window(&state, &req, &[Method::GET], closed)
     {
         Ok(meta) => meta,
@@ -262,7 +262,7 @@ fn oauth_authorize_get(
 }
 
 async fn confirm_oauth_pairing(
-    svc: Arc<crate::mcp::tools::LingoMcpService>,
+    svc: Arc<crate::mcp::tools::AxonMcpService>,
     ws_id: String,
     client_name: String,
     read_only: bool,

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
-// 智枢 · 网页桥（LingoHub Web Bridge）零依赖双端扩展构建器：
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
+// 智枢 · 网页桥（Axon Web Bridge）零依赖双端扩展构建器：
 // 从同一套 gemini-extension/src 源码产出：
-//   dist/firefox/   与 dist/lingohub-gemini-firefox.zip
-//   dist/chromium/  与 dist/lingohub-gemini-chromium.zip（适用于 Chrome / Edge / Brave）
+//   dist/firefox/   与 dist/axon-web-bridge-firefox.zip
+//   dist/chromium/  与 dist/axon-web-bridge-chromium.zip（适用于 Chrome / Edge / Brave）
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -128,7 +128,9 @@ for (const target of list) {
   const manifestDst = path.join(outDir, "manifest.json");
   fs.copyFileSync(manifestSrc, manifestDst);
 
-  const zipPath = path.join(DIST_DIR, `lingohub-gemini-${target.name}.zip`);
+  const legacyZipPath = path.join(DIST_DIR, `lingohub-gemini-${target.name}.zip`);
+  fs.rmSync(legacyZipPath, { force: true });
+  const zipPath = path.join(DIST_DIR, `axon-web-bridge-${target.name}.zip`);
   createZip(outDir, zipPath);
   console.log(`[build] ${target.name} -> ${path.relative(EXT_DIR, outDir)}/ (+ ${path.relative(EXT_DIR, zipPath)})`);
 }

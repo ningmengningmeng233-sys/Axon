@@ -21,10 +21,10 @@ use std::io::Write;
 
 use super::{
     collect_target_files_summary, hash_serialized_args, normalize_ai_reason, sec_err, short_name,
-    EditFileArgs, LingoMcpService, WriteBinaryFileArgs, WriteFileArgs,
+    EditFileArgs, AxonMcpService, WriteBinaryFileArgs, WriteFileArgs,
 };
 
-impl LingoMcpService {
+impl AxonMcpService {
     pub(super) async fn exec_write_file(
         &self,
         args: WriteFileArgs,
@@ -49,12 +49,12 @@ impl LingoMcpService {
         }
 
         let rel = target.rel_to(ws.path_guard.canonical_root());
-        let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
+        let is_axon_cfg = PathGuard::is_axon_config(&rel);
         let is_git_sensitive = PathGuard::is_git_dir_or_subpath(&rel);
         let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
         let is_script =
             PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive || is_single_approval;
-        let is_hard_script = is_lingo_cfg || is_git_sensitive || is_single_approval;
+        let is_hard_script = is_axon_cfg || is_git_sensitive || is_single_approval;
         let auto_write = self
             .inner
             .policy
@@ -72,8 +72,8 @@ impl LingoMcpService {
         let (files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
 
-        if is_script || is_lingo_cfg {
-            let title = if is_lingo_cfg {
+        if is_script || is_axon_cfg {
+            let title = if is_axon_cfg {
                 format!("修改智枢规则/配置: {}", args.path)
             } else if is_single_approval {
                 format!("修改受保护配置文件: {}", args.path)
@@ -81,7 +81,7 @@ impl LingoMcpService {
                 format!("写入可执行脚本: {}", args.path)
             };
             let facts = VerifiedApprovalFacts {
-                action_label: if is_lingo_cfg {
+                action_label: if is_axon_cfg {
                     "修改智枢安全规则或屏蔽配置".to_string()
                 } else if is_single_approval {
                     "修改受保护的开发或 AI 配置文件".to_string()
@@ -95,7 +95,7 @@ impl LingoMcpService {
                 } else {
                     RiskLevel::Yellow
                 },
-                risk_reason: if is_lingo_cfg || is_git_sensitive {
+                risk_reason: if is_axon_cfg || is_git_sensitive {
                     "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
                 } else if is_single_approval {
                     wp.reason.clone()
@@ -252,12 +252,12 @@ impl LingoMcpService {
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
 
         let rel_bin = target.rel_to(ws.path_guard.canonical_root());
-        let is_git_or_lingo_bin =
-            PathGuard::is_lingo_config(&rel_bin) || PathGuard::is_git_dir_or_subpath(&rel_bin);
+        let is_git_or_axon_bin =
+            PathGuard::is_axon_config(&rel_bin) || PathGuard::is_git_dir_or_subpath(&rel_bin);
         let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
         let protected = is_single_approval
             || ApprovalGate::protected_binary_path(target.as_path())
-            || is_git_or_lingo_bin;
+            || is_git_or_axon_bin;
         let valid_chunk = !protected
             && append
             && args.chunk_token.as_deref().is_some_and(|token| {
@@ -280,7 +280,7 @@ impl LingoMcpService {
                 ),
                 files_preview,
                 total_files,
-                risk_level: if is_git_or_lingo_bin || is_single_approval {
+                risk_level: if is_git_or_axon_bin || is_single_approval {
                     RiskLevel::Red
                 } else {
                     RiskLevel::Yellow
@@ -585,12 +585,12 @@ impl LingoMcpService {
         };
 
         let rel = target.rel_to(ws.path_guard.canonical_root());
-        let is_lingo_cfg = PathGuard::is_lingo_config(&rel);
+        let is_axon_cfg = PathGuard::is_axon_config(&rel);
         let is_git_sensitive = PathGuard::is_git_dir_or_subpath(&rel);
         let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
         let is_script =
             PathGuard::is_executable_script_or_hook(&rel) || is_git_sensitive || is_single_approval;
-        let is_hard_script = is_lingo_cfg || is_git_sensitive || is_single_approval;
+        let is_hard_script = is_axon_cfg || is_git_sensitive || is_single_approval;
         let auto_write = self
             .inner
             .policy
@@ -602,8 +602,8 @@ impl LingoMcpService {
         let (files_preview, total_files) =
             collect_target_files_summary(ws.path_guard.canonical_root(), &[target.as_path()]);
 
-        if is_script || is_lingo_cfg {
-            let title = if is_lingo_cfg {
+        if is_script || is_axon_cfg {
+            let title = if is_axon_cfg {
                 format!("修改智枢规则/配置: {}", args.path)
             } else if is_single_approval {
                 format!("修改受保护配置文件: {}", args.path)
@@ -611,7 +611,7 @@ impl LingoMcpService {
                 format!("修改可执行脚本: {}", args.path)
             };
             let facts = VerifiedApprovalFacts {
-                action_label: if is_lingo_cfg {
+                action_label: if is_axon_cfg {
                     "修改智枢安全规则或屏蔽配置".to_string()
                 } else if is_single_approval {
                     "修改受保护的开发或 AI 配置文件".to_string()
@@ -625,7 +625,7 @@ impl LingoMcpService {
                 } else {
                     RiskLevel::Yellow
                 },
-                risk_reason: if is_lingo_cfg || is_git_sensitive {
+                risk_reason: if is_axon_cfg || is_git_sensitive {
                     "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
                 } else if is_single_approval {
                     wp.reason.clone()

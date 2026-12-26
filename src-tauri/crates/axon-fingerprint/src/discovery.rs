@@ -3,7 +3,7 @@ use crate::{
     normalize_url_key, protocol_for_url, sort_models_priority, summarize_route, url_port,
     DiscoveredEndpoint, ResolvedEndpointSecret,
 };
-use lingo_core::zcode_discovery::discover_zcode_connection;
+use axon_core::zcode_discovery::discover_zcode_connection;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

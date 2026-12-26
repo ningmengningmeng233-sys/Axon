@@ -23,11 +23,11 @@ use super::{
     ReadDroppedFileArgs, ReadFilesArgs, RunCommandArgs, SearchTextArgs,
 };
 use super::{
-    io_err, sec_err, ApprovalSinkFn, LingoMcpService, McpToolsPolicy, ReadFileTestResult,
+    io_err, sec_err, ApprovalSinkFn, AxonMcpService, McpToolsPolicy, ReadFileTestResult,
     WriteBinaryFileArgs, WriteFileArgs,
 };
 
-impl LingoMcpService {
+impl AxonMcpService {
     pub fn new_for_test(ws_root: &Path) -> Self {
         let gate = ApprovalGate::new(5);
         let gate_for_sink = gate.clone();
@@ -36,7 +36,7 @@ impl LingoMcpService {
             gate_for_sink.resolve(&req.id, false, false);
         });
         let temp_base = std::env::temp_dir().join(format!(
-            "lingoball_v2_test_{}",
+            "axon_desktop_test_{}",
             uuid::Uuid::new_v4()
         ));
         let checkpoints = CheckpointStore::new(&temp_base.join("checkpoints"), 10 * 1024 * 1024)
@@ -53,7 +53,7 @@ impl LingoMcpService {
             jobs,
             log_vault,
         )
-        .expect("LingoMcpService::new_for_test")
+        .expect("AxonMcpService::new_for_test")
     }
 
     pub fn with_test_approval_resolver<F>(self, resolver: F) -> Self
@@ -386,7 +386,7 @@ mod extra_tests {
 
     #[test]
     fn build_tool_router_marks_reason_required_for_controlled_tools() {
-        let router = LingoMcpService::build_tool_router();
+        let router = AxonMcpService::build_tool_router();
         for controlled in [
             "write_file",
             "edit_file",
@@ -452,7 +452,7 @@ mod extra_tests {
         let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
         let jobs = JobManager::new(default_driver());
 
-        let svc = LingoMcpService::new(
+        let svc = AxonMcpService::new(
             ws.path(),
             false,
             McpToolsPolicy {
@@ -603,7 +603,7 @@ mod extra_tests {
         let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
         let jobs = JobManager::new(default_driver());
 
-        let svc = LingoMcpService::new(
+        let svc = AxonMcpService::new(
             ws.path(),
             false,
             McpToolsPolicy {
@@ -764,7 +764,7 @@ mod extra_tests {
         let jobs = JobManager::new(default_driver());
 
         let svc = Arc::new(
-            LingoMcpService::new(
+            AxonMcpService::new(
                 ws1.path(),
                 false,
                 McpToolsPolicy {
@@ -835,7 +835,7 @@ mod extra_tests {
     async fn tool_results_append_isolated_owner_notes_for_matching_client_tag_only() {
         let ws = tempfile::tempdir().unwrap();
         std::fs::write(ws.path().join("a.txt"), "hello").unwrap();
-        let svc = LingoMcpService::new_for_test(ws.path());
+        let svc = AxonMcpService::new_for_test(ws.path());
         assert_eq!(svc.list_tool_names().len(), 20);
         assert!(svc.list_tool_names().contains(&"window_screenshot"));
 
@@ -895,7 +895,7 @@ mod extra_tests {
         let log_vault = LogVault::new(&data_dir.path().join("logs"), 200).unwrap();
         let jobs = JobManager::new(default_driver());
 
-        let svc = LingoMcpService::new(
+        let svc = AxonMcpService::new(
             ws.path(),
             false,
             McpToolsPolicy::default(),

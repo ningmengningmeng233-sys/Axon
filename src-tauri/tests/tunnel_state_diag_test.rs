@@ -1,10 +1,10 @@
-use lingoball_v2_lib::config::compute_workspace_id;
-use lingoball_v2_lib::security::{approval::*, cmd_guard::RiskLevel};
-use lingoball_v2_lib::tunnel::{
+use axon_desktop_lib::config::compute_workspace_id;
+use axon_desktop_lib::security::{approval::*, cmd_guard::RiskLevel};
+use axon_desktop_lib::tunnel::{
     cloudflare::CloudflareProvider, net_diag::is_fake_ip_198_18,
     ngrok_native::NgrokConfigOptions, *,
 };
-use lingoball_v2_lib::{switch_workspace, AppRuntimeState};
+use axon_desktop_lib::{switch_workspace, AppRuntimeState};
 use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -154,8 +154,8 @@ async fn switch_workspace_preserves_tunnel_clears_whitelist_and_isolates_jobs() 
 #[cfg(windows)]
 #[tokio::test]
 async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules_hot_swaps() {
-    use lingoball_v2_lib::config::AppDataPaths;
-    use lingoball_v2_lib::security::path_guard::PathGuardError;
+    use axon_desktop_lib::config::AppDataPaths;
+    use axon_desktop_lib::security::path_guard::PathGuardError;
 
     let app_dir = tempfile::tempdir().unwrap();
     std::fs::write(app_dir.path().join("portable.flag"), b"").unwrap();
@@ -172,12 +172,12 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
     let ws1_id = compute_workspace_id(&ws1_canon);
     let ws2_id = compute_workspace_id(&ws2_canon);
 
-    let mut init_cfg = lingoball_v2_lib::config::AppConfig::default();
+    let mut init_cfg = axon_desktop_lib::config::AppConfig::default();
     init_cfg.active_workspace = Some(ws1_canon);
     init_cfg.theme = "light".to_string();
     init_cfg.set_workspace_policy(
         &ws1_id,
-        lingoball_v2_lib::config::WorkspaceSafetyPolicy {
+        axon_desktop_lib::config::WorkspaceSafetyPolicy {
             read_only: true,
             auto_approve_readonly_cmds: false,
             auto_approve_normal_writes: false,
@@ -188,7 +188,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
     );
     init_cfg.set_workspace_policy(
         &ws2_id,
-        lingoball_v2_lib::config::WorkspaceSafetyPolicy {
+        axon_desktop_lib::config::WorkspaceSafetyPolicy {
             read_only: false,
             auto_approve_readonly_cmds: true,
             auto_approve_normal_writes: true,
@@ -218,10 +218,10 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
         .unwrap();
     assert!(saved.ignore_exists);
     assert!(saved.rules_exists);
-    assert_eq!(saved.active_rules_source.as_deref(), Some(".lingo/rules.md"));
+    assert_eq!(saved.active_rules_source.as_deref(), Some(".axon/rules.md"));
     assert!(matches!(
         state.path_guard().validate_read("dist/app.js"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(matches!(
         state
@@ -232,7 +232,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
             .unwrap()
             .path_guard
             .validate_read("dist/app.js"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(state.mcp_service().build_instructions().contains("始终保持只读检查"));
 
@@ -259,7 +259,7 @@ async fn hot_switch_applies_per_workspace_safety_policy_and_save_workspace_rules
 #[cfg(not(windows))]
 #[tokio::test]
 async fn save_workspace_rules_hot_swaps_and_switches_without_keychain() {
-    use lingoball_v2_lib::security::path_guard::PathGuardError;
+    use axon_desktop_lib::security::path_guard::PathGuardError;
 
     let ws1 = tempfile::tempdir().unwrap();
     let ws2 = tempfile::tempdir().unwrap();
@@ -279,10 +279,10 @@ async fn save_workspace_rules_hot_swaps_and_switches_without_keychain() {
         .unwrap();
     assert!(saved.ignore_exists);
     assert!(saved.rules_exists);
-    assert_eq!(saved.active_rules_source.as_deref(), Some(".lingo/rules.md"));
+    assert_eq!(saved.active_rules_source.as_deref(), Some(".axon/rules.md"));
     assert!(matches!(
         state.path_guard().validate_read("dist/app.js"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(state.mcp_service().build_instructions().contains("始终保持只读检查"));
 
@@ -308,8 +308,8 @@ fn p0_4_sha256_cleanup_and_native_signature_rejection() {
 
     #[cfg(windows)]
     {
-        use lingoball_v2_lib::hub::phone::verify_staged_adb_dir_windows;
-        use lingoball_v2_lib::platform::win::verify_pe_authenticode;
+        use axon_desktop_lib::hub::phone::verify_staged_adb_dir_windows;
+        use axon_desktop_lib::platform::win::verify_pe_authenticode;
 
         let stage_pt = dir.path().join("platform-tools");
         std::fs::create_dir_all(&stage_pt).unwrap();

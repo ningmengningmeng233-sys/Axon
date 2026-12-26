@@ -1,7 +1,7 @@
-use lingoball_v2_lib::{fs_ops::{edit_engine::*, jobs::*, search::*}, platform::default_driver, security::path_guard::PathGuard};
+use axon_desktop_lib::{fs_ops::{edit_engine::*, jobs::*, search::*}, platform::default_driver, security::path_guard::PathGuard};
 
 #[tokio::test]
-async fn fuzzy_edit_9_tier_ripgrep_lingoignore_and_job_auto_background() {
+async fn fuzzy_edit_9_tier_ripgrep_axonignore_and_job_auto_background() {
     let dir = tempfile::tempdir().unwrap();
     let guard = PathGuard::new(dir.path()).unwrap();
     std::fs::write(dir.path().join(".env"), "SECRET_NEEDLE=1").unwrap();

@@ -9,7 +9,7 @@ use crate::{
     EndpointModelsRequest, FingerprintBaseline, FingerprintCheckItem, FingerprintProbeRequest,
     FingerprintReport, HeaderClue, MetadataForensics, TokenizerFingerprint,
 };
-use lingo_core::{atomic_write_bytes, AppError};
+use axon_core::{atomic_write_bytes, AppError};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 const CALIBRATION_TEXT: &str =
-    "智枢LingoHub#2026: αβγ ∑(x²) -> [\"hello_world\", 3.14159] \u{1F680}\u{2728}";
+    "智枢Axon#2026: αβγ ∑(x²) -> [\"hello_world\", 3.14159] \u{1F680}\u{2728}";
 const BASELINE_HI_TEXT: &str = "Hi";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -353,22 +353,22 @@ pub(crate) fn build_probe_client_with_proxy(
     protocol: &str,
     base_url: &str,
     timeout: Duration,
-    proxy_mode: Option<&lingo_core::ProxyMode>,
+    proxy_mode: Option<&axon_core::ProxyMode>,
 ) -> Result<reqwest::Client, AppError> {
     let ua = if protocol == "anthropic" {
         "claude-cli/2.1.0"
     } else {
-        "LingoHub-Fingerprint/2.1"
+        "Axon-Fingerprint/2.1"
     };
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(ua);
     if should_bypass_proxy(base_url)
-        || matches!(proxy_mode, Some(lingo_core::ProxyMode::Direct))
+        || matches!(proxy_mode, Some(axon_core::ProxyMode::Direct))
     {
         builder = builder.no_proxy();
-    } else if let Some(lingo_core::ProxyMode::Custom(px_raw)) = proxy_mode {
-        if let Some(norm) = lingo_core::proxy::normalize_proxy_entry(px_raw) {
+    } else if let Some(axon_core::ProxyMode::Custom(px_raw)) = proxy_mode {
+        if let Some(norm) = axon_core::proxy::normalize_proxy_entry(px_raw) {
             if let Ok(px) = reqwest::Proxy::all(&norm) {
                 builder = builder.proxy(px);
             }
@@ -434,7 +434,7 @@ async fn measure_streaming_ttft_ms(
         }
     }
     let started = std::time::Instant::now();
-    let resp = lingo_core::crypto_util::send_json_bytes(
+    let resp = axon_core::crypto_util::send_json_bytes(
         req,
         serde_json::to_vec(&payload).unwrap_or_default(),
     )
@@ -664,7 +664,7 @@ async fn send_probe_http(
         use_max_completion_tokens,
     );
     let started = Instant::now();
-    let resp = lingo_core::crypto_util::send_json_bytes(
+    let resp = axon_core::crypto_util::send_json_bytes(
         req_builder,
         serde_json::to_vec(&body).unwrap_or_default(),
     )
@@ -760,7 +760,7 @@ pub(crate) async fn send_llm_probe(
 
     if !status.is_success() {
         let preview: String = raw_body.chars().take(180).collect();
-        return Err(lingo_core::redact::redact_sensitive_text(&format!(
+        return Err(axon_core::redact::redact_sensitive_text(&format!(
             "HTTP {} — {}",
             status.as_u16(),
             preview
@@ -962,7 +962,7 @@ async fn probe_prompt_cache(
         "messages": [{ "role": "user", "content": "Reply with the single word OK." }]
     });
     let b = build_protocol_post(client, "anthropic", &endpoint, api_key, false);
-    let resp = lingo_core::crypto_util::send_json_bytes(
+    let resp = axon_core::crypto_util::send_json_bytes(
         b,
         serde_json::to_vec(&payload).unwrap_or_default(),
     )
@@ -1035,7 +1035,7 @@ fn compute_report_digest(
     tokenizer_delta: Option<i64>,
     behavioral: &[BehavioralCellResult],
 ) -> String {
-    let mut hasher = lingo_core::crypto_util::sha256_context();
+    let mut hasher = axon_core::crypto_util::sha256_context();
     hasher.update(returned_model.unwrap_or("unknown").as_bytes());
     hasher.update(b"|");
     hasher.update(
@@ -1050,7 +1050,7 @@ fn compute_report_digest(
         hasher.update(b":");
         hasher.update(cell.top_token.as_bytes());
     }
-    let hex_str = lingo_core::crypto_util::hex_encode(hasher.finish().as_ref());
+    let hex_str = axon_core::crypto_util::hex_encode(hasher.finish().as_ref());
     format!(
         "FP-{}-{}",
         hex_str[0..4].to_ascii_uppercase(),
@@ -1391,7 +1391,7 @@ async fn resolve_probe_target(req: &FingerprintProbeRequest) -> Result<ProbeTarg
             },
             req.proxy_mode
                 .as_ref()
-                .unwrap_or(&lingo_core::ProxyMode::Auto),
+                .unwrap_or(&axon_core::ProxyMode::Auto),
         )
         .await?;
         if want_auto_proto {
@@ -1537,7 +1537,7 @@ async fn run_initial_hi_probe(
                 },
                 req.proxy_mode
                     .as_ref()
-                    .unwrap_or(&lingo_core::ProxyMode::Auto),
+                    .unwrap_or(&axon_core::ProxyMode::Auto),
             )
             .await
             {

@@ -12,7 +12,7 @@ use super::approval_input::{
 use super::cmd_guard::{CmdGuard, RiskLevel};
 use super::path_guard::PathGuard;
 use crate::mcp::tools::{
-    FindFilesArgs, LingoMcpService, ListDirectoryArgs, ManageJobArgs, ReadDroppedFileArgs,
+    FindFilesArgs, AxonMcpService, ListDirectoryArgs, ManageJobArgs, ReadDroppedFileArgs,
     ReadFilesArgs, ReadFilesItem, RunCommandArgs, SearchTextArgs, TOOL_NAMES,
 };
 use crate::{resolve_approval_core, AppRuntimeState};
@@ -248,7 +248,7 @@ fn registered_backend_tool_names_pass_validation_and_error_messages_are_chinese_
     for name in TOOL_NAMES {
         assert!(validate_tool_name(name).is_ok(), "工具名 {name} 必须合法");
     }
-    let router = LingoMcpService::build_tool_router();
+    let router = AxonMcpService::build_tool_router();
     for name in router.map.keys() {
         assert!(validate_tool_name(name.as_ref()).is_ok());
     }
@@ -344,7 +344,7 @@ fn cmd_guard_blocks_raw_and_powershell_encoded_command_hidden_unicode_and_oversi
 async fn mcp_tools_reject_invalid_paths_and_commands_on_entry_and_never_execute() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("ok.txt"), "hello\n").unwrap();
-    let svc = LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_| true);
+    let svc = AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_| true);
 
     let bad_paths = [
         format!("a{}.txt", "b".repeat(4_096)),
@@ -605,7 +605,7 @@ async fn resolve_approval_rejects_invalid_edited_command_without_truncating_or_f
 #[tokio::test]
 async fn ordinary_file_content_preserves_chinese_tabs_and_crlf_byte_for_byte() {
     let ws = tempfile::tempdir().unwrap();
-    let svc = LingoMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_| true);
+    let svc = AxonMcpService::new_for_test(ws.path()).with_test_approval_resolver(|_| true);
 
     // 1. 新建文件包含中文 + 制表符 \t + CRLF \r\n，且长度超过 4096 B，必须逐字节往返一致
     let mut big_body = String::from("fn 示例函数() {\r\n\tlet 问候 = \"你好，智枢\";\r\n");

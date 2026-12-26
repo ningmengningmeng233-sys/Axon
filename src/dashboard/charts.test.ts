@@ -89,7 +89,7 @@ const SAMPLE_SERIES: DailyChartEntry[] = [
     cost: 1.24,
     perClient: {
       claude: { tokens: 20000, cost: 0.8 },
-      lingoball: { tokens: 12000, cost: 0.44 },
+      axon: { tokens: 12000, cost: 0.44 },
     },
     perModel: {
       'claude-sonnet-4-5': { tokens: 20000, cost: 0.8 },
@@ -255,7 +255,7 @@ test('aggregateDailyEntries merges week/month buckets with summed tokens, cost, 
   assert.equal(week[0].perClient?.codex.tokens, 8000);
   assert.equal(week[0].perClient?.ollama.tokens, 6000);
   assert.equal(week[0].perModel?.['gemini-2.5-pro'].tokens, 4000 + 16000);
-  assert.equal(week[1].perClient?.lingoball.tokens, 12000);
+  assert.equal(week[1].perClient?.axon.tokens, 12000);
 
   const month = aggregateDailyEntries(SAMPLE_SERIES, 'month');
   assert.deepEqual(month.map((m) => m.date), ['2026-11']);
@@ -512,7 +512,7 @@ test('Track 2D dashboard contracts: Glisse, zero Emoji, units, range=all, cache 
     assert.doesNotMatch(src, /急停/, `${name} must not contain 急停`);
   }
 
-  assert.match(dashHtml, /<title>智枢 试验版 · 使用仪表板<\/title>/);
+  assert.match(dashHtml, /<title>智枢 · 使用仪表板<\/title>/);
   assert.match(
     dashHtml,
     /<link\s+rel="stylesheet"\s+href="\/src\/shared\/glisse\.css"\s*\/>\s*<link\s+rel="stylesheet"\s+href="\/src\/dashboard\/dashboard\.css"\s*\/>/,

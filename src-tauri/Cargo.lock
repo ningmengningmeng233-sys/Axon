@@ -249,6 +249,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-core"
+version = "2.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs 7.0.0",
+ "libc",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "axon-desktop"
+version = "2.3.0"
+dependencies = [
+ "async-trait",
+ "axon-core",
+ "axon-fingerprint",
+ "axon-media-scrub",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chardetng",
+ "dirs 7.0.0",
+ "encoding_rs",
+ "futures-rustls",
+ "futures-util",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "keyring",
+ "libc",
+ "ngrok",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "qrcode",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rmcp",
+ "schemars 1.2.3",
+ "semver",
+ "serde",
+ "serde_json",
+ "similar",
+ "strsim",
+ "subtle",
+ "tauri",
+ "tauri-build",
+ "tauri-nspanel",
+ "tauri-plugin-autostart",
+ "tauri-plugin-dialog",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-socks",
+ "tokio-util",
+ "trash",
+ "uuid",
+ "webview2-com",
+ "windows",
+]
+
+[[package]]
+name = "axon-fingerprint"
+version = "2.3.0"
+dependencies = [
+ "axon-core",
+ "axum",
+ "bytes",
+ "dirs 7.0.0",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "axon-media-scrub"
+version = "2.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2580,106 +2680,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "lingo-core"
-version = "2.3.0"
-dependencies = [
- "base64 0.22.1",
- "dirs 7.0.0",
- "libc",
- "regex",
- "reqwest 0.12.28",
- "ring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
- "windows",
-]
-
-[[package]]
-name = "lingo-fingerprint"
-version = "2.3.0"
-dependencies = [
- "axum",
- "bytes",
- "dirs 7.0.0",
- "futures-util",
- "lingo-core",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "lingo-media-scrub"
-version = "2.3.0"
-dependencies = [
- "base64 0.22.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "lingoball-v2"
-version = "2.3.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chardetng",
- "dirs 7.0.0",
- "encoding_rs",
- "futures-rustls",
- "futures-util",
- "grep-regex",
- "grep-searcher",
- "ignore",
- "keyring",
- "libc",
- "lingo-core",
- "lingo-fingerprint",
- "lingo-media-scrub",
- "ngrok",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "qrcode",
- "regex",
- "reqwest 0.12.28",
- "ring",
- "rmcp",
- "schemars 1.2.3",
- "semver",
- "serde",
- "serde_json",
- "similar",
- "strsim",
- "subtle",
- "tauri",
- "tauri-build",
- "tauri-nspanel",
- "tauri-plugin-autostart",
- "tauri-plugin-dialog",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-socks",
- "tokio-util",
- "trash",
- "uuid",
- "webview2-com",
- "windows",
 ]
 
 [[package]]

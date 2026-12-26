@@ -944,7 +944,7 @@ mod tests {
 
     #[test]
     fn find_shallow_file_capped_respects_budget_and_finds_hark_bat() {
-        let tmp = std::env::temp_dir().join(format!("lingohub_scan_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("axon_scan_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let hark_dir = tmp.join("hark_pool");
         std::fs::create_dir_all(&hark_dir).unwrap();

@@ -115,7 +115,7 @@ impl RestrictedTarget {
 
         let decision = classify_path_with_op(raw_path, WriteOpKind::ClientManagedWrite);
         if decision.tier == WritePolicyTier::HardBlocked {
-            return Err(PathGuardError::LingoIgnored(trimmed.to_string()));
+            return Err(PathGuardError::AxonIgnored(trimmed.to_string()));
         }
 
         if let Some(parent) = raw_path.parent() {
@@ -299,6 +299,9 @@ fn match_require_single_approval(segments: &[String], op: WriteOpKind) -> Option
         return None;
     };
 
+    if segments.iter().any(|s| s == ".axon") {
+        return Some((".axon/**", "涉及智枢安全规则或屏蔽配置，必须由你单次亲自确认"));
+    }
     if segments.iter().any(|s| s == ".lingo") {
         return Some((".lingo/**", "涉及智枢安全规则或屏蔽配置，必须由你单次亲自确认"));
     }

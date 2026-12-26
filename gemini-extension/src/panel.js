@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 智枢侧栏主控逻辑（Firefox sidebar_action 与 Chrome/Edge sidePanel 通用）
 
 import {
@@ -221,7 +221,7 @@ function applyTheme(theme) {
     }
   }
   try {
-    localStorage.setItem("lingohub_gemini_theme", theme);
+    localStorage.setItem("axon_web_bridge_theme", theme);
   } catch {}
 }
 
@@ -1136,7 +1136,7 @@ function renderWebQuotaSyncCard() {
   const toggleLabelEl = $("webquota-sync-toggle-label");
   if (toggleLabelEl) {
     toggleLabelEl.textContent = en
-      ? "Enable Gemini Quota Relay Sync (off by default; syncs to LingoHub desktop only)"
+      ? "Enable Gemini Quota Relay Sync (off by default; syncs to Axon desktop only)"
       : "开启 Gemini 额度中继同步（默认关闭，仅同步至智枢桌面端）";
   }
   const accountsLabelEl = $("webquota-accounts-label");
@@ -1467,7 +1467,7 @@ function renderPlanSyncCard() {
     resultEl.dataset.state = ps.status;
     if (isLoading) {
       resultEl.textContent = en
-        ? "Reading active tab quota and pushing to LingoHub…"
+        ? "Reading active tab quota and pushing to Axon…"
         : "正在读取当前页套餐额度并安全推送到智枢…";
     } else if (ps.status === "success") {
       const clock = ps.updatedAt ? formatSyncClock(ps.updatedAt) : "";
@@ -1980,7 +1980,7 @@ async function setupPreviewBar() {
 function setupControls() {
   let savedTheme = "auto";
   try {
-    const stored = localStorage.getItem("lingohub_gemini_theme");
+    const stored = localStorage.getItem("axon_web_bridge_theme");
     if (THEME_CYCLE.includes(stored)) savedTheme = stored;
   } catch {}
   applyTheme(savedTheme);
@@ -2025,13 +2025,13 @@ function setupControls() {
   $("pending-callout").addEventListener("click", () => setActiveTab("approvals", true));
 
   try {
-    state.webquotaSyncCollapsed = localStorage.getItem("lingohub_webquota_sync_collapsed") === "1";
+    state.webquotaSyncCollapsed = localStorage.getItem("axon_webquota_sync_collapsed") === "1";
   } catch {}
 
   const toggleSyncCardCollapse = () => {
     state.webquotaSyncCollapsed = !state.webquotaSyncCollapsed;
     try {
-      localStorage.setItem("lingohub_webquota_sync_collapsed", state.webquotaSyncCollapsed ? "1" : "0");
+      localStorage.setItem("axon_webquota_sync_collapsed", state.webquotaSyncCollapsed ? "1" : "0");
     } catch {}
     renderWebQuotaSyncCard();
   };
@@ -2131,11 +2131,11 @@ function setupControls() {
       const res = await syncActiveTabPlanQuota();
       state.planSyncState = {
         status: "success",
-        summary: res?.summary || (en ? "Synced to LingoHub" : "已同步到本机智枢"),
+        summary: res?.summary || (en ? "Synced to Axon" : "已同步到本机智枢"),
         error: "",
         updatedAt: res?.updated_at_ms || Date.now(),
       };
-      showToast(en ? "Plan quota synced to LingoHub" : "套餐额度已同步到智枢");
+      showToast(en ? "Plan quota synced to Axon" : "套餐额度已同步到智枢");
     } catch (err) {
       const msg = err?.message || (en ? "Failed to sync current page quota" : "同步当前页套餐额度失败");
       state.planSyncState = {
@@ -2401,13 +2401,13 @@ function setupControls() {
 
   if (IS_DESKTOP) {
     try {
-      state.desktopBarCollapsed = localStorage.getItem("lingohub_gemini_desktop_bar_collapsed") === "1";
+      state.desktopBarCollapsed = localStorage.getItem("axon_web_bridge_desktop_bar_collapsed") === "1";
     } catch {}
 
     const toggleDesktopBar = () => {
       state.desktopBarCollapsed = !state.desktopBarCollapsed;
       try {
-        localStorage.setItem("lingohub_gemini_desktop_bar_collapsed", state.desktopBarCollapsed ? "1" : "0");
+        localStorage.setItem("axon_web_bridge_desktop_bar_collapsed", state.desktopBarCollapsed ? "1" : "0");
       } catch {}
       renderDesktopBar();
     };
@@ -2621,13 +2621,13 @@ function setupControls() {
       }
     });
 
-    globalThis.__lingohubDesktopFocusApprovals = () => {
+    globalThis.__axonDesktopFocusApprovals = () => {
       state.approvalFilter = "pending";
       setActiveTab("approvals");
       refreshAll(false, true);
     };
 
-    globalThis.__lingohubDesktopSyncPin = (pinned) => {
+    globalThis.__axonDesktopSyncPin = (pinned) => {
       state.alwaysOnTop = Boolean(pinned);
       renderDesktopBar();
     };

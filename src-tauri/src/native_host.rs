@@ -1,6 +1,6 @@
-//! 智枢 · 网页桥（LingoHub Web Bridge）Native Messaging v1 宿主与独立 loopback 控制面。
+//! 智枢 · 网页桥（Axon Web Bridge）Native Messaging v1 宿主与独立 loopback 控制面。
 //! - `should_run_as_native_host(&args)` 在 `main()` 第一行识别浏览器传入的 `argv[1]`，直入无 GUI 4 字节小端 stdio 协议。
-//! - 独立 `127.0.0.1:0` 控制面令牌落盘于 `%LOCALAPPDATA%\LingoHub\native_ipc.json`，仅认 `X-Lingo-Native` 头并拒绝任意 `Origin` 头。
+//! - 独立 `127.0.0.1:0` 控制面令牌落盘于 `%LOCALAPPDATA%\Axon\native_ipc.json`，仅认 `X-Axon-Native` 头并拒绝任意 `Origin` 头。
 //! - 首版安全收口仅放行 6 项核心 op，硬红线审批仅允许在桌面安全弹窗中亲自批准。
 
 use crate::config::atomic_write_bytes;
@@ -33,8 +33,8 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub const NATIVE_HOST_NAME: &str = "com.lingohub.gemini_host";
-pub const DEFAULT_FIREFOX_EXTENSION_ID: &str = "gemini-companion@lingohub.local";
+pub const NATIVE_HOST_NAME: &str = "com.axon.web_bridge";
+pub const DEFAULT_FIREFOX_EXTENSION_ID: &str = "web-bridge@axon.local";
 pub const MAX_NATIVE_REQUEST_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_NATIVE_REPLY_BYTES: usize = 1024 * 1024 - 1; // < 1 MiB
 
@@ -193,7 +193,7 @@ pub fn is_valid_firefox_extension_id(id: &str) -> bool {
 
 /// 在 `main()` 第一行检测浏览器 Native Messaging 拉起参数，绝不触碰 WebView2 或单实例锁。
 /// - Chromium/Edge/Brave: `argv[1]` 为 `chrome-extension://<id>/`
-/// - Firefox: `argv[1]` 为 NativeMessagingHosts 清单 `.json`（含 `com.lingohub.gemini_host.json` 或伴随扩展 ID `argv[2]`）
+/// - Firefox: `argv[1]` 为 NativeMessagingHosts 清单 `.json`（含 `com.axon.web_bridge.json` 或伴随扩展 ID `argv[2]`）
 pub fn should_run_as_native_host(args: &[String]) -> bool {
     let Some(arg1) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return false;
@@ -207,12 +207,16 @@ pub fn should_run_as_native_host(args: &[String]) -> bool {
             && !host_part.chars().any(|c| c.is_whitespace())
             && arg1.ends_with('/');
     }
-    if arg1.eq_ignore_ascii_case(DEFAULT_FIREFOX_EXTENSION_ID) {
+    if arg1.eq_ignore_ascii_case(DEFAULT_FIREFOX_EXTENSION_ID)
+        || arg1.eq_ignore_ascii_case("gemini-companion@lingohub.local")
+    {
         return true;
     }
     let lower = arg1.to_ascii_lowercase();
     if lower.ends_with(".json") {
-        if lower.ends_with("com.lingohub.gemini_host.json") {
+        if lower.ends_with("com.axon.web_bridge.json")
+            || lower.ends_with("com.lingohub.gemini_host.json")
+        {
             return true;
         }
         if let Some(arg2) = args.get(2).map(|s| s.trim()) {
@@ -221,7 +225,9 @@ pub fn should_run_as_native_host(args: &[String]) -> bool {
             }
         }
         if lower.ends_with("firefox-host.json")
-            && (lower.contains("lingohub") || lower.contains("nativemessaginghosts"))
+            && (lower.contains("axon")
+                || lower.contains("lingohub")
+                || lower.contains("nativemessaginghosts"))
         {
             return true;
         }
@@ -229,20 +235,27 @@ pub fn should_run_as_native_host(args: &[String]) -> bool {
     false
 }
 
-fn native_state_dir() -> PathBuf {
+fn native_state_base_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let trimmed = local.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("LingoHub");
+                return PathBuf::from(trimmed);
             }
         }
     }
     dirs::data_local_dir()
         .or_else(dirs::data_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join("LingoHub")
+}
+
+fn native_state_dir() -> PathBuf {
+    native_state_base_dir().join("Axon")
+}
+
+fn legacy_native_state_dir() -> PathBuf {
+    native_state_base_dir().join("LingoHub")
 }
 
 pub fn default_native_ipc_path() -> PathBuf {
@@ -420,7 +433,7 @@ pub fn build_approval_item_json(
 
     json!({
         "id": req.id,
-        "connectionId": "lingohub-local",
+        "connectionId": "axon-local",
         "source": "智枢本机",
         "action": approval_action_key(&req.kind),
         "actionLabel": if req.verified_facts.action_label.trim().is_empty() {
@@ -997,7 +1010,7 @@ async fn control_plane_handler(
             .into_response();
     }
     let provided = headers
-        .get("x-lingo-native")
+        .get("x-axon-native")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let auth_ok = provided.len() == state.token.len()
@@ -1005,7 +1018,7 @@ async fn control_plane_handler(
     if !auth_ok {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(native_error("unauthorized", "缺少或无效的 X-Lingo-Native 凭证")),
+            Json(native_error("unauthorized", "缺少或无效的 X-Axon-Native 凭证")),
         )
             .into_response();
     }
@@ -1144,7 +1157,7 @@ fn forward_request_to_control_plane_at(ipc_path: &Path, req: &Value) -> Value {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let http_req = format!(
-        "POST /native HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nX-Lingo-Native: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /native HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nX-Axon-Native: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         ipc.port,
         ipc.token,
         body.len()
@@ -1280,7 +1293,16 @@ pub fn run_stdio() -> i32 {
 
 fn load_registrations() -> NativeHostRegistrations {
     let path = registrations_file_path();
-    std::fs::read(&path)
+    if let Some(regs) = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<NativeHostRegistrations>(&bytes).ok())
+    {
+        return regs;
+    }
+    let legacy_path = legacy_native_state_dir()
+        .join("native_host")
+        .join("registrations.json");
+    std::fs::read(&legacy_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -1406,7 +1428,7 @@ fn write_manifests_and_registry(
                 .collect();
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Web Bridge Native Messaging Host",
+                "description": "Axon Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_origins": origins,
@@ -1420,7 +1442,7 @@ fn write_manifests_and_registry(
         if !firefox_ids.is_empty() {
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Web Bridge Native Messaging Host",
+                "description": "Axon Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_extensions": firefox_ids,
@@ -1472,7 +1494,7 @@ fn write_manifests_and_registry(
                 .collect();
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Web Bridge Native Messaging Host",
+                "description": "Axon Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_origins": origins,
@@ -1485,7 +1507,7 @@ fn write_manifests_and_registry(
         if !firefox_ids.is_empty() {
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Web Bridge Native Messaging Host",
+                "description": "Axon Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_extensions": firefox_ids,
@@ -1526,7 +1548,7 @@ pub fn register_gemini_extension_host(
         };
         if !is_valid_firefox_extension_id(target_id) {
             return Err(AppError::Config(
-                "Firefox 扩展 ID 格式无效，应为 name@domain（如 gemini-companion@lingohub.local）或 {UUID}"
+                "Firefox 扩展 ID 格式无效，应为 name@domain（如 web-bridge@axon.local）或 {UUID}"
                     .into(),
             ));
         }
@@ -1574,9 +1596,10 @@ pub fn locate_gemini_extension_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("gemini-extension"));
             candidates.push(dir.join("智枢-网页桥扩展"));
+            candidates.push(dir.join("gemini-extension"));
             candidates.push(dir.join("智枢-Gemini网页伴侣扩展"));
+            candidates.push(dir.join("resources").join("智枢-网页桥扩展"));
             candidates.push(dir.join("resources").join("gemini-extension"));
             if let Some(p1) = dir.parent() {
                 candidates.push(p1.join("gemini-extension"));
@@ -1748,33 +1771,33 @@ mod tests {
 
     #[test]
     fn should_run_as_native_host_detects_browser_args_and_excludes_normal_files() {
-        assert!(!should_run_as_native_host(&["LingoHub.exe".into()]));
+        assert!(!should_run_as_native_host(&["Axon.exe".into()]));
         assert!(should_run_as_native_host(&[
-            "LingoHub.exe".into(),
+            "Axon.exe".into(),
             "chrome-extension://x/".into(),
         ]));
         assert!(should_run_as_native_host(&[
-            "LingoHub.exe".into(),
+            "Axon.exe".into(),
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into(),
             "--parent-window=1234".into(),
         ]));
         assert!(should_run_as_native_host(&[
-            "LingoHub.exe".into(),
-            r"C:\Users\demo\AppData\Local\LingoHub\native_host\firefox-host.json".into(),
-            "gemini-companion@lingohub.local".into(),
+            "Axon.exe".into(),
+            r"C:\Users\demo\AppData\Local\Axon\native_host\firefox-host.json".into(),
+            "web-bridge@axon.local".into(),
         ]));
         assert!(should_run_as_native_host(&[
-            "LingoHub".into(),
-            "/Library/Application Support/Mozilla/NativeMessagingHosts/com.lingohub.gemini_host.json"
+            "Axon".into(),
+            "/Library/Application Support/Mozilla/NativeMessagingHosts/com.axon.web_bridge.json"
                 .into(),
         ]));
 
         assert!(!should_run_as_native_host(&[
-            "LingoHub.exe".into(),
+            "Axon.exe".into(),
             r"C:\project\package.json".into(),
         ]));
         assert!(!should_run_as_native_host(&[
-            "LingoHub.exe".into(),
+            "Axon.exe".into(),
             "--autostart".into(),
         ]));
     }
@@ -1787,7 +1810,7 @@ mod tests {
         assert!(!is_valid_chromium_extension_id(&"q".repeat(32)));
         assert!(!is_valid_chromium_extension_id(&"A".repeat(32)));
 
-        assert!(is_valid_firefox_extension_id("gemini-companion@lingohub.local"));
+        assert!(is_valid_firefox_extension_id("web-bridge@axon.local"));
         assert!(is_valid_firefox_extension_id("{12345678-1234-1234-1234-1234567890ab}"));
         assert!(!is_valid_firefox_extension_id("not-an-id"));
         assert!(!is_valid_firefox_extension_id("bad id@example.com"));
@@ -1916,7 +1939,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://127.0.0.1:{}/native", ipc.port);
 
-        // Missing X-Lingo-Native -> 401
+        // Missing X-Axon-Native -> 401
         let unauth = client
             .post(&url)
             .json(&json!({"v": 1, "op": "dashboard.get"}))
@@ -1928,7 +1951,7 @@ mod tests {
         // With Origin header -> 403 even if token is valid
         let with_origin = client
             .post(&url)
-            .header("X-Lingo-Native", &ipc.token)
+            .header("X-Axon-Native", &ipc.token)
             .header("Origin", "https://gemini.google.com")
             .json(&json!({"v": 1, "op": "dashboard.get"}))
             .send()
@@ -1936,10 +1959,10 @@ mod tests {
             .unwrap();
         assert_eq!(with_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
-        // Valid X-Lingo-Native and no Origin -> 200
+        // Valid X-Axon-Native and no Origin -> 200
         let ok = client
             .post(&url)
-            .header("X-Lingo-Native", &ipc.token)
+            .header("X-Axon-Native", &ipc.token)
             .json(&json!({"v": 1, "op": "dashboard.get"}))
             .send()
             .await

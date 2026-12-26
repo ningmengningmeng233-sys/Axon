@@ -36,7 +36,7 @@ use crate::webquota::metrics::{
     WebQuotaSnapshot, WqAction, WqPlanCoordinator,
 };
 use crate::webquota::real_quota::RealQuotaGovernor;
-pub use lingo_core::quota_types::{
+pub use axon_core::quota_types::{
     AccountRealQuota, SlotAlertSummaryDto, SlotSyncAlert, TierGroup as AccountTierGroup,
 };
 #[cfg(feature = "fusion-b04")]
@@ -224,7 +224,7 @@ impl WebQuotaManager {
         };
         let state_root = data_dir
             .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("lingohub-webquota-ephemeral"));
+            .unwrap_or_else(|| std::env::temp_dir().join("axon-webquota-ephemeral"));
         let client_tx = Arc::new(ClientTxCoordinator::new(&state_root, "host-webquota"));
         if data_dir.is_some() {
             let _ = client_tx.recover_unfinished_transactions();

@@ -527,7 +527,7 @@ mod tests {
         assert!(decrypt_zcode_credential(&env_api_key, "wrong-secret").is_none());
 
         let tmp = std::env::temp_dir().join(format!(
-            "lingoball_zcode_test_{}",
+            "axon_zcode_test_{}",
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&tmp).unwrap();
@@ -578,7 +578,7 @@ mod tests {
         );
 
         let tmp = std::env::temp_dir().join(format!(
-            "lingoball_zcode_coding_plan_test_{}",
+            "axon_zcode_coding_plan_test_{}",
             uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&tmp).unwrap();

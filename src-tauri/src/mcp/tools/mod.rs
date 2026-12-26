@@ -397,14 +397,14 @@ pub struct WindowScreenshotArgs {
     pub reason: Option<String>,
 }
 
-pub struct LingoMcpService {
+pub struct AxonMcpService {
     tool_router: ToolRouter<Self>,
     inner: Arc<McpToolsInner>,
     request_read_only: Option<bool>,
     request_client_tag: Option<Option<String>>,
 }
 
-impl Clone for LingoMcpService {
+impl Clone for AxonMcpService {
     fn clone(&self) -> Self {
         Self {
             tool_router: Self::build_tool_router(),
@@ -415,7 +415,7 @@ impl Clone for LingoMcpService {
     }
 }
 
-impl LingoMcpService {
+impl AxonMcpService {
     pub fn new(
         workspace_root: &Path,
         read_only: bool,
@@ -771,11 +771,11 @@ impl LingoMcpService {
         let ws = self.current_workspace();
         let rules_text = self.load_cached_rules(&ws);
         let mut out = format!(
-            "LingoHub (智枢) Secure Local Workspace Bridge.\n\
+            "Axon (智枢) Secure Local Workspace Bridge.\n\
              Workspace Root: {}\n\
              Preferred Shell: {} ({})\n\
              workspace_info checks all granted roots automatically. Use absolute paths or cwd for extra roots, workspace_root for searches and jobs. Relative paths use the primary root.\n\
-             Guidelines: Respect .lingoignore boundaries, prefer edit_file with expected_etag over full rewrites, and use manage_job for long-running commands (>25s auto-background).",
+             Guidelines: Respect .axon/ignore boundaries, prefer edit_file with expected_etag over full rewrites, and use manage_job for long-running commands (>25s auto-background).",
             ws.path_guard.canonical_root().display(),
             self.inner.shell_info.display_name,
             self.inner.shell_info.program
@@ -800,6 +800,7 @@ impl LingoMcpService {
     ) -> (Option<String>, String) {
         let root = ws.path_guard.canonical_root();
         let candidates = [
+            (".axon/rules.md", root.join(".axon").join("rules.md")),
             (".lingo/rules.md", root.join(".lingo").join("rules.md")),
             ("AGENTS.md", root.join("AGENTS.md")),
             ("CLAUDE.md", root.join("CLAUDE.md")),
@@ -1725,7 +1726,7 @@ impl LingoMcpService {
 }
 
 #[tool_router]
-impl LingoMcpService {
+impl AxonMcpService {
     #[tool(
         name = "workspace_info",
         description = "Return active workspace root, read-only status, preferred shell, Git status summary, and workspace rules metadata."
@@ -1739,7 +1740,7 @@ impl LingoMcpService {
 
     #[tool(
         name = "list_directory",
-        description = "List directory entries inside the active workspace respecting .lingoignore."
+        description = "List directory entries inside the active workspace respecting .axon/ignore."
     )]
     async fn list_directory(
         &self,
@@ -1750,7 +1751,7 @@ impl LingoMcpService {
 
     #[tool(
         name = "find_files",
-        description = "Find files matching a glob pattern inside the workspace respecting .gitignore and .lingoignore."
+        description = "Find files matching a glob pattern inside the workspace respecting .gitignore and .axon/ignore."
     )]
     async fn find_files(
         &self,
@@ -1761,7 +1762,7 @@ impl LingoMcpService {
 
     #[tool(
         name = "search_text",
-        description = "Search text or regex across workspace files using ripgrep engine, respecting .gitignore and .lingoignore."
+        description = "Search text or regex across workspace files using ripgrep engine, respecting .gitignore and .axon/ignore."
     )]
     async fn search_text(
         &self,
@@ -1882,7 +1883,7 @@ impl LingoMcpService {
 
     #[tool(
         name = "get_dropped_files",
-        description = "Return the latest files or screenshots the user dragged and dropped onto the LingoHub floating orb. Read-only, no approval required."
+        description = "Return the latest files or screenshots the user dragged and dropped onto the Axon floating orb. Read-only, no approval required."
     )]
     async fn get_dropped_files(
         &self,
@@ -1904,7 +1905,7 @@ impl LingoMcpService {
 
     #[tool(
         name = "read_dropped_file",
-        description = "Read the text content or compact preview of a file/screenshot previously dropped onto the LingoHub floating orb (listed via get_dropped_files). Read-only, capped safely."
+        description = "Read the text content or compact preview of a file/screenshot previously dropped onto the Axon floating orb (listed via get_dropped_files). Read-only, capped safely."
     )]
     async fn read_dropped_file(
         &self,
@@ -1948,7 +1949,7 @@ impl LingoMcpService {
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for LingoMcpService {
+impl ServerHandler for AxonMcpService {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(self.build_instructions())

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 页内控制台模块化构建器：使用工作区已安装 esbuild 将 src/overlay/entry.js + overlay.css 打包为单文件 src/bridge_overlay.js
 
 import fs from "node:fs";
@@ -65,7 +65,7 @@ export async function buildOverlay({ quiet = false, check = false } = {}) {
     plugins: [externalSiblingRuntimePlugin],
     banner: {
       js: [
-        "// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)",
+        "// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)",
         "// 智枢页内嵌入式控制台（模块化单文件构建产物 · closed Shadow DOM 隔离）",
       ].join("\n"),
     },

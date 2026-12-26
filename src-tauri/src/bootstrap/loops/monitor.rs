@@ -60,7 +60,7 @@ pub(super) fn spawn(
                     // monitor_cache.json & daily_spend.json are persisted within ~1.5-2s of launch.
                     st_mon
                         .monitor
-                        .sync_lingoball_today_tokens(lb_stats.today.total_tokens);
+                        .sync_axon_today_tokens(lb_stats.today.total_tokens);
                     let (_snap_usage, snap_limits_opt) = tokio::join!(
                         st_mon.monitor.refresh_usage(false, &cfg_snap, &lb_stats),
                         async {

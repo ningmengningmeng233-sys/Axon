@@ -294,7 +294,7 @@ export function renderOverview(): void {
     ['当前连续', `${kpis.current_streak} 天`, `最长连续 ${kpis.longest_streak} 天`],
     [`${prefix}主力工具`, topClient ? topClient.label || getVendorLabel(topClient.id, '—') : '—', topClient ? `${topClient.label || topClient.id} · ${formatExactTokens(topClient.total_tokens)} 字数单位` : '暂无主力工具'],
     [`${prefix}主力模型`, topModel ? middleEllipsisModel(topModel.model, 36) : '—', topModel ? `${topModel.model} (${topModel.provider}) · ${formatExactTokens(topModel.total_tokens)} 字数单位` : '暂无模型记录'],
-    ['智枢帮你省下', `${formatCompactTokens(kpis.lingoball_saved_tokens)} Tokens`, `智枢累计帮你省下 ${formatExactTokens(kpis.lingoball_saved_tokens)} Tokens（${kpis.lingoball_calls} 次重复读取省流）`],
+    ['智枢帮你省下', `${formatCompactTokens(kpis.axon_saved_tokens)} Tokens`, `智枢累计帮你省下 ${formatExactTokens(kpis.axon_saved_tokens)} Tokens（${kpis.axon_calls} 次重复读取省流）`],
   ];
 
   const existingCards = Array.from(cardsEl.children).filter(

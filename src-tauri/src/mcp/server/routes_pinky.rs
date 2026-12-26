@@ -233,6 +233,7 @@ pub(super) async fn forward_to_pinky(
             || matches!(
                 lower.as_str(),
                 "authorization"
+                    | "x-axon-token"
                     | "x-lingo-token"
                     | "cookie"
                     | "host"

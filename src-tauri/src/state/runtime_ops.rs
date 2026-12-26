@@ -279,7 +279,7 @@ impl AppRuntimeState {
             .paths
             .as_ref()
             .map(|p| p.bin_dir.clone())
-            .unwrap_or_else(|| std::env::temp_dir().join("lingoball-v2-bin"));
+            .unwrap_or_else(|| std::env::temp_dir().join("axon-desktop-bin"));
 
         match kind {
             TunnelKind::Ngrok => Box::new(NgrokNativeProvider::new(

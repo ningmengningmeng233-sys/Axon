@@ -120,7 +120,7 @@ impl IntoIpcErr for String {
     }
 }
 
-impl IntoIpcErr for lingo_core::ipc_error::FusionError {
+impl IntoIpcErr for axon_core::ipc_error::FusionError {
     #[inline(never)]
     fn into_ipc_err(self) -> tauri::ipc::InvokeError {
         self.into()

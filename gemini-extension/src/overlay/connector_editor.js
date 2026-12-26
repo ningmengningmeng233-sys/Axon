@@ -124,7 +124,7 @@ export function parseMentionMenuItem(elNode) {
 /** @param {DomNodeLike | null | undefined} elNode */
 function isElementVisibleForMention(elNode) {
   if (!elNode || !elNode.isConnected) return false;
-  if (elNode.closest?.("[data-lingohub-host]")) return false;
+  if (elNode.closest?.("[data-axon-host]")) return false;
   if (elNode.getAttribute?.("aria-hidden") === "true" || elNode.hidden) return false;
   const rect = elNode.getBoundingClientRect?.();
   if (rect && (rect.width === 0 || rect.height === 0)) {
@@ -158,7 +158,7 @@ function querySelectorAllDeep(root, selector) {
       out.push(found);
     }
     for (const child of node.querySelectorAll("*")) {
-      if (child.shadowRoot && !child.hasAttribute?.("data-lingohub-host")) {
+      if (child.shadowRoot && !child.hasAttribute?.("data-axon-host")) {
         visit(child.shadowRoot);
       }
     }
@@ -225,7 +225,7 @@ export function findComposerEditor(doc, pillEl = null) {
   for (const scope of scopes) {
     for (const sel of selectors) {
       for (const candidate of scope.querySelectorAll(sel)) {
-        if (candidate.closest?.("[data-lingohub-host]")) continue;
+        if (candidate.closest?.("[data-axon-host]")) continue;
         const aria = (candidate.getAttribute?.("aria-label") || "").toLowerCase();
         if (aria.includes("搜索") || aria.includes("search")) continue;
         const rect = candidate.getBoundingClientRect?.();

@@ -14,17 +14,17 @@ import { verifyWorkflowContracts } from './check_release_bundle.mjs';
 
 const silentLogger = { log() {} };
 
-function makeTempWorkspace(prefix = 'lingohub-wo01-') {
+function makeTempWorkspace(prefix = 'axon-wo01-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const outDir = path.join(dir, 'release-dist');
   fs.mkdirSync(outDir, { recursive: true });
-  const exePath = path.join(dir, 'LingoHub.exe');
-  fs.writeFileSync(exePath, Buffer.from('MZ-dummy-lingohub-binary'));
+  const exePath = path.join(dir, 'Axon.exe');
+  fs.writeFileSync(exePath, Buffer.from('MZ-dummy-axon-binary'));
   return { dir, outDir, exePath };
 }
 
 function seedExistingSuccessfulBatch(outDir, version = '2.3.0') {
-  const oldLite = `智枢试验版-v${version}-Windows轻量精简版.zip`;
+  const oldLite = `智枢-v${version}-Windows轻量精简版.zip`;
   const oldLiteSha = `${oldLite}.sha256`;
   const oldExt = '智枢-网页桥扩展.zip';
   const oldExtSha = `${oldExt}.sha256`;
@@ -73,7 +73,7 @@ test('WO-01B file-level boundary: 0 B lite ZIP is rejected and preserves prior s
           buildExtZip: ({ zipPath }) => {
             fs.writeFileSync(zipPath, Buffer.from('EXT_NEW'));
           },
-          assertCleanZipFn: () => ['智枢试验版/LingoHub.exe'],
+          assertCleanZipFn: () => ['智枢/Axon.exe'],
           verifyExtZipFn: () => ['智枢-网页桥扩展/chromium/manifest.json'],
           logger: silentLogger,
         }),
@@ -108,7 +108,7 @@ test('WO-01B file-level boundary: exact 6,291,456 B (6 MiB) lite ZIP succeeds, p
       buildExtZip: ({ zipPath }) => {
         fs.writeFileSync(zipPath, extBuf);
       },
-      assertCleanZipFn: () => ['智枢试验版/LingoHub.exe'],
+      assertCleanZipFn: () => ['智枢/Axon.exe'],
       verifyExtZipFn: () => ['智枢-网页桥扩展/chromium/manifest.json'],
       logger: silentLogger,
     });
@@ -158,7 +158,7 @@ test('WO-01B file-level boundary: 6,291,457 B (6 MiB + 1 B) public lite ZIP is r
           buildExtZip: ({ zipPath }) => {
             fs.writeFileSync(zipPath, Buffer.from('EXT_NEW'));
           },
-          assertCleanZipFn: () => ['智枢试验版/LingoHub.exe'],
+          assertCleanZipFn: () => ['智枢/Axon.exe'],
           verifyExtZipFn: () => ['智枢-网页桥扩展/chromium/manifest.json'],
           logger: silentLogger,
         }),
@@ -233,7 +233,7 @@ test('WO-01B fault injection: per-artifact SHA256 write failure preserves prior 
           buildExtZip: ({ zipPath }) => {
             fs.writeFileSync(zipPath, Buffer.from('VALID_EXT_ZIP'));
           },
-          assertCleanZipFn: () => ['智枢试验版/LingoHub.exe'],
+          assertCleanZipFn: () => ['智枢/Axon.exe'],
           verifyExtZipFn: () => ['智枢-网页桥扩展/chromium/manifest.json'],
           writeShaFn: () => {
             throw new Error('ENOSPC: injected sha256 write failure');
@@ -291,7 +291,7 @@ test('WO-01B fault injection: promotion rename failure with existing same-named 
           buildExtZip: ({ zipPath }) => {
             fs.writeFileSync(zipPath, Buffer.from('NEW_EXT_SHOULD_ROLLBACK'));
           },
-          assertCleanZipFn: () => ['智枢试验版/LingoHub.exe'],
+          assertCleanZipFn: () => ['智枢/Axon.exe'],
           verifyExtZipFn: () => ['智枢-网页桥扩展/chromium/manifest.json'],
           fsOps: faultFs,
           logger: silentLogger,

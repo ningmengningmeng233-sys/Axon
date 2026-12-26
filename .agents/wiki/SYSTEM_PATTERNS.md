@@ -1,17 +1,17 @@
 # 系统技术约定与复用模式（System Patterns）
 
-> 本文件维护 `LingoBall-v2 × Token-Monitor` 二合一项目的架构惯例、状态流转与扩展规范，由 `wiki` 持续增量编译维护，严禁流水账。
+> 本文件维护 **智枢 · Axon**（`package.json` `"name": "axon"`、主程序 `Axon.exe` / `Axon`）项目的架构惯例、状态流转与扩展规范，由 `wiki` 持续增量编译维护，严禁流水账。
 
 ## 1. 技术栈与目录分层职责
 
 - **技术底座与双轨物理隔离**：
-  - 版本号单一真源（SSOT **`2.3.0`**）：通过 `scripts/check_version_ssot.mjs` 校验全仓版本一致，公开版发布由 `scripts/release_public.mjs` 驱动。
+  - 版本号单一真源（SSOT **`2.3.0`**）：通过 `scripts/check_version_ssot.mjs` 校验全仓版本、`package.name = "axon"`、`productName = "Axon"` 及 `axon-{core,fingerprint,media-scrub}` 一致，公开版发布由 `scripts/release_public.mjs` 驱动。
   - 后端：Rust + Tauri v2 (`src-tauri/`) Strict DAG 分层架构，管理 Windows 底层材质、全局快捷键、进程隔离、加密凭据、`tokscale` 监控聚合与隧道自动重连。
-  - 前端：Vite 6 + TypeScript 5.8+（原生 ESM，零重量框架运行时）。个人版构建至 `dist/`（**799.85 KiB** / `819,044 B`），公开版构建至 `dist-public/`（**798.60 KiB** / `817,762 B`），双渠道当前均压入 **<= 800 KiB** 安全区（硬门禁 `<= 840 KiB` / `860,160 bytes`），两者均生成 `channel.json` 在启动期与后端互校；`scripts/check_release_bundle.mjs` 默认按渠道独立输出 `release-dist/ASSET_REPORT.<channel>.json`（置于 `dist/` 外部防膨胀）；CI（`release.yml` 与 `build-mac.yml`）统一使用 `pnpm install --frozen-lockfile` 冻结依赖并声明所需 `devDependencies`；Windows 轻量精简版 ZIP 硬门禁为 **6 MiB**（`6,291,456 bytes`，见 `scripts/lite_size_policy.mjs` 与 `scripts/package_release.mjs`），公开版禁超限例外（屏蔽 `--allow-l3-size` / `ALLOW_L3_SIZE=1`），打包走同卷暂存目录，全部隐私/内容/体积门禁通过后原子提升至 `outDir` 并最后写 `SHA256SUMS.txt`（失败回滚保旧批次）。
-  - 核心共享层与渠道真源：`src/shared/`（类型、IPC、`format.ts`、`themes.ts`、`diff.ts`、`chart_core.ts`）；`src/shared/channel.ts` 是全前端唯一允许读取 `__LINGO_PUBLIC_DIST__` 的单点真源（配合 Vite `define` DCE 消除私有分支）；面板设置采用声明式 `src/panel/settings_schema.ts`；首页 45 天走势抽离为独立叶子模块 `src/panel/home_trend_lite.ts`，冷启动不主动拉取 `analytics_views.js`。
-- **后端 Strict DAG 分层（`src-tauri/src/`）**：
+  - 前端：Vite 6 + TypeScript 5.8+（原生 ESM，零重量框架运行时）。个人版构建至 `dist/`（**799.57 KiB** / `818,761 B`），公开版构建至 `dist-public/`（**798.32 KiB** / `817,479 B`），双渠道当前均压入 **<= 800 KiB** 安全区（硬门禁 `<= 840 KiB` / `860,160 bytes`），两者均生成 `channel.json` 在启动期与后端互校；`scripts/check_release_bundle.mjs` 默认按渠道独立输出 `release-dist/ASSET_REPORT.<channel>.json`（置于 `dist/` 外部防膨胀）；CI（`release.yml` 与 `build-mac.yml`）统一使用 `pnpm install --frozen-lockfile` 冻结依赖并声明所需 `devDependencies`；发布命名全面去「试验版」（`APP_FOLDER_NAME = '智枢'`、`智枢-v${version}-Windows{轻量精简版,开箱即用版}.zip`、`智枢-v${VERSION}-${ARCH_TAG}-{便携压缩包.zip,安装包.dmg}`、`智枢.app`）；Windows 轻量精简版 ZIP 硬门禁为 **6 MiB**（`6,291,456 bytes`，见 `scripts/lite_size_policy.mjs` 与 `scripts/package_release.mjs`），公开版禁超限例外（屏蔽 `--allow-l3-size` / `ALLOW_L3_SIZE=1`），打包走同卷暂存目录，全部隐私/内容/体积门禁通过后原子提升至 `outDir` 并最后写 `SHA256SUMS.txt`（失败回滚保旧批次；旧产物清理正则兼容清理 `LingoBall-v2-*` / `LingoHub-*` / `智枢试验版-*`）。
+  - 核心共享层与渠道真源：`src/shared/`（类型、IPC、`format.ts`、`themes.ts`、`diff.ts`、`chart_core.ts`）；`src/shared/channel.ts` 是全前端唯一允许读取 `__AXON_PUBLIC_DIST__` 的单点真源（配合 Vite `define` DCE 消除私有分支）；防篡改校验 `src/shared/brand_guard.ts` 统一校验 `['智枢']`（锁定文案「智枢完整性校验失败：禁止篡改或去除软件标识」）；前端 `localStorage` 键统一使用 `axon.v2.*` 前缀，供应商/图标键使用 `axon`（`format.ts` `'智枢连接'`，`brand_icons.ts` `/axon|智枢/`）；面板设置采用声明式 `src/panel/settings_schema.ts`；首页 45 天走势抽离为独立叶子模块 `src/panel/home_trend_lite.ts`，冷启动不主动拉取 `analytics_views.js`。
+- **后端 Strict DAG 分层（`src-tauri/src/`，Workspace：`axon-desktop` / `axon_desktop_lib` / `Axon.exe` + `crates/axon-{core,media-scrub,fingerprint}`）**：
   - `bootstrap/`：启动装配、窗口事件、`loops/` 与统一 `tokio::sync::watch` 停机总闸（`shutdown.rs`）。
-  - `config/` & `state/` & `config_writer.rs`：配置模型与路径拆分子模块（`model.rs`、`paths.rs`、`persist.rs`、`subconfigs.rs`、`secrets_iface.rs`），搭配两档写盘策略。
+  - `config/` & `state/` & `config_writer.rs`：配置模型与路径拆分子模块（`model.rs`、`paths.rs`、`persist.rs`、`subconfigs.rs`、`secrets_iface.rs`），搭配两档写盘策略；非便携数据目录优先 `%LOCALAPPDATA%\Axon`（无新数据时向下兼容回退读取老 `LingoHub` / `LingoBall-v2`），日志 `axon.log`（兼容回退 `lingohub.log`），macOS/Linux Keyring service 为 `"com.axon.desktop"`，审批测试/运行覆盖环境变量使用 `AXON_APPROVAL_{PARK,REMIND,PASS_TTL}_MS`。
   - `ext/{mod,real,stub}`：私有扩展收口至 **9 处** `private-ext` 特征门控边界；`env_shield` 整体归入 `ext/real/env_shield/`。
   - `infra/{time,download,http,net,exec}`：统一时间源、`.part` 流式校验下载底座与 `http.rs` 四模式代理策略工厂。
   - `platform/win/`：事件驱动低唤醒（`power.rs`）、合并通知队列（`notify.rs`）与三态窗口/磁吸控制。
@@ -29,12 +29,13 @@
 - **IPC 通信唯一收拢**：所有与后端的通信必须通过 `src/shared/ipc.ts` 导出的 `ipc` 对象与 `listenEvent`，严禁在业务组件中直接引入 `@tauri-apps/api/core` 的裸 `invoke`。`delete_custom_api_plan` 保持原命令名与 `MainOnly` 权限，前端经 `ipc.deleteCustomApiPlan(planId, opts?)` 透传可选 `source` / `bindingId` 实现来源隔离（旧单参仅唯一匹配时执行，歧义明确报错）。
 - **面板刷新保焦点约定（R7）**：`src/panel/home_cards.ts` 对 `#limit-creds-list` 状态徽标与展开表单解耦——`#settings-drawer` 隐藏时置脏标记 `credsDirty` 延迟渲染（附 `MutationObserver` 打开即刷并纳入 `disposeHome`），可见时监控刷新仅就地更新 `.limit-status-tag`，严禁对已展开凭据输入框整块调用 `replaceChildren()`；密码草稿严禁写入 `localStorage` / `sessionStorage` / 日志，取消/折叠/保存时立即清空。
 - **配置持久化与向下兼容**：
-  - 后端 `AppConfig` 的所有新增字段必须标记 `#[serde(default = "...")]`，确保旧版本 `config.json` 能够无损平滑升级。
+  - 后端 `AppConfig` 的所有新增字段必须标记 `#[serde(default = "...")]`，确保旧版本 `config.json` 能够无损平滑升级；监控/分析字段统一使用 `source = 'axon'`、`axon_saved_tokens` / `axon_calls`（Rust 反序列化通过 `#[serde(alias = "lingoball_*")]` 与旧 `'lingoball'` 映射向下兼容读取老 JSON 缓存）。
   - 窗口尺寸与位置变动等高频配置更新严禁在 UI 回调中同步持全局锁写盘，统一走 `update_config_deferred`（**400ms 尾缘防抖 + `spawn_blocking` + 退出 `flush`**），并严守锁序 `workspace_store.change_lock -> CONFIG_PERSIST_LOCK -> config`。
 - **实时事件规范（`TAURI_EVENTS`）**：
-  - `lingoball://appearance-updated`：外观参数（透明度、预设、模糊度、壁纸）全窗广播更新。
-  - `lingoball://monitor-updated`：用量快照与额度刷新事件广播。
-  - `lingoball://dashboard-tab`：多窗口联动直接定位到统计大盘指定 Tab。
+  - `axon://appearance-updated`：外观参数（透明度、预设、模糊度、壁纸）全窗广播更新。
+  - `axon://monitor-updated`：用量快照与额度刷新事件广播。
+  - `axon://dashboard-tab`：多窗口联动直接定位到统计大盘指定 Tab。
+  - `axon://open-settings` & `axon://remote-config-updated`：跨窗打开设置页与远端配置变更通知。
   - `workspace://changed`：载荷为 `string` 类型的 `workspace_id`（十六进制摘要），前端通过 `resolveWorkspaceLabel` 转换为人类可读名称。
 
 ## 3. UI 规范与视觉体系
@@ -62,25 +63,25 @@
   - `discovery.rs`：启用 `reuse_existing` 时先探测 `http://127.0.0.1:8084/_relay/health`（`ok == true`），健康则走 `StackPlan::ReuseExternalRelay`（兼容中继另分配非 `8083/8084` 空闲端口，且跳过无 `admin_token` 的 `/admin/api/*` 请求）；否则走 `StackPlan::OwnGateway`。
   - `supervisor.rs`：管理子进程生命周期（Windows `CREATE_NO_WINDOW`，`kill_on_drop(true)`，Unix `webquota/` `0o700` 与 `gemini.db` `0o600`），启动后 `GET /admin/api/config` 仅修改 4 个字段并整份 `PUT` 回写；看门狗按 `10s -> 30s -> 60s -> 120s` 指数退避；代理重置具备 3s 去抖。
   - `relay.rs` & `normalize.rs`：本地监听严格绑定 `127.0.0.1` 并拒绝携带转发头的请求（401）；远程路径 `/webquota/{key}[/{*rest}]` 默认关闭，受 `check_host_and_cors`、`is_kill_switched`、Cloudflare 匿名隧道拒止与速率限制保护，未启用/受阻/密钥不匹配统一返回 `404`。
-  - `session.rs` & `usage.rs` & `connect.rs`：仅保留 `google.com` 域且校验 `__Secure-1PSID`；用量按 `日期 + 模型` 5s 节流落盘 `webquota_usage.json` 并合并进 `MonitorEngine`（`client_id = "webquota"`, `cost_usd = 0.0`）；一键接入 AGY Lab / 原版 Antigravity 前必须原子创建 `.bak-lingohub-*` 备份并保留非 webquota 条目。
+  - `session.rs` & `usage.rs` & `connect.rs`：仅保留 `google.com` 域且校验 `__Secure-1PSID`；用量按 `日期 + 模型` 5s 节流落盘 `webquota_usage.json` 并合并进 `MonitorEngine`（`client_id = "webquota"`, `cost_usd = 0.0`）；一键接入 AGY Lab / 原版 Antigravity 前必须原子创建 `.bak-axon-*` 备份并保留非 webquota 条目（向下兼容识别、清理与恢复老 `.bak-lingohub-*` / `.lingohub-meta.json` 与 `lingohub-webquota-*` 前缀）。
 
 ## 6. `full_auto` 一键全自动审批约定
 
 - **配置与开关互斥**（`src-tauri/src/config.rs`, `security/approval.rs`, `lib.rs`）：
   - `WorkspaceSafetyPolicy.full_auto` 默认 `false`（`#[serde(default)]`）；当 `pol.read_only == true` 时禁止开启 `full_auto`；关闭 `trusted_auto_approve`（`revoke_workspace_trust`）必须联动清除 `full_auto`。
 - **绝对红线不可豁免**（`ApprovalGate::is_absolute_redline`）：
-  - 仅 `Command(RiskLevel::Red)`、`OAuthPairing`、`PhoneSensitive`、`WindowScreenshot` 以及 `RiskLevel::Red` / `.lingo` / `.git/hooks` 目标路径属于绝对红线，在 `full_auto` 下仍强制弹窗；其余常规文件写删移、工作区脚本与 `Yellow`/`Green` 命令静默放行并立即排空待审队列。
+  - 仅 `Command(RiskLevel::Red)`、`OAuthPairing`、`PhoneSensitive`、`WindowScreenshot` 以及 `RiskLevel::Red` / `.axon`（及兼容旧 `.lingo`） / `.git/hooks` 目标路径属于绝对红线，在 `full_auto` 下仍强制弹窗；工作区规则目录升级为 `.axon/`（`.axon/ignore` / `.axon/rules.md` 向下兼容读取老 `.lingo/{ignore,rules.md}`，`cmd_guard` 敏感外部路径同时保护 `axon`/`lingohub`/`lingoball` AppData）；其余常规文件写删移、工作区脚本与 `Yellow`/`Green` 命令静默放行并立即排空待审队列。
 - **审批窗视觉秩序**（`approve.html`, `src/approve/main.ts`）：
   - `#btn-full-auto`（「以后全自动（别再问我）」）使用次级玻璃样式 `.b1`，严格保留 `.b2`（「同意这一次」）作为唯一实心主按钮，仅在非编辑命令且非绝对红线时显示。
 
 ## 7. 网页桥扩展（「智枢 · 网页桥」）规范（`gemini-extension/src/`）
 
-- **Overlay 模块边界与 LF 锁定**：拆分为 **12 个 ESM 模块** + `overlay.css` + `overlay.d.ts`，全量开启 `@ts-check` 且保持零 `any`。`bridge_overlay.js` 为包含 **14 个命名导出** 与 **3 个外部单例** 的 ESM 产物；`.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 `text eol=lf`（保持黄金 SHA-256 不变），修改 `src/overlay/*` 后必须运行 `build_overlay.mjs --check`（已接入 `npm test`）。
+- **Overlay 模块边界与 LF 锁定**：拆分为 **12 个 ESM 模块** + `overlay.css` + `overlay.d.ts`，全量开启 `@ts-check` 且保持零 `any`；英文品牌为 `Axon Web Bridge`，构建产物为 `axon-web-bridge-{chromium,firefox}.zip`（独立分享包名保持 `智枢-网页桥扩展.zip`），导出 `mountAxonOverlay` 并使用 `data-axon-*` DOM 属性。`bridge_overlay.js` 为包含 **14 个命名导出** 与 **3 个外部单例** 的 ESM 产物；`.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 `text eol=lf`（保持黄金 SHA-256 纹丝不动），修改 `src/overlay/*.js` 后必须运行 `node gemini-extension/build_overlay.mjs --check`（已接入 `npm test`）。
 - **站点绑定串行存储与坏记录修复（`plan_binding_store.js`）**：已纳入 `build.mjs` `RUNTIME_FILES`，所有 `bound_plan_sites` 变更必须经单一串行队列执行；遇结构损坏或重复项抛 `corrupted_store` 并停止修改（严禁读错置空静默丢数据）。仅暴露 `previewRepair()`（返回清洗后有效项与汇总计数，不泄露原始坏行）与 `applyRepair({ version, mode })`（同一串行队列内校验版本，支持 `keep_valid` / `reset_all`，修复后清空旧票据并重排闹钟）。
 - **预览优先绑定与权限复核（`plan_sync.js` / `panel.js`）**：首次绑定拆为「只读采集预览 → 确认落盘绑定 → 再推送」防存储失败前产生孤儿推送；`panel.js` 预热当前 tab/容量/权限以便点击在同步用户手势内调用 `permissions.request`，移除单站权限后二次 `hasSingleOriginPermission` 复核并分列展示停采与权限状态。
 
 ## 8. 网页推送权威存储、双向撤销与四模式代理策略
 
 - **权威存储与先写后推（`src-tauri/src/monitor/pushed_store.rs`）**：`pushed_plans.json`（v2）是网页桥推送卡片与撤销墓碑的唯一权威源（`monitor_cache.json` 仅为派生展示缓存，严禁隐式迁移复活）；`PushedStoreLoadState` 严格区分 6 类边界态 + 正常非空 v2 态（`NotCreated` / `ValidEmpty` / `LoadedV2` / `LegacyV1` / `UnknownFutureVersion` 只读隔离 / `Corrupted` 保留原文件告警 / `IoError` 暂停写入）。串行提交器必须先 `write_atomic` 成功（传播 `Result`）再推进内存版本与状态；非 `is_writable()` 态绝不覆写。四条刷新路径（`commands/monitor.rs` 3 处 + `bootstrap/loops/monitor.rs`）统一剥离陈旧 `browser_push` 条目，仅按权威源投影。
-- **来源隔离与双向撤销墓碑（`native_host.rs` / `native_backend.rs`）**：活动网页卡片上限 **32 条**，独立 `revocations` 墓碑表不参与 32 条淘汰。通过 `capabilities.plan_sync_v2`、`plan_revocations`、`plan_sync.push`（`binding_id` `[A-Za-z0-9_-]{1,64}`、`explicit_bind`）、`binding_revoked` + `revocation_version` 与 `plan_sync.ack_revoke` 实现双向撤销与能力协商（保留兼容旧宿主名与 Gecko ID）；桌面拒收已撤销来源/绑定的普通推送，仅显式绑定分配新 `binding_id`。
+- **来源隔离与双向撤销墓碑（`native_host.rs` / `native_backend.rs`）**：活动网页卡片上限 **32 条**，独立 `revocations` 墓碑表不参与 32 条淘汰。Native Messaging 宿主名统一为 **`com.axon.web_bridge`**、Firefox Gecko ID 为 **`web-bridge@axon.local`**、控制面鉴权头为 **`X-Axon-Native`**（向下兼容识别老 `com.lingohub.gemini_host` / `gemini-companion@lingohub.local` 与旧 `LingoHub/native_host/registrations.json` 注册记录）。通过 `capabilities.plan_sync_v2`、`plan_revocations`、`plan_sync.push`（`binding_id` `[A-Za-z0-9_-]{1,64}`、`explicit_bind`）、`binding_revoked` + `revocation_version` 与 `plan_sync.ack_revoke` 实现双向撤销与能力协商；桌面拒收已撤销来源/绑定的普通推送，仅显式绑定分配新 `binding_id`。
 - **四模式代理策略（`src-tauri/src/infra/http.rs`）**：统一接入内置、DSH、自定义刷新与手动测试 4 个探测入口：`Direct` 仅直连；`Custom` 严格仅用有效自定义代理（直连=0，`src/panel/bridge_ctrl.ts` 保留 `{ custom }` 不覆盖为 `auto`）；`System` 严格仅用系统代理（无代理/失败报错，直连=0，保留本机 loopback 例外）；`Auto` 仅在可靠确认未发出的代理连接错 + 幂等只读 `GET` 时允许 1 次受限直连重试；`POST` 永不自动重发；全程挂 `SafePlanDnsResolver`（fail-closed，严禁回退默认 Client）。

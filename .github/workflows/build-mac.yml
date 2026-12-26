@@ -1,4 +1,4 @@
-name: Build macOS Experimental Release
+name: Build macOS Release
 
 on:
   push:
@@ -160,7 +160,7 @@ jobs:
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lingohub-mac-trial-dist
+          name: axon-mac-dist
           path: release-dist-mac/
           if-no-files-found: error
           retention-days: 14

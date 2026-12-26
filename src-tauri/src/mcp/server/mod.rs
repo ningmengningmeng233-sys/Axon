@@ -7,7 +7,7 @@ mod routes_pinky;
 mod tests;
 
 use crate::mcp::auth::{is_loopback_host, AuthContext};
-use crate::mcp::tools::LingoMcpService;
+use crate::mcp::tools::AxonMcpService;
 use crate::AppError;
 use axum::Router;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -138,7 +138,7 @@ impl McpServerHandle {
 #[derive(Clone)]
 pub(super) struct ServerState {
     pub(super) auth: Arc<AuthContext>,
-    pub(super) service: Arc<LingoMcpService>,
+    pub(super) service: Arc<AxonMcpService>,
     pub(super) sse_keepalive: Option<Duration>,
     pub(super) ct: CancellationToken,
     pub(super) pinky_proxy: Arc<PinkyProxyRuntime>,
@@ -166,7 +166,7 @@ pub(super) fn registered_routes() -> Vec<&'static str> {
 
 pub async fn start_mcp_http_server(
     preferred_port: u16,
-    service: Arc<LingoMcpService>,
+    service: Arc<AxonMcpService>,
     auth: Arc<AuthContext>,
     sse_keepalive_secs: u64,
 ) -> Result<McpServerHandle, AppError> {
@@ -182,7 +182,7 @@ pub async fn start_mcp_http_server(
 
 pub async fn start_mcp_http_server_with_pinky(
     preferred_port: u16,
-    service: Arc<LingoMcpService>,
+    service: Arc<AxonMcpService>,
     auth: Arc<AuthContext>,
     sse_keepalive_secs: u64,
     pinky_proxy: Arc<PinkyProxyRuntime>,
@@ -200,7 +200,7 @@ pub async fn start_mcp_http_server_with_pinky(
 
 pub async fn start_mcp_http_server_with_runtimes(
     preferred_port: u16,
-    service: Arc<LingoMcpService>,
+    service: Arc<AxonMcpService>,
     auth: Arc<AuthContext>,
     sse_keepalive_secs: u64,
     pinky_proxy: Arc<PinkyProxyRuntime>,
@@ -261,7 +261,7 @@ pub async fn start_mcp_http_server_with_runtimes(
 }
 
 fn bind_exclusive_tokio_loopback(port: u16) -> std::io::Result<TcpListener> {
-    let std_listener = lingo_core::net_hygiene::bind_exclusive_v4([127, 0, 0, 1], port)?;
+    let std_listener = axon_core::net_hygiene::bind_exclusive_v4([127, 0, 0, 1], port)?;
     std_listener.set_nonblocking(true)?;
     TcpListener::from_std(std_listener)
 }

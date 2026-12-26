@@ -39,7 +39,7 @@ fn try_build_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let mut tray = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("智枢 试验版 · LingoHub — 未连接");
+        .tooltip("智枢 · Axon — 未连接");
     if let Some(icon) = embedded_app_icon().or_else(|| app.default_window_icon().cloned()) {
         tray = tray.icon(icon);
     }

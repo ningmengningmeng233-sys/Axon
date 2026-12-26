@@ -386,7 +386,7 @@ export interface ClientUsageItem {
   cost_usd: number;
   message_count: number;
   ms_per_1k_tokens: number | null;
-  source: 'tokscale' | 'local_runtime' | 'lingoball' | 'imported';
+  source: 'tokscale' | 'local_runtime' | 'axon' | 'imported';
   models: ModelUsageItem[];
 }
 
@@ -490,8 +490,8 @@ export interface MonitorSummaryKpis {
   top_client_id: string | null;
   top_client_label: string | null;
   top_model: string | null;
-  lingoball_saved_tokens: number;
-  lingoball_calls: number;
+  axon_saved_tokens: number;
+  axon_calls: number;
 }
 
 export interface LocalRuntimeInfo {
@@ -1676,12 +1676,12 @@ export const TAURI_EVENTS = {
   BALL_PREFS_UPDATED: 'ball://prefs-updated',
   BALL_MENU_OPEN: 'ball-menu://open',
   WORKSPACE_CHANGED: 'workspace://changed',
-  MONITOR_UPDATED: 'lingoball://monitor-updated',
-  APPEARANCE_UPDATED: 'lingoball://appearance-updated',
-  DASHBOARD_TAB: 'lingoball://dashboard-tab',
-  OPEN_SETTINGS: 'lingoball://open-settings',
+  MONITOR_UPDATED: 'axon://monitor-updated',
+  APPEARANCE_UPDATED: 'axon://appearance-updated',
+  DASHBOARD_TAB: 'axon://dashboard-tab',
+  OPEN_SETTINGS: 'axon://open-settings',
   BRIDGE_FINGERPRINT_UPDATED: 'bridge://fingerprint-updated',
   MCP_UNAUTHORIZED: 'mcp://unauthorized',
   MCP_CLIENT_CONNECTED: 'mcp://client-connected',
-  REMOTE_CONFIG_UPDATED: 'lingoball://remote-config-updated',
+  REMOTE_CONFIG_UPDATED: 'axon://remote-config-updated',
 } as const;

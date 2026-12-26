@@ -113,6 +113,7 @@ fn should_strip_env_key(key: &str) -> bool {
         return true;
     }
     const SENSITIVE_PREFIXES: &[&str] = &[
+        "AXON_",
         "LINGOHUB_",
         "LINGOBALL_",
         "WEBQUOTA_",
@@ -143,7 +144,7 @@ fn should_strip_env_key(key: &str) -> bool {
 }
 
 /// Builds a sanitized child-process environment variable list:
-/// - Strips all `LINGOHUB_*`, `WEBQUOTA_*`, `CAGE_*`, `CLASH_*`, `MIHOMO_*` self-exposing markers
+/// - Strips all `AXON_*`, `LINGOHUB_*`, `WEBQUOTA_*`, `CAGE_*`, `CLASH_*`, `MIHOMO_*` self-exposing markers
 /// - Injects process-scoped `TZ`, `LANG`, `LC_ALL`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`
 /// - When `cli_home_dir` is provided, isolates per-slot `CLAUDE_CONFIG_DIR` and `CODEX_HOME`
 pub fn build_sanitized_slot_env(
@@ -166,7 +167,7 @@ pub fn build_sanitized_slot_env(
             Some(vals.join(","))
         }
     };
-    let merged_no_proxy = lingo_core::net_hygiene::merge_no_proxy(
+    let merged_no_proxy = axon_core::net_hygiene::merge_no_proxy(
         existing_no_proxy.as_deref(),
         &["127.0.0.1", "localhost"],
     );

@@ -6,7 +6,7 @@ use super::write_policy::*;
 use crate::fs_ops::codec::{read_text_lossless, LineEnding, TextEncodingKind};
 use crate::fs_ops::jobs::JobManager;
 use crate::log_vault::LogVault;
-use crate::mcp::tools::{LingoMcpService, McpToolsPolicy};
+use crate::mcp::tools::{AxonMcpService, McpToolsPolicy};
 use crate::platform::default_driver;
 use base64::Engine as _;
 use std::fs;
@@ -22,11 +22,11 @@ fn build_test_service(
     auto_normal_writes: bool,
     gate: ApprovalGate,
     sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync>,
-) -> LingoMcpService {
+) -> AxonMcpService {
     let checkpoints = CheckpointStore::new(cp_root, 10 * 1024 * 1024).unwrap();
     let log_vault = LogVault::new(log_root, 500).unwrap();
     let jobs = JobManager::new(default_driver());
-    LingoMcpService::new(
+    AxonMcpService::new(
         ws_root,
         false,
         McpToolsPolicy {
@@ -138,6 +138,7 @@ fn write_policy_classifies_all_shell_files_and_dev_configs_and_negative_controls
         ".cargo/config",
         ".cargo/config.toml",
         ".lfsconfig",
+        ".axon/rules.md",
         ".lingo/rules.md",
         ".git/hooks/pre-commit",
     ];
@@ -231,11 +232,11 @@ fn path_guard_ads_parent_traversal_reparse_hardlink_and_restricted_target_checks
         );
     }
 
-    // Legacy .lingoignore / .git/config / .npmrc / auth.json semantics preserved
+    // Default .axon/ignore / .git/config / .npmrc / auth.json semantics preserved
     for ignored in [".git/config", ".npmrc", "auth.json", ".env", "sub/.env.local"] {
         assert!(matches!(
             guard.resolve_checked(ignored, WriteOpKind::CreateOrOverwrite),
-            Err(PathGuardError::LingoIgnored(_))
+            Err(PathGuardError::AxonIgnored(_))
         ));
     }
 

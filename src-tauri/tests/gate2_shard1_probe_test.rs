@@ -1,15 +1,15 @@
 use base64::Engine as _;
-use lingoball_v2_lib::config::compute_workspace_id;
-use lingoball_v2_lib::fs_ops::jobs::JobManager;
-use lingoball_v2_lib::log_vault::LogVault;
-use lingoball_v2_lib::mcp::auth::AuthContext;
-use lingoball_v2_lib::mcp::server::{start_mcp_http_server_with_runtimes, PinkyProxyRuntime};
-use lingoball_v2_lib::mcp::tools::{LingoMcpService, McpToolsPolicy};
-use lingoball_v2_lib::platform::default_driver;
-use lingoball_v2_lib::security::approval::{ApprovalGate, ApprovalRequest};
-use lingoball_v2_lib::security::checkpoint::CheckpointStore;
-use lingoball_v2_lib::security::cmd_guard::{CmdGuard, RiskLevel};
-use lingoball_v2_lib::security::path_guard::PathGuard;
+use axon_desktop_lib::config::compute_workspace_id;
+use axon_desktop_lib::fs_ops::jobs::JobManager;
+use axon_desktop_lib::log_vault::LogVault;
+use axon_desktop_lib::mcp::auth::AuthContext;
+use axon_desktop_lib::mcp::server::{start_mcp_http_server_with_runtimes, PinkyProxyRuntime};
+use axon_desktop_lib::mcp::tools::{AxonMcpService, McpToolsPolicy};
+use axon_desktop_lib::platform::default_driver;
+use axon_desktop_lib::security::approval::{ApprovalGate, ApprovalRequest};
+use axon_desktop_lib::security::checkpoint::CheckpointStore;
+use axon_desktop_lib::security::cmd_guard::{CmdGuard, RiskLevel};
+use axon_desktop_lib::security::path_guard::PathGuard;
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
@@ -107,7 +107,7 @@ async fn parent_directory_delete_and_move_must_not_bypass_require_single_approva
     );
     let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(|_| {});
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             &ws,
             false,
             McpToolsPolicy {
@@ -196,7 +196,7 @@ async fn edit_file_aborts_on_concurrent_external_drift_during_approval() {
     });
 
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             &ws,
             false,
             McpToolsPolicy {
@@ -264,7 +264,7 @@ async fn checkpoint_restore_detects_directory_replacement_drift_conflict() {
         Duration::from_secs(60),
     );
     let gate_cb = gate.clone();
-    let svc = LingoMcpService::new(
+    let svc = AxonMcpService::new(
         &ws,
         false,
         McpToolsPolicy::default(),

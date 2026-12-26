@@ -6,7 +6,7 @@ use crate::{
     sort_models_priority, url_port, DiscoveredEndpoint, EndpointHealthResult,
     EndpointModelsRequest, EndpointModelsResponse, ResolvedEndpointSecret,
 };
-use lingo_core::{atomic_write_bytes, AppError};
+use axon_core::{atomic_write_bytes, AppError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -435,7 +435,7 @@ pub(crate) fn classify_liveness_post_result(
             });
             (
                 "unreachable".to_string(),
-                Some(lingo_core::redact::redact_sensitive_text(&format!(
+                Some(axon_core::redact::redact_sensitive_text(&format!(
                     "接口暂时无法访问，请检查配置后重试\n[技术详情] HTTP {}：{}",
                     status_code, short_msg
                 ))),
@@ -484,7 +484,7 @@ async fn send_liveness_post(
             "messages": [{ "role": "user", "content": "1" }]
         })
     };
-    let resp = lingo_core::crypto_util::send_json_bytes(
+    let resp = axon_core::crypto_util::send_json_bytes(
         builder,
         serde_json::to_vec(&payload).unwrap_or_default(),
     )
@@ -542,13 +542,13 @@ pub async fn check_endpoints_health(
     data_dir: Option<&Path>,
     force: bool,
 ) -> Vec<EndpointHealthResult> {
-    check_endpoints_health_with_proxy(data_dir, force, &lingo_core::ProxyMode::Auto).await
+    check_endpoints_health_with_proxy(data_dir, force, &axon_core::ProxyMode::Auto).await
 }
 
 pub async fn check_endpoints_health_with_proxy(
     data_dir: Option<&Path>,
     force: bool,
-    proxy_mode: &lingo_core::ProxyMode,
+    proxy_mode: &axon_core::ProxyMode,
 ) -> Vec<EndpointHealthResult> {
     let endpoints = discover_endpoints_internal();
     let cache = load_health_cache(data_dir);
@@ -1014,12 +1014,12 @@ fn static_fallback_models(protocol: &str) -> Vec<String> {
 pub async fn list_endpoint_models(
     req: EndpointModelsRequest,
 ) -> Result<EndpointModelsResponse, AppError> {
-    list_endpoint_models_with_proxy(req, &lingo_core::ProxyMode::Auto).await
+    list_endpoint_models_with_proxy(req, &axon_core::ProxyMode::Auto).await
 }
 
 pub async fn list_endpoint_models_with_proxy(
     req: EndpointModelsRequest,
-    proxy_mode: &lingo_core::ProxyMode,
+    proxy_mode: &axon_core::ProxyMode,
 ) -> Result<EndpointModelsResponse, AppError> {
     let raw_proto = req.protocol.trim().to_ascii_lowercase();
     let is_auto = raw_proto.is_empty() || raw_proto == "auto";
@@ -1100,7 +1100,7 @@ pub async fn list_endpoint_models_with_proxy(
                             let preview: String = body.chars().take(120).collect();
                             Err((
                                 Some(code),
-                                lingo_core::redact::redact_sensitive_text(&format!(
+                                axon_core::redact::redact_sensitive_text(&format!(
                                     "HTTP {} — {}",
                                     code, preview
                                 )),

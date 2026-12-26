@@ -203,7 +203,7 @@ export function shouldShowLiveCapsule(
   return !capOn && bgBusy && (hoverPillOn || liveBriefActive);
 }
 
-const SKIN_KEY = 'lingoball.v2.customSkinDataUrl';
+const SKIN_KEY = 'axon.v2.customSkinDataUrl';
 const formatLiveRateChip = (ratePerMin: number): string => {
   if (!Number.isFinite(ratePerMin) || ratePerMin <= 0) return '';
   if (ratePerMin >= 1_000_000) return `${(ratePerMin / 1_000_000).toFixed(1)}M/分`;

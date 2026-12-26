@@ -77,6 +77,7 @@ pub(super) fn guard_tunnel_request(
             header_str(headers, header::ACCESS_CONTROL_REQUEST_HEADERS).map(ToString::to_string),
             has_tunnel_forward_headers(headers),
             header_str(headers, header::AUTHORIZATION)
+                .or_else(|| headers.get("x-axon-token").and_then(|v| v.to_str().ok()))
                 .or_else(|| headers.get("x-lingo-token").and_then(|v| v.to_str().ok()))
                 .map(ToString::to_string),
             extract_client_ip(headers, &state.auth),
@@ -403,7 +404,7 @@ pub(crate) fn apply_cors_headers(
         .and_then(|s| HeaderValue::from_str(s).ok())
         .unwrap_or_else(|| {
             HeaderValue::from_static(
-                "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Lingo-Token, ngrok-skip-browser-warning, Last-Event-Id, Cache-Control",
+                "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Axon-Token, X-Lingo-Token, ngrok-skip-browser-warning, Last-Event-Id, Cache-Control",
             )
         });
     headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);

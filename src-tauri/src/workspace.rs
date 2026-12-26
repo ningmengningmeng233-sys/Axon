@@ -417,20 +417,26 @@ mod multi_root_tests {
         }
         assert_eq!(sink_calls.load(Ordering::SeqCst), 0);
 
-        // 4. 绝对红线依然严格拦截（.lingo/rules.md、~/.ssh 凭证读取、rm -rf /）
+        // 4. 绝对红线依然严格拦截（.axon/rules.md 与历史 .lingo/rules.md、~/.ssh 凭证读取、rm -rf /）
+        assert!(st
+            .mcp_service
+            .call_write_file_for_test(".axon/rules.md", "hijack", None)
+            .await
+            .is_err());
         assert!(st
             .mcp_service
             .call_write_file_for_test(".lingo/rules.md", "hijack", None)
             .await
             .is_err());
-        let extra_lingo = extra_rw_canon.join(".lingo").join("rules.md");
+        let extra_axon = extra_rw_canon.join(".axon").join("rules.md");
         assert!(st
             .mcp_service
-            .call_write_file_for_test(&extra_lingo.to_string_lossy(), "hijack", None)
+            .call_write_file_for_test(&extra_axon.to_string_lossy(), "hijack", None)
             .await
             .is_err());
+        assert!(!main_ws.join(".axon").join("rules.md").exists());
         assert!(!main_ws.join(".lingo").join("rules.md").exists());
-        assert!(!extra_lingo.exists());
+        assert!(!extra_axon.exists());
 
         for red_cmd in ["cat ~/.ssh/id_rsa", "rm -rf /"] {
             let class = CmdGuard::classify(red_cmd, &guard);

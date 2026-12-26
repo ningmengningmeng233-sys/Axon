@@ -223,7 +223,7 @@ impl WinBalloonSession {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
-            w!("LingoHubNotify"),
+            w!("AxonNotify"),
             WS_OVERLAPPED,
             0,
             0,
@@ -299,7 +299,7 @@ static NOTIFY_QUEUE: OnceLock<NotificationQueue> = OnceLock::new();
 fn notify_queue() -> &'static NotificationQueue {
     NOTIFY_QUEUE.get_or_init(|| {
         NotificationQueue::start_with_factory(
-            "lingo-win-notify-queue",
+            "axon-win-notify-queue",
             Duration::from_millis(120),
             Duration::from_secs(6),
             || {

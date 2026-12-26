@@ -27,7 +27,7 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(appVersion),
     __FUSION_ENABLE_B04__: JSON.stringify(enableB04),
     __FUSION_ENABLE_P1__: JSON.stringify(enableP1),
-    __LINGO_PUBLIC_DIST__: JSON.stringify(publicDist),
+    __AXON_PUBLIC_DIST__: JSON.stringify(publicDist),
     'import.meta.env.VITE_FUSION_TIER': JSON.stringify(fusionTier),
     'import.meta.env.VITE_ENABLE_B04': JSON.stringify(enableB04),
     'import.meta.env.VITE_ENABLE_P1': JSON.stringify(enableP1),

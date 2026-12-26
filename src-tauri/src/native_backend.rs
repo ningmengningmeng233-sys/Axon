@@ -10,18 +10,18 @@ use crate::state::AppRuntimeState;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub(crate) struct LingoNativeBackend {
+pub(crate) struct AxonNativeBackend {
     app: Option<AppHandle>,
     state: Arc<AppRuntimeState>,
 }
 
-impl LingoNativeBackend {
+impl AxonNativeBackend {
     pub(crate) fn new(app: Option<AppHandle>, state: Arc<AppRuntimeState>) -> Self {
         Self { app, state }
     }
 }
 
-impl NativeControlBackend for LingoNativeBackend {
+impl NativeControlBackend for AxonNativeBackend {
     fn dashboard_data(&self) -> serde_json::Value {
         let notes: Vec<serde_json::Value> = self
             .state

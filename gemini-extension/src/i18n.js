@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 智枢轻量级多语言模块（零依赖，兼容浏览器扩展与 Node 单测）
 // 单一配置源：以本机后端 ui_prefs (dashboard.uiLanguage) 为准，本地 storage 作离线兜底缓存。
 
@@ -18,7 +18,7 @@ export const LANG_OPTIONS = Object.freeze([
   { code: "zh-CN", label: "简体中文" },
 ]);
 
-const STORAGE_KEY = "lingohub_gemini_ui_lang_v1";
+const STORAGE_KEY = "axon_web_bridge_ui_lang_v1";
 const listeners = new Set();
 
 let currentPref = "auto";

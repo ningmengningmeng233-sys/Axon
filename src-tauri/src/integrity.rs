@@ -78,10 +78,10 @@ pub(crate) fn verify_channel_manifest_bytes(
 pub(crate) fn verify_embedded_bundle_integrity(app: &AppHandle) -> Result<(), String> {
     let resolver = app.asset_resolver();
     let checks: &[(&str, Vec<u8>)] = &[
-        ("index.html", unmask_anchor(&xor_anchor!("智枢 · 试验版"))),
-        ("dashboard.html", unmask_anchor(&xor_anchor!("智枢 试验版 · 使用仪表板"))),
-        ("ball.html", unmask_anchor(&xor_anchor!("智枢 试验版 · 悬浮球"))),
-        ("a/s-core.js", unmask_anchor(&xor_anchor!("智枢 试验版完整性校验失败"))),
+        ("index.html", unmask_anchor(&xor_anchor!("智枢"))),
+        ("dashboard.html", unmask_anchor(&xor_anchor!("智枢 · 使用仪表板"))),
+        ("ball.html", unmask_anchor(&xor_anchor!("智枢 · 悬浮球"))),
+        ("a/s-core.js", unmask_anchor(&xor_anchor!("智枢完整性校验失败"))),
     ];
     for (asset_path, needle) in checks {
         let Some(asset) = resolver.get((*asset_path).to_string()) else {
@@ -118,11 +118,11 @@ mod bundle_integrity_tests {
 
     #[test]
     fn xor_anchor_roundtrip_and_subslice_verification() {
-        let sealed = xor_anchor!("智枢 · 试验版");
-        assert_ne!(sealed.as_slice(), "智枢 · 试验版".as_bytes());
+        let sealed = xor_anchor!("智枢");
+        assert_ne!(sealed.as_slice(), "智枢".as_bytes());
         let plain = unmask_anchor(&sealed);
-        assert_eq!(plain.as_slice(), "智枢 · 试验版".as_bytes());
-        let doc = "<title>智枢 试验版</title><span>智枢 · 试验版</span>".as_bytes();
+        assert_eq!(plain.as_slice(), "智枢".as_bytes());
+        let doc = "<title>智枢</title><span>智枢 · Axon</span>".as_bytes();
         assert!(contains_subslice(doc, &plain));
         assert!(!contains_subslice("<span>假冒产品</span>".as_bytes(), &plain));
     }

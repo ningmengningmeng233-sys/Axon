@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 简体中文界面词条（与 extension/src/locales/en.js 键名严格对齐）
 
 export default Object.freeze({

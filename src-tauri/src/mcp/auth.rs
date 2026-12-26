@@ -635,7 +635,7 @@ impl OAuthPairingState {
             let mut bundle = bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
             bundle.oauth_clients = clients.to_vec();
             if let Err(err) = store.save(&bundle) {
-                eprintln!("LingoHub oauth clients persist failed: {}", err);
+                eprintln!("Axon oauth clients persist failed: {}", err);
             }
         }
     }
@@ -814,7 +814,7 @@ impl AuthContext {
             bundle.gemini_token_hash = Some(hash);
             if let Some(ref store) = self.secrets_store {
                 if let Err(err) = store.save(&bundle) {
-                    eprintln!("LingoHub gemini token issue persist failed: {}", err);
+                    eprintln!("Axon gemini token issue persist failed: {}", err);
                 }
             }
         }
@@ -831,7 +831,7 @@ impl AuthContext {
             bundle.gemini_token_hash = None;
             if let Some(ref store) = self.secrets_store {
                 if let Err(err) = store.save(&bundle) {
-                    eprintln!("LingoHub gemini token revoke persist failed: {}", err);
+                    eprintln!("Axon gemini token revoke persist failed: {}", err);
                 }
             }
         }

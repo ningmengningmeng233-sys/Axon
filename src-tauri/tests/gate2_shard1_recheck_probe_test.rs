@@ -1,15 +1,15 @@
 use base64::Engine as _;
-use lingoball_v2_lib::config::compute_workspace_id;
-use lingoball_v2_lib::fs_ops::jobs::JobManager;
-use lingoball_v2_lib::log_vault::LogVault;
-use lingoball_v2_lib::mcp::auth::AuthContext;
-use lingoball_v2_lib::mcp::server::{start_mcp_http_server_with_runtimes, PinkyProxyRuntime};
-use lingoball_v2_lib::mcp::tools::{LingoMcpService, McpToolsPolicy};
-use lingoball_v2_lib::platform::default_driver;
-use lingoball_v2_lib::security::approval::ApprovalGate;
-use lingoball_v2_lib::security::checkpoint::CheckpointStore;
-use lingoball_v2_lib::security::cmd_guard::{CmdGuard, RiskLevel};
-use lingoball_v2_lib::security::path_guard::PathGuard;
+use axon_desktop_lib::config::compute_workspace_id;
+use axon_desktop_lib::fs_ops::jobs::JobManager;
+use axon_desktop_lib::log_vault::LogVault;
+use axon_desktop_lib::mcp::auth::AuthContext;
+use axon_desktop_lib::mcp::server::{start_mcp_http_server_with_runtimes, PinkyProxyRuntime};
+use axon_desktop_lib::mcp::tools::{AxonMcpService, McpToolsPolicy};
+use axon_desktop_lib::platform::default_driver;
+use axon_desktop_lib::security::approval::ApprovalGate;
+use axon_desktop_lib::security::checkpoint::CheckpointStore;
+use axon_desktop_lib::security::cmd_guard::{CmdGuard, RiskLevel};
+use axon_desktop_lib::security::path_guard::PathGuard;
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
@@ -109,8 +109,8 @@ fn recheck_residual_bypass_recursive_delete_cmd_on_parent_dir_with_protected_con
     let ws = tempfile::tempdir().unwrap();
     fs::create_dir_all(ws.path().join("sub/.vscode")).unwrap();
     fs::write(ws.path().join("sub/.vscode/settings.json"), "{}").unwrap();
-    fs::create_dir_all(ws.path().join("sub2/.lingo")).unwrap();
-    fs::write(ws.path().join("sub2/.lingo/rules.md"), "rules").unwrap();
+    fs::create_dir_all(ws.path().join("sub2/.axon")).unwrap();
+    fs::write(ws.path().join("sub2/.axon/rules.md"), "rules").unwrap();
     let pg = PathGuard::new(ws.path()).unwrap();
 
     for cmd in [
@@ -153,7 +153,7 @@ async fn recheck_deep_subdir_mismatched_etag_and_junction_drift_pass() {
     );
     let gate_ref = gate.clone();
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             &ws,
             false,
             McpToolsPolicy::default(),

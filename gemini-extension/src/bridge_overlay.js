@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 智枢页内嵌入式控制台（模块化单文件构建产物 · closed Shadow DOM 隔离）
 
 // src/overlay/entry.js
@@ -98,7 +98,7 @@ function parseMentionMenuItem(elNode) {
 }
 function isElementVisibleForMention(elNode) {
   if (!elNode || !elNode.isConnected) return false;
-  if (elNode.closest?.("[data-lingohub-host]")) return false;
+  if (elNode.closest?.("[data-axon-host]")) return false;
   if (elNode.getAttribute?.("aria-hidden") === "true" || elNode.hidden) return false;
   const rect = elNode.getBoundingClientRect?.();
   if (rect && (rect.width === 0 || rect.height === 0)) {
@@ -121,7 +121,7 @@ function querySelectorAllDeep(root, selector) {
       out.push(found);
     }
     for (const child of node.querySelectorAll("*")) {
-      if (child.shadowRoot && !child.hasAttribute?.("data-lingohub-host")) {
+      if (child.shadowRoot && !child.hasAttribute?.("data-axon-host")) {
         visit(child.shadowRoot);
       }
     }
@@ -169,7 +169,7 @@ function findComposerEditor(doc, pillEl = null) {
   for (const scope of scopes) {
     for (const sel of selectors) {
       for (const candidate of scope.querySelectorAll(sel)) {
-        if (candidate.closest?.("[data-lingohub-host]")) continue;
+        if (candidate.closest?.("[data-axon-host]")) continue;
         const aria = (candidate.getAttribute?.("aria-label") || "").toLowerCase();
         if (aria.includes("搜索") || aria.includes("search")) continue;
         const rect = candidate.getBoundingClientRect?.();
@@ -1929,10 +1929,10 @@ var POLICY_LINKS = [
   }
 ];
 var SHUTTLE_Z = 2147483e3;
-var DOCK_HANDOFF_KEY = "lingohub_gemini_dock_handoff_v1";
-var ACTIVATED_PATHS_KEY = "lingohub_gemini_activated_paths_v1";
-var DEACTIVATED_PATHS_KEY = "lingohub_gemini_deactivated_paths_v1";
-var DISMISSED_UPDATE_KEY = "lingohub_gemini_dismissed_update_v1";
+var DOCK_HANDOFF_KEY = "axon_web_bridge_dock_handoff_v1";
+var ACTIVATED_PATHS_KEY = "axon_web_bridge_activated_paths_v1";
+var DEACTIVATED_PATHS_KEY = "axon_web_bridge_deactivated_paths_v1";
+var DISMISSED_UPDATE_KEY = "axon_web_bridge_dismissed_update_v1";
 var ACTIVATE_MORPH_MS = 1150;
 var RECENT_CALL_FADE_MS = 1200;
 var CONSENT_CARD_SELECTOR = "remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]";
@@ -2036,7 +2036,7 @@ function createOverlayState(theme = "dark") {
 
 // src/overlay/dom_probe.js
 function findComposerPill(rootDoc) {
-  const explicit = rootDoc.querySelector("[data-lingohub-composer]");
+  const explicit = rootDoc.querySelector("[data-axon-composer]");
   if (explicit) return { pill: explicit, explicit: true };
   const preferLowest = !/^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(location.pathname || "/");
   const maxW = Math.min(window.innerWidth * 0.94, 1e3);
@@ -2076,7 +2076,7 @@ function findComposerPill(rootDoc) {
   return null;
 }
 function findModesInfo(rootDoc, pillRect) {
-  const explicit = rootDoc.querySelector("[data-lingohub-modes]");
+  const explicit = rootDoc.querySelector("[data-axon-modes]");
   if (explicit) {
     const btns = [...explicit.querySelectorAll("button")].filter((b) => !b.hasAttribute("data-gb-bridge-mode-btn"));
     const refBtn = btns.find((b) => /^(task|任务)$/i.test(buttonCleanText(b))) || btns[btns.length - 1] || null;
@@ -2672,7 +2672,7 @@ function createDomProbeController(ctx) {
       const responses = document.querySelectorAll("model-response");
       const lastResp = responses[responses.length - 1];
       if (lastResp) {
-        const keywords = ["智枢", "lingohub"];
+        const keywords = ["智枢", "axon"];
         for (const conn of state.dashboard?.connections ?? []) {
           const lbl = (conn?.label || "").trim().toLowerCase();
           if (lbl.length >= 3 && !keywords.includes(lbl)) keywords.push(lbl);
@@ -6183,7 +6183,7 @@ function createSessionSyncBridge(ctx) {
       });
     } else if (transport.mode !== "extension") {
       try {
-        localStorage.setItem("lingohub_gemini_connector_name", cleaned);
+        localStorage.setItem("axon_web_bridge_connector_name", cleaned);
       } catch {
       }
     }
@@ -6196,7 +6196,7 @@ function createSessionSyncBridge(ctx) {
       });
     } else if (transport.mode !== "extension") {
       try {
-        localStorage.setItem("lingohub_gemini_skip_web_consent_v2", state.skipWebConsent ? "1" : "0");
+        localStorage.setItem("axon_web_bridge_skip_web_consent_v2", state.skipWebConsent ? "1" : "0");
       } catch {
       }
     }
@@ -6827,7 +6827,7 @@ function createSessionSyncBridge(ctx) {
 
 // src/overlay/entry.js
 var OVERLAY_CSS = overlay_default.replace(/\r\n/g, "\n");
-function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
+function mountAxonOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
   const isTrustedClick = (event) => transport?.mode !== "extension" || event?.isTrusted === true;
   const effectiveShadowMode = transport?.mode === "extension" ? "closed" : shadowMode;
   const bus = createOverlayBus();
@@ -6841,30 +6841,30 @@ function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed"
   let liveTimer = null;
   let mutateTimer = null;
   let pendingVisibleRescan = false;
-  let hijackStyle = document.getElementById("lingohub-hijack-style");
+  let hijackStyle = document.getElementById("axon-hijack-style");
   if (!hijackStyle) {
     hijackStyle = document.createElement("style");
-    hijackStyle.id = "lingohub-hijack-style";
+    hijackStyle.id = "axon-hijack-style";
     hijackStyle.textContent = '[data-gb-hijacked="1"]{display:none !important;}[data-gb-hijacked="clicking"]{position:fixed !important;left:-9999px !important;top:-9999px !important;opacity:0 !important;pointer-events:none !important;}[data-gb-chat-scroller="1"]::after{content:"";display:block;width:100%;height:var(--gb-chat-clearance,0px);flex:0 0 auto;pointer-events:none;}[data-gb-activating-mention="1"] .cdk-overlay-container,[data-gb-activating-mention="1"] .cdk-overlay-pane,[data-gb-activating-mention="1"] [role="menu"],[data-gb-activating-mention="1"] [role="listbox"]{opacity:0 !important;pointer-events:none !important;transition:none !important;animation:none !important;}.gb-path-reveal-btn{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;width:19px;height:19px;margin:0 2px 0 4px;padding:0;border-radius:5px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:color-mix(in srgb,currentColor 7%,transparent);color:inherit;opacity:.68;cursor:pointer;line-height:1;transition:opacity .15s ease,background-color .15s ease,border-color .15s ease,color .15s ease,transform .12s ease;}.gb-path-reveal-btn:hover{opacity:1;color:#3367e8;border-color:rgba(51,103,232,.48);background:rgba(51,103,232,.14);}.gb-path-reveal-btn:active{transform:scale(.94);}.gb-path-reveal-btn[data-state="busy"]{opacity:.48;cursor:wait;}.gb-path-reveal-btn[data-state="ok"]{opacity:1;color:#1ea362;border-color:rgba(30,163,98,.48);background:rgba(30,163,98,.14);}.gb-path-reveal-btn[data-state="error"]{opacity:1;color:#d93829;border-color:rgba(217,56,41,.48);background:rgba(217,56,41,.14);}.gb-path-reveal-toast{position:fixed;z-index:2147483645;max-width:340px;padding:6px 10px;border-radius:8px;font-size:12px;line-height:1.4;font-family:system-ui,-apple-system,sans-serif;color:#fff;background:rgba(20,24,33,.92);border:1px solid rgba(255,255,255,.14);box-shadow:0 8px 24px rgba(0,0,0,.28);pointer-events:none;}.gb-path-reveal-toast[data-tone="error"]{background:rgba(166,34,26,.95);border-color:rgba(255,180,170,.3);}';
     (document.head || document.documentElement).append(hijackStyle);
   }
-  const prevDestroy = globalThis.__LINGOHUB_ACTIVE_DESTROY__;
+  const prevDestroy = globalThis.__AXON_ACTIVE_DESTROY__;
   if (typeof prevDestroy === "function") {
     try {
       prevDestroy();
     } catch {
     }
   }
-  for (const staleHost of [...document.querySelectorAll("[data-lingohub-host]")]) {
+  for (const staleHost of [...document.querySelectorAll("[data-axon-host]")]) {
     staleHost.remove();
   }
   for (const staleBtn of document.querySelectorAll("[data-gb-bridge-mode-btn]")) {
     staleBtn.remove();
   }
   const topHost = document.createElement("div");
-  topHost.setAttribute("data-lingohub-host", "top");
+  topHost.setAttribute("data-axon-host", "top");
   const bottomHost = document.createElement("div");
-  bottomHost.setAttribute("data-lingohub-host", "bottom");
+  bottomHost.setAttribute("data-axon-host", "bottom");
   const topShadow = topHost.attachShadow({ mode: effectiveShadowMode });
   const bottomShadow = bottomHost.attachShadow({ mode: effectiveShadowMode });
   const topStyle = document.createElement("style");
@@ -7089,7 +7089,7 @@ function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed"
     });
   } else if (transport.mode !== "extension") {
     try {
-      state.skipWebConsent = localStorage.getItem("lingohub_gemini_skip_web_consent_v2") === "1";
+      state.skipWebConsent = localStorage.getItem("axon_web_bridge_skip_web_consent_v2") === "1";
     } catch {
     }
   }
@@ -7126,7 +7126,7 @@ function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed"
     });
   } else if (transport.mode !== "extension") {
     try {
-      const saved = normalizeConnectorName(localStorage.getItem("lingohub_gemini_connector_name") || "");
+      const saved = normalizeConnectorName(localStorage.getItem("axon_web_bridge_connector_name") || "");
       state.connectorName = saved;
       state.connectorNameDraft = saved || sessionSync.defaultConnectorName;
     } catch {
@@ -7377,8 +7377,8 @@ function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed"
   function destroyOverlay() {
     if (destroyed) return;
     destroyed = true;
-    if (globalThis.__LINGOHUB_ACTIVE_DESTROY__ === destroyOverlay) {
-      globalThis.__LINGOHUB_ACTIVE_DESTROY__ = null;
+    if (globalThis.__AXON_ACTIVE_DESTROY__ === destroyOverlay) {
+      globalThis.__AXON_ACTIVE_DESTROY__ = null;
     }
     unsubLangChange?.();
     unsubSkipStorage?.();
@@ -7416,7 +7416,7 @@ function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed"
     bottomHost.remove();
     bus.emit("overlay:destroy");
   }
-  globalThis.__LINGOHUB_ACTIVE_DESTROY__ = destroyOverlay;
+  globalThis.__AXON_ACTIVE_DESTROY__ = destroyOverlay;
   return {
     refresh: (reset = false) => sessionSync.refreshAll(reset, false),
     setTheme: ctx.setTheme,
@@ -7446,7 +7446,7 @@ export {
   hasConnectorMentionInEditor,
   isBridgeConsentCard,
   isCodeInModelReply,
-  mountLingoHubOverlay,
+  mountAxonOverlay,
   parseMentionMenuItem,
   pickAutoWebConsentButton
 };

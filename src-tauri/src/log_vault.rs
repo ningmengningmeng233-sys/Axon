@@ -186,7 +186,7 @@ pub struct LogVault {
 }
 
 pub fn redact_str(input: &str) -> String {
-    lingo_core::redact::redact_sensitive_text(input)
+    axon_core::redact::redact_sensitive_text(input)
 }
 
 impl LogVault {
@@ -200,7 +200,7 @@ impl LogVault {
         max_log_bytes: u64,
     ) -> Result<Self, AppError> {
         fs::create_dir_all(logs_dir)?;
-        let log_path = logs_dir.join("lingohub.log");
+        let log_path = logs_dir.join("axon.log");
         let activities_path = logs_dir.join("activities.jsonl");
         OpenOptions::new()
             .create(true)
@@ -238,7 +238,7 @@ impl LogVault {
     }
 
     pub fn redact(input: &str) -> String {
-        lingo_core::redact::redact_sensitive_text(input)
+        axon_core::redact::redact_sensitive_text(input)
     }
 
     pub fn emit_log(&self, level: &str, target: &str, msg: &str) {
@@ -258,7 +258,7 @@ impl LogVault {
         let current_len = fs::metadata(&guard.log_path).map(|m| m.len()).unwrap_or(0);
         let write_len = line.len() as u64 + 1;
         if current_len > 0 && current_len + write_len > guard.max_log_bytes {
-            let rotated = guard.log_path.with_file_name("lingohub.log.1");
+            let rotated = guard.log_path.with_file_name("axon.log.1");
             let _ = fs::remove_file(&rotated);
             let _ = fs::rename(&guard.log_path, &rotated);
         }
@@ -420,8 +420,8 @@ mod tests {
         for line in &logs {
             assert!(!line.contains("bXlfdXNlcjpwYXNz"));
         }
-        let cur = std::fs::read_to_string(dir.path().join("lingohub.log")).unwrap();
-        let rot = std::fs::read_to_string(dir.path().join("lingohub.log.1")).unwrap();
+        let cur = std::fs::read_to_string(dir.path().join("axon.log")).unwrap();
+        let rot = std::fs::read_to_string(dir.path().join("axon.log.1")).unwrap();
         assert!(!cur.contains("bXlfdXNlcjpwYXNz"));
         assert!(!rot.contains("bXlfdXNlcjpwYXNz"));
         assert!(!rot.is_empty());

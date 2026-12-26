@@ -268,7 +268,7 @@ pub(crate) fn show_or_create_window_bg(
     // CRITICAL on Windows WebView2: WebviewWindowBuilder::build() MUST run off the main UI thread
     // (never inside a sync command / menu / tray callback) or COM STA deadlocks permanently.
     let spawn_res = std::thread::Builder::new()
-        .name(format!("lingoball-create-{}", label))
+        .name(format!("axon-create-{}", label))
         .spawn(move || {
             let _creating_guard = CreatingGuard {
                 registry: reg_opt,

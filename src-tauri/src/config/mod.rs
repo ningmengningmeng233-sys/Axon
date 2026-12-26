@@ -9,8 +9,8 @@ mod subconfigs;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use lingo_core::atomic_write_bytes;
-pub use lingo_core::ProxyMode;
+pub(crate) use axon_core::atomic_write_bytes;
+pub use axon_core::ProxyMode;
 
 pub use model::{
     default_ball_menu_shortcuts, default_hub_services, normalize_ball_size, AppConfig,

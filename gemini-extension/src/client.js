@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 前端侧栏通信适配层（兼容 Firefox moz-extension:、Chrome/Edge chrome-extension:）
 // - 真实扩展内严格只走 ./api.js 本机通信，绝不静默回退到演示假数据；
 // - 仅普通网页本地预览（http/file）动态加载 ./mock_fixtures.js，正式扩展包无需打包假数据。
@@ -163,7 +163,7 @@ export async function stopDesktopService() { return { ok: false, error: "unsuppo
 export async function restartDesktopService() { return { ok: false, error: "unsupported" }; }
 export async function rotateSecretUrl() { return { ok: false, error: "unsupported" }; }
 
-const BG_CHANNEL = "lingohub-gemini-v1";
+const BG_CHANNEL = "axon-web-bridge-v1";
 let previewSyncState = {
   enabled: false,
   accounts: [0],

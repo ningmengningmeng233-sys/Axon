@@ -35,7 +35,7 @@ import {
   hasConnectorMentionInEditor,
   isBridgeConsentCard,
   isCodeInModelReply,
-  mountLingoHubOverlay,
+  mountAxonOverlay,
   pickAutoWebConsentButton,
 } from "./src/bridge_overlay.js";
 
@@ -576,7 +576,7 @@ function makeDoc(...cards) {
 
 // ---------- 测试 4：页内控制台实跑（activeCalls -> lastToolCall 光晕状态机 + 抽屉暂停 + 自定义例外） ----------
 {
-  const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+  const composer = new MockElement("div", { "data-axon-composer": "1" });
   composer._rect = { left: 320, top: 760, width: 720, height: 64, right: 1040, bottom: 824 };
   const doc = makeDoc(composer);
   const currentPath = globalThis.location.pathname;
@@ -660,11 +660,11 @@ function makeDoc(...cards) {
       globalThis.setTimeout = originalSetTimeout;
     }
   };
-  const overlay = await captureLivePoll(() => mountLingoHubOverlay({ transport, shadowMode: "open" }));
+  const overlay = await captureLivePoll(() => mountAxonOverlay({ transport, shadowMode: "open" }));
   await new Promise((r) => setTimeout(r, 20));
 
   const getShell = () => {
-    const bottomHost = globalThis.document.querySelector('[data-lingohub-host="bottom"]');
+    const bottomHost = globalThis.document.querySelector('[data-axon-host="bottom"]');
     return bottomHost?._shadow?.querySelector(".gb-bar-shell");
   };
 
@@ -777,7 +777,7 @@ function makeDoc(...cards) {
     },
   ];
   await overlay.refresh(false);
-  const topHost = globalThis.document.querySelector('[data-lingohub-host="top"]');
+  const topHost = globalThis.document.querySelector('[data-axon-host="top"]');
   const getSplitMain = () => topHost?._shadow?.querySelector(".gb-split-main");
   const getSplitCaret = () => topHost?._shadow?.querySelector(".gb-split-caret");
   assert.ok(topHost?._shadow?.querySelector(".gb-cmd-code")?.textContent.includes("npm run dev"), "应高亮渲染命令行");
@@ -974,7 +974,7 @@ function makeDoc(...cards) {
     homeRafs.push(fn);
     return homeRafs.length;
   };
-  const homeOverlay = mountLingoHubOverlay({ transport: homeTransport, shadowMode: "open" });
+  const homeOverlay = mountAxonOverlay({ transport: homeTransport, shadowMode: "open" });
   try {
     await new Promise((r) => setTimeout(r, 25));
     while (homeRafs.length) {
@@ -983,10 +983,10 @@ function makeDoc(...cards) {
     }
 
   const getHomeBar = () => {
-    const bottomHost = globalThis.document.querySelector('[data-lingohub-host="bottom"]');
+    const bottomHost = globalThis.document.querySelector('[data-axon-host="bottom"]');
     return bottomHost?._shadow?.querySelector(".gb-bar");
   };
-  const getHomeHost = () => globalThis.document.querySelector('[data-lingohub-host="bottom"]');
+  const getHomeHost = () => globalThis.document.querySelector('[data-axon-host="bottom"]');
 
   // 5A. 首页初次挂载即进入对称紧凑灵动岛：右侧抽屉区保留在 DOM 中但默认收拢隐藏（供双向抽屉过渡），不向对话/任务旁插破坏对称的浮动 Bridge 按钮
   let bar = getHomeBar();
@@ -1164,11 +1164,11 @@ function makeDoc(...cards) {
   };
 
   try {
-    const ov = mountLingoHubOverlay({ transport: shuttleTransport, shadowMode: "open" });
+    const ov = mountAxonOverlay({ transport: shuttleTransport, shadowMode: "open" });
     await new Promise((r) => setTimeout(r, 15));
     stepFrames(4); // 让 hasInitialAnchor 就位
 
-    const bottomHost = doc.querySelector('[data-lingohub-host="bottom"]');
+    const bottomHost = doc.querySelector('[data-axon-host="bottom"]');
     assert.equal(parseTranslateY(bottomHost), 14, "首页应停泊在顶部 14px");
 
     // 6A. 首页 -> 开始新会话：应向下展开穿梭至底部
@@ -1219,7 +1219,7 @@ function makeDoc(...cards) {
 
     // 6C. 模拟对话页跨文档重载返回首页（sessionStorage 坐标接力）：新挂载即从底部飞回顶部
     globalThis.sessionStorage.setItem(
-      "lingohub_gemini_dock_handoff_v1",
+      "axon_web_bridge_dock_handoff_v1",
       JSON.stringify({ left: 320, top: 858, width: 720, isHome: false, ts: Date.now() })
     );
     ov.destroy();
@@ -1230,8 +1230,8 @@ function makeDoc(...cards) {
     const doc2 = makeDoc(pill2);
     globalThis.location.pathname = "/app";
 
-    const ov2 = mountLingoHubOverlay({ transport: shuttleTransport, shadowMode: "open" });
-    const bottomHost2 = doc2.querySelector('[data-lingohub-host="bottom"]');
+    const ov2 = mountAxonOverlay({ transport: shuttleTransport, shadowMode: "open" });
+    const bottomHost2 = doc2.querySelector('[data-axon-host="bottom"]');
     assert.equal(parseTranslateY(bottomHost2), 858, "跨刷新返回首页首帧应从保存的底部位置起飞");
     const reloadUpYs = [];
     for (let i = 0; i < 65; i++) {
@@ -1246,8 +1246,8 @@ function makeDoc(...cards) {
     const pill3 = new MockElement("input-area-v2", { class: "text-input-field" });
     pill3._rect = { left: 320, top: 420, width: 720, height: 64, right: 1040, bottom: 484 };
     const doc3 = makeDoc(pill3);
-    const ov3 = mountLingoHubOverlay({ transport: shuttleTransport, shadowMode: "open" });
-    const bottomHost3 = doc3.querySelector('[data-lingohub-host="bottom"]');
+    const ov3 = mountAxonOverlay({ transport: shuttleTransport, shadowMode: "open" });
+    const bottomHost3 = doc3.querySelector('[data-axon-host="bottom"]');
     assert.equal(parseTranslateY(bottomHost3), 14, "首页同态刷新应直接落位顶部，不误触发穿梭");
     ov3.destroy();
   } finally {
@@ -1268,7 +1268,7 @@ function makeDoc(...cards) {
   };
 
   function makeWsDoc() {
-    const composer = new MockElement("div", { class: "gemini-composer", "data-lingohub-composer": "1" });
+    const composer = new MockElement("div", { class: "gemini-composer", "data-axon-composer": "1" });
     composer._rect = { left: 320, top: 760, width: 720, height: 80, right: 1040, bottom: 840 };
     const doc = makeDoc(composer);
     globalThis.window.location = { pathname: "/app/conv-ws-test" };
@@ -1371,11 +1371,11 @@ function makeDoc(...cards) {
 
   // 7A. 0 个工作区：底栏提示 + 设置抽屉展示「＋ 添加工作区」，非法路径回显错误，合法提交后重拉并自动选中
   const doc0 = makeWsDoc();
-  const ov0 = mountLingoHubOverlay({ transport: wsTransport, shadowMode: "open" });
+  const ov0 = mountAxonOverlay({ transport: wsTransport, shadowMode: "open" });
   await new Promise((r) => setTimeout(r, 30));
 
-  const bottom0 = doc0.querySelector('[data-lingohub-host="bottom"]');
-  const top0 = doc0.querySelector('[data-lingohub-host="top"]');
+  const bottom0 = doc0.querySelector('[data-axon-host="bottom"]');
+  const top0 = doc0.querySelector('[data-axon-host="top"]');
   const settingsBtn0 = bottom0._shadow.querySelectorAll(".gb-bar-btn").find((b) => b.textContent.includes("添加工作区"));
   assert.ok(settingsBtn0, "0 工作区时底栏应直接提示「＋ 添加工作区」入口");
   settingsBtn0.click();
@@ -1514,10 +1514,10 @@ function makeDoc(...cards) {
   workspaceRemoveEnabled = false;
   projects = [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }];
   const docLegacy = makeWsDoc();
-  const ovLegacy = mountLingoHubOverlay({ transport: wsTransport, shadowMode: "open" });
+  const ovLegacy = mountAxonOverlay({ transport: wsTransport, shadowMode: "open" });
   await new Promise((r) => setTimeout(r, 30));
-  const bottomL = docLegacy.querySelector('[data-lingohub-host="bottom"]');
-  const topL = docLegacy.querySelector('[data-lingohub-host="top"]');
+  const bottomL = docLegacy.querySelector('[data-axon-host="bottom"]');
+  const topL = docLegacy.querySelector('[data-axon-host="top"]');
   bottomL._shadow.querySelectorAll(".gb-bar-btn").find((b) => b.textContent.includes("demo-app")).click();
   assert.equal(topL._shadow.querySelector(".gb-proj-trigger"), null, "旧宿主单工作区时不应渲染添加下拉触发器");
   assert.equal(topL._shadow.querySelector('[data-action="open-workspace-add"]'), null, "旧宿主无 workspaceAdd 能力时不应显示添加按钮");
@@ -1532,10 +1532,10 @@ function makeDoc(...cards) {
     { id: "video-kit", path: "/workspace/video-kit", tasks: [], isDefault: false },
   ];
   const docRm = makeWsDoc();
-  const ovRm = mountLingoHubOverlay({ transport: wsTransport, shadowMode: "open" });
+  const ovRm = mountAxonOverlay({ transport: wsTransport, shadowMode: "open" });
   await new Promise((r) => setTimeout(r, 30));
-  const bottomRm = docRm.querySelector('[data-lingohub-host="bottom"]');
-  const topRm = docRm.querySelector('[data-lingohub-host="top"]');
+  const bottomRm = docRm.querySelector('[data-axon-host="bottom"]');
+  const topRm = docRm.querySelector('[data-axon-host="top"]');
   bottomRm._shadow.querySelectorAll(".gb-bar-btn").find((b) => b.textContent.includes("demo-app")).click();
   topRm._shadow.querySelector(".gb-proj-trigger").click();
 
@@ -1625,7 +1625,7 @@ function makeDoc(...cards) {
     globalThis.document = doc;
     globalThis.location = { pathname: "/app/demo-chat" };
 
-    const pill = new MockElement("div", { "data-lingohub-composer": "1" });
+    const pill = new MockElement("div", { "data-axon-composer": "1" });
     pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
     const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
     editor.value = initialValue;
@@ -1725,9 +1725,9 @@ function makeDoc(...cards) {
       listApprovals: async () => ({ items: [] }),
       listActivity: async () => ({ items: [], nextCursor: null }),
     };
-    const ov = mountLingoHubOverlay({ transport, shadowMode: "open" });
+    const ov = mountAxonOverlay({ transport, shadowMode: "open" });
     await new Promise((r) => setTimeout(r, 30));
-    const bottom = scene.doc.querySelector('[data-lingohub-host="bottom"]');
+    const bottom = scene.doc.querySelector('[data-axon-host="bottom"]');
     const actBtn = bottom._shadow.querySelector('[data-action="activate-connector"]');
     assert.ok(actBtn, "服务就绪时灵动岛应显示「激活」按钮");
     assert.ok(actBtn.textContent.includes("激活"));
@@ -1807,7 +1807,7 @@ function makeDoc(...cards) {
 
     // 验证 contenteditable 内不可编辑芯片节点（Quill Blot 形态）可被 deactivateGeminiConnector 干净移除
     const ceDoc = makeDoc();
-    const cePill = new MockElement("div", { "data-lingohub-composer": "1" });
+    const cePill = new MockElement("div", { "data-axon-composer": "1" });
     const ceEd = new MockElement("div", { contenteditable: "true", role: "textbox" });
     const ceP = new MockElement("p");
     const chipWrap = new MockElement("span", { class: "ql-mention-blot", contenteditable: "false" });
@@ -1833,7 +1833,7 @@ function makeDoc(...cards) {
     const ticketRequests = [];
     const dashboard = await transport.getDashboard();
     dashboard.capabilities.sessionTickets = true;
-    const ticketOverlay = mountLingoHubOverlay({ shadowMode: "open", transport: {
+    const ticketOverlay = mountAxonOverlay({ shadowMode: "open", transport: {
       ...transport, getDashboard: async () => dashboard,
       chatTicket: async (...args) => { ticketRequests.push(args); return { sessionToken: token }; },
     }});
@@ -1850,7 +1850,7 @@ function makeDoc(...cards) {
     await ticketOverlay.refresh(false);
     assert.ok(ticketRequests.some(([cid, path, proof]) => cid === "conn-1" && path === "/app/new-chat" && proof === token));
     assert.equal(ticketScene.editor.value, "这是新草稿");
-    const fill = ticketScene.doc.querySelector('[data-lingohub-host="bottom"]')._shadow.querySelector('[data-action="fill-chat-ticket"]');
+    const fill = ticketScene.doc.querySelector('[data-axon-host="bottom"]')._shadow.querySelector('[data-action="fill-chat-ticket"]');
     fill.dispatchEvent({ type: "click", isTrusted: true });
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(ticketScene.editor.value, "这是新草稿\n会话编号：" + token);
@@ -1899,7 +1899,7 @@ function makeDoc(...cards) {
       listApprovals: async () => ({ items: [] }),
       listActivity: async () => ({ items: [], nextCursor: null }),
     };
-    const ov = mountLingoHubOverlay({ transport, shadowMode: "open" });
+    const ov = mountAxonOverlay({ transport, shadowMode: "open" });
     await new Promise((r) => setTimeout(r, 30));
     const res = await ov.activateConnector();
     assert.equal(res.status, "activated");
@@ -1939,14 +1939,14 @@ function makeDoc(...cards) {
       listApprovals: async () => ({ items: [] }),
       listActivity: async () => ({ items: [], nextCursor: null }),
     };
-    const ov = mountLingoHubOverlay({ transport, shadowMode: "open" });
+    const ov = mountAxonOverlay({ transport, shadowMode: "open" });
     await new Promise((r) => setTimeout(r, 30));
     const res = await ov.activateConnector();
     assert.equal(res.status, "needs_choice");
     assert.deepEqual(res.candidates, ["Workstation Alpha", "Workstation Beta"]);
     assert.equal(scene.editor.value, "检查当前目录", "多候选未选定时应干净撤回临时 '@'，保留用户原文字");
 
-    const top = scene.doc.querySelector('[data-lingohub-host="top"]');
+    const top = scene.doc.querySelector('[data-axon-host="top"]');
     const picker = top._shadow.querySelector('[data-card="connector-picker"]');
     assert.ok(picker, "应弹出自定义连接选择卡");
     const betaBtn = picker.querySelector('[data-connector-choice="Workstation Beta"]');
@@ -1975,7 +1975,7 @@ function makeDoc(...cards) {
     // 模拟 Quill：execCommand 与 beforeinput 都会各自插入文本，确认不会同时触发造成 '@@'
     const qDoc = makeDoc();
     globalThis.document = qDoc;
-    const qPill = new MockElement("div", { "data-lingohub-composer": "1" });
+    const qPill = new MockElement("div", { "data-axon-composer": "1" });
     const qEd = new MockElement("div", { contenteditable: "true", role: "textbox" });
     const qP = new MockElement("p", {}, "");
     qEd.append(qP);
@@ -2023,7 +2023,7 @@ function makeDoc(...cards) {
     const makeQuillMultiScene = (allowMenu) => {
       const qDoc = makeDoc();
       globalThis.document = qDoc;
-      const qPill = new MockElement("div", { "data-lingohub-composer": "1" });
+      const qPill = new MockElement("div", { "data-axon-composer": "1" });
       const qEd = new MockElement("div", { contenteditable: "true", role: "textbox" });
       const blankP = new MockElement("p", {});
       blankP.append(new MockElement("br", {}));
@@ -2241,7 +2241,7 @@ function makeDoc(...cards) {
   assert.equal(isCodeInModelReply(previewUserCode), false, ".msg-user 里的路径绝不视为回复正文");
   assert.equal(isCodeInModelReply(codeAbs), true, "model-response 里的路径应视为回复正文");
 
-  const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+  const composer = new MockElement("div", { "data-axon-composer": "1" });
   composer._rect = { left: 320, top: 760, width: 760, height: 84, right: 1080, bottom: 844 };
 
   const doc = makeDoc(consentCard, otherCard, sourcelessCard, userTurn, previewUserMsg, reply, composer);
@@ -2302,7 +2302,7 @@ function makeDoc(...cards) {
     },
   };
 
-  const overlay = mountLingoHubOverlay({ transport, theme: "dark", shadowMode: "open" });
+  const overlay = mountAxonOverlay({ transport, theme: "dark", shadowMode: "open" });
   await new Promise((r) => setTimeout(r, 30));
   overlay.rescanConsent();
   overlay.rescanPaths();
@@ -2384,7 +2384,7 @@ function makeDoc(...cards) {
     reply.append(li1, li2);
     inheritDoc.body.children[0].append(reply);
 
-    const inheritOverlay = mountLingoHubOverlay({ transport, theme: "dark", shadowMode: "open" });
+    const inheritOverlay = mountAxonOverlay({ transport, theme: "dark", shadowMode: "open" });
     await new Promise((r) => setTimeout(r, 25));
     inheritOverlay.rescanPaths();
     const btns = inheritDoc.querySelectorAll('[data-gb-path-reveal="1"]');
@@ -2397,7 +2397,7 @@ function makeDoc(...cards) {
 
   // 9E：旧版宿主 capabilities.pathReveal 为 false 时零注入
   const legacyDash = { ...mockDash, capabilities: { command: true, workspaceAdd: true, pathReveal: false } };
-  const legacyOverlay = mountLingoHubOverlay({
+  const legacyOverlay = mountAxonOverlay({
     transport: { ...transport, getDashboard: async () => legacyDash },
     theme: "dark",
     shadowMode: "open",
@@ -2477,7 +2477,7 @@ function makeDoc(...cards) {
   assert.deepEqual(cancelledIds, ["note_q"]);
 
   // 10C：页内浮层 bridge_overlay.js 插话按钮、抽屉发送与撤回
-  const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+  const composer = new MockElement("div", { "data-axon-composer": "1" });
   composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
   const ovDoc = makeDoc(composer);
   globalThis.document = ovDoc;
@@ -2509,7 +2509,7 @@ function makeDoc(...cards) {
     lastToolCall: null,
     get ownerNotes() { return liveNotes; },
   };
-  const overlay = mountLingoHubOverlay({
+  const overlay = mountAxonOverlay({
     transport: {
       mode: "extension",
       browserKind: "firefox",
@@ -2539,8 +2539,8 @@ function makeDoc(...cards) {
   });
   await new Promise((r) => setTimeout(r, 30));
 
-  const bottomShadow = ovDoc.querySelector('[data-lingohub-host="bottom"]')?._shadow;
-  const topShadow = ovDoc.querySelector('[data-lingohub-host="top"]')?._shadow;
+  const bottomShadow = ovDoc.querySelector('[data-axon-host="bottom"]')?._shadow;
+  const topShadow = ovDoc.querySelector('[data-axon-host="top"]')?._shadow;
   assert.ok(bottomShadow && topShadow, "应成功挂载浮层顶/底 Shadow DOM");
 
   const openNotesBtn = bottomShadow.querySelector('[data-action="open-notes"]');
@@ -2607,7 +2607,7 @@ function makeDoc(...cards) {
 // 11. session.mode（按会话权限控制）：切换仅只读、底栏角标与未登记提示
 // ============================================================
 {
-  const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+  const composer = new MockElement("div", { "data-axon-composer": "1" });
   composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
   const sDoc = makeDoc(composer);
   globalThis.document = sDoc;
@@ -2622,7 +2622,7 @@ function makeDoc(...cards) {
 
   const liveSessions = [{ cid: "conn_1", path: "/app/chat-a", mode: "inherit", revision: 1 }];
   const modeCalls = [];
-  const overlay = mountLingoHubOverlay({
+  const overlay = mountAxonOverlay({
     transport: {
       mode: "extension",
       browserKind: "firefox",
@@ -2666,8 +2666,8 @@ function makeDoc(...cards) {
   });
   await new Promise((r) => setTimeout(r, 30));
 
-  const bottomShadow = sDoc.querySelector('[data-lingohub-host="bottom"]')?._shadow;
-  const topShadow = sDoc.querySelector('[data-lingohub-host="top"]')?._shadow;
+  const bottomShadow = sDoc.querySelector('[data-axon-host="bottom"]')?._shadow;
+  const topShadow = sDoc.querySelector('[data-axon-host="top"]')?._shadow;
   const settingsBtn = bottomShadow.querySelectorAll(".gb-bar-btn").find((b) => b.textContent.includes("demo"));
   assert.ok(settingsBtn, "底栏应显示项目设置按钮");
   settingsBtn.click();
@@ -2752,7 +2752,7 @@ function makeDoc(...cards) {
   );
   otherBannerWrap.append(otherTitleSlot, otherDescSlot);
 
-  const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+  const composer = new MockElement("div", { "data-axon-composer": "1" });
   composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
   const bDoc = makeDoc(bannerWrap, otherBannerWrap, composer);
   globalThis.document = bDoc;
@@ -2796,7 +2796,7 @@ function makeDoc(...cards) {
   );
   assert.equal(isBridgeConsentCard({ source: "运行命令", isGemBanner: false, commandText: scanned[0].commandText }, ["Gemini Bridge"], { bridgeOrigin: BRIDGE_ORIGIN }), false, "非 gem-banner 结构的「运行命令」不得误放行");
 
-  const overlay = mountLingoHubOverlay({
+  const overlay = mountAxonOverlay({
     transport: {
       mode: "extension",
       browserKind: "firefox",
@@ -2866,7 +2866,7 @@ function makeDoc(...cards) {
   // 12C. 常驻上传/云端硬盘菜单项不得截胡 @ 激活与「保存并激活」
   const staleDoc = makeDoc();
   globalThis.document = staleDoc;
-  const stalePill = new MockElement("div", { "data-lingohub-composer": "1" });
+  const stalePill = new MockElement("div", { "data-axon-composer": "1" });
   stalePill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
   const staleEditor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
   staleEditor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
@@ -2906,7 +2906,7 @@ function makeDoc(...cards) {
   assert.equal(compareReleaseVersions("0.1.2-rc1", "0.1.2"), -1);
   assert.equal(compareReleaseVersions("0.2.0", "0.1.9"), 1);
 
-  const updPill = new MockElement("div", { "data-lingohub-composer": "1" });
+  const updPill = new MockElement("div", { "data-axon-composer": "1" });
   updPill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
   const updDoc = makeDoc(updPill);
   globalThis.document = updDoc;
@@ -2931,7 +2931,7 @@ function makeDoc(...cards) {
     ownerNotes: [],
     chatSessions: [],
   };
-  const updOverlay = mountLingoHubOverlay({
+  const updOverlay = mountAxonOverlay({
     transport: {
       mode: "mock",
       extensionVersion: "0.1.2",
@@ -2962,8 +2962,8 @@ function makeDoc(...cards) {
 
   await new Promise((r) => setTimeout(r, 40));
   assert.ok(checkCalls >= 1, "挂载后应自动触发仓库版本检查");
-  const updBottom = updDoc.querySelector('[data-lingohub-host="bottom"]')._shadow;
-  const updTop = updDoc.querySelector('[data-lingohub-host="top"]')._shadow;
+  const updBottom = updDoc.querySelector('[data-axon-host="bottom"]')._shadow;
+  const updTop = updDoc.querySelector('[data-axon-host="top"]')._shadow;
   const settingsBtn = updBottom.querySelector('[data-action="open-settings"]');
   assert.equal(settingsBtn?.getAttribute("data-has-update"), "true", "有新版本时设置按钮应标记 data-has-update");
   assert.ok(settingsBtn?.querySelector(".gb-update-dot"), "有新版本时设置按钮应展示轻量更新圆点");
@@ -3013,7 +3013,7 @@ function makeDoc(...cards) {
   globalThis.sessionStorage = makeStorage(new Map());
 
   const makePersistScene = (pathname, chatSessions = []) => {
-    const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+    const composer = new MockElement("div", { "data-axon-composer": "1" });
     composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
     const editor = new MockElement("textarea", { role: "textbox" });
     composer.append(editor);
@@ -3027,7 +3027,7 @@ function makeDoc(...cards) {
       addEventListener() {},
       removeEventListener() {},
     };
-    const ov = mountLingoHubOverlay({
+    const ov = mountAxonOverlay({
       transport: {
         mode: "extension",
         defaultConnectorName: "Gemini Bridge",
@@ -3064,28 +3064,28 @@ function makeDoc(...cards) {
     // 13A. 浏览器重启后 sessionStorage 与 localStorage 都为空，且长对话首轮未渲染进 DOM -> 凭后端 dashboard.chatSessions 兜底识别为已激活
     const s1 = makePersistScene("/app/long-chat-1", [{ cid: "conn_1", path: "/app/long-chat-1", mode: "inherit" }]);
     await new Promise((r) => setTimeout(r, 35));
-    const btn1 = s1.doc.querySelector('[data-lingohub-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
+    const btn1 = s1.doc.querySelector('[data-axon-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
     assert.equal(btn1?.getAttribute("data-activated"), "true", "后端 chatSessions 存在当前会话时应自动恢复为已激活");
 
     // 13B. 主动点击取消激活 -> 持久化写入 localStorage 的 deactivated 列表，模拟重启重载后仍保持未激活，不被 chatSessions 覆盖
     btn1.dispatchEvent({ type: "click", isTrusted: true });
     await new Promise((r) => setTimeout(r, 20));
-    const deactRaw = globalThis.localStorage.getItem("lingohub_gemini_deactivated_paths_v1");
+    const deactRaw = globalThis.localStorage.getItem("axon_web_bridge_deactivated_paths_v1");
     assert.ok(deactRaw && deactRaw.includes("/app/long-chat-1"), "主动取消激活应持久化到 localStorage");
     s1.ov.destroy();
 
     const s2 = makePersistScene("/app/long-chat-1", [{ cid: "conn_1", path: "/app/long-chat-1", mode: "inherit" }]);
     await new Promise((r) => setTimeout(r, 35));
-    const btn2 = s2.doc.querySelector('[data-lingohub-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
+    const btn2 = s2.doc.querySelector('[data-axon-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
     assert.equal(btn2?.getAttribute("data-activated"), "false", "手动取消激活后重启重载仍应保持未激活");
     s2.ov.destroy();
 
     // 13C. localStorage 中的已激活记录跨浏览器重启（sessionStorage 为空、chatSessions 为空）仍能直接恢复为已激活
-    globalThis.localStorage.setItem("lingohub_gemini_activated_paths_v1", JSON.stringify(["/app/local-chat-2"]));
+    globalThis.localStorage.setItem("axon_web_bridge_activated_paths_v1", JSON.stringify(["/app/local-chat-2"]));
     globalThis.sessionStorage = makeStorage(new Map());
     const s3 = makePersistScene("/app/local-chat-2", []);
     await new Promise((r) => setTimeout(r, 35));
-    const btn3 = s3.doc.querySelector('[data-lingohub-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
+    const btn3 = s3.doc.querySelector('[data-axon-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
     assert.equal(btn3?.getAttribute("data-activated"), "true", "localStorage 中的激活路径在 sessionStorage 清空后仍应恢复为已激活");
     s3.ov.destroy();
   } finally {
@@ -3110,7 +3110,7 @@ function makeDoc(...cards) {
   };
 
   // 14A. 灵动岛「记录」抽屉：approved 应渲染为「已批准」且 data-tone="ok"，不回退英文
-  const composer = new MockElement("div", { "data-lingohub-composer": "1" });
+  const composer = new MockElement("div", { "data-axon-composer": "1" });
   composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
   const doc = makeDoc(composer);
   globalThis.document = doc;
@@ -3123,7 +3123,7 @@ function makeDoc(...cards) {
     removeEventListener() {},
   };
 
-  const ov = mountLingoHubOverlay({
+  const ov = mountAxonOverlay({
     transport: {
       mode: "extension",
       browserKind: "firefox",
@@ -3149,8 +3149,8 @@ function makeDoc(...cards) {
 
   try {
     await new Promise((r) => setTimeout(r, 35));
-    const bottomShadow = doc.querySelector('[data-lingohub-host="bottom"]')?. _shadow;
-    const topShadow = doc.querySelector('[data-lingohub-host="top"]')?. _shadow;
+    const bottomShadow = doc.querySelector('[data-axon-host="bottom"]')?. _shadow;
+    const topShadow = doc.querySelector('[data-axon-host="top"]')?. _shadow;
     assert.ok(bottomShadow && topShadow, "应成功挂载灵动岛顶/底 Shadow DOM");
 
     const settingsBtn = bottomShadow.querySelector('[data-action="open-settings"]');
@@ -3251,7 +3251,7 @@ function makeDoc(...cards) {
     const pill = new MockElement("div", { class: "text-input-field" });
     doc.body.append(pill);
     let savedLang = null;
-    const ov = mountLingoHubOverlay({
+    const ov = mountAxonOverlay({
       shadowMode: "open",
       transport: {
         mode: "demo",
@@ -3278,8 +3278,8 @@ function makeDoc(...cards) {
     });
     try {
       await new Promise((r) => setTimeout(r, 35));
-      const bottomShadow = doc.querySelector('[data-lingohub-host="bottom"]')._shadow;
-      const topShadow = doc.querySelector('[data-lingohub-host="top"]')._shadow;
+      const bottomShadow = doc.querySelector('[data-axon-host="bottom"]')._shadow;
+      const topShadow = doc.querySelector('[data-axon-host="top"]')._shadow;
       const settingsBtn = bottomShadow.querySelector('[data-action="open-settings"]');
       assert.ok(settingsBtn, "英文模式灵动岛应渲染设置按钮");
       assert.ok(
@@ -3324,7 +3324,7 @@ function makeDoc(...cards) {
 
   // 16A. Native Messaging 宿主名与禁止 externally_connectable
   const apiMod = await import("./src/api.js");
-  assert.equal(apiMod.HOST, "com.lingohub.gemini_host", "Native Messaging Host 必须为 com.lingohub.gemini_host");
+  assert.equal(apiMod.HOST, "com.axon.web_bridge", "Native Messaging Host 必须为 com.axon.web_bridge");
 
   for (const manifestName of ["manifest.chromium.json", "manifest.firefox.json"]) {
     const m = JSON.parse(fs.readFileSync(path.join(extDir, manifestName), "utf8"));
@@ -3335,6 +3335,9 @@ function makeDoc(...cards) {
       `${manifestName} host_permissions 必须最小化`
     );
     assert.ok(m.name.includes("智枢"), `${manifestName} name 必须包含智枢品牌名`);
+    if (manifestName === "manifest.firefox.json") {
+      assert.equal(m.browser_specific_settings?.gecko?.id, "web-bridge@axon.local", "Firefox gecko id 必须为 web-bridge@axon.local");
+    }
     assert.ok(!/gemini[\s-]?bridge/i.test(JSON.stringify(m)), `${manifestName} 不得残留 Gemini-Bridge 旧名`);
   }
 
@@ -3349,7 +3352,7 @@ function makeDoc(...cards) {
 
   // 16C. 默认与扩展模式下强制 closed Shadow DOM
   {
-    const doc = makeDoc(new MockElement("div", { "data-lingohub-composer": "1" }));
+    const doc = makeDoc(new MockElement("div", { "data-axon-composer": "1" }));
     globalThis.document = doc;
     let recordedModes = [];
     const origAttach = MockElement.prototype.attachShadow;
@@ -3360,7 +3363,7 @@ function makeDoc(...cards) {
       return root;
     };
     try {
-      const ov = mountLingoHubOverlay({
+      const ov = mountAxonOverlay({
         transport: {
           mode: "extension",
           getDashboard: async () => ({ service: { state: "ready" }, enforcement: "active", projects: [], connections: [], policies: [], pendingCount: 0, activeCalls: [], lastToolCall: null }),
@@ -3370,8 +3373,8 @@ function makeDoc(...cards) {
       });
       await new Promise((r) => setTimeout(r, 20));
       assert.deepEqual(recordedModes, ["closed", "closed"], "扩展模式下顶底浮层必须强制使用 closed Shadow DOM");
-      const topHost = doc.querySelector('[data-lingohub-host="top"]');
-      const bottomHost = doc.querySelector('[data-lingohub-host="bottom"]');
+      const topHost = doc.querySelector('[data-axon-host="top"]');
+      const bottomHost = doc.querySelector('[data-axon-host="bottom"]');
       assert.ok(topHost && bottomHost, "浮层宿主应使用智枢属性标识");
       assert.equal(topHost.shadowRoot, null, "closed Shadow DOM 对外 shadowRoot 必须为 null");
       assert.equal(bottomHost.shadowRoot, null, "closed Shadow DOM 对外 shadowRoot 必须为 null");
@@ -3383,11 +3386,11 @@ function makeDoc(...cards) {
 
   // 16D. 审批卡片与风险确认必须严格校验 event.isTrusted === true
   {
-    const doc = makeDoc(new MockElement("div", { "data-lingohub-composer": "1" }));
+    const doc = makeDoc(new MockElement("div", { "data-axon-composer": "1" }));
     globalThis.document = doc;
     const decided = [];
     let skipConsent = false;
-    const ov = mountLingoHubOverlay({
+    const ov = mountAxonOverlay({
       transport: {
         mode: "extension",
         getDashboard: async () => ({
@@ -3424,7 +3427,7 @@ function makeDoc(...cards) {
       },
     });
     await new Promise((r) => setTimeout(r, 30));
-    const topShadow = doc.querySelector('[data-lingohub-host="top"]')._shadow;
+    const topShadow = doc.querySelector('[data-axon-host="top"]')._shadow;
     const allowBtn = topShadow.querySelector(".gb-btn-primary");
     const denyBtn = topShadow.querySelector(".gb-btn-danger");
     assert.ok(allowBtn && denyBtn, "应渲染审批按钮");
@@ -3503,7 +3506,7 @@ function makeDoc(...cards) {
     }
 
     // 校验默认智枢 capabilities 下 UI 隐藏远程修改策略与增删目录按钮
-    const roDoc = makeDoc(new MockElement("div", { "data-lingohub-composer": "1" }));
+    const roDoc = makeDoc(new MockElement("div", { "data-axon-composer": "1" }));
     globalThis.document = roDoc;
     const roDash = {
       service: { state: "ready", version: "2.1.0" },
@@ -3549,7 +3552,7 @@ function makeDoc(...cards) {
     renderOverviewPanel(ovBox, { dashboard: roDash, selectedConnectionId: "conn_1" }, {});
     assert.equal(ovBox.querySelector('[data-action="remove-workspace"]'), null, "侧栏总览页必须隐藏移除工作区按钮");
 
-    const roOv = mountLingoHubOverlay({
+    const roOv = mountAxonOverlay({
       transport: {
         mode: "extension",
         getDashboard: async () => structuredClone(roDash),
@@ -3558,7 +3561,7 @@ function makeDoc(...cards) {
     });
     await new Promise((r) => setTimeout(r, 25));
     roOv.openDrawer("settings");
-    const roTop = roDoc.querySelector('[data-lingohub-host="top"]')._shadow;
+    const roTop = roDoc.querySelector('[data-axon-host="top"]')._shadow;
     const drawerBtns = roTop.querySelectorAll("button").map((b) => b.textContent);
     assert.equal(drawerBtns.some((txt) => txt.includes("完全放开") || txt.includes("保存细分设置") || txt.includes("添加工作区")), false, "浮层设置抽屉必须隐藏远程修改策略与添加工作区按钮");
     assert.ok(roTop.textContent.includes("仅提供只读查看与实时审批"), "浮层设置抽屉应展示只读提示");
@@ -3596,7 +3599,7 @@ function makeDoc(...cards) {
     assert.ok(licenseText.includes("MIT License") && licenseText.includes("Sword-New-New"), "LICENSE 必须保留 MIT 开源署名");
   }
 
-  // 16G. 宿主页伪造 lingohub:overlay-replace 事件不得销毁浮层，且重复挂载仍能安全替换旧实例并清理旧定时器
+  // 16G. 宿主页伪造 axon:overlay-replace 事件不得销毁浮层，且重复挂载仍能安全替换旧实例并清理旧定时器
   {
     const origSetInterval = globalThis.setInterval;
     const origClearInterval = globalThis.clearInterval;
@@ -3627,7 +3630,7 @@ function makeDoc(...cards) {
     };
 
     try {
-      const doc = makeDoc(new MockElement("div", { "data-lingohub-composer": "1" }));
+      const doc = makeDoc(new MockElement("div", { "data-axon-composer": "1" }));
       doc.dispatchEvent = (ev) => {
         const set = doc._listeners.get(ev?.type);
         if (set) {
@@ -3652,10 +3655,10 @@ function makeDoc(...cards) {
         listApprovals: async () => ({ items: [] }),
       });
 
-      const ov1 = mountLingoHubOverlay({ transport: makeTransport() });
+      const ov1 = mountAxonOverlay({ transport: makeTransport() });
       await new Promise((r) => origSetTimeout(r, 20));
-      const topHost1 = doc.querySelector('[data-lingohub-host="top"]');
-      const bottomHost1 = doc.querySelector('[data-lingohub-host="bottom"]');
+      const topHost1 = doc.querySelector('[data-axon-host="top"]');
+      const bottomHost1 = doc.querySelector('[data-axon-host="bottom"]');
       assert.ok(topHost1 && bottomHost1, "首次挂载应渲染顶底浮层宿主");
 
       const ov1Intervals = [...activeIntervals];
@@ -3673,19 +3676,19 @@ function makeDoc(...cards) {
                 this.detail = init.detail;
               }
             };
-      doc.dispatchEvent(new EvCtor("lingohub:overlay-replace"));
-      doc.dispatchEvent(new EvCtor("lingohub:overlay-replace", { detail: { instanceId: "forged_page_event" } }));
+      doc.dispatchEvent(new EvCtor("axon:overlay-replace"));
+      doc.dispatchEvent(new EvCtor("axon:overlay-replace", { detail: { instanceId: "forged_page_event" } }));
       await new Promise((r) => origSetTimeout(r, 15));
 
       assert.equal(
-        doc.querySelector('[data-lingohub-host="top"]'),
+        doc.querySelector('[data-axon-host="top"]'),
         topHost1,
-        "宿主页伪造 lingohub:overlay-replace 事件不得销毁顶部浮层"
+        "宿主页伪造 axon:overlay-replace 事件不得销毁顶部浮层"
       );
       assert.equal(
-        doc.querySelector('[data-lingohub-host="bottom"]'),
+        doc.querySelector('[data-axon-host="bottom"]'),
         bottomHost1,
-        "宿主页伪造 lingohub:overlay-replace 事件不得销毁底部浮层"
+        "宿主页伪造 axon:overlay-replace 事件不得销毁底部浮层"
       );
       for (const id of ov1Intervals) {
         assert.equal(activeIntervals.has(id), true, "伪造事件不得清除既有浮层 interval 定时器");
@@ -3694,8 +3697,8 @@ function makeDoc(...cards) {
         assert.equal(activeTimeouts.has(id), true, "伪造事件不得清除既有浮层 timeout 定时器");
       }
 
-      // 再次调用 mountLingoHubOverlay 应安全替换旧实例并清理全部旧定时器
-      const ov2 = mountLingoHubOverlay({ transport: makeTransport() });
+      // 再次调用 mountAxonOverlay 应安全替换旧实例并清理全部旧定时器
+      const ov2 = mountAxonOverlay({ transport: makeTransport() });
       await new Promise((r) => origSetTimeout(r, 20));
       for (const id of ov1Intervals) {
         assert.equal(activeIntervals.has(id), false, "重新挂载后必须清理旧实例 interval 定时器");
@@ -3705,8 +3708,8 @@ function makeDoc(...cards) {
       }
       assert.equal(topHost1.parentElement, null, "重新挂载后旧顶部宿主必须被移除");
       assert.equal(bottomHost1.parentElement, null, "重新挂载后旧底部宿主必须被移除");
-      const topHost2 = doc.querySelector('[data-lingohub-host="top"]');
-      const bottomHost2 = doc.querySelector('[data-lingohub-host="bottom"]');
+      const topHost2 = doc.querySelector('[data-axon-host="top"]');
+      const bottomHost2 = doc.querySelector('[data-axon-host="bottom"]');
       assert.ok(topHost2 && topHost2 !== topHost1, "应挂载新的顶部浮层宿主");
       assert.ok(bottomHost2 && bottomHost2 !== bottomHost1, "应挂载新的底部浮层宿主");
 
@@ -3714,9 +3717,9 @@ function makeDoc(...cards) {
       const ov2Intervals = [...activeIntervals];
       const ov2Timeouts = [...activeTimeouts];
       ov1.destroy();
-      assert.equal(doc.querySelector('[data-lingohub-host="top"]'), topHost2, "旧实例 destroy() 不得破坏新实例宿主");
+      assert.equal(doc.querySelector('[data-axon-host="top"]'), topHost2, "旧实例 destroy() 不得破坏新实例宿主");
 
-      const ov3 = mountLingoHubOverlay({ transport: makeTransport() });
+      const ov3 = mountAxonOverlay({ transport: makeTransport() });
       await new Promise((r) => origSetTimeout(r, 20));
       for (const id of ov2Intervals) {
         assert.equal(activeIntervals.has(id), false, "第三次挂载仍必须清理第二次实例 interval 定时器");
@@ -3726,8 +3729,8 @@ function makeDoc(...cards) {
       }
 
       ov3.destroy();
-      assert.equal(doc.querySelector('[data-lingohub-host="top"]'), null, "ov3.destroy() 应移除顶部宿主");
-      assert.equal(doc.querySelector('[data-lingohub-host="bottom"]'), null, "ov3.destroy() 应移除底部宿主");
+      assert.equal(doc.querySelector('[data-axon-host="top"]'), null, "ov3.destroy() 应移除顶部宿主");
+      assert.equal(doc.querySelector('[data-axon-host="bottom"]'), null, "ov3.destroy() 应移除底部宿主");
       assert.equal(activeIntervals.size, 0, "最终销毁后不得残留任何 interval 定时器");
       assert.equal(activeTimeouts.size, 0, "最终销毁后不得残留任何 timeout 定时器");
     } finally {
@@ -3745,7 +3748,7 @@ function makeDoc(...cards) {
 // 20. 上游 #60 / 7884389：会话标题自动同步、图标节点剥离与失败回滚重试
 // ============================================================
 {
-  const doc = makeDoc(new MockElement("div", { "data-lingohub-composer": "1" }));
+  const doc = makeDoc(new MockElement("div", { "data-axon-composer": "1" }));
   doc.title = "Gemini";
   const makeLinkNode = (tag, attrs = {}, ownText = "") => {
     const n = {
@@ -3822,7 +3825,7 @@ function makeDoc(...cards) {
 
   const syncCalls = [];
   let shouldFailFirst = true;
-  const ov = mountLingoHubOverlay({
+  const ov = mountAxonOverlay({
     transport: {
       mode: "extension",
       getDashboard: async () => ({
@@ -3864,4 +3867,4 @@ function makeDoc(...cards) {
   ov.destroy();
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + connector one-click activation + auto-consent always-allow + owner_notes + i18n_parity + lingohub_security_hardening + session_title_sync)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + connector one-click activation + auto-consent always-allow + owner_notes + i18n_parity + axon_security_hardening + session_title_sync)");

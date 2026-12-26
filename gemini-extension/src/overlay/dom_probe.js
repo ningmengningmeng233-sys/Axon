@@ -9,7 +9,7 @@ import { DOCK_HANDOFF_KEY } from "./overlay_bus.js";
 
 /** @param {Document} rootDoc */
 export function findComposerPill(rootDoc) {
-  const explicit = rootDoc.querySelector("[data-lingohub-composer]");
+  const explicit = rootDoc.querySelector("[data-axon-composer]");
   if (explicit) return { pill: explicit, explicit: true };
 
   const preferLowest = !/^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(location.pathname || "/");
@@ -58,7 +58,7 @@ export function findComposerPill(rootDoc) {
  * @param {DOMRect | null} pillRect
  */
 export function findModesInfo(rootDoc, pillRect) {
-  const explicit = rootDoc.querySelector("[data-lingohub-modes]");
+  const explicit = rootDoc.querySelector("[data-axon-modes]");
   if (explicit) {
     const btns = [...explicit.querySelectorAll("button")].filter((b) => !b.hasAttribute("data-gb-bridge-mode-btn"));
     const refBtn = btns.find((b) => /^(task|任务)$/i.test(buttonCleanText(b))) || btns[btns.length - 1] || null;
@@ -816,7 +816,7 @@ export function createDomProbeController(ctx) {
       const responses = document.querySelectorAll("model-response");
       const lastResp = responses[responses.length - 1];
       if (lastResp) {
-        const keywords = ["智枢", "lingohub"];
+        const keywords = ["智枢", "axon"];
         for (const conn of state.dashboard?.connections ?? []) {
           const lbl = (conn?.label || "").trim().toLowerCase();
           if (lbl.length >= 3 && !keywords.includes(lbl)) keywords.push(lbl);

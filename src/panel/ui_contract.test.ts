@@ -258,16 +258,16 @@ test('buildUniversalCopyPayload splits endpoint/token and builds universal JSON 
 
   const jsonPayload = buildUniversalCopyPayload('json', url);
   const parsed = JSON.parse(jsonPayload.text);
-  assert.deepEqual(parsed, { mcpServers: { lingohub: { url } } });
+  assert.deepEqual(parsed, { mcpServers: { axon: { url } } });
   assert.equal(buildMcpConfigSnippet(url), jsonPayload.text);
   assert.equal(buildUniversalCopyPayload('endpoint', url).text, 'https://demo.example.com/mcp');
   assert.equal(buildUniversalCopyPayload('token', url).text, 'tok_secret_123');
   assert.equal(buildUniversalCopyPayload('url', url).text, url);
 
   const cherry = JSON.parse(buildUniversalCopyPayload('cherry', url).text);
-  assert.deepEqual(cherry, { mcpServers: { lingohub: { type: 'streamableHttp', url } } });
+  assert.deepEqual(cherry, { mcpServers: { axon: { type: 'streamableHttp', url } } });
   const header = JSON.parse(buildUniversalCopyPayload('header', url).text);
-  assert.deepEqual(header, { mcpServers: { lingohub: { url: 'https://demo.example.com/mcp', headers: { Authorization: 'Bearer tok_secret_123' } } } });
+  assert.deepEqual(header, { mcpServers: { axon: { url: 'https://demo.example.com/mcp', headers: { Authorization: 'Bearer tok_secret_123' } } } });
 
   const now = 1_700_000_000_000;
   assert.deepEqual(
@@ -308,7 +308,7 @@ test('buildTrendPaths handles empty, single, and multi-point series cleanly', ()
   assert.equal(formatCompactTokens(12500), '12.5K');
 });
 
-test('parseIgnorePatternSet and toggleIgnorePresetText manage .lingo/ignore lines', () => {
+test('parseIgnorePatternSet and toggleIgnorePresetText manage .axon/ignore lines', () => {
   const initial = '# comment\nnode_modules/\n*.log\n';
   const set = parseIgnorePatternSet(initial);
   assert.equal(set.has('node_modules/'), true);
@@ -360,9 +360,9 @@ test('TAURI_EVENTS exposes workspace://changed and merge events for panel/backen
   assert.equal(TAURI_EVENTS.WORKSPACE_CHANGED, 'workspace://changed');
   assert.equal(TAURI_EVENTS.TOKEN_STATS, 'token://stats');
   assert.equal(TAURI_EVENTS.BALL_PROGRESS, 'ball://progress');
-  assert.equal(TAURI_EVENTS.MONITOR_UPDATED, 'lingoball://monitor-updated');
-  assert.equal(TAURI_EVENTS.APPEARANCE_UPDATED, 'lingoball://appearance-updated');
-  assert.equal(TAURI_EVENTS.DASHBOARD_TAB, 'lingoball://dashboard-tab');
+  assert.equal(TAURI_EVENTS.MONITOR_UPDATED, 'axon://monitor-updated');
+  assert.equal(TAURI_EVENTS.APPEARANCE_UPDATED, 'axon://appearance-updated');
+  assert.equal(TAURI_EVENTS.DASHBOARD_TAB, 'axon://dashboard-tab');
 });
 
 test('workspace grants connect the panel to IPC and stay hidden in both mini layouts', () => {
@@ -556,7 +556,7 @@ test('createWorkspaceRulesLoader prevents out-of-order A->B->A race, coalesces l
     rules_text: rulesText,
     ignore_exists: true,
     rules_exists: true,
-    active_rules_source: '.lingo/rules.md',
+    active_rules_source: '.axon/rules.md',
   });
 
   let activeWs = 'wsA';
@@ -749,17 +749,17 @@ test('panel window behavior cycle, mini-card breakpoint, search filter, and sess
     resolveWorkspaceLabel('9f86d081884c7d65', {
       active_workspace_id: '9f86d081884c7d65',
       config: {
-        active_workspace: 'C:\\Workspaces\\LingoBall-v2',
+        active_workspace: 'C:\\Workspaces\\Axon',
         recent_workspaces: [],
       },
     }),
-    'LingoBall-v2',
+    'Axon',
   );
   assert.equal(
     resolveWorkspaceLabel('abcd1234ef567890', {
       active_workspace_id: '9f86d081884c7d65',
       config: {
-        active_workspace: 'C:\\Workspaces\\LingoBall-v2',
+        active_workspace: 'C:\\Workspaces\\Axon',
         recent_workspaces: [{ workspace_id: 'abcd1234ef567890', path: 'D:\\Projects\\DemoApp' }],
       },
     }),
@@ -962,7 +962,7 @@ test('usage and quota progress bar gradients shift cleanly across intensity tier
 test('brand icons resolve authentic vector marks for all primary AI tools and models', () => {
   assert.equal(resolveBrandIconKey('antigravity'), 'antigravity');
   assert.equal(resolveBrandIconKey('commandcode'), 'commandcode');
-  assert.equal(resolveBrandIconKey('lingoball'), 'lingoball');
+  assert.equal(resolveBrandIconKey('axon'), 'axon');
   assert.equal(resolveBrandIconKey('zcode'), 'zcode');
   assert.equal(resolveBrandIconKey('claude'), 'claude');
   assert.equal(resolveBrandIconKey('cherrystudio'), 'cherrystudio');
@@ -1039,7 +1039,7 @@ test('dashboard exposes model fingerprint tab with always-visible URL+Key verifi
   assert.doesNotMatch(panelCss, /\.orb-p-bridge/);
 
   // 2026-12 Beginner UX + Hardening contracts
-  assert.match(panelHtml, /智枢 · 试验版/);
+  assert.match(panelHtml, /<title>智枢<\/title>/);
   assert.match(panelSettingsHtml, /value="Ctrl\+Shift\+Space"/);
   assert.match(panelHtml, /id="temp-dir-banner"/);
   assert.match(panelHtml, /id="mcp-401-banner"/);
@@ -1106,16 +1106,16 @@ test('M2 remote config banners, URL guard, P0-11 background rev, and Ed25519 sig
   assert.match(indexHtml, /id="version-block-banner"/);
   assert.match(indexHtml, /id="version-update-banner"/);
   assert.doesNotMatch(indexHtml, /id="onboarding-strip"/);
-  assert.match(indexHtml, /智枢 · 试验版/);
-  assert.match(dashboardHtml, /智枢 试验版 · 使用仪表板/);
-  assert.match(ballHtml, /智枢 试验版 · 悬浮球/);
-  assert.match(brandGuardSrc, /智枢 试验版完整性校验失败/);
+  assert.match(indexHtml, /<title>智枢<\/title>/);
+  assert.match(dashboardHtml, /智枢 · 使用仪表板/);
+  assert.match(ballHtml, /智枢 · 悬浮球/);
+  assert.match(brandGuardSrc, /智枢完整性校验失败/);
 
   assert.equal(typeof ipc.getRemoteConfigState, 'function');
   assert.equal(typeof ipc.refreshRemoteConfig, 'function');
   assert.equal(typeof ipc.getBackgroundImage, 'function');
   assert.equal(typeof ipc.setBackgroundImage, 'function');
-  assert.equal(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, 'lingoball://remote-config-updated');
+  assert.equal(TAURI_EVENTS.REMOTE_CONFIG_UPDATED, 'axon://remote-config-updated');
 
   // Ed25519 sign/verify/canonical roundtrip with in-memory ephemeral keypair
   const exampleRaw = readFileSync(new URL('scripts/remote-config.example.json', root), 'utf8');
@@ -1388,8 +1388,8 @@ test('M5 Iter2 error folding priority, mixed-language guard, personal path zero-
   assert.doesNotMatch(fpSrc, /切词特征指纹/);
   assert.match(fpSrc, /extractErrorParts\(reason\)/);
   assert.doesNotMatch(dashHtml, /按会话数/);
-  assert.match(dashHtml, /<title>智枢 试验版 · 使用仪表板<\/title>/);
-  assert.match(indexHtml, /<title>智枢 · 试验版<\/title>/);
+  assert.match(dashHtml, /<title>智枢 · 使用仪表板<\/title>/);
+  assert.match(indexHtml, /<title>智枢<\/title>/);
 
   // 6. M5 Iter3 cleanup guards (read-only/read-write, PIN, limits.rs terms, ngrok UI labels, socket hang up)
   const sockHang = extractErrorParts('请求失败：socket hang up');
@@ -1613,8 +1613,8 @@ test('v2.1 Track 3B: black-bar spark-hit fix, Glisse smoked-glass 8px, safe bran
   assert.doesNotMatch(panelCss, /\.bd-name\s*\{[^}]*line-height:\s*\d+px/);
   assert.match(panelCss, /html\[data-theme="light"\][^}]*--red:/);
 
-  // 3. Anti-lockout brand guard: <title> keeps 智枢 · 试验版, topbar simplifies to 智枢, installBrandGuard checks ['智枢']
-  assert.match(indexHtml, /<title>智枢 · 试验版<\/title>/);
+  // 3. Anti-lockout brand guard: <title> keeps 智枢, topbar simplifies to 智枢, installBrandGuard checks ['智枢']
+  assert.match(indexHtml, /<title>智枢<\/title>/);
   assert.match(indexHtml, /<span class="brand-mark">智枢<\/span>/);
   assert.match(indexHtml, /data-glisse-backdrop/);
   assert.match(indexHtml, /v2\.3\.0/);
@@ -2874,10 +2874,10 @@ test('M-REL / n1 contracts: v2.3.0 version alignment, MiB size units, and releas
   assert.match(pkgRaw, /"version"\s*:\s*"2\.3\.0"/);
   assert.match(tauriConfRaw, /"version"\s*:\s*"(?:\.\.\/package\.json|2\.3\.0)"/);
   assert.match(cargoToml, /^version(?:\.workspace)?\s*=\s*(?:"2\.3\.0"|true)/m);
-  assert.match(panelMain, /__APP_VERSION__|智枢 试验版 v2\.3\.0/);
+  assert.match(panelMain, /__APP_VERSION__|智枢 v2\.3\.0/);
   assert.doesNotMatch(panelMain, /v2\.1\.0/);
-  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 试验版 v2\.3\.0</);
-  assert.match(indexHtml, /id="ver-label">智枢 试验版 v2\.3\.0</);
+  assert.match(indexHtml, /id="sidebar-ver-label"[^>]*>智枢 v2\.3\.0</);
+  assert.match(indexHtml, /id="ver-label">智枢 v2\.3\.0</);
   assert.doesNotMatch(indexHtml, /v2\.1\.0/);
 
   assert.match(winPkg, /MAX_LITE_ZIP_BYTES\s*=\s*6\s*\*\s*1024\s*\*\s*1024/);
@@ -3722,8 +3722,8 @@ test('B1/B2/M2/B4/M8 & #23 regression: honest env_shield actions, GeminiWeb no r
   const orbSrc = readFileSync(new URL('src/ball/orb_canvas.ts', root), 'utf8');
   const mainSrc = readPanelSources();
 
-  assert.match(dashHtml, /placeholder="搜索项目名称、路径或工具（如 智枢、lingohub、claude）…"/);
-  assert.doesNotMatch(dashHtml, /placeholder="[^"]*lingoball/i);
+  assert.match(dashHtml, /placeholder="搜索项目名称、路径或工具（如 智枢、axon、claude）…"/);
+  assert.doesNotMatch(dashHtml, /placeholder="[^"]*(?:lingoball|lingohub)/i);
   assert.match(notices, /gemini-web2api-go[\s\S]*`v4\.37\.0`/);
   assert.doesNotMatch(notices, /v4\.34\.1/);
   assert.doesNotMatch(setupPs1, /LingoBall-v2/);
@@ -4174,7 +4174,7 @@ test('Lucian UX/UI Prompt (#008,#013,#039,#046,#047,#435,#471,#472): formatters,
   assert.equal(formatLimitWindowLabel('5小时窗口'), '5小时窗口');
 
   assert.equal(formatCompactPath(null), '未选给 AI 的文件夹');
-  assert.equal(formatCompactPath('C:\\Users\\demo\\Workspace\\LingoHub-App', 32), 'C:\\…\\Workspace\\LingoHub-App');
+  assert.equal(formatCompactPath('C:\\Users\\demo\\Workspace\\Axon-Desktop', 32), 'C:\\…\\Workspace\\Axon-Desktop');
 
   const root = new URL('../../', import.meta.url);
   const glisseCss = readFileSync(new URL('src/shared/glisse.css', root), 'utf8');

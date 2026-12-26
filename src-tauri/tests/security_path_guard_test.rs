@@ -1,7 +1,7 @@
-use lingoball_v2_lib::security::path_guard::{PathGuard, PathGuardError};
+use axon_desktop_lib::security::path_guard::{PathGuard, PathGuardError};
 
 #[test]
-fn path_guard_blocks_symlink_junction_sibling_ads_reserved_unc_and_lingoignore() {
+fn path_guard_blocks_symlink_junction_sibling_ads_reserved_unc_and_axonignore() {
     let parent = tempfile::tempdir().unwrap();
     let ws = parent.path().join("proj");
     let sibling = parent.path().join("proj_secret");
@@ -28,10 +28,10 @@ fn path_guard_blocks_symlink_junction_sibling_ads_reserved_unc_and_lingoignore()
     std::fs::write(ws.join(".env.example"), "KEY=placeholder").unwrap();
     std::fs::write(ws.join("id_rsa"), "key").unwrap();
     std::fs::write(ws.join("cert.pem"), "pem").unwrap();
-    assert!(matches!(guard.validate_read(".env"), Err(PathGuardError::LingoIgnored(_))));
-    assert!(matches!(guard.validate_read(".env.production"), Err(PathGuardError::LingoIgnored(_))));
-    assert!(matches!(guard.validate_read("id_rsa"), Err(PathGuardError::LingoIgnored(_))));
-    assert!(matches!(guard.validate_read("cert.pem"), Err(PathGuardError::LingoIgnored(_))));
+    assert!(matches!(guard.validate_read(".env"), Err(PathGuardError::AxonIgnored(_))));
+    assert!(matches!(guard.validate_read(".env.production"), Err(PathGuardError::AxonIgnored(_))));
+    assert!(matches!(guard.validate_read("id_rsa"), Err(PathGuardError::AxonIgnored(_))));
+    assert!(matches!(guard.validate_read("cert.pem"), Err(PathGuardError::AxonIgnored(_))));
     assert!(guard.validate_read(".env.example").is_ok());
 
     assert!(PathGuard::is_executable_script_or_hook(std::path::Path::new("deploy.ps1")));
@@ -57,7 +57,7 @@ fn path_guard_blocks_symlink_junction_sibling_ads_reserved_unc_and_lingoignore()
 fn path_guard_handles_trailing_slash_dir_patterns_negation_and_exposes_patterns() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
-    std::fs::create_dir_all(ws.join(".lingo")).unwrap();
+    std::fs::create_dir_all(ws.join(".axon")).unwrap();
     std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
     std::fs::create_dir_all(ws.join("packages/web/node_modules/a")).unwrap();
     std::fs::create_dir_all(ws.join("dist")).unwrap();
@@ -66,7 +66,7 @@ fn path_guard_handles_trailing_slash_dir_patterns_negation_and_exposes_patterns(
     std::fs::create_dir_all(ws.join("src")).unwrap();
 
     std::fs::write(
-        ws.join(".lingo/ignore"),
+        ws.join(".axon/ignore"),
         "# comment\nnode_modules/\ndist/\n!dist/keep.txt\nbuild/output/\n",
     )
     .unwrap();
@@ -93,18 +93,18 @@ fn path_guard_handles_trailing_slash_dir_patterns_negation_and_exposes_patterns(
 
     assert!(matches!(
         guard.validate_read("node_modules/pkg/index.js"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(guard.validate_read("dist/keep.txt").is_ok());
     assert!(matches!(
         guard.validate_read("build/output/app.exe"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(guard.validate_read("build/output_other/ok.txt").is_ok());
-    // Default rules remain active alongside custom .lingo/ignore
+    // Default rules remain active alongside custom .axon/ignore
     assert!(matches!(
         guard.validate_read(".env"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
 
     let patterns = guard.ignore_patterns();
@@ -117,13 +117,13 @@ fn path_guard_handles_trailing_slash_dir_patterns_negation_and_exposes_patterns(
 fn path_guard_blocks_trailing_dots_spaces_and_protects_default_rules_from_negation() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
-    std::fs::create_dir_all(ws.join(".lingo")).unwrap();
+    std::fs::create_dir_all(ws.join(".axon")).unwrap();
     std::fs::create_dir_all(ws.join("dist")).unwrap();
     std::fs::create_dir_all(ws.join("sub")).unwrap();
 
-    // Attacker tries to negate all hardcoded rules via .lingo/ignore
+    // Attacker tries to negate all hardcoded rules via .axon/ignore
     std::fs::write(
-        ws.join(".lingo/ignore"),
+        ws.join(".axon/ignore"),
         "!.env\n!*.pem\n!*.key\n!id_rsa\n!*secret*\n!*\ndist/\n!dist/keep.txt\n",
     )
     .unwrap();
@@ -136,13 +136,13 @@ fn path_guard_blocks_trailing_dots_spaces_and_protects_default_rules_from_negati
     std::fs::write(ws.join("dist/keep.txt"), "keep").unwrap();
 
     let guard = PathGuard::new(ws).unwrap();
-    assert!(matches!(guard.validate_read(".env"), Err(PathGuardError::LingoIgnored(_))));
-    assert!(matches!(guard.validate_read("cert.pem"), Err(PathGuardError::LingoIgnored(_))));
-    assert!(matches!(guard.validate_read("id_rsa"), Err(PathGuardError::LingoIgnored(_))));
-    assert!(matches!(guard.validate_read("sub/secret.txt"), Err(PathGuardError::LingoIgnored(_))));
+    assert!(matches!(guard.validate_read(".env"), Err(PathGuardError::AxonIgnored(_))));
+    assert!(matches!(guard.validate_read("cert.pem"), Err(PathGuardError::AxonIgnored(_))));
+    assert!(matches!(guard.validate_read("id_rsa"), Err(PathGuardError::AxonIgnored(_))));
+    assert!(matches!(guard.validate_read("sub/secret.txt"), Err(PathGuardError::AxonIgnored(_))));
     // .env.example and custom !dist/keep.txt remain allowed
     assert!(guard.validate_read(".env.example").is_ok());
-    assert!(matches!(guard.validate_read("dist/drop.js"), Err(PathGuardError::LingoIgnored(_))));
+    assert!(matches!(guard.validate_read("dist/drop.js"), Err(PathGuardError::AxonIgnored(_))));
     assert!(guard.validate_read("dist/keep.txt").is_ok());
 
     // Trailing dot / space bypasses must be caught by is_executable_script_or_hook, is_ignored, and validate_write
@@ -169,8 +169,8 @@ fn path_guard_blocks_trailing_dots_spaces_and_protects_default_rules_from_negati
             secret_path
         );
         assert!(
-            matches!(guard.validate_write(secret_path), Err(PathGuardError::LingoIgnored(_))),
-            "expected LingoIgnored for {:?}",
+            matches!(guard.validate_write(secret_path), Err(PathGuardError::AxonIgnored(_))),
+            "expected AxonIgnored for {:?}",
             secret_path
         );
     }
@@ -184,10 +184,13 @@ fn path_guard_blocks_trailing_dots_spaces_and_protects_default_rules_from_negati
     }
     assert!(guard.validate_write(".. ").is_err());
 
-    assert!(PathGuard::is_lingo_config(std::path::Path::new(".lingo/ignore")));
-    assert!(PathGuard::is_lingo_config(std::path::Path::new(".lingo/rules.md.")));
-    assert!(PathGuard::is_lingo_config(std::path::Path::new(".lingo./ignore")));
-    assert!(!PathGuard::is_lingo_config(std::path::Path::new("src/main.rs")));
+    assert!(PathGuard::is_axon_config(std::path::Path::new(".axon/ignore")));
+    assert!(PathGuard::is_axon_config(std::path::Path::new(".axon/rules.md.")));
+    assert!(PathGuard::is_axon_config(std::path::Path::new(".axon./ignore")));
+    assert!(PathGuard::is_axon_config(std::path::Path::new(".lingo/ignore")));
+    assert!(PathGuard::is_axon_config(std::path::Path::new(".lingo/rules.md.")));
+    assert!(PathGuard::is_axon_config(std::path::Path::new(".lingo./ignore")));
+    assert!(!PathGuard::is_axon_config(std::path::Path::new("src/main.rs")));
 
     // Default !.env.example / !.env.sample / !.env.template only exempt matching leaf filenames
     std::fs::create_dir_all(ws.join("nested/.env.example")).unwrap();
@@ -203,19 +206,19 @@ fn path_guard_blocks_trailing_dots_spaces_and_protects_default_rules_from_negati
 
     assert!(matches!(
         guard.validate_read("nested/.env.example/.env"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(matches!(
         guard.validate_read("nested/.env.example/.env.local"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(matches!(
         guard.validate_read("nested/.env.sample/.env"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(matches!(
         guard.validate_read("nested/.env.template/.env"),
-        Err(PathGuardError::LingoIgnored(_))
+        Err(PathGuardError::AxonIgnored(_))
     ));
     assert!(guard.validate_read(".env.example").is_ok());
     assert!(guard.validate_read("sub/.env.example").is_ok());
@@ -237,6 +240,7 @@ fn additional_roots_route_independently_and_preserve_boundaries() {
     for d in [&main, &project, &other] {
         std::fs::create_dir_all(d.join(".lingo")).unwrap();
     }
+    // Legacy .lingo/ignore fallback continues to work seamlessly when .axon/ignore is absent
     std::fs::write(project.join(".lingo/ignore"), "internal.log\n").unwrap();
     std::fs::write(project.join("package.json"), "{}").unwrap();
     let mut g = PathGuard::new(&main).unwrap();
@@ -254,7 +258,7 @@ fn additional_roots_route_independently_and_preserve_boundaries() {
     assert!(g.validate_read("../beta/package.json").is_err());
     assert!(matches!(g.validate_read(&other.to_string_lossy()), Err(PathGuardError::OutsideWorkspace(_))));
     for blocked in [".env", ".env.local", "secret.txt", "key.enc", "internal.log", "release-portable/data/settings.json"] {
-        assert!(matches!(g.validate_read(&raw(blocked)), Err(PathGuardError::LingoIgnored(_))), "{}", blocked);
+        assert!(matches!(g.validate_read(&raw(blocked)), Err(PathGuardError::AxonIgnored(_))), "{}", blocked);
     }
     for p in [&main, &project] {
         assert_eq!(g.validate_delete(&p.to_string_lossy()), Err(PathGuardError::RootDeleteForbidden));

@@ -4,7 +4,7 @@ use super::slots::{AccountSlot, ShieldTierGroup, SlotPlatform, SlotSyncAlert};
 use crate::AppError;
 use serde::{Deserialize, Serialize};
 
-pub use lingo_core::quota_types::SlotAlertSummaryDto;
+pub use axon_core::quota_types::SlotAlertSummaryDto;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
@@ -79,7 +79,7 @@ pub struct EnvShieldSnapshotDto {
     pub nodes: Vec<EnvNodeSummaryDto>,
     pub slots: Vec<AccountSlotDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub real_quotas: Option<Vec<lingo_core::quota_types::AccountRealQuota>>,
+    pub real_quotas: Option<Vec<axon_core::quota_types::AccountRealQuota>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_checks: Option<Vec<EnvCheckItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]

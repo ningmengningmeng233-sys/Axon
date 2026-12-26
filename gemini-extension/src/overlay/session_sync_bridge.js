@@ -54,7 +54,7 @@ export function createSessionSyncBridge(ctx) {
       Promise.resolve(transport.setConnectorName(cleaned)).catch(() => {});
     } else if (transport.mode !== "extension") {
       try {
-        localStorage.setItem("lingohub_gemini_connector_name", cleaned);
+        localStorage.setItem("axon_web_bridge_connector_name", cleaned);
       } catch {}
     }
   }
@@ -67,7 +67,7 @@ export function createSessionSyncBridge(ctx) {
       Promise.resolve(transport.setSkipWebConsent(state.skipWebConsent)).catch(() => {});
     } else if (transport.mode !== "extension") {
       try {
-        localStorage.setItem("lingohub_gemini_skip_web_consent_v2", state.skipWebConsent ? "1" : "0");
+        localStorage.setItem("axon_web_bridge_skip_web_consent_v2", state.skipWebConsent ? "1" : "0");
       } catch {}
     }
     ctx.scanWebConsent();

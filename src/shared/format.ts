@@ -248,7 +248,7 @@ export const VENDOR_COLORS: Readonly<Record<string, string>> = {
   trae: '#32f08c',
   alibaba: '#615ced',
   nvidia: '#74b71b',
-  lingoball: '#b7ead4',
+  axon: '#b7ead4',
   thirdparty: '#8090a6',
   default: '#6ab4f0',
 };
@@ -262,7 +262,7 @@ export const VENDOR_LABELS: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
   ollama: 'Ollama (本地)',
   lmstudio: 'LM Studio (本地)',
-  lingoball: '智枢连接',
+  axon: '智枢连接',
   webquota: '网页额度',
   deepseek: 'DeepSeek',
   dsh: 'DSH',

@@ -37,9 +37,9 @@ mod windows;
 mod workspace;
 
 pub use crate::mcp::tools::BallProgressPayload;
-pub use lingo_core::crypto_util;
-pub use lingo_core::AppError;
-pub use lingo_fingerprint as fingerprint;
+pub use axon_core::crypto_util;
+pub use axon_core::AppError;
+pub use axon_fingerprint as fingerprint;
 
 pub use approval_flow::{approval_payload_from_request, handle_approve_window_close_requested};
 pub use ball::{

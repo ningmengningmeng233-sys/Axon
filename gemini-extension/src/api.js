@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 跨浏览器 Native Messaging v1 客户端（兼容 Firefox browser.* 与 Chrome / Edge / Brave chrome.*）
 // 安全收敛：仅开放 6 项核心只读/审批/便签/暂停安全 op，高危远程策略/目录操作一律返回 unsupported。
 
-export const HOST = "com.lingohub.gemini_host";
+export const HOST = "com.axon.web_bridge";
 
 export const ALLOWED_NATIVE_OPS = new Set([
   "dashboard.get",

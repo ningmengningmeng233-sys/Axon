@@ -207,7 +207,7 @@ pub fn position_popup_near_ball(
     let gen = POPUP_DISMISS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let popup_watch = popup.clone();
     let _ = std::thread::Builder::new()
-        .name("lingo-popup-dismiss".to_string())
+        .name("axon-popup-dismiss".to_string())
         .spawn(move || {
             let Ok(phwnd) = popup_watch.hwnd() else { return };
             // Wait for opening right-click release + window visible settlement
@@ -240,7 +240,7 @@ pub fn position_popup_near_ball(
             let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
             let wake_cb = Arc::clone(&wake_signal);
             let _hook_guard = WinEventWatcher::start(
-                "lingo-popup-event",
+                "axon-popup-event",
                 vec![
                     (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                     (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART),

@@ -55,9 +55,9 @@ pub const SNAPSHOT_NONCE_LEN: usize = 12;
 pub const SLOT_PORT_BASE: u16 = 17901;
 pub const SLOT_PORT_MAX: u16 = 17960;
 
-/// Unified serializable tier group & slot sync alert re-exports from `lingo_core::quota_types`
+/// Unified serializable tier group & slot sync alert re-exports from `axon_core::quota_types`
 /// (`"ultra" | "pro" | "free" | "unknown"`), keeping legacy `ShieldTierGroup` & `AccountTierGroup` aliases.
-pub use lingo_core::quota_types::{
+pub use axon_core::quota_types::{
     SlotSyncAlert, TierGroup as AccountTierGroup, TierGroup as ShieldTierGroup,
 };
 

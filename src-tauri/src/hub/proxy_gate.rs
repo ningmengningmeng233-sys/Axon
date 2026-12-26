@@ -322,7 +322,7 @@ impl LanGatekeeperManager {
             }
         }
 
-        let std_listener = lingo_core::net_hygiene::bind_exclusive_v4([0, 0, 0, 0], 0)
+        let std_listener = axon_core::net_hygiene::bind_exclusive_v4([0, 0, 0, 0], 0)
             .map_err(|e| AppError::Tunnel(format!("启动局域网安全网关失败: {}", e)))?;
         std_listener
             .set_nonblocking(true)
@@ -494,7 +494,7 @@ fn extract_cookie_session(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
         let trimmed = part.trim();
-        if let Some(val) = trimmed.strip_prefix("lingo_gate_sess=") {
+        if let Some(val) = trimmed.strip_prefix("axon_gate_sess=") {
             return Some(val.trim().to_string());
         }
     }
@@ -604,7 +604,7 @@ fn is_websocket_upgrade_head(head: &str) -> bool {
 fn extract_cookie_session_from_str(raw: &str) -> Option<String> {
     for part in raw.split(';') {
         let trimmed = part.trim();
-        if let Some(val) = trimmed.strip_prefix("lingo_gate_sess=") {
+        if let Some(val) = trimmed.strip_prefix("axon_gate_sess=") {
             return Some(val.trim().to_string());
         }
     }
@@ -706,7 +706,11 @@ async fn handle_accepted_gate_connection(
             let kept: Vec<&str> = val
                 .split(';')
                 .map(str::trim)
-                .filter(|p| !p.is_empty() && !p.starts_with("lingo_gate_sess="))
+                .filter(|p| {
+                    !p.is_empty()
+                        && !p.starts_with("axon_gate_sess=")
+                        && !p.starts_with("lingo_gate_sess=")
+                })
                 .collect();
             if !kept.is_empty() {
                 rebuilt.push_str("Cookie: ");
@@ -813,7 +817,7 @@ button{{width:100%;padding:12px;border:none;border-radius:10px;background:#38bdf
 </style></head><body><div class="card">
 <h2><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-3px;margin-right:6px"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>智枢安全保护</h2>
 <p>当前电脑软件没有自带密码，智枢已自动上锁。<br>请输入电脑端显示的访问口令（或重扫桌面二维码）：</p>
-{}<form method="POST" action="/__lingo_gate_login"><input name="pin" type="password" inputmode="numeric" placeholder="输入访问口令" autocomplete="off" required><button type="submit">验证并进入</button></form>
+{}<form method="POST" action="/__axon_gate_login"><input name="pin" type="password" inputmode="numeric" placeholder="输入访问口令" autocomplete="off" required><button type="submit">验证并进入</button></form>
 </div></body></html>"#,
         err_html
     );
@@ -825,7 +829,7 @@ fn issue_auth_redirect(state: &GateRuntimeState, location: &str) -> Response {
     let exp = now_unix_secs().saturating_add(8 * 3600);
     let cookie_val = sign_session_cookie(&state.hmac_key, exp);
     let set_cookie = format!(
-        "lingo_gate_sess={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800",
+        "axon_gate_sess={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800",
         cookie_val
     );
     let mut resp = Response::builder()
@@ -844,7 +848,7 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
     let uri = req.uri().clone();
     let path = uri.path().to_string();
 
-    if method == axum::http::Method::POST && path == "/__lingo_gate_login" {
+    if method == axum::http::Method::POST && path == "/__axon_gate_login" {
         let Ok(bytes) = axum::body::to_bytes(req.into_body(), 4096).await else {
             return render_login_html(Some("输入无效，请重试"));
         };
@@ -915,7 +919,7 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
 
     for (name, val) in parts.headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if lingo_core::net_hygiene::should_strip_gatekeeper_request_header(&lower, &conn_tokens) {
+        if axon_core::net_hygiene::should_strip_gatekeeper_request_header(&lower, &conn_tokens) {
             continue;
         }
         if lower == "cookie" {
@@ -923,7 +927,11 @@ async fn gate_proxy_handler(State(state): State<Arc<GateRuntimeState>>, req: Req
                 let kept: Vec<&str> = raw
                     .split(';')
                     .map(str::trim)
-                    .filter(|p| !p.is_empty() && !p.starts_with("lingo_gate_sess="))
+                    .filter(|p| {
+                    !p.is_empty()
+                        && !p.starts_with("axon_gate_sess=")
+                        && !p.starts_with("lingo_gate_sess=")
+                })
                     .collect();
                 if !kept.is_empty() {
                     builder = builder.header("cookie", kept.join("; "));
@@ -1180,7 +1188,7 @@ mod tests {
             .unwrap();
 
         let login_res = client
-            .post(format!("{}/__lingo_gate_login", info.local_gate_url))
+            .post(format!("{}/__axon_gate_login", info.local_gate_url))
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -1208,7 +1216,7 @@ mod tests {
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req_str = String::from_utf8_lossy(&buf[..n]);
                 assert!(req_str.contains(&format!("127.0.0.1:{}", up_port)));
-                assert!(!req_str.contains("lingo_gate_sess="));
+                assert!(!req_str.contains("axon_gate_sess="));
                 assert!(req_str.contains("other=keep"));
                 let _ = sock
                     .write_all(

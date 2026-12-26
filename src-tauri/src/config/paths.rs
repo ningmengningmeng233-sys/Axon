@@ -20,15 +20,22 @@ pub struct AppDataPaths {
 }
 
 pub(crate) fn resolve_non_portable_data_root(local_base: &Path) -> PathBuf {
-    let legacy_root = local_base.join("LingoBall-v2");
-    let new_root = local_base.join("LingoHub");
-    let new_has_real_data =
-        new_root.join("config.json").is_file() || new_root.join("secrets.enc").is_file();
-    if !new_has_real_data && legacy_root.is_dir() {
-        legacy_root
-    } else {
-        new_root
+    let has_real_data = |dir: &Path| {
+        dir.join("config.json").is_file() || dir.join("secrets.enc").is_file()
+    };
+    let axon_root = local_base.join("Axon");
+    if has_real_data(&axon_root) {
+        return axon_root;
     }
+    let lingohub_root = local_base.join("LingoHub");
+    if has_real_data(&lingohub_root) {
+        return lingohub_root;
+    }
+    let legacy_root = local_base.join("LingoBall-v2");
+    if legacy_root.is_dir() {
+        return legacy_root;
+    }
+    axon_root
 }
 
 impl AppDataPaths {

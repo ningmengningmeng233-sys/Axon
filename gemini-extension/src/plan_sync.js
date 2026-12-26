@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 网页套餐额度自动识别雷达与单站绑定无感同步桥
 // 安全边界：
 // 1. 零第三方依赖、零 Cookie/Token/Header 落盘或打印；

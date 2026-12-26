@@ -165,7 +165,7 @@ impl WebQuotaRemoteGate {
 struct WebQuotaRemoteRouteState {
     gate: Arc<WebQuotaRemoteGate>,
     auth: Arc<crate::mcp::auth::AuthContext>,
-    service: Arc<crate::mcp::tools::LingoMcpService>,
+    service: Arc<crate::mcp::tools::AxonMcpService>,
 }
 
 /// Pluggable HTTP extension mounting `/webquota/{key}` and `/webquota/{key}/{*rest}`
@@ -173,14 +173,14 @@ struct WebQuotaRemoteRouteState {
 pub struct WebQuotaRemoteExtension {
     gate: Arc<WebQuotaRemoteGate>,
     auth: Arc<crate::mcp::auth::AuthContext>,
-    service: Arc<crate::mcp::tools::LingoMcpService>,
+    service: Arc<crate::mcp::tools::AxonMcpService>,
 }
 
 impl WebQuotaRemoteExtension {
     pub fn new(
         gate: Arc<WebQuotaRemoteGate>,
         auth: Arc<crate::mcp::auth::AuthContext>,
-        service: Arc<crate::mcp::tools::LingoMcpService>,
+        service: Arc<crate::mcp::tools::AxonMcpService>,
     ) -> Self {
         Self {
             gate,
@@ -1946,7 +1946,7 @@ fn record_json_chat_usage(
 }
 
 fn should_strip_request_header(lower: &str, connection_tokens: &[String]) -> bool {
-    lingo_core::net_hygiene::should_strip_relay_request_header(lower, connection_tokens)
+    axon_core::net_hygiene::should_strip_relay_request_header(lower, connection_tokens)
 }
 
 fn is_hop_by_hop_resp_header(lower: &str) -> bool {

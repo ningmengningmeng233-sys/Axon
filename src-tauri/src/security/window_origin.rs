@@ -1,6 +1,6 @@
 //! 统一 Tauri 窗口标签与随包本地页面来源校验（零业务模块依赖）。
 
-use lingo_core::ipc_error::{FusionError, FusionErrorCode};
+use axon_core::ipc_error::{FusionError, FusionErrorCode};
 
 #[inline(never)]
 pub fn verify_app_window_origin(

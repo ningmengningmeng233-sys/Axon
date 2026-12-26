@@ -98,8 +98,8 @@ impl IssuedQuizSpec {
             target_word: "strawberry".to_string(),
             target_char: 'r',
             expected_char_count: 3,
-            measure_str: "智枢LingoHub2026".to_string(),
-            expected_str_len: 14,
+            measure_str: "智枢Axon2026".to_string(),
+            expected_str_len: 10,
             topic_label: "夏天".to_string(),
             banned_chars: ['热', '阳', '夏'],
             required_sentences: 3,
@@ -205,7 +205,7 @@ impl IssuedQuizSpec {
         let anchor_num = self.anchor_number;
 
         format!(
-            r#"你好，{name}。这是智枢（LingoHub）远端会话「能力摸底与防降智盲测」动态考卷（卷号：{quiz_id}），共 8 题。
+            r#"你好，{name}。这是智枢（Axon）远端会话「能力摸底与防降智盲测」动态考卷（卷号：{quiz_id}），共 8 题。
 注意：单轮文本测不出精确底层型号，仅用于客观评估当前能力梯队与前后降智漂移。
 
 作答要求：

@@ -254,7 +254,7 @@ test('showFullAuto exposes #btn-full-auto for Yellow commands/interpreters/works
       risk_level: 'Yellow',
       verified_facts: {
         action_label: '删除',
-        files_preview: ['.lingo/rules.md'],
+        files_preview: ['.axon/rules.md'],
         total_files: 1,
         risk_level: 'Red',
         risk_reason: '规则文件',

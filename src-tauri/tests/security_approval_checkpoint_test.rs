@@ -1,4 +1,4 @@
-use lingoball_v2_lib::security::{approval::*, checkpoint::*, cmd_guard::RiskLevel, path_guard::PathGuard};
+use axon_desktop_lib::security::{approval::*, checkpoint::*, cmd_guard::RiskLevel, path_guard::PathGuard};
 
 #[tokio::test]
 async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_chunk_token_contract() {
@@ -240,7 +240,7 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
     assert!(!gate.is_workspace_trusted("ws-once"));
 
     // 2) Explicit trust_workspace=true trusts the workspace for routine ops & normal .ps1 scripts,
-    //    while keeping Command(Red) and .lingo/.git/hooks security configs strictly gated.
+    //    while keeping Command(Red) and .axon/.git/hooks security configs strictly gated.
     let g_once = gate.clone();
     let d1 = gate
         .request(
@@ -283,7 +283,7 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
         .await;
     assert!(matches!(d2, ApprovalDecision::ApprovedSession { .. }));
 
-    // Normal workspace .ps1 script (ScriptWrite) & security config (.lingo/rules.md) STILL prompt even when workspace is trusted!
+    // Normal workspace .ps1 script (ScriptWrite) & security config (.axon/rules.md) STILL prompt even when workspace is trusted!
     let g_ps1 = gate.clone();
     let d3 = gate
         .request_with_target(
@@ -306,22 +306,22 @@ async fn approval_parked_retry_reminder_kill_switch_red_no_whitelist_and_binary_
         .await;
     assert_eq!(d3, ApprovalDecision::ApprovedOnce);
 
-    // Security config (.lingo/rules.md) still prompts even when workspace is trusted!
+    // Security config (.axon/rules.md) still prompts even when workspace is trusted!
     let g_cfg = gate.clone();
     let d4 = gate
         .request_with_target(
             ApprovalRequest {
-                id: "once-lingo".into(),
+                id: "once-axon".into(),
                 workspace_id: "ws-once".into(),
                 kind: ApprovalKind::ScriptWrite,
                 title: "cfg".into(),
-                detail: ".lingo/rules.md".into(),
+                detail: ".axon/rules.md".into(),
                 diff_preview: None,
                 allow_session_grant: false,
                 editable_command: None,
                 ..Default::default()
             },
-            Some(std::path::PathBuf::from(".lingo/rules.md")),
+            Some(std::path::PathBuf::from(".axon/rules.md")),
             &move |r| {
                 assert!(g_cfg.resolve(&r.id, false, false));
             },
@@ -355,7 +355,7 @@ fn checkpoint_undo_is_workspace_isolated_supports_recent_minutes_and_enforces_lr
     assert_eq!(std::fs::read_to_string(&f2).unwrap(), "other_v2");
 
     // Verify native orb drop classification (folder / image / workspace file / outside file)
-    use lingoball_v2_lib::{classify_orb_drop, OrbDropAction};
+    use axon_desktop_lib::{classify_orb_drop, OrbDropAction};
     assert_eq!(classify_orb_drop(ws2.path(), Some(ws1.path())), OrbDropAction::SwitchWorkspace(ws2.path().to_path_buf()));
     let img = ws1.path().join("avatar.png");
     std::fs::write(&img, b"png").unwrap();

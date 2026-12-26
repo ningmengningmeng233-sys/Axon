@@ -1008,14 +1008,14 @@ test("createThrottleGate and initPlanRadarSync enforce 30s debounce, 5m alarm, s
       handler(msg, sender, (resp) => resolve(resp));
     });
   const okInternal = await invokeBg(
-    { channel: "lingohub-gemini-v1", op: "plan.bound_list" },
+    { channel: "axon-web-bridge-v1", op: "plan.bound_list" },
     { id: "ext-test-id", url: "chrome-extension://ext-test-id/index.html", frameId: 0 }
   );
   assert.equal(okInternal.ok, true);
   assert.equal(okInternal.data.sites.length, 1);
 
   const blockedContent = await invokeBg(
-    { channel: "lingohub-gemini-v1", op: "plan.bound_list" },
+    { channel: "axon-web-bridge-v1", op: "plan.bound_list" },
     { id: "ext-test-id", url: "https://gemini.google.com/app", frameId: 0 }
   );
   assert.equal(blockedContent.ok, false);
@@ -1137,14 +1137,14 @@ test("corrupted store repair flow: distinguishes I/O vs corruption, hides raw se
     });
   for (const op of ["plan.bound_preview_repair", "plan.bound_apply_repair", "plan.bound_push_initial", "plan.reconcile_revocations"]) {
     const blocked = await invokeBg(
-      { channel: "lingohub-gemini-v1", op },
+      { channel: "axon-web-bridge-v1", op },
       { id: "ext-repair-id", url: "https://gemini.google.com/app", frameId: 0 }
     );
     assert.equal(blocked.ok, false, `${op} must reject content script`);
     assert.equal(blocked.error.code, "forbidden_origin");
   }
   const okPreview = await invokeBg(
-    { channel: "lingohub-gemini-v1", op: "plan.bound_preview_repair" },
+    { channel: "axon-web-bridge-v1", op: "plan.bound_preview_repair" },
     { id: "ext-repair-id", url: "chrome-extension://ext-repair-id/index.html", frameId: 0 }
   );
   assert.equal(okPreview.ok, true);

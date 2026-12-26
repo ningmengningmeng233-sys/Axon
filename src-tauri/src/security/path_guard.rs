@@ -29,8 +29,8 @@ pub enum PathGuardError {
     WindowsReservedOrAds(String),
     #[error("UNC or verbatim device prefix disallowed: {0}")]
     UncDisallowed(String),
-    #[error("path blocked by .lingoignore sensitive protection: {0}")]
-    LingoIgnored(String),
+    #[error("path blocked by .axon/ignore sensitive protection: {0}")]
+    AxonIgnored(String),
     #[error("deleting workspace root is forbidden")]
     RootDeleteForbidden,
 }
@@ -283,8 +283,16 @@ impl PathGuard {
         let default_rules = default_ignore_rules();
         let mut custom_rules = Vec::new();
 
-        let custom_ignore = canonical.join(".lingo").join("ignore");
-        if custom_ignore.exists() {
+        let axon_ignore = canonical.join(".axon").join("ignore");
+        let legacy_ignore = canonical.join(".lingo").join("ignore");
+        let active_ignore = if axon_ignore.exists() {
+            Some(axon_ignore)
+        } else if legacy_ignore.exists() {
+            Some(legacy_ignore)
+        } else {
+            None
+        };
+        if let Some(custom_ignore) = active_ignore {
             let resolved = fs::canonicalize(&custom_ignore)?;
             if !path_starts_with_ci(&resolved, &canonical) {
                 return Err(AppError::Security("忽略规则文件位于授权目录外".into()));
@@ -477,9 +485,9 @@ impl PathGuard {
         eval_rules(&self.custom_rules, &clean_norm, &segments)
     }
 
-    pub fn is_lingo_config(rel: &Path) -> bool {
+    pub fn is_axon_config(rel: &Path) -> bool {
         let segments = Self::lexical_segments(rel);
-        matches!(segments.first().map(String::as_str), Some(".lingo"))
+        matches!(segments.first().map(String::as_str), Some(".axon" | ".lingo"))
     }
 
     pub fn is_git_hook(rel: &Path) -> bool {
@@ -598,12 +606,12 @@ impl PathGuard {
         let canonical = CanonicalPath(final_path);
         let canonical_rel = canonical.rel_to(&self.canonical_root);
         if self.is_ignored(&raw_rel) {
-            return Err(PathGuardError::LingoIgnored(
+            return Err(PathGuardError::AxonIgnored(
                 raw_rel.to_string_lossy().into_owned(),
             ));
         }
         if self.is_ignored(&canonical_rel) {
-            return Err(PathGuardError::LingoIgnored(
+            return Err(PathGuardError::AxonIgnored(
                 canonical_rel.to_string_lossy().into_owned(),
             ));
         }

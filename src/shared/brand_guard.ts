@@ -60,7 +60,7 @@ export function installBrandGuard(opts: BrandGuardOptions = {}): void {
       const lock = document.createElement('div');
       lock.style.cssText =
         'position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;padding:20px;background:#0e0e11;color:#f4f4f6;font:600 13px/1.6 system-ui,sans-serif;text-align:center;';
-      lock.textContent = '智枢 试验版完整性校验失败：禁止篡改或去除软件标识';
+      lock.textContent = '智枢完整性校验失败：禁止篡改或去除软件标识';
       document.body.replaceChildren(lock);
       return false;
     }

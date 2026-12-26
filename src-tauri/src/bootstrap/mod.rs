@@ -11,9 +11,7 @@ use crate::tray::handle_menu_action;
 
 pub(crate) fn run() {
     if std::env::args().any(|a| a == "--signal-exit") {
-        let _ = crate::graceful_exit::signal_named_exit_event(
-            crate::graceful_exit::GRACEFUL_EXIT_EVENT_NAME,
-        );
+        let _ = crate::graceful_exit::signal_default_exit_events();
         return;
     }
 
@@ -24,7 +22,7 @@ pub(crate) fn run() {
         }
         Err(e) => {
             crate::platform::show_fatal_error(
-                "智枢 试验版启动失败",
+                "智枢启动失败",
                 &format!(
                     "无法定位程序或数据目录：{}\n请将其解压到非系统保护的普通文件夹（例如桌面）后重试。",
                     e

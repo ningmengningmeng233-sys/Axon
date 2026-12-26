@@ -71,14 +71,14 @@ pub fn parse_ed25519_public_key_str(raw: &str) -> Result<[u8; 32], String> {
 pub fn resolve_runtime_public_key() -> [u8; 32] {
     #[cfg(feature = "e2e-test-hooks")]
     {
-        if let Ok(raw) = std::env::var("LINGOHUB_REMOTE_CONFIG_PUBKEY") {
+        if let Ok(raw) = std::env::var("AXON_REMOTE_CONFIG_PUBKEY") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 match parse_ed25519_public_key_str(trimmed) {
                     Ok(pk) => return pk,
                     Err(_) => {
                         eprintln!(
-                            "[remote_config] WARN: invalid LINGOHUB_REMOTE_CONFIG_PUBKEY ignored, falling back to embedded public key"
+                            "[remote_config] WARN: invalid AXON_REMOTE_CONFIG_PUBKEY ignored, falling back to embedded public key"
                         );
                     }
                 }
@@ -89,9 +89,9 @@ pub fn resolve_runtime_public_key() -> [u8; 32] {
 }
 
 pub const DEFAULT_PRIMARY_URL: &str =
-    "https://gitee.com/lingohub/lingohub-config/raw/main/remote-config.json";
+    "https://gitee.com/axon-hub/axon-config/raw/main/remote-config.json";
 pub const DEFAULT_FALLBACK_URL: &str =
-    "https://raw.githubusercontent.com/lingohub/lingohub-config/main/remote-config.json";
+    "https://raw.githubusercontent.com/axon-hub/axon-config/main/remote-config.json";
 
 pub const REMOTE_CONFIG_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REMOTE_CONFIG_MAX_BYTES: usize = 256 * 1024;
@@ -414,9 +414,9 @@ impl RemoteConfigManager {
         cfg_primary: Option<&str>,
         cfg_fallback: Option<&str>,
     ) -> (String, String) {
-        let env_primary = std::env::var("LINGOHUB_REMOTE_CONFIG_URL").ok();
-        let env_backup = std::env::var("LINGOHUB_REMOTE_CONFIG_BACKUP_URL").ok();
-        let env_fallback = std::env::var("LINGOHUB_REMOTE_CONFIG_FALLBACK_URL").ok();
+        let env_primary = std::env::var("AXON_REMOTE_CONFIG_URL").ok();
+        let env_backup = std::env::var("AXON_REMOTE_CONFIG_BACKUP_URL").ok();
+        let env_fallback = std::env::var("AXON_REMOTE_CONFIG_FALLBACK_URL").ok();
         Self::resolve_fetch_urls_with_env(
             cfg_primary,
             cfg_fallback,
@@ -716,7 +716,7 @@ mod tests {
         let raw = include_str!("../../scripts/remote-config.example.json");
         let val: serde_json::Value = serde_json::from_str(raw).unwrap();
         let canonical = canonicalize_json_value(&val, true).unwrap();
-        let expected = r#"{"downloads":{"macos":"https://github.com/example/lingohub/releases/latest","windows":"https://github.com/example/lingohub/releases/latest"},"latest_version":"2.0.0","min_version":"2.0.0","published_at":"2026-12-06T10:00:00Z","release_notes":"正式新手友好版：优化云电脑连接向导、中文审批说明与本机额度花费展示。","schema_version":1,"tools":{"cmdc-pak":{"desc":"多账号 API 聚合转发网关（支持一键分享给手机或云电脑）","download_url":"https://example.com/tools/cmdc-pak"},"cmdc-pool":{"desc":"Command Code 命令行多账号自动轮换工具","download_url":"https://example.com/tools/cmdc-pool"},"hark-gateway":{"desc":"多账号可视化管理面板与额度调度工具","download_url":"https://example.com/tools/hark"}}}"#;
+        let expected = r#"{"downloads":{"macos":"https://github.com/example/axon/releases/latest","windows":"https://github.com/example/axon/releases/latest"},"latest_version":"2.0.0","min_version":"2.0.0","published_at":"2026-12-06T10:00:00Z","release_notes":"正式新手友好版：优化云电脑连接向导、中文审批说明与本机额度花费展示。","schema_version":1,"tools":{"cmdc-pak":{"desc":"多账号 API 聚合转发网关（支持一键分享给手机或云电脑）","download_url":"https://example.com/tools/cmdc-pak"},"cmdc-pool":{"desc":"Command Code 命令行多账号自动轮换工具","download_url":"https://example.com/tools/cmdc-pool"},"hark-gateway":{"desc":"多账号可视化管理面板与额度调度工具","download_url":"https://example.com/tools/hark"}}}"#;
         assert_eq!(canonical, expected);
 
         // Key order shuffled produces identical canonical bytes
@@ -732,7 +732,7 @@ mod tests {
             "published_at": "2026-12-06T10:00:00Z",
             "min_version": "2.0.0",
             "latest_version": "2.0.0",
-            "downloads": { "windows": "https://github.com/example/lingohub/releases/latest", "macos": "https://github.com/example/lingohub/releases/latest" }
+            "downloads": { "windows": "https://github.com/example/axon/releases/latest", "macos": "https://github.com/example/axon/releases/latest" }
         });
         assert_eq!(canonicalize_json_value(&shuffled, true).unwrap(), expected);
     }
@@ -1035,9 +1035,9 @@ mod tests {
     fn env_urls_support_backup_alias_and_loopback_http_only() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _guard = EnvResetGuard(vec![
-            "LINGOHUB_REMOTE_CONFIG_URL",
-            "LINGOHUB_REMOTE_CONFIG_BACKUP_URL",
-            "LINGOHUB_REMOTE_CONFIG_FALLBACK_URL",
+            "AXON_REMOTE_CONFIG_URL",
+            "AXON_REMOTE_CONFIG_BACKUP_URL",
+            "AXON_REMOTE_CONFIG_FALLBACK_URL",
         ]);
 
         // Pure helper checks: BACKUP_URL and FALLBACK_URL both work; loopback http allowed for env only
@@ -1073,12 +1073,12 @@ mod tests {
         assert_eq!(f3, "https://cfg.example.com/fb.json");
 
         // Process env integration check with BACKUP_URL
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_URL", "http://127.0.0.1:19001/p.json");
+        std::env::set_var("AXON_REMOTE_CONFIG_URL", "http://127.0.0.1:19001/p.json");
         std::env::set_var(
-            "LINGOHUB_REMOTE_CONFIG_BACKUP_URL",
+            "AXON_REMOTE_CONFIG_BACKUP_URL",
             "http://[::1]:19002/b.json",
         );
-        std::env::remove_var("LINGOHUB_REMOTE_CONFIG_FALLBACK_URL");
+        std::env::remove_var("AXON_REMOTE_CONFIG_FALLBACK_URL");
         let (ep, ef) = RemoteConfigManager::resolve_fetch_urls(None, None);
         assert_eq!(ep, "http://127.0.0.1:19001/p.json");
         assert_eq!(ef, "http://[::1]:19002/b.json");
@@ -1088,9 +1088,9 @@ mod tests {
     #[test]
     fn resolve_runtime_public_key_ignores_env_override_without_e2e_feature() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let _guard = EnvResetGuard(vec!["LINGOHUB_REMOTE_CONFIG_PUBKEY"]);
+        let _guard = EnvResetGuard(vec!["AXON_REMOTE_CONFIG_PUBKEY"]);
         let (_, other_pub) = gen_test_keypair();
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_PUBKEY", crate::crypto_util::hex_encode(&other_pub));
+        std::env::set_var("AXON_REMOTE_CONFIG_PUBKEY", crate::crypto_util::hex_encode(&other_pub));
         assert_eq!(resolve_runtime_public_key(), EMBEDDED_PUBLIC_KEY);
         let mgr = RemoteConfigManager::new_in_memory();
         assert_eq!(mgr.pubkey, EMBEDDED_PUBLIC_KEY);
@@ -1101,10 +1101,10 @@ mod tests {
     async fn e2e_feature_allows_runtime_pubkey_override_and_loopback_http_fetch() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _guard = EnvResetGuard(vec![
-            "LINGOHUB_REMOTE_CONFIG_PUBKEY",
-            "LINGOHUB_REMOTE_CONFIG_URL",
-            "LINGOHUB_REMOTE_CONFIG_BACKUP_URL",
-            "LINGOHUB_REMOTE_CONFIG_FALLBACK_URL",
+            "AXON_REMOTE_CONFIG_PUBKEY",
+            "AXON_REMOTE_CONFIG_URL",
+            "AXON_REMOTE_CONFIG_BACKUP_URL",
+            "AXON_REMOTE_CONFIG_FALLBACK_URL",
         ]);
 
         let (kp, pub32) = gen_test_keypair();
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!(parse_ed25519_public_key_str(&pem_pub).unwrap(), pub32);
 
         // Invalid override safely falls back to EMBEDDED_PUBLIC_KEY
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_PUBKEY", "not-a-valid-key");
+        std::env::set_var("AXON_REMOTE_CONFIG_PUBKEY", "not-a-valid-key");
         assert_eq!(resolve_runtime_public_key(), EMBEDDED_PUBLIC_KEY);
 
         let signed = sign_json_value(
@@ -1144,10 +1144,10 @@ mod tests {
         let (backup_ok, h2) =
             spawn_mock_http_server(200, signed, Duration::ZERO).await;
 
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_PUBKEY", &hex_pub);
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_URL", &primary_404);
-        std::env::set_var("LINGOHUB_REMOTE_CONFIG_BACKUP_URL", &backup_ok);
-        std::env::remove_var("LINGOHUB_REMOTE_CONFIG_FALLBACK_URL");
+        std::env::set_var("AXON_REMOTE_CONFIG_PUBKEY", &hex_pub);
+        std::env::set_var("AXON_REMOTE_CONFIG_URL", &primary_404);
+        std::env::set_var("AXON_REMOTE_CONFIG_BACKUP_URL", &backup_ok);
+        std::env::remove_var("AXON_REMOTE_CONFIG_FALLBACK_URL");
 
         let tmp = tempfile::tempdir().unwrap();
         let cache_file = tmp.path().join("remote_config.json");

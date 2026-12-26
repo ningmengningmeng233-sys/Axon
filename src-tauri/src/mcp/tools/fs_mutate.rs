@@ -14,10 +14,10 @@ use std::fs;
 
 use super::{
     collect_target_files_summary, hash_serialized_args, normalize_ai_reason,
-    prioritize_matched_preview, short_name, DeletePathArgs, LingoMcpService, MovePathArgs,
+    prioritize_matched_preview, short_name, DeletePathArgs, AxonMcpService, MovePathArgs,
 };
 
-impl LingoMcpService {
+impl AxonMcpService {
     pub(super) async fn handle_delete_path(
         &self,
         args: DeletePathArgs,
@@ -73,10 +73,10 @@ impl LingoMcpService {
         let tree_scan = evaluate_target_with_tree(&target, WriteOpKind::Delete);
         let wp = tree_scan.decision;
         let del_rel = target.rel_to(ws.path_guard.canonical_root());
-        let is_git_or_lingo =
-            PathGuard::is_lingo_config(&del_rel) || PathGuard::is_git_dir_or_subpath(&del_rel);
+        let is_git_or_axon =
+            PathGuard::is_axon_config(&del_rel) || PathGuard::is_git_dir_or_subpath(&del_rel);
         let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
-        let is_hard_protected = is_git_or_lingo || is_single_approval;
+        let is_hard_protected = is_git_or_axon || is_single_approval;
         let is_protected = is_hard_protected
             || PathGuard::is_executable_script_or_hook(&del_rel)
             || tree_scan.contains_executable_script;
@@ -98,7 +98,7 @@ impl LingoMcpService {
             } else {
                 RiskLevel::Yellow
             },
-            risk_reason: if is_git_or_lingo {
+            risk_reason: if is_git_or_axon {
                 "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
             } else if is_single_approval {
                 wp.reason.clone()
@@ -310,13 +310,13 @@ impl LingoMcpService {
         }
         let src_rel = src.rel_to(ws.path_guard.canonical_root());
         let dst_rel = dst.rel_to(ws.path_guard.canonical_root());
-        let is_git_or_lingo = PathGuard::is_lingo_config(&src_rel)
-            || PathGuard::is_lingo_config(&dst_rel)
+        let is_git_or_axon = PathGuard::is_axon_config(&src_rel)
+            || PathGuard::is_axon_config(&dst_rel)
             || PathGuard::is_git_dir_or_subpath(&src_rel)
             || PathGuard::is_git_dir_or_subpath(&dst_rel);
         let is_single_approval = wp.tier == WritePolicyTier::RequireSingleApproval;
-        let is_hard_move = is_git_or_lingo || is_single_approval;
-        let is_script_or_lingo = is_hard_move
+        let is_hard_move = is_git_or_axon || is_single_approval;
+        let is_script_or_axon = is_hard_move
             || PathGuard::is_executable_script_or_hook(&src_rel)
             || PathGuard::is_executable_script_or_hook(&dst_rel)
             || tree_scan.contains_executable_script;
@@ -336,11 +336,11 @@ impl LingoMcpService {
             } else {
                 RiskLevel::Yellow
             },
-            risk_reason: if is_git_or_lingo {
+            risk_reason: if is_git_or_axon {
                 "涉及智枢安全规矩或 Git 钩子文件，需要你亲自确认".to_string()
             } else if is_single_approval {
                 wp.reason.clone()
-            } else if is_script_or_lingo {
+            } else if is_script_or_axon {
                 "源路径或目标位置涉及可执行脚本文件，请确认是否允许移动".to_string()
             } else {
                 format!("将 {} 移动或改名为 {}", args.from, args.to)
@@ -355,7 +355,7 @@ impl LingoMcpService {
         if let Err(e) = self
             .request_approval_inner_with_scope(
                 &ws,
-                if is_script_or_lingo {
+                if is_script_or_axon {
                     ApprovalKind::ScriptWrite
                 } else {
                     ApprovalKind::Move

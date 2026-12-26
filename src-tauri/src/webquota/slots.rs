@@ -367,7 +367,7 @@ pub struct OrphanAnalysis {
 
 /// Analyzes `native-model-slots.json` using BOTH active reference checks from all kept
 /// `model-connections.json` entries AND historical ownership evidence.
-/// Never infers orphan status from string prefix (`lingohubwebq`) or count (`== 24`) alone!
+/// Never infers orphan status from string prefix (`axonwebquota`) or count (`== 24`) alone!
 pub fn analyze_orphan_slots(
     kept_connections: &[Value],
     slots: &OrderedJsonObject,
@@ -428,13 +428,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_slots_with_24_lingohubwebq_and_external() -> OrderedJsonObject {
+    fn sample_slots_with_24_axonwebquota_and_external() -> OrderedJsonObject {
         let mut entries = Vec::new();
         entries.push(("officialSlots".to_string(), json!([])));
         entries.push(("agy-ext-111122223333-low".to_string(), json!(1200)));
         entries.push(("agy-ext-111122223333-high".to_string(), json!(1201)));
         entries.push(("agy-ext-175a339f7a51".to_string(), json!(1210)));
-        for (idx, key) in all_slot_keys_for_short_id("lingohubwebq")
+        for (idx, key) in all_slot_keys_for_short_id("axonwebquota")
             .into_iter()
             .enumerate()
         {
@@ -450,48 +450,48 @@ mod tests {
             "6d04458f6ee3"
         );
         assert_eq!(
-            derive_short_id12("lingohub-webquota-gemini-4-neon"),
-            "lingohubwebq"
+            derive_short_id12("axon-webquota-gemini-4-neon"),
+            "axonwebquota"
         );
         assert_eq!(
-            derive_short_id12("lingohubwebq-custom-user"),
-            "lingohubwebq"
+            derive_short_id12("axonwebquota-custom-user"),
+            "axonwebquota"
         );
         assert_eq!(
             derive_short_id12("11112222-3333-4444-5555-666677778888"),
             "111122223333"
         );
 
-        let all_24 = all_slot_keys_for_short_id("lingohubwebq");
+        let all_24 = all_slot_keys_for_short_id("axonwebquota");
         assert_eq!(all_24.len(), 24);
         for key in &all_24 {
             let parsed = parse_slot_key(key).expect("every one of 24 keys must parse");
-            assert_eq!(parsed.short_id, "lingohubwebq");
+            assert_eq!(parsed.short_id, "axonwebquota");
         }
         assert!(parse_slot_key("officialSlots").is_none());
     }
 
     #[test]
     fn orphan_analysis_requires_both_inactive_ref_and_historical_evidence() {
-        let slots = sample_slots_with_24_lingohubwebq_and_external();
+        let slots = sample_slots_with_24_axonwebquota_and_external();
         let ext_conn = vec![json!({
             "id": "11112222-3333-4444-5555-666677778888",
             "baseUrl": "http://127.0.0.1:8084/v1",
             "model": "gemini-4-neon"
         })];
 
-        // 1. Without historical evidence: 24 lingohubwebq keys MUST NOT be flagged as confirmed orphans
+        // 1. Without historical evidence: 24 axonwebquota keys MUST NOT be flagged as confirmed orphans
         let empty_ev = HashSet::new();
         let no_ev_res = analyze_orphan_slots(&ext_conn, &slots, &empty_ev);
         assert!(no_ev_res.confirmed_orphan_keys.is_empty());
         assert!(no_ev_res
             .unowned_slot_keys
             .iter()
-            .any(|k| k == "agy-ext-lingohubwebq"));
+            .any(|k| k == "agy-ext-axonwebquota"));
 
-        // 2. With historical evidence and NO active lingohubwebq entry: all 24 confirmed orphans
+        // 2. With historical evidence and NO active axonwebquota entry: all 24 confirmed orphans
         let mut ev = HashSet::new();
-        ev.insert("lingohubwebq".to_string());
+        ev.insert("axonwebquota".to_string());
         let pure_orphan_res = analyze_orphan_slots(&ext_conn, &slots, &ev);
         assert_eq!(pure_orphan_res.confirmed_orphan_keys.len(), 24);
         assert!(pure_orphan_res.protected_same_prefix_keys.is_empty());
@@ -504,11 +504,11 @@ mod tests {
         assert!(cleaned.get("agy-ext-111122223333-low").is_some());
         assert!(cleaned.get("agy-ext-175a339f7a51").is_some());
 
-        // 3. Mixed same-prefix user custom entry: protects ALL 24 lingohubwebq slot keys!
+        // 3. Mixed same-prefix user custom entry: protects ALL 24 axonwebquota slot keys!
         let mixed_conn = vec![
             ext_conn[0].clone(),
             json!({
-                "id": "lingohubwebq-custom-user",
+                "id": "axonwebquota-custom-user",
                 "baseUrl": "https://example.invalid/v1",
                 "model": "custom-model",
                 "apiKey": "sk-test-placeholder"

@@ -5,7 +5,7 @@ use crate::monitor::cage_trust::{
 use crate::monitor::limits::now_unix_ms;
 use crate::security::window_origin::{verify_app_command_window, verify_app_window_origin};
 use crate::token_stats::days_from_civil;
-use lingo_core::ipc_error::{FusionError, FusionErrorCode};
+use axon_core::ipc_error::{FusionError, FusionErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;

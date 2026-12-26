@@ -27,7 +27,7 @@ const EXPECTED_EXPORTS = [
   "hasConnectorMentionInEditor",
   "isBridgeConsentCard",
   "isCodeInModelReply",
-  "mountLingoHubOverlay",
+  "mountAxonOverlay",
   "parseMentionMenuItem",
   "pickAutoWebConsentButton",
 ];
@@ -110,7 +110,7 @@ test("bundled src/bridge_overlay.js preserves all 14 ESM exports, 3 external dep
     EXPECTED_EXPORTS,
     "Bundled bridge_overlay.js must preserve the exact 14 named exports"
   );
-  assert.equal(typeof mod.mountLingoHubOverlay, "function");
+  assert.equal(typeof mod.mountAxonOverlay, "function");
   assert.ok(mod.BUILTIN_GEMINI_APPS instanceof Set);
   assert.equal(mod.compareReleaseVersions("1.2.10", "1.2.2"), 1);
 
@@ -367,7 +367,7 @@ function createMockDomEnv() {
 
   const composerWrap = new MiniElement("div");
   const composer = new MiniElement("div");
-  composer.setAttribute("data-lingohub-composer", "1");
+  composer.setAttribute("data-axon-composer", "1");
   composerWrap.append(composer);
   body.append(composerWrap);
 
@@ -433,11 +433,11 @@ function createMockDomEnv() {
     enforcement: "active",
     capabilities: { policySave: true, workspaceAdd: true, workspaceRemove: true, sessionModes: true },
     connections: [{ id: "conn-1", label: "Gemini Web" }],
-    projects: [{ id: "LingoBall-v2", path: "/repo/LingoBall-v2", isDefault: true, tasks: ["test"] }],
+    projects: [{ id: "axon-demo", path: "/repo/axon-demo", isDefault: true, tasks: ["test"] }],
     plugins: [],
     policies: [
       {
-        projectId: "LingoBall-v2",
+        projectId: "axon-demo",
         revision: 3,
         policy: {
           connectionId: "conn-1",
@@ -457,7 +457,7 @@ function createMockDomEnv() {
         id: "apr-1",
         status: "pending",
         action: "write_file",
-        projectId: "LingoBall-v2",
+        projectId: "axon-demo",
         summary: "Update README.md",
         targets: ["README.md"],
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -468,7 +468,7 @@ function createMockDomEnv() {
         id: "act-1",
         status: "succeeded",
         action: "read_file",
-        projectId: "LingoBall-v2",
+        projectId: "axon-demo",
         summary: "Read package.json",
         createdAt: new Date().toISOString(),
       },
@@ -519,17 +519,17 @@ function createMockDomEnv() {
   return { body, transport, restore };
 }
 
-test("mountLingoHubOverlay injects byte-identical CSS and renders core island, drawers, and approval card (open shadow)", async () => {
-  const { mountLingoHubOverlay } = await import("../src/bridge_overlay.js");
+test("mountAxonOverlay injects byte-identical CSS and renders core island, drawers, and approval card (open shadow)", async () => {
+  const { mountAxonOverlay } = await import("../src/bridge_overlay.js");
   const { body, transport, restore } = createMockDomEnv();
 
   let handle = null;
   try {
-    handle = mountLingoHubOverlay({ transport, theme: "dark", shadowMode: "open" });
+    handle = mountAxonOverlay({ transport, theme: "dark", shadowMode: "open" });
     await handle.refresh(true);
 
-    const topHost = body.querySelector('[data-lingohub-host="top"]');
-    const bottomHost = body.querySelector('[data-lingohub-host="bottom"]');
+    const topHost = body.querySelector('[data-axon-host="top"]');
+    const bottomHost = body.querySelector('[data-axon-host="bottom"]');
     assert.ok(topHost?.shadowRoot, "topHost should mount open Shadow DOM");
     assert.ok(bottomHost?.shadowRoot, "bottomHost should mount open Shadow DOM");
 
@@ -565,9 +565,9 @@ test("mountLingoHubOverlay injects byte-identical CSS and renders core island, d
     // 5. 校验销毁彻底清理宿主与全局句柄
     handle.destroy();
     handle = null;
-    assert.equal(body.querySelector('[data-lingohub-host="top"]'), null);
-    assert.equal(body.querySelector('[data-lingohub-host="bottom"]'), null);
-    assert.equal(globalThis.__LINGOHUB_ACTIVE_DESTROY__, null);
+    assert.equal(body.querySelector('[data-axon-host="top"]'), null);
+    assert.equal(body.querySelector('[data-axon-host="bottom"]'), null);
+    assert.equal(globalThis.__AXON_ACTIVE_DESTROY__, null);
   } finally {
     if (handle) {
       try {
@@ -578,17 +578,17 @@ test("mountLingoHubOverlay injects byte-identical CSS and renders core island, d
   }
 });
 
-test("mountLingoHubOverlay defaults to closed Shadow DOM and mounts/destroys cleanly", async () => {
-  const { mountLingoHubOverlay } = await import("../src/bridge_overlay.js");
+test("mountAxonOverlay defaults to closed Shadow DOM and mounts/destroys cleanly", async () => {
+  const { mountAxonOverlay } = await import("../src/bridge_overlay.js");
   const { body, transport, restore } = createMockDomEnv();
 
   let handle = null;
   try {
-    handle = mountLingoHubOverlay({ transport, theme: "dark", shadowMode: "closed" });
+    handle = mountAxonOverlay({ transport, theme: "dark", shadowMode: "closed" });
     await handle.refresh(true);
 
-    const topHost = body.querySelector('[data-lingohub-host="top"]');
-    const bottomHost = body.querySelector('[data-lingohub-host="bottom"]');
+    const topHost = body.querySelector('[data-axon-host="top"]');
+    const bottomHost = body.querySelector('[data-axon-host="bottom"]');
     assert.ok(topHost, "topHost should mount in closed shadow mode");
     assert.ok(bottomHost, "bottomHost should mount in closed shadow mode");
     assert.equal(topHost.shadowRoot, null, "closed Shadow DOM must not expose topHost.shadowRoot");
@@ -602,9 +602,9 @@ test("mountLingoHubOverlay defaults to closed Shadow DOM and mounts/destroys cle
     assert.doesNotThrow(() => handle.destroy());
     handle = null;
 
-    assert.equal(body.querySelector('[data-lingohub-host="top"]'), null);
-    assert.equal(body.querySelector('[data-lingohub-host="bottom"]'), null);
-    assert.equal(globalThis.__LINGOHUB_ACTIVE_DESTROY__, null);
+    assert.equal(body.querySelector('[data-axon-host="top"]'), null);
+    assert.equal(body.querySelector('[data-axon-host="bottom"]'), null);
+    assert.equal(globalThis.__AXON_ACTIVE_DESTROY__, null);
   } finally {
     if (handle) {
       try {

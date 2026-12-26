@@ -336,11 +336,11 @@ pub fn windows_instance_mutex_name(user_hash: &str, instance_id: &str) -> Result
     if clean_hash.is_empty() {
         return Err("userHash 无效".to_string());
     }
-    Ok(format!("Local\\LingoHub.WQ.{}.{}", clean_hash, clean_id))
+    Ok(format!("Local\\Axon.WQ.{}.{}", clean_hash, clean_id))
 }
 
 /// Cross-session file lock (`LockFileEx` / `flock`) + Windows same-session kernel mutex
-/// (`Local\LingoHub.WQ.<userHash>.<instanceId>`).
+/// (`Local\Axon.WQ.<userHash>.<instanceId>`).
 pub struct InstanceLockGuard {
     _file: File,
     #[allow(dead_code)]
@@ -921,7 +921,7 @@ mod tests {
         let guard1 = InstanceLockGuard::try_acquire(&paths)
             .unwrap()
             .expect("first lock acquire must succeed");
-        assert!(guard1.mutex_name.starts_with("Local\\LingoHub.WQ."));
+        assert!(guard1.mutex_name.starts_with("Local\\Axon.WQ."));
         assert!(guard1.mutex_name.ends_with(".lock-test"));
 
         let second = InstanceLockGuard::try_acquire(&paths).unwrap();

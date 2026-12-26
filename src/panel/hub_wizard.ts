@@ -237,12 +237,12 @@ function appendTechError(parent: HTMLElement, rawErr: unknown, fallbackPrefix = 
 
 function buildMcpClientTemplate(kind: 'cursor' | 'claude' | 'cherry', url: string): string {
   if (kind === 'cursor') {
-    return JSON.stringify({ mcpServers: { lingohub: { url } } }, null, 2);
+    return JSON.stringify({ mcpServers: { axon: { url } } }, null, 2);
   }
   if (kind === 'claude') {
-    return `claude mcp add --transport http lingohub "${url}"`;
+    return `claude mcp add --transport http axon "${url}"`;
   }
-  return JSON.stringify({ name: '智枢 LingoHub', type: 'streamableHttp', baseUrl: url }, null, 2);
+  return JSON.stringify({ name: '智枢 Axon', type: 'streamableHttp', baseUrl: url }, null, 2);
 }
 
 const CA = 'ctrl-btn ctrl-accent', CB = 'ctrl-btn', MB = 'micro-btn', HB = 'hub-big-btn', HR = 'j0', HC = 'zn', HCH = 'jb', HCT = 'y4', HH = 'k7', HMI = 'q1', HTR = 'jd', HBG = 'z7', HHI = 'zj';

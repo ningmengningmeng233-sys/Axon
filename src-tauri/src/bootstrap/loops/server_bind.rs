@@ -1,6 +1,6 @@
 use super::{is_stopped, sleep_or_stop, wait_for_stop};
 use crate::config::TunnelKind;
-use crate::native_backend::LingoNativeBackend;
+use crate::native_backend::AxonNativeBackend;
 use crate::native_host::NativeControlBackend;
 use crate::state::AppRuntimeState;
 use crate::tray::{start_tunnel_kind_async, trigger_tunnel_toggle_async};
@@ -34,7 +34,7 @@ pub(super) fn spawn_native_control_plane(
             return;
         }
         let backend: Arc<dyn NativeControlBackend> =
-            Arc::new(LingoNativeBackend::new(Some(app), Arc::clone(&state)));
+            Arc::new(AxonNativeBackend::new(Some(app), Arc::clone(&state)));
         match crate::native_host::start_native_control_plane(backend).await {
             Ok(nc) => {
                 if is_stopped(&stop_rx) {
@@ -72,7 +72,7 @@ pub(super) fn spawn_server_bind(
                     Ok(_) => Ok(()),
                     Err(e) => {
                         eprintln!(
-                            "LingoHub MCP bind attempt {} failed: {}",
+                            "Axon MCP bind attempt {} failed: {}",
                             attempt + 1,
                             e
                         );

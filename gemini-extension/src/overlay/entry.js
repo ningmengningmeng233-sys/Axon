@@ -56,7 +56,7 @@ export {
  * 挂载智枢页内嵌入式控制台。
  * @param {{ transport: OverlayTransport, theme?: string, shadowMode?: "closed" | "open" }} options
  */
-export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
+export function mountAxonOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
   /** @param {Event | null | undefined} event */
   const isTrustedClick = (event) => transport?.mode !== "extension" || event?.isTrusted === true;
   const effectiveShadowMode = transport?.mode === "extension" ? "closed" : shadowMode;
@@ -79,10 +79,10 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
   let mutateTimer = null;
   let pendingVisibleRescan = false;
 
-  let hijackStyle = document.getElementById("lingohub-hijack-style");
+  let hijackStyle = document.getElementById("axon-hijack-style");
   if (!hijackStyle) {
     hijackStyle = document.createElement("style");
-    hijackStyle.id = "lingohub-hijack-style";
+    hijackStyle.id = "axon-hijack-style";
     hijackStyle.textContent =
       '[data-gb-hijacked="1"]{display:none !important;}' +
       '[data-gb-hijacked="clicking"]{position:fixed !important;left:-9999px !important;top:-9999px !important;opacity:0 !important;pointer-events:none !important;}' +
@@ -99,13 +99,13 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
     (document.head || document.documentElement).append(hijackStyle);
   }
 
-  const prevDestroy = globalThis.__LINGOHUB_ACTIVE_DESTROY__;
+  const prevDestroy = globalThis.__AXON_ACTIVE_DESTROY__;
   if (typeof prevDestroy === "function") {
     try {
       prevDestroy();
     } catch {}
   }
-  for (const staleHost of [...document.querySelectorAll("[data-lingohub-host]")]) {
+  for (const staleHost of [...document.querySelectorAll("[data-axon-host]")]) {
     staleHost.remove();
   }
   for (const staleBtn of document.querySelectorAll("[data-gb-bridge-mode-btn]")) {
@@ -113,9 +113,9 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
   }
 
   const topHost = document.createElement("div");
-  topHost.setAttribute("data-lingohub-host", "top");
+  topHost.setAttribute("data-axon-host", "top");
   const bottomHost = document.createElement("div");
-  bottomHost.setAttribute("data-lingohub-host", "bottom");
+  bottomHost.setAttribute("data-axon-host", "bottom");
 
   const topShadow = topHost.attachShadow({ mode: effectiveShadowMode });
   const bottomShadow = bottomHost.attachShadow({ mode: effectiveShadowMode });
@@ -363,7 +363,7 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
       .catch(() => {});
   } else if (transport.mode !== "extension") {
     try {
-      state.skipWebConsent = localStorage.getItem("lingohub_gemini_skip_web_consent_v2") === "1";
+      state.skipWebConsent = localStorage.getItem("axon_web_bridge_skip_web_consent_v2") === "1";
     } catch {}
   }
   if (typeof transport.onSkipWebConsentChange === "function") {
@@ -401,7 +401,7 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
       .catch(() => {});
   } else if (transport.mode !== "extension") {
     try {
-      const saved = normalizeConnectorName(localStorage.getItem("lingohub_gemini_connector_name") || "");
+      const saved = normalizeConnectorName(localStorage.getItem("axon_web_bridge_connector_name") || "");
       state.connectorName = saved;
       state.connectorNameDraft = saved || sessionSync.defaultConnectorName;
     } catch {}
@@ -677,8 +677,8 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
   function destroyOverlay() {
     if (destroyed) return;
     destroyed = true;
-    if (globalThis.__LINGOHUB_ACTIVE_DESTROY__ === destroyOverlay) {
-      globalThis.__LINGOHUB_ACTIVE_DESTROY__ = null;
+    if (globalThis.__AXON_ACTIVE_DESTROY__ === destroyOverlay) {
+      globalThis.__AXON_ACTIVE_DESTROY__ = null;
     }
     unsubLangChange?.();
     unsubSkipStorage?.();
@@ -717,7 +717,7 @@ export function mountLingoHubOverlay({ transport, theme = "dark", shadowMode = "
     bus.emit("overlay:destroy");
   }
 
-  globalThis.__LINGOHUB_ACTIVE_DESTROY__ = destroyOverlay;
+  globalThis.__AXON_ACTIVE_DESTROY__ = destroyOverlay;
 
   return {
     refresh: (reset = false) => sessionSync.refreshAll(reset, false),

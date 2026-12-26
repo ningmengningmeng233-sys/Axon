@@ -54,10 +54,10 @@ export const POLICY_LINKS = [
 ];
 
 export const SHUTTLE_Z = 2147483000;
-export const DOCK_HANDOFF_KEY = "lingohub_gemini_dock_handoff_v1";
-export const ACTIVATED_PATHS_KEY = "lingohub_gemini_activated_paths_v1";
-export const DEACTIVATED_PATHS_KEY = "lingohub_gemini_deactivated_paths_v1";
-export const DISMISSED_UPDATE_KEY = "lingohub_gemini_dismissed_update_v1";
+export const DOCK_HANDOFF_KEY = "axon_web_bridge_dock_handoff_v1";
+export const ACTIVATED_PATHS_KEY = "axon_web_bridge_activated_paths_v1";
+export const DEACTIVATED_PATHS_KEY = "axon_web_bridge_deactivated_paths_v1";
+export const DISMISSED_UPDATE_KEY = "axon_web_bridge_dismissed_update_v1";
 export const ACTIVATE_MORPH_MS = 1150;
 export const RECENT_CALL_FADE_MS = 1200;
 export const CONSENT_CARD_SELECTOR = "remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]";

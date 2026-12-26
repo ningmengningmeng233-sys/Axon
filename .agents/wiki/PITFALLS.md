@@ -12,7 +12,7 @@
 
 3. **[Tauri/Window] 多窗口配置变更必须同步更新冒烟契约与窗口记忆**：
    - 禁止：仅修改 `tauri.conf.json` 的窗口列表或最小尺寸，漏掉 Rust 端集成测试契约。
-   - 必须：增删改窗口属性时同步更新 `src-tauri/tests/skeleton_smoke.rs`；可拉伸窗口接入 `Moved`/`Resized` 500ms 节流持久化 `panel_bounds`，呼出时优先恢复并钳制在显示器工作区内，避免无条件重置。
+   - 必须：增删改窗口属性或品牌标题（`智枢` / `智枢 · ...`，严禁残留「试验版」）时同步更新 `src-tauri/tests/skeleton_smoke.rs` 与 `brand_guard.ts` 校验锚点；可拉伸窗口接入 `Moved`/`Resized` 500ms 节流持久化 `panel_bounds`，呼出时优先恢复并钳制在显示器工作区内，避免无条件重置。
 
 4. **[Rust/Build] Windows 大规模集成测试并发链接防页面文件溢出**：
    - 禁止：在 Windows 环境无约束并发链接 12+ 个大型 Tauri 集成测试二进制导致触发 `os error 1455`（页面文件不足）。
@@ -40,7 +40,7 @@
 
 10. **[Build/DualChannel] 双轨构建物理隔离与渠道互校**：
     - Why: 双版本共用 `dist/` 或在单测中靠运行时 early-return 伪装通过，会导致私有网关名/内部逻辑残留在公开产物中并掩盖真实回归。
-    - Rule: 严禁双版本共用 `dist/` 或靠运行时 early-return 伪装单测通过；必须坚持 `dist/` vs `dist-public/` 物理隔离 + `channel.json` 启动互校 + 公开版前端自动防私有网关名泄漏扫描。
+    - Rule: 严禁双版本共用 `dist/` 或靠运行时 early-return 伪装单测通过；必须坚持 `dist/` vs `dist-public/` 物理隔离 + `src/shared/channel.ts` 唯一读取 `__AXON_PUBLIC_DIST__` + `channel.json` 启动互校 + 公开版前端自动防私有网关名泄漏扫描。
 
 11. **[Rust/UI-Thread] 窗口事件禁持全局锁同步写盘与严格锁序**：
     - Why: 在 `WindowEvent::Moved/Resized` 回调里同步持全局锁写盘会直接阻塞 Tauri/Windows UI 消息泵，且反向加锁极易引发死锁。
@@ -48,7 +48,7 @@
 
 12. **[Extension/Build] 网页桥扩展 Overlay 构建防漂移、LF 锁定与测试卫生**：
     - Why: `bridge_overlay.js` 导出契约或 `overlay.css` 漂移会破坏扩展注入，Windows CRLF 行尾转换会篡改黄金 SHA-256，依赖 `git show HEAD` 的测试在未提交/浅克隆下会自毁，JSDoc `any` 会破坏 `@ts-check` 类型防线。
-    - Rule: `.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 `text eol=lf`（严禁改写黄金哈希）；修改 `src/overlay/*` 必须走 `build_overlay.mjs --check` 防漂移（14 命名导出 + 3 外部单例），严禁写依赖 `git show HEAD` 的自毁测试或 JSDoc `any`。
+    - Rule: `.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 `text eol=lf`（严禁改写 `overlay.css` 黄金哈希）；修改 `src/overlay/*.js` 必须走 `build_overlay.mjs --check` 防漂移（14 命名导出含 `mountAxonOverlay` + 3 外部单例），严禁写依赖 `git show HEAD` 的自毁测试或 JSDoc `any`。
 
 13. **[CI/Release-Sanitization] 单一隐私深扫真源、CI `pnpm` 冻结依赖与上传前扫描**：
     - Why: 多处复制敏感词表会漂移，未冻结锁文件与共享报告路径会引发构建不可复现和双渠道覆盖，`set -euo pipefail` 下 `strings | grep -q` 会触发 SIGPIPE (141) 静默放行泄漏，上传后扫描会先发布泄漏包，且 `windows-latest` 缺 `shell: bash` 或无 `dist/` 会导致门禁失效或 `cargo test` 崩于 `generate_context!()`。

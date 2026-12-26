@@ -462,7 +462,7 @@ test('v2.1 ball removes spend pill/chip, supports USD/CNY compact spend, shows l
   const ballTs = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
   const orbTs = readFileSync(new URL('./orb_canvas.ts', import.meta.url), 'utf8');
 
-  assert.match(ballHtml, /<title>智枢 试验版 · 悬浮球<\/title>/);
+  assert.match(ballHtml, /<title>智枢 · 悬浮球<\/title>/);
   assert.doesNotMatch(ballHtml, /orb-spend-chip/);
   assert.doesNotMatch(ballHtml, /急停|紧急刹车/);
 

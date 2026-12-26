@@ -20,14 +20,14 @@ pub const EVENT_BALL_LIVE_PULSE: &str = "ball://live-pulse";
 pub const EVENT_BALL_PREFS_UPDATED: &str = "ball://prefs-updated";
 pub const EVENT_BALL_MENU_OPEN: &str = "ball-menu://open";
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace://changed";
-pub const EVENT_MONITOR_UPDATED: &str = "lingoball://monitor-updated";
-pub const EVENT_APPEARANCE_UPDATED: &str = "lingoball://appearance-updated";
-pub const EVENT_DASHBOARD_TAB: &str = "lingoball://dashboard-tab";
-pub const EVENT_OPEN_SETTINGS: &str = "lingoball://open-settings";
+pub const EVENT_MONITOR_UPDATED: &str = "axon://monitor-updated";
+pub const EVENT_APPEARANCE_UPDATED: &str = "axon://appearance-updated";
+pub const EVENT_DASHBOARD_TAB: &str = "axon://dashboard-tab";
+pub const EVENT_OPEN_SETTINGS: &str = "axon://open-settings";
 pub const EVENT_BRIDGE_FINGERPRINT_UPDATED: &str = "bridge://fingerprint-updated";
 pub const EVENT_MCP_UNAUTHORIZED: &str = "mcp://unauthorized";
 pub const EVENT_MCP_CONNECTED: &str = "mcp://client-connected";
-pub const EVENT_REMOTE_CONFIG_UPDATED: &str = "lingoball://remote-config-updated";
+pub const EVENT_REMOTE_CONFIG_UPDATED: &str = "axon://remote-config-updated";
 
 pub(crate) fn sync_keep_awake(state: &AppRuntimeState) {
     let keep_pref = state
@@ -114,16 +114,16 @@ pub(crate) fn emit_tunnel_lifecycle(app: &AppHandle, state: &AppRuntimeState, ts
     if let Some(tray) = app.tray_by_id("main-tray") {
         let tip = match ts {
             TunnelState::Online { latency_ms, .. } => {
-                format!("智枢 试验版 · LingoHub — 已连接（{}ms）", latency_ms)
+                format!("智枢 · Axon — 已连接（{}ms）", latency_ms)
             }
             TunnelState::Starting | TunnelState::Probing { .. } => {
-                "智枢 试验版 · LingoHub — 连接中...".to_string()
+                "智枢 · Axon — 连接中...".to_string()
             }
             TunnelState::DegradedReconnecting { attempt, .. } => {
-                format!("智枢 试验版 · LingoHub — 断线重连中（第{}次）", attempt)
+                format!("智枢 · Axon — 断线重连中（第{}次）", attempt)
             }
-            TunnelState::Error { .. } => "智枢 试验版 · LingoHub — 连接线路异常".to_string(),
-            TunnelState::Off => "智枢 试验版 · LingoHub — 未连接".to_string(),
+            TunnelState::Error { .. } => "智枢 · Axon — 连接线路异常".to_string(),
+            TunnelState::Off => "智枢 · Axon — 未连接".to_string(),
         };
         let _ = tray.set_tooltip(Some(&tip));
     }
@@ -184,8 +184,8 @@ pub(crate) fn monitor_snapshot_fingerprint(snap: &crate::monitor::MonitorSnapsho
     snap.loading.hash(&mut h);
     snap.tokscale_available.hash(&mut h);
     (snap.last_scan_ms > 0).hash(&mut h);
-    snap.kpis.lingoball_calls.hash(&mut h);
-    snap.kpis.lingoball_saved_tokens.hash(&mut h);
+    snap.kpis.axon_calls.hash(&mut h);
+    snap.kpis.axon_saved_tokens.hash(&mut h);
     (snap.currency as u8).hash(&mut h);
     snap.last_error.hash(&mut h);
     snap.local_runtimes.len().hash(&mut h);

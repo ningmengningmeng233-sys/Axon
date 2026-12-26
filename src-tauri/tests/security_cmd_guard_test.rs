@@ -1,4 +1,4 @@
-use lingoball_v2_lib::security::{cmd_guard::*, path_guard::PathGuard};
+use axon_desktop_lib::security::{cmd_guard::*, path_guard::PathGuard};
 
 #[test]
 fn cmd_guard_prevents_green_bypass_and_disables_whitelist_on_red() {
@@ -44,7 +44,7 @@ fn cmd_guard_prevents_green_bypass_and_disables_whitelist_on_red() {
         r#"for ($i=1; $i -le 10; $i++) { $t = Get-Date -Format "HH:mm:ss.fff"; Write-Output "burst $i $t" }"#,
         "npm run format",
         "Get-Process | Format-Table",
-        r#"powershell -c "Get-ChildItem LingoBall\src""#,
+        r#"powershell -c "Get-ChildItem Axon\src""#,
         "rg secret_key src/",
         r#"python -c "print('password_hash')""#,
         "powershell -EncodedCommand ZQBjAGgAbwAgAG8AawA=",

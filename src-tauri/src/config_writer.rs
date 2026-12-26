@@ -183,7 +183,7 @@ impl ConfigWriter {
         }
         let shared = Arc::clone(&self.shared);
         match std::thread::Builder::new()
-            .name("lingoball-config-writer".into())
+            .name("axon-config-writer".into())
             .spawn(move || worker_loop(shared))
         {
             Ok(handle) => {

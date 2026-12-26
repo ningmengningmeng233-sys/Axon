@@ -61,7 +61,7 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
         .map_err(|e| AppError::Io(format!("无法定位当前程序路径: {}", e)))?;
     let desktop = dirs::desktop_dir()
         .ok_or_else(|| AppError::Io("未能找到桌面目录，请手动解压到非临时文件夹".into()))?;
-    let target_dir = desktop.join("智枢试验版");
+    let target_dir = desktop.join("智枢");
     fs::create_dir_all(&target_dir)?;
 
     #[cfg(target_os = "macos")]
@@ -98,7 +98,7 @@ pub fn copy_portable_to_desktop(data_root: Option<&Path>) -> Result<String, AppE
     let exe_name = exe
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("LingoHub.exe");
+        .unwrap_or("Axon.exe");
     let dest_exe = target_dir.join(exe_name);
     if exe != dest_exe {
         fs::copy(&exe, &dest_exe)?;
@@ -211,7 +211,7 @@ pub fn build_redacted_diagnostics(
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
-        "=== 智枢 试验版 (LingoHub Experimental) 脱敏诊断摘要 (v{}) ===",
+        "=== 智枢 (Axon) 脱敏诊断摘要 (v{}) ===",
         env!("CARGO_PKG_VERSION")
     ));
     lines.push(format!(
@@ -263,7 +263,7 @@ pub fn export_sanitized_diagnostic_bundle(
 ) -> Result<DiagnosticBundleExport, AppError> {
     let mut lines = Vec::new();
     lines.push(format!(
-        "=== 智枢 试验版 (LingoHub) 全量脱敏诊断包 (v{}) ===",
+        "=== 智枢 (Axon) 全量脱敏诊断包 (v{}) ===",
         env!("CARGO_PKG_VERSION")
     ));
     lines.push(format!(
@@ -312,7 +312,7 @@ pub fn export_sanitized_diagnostic_bundle(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let filename = format!("lingohub-diag-{}.txt", ts);
+    let filename = format!("axon-diag-{}.txt", ts);
     let dest = diag_dir.join(&filename);
     crate::config::atomic_write_bytes(&dest, full_text.as_bytes())?;
 
@@ -325,7 +325,10 @@ pub fn export_sanitized_diagnostic_bundle(
                 p.is_file()
                     && p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("lingohub-diag-") && n.ends_with(".txt"))
+                        .is_some_and(|n| {
+                            (n.starts_with("axon-diag-") || n.starts_with("lingohub-diag-"))
+                                && n.ends_with(".txt")
+                        })
             })
             .collect();
         files.sort();

@@ -511,7 +511,7 @@ impl WebQuotaUsageStore {
                     total_tokens: total,
                     cost_usd: 0.0,
                     message_count: entry.message_count,
-                    source: "lingoball".to_string(),
+                    source: "axon".to_string(),
                 });
             }
         }
@@ -552,7 +552,7 @@ mod tests {
             .unwrap();
         assert_eq!(neon.client_id, "webquota");
         assert_eq!(neon.provider, "google");
-        assert_eq!(neon.source, "lingoball");
+        assert_eq!(neon.source, "axon");
         assert_eq!(neon.cost_usd, 0.0);
         assert_eq!(neon.input_tokens, 300);
         assert_eq!(neon.output_tokens, 150);

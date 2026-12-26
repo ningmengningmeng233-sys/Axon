@@ -12,7 +12,7 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use bytes::Bytes;
 use std::collections::HashSet;
 
-fn test_mcp_service(root: &std::path::Path) -> (Arc<LingoMcpService>, Arc<AuthContext>, LogVault) {
+fn test_mcp_service(root: &std::path::Path) -> (Arc<AxonMcpService>, Arc<AuthContext>, LogVault) {
     let gate = ApprovalGate::new_default();
     let sink: Arc<dyn Fn(&ApprovalRequest) + Send + Sync> = Arc::new(|_| {});
     let lv = LogVault::new(&root.join("logs"), 100).unwrap();
@@ -20,7 +20,7 @@ fn test_mcp_service(root: &std::path::Path) -> (Arc<LingoMcpService>, Arc<AuthCo
     let drv = crate::platform::default_driver();
     let jobs = crate::fs_ops::jobs::JobManager::new(drv);
     let svc = Arc::new(
-        LingoMcpService::new(
+        AxonMcpService::new(
             root,
             false,
             crate::mcp::tools::McpToolsPolicy::default(),

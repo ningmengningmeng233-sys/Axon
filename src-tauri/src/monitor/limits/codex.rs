@@ -87,7 +87,7 @@ pub(super) async fn probe_codex(
         .get(format!("{}{}", base_url, usage_path))
         .header("Authorization", format!("Bearer {}", token))
         .header("Accept", "application/json")
-        .header("User-Agent", "LingoHub/2.0");
+        .header("User-Agent", "Axon/2.0");
     if let Some(ref acct) = account_id {
         req = req.header("chatgpt-account-id", acct);
     }

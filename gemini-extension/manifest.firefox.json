@@ -5,7 +5,7 @@
   "description": "连接智枢桌面端与浏览器：支持 Gemini 页内实时审批与额度中继，并自动汇聚全网 AI 套餐余额。",
   "browser_specific_settings": {
     "gecko": {
-      "id": "gemini-companion@lingohub.local",
+      "id": "web-bridge@axon.local",
       "strict_min_version": "142.0",
       "data_collection_permissions": {
         "required": ["none"]

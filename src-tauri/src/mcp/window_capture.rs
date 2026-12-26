@@ -55,6 +55,8 @@ pub fn is_sensitive_window(actual_title: &str, process_name: &str) -> bool {
         "roboform",
         "nordpass",
         "protonpass",
+        "axon",
+        "axon-desktop",
         "lingohub",
         "lingoball",
         "lingoball-v2",
@@ -93,6 +95,7 @@ pub fn is_sensitive_window(actual_title: &str, process_name: &str) -> bool {
         ".p12",
         "secrets.enc",
         "智枢",
+        "axon",
         "lingohub",
         "lingoball",
         "招商银行",
@@ -913,7 +916,8 @@ mod tests {
         assert!(is_sensitive_window("Vault", "Bitwarden.exe"));
         assert!(is_sensitive_window("招商银行 - Google Chrome", "chrome.exe"));
         assert!(is_sensitive_window("PayPal Checkout - Edge", "msedge.exe"));
-        assert!(is_sensitive_window("智枢 · 试验版", "LingoHub.exe"));
+        assert!(is_sensitive_window("智枢", "Axon.exe"));
+        assert!(is_sensitive_window("Some Title", "Axon.exe"));
         assert!(is_sensitive_window("Some Title", "LingoHub.exe"));
         assert!(!is_sensitive_window("README.md - Visual Studio Code", "Code.exe"));
         assert!(!is_sensitive_window("Terminal - PowerShell", "WindowsTerminal.exe"));

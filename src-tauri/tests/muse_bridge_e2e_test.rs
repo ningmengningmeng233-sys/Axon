@@ -1,18 +1,18 @@
-use lingoball_v2_lib::config::ProxyMode;
-use lingoball_v2_lib::hub::{
+use axon_desktop_lib::config::ProxyMode;
+use axon_desktop_lib::hub::{
     check_sensitive_phone_screen, parse_adb_devices_output,
     phone::parse_adb_pair_result,
     probe::{probe_hub_url, redact_probe_detail},
     tailscale::{find_tailscale_ipn_exe, resume_stopped_client_detailed},
 };
-use lingoball_v2_lib::mcp::{
+use axon_desktop_lib::mcp::{
     server::start_mcp_http_server,
     tools::TOOL_NAMES,
 };
-use lingoball_v2_lib::monitor::tokscale::normalize_client_id;
-use lingoball_v2_lib::security::approval::ApprovalGate;
-use lingoball_v2_lib::tunnel::TunnelState;
-use lingoball_v2_lib::{
+use axon_desktop_lib::monitor::tokscale::normalize_client_id;
+use axon_desktop_lib::security::approval::ApprovalGate;
+use axon_desktop_lib::tunnel::TunnelState;
+use axon_desktop_lib::{
     build_ball_menu_state_from_tunnel, prepare_drop_send_muse, AppRuntimeState,
 };
 use serde_json::{json, Value};
@@ -200,7 +200,7 @@ async fn muse_mcp_http_modes_fingerprint_quiz_dropped_files_and_owner_notes_e2e(
     );
 
     // Anonymous requests (remote_ip=None, user_agent=None) must share stable bucket without multiplying entries
-    let anon_engine = lingoball_v2_lib::mcp::bridge_fingerprint::BridgeFingerprintEngine::new(None);
+    let anon_engine = axon_desktop_lib::mcp::bridge_fingerprint::BridgeFingerprintEngine::new(None);
     let call_bytes = br#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"workspace_info","arguments":{}}}"#;
     anon_engine.observe_mcp_http(None, None, None, None, false, Some(call_bytes));
     anon_engine.observe_mcp_http(None, None, None, None, false, Some(call_bytes));
@@ -440,8 +440,8 @@ async fn muse_full_auto_redlines_and_kill_switch_e2e() {
         "hello muse"
     );
 
-    // 2. Redline: .lingo/rules.md still requires explicit approval (denied here)
-    let lingo_res: Value = client
+    // 2. Redline: .axon/rules.md still requires explicit approval (denied here)
+    let axon_res: Value = client
         .post(&mcp_url)
         .header("Accept", "application/json")
         .json(&json!({
@@ -450,7 +450,7 @@ async fn muse_full_auto_redlines_and_kill_switch_e2e() {
             "method": "tools/call",
             "params": {
                 "name": "write_file",
-                "arguments": { "path": ".lingo/rules.md", "content": "bypass" }
+                "arguments": { "path": ".axon/rules.md", "content": "bypass" }
             }
         }))
         .send()
@@ -459,8 +459,8 @@ async fn muse_full_auto_redlines_and_kill_switch_e2e() {
         .json()
         .await
         .unwrap();
-    assert_eq!(lingo_res["result"]["isError"], true);
-    assert!(!ws.path().join(".lingo/rules.md").exists());
+    assert_eq!(axon_res["result"]["isError"], true);
+    assert!(!ws.path().join(".axon/rules.md").exists());
 
     // 3. Redline: window_screenshot is never auto-approved
     let shot_res: Value = client

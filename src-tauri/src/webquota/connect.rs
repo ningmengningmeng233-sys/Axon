@@ -55,8 +55,8 @@ pub fn manifest_path_for(config_path: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("model-connections.json");
     match config_path.parent() {
-        Some(parent) => parent.join(format!("{}.lingohub-meta.json", file_name)),
-        None => PathBuf::from(format!("{}.lingohub-meta.json", file_name)),
+        Some(parent) => parent.join(format!("{}.axon-meta.json", file_name)),
+        None => PathBuf::from(format!("{}.axon-meta.json", file_name)),
     }
 }
 
@@ -213,7 +213,7 @@ pub fn preview_revert_antigravity_with_coord(
 fn isolated_compat_state_root(config_path: &Path) -> PathBuf {
     let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
     let grand = parent.parent().unwrap_or(parent);
-    grand.join(".lingohub-tx-state")
+    grand.join(".axon-tx-state")
 }
 
 #[cfg(test)]
@@ -481,14 +481,14 @@ mod tests {
         assert_eq!(updated.len(), 3);
         assert_eq!(updated[0]["id"], "existing-custom-1");
         assert_eq!(updated[0]["apiKey"], "sk-existing");
-        assert_eq!(updated[1]["id"], "lingohub-webquota-gemini-4-neon");
+        assert_eq!(updated[1]["id"], "axon-webquota-gemini-4-neon");
         assert_eq!(updated[1]["baseUrl"], "http://127.0.0.1:18084/v1");
         assert_eq!(updated[1]["apiKey"], "local-key-xyz");
         assert_eq!(updated[1]["contextTokens"], 1_000_000);
         assert_eq!(updated[1]["providerContextTokens"], 1_000_000);
         assert_eq!(updated[1]["supportsImages"], true);
 
-        // Idempotent re-connect replaces previous lingohub-webquota-* without duplicating
+        // Idempotent re-connect replaces previous axon-webquota-* without duplicating
         let res2 = connect_antigravity_at_with_state(
             &state_dir,
             &cfg_path,
@@ -567,8 +567,8 @@ mod tests {
         assert_eq!(
             plan.to_remove,
             vec![
-                "lingohub-webquota-gemini-4-neon".to_string(),
-                "lingohub-webquota-gemini-4-hydrogen".to_string()
+                "axon-webquota-gemini-4-neon".to_string(),
+                "axon-webquota-gemini-4-hydrogen".to_string()
             ]
         );
         assert_eq!(plan.to_keep_user_count, 2);
@@ -647,11 +647,11 @@ mod tests {
         assert!(plan.can_revert);
         assert_eq!(
             plan.to_remove,
-            vec!["lingohub-webquota-gemini-4-hydrogen".to_string()]
+            vec!["axon-webquota-gemini-4-hydrogen".to_string()]
         );
         assert_eq!(plan.to_keep_user_count, 1);
         assert_eq!(plan.conflicts.len(), 1);
-        assert_eq!(plan.conflicts[0].id, "lingohub-webquota-gemini-4-neon");
+        assert_eq!(plan.conflicts[0].id, "axon-webquota-gemini-4-neon");
         assert!(!plan.conflicts[0].reason.contains("local-key-1"));
 
         // Revert without confirming conflict -> removes only hydrogen, preserves neon
@@ -665,17 +665,17 @@ mod tests {
         assert!(res1.applied);
         assert_eq!(
             res1.removed,
-            vec!["lingohub-webquota-gemini-4-hydrogen".to_string()]
+            vec!["axon-webquota-gemini-4-hydrogen".to_string()]
         );
         assert_eq!(
             res1.preserved_conflicts,
-            vec!["lingohub-webquota-gemini-4-neon".to_string()]
+            vec!["axon-webquota-gemini-4-neon".to_string()]
         );
 
         let after1: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         assert_eq!(after1.len(), 2);
         assert_eq!(after1[0]["id"], "user-a");
-        assert_eq!(after1[1]["id"], "lingohub-webquota-gemini-4-neon");
+        assert_eq!(after1[1]["id"], "axon-webquota-gemini-4-neon");
         assert_eq!(after1[1]["displayName"], "My Edited Neon");
 
         // Now preview again and explicitly confirm the conflict ID
@@ -684,7 +684,7 @@ mod tests {
         assert!(plan2.to_remove.is_empty());
         assert_eq!(plan2.conflicts.len(), 1);
 
-        let confirm = vec!["lingohub-webquota-gemini-4-neon".to_string()];
+        let confirm = vec!["axon-webquota-gemini-4-neon".to_string()];
         let res2 = revert_antigravity_with_options_at_with_state(
             &state_dir,
             &cfg_path,
@@ -695,7 +695,7 @@ mod tests {
         assert!(res2.applied);
         assert_eq!(
             res2.removed,
-            vec!["lingohub-webquota-gemini-4-neon".to_string()]
+            vec!["axon-webquota-gemini-4-neon".to_string()]
         );
         assert!(res2.preserved_conflicts.is_empty());
 
@@ -749,8 +749,8 @@ mod tests {
         let client_dir = tmp.path().join("AGY Lab");
         fs::create_dir_all(&client_dir).unwrap();
         let cfg_path = client_dir.join("model-connections.json");
-        let bak_old = client_dir.join("model-connections.json.bak-lingohub-1000000000001");
-        let bak_new = client_dir.join("model-connections.json.bak-lingohub-1000000000002");
+        let bak_old = client_dir.join("model-connections.json.bak-axon-1000000000001");
+        let bak_new = client_dir.join("model-connections.json.bak-axon-1000000000002");
 
         fs::write(&cfg_path, b"[{\"id\":\"user-added-later\"}]").unwrap();
         fs::write(&bak_old, b"[{\"id\":\"older-backup\"}]").unwrap();
@@ -771,7 +771,7 @@ mod tests {
         let unchanged: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         assert_eq!(unchanged[0]["id"], "user-added-later");
 
-        // Explicit legacy restore overwrites with latest .bak-lingohub-* backup
+        // Explicit legacy restore overwrites with latest .bak-axon-* (or legacy .bak-lingohub-*) backup
         let restored = restore_legacy_backup_at_with_state(&state_dir, &cfg_path).unwrap();
         assert!(restored);
         let content: Vec<Value> = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();

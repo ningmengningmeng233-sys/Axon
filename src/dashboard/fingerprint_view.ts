@@ -324,7 +324,7 @@ export function speedTimelineSvg(
 }
 
 export const copyClipboardText = writeClipboardText;
-const HIDDEN_STORE_KEY = 'lingohub.fp.hiddenEndpoints';
+const HIDDEN_STORE_KEY = 'axon.fp.hiddenEndpoints';
 const AUTH_FAIL_RE = /401|403|invalid_api_key|invalid api key|authentication|unauthorized|expired|revoked|密钥无效|未授权|授权\s*token/i;
 const QUOTA_FAIL_RE = /402|1113|1008|1005|insufficient_quota|insufficient_balance|insufficient balance|exceed quota|no resource package|quota|余额不足|欠费|无可用资源包|额度已耗尽/i;
 

@@ -38,7 +38,7 @@ $Candidates += @(
     (Join-Path $env:LOCALAPPDATA "Programs\Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
     (Join-Path $env:ProgramFiles "Token Monitor\resources\app.asar.unpacked\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
     (Join-Path $env:APPDATA "npm\node_modules\@tokscale\cli-win32-x64-msvc\bin\tokscale.exe"),
-    (Join-Path $env:LOCALAPPDATA "LingoHub\bin\tokscale.exe"),
+    (Join-Path $env:LOCALAPPDATA "Axon\bin\tokscale.exe"),
     (Join-Path $RepoRoot "src-tauri\target\release\bin\tokscale.exe")
 )
 

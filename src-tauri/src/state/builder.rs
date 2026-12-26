@@ -13,7 +13,7 @@ use crate::mcp::{
     bridge_fingerprint::BridgeFingerprintEngine,
     owner_notes::OwnerNotesQueue,
     server::PinkyProxyRuntime,
-    tools::{LingoMcpService, McpToolsPolicy},
+    tools::{AxonMcpService, McpToolsPolicy},
 };
 use crate::monitor::MonitorEngine;
 use crate::platform::registry::WindowRegistry;
@@ -68,7 +68,7 @@ struct AssembleStateParams {
 fn assemble_state(p: AssembleStateParams) -> Result<AppRuntimeState, AppError> {
     p.ext.attach_monitor(&p.monitor);
 
-    let mcp_service = Arc::new(LingoMcpService::new_with_token_stats(
+    let mcp_service = Arc::new(AxonMcpService::new_with_token_stats(
         p.guard.canonical_root(),
         p.read_only,
         p.mcp_policy,
@@ -161,7 +161,7 @@ impl AppRuntimeState {
         }));
 
         let tmp_dir = std::env::temp_dir().join(format!(
-            "lingoball_v2_runtime_{}",
+            "axon_desktop_runtime_{}",
             uuid::Uuid::new_v4()
         ));
         let log_vault = LogVault::new(&tmp_dir.join("logs"), 200).expect("LogVault");
@@ -221,7 +221,7 @@ impl AppRuntimeState {
             pinky_proxy: Arc::new(PinkyProxyRuntime::default()),
             ext,
         })
-        .expect("LingoMcpService")
+        .expect("AxonMcpService")
     }
 
     pub fn init_for_app(paths: AppDataPaths) -> Result<Self, AppError> {
@@ -229,7 +229,7 @@ impl AppRuntimeState {
         let mut cfg = AppConfig::load_or_default(&paths.config_file)?;
         if crate::config::migrate_legacy_background_image(&mut cfg, &paths) {
             if let Err(err) = cfg.save(&paths.config_file) {
-                eprintln!("LingoHub legacy background migration save failed: {}", err);
+                eprintln!("Axon legacy background migration save failed: {}", err);
             }
         }
         let remote_config = Arc::new(crate::remote_config::RemoteConfigManager::load_cached(
@@ -244,7 +244,7 @@ impl AppRuntimeState {
         let (mut bundle, needs_reauth) = load_or_rotate_secrets(secrets_store.as_ref())?;
         if ensure_webquota_secrets(&mut bundle) {
             if let Err(err) = secrets_store.save(&bundle) {
-                eprintln!("LingoHub webquota secrets persist failed: {}", err);
+                eprintln!("Axon webquota secrets persist failed: {}", err);
             }
         }
         let loaded_limit_creds = secrets_store
@@ -268,7 +268,7 @@ impl AppRuntimeState {
             Some(paths.monitor_cache_file()),
             cfg.monitor.currency,
         ));
-        monitor.sync_lingoball_today_tokens(token_stats.snapshot().today.total_tokens);
+        monitor.sync_axon_today_tokens(token_stats.snapshot().today.total_tokens);
         let tunnel_manager = TunnelManager::new();
         tunnel_manager.set_auto_reconnect(cfg.auto_reconnect_tunnel);
 

@@ -858,6 +858,7 @@ async fn spawn_and_wait_ready(
         cmd.process_group(0);
         // Pass read end fd into child environment/inheritance while keeping write end in parent.
         let raw_read = read_fd.into_raw_fd();
+        cmd.env("AXON_PARENT_LIVENESS_FD", raw_read.to_string());
         cmd.env("LINGOHUB_PARENT_LIVENESS_FD", raw_read.to_string());
         Some((write_fd, raw_read))
     };

@@ -709,18 +709,18 @@ pub fn phone_inspect_screen(
 
     let _ = run_cmd_timeout(
         &adb,
-        &["-s", &serial, "shell", "uiautomator", "dump", "/sdcard/.lingo_ui.xml"],
+        &["-s", &serial, "shell", "uiautomator", "dump", "/sdcard/.axon_ui.xml"],
         Duration::from_secs(6),
     );
     let ui_xml = run_cmd_timeout(
         &adb,
-        &["-s", &serial, "shell", "cat", "/sdcard/.lingo_ui.xml"],
+        &["-s", &serial, "shell", "cat", "/sdcard/.axon_ui.xml"],
         Duration::from_secs(4),
     )
     .unwrap_or_default();
     let _ = run_cmd_timeout(
         &adb,
-        &["-s", &serial, "shell", "rm", "-f", "/sdcard/.lingo_ui.xml"],
+        &["-s", &serial, "shell", "rm", "-f", "/sdcard/.axon_ui.xml"],
         Duration::from_secs(2),
     );
 

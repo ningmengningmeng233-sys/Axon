@@ -1,11 +1,11 @@
 import type { BallServiceLight, HubServiceProfile } from './ipc/types.ts';
 
 /**
- * 前端构建渠道单一真源（全前端唯一允许读取 `__LINGO_PUBLIC_DIST__` 的模块）。
+ * 前端构建渠道单一真源（全前端唯一允许读取 `__AXON_PUBLIC_DIST__` 的模块）。
  * Vite `define` 在构建期将其折叠为布尔常量以支持死代码消除（DCE）。
  */
 export const IS_PUBLIC_DIST: boolean =
-  typeof __LINGO_PUBLIC_DIST__ !== 'undefined' && __LINGO_PUBLIC_DIST__;
+  typeof __AXON_PUBLIC_DIST__ !== 'undefined' && __AXON_PUBLIC_DIST__;
 
 export function isPrivateServiceId(serviceId: string): boolean {
   if (IS_PUBLIC_DIST) return false;

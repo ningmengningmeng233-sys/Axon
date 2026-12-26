@@ -1,14 +1,14 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 跨浏览器 MV3 内容脚本入口：在 https://gemini.google.com/* 下按模块加载 closed Shadow DOM 控制台
 
 (async () => {
-  if (globalThis.__LINGOHUB_GEMINI_OVERLAY_BOOTED__) return;
-  globalThis.__LINGOHUB_GEMINI_OVERLAY_BOOTED__ = true;
+  if (globalThis.__AXON_WEB_BRIDGE_OVERLAY_BOOTED__) return;
+  globalThis.__AXON_WEB_BRIDGE_OVERLAY_BOOTED__ = true;
 
   const ext = globalThis.browser ?? globalThis.chrome;
   if (!ext?.runtime?.getURL) return;
 
-  const CHANNEL = "lingohub-gemini-v1";
+  const CHANNEL = "axon-web-bridge-v1";
 
   function sendRuntimeMessage(payload) {
     if (globalThis.browser?.runtime?.sendMessage) {
@@ -41,8 +41,8 @@
   }
 
   // 默认严格关闭自动跳过网页权限确认，开启前必须在页面内勾选风险告知
-  const SKIP_KEY = "lingohub_gemini_skip_web_consent_v2";
-  const CONNECTOR_NAME_KEY = "lingohub_gemini_connector_name";
+  const SKIP_KEY = "axon_web_bridge_skip_web_consent_v2";
+  const CONNECTOR_NAME_KEY = "axon_web_bridge_connector_name";
 
   function storageGetRaw(key, fallback) {
     const area = ext?.storage?.local;
@@ -127,7 +127,7 @@
     const mod = await (globalThis.browser?.runtime?.getURL
       ? import(browser.runtime.getURL("bridge_overlay.js"))
       : import(chrome.runtime.getURL("bridge_overlay.js")));
-    mod.mountLingoHubOverlay({ transport, shadowMode: "closed" });
+    mod.mountAxonOverlay({ transport, shadowMode: "closed" });
   } catch (err) {
     console.error("[智枢] 挂载页内控制台失败：", err);
   }

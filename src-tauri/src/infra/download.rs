@@ -21,7 +21,7 @@ pub async fn download_verified_binary(
             if let Ok(c) = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(120))
-                .user_agent("LingoHub/2.0")
+                .user_agent("Axon/2.0")
                 .proxy(px)
                 .build()
             {
@@ -33,7 +33,7 @@ pub async fn download_verified_binary(
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
-            .user_agent("LingoHub/2.0")
+            .user_agent("Axon/2.0")
             .no_proxy()
             .build()
             .map_err(|e| format!("初始化下载客户端失败: {}", e))?,

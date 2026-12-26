@@ -1,4 +1,4 @@
-//! Network hygiene & OS socket hardening primitives shared across LingoHub:
+//! Network hygiene & OS socket hardening primitives shared across Axon:
 //! - Windows `SO_EXCLUSIVEADDRUSE` TCP listener binding (anti port-hijacking)
 //! - Complete 45-header reverse-proxy sanitization (credentials, proxy-chain spoofing, hop-by-hop framing)
 //! - Order-preserving `NO_PROXY` merge that preserves existing user bypass lists (e.g. Tailscale / Clash)
@@ -153,6 +153,7 @@ pub fn is_credential_or_identity_header(lower: &str) -> bool {
             | "x-access-token"
             | "x-authorization"
             | "x-api-token"
+            | "x-axon-token"
             | "x-lingo-token"
             | "cf-access-token"
             | "cf-access-jwt-assertion"
@@ -222,7 +223,7 @@ pub fn should_strip_relay_request_header(lower: &str, connection_tokens: &[Strin
 
 /// Reverse-proxy gatekeeper request header filter: strips proxy-chain spoofing,
 /// Cloudflare Access tokens, and hop-by-hop/framing headers while allowing the
-/// gatekeeper itself to filter `cookie` (`lingo_gate_sess=`) and forward upstream app auth.
+/// gatekeeper itself to filter `cookie` (`axon_gate_sess=` / `lingo_gate_sess=`) and forward upstream app auth.
 pub fn should_strip_gatekeeper_request_header(lower: &str, connection_tokens: &[String]) -> bool {
     is_proxy_chain_spoof_header(lower)
         || is_hop_by_hop_or_framing_header(lower)
@@ -233,6 +234,7 @@ pub fn should_strip_gatekeeper_request_header(lower: &str, connection_tokens: &[
                 | "cf-access-client-id"
                 | "cf-access-client-secret"
                 | "proxy-authorization"
+                | "x-axon-token"
                 | "x-lingo-token"
         )
         || connection_tokens.iter().any(|t| t == lower)

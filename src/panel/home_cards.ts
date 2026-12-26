@@ -574,8 +574,8 @@ export function initHomeCards(ctx: PanelCtx): void {
       viewState.kind === 'ready' || viewState.kind === 'error_with_snapshot' || viewState.kind === 'loading'
         ? (stats.total_tokens > 0 ? stats.total_tokens : (curPer === 'today' ? (mcpScope?.total_tokens ?? 0) : 0))
         : 0;
-    const savedTokens = monSnap.kpis.lingoball_saved_tokens || (mcpScope?.saved_tokens ?? 0);
-    const mcpCalls = monSnap.kpis.lingoball_calls || (mcpScope?.call_count ?? 0);
+    const savedTokens = monSnap.kpis.axon_saved_tokens || (mcpScope?.saved_tokens ?? 0);
+    const mcpCalls = monSnap.kpis.axon_calls || (mcpScope?.call_count ?? 0);
     const rate = Math.round(s.tok?.rate_tok_per_min ?? 0);
 
     const refreshBtn = buttonById('btn-refresh-monitor');
@@ -1250,7 +1250,7 @@ export function initHomeCards(ctx: PanelCtx): void {
     const secretInput = mk('input');
     secretInput.type = 'password';
     secretInput.placeholder = item.placeholder;
-    const baseUrlStorageKey = `lingohub.v2.limitBaseUrl.${item.id}`;
+    const baseUrlStorageKey = `axon.v2.limitBaseUrl.${item.id}`;
     let baseUrlInput: HTMLInputElement | null = null;
     if (item.needsBaseUrl) {
       baseUrlInput = mk('input');

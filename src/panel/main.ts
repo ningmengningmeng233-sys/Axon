@@ -118,7 +118,7 @@ function initPanelUi(): void {
     syncBallSize(cfg.ball_size);
 
     const appVer = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.3.0';
-    const verText = snap.is_portable ? `智枢 试验版 v${appVer}（绿色便携）` : `智枢 试验版 v${appVer}`;
+    const verText = snap.is_portable ? `智枢 v${appVer}（绿色便携）` : `智枢 v${appVer}`;
     setTxt('ver-label', verText);
     setTxt('sidebar-ver-label', verText);
 
@@ -414,8 +414,8 @@ function initPanelUi(): void {
     });
   }
 
-  evOn(window, 'error', (ev) => console.error('[LingoHub panel error]', ev.message));
-  evOn(window, 'unhandledrejection', (ev) => console.error('[LingoHub panel rejection]', ev.reason));
+  evOn(window, 'error', (ev) => console.error('[Axon panel error]', ev.message));
+  evOn(window, 'unhandledrejection', (ev) => console.error('[Axon panel rejection]', ev.reason));
 }
 
 if (typeof document !== 'undefined') {

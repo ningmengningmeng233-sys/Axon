@@ -1,7 +1,7 @@
 #[cfg(feature = "private-ext")]
 mod imp {
     use crate::config::{AppConfig, AppDataPaths, SecretsBundle};
-    use crate::mcp::{auth::AuthContext, server::HttpExtension, tools::LingoMcpService};
+    use crate::mcp::{auth::AuthContext, server::HttpExtension, tools::AxonMcpService};
     use crate::monitor::MonitorEngine;
     use std::path::Path;
     use std::sync::Arc;
@@ -64,7 +64,7 @@ mod imp {
         pub(crate) fn build_mcp_http_extension(
             &self,
             auth: Arc<AuthContext>,
-            mcp_service: Arc<LingoMcpService>,
+            mcp_service: Arc<AxonMcpService>,
         ) -> Option<Arc<dyn HttpExtension>> {
             Some(Arc::new(
                 crate::webquota::relay::WebQuotaRemoteExtension::new(
@@ -92,7 +92,7 @@ mod imp {
 #[cfg(not(feature = "private-ext"))]
 mod imp {
     use crate::config::{AppConfig, AppDataPaths, SecretsBundle};
-    use crate::mcp::{auth::AuthContext, server::HttpExtension, tools::LingoMcpService};
+    use crate::mcp::{auth::AuthContext, server::HttpExtension, tools::AxonMcpService};
     use crate::monitor::MonitorEngine;
     use std::path::Path;
     use std::sync::Arc;
@@ -118,7 +118,7 @@ mod imp {
         pub(crate) fn build_mcp_http_extension(
             &self,
             _auth: Arc<AuthContext>,
-            _mcp_service: Arc<LingoMcpService>,
+            _mcp_service: Arc<AxonMcpService>,
         ) -> Option<Arc<dyn HttpExtension>> {
             None
         }

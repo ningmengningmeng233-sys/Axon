@@ -460,23 +460,32 @@ fn v23_config_defaults_and_legacy_json_compat() {
 }
 
 #[test]
-fn empty_new_lingohub_dir_does_not_shadow_legacy_lingoball_v2_data() {
+fn empty_axon_or_lingohub_dir_does_not_shadow_legacy_data_roots() {
     let base = tempfile::tempdir().unwrap();
-    let legacy = base.path().join("LingoBall-v2");
-    let new_dir = base.path().join("LingoHub");
-    std::fs::create_dir_all(&legacy).unwrap();
-    std::fs::create_dir_all(&new_dir).unwrap();
+    // Fresh install defaults to Axon
+    assert_eq!(resolve_non_portable_data_root(base.path()), base.path().join("Axon"));
 
-    // Empty LingoHub directory (e.g. created by audit/build) must NOT shadow legacy LingoBall-v2!
-    assert_eq!(resolve_non_portable_data_root(base.path()), legacy);
+    let legacy_lb = base.path().join("LingoBall-v2");
+    let legacy_lh = base.path().join("LingoHub");
+    let axon_dir = base.path().join("Axon");
+    std::fs::create_dir_all(&legacy_lb).unwrap();
+    std::fs::create_dir_all(&legacy_lh).unwrap();
+    std::fs::create_dir_all(&axon_dir).unwrap();
 
-    // Once LingoHub has actual config.json (or secrets.enc), LingoHub takes precedence
-    std::fs::write(new_dir.join("config.json"), b"{}").unwrap();
-    assert_eq!(resolve_non_portable_data_root(base.path()), new_dir);
+    // Empty Axon / LingoHub directories must NOT shadow legacy LingoBall-v2!
+    assert_eq!(resolve_non_portable_data_root(base.path()), legacy_lb);
 
-    std::fs::remove_file(new_dir.join("config.json")).unwrap();
-    std::fs::write(new_dir.join("secrets.enc"), b"enc").unwrap();
-    assert_eq!(resolve_non_portable_data_root(base.path()), new_dir);
+    // Real data in LingoHub takes precedence over LingoBall-v2 when Axon is still empty
+    std::fs::write(legacy_lh.join("config.json"), b"{}").unwrap();
+    assert_eq!(resolve_non_portable_data_root(base.path()), legacy_lh);
+
+    // Once Axon has actual config.json (or secrets.enc), Axon takes top precedence
+    std::fs::write(axon_dir.join("config.json"), b"{}").unwrap();
+    assert_eq!(resolve_non_portable_data_root(base.path()), axon_dir);
+
+    std::fs::remove_file(axon_dir.join("config.json")).unwrap();
+    std::fs::write(axon_dir.join("secrets.enc"), b"enc").unwrap();
+    assert_eq!(resolve_non_portable_data_root(base.path()), axon_dir);
 }
 
 #[test]

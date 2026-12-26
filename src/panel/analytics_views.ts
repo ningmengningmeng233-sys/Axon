@@ -1030,7 +1030,7 @@ export function renderModelsDeepView(
     const speedPart = m.ms_per_1k_tokens ? ` · ${Math.round(m.ms_per_1k_tokens)}ms/1k` : '';
     const subMeta = mk('div', 'j3');
     subMeta.append(mk('span', undefined, `${m.message_count} 次调用 · 缓存命中 ${hitPct}%${speedPart}`));
-    if (callbacks.onOpenFingerprint && m.client_id !== 'lingoball' && m.model !== 'mcp-bridge') {
+    if (callbacks.onOpenFingerprint && m.client_id !== 'axon' && m.model !== 'mcp-bridge') {
       const fpBtn = domBtn('z3', '模型验真 ↗', (ev) => {
         ev.stopPropagation();
         callbacks.onOpenFingerprint?.(m.model, m.provider);

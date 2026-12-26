@@ -78,7 +78,7 @@ impl CustomProvider {
             toml.push_str(&format!("auth.token = \"{}\"\n", escape_toml_str(tok)));
         }
         toml.push_str(&format!(
-            "\n[[proxies]]\nname = \"lingoball-v2\"\ntype = \"http\"\nlocalIP = \"127.0.0.1\"\nlocalPort = {}\n",
+            "\n[[proxies]]\nname = \"axon\"\ntype = \"http\"\nlocalIP = \"127.0.0.1\"\nlocalPort = {}\n",
             local_port
         ));
         if let Some(dom) = custom_domain.map(str::trim).filter(|s| !s.is_empty()) {

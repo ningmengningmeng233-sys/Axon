@@ -204,7 +204,7 @@ impl WinEventWatcher {
         notify: Arc<tokio::sync::Notify>,
     ) -> Result<Self, String> {
         Self::start(
-            "lingo-winevent-fg",
+            "axon-winevent-fg",
             vec![(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)],
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             move |_ev, _hwnd, _id_obj, _id_child| {
@@ -221,7 +221,7 @@ impl WinEventWatcher {
     ) -> Result<Self, String> {
         let last_loc_emit = RefCell::new(Instant::now() - min_loc_interval);
         Self::start(
-            "lingo-winevent-avoid",
+            "axon-winevent-avoid",
             vec![
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),

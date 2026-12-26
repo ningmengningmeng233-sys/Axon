@@ -1,4 +1,4 @@
-use lingoball_v2_lib::config::*;
+use axon_desktop_lib::config::*;
 
 #[test]
 fn portable_flag_routes_all_paths_into_exe_data_dir() {
@@ -121,7 +121,7 @@ fn mcp_token_format_data_dir_portable_and_load_or_rotate_with_mock_store() {
         fn load(&self) -> Result<SecretsBundle, SecretsLoadError> {
             self.state.lock().unwrap().clone()
         }
-        fn save(&self, bundle: &SecretsBundle) -> Result<(), lingoball_v2_lib::AppError> {
+        fn save(&self, bundle: &SecretsBundle) -> Result<(), axon_desktop_lib::AppError> {
             *self.state.lock().unwrap() = Ok(bundle.clone());
             Ok(())
         }

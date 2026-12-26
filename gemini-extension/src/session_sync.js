@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
+// Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 网页额度登录状态同步控制器（默认关闭，开启后定时与 cookie 轮转时经 nativeMessaging 推送）
 // 安全规则：绝不把任何 cookie 值写入 storage 或打印到 console。
 
@@ -9,8 +9,8 @@ const ALARM_PERIODIC = "webquota-periodic-sync";
 const ALARM_SOON = "webquota-sync-soon";
 const PERIODIC_MINUTES = 10;
 const DEBOUNCE_MINUTES = 0.5;
-const CONFIG_KEY = "lingohub_webquota_sync_config_v1";
-const STATUS_KEY = "lingohub_webquota_sync_status_v1";
+const CONFIG_KEY = "axon_webquota_sync_config_v1";
+const STATUS_KEY = "axon_webquota_sync_status_v1";
 const WATCHED_COOKIES = new Set(["__Secure-1PSIDTS", "__Secure-1PSID", "OSID", "SAPISID"]);
 
 const DEFAULT_CONFIG = Object.freeze({

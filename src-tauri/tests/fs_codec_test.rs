@@ -1,4 +1,4 @@
-use lingoball_v2_lib::{fs_ops::codec::*, security::path_guard::PathGuard};
+use axon_desktop_lib::{fs_ops::codec::*, security::path_guard::PathGuard};
 
 #[test]
 fn gbk_utf16le_utf8bom_crlf_roundtrip_etag_lock_and_minified_guard() {

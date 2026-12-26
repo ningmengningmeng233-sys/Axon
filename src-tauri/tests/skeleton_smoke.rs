@@ -12,6 +12,8 @@ fn skeleton_conf_windows_assets_and_error_contract() {
     } else {
         conf_version.to_string()
     };
+    assert_eq!(conf["productName"], "Axon");
+    assert_eq!(conf["identifier"], "com.axon.desktop");
     assert_eq!(resolved_version, env!("CARGO_PKG_VERSION"));
 
     let pub_conf: serde_json::Value = serde_json::from_str(
@@ -22,6 +24,20 @@ fn skeleton_conf_windows_assets_and_error_contract() {
     let labels: Vec<&str> = conf["app"]["windows"].as_array().unwrap()
         .iter().map(|w| w["label"].as_str().unwrap()).collect();
     assert_eq!(labels, vec!["ball", "main", "approve", "dashboard", "edge-dock", "ball-menu"]);
+
+    let titles: Vec<&str> = conf["app"]["windows"].as_array().unwrap()
+        .iter().map(|w| w["title"].as_str().unwrap()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "智枢 · 悬浮球",
+            "智枢",
+            "智枢 · 安全审批",
+            "智枢 · 使用仪表板",
+            "智枢 · 侧边停靠",
+            "智枢 · 快捷菜单"
+        ]
+    );
 
     let main_win = conf["app"]["windows"]
         .as_array()
@@ -67,6 +83,6 @@ fn skeleton_conf_windows_assets_and_error_contract() {
         assert!(meta.len() > 64, "asset {} must be non-empty", rel);
     }
 
-    let err = lingoball_v2_lib::AppError::Config("bad port".into());
+    let err = axon_desktop_lib::AppError::Config("bad port".into());
     assert!(err.to_string().contains("bad port"));
 }

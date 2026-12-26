@@ -1,7 +1,7 @@
 //! 统一代理探测、回环地址判定与 reqwest HTTP 客户端工厂（零业务依赖）。
 
-pub use lingo_core::proxy::normalize_proxy_entry;
-use lingo_core::{AppError, ProxyMode};
+pub use axon_core::proxy::normalize_proxy_entry;
+use axon_core::{AppError, ProxyMode};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};

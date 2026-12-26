@@ -34,10 +34,10 @@ impl FromJoinError for AppError {
     }
 }
 
-impl FromJoinError for lingo_core::ipc_error::FusionError {
+impl FromJoinError for axon_core::ipc_error::FusionError {
     fn from_join_error(err: tokio::task::JoinError) -> Self {
-        lingo_core::ipc_error::FusionError::new(
-            lingo_core::ipc_error::FusionErrorCode::Unavailable,
+        axon_core::ipc_error::FusionError::new(
+            axon_core::ipc_error::FusionErrorCode::Unavailable,
             format!("后台任务异常终止: {}", err),
             true,
             "retry_later",
@@ -86,7 +86,7 @@ pub(crate) fn verify_env_shield_window_app_err(window: &tauri::WebviewWindow) ->
         window,
         true,
         "当前窗口无权访问可信环境与真实额度控制面",
-        lingo_core::ipc_error::FusionErrorCode::Denied,
+        axon_core::ipc_error::FusionErrorCode::Denied,
     )
     .map_err(|e| AppError::Security(e.message))
 }

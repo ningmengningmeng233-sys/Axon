@@ -1,11 +1,11 @@
 [package]
-name = "lingo-fingerprint"
+name = "axon-fingerprint"
 version.workspace = true
 edition.workspace = true
 publish = false
 
 [dependencies]
-lingo-core = { path = "../lingo-core" }
+axon-core = { path = "../axon-core" }
 dirs = "7"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "socks"] }
