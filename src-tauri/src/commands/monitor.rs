@@ -598,24 +598,33 @@ pub async fn save_custom_api_plan(
     Ok(snap.limits)
 }
 
+fn delete_custom_api_plan_inner<S: CustomPlanTxStore>(
+    store: &S,
+    monitor: &crate::monitor::MonitorEngine,
+    plan_id: &str,
+) -> Result<MonitorSnapshot, AppError> {
+    let norm_id = sanitize_custom_plan_id(plan_id).ok_or_else(|| {
+        AppError::Config("仅允许删除 webplan- 或 plan- 前缀的自定义套餐".into())
+    })?;
+
+    commit_custom_plan_delete_tx(store, &norm_id)?;
+    let _ = monitor.remove_pushed_plan_limit(&norm_id);
+
+    let mut remaining = monitor.get_snapshot().limits;
+    remaining.retain(|l| l.id != norm_id);
+    Ok(monitor.update_limits(remaining))
+}
+
 pub async fn delete_custom_api_plan(
     app: AppHandle,
     state: Arc<AppRuntimeState>,
     plan_id: String,
 ) -> Result<Vec<LimitProviderStatus>, AppError> {
-    let norm_id = sanitize_custom_plan_id(&plan_id).ok_or_else(|| {
-        AppError::Config("仅允许删除 webplan- 或 plan- 前缀的自定义套餐".into())
-    })?;
-
     let st_tx = Arc::clone(&state);
-    let id_for_tx = norm_id.clone();
-    spawn_blocking_ipc(move || commit_custom_plan_delete_tx(st_tx.as_ref(), &id_for_tx)).await?;
-
-    let _ = state.monitor.remove_pushed_plan_limit(&norm_id);
-
-    let mut remaining = state.monitor.get_snapshot().limits;
-    remaining.retain(|l| l.id != norm_id);
-    let snap = state.monitor.update_limits(remaining);
+    let snap = spawn_blocking_ipc(move || {
+        delete_custom_api_plan_inner(st_tx.as_ref(), st_tx.monitor.as_ref(), &plan_id)
+    })
+    .await?;
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
     Ok(snap.limits)
 }
@@ -1012,5 +1021,81 @@ mod tests {
         commit_custom_plan_delete_tx(&store, "plan-alpha").expect("delete ok");
         assert!(store.cfg.lock().unwrap().monitor.custom_api_plans.is_empty());
         assert!(!store.creds.lock().unwrap().contains_key("plan-alpha"));
+    }
+
+    #[test]
+    fn delete_custom_api_plan_removes_pure_webplan_from_limits_and_persisted_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let store = MockTxStore::new();
+        assert!(store.cfg.lock().unwrap().monitor.custom_api_plans.is_empty());
+
+        let engine = crate::monitor::MonitorEngine::new(
+            None,
+            Some(data_dir.clone()),
+            None,
+            crate::config::CurrencyCode::CNY,
+        );
+
+        let pushed = LimitProviderStatus {
+            id: "webplan-opendesign".into(),
+            label: "OpenDesign Cloud".into(),
+            status: "ok".into(),
+            plan_label: Some("Plus".into()),
+            windows: vec![crate::monitor::LimitWindowItem {
+                label: "7天窗口".into(),
+                used_percent: 35.0,
+                remaining_percent: 65.0,
+                reset_at_unix: None,
+                reset_text: String::new(),
+                balance_text: Some("$6.75".into()),
+                burn_rate_per_hour: None,
+            }],
+            error_message: None,
+            updated_at_ms: 1_700_000_000_000,
+            has_credential: true,
+            credential_source: "browser_push".into(),
+            unavailable_reason: None,
+            billing_mode: "subscription".into(),
+            native_balance: Some(6.75),
+            native_currency: Some("USD".into()),
+            console_url: Some("https://open-design.ai/cloud/dashboard?workspaceId=ws1".into()),
+            cred_fingerprint: None,
+        };
+        engine.upsert_pushed_plan_limit(pushed).expect("upsert");
+        assert!(data_dir.join("pushed_plans.json").is_file());
+        assert!(engine
+            .get_snapshot()
+            .limits
+            .iter()
+            .any(|l| l.id == "webplan-opendesign"));
+
+        // Built-in provider IDs must still be rejected
+        assert!(delete_custom_api_plan_inner(&store, &engine, "claude").is_err());
+
+        // Deleting a pure webplan-* card (absent from custom_api_plans) must succeed cleanly
+        let snap = delete_custom_api_plan_inner(&store, &engine, "  WEBPLAN-OPENDESIGN  ")
+            .expect("delete pure webplan ok");
+        assert!(snap.limits.iter().all(|l| l.id != "webplan-opendesign"));
+        assert!(engine.list_pushed_plan_limits().is_empty());
+
+        // Persisted pushed_plans.json must no longer contain the deleted webplan-*
+        let disk_raw = std::fs::read_to_string(data_dir.join("pushed_plans.json"))
+            .expect("read pushed_plans.json");
+        assert!(!disk_raw.contains("webplan-opendesign"));
+
+        // Restarting MonitorEngine confirms deleted webplan-* does not resurrect
+        let reloaded = crate::monitor::MonitorEngine::new(
+            None,
+            Some(data_dir),
+            None,
+            crate::config::CurrencyCode::CNY,
+        );
+        assert!(reloaded.list_pushed_plan_limits().is_empty());
+        assert!(reloaded
+            .get_snapshot()
+            .limits
+            .iter()
+            .all(|l| l.id != "webplan-opendesign"));
     }
 }

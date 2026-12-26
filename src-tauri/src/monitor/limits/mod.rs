@@ -40,6 +40,23 @@ const PROVIDERS: &[ProviderDescriptor] = &[
     ProviderDescriptor { id: "thirdparty", label: "第三方中转 API" },
 ];
 
+pub(crate) fn default_console_url_for(id: &str) -> Option<String> {
+    let raw = match id.trim().to_ascii_lowercase().as_str() {
+        "deepseek" => "https://platform.deepseek.com/usage",
+        "minimax" => "https://platform.minimaxi.com/user-center/payment/balance",
+        "zai" => "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
+        "kimi" => "https://platform.moonshot.cn/console/account",
+        "openrouter" => "https://openrouter.ai/settings/credits",
+        "claude" => "https://claude.ai/settings/usage",
+        "codex" => "https://chatgpt.com/codex/settings/usage",
+        "cursor" => "https://cursor.com/dashboard",
+        "copilot" => "https://github.com/settings/copilot",
+        "siliconflow" => "https://cloud.siliconflow.cn/account/ak",
+        _ => return None,
+    };
+    Some(raw.to_string())
+}
+
 pub fn default_unconfigured_limits() -> Vec<LimitProviderStatus> {
     PROVIDERS.iter().map(|p| unconfigured(p.id, p.label)).collect()
 }
@@ -240,6 +257,7 @@ fn fallback_with_cache(
                     billing_mode: prev.billing_mode.clone(),
                     native_balance: prev.native_balance,
                     native_currency: prev.native_currency.clone(),
+                    console_url: fresh.console_url.or_else(|| prev.console_url.clone()),
                     cred_fingerprint: fresh.cred_fingerprint.or_else(|| prev.cred_fingerprint.clone()),
                 };
             }
@@ -736,6 +754,10 @@ pub async fn refresh_all_limits_with_plans(
                     if pushed.label.trim().is_empty() && !plan_clone.label.trim().is_empty() {
                         pushed.label = plan_clone.label.clone();
                     }
+                    if pushed.console_url.is_none() {
+                        pushed.console_url =
+                            custom_plans::derive_console_url_from_endpoint(&plan_clone.endpoint_url);
+                    }
                     return pushed;
                 }
                 let mut st = make_status(
@@ -750,6 +772,8 @@ pub async fn refresh_all_limits_with_plans(
                     "browser_push".into(),
                     "unknown",
                 );
+                st.console_url =
+                    custom_plans::derive_console_url_from_endpoint(&plan_clone.endpoint_url);
                 st.unavailable_reason = Some(
                     "等待伴侣扩展同步网页额度（打开控制台后点击扩展「同步当前页套餐额度」）".into(),
                 );
@@ -845,7 +869,12 @@ pub async fn refresh_all_limits_with_plans(
                     || existing.status == "unavailable"
                     || existing.status == "unconfigured")
             {
-                *existing = pushed.clone();
+                let fallback_url = existing.console_url.clone();
+                let mut next = pushed.clone();
+                if next.console_url.is_none() {
+                    next.console_url = fallback_url;
+                }
+                *existing = next;
             }
         } else {
             results.push(pushed.clone());
@@ -903,6 +932,7 @@ fn make_status(
         billing_mode: billing_mode.into(),
         native_balance: None,
         native_currency: None,
+        console_url: default_console_url_for(id),
         cred_fingerprint: None,
     }
 }
@@ -991,6 +1021,7 @@ pub(self) mod tests {
             billing_mode: billing_mode.into(),
             native_balance: bal,
             native_currency: cur.map(|s| s.to_string()),
+            console_url: default_console_url_for(id),
             cred_fingerprint: None,
         }
     }
@@ -1381,16 +1412,21 @@ pub(self) mod tests {
             },
         ];
         let pushed_plans = vec![
-            mk_test_lim(
-                "webplan-od",
-                "OpenDesign Cloud",
-                "ok",
-                "subscription",
-                Some(25.0),
-                None,
-                Some(6.75),
-                Some("USD"),
-            ),
+            {
+                let mut od_push = mk_test_lim(
+                    "webplan-od",
+                    "OpenDesign Cloud",
+                    "ok",
+                    "subscription",
+                    Some(25.0),
+                    None,
+                    Some(6.75),
+                    Some("USD"),
+                );
+                od_push.credential_source = "browser_push".into();
+                od_push.console_url = Some("https://open-design.ai/cloud/dashboard?workspaceId=ws1".into());
+                od_push
+            },
             // Pushed snapshot with same ID as an active `auto` probe must NOT overwrite probe result
             {
                 let mut spoof = mk_test_lim(
@@ -1425,10 +1461,18 @@ pub(self) mod tests {
         let sf = res.iter().find(|r| r.id == "plan-sf-test").expect("sf present");
         assert_eq!(sf.status, "ok");
         assert_eq!(sf.native_balance, Some(88.0));
+        assert_eq!(
+            sf.console_url.as_deref(),
+            Some(format!("http://{}/", addr).as_str())
+        );
 
         let od = res.iter().find(|r| r.id == "webplan-od").expect("pushed od present");
         assert_eq!(od.status, "ok");
         assert_eq!(od.native_balance, Some(6.75));
+        assert_eq!(
+            od.console_url.as_deref(),
+            Some("https://open-design.ai/cloud/dashboard?workspaceId=ws1")
+        );
 
         let dsh = res.iter().find(|r| r.id == "dsh-prov-keep").expect("dsh preserved");
         assert_eq!(dsh.native_balance, Some(12.0));

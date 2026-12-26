@@ -4,7 +4,13 @@
 // - 仅普通网页本地预览（http/file）动态加载 ./mock_fixtures.js，正式扩展包无需打包假数据。
 
 import * as realApi from "./api.js";
-import { syncActiveTabPlanQuota as syncPlanFromActiveTab } from "./plan_sync.js";
+import {
+  inspectActiveTabForBinding,
+  removeBoundPlanSite,
+  syncActiveTabPlanQuota as syncPlanFromActiveTab,
+  syncPlanQuotaFromTab,
+  upsertBoundPlanSite,
+} from "./plan_sync.js";
 
 const PROTO = globalThis.location?.protocol ?? "";
 export const IS_EXTENSION = PROTO === "moz-extension:" || PROTO === "chrome-extension:";
@@ -240,6 +246,8 @@ export async function syncWebQuotaNow() {
   return sendBackgroundSyncOp("webquota.sync_now");
 }
 
+let previewBoundPlanSites = [];
+
 export async function syncActiveTabPlanQuota() {
   if (!IS_LIVE) {
     return {
@@ -254,9 +262,83 @@ export async function syncActiveTabPlanQuota() {
       ],
       native_balance: 6.75,
       native_currency: "USD",
+      console_url: "https://open-design.ai/billing",
+      adapter_hint: "opendesign",
+      origin: "https://open-design.ai",
       updated_at_ms: Date.now(),
       summary: "OpenDesign Cloud (Plus) · 7天窗口 已用 100% / 5h 窗口 已用 60% / API 钱包 $6.75",
     };
   }
   return syncPlanFromActiveTab();
+}
+
+export async function syncPlanQuotaForTab(tabInfo) {
+  if (!IS_LIVE) {
+    return syncActiveTabPlanQuota();
+  }
+  const ext = globalThis.browser ?? globalThis.chrome;
+  return syncPlanQuotaFromTab({
+    ext,
+    tabId: tabInfo.tabId,
+    tabUrl: tabInfo.consoleUrl,
+    tabTitle: tabInfo.title ?? "",
+  });
+}
+
+export async function getActiveTabForPlanBind() {
+  if (!IS_LIVE) {
+    return {
+      tabId: 1,
+      origin: "https://open-design.ai",
+      consoleUrl: "https://open-design.ai/billing",
+      host: "open-design.ai",
+      title: "OpenDesign Cloud",
+      originPattern: "https://open-design.ai/*",
+      isHttps: true,
+    };
+  }
+  return inspectActiveTabForBinding();
+}
+
+export async function listBoundPlanSites() {
+  if (!IS_LIVE) return structuredClone(previewBoundPlanSites);
+  const res = await sendBackgroundSyncOp("plan.bound_list");
+  return Array.isArray(res?.sites) ? res.sites : [];
+}
+
+export async function bindPlanSite(site) {
+  if (!IS_LIVE) {
+    previewBoundPlanSites = upsertBoundPlanSite(previewBoundPlanSites, site);
+    return { sites: structuredClone(previewBoundPlanSites) };
+  }
+  return sendBackgroundSyncOp("plan.bound_bind", { site });
+}
+
+export async function unbindPlanSite(origin) {
+  if (!IS_LIVE) {
+    previewBoundPlanSites = removeBoundPlanSite(previewBoundPlanSites, origin);
+    return { sites: structuredClone(previewBoundPlanSites) };
+  }
+  return sendBackgroundSyncOp("plan.bound_unbind", { origin });
+}
+
+export async function syncBoundPlanSite(origin) {
+  if (!IS_LIVE) {
+    const found = previewBoundPlanSites.find((s) => s.origin === origin);
+    if (!found) return { ok: false, skipped: true, reason: "not_bound", sites: structuredClone(previewBoundPlanSites) };
+    const now = Date.now();
+    previewBoundPlanSites = upsertBoundPlanSite(previewBoundPlanSites, {
+      ...found,
+      lastSyncedAt: now,
+      lastSummary: found.lastSummary || "预览模式已同步",
+      lastError: "",
+    });
+    return {
+      ok: true,
+      skipped: false,
+      site: structuredClone(previewBoundPlanSites.find((s) => s.origin === origin)),
+      sites: structuredClone(previewBoundPlanSites),
+    };
+  }
+  return sendBackgroundSyncOp("plan.bound_sync_one", { origin });
 }

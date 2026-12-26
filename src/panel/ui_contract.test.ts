@@ -4298,3 +4298,275 @@ test('custom API plan IPC signatures, helpers, and browser_push/panel UI contrac
   assert.equal(applied.draft.remaining_path, 'data.remaining');
   assert.equal(applied.draft.unit, 'credits');
 });
+
+test('console_url guard, home 原站/移除 buttons, and settings 快捷预设 + <details> cURL collapse', async () => {
+  const {
+    applyCustomPlanPreset,
+    initHomeCards,
+    isSafeConsoleUrl,
+    OPENDESIGN_DASHBOARD_URL,
+  } = await import('./home_cards.ts');
+  const ctxMod = await import('./ctx.ts');
+  const typesSrc = readFileSync(new URL('../shared/ipc/types.ts', import.meta.url), 'utf8');
+  const panelCss = readFileSync(new URL('./panel.css', import.meta.url), 'utf8');
+  const dashSrc = readDashboardSources();
+
+  assert.match(typesSrc, /export interface LimitProviderStatus[\s\S]*?console_url\?:\s*string\s*\|\s*null;/);
+  assert.ok(dashSrc.includes('LimitProviderStatus'));
+  assert.doesNotMatch(panelCss.slice(panelCss.indexOf('.cp-grid')), /#[0-9a-fA-F]{3,8}\b|rgba?\(/);
+
+  // URL guard matrix
+  assert.equal(isSafeConsoleUrl('https://open-design.ai/cloud/dashboard?workspaceId=ws_1'), true);
+  assert.equal(isSafeConsoleUrl('http://127.0.0.1:8080/console'), true);
+  assert.equal(isSafeConsoleUrl('http://localhost:3000'), true);
+  assert.equal(isSafeConsoleUrl('http://localhost'), true);
+  assert.equal(isSafeConsoleUrl('http://example.com/admin'), false);
+  assert.equal(isSafeConsoleUrl('http://127.0.0.1.evil.com/'), false);
+  assert.equal(isSafeConsoleUrl('https://user:pass@open-design.ai'), false);
+  assert.equal(isSafeConsoleUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeConsoleUrl('data:text/html,<h1>x</h1>'), false);
+  assert.equal(isSafeConsoleUrl('file:///C:/Windows/win.ini'), false);
+  assert.equal(isSafeConsoleUrl(`https://example.com/${'a'.repeat(500)}`), false);
+  assert.equal(isSafeConsoleUrl(null), false);
+  assert.equal(isSafeConsoleUrl(''), false);
+
+  // Quick preset helpers
+  const sf = applyCustomPlanPreset('siliconflow');
+  assert.equal(sf.draft.label, '硅基流动');
+  assert.equal(sf.draft.mode, 'auto');
+  assert.equal(sf.draft.endpoint_url, 'https://api.siliconflow.cn');
+  assert.equal(sf.draft.unit, 'cny');
+  assert.equal(sf.focus, 'secret');
+
+  const na = applyCustomPlanPreset('newapi');
+  assert.equal(na.draft.mode, 'auto');
+  assert.equal(na.draft.endpoint_url, '');
+  assert.equal(na.focus, 'url');
+  assert.ok(na.urlPlaceholder.length > 0);
+
+  // Behavioral DOM test for renderLimitsCard (原站 / 移除) + settings 快捷预设 + <details class="cp-adv">
+  await withDomEnv({}, async ({ doc }) => {
+    const globals = globalThis as Record<string, unknown>;
+    const win = globals.window as Record<string, unknown>;
+    const prevOption = globals.Option;
+    const prevSel = globals.HTMLSelectElement;
+    const prevBtn = globals.HTMLButtonElement;
+    const prevDet = globals.HTMLDetailsElement;
+    const invokeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const openedUrls: string[] = [];
+    let resolveDelete: ((v: unknown) => void) | null = null;
+
+    class StubOption extends FakeDomNode {
+      value: string;
+      constructor(text: string, value = text) {
+        super('OPTION');
+        this.textContent = text;
+        this.value = value;
+      }
+    }
+
+    const limitsList = new FakeDomNode('DIV');
+    const limitsMeta = new FakeDomNode('SPAN');
+    const cardLimits = new FakeDomNode('DIV');
+    const credsSection = new FakeDomNode('DIV');
+    credsSection.className = 'settings-item';
+    credsSection.classList.add('settings-item');
+    const credsWrap = new FakeDomNode('DIV');
+    credsWrap.className = 'limit-creds-list';
+    credsSection.append(credsWrap);
+    doc.body.append(cardLimits, limitsList, limitsMeta, credsSection);
+
+    const byIdMap = new Map<string, FakeDomNode>([
+      ['limits-list', limitsList],
+      ['limits-meta', limitsMeta],
+      ['card-limits', cardLimits],
+      ['limit-creds-list', credsWrap],
+    ]);
+    (doc as unknown as { getElementById: (id: string) => FakeDomNode | null }).getElementById = (id: string) =>
+      byIdMap.get(id) ?? null;
+
+    // Provide minimal .after() and .parentElement on credsSection for renderCustomPlansHost
+    const attachDomHelpers = (node: FakeDomNode) => {
+      Object.defineProperty(node, 'parentElement', { get: () => node.parentNode, configurable: true });
+      (node as unknown as { after: (el: FakeDomNode) => void }).after = (el: FakeDomNode) => {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        el.parentNode = node.parentNode;
+        node.parentNode.children.splice(idx + 1, 0, el);
+      };
+    };
+    attachDomHelpers(credsWrap);
+    attachDomHelpers(credsSection);
+
+    // Track focus calls on created inputs
+    const focusedInputs: FakeDomNode[] = [];
+    const origCreate = doc.createElement;
+    doc.createElement = (tag: string) => {
+      const el = origCreate(tag);
+      (el as unknown as { focus: () => void }).focus = () => focusedInputs.push(el);
+      (el as unknown as { removeAttribute: (k: string) => void }).removeAttribute = (k: string) => el.attrs.delete(k);
+      const origQsa = el.querySelectorAll.bind(el);
+      el.querySelectorAll = (sel: string) => {
+        if (sel !== 'button') return origQsa(sel);
+        const out: FakeDomNode[] = [];
+        const walkBtn = (n: FakeDomNode) => {
+          for (const c of n.children) {
+            if (c.tagName === 'BUTTON') out.push(c);
+            walkBtn(c);
+          }
+        };
+        walkBtn(el);
+        return out;
+      };
+      if (tag === 'select') {
+        (el as unknown as { options: Array<{ value: string }> }).options = [];
+        const origAppend = el.append.bind(el);
+        el.append = (...nodes: FakeDomNode[]) => {
+          origAppend(...nodes);
+          const opts = (el as unknown as { options: Array<{ value: string }> }).options;
+          for (const n of nodes) {
+            if ('value' in n) opts.push(n as unknown as { value: string });
+          }
+        };
+      }
+      return el;
+    };
+
+    const prevSnap = ctxMod.monSnap;
+    try {
+      globals.Option = StubOption;
+      globals.HTMLSelectElement = FakeDomNode;
+      globals.HTMLButtonElement = FakeDomNode;
+      globals.HTMLDetailsElement = FakeDomNode;
+      win.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          invokeCalls.push({ cmd, args });
+          if (cmd === 'list_custom_api_plans') return [];
+          if (cmd === 'open_external_url') {
+            openedUrls.push(String(args?.url ?? ''));
+            return null;
+          }
+          if (cmd === 'delete_custom_api_plan') {
+            return await new Promise((resolve) => {
+              resolveDelete = resolve;
+            });
+          }
+          return null;
+        },
+      };
+
+      const ctx = {
+        shell: new FakeDomNode('DIV') as unknown as HTMLElement,
+        modulesFlow: new FakeDomNode('DIV') as unknown as HTMLElement,
+        heroTokens: new FakeDomNode('DIV') as unknown as HTMLElement,
+        s: ctxMod.createInitialPanelState(),
+        unlisteners: [],
+      };
+      initHomeCards(ctx);
+
+      const snap = createEmptyMonitorSnapshot('CNY');
+      snap.loading = false;
+      snap.limits = [
+        {
+          id: 'webplan-opendesign',
+          label: 'OpenDesign Cloud',
+          status: 'ok',
+          plan_label: 'Pro',
+          windows: [{ label: '月配额', used_percent: 20, remaining_percent: 80, reset_at_unix: null, reset_text: '月底重置', balance_text: '$16', burn_rate_per_hour: null }],
+          error_message: null,
+          updated_at_ms: Date.now(),
+          has_credential: false,
+          credential_source: 'browser_push',
+          console_url: 'https://open-design.ai/cloud/dashboard?workspaceId=ws1',
+        },
+        {
+          id: 'evil-push',
+          label: 'UnsafeSite',
+          status: 'ok',
+          plan_label: null,
+          windows: [{ label: '余额', used_percent: 10, remaining_percent: 90, reset_at_unix: null, reset_text: '—', balance_text: null, burn_rate_per_hour: null }],
+          error_message: null,
+          updated_at_ms: Date.now(),
+          has_credential: false,
+          credential_source: 'custom_plan',
+          console_url: 'javascript:alert(1)',
+        },
+      ];
+      ctxMod.setMonSnap(snap);
+      ctxMod.renderLim();
+      ctxMod.renderCreds();
+
+      const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
+      const limitNodes = walk(limitsList);
+      const openBtns = limitNodes.filter((n) => n.tagName === 'BUTTON' && n.textContent === '原站');
+      const removeBtns = limitNodes.filter((n) => n.tagName === 'BUTTON' && n.textContent === '移除');
+      assert.equal(openBtns.length, 1, 'only safe console_url renders 原站 button');
+      assert.equal(openBtns[0].title, '打开原站控制台查看明细/充值');
+      assert.equal(removeBtns.length, 1, 'only browser_push card renders 移除 button');
+      assert.match(removeBtns[0].title, /若扩展仍绑定该站，请在伴侣扩展内解绑以停止自动同步/);
+
+      // Click 原站 -> invokes open_external_url
+      openBtns[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      assert.deepEqual(openedUrls, ['https://open-design.ai/cloud/dashboard?workspaceId=ws1']);
+
+      // Click 移除 twice while in-flight -> double-click guard sends only 1 delete_custom_api_plan
+      removeBtns[0].dispatch('click');
+      removeBtns[0].dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(removeBtns[0].disabled, true);
+      assert.equal(invokeCalls.filter((c) => c.cmd === 'delete_custom_api_plan').length, 1);
+      assert.equal(invokeCalls.find((c) => c.cmd === 'delete_custom_api_plan')?.args?.planId, 'webplan-opendesign');
+      (resolveDelete as ((v: unknown) => void) | null)?.([snap.limits[1]]);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(walk(limitsList).filter((n) => n.textContent === '移除').length, 0);
+
+      // Settings quick presets at top (right after head) + collapsed <details class="cp-adv">
+      const customPlanSec = doc.body.children[doc.body.children.indexOf(credsSection) + 1];
+      const secNodes = () => walk(customPlanSec);
+      const presetBtn = (txt: string) => secNodes().find((n) => n.tagName === 'BUTTON' && n.textContent === txt)!;
+      assert.ok(customPlanSec.children[1]?.children.some((c) => c.textContent === '硅基流动'), 'presets row must be right after head');
+      assert.match(customPlanSec.children[2]?.textContent ?? '', /绑定此站自动同步/);
+
+      // 1) 硅基流动 preset prefills form, collapses cURL in <details class="cp-adv">, focuses secret
+      presetBtn('硅基流动').dispatch('click');
+      const advDetails = secNodes().find((n) => n.tagName === 'DETAILS' && n.className.includes('cp-adv'));
+      assert.ok(advDetails, 'cURL box must be wrapped in <details class="cp-adv">');
+      assert.equal((advDetails as unknown as { open?: boolean }).open, false, 'cURL <details> must start collapsed');
+      const summary = secNodes().find((n) => n.tagName === 'SUMMARY');
+      assert.equal(summary?.textContent, '高级：粘贴 F12 cURL 一键导入');
+      const inputs = secNodes().filter((n) => n.tagName === 'INPUT') as Array<FakeDomNode & { value?: string; type?: string }>;
+      assert.equal(inputs.some((i) => i.value === '硅基流动'), true);
+      assert.equal(inputs.some((i) => i.value === 'https://api.siliconflow.cn'), true);
+      const pwInput = inputs.find((i) => i.type === 'password');
+      assert.ok(pwInput && focusedInputs.includes(pwInput), '硅基流动 preset must focus secret input');
+
+      // 2) New-API 中转站 preset prefills auto mode & URL placeholder
+      presetBtn('New-API 中转站').dispatch('click');
+      const inputsAfterNewApi = secNodes().filter((n) => n.tagName === 'INPUT') as Array<FakeDomNode & { placeholder?: string; value?: string }>;
+      assert.ok(inputsAfterNewApi.some((i) => (i.placeholder ?? '').includes('中转站网址')));
+
+      // 3) OpenDesign / 网页台 shows 2-step guide + open console button
+      presetBtn('OpenDesign / 网页台').dispatch('click');
+      const guideBox = secNodes().find((n) => n.className.includes('cp-guide'));
+      assert.ok(guideBox && !guideBox.hidden, 'OpenDesign guide must become visible');
+      assert.match(walk(guideBox).map((n) => n.textContent).join('\n'), /绑定此站自动同步/);
+      const openOdBtn = walk(guideBox).find((n) => n.tagName === 'BUTTON' && n.textContent === '打开 OpenDesign 控制台');
+      assert.ok(openOdBtn);
+      openOdBtn.dispatch('click');
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(openedUrls.at(-1), OPENDESIGN_DASHBOARD_URL);
+    } finally {
+      ctxMod.setMonSnap(prevSnap);
+      delete win.__TAURI_INTERNALS__;
+      if (prevOption === undefined) delete globals.Option;
+      else globals.Option = prevOption;
+      if (prevSel === undefined) delete globals.HTMLSelectElement;
+      else globals.HTMLSelectElement = prevSel;
+      if (prevBtn === undefined) delete globals.HTMLButtonElement;
+      else globals.HTMLButtonElement = prevBtn;
+      if (prevDet === undefined) delete globals.HTMLDetailsElement;
+      else globals.HTMLDetailsElement = prevDet;
+    }
+  });
+});

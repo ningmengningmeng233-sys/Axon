@@ -72,7 +72,11 @@ pub(super) async fn probe_deepseek_with_key(
         }
     }
 
-    finish_status(id, label, source, "payg", Some("按量计费".into()), windows, "未返回余额信息", native_balance, native_currency, Some(cred_fingerprint_for(key, Some(&base))))
+    let mut st = finish_status(id, label, source, "payg", Some("按量计费".into()), windows, "未返回余额信息", native_balance, native_currency, Some(cred_fingerprint_for(key, Some(&base))));
+    if st.console_url.is_none() {
+        st.console_url = super::default_console_url_for("deepseek");
+    }
+    st
 }
 
 pub(super) async fn probe_deepseek(
@@ -143,7 +147,11 @@ pub(super) async fn probe_minimax_with_key(
                     windows.push(make_window("周额度", 100.0 - rem_w, reset, Some(7 * 86400), None));
                 }
                 if !windows.is_empty() {
-                    return finish_status(id, label, source, "subscription", Some("包月用量额度".into()), windows, "", None, None, None);
+                    let mut st = finish_status(id, label, source, "subscription", Some("包月用量额度".into()), windows, "", None, None, None);
+                    if st.console_url.is_none() {
+                        st.console_url = super::default_console_url_for("minimax");
+                    }
+                    return st;
                 }
             }
         }
@@ -227,7 +235,11 @@ pub(super) async fn probe_kimi_with_key(
         }
     }
 
-    finish_status(id, label, source, "subscription", Some("Kimi Code".into()), windows, "未解析到 Kimi 配额", None, None, None)
+    let mut st = finish_status(id, label, source, "subscription", Some("Kimi Code".into()), windows, "未解析到 Kimi 配额", None, None, None);
+    if st.console_url.is_none() {
+        st.console_url = super::default_console_url_for("kimi");
+    }
+    st
 }
 
 pub(super) async fn probe_kimi(
@@ -330,7 +342,11 @@ pub(super) async fn probe_openrouter_with_key(
     }
 
     let nat_cur = native_balance.map(|_| "USD".to_string());
-    finish_status(id, label, source, "payg", plan_label, windows, "未能获取 OpenRouter 余额或限额", native_balance, nat_cur, Some(cred_fingerprint_for(key, Some(&base))))
+    let mut st = finish_status(id, label, source, "payg", plan_label, windows, "未能获取 OpenRouter 余额或限额", native_balance, nat_cur, Some(cred_fingerprint_for(key, Some(&base))));
+    if st.console_url.is_none() {
+        st.console_url = super::default_console_url_for("openrouter");
+    }
+    st
 }
 
 pub(super) async fn probe_openrouter(
@@ -394,7 +410,7 @@ pub(super) async fn probe_moonshot_balance(
     let Some(bal) = bal_opt else {
         return unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额");
     };
-    finish_status(
+    let mut st = finish_status(
         id,
         label,
         "local_auto".into(),
@@ -405,7 +421,15 @@ pub(super) async fn probe_moonshot_balance(
         Some(bal),
         Some("CNY".into()),
         Some(cred_fingerprint_for(key, Some(host))),
-    )
+    );
+    if st.console_url.is_none() {
+        st.console_url = if host.ends_with("moonshot.ai") {
+            Some("https://platform.moonshot.ai/console/account".into())
+        } else {
+            super::default_console_url_for("kimi")
+        };
+    }
+    st
 }
 
 #[cfg(test)]

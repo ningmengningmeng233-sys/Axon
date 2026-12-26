@@ -20,6 +20,7 @@
   },
   "permissions": ["nativeMessaging", "storage", "cookies", "alarms", "activeTab", "scripting"],
   "host_permissions": ["https://gemini.google.com/*", "https://*.google.com/*"],
+  "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
   "background": {
     "scripts": ["background.js"],
     "type": "module"

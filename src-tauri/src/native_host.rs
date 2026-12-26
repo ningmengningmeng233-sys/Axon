@@ -555,6 +555,11 @@ fn parse_plan_sync_push_payload(
         }
     };
 
+    let console_url = obj
+        .get("console_url")
+        .and_then(Value::as_str)
+        .and_then(crate::monitor::sanitize_console_url);
+
     Ok(LimitProviderStatus {
         id: provider_id,
         label,
@@ -569,6 +574,7 @@ fn parse_plan_sync_push_payload(
         billing_mode,
         native_balance,
         native_currency,
+        console_url,
         cred_fingerprint: None,
     })
 }
@@ -2013,5 +2019,61 @@ mod tests {
         assert_eq!(stored[0].windows[0].remaining_percent, 0.0);
         assert_eq!(stored[0].windows[1].used_percent, 0.0);
         assert_eq!(stored[0].windows[1].remaining_percent, 100.0);
+    }
+
+    #[test]
+    fn plan_sync_push_sanitizes_console_url_and_strips_sensitive_query() {
+        let backend = MockBackend::new(Vec::new());
+
+        let ok_reply = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od-url",
+                "label": "OpenDesign",
+                "console_url": "https://open-design.ai/cloud/dashboard?workspaceId=abc&token=secret",
+                "windows": [{ "label": "7天窗口", "used_percent": 30.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(ok_reply["ok"], true);
+
+        let xss_reply = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-xss-url",
+                "label": "XSS Test",
+                "console_url": "javascript:alert(1)",
+                "windows": [{ "label": "5h", "used_percent": 10.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(xss_reply["ok"], true);
+
+        let local_reply = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "plan-local-relay",
+                "label": "Local Relay",
+                "console_url": "http://127.0.0.1:3000/panel?api_key=leak&tab=usage",
+                "windows": [{ "label": "余额", "used_percent": 20.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(local_reply["ok"], true);
+
+        let stored = backend.pushed_plans.lock().unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(
+            stored[0].console_url.as_deref(),
+            Some("https://open-design.ai/cloud/dashboard?workspaceId=abc")
+        );
+        assert_eq!(stored[1].console_url, None);
+        assert_eq!(
+            stored[2].console_url.as_deref(),
+            Some("http://127.0.0.1:3000/panel?tab=usage")
+        );
     }
 }

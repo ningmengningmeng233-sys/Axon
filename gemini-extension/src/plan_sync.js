@@ -1,15 +1,26 @@
 // Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
-// 网页套餐额度同步桥（零第三方依赖、零 Cookie 落盘/打印、按需 activeTab + scripting 只读采集）
+// 网页套餐额度自动识别雷达与单站绑定无感同步桥
+// 安全边界：
+// 1. 零第三方依赖、零 Cookie/Token/Header 落盘或打印；
+// 2. 仅在已打开的控制台页面登录态上下文内执行只读探测；
+// 3. 所有推送载荷经 api.js 单一清洗真源 sanitizePlanPushPayload 校验脱敏。
 
 import {
   clampPlanPercent as clampPercent,
   normalizePlanHost as normalizeHost,
   parsePlanTimestampUnix as parseTimestampUnix,
   pushPlanQuota,
+  sanitizeConsoleUrl,
   sanitizePlanPushPayload,
 } from "./api.js";
 
-export { sanitizePlanPushPayload };
+export { sanitizeConsoleUrl, sanitizePlanPushPayload };
+
+export const BOUND_PLAN_SITES_KEY = "bound_plan_sites";
+export const MAX_BOUND_PLAN_SITES = 16;
+export const PLAN_SYNC_ALARM_NAME = "plan-radar-periodic-sync";
+export const PLAN_SYNC_PERIOD_MINUTES = 5;
+export const PLAN_TAB_THROTTLE_MS = 30_000;
 
 /**
  * @typedef {Object} PlanQuotaWindow
@@ -25,6 +36,7 @@ export { sanitizePlanPushPayload };
  * @property {string} provider_id
  * @property {string} label
  * @property {string} source_host
+ * @property {string} [console_url]
  * @property {string} [plan_label]
  * @property {"subscription" | "payg"} [billing_mode]
  * @property {PlanQuotaWindow[]} windows
@@ -41,8 +53,23 @@ export { sanitizePlanPushPayload };
  * @property {PlanQuotaWindow[]} windows
  * @property {number | null} native_balance
  * @property {"USD" | "CNY" | null} native_currency
+ * @property {string | null} console_url
+ * @property {string} adapter_hint
+ * @property {string} origin
  * @property {number} updated_at_ms
  * @property {string} summary
+ */
+
+/**
+ * @typedef {Object} BoundPlanSite
+ * @property {string} id
+ * @property {string} origin
+ * @property {string} consoleUrl
+ * @property {string} label
+ * @property {string} adapterHint
+ * @property {number | null} lastSyncedAt
+ * @property {string} lastSummary
+ * @property {string} lastError
  */
 
 function capitalizeWord(text) {
@@ -61,13 +88,39 @@ function buildProviderSlug(host) {
   return `webplan-${slug}`.slice(0, 48);
 }
 
+function cleanConsoleTitle(title, fallbackHost) {
+  const cleaned = String(title ?? "")
+    .replace(/\s*[-–|·]\s*(?:控制台|Console|Dashboard|Billing|Usage|阿里云|火山引擎|首页|Home).*$/i, "")
+    .trim();
+  return (cleaned || fallbackHost || "Console").slice(0, 80);
+}
+
+function sanitizeSafeErrorText(err) {
+  const raw = typeof err === "string" ? err : err?.message ?? String(err ?? "同步失败");
+  return String(raw)
+    .replace(/(?:bearer|token|cookie|authorization|password|secret|sk-[a-z0-9_-]{8,})\s*[:=]?\s*\S+/gi, "[redacted]")
+    .trim()
+    .slice(0, 160);
+}
+
+function parseSafeOrigin(rawUrlOrOrigin) {
+  const safeUrl = sanitizeConsoleUrl(rawUrlOrOrigin);
+  if (!safeUrl) return null;
+  try {
+    return new URL(safeUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 解析 OpenDesign Cloud (`open-design.ai`) `/billing/snapshot` JSON 响应。
+ * 识别器 ①：解析 OpenDesign Cloud (`open-design.ai`) `/billing/snapshot` JSON 响应。
  * @param {Record<string, unknown>} json
  * @param {string} [sourceHost="open-design.ai"]
+ * @param {string} [consoleUrl=""]
  * @returns {PlanSyncPushPayload}
  */
-export function parseOpenDesignSnapshot(json, sourceHost = "open-design.ai") {
+export function parseOpenDesignSnapshot(json, sourceHost = "open-design.ai", consoleUrl = "") {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
     throw new Error("OpenDesign 响应格式无效");
   }
@@ -76,6 +129,7 @@ export function parseOpenDesignSnapshot(json, sourceHost = "open-design.ai") {
   );
 
   const host = normalizeHost(sourceHost) || "open-design.ai";
+  const safeConsoleUrl = sanitizeConsoleUrl(consoleUrl) || sanitizeConsoleUrl(`https://${host}/`);
   const planObj =
     data.plan && typeof data.plan === "object" && !Array.isArray(data.plan)
       ? /** @type {Record<string, unknown>} */ (data.plan)
@@ -155,10 +209,454 @@ export function parseOpenDesignSnapshot(json, sourceHost = "open-design.ai") {
     provider_id: "webplan-opendesign",
     label: "OpenDesign Cloud",
     source_host: host,
+    ...(safeConsoleUrl ? { console_url: safeConsoleUrl } : {}),
     ...(planLabel ? { plan_label: planLabel } : {}),
     billing_mode: hasPlanWindows ? "subscription" : "payg",
     windows,
     ...(nativeBalance !== undefined ? { native_balance: nativeBalance, native_currency: nativeCurrency } : {}),
+  });
+}
+
+/**
+ * 识别器 ②：解析 New-API / One-API / Veloera / VoAPI 通用中转站 `/api/status` + `/api/user/self` 响应。
+ * 按站点真实 `quota_per_unit`（默认 500000）换算剩余美元余额、累计已用美元、已用百分比与用户分组。
+ * @param {Record<string, unknown> | null} statusJson
+ * @param {Record<string, unknown> | null} selfJson
+ * @param {string} pageUrl
+ * @param {string} [pageTitle=""]
+ * @returns {PlanSyncPushPayload}
+ */
+export function parseNewApiSnapshot(statusJson, selfJson, pageUrl, pageTitle = "") {
+  const safeConsoleUrl = sanitizeConsoleUrl(pageUrl);
+  const host = normalizeHost(pageUrl);
+  if (!host) {
+    throw new Error("中转站页面网址无效");
+  }
+  if (!selfJson || typeof selfJson !== "object" || Array.isArray(selfJson)) {
+    throw new Error("New-API /api/user/self 响应格式无效");
+  }
+  if (selfJson.success === false) {
+    throw new Error("中转站未登录或无权访问 /api/user/self");
+  }
+
+  const selfData = /** @type {Record<string, unknown>} */ (
+    selfJson.data && typeof selfJson.data === "object" && !Array.isArray(selfJson.data)
+      ? selfJson.data
+      : selfJson
+  );
+
+  const hasQuota = selfData.quota !== undefined && selfData.quota !== null && Number.isFinite(Number(selfData.quota));
+  const hasUsedQuota =
+    selfData.used_quota !== undefined && selfData.used_quota !== null && Number.isFinite(Number(selfData.used_quota));
+  if (!hasQuota && !hasUsedQuota) {
+    throw new Error("未在 New-API 响应中找到有效 quota / used_quota 字段");
+  }
+
+  const statusObj =
+    statusJson && typeof statusJson === "object" && !Array.isArray(statusJson)
+      ? /** @type {Record<string, unknown>} */ (
+          statusJson.data && typeof statusJson.data === "object" && !Array.isArray(statusJson.data)
+            ? statusJson.data
+            : statusJson
+        )
+      : {};
+
+  const rawUnit = Number(statusObj.quota_per_unit);
+  const quotaPerUnit = Number.isFinite(rawUnit) && rawUnit > 0 ? rawUnit : 500000;
+
+  const remainingQuota = hasQuota ? Math.max(0, Number(selfData.quota)) : 0;
+  const usedQuota = hasUsedQuota ? Math.max(0, Number(selfData.used_quota)) : 0;
+
+  const remainingUsd = Math.round((remainingQuota / quotaPerUnit) * 10000) / 10000;
+  const usedUsd = Math.round((usedQuota / quotaPerUnit) * 10000) / 10000;
+  const totalUsd = remainingUsd + usedUsd;
+  const usedPercent = totalUsd > 0 ? clampPercent((usedUsd / totalUsd) * 100) : 0;
+
+  const systemName = typeof statusObj.system_name === "string" ? statusObj.system_name.trim() : "";
+  const label = (systemName || cleanConsoleTitle(pageTitle, host)).slice(0, 80);
+  const rawGroup = typeof selfData.group === "string" ? selfData.group.trim() : "";
+  const planLabel = rawGroup ? rawGroup.slice(0, 48) : "";
+
+  /** @type {PlanQuotaWindow[]} */
+  const windows = [];
+  if (totalUsd > 0) {
+    windows.push({
+      label: "额度用量",
+      used_percent: usedPercent,
+      display_value: `已用 $${usedUsd.toFixed(2)} / $${totalUsd.toFixed(2)}`,
+    });
+  }
+  windows.push({
+    label: "账户余额",
+    used_percent: 0,
+    display_value: `$${remainingUsd.toFixed(2)}`,
+  });
+
+  return sanitizePlanPushPayload({
+    provider_id: buildProviderSlug(host),
+    label,
+    source_host: host,
+    ...(safeConsoleUrl ? { console_url: safeConsoleUrl } : {}),
+    ...(planLabel ? { plan_label: planLabel } : {}),
+    billing_mode: "payg",
+    windows,
+    native_balance: remainingUsd,
+    native_currency: "USD",
+  });
+}
+
+function pickFiniteNumber(obj, keys) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const key of keys) {
+    const raw = obj[key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    const num = Number(raw);
+    if (Number.isFinite(num)) return num;
+  }
+  return null;
+}
+
+function pickNonEmptyString(obj, keys) {
+  if (!obj || typeof obj !== "object") return "";
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return "";
+}
+
+function normalizeSub2ApiWindowLabel(rawKindOrLabel, fallbackLabel) {
+  const s = String(rawKindOrLabel ?? "").trim();
+  const lower = s.toLowerCase();
+  if (/\b5\s*h\b|five[_-]?hour|5\s*小时/.test(lower)) return { label: "5h 窗口", window_secs: 5 * 3600 };
+  if (/\b(?:24\s*h|1\s*d)\b|daily|day|每日|今日/.test(lower)) return { label: "每日额度", window_secs: 86400 };
+  if (/\b7\s*d\b|weekly|week|7\s*天|本周/.test(lower)) return { label: "7天窗口", window_secs: 7 * 86400 };
+  if (/\b30\s*d\b|monthly|month|月度|本月/.test(lower)) return { label: "月度额度", window_secs: 30 * 86400 };
+  return { label: (s || fallbackLabel).slice(0, 48), window_secs: undefined };
+}
+
+/**
+ * 识别器 ③：解析 Sub2API / 通用中转订阅后台（`/api/v1/subscription`、`/api/v1/user/me`、`/api/usage/token/`）。
+ * @param {Record<string, unknown> | null} subJson
+ * @param {Record<string, unknown> | null} meJson
+ * @param {string} pageUrl
+ * @param {string} [pageTitle=""]
+ * @returns {PlanSyncPushPayload}
+ */
+export function parseSub2ApiSnapshot(subJson, meJson, pageUrl, pageTitle = "") {
+  const safeConsoleUrl = sanitizeConsoleUrl(pageUrl);
+  const host = normalizeHost(pageUrl);
+  if (!host) {
+    throw new Error("订阅站页面网址无效");
+  }
+
+  const unwrap = (raw) => {
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.data && typeof raw.data === "object") return raw.data;
+    return raw;
+  };
+
+  let subRoot = unwrap(subJson);
+  if (Array.isArray(subRoot)) {
+    subRoot =
+      subRoot.find((item) => item && typeof item === "object" && String(item.status ?? "").toLowerCase() === "active") ??
+      subRoot[0] ??
+      null;
+  } else if (subRoot && typeof subRoot === "object") {
+    const arr = Array.isArray(subRoot.subscriptions)
+      ? subRoot.subscriptions
+      : Array.isArray(subRoot.items)
+        ? subRoot.items
+        : Array.isArray(subRoot.list)
+          ? subRoot.list
+          : null;
+    if (arr && arr.length > 0) {
+      subRoot =
+        arr.find((item) => item && typeof item === "object" && String(item.status ?? "").toLowerCase() === "active") ??
+        arr[0];
+    } else if (subRoot.active_subscription && typeof subRoot.active_subscription === "object") {
+      subRoot = subRoot.active_subscription;
+    } else if (subRoot.subscription && typeof subRoot.subscription === "object") {
+      subRoot = subRoot.subscription;
+    }
+  }
+
+  const meRoot = unwrap(meJson);
+  const subObj = subRoot && typeof subRoot === "object" && !Array.isArray(subRoot) ? subRoot : null;
+  const meObj = meRoot && typeof meRoot === "object" && !Array.isArray(meRoot) ? meRoot : null;
+
+  if (!subObj && !meObj) {
+    throw new Error("Sub2API 响应格式无效");
+  }
+
+  const currencyHint = pickNonEmptyString(subObj, ["currency"]) || pickNonEmptyString(meObj, ["currency"]);
+  const currency = currencyHint.toUpperCase() === "CNY" ? "CNY" : "USD";
+  const curSym = currency === "CNY" ? "¥" : "$";
+
+  /** @type {PlanQuotaWindow[]} */
+  const windows = [];
+  const seenLabels = new Set();
+
+  const pushWindow = (label, usedPercent, extra = {}) => {
+    const cleanLabel = String(label ?? "").trim().slice(0, 48);
+    if (!cleanLabel || seenLabels.has(cleanLabel)) return;
+    const pct = clampPercent(usedPercent);
+    if (!Number.isFinite(pct)) return;
+    seenLabels.add(cleanLabel);
+    /** @type {PlanQuotaWindow} */
+    const win = {
+      label: cleanLabel,
+      used_percent: pct,
+    };
+    if (extra.resetUnix !== null && extra.resetUnix !== undefined) {
+      win.reset_at_unix = extra.resetUnix;
+    }
+    if (Number.isFinite(extra.windowSecs) && extra.windowSecs > 0) {
+      win.window_secs = Math.floor(extra.windowSecs);
+    }
+    if (typeof extra.displayValue === "string" && extra.displayValue.trim()) {
+      win.display_value = extra.displayValue.trim().slice(0, 48);
+    }
+    windows.push(win);
+  };
+
+  const addUsedLimitWindow = (label, used, limit, remaining, resetRaw, windowSecs, isMoney = true) => {
+    if (limit !== null && limit > 0) {
+      let actualUsed = used;
+      if (actualUsed === null && remaining !== null) {
+        actualUsed = Math.max(0, limit - remaining);
+      }
+      if (actualUsed !== null && actualUsed >= 0) {
+        const pct = clampPercent((actualUsed / limit) * 100);
+        const resetUnix = parseTimestampUnix(resetRaw);
+        const displayValue = isMoney ? `${curSym}${actualUsed.toFixed(2)} / ${curSym}${limit.toFixed(2)}` : undefined;
+        pushWindow(label, pct, { resetUnix, windowSecs, displayValue });
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 1) 数组型 windows / quotas
+  const rawWinList = Array.isArray(subObj?.windows)
+    ? subObj.windows
+    : Array.isArray(subObj?.quotas)
+      ? subObj.quotas
+      : Array.isArray(meObj?.windows)
+        ? meObj.windows
+        : [];
+  for (const item of rawWinList) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const meta = normalizeSub2ApiWindowLabel(item.label || item.kind || item.name, "订阅额度");
+    const limit = pickFiniteNumber(item, ["limit_usd", "limit", "total_quota", "total", "limit_credits"]);
+    const used = pickFiniteNumber(item, ["used_usd", "usage_usd", "used", "used_quota", "used_credits"]);
+    const remaining = pickFiniteNumber(item, ["remaining_usd", "remaining", "remaining_quota", "remaining_credits"]);
+    const resetRaw = item.reset_at ?? item.resets_at ?? item.reset_at_unix ?? item.expires_at;
+    const added = addUsedLimitWindow(meta.label, used, limit, remaining, resetRaw, item.window_secs ?? meta.window_secs, true);
+    if (!added) {
+      const pct = pickFiniteNumber(item, ["used_percent", "usage_percent", "percent"]);
+      if (pct !== null) {
+        pushWindow(meta.label, pct, {
+          resetUnix: parseTimestampUnix(resetRaw),
+          windowSecs: item.window_secs ?? meta.window_secs,
+        });
+      }
+    }
+  }
+
+  // 2) 扁平周期字段（Sub2API 典型结构：daily/weekly/monthly_usage_usd & limit_usd）
+  const primary = subObj ?? meObj;
+  const fallbackReset =
+    primary?.reset_at ?? primary?.resets_at ?? primary?.current_period_end ?? primary?.expires_at ?? null;
+
+  const periodSpecs = [
+    {
+      label: "5h 窗口",
+      windowSecs: 5 * 3600,
+      usedKeys: ["five_hour_usage_usd", "five_hour_used_usd", "five_hour_used", "usage_5h", "used_5h"],
+      limitKeys: ["five_hour_limit_usd", "five_hour_limit", "limit_5h"],
+      remKeys: ["five_hour_remaining_usd", "five_hour_remaining", "remaining_5h"],
+      resetKeys: ["five_hour_reset_at", "five_hour_resets_at"],
+    },
+    {
+      label: "每日额度",
+      windowSecs: 86400,
+      usedKeys: ["daily_usage_usd", "daily_used_usd", "daily_used", "today_used_usd", "today_used"],
+      limitKeys: ["daily_limit_usd", "daily_limit", "daily_quota"],
+      remKeys: ["daily_remaining_usd", "daily_remaining"],
+      resetKeys: ["daily_reset_at", "daily_resets_at"],
+    },
+    {
+      label: "7天窗口",
+      windowSecs: 7 * 86400,
+      usedKeys: ["weekly_usage_usd", "weekly_used_usd", "weekly_used"],
+      limitKeys: ["weekly_limit_usd", "weekly_limit", "weekly_quota"],
+      remKeys: ["weekly_remaining_usd", "weekly_remaining"],
+      resetKeys: ["weekly_reset_at", "weekly_resets_at"],
+    },
+    {
+      label: "月度额度",
+      windowSecs: 30 * 86400,
+      usedKeys: ["monthly_usage_usd", "monthly_used_usd", "monthly_used"],
+      limitKeys: ["monthly_limit_usd", "monthly_limit", "monthly_quota"],
+      remKeys: ["monthly_remaining_usd", "monthly_remaining"],
+      resetKeys: ["monthly_reset_at", "monthly_resets_at", "current_period_end"],
+    },
+  ];
+
+  for (const spec of periodSpecs) {
+    const used = pickFiniteNumber(subObj, spec.usedKeys) ?? pickFiniteNumber(meObj, spec.usedKeys);
+    const limit = pickFiniteNumber(subObj, spec.limitKeys) ?? pickFiniteNumber(meObj, spec.limitKeys);
+    const rem = pickFiniteNumber(subObj, spec.remKeys) ?? pickFiniteNumber(meObj, spec.remKeys);
+    let resetRaw = null;
+    for (const rk of spec.resetKeys) {
+      if (subObj?.[rk] !== undefined) {
+        resetRaw = subObj[rk];
+        break;
+      }
+      if (meObj?.[rk] !== undefined) {
+        resetRaw = meObj[rk];
+        break;
+      }
+    }
+    addUsedLimitWindow(spec.label, used, limit, rem, resetRaw, spec.windowSecs, true);
+  }
+
+  // 3) 若未匹配到具体周期窗口，尝试通用总订阅额度（如 /api/usage/token/ 的 total_used/total_granted）
+  if (windows.length === 0) {
+    const used =
+      pickFiniteNumber(subObj, ["used_usd", "usage_usd", "total_used", "used_quota", "used"]) ??
+      pickFiniteNumber(meObj, ["used_usd", "usage_usd", "total_used", "used_quota", "used"]);
+    const limit =
+      pickFiniteNumber(subObj, ["limit_usd", "total_granted", "total_quota", "quota_limit", "limit"]) ??
+      pickFiniteNumber(meObj, ["limit_usd", "total_granted", "total_quota", "quota_limit", "limit"]);
+    const rem =
+      pickFiniteNumber(subObj, ["remaining_usd", "total_available", "remaining_quota", "remaining"]) ??
+      pickFiniteNumber(meObj, ["remaining_usd", "total_available", "remaining_quota", "remaining"]);
+    const added = addUsedLimitWindow("订阅额度", used, limit, rem, fallbackReset, undefined, true);
+    if (!added) {
+      const pct =
+        pickFiniteNumber(subObj, ["used_percent", "usage_percent"]) ??
+        pickFiniteNumber(meObj, ["used_percent", "usage_percent"]);
+      if (pct !== null) {
+        pushWindow("订阅额度", pct, { resetUnix: parseTimestampUnix(fallbackReset) });
+      }
+    }
+  }
+
+  const hasSubWindows = windows.length > 0;
+
+  // 4) 账户余额
+  const balance =
+    pickFiniteNumber(meObj, ["balance_usd", "balance", "credit_balance", "wallet_balance"]) ??
+    pickFiniteNumber(subObj, ["balance_usd", "balance", "credit_balance", "wallet_balance"]);
+
+  /** @type {number | undefined} */
+  let nativeBalance;
+  /** @type {"USD" | "CNY" | undefined} */
+  let nativeCurrency;
+
+  if (balance !== null && balance >= 0) {
+    nativeBalance = Math.round(balance * 10000) / 10000;
+    nativeCurrency = currency;
+    pushWindow("账户余额", 0, { displayValue: `${curSym}${balance.toFixed(2)}` });
+  }
+
+  if (windows.length === 0) {
+    throw new Error("未在 Sub2API 响应中找到有效的订阅额度或余额信息");
+  }
+
+  const rawPlanName =
+    pickNonEmptyString(subObj, ["plan_name", "group_name", "tier", "name"]) ||
+    (subObj?.plan && typeof subObj.plan === "object" ? pickNonEmptyString(subObj.plan, ["name", "tier"]) : "") ||
+    pickNonEmptyString(meObj, ["plan_name", "group_name", "group", "tier"]);
+  const planLabel = rawPlanName && !/@/.test(rawPlanName) ? rawPlanName.slice(0, 48) : "";
+
+  const siteLabel =
+    pickNonEmptyString(subObj, ["site_name", "system_name"]) ||
+    pickNonEmptyString(meObj, ["site_name", "system_name"]) ||
+    cleanConsoleTitle(pageTitle, host);
+
+  return sanitizePlanPushPayload({
+    provider_id: buildProviderSlug(host),
+    label: siteLabel.slice(0, 80),
+    source_host: host,
+    ...(safeConsoleUrl ? { console_url: safeConsoleUrl } : {}),
+    ...(planLabel ? { plan_label: planLabel } : {}),
+    billing_mode: hasSubWindows ? "subscription" : "payg",
+    windows,
+    ...(nativeBalance !== undefined ? { native_balance: nativeBalance, native_currency: nativeCurrency } : {}),
+  });
+}
+
+/**
+ * 识别器 ④：解析硅基流动控制台（`cloud.siliconflow.cn` / `.com`）同源 `/user/info` JSON 响应。
+ * @param {Record<string, unknown>} infoJson
+ * @param {string} pageUrl
+ * @param {string} [pageTitle=""]
+ * @returns {PlanSyncPushPayload}
+ */
+export function parseSiliconFlowSnapshot(infoJson, pageUrl, pageTitle = "") {
+  const safeConsoleUrl = sanitizeConsoleUrl(pageUrl);
+  const host = normalizeHost(pageUrl) || "cloud.siliconflow.cn";
+  if (!infoJson || typeof infoJson !== "object" || Array.isArray(infoJson)) {
+    throw new Error("硅基流动响应格式无效");
+  }
+  const data = /** @type {Record<string, unknown>} */ (
+    infoJson.data && typeof infoJson.data === "object" && !Array.isArray(infoJson.data) ? infoJson.data : infoJson
+  );
+
+  const totalBalance = pickFiniteNumber(data, ["totalBalance", "total_balance", "balance"]);
+  const chargeBalance = pickFiniteNumber(data, ["chargeBalance", "charge_balance"]);
+  const giftBalance = pickFiniteNumber(data, ["giftBalance", "gift_balance"]);
+
+  const resolvedTotal =
+    totalBalance !== null && totalBalance >= 0
+      ? totalBalance
+      : chargeBalance !== null && chargeBalance >= 0
+        ? chargeBalance + Math.max(0, giftBalance ?? 0)
+        : null;
+
+  if (resolvedTotal === null) {
+    throw new Error("未在硅基流动响应中找到有效余额字段");
+  }
+
+  const explicitCur = pickNonEmptyString(data, ["currency"]).toUpperCase();
+  /** @type {"USD" | "CNY"} */
+  const currency = explicitCur === "USD" || explicitCur === "CNY" ? explicitCur : host.endsWith(".com") ? "USD" : "CNY";
+  const sym = currency === "USD" ? "$" : "¥";
+
+  /** @type {PlanQuotaWindow[]} */
+  const windows = [
+    {
+      label: "总余额",
+      used_percent: 0,
+      display_value: `${sym}${resolvedTotal.toFixed(2)}`,
+    },
+  ];
+  if (giftBalance !== null && giftBalance > 0) {
+    windows.push({
+      label: "赠送余额",
+      used_percent: 0,
+      display_value: `${sym}${giftBalance.toFixed(2)}`,
+    });
+  }
+
+  const category = pickNonEmptyString(data, ["category", "role", "tier"]);
+  const planLabel = category && !/^(?:user|normal)$/i.test(category) ? capitalizeWord(category).slice(0, 48) : "";
+
+  return sanitizePlanPushPayload({
+    provider_id: "webplan-siliconflow",
+    label: "硅基流动",
+    source_host: host,
+    ...(safeConsoleUrl ? { console_url: safeConsoleUrl } : {}),
+    ...(planLabel ? { plan_label: planLabel } : {}),
+    billing_mode: "payg",
+    windows,
+    native_balance: Math.round(resolvedTotal * 10000) / 10000,
+    native_currency: currency,
   });
 }
 
@@ -167,7 +665,7 @@ function detectSiteProfile(host, title, text) {
   const combined = `${lowerHost} ${String(title ?? "").toLowerCase()} ${String(text ?? "").slice(0, 800).toLowerCase()}`;
 
   if (lowerHost === "open-design.ai" || lowerHost.endsWith(".open-design.ai")) {
-    return { provider_id: "webplan-opendesign", label: "OpenDesign Cloud" };
+    return { provider_id: "webplan-opendesign", label: "OpenDesign Cloud", adapterHint: "opendesign" };
   }
   if (
     lowerHost.includes("bailian") ||
@@ -175,20 +673,20 @@ function detectSiteProfile(host, title, text) {
     lowerHost.includes("modelstudio") ||
     (lowerHost.includes("aliyun") && (combined.includes("百炼") || combined.includes("coding plan") || combined.includes("model studio")))
   ) {
-    return { provider_id: "webplan-aliyun-bailian", label: "阿里云百炼" };
+    return { provider_id: "webplan-aliyun-bailian", label: "阿里云百炼", adapterHint: "bailian" };
   }
   if (
     lowerHost.includes("volcengine") ||
     lowerHost.includes("volces") ||
     combined.includes("火山方舟")
   ) {
-    return { provider_id: "webplan-volcengine-ark", label: "火山方舟" };
+    return { provider_id: "webplan-volcengine-ark", label: "火山方舟", adapterHint: "ark" };
   }
   if (lowerHost.includes("siliconflow")) {
-    return { provider_id: "webplan-siliconflow", label: "硅基流动" };
+    return { provider_id: "webplan-siliconflow", label: "硅基流动", adapterHint: "siliconflow" };
   }
   if (lowerHost.includes("deepseek")) {
-    return { provider_id: "webplan-deepseek", label: "DeepSeek" };
+    return { provider_id: "webplan-deepseek", label: "DeepSeek", adapterHint: "generic" };
   }
 
   const cleanedTitle = String(title ?? "")
@@ -197,6 +695,7 @@ function detectSiteProfile(host, title, text) {
   return {
     provider_id: buildProviderSlug(host),
     label: (cleanedTitle || host).slice(0, 80),
+    adapterHint: "generic",
   };
 }
 
@@ -247,6 +746,9 @@ function inferWindowMeta(contextText, fallbackIndex) {
   if (/coding\s*plan/i.test(ctx)) {
     return { label: "Coding Plan 额度", window_secs: undefined };
   }
+  if (/资源包|推理包/.test(ctx)) {
+    return { label: "资源包额度", window_secs: undefined };
+  }
   if (/\btokens?\b/i.test(ctx)) {
     return { label: "Token 额度", window_secs: undefined };
   }
@@ -277,7 +779,7 @@ function extractPlanLabel(normalizedText) {
 
 function extractBalance(normalizedText) {
   const lines = normalizedText.split("\n");
-  const balanceLineHintRe = /(?:余额|钱包|可用额度|代金券|balance|wallet|credits?\s*balance|remaining\s*credits?)/i;
+  const balanceLineHintRe = /(?:余额|钱包|可用额度|代金券|赠送金额|充值余额|balance|wallet|credits?\s*balance|remaining\s*credits?)/i;
 
   for (const line of lines) {
     if (!balanceLineHintRe.test(line)) continue;
@@ -305,8 +807,8 @@ function extractBalance(normalizedText) {
 }
 
 /**
- * 针对阿里云百炼、火山方舟、OpenDesign 降级及任意未知 AI 控制台页面，
- * 从页面可见文本提取套餐名、已用/剩余百分比、重置倒计时与账户余额。
+ * 识别器 ⑤ & ⑥：针对阿里云百炼、火山方舟、硅基流动降级、OpenDesign 降级及任意未知 AI 控制台页面，
+ * 从页面可见文本提取套餐名、已用/剩余百分比、重置倒计时与账户余额，并附带脱敏 `console_url`。
  * @param {string} text
  * @param {string} [title=""]
  * @param {string} [url=""]
@@ -325,6 +827,7 @@ export function extractGenericConsoleQuotaFromText(text, title = "", url = "", o
   }
 
   const host = parsedUrl.hostname.toLowerCase();
+  const safeConsoleUrl = sanitizeConsoleUrl(url);
   const normalized = String(text ?? "")
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t\f\v]+/g, " ")
@@ -412,9 +915,8 @@ export function extractGenericConsoleQuotaFromText(text, title = "", url = "", o
     const cur = rawMatches[i];
     const nextStart = i + 1 < rawMatches.length ? rawMatches[i + 1].start : normalized.length;
 
-    // 若当前行前缀不含窗口周期信息，向前看上一行补充上下文（适配卡片上下两行 DOM 布局）
     let contextForLabel = cur.prefix;
-    if (!/\b(?:5h|7d|24h|1d|30d)\b|小时|天|周|月|日|coding|token/i.test(contextForLabel)) {
+    if (!/\b(?:5h|7d|24h|1d|30d)\b|小时|天|周|月|日|coding|token|资源包/i.test(contextForLabel)) {
       const beforeChunk = normalized.slice(Math.max(0, cur.start - 64), cur.start);
       const prevLines = beforeChunk.split("\n").map((s) => s.trim()).filter(Boolean);
       const prevLine = prevLines[prevLines.length - 1] ?? "";
@@ -466,6 +968,7 @@ export function extractGenericConsoleQuotaFromText(text, title = "", url = "", o
     provider_id: profile.provider_id,
     label: profile.label,
     source_host: host,
+    ...(safeConsoleUrl ? { console_url: safeConsoleUrl } : {}),
     ...(planLabel ? { plan_label: planLabel } : {}),
     billing_mode: hasUsageWindows ? "subscription" : "payg",
     windows,
@@ -515,79 +1018,347 @@ function invokeExtAsync(target, method, ...args) {
 }
 
 /**
- * 注入到 OpenDesign 页面上下文执行的自包含只读采集函数（严禁引用外部闭包）。
+ * 注入到目标控制台页面执行的自包含只读 6 类识别采集器（严禁引用外部闭包、严禁导出任何 Cookie/Token）。
+ * 1. OpenDesign Cloud (`/api/v1/workspaces/<ws>/billing/snapshot`)
+ * 2. SiliconFlow (`cloud.siliconflow.cn`/`.com` `/api/v1/user/info`)
+ * 3. 阿里云百炼 / 火山方舟（文本高精度解析）
+ * 4. New-API / One-API / Veloera / VoAPI（同源 `/api/status` + `/api/user/self`）
+ * 5. Sub2API / 通用中转订阅（同源 `/api/v1/subscription` + `/api/v1/user/me` + `/api/usage/token/`）
+ * 6. 未知网站通用中英文文本提取兜底
  */
-async function collectOpenDesignInPage() {
-  const fallback = () => ({
+export async function collectConsoleQuotaInPage() {
+  const getFallbackText = () => document.body?.innerText || document.body?.textContent || "";
+  const pageTitle = document.title || "";
+  const pageUrl = window.location.href;
+  const host = (window.location.hostname || "").toLowerCase();
+
+  const textFallback = () => ({
     kind: "page_text",
-    text: document.body?.innerText || document.body?.textContent || "",
-    title: document.title || "",
-    url: window.location.href,
+    text: getFallbackText(),
+    title: pageTitle,
+    url: pageUrl,
   });
 
-  try {
-    let wsId = "";
-    const pathMatch = window.location.pathname.match(/\/workspaces\/([a-zA-Z0-9_-]+)/);
-    if (pathMatch) {
-      wsId = pathMatch[1];
-    } else {
-      const params = new URLSearchParams(window.location.search);
-      wsId = params.get("workspaceId") || params.get("workspace") || "";
-    }
-
-    if (!wsId) {
-      const wsRes = await fetch("https://amr-api.open-design.ai/api/v1/workspaces", {
+  const fetchJsonSafe = async (url, extraHeaders = null, timeoutMs = 3500) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const opts = {
+        method: "GET",
         credentials: "include",
-      });
-      if (wsRes.ok) {
-        const wsJson = await wsRes.json();
-        const list = Array.isArray(wsJson)
-          ? wsJson
-          : Array.isArray(wsJson?.workspaces)
-            ? wsJson.workspaces
-            : Array.isArray(wsJson?.items)
-              ? wsJson.items
-              : Array.isArray(wsJson?.data)
-                ? wsJson.data
-                : [];
-        const first = list[0];
-        if (first && typeof first.id === "string") wsId = first.id;
-        else if (wsJson && typeof wsJson.id === "string") wsId = wsJson.id;
-        else if (typeof wsJson?.workspace?.id === "string") wsId = wsJson.workspace.id;
-        else if (typeof wsJson?.currentWorkspaceId === "string") wsId = wsJson.currentWorkspaceId;
-        else if (typeof wsJson?.workspaceId === "string") wsId = wsJson.workspaceId;
+        headers: {
+          Accept: "application/json",
+          ...(extraHeaders || {}),
+        },
+        ...(controller ? { signal: controller.signal } : {}),
+      };
+      const res = await fetch(url, opts);
+      if (!res.ok) return null;
+      const ct = (res.headers?.get?.("content-type") || "").toLowerCase();
+      if (ct && !ct.includes("json") && !ct.includes("text/plain")) return null;
+      const data = await res.json();
+      return data && typeof data === "object" ? data : null;
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  // ① OpenDesign Cloud
+  if (host === "open-design.ai" || host.endsWith(".open-design.ai")) {
+    try {
+      let wsId = "";
+      const pathMatch = window.location.pathname.match(/\/workspaces\/([a-zA-Z0-9_-]+)/);
+      if (pathMatch) {
+        wsId = pathMatch[1];
+      } else {
+        const params = new URLSearchParams(window.location.search);
+        wsId = params.get("workspaceId") || params.get("workspace") || "";
+      }
+
+      if (!wsId) {
+        const wsJson = await fetchJsonSafe("https://amr-api.open-design.ai/api/v1/workspaces");
+        if (wsJson) {
+          const list = Array.isArray(wsJson)
+            ? wsJson
+            : Array.isArray(wsJson.workspaces)
+              ? wsJson.workspaces
+              : Array.isArray(wsJson.items)
+                ? wsJson.items
+                : Array.isArray(wsJson.data)
+                  ? wsJson.data
+                  : [];
+          const first = list[0];
+          if (first && typeof first.id === "string") wsId = first.id;
+          else if (typeof wsJson.id === "string") wsId = wsJson.id;
+          else if (typeof wsJson.workspace?.id === "string") wsId = wsJson.workspace.id;
+          else if (typeof wsJson.currentWorkspaceId === "string") wsId = wsJson.currentWorkspaceId;
+          else if (typeof wsJson.workspaceId === "string") wsId = wsJson.workspaceId;
+        }
+      }
+
+      if (!wsId) return textFallback();
+      const json = await fetchJsonSafe(
+        `https://amr-api.open-design.ai/api/v1/workspaces/${encodeURIComponent(wsId)}/billing/snapshot`
+      );
+      if (!json) return textFallback();
+      return {
+        kind: "opendesign_json",
+        json,
+        fallbackText: getFallbackText(),
+        title: pageTitle,
+        url: pageUrl,
+      };
+    } catch {
+      return textFallback();
+    }
+  }
+
+  // ④ 硅基流动控制台
+  if (host.includes("siliconflow")) {
+    try {
+      const infoJson =
+        (await fetchJsonSafe("/api/v1/user/info")) ||
+        (await fetchJsonSafe("/v1/user/info"));
+      const d = infoJson?.data && typeof infoJson.data === "object" ? infoJson.data : infoJson;
+      if (d && (d.totalBalance !== undefined || d.total_balance !== undefined || d.balance !== undefined)) {
+        return {
+          kind: "siliconflow_json",
+          infoJson,
+          fallbackText: getFallbackText(),
+          title: pageTitle,
+          url: pageUrl,
+        };
+      }
+    } catch {}
+    return textFallback();
+  }
+
+  // ⑤ 阿里云百炼 / 火山方舟（跳过中转站探测，直接精确解析页面文本）
+  if (
+    host.includes("bailian") ||
+    host.includes("dashscope") ||
+    host.includes("modelstudio") ||
+    host.includes("aliyun") ||
+    host.includes("volcengine") ||
+    host.includes("volces")
+  ) {
+    return textFallback();
+  }
+
+  // ② New-API / One-API / Veloera / VoAPI 同源探测
+  try {
+    const statusJson = await fetchJsonSafe("/api/status");
+    const statusData =
+      statusJson && typeof statusJson.data === "object" && statusJson.data ? statusJson.data : statusJson;
+    const looksLikeNewApi = Boolean(
+      statusData &&
+        (statusData.quota_per_unit !== undefined ||
+          statusData.system_name !== undefined ||
+          statusJson?.success === true)
+    );
+    if (looksLikeNewApi) {
+      let selfJson = await fetchJsonSafe("/api/user/self");
+      const selfOk = (j) => {
+        if (!j || j.success === false) return false;
+        const d = j.data && typeof j.data === "object" ? j.data : j;
+        return d && (d.quota !== undefined || d.used_quota !== undefined);
+      };
+      if (!selfOk(selfJson)) {
+        // 部分 New-API/Veloera 实例要求 New-Api-User 纯数字用户 ID 请求头；仅在页面内存读取数字 id，绝不外传
+        let numericUserId = "";
+        try {
+          const rawUser = window.localStorage?.getItem?.("user");
+          if (rawUser && rawUser.length < 4096) {
+            const parsedUser = JSON.parse(rawUser);
+            const idNum = Number(parsedUser?.id);
+            if (Number.isInteger(idNum) && idNum > 0) {
+              numericUserId = String(idNum);
+            }
+          }
+        } catch {}
+        if (numericUserId) {
+          selfJson = await fetchJsonSafe("/api/user/self", { "New-Api-User": numericUserId });
+        }
+      }
+      if (selfOk(selfJson)) {
+        return {
+          kind: "newapi_json",
+          statusJson: {
+            success: Boolean(statusJson?.success ?? true),
+            data: {
+              quota_per_unit: statusData?.quota_per_unit,
+              system_name: typeof statusData?.system_name === "string" ? statusData.system_name : "",
+            },
+          },
+          selfJson: {
+            success: true,
+            data: {
+              quota: (selfJson.data ?? selfJson).quota,
+              used_quota: (selfJson.data ?? selfJson).used_quota,
+              group: typeof (selfJson.data ?? selfJson).group === "string" ? (selfJson.data ?? selfJson).group : "",
+            },
+          },
+          fallbackText: getFallbackText(),
+          title: pageTitle,
+          url: pageUrl,
+        };
       }
     }
+  } catch {}
 
-    if (!wsId) return fallback();
+  // ③ Sub2API / 通用中转订阅探测
+  try {
+    const subJson = await fetchJsonSafe("/api/v1/subscription");
+    const meJson = await fetchJsonSafe("/api/v1/user/me");
+    const tokenUsageJson = !subJson && !meJson ? await fetchJsonSafe("/api/usage/token/") : null;
 
-    const snapRes = await fetch(
-      `https://amr-api.open-design.ai/api/v1/workspaces/${encodeURIComponent(wsId)}/billing/snapshot`,
-      { credentials: "include" }
-    );
-    if (!snapRes.ok) return fallback();
-    const json = await snapRes.json();
-    return {
-      kind: "opendesign_json",
-      json,
-      fallbackText: document.body?.innerText || document.body?.textContent || "",
-      title: document.title || "",
-      url: window.location.href,
+    const pickSafeSubFields = (obj) => {
+      if (!obj || typeof obj !== "object") return null;
+      const d = obj.data && typeof obj.data === "object" ? obj.data : obj;
+      if (Array.isArray(d)) return d.length > 0 ? { data: d } : null;
+      const hasQuotaSignal =
+        Array.isArray(d.windows) ||
+        Array.isArray(d.quotas) ||
+        Array.isArray(d.subscriptions) ||
+        d.active_subscription !== undefined ||
+        d.subscription !== undefined ||
+        d.daily_limit_usd !== undefined ||
+        d.daily_limit !== undefined ||
+        d.weekly_limit_usd !== undefined ||
+        d.weekly_limit !== undefined ||
+        d.monthly_limit_usd !== undefined ||
+        d.monthly_limit !== undefined ||
+        d.total_granted !== undefined ||
+        d.total_quota !== undefined ||
+        d.limit_usd !== undefined ||
+        d.balance_usd !== undefined ||
+        d.balance !== undefined ||
+        d.used_percent !== undefined;
+      return hasQuotaSignal ? obj : null;
     };
-  } catch {
-    return fallback();
-  }
+
+    const validSub = pickSafeSubFields(subJson) || pickSafeSubFields(tokenUsageJson);
+    const validMe = pickSafeSubFields(meJson);
+    if (validSub || validMe) {
+      return {
+        kind: "sub2api_json",
+        subJson: validSub,
+        meJson: validMe,
+        fallbackText: getFallbackText(),
+        title: pageTitle,
+        url: pageUrl,
+      };
+    }
+  } catch {}
+
+  // ⑥ 未知网站通用中英文文本提取兜底
+  return textFallback();
 }
 
 /**
- * 注入到通用 AI 控制台页面执行的自包含只读文本采集函数。
+ * 将页面采集结果统一解析为脱敏后的 `PlanSyncPushPayload`（失败自动回退到页面文本提取）。
+ * @param {Record<string, unknown>} collected
+ * @param {string} tabUrl
+ * @param {string} [tabTitle=""]
+ * @param {{ nowMs?: number }} [options={}]
+ * @returns {{ payload: PlanSyncPushPayload, adapterHint: string }}
  */
-function collectGenericPageTextInPage() {
+export function resolveCollectedPlanPayload(collected, tabUrl, tabTitle = "", options = {}) {
+  if (!collected || typeof collected !== "object") {
+    throw new Error("未能从当前标签页获取内容，请刷新页面后重试");
+  }
+
+  const effectiveUrl = typeof collected.url === "string" && collected.url.trim() ? collected.url : tabUrl;
+  const effectiveTitle = typeof collected.title === "string" && collected.title.trim() ? collected.title : tabTitle;
+  const fallbackText =
+    typeof collected.fallbackText === "string" && collected.fallbackText.trim()
+      ? collected.fallbackText
+      : typeof collected.text === "string"
+        ? collected.text
+        : "";
+
+  const fallbackExtract = (errMsg) => {
+    if (fallbackText.trim()) {
+      const host = normalizeHost(effectiveUrl);
+      const profile = detectSiteProfile(host, effectiveTitle, fallbackText);
+      return {
+        payload: extractGenericConsoleQuotaFromText(fallbackText, effectiveTitle, effectiveUrl, options),
+        adapterHint: profile.adapterHint,
+      };
+    }
+    throw new Error(errMsg);
+  };
+
+  if (collected.kind === "opendesign_json" && collected.json) {
+    try {
+      const host = normalizeHost(effectiveUrl) || "open-design.ai";
+      return {
+        payload: parseOpenDesignSnapshot(
+          /** @type {Record<string, unknown>} */ (collected.json),
+          host,
+          effectiveUrl
+        ),
+        adapterHint: "opendesign",
+      };
+    } catch {
+      return fallbackExtract("OpenDesign 账单接口返回异常，且页面文本未包含可识别的额度信息");
+    }
+  }
+
+  if (collected.kind === "newapi_json" && collected.selfJson) {
+    try {
+      return {
+        payload: parseNewApiSnapshot(
+          /** @type {Record<string, unknown> | null} */ (collected.statusJson ?? null),
+          /** @type {Record<string, unknown>} */ (collected.selfJson),
+          effectiveUrl,
+          effectiveTitle
+        ),
+        adapterHint: "newapi",
+      };
+    } catch {
+      return fallbackExtract("New-API 额度接口返回异常，且页面文本未包含可识别的额度信息");
+    }
+  }
+
+  if (collected.kind === "sub2api_json" && (collected.subJson || collected.meJson)) {
+    try {
+      return {
+        payload: parseSub2ApiSnapshot(
+          /** @type {Record<string, unknown> | null} */ (collected.subJson ?? null),
+          /** @type {Record<string, unknown> | null} */ (collected.meJson ?? null),
+          effectiveUrl,
+          effectiveTitle
+        ),
+        adapterHint: "sub2api",
+      };
+    } catch {
+      return fallbackExtract("中转订阅接口返回异常，且页面文本未包含可识别的额度信息");
+    }
+  }
+
+  if (collected.kind === "siliconflow_json" && collected.infoJson) {
+    try {
+      return {
+        payload: parseSiliconFlowSnapshot(
+          /** @type {Record<string, unknown>} */ (collected.infoJson),
+          effectiveUrl,
+          effectiveTitle
+        ),
+        adapterHint: "siliconflow",
+      };
+    } catch {
+      return fallbackExtract("硅基流动余额接口返回异常，且页面文本未包含可识别的额度信息");
+    }
+  }
+
+  const host = normalizeHost(effectiveUrl);
+  const profile = detectSiteProfile(host, effectiveTitle, fallbackText);
   return {
-    kind: "page_text",
-    text: document.body?.innerText || document.body?.textContent || "",
-    title: document.title || "",
-    url: window.location.href,
+    payload: extractGenericConsoleQuotaFromText(fallbackText, effectiveTitle, effectiveUrl, options),
+    adapterHint: profile.adapterHint,
   };
 }
 
@@ -635,13 +1406,262 @@ export function formatPlanSyncSummary(payload) {
 }
 
 /**
+ * 校验并脱敏单条已绑定自动同步站点记录（仅保留白名单脱敏字段，严禁存入任何 Cookie/Token/Header）。
+ * @param {unknown} raw
+ * @returns {BoundPlanSite | null}
+ */
+export function sanitizeBoundPlanSite(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = /** @type {Record<string, unknown>} */ (raw);
+
+  const safeConsoleUrl = sanitizeConsoleUrl(obj.consoleUrl) || sanitizeConsoleUrl(obj.origin);
+  if (!safeConsoleUrl) return null;
+
+  let origin;
+  let host;
+  try {
+    const parsed = new URL(safeConsoleUrl);
+    origin = parsed.origin;
+    host = parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+
+  const rawId = typeof obj.id === "string" ? obj.id.trim().toLowerCase() : "";
+  const id = /^webplan-[a-z0-9_-]{1,40}$/.test(rawId) ? rawId : buildProviderSlug(host);
+  const rawLabel = typeof obj.label === "string" ? obj.label.trim() : "";
+  const label = (rawLabel || host).slice(0, 80);
+
+  const allowedHints = new Set(["opendesign", "newapi", "sub2api", "siliconflow", "bailian", "ark", "generic"]);
+  const rawHint = typeof obj.adapterHint === "string" ? obj.adapterHint.trim().toLowerCase() : "";
+  const adapterHint = allowedHints.has(rawHint) ? rawHint : "generic";
+
+  const lastSyncedAt =
+    typeof obj.lastSyncedAt === "number" && Number.isFinite(obj.lastSyncedAt) && obj.lastSyncedAt > 0
+      ? Math.floor(obj.lastSyncedAt)
+      : null;
+  const lastSummary = typeof obj.lastSummary === "string" ? obj.lastSummary.trim().slice(0, 160) : "";
+  const lastError = typeof obj.lastError === "string" ? sanitizeSafeErrorText(obj.lastError) : "";
+
+  return {
+    id,
+    origin,
+    consoleUrl: safeConsoleUrl,
+    label,
+    adapterHint,
+    lastSyncedAt,
+    lastSummary,
+    lastError,
+  };
+}
+
+/**
+ * 规范化绑定站点数组（按 origin 去重并截断至 maxSites）。
+ * @param {unknown} rawList
+ * @param {number} [maxSites=MAX_BOUND_PLAN_SITES]
+ * @returns {BoundPlanSite[]}
+ */
+export function normalizeBoundPlanSites(rawList, maxSites = MAX_BOUND_PLAN_SITES) {
+  if (!Array.isArray(rawList)) return [];
+  /** @type {BoundPlanSite[]} */
+  const out = [];
+  const seenOrigins = new Set();
+  for (const item of rawList) {
+    const clean = sanitizeBoundPlanSite(item);
+    if (!clean || seenOrigins.has(clean.origin)) continue;
+    seenOrigins.add(clean.origin);
+    out.push(clean);
+    if (out.length >= maxSites) break;
+  }
+  return out;
+}
+
+/**
+ * 新增或更新一条单站自动同步绑定记录：按 origin 去重，超上限（默认 16）拒绝。
+ * @param {BoundPlanSite[]} currentList
+ * @param {Record<string, unknown>} candidate
+ * @param {number} [maxSites=MAX_BOUND_PLAN_SITES]
+ * @returns {BoundPlanSite[]}
+ */
+export function upsertBoundPlanSite(currentList, candidate, maxSites = MAX_BOUND_PLAN_SITES) {
+  const cleanCandidate = sanitizeBoundPlanSite(candidate);
+  if (!cleanCandidate) {
+    throw new Error("无效的控制台网址，仅支持 https:// 或本机回环站点绑定");
+  }
+  const normalized = normalizeBoundPlanSites(currentList, maxSites);
+  const existingIdx = normalized.findIndex((item) => item.origin === cleanCandidate.origin);
+  if (existingIdx >= 0) {
+    const prev = normalized[existingIdx];
+    const merged = {
+      ...prev,
+      ...cleanCandidate,
+      lastSyncedAt: cleanCandidate.lastSyncedAt ?? prev.lastSyncedAt,
+      lastSummary: cleanCandidate.lastSummary || prev.lastSummary,
+      lastError:
+        Object.prototype.hasOwnProperty.call(candidate ?? {}, "lastError")
+          ? cleanCandidate.lastError
+          : prev.lastError,
+    };
+    const next = [...normalized];
+    next[existingIdx] = merged;
+    return next;
+  }
+  if (normalized.length >= maxSites) {
+    throw new Error(`最多支持绑定 ${maxSites} 个自动同步站点，请先解绑不常用站点后再试`);
+  }
+  return [...normalized, cleanCandidate];
+}
+
+/**
+ * 按 origin 或 id 移除一条已绑定自动同步站点。
+ * @param {BoundPlanSite[]} currentList
+ * @param {string} originOrId
+ * @returns {BoundPlanSite[]}
+ */
+export function removeBoundPlanSite(currentList, originOrId) {
+  const target = String(originOrId ?? "").trim();
+  const normalized = normalizeBoundPlanSites(currentList);
+  if (!target) return normalized;
+  const targetOrigin = parseSafeOrigin(target);
+  return normalized.filter((item) => item.origin !== target && item.origin !== targetOrigin && item.id !== target);
+}
+
+/**
+ * 创建按 key（如站点 origin）隔离的时间窗节流门控（默认 30 秒）。
+ * @param {number} [windowMs=PLAN_TAB_THROTTLE_MS]
+ */
+export function createThrottleGate(windowMs = PLAN_TAB_THROTTLE_MS) {
+  /** @type {Map<string, number>} */
+  const lastRunByKey = new Map();
+  const interval = Number.isFinite(windowMs) && windowMs >= 0 ? windowMs : PLAN_TAB_THROTTLE_MS;
+
+  return {
+    shouldRun(key, nowMs = Date.now()) {
+      const k = String(key ?? "");
+      if (!k) return false;
+      const last = lastRunByKey.get(k);
+      if (last === undefined) return true;
+      return nowMs - last >= interval;
+    },
+    mark(key, nowMs = Date.now()) {
+      const k = String(key ?? "");
+      if (k) lastRunByKey.set(k, nowMs);
+    },
+    tryAcquire(key, nowMs = Date.now()) {
+      const k = String(key ?? "");
+      if (!k) return false;
+      const last = lastRunByKey.get(k);
+      if (last !== undefined && nowMs - last < interval) {
+        return false;
+      }
+      lastRunByKey.set(k, nowMs);
+      return true;
+    },
+    reset(key) {
+      if (key === undefined) {
+        lastRunByKey.clear();
+      } else {
+        lastRunByKey.delete(String(key));
+      }
+    },
+  };
+}
+
+/**
+ * 查询当前活动标签页的基础脱敏信息，供侧栏「绑定此站自动同步」申请单站权限前调用。
+ * @param {Record<string, unknown>} [customExt]
+ * @returns {Promise<{ tabId: number, origin: string, consoleUrl: string, host: string, title: string, originPattern: string, isHttps: boolean }>}
+ */
+export async function inspectActiveTabForBinding(customExt) {
+  const ext = /** @type {Record<string, unknown>} */ (customExt ?? globalThis.browser ?? globalThis.chrome);
+  if (!ext?.tabs?.query) {
+    throw new Error("当前环境无法查询浏览器标签页（缺少 tabs 接口）");
+  }
+  const tabs = await invokeExtAsync(ext.tabs, "query", { active: true, currentWindow: true });
+  const activeTab = Array.isArray(tabs) ? tabs[0] : null;
+  if (!activeTab || activeTab.id === undefined || activeTab.id === null) {
+    throw new Error("未找到当前活动标签页，请先打开目标控制台页面");
+  }
+  const tabUrl = typeof activeTab.url === "string" ? activeTab.url.trim() : "";
+  if (!tabUrl) {
+    throw new Error("未获取到当前标签页权限或网址，请先切到目标控制台标签页，再重新点击工具栏「智枢」图标后操作。");
+  }
+  const safeConsoleUrl = sanitizeConsoleUrl(tabUrl);
+  if (!safeConsoleUrl) {
+    throw new Error("仅支持绑定 https:// 或本机回环控制台站点（不支持浏览器内置页或非安全链接）");
+  }
+  const parsed = new URL(safeConsoleUrl);
+  return {
+    tabId: Number(activeTab.id),
+    origin: parsed.origin,
+    consoleUrl: safeConsoleUrl,
+    host: parsed.hostname.toLowerCase(),
+    title: String(activeTab.title ?? ""),
+    originPattern: `${parsed.origin}/*`,
+    isHttps: parsed.protocol === "https:",
+  };
+}
+
+/**
+ * 对指定标签页执行一次静默采集、脱敏校验与 `plan_sync.push` 推送。
+ * @param {{ ext: Record<string, unknown>, tabId: number, tabUrl: string, tabTitle?: string, pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, nowMs?: number }} params
+ * @returns {Promise<PlanSyncResult>}
+ */
+export async function syncPlanQuotaFromTab(params) {
+  const { ext, tabId, tabUrl, tabTitle = "", nowMs } = params;
+  const pushFn = params.pushPlanQuota ?? pushPlanQuota;
+  const execFn = params.executeCollector ?? executeCollectorInTab;
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(tabUrl ?? "").trim());
+  } catch {
+    throw new Error("无法识别当前标签页网址，请先切到已打开的 AI 控制台页面");
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error("当前标签页不是普通网页，无法读取额度（请切换到 AI 控制台页面）");
+  }
+
+  let collected;
+  try {
+    collected = await execFn(ext, tabId, collectConsoleQuotaInPage);
+  } catch (err) {
+    throw classifyScriptingError(err);
+  }
+
+  const { payload, adapterHint } = resolveCollectedPlanPayload(
+    /** @type {Record<string, unknown>} */ (collected),
+    tabUrl,
+    tabTitle,
+    { nowMs }
+  );
+
+  const sanitized = sanitizePlanPushPayload(payload);
+  const pushResp = await pushFn(sanitized);
+
+  return {
+    ok: true,
+    provider_id: sanitized.provider_id,
+    label: sanitized.label,
+    plan_label: sanitized.plan_label ?? null,
+    windows: sanitized.windows,
+    native_balance: sanitized.native_balance ?? null,
+    native_currency: sanitized.native_currency ?? null,
+    console_url: sanitized.console_url ?? null,
+    adapter_hint: adapterHint,
+    origin: parsedUrl.origin,
+    updated_at_ms: Number(pushResp?.updated_at_ms) || (Number.isFinite(nowMs) ? Number(nowMs) : Date.now()),
+    summary: formatPlanSyncSummary(sanitized),
+  };
+}
+
+/**
  * 采集当前活动标签页的套餐额度，脱敏校验后通过 `plan_sync.push` 推送至本机智枢。
- * @param {{ ext?: Record<string, unknown>, pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, nowMs?: number }} [deps={}]
+ * @param {{ ext?: Record<string, unknown>, pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, nowMs?: number }} [deps={}]
  * @returns {Promise<PlanSyncResult>}
  */
 export async function syncActiveTabPlanQuota(deps = {}) {
   const ext = /** @type {Record<string, unknown>} */ (deps.ext ?? globalThis.browser ?? globalThis.chrome);
-  const pushFn = deps.pushPlanQuota ?? pushPlanQuota;
 
   if (!ext?.tabs?.query) {
     throw new Error("当前环境无法查询浏览器标签页（缺少 tabs 接口）");
@@ -657,72 +1677,298 @@ export async function syncActiveTabPlanQuota(deps = {}) {
   if (!tabUrl) {
     throw new Error("未获取到当前标签页权限或网址，请先切到目标控制台标签页，再重新点击工具栏「智枢」图标后同步。");
   }
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(tabUrl);
-  } catch {
-    throw new Error("无法识别当前标签页网址，请先切到已打开的 AI 控制台页面");
-  }
-  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-    throw new Error("当前标签页不是普通网页，无法读取额度（请切换到 AI 控制台页面）");
-  }
 
-  const isOpenDesign =
-    parsedUrl.hostname === "open-design.ai" || parsedUrl.hostname.endsWith(".open-design.ai");
+  return syncPlanQuotaFromTab({
+    ext,
+    tabId: activeTab.id,
+    tabUrl,
+    tabTitle: String(activeTab.title ?? ""),
+    pushPlanQuota: deps.pushPlanQuota,
+    executeCollector: deps.executeCollector,
+    nowMs: deps.nowMs,
+  });
+}
 
-  let collected;
-  try {
-    collected = await executeCollectorInTab(
-      ext,
-      activeTab.id,
-      isOpenDesign ? collectOpenDesignInPage : collectGenericPageTextInPage
-    );
-  } catch (err) {
-    throw classifyScriptingError(err);
-  }
+/**
+ * 后台无感同步雷达控制器（挂在 background.js）：
+ * - 管理 `storage.local.bound_plan_sites`（纯脱敏元数据，上限 16 个）
+ * - 注册 5 分钟周期 `alarms` 与 `tabs.onUpdated`（对已绑定站点 30 秒节流防抖）
+ * - 仅在已打开对应控制台标签页时静默采集并推送；无打开标签页时优雅跳过，绝不弹窗或抢焦点
+ * @param {Record<string, unknown>} ext
+ * @param {{ pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, now?: () => number, throttleMs?: number }} [deps={}]
+ */
+export function initPlanRadarSync(ext, deps = {}) {
+  const pushFn = deps.pushPlanQuota ?? pushPlanQuota;
+  const execFn = deps.executeCollector ?? executeCollectorInTab;
+  const nowFn = deps.now ?? (() => Date.now());
+  const throttle = createThrottleGate(deps.throttleMs ?? PLAN_TAB_THROTTLE_MS);
+  /** @type {Map<string, Promise<Record<string, unknown>>>} */
+  const inFlightByOrigin = new Map();
 
-  if (!collected || typeof collected !== "object") {
-    throw new Error("未能从当前标签页获取内容，请刷新页面后重试");
-  }
-
-  /** @type {PlanSyncPushPayload | null} */
-  let payload = null;
-  if (collected.kind === "opendesign_json" && collected.json) {
+  async function readBoundSites() {
+    const area = ext?.storage?.local;
+    if (!area) return [];
     try {
-      payload = parseOpenDesignSnapshot(collected.json, parsedUrl.hostname);
+      const res = await invokeExtAsync(area, "get", [BOUND_PLAN_SITES_KEY]);
+      return normalizeBoundPlanSites(res?.[BOUND_PLAN_SITES_KEY], MAX_BOUND_PLAN_SITES);
     } catch {
-      if (typeof collected.fallbackText === "string" && collected.fallbackText.trim()) {
-        payload = extractGenericConsoleQuotaFromText(
-          collected.fallbackText,
-          collected.title || activeTab.title || "",
-          collected.url || tabUrl,
-          { nowMs: deps.nowMs }
-        );
-      } else {
-        throw new Error("OpenDesign 账单接口返回异常，且页面文本未包含可识别的额度信息");
-      }
+      return [];
     }
-  } else {
-    payload = extractGenericConsoleQuotaFromText(
-      String(collected.text ?? ""),
-      String(collected.title ?? activeTab.title ?? ""),
-      String(collected.url ?? tabUrl),
-      { nowMs: deps.nowMs }
-    );
   }
 
-  const sanitized = sanitizePlanPushPayload(payload);
-  const pushResp = await pushFn(sanitized);
+  async function writeBoundSites(sites) {
+    const area = ext?.storage?.local;
+    const clean = normalizeBoundPlanSites(sites, MAX_BOUND_PLAN_SITES);
+    if (area) {
+      await invokeExtAsync(area, "set", { [BOUND_PLAN_SITES_KEY]: clean });
+    }
+    return clean;
+  }
+
+  async function ensureAlarmForSites(sites) {
+    const alarmsApi = ext?.alarms;
+    if (!alarmsApi) return;
+    if (sites.length > 0) {
+      if (typeof alarmsApi.get === "function") {
+        try {
+          const existing = await invokeExtAsync(alarmsApi, "get", PLAN_SYNC_ALARM_NAME);
+          if (existing && Number(existing.periodInMinutes) === PLAN_SYNC_PERIOD_MINUTES) {
+            return;
+          }
+        } catch {}
+      }
+      if (typeof alarmsApi.create === "function") {
+        alarmsApi.create(PLAN_SYNC_ALARM_NAME, {
+          delayInMinutes: PLAN_SYNC_PERIOD_MINUTES,
+          periodInMinutes: PLAN_SYNC_PERIOD_MINUTES,
+        });
+      }
+    } else if (typeof alarmsApi.clear === "function") {
+      try {
+        await invokeExtAsync(alarmsApi, "clear", PLAN_SYNC_ALARM_NAME);
+      } catch {}
+    }
+  }
+
+  async function listBoundSites() {
+    return readBoundSites();
+  }
+
+  async function bindSite(candidate) {
+    const prev = await readBoundSites();
+    const next = upsertBoundPlanSite(prev, candidate, MAX_BOUND_PLAN_SITES);
+    const saved = await writeBoundSites(next);
+    await ensureAlarmForSites(saved);
+    const boundOrigin = parseSafeOrigin(candidate?.consoleUrl || candidate?.origin);
+    if (boundOrigin) {
+      throttle.mark(boundOrigin, nowFn());
+    }
+    return {
+      sites: saved,
+      site: saved.find((s) => s.origin === boundOrigin) ?? null,
+    };
+  }
+
+  async function unbindSite(originOrId) {
+    const prev = await readBoundSites();
+    const removed = prev.find(
+      (s) => s.origin === originOrId || s.origin === parseSafeOrigin(originOrId) || s.id === originOrId
+    );
+    const next = removeBoundPlanSite(prev, originOrId);
+    const saved = await writeBoundSites(next);
+    if (removed) {
+      throttle.reset(removed.origin);
+    }
+    await ensureAlarmForSites(saved);
+    return { sites: saved, removed: removed ?? null };
+  }
+
+  async function hasOriginPermission(origin) {
+    const perms = ext?.permissions;
+    if (!perms?.contains) return true;
+    try {
+      const ok = await invokeExtAsync(perms, "contains", { origins: [`${origin}/*`] });
+      return Boolean(ok);
+    } catch {
+      return true;
+    }
+  }
+
+  async function findOpenTabForOrigin(origin, preferredTabId = null) {
+    if (!ext?.tabs?.query) return null;
+    try {
+      const matchedTabs = await invokeExtAsync(ext.tabs, "query", { url: `${origin}/*` });
+      const list = Array.isArray(matchedTabs) ? matchedTabs.filter((t) => t && t.id !== undefined && t.id !== null) : [];
+      if (list.length === 0) return null;
+      if (preferredTabId !== null && preferredTabId !== undefined) {
+        const hit = list.find((t) => t.id === preferredTabId);
+        if (hit) return hit;
+      }
+      return list.find((t) => t.active) ?? list[0];
+    } catch {
+      return null;
+    }
+  }
+
+  async function syncBoundSiteByOrigin(originOrId, options = {}) {
+    const { reason = "manual", tabId = null, force = false } = options;
+    const sites = await readBoundSites();
+    const targetOrigin = parseSafeOrigin(originOrId);
+    const site = sites.find((s) => s.origin === originOrId || s.origin === targetOrigin || s.id === originOrId);
+    if (!site) {
+      return { ok: false, skipped: true, reason: "not_bound", sites };
+    }
+
+    if (inFlightByOrigin.has(site.origin)) {
+      return inFlightByOrigin.get(site.origin);
+    }
+
+    if (!force && !throttle.tryAcquire(site.origin, nowFn())) {
+      return { ok: true, skipped: true, reason: "throttled", site, sites };
+    }
+
+    const task = (async () => {
+      if (force) {
+        throttle.mark(site.origin, nowFn());
+      }
+
+      const permitted = await hasOriginPermission(site.origin);
+      if (!permitted) {
+        const updatedSites = upsertBoundPlanSite(sites, {
+          ...site,
+          lastError: "站点访问权限已撤销，请重新点击绑定",
+        });
+        const saved = await writeBoundSites(updatedSites);
+        return {
+          ok: false,
+          skipped: true,
+          reason: "permission_revoked",
+          site: saved.find((s) => s.origin === site.origin) ?? site,
+          sites: saved,
+        };
+      }
+
+      const openTab = await findOpenTabForOrigin(site.origin, tabId);
+      if (!openTab) {
+        // 无已打开的控制台标签页时静默跳过，绝不弹窗、绝不新建标签页、绝不覆写既有摘要
+        return { ok: true, skipped: true, reason: "no_open_tab", site, sites };
+      }
+
+      try {
+        const result = await syncPlanQuotaFromTab({
+          ext,
+          tabId: openTab.id,
+          tabUrl: typeof openTab.url === "string" && openTab.url ? openTab.url : site.consoleUrl,
+          tabTitle: String(openTab.title ?? site.label),
+          pushPlanQuota: pushFn,
+          executeCollector: execFn,
+          nowMs: nowFn(),
+        });
+        const latestSites = await readBoundSites();
+        if (!latestSites.some((s) => s.origin === site.origin)) {
+          return { ok: true, skipped: true, reason: "unbound_during_sync", sites: latestSites };
+        }
+        const updated = upsertBoundPlanSite(latestSites, {
+          ...site,
+          id: result.provider_id,
+          label: result.label || site.label,
+          consoleUrl: result.console_url || site.consoleUrl,
+          adapterHint: result.adapter_hint || site.adapterHint,
+          lastSyncedAt: result.updated_at_ms,
+          lastSummary: result.summary,
+          lastError: "",
+        });
+        const saved = await writeBoundSites(updated);
+        return {
+          ok: true,
+          skipped: false,
+          reason,
+          result,
+          site: saved.find((s) => s.origin === site.origin) ?? site,
+          sites: saved,
+        };
+      } catch (err) {
+        const errMsg = sanitizeSafeErrorText(err);
+        const latestSites = await readBoundSites();
+        if (!latestSites.some((s) => s.origin === site.origin)) {
+          return { ok: false, skipped: true, reason: "unbound_during_sync", sites: latestSites };
+        }
+        const updated = upsertBoundPlanSite(latestSites, {
+          ...site,
+          lastError: errMsg,
+        });
+        const saved = await writeBoundSites(updated);
+        return {
+          ok: false,
+          skipped: false,
+          reason,
+          error: errMsg,
+          site: saved.find((s) => s.origin === site.origin) ?? site,
+          sites: saved,
+        };
+      }
+    })();
+
+    inFlightByOrigin.set(site.origin, task);
+    try {
+      return await task;
+    } finally {
+      inFlightByOrigin.delete(site.origin);
+    }
+  }
+
+  async function syncAllBoundSites(reason = "periodic") {
+    const sites = await readBoundSites();
+    const results = [];
+    for (const site of sites) {
+      const res = await syncBoundSiteByOrigin(site.origin, {
+        reason,
+        force: reason === "manual",
+      });
+      results.push({ origin: site.origin, ok: res.ok, skipped: Boolean(res.skipped), reason: res.reason });
+    }
+    const latest = await readBoundSites();
+    return { ok: true, reason, results, sites: latest };
+  }
+
+  const reschedule = async () => {
+    const sites = await readBoundSites();
+    await ensureAlarmForSites(sites);
+  };
+
+  ext?.runtime?.onInstalled?.addListener?.(() => {
+    reschedule().catch(() => {});
+  });
+  ext?.runtime?.onStartup?.addListener?.(() => {
+    reschedule().catch(() => {});
+  });
+  ext?.alarms?.onAlarm?.addListener?.((alarm) => {
+    if (alarm?.name === PLAN_SYNC_ALARM_NAME) {
+      syncAllBoundSites("periodic").catch(() => {});
+    }
+  });
+  ext?.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
+    if (changeInfo?.status !== "complete") return;
+    const tabUrl = typeof tab?.url === "string" ? tab.url : "";
+    const origin = parseSafeOrigin(tabUrl);
+    if (!origin) return;
+    readBoundSites()
+      .then((sites) => {
+        if (!sites.some((s) => s.origin === origin)) return null;
+        return syncBoundSiteByOrigin(origin, { reason: "tab_updated", tabId, force: false });
+      })
+      .catch(() => {});
+  });
+
+  // Service worker 唤醒时对齐 5 分钟闹钟状态
+  reschedule().catch(() => {});
 
   return {
-    ok: true,
-    provider_id: sanitized.provider_id,
-    label: sanitized.label,
-    plan_label: sanitized.plan_label ?? null,
-    windows: sanitized.windows,
-    native_balance: sanitized.native_balance ?? null,
-    native_currency: sanitized.native_currency ?? null,
-    updated_at_ms: Number(pushResp?.updated_at_ms) || Date.now(),
-    summary: formatPlanSyncSummary(sanitized),
+    listBoundSites,
+    bindSite,
+    unbindSite,
+    syncBoundSiteByOrigin,
+    syncAllBoundSites,
+    reschedule,
   };
 }

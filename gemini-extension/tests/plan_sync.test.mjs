@@ -4,12 +4,25 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ALLOWED_NATIVE_OPS, pushPlanQuota } from "../src/api.js";
+import { ALLOWED_NATIVE_OPS, pushPlanQuota, sanitizeConsoleUrl } from "../src/api.js";
+import { createMessageHandler } from "../src/background.js";
 import {
+  BOUND_PLAN_SITES_KEY,
+  MAX_BOUND_PLAN_SITES,
+  PLAN_SYNC_ALARM_NAME,
+  PLAN_SYNC_PERIOD_MINUTES,
+  createThrottleGate,
   extractGenericConsoleQuotaFromText,
+  initPlanRadarSync,
+  parseNewApiSnapshot,
   parseOpenDesignSnapshot,
+  parseSiliconFlowSnapshot,
+  parseSub2ApiSnapshot,
+  removeBoundPlanSite,
+  sanitizeBoundPlanSite,
   sanitizePlanPushPayload,
   syncActiveTabPlanQuota,
+  upsertBoundPlanSite,
 } from "../src/plan_sync.js";
 
 const EXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -492,7 +505,7 @@ test("syncActiveTabPlanQuota orchestrates OpenDesign JSON fetch, fallback text, 
   );
 });
 
-test("manifests declare activeTab + scripting without adding <all_urls> or extra host_permissions", () => {
+test("manifests declare activeTab + scripting + optional_host_permissions without adding <all_urls> or expanding host_permissions", () => {
   for (const name of ["manifest.chromium.json", "manifest.firefox.json"]) {
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, name), "utf8"));
     assert.ok(manifest.permissions.includes("activeTab"), `${name} missing activeTab`);
@@ -503,5 +516,505 @@ test("manifests declare activeTab + scripting without adding <all_urls> or extra
       ["https://gemini.google.com/*", "https://*.google.com/*"],
       `${name} must not expand host_permissions`
     );
+    assert.deepEqual(
+      manifest.optional_host_permissions,
+      ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+      `${name} must declare optional_host_permissions for https and loopback`
+    );
   }
+});
+
+test("sanitizeConsoleUrl strips sensitive query/hash params, keeps workspaceId, and rejects unsafe schemes", () => {
+  const validCases = [
+    {
+      name: "保留 workspaceId 与 tab，剥离 token/key/secret/code/auth/password/pass/session 及无分隔符变体",
+      input:
+        "https://open-design.ai/billing?workspaceId=ws_123&tab=plan&token=t1&accesstoken=at1&refreshtoken=rt1&clientsecret=cs1&pass=p0&api_key=k1&apiKey=k2&secret=s1&code=c1&auth=a1&password=p1&session=ses1&session_id=sid1&ticket=tk1",
+      expected: "https://open-design.ai/billing?workspaceId=ws_123&tab=plan",
+    },
+    {
+      name: "剥离 OAuth hash fragment token 但保留普通 SPA hash 路由",
+      input: "https://relay.example.com/#/topup",
+      expected: "https://relay.example.com/#/topup",
+    },
+    {
+      name: "清空含 access_token 的 hash fragment",
+      input: "https://relay.example.com/callback#access_token=secret123&token_type=bearer",
+      expected: "https://relay.example.com/callback",
+    },
+    {
+      name: "允许明确本机回环 http://127.0.0.1 与 http://localhost",
+      input: "http://127.0.0.1:3000/panel?workspaceId=local_1&token=dropme",
+      expected: "http://127.0.0.1:3000/panel?workspaceId=local_1",
+    },
+    {
+      name: "允许 http://localhost",
+      input: "http://localhost:8080/console?key=dropme&view=quota",
+      expected: "http://localhost:8080/console?view=quota",
+    },
+  ];
+
+  for (const tc of validCases) {
+    assert.equal(sanitizeConsoleUrl(tc.input), tc.expected, tc.name);
+  }
+
+  const rejectedCases = [
+    "javascript:alert(1)",
+    "JAVASCRIPT:void(0)",
+    "file:///etc/passwd",
+    "data:text/html,<script>alert(1)</script>",
+    "chrome://extensions",
+    "http://relay.example.com/panel",
+    "http://[::1]:3000/panel",
+    "https://user:pass@relay.example.com/panel",
+    `https://relay.example.com/${"a".repeat(520)}`,
+    "",
+    null,
+  ];
+  for (const bad of rejectedCases) {
+    assert.equal(sanitizeConsoleUrl(bad), null, `expected null for ${String(bad).slice(0, 64)}`);
+  }
+
+  // sanitizePlanPushPayload 增量校验 console_url：合法保留并脱敏，非法静默丢弃
+  const cleanWithUrl = sanitizePlanPushPayload({
+    provider_id: "webplan-relay",
+    label: "Relay",
+    source_host: "relay.example.com",
+    console_url: "https://relay.example.com/panel?workspaceId=w1&token=leak&secret=leak",
+    windows: [{ label: "余额", used_percent: 20 }],
+  });
+  assert.equal(cleanWithUrl.console_url, "https://relay.example.com/panel?workspaceId=w1");
+
+  const cleanWithEvilUrl = sanitizePlanPushPayload({
+    provider_id: "webplan-relay",
+    label: "Relay",
+    source_host: "relay.example.com",
+    console_url: "javascript:alert(1)",
+    windows: [{ label: "余额", used_percent: 20 }],
+  });
+  assert.equal("console_url" in cleanWithEvilUrl, false);
+});
+
+test("parseNewApiSnapshot table-driven conversion with real quota_per_unit and group", () => {
+  const cases = [
+    {
+      name: "标准 New-API quota_per_unit=500000 换算余额与已用百分比",
+      status: {
+        success: true,
+        data: { quota_per_unit: 500000, system_name: "星辰中转 API" },
+      },
+      self: {
+        success: true,
+        data: {
+          quota: 37500000, // $75.00
+          used_quota: 12500000, // $25.00
+          group: "vip",
+          access_token: "sk-must-be-stripped",
+          password: "must-be-stripped",
+        },
+      },
+      url: "https://api.star-relay.example/console/topup?workspaceId=w9&token=secret",
+      title: "控制台",
+      expected: {
+        provider_id: "webplan-api-star-relay-example",
+        label: "星辰中转 API",
+        plan_label: "vip",
+        native_balance: 75,
+        native_currency: "USD",
+        used_percent: 25,
+        console_url: "https://api.star-relay.example/console/topup?workspaceId=w9",
+      },
+    },
+    {
+      name: "自定义 quota_per_unit=1000000（Veloera / VoAPI）",
+      status: {
+        success: true,
+        data: { quota_per_unit: 1000000, system_name: "Veloera Hub" },
+      },
+      self: {
+        success: true,
+        data: {
+          quota: 4000000, // $4.00
+          used_quota: 16000000, // $16.00
+          group: "claude-pro",
+        },
+      },
+      url: "https://hub.veloera.test/panel",
+      title: "Veloera",
+      expected: {
+        provider_id: "webplan-hub-veloera-test",
+        label: "Veloera Hub",
+        plan_label: "claude-pro",
+        native_balance: 4,
+        native_currency: "USD",
+        used_percent: 80,
+        console_url: "https://hub.veloera.test/panel",
+      },
+    },
+    {
+      name: "缺省 statusJson 回退 500000 且零总额不产生 NaN",
+      status: null,
+      self: {
+        success: true,
+        data: { quota: 0, used_quota: 0, group: "default" },
+      },
+      url: "https://relay.local.example/dashboard",
+      title: "My Relay - Console",
+      expected: {
+        provider_id: "webplan-relay-local-example",
+        label: "My Relay",
+        plan_label: "default",
+        native_balance: 0,
+        native_currency: "USD",
+        used_percent: 0,
+        console_url: "https://relay.local.example/dashboard",
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const out = parseNewApiSnapshot(tc.status, tc.self, tc.url, tc.title);
+    assert.equal(out.provider_id, tc.expected.provider_id, tc.name);
+    assert.equal(out.label, tc.expected.label, tc.name);
+    assert.equal(out.plan_label, tc.expected.plan_label, tc.name);
+    assert.equal(out.native_balance, tc.expected.native_balance, tc.name);
+    assert.equal(out.native_currency, tc.expected.native_currency, tc.name);
+    assert.equal(out.windows[0].used_percent, tc.expected.used_percent, tc.name);
+    assert.equal(out.console_url, tc.expected.console_url, tc.name);
+    assert.equal("access_token" in out, false, tc.name);
+    assert.equal("password" in out, false, tc.name);
+  }
+
+  assert.throws(
+    () => parseNewApiSnapshot({}, { success: false, message: "unauthorized" }, "https://r.example/"),
+    /未登录/
+  );
+});
+
+test("parseSub2ApiSnapshot and parseSiliconFlowSnapshot parse structured quotas and attach sanitized console_url", () => {
+  // Sub2API 典型多周期订阅 + 余额
+  const sub = parseSub2ApiSnapshot(
+    {
+      data: {
+        active_subscription: {
+          plan_name: "Claude Max Sub",
+          daily_usage_usd: 6,
+          daily_limit_usd: 20,
+          daily_reset_at: "2026-12-27T00:00:00Z",
+          weekly_usage_usd: 45,
+          weekly_limit_usd: 100,
+          monthly_usage_usd: 120,
+          monthly_limit_usd: 300,
+        },
+      },
+    },
+    {
+      data: {
+        balance_usd: 18.5,
+        api_key: "sk-secret-must-not-leak",
+      },
+    },
+    "https://sub.example.ai/dashboard?tab=sub&key=dropme",
+    "Sub2API - Dashboard"
+  );
+
+  assert.equal(sub.provider_id, "webplan-sub-example-ai");
+  assert.equal(sub.label, "Sub2API");
+  assert.equal(sub.plan_label, "Claude Max Sub");
+  assert.equal(sub.billing_mode, "subscription");
+  assert.equal(sub.native_balance, 18.5);
+  assert.equal(sub.native_currency, "USD");
+  assert.equal(sub.console_url, "https://sub.example.ai/dashboard?tab=sub");
+  assert.equal(sub.windows.length, 4);
+  assert.equal(sub.windows[0].label, "每日额度");
+  assert.equal(sub.windows[0].used_percent, 30);
+  assert.equal(sub.windows[1].label, "7天窗口");
+  assert.equal(sub.windows[1].used_percent, 45);
+  assert.equal(sub.windows[2].label, "月度额度");
+  assert.equal(sub.windows[2].used_percent, 40);
+  assert.equal(sub.windows[3].label, "账户余额");
+  assert.equal(sub.windows[3].display_value, "$18.50");
+  assert.equal("api_key" in sub, false);
+
+  // /api/usage/token/ 形态
+  const tokenUsage = parseSub2ApiSnapshot(
+    { data: { total_used: 25, total_granted: 100, expires_at: 1800000000 } },
+    null,
+    "https://token-sub.example.ai/usage",
+    "TokenSub"
+  );
+  assert.equal(tokenUsage.windows[0].label, "订阅额度");
+  assert.equal(tokenUsage.windows[0].used_percent, 25);
+  assert.equal(tokenUsage.windows[0].reset_at_unix, 1800000000);
+
+  // 硅基流动 .cn 与 .com
+  const sfCn = parseSiliconFlowSnapshot(
+    { status: true, data: { totalBalance: "42.50", giftBalance: "12.00", category: "pro" } },
+    "https://cloud.siliconflow.cn/account/ak?token=drop",
+    "SiliconFlow"
+  );
+  assert.equal(sfCn.provider_id, "webplan-siliconflow");
+  assert.equal(sfCn.native_balance, 42.5);
+  assert.equal(sfCn.native_currency, "CNY");
+  assert.equal(sfCn.console_url, "https://cloud.siliconflow.cn/account/ak");
+  assert.equal(sfCn.windows[0].display_value, "¥42.50");
+  assert.equal(sfCn.windows[1].display_value, "¥12.00");
+
+  const sfCom = parseSiliconFlowSnapshot(
+    { data: { totalBalance: "15.00" } },
+    "https://cloud.siliconflow.com/billing",
+    "SiliconFlow"
+  );
+  assert.equal(sfCom.native_currency, "USD");
+  assert.equal(sfCom.windows[0].display_value, "$15.00");
+});
+
+test("bound_plan_sites enforces 16-site cap, origin deduplication, sanitization, and removal", () => {
+  assert.equal(MAX_BOUND_PLAN_SITES, 16);
+
+  // 剥离敏感字段并拒收非安全 URL
+  assert.equal(sanitizeBoundPlanSite({ origin: "javascript:alert(1)" }), null);
+  assert.equal(sanitizeBoundPlanSite({ origin: "file:///etc/passwd" }), null);
+  assert.equal(sanitizeBoundPlanSite({ origin: "http://plain.example.com" }), null);
+
+  const cleanOne = sanitizeBoundPlanSite({
+    origin: "https://relay-0.example.com",
+    consoleUrl: "https://relay-0.example.com/panel?workspaceId=ws1&token=secret",
+    label: "Relay 0",
+    adapterHint: "newapi",
+    cookie: "must-strip",
+    authorization: "Bearer must-strip",
+  });
+  assert.equal(cleanOne.consoleUrl, "https://relay-0.example.com/panel?workspaceId=ws1");
+  assert.equal("cookie" in cleanOne, false);
+  assert.equal("authorization" in cleanOne, false);
+
+  // 绑满 16 个不同 origin
+  let sites = [];
+  for (let i = 0; i < 16; i++) {
+    sites = upsertBoundPlanSite(sites, {
+      origin: `https://relay-${i}.example.com`,
+      consoleUrl: `https://relay-${i}.example.com/panel`,
+      label: `Relay ${i}`,
+      adapterHint: "newapi",
+      lastSummary: `Summary ${i}`,
+    });
+  }
+  assert.equal(sites.length, 16);
+
+  // 同 origin 去重更新：不触发上限报错，且保持总数 16
+  sites = upsertBoundPlanSite(sites, {
+    origin: "https://relay-3.example.com",
+    consoleUrl: "https://relay-3.example.com/billing?workspaceId=ws3&secret=drop",
+    label: "Relay 3 Updated",
+    adapterHint: "sub2api",
+  });
+  assert.equal(sites.length, 16);
+  const updated3 = sites.find((s) => s.origin === "https://relay-3.example.com");
+  assert.equal(updated3.label, "Relay 3 Updated");
+  assert.equal(updated3.consoleUrl, "https://relay-3.example.com/billing?workspaceId=ws3");
+  assert.equal(updated3.lastSummary, "Summary 3");
+
+  // 第 17 个不同 origin 必须拒绝
+  assert.throws(
+    () =>
+      upsertBoundPlanSite(sites, {
+        origin: "https://relay-16.example.com",
+        consoleUrl: "https://relay-16.example.com/panel",
+        label: "Relay 16",
+      }),
+    /最多支持绑定 16 个/
+  );
+
+  // 解绑后可再绑定新站点
+  sites = removeBoundPlanSite(sites, "https://relay-0.example.com");
+  assert.equal(sites.length, 15);
+  sites = upsertBoundPlanSite(sites, {
+    origin: "https://relay-16.example.com",
+    consoleUrl: "https://relay-16.example.com/panel",
+    label: "Relay 16",
+  });
+  assert.equal(sites.length, 16);
+});
+
+test("createThrottleGate and initPlanRadarSync enforce 30s debounce, 5m alarm, silent skip without tab, and zero secret storage", async () => {
+  // 1. 纯节流门控单元测试
+  const gate = createThrottleGate(30_000);
+  assert.equal(gate.tryAcquire("https://a.example", 100_000), true);
+  assert.equal(gate.tryAcquire("https://a.example", 110_000), false);
+  assert.equal(gate.tryAcquire("https://a.example", 129_999), false);
+  assert.equal(gate.tryAcquire("https://b.example", 110_000), true); // 不同 origin 互不阻塞
+  assert.equal(gate.tryAcquire("https://a.example", 130_000), true);
+  gate.reset("https://a.example");
+  assert.equal(gate.tryAcquire("https://a.example", 130_001), true);
+
+  // 2. initPlanRadarSync 完整后台生命周期测试
+  let currentNow = 1_700_000_000_000;
+  const storageMap = new Map();
+  const alarmsMap = new Map();
+  const alarmListeners = [];
+  const tabUpdatedListeners = [];
+  const installedListeners = [];
+  const startupListeners = [];
+  let alarmCreateCalls = 0;
+  let openTabs = [
+    { id: 42, active: true, url: "https://relay.example.com/panel?workspaceId=w1&token=topsecret", title: "My Relay" },
+  ];
+  const pushed = [];
+  let execCalls = 0;
+
+  const mockExt = {
+    runtime: {
+      id: "ext-test-id",
+      getURL: (rel = "") => `chrome-extension://ext-test-id/${rel}`,
+      onInstalled: { addListener: (fn) => installedListeners.push(fn) },
+      onStartup: { addListener: (fn) => startupListeners.push(fn) },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (storageMap.has(k)) out[k] = structuredClone(storageMap.get(k));
+          }
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) {
+            storageMap.set(k, structuredClone(v));
+          }
+        },
+      },
+    },
+    alarms: {
+      async get(name) {
+        return alarmsMap.has(name) ? { name, ...alarmsMap.get(name) } : undefined;
+      },
+      create(name, info) {
+        alarmCreateCalls += 1;
+        alarmsMap.set(name, info);
+      },
+      async clear(name) {
+        alarmsMap.delete(name);
+      },
+      onAlarm: { addListener: (fn) => alarmListeners.push(fn) },
+    },
+    permissions: {
+      async contains() {
+        return true;
+      },
+    },
+    tabs: {
+      async query(queryInfo) {
+        if (queryInfo?.url) {
+          const prefix = queryInfo.url.replace(/\*$/, "");
+          return openTabs.filter((t) => t.url.startsWith(prefix));
+        }
+        return openTabs;
+      },
+      onUpdated: { addListener: (fn) => tabUpdatedListeners.push(fn) },
+    },
+  };
+
+  const radar = initPlanRadarSync(mockExt, {
+    now: () => currentNow,
+    throttleMs: 30_000,
+    executeCollector: async () => {
+      execCalls += 1;
+      return {
+        kind: "newapi_json",
+        statusJson: { success: true, data: { quota_per_unit: 500000, system_name: "测试中转站" } },
+        selfJson: { success: true, data: { quota: 25000000, used_quota: 25000000, group: "svip" } },
+        title: "测试中转站",
+        url: "https://relay.example.com/panel?workspaceId=w1&token=topsecret",
+      };
+    },
+    pushPlanQuota: async (payload) => {
+      pushed.push(payload);
+      return { provider_id: payload.provider_id, updated_at_ms: currentNow };
+    },
+  });
+
+  // 绑定站点 -> 注册 5 分钟周期 alarm
+  await radar.bindSite({
+    origin: "https://relay.example.com",
+    consoleUrl: "https://relay.example.com/panel?workspaceId=w1&token=topsecret",
+    label: "测试中转站",
+    adapterHint: "newapi",
+  });
+  assert.equal(alarmsMap.get(PLAN_SYNC_ALARM_NAME)?.periodInMinutes, PLAN_SYNC_PERIOD_MINUTES);
+  assert.equal(alarmCreateCalls, 1);
+
+  // SW 唤醒重复 reschedule / onStartup / onInstalled 不得重置已有 5 分钟闹钟
+  await radar.reschedule();
+  await radar.reschedule();
+  for (const fn of startupListeners) fn();
+  for (const fn of installedListeners) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(alarmCreateCalls, 1, "已存在同周期闹钟时重复 reschedule 不应重新 create");
+
+  // 若已有闹钟周期漂移则自动修复重建
+  alarmsMap.set(PLAN_SYNC_ALARM_NAME, { delayInMinutes: 10, periodInMinutes: 10 });
+  await radar.reschedule();
+  assert.equal(alarmCreateCalls, 2);
+  assert.equal(alarmsMap.get(PLAN_SYNC_ALARM_NAME)?.periodInMinutes, PLAN_SYNC_PERIOD_MINUTES);
+
+  // 10s 后 tabs.onUpdated 触发 -> 被 30s 节流拦截
+  currentNow += 10_000;
+  for (const fn of tabUpdatedListeners) {
+    fn(42, { status: "complete" }, openTabs[0]);
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(execCalls, 0, "10s 内 tabs.onUpdated 应被 30s 节流忽略");
+
+  // 再过 25s（累计 35s >= 30s）触发 tabs.onUpdated -> 静默采集并推送
+  currentNow += 25_000;
+  for (const fn of tabUpdatedListeners) {
+    fn(42, { status: "complete" }, openTabs[0]);
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(execCalls, 1);
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0].native_balance, 50);
+  assert.equal(pushed[0].windows[0].used_percent, 50);
+  assert.equal(pushed[0].console_url, "https://relay.example.com/panel?workspaceId=w1");
+
+  // 关闭所有标签页后，5 分钟 alarm 触发 -> 静默跳过，不弹窗、不覆写既有摘要、不调用采集器
+  openTabs = [];
+  currentNow += 5 * 60_000;
+  await Promise.all(alarmListeners.map((fn) => fn({ name: PLAN_SYNC_ALARM_NAME })));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(execCalls, 1, "无打开标签页时应静默跳过");
+  const storedSites = storageMap.get(BOUND_PLAN_SITES_KEY);
+  assert.equal(storedSites.length, 1);
+  assert.equal(storedSites[0].lastError, "");
+  assert.ok(storedSites[0].lastSummary.includes("测试中转站"));
+
+  // 存储中绝不能包含任何敏感 token
+  const serialized = JSON.stringify([...storageMap.entries()]);
+  assert.equal(serialized.includes("topsecret"), false, "sensitive query token must never enter storage");
+
+  // background.js 权限校验：仅本扩展 UI 允许调用 plan.bound_list，内容脚本被拒
+  const handler = createMessageHandler(mockExt, {}, radar);
+  const invokeBg = (msg, sender) =>
+    new Promise((resolve) => {
+      handler(msg, sender, (resp) => resolve(resp));
+    });
+  const okInternal = await invokeBg(
+    { channel: "lingohub-gemini-v1", op: "plan.bound_list" },
+    { id: "ext-test-id", url: "chrome-extension://ext-test-id/index.html", frameId: 0 }
+  );
+  assert.equal(okInternal.ok, true);
+  assert.equal(okInternal.data.sites.length, 1);
+
+  const blockedContent = await invokeBg(
+    { channel: "lingohub-gemini-v1", op: "plan.bound_list" },
+    { id: "ext-test-id", url: "https://gemini.google.com/app", frameId: 0 }
+  );
+  assert.equal(blockedContent.ok, false);
+  assert.equal(blockedContent.error.code, "forbidden_origin");
+
+  // 解绑最后一个站点 -> 清除 5 分钟 alarm
+  await radar.unbindSite("https://relay.example.com");
+  assert.equal(alarmsMap.has(PLAN_SYNC_ALARM_NAME), false);
 });

@@ -12,6 +12,7 @@ import {
   listApprovals,
   stopCall,
 } from "./api.js";
+import { initPlanRadarSync } from "./plan_sync.js";
 import { initSessionSync, triggerManualSync } from "./session_sync.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
@@ -21,9 +22,15 @@ const INTERNAL_SYNC_OPS = new Set([
   "webquota.sync_get_state",
   "webquota.sync_set_config",
   "webquota.sync_now",
+  "plan.bound_list",
+  "plan.bound_bind",
+  "plan.bound_unbind",
+  "plan.bound_sync_one",
+  "plan.bound_sync_all",
 ]);
 
 const defaultSessionSync = initSessionSync(ext);
+const defaultPlanRadar = initPlanRadarSync(ext);
 
 // Chrome / Edge：点击工具栏扩展图标时直接打开侧栏面板
 try {
@@ -51,7 +58,12 @@ export function isAllowedSender(sender, message, runtime = ext?.runtime) {
   }
 }
 
-export async function handleOperation(message, sender, syncController = defaultSessionSync) {
+export async function handleOperation(
+  message,
+  sender,
+  syncController = defaultSessionSync,
+  planRadarController = defaultPlanRadar
+) {
   const op = message?.op;
   switch (op) {
     case "dashboard.get":
@@ -94,12 +106,29 @@ export async function handleOperation(message, sender, syncController = defaultS
     }
     case "webquota.sync_now":
       return triggerManualSync(syncController);
+    case "plan.bound_list":
+      return { sites: await planRadarController.listBoundSites() };
+    case "plan.bound_bind":
+      return planRadarController.bindSite(message?.site ?? {});
+    case "plan.bound_unbind":
+      return planRadarController.unbindSite(message?.origin ?? message?.id ?? "");
+    case "plan.bound_sync_one":
+      return planRadarController.syncBoundSiteByOrigin(message?.origin ?? message?.id ?? "", {
+        reason: "manual",
+        force: true,
+      });
+    case "plan.bound_sync_all":
+      return planRadarController.syncAllBoundSites("manual");
     default:
       throw Object.assign(new Error(`当前版本暂不支持此操作：${String(op)}`), { code: "unsupported" });
   }
 }
 
-export function createMessageHandler(customExt = ext, syncController = defaultSessionSync) {
+export function createMessageHandler(
+  customExt = ext,
+  syncController = defaultSessionSync,
+  planRadarController = defaultPlanRadar
+) {
   return (message, sender, sendResponse) => {
     if (!message || message.channel !== CHANNEL) return false;
     if (!isAllowedSender(sender, message, customExt?.runtime)) {
@@ -110,7 +139,7 @@ export function createMessageHandler(customExt = ext, syncController = defaultSe
       return false;
     }
 
-    handleOperation(message, sender, syncController)
+    handleOperation(message, sender, syncController, planRadarController)
       .then((data) => sendResponse({ ok: true, data }))
       .catch((err) =>
         sendResponse({
@@ -125,4 +154,4 @@ export function createMessageHandler(customExt = ext, syncController = defaultSe
   };
 }
 
-ext?.runtime?.onMessage?.addListener(createMessageHandler(ext, defaultSessionSync));
+ext?.runtime?.onMessage?.addListener(createMessageHandler(ext, defaultSessionSync, defaultPlanRadar));

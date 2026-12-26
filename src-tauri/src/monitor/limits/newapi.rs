@@ -133,13 +133,21 @@ pub(super) async fn probe_newapi_with_key_detailed(
             .map(|v| v / unit)
             .filter(|v| *v >= 0.0);
         if unlimited {
-            return Ok(finish_status(id, label, source.into(), "unlimited", Some("无限额度".into()), vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))], "", None, None, None));
+            let mut st = finish_status(id, label, source.into(), "unlimited", Some("无限额度".into()), vec![make_window("账号余额", 0.0, None, None, Some("无限".into()))], "", None, None, None);
+            if st.console_url.is_none() {
+                st.console_url = super::custom_plans::derive_console_url_from_endpoint(&base_url);
+            }
+            return Ok(st);
         }
         if let Some(rem) = avail {
             let u = used.unwrap_or(0.0);
             let tot = rem + u;
             let pct = if tot > 0.0 { (u / tot) * 100.0 } else { 0.0 };
-            return Ok(finish_status(id, label, source.into(), "payg", Some("NewAPI".into()), vec![make_window("账号余额", pct, None, None, Some(format!("${:.2}", rem)))], "", Some(rem), Some("USD".into()), Some(cred_fingerprint_for(key, Some(&base_url)))));
+            let mut st = finish_status(id, label, source.into(), "payg", Some("NewAPI".into()), vec![make_window("账号余额", pct, None, None, Some(format!("${:.2}", rem)))], "", Some(rem), Some("USD".into()), Some(cred_fingerprint_for(key, Some(&base_url))));
+            if st.console_url.is_none() {
+                st.console_url = super::custom_plans::derive_console_url_from_endpoint(&base_url);
+            }
+            return Ok(st);
         }
     }
     Err("中转站未返回有效可用额度（可能不支持标准 NewAPI 余额查询）".into())
@@ -264,6 +272,8 @@ pub(super) async fn probe_dsh_endpoint(
                 billing_mode: "subscription".into(),
                 native_balance: None,
                 native_currency: None,
+                console_url: super::custom_plans::derive_console_url_from_endpoint(base_url)
+                    .or_else(|| super::default_console_url_for("zai")),
                 cred_fingerprint: None,
             },
             Err(_) => unavailable_dsh_status(id, label, true, "这个渠道暂时查不到余额"),

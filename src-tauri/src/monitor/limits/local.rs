@@ -210,6 +210,7 @@ pub(super) async fn probe_ollama(
                     billing_mode: "unlimited".into(),
                     native_balance: None,
                     native_currency: None,
+                    console_url: None,
                     cred_fingerprint: None,
                 };
             }
@@ -269,6 +270,7 @@ pub(super) async fn probe_ollama(
         billing_mode: "subscription".into(),
         native_balance: None,
         native_currency: None,
+        console_url: Some("https://ollama.com/settings".into()),
         cred_fingerprint: None,
     }
 }

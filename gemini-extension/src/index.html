@@ -158,10 +158,21 @@
           <span class="desktop-collapse-title" id="plan-sync-title">套餐额度同步</span>
           <span id="plan-sync-badge" class="desktop-collapse-summary" data-state="stopped">待同步</span>
         </div>
-        <button id="plan-sync-now" class="desktop-btn primary plan-sync-btn" type="button">同步当前页套餐额度到智枢</button>
+        <div class="plan-sync-actions">
+          <button id="plan-sync-now" class="desktop-btn primary plan-sync-btn" type="button">同步当前页</button>
+          <button id="plan-bind-site" class="desktop-btn plan-sync-btn" type="button">绑定此站自动同步</button>
+        </div>
       </div>
       <div id="plan-sync-result" class="plan-sync-result" data-state="idle">
-        打开 OpenDesign、百炼、火山方舟等控制台后点击同步（零 Cookie 落盘）
+        支持 New-API / One-API / Sub2API / OpenDesign / 硅基流动 / 百炼 / 火山方舟（零 Cookie 落盘）
+      </div>
+      <div id="plan-bound-section" class="plan-bound-section">
+        <div class="plan-bound-head">
+          <span id="plan-bound-title" class="plan-bound-title">已绑定自动同步站点</span>
+          <span id="plan-bound-count" class="plan-bound-count">0/16</span>
+        </div>
+        <div id="plan-bound-state" class="plan-bound-state" hidden></div>
+        <ul id="plan-bound-list" class="plan-bound-list"></ul>
       </div>
     </section>
 

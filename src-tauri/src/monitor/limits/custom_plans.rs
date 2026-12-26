@@ -1528,9 +1528,77 @@ pub async fn probe_siliconflow_with_key(
         }
     };
     let fp = Some(cred_fingerprint_for(key, Some(&base)));
-    parse_siliconflow_user_info(id, label, &source, &body, fp).unwrap_or_else(|| {
+    let mut st = parse_siliconflow_user_info(id, label, &source, &body, fp).unwrap_or_else(|| {
         error_status(id, label, source, "硅基流动未返回有效余额字段".into())
-    })
+    });
+    if st.console_url.is_none() {
+        st.console_url = derive_console_url_from_endpoint(&base)
+            .or_else(|| super::default_console_url_for("siliconflow"));
+    }
+    st
+}
+
+/// Derives a safe console URL from a custom plan / relay endpoint URL.
+/// Maps known official API hosts to their web console pages; for generic API
+/// endpoints (`/api/...` or `/v1/...`), collapses to the site root origin.
+/// Always passes through `sanitize_console_url`.
+pub(super) fn derive_console_url_from_endpoint(endpoint_url: &str) -> Option<String> {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    let mapped: Option<&'static str> = if host == "api.siliconflow.cn" || host.ends_with(".siliconflow.cn") {
+        Some("https://cloud.siliconflow.cn/account/ak")
+    } else if host == "api.siliconflow.com" || host.ends_with(".siliconflow.com") {
+        Some("https://cloud.siliconflow.com/account/ak")
+    } else if host == "open-design.ai" || host.ends_with(".open-design.ai") {
+        Some("https://open-design.ai/cloud/dashboard")
+    } else if host == "api.deepseek.com" || host.ends_with(".deepseek.com") {
+        Some("https://platform.deepseek.com/usage")
+    } else if host == "openrouter.ai" || host.ends_with(".openrouter.ai") {
+        Some("https://openrouter.ai/settings/credits")
+    } else if host == "api.minimaxi.com" || host.ends_with(".minimaxi.com") {
+        Some("https://platform.minimaxi.com/user-center/payment/balance")
+    } else if host == "api.minimax.io" || host.ends_with(".minimax.io") {
+        Some("https://platform.minimax.io/user-center/payment/balance")
+    } else if host == "open.bigmodel.cn" || host.ends_with(".bigmodel.cn") {
+        Some("https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys")
+    } else if host == "api.z.ai" || host == "zcode.z.ai" || host.ends_with(".z.ai") {
+        Some("https://z.ai/manage-apikey/billing")
+    } else if host == "api.kimi.com" || host == "api.moonshot.cn" {
+        Some("https://platform.moonshot.cn/console/account")
+    } else if host == "api.moonshot.ai" {
+        Some("https://platform.moonshot.ai/console/account")
+    } else {
+        None
+    };
+
+    if let Some(known) = mapped {
+        return crate::monitor::sanitize_console_url(known);
+    }
+
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let is_api_path = path_lower == "/api"
+        || path_lower.starts_with("/api/")
+        || path_lower == "/v1"
+        || path_lower.starts_with("/v1/");
+    if is_api_path {
+        let mut root = parsed.clone();
+        root.set_path("/");
+        root.set_query(None);
+        root.set_fragment(None);
+        crate::monitor::sanitize_console_url(root.as_str())
+    } else {
+        crate::monitor::sanitize_console_url(trimmed)
+    }
 }
 
 /// Parses an OpenDesign Cloud (`/api/v1/workspaces/<id>/billing/snapshot`) response payload.
@@ -2123,6 +2191,20 @@ fn try_parse_known_json(
 }
 
 async fn probe_custom_api_plan_with_body(
+    client: &reqwest::Client,
+    short_client: &reqwest::Client,
+    plan: &CustomApiPlanConfig,
+    secret_opt: Option<&str>,
+) -> (LimitProviderStatus, Option<Value>) {
+    let (mut status, body) =
+        probe_custom_api_plan_with_body_inner(client, short_client, plan, secret_opt).await;
+    if status.console_url.is_none() {
+        status.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
+    }
+    (status, body)
+}
+
+async fn probe_custom_api_plan_with_body_inner(
     client: &reqwest::Client,
     short_client: &reqwest::Client,
     plan: &CustomApiPlanConfig,
@@ -3136,5 +3218,41 @@ mod tests {
                 blocked
             );
         }
+    }
+
+    #[test]
+    fn derive_console_url_from_endpoint_maps_official_and_collapses_api_paths() {
+        assert_eq!(
+            derive_console_url_from_endpoint("https://api.siliconflow.cn/v1/user/info").as_deref(),
+            Some("https://cloud.siliconflow.cn/account/ak")
+        );
+        assert_eq!(
+            derive_console_url_from_endpoint("https://open-design.ai/api/v1/workspaces/ws1/billing/snapshot").as_deref(),
+            Some("https://open-design.ai/cloud/dashboard")
+        );
+        assert_eq!(
+            derive_console_url_from_endpoint("https://relay.example.com/v1/user/info?token=secret").as_deref(),
+            Some("https://relay.example.com/")
+        );
+        assert_eq!(
+            derive_console_url_from_endpoint("https://console.example.com/billing?tab=plan&api_key=leak").as_deref(),
+            Some("https://console.example.com/billing?tab=plan")
+        );
+        assert_eq!(
+            derive_console_url_from_endpoint("javascript:alert(1)"),
+            None
+        );
+        assert_eq!(
+            crate::monitor::limits::default_console_url_for("deepseek").as_deref(),
+            Some("https://platform.deepseek.com/usage")
+        );
+        assert_eq!(
+            crate::monitor::limits::default_console_url_for("claude").as_deref(),
+            Some("https://claude.ai/settings/usage")
+        );
+        assert_eq!(
+            crate::monitor::limits::default_console_url_for("codex").as_deref(),
+            Some("https://chatgpt.com/codex/settings/usage")
+        );
     }
 }

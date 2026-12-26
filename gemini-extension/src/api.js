@@ -130,6 +130,130 @@ export const syncWebQuotaSession = (payload = {}) =>
   });
 
 const PLAN_PROVIDER_ID_RE = /^webplan-[a-z0-9_-]{1,40}$/;
+const MAX_CONSOLE_URL_LEN = 512;
+const SENSITIVE_QUERY_WORDS = new Set([
+  "token",
+  "key",
+  "apikey",
+  "accesskey",
+  "secret",
+  "code",
+  "auth",
+  "authorization",
+  "password",
+  "passwd",
+  "pass",
+  "pwd",
+  "session",
+  "sessionid",
+  "sid",
+  "jwt",
+  "cookie",
+  "credential",
+  "credentials",
+  "sig",
+  "signature",
+  "bearer",
+  "oauth",
+  "ticket",
+]);
+
+const SENSITIVE_QUERY_SUBSTRINGS = [
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "session",
+  "apikey",
+  "accesskey",
+  "auth",
+  "cookie",
+  "credential",
+  "jwt",
+];
+
+function isSensitiveQueryKey(rawKey) {
+  const str = String(rawKey ?? "").trim();
+  if (!str) return false;
+  const compact = str.replace(/[_-]+/g, "").toLowerCase();
+  if (SENSITIVE_QUERY_WORDS.has(compact)) return true;
+  if (SENSITIVE_QUERY_SUBSTRINGS.some((sub) => compact.includes(sub))) return true;
+  const words = str
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return words.some((w) => SENSITIVE_QUERY_WORDS.has(w));
+}
+
+function isLocalLoopbackHost(hostname) {
+  const h = String(hostname ?? "").toLowerCase();
+  return h === "127.0.0.1" || h === "localhost";
+}
+
+/**
+ * 严格校验并脱敏控制台 URL：
+ * - 仅允许 `https://`（不含 userinfo、非空 host）或明确 `http://127.0.0.1` / `http://localhost`
+ * - 拒绝 `javascript:` / `data:` / `file:` 等非安全协议
+ * - 剥离 `token`/`key`/`secret`/`code`/`auth`/`password`/`pass`/`session` 等敏感 query 参数，保留 `workspaceId` 等无害定位参数
+ * - 清洗后长度不超过 512 字符
+ * @param {unknown} rawUrl
+ * @returns {string | null}
+ */
+export function sanitizeConsoleUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.username || parsed.password) return null;
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) return null;
+
+  if (parsed.protocol === "https:") {
+    // 允许合法 https 站点
+  } else if (parsed.protocol === "http:" && isLocalLoopbackHost(hostname)) {
+    // 仅允许明确本机回环 http
+  } else {
+    return null;
+  }
+
+  const keysToDelete = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (isSensitiveQueryKey(key)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    parsed.searchParams.delete(key);
+  }
+
+  // 若 hash 片段疑似携带 OAuth token/code/key 等敏感参数则清空 hash
+  if (parsed.hash) {
+    const hashBody = parsed.hash.slice(1);
+    const hashParamsLike = hashBody.includes("=");
+    if (hashParamsLike) {
+      const pairs = hashBody.split(/[&?]/);
+      const hasSensitiveHash = pairs.some((part) => {
+        const eqIdx = part.indexOf("=");
+        return eqIdx > 0 && isSensitiveQueryKey(part.slice(0, eqIdx));
+      });
+      if (hasSensitiveHash) {
+        parsed.hash = "";
+      }
+    }
+  }
+
+  const cleaned = parsed.toString();
+  if (!cleaned || cleaned.length > MAX_CONSOLE_URL_LEN) return null;
+  return cleaned;
+}
 
 /**
  * 将百分比数值限制在 `0..=100` 并保留最多两位小数；无效值返回 `NaN`。
@@ -196,6 +320,7 @@ export function normalizePlanHost(rawHost) {
  * @property {string} provider_id
  * @property {string} label
  * @property {string} source_host
+ * @property {string} [console_url]
  * @property {string} [plan_label]
  * @property {"subscription" | "payg"} [billing_mode]
  * @property {SanitizedPlanWindow[]} windows
@@ -283,6 +408,13 @@ export function sanitizePlanPushPayload(raw) {
     source_host: sourceHost,
     windows,
   };
+
+  if (typeof raw.console_url === "string" && raw.console_url.trim()) {
+    const safeUrl = sanitizeConsoleUrl(raw.console_url);
+    if (safeUrl) {
+      clean.console_url = safeUrl;
+    }
+  }
 
   if (typeof raw.plan_label === "string" && raw.plan_label.trim()) {
     clean.plan_label = raw.plan_label.trim().slice(0, 48);

@@ -105,11 +105,42 @@ import {
 } from './ctx.ts';
 
 const CP_PATHS = ['remaining_path', 'total_path', 'used_path', 'used_percent_path', 'reset_at_path', 'plan_name_path'] as const;
+const LOCAL_CONSOLE_RE = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i;
+export const OPENDESIGN_DASHBOARD_URL = 'https://open-design.ai/cloud/dashboard';
 const normMode = (v: string): CustomApiPlanMode => (v === 'json' || v === 'browser_push' ? v : 'auto');
 const normMethod = (v: string): 'GET' | 'POST' => (v === 'POST' ? 'POST' : 'GET');
 const normAuth = (v: string): CustomApiPlanAuthKind => (v === 'header' || v === 'cookie' || v === 'none' ? v : 'bearer');
 const normUnit = (v: string): CustomApiPlanUnit =>
   v === 'percent' || v === 'usd' || v === 'cny' || v === 'credits' || v === 'times' ? v : 'auto';
+
+export function isSafeConsoleUrl(url: string | null | undefined): url is string {
+  if (typeof url !== 'string') return false;
+  const u = url.trim();
+  if (!u || u.length > 512 || /[\s\u0000-\u001f\u007f]/.test(u)) return false;
+  if (!/^https:\/\//i.test(u) && !LOCAL_CONSOLE_RE.test(u)) return false;
+  try {
+    const p = new URL(u);
+    return Boolean(p.hostname) && !p.username && !p.password;
+  } catch {
+    return false;
+  }
+}
+
+export type CustomPlanPresetId = 'siliconflow' | 'newapi';
+export function applyCustomPlanPreset(preset: CustomPlanPresetId): {
+  draft: CustomApiPlanConfig;
+  urlPlaceholder: string;
+  focus: 'secret' | 'url';
+} {
+  const draft = createEmptyCustomPlan();
+  if (preset === 'siliconflow') {
+    draft.label = '硅基流动';
+    draft.endpoint_url = 'https://api.siliconflow.cn';
+    draft.unit = 'cny';
+    return { draft, urlPlaceholder: '', focus: 'secret' };
+  }
+  return { draft, urlPlaceholder: '填中转站网址（如 https://relay.example.com）', focus: 'url' };
+}
 
 export function createEmptyCustomPlan(): CustomApiPlanConfig {
   return {
@@ -747,14 +778,6 @@ export function initHomeCards(ctx: PanelCtx): void {
           renderTechErrorBox(box, hint.title, hint.detail);
         }
         card.append(box);
-        if (isTauriRuntime()) {
-          const inlineActs = mk('div', 'limit-inline-actions');
-          inlineActs.append(
-            mkBusyBtn('重测', false, () => executeRecoveryAction('retry_limit', provider.id), inlineActs),
-            mkBusyBtn('暂不提醒', false, () => executeRecoveryAction('mute_limit_provider', provider.id), inlineActs),
-          );
-          card.append(inlineActs);
-        }
       } else {
         for (const win of provider.windows) {
           const item = mk('div', 'limit-window-item');
@@ -779,6 +802,35 @@ export function initHomeCards(ctx: PanelCtx): void {
           card.append(item);
         }
       }
+      const inlineActs = mk('div', 'limit-inline-actions');
+      if (provider.windows.length === 0 && (isUnavail || provider.error_message) && isTauriRuntime()) {
+        inlineActs.append(
+          mkBusyBtn('重测', false, () => executeRecoveryAction('retry_limit', provider.id), inlineActs),
+          mkBusyBtn('暂不提醒', false, () => executeRecoveryAction('mute_limit_provider', provider.id), inlineActs),
+        );
+      }
+      const consoleUrl = isSafeConsoleUrl(provider.console_url) ? provider.console_url.trim() : null;
+      if (consoleUrl) {
+        const openBtn = mkBusyBtn('原站', false, () => openExternalSafe(consoleUrl), inlineActs);
+        openBtn.title = '打开原站控制台查看明细/充值';
+        inlineActs.append(openBtn);
+      }
+      if (isPush) {
+        const pushUnbindHint = '若扩展仍绑定该站，请在伴侣扩展内解绑以停止自动同步';
+        const rmBtn = mkBusyBtn('移除', false, async () => {
+          try {
+            const limits = await ipc.deleteCustomApiPlan(provider.id);
+            setMonSnap({ ...monSnap, limits });
+            if (cpCache) cpCache = cpCache.filter((x) => x.plan.id !== provider.id);
+            renderLimitsCard();
+            renderLimitCredsList();
+            toast(`已移除「${provider.label || provider.id}」（${pushUnbindHint}）`);
+          } catch (err) { failMsg('移除失败')(err); }
+        }, inlineActs);
+        rmBtn.title = `移除卡片（${pushUnbindHint}）`;
+        inlineActs.append(rmBtn);
+      }
+      if (inlineActs.children.length > 0) card.append(inlineActs);
       list.append(card);
     }
   };
@@ -1223,6 +1275,8 @@ export function initHomeCards(ctx: PanelCtx): void {
   let cpListState: 'loading' | 'ready' | 'error' = isTauriRuntime() ? 'loading' : 'ready';
   let cpListErr: string | null = null;
   let cpOpen = false;
+  let cpGuideOpen = false;
+  let cpUrlPh = '';
   let cpEdit: CustomApiPlanView | null = null;
   let cpDraft: CustomApiPlanConfig = createEmptyCustomPlan();
   let cpCurl = '';
@@ -1233,7 +1287,14 @@ export function initHomeCards(ctx: PanelCtx): void {
   let cpErr: string | null = null;
   let cpTBtn: HTMLButtonElement | null = null;
   let cpListEl: HTMLElement | null = null;
+  let cpGuideEl: HTMLElement | null = null;
   let cpFormHost: HTMLElement | null = null;
+
+  const openExternalSafe = async (url: string) => {
+    if (!isSafeConsoleUrl(url)) return toast('原站地址不安全');
+    try { await ipc.openExternalUrl(url.trim()); }
+    catch (err) { failMsg('打开原站失败')(err); }
+  };
 
   const loadCustomPlans = async () => {
     cpListState = 'loading'; cpListErr = null; cpRender(false);
@@ -1247,7 +1308,8 @@ export function initHomeCards(ctx: PanelCtx): void {
   const resetCp = (open: boolean, view: CustomApiPlanView | null = null) => {
     cpOpen = open; cpEdit = view;
     cpDraft = view ? { ...view.plan, extra_headers: { ...view.plan.extra_headers } } : createEmptyCustomPlan();
-    cpCurl = ''; cpSec = ''; cpClr = false; cpTest = null; cpErr = null;
+    cpCurl = ''; cpSec = ''; cpClr = false; cpTest = null; cpErr = null; cpUrlPh = '';
+    if (open || view) cpGuideOpen = false;
   };
 
   const runCp = async (kind: 'test' | 'save' | 'del', fn: () => Promise<void>) => {
@@ -1260,9 +1322,10 @@ export function initHomeCards(ctx: PanelCtx): void {
     } finally { cpBusy = null; cpRender(true); }
   };
 
-  const cpRender = (withForm: boolean) => {
+  const cpRender = (withForm: boolean, focusField?: 'secret' | 'url') => {
     const busy = cpBusy !== null;
     if (cpTBtn) { cpTBtn.textContent = cpOpen ? '收起' : '+ 添加套餐'; cpTBtn.disabled = busy; }
+    if (cpGuideEl) cpGuideEl.hidden = !cpGuideOpen;
     const views = cpCache ?? (!isTauriRuntime() ? (appSnap?.config.monitor?.custom_api_plans ?? []).map((plan) => ({ plan, has_secret: false })) : []);
 
     if (cpListEl) {
@@ -1345,25 +1408,30 @@ export function initHomeCards(ctx: PanelCtx): void {
     form.disabled = busy;
     const area = mk('textarea');
     area.rows = 2; area.spellcheck = false; area.value = cpCurl;
-    area.placeholder = '粘贴 cURL 试测';
+    area.placeholder = '粘贴 F12 复制的 cURL 命令';
     evOn(area, 'input', () => { cpCurl = area.value; });
+    const adv = mk('details', 'cp-adv');
+    adv.open = Boolean(cpCurl.trim());
+    adv.append(mk('summary', undefined, '高级：粘贴 F12 cURL 一键导入'), area);
 
     const r1 = mk('div', 'cp-grid');
     r1.append(cI('label', '名称'), cS('mode', 'auto:自动识别,json:JSON路径,browser_push:网页同步', true));
     const pushMode = cpDraft.mode === 'browser_push';
-    form.append(area, r1, cI('endpoint_url', pushMode ? '控制台 URL(可选)' : '查额 URL(https://...)'));
+    const urlEl = cI('endpoint_url', pushMode ? '控制台 URL(可选)' : cpUrlPh || '查额 URL(https://...)');
+    form.append(r1, urlEl);
 
+    let pwEl: HTMLInputElement | null = null;
     if (!pushMode) {
       const r2 = mk('div', 'cp-grid');
       r2.append(cS('http_method', 'GET:GET,POST:POST'), cS('auth_kind', 'bearer:Bearer,header:Header,cookie:Cookie,none:无认证', true));
       form.append(r2);
       if (cpDraft.auth_kind === 'header') form.append(cI('auth_header', 'X-API-Key'));
       if (cpDraft.auth_kind !== 'none') {
-        const pw = mk('input');
-        pw.type = 'password'; pw.value = cpSec;
-        pw.placeholder = cpEdit?.has_secret ? '留空保留原密' : 'API Key / Cookie';
-        evOn(pw, 'input', () => { cpSec = pw.value; });
-        form.append(pw);
+        pwEl = mk('input');
+        pwEl.type = 'password'; pwEl.value = cpSec;
+        pwEl.placeholder = cpEdit?.has_secret ? '留空保留原密' : 'API Key / Cookie';
+        evOn(pwEl, 'input', () => { cpSec = pwEl!.value; });
+        form.append(pwEl);
       }
       if (cpEdit?.has_secret) {
         const lbl = mk('label', 'cp-chk small muted');
@@ -1379,6 +1447,7 @@ export function initHomeCards(ctx: PanelCtx): void {
       for (const k of CP_PATHS) jg.append(cI(k, k));
       form.append(jg, cS('unit', 'auto:自动,percent:%,usd:USD,cny:CNY,credits:积分,times:次数'));
     }
+    form.append(adv);
 
     if (cpErr) form.append(mk('div', 'err-banner small', cpErr));
     if (cpTest) {
@@ -1434,6 +1503,8 @@ export function initHomeCards(ctx: PanelCtx): void {
     );
     form.append(acts);
     cpFormHost.append(form);
+    if (focusField === 'secret') pwEl?.focus?.();
+    else if (focusField === 'url') urlEl.focus?.();
   };
 
   const renderCustomPlansHost = (credsWrap: HTMLElement) => {
@@ -1443,9 +1514,44 @@ export function initHomeCards(ctx: PanelCtx): void {
       const head = mk('div', 'row-between');
       cpTBtn = domBtn('micro-btn', '+ 添加套餐', () => { if (!cpBusy) { resetCp(!cpOpen); cpRender(true); } });
       head.append(mk('span', 'settings-item-label', '自定义 API Plan (cURL / JSON)'), cpTBtn);
+      const presets = mk('div', 'row-actions wrap');
+      const pickPreset = (id: CustomPlanPresetId) => {
+        if (cpBusy) return;
+        const p = applyCustomPlanPreset(id);
+        resetCp(true);
+        cpDraft = p.draft;
+        cpUrlPh = p.urlPlaceholder;
+        cpRender(true, p.focus);
+      };
+      presets.append(
+        domBtn('cc-preset-chip', '硅基流动', () => pickPreset('siliconflow')),
+        domBtn('cc-preset-chip', 'New-API 中转站', () => pickPreset('newapi')),
+        domBtn('cc-preset-chip', 'OpenDesign / 网页台', () => {
+          if (cpBusy) return;
+          cpGuideOpen = !cpGuideOpen;
+          if (cpGuideOpen && cpOpen) resetCp(false);
+          cpRender(true);
+        }),
+      );
+      const hint = mk('div', 'muted small', '网页台(open-design.ai / 火山方舟 / 阿里云百炼)打开后点伴侣扩展「绑定此站自动同步」自动推送');
       cpListEl = mk('div', 'limit-creds-list');
+      cpGuideEl = mk('div', 'limit-cred-item cp-guide');
+      cpGuideEl.hidden = true;
+      const openOdBtn = domBtn('micro-btn', '打开 OpenDesign 控制台', async () => {
+        openOdBtn.disabled = true;
+        try { await openExternalSafe(OPENDESIGN_DASHBOARD_URL); }
+        finally { openOdBtn.disabled = false; }
+      });
+      const guideActs = mk('div', 'row-actions');
+      guideActs.append(openOdBtn, domBtn('micro-btn', '收起', () => { cpGuideOpen = false; cpRender(false); }));
+      cpGuideEl.append(
+        mk('div', 'small bold', '2 步免填接入网页控制台（全程免贴 cURL）'),
+        mk('div', 'small', '① 打开目标控制台网页'),
+        mk('div', 'small', '② 点浏览器伴侣扩展「绑定此站自动同步」，全程免贴 cURL'),
+        guideActs,
+      );
       cpFormHost = mk('div', 'limit-creds-list');
-      sec.append(head, mk('div', 'muted small', '网页台(open-design.ai / 火山方舟 / 阿里云百炼)打开后点伴侣扩展「同步当前页额度」实时推送'), cpListEl, cpFormHost);
+      sec.append(head, presets, hint, cpListEl, cpGuideEl, cpFormHost);
       const anchor = credsWrap.parentElement?.classList?.contains('settings-item') ? credsWrap.parentElement : credsWrap;
       anchor.after(sec);
     }

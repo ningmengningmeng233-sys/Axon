@@ -460,6 +460,7 @@ export interface LimitProviderStatus {
   billing_mode?: 'payg' | 'subscription' | 'unlimited' | 'unknown' | string;
   native_balance?: number | null;
   native_currency?: string | null;
+  console_url?: string | null;
 }
 
 export interface DailySpendSnapshot {

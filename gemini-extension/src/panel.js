@@ -5,10 +5,12 @@ import {
   IS_DESKTOP,
   IS_LIVE,
   approveLink,
+  bindPlanSite,
   cancelNote,
   copyDesktopText,
   decideApproval,
   enqueueNote,
+  getActiveTabForPlanBind,
   getDashboard,
   getDesktopInfo,
   getPreviewScenario,
@@ -16,6 +18,7 @@ import {
   getWebQuotaSyncState,
   listActivity,
   listApprovals,
+  listBoundPlanSites,
   openSkillFolder,
   pickFolderAndAdd,
   removeWorkspace,
@@ -30,7 +33,10 @@ import {
   stopCall,
   stopDesktopService,
   syncActiveTabPlanQuota,
+  syncBoundPlanSite,
+  syncPlanQuotaForTab,
   syncWebQuotaNow,
+  unbindPlanSite,
 } from "./client.js";
 import {
   applyDomI18n,
@@ -145,6 +151,11 @@ const state = {
     error: "",
     updatedAt: null,
   },
+  planBindBusy: false,
+  planBoundStatus: "loading", // "loading" | "ready" | "error"
+  planBoundError: "",
+  planBoundSites: [],
+  planBoundSyncingOrigins: new Set(),
 };
 
 let pollTimer = null;
@@ -1245,27 +1256,101 @@ function renderWebQuotaSyncCard() {
   }
 }
 
+async function hasSingleOriginPermission(originPattern) {
+  const ext = globalThis.browser ?? globalThis.chrome;
+  const perms = ext?.permissions;
+  if (!perms?.contains) return false;
+  try {
+    if (globalThis.browser?.permissions?.contains) {
+      return Boolean(await globalThis.browser.permissions.contains({ origins: [originPattern] }));
+    }
+    return await new Promise((resolve) => {
+      try {
+        globalThis.chrome.permissions.contains({ origins: [originPattern] }, (granted) => {
+          resolve(Boolean(!globalThis.chrome?.runtime?.lastError && granted));
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function requestSingleOriginPermission(originPattern) {
+  const ext = globalThis.browser ?? globalThis.chrome;
+  const perms = ext?.permissions;
+  if (!perms?.request) return false;
+  if (globalThis.browser?.permissions?.request) {
+    return Boolean(await globalThis.browser.permissions.request({ origins: [originPattern] }));
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      globalThis.chrome.permissions.request({ origins: [originPattern] }, (granted) => {
+        const lastErr = globalThis.chrome?.runtime?.lastError;
+        if (lastErr) reject(new Error(lastErr.message || String(lastErr)));
+        else resolve(Boolean(granted));
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function removeSingleOriginPermission(originPattern) {
+  const ext = globalThis.browser ?? globalThis.chrome;
+  const perms = ext?.permissions;
+  if (!perms?.remove) return false;
+  try {
+    if (globalThis.browser?.permissions?.remove) {
+      return Boolean(await globalThis.browser.permissions.remove({ origins: [originPattern] }));
+    }
+    return await new Promise((resolve) => {
+      try {
+        globalThis.chrome.permissions.remove({ origins: [originPattern] }, (removed) => {
+          resolve(Boolean(!globalThis.chrome?.runtime?.lastError && removed));
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
 function renderPlanSyncCard() {
   const card = $("plan-sync-card");
   if (!card) return;
   const en = getLang() === "en";
   const ps = state.planSyncState;
   const isLoading = ps.status === "loading";
+  const bindBusy = Boolean(state.planBindBusy);
+  const boundSites = Array.isArray(state.planBoundSites) ? state.planBoundSites : [];
 
   const titleEl = $("plan-sync-title");
   if (titleEl) titleEl.textContent = en ? "Plan Quota Sync" : "套餐额度同步";
 
   const btnEl = $("plan-sync-now");
   if (btnEl) {
-    btnEl.disabled = isLoading;
+    btnEl.disabled = isLoading || bindBusy;
     btnEl.textContent = isLoading
       ? (en ? "Syncing…" : "同步中…")
-      : (en ? "Sync Current Page Plan" : "同步当前页套餐额度到智枢");
+      : (en ? "Sync Page" : "同步当前页");
+  }
+
+  const bindBtnEl = $("plan-bind-site");
+  if (bindBtnEl) {
+    bindBtnEl.disabled = isLoading || bindBusy;
+    bindBtnEl.textContent = bindBusy
+      ? (en ? "Binding…" : "绑定中…")
+      : (en ? "Bind Auto-Sync" : "绑定此站自动同步");
   }
 
   const badgeEl = $("plan-sync-badge");
   if (badgeEl) {
-    if (isLoading) {
+    if (isLoading || bindBusy) {
       badgeEl.dataset.state = "starting";
       badgeEl.textContent = en ? "Syncing…" : "同步中…";
     } else if (ps.status === "success") {
@@ -1274,6 +1359,9 @@ function renderPlanSyncCard() {
     } else if (ps.status === "error") {
       badgeEl.dataset.state = "error";
       badgeEl.textContent = en ? "Failed" : "同步失败";
+    } else if (boundSites.length > 0) {
+      badgeEl.dataset.state = "running";
+      badgeEl.textContent = en ? `${boundSites.length} bound` : `已绑 ${boundSites.length} 站`;
     } else {
       badgeEl.dataset.state = "stopped";
       badgeEl.textContent = en ? "Ready" : "待同步";
@@ -1295,10 +1383,177 @@ function renderPlanSyncCard() {
       resultEl.textContent = ps.error || (en ? "Failed to sync active tab quota." : "同步当前页套餐额度失败");
     } else {
       resultEl.textContent = en
-        ? "Open OpenDesign, Bailian, or Ark console and click Sync (numeric quota only, zero cookies stored)."
-        : "打开 OpenDesign、百炼、火山方舟等控制台后点击同步（零 Cookie 落盘）";
+        ? "Supports New-API, One-API, Sub2API, OpenDesign, SiliconFlow, Bailian, Ark (zero cookies stored)."
+        : "支持 New-API / One-API / Sub2API / OpenDesign / 硅基流动 / 百炼 / 火山方舟（零 Cookie 落盘）";
     }
   }
+
+  const boundSection = $("plan-bound-section");
+  const boundTitle = $("plan-bound-title");
+  const boundCount = $("plan-bound-count");
+  const boundStateEl = $("plan-bound-state");
+  const boundList = $("plan-bound-list");
+  if (boundTitle) {
+    boundTitle.textContent = en ? "Bound Auto-Sync Sites (5 min)" : "已绑定自动同步站点（每 5 分钟）";
+  }
+  if (boundCount) {
+    boundCount.textContent = `${boundSites.length}/16`;
+  }
+  if (boundSection && boundList) {
+    boundSection.hidden = false;
+    const boundStatus = state.planBoundStatus || "ready";
+    if (boundStateEl) {
+      boundStateEl.replaceChildren();
+      boundStateEl.removeAttribute("data-tone");
+      if (boundStatus === "loading" && boundSites.length === 0) {
+        boundStateEl.hidden = false;
+        boundStateEl.textContent = en ? "Loading bound sites…" : "正在加载已绑定自动同步站点…";
+      } else if (boundStatus === "error") {
+        boundStateEl.hidden = false;
+        boundStateEl.dataset.tone = "error";
+        const errSpan = document.createElement("span");
+        errSpan.textContent =
+          state.planBoundError || (en ? "Failed to load bound sites." : "加载已绑定站点失败");
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "plan-bound-mini-btn";
+        retryBtn.textContent = en ? "Retry" : "重试";
+        retryBtn.addEventListener("click", () => {
+          refreshBoundPlanSites(true);
+        });
+        boundStateEl.append(errSpan, retryBtn);
+      } else if (boundSites.length === 0) {
+        boundStateEl.hidden = false;
+        boundStateEl.textContent = en
+          ? "No bound sites yet. Open a relay or console tab and click Bind Auto-Sync for 5-min silent updates."
+          : "尚未绑定自动同步站点；打开中转站或控制台后点「绑定此站自动同步」，打开页面时每 5 分钟自动静默更新。";
+      } else {
+        boundStateEl.hidden = true;
+      }
+    }
+
+    boundList.hidden = boundSites.length === 0 || boundStatus === "error";
+    boundList.replaceChildren();
+    for (const site of boundSites) {
+      const li = document.createElement("li");
+      li.className = "plan-bound-item";
+
+      const info = document.createElement("div");
+      info.className = "plan-bound-info";
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "plan-bound-label";
+      labelEl.textContent = site.label || site.origin;
+      labelEl.title = site.consoleUrl || site.origin;
+
+      const metaEl = document.createElement("span");
+      metaEl.className = "plan-bound-meta";
+      const syncingThis = state.planBoundSyncingOrigins.has(site.origin);
+      if (syncingThis) {
+        metaEl.textContent = en ? "Syncing…" : "同步中…";
+      } else if (site.lastError) {
+        metaEl.dataset.tone = "error";
+        metaEl.textContent = site.lastError;
+      } else if (site.lastSummary) {
+        metaEl.dataset.tone = "ok";
+        const clock = site.lastSyncedAt ? `[${formatSyncClock(site.lastSyncedAt)}] ` : "";
+        metaEl.textContent = `${clock}${site.lastSummary}`;
+      } else {
+        metaEl.textContent = en ? "Waiting for open console tab" : "已绑定，打开控制台页自动静默同步";
+      }
+
+      info.append(labelEl, metaEl);
+
+      const actions = document.createElement("div");
+      actions.className = "plan-bound-item-actions";
+
+      const syncOneBtn = document.createElement("button");
+      syncOneBtn.type = "button";
+      syncOneBtn.className = "plan-bound-mini-btn";
+      syncOneBtn.disabled = syncingThis || bindBusy;
+      syncOneBtn.textContent = syncingThis ? "…" : (en ? "Sync" : "同步");
+      syncOneBtn.addEventListener("click", async () => {
+        if (state.planBoundSyncingOrigins.has(site.origin)) return;
+        state.planBoundSyncingOrigins.add(site.origin);
+        renderPlanSyncCard();
+        try {
+          const resp = await syncBoundPlanSite(site.origin);
+          if (Array.isArray(resp?.sites)) {
+            state.planBoundSites = resp.sites;
+            state.planBoundStatus = "ready";
+            state.planBoundError = "";
+          }
+          if (resp?.skipped && resp.reason === "no_open_tab") {
+            showToast(
+              en
+                ? "No open tab for this console. It will sync automatically once opened."
+                : "未检测到已打开的该站标签页，打开控制台后将自动静默同步"
+            );
+          } else if (resp?.ok) {
+            showToast(en ? `Synced ${site.label}` : `已同步 ${site.label}`);
+          } else {
+            showToast(resp?.error || (en ? "Sync failed" : "同步失败"), "error");
+          }
+        } catch (err) {
+          showToast(err?.message || (en ? "Sync failed" : "同步失败"), "error");
+        } finally {
+          state.planBoundSyncingOrigins.delete(site.origin);
+          renderPlanSyncCard();
+        }
+      });
+
+      const unbindBtn = document.createElement("button");
+      unbindBtn.type = "button";
+      unbindBtn.className = "plan-bound-mini-btn danger";
+      unbindBtn.disabled = syncingThis || bindBusy;
+      unbindBtn.textContent = en ? "Unbind" : "解绑";
+      unbindBtn.addEventListener("click", async () => {
+        if (state.planBoundSyncingOrigins.has(site.origin)) return;
+        state.planBoundSyncingOrigins.add(site.origin);
+        renderPlanSyncCard();
+        try {
+          const resp = await unbindPlanSite(site.origin);
+          if (Array.isArray(resp?.sites)) {
+            state.planBoundSites = resp.sites;
+          } else {
+            state.planBoundSites = state.planBoundSites.filter((s) => s.origin !== site.origin);
+          }
+          state.planBoundStatus = "ready";
+          state.planBoundError = "";
+          if (IS_LIVE && site.origin) {
+            await removeSingleOriginPermission(`${site.origin}/*`);
+          }
+          showToast(en ? `Unbound ${site.label}` : `已解绑 ${site.label}`);
+        } catch (err) {
+          showToast(err?.message || (en ? "Unbind failed" : "解绑失败"), "error");
+        } finally {
+          state.planBoundSyncingOrigins.delete(site.origin);
+          renderPlanSyncCard();
+        }
+      });
+
+      actions.append(syncOneBtn, unbindBtn);
+      li.append(info, actions);
+      boundList.append(li);
+    }
+  }
+}
+
+async function refreshBoundPlanSites(showLoading = false) {
+  if (showLoading || (state.planBoundStatus === "loading" && state.planBoundSites.length === 0)) {
+    state.planBoundStatus = "loading";
+    state.planBoundError = "";
+    renderPlanSyncCard();
+  }
+  try {
+    state.planBoundSites = await listBoundPlanSites();
+    state.planBoundStatus = "ready";
+    state.planBoundError = "";
+  } catch (err) {
+    state.planBoundStatus = "error";
+    state.planBoundError = err?.message || (getLang() === "en" ? "Failed to load bound sites." : "加载已绑定站点失败");
+  }
+  renderPlanSyncCard();
 }
 
 async function refreshWebQuotaSyncState() {
@@ -1352,6 +1607,7 @@ async function refreshAll(resetDraft = false, silent = false) {
       getDashboard(),
       IS_DESKTOP ? getDesktopInfo().catch(() => null) : Promise.resolve(null),
       refreshWebQuotaSyncState().catch(() => null),
+      refreshBoundPlanSites().catch(() => null),
     ]);
     if (deskInfo) {
       state.desktopInfo = deskInfo;
@@ -1628,6 +1884,85 @@ function setupControls() {
       };
       showToast(msg, "error");
     } finally {
+      renderPlanSyncCard();
+    }
+  });
+
+  $("plan-bind-site")?.addEventListener("click", async () => {
+    if (state.planBindBusy || state.planSyncState.status === "loading") return;
+    const en = getLang() === "en";
+    state.planBindBusy = true;
+    renderPlanSyncCard();
+    let newlyGrantedOriginPattern = "";
+    try {
+      const tabInfo = await getActiveTabForPlanBind();
+
+      // 申请浏览器权限前先做 16 上限前置校验，避免已满时仍弹权限窗留下孤儿权限
+      const existingSites = await listBoundPlanSites();
+      state.planBoundSites = existingSites;
+      state.planBoundStatus = "ready";
+      state.planBoundError = "";
+      const alreadyBound = existingSites.some((s) => s.origin === tabInfo.origin);
+      if (!alreadyBound && existingSites.length >= 16) {
+        throw new Error(
+          en
+            ? "Maximum 16 bound auto-sync sites reached. Unbind an unused site first."
+            : "最多支持绑定 16 个自动同步站点，请先解绑不常用站点后再试"
+        );
+      }
+
+      if (IS_LIVE) {
+        const hadPermissionBefore = await hasSingleOriginPermission(tabInfo.originPattern);
+        if (!hadPermissionBefore) {
+          const granted = await requestSingleOriginPermission(tabInfo.originPattern);
+          if (!granted) {
+            throw new Error(en ? "Permission declined; auto-sync binding cancelled." : "未授予该站点权限，已取消自动同步绑定");
+          }
+          newlyGrantedOriginPattern = tabInfo.originPattern;
+        }
+      }
+
+      const syncRes = await syncPlanQuotaForTab(tabInfo);
+      const bindResp = await bindPlanSite({
+        id: syncRes.provider_id,
+        origin: syncRes.origin || tabInfo.origin,
+        consoleUrl: syncRes.console_url || tabInfo.consoleUrl,
+        label: syncRes.label || tabInfo.host,
+        adapterHint: syncRes.adapter_hint || "generic",
+        lastSyncedAt: syncRes.updated_at_ms || Date.now(),
+        lastSummary: syncRes.summary || "",
+        lastError: "",
+      });
+      if (Array.isArray(bindResp?.sites)) {
+        state.planBoundSites = bindResp.sites;
+        state.planBoundStatus = "ready";
+        state.planBoundError = "";
+      }
+      state.planSyncState = {
+        status: "success",
+        summary: syncRes?.summary || (en ? "Bound & synced" : "已绑定并完成首次同步"),
+        error: "",
+        updatedAt: syncRes?.updated_at_ms || Date.now(),
+      };
+      showToast(
+        en
+          ? `Bound ${syncRes.label} for 5-min silent auto-sync`
+          : `已绑定「${syncRes.label}」，打开控制台后每 5 分钟自动静默同步`
+      );
+    } catch (err) {
+      if (newlyGrantedOriginPattern) {
+        await removeSingleOriginPermission(newlyGrantedOriginPattern);
+      }
+      const msg = err?.message || (en ? "Failed to bind site for auto-sync" : "绑定自动同步失败");
+      state.planSyncState = {
+        status: "error",
+        summary: "",
+        error: msg,
+        updatedAt: null,
+      };
+      showToast(msg, "error");
+    } finally {
+      state.planBindBusy = false;
       renderPlanSyncCard();
     }
   });

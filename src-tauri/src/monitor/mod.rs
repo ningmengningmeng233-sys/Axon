@@ -42,6 +42,10 @@ const FULL_GRAPH_INTERVAL_MS: u64 = 900_000;
 const DEFAULT_USD_TO_CNY: f64 = 7.20;
 const RATE_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_DAILY_HISTORY_DAYS: usize = 370;
+const MAX_CONSOLE_URL_LEN: usize = 512;
+const MAX_RAW_CONSOLE_URL_LEN: usize = 2048;
+const MAX_PUSHED_PLANS: usize = 32;
+const PUSHED_PLANS_FILE: &str = "pushed_plans.json";
 
 const EXCHANGE_RATE_SOURCES: &[&str] = &[
     "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",
@@ -186,8 +190,126 @@ pub struct LimitProviderStatus {
     pub native_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
     #[serde(skip)]
     pub cred_fingerprint: Option<String>,
+}
+
+fn is_sensitive_console_query_key(raw_key: &str) -> bool {
+    let norm: String = raw_key
+        .trim()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "key"
+            | "code"
+            | "auth"
+            | "jwt"
+            | "sid"
+            | "sig"
+            | "signature"
+            | "cookie"
+            | "cookies"
+            | "bearer"
+            | "pwd"
+            | "pass"
+            | "passwd"
+            | "credential"
+            | "credentials"
+            | "authorization"
+            | "oauth"
+    ) || norm.contains("token")
+        || norm.contains("secret")
+        || norm.contains("password")
+        || norm.contains("passwd")
+        || norm.contains("session")
+        || norm.contains("apikey")
+        || norm.contains("auth")
+}
+
+fn fragment_has_sensitive_param(fragment: &str) -> bool {
+    for part in fragment.split(['&', ';', '?']) {
+        if let Some((k, _)) = part.split_once('=') {
+            if is_sensitive_console_query_key(k) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sanitizes an optional external console URL before storing or surfacing to the UI.
+/// - Only allows `https://` with non-empty host and no userinfo, or explicit loopback
+///   `http://127.0.0.1[:port]/...` / `http://localhost[:port]/...`.
+/// - Rejects `javascript:`, `data:`, `file:`, credentials-in-URL, control/whitespace chars.
+/// - Strips sensitive query parameters (`token`, `access_token`, `api_key`, `key`, `secret`,
+///   `code`, `auth`, `password`, `session`, etc.) while keeping harmless navigation params
+///   such as `workspaceId`.
+/// - Enforces final URL length <= 512 bytes.
+pub fn sanitize_console_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_RAW_CONSOLE_URL_LEN
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let mut parsed = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_raw = parsed.host_str()?;
+    let host_lower = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return None;
+    }
+    if scheme == "http" && host_lower != "127.0.0.1" && host_lower != "localhost" {
+        return None;
+    }
+
+    if parsed.query().is_some() {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !is_sensitive_console_query_key(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in kept {
+                pairs.append_pair(&k, &v);
+            }
+        }
+    }
+
+    if let Some(frag) = parsed.fragment() {
+        if fragment_has_sensitive_param(frag) {
+            parsed.set_fragment(None);
+        }
+    }
+
+    let final_url = parsed.as_str();
+    if final_url.len() > MAX_CONSOLE_URL_LEN {
+        return None;
+    }
+    Some(final_url.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -279,6 +401,63 @@ struct PersistedMonitorRecords {
     coverage_by_source: HashMap<String, RecordCoverageRange>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedPushedPlans {
+    version: u32,
+    items: Vec<LimitProviderStatus>,
+}
+
+fn sanitize_pushed_plan_entry(mut lim: LimitProviderStatus) -> Option<LimitProviderStatus> {
+    let norm_id = lim.id.trim().to_ascii_lowercase();
+    if !crate::config::is_valid_plan_provider_id(&norm_id) {
+        return None;
+    }
+    if lim.credential_source != "browser_push" || lim.status != "ok" {
+        return None;
+    }
+    lim.id = norm_id;
+    lim.console_url = lim.console_url.take().and_then(|u| sanitize_console_url(&u));
+    lim.cred_fingerprint = None;
+    Some(lim)
+}
+
+fn load_pushed_plans_from_disk(path: &Path) -> Option<HashMap<String, LimitProviderStatus>> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let raw_items: Vec<LimitProviderStatus> =
+        if let Ok(wrapped) = serde_json::from_slice::<PersistedPushedPlans>(raw.as_bytes()) {
+            wrapped.items
+        } else if let Ok(list) = serde_json::from_slice::<Vec<LimitProviderStatus>>(raw.as_bytes()) {
+            list
+        } else {
+            return None;
+        };
+
+    let mut cleaned: Vec<LimitProviderStatus> = raw_items
+        .into_iter()
+        .filter_map(sanitize_pushed_plan_entry)
+        .collect();
+    cleaned.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut map = HashMap::new();
+    for item in cleaned {
+        if map.contains_key(&item.id) {
+            continue;
+        }
+        if map.len() >= MAX_PUSHED_PLANS {
+            break;
+        }
+        map.insert(item.id.clone(), item);
+    }
+    Some(map)
+}
+
 fn records_cache_path_for(cache_path: &Path) -> PathBuf {
     let file_name = cache_path
         .file_name()
@@ -307,6 +486,7 @@ pub struct MonitorEngine {
     data_dir: Option<PathBuf>,
     cache_path: Option<PathBuf>,
     records_path: Option<PathBuf>,
+    pushed_plans_path: Option<PathBuf>,
     refresh_lock: tokio::sync::Mutex<()>,
     last_self_sync_ms: AtomicU64,
     last_sources_fp: AtomicU64,
@@ -320,6 +500,7 @@ pub struct MonitorEngine {
     pending_force_rescan: AtomicBool,
     webquota_usage: RwLock<Option<Arc<dyn ExternalUsageSource>>>,
     pushed_plan_limits: Mutex<HashMap<String, LimitProviderStatus>>,
+    pushed_plans_persist_lock: Mutex<()>,
 }
 
 impl MonitorEngine {
@@ -385,16 +566,47 @@ impl MonitorEngine {
             .filter(|r| r.client_id != "lingoball" && r.client_id != "webquota")
             .collect();
 
-        let initial_pushed_plans: HashMap<String, LimitProviderStatus> = initial_snap
-            .limits
-            .iter()
-            .filter(|lim| {
-                crate::config::is_valid_plan_provider_id(&lim.id)
-                    && lim.credential_source == "browser_push"
-                    && lim.status == "ok"
-            })
-            .map(|lim| (lim.id.clone(), lim.clone()))
-            .collect();
+        for lim in &mut initial_snap.limits {
+            lim.console_url = lim.console_url.take().and_then(|u| sanitize_console_url(&u));
+        }
+
+        let pushed_plans_path = data_dir.as_ref().map(|d| d.join(PUSHED_PLANS_FILE));
+        let initial_pushed_plans: HashMap<String, LimitProviderStatus> =
+            if let Some(loaded) = pushed_plans_path
+                .as_deref()
+                .and_then(load_pushed_plans_from_disk)
+            {
+                // Authoritative pushed_plans.json exists: prune stale browser_push entries
+                // from cached snapshot and merge sanitized persisted entries in.
+                initial_snap.limits.retain(|lim| {
+                    !(lim.credential_source == "browser_push"
+                        && crate::config::is_valid_plan_provider_id(&lim.id)
+                        && !loaded.contains_key(&lim.id))
+                });
+                for pushed in loaded.values() {
+                    if let Some(existing) = initial_snap.limits.iter_mut().find(|l| l.id == pushed.id)
+                    {
+                        if existing.credential_source == "browser_push" {
+                            *existing = pushed.clone();
+                        }
+                    } else {
+                        initial_snap.limits.push(pushed.clone());
+                    }
+                }
+                sort_limits_soonest_first(&mut initial_snap.limits, initial_rate.usd_to_cny);
+                loaded
+            } else {
+                let mut migrated = HashMap::new();
+                for lim in &initial_snap.limits {
+                    if migrated.len() >= MAX_PUSHED_PLANS {
+                        break;
+                    }
+                    if let Some(clean) = sanitize_pushed_plan_entry(lim.clone()) {
+                        migrated.insert(clean.id.clone(), clean);
+                    }
+                }
+                migrated
+            };
 
         Self {
             snapshot: RwLock::new(initial_snap),
@@ -406,6 +618,7 @@ impl MonitorEngine {
             data_dir,
             cache_path,
             records_path,
+            pushed_plans_path,
             refresh_lock: tokio::sync::Mutex::new(()),
             last_self_sync_ms: AtomicU64::new(0),
             last_sources_fp: AtomicU64::new(0),
@@ -419,6 +632,7 @@ impl MonitorEngine {
             pending_force_rescan: AtomicBool::new(false),
             webquota_usage: RwLock::new(None),
             pushed_plan_limits: Mutex::new(initial_pushed_plans),
+            pushed_plans_persist_lock: Mutex::new(()),
         }
     }
 
@@ -483,11 +697,13 @@ impl MonitorEngine {
             );
         }
         status.id = norm_id.clone();
+        status.credential_source = "browser_push".to_string();
+        status.console_url = status.console_url.take().and_then(|u| sanitize_console_url(&u));
+        status.cred_fingerprint = None;
         if status.updated_at_ms == 0 {
             status.updated_at_ms = now_unix_ms();
         }
 
-        const MAX_PUSHED_PLANS: usize = 32;
         let evicted_id: Option<String> = {
             let mut map = self
                 .pushed_plan_limits
@@ -536,6 +752,7 @@ impl MonitorEngine {
         };
         let mut disk_snap = snap.clone();
         disk_snap.loading = false;
+        self.persist_pushed_plans();
         self.persist_cache(&disk_snap);
         Ok(snap)
     }
@@ -555,12 +772,16 @@ impl MonitorEngine {
                 .unwrap_or_else(|p| p.into_inner());
             map.remove(&norm_id)
         };
-        if removed.is_some() {
-            let snap = {
-                let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
-                g.limits.retain(|l| l.id != norm_id);
-                g.clone()
-            };
+        let (removed_from_snap, snap) = {
+            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+            let before = g.limits.len();
+            g.limits
+                .retain(|l| !(l.id == norm_id && (removed.is_some() || l.credential_source == "browser_push")));
+            let changed = g.limits.len() != before;
+            (changed, g.clone())
+        };
+        if removed.is_some() || removed_from_snap {
+            self.persist_pushed_plans();
             let mut disk_snap = snap;
             disk_snap.loading = false;
             self.persist_cache(&disk_snap);
@@ -592,7 +813,12 @@ impl MonitorEngine {
                         || existing.status == "unavailable"
                         || existing.status == "unconfigured")
                 {
-                    *existing = pushed;
+                    let fallback_url = existing.console_url.clone();
+                    let mut next = pushed;
+                    if next.console_url.is_none() {
+                        next.console_url = fallback_url;
+                    }
+                    *existing = next;
                 }
             } else {
                 limits.push(pushed);
@@ -1426,6 +1652,37 @@ impl MonitorEngine {
             "fallback".to_string()
         };
         (cur.usd_to_cny, fallback_src)
+    }
+
+    fn persist_pushed_plans(&self) {
+        let Some(ref path) = self.pushed_plans_path else {
+            return;
+        };
+        let _io_guard = self
+            .pushed_plans_persist_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut items: Vec<LimitProviderStatus> = {
+            let map = self
+                .pushed_plan_limits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.values()
+                .cloned()
+                .filter_map(sanitize_pushed_plan_entry)
+                .collect()
+        };
+        items.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items.truncate(MAX_PUSHED_PLANS);
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        let disk = PersistedPushedPlans { version: 1, items };
+        if let Ok(bytes) = serde_json::to_vec(&disk) {
+            let _ = crate::config::atomic_write_bytes(path, &bytes);
+        }
     }
 
     fn persist_cache(&self, snap: &MonitorSnapshot) {
@@ -3790,8 +4047,181 @@ mod pushed_plan_tests {
             billing_mode: "subscription".into(),
             native_balance: Some(bal),
             native_currency: Some("USD".into()),
+            console_url: Some("https://open-design.ai/cloud/dashboard".into()),
             cred_fingerprint: None,
         }
+    }
+
+    #[test]
+    fn sanitize_console_url_enforces_scheme_host_query_and_length() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("", None),
+            ("   ", None),
+            ("javascript:alert(1)", None),
+            ("JAVASCRIPT:alert(1)", None),
+            ("data:text/html,<script>alert(1)</script>", None),
+            ("file:///C:/Windows/System32/cmd.exe", None),
+            ("ftp://example.com/dashboard", None),
+            ("http://example.com/dashboard", None),
+            ("http://192.168.1.1/admin", None),
+            ("https://user:pass@example.com/dashboard", None),
+            ("https://user@example.com/dashboard", None),
+            ("https://example.com/path with space", None),
+            ("https://example.com/path\r\nInject: 1", None),
+            (
+                "https://open-design.ai/cloud/dashboard?workspaceId=abc&token=secret",
+                Some("https://open-design.ai/cloud/dashboard?workspaceId=abc"),
+            ),
+            (
+                "https://open-design.ai/cloud/dashboard?access_token=a&api_key=b&key=c&secret=d&code=e&auth=f&password=g&session=h&tab=billing&workspaceId=ws1",
+                Some("https://open-design.ai/cloud/dashboard?tab=billing&workspaceId=ws1"),
+            ),
+            (
+                "https://relay.example.com/panel?API-KEY=bad&auth_token=bad2",
+                Some("https://relay.example.com/panel"),
+            ),
+            (
+                "https://relay.example.com/#/billing",
+                Some("https://relay.example.com/#/billing"),
+            ),
+            (
+                "https://relay.example.com/callback#access_token=leak123&token_type=bearer",
+                Some("https://relay.example.com/callback"),
+            ),
+            (
+                "http://127.0.0.1:3000/panel?session_id=abc&view=quota",
+                Some("http://127.0.0.1:3000/panel?view=quota"),
+            ),
+            (
+                "http://localhost:8080/dashboard",
+                Some("http://localhost:8080/dashboard"),
+            ),
+            (
+                "  https://platform.deepseek.com/usage  ",
+                Some("https://platform.deepseek.com/usage"),
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                sanitize_console_url(input).as_deref(),
+                *expected,
+                "unexpected sanitize_console_url result for {:?}",
+                input
+            );
+        }
+
+        // Exact length boundary (<= 512 accepted, > 512 rejected)
+        let prefix = "https://example.com/";
+        let ok_512 = format!("{}{}", prefix, "a".repeat(512 - prefix.len()));
+        assert_eq!(ok_512.len(), 512);
+        assert_eq!(sanitize_console_url(&ok_512).as_deref(), Some(ok_512.as_str()));
+
+        let too_long_513 = format!("{}{}", prefix, "a".repeat(513 - prefix.len()));
+        assert_eq!(too_long_513.len(), 513);
+        assert_eq!(sanitize_console_url(&too_long_513), None);
+    }
+
+    #[test]
+    fn pushed_plans_atomic_persist_reload_and_remove_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let persisted_path = data_dir.join(PUSHED_PLANS_FILE);
+
+        // 1. In-memory engine never writes pushed_plans.json
+        let mem = MonitorEngine::new_in_memory(CurrencyCode::CNY);
+        assert!(mem.pushed_plans_path.is_none());
+        let mut dirty = sample_pushed("webplan-mem", "Mem Site", 3.0);
+        dirty.console_url = Some("javascript:alert(1)".into());
+        let mem_snap = mem.upsert_pushed_plan_limit(dirty).expect("mem upsert");
+        let mem_item = mem_snap
+            .limits
+            .iter()
+            .find(|l| l.id == "webplan-mem")
+            .expect("mem item");
+        assert_eq!(mem_item.console_url, None);
+        assert!(!persisted_path.exists());
+
+        // 2. Disk-backed engine atomically writes sanitized pushed_plans.json
+        {
+            let engine1 = MonitorEngine::new(None, Some(data_dir.clone()), None, CurrencyCode::CNY);
+            let mut od = sample_pushed("webplan-od", "OpenDesign", 12.5);
+            od.console_url = Some(
+                "https://open-design.ai/cloud/dashboard?workspaceId=ws99&token=TOP_SECRET_TOK"
+                    .into(),
+            );
+            od.cred_fingerprint = Some("should-never-persist".into());
+            let snap = engine1.upsert_pushed_plan_limit(od).expect("upsert od");
+            let item = snap
+                .limits
+                .iter()
+                .find(|l| l.id == "webplan-od")
+                .expect("od in snap");
+            assert_eq!(
+                item.console_url.as_deref(),
+                Some("https://open-design.ai/cloud/dashboard?workspaceId=ws99")
+            );
+            assert!(item.cred_fingerprint.is_none());
+
+            let mut bad_url_plan = sample_pushed("plan-relay", "Relay", 5.0);
+            bad_url_plan.console_url = Some("javascript:alert(1)".into());
+            engine1
+                .upsert_pushed_plan_limit(bad_url_plan)
+                .expect("upsert relay");
+        }
+
+        assert!(persisted_path.is_file(), "pushed_plans.json must be created");
+        let raw_disk = fs::read_to_string(&persisted_path).expect("read pushed_plans.json");
+        assert!(!raw_disk.contains("TOP_SECRET_TOK"));
+        assert!(!raw_disk.contains("should-never-persist"));
+        assert!(!raw_disk.contains("javascript:"));
+        assert!(raw_disk.contains("workspaceId=ws99"));
+
+        // 3. Restarting MonitorEngine::new restores persisted plans into initial snapshot & map
+        {
+            let engine2 = MonitorEngine::new(None, Some(data_dir.clone()), None, CurrencyCode::CNY);
+            let list = engine2.list_pushed_plan_limits();
+            assert_eq!(list.len(), 2);
+            let snap2 = engine2.get_snapshot();
+            let od = snap2
+                .limits
+                .iter()
+                .find(|l| l.id == "webplan-od")
+                .expect("od restored into initial limits");
+            assert_eq!(od.native_balance, Some(12.5));
+            assert_eq!(
+                od.console_url.as_deref(),
+                Some("https://open-design.ai/cloud/dashboard?workspaceId=ws99")
+            );
+            let relay = snap2
+                .limits
+                .iter()
+                .find(|l| l.id == "plan-relay")
+                .expect("relay restored");
+            assert_eq!(relay.console_url, None);
+
+            // 4. Removing webplan-od updates disk immediately
+            let removed = engine2
+                .remove_pushed_plan_limit("webplan-od")
+                .expect("remove ok");
+            assert!(removed.is_some());
+            assert!(engine2
+                .get_snapshot()
+                .limits
+                .iter()
+                .all(|l| l.id != "webplan-od"));
+        }
+
+        // 5. Restarting again confirms removed plan stays gone (never resurrected)
+        let engine3 = MonitorEngine::new(None, Some(data_dir.clone()), None, CurrencyCode::CNY);
+        let list3 = engine3.list_pushed_plan_limits();
+        assert_eq!(list3.len(), 1);
+        assert_eq!(list3[0].id, "plan-relay");
+        assert!(engine3
+            .get_snapshot()
+            .limits
+            .iter()
+            .all(|l| l.id != "webplan-od"));
     }
 
     #[test]

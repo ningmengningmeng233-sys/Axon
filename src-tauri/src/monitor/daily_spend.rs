@@ -299,6 +299,7 @@ mod tests {
             billing_mode: billing_mode.into(),
             native_balance,
             native_currency: native_currency.map(|s| s.to_string()),
+            console_url: None,
             cred_fingerprint: None,
         }
     }
