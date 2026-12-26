@@ -7,7 +7,7 @@
 - [模块依赖图谱与爆炸半径](./_generated/MODULE_GRAPH.md) — **跨模块改动与定位实现必查**
 - [交互式可视化架构看板](./_generated/graph-viewer.html) — **面向人类：浏览器直接打开查看 L1 模块拓扑 / L2 爆炸半径 / L3 组件变体库**
 - [系统技术约定与设计模式](./SYSTEM_PATTERNS.md) — 状态管理、接口请求、样式与多窗口架构规范
-- [高频踩坑与错题本](./PITFALLS.md) — **编码与 Review 前必读，防止重犯历史扣分项（当前已沉淀 13 条铁律）**
+- [高频踩坑与错题本](./PITFALLS.md) — **编码与 Review 前必读，防止重犯历史扣分项（当前已沉淀 14 条铁律）**
 
 ## 2. 核心架构与业务域速览
 - **多窗口与双轨前端架构 (Multi-Window & Dual-Channel)**：
@@ -29,7 +29,7 @@
   - `infra/{time,download,http,net,exec}`：统一时间与校验下载基础设施。
   - `platform/win/`：Windows 亚克力磨砂、事件驱动低唤醒（`power.rs`）与合并通知队列（`notify.rs`）。
   - `mcp/server/`：6 域 21 路由 MCP HTTP 服务与权限中间件。
-  - `monitor/` & `tunnel/`：`tokscale` 桥接、额度聚合与反向隧道（ngrok / Tailscale / Cloudflare）自动重连。
-- **伴侣扩展与构建门禁 (`gemini-extension/src/overlay/`, `scripts/`)**：
-  - `gemini-extension/src/overlay/`：12 个 ESM 模块 + `overlay.css`（`@ts-check` 零 `any`），由 `build_overlay.mjs --check` 校验产物与 CSS 逐字节一致。
+  - `monitor/` & `tunnel/`：`tokscale` 桥接、额度聚合、`custom_plans.rs`（通用多站 API Plan 探针、cURL/JSON 映射与多协议探测）、`native_host` 的 `plan_sync.push` 网页额度同步桥与反向隧道（ngrok / Tailscale / Cloudflare）自动重连。
+- **伴侣扩展与构建门禁 (`gemini-extension/src/overlay/`, `gemini-extension/src/plan_sync.js`, `scripts/`)**：
+  - `gemini-extension/src/overlay/`：12 个 ESM 模块 + `overlay.css`（`@ts-check` 零 `any`），由 `build_overlay.mjs --check` 校验产物与 CSS 逐字节一致；`plan_sync.js` 提供基于 `activeTab` 最小权限的一键同步当前页套餐额度能力。
   - `scripts/`：版本号 SSOT `2.3.0`（`check_version_ssot.mjs`）、单一二进制隐私深扫真源（`scan_binary_privacy.mjs`，覆盖 ASCII + UTF-16LE 奇偶偏移）、公开版发布流（`release_public.mjs`）、包体体积门禁（`check_release_bundle.mjs`）与跨平台发布说明（`docs/RELEASE-NOTES-v2.3.0.md`）。

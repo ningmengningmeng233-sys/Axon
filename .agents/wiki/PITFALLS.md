@@ -53,3 +53,7 @@
 13. **[CI/Release-Sanitization] 单一隐私深扫真源、上传前扫描与 Windows CI Bash 规范**：
     - Why: 多处复制敏感词表会漂移，`set -euo pipefail` 下 `strings | grep -q` 会触发 SIGPIPE (141) 静默放行泄漏，在 `tauri-action` 之后扫描会先上传泄漏包，且 `windows-latest` 缺 `shell: bash` 会吞掉中途失败命令、全新 CI 无 `dist/` 会使 `cargo test` 崩于 `generate_context!()`。
     - Rule: 全部公开构建（`release_public.mjs` / `package_release_mac.sh` / `release.yml`）必须复用唯一真源 `scripts/scan_binary_privacy.mjs` 并在发布上传前完成 0 命中扫描；`release.yml` 全步骤声明 `shell: bash`、全量 `cargo test` 强制 `-j 2` 且注入 `TAURI_CONFIG` 指向 `../dist-public`；`tauri.public.conf.json` 固定 `"beforeBuildCommand": ""` 防止打包覆盖已审计产物。
+
+14. **[Monitor/CustomPlan-Security] 自定义外部探针 SSRF 单次解析、事务回滚与推送隔离**：
+    - Why: 先查 DNS 再发请求存在 DNS Rebinding 窗口且 `reqwest::Client::new()` 兜底会绕过 SSRF 策略；配置与加密凭据分步落盘失败会留下孤儿密钥；浏览器推送载荷若重复实现清洗或覆写非 `browser_push` 探针会引发漂移与误盖。
+    - Rule: 自定义外部探针必须挂单次解析 `reqwest::dns::Resolve`（fail-closed、拦截私有/6to4/Teredo/云元数据 IP 与跨主机重定向，严禁回退默认 Client）；`save/delete_custom_api_plan` 必须做配置+加密凭据原子回滚；伴侣扩展 `sanitizePlanPushPayload` 收口为唯一真源且只放行 `webplan-`/`plan-` 前缀，绝不覆写非 `browser_push` 探针结果。
