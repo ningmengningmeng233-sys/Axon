@@ -161,7 +161,7 @@ runStep(
     path.join(root, 'scripts/check_release_bundle.mjs'),
     '--dir=dist-public',
     '--channel=public',
-    `--report=${path.join(outDir, 'ASSET_REPORT.json')}`,
+    `--report=${path.join(outDir, 'ASSET_REPORT.public.json')}`,
   ],
   { env: frontendEnv },
 );
@@ -235,7 +235,7 @@ if (dryRun) {
   console.log(`[release_public] (dry-run) deep privacy scan -> ${exeCandidates[0]}`);
   if (!skipPackage) {
     console.log(
-      `[release_public] (dry-run) package_release.mjs --require-remap --public-dist --allow-l3-size --exe ${exeCandidates[0]} --out-dir ${outDir}`,
+      `[release_public] (dry-run) package_release.mjs --require-remap --public-dist --exe ${exeCandidates[0]} --out-dir ${outDir}`,
     );
   }
   console.log('[release_public] dry-run OK.');
@@ -254,7 +254,6 @@ if (!skipPackage && isWin) {
   const pkgEnv = {
     ...rustEnv,
     RELEASE_VERSION: pkg.version,
-    ALLOW_L3_SIZE: '1',
   };
   runStep(
     process.execPath,
@@ -262,7 +261,6 @@ if (!skipPackage && isWin) {
       path.join(root, 'scripts/package_release.mjs'),
       '--require-remap',
       '--public-dist',
-      '--allow-l3-size',
       '--exe',
       builtExe,
       '--out-dir',
