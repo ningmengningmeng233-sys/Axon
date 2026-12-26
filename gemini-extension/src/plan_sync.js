@@ -5,8 +5,11 @@
 // 2. 仅在已打开的控制台页面登录态上下文内执行只读探测；
 // 3. 所有推送载荷经 api.js 单一清洗真源 sanitizePlanPushPayload 校验脱敏。
 
+import { createPlanBindingStore } from "./plan_binding_store.js";
 import {
+  ackPlanRevocation,
   clampPlanPercent as clampPercent,
+  getDashboard,
   normalizePlanHost as normalizeHost,
   parsePlanTimestampUnix as parseTimestampUnix,
   pushPlanQuota,
@@ -1443,6 +1446,22 @@ export function sanitizeBoundPlanSite(raw) {
   const lastSummary = typeof obj.lastSummary === "string" ? obj.lastSummary.trim().slice(0, 160) : "";
   const lastError = typeof obj.lastError === "string" ? sanitizeSafeErrorText(obj.lastError) : "";
 
+  const rawBindingId =
+    typeof obj.bindingId === "string"
+      ? obj.bindingId.trim()
+      : typeof obj.binding_id === "string"
+        ? obj.binding_id.trim()
+        : "";
+  const bindingId = /^[a-zA-Z0-9_-]{1,64}$/.test(rawBindingId) ? rawBindingId : "";
+
+  const rawSeq = obj.syncSeq ?? obj.seq;
+  const parsedSeq =
+    rawSeq !== undefined && rawSeq !== null && rawSeq !== "" ? Number(rawSeq) : NaN;
+  const syncSeq =
+    Number.isInteger(parsedSeq) && parsedSeq > 0 && parsedSeq <= Number.MAX_SAFE_INTEGER
+      ? parsedSeq
+      : 0;
+
   return {
     id,
     origin,
@@ -1452,6 +1471,8 @@ export function sanitizeBoundPlanSite(raw) {
     lastSyncedAt,
     lastSummary,
     lastError,
+    ...(bindingId ? { bindingId } : {}),
+    ...(syncSeq > 0 ? { syncSeq } : {}),
   };
 }
 
@@ -1492,6 +1513,14 @@ export function upsertBoundPlanSite(currentList, candidate, maxSites = MAX_BOUND
   const existingIdx = normalized.findIndex((item) => item.origin === cleanCandidate.origin);
   if (existingIdx >= 0) {
     const prev = normalized[existingIdx];
+    const hasBindingIdProp =
+      Object.prototype.hasOwnProperty.call(candidate ?? {}, "bindingId") ||
+      Object.prototype.hasOwnProperty.call(candidate ?? {}, "binding_id");
+    const hasSyncSeqProp =
+      Object.prototype.hasOwnProperty.call(candidate ?? {}, "syncSeq") ||
+      Object.prototype.hasOwnProperty.call(candidate ?? {}, "seq");
+    const nextBindingId = hasBindingIdProp ? cleanCandidate.bindingId : prev.bindingId;
+    const nextSyncSeq = hasSyncSeqProp ? cleanCandidate.syncSeq : prev.syncSeq;
     const merged = {
       ...prev,
       ...cleanCandidate,
@@ -1502,6 +1531,16 @@ export function upsertBoundPlanSite(currentList, candidate, maxSites = MAX_BOUND
           ? cleanCandidate.lastError
           : prev.lastError,
     };
+    if (nextBindingId) {
+      merged.bindingId = nextBindingId;
+    } else {
+      delete merged.bindingId;
+    }
+    if (nextSyncSeq && nextSyncSeq > 0) {
+      merged.syncSeq = nextSyncSeq;
+    } else {
+      delete merged.syncSeq;
+    }
     const next = [...normalized];
     next[existingIdx] = merged;
     return next;
@@ -1603,13 +1642,12 @@ export async function inspectActiveTabForBinding(customExt) {
 }
 
 /**
- * 对指定标签页执行一次静默采集、脱敏校验与 `plan_sync.push` 推送。
- * @param {{ ext: Record<string, unknown>, tabId: number, tabUrl: string, tabTitle?: string, pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, nowMs?: number }} params
- * @returns {Promise<PlanSyncResult>}
+ * 仅对指定标签页执行只读采集、解析与脱敏校验，绝不调用 pushPlanQuota（零外部推送副作用）。
+ * 供首次绑定流程“先只读预览 -> 再落盘绑定 -> 再推送”使用，避免落盘失败产生孤儿推送。
+ * @param {{ ext: Record<string, unknown>, tabId: number, tabUrl: string, tabTitle?: string, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, nowMs?: number }} params
  */
-export async function syncPlanQuotaFromTab(params) {
+export async function previewPlanQuotaFromTab(params) {
   const { ext, tabId, tabUrl, tabTitle = "", nowMs } = params;
-  const pushFn = params.pushPlanQuota ?? pushPlanQuota;
   const execFn = params.executeCollector ?? executeCollectorInTab;
 
   let parsedUrl;
@@ -1637,10 +1675,9 @@ export async function syncPlanQuotaFromTab(params) {
   );
 
   const sanitized = sanitizePlanPushPayload(payload);
-  const pushResp = await pushFn(sanitized);
-
   return {
     ok: true,
+    payload: sanitized,
     provider_id: sanitized.provider_id,
     label: sanitized.label,
     plan_label: sanitized.plan_label ?? null,
@@ -1650,8 +1687,44 @@ export async function syncPlanQuotaFromTab(params) {
     console_url: sanitized.console_url ?? null,
     adapter_hint: adapterHint,
     origin: parsedUrl.origin,
-    updated_at_ms: Number(pushResp?.updated_at_ms) || (Number.isFinite(nowMs) ? Number(nowMs) : Date.now()),
+    collected_at_ms: Number.isFinite(nowMs) ? Number(nowMs) : Date.now(),
     summary: formatPlanSyncSummary(sanitized),
+  };
+}
+
+/**
+ * 对指定标签页执行一次静默采集、脱敏校验与 `plan_sync.push` 推送。
+ * @param {{ ext: Record<string, unknown>, tabId: number, tabUrl: string, tabTitle?: string, pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, nowMs?: number, bindingId?: string, seq?: number, explicitBind?: boolean }} params
+ * @returns {Promise<PlanSyncResult>}
+ */
+export async function syncPlanQuotaFromTab(params) {
+  const pushFn = params.pushPlanQuota ?? pushPlanQuota;
+  const preview = await previewPlanQuotaFromTab(params);
+  const pushPayload = sanitizePlanPushPayload({
+    ...preview.payload,
+    ...(params.bindingId ? { binding_id: params.bindingId } : {}),
+    ...(Number.isInteger(params.seq) && params.seq >= 0 ? { seq: params.seq } : {}),
+    ...(typeof params.explicitBind === "boolean" ? { explicit_bind: params.explicitBind } : {}),
+  });
+  const pushResp = await pushFn(pushPayload);
+
+  return {
+    ok: true,
+    provider_id: preview.provider_id,
+    binding_id:
+      typeof pushResp?.binding_id === "string" && pushResp.binding_id.trim()
+        ? pushResp.binding_id.trim()
+        : (pushPayload.binding_id ?? null),
+    label: preview.label,
+    plan_label: preview.plan_label,
+    windows: preview.windows,
+    native_balance: preview.native_balance,
+    native_currency: preview.native_currency,
+    console_url: preview.console_url,
+    adapter_hint: preview.adapter_hint,
+    origin: preview.origin,
+    updated_at_ms: Number(pushResp?.updated_at_ms) || preview.collected_at_ms,
+    summary: preview.summary,
   };
 }
 
@@ -1697,57 +1770,70 @@ export async function syncActiveTabPlanQuota(deps = {}) {
  * @param {Record<string, unknown>} ext
  * @param {{ pushPlanQuota?: (payload: PlanSyncPushPayload) => Promise<Record<string, unknown>>, executeCollector?: (ext: Record<string, unknown>, tabId: number, func: Function) => Promise<unknown>, now?: () => number, throttleMs?: number }} [deps={}]
  */
+function isSharedRequiredHostOrigin(origin) {
+  if (!origin) return false;
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    return host === "gemini.google.com" || host === "google.com" || host.endsWith(".google.com");
+  } catch {
+    return false;
+  }
+}
+
 export function initPlanRadarSync(ext, deps = {}) {
+  const hasNativeTransport = () =>
+    Boolean(globalThis.browser?.runtime?.sendNativeMessage || globalThis.chrome?.runtime?.sendNativeMessage);
   const pushFn = deps.pushPlanQuota ?? pushPlanQuota;
+  const getDashboardFn = deps.getDashboard ?? (hasNativeTransport() ? getDashboard : null);
+  const ackRevokeFn = deps.ackPlanRevocation ?? (hasNativeTransport() ? ackPlanRevocation : null);
   const execFn = deps.executeCollector ?? executeCollectorInTab;
   const nowFn = deps.now ?? (() => Date.now());
   const throttle = createThrottleGate(deps.throttleMs ?? PLAN_TAB_THROTTLE_MS);
-  /** @type {Map<string, Promise<Record<string, unknown>>>} */
-  const inFlightByOrigin = new Map();
+  const pending = new Map();
 
-  async function readBoundSites() {
-    const area = ext?.storage?.local;
-    if (!area) return [];
-    try {
-      const res = await invokeExtAsync(area, "get", [BOUND_PLAN_SITES_KEY]);
-      return normalizeBoundPlanSites(res?.[BOUND_PLAN_SITES_KEY], MAX_BOUND_PLAN_SITES);
-    } catch {
-      return [];
-    }
-  }
-
-  async function writeBoundSites(sites) {
-    const area = ext?.storage?.local;
-    const clean = normalizeBoundPlanSites(sites, MAX_BOUND_PLAN_SITES);
-    if (area) {
-      await invokeExtAsync(area, "set", { [BOUND_PLAN_SITES_KEY]: clean });
-    }
-    return clean;
-  }
+  const store = createPlanBindingStore({
+    normalize: normalizeBoundPlanSites,
+    upsert: upsertBoundPlanSite,
+    remove: removeBoundPlanSite,
+    cleanSite: sanitizeBoundPlanSite,
+    alignAlarm: ensureAlarmForSites,
+    load: async () => {
+      try {
+        if (typeof ext?.storage?.local?.get !== "function") throw new Error();
+        const res = await invokeExtAsync(ext.storage.local, "get", [BOUND_PLAN_SITES_KEY]);
+        if (!res || typeof res !== "object" || Array.isArray(res)) throw new Error();
+        return res[BOUND_PLAN_SITES_KEY];
+      } catch {
+        throw Object.assign(new Error("读取绑定站点失败，未改写原有记录"), { code: "storage_io_error" });
+      }
+    },
+    save: async (sites) => {
+      try {
+        if (typeof ext?.storage?.local?.set !== "function") throw new Error();
+        await invokeExtAsync(ext.storage.local, "set", { [BOUND_PLAN_SITES_KEY]: sites });
+      } catch {
+        throw Object.assign(new Error("保存绑定站点失败，请重试"), { code: "storage_io_error" });
+      }
+    },
+  });
+  const readBoundSites = store.list;
 
   async function ensureAlarmForSites(sites) {
     const alarmsApi = ext?.alarms;
-    if (!alarmsApi) return;
-    if (sites.length > 0) {
-      if (typeof alarmsApi.get === "function") {
-        try {
-          const existing = await invokeExtAsync(alarmsApi, "get", PLAN_SYNC_ALARM_NAME);
-          if (existing && Number(existing.periodInMinutes) === PLAN_SYNC_PERIOD_MINUTES) {
-            return;
-          }
-        } catch {}
-      }
-      if (typeof alarmsApi.create === "function") {
-        alarmsApi.create(PLAN_SYNC_ALARM_NAME, {
-          delayInMinutes: PLAN_SYNC_PERIOD_MINUTES,
-          periodInMinutes: PLAN_SYNC_PERIOD_MINUTES,
-        });
-      }
-    } else if (typeof alarmsApi.clear === "function") {
-      try {
-        await invokeExtAsync(alarmsApi, "clear", PLAN_SYNC_ALARM_NAME);
-      } catch {}
+    if (!sites.length) {
+      if (typeof alarmsApi?.clear !== "function") throw new Error("无法确认同步闹钟状态");
+      await invokeExtAsync(alarmsApi, "clear", PLAN_SYNC_ALARM_NAME);
+      return;
     }
+    // An unknown alarm state must not reset an existing 5-minute timer.
+    if (typeof alarmsApi?.get !== "function") throw new Error("无法读取同步闹钟");
+    const existing = await invokeExtAsync(alarmsApi, "get", PLAN_SYNC_ALARM_NAME);
+    if (existing && Number(existing.periodInMinutes) === PLAN_SYNC_PERIOD_MINUTES) return;
+    if (typeof alarmsApi.create !== "function") throw new Error("无法创建同步闹钟");
+    await alarmsApi.create(PLAN_SYNC_ALARM_NAME, {
+      delayInMinutes: PLAN_SYNC_PERIOD_MINUTES,
+      periodInMinutes: PLAN_SYNC_PERIOD_MINUTES,
+    });
   }
 
   async function listBoundSites() {
@@ -1755,43 +1841,156 @@ export function initPlanRadarSync(ext, deps = {}) {
   }
 
   async function bindSite(candidate) {
-    const prev = await readBoundSites();
-    const next = upsertBoundPlanSite(prev, candidate, MAX_BOUND_PLAN_SITES);
-    const saved = await writeBoundSites(next);
-    await ensureAlarmForSites(saved);
-    const boundOrigin = parseSafeOrigin(candidate?.consoleUrl || candidate?.origin);
-    if (boundOrigin) {
-      throttle.mark(boundOrigin, nowFn());
-    }
-    return {
-      sites: saved,
-      site: saved.find((s) => s.origin === boundOrigin) ?? null,
-    };
+    const result = await store.bind(candidate);
+    if (result.site) throttle.mark(result.site.origin, nowFn());
+    return result;
   }
 
   async function unbindSite(originOrId) {
-    const prev = await readBoundSites();
-    const removed = prev.find(
-      (s) => s.origin === originOrId || s.origin === parseSafeOrigin(originOrId) || s.id === originOrId
-    );
-    const next = removeBoundPlanSite(prev, originOrId);
-    const saved = await writeBoundSites(next);
-    if (removed) {
-      throttle.reset(removed.origin);
-    }
-    await ensureAlarmForSites(saved);
-    return { sites: saved, removed: removed ?? null };
+    const result = await store.unbind(originOrId);
+    if (result.removed) throttle.reset(result.removed.origin);
+    return result;
+  }
+
+  async function previewRepair() {
+    return store.previewRepair();
+  }
+
+  async function applyRepair(options) {
+    const result = await store.applyRepair(options);
+    throttle.reset();
+    return result;
   }
 
   async function hasOriginPermission(origin) {
     const perms = ext?.permissions;
-    if (!perms?.contains) return true;
+    if (!perms?.contains) return false;
     try {
-      const ok = await invokeExtAsync(perms, "contains", { origins: [`${origin}/*`] });
-      return Boolean(ok);
+      return Boolean(await invokeExtAsync(perms, "contains", { origins: [`${origin}/*`] }));
     } catch {
-      return true;
+      return false;
     }
+  }
+
+  async function cleanupPermissionAfterRevocation(origin, activeOrigins = new Set()) {
+    if (!origin) return "unknown";
+    if (activeOrigins.has(origin) || isSharedRequiredHostOrigin(origin)) {
+      return "shared";
+    }
+    const grantedBefore = await hasOriginPermission(origin);
+    if (!grantedBefore) {
+      return "removed";
+    }
+    if (typeof ext?.permissions?.remove !== "function") {
+      return "retained";
+    }
+    let apiRemoved = false;
+    try {
+      apiRemoved = Boolean(await invokeExtAsync(ext.permissions, "remove", { origins: [`${origin}/*`] }));
+    } catch {
+      apiRemoved = false;
+    }
+    const stillGranted = await hasOriginPermission(origin);
+    if (!stillGranted) {
+      return "removed";
+    }
+    return apiRemoved ? "remove_failed" : "retained";
+  }
+
+  async function sendRevocationAckSafe(ack) {
+    if (typeof ackRevokeFn !== "function") return false;
+    try {
+      await ackRevokeFn(ack);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function reconcileRevocations(dashboardOverride = null) {
+    let dash = dashboardOverride;
+    if (!dash) {
+      if (typeof getDashboardFn !== "function") {
+        return { supported: false, processed: 0, acknowledged: 0, stoppedOrigins: [] };
+      }
+      try {
+        dash = await getDashboardFn();
+      } catch {
+        return { supported: false, offline: true, processed: 0, acknowledged: 0, stoppedOrigins: [] };
+      }
+    }
+    if (!dash?.capabilities?.plan_sync_v2) {
+      return { supported: false, processed: 0, acknowledged: 0, stoppedOrigins: [] };
+    }
+    const revocations = Array.isArray(dash.plan_revocations) ? dash.plan_revocations : [];
+    if (revocations.length === 0) {
+      return { supported: true, processed: 0, acknowledged: 0, stoppedOrigins: [] };
+    }
+
+    let processed = 0;
+    let acknowledged = 0;
+    const stoppedOrigins = [];
+    let latestSites = null;
+
+    for (const rev of revocations) {
+      if (!rev || typeof rev !== "object") continue;
+      const bindingId = typeof rev.binding_id === "string" ? rev.binding_id.trim() : "";
+      const providerId = typeof rev.provider_id === "string" ? rev.provider_id.trim().toLowerCase() : "";
+      const origin = rev.origin ? parseSafeOrigin(rev.origin) : null;
+      const revVer = Number(rev.revocation_version);
+      if (!Number.isInteger(revVer) || revVer < 0) continue;
+      if (!bindingId && !providerId && !origin) continue;
+
+      const matcher = (site) => {
+        if (bindingId) {
+          if (site.bindingId) return site.bindingId === bindingId;
+          // Legacy local binding without bindingId: match by exact origin or providerId
+          if (origin) return site.origin === origin;
+          if (providerId) return site.id === providerId;
+          return false;
+        }
+        if (origin) return site.origin === origin;
+        if (providerId) return site.id === providerId;
+        return false;
+      };
+
+      let revokeRes;
+      try {
+        revokeRes = await store.revokeMatches(matcher);
+      } catch {
+        // Storage corrupted or I/O error: do NOT overwrite storage or falsely claim stopped=true
+        continue;
+      }
+
+      latestSites = revokeRes.sites;
+      for (const removedSite of revokeRes.removed) {
+        throttle.reset(removedSite.origin);
+        stoppedOrigins.push(removedSite.origin);
+      }
+
+      const activeOrigins = new Set(revokeRes.sites.map((s) => s.origin));
+      const targetOrigin = origin || revokeRes.removed[0]?.origin || "";
+      const permissionState = await cleanupPermissionAfterRevocation(targetOrigin, activeOrigins);
+      processed += 1;
+
+      const acked = await sendRevocationAckSafe({
+        ...(bindingId ? { binding_id: bindingId } : {}),
+        ...(providerId ? { provider_id: providerId } : {}),
+        ...(targetOrigin ? { origin: targetOrigin } : {}),
+        revocation_version: revVer,
+        stopped: true,
+        permission_state: permissionState,
+      });
+      if (acked) acknowledged += 1;
+    }
+
+    return {
+      supported: true,
+      processed,
+      acknowledged,
+      stoppedOrigins,
+      ...(latestSites ? { sites: latestSites } : {}),
+    };
   }
 
   async function findOpenTabForOrigin(origin, preferredTabId = null) {
@@ -1810,18 +2009,137 @@ export function initPlanRadarSync(ext, deps = {}) {
     }
   }
 
-  async function syncBoundSiteByOrigin(originOrId, options = {}) {
-    const { reason = "manual", tabId = null, force = false } = options;
-    const sites = await readBoundSites();
+  async function handlePushRevoked(site, ticket, err) {
+    if (!store.isCurrent(site, ticket)) {
+      return { ok: false, skipped: true, reason: "unbound_during_sync", sites: await readBoundSites() };
+    }
+    let revokeRes;
+    try {
+      revokeRes = await store.revokeMatches(
+        (s) => s.origin === site.origin && (!site.bindingId || !s.bindingId || s.bindingId === site.bindingId)
+      );
+    } catch {
+      return { ok: false, skipped: true, reason: "binding_revoked" };
+    }
+    for (const removedSite of revokeRes.removed) {
+      throttle.reset(removedSite.origin);
+    }
+    const activeOrigins = new Set(revokeRes.sites.map((s) => s.origin));
+    const permissionState = await cleanupPermissionAfterRevocation(site.origin, activeOrigins);
+    const revVer =
+      Number.isInteger(err?.revocation_version) && err.revocation_version >= 0
+        ? err.revocation_version
+        : 0;
+    const effectiveBindingId = err?.binding_id || site.bindingId || "";
+    await sendRevocationAckSafe({
+      ...(effectiveBindingId ? { binding_id: effectiveBindingId } : {}),
+      provider_id: site.id,
+      origin: site.origin,
+      revocation_version: revVer,
+      stopped: true,
+      permission_state: permissionState,
+    });
+    return {
+      ok: false,
+      skipped: true,
+      reason: "binding_revoked",
+      permissionState,
+      sites: revokeRes.sites,
+      schedulePending: revokeRes.schedulePending,
+    };
+  }
+
+  /**
+   * 对已落盘绑定站点推送预先只读采集好的脱敏载荷（用于首次绑定“先预览 -> 再落盘 -> 再推送”）。
+   * @param {string} originOrId
+   * @param {Record<string, unknown>} rawPayload
+   * @param {{ explicitBind?: boolean }} [options={}]
+   */
+  async function pushBoundSitePayload(originOrId, rawPayload, options = {}) {
+    const explicitBind = options.explicitBind !== false;
     const targetOrigin = parseSafeOrigin(originOrId);
-    const site = sites.find((s) => s.origin === originOrId || s.origin === targetOrigin || s.id === originOrId);
-    if (!site) {
-      return { ok: false, skipped: true, reason: "not_bound", sites };
+    const { sites, site, ticket } = await store.open(
+      (s) => s.origin === originOrId || s.origin === targetOrigin || s.id === originOrId
+    );
+    if (!site) return { ok: false, skipped: true, reason: "not_bound", sites };
+    const current = () => store.isCurrent(site, ticket);
+    const stale = (latest) => ({ ok: false, skipped: true, reason: "unbound_during_sync", sites: latest });
+
+    const permitted = await hasOriginPermission(site.origin);
+    if (!permitted) {
+      const state = await store.update(site, ticket, {
+        lastError: "无法确认站点权限，请检查浏览器授权",
+      });
+      if (state.stale) return stale(state.sites);
+      return { ...state, ok: false, skipped: true, reason: "permission_revoked" };
+    }
+    if (!current()) return stale(await readBoundSites());
+
+    const nextSeq = (site.syncSeq || 0) + 1;
+    const sanitized = sanitizePlanPushPayload({
+      ...rawPayload,
+      ...(!explicitBind && site.bindingId ? { binding_id: site.bindingId } : {}),
+      seq: nextSeq,
+      explicit_bind: explicitBind,
+    });
+    if (sanitized.console_url && parseSafeOrigin(sanitized.console_url) !== site.origin) {
+      throw new Error("站点已变化，请重新确认");
     }
 
-    if (inFlightByOrigin.has(site.origin)) {
-      return inFlightByOrigin.get(site.origin);
+    let pushResp;
+    try {
+      if (!current() || !(await hasOriginPermission(site.origin)) || !current()) {
+        throw new Error("站点未绑定或授权已变更");
+      }
+      pushResp = await pushFn(sanitized);
+    } catch (err) {
+      if (err?.code === "binding_revoked" && !explicitBind) {
+        return handlePushRevoked(site, ticket, err);
+      }
+      const error = sanitizeSafeErrorText(err);
+      const state = await store.update(site, ticket, { lastError: error });
+      if (state.stale) return stale(state.sites);
+      return { ...state, ok: false, skipped: false, error };
     }
+
+    const updatedAtMs = Number(pushResp?.updated_at_ms) || nowFn();
+    const summary = formatPlanSyncSummary(sanitized);
+    const nextBindingId =
+      typeof pushResp?.binding_id === "string" && pushResp.binding_id.trim()
+        ? pushResp.binding_id.trim()
+        : (site.bindingId || "");
+    const state = await store.update(site, ticket, {
+      id: sanitized.provider_id,
+      label: sanitized.label || site.label,
+      consoleUrl: sanitized.console_url || site.consoleUrl,
+      ...(nextBindingId ? { bindingId: nextBindingId } : {}),
+      syncSeq: nextSeq,
+      lastSyncedAt: updatedAtMs,
+      lastSummary: summary,
+      lastError: "",
+    });
+    if (state.stale) return stale(state.sites);
+    throttle.mark(site.origin, nowFn());
+    return {
+      ...state,
+      ok: true,
+      skipped: false,
+      binding_id: nextBindingId || null,
+      updated_at_ms: updatedAtMs,
+      summary,
+    };
+  }
+
+  async function syncBoundSiteByOrigin(originOrId, options = {}) {
+    const { reason = "manual", tabId = null, force = false } = options;
+    const targetOrigin = parseSafeOrigin(originOrId);
+    const { sites, site, ticket } = await store.open(
+      (s) => s.origin === originOrId || s.origin === targetOrigin || s.id === originOrId
+    );
+    if (!site) return { ok: false, skipped: true, reason: "not_bound", sites };
+    if (pending.has(ticket)) return pending.get(ticket);
+    const current = () => store.isCurrent(site, ticket);
+    const stale = (latest) => ({ ok: false, skipped: true, reason: "unbound_during_sync", sites: latest });
 
     if (!force && !throttle.tryAcquire(site.origin, nowFn())) {
       return { ok: true, skipped: true, reason: "throttled", site, sites };
@@ -1834,90 +2152,80 @@ export function initPlanRadarSync(ext, deps = {}) {
 
       const permitted = await hasOriginPermission(site.origin);
       if (!permitted) {
-        const updatedSites = upsertBoundPlanSite(sites, {
-          ...site,
-          lastError: "站点访问权限已撤销，请重新点击绑定",
+        const state = await store.update(site, ticket, {
+          lastError: "无法确认站点权限，请检查浏览器授权",
         });
-        const saved = await writeBoundSites(updatedSites);
-        return {
-          ok: false,
-          skipped: true,
-          reason: "permission_revoked",
-          site: saved.find((s) => s.origin === site.origin) ?? site,
-          sites: saved,
-        };
+        if (state.stale) return stale(state.sites);
+        return { ...state, ok: false, skipped: true, reason: "permission_revoked" };
       }
-
+      if (!current()) return stale(await readBoundSites());
       const openTab = await findOpenTabForOrigin(site.origin, tabId);
       if (!openTab) {
         // 无已打开的控制台标签页时静默跳过，绝不弹窗、绝不新建标签页、绝不覆写既有摘要
         return { ok: true, skipped: true, reason: "no_open_tab", site, sites };
       }
 
+      if (!current()) return stale(await readBoundSites());
+      if (!openTab.url || parseSafeOrigin(openTab.url) !== site.origin) {
+        return { ok: false, skipped: true, reason: "tab_changed", sites: await readBoundSites() };
+      }
+      const nextSeq = (site.syncSeq || 0) + 1;
+      let result;
       try {
-        const result = await syncPlanQuotaFromTab({
+        result = await syncPlanQuotaFromTab({
           ext,
           tabId: openTab.id,
-          tabUrl: typeof openTab.url === "string" && openTab.url ? openTab.url : site.consoleUrl,
+          tabUrl: openTab.url,
           tabTitle: String(openTab.title ?? site.label),
-          pushPlanQuota: pushFn,
+          bindingId: site.bindingId || undefined,
+          seq: nextSeq,
+          pushPlanQuota: async (payload) => {
+            if (!current() || !(await hasOriginPermission(site.origin)) || !current()) {
+              throw new Error("站点未绑定或授权已变更");
+            }
+            if (payload.console_url && parseSafeOrigin(payload.console_url) !== site.origin) {
+              throw new Error("站点已变化，请重新确认");
+            }
+            return pushFn(payload);
+          },
           executeCollector: execFn,
           nowMs: nowFn(),
         });
-        const latestSites = await readBoundSites();
-        if (!latestSites.some((s) => s.origin === site.origin)) {
-          return { ok: true, skipped: true, reason: "unbound_during_sync", sites: latestSites };
-        }
-        const updated = upsertBoundPlanSite(latestSites, {
-          ...site,
-          id: result.provider_id,
-          label: result.label || site.label,
-          consoleUrl: result.console_url || site.consoleUrl,
-          adapterHint: result.adapter_hint || site.adapterHint,
-          lastSyncedAt: result.updated_at_ms,
-          lastSummary: result.summary,
-          lastError: "",
-        });
-        const saved = await writeBoundSites(updated);
-        return {
-          ok: true,
-          skipped: false,
-          reason,
-          result,
-          site: saved.find((s) => s.origin === site.origin) ?? site,
-          sites: saved,
-        };
       } catch (err) {
-        const errMsg = sanitizeSafeErrorText(err);
-        const latestSites = await readBoundSites();
-        if (!latestSites.some((s) => s.origin === site.origin)) {
-          return { ok: false, skipped: true, reason: "unbound_during_sync", sites: latestSites };
+        if (err?.code === "binding_revoked") {
+          return handlePushRevoked(site, ticket, err);
         }
-        const updated = upsertBoundPlanSite(latestSites, {
-          ...site,
-          lastError: errMsg,
-        });
-        const saved = await writeBoundSites(updated);
-        return {
-          ok: false,
-          skipped: false,
-          reason,
-          error: errMsg,
-          site: saved.find((s) => s.origin === site.origin) ?? site,
-          sites: saved,
-        };
+        const error = sanitizeSafeErrorText(err);
+        const state = await store.update(site, ticket, { lastError: error });
+        if (state.stale) return stale(state.sites);
+        return { ...state, ok: false, skipped: false, reason, error };
       }
+      const nextBindingId = result.binding_id || site.bindingId || "";
+      const state = await store.update(site, ticket, {
+        id: result.provider_id,
+        label: result.label || site.label,
+        consoleUrl: result.console_url || site.consoleUrl,
+        adapterHint: result.adapter_hint || site.adapterHint,
+        ...(nextBindingId ? { bindingId: nextBindingId } : {}),
+        syncSeq: nextSeq,
+        lastSyncedAt: result.updated_at_ms,
+        lastSummary: result.summary,
+        lastError: "",
+      });
+      if (state.stale) return stale(state.sites);
+      return { ...state, ok: true, skipped: false, reason, result };
     })();
 
-    inFlightByOrigin.set(site.origin, task);
+    pending.set(ticket, task);
     try {
       return await task;
     } finally {
-      inFlightByOrigin.delete(site.origin);
+      pending.delete(ticket);
     }
   }
 
   async function syncAllBoundSites(reason = "periodic") {
+    await reconcileRevocations().catch(() => null);
     const sites = await readBoundSites();
     const results = [];
     for (const site of sites) {
@@ -1931,16 +2239,15 @@ export function initPlanRadarSync(ext, deps = {}) {
     return { ok: true, reason, results, sites: latest };
   }
 
-  const reschedule = async () => {
-    const sites = await readBoundSites();
-    await ensureAlarmForSites(sites);
-  };
+  const reschedule = store.reschedule;
 
   ext?.runtime?.onInstalled?.addListener?.(() => {
     reschedule().catch(() => {});
+    reconcileRevocations().catch(() => {});
   });
   ext?.runtime?.onStartup?.addListener?.(() => {
     reschedule().catch(() => {});
+    reconcileRevocations().catch(() => {});
   });
   ext?.alarms?.onAlarm?.addListener?.((alarm) => {
     if (alarm?.name === PLAN_SYNC_ALARM_NAME) {
@@ -1967,6 +2274,10 @@ export function initPlanRadarSync(ext, deps = {}) {
     listBoundSites,
     bindSite,
     unbindSite,
+    previewRepair,
+    applyRepair,
+    pushBoundSitePayload,
+    reconcileRevocations,
     syncBoundSiteByOrigin,
     syncAllBoundSites,
     reschedule,

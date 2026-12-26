@@ -4,7 +4,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ALLOWED_NATIVE_OPS, pushPlanQuota, sanitizeConsoleUrl } from "../src/api.js";
+import {
+  ALLOWED_NATIVE_OPS,
+  ackPlanRevocation,
+  pushPlanQuota,
+  sanitizeConsoleUrl,
+  sanitizePlanRevocationAck,
+} from "../src/api.js";
 import { createMessageHandler } from "../src/background.js";
 import {
   BOUND_PLAN_SITES_KEY,
@@ -18,6 +24,7 @@ import {
   parseOpenDesignSnapshot,
   parseSiliconFlowSnapshot,
   parseSub2ApiSnapshot,
+  previewPlanQuotaFromTab,
   removeBoundPlanSite,
   sanitizeBoundPlanSite,
   sanitizePlanPushPayload,
@@ -1017,4 +1024,518 @@ test("createThrottleGate and initPlanRadarSync enforce 30s debounce, 5m alarm, s
   // 解绑最后一个站点 -> 清除 5 分钟 alarm
   await radar.unbindSite("https://relay.example.com");
   assert.equal(alarmsMap.has(PLAN_SYNC_ALARM_NAME), false);
+});
+
+test("corrupted store repair flow: distinguishes I/O vs corruption, hides raw secrets, rejects stale version, repairs cleanly", async () => {
+  const secretToken = "sk-raw-corrupted-secret-never-leak";
+  let rawRows = [
+    {
+      origin: "https://valid-a.example.org",
+      consoleUrl: "https://valid-a.example.org/panel?token=dropme",
+      label: "Valid A",
+      adapterHint: "newapi",
+      cookie: secretToken,
+    },
+    null,
+    { origin: "javascript:alert(1)", rawSecret: secretToken },
+    {
+      origin: "https://valid-a.example.org",
+      consoleUrl: "https://valid-a.example.org/dup",
+      label: "Duplicate A",
+    },
+    {
+      origin: "https://valid-b.example.org",
+      consoleUrl: "https://valid-b.example.org/panel",
+      label: "Valid B",
+      adapterHint: "sub2api",
+    },
+  ];
+  let failRead = false;
+  let alarmScheduled = false;
+  const ext = {
+    runtime: {
+      id: "ext-repair-id",
+      getURL: (rel = "") => `chrome-extension://ext-repair-id/${rel}`,
+    },
+    storage: {
+      local: {
+        async get() {
+          if (failRead) throw new Error("disk busy");
+          return { [BOUND_PLAN_SITES_KEY]: structuredClone(rawRows) };
+        },
+        async set(obj) {
+          rawRows = structuredClone(obj[BOUND_PLAN_SITES_KEY]);
+        },
+      },
+    },
+    permissions: { async contains() { return true; } },
+    tabs: { async query() { return []; } },
+    alarms: {
+      async get() { return alarmScheduled ? { periodInMinutes: 5 } : undefined; },
+      create() { alarmScheduled = true; },
+      async clear() { alarmScheduled = false; return true; },
+    },
+  };
+
+  const radar = initPlanRadarSync(ext, { now: () => 1720000000000 });
+  await radar.reschedule().catch(() => {});
+
+  // 1. 短暂 I/O 失败返回 storage_io_error（不是 corrupted_store）
+  failRead = true;
+  await assert.rejects(() => radar.listBoundSites(), (err) => err?.code === "storage_io_error");
+  failRead = false;
+
+  // 2. 持续结构损坏返回 corrupted_store，普通 unbind 仍拒绝不写盘
+  await assert.rejects(() => radar.listBoundSites(), (err) => err?.code === "corrupted_store");
+  await assert.rejects(() => radar.unbindSite("https://valid-a.example.org"), (err) => err?.code === "corrupted_store");
+
+  // 3. previewRepair 仅返回已清洗有效项与统计，绝不暴露原始坏记录或密钥
+  const preview = await radar.previewRepair();
+  assert.equal(preview.corrupted, true);
+  assert.equal(preview.validSites.length, 2);
+  assert.equal(preview.droppedCount, 2);
+  assert.equal(preview.duplicateCount, 1);
+  assert.equal(typeof preview.version, "string");
+  assert.ok(preview.version.length > 0);
+  const previewJson = JSON.stringify(preview);
+  assert.equal(previewJson.includes(secretToken), false, "previewRepair must never leak raw corrupted record secrets");
+  assert.equal(previewJson.includes("dropme"), false);
+
+  // 4. 存储期间发生变化 -> applyRepair 必须抛 code="repair_stale" 且不覆盖
+  rawRows.push({ broken: "mutated-during-preview" });
+  await assert.rejects(
+    () => radar.applyRepair({ version: preview.version, mode: "keep_valid" }),
+    (err) => err?.code === "repair_stale"
+  );
+
+  // 5. 重新预览并执行 keep_valid 修复 -> 保留 2 条有效项、重排闹钟、修复后可正常解绑
+  const freshPreview = await radar.previewRepair();
+  assert.notEqual(freshPreview.version, preview.version);
+  assert.equal(freshPreview.droppedCount, 3);
+  const repaired = await radar.applyRepair({ version: freshPreview.version, mode: "keep_valid" });
+  assert.equal(repaired.sites.length, 2);
+  assert.equal(repaired.schedulePending, false);
+  assert.equal(alarmScheduled, true);
+  const afterList = await radar.listBoundSites();
+  assert.deepEqual(afterList.map((s) => s.origin), ["https://valid-a.example.org", "https://valid-b.example.org"]);
+
+  // 修复后普通 unbind 正常工作
+  await radar.unbindSite("https://valid-a.example.org");
+  assert.deepEqual((await radar.listBoundSites()).map((s) => s.origin), ["https://valid-b.example.org"]);
+
+  // 6. reset_all 清空并清除闹钟
+  const previewBeforeReset = await radar.previewRepair();
+  const resetRes = await radar.applyRepair({ version: previewBeforeReset.version, mode: "reset_all" });
+  assert.equal(resetRes.sites.length, 0);
+  assert.equal(alarmScheduled, false);
+
+  // 7. background.js 严格仅放行扩展内部 UI 调用修复与撤销对账操作
+  const handler = createMessageHandler(ext, {}, radar);
+  const invokeBg = (msg, sender) =>
+    new Promise((resolve) => {
+      handler(msg, sender, (resp) => resolve(resp));
+    });
+  for (const op of ["plan.bound_preview_repair", "plan.bound_apply_repair", "plan.bound_push_initial", "plan.reconcile_revocations"]) {
+    const blocked = await invokeBg(
+      { channel: "lingohub-gemini-v1", op },
+      { id: "ext-repair-id", url: "https://gemini.google.com/app", frameId: 0 }
+    );
+    assert.equal(blocked.ok, false, `${op} must reject content script`);
+    assert.equal(blocked.error.code, "forbidden_origin");
+  }
+  const okPreview = await invokeBg(
+    { channel: "lingohub-gemini-v1", op: "plan.bound_preview_repair" },
+    { id: "ext-repair-id", url: "chrome-extension://ext-repair-id/index.html", frameId: 0 }
+  );
+  assert.equal(okPreview.ok, true);
+  assert.equal(okPreview.data.corrupted, false);
+});
+
+test("first-time bind splits preview from bind and push: zero orphan push when storage fails, explicit_bind + seq on push", async () => {
+  let rows = [];
+  let failSet = true;
+  const pushes = [];
+  const ext = {
+    storage: {
+      local: {
+        async get() { return { [BOUND_PLAN_SITES_KEY]: structuredClone(rows) }; },
+        async set(obj) {
+          if (failSet) throw new Error("storage quota exceeded");
+          rows = structuredClone(obj[BOUND_PLAN_SITES_KEY]);
+        },
+      },
+    },
+    permissions: { async contains() { return true; } },
+    tabs: {
+      async query() {
+        return [{ id: 9, active: true, url: "https://relay-bind.example.org/panel", title: "Relay Bind" }];
+      },
+    },
+    scripting: {
+      async executeScript() {
+        return [{
+          result: {
+            kind: "newapi_json",
+            statusJson: { success: true, data: { quota_per_unit: 500000, system_name: "Relay Bind" } },
+            selfJson: { success: true, data: { quota: 20000000, used_quota: 5000000, group: "pro" } },
+            url: "https://relay-bind.example.org/panel",
+            title: "Relay Bind",
+          },
+        }];
+      },
+    },
+    alarms: {
+      async get() { return undefined; },
+      create() {},
+      async clear() { return true; },
+    },
+  };
+
+  // 1. 只读预览采集绝不触发任何推送
+  const preview = await previewPlanQuotaFromTab({
+    ext,
+    tabId: 9,
+    tabUrl: "https://relay-bind.example.org/panel",
+    tabTitle: "Relay Bind",
+    nowMs: 1720000100000,
+  });
+  assert.equal(preview.ok, true);
+  assert.equal(preview.provider_id, "webplan-relay-bind-example-org");
+  assert.equal(pushes.length, 0);
+
+  const radar = initPlanRadarSync(ext, {
+    now: () => 1720000100000,
+    executeCollector: async () => ({
+      kind: "newapi_json",
+      statusJson: { success: true, data: { quota_per_unit: 500000, system_name: "Relay Bind" } },
+      selfJson: { success: true, data: { quota: 20000000, used_quota: 5000000, group: "pro" } },
+      url: "https://relay-bind.example.org/panel",
+      title: "Relay Bind",
+    }),
+    pushPlanQuota: async (p) => {
+      pushes.push(p);
+      return { provider_id: p.provider_id, binding_id: "bind_desktop_001", updated_at_ms: 1720000100000 };
+    },
+  });
+
+  // 2. bindSite 落盘失败 -> 零孤儿推送
+  await assert.rejects(() =>
+    radar.bindSite({
+      id: preview.provider_id,
+      origin: preview.origin,
+      consoleUrl: preview.console_url,
+      label: preview.label,
+      adapterHint: preview.adapter_hint,
+    })
+  );
+  assert.equal(pushes.length, 0, "failed bindSite must never produce an orphan desktop push");
+
+  // 3. 落盘成功后再推送 -> 携带 explicit_bind: true 与 seq: 1，并落盘 desktop 签发的 binding_id
+  failSet = false;
+  await radar.bindSite({
+    id: preview.provider_id,
+    origin: preview.origin,
+    consoleUrl: preview.console_url,
+    label: preview.label,
+    adapterHint: preview.adapter_hint,
+  });
+  const initPush = await radar.pushBoundSitePayload(preview.origin, preview.payload, { explicitBind: true });
+  assert.equal(initPush.ok, true);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].explicit_bind, true);
+  assert.equal(pushes[0].seq, 1);
+  assert.equal(initPush.binding_id, "bind_desktop_001");
+
+  // 4. 后续常规同步自动携带 binding_id 与单调递增 seq: 2（不带 explicit_bind）
+  const nextSync = await radar.syncBoundSiteByOrigin(preview.origin, { force: true, reason: "manual" });
+  assert.equal(nextSync.ok, true);
+  assert.equal(pushes.length, 2);
+  assert.equal(pushes[1].binding_id, "bind_desktop_001");
+  assert.equal(pushes[1].seq, 2);
+  assert.equal("explicit_bind" in pushes[1], false);
+});
+
+test("bidirectional revocation negotiation, permission verification, old-desktop compatibility, and rebind isolation", async () => {
+  // 1. api.js 协议白名单与 ackPlanRevocation / pushPlanQuota 校验
+  assert.equal(ALLOWED_NATIVE_OPS.has("plan_sync.ack_revoke"), true);
+  const cleanAck = sanitizePlanRevocationAck({
+    binding_id: "bind_abc_1",
+    provider_id: "webplan-relay-a",
+    origin: "https://relay-a.example.org/billing?token=secret",
+    revocation_version: 3,
+    stopped: true,
+    permission_state: "removed",
+    cookie: "must-strip",
+  });
+  assert.deepEqual(cleanAck, {
+    binding_id: "bind_abc_1",
+    provider_id: "webplan-relay-a",
+    origin: "https://relay-a.example.org",
+    revocation_version: 3,
+    stopped: true,
+    permission_state: "removed",
+  });
+
+  const sentNative = [];
+  const prevChrome = globalThis.chrome;
+  const prevBrowser = globalThis.browser;
+  globalThis.browser = undefined;
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      sendNativeMessage(_host, payload, cb) {
+        sentNative.push(payload);
+        cb({ v: 1, ok: true, data: { acknowledged: true } });
+      },
+    },
+  };
+  try {
+    await ackPlanRevocation({
+      binding_id: "bind_abc_1",
+      provider_id: "webplan-relay-a",
+      origin: "https://relay-a.example.org",
+      revocation_version: 3,
+      stopped: true,
+      permission_state: "removed",
+    });
+    assert.equal(sentNative.length, 1);
+    assert.equal(sentNative[0].op, "plan_sync.ack_revoke");
+    assert.equal(sentNative[0].revocation_version, 3);
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.browser = prevBrowser;
+  }
+
+  // 2. 扩展后台对账：旧桌面（无 plan_sync_v2）完全兼容不误删；新桌面停采+撤权复核+回执；重绑新 binding_id 不受旧撤销影响
+  let rows = [
+    {
+      id: "webplan-relay-a",
+      origin: "https://relay-a.example.org",
+      consoleUrl: "https://relay-a.example.org/panel",
+      label: "Relay A",
+      adapterHint: "newapi",
+      bindingId: "bind_old_a",
+      syncSeq: 4,
+    },
+    {
+      id: "webplan-relay-b",
+      origin: "https://relay-b.example.org",
+      consoleUrl: "https://relay-b.example.org/panel",
+      label: "Relay B",
+      adapterHint: "newapi",
+      bindingId: "bind_new_b",
+      syncSeq: 2,
+    },
+    {
+      id: "webplan-relay-c",
+      origin: "https://relay-c.example.org",
+      consoleUrl: "https://relay-c.example.org/panel",
+      label: "Relay C",
+      adapterHint: "newapi",
+      bindingId: "bind_old_c",
+      syncSeq: 1,
+    },
+  ];
+  const grantedOrigins = new Set([
+    "https://relay-a.example.org/*",
+    "https://relay-b.example.org/*",
+    "https://relay-c.example.org/*",
+  ]);
+  const acks = [];
+  let alarmActive = true;
+
+  const ext = {
+    storage: {
+      local: {
+        async get() { return { [BOUND_PLAN_SITES_KEY]: structuredClone(rows) }; },
+        async set(obj) { rows = structuredClone(obj[BOUND_PLAN_SITES_KEY]); },
+      },
+    },
+    permissions: {
+      async contains({ origins }) {
+        return origins.every((o) => grantedOrigins.has(o));
+      },
+      async remove({ origins }) {
+        // relay-a: 撤权成功；relay-c: 模拟浏览器返回 false 仍保留权限
+        for (const o of origins) {
+          if (o === "https://relay-c.example.org/*") return false;
+          grantedOrigins.delete(o);
+        }
+        return true;
+      },
+    },
+    tabs: {
+      async query() {
+        return [{ id: 55, active: true, url: "https://relay-b.example.org/panel", title: "Relay B" }];
+      },
+    },
+    alarms: {
+      async get() { return alarmActive ? { periodInMinutes: 5 } : undefined; },
+      create() { alarmActive = true; },
+      async clear() { alarmActive = false; return true; },
+    },
+  };
+
+  let dashPayload = { capabilities: {}, plan_revocations: [{ binding_id: "bind_old_a", origin: "https://relay-a.example.org", revocation_version: 1 }] };
+  let pushShouldRevoke = false;
+
+  const radar = initPlanRadarSync(ext, {
+    now: () => 1720000200000,
+    getDashboard: async () => dashPayload,
+    ackPlanRevocation: async (ack) => {
+      acks.push(ack);
+      return { ok: true };
+    },
+    executeCollector: async () => ({
+      kind: "newapi_json",
+      statusJson: { success: true, data: { quota_per_unit: 500000, system_name: "Relay B" } },
+      selfJson: { success: true, data: { quota: 10000000, used_quota: 5000000, group: "pro" } },
+      url: "https://relay-b.example.org/panel",
+      title: "Relay B",
+    }),
+    pushPlanQuota: async () => {
+      if (pushShouldRevoke) {
+        throw Object.assign(new Error("该绑定已被桌面端撤销"), {
+          code: "binding_revoked",
+          revocation_version: 9,
+          binding_id: "bind_new_b",
+        });
+      }
+      return { provider_id: "webplan-relay-b", binding_id: "bind_new_b", updated_at_ms: 1720000200000 };
+    },
+  });
+
+  // 2A. 旧桌面无 capabilities.plan_sync_v2 -> 保持兼容，不删除也不回执
+  const legacyRes = await radar.reconcileRevocations();
+  assert.equal(legacyRes.supported, false);
+  assert.equal(rows.length, 3);
+  assert.equal(acks.length, 0);
+
+  // 2B. 新桌面下发 3 条撤销：relay-a 命中且撤权成功；relay-b 为旧 binding_id 不得误伤新绑定；relay-c 命中但撤权失败需诚实报告 retained
+  dashPayload = {
+    capabilities: { plan_sync_v2: true },
+    plan_revocations: [
+      { binding_id: "bind_old_a", provider_id: "webplan-relay-a", origin: "https://relay-a.example.org", revocation_version: 5 },
+      { binding_id: "bind_stale_b", provider_id: "webplan-relay-b", origin: "https://relay-b.example.org", revocation_version: 6 },
+      { binding_id: "bind_old_c", provider_id: "webplan-relay-c", origin: "https://relay-c.example.org", revocation_version: 7 },
+    ],
+  };
+  const v2Res = await radar.reconcileRevocations();
+  assert.equal(v2Res.supported, true);
+  assert.equal(v2Res.processed, 3);
+  assert.equal(v2Res.acknowledged, 3);
+  assert.deepEqual(rows.map((r) => r.origin), ["https://relay-b.example.org"]);
+  assert.equal(grantedOrigins.has("https://relay-a.example.org/*"), false);
+  assert.equal(grantedOrigins.has("https://relay-b.example.org/*"), true, "active rebound site must keep permission");
+  assert.equal(grantedOrigins.has("https://relay-c.example.org/*"), true);
+
+  assert.equal(acks[0].binding_id, "bind_old_a");
+  assert.equal(acks[0].stopped, true);
+  assert.equal(acks[0].permission_state, "removed");
+  assert.equal(acks[1].binding_id, "bind_stale_b");
+  assert.equal(acks[1].stopped, true);
+  assert.equal(acks[1].permission_state, "shared");
+  assert.equal(acks[2].binding_id, "bind_old_c");
+  assert.equal(acks[2].stopped, true);
+  assert.equal(acks[2].permission_state, "retained");
+
+  // 2C. 推送收到 code="binding_revoked" 时立即本地停采、移除记录、清闹钟、撤权并回执
+  pushShouldRevoke = true;
+  const revokedPush = await radar.syncBoundSiteByOrigin("https://relay-b.example.org", { force: true, reason: "manual" });
+  assert.equal(revokedPush.ok, false);
+  assert.equal(revokedPush.reason, "binding_revoked");
+  assert.equal(revokedPush.permissionState, "removed");
+  assert.equal(rows.length, 0);
+  assert.equal(alarmActive, false);
+  assert.equal(acks.length, 4);
+  assert.equal(acks[3].binding_id, "bind_new_b");
+  assert.equal(acks[3].revocation_version, 9);
+  assert.equal(acks[3].stopped, true);
+  assert.equal(acks[3].permission_state, "removed");
+});
+
+test("applyRepair invalidates in-flight tickets and revocation reports remove_failed & shared Google host accurately", async () => {
+  // 1. applyRepair 使进行中的旧同步票据全部失效，防止迟到采集结果覆盖修复后记录
+  let rows = [
+    {
+      id: "webplan-alpha",
+      origin: "https://alpha.example.org",
+      consoleUrl: "https://alpha.example.org/panel",
+      label: "Alpha",
+      adapterHint: "newapi",
+    },
+  ];
+  let enterCollect, releaseCollect;
+  const collectEntered = new Promise((r) => { enterCollect = r; });
+  const collectDone = new Promise((r) => { releaseCollect = r; });
+  let pushCount = 0;
+
+  const ext = {
+    storage: {
+      local: {
+        async get() { return { [BOUND_PLAN_SITES_KEY]: structuredClone(rows) }; },
+        async set(obj) { rows = structuredClone(obj[BOUND_PLAN_SITES_KEY]); },
+      },
+    },
+    permissions: {
+      async contains() { return true; },
+      async remove() { return true; }, // 返回 true 但 contains 仍返回 true -> remove_failed
+    },
+    tabs: {
+      async query() {
+        return [{ id: 1, active: true, url: "https://alpha.example.org/panel", title: "Alpha" }];
+      },
+    },
+    alarms: {
+      async get() { return { periodInMinutes: 5 }; },
+      create() {},
+      async clear() { return true; },
+    },
+  };
+
+  const acks = [];
+  const radar = initPlanRadarSync(ext, {
+    now: () => 1720000300000,
+    ackPlanRevocation: async (ack) => {
+      acks.push(ack);
+      return { ok: true };
+    },
+    executeCollector: async () => {
+      enterCollect();
+      await collectDone;
+      return {
+        kind: "newapi_json",
+        statusJson: { success: true, data: { quota_per_unit: 500000, system_name: "Alpha" } },
+        selfJson: { success: true, data: { quota: 10000000, used_quota: 1000000, group: "pro" } },
+        url: "https://alpha.example.org/panel",
+        title: "Alpha",
+      };
+    },
+    pushPlanQuota: async (p) => {
+      pushCount += 1;
+      return { provider_id: p.provider_id, updated_at_ms: 1720000300000 };
+    },
+  });
+
+  const inFlight = radar.syncBoundSiteByOrigin("https://alpha.example.org", { force: true, reason: "manual" });
+  await collectEntered;
+  const preview = await radar.previewRepair();
+  await radar.applyRepair({ version: preview.version, mode: "keep_valid" });
+  releaseCollect();
+  const inFlightRes = await inFlight;
+  assert.equal(pushCount, 0, "in-flight sync ticket must be invalidated by applyRepair before push");
+  assert.equal(inFlightRes.reason, "unbound_during_sync");
+
+  // 2. remove 返回 true 但 contains 仍为 true -> remove_failed；共用 Google 宿主权限 -> shared（绝不误删）
+  const revRes = await radar.reconcileRevocations({
+    capabilities: { plan_sync_v2: true },
+    plan_revocations: [
+      { provider_id: "webplan-alpha", origin: "https://alpha.example.org", revocation_version: 1 },
+      { provider_id: "webplan-google", origin: "https://gemini.google.com", revocation_version: 2 },
+    ],
+  });
+  assert.equal(revRes.processed, 2);
+  assert.equal(acks.length, 2);
+  assert.equal(acks[0].permission_state, "remove_failed");
+  assert.equal(acks[1].permission_state, "shared");
 });

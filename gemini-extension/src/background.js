@@ -27,6 +27,10 @@ const INTERNAL_SYNC_OPS = new Set([
   "plan.bound_unbind",
   "plan.bound_sync_one",
   "plan.bound_sync_all",
+  "plan.bound_preview_repair",
+  "plan.bound_apply_repair",
+  "plan.bound_push_initial",
+  "plan.reconcile_revocations",
 ]);
 
 const defaultSessionSync = initSessionSync(ext);
@@ -119,6 +123,21 @@ export async function handleOperation(
       });
     case "plan.bound_sync_all":
       return planRadarController.syncAllBoundSites("manual");
+    case "plan.bound_preview_repair":
+      return planRadarController.previewRepair();
+    case "plan.bound_apply_repair":
+      return planRadarController.applyRepair({
+        version: message?.version,
+        mode: message?.mode,
+      });
+    case "plan.bound_push_initial":
+      return planRadarController.pushBoundSitePayload(
+        message?.origin ?? "",
+        message?.payload ?? {},
+        { explicitBind: message?.explicitBind !== false }
+      );
+    case "plan.reconcile_revocations":
+      return planRadarController.reconcileRevocations(message?.dashboard ?? null);
     default:
       throw Object.assign(new Error(`当前版本暂不支持此操作：${String(op)}`), { code: "unsupported" });
   }

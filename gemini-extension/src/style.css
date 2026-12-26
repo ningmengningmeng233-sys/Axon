@@ -2534,3 +2534,30 @@ button:disabled {
   border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
   background: var(--danger-soft);
 }
+
+.plan-bound-repair-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.plan-bound-repair-title {
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 500;
+}
+
+.plan-bound-repair-list {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.plan-bound-repair-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}

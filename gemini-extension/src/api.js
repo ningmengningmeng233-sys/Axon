@@ -13,6 +13,7 @@ export const ALLOWED_NATIVE_OPS = new Set([
   "notes.cancel",
   "webquota.sync_session",
   "plan_sync.push",
+  "plan_sync.ack_revoke",
 ]);
 
 function unsupportedOpError(op) {
@@ -83,9 +84,21 @@ async function request(op, fields = {}) {
   }
   const reply = await sendNativeRaw(HOST, { v: 1, op, ...fields });
   if (reply?.v !== 1 || reply.ok !== true) {
-    throw Object.assign(new Error(reply?.error?.message ?? "本机消息协议不匹配"), {
+    const err = Object.assign(new Error(reply?.error?.message ?? "本机消息协议不匹配"), {
       code: reply?.error?.code ?? "protocol",
     });
+    const revVerRaw = reply?.error?.revocation_version ?? reply?.data?.revocation_version;
+    if (revVerRaw !== undefined && revVerRaw !== null) {
+      const revVer = Number(revVerRaw);
+      if (Number.isInteger(revVer) && revVer >= 0) {
+        err.revocation_version = revVer;
+      }
+    }
+    const errBindingId = reply?.error?.binding_id ?? reply?.data?.binding_id;
+    if (typeof errBindingId === "string" && PLAN_BINDING_ID_RE.test(errBindingId.trim())) {
+      err.binding_id = errBindingId.trim();
+    }
+    throw err;
   }
   return reply.data;
 }
@@ -130,6 +143,15 @@ export const syncWebQuotaSession = (payload = {}) =>
   });
 
 const PLAN_PROVIDER_ID_RE = /^webplan-[a-z0-9_-]{1,40}$/;
+const PLAN_BINDING_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const PLAN_ACK_PERMISSION_STATES = new Set([
+  "removed",
+  "retained",
+  "shared",
+  "unknown",
+  "remove_failed",
+  "not_applicable",
+]);
 const MAX_CONSOLE_URL_LEN = 512;
 const SENSITIVE_QUERY_WORDS = new Set([
   "token",
@@ -438,7 +460,70 @@ export function sanitizePlanPushPayload(raw) {
     }
   }
 
+  if (typeof raw.binding_id === "string") {
+    const bid = raw.binding_id.trim();
+    if (PLAN_BINDING_ID_RE.test(bid)) {
+      clean.binding_id = bid;
+    }
+  }
+
+  if (raw.seq !== undefined && raw.seq !== null && raw.seq !== "") {
+    const seqNum = Number(raw.seq);
+    if (Number.isInteger(seqNum) && seqNum >= 0 && seqNum <= Number.MAX_SAFE_INTEGER) {
+      clean.seq = seqNum;
+    }
+  }
+
+  if (typeof raw.explicit_bind === "boolean") {
+    clean.explicit_bind = raw.explicit_bind;
+  }
+
   return clean;
+}
+
+/**
+ * 校验并脱敏 `plan_sync.ack_revoke` 撤销回执载荷。
+ * @param {Record<string, unknown>} raw
+ * @returns {{ binding_id?: string, provider_id?: string, origin?: string, revocation_version: number, stopped: boolean, permission_state: string }}
+ */
+export function sanitizePlanRevocationAck(raw = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw Object.assign(new Error("无效的撤销回执对象"), { code: "invalid_payload" });
+  }
+  /** @type {Record<string, unknown>} */
+  const clean = {};
+  if (typeof raw.binding_id === "string") {
+    const bid = raw.binding_id.trim();
+    if (PLAN_BINDING_ID_RE.test(bid)) {
+      clean.binding_id = bid;
+    }
+  }
+  if (typeof raw.provider_id === "string") {
+    const pid = raw.provider_id.trim().toLowerCase();
+    if (PLAN_PROVIDER_ID_RE.test(pid)) {
+      clean.provider_id = pid;
+    }
+  }
+  if (typeof raw.origin === "string" && raw.origin.trim()) {
+    const safeOriginUrl = sanitizeConsoleUrl(raw.origin);
+    if (safeOriginUrl) {
+      try {
+        clean.origin = new URL(safeOriginUrl).origin;
+      } catch {}
+    }
+  }
+  if (!clean.binding_id && !clean.provider_id && !clean.origin) {
+    throw Object.assign(new Error("撤销回执缺少有效的绑定标识"), { code: "invalid_payload" });
+  }
+  const revVer = Number(raw.revocation_version);
+  if (!Number.isInteger(revVer) || revVer < 0 || revVer > Number.MAX_SAFE_INTEGER) {
+    throw Object.assign(new Error("撤销回执缺少有效的 revocation_version"), { code: "invalid_payload" });
+  }
+  clean.revocation_version = revVer;
+  clean.stopped = Boolean(raw.stopped);
+  const permRaw = typeof raw.permission_state === "string" ? raw.permission_state.trim().toLowerCase() : "";
+  clean.permission_state = PLAN_ACK_PERMISSION_STATES.has(permRaw) ? permRaw : "unknown";
+  return /** @type {{ binding_id?: string, provider_id?: string, origin?: string, revocation_version: number, stopped: boolean, permission_state: string }} */ (clean);
 }
 
 /**
@@ -449,6 +534,16 @@ export function sanitizePlanPushPayload(raw) {
 export const pushPlanQuota = async (snapshot = {}) => {
   const cleanPayload = sanitizePlanPushPayload(snapshot);
   return request("plan_sync.push", cleanPayload);
+};
+
+/**
+ * 向桌面端发送撤销停采回执（plan_sync.ack_revoke）。
+ * @param {{ binding_id?: string, provider_id?: string, origin?: string, revocation_version: number, stopped: boolean, permission_state?: string }} ack
+ * @returns {Promise<Record<string, unknown>>}
+ */
+export const ackPlanRevocation = async (ack = {}) => {
+  const cleanAck = sanitizePlanRevocationAck(ack);
+  return request("plan_sync.ack_revoke", cleanAck);
 };
 
 // 以下远程写策略/增删目录/路径定位/会话与语言修改接口在智枢首版强制收口为 unsupported

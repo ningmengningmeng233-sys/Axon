@@ -29,6 +29,7 @@ const RUNTIME_FILES = [
   "index.html",
   "panel.js",
   "plan_sync.js",
+  "plan_binding_store.js",
   "renderers.js",
   "session_sync.js",
   "style.css",

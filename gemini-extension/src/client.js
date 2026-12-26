@@ -6,6 +6,7 @@
 import * as realApi from "./api.js";
 import {
   inspectActiveTabForBinding,
+  previewPlanQuotaFromTab,
   removeBoundPlanSite,
   syncActiveTabPlanQuota as syncPlanFromActiveTab,
   syncPlanQuotaFromTab,
@@ -64,6 +65,7 @@ function normalizeDashboard(raw) {
     lastToolCall: raw?.lastToolCall ?? null,
     ownerNotes: Array.isArray(raw?.ownerNotes) ? raw.ownerNotes : [],
     chatSessions: Array.isArray(raw?.chatSessions) ? raw.chatSessions : [],
+    plan_revocations: Array.isArray(raw?.plan_revocations) ? raw.plan_revocations : [],
     uiLanguage: raw?.uiLanguage && typeof raw.uiLanguage === "object" ? raw.uiLanguage : null,
     mode: raw?.mode ?? (IS_LIVE ? "local" : "preview"),
   };
@@ -270,6 +272,110 @@ export async function syncActiveTabPlanQuota() {
     };
   }
   return syncPlanFromActiveTab();
+}
+
+export async function previewPlanQuotaForTab(tabInfo) {
+  if (!IS_LIVE) {
+    const sample = await syncActiveTabPlanQuota();
+    return {
+      ok: true,
+      payload: {
+        provider_id: sample.provider_id,
+        label: sample.label,
+        source_host: "open-design.ai",
+        console_url: sample.console_url,
+        plan_label: sample.plan_label,
+        billing_mode: "subscription",
+        windows: sample.windows,
+        native_balance: sample.native_balance,
+        native_currency: sample.native_currency,
+      },
+      provider_id: sample.provider_id,
+      label: sample.label,
+      plan_label: sample.plan_label,
+      windows: sample.windows,
+      native_balance: sample.native_balance,
+      native_currency: sample.native_currency,
+      console_url: sample.console_url,
+      adapter_hint: sample.adapter_hint,
+      origin: sample.origin,
+      collected_at_ms: sample.updated_at_ms,
+      summary: sample.summary,
+    };
+  }
+  const ext = globalThis.browser ?? globalThis.chrome;
+  return previewPlanQuotaFromTab({
+    ext,
+    tabId: tabInfo.tabId,
+    tabUrl: tabInfo.consoleUrl,
+    tabTitle: tabInfo.title ?? "",
+  });
+}
+
+export async function pushBoundPlanSitePayload(origin, payload, options = {}) {
+  if (!IS_LIVE) {
+    const now = Date.now();
+    const found = previewBoundPlanSites.find((s) => s.origin === origin);
+    if (!found) {
+      return { ok: false, skipped: true, reason: "not_bound", sites: structuredClone(previewBoundPlanSites) };
+    }
+    const summary = payload?.label ? `${payload.label} · 预览模式已同步` : "预览模式已同步";
+    previewBoundPlanSites = upsertBoundPlanSite(previewBoundPlanSites, {
+      ...found,
+      lastSyncedAt: now,
+      lastSummary: summary,
+      lastError: "",
+    });
+    return {
+      ok: true,
+      skipped: false,
+      site: structuredClone(previewBoundPlanSites.find((s) => s.origin === origin)),
+      sites: structuredClone(previewBoundPlanSites),
+      updated_at_ms: now,
+      summary,
+    };
+  }
+  return sendBackgroundSyncOp("plan.bound_push_initial", {
+    origin,
+    payload,
+    explicitBind: options.explicitBind !== false,
+  });
+}
+
+export async function previewBoundPlanSitesRepair() {
+  if (!IS_LIVE) {
+    return {
+      version: "preview-0",
+      validSites: structuredClone(previewBoundPlanSites),
+      droppedCount: 0,
+      duplicateCount: 0,
+      corrupted: false,
+    };
+  }
+  return sendBackgroundSyncOp("plan.bound_preview_repair");
+}
+
+export async function applyBoundPlanSitesRepair({ version, mode } = {}) {
+  if (!IS_LIVE) {
+    if (mode === "reset_all") {
+      previewBoundPlanSites = [];
+    }
+    return {
+      sites: structuredClone(previewBoundPlanSites),
+      mode,
+      droppedCount: 0,
+      duplicateCount: 0,
+      schedulePending: false,
+    };
+  }
+  return sendBackgroundSyncOp("plan.bound_apply_repair", { version, mode });
+}
+
+export async function reconcilePlanRevocations(dashboard = null) {
+  if (!IS_LIVE) {
+    return { supported: false, processed: 0, acknowledged: 0, stoppedOrigins: [] };
+  }
+  return sendBackgroundSyncOp("plan.reconcile_revocations", { dashboard });
 }
 
 export async function syncPlanQuotaForTab(tabInfo) {
