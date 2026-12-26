@@ -934,7 +934,7 @@ impl PushedPlanStore {
         if let Some(ref bid) = req.binding_id {
             if !is_valid_binding_id(bid) {
                 return Err(PushPlanError::InvalidRequest(
-                    "binding_id 格式无效（限 1-96 字符 ASCII 字母/数字/-/./_/:）".into(),
+                    "binding_id 格式无效（限 1-64 字符 ASCII 字母、数字、-、_）".into(),
                 ));
             }
         }

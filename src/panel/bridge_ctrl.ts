@@ -100,6 +100,9 @@ export function resolveProxyModeForSave(
   if (isCustomProxyMode(currentMode)) {
     return { custom: currentMode.custom };
   }
+  if (currentMode === 'auto' || currentMode === 'direct' || currentMode === 'system') {
+    return currentMode;
+  }
   return selectValue === CUSTOM_PROXY_OPT_VAL ? undefined : 'auto';
 }
 

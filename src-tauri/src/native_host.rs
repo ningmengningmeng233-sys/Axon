@@ -682,7 +682,7 @@ fn parse_plan_sync_push_request(
     if let Some(ref bid) = binding_id {
         if !crate::monitor::pushed_store::is_valid_binding_id(bid) {
             return Err(
-                "binding_id 格式无效：仅允许 1-96 字符的 ASCII 字母、数字、-、_、.、:".into(),
+                "binding_id 格式无效：仅允许 1-64 字符的 ASCII 字母、数字、-、_".into(),
             );
         }
     }

@@ -152,13 +152,20 @@ export function promoteStagedBatch({ outDir, stagingDir, artifactNames, sumsCont
         // Best-effort cleanup of partially promoted file before restoring backups.
       }
     }
+    const restoreErrors = [];
     for (let i = backedUp.length - 1; i >= 0; i -= 1) {
       try {
         if (fsOps.existsSync(backedUp[i].backupPath)) {
           fsOps.renameSync(backedUp[i].backupPath, backedUp[i].dest);
         }
-      } catch {
-        // Best-effort restore of original artifact.
+      } catch (restoreErr) {
+        restoreErrors.push(`${path.basename(backedUp[i].dest)}: ${restoreErr?.message || String(restoreErr)}`);
+      }
+    }
+    if (restoreErrors.length > 0) {
+      if (err && typeof err === 'object') {
+        err.backupPreserved = true;
+        err.message = `${err.message || String(err)} (rollback restore failed, backups preserved in ${backupDir}: ${restoreErrors.join('; ')})`;
       }
     }
     throw err;
@@ -192,6 +199,7 @@ export function packageStagedBatch({
 }) {
   const { stagingDir, workDir, artifactsDir } = createStagingDir(outDir, fsOps);
   const artifactNames = [];
+  let preserveStagingForBackup = false;
 
   try {
     const sums = [`${sha256File(exePath, fsOps)}  LingoHub.exe`];
@@ -267,11 +275,18 @@ export function packageStagedBatch({
       artifactNames,
       sums,
     };
+  } catch (err) {
+    if (err && typeof err === 'object' && err.backupPreserved) {
+      preserveStagingForBackup = true;
+    }
+    throw err;
   } finally {
-    try {
-      fsOps.rmSync(stagingDir, { recursive: true, force: true });
-    } catch {
-      // Ignore staging cleanup error so original exception is not masked.
+    if (!preserveStagingForBackup) {
+      try {
+        fsOps.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Ignore staging cleanup error so original exception is not masked.
+      }
     }
   }
 }
