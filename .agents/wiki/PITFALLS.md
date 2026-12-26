@@ -1,6 +1,6 @@
 # 项目高频踩坑与错题本（Pitfalls & Guardrails）
 
-> 本文件记录历次 `strict-review` 打回暴露出的真实项目易错点（原位去重合并，严控在 30 条以内，不记日期流水账）。所有 Author 动工前必读：
+> 本文件记录历次 `strict-review` 打回暴露出的真实项目易错点（原位去重合并，严控在 20 条以内、硬上限 30 条，不记日期流水账）。所有 Author 动工前必读：
 
 1. **[Tauri/Windows] 局部透明置顶窗禁刷全窗亚克力 & 必须物理缩窗**：
    - 禁止：类似 `ball` / `edge-dock` 这类局部置顶挂件对整个 HWND 调用 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`（会产生全屏/大矩形幽灵透明底板吞噬鼠标事件）。
@@ -34,9 +34,9 @@
    - 禁止：在 `read_only` 工作区开启 `full_auto`，或在取消工作区信任（`set_workspace_trust(false)`）后残留 `full_auto` 状态；禁止将 `#btn-full-auto` 做成第二个实心主按钮（`.b2`）。
    - 必须：`revoke_workspace_trust` 同步清除 `full_auto_workspaces`，`ApprovalGate::is_absolute_redline` 严守红线，`#btn-full-auto` 固定使用次级玻璃样式 `.b1`。
 
-9. **[Release/Packaging] 840 KiB 前端门禁与 6 MiB 轻量全能力包边界**：
-   - 禁止：将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入 Windows 轻量精简版 / macOS 压缩包；开箱即用版预置网关时禁止放入 `data/`（应放在 `<app>/bin/`）。
-   - 必须：保持 `dist/` 与 `dist-public/` ≤ `860,160` 字节（840 KiB）、对外全能力轻量精简版 ZIP ≤ `6,291,456` 字节（6 MiB），对外全能力版开启 `private-ext` 但严格关闭 `personal-gateways`。
+9. **[Release/Packaging] 840 KiB 前端门禁、公开版 6 MiB 硬限与同卷暂存原子提升**：
+   - Why: 公开轻量包放开超限例外会破坏发布契约，直接在 `outDir` 原地覆盖打包在半途失败时会留下残缺包或过期 `SHA256SUMS.txt`；未隔离运行产物或网关二进制会导致体积超限或隐私泄漏。
+   - Rule: 禁止将 `tools/wm-verify/dist/`、`gemini.db`、`webquota_usage.json` 打入任何发布包，或将 `gemini-web2api-go` 塞入轻量精简版；开箱即用版预置网关须放 `<app>/bin/`。保持 `dist/` 与 `dist-public/` ≤ `860,160 B`（840 KiB，当前目标 ≤ 800 KiB）、公开版轻量精简 ZIP ≤ `6,291,456 B`（6 MiB）且**严禁超限例外**（屏蔽 `--allow-l3-size` / `ALLOW_L3_SIZE=1`）；打包必须在同卷暂存目录完成全部隐私/内容/6 MiB 门禁后再原子提升至 `outDir`，最后写 `SHA256SUMS.txt`，失败保留旧批次无半成品残留。
 
 10. **[Build/DualChannel] 双轨构建物理隔离与渠道互校**：
     - Why: 双版本共用 `dist/` 或在单测中靠运行时 early-return 伪装通过，会导致私有网关名/内部逻辑残留在公开产物中并掩盖真实回归。
@@ -46,14 +46,30 @@
     - Why: 在 `WindowEvent::Moved/Resized` 回调里同步持全局锁写盘会直接阻塞 Tauri/Windows UI 消息泵，且反向加锁极易引发死锁。
     - Rule: 严禁在 `WindowEvent::Moved/Resized` 回调里同步持全局锁写盘；高频配置更新必须走 `update_config_deferred`（400ms 尾缘防抖 + `spawn_blocking` + 退出 `flush`）并严守锁序 `workspace_store.change_lock -> CONFIG_PERSIST_LOCK -> config`。
 
-12. **[Extension/Build] 伴侣扩展 Overlay 构建防漂移与测试卫生**：
-    - Why: `bridge_overlay.js` 导出契约或 `overlay.css` 漂移会破坏扩展注入，而依赖 `git show HEAD` 的测试在工作区未提交/浅克隆下会自毁，JSDoc `any` 会破坏 `@ts-check` 类型防线。
-    - Rule: 伴侣扩展 `bridge_overlay.js` 为带 14 命名导出与 3 外部单例的 ESM 模块，修改 `src/overlay/*` 必须走 `build_overlay.mjs --check` 防漂移，严禁写依赖 `git show HEAD` 的自毁测试或 JSDoc `any`。
+12. **[Extension/Build] 网页桥扩展 Overlay 构建防漂移、LF 锁定与测试卫生**：
+    - Why: `bridge_overlay.js` 导出契约或 `overlay.css` 漂移会破坏扩展注入，Windows CRLF 行尾转换会篡改黄金 SHA-256，依赖 `git show HEAD` 的测试在未提交/浅克隆下会自毁，JSDoc `any` 会破坏 `@ts-check` 类型防线。
+    - Rule: `.gitattributes` 锁定 `overlay.css` 与 `bridge_overlay.js` 为 `text eol=lf`（严禁改写黄金哈希）；修改 `src/overlay/*` 必须走 `build_overlay.mjs --check` 防漂移（14 命名导出 + 3 外部单例），严禁写依赖 `git show HEAD` 的自毁测试或 JSDoc `any`。
 
-13. **[CI/Release-Sanitization] 单一隐私深扫真源、上传前扫描与 Windows CI Bash 规范**：
-    - Why: 多处复制敏感词表会漂移，`set -euo pipefail` 下 `strings | grep -q` 会触发 SIGPIPE (141) 静默放行泄漏，在 `tauri-action` 之后扫描会先上传泄漏包，且 `windows-latest` 缺 `shell: bash` 会吞掉中途失败命令、全新 CI 无 `dist/` 会使 `cargo test` 崩于 `generate_context!()`。
-    - Rule: 全部公开构建（`release_public.mjs` / `package_release_mac.sh` / `release.yml`）必须复用唯一真源 `scripts/scan_binary_privacy.mjs` 并在发布上传前完成 0 命中扫描；`release.yml` 全步骤声明 `shell: bash`、全量 `cargo test` 强制 `-j 2` 且注入 `TAURI_CONFIG` 指向 `../dist-public`；`tauri.public.conf.json` 固定 `"beforeBuildCommand": ""` 防止打包覆盖已审计产物。
+13. **[CI/Release-Sanitization] 单一隐私深扫真源、CI `pnpm` 冻结依赖与上传前扫描**：
+    - Why: 多处复制敏感词表会漂移，未冻结锁文件与共享报告路径会引发构建不可复现和双渠道覆盖，`set -euo pipefail` 下 `strings | grep -q` 会触发 SIGPIPE (141) 静默放行泄漏，上传后扫描会先发布泄漏包，且 `windows-latest` 缺 `shell: bash` 或无 `dist/` 会导致门禁失效或 `cargo test` 崩于 `generate_context!()`。
+    - Rule: 全部公开构建复用唯一真源 `scripts/scan_binary_privacy.mjs` 并在上传前完成 0 命中扫描；`release.yml` 与 `build-mac.yml` 统一使用 `pnpm install --frozen-lockfile`（声明 devDependencies 并同步锁文件），`check_release_bundle.mjs` 按渠道独立输出 `ASSET_REPORT.<channel>.json`；`release.yml` 全步骤声明 `shell: bash`、全量 `cargo test` 强制 `-j 2` 且注入 `TAURI_CONFIG` 指向 `../dist-public`，`tauri.public.conf.json` 固定 `"beforeBuildCommand": ""`。
 
 14. **[Monitor/CustomPlan-Security] 自定义外部探针 SSRF、事务回滚、扩展权限与直达 URL 隔离**：
     - Why: 先查 DNS 再发请求存在 DNS Rebinding 窗口且 `reqwest::Client::new()` 兜底会绕过 SSRF 策略；配置与加密凭据分步落盘失败会留下孤儿密钥；浏览器推送载荷重复清洗或覆写非 `browser_push` 探针会引发漂移与误盖；MV3 SW 唤醒无条件重建闹钟会重置 5 分钟周期，默认 `<all_urls>` 或绑定失败不撤权会扩大攻击面，未清洗的 `console_url` 会泄露敏感参数或放行危险协议。
-    - Rule: 自定义外部探针必须挂单次解析 `reqwest::dns::Resolve`（fail-closed、拦截私有/6to4/Teredo/云元数据 IP 与跨主机重定向，严禁回退默认 Client）；`save/delete_custom_api_plan` 必须做配置+加密凭据原子回滚；伴侣扩展 `sanitizePlanPushPayload` 收口为唯一真源且只放行 `webplan-`/`plan-` 前缀，绝不覆写非 `browser_push` 探针结果；伴侣扩展后台 5 分钟闹钟必须先 `alarms.get` 校验周期防 MV3 SW 唤醒重置，绝不申请全局 `<all_urls>` 默认权限，绑定失败须回滚新授单站权限；`console_url` 在前后端与扩展三端均须剥离敏感 query/hash 且仅放行 `https://` 或 `http://127.0.0.1|localhost`。
+    - Rule: 自定义外部探针必须挂单次解析 `reqwest::dns::Resolve`（fail-closed、拦截私有/6to4/Teredo/云元数据 IP 与跨主机重定向，严禁回退默认 Client）；`save/delete_custom_api_plan` 必须做配置+加密凭据原子回滚；网页桥扩展 `sanitizePlanPushPayload` 收口为唯一真源且只放行 `webplan-`/`plan-` 前缀，绝不覆写非 `browser_push` 探针结果；后台 5 分钟闹钟先 `alarms.get` 校验周期防 MV3 SW 唤醒重置，绝不申请全局 `<all_urls>` 默认权限，绑定失败须回滚新授单站权限；`console_url` 三端均须剥离敏感 query/hash 且仅放行 `https://` 或 `http://127.0.0.1|localhost`。
+
+15. **[Monitor/PushedStore] 权威存储先写盘再推版本、禁隐式迁移与剥离陈旧推送**：
+    - Why: 先改内存再写盘或吞掉 I/O 错误会令内存版本与磁盘分裂；对损坏/未来高版本 `pushed_plans.json` 回退旧 `monitor_cache.json` 迁移会静默复活已撤销或越权卡片；刷新路径透传陈旧 `browser_push` 会覆盖最新撤销态。
+    - Rule: `pushed_plans.json`（v2）为唯一权威源，严格区分 6 类边界态（非 `is_writable()` 态如 `UnknownFutureVersion`/`Corrupted`/`IoError` 严禁覆写，保留原文件并停隐式迁移）；串行提交器须先 `write_atomic` 成功（传播 `Result`）再推进内存版本与状态；四条刷新路径（`commands/monitor.rs` 3 处 + `bootstrap/loops/monitor.rs`）必须剥离陈旧 `browser_push` 仅按权威源投影，独立 `revocations` 墓碑不参与 32 条活动上限淘汰。
+
+16. **[Net/ProxyPolicy] 四模式代理禁静默直连与 `POST` 禁自动重发**：
+    - Why: 在 `Custom`/`System` 模式下代理缺失或失败时静默直连会破坏用户网络边界与出口 IP 预期；对 `POST` 等非幂等请求自动重试会造成重复提交与副作用。
+    - Rule: `Direct` 仅直连；`Custom` 与 `System` 严格仅走对应代理（直连请求=0，无代理/失败报错，保留本机 loopback 例外）；`Auto` 仅在可靠确认未发出的代理连接错 + 幂等只读 `GET` 时允许 1 次受限直连重试；`POST` 永不自动重发；前端 `bridge_ctrl.ts` 保存时必须保留 `{ custom }` 配置，禁覆盖为 `'auto'`。
+
+17. **[Extension/BindingStore] 串行写队列、坏记录禁静默置空与预览优先绑定**：
+    - Why: 并发修改 `bound_plan_sites` 会丢更新或产生票据竞争；读错静默置空解锁会直接丢失用户绑定与权限状态；绑定落盘前先推送会在存储失败时留下孤儿桌面卡片。
+    - Rule: `bound_plan_sites` 全部变更必须经 `plan_binding_store.js` 单串行写队列；遇坏记录或重复条目必须抛 `corrupted_store` 拒改，严禁静默置空，须走 `previewRepair()`（仅返回清洗后项与计数）+ `applyRepair({ version, mode })` 版本校验修复并清空旧票据；首次绑定须严格按「只读采集预览 → 落盘绑定 → 再推送」执行；收到桌面撤销先停采落盘再回执。
+
+18. **[Panel/Focus-R7] 监控刷新禁整块 `replaceChildren()` 重建已展开凭据输入框**：
+    - Why: 定时监控快照刷新若对 `#limit-creds-list` 整块调用 `replaceChildren()`，会销毁用户正在编辑的凭据 `<input>` DOM，导致丢焦点、选区归零及输入中断。
+    - Rule: `#settings-drawer` 隐藏时仅置脏标记 `credsDirty` 延迟渲染（附 `MutationObserver` 打开即刷并纳入 `disposeHome`）；可见时仅首次或结构变化建 DOM，后续监控刷新仅就地更新 `.limit-status-tag`，严禁对已展开表单执行 `replaceChildren()`；密钥草稿严禁写入 `localStorage`/`sessionStorage`/日志，取消/折叠/保存时立即清空。

@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-25T10:05:05.942Z",
+  "generatedAt": "2026-12-26T07:44:26.475Z",
   "parser": "typescript-5.9.3",
-  "totalFiles": 52,
+  "totalFiles": 53,
   "importedBy": {
     "src/shared/ipc.ts": [
       "src/approve/main.ts",
@@ -25,6 +25,7 @@
       "src/panel/engines_view.ts",
       "src/panel/env_shield_view.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_trend_lite.ts",
       "src/panel/hub_wizard.ts",
       "src/panel/logic.ts",
       "src/panel/main.ts",
@@ -75,7 +76,6 @@
     ],
     "src/shared/channel.ts": [
       "src/ball-menu/main.ts",
-      "src/dashboard/main.ts",
       "src/panel/hub_wizard.ts",
       "src/panel/subview_router.ts",
       "src/panel/toolbox_view.ts"
@@ -113,6 +113,7 @@
       "src/panel/bridge_ctrl.ts",
       "src/panel/ctx.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_trend_lite.ts",
       "src/panel/hub_wizard.ts",
       "src/panel/logic.ts",
       "src/panel/main.ts",
@@ -159,6 +160,7 @@
       "src/dashboard/trends_view.ts",
       "src/panel/analytics_views.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_trend_lite.ts",
       "src/panel/logic.ts",
       "src/panel/subview_router.ts"
     ],
@@ -168,6 +170,7 @@
       "src/dashboard/trends_view.ts",
       "src/panel/analytics_views.ts",
       "src/panel/env_shield_view.ts",
+      "src/panel/home_trend_lite.ts",
       "src/shared/analytics.ts"
     ],
     "src/shared/brand_icons.ts": [
@@ -217,6 +220,10 @@
     ],
     "src/dashboard/webquota.ts": [
       "src/dashboard/main.ts"
+    ],
+    "src/panel/home_trend_lite.ts": [
+      "src/panel/analytics_views.ts",
+      "src/panel/home_cards.ts"
     ],
     "src/panel/logic.ts": [
       "src/panel/appearance_ctrl.ts",
@@ -568,7 +575,6 @@
     "src/dashboard/main.ts": {
       "deps": [
         "src/shared/brand_guard.ts",
-        "src/shared/channel.ts",
         "src/shared/format.ts",
         "src/shared/glisse_glass.ts",
         "src/shared/ipc.ts",
@@ -708,6 +714,7 @@
         "src/shared/format.ts",
         "src/shared/chart_core.ts",
         "src/shared/brand_icons.ts",
+        "src/panel/home_trend_lite.ts",
         "src/shared/ui_moments.ts",
         "src/shared/analytics.ts"
       ],
@@ -717,10 +724,10 @@
         "resolveDeepItemExpanded",
         "resolveUsageViewState",
         "toggleDeepItemExpanded",
+        "renderHomeTrendSpline",
         "UsageViewStateInfo",
         "appendTokenSplitRail",
         "renderModelSubRows",
-        "renderHomeTrendSpline",
         "renderTrendsCompareView",
         "renderToolsDeepView",
         "renderProjectsDeepView",
@@ -756,6 +763,9 @@
       "components": [],
       "hooks": [],
       "exports": [
+        "isCustomProxyMode",
+        "syncProxyModeSelect",
+        "resolveProxyModeForSave",
         "bindExtraWorkspaces",
         "initBridgeCtrl"
       ]
@@ -927,13 +937,34 @@
         "src/shared/ui_moments.ts",
         "src/shared/format.ts",
         "src/shared/brand_icons.ts",
+        "src/panel/home_trend_lite.ts",
         "src/panel/logic.ts",
         "src/panel/ctx.ts"
       ],
       "components": [],
       "hooks": [],
       "exports": [
+        "OPENDESIGN_DASHBOARD_URL",
+        "isSafeConsoleUrl",
+        "applyCustomPlanPreset",
+        "createEmptyCustomPlan",
+        "buildCustomPlanId",
+        "applyTestResultToDraft",
         "initHomeCards"
+      ]
+    },
+    "src/panel/home_trend_lite.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/shared/chart_core.ts",
+        "src/shared/analytics.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "disposeHomeTrendLite",
+        "renderHomeTrendLite"
       ]
     },
     "src/panel/hub_wizard.ts": {

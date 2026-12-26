@@ -8,8 +8,8 @@
 <br />
 
 <p>
-  <a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases"><img src="https://img.shields.io/badge/Version-v2.1.0-10b981?style=for-the-badge" alt="Version v2.1.0" /></a>
-  <img src="https://img.shields.io/badge/Windows-≤5MB%20绿色便携版-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows Portable <= 5 MB" />
+  <a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases"><img src="https://img.shields.io/badge/Version-v2.3.0-10b981?style=for-the-badge" alt="Version v2.3.0" /></a>
+  <img src="https://img.shields.io/badge/Windows-≤6MiB%20绿色便携版-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows Portable <= 6 MiB" />
   <img src="https://img.shields.io/badge/macOS-通用版%20(M1~M4%20%2B%20Intel)-6366f1?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal" />
   <img src="https://img.shields.io/badge/Idle%20CPU-&lt;%200.5%25-14b8a6?style=for-the-badge" alt="Idle CPU < 0.5%" />
 </p>
@@ -36,7 +36,7 @@
 
 想让 **Muse、Gemini 网页版或云端 AI** 安全操作你本地的一个文件夹，又担心 AI 乱删文件、乱跑命令？出门想通过微信让家里的电脑干活，却怕电源休眠或临时线路断线卡住？想一眼看清电脑上 **DSH 各渠道与 Z Code 还剩多少额度、今天花了多少钱**，又不想折腾黑框命令行？
 
-**智枢（LingoHub）v2.1.0** 是一款专为普通用户和 AI 新手打造的 **Windows + macOS 跨平台桌面安全连接与本机额度管家**。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 5 MB 以内的轻量桌面应用里。
+**智枢（LingoHub）v2.3.0** 是一款专为普通用户和 AI 新手打造的 **Windows + macOS 跨平台桌面安全连接与本机额度管家**。它把「云电脑 / 微信 / Gemini / 手机连接向导」「三按钮减负安全审批」「2 倍超采样清透液态玻璃悬浮球与 4 套主题皮肤」「本地后悔药一键还原」全部装进一个 6 MiB 以内的轻量桌面应用里。
 
 ---
 
@@ -46,7 +46,7 @@
 
 | 平台与产物 | 体积 / 架构说明 | 适合人群与说明 |
 | :--- | :---: | :--- |
-| **Windows 轻量精简版** | **≤ 5 MB**（`.zip`） | 64 位 Windows 10 / 11，解压即用，不含 Pinky、Gemini 扩展与 `cloudflared` 组件，附 `portable.flag` 与新手教程 |
+| **Windows 轻量精简版** | **≤ 6 MiB**（`.zip`） | 64 位 Windows 10 / 11，解压即用，不含 Pinky、Gemini 扩展与 `cloudflared` 组件，附 `portable.flag` 与新手教程 |
 | **Windows 开箱即用版** | 完整附件包（`.zip`） | 已预置 `cloudflared` 免注册组件与独立 `智枢-网页桥扩展/` 文件夹 |
 | **智枢 · 网页桥扩展** | 独立扩展包（`.zip`） | 文件名 `智枢-网页桥扩展.zip`，内含 Chrome/Edge 与 Firefox 双端包，支持 Gemini 审批/中继与全站套餐额度自动同步，免装 Python |
 | **macOS 通用版** | **M1 / M2 / M3 / M4 + Intel**（`.dmg` / `.zip`） | 双架构原生支持，内置一键放行脚本与 macOS 15+ 指引 |
@@ -152,7 +152,7 @@ node gemini-extension/test_frontend.mjs
 npm run build
 node scripts/check_release_bundle.mjs
 
-# 2. Windows 轻量便携版 + 开箱即用版 + 独立 Gemini 扩展包打包（自动校验 <= 5 MB 与隐私白名单）
+# 2. Windows 轻量便携版 + 开箱即用版 + 独立智枢 · 网页桥扩展包打包（自动校验 <= 6 MiB 与隐私白名单）
 node scripts/package_release.mjs
 
 # 3. macOS 通用版打包（在 macOS Runner / 本机执行）
