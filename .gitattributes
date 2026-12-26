@@ -1,3 +1,6 @@
 *.sh text eol=lf
 *.command text eol=lf
 .github/workflows/*.yml text eol=lf
+gemini-extension/src/overlay/overlay.css text eol=lf
+gemini-extension/src/bridge_overlay.js text eol=lf
+
