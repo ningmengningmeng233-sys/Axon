@@ -142,6 +142,7 @@ pub async fn refresh_limits(
     };
     let prev = state.monitor.get_snapshot().limits;
     let pushed_plans = state.monitor.list_pushed_plan_limits();
+    let ticket = state.monitor.begin_limits_refresh(provider_id.as_deref());
     let updated = crate::monitor::limits::refresh_all_limits_with_plans(
         &stored,
         &prev,
@@ -153,10 +154,19 @@ pub async fn refresh_limits(
         &pushed_plans,
     )
     .await;
+    let latest_custom_plans = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .monitor
+        .custom_api_plans
+        .clone();
     state
         .monitor
         .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
-    let snap = state.monitor.update_limits(updated);
+    let snap = state
+        .monitor
+        .commit_limits_refresh(&ticket, updated, &latest_custom_plans);
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
     Ok(snap.limits)
 }
@@ -197,6 +207,7 @@ pub async fn set_limit_credential(
         creds.clone()
     };
     state.persist_limit_credentials()?;
+    state.monitor.invalidate_provider_generation(&pid);
 
     let (proxy_mode, allow_cred_scan, custom_plans) = {
         let cfg = state.config.read().unwrap_or_else(|p| p.into_inner());
@@ -208,6 +219,7 @@ pub async fn set_limit_credential(
     };
     let prev = state.monitor.get_snapshot().limits;
     let pushed_plans = state.monitor.list_pushed_plan_limits();
+    let ticket = state.monitor.begin_limits_refresh(Some(pid.as_str()));
     let updated = crate::monitor::limits::refresh_all_limits_with_plans(
         &stored_snapshot,
         &prev,
@@ -219,10 +231,19 @@ pub async fn set_limit_credential(
         &pushed_plans,
     )
     .await;
+    let latest_custom_plans = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .monitor
+        .custom_api_plans
+        .clone();
     state
         .monitor
         .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
-    let snap = state.monitor.update_limits(updated);
+    let snap = state
+        .monitor
+        .commit_limits_refresh(&ticket, updated, &latest_custom_plans);
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
     Ok(snap.limits)
 }
@@ -363,6 +384,8 @@ struct SavedPlanTxOutput {
 }
 
 trait CustomPlanTxStore {
+    fn read_custom_api_plans(&self) -> Vec<CustomApiPlanConfig>;
+
     fn try_update_config<R>(
         &self,
         mutate: impl FnOnce(&mut crate::config::AppConfig) -> Result<R, AppError>,
@@ -376,6 +399,15 @@ trait CustomPlanTxStore {
 }
 
 impl CustomPlanTxStore for AppRuntimeState {
+    fn read_custom_api_plans(&self) -> Vec<CustomApiPlanConfig> {
+        self.config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .monitor
+            .custom_api_plans
+            .clone()
+    }
+
     fn try_update_config<R>(
         &self,
         mutate: impl FnOnce(&mut crate::config::AppConfig) -> Result<R, AppError>,
@@ -515,19 +547,43 @@ fn commit_custom_plan_save_tx<S: CustomPlanTxStore>(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedPlanDeleteTarget {
+    DirectConfig,
+    BrowserPush,
+}
+
+fn parse_explicit_delete_source(raw: Option<&str>) -> Result<Option<ResolvedPlanDeleteTarget>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "custom_plan" | "direct" | "manual" | "config" => {
+            Ok(Some(ResolvedPlanDeleteTarget::DirectConfig))
+        }
+        "browser_push" | "web" | "pushed" => Ok(Some(ResolvedPlanDeleteTarget::BrowserPush)),
+        other => Err(AppError::Config(format!(
+            "不支持的套餐删除来源「{}」，仅支持 custom_plan 或 browser_push",
+            other
+        ))),
+    }
+}
+
 fn commit_custom_plan_delete_tx<S: CustomPlanTxStore>(
     store: &S,
     norm_id: &str,
-) -> Result<(), AppError> {
-    let prev_entry = store.try_update_config(|cfg| {
+) -> Result<Vec<CustomApiPlanConfig>, AppError> {
+    let (prev_entry, next_plans) = store.try_update_config(|cfg| {
         let prev_entry = cfg
             .monitor
             .custom_api_plans
             .iter()
-            .position(|p| p.id == norm_id)
+            .position(|p| p.id == norm_id && !p.mode.eq_ignore_ascii_case("browser_push"))
             .map(|idx| (idx, cfg.monitor.custom_api_plans[idx].clone()));
-        cfg.monitor.custom_api_plans.retain(|p| p.id != norm_id);
-        Ok(prev_entry)
+        cfg.monitor
+            .custom_api_plans
+            .retain(|p| !(p.id == norm_id && !p.mode.eq_ignore_ascii_case("browser_push")));
+        Ok((prev_entry, cfg.monitor.custom_api_plans.clone()))
     })?;
 
     let prev_cred = {
@@ -555,7 +611,7 @@ fn commit_custom_plan_delete_tx<S: CustomPlanTxStore>(
         }
     }
 
-    Ok(())
+    Ok(next_plans)
 }
 
 pub async fn save_custom_api_plan(
@@ -577,8 +633,14 @@ pub async fn save_custom_api_plan(
     })
     .await?;
 
+    state.monitor.invalidate_provider_generation(&plan_id);
+    state
+        .monitor
+        .sync_configured_custom_plans(&tx_out.custom_plans);
+
     let prev = state.monitor.get_snapshot().limits;
     let pushed_plans = state.monitor.list_pushed_plan_limits();
+    let ticket = state.monitor.begin_limits_refresh(Some(plan_id.as_str()));
     let updated = crate::monitor::limits::refresh_all_limits_with_plans(
         &tx_out.stored_snapshot,
         &prev,
@@ -590,39 +652,141 @@ pub async fn save_custom_api_plan(
         &pushed_plans,
     )
     .await;
+    let latest_custom_plans = state
+        .config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .monitor
+        .custom_api_plans
+        .clone();
     state
         .monitor
         .sync_lingoball_today_tokens(state.token_stats.snapshot().today.total_tokens);
-    let snap = state.monitor.update_limits(updated);
+    let snap = state
+        .monitor
+        .commit_limits_refresh(&ticket, updated, &latest_custom_plans);
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
     Ok(snap.limits)
 }
 
+fn delete_custom_api_plan_with_source<S: CustomPlanTxStore>(
+    store: &S,
+    monitor: &crate::monitor::MonitorEngine,
+    plan_id: &str,
+    source: Option<&str>,
+    binding_id: Option<&str>,
+) -> Result<MonitorSnapshot, AppError> {
+    let norm_id = sanitize_custom_plan_id(plan_id).ok_or_else(|| {
+        AppError::Config("仅允许删除 webplan- 或 plan- 前缀的自定义套餐".into())
+    })?;
+    let clean_binding_id = binding_id.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_target = parse_explicit_delete_source(source)?;
+
+    let current_plans = store.read_custom_api_plans();
+    let has_direct_config = current_plans
+        .iter()
+        .any(|p| p.id == norm_id && !p.mode.eq_ignore_ascii_case("browser_push"))
+        || store
+            .limit_credentials()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&norm_id);
+    let configured_bp_plan = current_plans
+        .iter()
+        .find(|p| p.id == norm_id && p.mode.eq_ignore_ascii_case("browser_push"))
+        .cloned();
+    let has_web_pushed = monitor.pushed_store().has_active_provider(&norm_id);
+    let has_browser_push = has_web_pushed || configured_bp_plan.is_some();
+
+    let resolved_target = match (explicit_target, clean_binding_id) {
+        (Some(t), _) => t,
+        (None, Some(_)) => ResolvedPlanDeleteTarget::BrowserPush,
+        (None, None) => match (has_direct_config, has_browser_push) {
+            (true, true) => {
+                return Err(AppError::Config(format!(
+                    "套餐 ID「{}」同时存在直连探针配置与网页桥同步记录，请显式指定删除来源（custom_plan 或 browser_push）以避免误删配置或密钥",
+                    norm_id
+                )));
+            }
+            (true, false) => ResolvedPlanDeleteTarget::DirectConfig,
+            (false, true) => ResolvedPlanDeleteTarget::BrowserPush,
+            (false, false) => {
+                monitor.invalidate_provider_generation(&norm_id);
+                monitor.sync_configured_custom_plans(&current_plans);
+                let mut remaining = monitor.get_snapshot().limits;
+                remaining.retain(|l| l.id != norm_id);
+                return Ok(monitor.update_limits(remaining));
+            }
+        },
+    };
+
+    match resolved_target {
+        ResolvedPlanDeleteTarget::DirectConfig => {
+            let next_plans = commit_custom_plan_delete_tx(store, &norm_id)?;
+            monitor.invalidate_provider_generation(&norm_id);
+            monitor.sync_configured_custom_plans(&next_plans);
+
+            let mut remaining = monitor.get_snapshot().limits;
+            remaining.retain(|l| !(l.id == norm_id && l.credential_source != "browser_push"));
+            Ok(monitor.update_limits(remaining))
+        }
+        ResolvedPlanDeleteTarget::BrowserPush => {
+            let fallback_origin = configured_bp_plan
+                .as_ref()
+                .map(|p| p.endpoint_url.as_str())
+                .filter(|s| !s.trim().is_empty());
+            // 先落盘撤销墓碑并移除活动网页绑定（若写盘失败直接返回错误，绝不误改配置或吞错）
+            let (_, _snap_after_revoke) = monitor.revoke_pushed_plan_binding(
+                &norm_id,
+                clean_binding_id,
+                fallback_origin,
+            )?;
+
+            // 若配置表中存在仅用于 browser_push 的等待占位项，一并清理（绝不触碰同 ID 的直连探针配置与凭据！）
+            let next_plans = if configured_bp_plan.is_some() {
+                store.try_update_config(|cfg| {
+                    cfg.monitor
+                        .custom_api_plans
+                        .retain(|p| !(p.id == norm_id && p.mode.eq_ignore_ascii_case("browser_push")));
+                    Ok(cfg.monitor.custom_api_plans.clone())
+                })?
+            } else {
+                current_plans
+            };
+
+            monitor.sync_configured_custom_plans(&next_plans);
+            let mut remaining = monitor.get_snapshot().limits;
+            remaining.retain(|l| !(l.id == norm_id && l.credential_source == "browser_push"));
+            Ok(monitor.update_limits(remaining))
+        }
+    }
+}
+
+#[cfg(test)]
 fn delete_custom_api_plan_inner<S: CustomPlanTxStore>(
     store: &S,
     monitor: &crate::monitor::MonitorEngine,
     plan_id: &str,
 ) -> Result<MonitorSnapshot, AppError> {
-    let norm_id = sanitize_custom_plan_id(plan_id).ok_or_else(|| {
-        AppError::Config("仅允许删除 webplan- 或 plan- 前缀的自定义套餐".into())
-    })?;
-
-    commit_custom_plan_delete_tx(store, &norm_id)?;
-    let _ = monitor.remove_pushed_plan_limit(&norm_id);
-
-    let mut remaining = monitor.get_snapshot().limits;
-    remaining.retain(|l| l.id != norm_id);
-    Ok(monitor.update_limits(remaining))
+    delete_custom_api_plan_with_source(store, monitor, plan_id, None, None)
 }
 
 pub async fn delete_custom_api_plan(
     app: AppHandle,
     state: Arc<AppRuntimeState>,
     plan_id: String,
+    source: Option<String>,
+    binding_id: Option<String>,
 ) -> Result<Vec<LimitProviderStatus>, AppError> {
     let st_tx = Arc::clone(&state);
     let snap = spawn_blocking_ipc(move || {
-        delete_custom_api_plan_inner(st_tx.as_ref(), st_tx.monitor.as_ref(), &plan_id)
+        delete_custom_api_plan_with_source(
+            st_tx.as_ref(),
+            st_tx.monitor.as_ref(),
+            &plan_id,
+            source.as_deref(),
+            binding_id.as_deref(),
+        )
     })
     .await?;
     let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
@@ -895,6 +1059,10 @@ mod tests {
     }
 
     impl CustomPlanTxStore for MockTxStore {
+        fn read_custom_api_plans(&self) -> Vec<CustomApiPlanConfig> {
+            self.cfg.lock().unwrap().monitor.custom_api_plans.clone()
+        }
+
         fn try_update_config<R>(
             &self,
             mutate: impl FnOnce(&mut crate::config::AppConfig) -> Result<R, AppError>,
@@ -1079,10 +1247,17 @@ mod tests {
         assert!(snap.limits.iter().all(|l| l.id != "webplan-opendesign"));
         assert!(engine.list_pushed_plan_limits().is_empty());
 
-        // Persisted pushed_plans.json must no longer contain the deleted webplan-*
+        // Persisted pushed_plans.json v2 must have empty active items and record the revocation tombstone
         let disk_raw = std::fs::read_to_string(data_dir.join("pushed_plans.json"))
             .expect("read pushed_plans.json");
-        assert!(!disk_raw.contains("webplan-opendesign"));
+        let disk_json: serde_json::Value =
+            serde_json::from_str(&disk_raw).expect("valid v2 pushed_plans.json");
+        assert_eq!(disk_json["version"], 2);
+        assert!(disk_json["items"].as_array().unwrap().is_empty());
+        assert_eq!(
+            disk_json["revocations"][0]["provider_id"],
+            "webplan-opendesign"
+        );
 
         // Restarting MonitorEngine confirms deleted webplan-* does not resurrect
         let reloaded = crate::monitor::MonitorEngine::new(
@@ -1097,5 +1272,156 @@ mod tests {
             .limits
             .iter()
             .all(|l| l.id != "webplan-opendesign"));
+    }
+
+    #[test]
+    fn r4_delete_custom_api_plan_isolates_dual_sources_rejects_legacy_ambiguity_and_keeps_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let store = MockTxStore::new();
+        let engine = crate::monitor::MonitorEngine::new(
+            None,
+            Some(data_dir),
+            None,
+            crate::config::CurrencyCode::CNY,
+        );
+
+        let dual_direct = CustomApiPlanConfig {
+            id: "plan-dual".into(),
+            label: "Dual Direct API".into(),
+            mode: "auto".into(),
+            endpoint_url: "https://api.example.com/v1/quota".into(),
+            auth_kind: "bearer".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        commit_custom_plan_save_tx(
+            &store,
+            dual_direct.clone(),
+            Some("sk-dual-secret-keep".into()),
+            false,
+        )
+        .expect("save direct plan-dual");
+        engine.sync_configured_custom_plans(&store.read_custom_api_plans());
+
+        let mut direct_status = LimitProviderStatus {
+            id: "plan-dual".into(),
+            label: "Dual Direct API".into(),
+            status: "ok".into(),
+            plan_label: Some("API".into()),
+            windows: vec![crate::monitor::LimitWindowItem {
+                label: "余额".into(),
+                used_percent: 10.0,
+                remaining_percent: 90.0,
+                reset_at_unix: None,
+                reset_text: String::new(),
+                balance_text: Some("$90.00".into()),
+                burn_rate_per_hour: None,
+            }],
+            error_message: None,
+            updated_at_ms: 1_700_000_000_100,
+            has_credential: true,
+            credential_source: "custom_plan".into(),
+            unavailable_reason: None,
+            billing_mode: "payg".into(),
+            native_balance: Some(90.0),
+            native_currency: Some("USD".into()),
+            console_url: Some("https://api.example.com/".into()),
+            cred_fingerprint: None,
+        };
+        engine.update_limits(vec![direct_status.clone()]);
+
+        // Also bind a browser_push record with the exact same ID `plan-dual`
+        let mut web_status = direct_status.clone();
+        web_status.label = "Dual Web Console".into();
+        web_status.credential_source = "browser_push".into();
+        web_status.native_balance = Some(15.0);
+        let (web_bind, _) = engine
+            .push_plan_quota_with_meta(crate::monitor::PlanPushRequest {
+                status: web_status.clone(),
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://console.example.com".into()),
+                source_host: Some("console.example.com".into()),
+            })
+            .expect("bind web plan-dual");
+
+        // 1. Legacy 1-arg delete (no source, no binding_id) MUST reject ambiguity and touch NOTHING!
+        let ambig_err =
+            delete_custom_api_plan_with_source(&store, &engine, "plan-dual", None, None)
+                .unwrap_err();
+        assert!(ambig_err.to_string().contains("同时存在"));
+        assert_eq!(store.read_custom_api_plans().len(), 1);
+        assert_eq!(
+            store
+                .creds
+                .lock()
+                .unwrap()
+                .get("plan-dual")
+                .map(|c| c.secret.as_str()),
+            Some("sk-dual-secret-keep")
+        );
+        assert!(engine.pushed_store().has_active_provider("plan-dual"));
+
+        // 2. Deleting `browser_push` removes ONLY the web binding (and writes tombstone), keeping direct config & secret intact!
+        let snap_after_web_del = delete_custom_api_plan_with_source(
+            &store,
+            &engine,
+            "plan-dual",
+            Some("browser_push"),
+            Some(&web_bind.binding_id),
+        )
+        .expect("delete browser_push only");
+        assert!(!engine.pushed_store().has_active_provider("plan-dual"));
+        assert_eq!(engine.list_pending_plan_revocations().len(), 1);
+        assert_eq!(store.read_custom_api_plans().len(), 1);
+        assert_eq!(
+            store
+                .creds
+                .lock()
+                .unwrap()
+                .get("plan-dual")
+                .map(|c| c.secret.as_str()),
+            Some("sk-dual-secret-keep")
+        );
+        let direct_still_there = snap_after_web_del
+            .limits
+            .iter()
+            .find(|l| l.id == "plan-dual")
+            .expect("direct card must remain");
+        assert_eq!(direct_still_there.credential_source, "custom_plan");
+        assert_eq!(direct_still_there.native_balance, Some(90.0));
+
+        // 3. Rebind web `plan-dual` explicitly, then delete `custom_plan` -> removes ONLY direct config & secret, web card surfaces!
+        engine
+            .push_plan_quota_with_meta(crate::monitor::PlanPushRequest {
+                status: web_status,
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://console.example.com".into()),
+                source_host: Some("console.example.com".into()),
+            })
+            .expect("rebind web plan-dual");
+        direct_status.updated_at_ms += 10;
+        let snap_after_direct_del = delete_custom_api_plan_with_source(
+            &store,
+            &engine,
+            "plan-dual",
+            Some("custom_plan"),
+            None,
+        )
+        .expect("delete custom_plan only");
+        assert!(store.read_custom_api_plans().is_empty());
+        assert!(!store.creds.lock().unwrap().contains_key("plan-dual"));
+        assert!(engine.pushed_store().has_active_provider("plan-dual"));
+        let web_surfaced = snap_after_direct_del
+            .limits
+            .iter()
+            .find(|l| l.id == "plan-dual")
+            .expect("web card must surface after direct probe is deleted");
+        assert_eq!(web_surfaced.credential_source, "browser_push");
+        assert_eq!(web_surfaced.native_balance, Some(15.0));
     }
 }

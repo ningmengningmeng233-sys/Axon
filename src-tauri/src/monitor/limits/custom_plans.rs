@@ -10,7 +10,11 @@ use super::{
 use crate::config::{
     CustomApiPlanConfig, ProxyMode, MAX_CUSTOM_PLAN_BODY_BYTES, MAX_CUSTOM_PLAN_EXTRA_HEADERS,
 };
-use crate::infra::http::is_loopback_url;
+use crate::infra::http::{
+    classify_reqwest_probe_error, is_loopback_url, lookup_test_dns_override,
+    resolve_probe_proxy_plan_async, should_allow_auto_direct_fallback, validate_proxy_entry,
+    ProbeFailureKind, ProbeProxyPlan,
+};
 use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
 use serde::{Deserialize, Serialize};
@@ -215,6 +219,11 @@ pub fn validate_plan_probe_url(raw: &str) -> Result<String, String> {
     if d == "localhost" {
         return Ok(parsed.as_str().to_string());
     }
+    if let Some(test_addr) = lookup_test_dns_override(&d) {
+        if parsed.port_or_known_default() == Some(test_addr.port()) {
+            return Ok(parsed.as_str().to_string());
+        }
+    }
     if scheme != "https" {
         return Err("公网域名仅允许使用 HTTPS 协议（仅本机 127.0.0.1 / localhost 允许 HTTP）".into());
     }
@@ -251,6 +260,9 @@ async fn resolve_safe_host(
     let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
     if host == "localhost" {
         return Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    }
+    if let Some(test_addr) = lookup_test_dns_override(&host) {
+        return Ok(vec![test_addr]);
     }
     if allowed_proxy_host == Some(host.as_str()) {
         let resolved = tokio::net::lookup_host((host.as_str(), 0))
@@ -346,14 +358,20 @@ pub fn build_safe_plan_http_client(
         .pool_idle_timeout(Duration::from_secs(60))
         .redirect(policy)
         .no_proxy();
-    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(px) = reqwest::Proxy::all(p) {
-            allowed_proxy_host = reqwest::Url::parse(p)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase()));
-            let px = px.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-            builder = builder.proxy(px);
-        }
+    if let Some(raw_px) = proxy_url {
+        let valid_px = validate_proxy_entry(raw_px, true).map_err(|e| e.user_message())?;
+        let px = reqwest::Proxy::all(&valid_px)
+            .map_err(|e| format!("代理配置无效: {}", e))?
+            .no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+        allowed_proxy_host = reqwest::Url::parse(&valid_px).ok().and_then(|u| {
+            u.host_str().map(|h| {
+                h.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+        });
+        builder = builder.proxy(px);
     }
     builder = builder.dns_resolver(Arc::new(SafePlanDnsResolver { allowed_proxy_host }));
     builder
@@ -1542,7 +1560,7 @@ pub async fn probe_siliconflow_with_key(
 /// Maps known official API hosts to their web console pages; for generic API
 /// endpoints (`/api/...` or `/v1/...`), collapses to the site root origin.
 /// Always passes through `sanitize_console_url`.
-pub(super) fn derive_console_url_from_endpoint(endpoint_url: &str) -> Option<String> {
+pub(crate) fn derive_console_url_from_endpoint(endpoint_url: &str) -> Option<String> {
     let trimmed = endpoint_url.trim();
     if trimmed.is_empty() {
         return None;
@@ -2097,8 +2115,16 @@ fn build_plan_request(
     req
 }
 
-async fn send_and_read_json(
+#[derive(Debug, Clone)]
+pub(crate) struct CustomPlanProbeOutcome {
+    pub status: LimitProviderStatus,
+    pub raw_body: Option<Value>,
+    pub failure_kind: Option<ProbeFailureKind>,
+}
+
+async fn send_and_read_json_detailed(
     client: &reqwest::Client,
+    via_proxy: bool,
     url: &str,
     method: &str,
     auth_kind: &str,
@@ -2106,8 +2132,9 @@ async fn send_and_read_json(
     secret_opt: Option<&str>,
     extra_headers: &HashMap<String, String>,
     request_body: Option<&str>,
-) -> Result<Value, String> {
-    let validated = validate_plan_probe_url(url)?;
+) -> Result<Value, (ProbeFailureKind, String)> {
+    let validated =
+        validate_plan_probe_url(url).map_err(|e| (ProbeFailureKind::SecurityOrValidation, e))?;
     let req = build_plan_request(
         client,
         &validated,
@@ -2118,18 +2145,32 @@ async fn send_and_read_json(
         extra_headers,
         request_body,
     );
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| sanitize_err_with_secret(&format!("请求接口失败（{}）", friendly_reqwest_error(&e)), secret_opt))?;
-    verify_response_same_origin(&validated, resp.url())?;
+    let resp = req.send().await.map_err(|e| {
+        let kind = classify_reqwest_probe_error(&e, via_proxy);
+        let msg = sanitize_err_with_secret(
+            &format!("请求接口失败（{}）", friendly_reqwest_error(&e)),
+            secret_opt,
+        );
+        (kind, msg)
+    })?;
+    verify_response_same_origin(&validated, resp.url())
+        .map_err(|e| (ProbeFailureKind::SecurityOrValidation, e))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("接口返回 HTTP {}", status.as_u16()));
+        return Err((
+            ProbeFailureKind::HttpStatus(status.as_u16()),
+            format!("接口返回 HTTP {}", status.as_u16()),
+        ));
     }
-    crate::crypto_util::read_json_value(resp)
-        .await
-        .map_err(|e| sanitize_err_with_secret(&format!("解析 JSON 失败（{}）", friendly_parse_error_hint(&e)), secret_opt))
+    crate::crypto_util::read_json_value(resp).await.map_err(|e| {
+        (
+            ProbeFailureKind::PostResponseOrParse,
+            sanitize_err_with_secret(
+                &format!("解析 JSON 失败（{}）", friendly_parse_error_hint(&e)),
+                secret_opt,
+            ),
+        )
+    })
 }
 
 fn is_base_like_url(url: &str) -> bool {
@@ -2190,26 +2231,29 @@ fn try_parse_known_json(
     None
 }
 
-async fn probe_custom_api_plan_with_body(
+async fn probe_custom_api_plan_detailed(
     client: &reqwest::Client,
     short_client: &reqwest::Client,
+    via_proxy: bool,
     plan: &CustomApiPlanConfig,
     secret_opt: Option<&str>,
-) -> (LimitProviderStatus, Option<Value>) {
-    let (mut status, body) =
-        probe_custom_api_plan_with_body_inner(client, short_client, plan, secret_opt).await;
-    if status.console_url.is_none() {
-        status.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
+) -> CustomPlanProbeOutcome {
+    let mut out =
+        probe_custom_api_plan_with_body_inner(client, short_client, via_proxy, plan, secret_opt)
+            .await;
+    if out.status.console_url.is_none() {
+        out.status.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
     }
-    (status, body)
+    out
 }
 
 async fn probe_custom_api_plan_with_body_inner(
     client: &reqwest::Client,
     short_client: &reqwest::Client,
+    via_proxy: bool,
     plan: &CustomApiPlanConfig,
     secret_opt: Option<&str>,
-) -> (LimitProviderStatus, Option<Value>) {
+) -> CustomPlanProbeOutcome {
     let label = if plan.label.trim().is_empty() {
         plan.id.as_str()
     } else {
@@ -2230,19 +2274,33 @@ async fn probe_custom_api_plan_with_body_inner(
             "等待网页桥扩展同步额度（打开控制台后点击扩展「同步当前页」或「自动同步此站」）"
                 .into(),
         );
-        return (st, None);
+        return CustomPlanProbeOutcome {
+            status: st,
+            raw_body: None,
+            failure_kind: None,
+        };
     }
 
     let validated_url = match validate_plan_probe_url(&plan.endpoint_url) {
         Ok(u) => u,
-        Err(e) => return (error_status(&plan.id, label, "custom_plan".into(), e), None),
+        Err(e) => {
+            return CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, "custom_plan".into(), e),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::SecurityOrValidation),
+            };
+        }
     };
 
     let secret_clean = secret_opt.map(str::trim).filter(|s| !s.is_empty());
     if plan.auth_kind != "none" && secret_clean.is_none() {
         let mut st = unconfigured(&plan.id, label);
         st.error_message = Some("尚未配置凭据，请填写 API Key 或粘贴 cURL 导入".into());
-        return (st, None);
+        return CustomPlanProbeOutcome {
+            status: st,
+            raw_body: None,
+            failure_kind: None,
+        };
     }
 
     let fp = secret_clean.map(|s| cred_fingerprint_for(s, Some(&validated_url)));
@@ -2250,8 +2308,9 @@ async fn probe_custom_api_plan_with_body_inner(
 
     // Explicit JSON mapping mode
     if mode == "json" {
-        match send_and_read_json(
+        match send_and_read_json_detailed(
             client,
+            via_proxy,
             &validated_url,
             &plan.http_method,
             &plan.auth_kind,
@@ -2279,30 +2338,38 @@ async fn probe_custom_api_plan_with_body_inner(
                     plan.scale_divisor,
                     fp,
                 ) {
-                    Ok(st) => return (st, Some(body)),
+                    Ok(st) => {
+                        return CustomPlanProbeOutcome {
+                            status: st,
+                            raw_body: Some(body),
+                            failure_kind: None,
+                        };
+                    }
                     Err(e) => {
-                        return (
-                            error_status(
+                        return CustomPlanProbeOutcome {
+                            status: error_status(
                                 &plan.id,
                                 label,
                                 source.into(),
                                 sanitize_err_with_secret(&e, secret_clean),
                             ),
-                            Some(body),
-                        );
+                            raw_body: Some(body),
+                            failure_kind: Some(ProbeFailureKind::PostResponseOrParse),
+                        };
                     }
                 }
             }
-            Err(e) => {
-                return (
-                    error_status(
+            Err((kind, e)) => {
+                return CustomPlanProbeOutcome {
+                    status: error_status(
                         &plan.id,
                         label,
                         source.into(),
                         sanitize_err_with_secret(&e, secret_clean),
                     ),
-                    None,
-                );
+                    raw_body: None,
+                    failure_kind: Some(kind),
+                };
             }
         }
     }
@@ -2318,10 +2385,12 @@ async fn probe_custom_api_plan_with_body_inner(
         && is_base_like_url(&validated_url)
     {
         if let Some(key) = secret_clean {
-            let base = normalize_provider_base_url(Some(&validated_url), "https://api.siliconflow.cn");
+            let base =
+                normalize_provider_base_url(Some(&validated_url), "https://api.siliconflow.cn");
             let sf_url = format!("{}/v1/user/info", base);
-            if let Ok(body) = send_and_read_json(
+            match send_and_read_json_detailed(
                 client,
+                via_proxy,
                 &sf_url,
                 "GET",
                 "bearer",
@@ -2332,19 +2401,34 @@ async fn probe_custom_api_plan_with_body_inner(
             )
             .await
             {
-                if let Some(st) =
-                    parse_siliconflow_user_info(&plan.id, label, source, &body, fp.clone())
-                {
-                    return (st, Some(body));
+                Ok(body) => {
+                    if let Some(st) =
+                        parse_siliconflow_user_info(&plan.id, label, source, &body, fp.clone())
+                    {
+                        return CustomPlanProbeOutcome {
+                            status: st,
+                            raw_body: Some(body),
+                            failure_kind: None,
+                        };
+                    }
                 }
+                Err((ProbeFailureKind::ProxyPreSendConnect, msg)) => {
+                    return CustomPlanProbeOutcome {
+                        status: error_status(&plan.id, label, source.into(), msg),
+                        raw_body: None,
+                        failure_kind: Some(ProbeFailureKind::ProxyPreSendConnect),
+                    };
+                }
+                Err(_) => {}
             }
         }
     }
 
     // 2. If endpoint_url points to a specific API path (not just `/` or `/v1`), query it directly first
     if !is_base_like_url(&validated_url) {
-        match send_and_read_json(
+        match send_and_read_json_detailed(
             client,
+            via_proxy,
             &validated_url,
             &plan.http_method,
             &plan.auth_kind,
@@ -2362,15 +2446,18 @@ async fn probe_custom_api_plan_with_body_inner(
                     .contains("/dashboard/billing/subscription")
                 {
                     if let Ok(parsed) = reqwest::Url::parse(&validated_url) {
-                        if let Some(origin) = parsed.origin().ascii_serialization().strip_prefix("http") {
+                        if let Some(origin) =
+                            parsed.origin().ascii_serialization().strip_prefix("http")
+                        {
                             let origin_full = format!("http{}", origin);
                             let (start, end) = current_month_billing_dates();
                             let usage_url = format!(
                                 "{}/v1/dashboard/billing/usage?start_date={}&end_date={}",
                                 origin_full, start, end
                             );
-                            let usage_opt = send_and_read_json(
+                            let usage_opt = send_and_read_json_detailed(
                                 short_client,
+                                via_proxy,
                                 &usage_url,
                                 "GET",
                                 &plan.auth_kind,
@@ -2389,14 +2476,22 @@ async fn probe_custom_api_plan_with_body_inner(
                                 usage_opt.as_ref(),
                                 fp.clone(),
                             ) {
-                                return (st, Some(body));
+                                return CustomPlanProbeOutcome {
+                                    status: st,
+                                    raw_body: Some(body),
+                                    failure_kind: None,
+                                };
                             }
                         }
                     }
                 }
 
                 if let Some(st) = try_parse_known_json(plan, &body, source, fp.clone()) {
-                    return (st, Some(body));
+                    return CustomPlanProbeOutcome {
+                        status: st,
+                        raw_body: Some(body),
+                        failure_kind: None,
+                    };
                 }
 
                 // Fallback: generic JSON auto field detection
@@ -2429,29 +2524,36 @@ async fn probe_custom_api_plan_with_body_inner(
                     plan.scale_divisor,
                     fp,
                 ) {
-                    return (st, Some(body));
+                    return CustomPlanProbeOutcome {
+                        status: st,
+                        raw_body: Some(body),
+                        failure_kind: None,
+                    };
                 }
 
-                return (
-                    error_status(
+                return CustomPlanProbeOutcome {
+                    status: error_status(
                         &plan.id,
                         label,
                         source.into(),
-                        "接口已返回 JSON，但未能自动识别余额字段，请切换到 JSON 路径模式指定字段".into(),
+                        "接口已返回 JSON，但未能自动识别余额字段，请切换到 JSON 路径模式指定字段"
+                            .into(),
                     ),
-                    Some(body),
-                );
+                    raw_body: Some(body),
+                    failure_kind: Some(ProbeFailureKind::PostResponseOrParse),
+                };
             }
-            Err(e) => {
-                return (
-                    error_status(
+            Err((kind, e)) => {
+                return CustomPlanProbeOutcome {
+                    status: error_status(
                         &plan.id,
                         label,
                         source.into(),
                         sanitize_err_with_secret(&e, secret_clean),
                     ),
-                    None,
-                );
+                    raw_body: None,
+                    failure_kind: Some(kind),
+                };
             }
         }
     }
@@ -2459,13 +2561,63 @@ async fn probe_custom_api_plan_with_body_inner(
     // 3. Base URL multi-protocol auto-discovery
     let base = normalize_provider_base_url(Some(&validated_url), "");
     if base.is_empty() {
-        return (
-            error_status(&plan.id, label, source.into(), "站点基础地址无效".into()),
-            None,
-        );
+        return CustomPlanProbeOutcome {
+            status: error_status(&plan.id, label, source.into(), "站点基础地址无效".into()),
+            raw_body: None,
+            failure_kind: Some(ProbeFailureKind::SecurityOrValidation),
+        };
     }
 
-    // 3a. NewAPI / OneAPI (`/api/status` + `/api/usage/token/`)
+    let mut any_non_presend_activity = false;
+
+    // 3a. `/api/user/self` & NewAPI (`/api/status` + `/api/usage/token/`)
+    // 先通过带结构化分类的探测确认代理链路可达性，若代理连接本身未建立则立即返回 ProxyPreSendConnect，不重复轰炸死代理
+    let user_self_url = format!("{}/api/user/self", base);
+    match send_and_read_json_detailed(
+        short_client,
+        via_proxy,
+        &user_self_url,
+        "GET",
+        &plan.auth_kind,
+        plan.auth_header.as_deref(),
+        secret_clean,
+        &plan.extra_headers,
+        None,
+    )
+    .await
+    {
+        Ok(body) => {
+            any_non_presend_activity = true;
+            if let Some(st) = parse_newapi_or_user_self_json(
+                &plan.id,
+                label,
+                source,
+                &body,
+                plan.scale_divisor,
+                fp.clone(),
+            ) {
+                return CustomPlanProbeOutcome {
+                    status: st,
+                    raw_body: Some(body),
+                    failure_kind: None,
+                };
+            }
+        }
+        Err((ProbeFailureKind::ProxyPreSendConnect, msg)) => {
+            return CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, source.into(), msg),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyPreSendConnect),
+            };
+        }
+        Err((kind, _)) => {
+            if kind != ProbeFailureKind::ProxyPreSendConnect {
+                any_non_presend_activity = true;
+            }
+        }
+    }
+
+    // 3b. NewAPI / OneAPI (`/api/status` + `/api/usage/token/`)
     if plan.auth_kind == "bearer" {
         if let Some(key) = secret_clean {
             if let Ok(st) = probe_newapi_with_key_detailed(
@@ -2478,41 +2630,21 @@ async fn probe_custom_api_plan_with_body_inner(
             )
             .await
             {
-                return (st, None);
+                return CustomPlanProbeOutcome {
+                    status: st,
+                    raw_body: None,
+                    failure_kind: None,
+                };
             }
-        }
-    }
-
-    // 3b. `/api/user/self` (NewAPI / OneAPI user endpoint)
-    let user_self_url = format!("{}/api/user/self", base);
-    if let Ok(body) = send_and_read_json(
-        short_client,
-        &user_self_url,
-        "GET",
-        &plan.auth_kind,
-        plan.auth_header.as_deref(),
-        secret_clean,
-        &plan.extra_headers,
-        None,
-    )
-    .await
-    {
-        if let Some(st) = parse_newapi_or_user_self_json(
-            &plan.id,
-            label,
-            source,
-            &body,
-            plan.scale_divisor,
-            fp.clone(),
-        ) {
-            return (st, Some(body));
+            any_non_presend_activity = true;
         }
     }
 
     // 3c. OpenAI Billing (`/v1/dashboard/billing/subscription` + `usage`)
     let sub_url = format!("{}/v1/dashboard/billing/subscription", base);
-    if let Ok(sub_body) = send_and_read_json(
+    match send_and_read_json_detailed(
         short_client,
+        via_proxy,
         &sub_url,
         "GET",
         &plan.auth_kind,
@@ -2523,40 +2655,59 @@ async fn probe_custom_api_plan_with_body_inner(
     )
     .await
     {
-        let (start, end) = current_month_billing_dates();
-        let usage_url = format!(
-            "{}/v1/dashboard/billing/usage?start_date={}&end_date={}",
-            base, start, end
-        );
-        let usage_opt = send_and_read_json(
-            short_client,
-            &usage_url,
-            "GET",
-            &plan.auth_kind,
-            plan.auth_header.as_deref(),
-            secret_clean,
-            &plan.extra_headers,
-            None,
-        )
-        .await
-        .ok();
-        if let Some(st) = parse_openai_billing_json(
-            &plan.id,
-            label,
-            source,
-            &sub_body,
-            usage_opt.as_ref(),
-            fp.clone(),
-        ) {
-            return (st, Some(sub_body));
+        Ok(sub_body) => {
+            any_non_presend_activity = true;
+            let (start, end) = current_month_billing_dates();
+            let usage_url = format!(
+                "{}/v1/dashboard/billing/usage?start_date={}&end_date={}",
+                base, start, end
+            );
+            let usage_opt = send_and_read_json_detailed(
+                short_client,
+                via_proxy,
+                &usage_url,
+                "GET",
+                &plan.auth_kind,
+                plan.auth_header.as_deref(),
+                secret_clean,
+                &plan.extra_headers,
+                None,
+            )
+            .await
+            .ok();
+            if let Some(st) = parse_openai_billing_json(
+                &plan.id,
+                label,
+                source,
+                &sub_body,
+                usage_opt.as_ref(),
+                fp.clone(),
+            ) {
+                return CustomPlanProbeOutcome {
+                    status: st,
+                    raw_body: Some(sub_body),
+                    failure_kind: None,
+                };
+            }
+        }
+        Err((ProbeFailureKind::ProxyPreSendConnect, msg)) if !any_non_presend_activity => {
+            return CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, source.into(), msg),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyPreSendConnect),
+            };
+        }
+        Err(_) => {
+            any_non_presend_activity = true;
         }
     }
 
     // 3d. `/v1/credits` and `/api/v1/credits`
     for path in ["/v1/credits", "/api/v1/credits"] {
         let credits_url = format!("{}{}", base, path);
-        if let Ok(body) = send_and_read_json(
+        match send_and_read_json_detailed(
             short_client,
+            via_proxy,
             &credits_url,
             "GET",
             &plan.auth_kind,
@@ -2567,19 +2718,41 @@ async fn probe_custom_api_plan_with_body_inner(
         )
         .await
         {
-            if let Some(st) = parse_credits_json(&plan.id, label, source, &body, fp.clone()) {
-                return (st, Some(body));
+            Ok(body) => {
+                any_non_presend_activity = true;
+                if let Some(st) = parse_credits_json(&plan.id, label, source, &body, fp.clone()) {
+                    return CustomPlanProbeOutcome {
+                        status: st,
+                        raw_body: Some(body),
+                        failure_kind: None,
+                    };
+                }
+                if let Some(st) = try_parse_known_json(plan, &body, source, fp.clone()) {
+                    return CustomPlanProbeOutcome {
+                        status: st,
+                        raw_body: Some(body),
+                        failure_kind: None,
+                    };
+                }
             }
-            if let Some(st) = try_parse_known_json(plan, &body, source, fp.clone()) {
-                return (st, Some(body));
+            Err((ProbeFailureKind::ProxyPreSendConnect, msg)) if !any_non_presend_activity => {
+                return CustomPlanProbeOutcome {
+                    status: error_status(&plan.id, label, source.into(), msg),
+                    raw_body: None,
+                    failure_kind: Some(ProbeFailureKind::ProxyPreSendConnect),
+                };
+            }
+            Err(_) => {
+                any_non_presend_activity = true;
             }
         }
     }
 
     // 3e. `/v1/user/info` (SiliconFlow compatible)
     let user_info_url = format!("{}/v1/user/info", base);
-    if let Ok(body) = send_and_read_json(
+    match send_and_read_json_detailed(
         short_client,
+        via_proxy,
         &user_info_url,
         "GET",
         &plan.auth_kind,
@@ -2590,20 +2763,200 @@ async fn probe_custom_api_plan_with_body_inner(
     )
     .await
     {
-        if let Some(st) = parse_siliconflow_user_info(&plan.id, label, source, &body, fp.clone()) {
-            return (st, Some(body));
+        Ok(body) => {
+            if let Some(st) = parse_siliconflow_user_info(&plan.id, label, source, &body, fp.clone())
+            {
+                return CustomPlanProbeOutcome {
+                    status: st,
+                    raw_body: Some(body),
+                    failure_kind: None,
+                };
+            }
         }
+        Err((ProbeFailureKind::ProxyPreSendConnect, msg)) if !any_non_presend_activity => {
+            return CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, source.into(), msg),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyPreSendConnect),
+            };
+        }
+        Err(_) => {}
     }
 
-    (
-        error_status(
+    CustomPlanProbeOutcome {
+        status: error_status(
             &plan.id,
             label,
             source.into(),
             "未能自动探测到兼容的余额接口，请填写完整查额 URL 或粘贴浏览器 cURL 试测".into(),
         ),
-        None,
-    )
+        raw_body: None,
+        failure_kind: Some(ProbeFailureKind::PostResponseOrParse),
+    }
+}
+
+fn effective_custom_plan_http_method<'a>(
+    plan: &'a CustomApiPlanConfig,
+    validated_url: &str,
+) -> &'a str {
+    if plan.mode.trim().eq_ignore_ascii_case("auto") && is_base_like_url(validated_url) {
+        "GET"
+    } else if plan.http_method.trim().is_empty() {
+        "GET"
+    } else {
+        plan.http_method.trim()
+    }
+}
+
+/// 统一执行自定义套餐探测（自定义定时/手动刷新入口与手动试测入口共用同一 R5 四模式代理调度与 POST 禁重发护栏）。
+pub(crate) async fn execute_custom_plan_with_proxy_plan(
+    plan: &CustomApiPlanConfig,
+    secret_opt: Option<&str>,
+    proxy_plan: &ProbeProxyPlan,
+) -> CustomPlanProbeOutcome {
+    let label = if plan.label.trim().is_empty() {
+        plan.id.as_str()
+    } else {
+        plan.label.as_str()
+    };
+    let mode = plan.mode.trim().to_ascii_lowercase();
+    if mode == "browser_push" {
+        let mut st = make_status(
+            &plan.id,
+            label,
+            "unavailable",
+            false,
+            "browser_push".into(),
+            "unknown",
+        );
+        st.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
+        st.unavailable_reason = Some(
+            "等待网页桥扩展同步额度（打开控制台后点击扩展「同步当前页」或「自动同步此站」）"
+                .into(),
+        );
+        return CustomPlanProbeOutcome {
+            status: st,
+            raw_body: None,
+            failure_kind: None,
+        };
+    }
+
+    let validated_url = match validate_plan_probe_url(&plan.endpoint_url) {
+        Ok(u) => u,
+        Err(e) => {
+            let mut st = error_status(&plan.id, label, "custom_plan".into(), e);
+            if st.console_url.is_none() {
+                st.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
+            }
+            return CustomPlanProbeOutcome {
+                status: st,
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::SecurityOrValidation),
+            };
+        }
+    };
+
+    let secret_clean = secret_opt.map(str::trim).filter(|s| !s.is_empty());
+    if plan.auth_kind != "none" && secret_clean.is_none() {
+        let mut st = unconfigured(&plan.id, label);
+        st.error_message = Some("尚未配置凭据，请填写 API Key 或粘贴 cURL 导入".into());
+        if st.console_url.is_none() {
+            st.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
+        }
+        return CustomPlanProbeOutcome {
+            status: st,
+            raw_body: None,
+            failure_kind: None,
+        };
+    }
+
+    let target_is_loopback = is_loopback_url(&validated_url);
+    let build_safe_pair = |px: Option<&str>| -> Result<(reqwest::Client, reqwest::Client), String> {
+        let c = build_safe_plan_http_client(px, Duration::from_secs(6), LIMIT_TIMEOUT)?;
+        let sc = build_safe_plan_http_client(px, Duration::from_secs(2), Duration::from_secs(4))?;
+        Ok((c, sc))
+    };
+
+    if target_is_loopback {
+        return match build_safe_pair(None) {
+            Ok((cli, s_cli)) => {
+                probe_custom_api_plan_detailed(&cli, &s_cli, false, plan, secret_clean).await
+            }
+            Err(e) => CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, "custom_plan".into(), e),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyBlockedOrBuild),
+            },
+        };
+    }
+
+    match proxy_plan {
+        ProbeProxyPlan::BlockedExternal(cfg_err) => {
+            let mut st = error_status(
+                &plan.id,
+                label,
+                "custom_plan".into(),
+                cfg_err.user_message(),
+            );
+            if st.console_url.is_none() {
+                st.console_url = derive_console_url_from_endpoint(&plan.endpoint_url);
+            }
+            CustomPlanProbeOutcome {
+                status: st,
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyBlockedOrBuild),
+            }
+        }
+        ProbeProxyPlan::DirectOnly => match build_safe_pair(None) {
+            Ok((cli, s_cli)) => {
+                probe_custom_api_plan_detailed(&cli, &s_cli, false, plan, secret_clean).await
+            }
+            Err(e) => CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, "custom_plan".into(), e),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyBlockedOrBuild),
+            },
+        },
+        ProbeProxyPlan::ProxyStrict { proxy_url } => match build_safe_pair(Some(proxy_url)) {
+            Ok((cli, s_cli)) => {
+                probe_custom_api_plan_detailed(&cli, &s_cli, true, plan, secret_clean).await
+            }
+            Err(e) => CustomPlanProbeOutcome {
+                status: error_status(&plan.id, label, "custom_plan".into(), e),
+                raw_body: None,
+                failure_kind: Some(ProbeFailureKind::ProxyBlockedOrBuild),
+            },
+        },
+        ProbeProxyPlan::ProxyWithRestrictedAutoFallback { proxy_url } => {
+            let (cli, s_cli) = match build_safe_pair(Some(proxy_url)) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return CustomPlanProbeOutcome {
+                        status: error_status(&plan.id, label, "custom_plan".into(), e),
+                        raw_body: None,
+                        failure_kind: Some(ProbeFailureKind::ProxyBlockedOrBuild),
+                    };
+                }
+            };
+            let primary =
+                probe_custom_api_plan_detailed(&cli, &s_cli, true, plan, secret_clean).await;
+            let method = effective_custom_plan_http_method(plan, &validated_url);
+            let allow_direct_retry = primary.status.status == "error"
+                && primary.failure_kind.is_some_and(|fk| {
+                    should_allow_auto_direct_fallback(proxy_plan, false, method, fk)
+                });
+            if !allow_direct_retry {
+                return primary;
+            }
+            match build_safe_pair(None) {
+                Ok((d_cli, d_s_cli)) => {
+                    probe_custom_api_plan_detailed(&d_cli, &d_s_cli, false, plan, secret_clean)
+                        .await
+                }
+                Err(_) => primary,
+            }
+        }
+    }
 }
 
 /// Probes a single custom API plan according to its mode (`auto` | `json` | `browser_push`).
@@ -2613,9 +2966,9 @@ pub async fn probe_custom_api_plan(
     plan: &CustomApiPlanConfig,
     secret_opt: Option<&str>,
 ) -> LimitProviderStatus {
-    probe_custom_api_plan_with_body(client, short_client, plan, secret_opt)
+    probe_custom_api_plan_detailed(client, short_client, false, plan, secret_opt)
         .await
-        .0
+        .status
 }
 
 /// Tests a custom plan configuration (or parses `curl_text` first) and returns a redacted
@@ -2626,6 +2979,16 @@ pub async fn test_custom_api_plan_probe(
     secret_opt: Option<&str>,
     curl_text: Option<&str>,
     proxy_mode: &ProxyMode,
+) -> CustomPlanTestResult {
+    let proxy_plan = resolve_probe_proxy_plan_async(proxy_mode).await;
+    test_custom_api_plan_probe_with_proxy_plan(plan, secret_opt, curl_text, &proxy_plan).await
+}
+
+pub(crate) async fn test_custom_api_plan_probe_with_proxy_plan(
+    plan: &CustomApiPlanConfig,
+    secret_opt: Option<&str>,
+    curl_text: Option<&str>,
+    proxy_plan: &ProbeProxyPlan,
 ) -> CustomPlanTestResult {
     let mut effective_plan = plan.clone();
     if effective_plan.id.trim().is_empty() {
@@ -2677,63 +3040,14 @@ pub async fn test_custom_api_plan_probe(
         effective_plan.label = suggest_label_from_url(&effective_plan.endpoint_url);
     }
 
-    let pm = proxy_mode.clone();
-    let proxy_url = tokio::task::spawn_blocking(move || crate::infra::http::resolve_proxy_url(&pm))
-        .await
-        .ok()
-        .flatten();
-    let (client, short_client) = match (
-        build_safe_plan_http_client(proxy_url.as_deref(), Duration::from_secs(6), LIMIT_TIMEOUT),
-        build_safe_plan_http_client(proxy_url.as_deref(), Duration::from_secs(2), Duration::from_secs(4)),
-    ) {
-        (Ok(c), Ok(sc)) => (c, sc),
-        (Err(e), _) | (_, Err(e)) => {
-            let st = error_status(
-                &effective_plan.id,
-                &effective_plan.label,
-                "custom_plan".into(),
-                e.clone(),
-            );
-            return CustomPlanTestResult {
-                ok: false,
-                status: st,
-                parsed_draft: parsed_preview,
-                detected_fields: None,
-                raw_json_preview: None,
-                error_message: Some(e),
-            };
-        }
-    };
-
-    let (mut status, mut raw_body) = probe_custom_api_plan_with_body(
-        &client,
-        &short_client,
+    let outcome = execute_custom_plan_with_proxy_plan(
         &effective_plan,
         effective_secret.as_deref(),
+        proxy_plan,
     )
     .await;
-
-    if proxy_url.is_some()
-        && !is_loopback_url(&effective_plan.endpoint_url)
-        && status.status == "error"
-    {
-        if let (Ok(direct_cli), Ok(direct_short)) = (
-            build_safe_plan_http_client(None, Duration::from_secs(6), LIMIT_TIMEOUT),
-            build_safe_plan_http_client(None, Duration::from_secs(2), Duration::from_secs(4)),
-        ) {
-            let (retry_st, retry_body) = probe_custom_api_plan_with_body(
-                &direct_cli,
-                &direct_short,
-                &effective_plan,
-                effective_secret.as_deref(),
-            )
-            .await;
-            if retry_st.status != "error" || (raw_body.is_none() && retry_body.is_some()) {
-                status = retry_st;
-                raw_body = retry_body;
-            }
-        }
-    }
+    let status = outcome.status;
+    let raw_body = outcome.raw_body;
 
     let detected_fields = raw_body.as_ref().map(auto_detect_json_fields);
     let raw_json_preview = raw_body
@@ -3255,5 +3569,296 @@ mod tests {
             crate::monitor::limits::default_console_url_for("codex").as_deref(),
             Some("https://chatgpt.com/codex/settings/usage")
         );
+    }
+
+    #[tokio::test]
+    async fn r5_manual_test_entry_enforces_four_proxy_modes_post_no_retry_and_discovery_distinction() {
+        use crate::infra::http::{ProxyConfigError, ScopedTestDnsOverride};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Proxy server behavior selector:
+        // 0 = 200 valid SiliconFlow JSON
+        // 1 = 502 Bad Gateway
+        // 2 = 200 malformed JSON `{broken`
+        // 3 = 302 cross-host SSRF redirect
+        // 4 = drop body mid-stream (Content-Length mismatch)
+        // 5 = stall > 4.5s (ambiguous timeout)
+        // 6 = 404 Not Found (for base-URL multi-endpoint discovery test)
+        let proxy_behavior = Arc::new(AtomicUsize::new(0));
+        let wire_hits: Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let hits_px = Arc::clone(&wire_hits);
+        let beh_px = Arc::clone(&proxy_behavior);
+        let px_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_px);
+                let beh = beh_px.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let uri = parts.next().unwrap_or("").to_string();
+                    hits.lock().unwrap().push(("proxy".into(), method, uri));
+
+                    match beh {
+                        0 => {
+                            let body = r#"{"code":20000,"status":true,"data":{"totalBalance":"66.00"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        1 => {
+                            let body = r#"{"error":"bad gateway"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        2 => {
+                            let body = "{malformed_json";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        3 => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        4 => {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"partial\":";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            drop(sock);
+                        }
+                        5 => {
+                            tokio::time::sleep(Duration::from_secs(11)).await;
+                        }
+                        _ => {
+                            let body = r#"{"error":"not found"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let hits_dir = Arc::clone(&wire_hits);
+        let dir_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = direct_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_dir);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let uri = parts.next().unwrap_or("").to_string();
+                    hits.lock().unwrap().push(("direct".into(), method, uri));
+
+                    let body = r#"{"code":20000,"status":true,"data":{"totalBalance":"99.00"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ext_host = format!("r5-manual-{}.example.test", direct_addr.port());
+        let _dns_guard = ScopedTestDnsOverride::register(&ext_host, direct_addr);
+
+        let count_routes = || -> (usize, usize) {
+            let g = wire_hits.lock().unwrap();
+            let px = g.iter().filter(|(r, _, _)| r == "proxy").count();
+            let dir = g.iter().filter(|(r, _, _)| r == "direct").count();
+            (px, dir)
+        };
+
+        let get_plan = CustomApiPlanConfig {
+            id: "plan-r5-manual-get".into(),
+            label: "R5 Manual GET".into(),
+            mode: "auto".into(),
+            endpoint_url: format!("http://{}:{}/v1/user/info", ext_host, direct_addr.port()),
+            http_method: "GET".into(),
+            auth_kind: "bearer".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let post_plan = CustomApiPlanConfig {
+            id: "plan-r5-manual-post".into(),
+            label: "R5 Manual POST".into(),
+            mode: "auto".into(),
+            endpoint_url: format!("http://{}:{}/v1/quota/query", ext_host, direct_addr.port()),
+            http_method: "POST".into(),
+            request_body: Some(r#"{"scope":"month"}"#.into()),
+            auth_kind: "bearer".into(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. Direct -> proxy=0, direct=1
+        wire_hits.lock().unwrap().clear();
+        let r_direct = test_custom_api_plan_probe_with_proxy_plan(
+            &get_plan,
+            Some("sk-r5"),
+            None,
+            &ProbeProxyPlan::DirectOnly,
+        )
+        .await;
+        assert!(r_direct.ok);
+        assert_eq!(r_direct.status.native_balance, Some(99.0));
+        assert_eq!(count_routes(), (0, 1));
+
+        // 2. Custom invalid -> proxy=0, direct=0
+        wire_hits.lock().unwrap().clear();
+        let r_bad_custom = test_custom_api_plan_probe_with_proxy_plan(
+            &get_plan,
+            Some("sk-r5"),
+            None,
+            &ProbeProxyPlan::BlockedExternal(ProxyConfigError::InvalidCustomProxy("bad".into())),
+        )
+        .await;
+        assert!(!r_bad_custom.ok);
+        assert_eq!(count_routes(), (0, 0));
+
+        // 3. Custom dead proxy (ProxyStrict) -> proxy=0, direct=0 (NEVER falls back to direct!)
+        wire_hits.lock().unwrap().clear();
+        let r_dead_strict = test_custom_api_plan_probe_with_proxy_plan(
+            &get_plan,
+            Some("sk-r5"),
+            None,
+            &ProbeProxyPlan::ProxyStrict {
+                proxy_url: format!("http://{}", dead_proxy_addr),
+            },
+        )
+        .await;
+        assert!(!r_dead_strict.ok);
+        assert_eq!(count_routes(), (0, 0));
+
+        // 4. System missing proxy -> external blocked (0, 0), loopback exception still succeeds (0, 1)!
+        wire_hits.lock().unwrap().clear();
+        let sys_missing = ProbeProxyPlan::BlockedExternal(ProxyConfigError::SystemProxyNotConfigured);
+        let r_sys_ext = test_custom_api_plan_probe_with_proxy_plan(
+            &get_plan,
+            Some("sk-r5"),
+            None,
+            &sys_missing,
+        )
+        .await;
+        assert!(!r_sys_ext.ok);
+        assert_eq!(count_routes(), (0, 0));
+
+        let mut loopback_plan = get_plan.clone();
+        loopback_plan.endpoint_url = format!("http://127.0.0.1:{}/v1/user/info", direct_addr.port());
+        let r_sys_lo = test_custom_api_plan_probe_with_proxy_plan(
+            &loopback_plan,
+            Some("sk-r5"),
+            None,
+            &sys_missing,
+        )
+        .await;
+        assert!(r_sys_lo.ok);
+        assert_eq!(count_routes(), (0, 1));
+
+        // 5. Auto with dead proxy (pre-send connect error): GET allows 1 restricted direct retry; POST has 0 direct retries!
+        let auto_dead = ProbeProxyPlan::ProxyWithRestrictedAutoFallback {
+            proxy_url: format!("http://{}", dead_proxy_addr),
+        };
+        wire_hits.lock().unwrap().clear();
+        let r_auto_get = test_custom_api_plan_probe_with_proxy_plan(
+            &get_plan,
+            Some("sk-r5"),
+            None,
+            &auto_dead,
+        )
+        .await;
+        assert!(r_auto_get.ok);
+        assert_eq!(r_auto_get.status.native_balance, Some(99.0));
+        assert_eq!(count_routes(), (0, 1));
+
+        wire_hits.lock().unwrap().clear();
+        let r_auto_post = test_custom_api_plan_probe_with_proxy_plan(
+            &post_plan,
+            Some("sk-r5"),
+            None,
+            &auto_dead,
+        )
+        .await;
+        assert!(!r_auto_post.ok);
+        assert_eq!(count_routes(), (0, 0), "POST must NEVER auto-retry on direct route");
+
+        // 6. Auto with live proxy failing on HTTP 502 / bad JSON / SSRF redirect / dropped body / timeout -> direct=0!
+        let auto_live = ProbeProxyPlan::ProxyWithRestrictedAutoFallback {
+            proxy_url: format!("http://{}", proxy_addr),
+        };
+        for beh in [1usize, 2, 3, 4, 5] {
+            proxy_behavior.store(beh, Ordering::SeqCst);
+            wire_hits.lock().unwrap().clear();
+            let res = test_custom_api_plan_probe_with_proxy_plan(
+                &get_plan,
+                Some("sk-r5"),
+                None,
+                &auto_live,
+            )
+            .await;
+            assert!(!res.ok, "behavior {} expected error", beh);
+            let (px_c, dir_c) = count_routes();
+            assert_eq!(px_c, 1, "behavior {} expected 1 proxy hit", beh);
+            assert_eq!(dir_c, 0, "behavior {} must NOT trigger direct fallback", beh);
+        }
+
+        // 7. Auto base-URL multi-endpoint discovery with live proxy returning 404 -> probes multiple discovery paths via proxy, direct=0!
+        proxy_behavior.store(6, Ordering::SeqCst);
+        wire_hits.lock().unwrap().clear();
+        let mut base_disc_plan = get_plan.clone();
+        base_disc_plan.endpoint_url = format!("http://{}:{}/v1", ext_host, direct_addr.port());
+        let r_disc = test_custom_api_plan_probe_with_proxy_plan(
+            &base_disc_plan,
+            Some("sk-r5"),
+            None,
+            &auto_live,
+        )
+        .await;
+        assert!(!r_disc.ok);
+        let (px_disc, dir_disc) = count_routes();
+        assert!(px_disc >= 2, "expected multiple discovery endpoints queried via proxy, got {}", px_disc);
+        assert_eq!(dir_disc, 0, "multi-endpoint 404 discovery must NEVER replay on direct route");
+
+        px_srv.abort();
+        dir_srv.abort();
     }
 }

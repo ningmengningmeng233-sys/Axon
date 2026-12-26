@@ -1,6 +1,9 @@
 use crate::approval_flow::approval_payload_from_request;
 use crate::events::{emit_ball_state, EVENT_APPROVAL_REQUEST, EVENT_MONITOR_UPDATED};
-use crate::monitor::LimitProviderStatus;
+use crate::monitor::{
+    LimitProviderStatus, PlanPushOutcome, PlanPushRequest, PlanRevokeAckOutcome,
+    PlanRevokeAckRequest, PushPlanError,
+};
 use crate::native_host::NativeControlBackend;
 use crate::security::approval::{ApprovalGate, ApprovalRequest};
 use crate::state::AppRuntimeState;
@@ -39,9 +42,16 @@ impl NativeControlBackend for LingoNativeBackend {
             .unwrap_or("workspace")
             .to_string();
         let tok_snap = self.state.token_stats.snapshot();
+        let plan_revocations = self.state.monitor.list_pending_plan_revocations();
+        let plan_store_warning = self.state.monitor.pushed_store_warning();
         serde_json::json!({
             "pendingCount": self.state.approval_gate.pending_count(),
             "killSwitched": self.state.approval_gate.is_kill_switched(),
+            "capabilities": {
+                "plan_sync_v2": true,
+            },
+            "plan_revocations": plan_revocations,
+            "plan_store_warning": plan_store_warning,
             "workspace": {
                 "id": ws_id,
                 "name": ws_name,
@@ -116,6 +126,27 @@ impl NativeControlBackend for LingoNativeBackend {
             let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
         }
         Ok(updated_at_ms)
+    }
+
+    fn push_plan_quota_v2(
+        &self,
+        mut req: PlanPushRequest,
+    ) -> Result<PlanPushOutcome, PushPlanError> {
+        if req.status.updated_at_ms == 0 {
+            req.status.updated_at_ms = crate::monitor::limits::now_unix_ms();
+        }
+        let (outcome, snap) = self.state.monitor.push_plan_quota_with_meta(req)?;
+        if let Some(ref app) = self.app {
+            let _ = app.emit(EVENT_MONITOR_UPDATED, &snap);
+        }
+        Ok(outcome)
+    }
+
+    fn ack_plan_revocation(
+        &self,
+        req: PlanRevokeAckRequest,
+    ) -> Result<PlanRevokeAckOutcome, String> {
+        self.state.monitor.ack_plan_revocation(req)
     }
 
     fn handle_private_native_op(

@@ -285,6 +285,18 @@ pub(crate) fn cmd_ostr(
 }
 
 #[inline(never)]
+pub(crate) fn cmd_ostr_either(
+    message: &tauri::ipc::InvokeMessage<tauri::Wry>,
+    primary_key: &'static str,
+    alias_key: &'static str,
+) -> Result<Option<String>, tauri::ipc::InvokeError> {
+    if let Some(v) = cmd_ostr(message, primary_key)? {
+        return Ok(Some(v));
+    }
+    cmd_ostr(message, alias_key)
+}
+
+#[inline(never)]
 pub(crate) fn cmd_bool(
     message: &tauri::ipc::InvokeMessage<tauri::Wry>,
     key: &'static str,
@@ -300,6 +312,7 @@ macro_rules! cmd_val_expr {
     ($msg:ident, $cmd:literal, w) => { $crate::ipc::cmd_win(&$msg)? };
     ($msg:ident, $cmd:literal, (jstr $k:literal)) => { $crate::ipc::cmd_str(&$msg, $k)? };
     ($msg:ident, $cmd:literal, (jostr $k:literal)) => { $crate::ipc::cmd_ostr(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (jostr2 $k1:literal $k2:literal)) => { $crate::ipc::cmd_ostr_either(&$msg, $k1, $k2)? };
     ($msg:ident, $cmd:literal, (jbool $k:literal)) => { $crate::ipc::cmd_bool(&$msg, $k)? };
     ($msg:ident, $cmd:literal, (j $k:literal)) => { $crate::ipc::cmd_arg(&$msg, $k)? };
 }
@@ -335,6 +348,7 @@ macro_rules! cmd_async_expr {
     ($msg:ident, $cmd:literal, w) => { $crate::ipc::cmd_win(&$msg)? };
     ($msg:ident, $cmd:literal, (jstr $k:literal)) => { $crate::ipc::cmd_str(&$msg, $k)? };
     ($msg:ident, $cmd:literal, (jostr $k:literal)) => { $crate::ipc::cmd_ostr(&$msg, $k)? };
+    ($msg:ident, $cmd:literal, (jostr2 $k1:literal $k2:literal)) => { $crate::ipc::cmd_ostr_either(&$msg, $k1, $k2)? };
     ($msg:ident, $cmd:literal, (jbool $k:literal)) => { $crate::ipc::cmd_bool(&$msg, $k)? };
     ($msg:ident, $cmd:literal, (j $k:literal)) => { $crate::ipc::cmd_arg(&$msg, $k)? };
 }
@@ -454,7 +468,7 @@ pub(crate) fn invoke_handler(
             "refresh_limits" => async_arm!(invoke, "refresh_limits", AllowWin::MainOrDash, commands::refresh_limits, a, s, (jostr "providerId")),
             "set_limit_credential" => async_arm!(invoke, "set_limit_credential", AllowWin::MainOnly, commands::set_limit_credential, a, s, (jstr "providerId"), (jstr "secret"), (jostr "baseUrl")),
             "save_custom_api_plan" => async_arm!(invoke, "save_custom_api_plan", AllowWin::MainOnly, commands::save_custom_api_plan, a, s, (j "plan"), (jostr "secret"), (j "clearSecret"), (jostr "curlText")),
-            "delete_custom_api_plan" => async_arm!(invoke, "delete_custom_api_plan", AllowWin::MainOnly, commands::delete_custom_api_plan, a, s, (jstr "planId")),
+            "delete_custom_api_plan" => async_arm!(invoke, "delete_custom_api_plan", AllowWin::MainOnly, commands::delete_custom_api_plan, a, s, (jstr "planId"), (jostr "source"), (jostr2 "bindingId" "binding_id")),
             "test_custom_api_plan" => async_arm!(invoke, "test_custom_api_plan", AllowWin::MainOnly, commands::test_custom_api_plan, s, (j "plan"), (jostr "secret"), (jostr "curlText")),
             "discover_fingerprint_endpoints" => async_arm!(invoke, "discover_fingerprint_endpoints", AllowWin::DashOnly, commands::discover_fingerprint_endpoints),
             "list_fingerprint_models" => async_arm!(invoke, "list_fingerprint_models", AllowWin::DashOnly, commands::list_fingerprint_models, s, (j "request")),

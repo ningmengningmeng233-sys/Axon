@@ -6,7 +6,10 @@
 use crate::config::atomic_write_bytes;
 use crate::hub::HubActionResult;
 use crate::mcp::owner_notes::OwnerNoteItem;
-use crate::monitor::{LimitProviderStatus, LimitWindowItem};
+use crate::monitor::{
+    LimitProviderStatus, LimitWindowItem, PlanPushOutcome, PlanPushRequest, PlanRevokeAckOutcome,
+    PlanRevokeAckRequest, PushPlanError,
+};
 use crate::security::approval::{ApprovalKind, ApprovalRequest};
 use crate::security::cmd_guard::RiskLevel;
 use crate::AppError;
@@ -76,6 +79,32 @@ pub trait NativeControlBackend: Send + Sync + 'static {
     /// 写入网页桥扩展推送的脱敏网页套餐额度快照，返回更新时间戳（毫秒）。
     fn push_plan_quota(&self, _status: LimitProviderStatus) -> Result<u64, String> {
         Err("当前环境未启用套餐额度推送写入".to_string())
+    }
+    /// v2 套餐额度推送（支持 `binding_id`、`seq`、`explicit_bind` 与撤销墓碑拦截）。
+    fn push_plan_quota_v2(&self, req: PlanPushRequest) -> Result<PlanPushOutcome, PushPlanError> {
+        let provider_id = req.status.id.clone();
+        let binding_id = req
+            .binding_id
+            .unwrap_or_else(|| format!("legacy-v1-{}", provider_id));
+        let seq = req.seq.unwrap_or(1).max(1);
+        let ts = self
+            .push_plan_quota(req.status)
+            .map_err(PushPlanError::InvalidRequest)?;
+        Ok(PlanPushOutcome {
+            binding_id,
+            provider_id,
+            seq,
+            updated_at_ms: ts,
+            evicted_provider_ids: Vec::new(),
+            commit_version: 1,
+        })
+    }
+    /// 确认网页桥扩展侧已执行停采与撤销墓碑对账回执。
+    fn ack_plan_revocation(
+        &self,
+        _req: PlanRevokeAckRequest,
+    ) -> Result<PlanRevokeAckOutcome, String> {
+        Err("当前环境未启用套餐撤销回执写入".to_string())
     }
     fn handle_private_native_op(&self, _op: &str, _payload: Value) -> Result<Value, String> {
         Err("当前扩展功能未启用".to_string())
@@ -344,6 +373,29 @@ pub fn normalize_dashboard_data(mut data: Value) -> Value {
                 notes.drain(..).map(normalize_owner_note_value).collect();
             *notes = normalized;
         }
+        let is_offline = map
+            .get("service")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            == Some("offline");
+        if !is_offline {
+            match map.get_mut("capabilities") {
+                Some(Value::Object(caps)) => {
+                    caps.entry("plan_sync_v2".to_string())
+                        .or_insert(Value::Bool(true));
+                }
+                _ => {
+                    map.insert(
+                        "capabilities".to_string(),
+                        json!({ "plan_sync_v2": true }),
+                    );
+                }
+            }
+            if !map.get("plan_revocations").is_some_and(Value::is_array) {
+                map.insert("plan_revocations".to_string(), json!([]));
+            }
+        }
     }
     data
 }
@@ -398,6 +450,7 @@ pub fn is_allowed_v1_native_op(op: &str) -> bool {
                 | "notes.enqueue"
                 | "notes.cancel"
                 | "plan_sync.push"
+                | "plan_sync.ack_revoke"
         )
 }
 
@@ -579,6 +632,187 @@ fn parse_plan_sync_push_payload(
     })
 }
 
+fn parse_optional_u64_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = val.as_u64() {
+        return Ok(Some(n));
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+            return Ok(Some(f as u64));
+        }
+    }
+    Err(format!("{} 必须为非负整数", key))
+}
+
+fn parse_optional_string_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        _ => Err(format!("{} 必须为字符串", key)),
+    }
+}
+
+fn parse_plan_sync_push_request(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<PlanPushRequest, String> {
+    let status = parse_plan_sync_push_payload(obj)?;
+    let binding_id = parse_optional_string_field(obj, "binding_id")?;
+    if let Some(ref bid) = binding_id {
+        if !crate::monitor::pushed_store::is_valid_binding_id(bid) {
+            return Err(
+                "binding_id 格式无效：仅允许 1-96 字符的 ASCII 字母、数字、-、_、.、:".into(),
+            );
+        }
+    }
+    let seq = parse_optional_u64_field(obj, "seq")?;
+    let explicit_bind = match obj.get("explicit_bind") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("explicit_bind 必须为布尔值".into()),
+    };
+
+    let raw_origin = match parse_optional_string_field(obj, "origin")? {
+        Some(o) => Some(o),
+        None => parse_optional_string_field(obj, "source_origin")?,
+    };
+    let explicit_origin = match raw_origin {
+        Some(ref raw) => Some(
+            crate::monitor::pushed_store::normalize_plan_origin(Some(raw), None, None)
+                .ok_or_else(|| "origin 格式无效或协议不受信任".to_string())?,
+        ),
+        None => None,
+    };
+
+    let source_host = obj
+        .get("source_host")
+        .and_then(Value::as_str)
+        .and_then(crate::monitor::pushed_store::normalize_host_str);
+    let origin = explicit_origin.or_else(|| {
+        crate::monitor::pushed_store::normalize_plan_origin(
+            None,
+            status.console_url.as_deref(),
+            source_host.as_deref(),
+        )
+    });
+
+    Ok(PlanPushRequest {
+        status,
+        binding_id,
+        seq,
+        explicit_bind,
+        origin,
+        source_host,
+    })
+}
+
+fn parse_plan_sync_ack_revoke_request(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<PlanRevokeAckRequest, String> {
+    let binding_id = parse_optional_string_field(obj, "binding_id")?;
+    if let Some(ref bid) = binding_id {
+        if !crate::monitor::pushed_store::is_valid_binding_id(bid) {
+            return Err("binding_id 格式无效".into());
+        }
+    }
+    let provider_id = parse_optional_string_field(obj, "provider_id")?
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(ref pid) = provider_id {
+        if !crate::config::is_valid_plan_provider_id(pid) {
+            return Err("provider_id 格式无效".into());
+        }
+    }
+    let origin = match parse_optional_string_field(obj, "origin")? {
+        Some(raw) => Some(
+            crate::monitor::pushed_store::normalize_plan_origin(Some(&raw), None, None)
+                .ok_or_else(|| "origin 格式无效".to_string())?,
+        ),
+        None => None,
+    };
+    let revocation_version = parse_optional_u64_field(obj, "revocation_version")?.unwrap_or(0);
+    if revocation_version == 0
+        && binding_id.is_none()
+        && provider_id.is_none()
+        && origin.is_none()
+    {
+        return Err("缺少有效的 revocation_version 或绑定标识".into());
+    }
+    let Some(stopped) = obj.get("stopped").and_then(Value::as_bool) else {
+        return Err("缺少有效的布尔型 stopped 字段".into());
+    };
+    let permission_state = parse_optional_string_field(obj, "permission_state")?;
+
+    Ok(PlanRevokeAckRequest {
+        binding_id,
+        provider_id,
+        origin,
+        revocation_version,
+        stopped,
+        permission_state,
+    })
+}
+
+fn native_push_plan_error(err: PushPlanError) -> Value {
+    match err {
+        PushPlanError::BindingRevoked {
+            revocation_version,
+            binding_id,
+            provider_id,
+            origin,
+            message,
+        } => json!({
+            "v": 1,
+            "ok": false,
+            "error": {
+                "code": "binding_revoked",
+                "message": message,
+                "revocation_version": revocation_version,
+                "binding_id": binding_id,
+                "provider_id": provider_id,
+                "origin": origin,
+            }
+        }),
+        PushPlanError::UpgradeRequired { message } => native_error("upgrade_required", &message),
+        PushPlanError::StaleSequence {
+            current_seq,
+            incoming_seq,
+            message,
+        } => json!({
+            "v": 1,
+            "ok": false,
+            "error": {
+                "code": "stale_seq",
+                "message": message,
+                "current_seq": current_seq,
+                "incoming_seq": incoming_seq,
+            }
+        }),
+        PushPlanError::Storage(message) => native_error("storage_error", &message),
+        PushPlanError::InvalidRequest(message) => native_error("invalid_request", &message),
+    }
+}
+
 pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) -> Value {
     let Some(obj) = req.as_object() else {
         return native_error("invalid_request", "请求必须为 JSON 对象");
@@ -687,15 +921,32 @@ pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) 
             }))
         }
         "plan_sync.push" => {
-            let status = match parse_plan_sync_push_payload(obj) {
-                Ok(st) => st,
+            let push_req = match parse_plan_sync_push_request(obj) {
+                Ok(r) => r,
                 Err(msg) => return native_error("invalid_request", &msg),
             };
-            let provider_id = status.id.clone();
-            match backend.push_plan_quota(status) {
-                Ok(updated_at_ms) => native_ok(json!({
-                    "provider_id": provider_id,
-                    "updated_at_ms": updated_at_ms,
+            match backend.push_plan_quota_v2(push_req) {
+                Ok(outcome) => native_ok(json!({
+                    "provider_id": outcome.provider_id,
+                    "updated_at_ms": outcome.updated_at_ms,
+                    "binding_id": outcome.binding_id,
+                    "seq": outcome.seq,
+                })),
+                Err(err) => native_push_plan_error(err),
+            }
+        }
+        "plan_sync.ack_revoke" => {
+            let ack_req = match parse_plan_sync_ack_revoke_request(obj) {
+                Ok(r) => r,
+                Err(msg) => return native_error("invalid_request", &msg),
+            };
+            match backend.ack_plan_revocation(ack_req) {
+                Ok(out) => native_ok(json!({
+                    "acknowledged": out.matched,
+                    "acked": out.acked,
+                    "revocation_version": out.revocation_version,
+                    "stopped": out.stopped,
+                    "permission_state": out.permission_state,
                 })),
                 Err(msg) => native_error("invalid_request", &msg),
             }
@@ -2076,5 +2327,290 @@ mod tests {
             stored[2].console_url.as_deref(),
             Some("http://127.0.0.1:3000/panel?tab=usage")
         );
+    }
+
+    #[test]
+    fn r3_bidirectional_revocation_capability_rebind_seq_and_legacy_rejection_end_to_end() {
+        struct StoreBackedNativeBackend {
+            engine: crate::monitor::MonitorEngine,
+        }
+
+        impl NativeControlBackend for StoreBackedNativeBackend {
+            fn dashboard_data(&self) -> Value {
+                json!({
+                    "service": { "state": "ready" },
+                    "capabilities": { "plan_sync_v2": true },
+                    "plan_revocations": self.engine.list_pending_plan_revocations(),
+                })
+            }
+            fn list_pending_approvals(&self) -> Vec<ApprovalRequest> {
+                Vec::new()
+            }
+            fn is_hard_redline_request(&self, _req: &ApprovalRequest) -> bool {
+                false
+            }
+            fn resolve_approval_decision(&self, _id: &str, _approved: bool) -> bool {
+                false
+            }
+            fn stop_call(&self, _id: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn enqueue_note(
+                &self,
+                _client_tag: Option<&str>,
+                text: String,
+                mode: &str,
+                from: &str,
+            ) -> Value {
+                json!({ "id": "n1", "text": text, "mode": mode, "from": from })
+            }
+            fn cancel_note(&self, _id: &str) -> bool {
+                false
+            }
+            fn push_plan_quota_v2(
+                &self,
+                req: PlanPushRequest,
+            ) -> Result<PlanPushOutcome, PushPlanError> {
+                self.engine.push_plan_quota_with_meta(req).map(|(o, _)| o)
+            }
+            fn ack_plan_revocation(
+                &self,
+                req: PlanRevokeAckRequest,
+            ) -> Result<PlanRevokeAckOutcome, String> {
+                self.engine.ack_plan_revocation(req)
+            }
+        }
+
+        // Verify all public v1 ops + plan_sync.ack_revoke remain allowed
+        for op in [
+            "dashboard.get",
+            "approvals.list",
+            "approvals.decide",
+            "calls.stop",
+            "notes.enqueue",
+            "notes.cancel",
+            "plan_sync.push",
+            "plan_sync.ack_revoke",
+        ] {
+            assert!(is_allowed_v1_native_op(op), "expected allowed op: {}", op);
+        }
+
+        let backend = StoreBackedNativeBackend {
+            engine: crate::monitor::MonitorEngine::new_in_memory(crate::config::CurrencyCode::CNY),
+        };
+
+        // 1. dashboard.get exposes capabilities.plan_sync_v2 = true and empty plan_revocations
+        let dash0 = dispatch_native_request(&json!({"v": 1, "op": "dashboard.get"}), &backend);
+        assert_eq!(dash0["ok"], true);
+        assert_eq!(dash0["data"]["capabilities"]["plan_sync_v2"], true);
+        assert_eq!(dash0["data"]["plan_revocations"], json!([]));
+
+        // 2. Ordinary push with uncreated binding_id (explicit_bind = false) cannot create authorization
+        let unauth_push = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign",
+                "source_host": "open-design.ai",
+                "console_url": "https://open-design.ai/cloud/dashboard",
+                "binding_id": "bind_never_created",
+                "seq": 1,
+                "explicit_bind": false,
+                "windows": [{ "label": "7d", "used_percent": 20.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(unauth_push["ok"], false);
+
+        // 3. Explicit bind issues desktop binding_id `b1`, accepts monotonic seq, rejects stale seq
+        let bind1 = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign",
+                "source_host": "open-design.ai",
+                "console_url": "https://open-design.ai/cloud/dashboard",
+                "seq": 2,
+                "explicit_bind": true,
+                "windows": [{ "label": "7d", "used_percent": 25.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(bind1["ok"], true);
+        let b1 = bind1["data"]["binding_id"]
+            .as_str()
+            .expect("binding_id issued")
+            .to_string();
+        assert!(!b1.is_empty());
+        assert_eq!(bind1["data"]["seq"], 2);
+
+        let stale_seq = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign",
+                "source_host": "open-design.ai",
+                "binding_id": b1,
+                "seq": 1,
+                "windows": [{ "label": "7d", "used_percent": 10.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(stale_seq["ok"], false);
+        assert_eq!(stale_seq["error"]["code"], "stale_seq");
+
+        // 4. Legacy push without binding_id cannot overwrite an active v2 binding
+        let v1_conflict = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign Old",
+                "source_host": "open-design.ai",
+                "windows": [{ "label": "7d", "used_percent": 50.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(v1_conflict["ok"], false);
+        assert_eq!(v1_conflict["error"]["code"], "upgrade_required");
+
+        // 5. Desktop deletes webplan-od -> dashboard.get publishes revocation notice (revocation_version = 1)
+        backend
+            .engine
+            .revoke_pushed_plan_binding("webplan-od", Some(&b1), None)
+            .expect("desktop revoke");
+
+        let dash1 = dispatch_native_request(&json!({"v": 1, "op": "dashboard.get"}), &backend);
+        let revs = dash1["data"]["plan_revocations"].as_array().unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0]["binding_id"], b1);
+        assert_eq!(revs[0]["provider_id"], "webplan-od");
+        assert_eq!(revs[0]["origin"], "https://open-design.ai");
+        assert_eq!(revs[0]["revocation_version"], 1);
+
+        // 6. Both v2 ordinary push (`binding_id = b1`) AND legacy push (no `binding_id`) are rejected with `binding_revoked`!
+        let push_revoked_v2 = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign",
+                "source_host": "open-design.ai",
+                "binding_id": b1,
+                "seq": 3,
+                "windows": [{ "label": "7d", "used_percent": 30.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(push_revoked_v2["ok"], false);
+        assert_eq!(push_revoked_v2["error"]["code"], "binding_revoked");
+        assert_eq!(push_revoked_v2["error"]["revocation_version"], 1);
+        assert_eq!(push_revoked_v2["error"]["binding_id"], b1);
+
+        let push_revoked_legacy = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign",
+                "source_host": "open-design.ai",
+                "windows": [{ "label": "7d", "used_percent": 30.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(push_revoked_legacy["ok"], false);
+        assert_eq!(push_revoked_legacy["error"]["code"], "binding_revoked");
+        assert_eq!(push_revoked_legacy["error"]["revocation_version"], 1);
+        assert!(push_revoked_legacy["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("升级"));
+
+        // 7. ack_revoke with stopped=false keeps notice pending; stopped=true clears pending list while tombstone still blocks b1!
+        let ack_partial = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.ack_revoke",
+                "binding_id": b1,
+                "provider_id": "webplan-od",
+                "origin": "https://open-design.ai",
+                "revocation_version": 1,
+                "stopped": false,
+                "permission_state": "retained"
+            }),
+            &backend,
+        );
+        assert_eq!(ack_partial["ok"], true);
+        assert_eq!(ack_partial["data"]["acked"], false);
+        assert_eq!(backend.engine.list_pending_plan_revocations().len(), 1);
+
+        let ack_done = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.ack_revoke",
+                "binding_id": b1,
+                "provider_id": "webplan-od",
+                "origin": "https://open-design.ai",
+                "revocation_version": 1,
+                "stopped": true,
+                "permission_state": "removed"
+            }),
+            &backend,
+        );
+        assert_eq!(ack_done["ok"], true);
+        assert_eq!(ack_done["data"]["acknowledged"], true);
+        assert_eq!(ack_done["data"]["acked"], true);
+        assert!(backend.engine.list_pending_plan_revocations().is_empty());
+
+        // 8. Explicit rebind (`explicit_bind: true`) mints a brand-new `b2 != b1`, and late ack for `b1` never harms `b2`!
+        let bind2 = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign Rebound",
+                "source_host": "open-design.ai",
+                "console_url": "https://open-design.ai/cloud/dashboard",
+                "binding_id": b1,
+                "seq": 1,
+                "explicit_bind": true,
+                "windows": [{ "label": "7d", "used_percent": 12.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(bind2["ok"], true);
+        let b2 = bind2["data"]["binding_id"].as_str().unwrap().to_string();
+        assert_ne!(b2, b1);
+
+        let late_ack = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.ack_revoke",
+                "binding_id": b1,
+                "revocation_version": 1,
+                "stopped": true,
+                "permission_state": "removed"
+            }),
+            &backend,
+        );
+        assert_eq!(late_ack["ok"], true);
+
+        let update_b2 = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "plan_sync.push",
+                "provider_id": "webplan-od",
+                "label": "OpenDesign Rebound",
+                "source_host": "open-design.ai",
+                "binding_id": b2,
+                "seq": 2,
+                "windows": [{ "label": "7d", "used_percent": 15.0 }]
+            }),
+            &backend,
+        );
+        assert_eq!(update_b2["ok"], true);
     }
 }

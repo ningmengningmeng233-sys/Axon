@@ -8,13 +8,20 @@ pub mod daily_spend;
 pub mod export;
 pub mod limits;
 pub mod ports;
+pub mod pushed_store;
 pub mod task_watchdog;
 pub mod tokscale;
 pub use lingo_core::zcode_discovery;
 
-use crate::config::{AppConfig, CurrencyCode, UsagePeriodKey};
+use crate::config::{AppConfig, CurrencyCode, CustomApiPlanConfig, UsagePeriodKey};
 pub use crate::monitor::daily_spend::{
     DailySpendChannelRecord, DailySpendDisk, DailySpendSnapshot, DailySpendTracker,
+};
+pub use crate::monitor::pushed_store::{
+    DiskPushedStoreIo, FnPushedStoreIo, InMemoryPushedStoreIo, PlanPushOutcome, PlanPushRequest,
+    PlanRevocationNotice, PlanRevocationRecord, PlanRevokeAckOutcome, PlanRevokeAckRequest,
+    PlanRevokeOutcome, PushedPlanBinding, PushedPlanStore, PushedStoreIo, PushedStoreLoadState,
+    PushPlanError, RawStoreRead, MAX_PUSHED_PLANS,
 };
 use crate::monitor::limits::{default_unconfigured_limits, now_unix_ms, sort_limits_soonest_first};
 use crate::monitor::ports::ExternalUsageSource;
@@ -44,7 +51,6 @@ const RATE_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_DAILY_HISTORY_DAYS: usize = 370;
 const MAX_CONSOLE_URL_LEN: usize = 512;
 const MAX_RAW_CONSOLE_URL_LEN: usize = 2048;
-const MAX_PUSHED_PLANS: usize = 32;
 const PUSHED_PLANS_FILE: &str = "pushed_plans.json";
 
 const EXCHANGE_RATE_SOURCES: &[&str] = &[
@@ -401,61 +407,110 @@ struct PersistedMonitorRecords {
     coverage_by_source: HashMap<String, RecordCoverageRange>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct PersistedPushedPlans {
-    version: u32,
-    items: Vec<LimitProviderStatus>,
+/// 标识一次异步额度探针刷新的代次与作用范围，用于统一提交器拦截旧刷新晚到。
+#[derive(Debug, Clone)]
+pub struct LimitsRefreshTicket {
+    started_gen: u64,
+    target_provider: Option<String>,
 }
 
-fn sanitize_pushed_plan_entry(mut lim: LimitProviderStatus) -> Option<LimitProviderStatus> {
-    let norm_id = lim.id.trim().to_ascii_lowercase();
-    if !crate::config::is_valid_plan_provider_id(&norm_id) {
-        return None;
+fn build_browser_push_waiting_placeholder(plan: &CustomApiPlanConfig) -> LimitProviderStatus {
+    let label = if plan.label.trim().is_empty() {
+        plan.id.as_str()
+    } else {
+        plan.label.as_str()
+    };
+    LimitProviderStatus {
+        id: plan.id.clone(),
+        label: label.to_string(),
+        status: "unavailable".to_string(),
+        plan_label: None,
+        windows: Vec::new(),
+        error_message: None,
+        updated_at_ms: now_unix_ms(),
+        has_credential: false,
+        credential_source: "browser_push".to_string(),
+        unavailable_reason: Some(
+            "等待网页桥扩展同步额度（打开控制台后点击扩展「同步当前页」或「自动同步此站」）"
+                .to_string(),
+        ),
+        billing_mode: "unknown".to_string(),
+        native_balance: None,
+        native_currency: None,
+        console_url: crate::monitor::limits::custom_plans::derive_console_url_from_endpoint(
+            &plan.endpoint_url,
+        ),
+        cred_fingerprint: None,
     }
-    if lim.credential_source != "browser_push" || lim.status != "ok" {
-        return None;
-    }
-    lim.id = norm_id;
-    lim.console_url = lim.console_url.take().and_then(|u| sanitize_console_url(&u));
-    lim.cred_fingerprint = None;
-    Some(lim)
 }
 
-fn load_pushed_plans_from_disk(path: &Path) -> Option<HashMap<String, LimitProviderStatus>> {
-    if !path.is_file() {
-        return None;
-    }
-    let raw = fs::read_to_string(path).ok()?;
-    let raw_items: Vec<LimitProviderStatus> =
-        if let Ok(wrapped) = serde_json::from_slice::<PersistedPushedPlans>(raw.as_bytes()) {
-            wrapped.items
-        } else if let Ok(list) = serde_json::from_slice::<Vec<LimitProviderStatus>>(raw.as_bytes()) {
-            list
-        } else {
-            return None;
-        };
-
-    let mut cleaned: Vec<LimitProviderStatus> = raw_items
+/// 纯投影函数：剥离任何陈旧 `browser_push` 条目，仅按权威 `pushed_active` 与最新 `configured_plans` 重建网页卡与等待占位。
+/// 绝不覆写任何非 `browser_push` 直连/内置/DSH 探针结果。
+fn project_authoritative_pushed_cards(
+    non_push_limits: Vec<LimitProviderStatus>,
+    pushed_active: Vec<LimitProviderStatus>,
+    configured_plans: Option<&[CustomApiPlanConfig]>,
+    fallback_unconfigured_placeholders: Vec<LimitProviderStatus>,
+    tombstoned_ids: &HashSet<String>,
+) -> Vec<LimitProviderStatus> {
+    let mut out = non_push_limits;
+    let occupied_non_push_ids: HashSet<String> = out.iter().map(|l| l.id.clone()).collect();
+    let mut pushed_map: HashMap<String, LimitProviderStatus> = pushed_active
         .into_iter()
-        .filter_map(sanitize_pushed_plan_entry)
+        .filter(|p| {
+            crate::config::is_valid_plan_provider_id(&p.id) && !occupied_non_push_ids.contains(&p.id)
+        })
+        .map(|p| (p.id.clone(), p))
         .collect();
-    cleaned.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let mut map = HashMap::new();
-    for item in cleaned {
-        if map.contains_key(&item.id) {
-            continue;
+
+    if let Some(plans) = configured_plans {
+        let mut seen_bp_ids = HashSet::new();
+        for plan in plans {
+            if !plan.enabled
+                || !crate::config::is_valid_plan_provider_id(&plan.id)
+                || !plan.mode.eq_ignore_ascii_case("browser_push")
+                || occupied_non_push_ids.contains(&plan.id)
+                || !seen_bp_ids.insert(plan.id.clone())
+            {
+                continue;
+            }
+            if let Some(mut active) = pushed_map.remove(&plan.id) {
+                if active.label.trim().is_empty() && !plan.label.trim().is_empty() {
+                    active.label = plan.label.clone();
+                }
+                if active.console_url.is_none() {
+                    active.console_url =
+                        crate::monitor::limits::custom_plans::derive_console_url_from_endpoint(
+                            &plan.endpoint_url,
+                        );
+                }
+                out.push(active);
+            } else {
+                out.push(build_browser_push_waiting_placeholder(plan));
+            }
         }
-        if map.len() >= MAX_PUSHED_PLANS {
-            break;
+    } else {
+        for mut ph in fallback_unconfigured_placeholders {
+            if !crate::config::is_valid_plan_provider_id(&ph.id)
+                || occupied_non_push_ids.contains(&ph.id)
+            {
+                continue;
+            }
+            if let Some(mut active) = pushed_map.remove(&ph.id) {
+                if active.console_url.is_none() {
+                    active.console_url = ph.console_url.take();
+                }
+                out.push(active);
+            } else if !tombstoned_ids.contains(&ph.id) {
+                out.push(ph);
+            }
         }
-        map.insert(item.id.clone(), item);
     }
-    Some(map)
+
+    let mut remaining: Vec<LimitProviderStatus> = pushed_map.into_values().collect();
+    remaining.sort_by(|a, b| a.id.cmp(&b.id));
+    out.extend(remaining);
+    out
 }
 
 fn records_cache_path_for(cache_path: &Path) -> PathBuf {
@@ -499,8 +554,13 @@ pub struct MonitorEngine {
     first_scan_done: AtomicBool,
     pending_force_rescan: AtomicBool,
     webquota_usage: RwLock<Option<Arc<dyn ExternalUsageSource>>>,
-    pushed_plan_limits: Mutex<HashMap<String, LimitProviderStatus>>,
-    pushed_plans_persist_lock: Mutex<()>,
+    pushed_store: Arc<PushedPlanStore>,
+    limits_commit_lock: Mutex<()>,
+    refresh_seq: AtomicU64,
+    provider_committed_gen: Mutex<HashMap<String, u64>>,
+    configured_custom_plans: RwLock<Option<Vec<CustomApiPlanConfig>>>,
+    cache_persist_lock: Mutex<u64>,
+    cache_version_seq: AtomicU64,
 }
 
 impl MonitorEngine {
@@ -509,6 +569,21 @@ impl MonitorEngine {
         data_dir: Option<PathBuf>,
         cache_path: Option<PathBuf>,
         currency: CurrencyCode,
+    ) -> Self {
+        let pushed_plans_path = data_dir.as_ref().map(|d| d.join(PUSHED_PLANS_FILE));
+        let store_io: Arc<dyn PushedStoreIo> = match pushed_plans_path {
+            Some(ref path) => Arc::new(DiskPushedStoreIo::new(path.clone())),
+            None => Arc::new(InMemoryPushedStoreIo),
+        };
+        Self::new_with_pushed_store_io(exe_dir, data_dir, cache_path, currency, store_io)
+    }
+
+    pub fn new_with_pushed_store_io(
+        exe_dir: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        cache_path: Option<PathBuf>,
+        currency: CurrencyCode,
+        store_io: Arc<dyn PushedStoreIo>,
     ) -> Self {
         let mut initial_snap = cache_path
             .as_ref()
@@ -549,9 +624,6 @@ impl MonitorEngine {
             .and_then(|p| p.clients.iter().find(|c| c.id == "lingoball"))
             .map(|c| c.total_tokens)
             .unwrap_or(0);
-        let today_cost_usd = effective_today_estimated_usd(&initial_snap.periods, initial_lb_tokens);
-        initial_snap.daily_spend =
-            tracker.snapshot_for_date(&today_date, today_cost_usd, initial_rate.usd_to_cny);
 
         let records_path = cache_path.as_ref().map(|p| records_cache_path_for(p));
         let persisted_records = records_path
@@ -570,43 +642,34 @@ impl MonitorEngine {
             lim.console_url = lim.console_url.take().and_then(|u| sanitize_console_url(&u));
         }
 
-        let pushed_plans_path = data_dir.as_ref().map(|d| d.join(PUSHED_PLANS_FILE));
-        let initial_pushed_plans: HashMap<String, LimitProviderStatus> =
-            if let Some(loaded) = pushed_plans_path
-                .as_deref()
-                .and_then(load_pushed_plans_from_disk)
-            {
-                // Authoritative pushed_plans.json exists: prune stale browser_push entries
-                // from cached snapshot and merge sanitized persisted entries in.
-                initial_snap.limits.retain(|lim| {
-                    !(lim.credential_source == "browser_push"
-                        && crate::config::is_valid_plan_provider_id(&lim.id)
-                        && !loaded.contains_key(&lim.id))
-                });
-                for pushed in loaded.values() {
-                    if let Some(existing) = initial_snap.limits.iter_mut().find(|l| l.id == pushed.id)
-                    {
-                        if existing.credential_source == "browser_push" {
-                            *existing = pushed.clone();
-                        }
-                    } else {
-                        initial_snap.limits.push(pushed.clone());
-                    }
-                }
-                sort_limits_soonest_first(&mut initial_snap.limits, initial_rate.usd_to_cny);
-                loaded
-            } else {
-                let mut migrated = HashMap::new();
-                for lim in &initial_snap.limits {
-                    if migrated.len() >= MAX_PUSHED_PLANS {
-                        break;
-                    }
-                    if let Some(clean) = sanitize_pushed_plan_entry(lim.clone()) {
-                        migrated.insert(clean.id.clone(), clean);
-                    }
-                }
-                migrated
-            };
+        let pushed_plans_path = if store_io.is_persistent() {
+            data_dir.as_ref().map(|d| d.join(PUSHED_PLANS_FILE))
+        } else {
+            None
+        };
+        let pushed_store = Arc::new(PushedPlanStore::with_io(store_io));
+
+        // 严禁从 monitor_cache.json 隐式回退迁移或复活 browser_push 授权：
+        // 统一移除展示缓存中的 browser_push 旧条目，仅按 pushed_store 权威活动绑定投影。
+        initial_snap
+            .limits
+            .retain(|lim| lim.credential_source != "browser_push");
+        initial_snap.limits = project_authoritative_pushed_cards(
+            std::mem::take(&mut initial_snap.limits),
+            pushed_store.list_active_limits(),
+            None,
+            Vec::new(),
+            &HashSet::new(),
+        );
+        sort_limits_soonest_first(&mut initial_snap.limits, initial_rate.usd_to_cny);
+
+        if let Some(store_warn) = pushed_store.store_warning() {
+            initial_snap.last_error = Some(store_warn);
+        }
+
+        let today_cost_usd = effective_today_estimated_usd(&initial_snap.periods, initial_lb_tokens);
+        initial_snap.daily_spend =
+            tracker.snapshot_for_date(&today_date, today_cost_usd, initial_rate.usd_to_cny);
 
         Self {
             snapshot: RwLock::new(initial_snap),
@@ -631,8 +694,13 @@ impl MonitorEngine {
             first_scan_done: AtomicBool::new(false),
             pending_force_rescan: AtomicBool::new(false),
             webquota_usage: RwLock::new(None),
-            pushed_plan_limits: Mutex::new(initial_pushed_plans),
-            pushed_plans_persist_lock: Mutex::new(()),
+            pushed_store,
+            limits_commit_lock: Mutex::new(()),
+            refresh_seq: AtomicU64::new(0),
+            provider_committed_gen: Mutex::new(HashMap::new()),
+            configured_custom_plans: RwLock::new(None),
+            cache_persist_lock: Mutex::new(0),
+            cache_version_seq: AtomicU64::new(0),
         }
     }
 
@@ -685,166 +753,389 @@ impl MonitorEngine {
         self.last_self_sync_ms.store(0, Ordering::Relaxed);
     }
 
-    pub fn upsert_pushed_plan_limit(
+    pub fn pushed_plans_path(&self) -> Option<&Path> {
+        self.pushed_plans_path.as_deref()
+    }
+
+    pub fn pushed_store(&self) -> &Arc<PushedPlanStore> {
+        &self.pushed_store
+    }
+
+    pub fn pushed_store_load_state(&self) -> PushedStoreLoadState {
+        self.pushed_store.load_state()
+    }
+
+    pub fn pushed_store_warning(&self) -> Option<String> {
+        self.pushed_store.store_warning()
+    }
+
+    pub fn sync_configured_custom_plans(&self, plans: &[CustomApiPlanConfig]) {
+        *self
+            .configured_custom_plans
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(plans.to_vec());
+    }
+
+    /// 开始一轮异步额度探针刷新，分配单调递增代次票据以拦截旧刷新晚到。
+    pub fn begin_limits_refresh(&self, target_provider: Option<&str>) -> LimitsRefreshTicket {
+        let started_gen = self.refresh_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let target_provider = target_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        LimitsRefreshTicket {
+            started_gen,
+            target_provider,
+        }
+    }
+
+    /// 使指定渠道在途旧刷新票据立即失效（在凭据变更、自定义套餐保存或删除时调用）。
+    pub fn invalidate_provider_generation(&self, provider_id: &str) {
+        let norm = provider_id.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let next_gen = self.refresh_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.provider_committed_gen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(norm, next_gen);
+    }
+
+    fn tombstoned_provider_ids(&self) -> HashSet<String> {
+        self.pushed_store
+            .list_all_revocations()
+            .into_iter()
+            .filter(|r| !r.superseded)
+            .map(|r| r.provider_id)
+            .collect()
+    }
+
+    fn publish_projected_non_push_limits_locked(
         &self,
-        mut status: LimitProviderStatus,
-    ) -> Result<MonitorSnapshot, String> {
-        let norm_id = status.id.trim().to_ascii_lowercase();
-        if !crate::config::is_valid_plan_provider_id(&norm_id) {
-            return Err(
-                "仅允许 webplan- 或 plan- 前缀的合法套餐 ID（限 48 字符内小写字母/数字/-/_）"
-                    .into(),
-            );
-        }
-        status.id = norm_id.clone();
-        status.credential_source = "browser_push".to_string();
-        status.console_url = status.console_url.take().and_then(|u| sanitize_console_url(&u));
-        status.cred_fingerprint = None;
-        if status.updated_at_ms == 0 {
-            status.updated_at_ms = now_unix_ms();
-        }
-
-        let evicted_id: Option<String> = {
-            let mut map = self
-                .pushed_plan_limits
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut evicted = None;
-            if !map.contains_key(&norm_id) && map.len() >= MAX_PUSHED_PLANS {
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, v)| v.updated_at_ms)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_key);
-                    evicted = Some(oldest_key);
-                }
-            }
-            map.insert(norm_id.clone(), status.clone());
-            evicted
-        };
-
+        non_push_limits: Vec<LimitProviderStatus>,
+        configured_plans: Option<&[CustomApiPlanConfig]>,
+        fallback_placeholders: Vec<LimitProviderStatus>,
+    ) -> MonitorSnapshot {
+        let active_bindings = self.pushed_store.list_active_bindings();
+        let binding_fp_by_id: HashMap<String, String> = active_bindings
+            .iter()
+            .map(|b| (b.status.id.clone(), format!("binding:{}", b.binding_id)))
+            .collect();
+        let active_limits: Vec<LimitProviderStatus> = active_bindings
+            .into_iter()
+            .map(|mut b| {
+                b.status.cred_fingerprint = None;
+                b.status
+            })
+            .collect();
+        let tombstoned = self.tombstoned_provider_ids();
+        let mut final_limits = project_authoritative_pushed_cards(
+            non_push_limits,
+            active_limits,
+            configured_plans,
+            fallback_placeholders,
+            &tombstoned,
+        );
         let today_date = current_local_stamp().date;
         let now_ms = now_unix_ms();
         let lb_today_tokens = self.last_lingoball_today_tokens.load(Ordering::Relaxed);
+        let cache_ver = self.cache_version_seq.fetch_add(1, Ordering::AcqRel) + 1;
+
         let snap = {
             let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(ref ev) = evicted_id {
-                g.limits.retain(|l| l.id != *ev);
-            }
-            if let Some(existing) = g.limits.iter_mut().find(|l| l.id == norm_id) {
-                if existing.credential_source == "browser_push" {
-                    *existing = status;
-                }
-            } else {
-                g.limits.push(status);
-            }
             let fx = g.usd_to_cny;
-            sort_limits_soonest_first(&mut g.limits, fx);
+            sort_limits_soonest_first(&mut final_limits, fx);
+            let spend_limits: Vec<LimitProviderStatus> = final_limits
+                .iter()
+                .map(|lim| {
+                    let mut c = lim.clone();
+                    if c.credential_source == "browser_push" && c.cred_fingerprint.is_none() {
+                        if let Some(fp) = binding_fp_by_id.get(&c.id) {
+                            c.cred_fingerprint = Some(fp.clone());
+                        }
+                    }
+                    c
+                })
+                .collect();
             let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
             let ds = {
                 let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
-                tr.ingest_limits_for_date(&g.limits, &today_date, now_ms);
+                tr.ingest_limits_for_date(&spend_limits, &today_date, now_ms);
                 tr.snapshot_for_date(&today_date, today_cost_usd, fx)
             };
+            g.limits = final_limits;
             g.daily_spend = ds;
+            if g.last_error.is_none() {
+                g.last_error = self.pushed_store.store_warning();
+            }
             g.clone()
         };
+
         let mut disk_snap = snap.clone();
         disk_snap.loading = false;
-        self.persist_pushed_plans();
-        self.persist_cache(&disk_snap);
-        Ok(snap)
+        self.persist_cache_versioned(cache_ver, &disk_snap);
+        snap
+    }
+
+    fn refresh_snapshot_pushed_slice_locked(&self) -> MonitorSnapshot {
+        let current_non_push: Vec<LimitProviderStatus> = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .limits
+            .iter()
+            .filter(|l| l.credential_source != "browser_push")
+            .cloned()
+            .collect();
+        let cfg_plans = self
+            .configured_custom_plans
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        self.publish_projected_non_push_limits_locked(
+            current_non_push,
+            cfg_plans.as_deref(),
+            Vec::new(),
+        )
+    }
+
+    /// R3 权威推送入口：先经 `pushed_store` 完成校验与原子落盘，成功后才更新内存快照与日消费。
+    pub fn push_plan_quota_with_meta(
+        &self,
+        req: PlanPushRequest,
+    ) -> Result<(PlanPushOutcome, MonitorSnapshot), PushPlanError> {
+        let _commit_guard = self
+            .limits_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let outcome = self.pushed_store.apply_push(req)?;
+        let snap = self.refresh_snapshot_pushed_slice_locked();
+        Ok((outcome, snap))
+    }
+
+    pub fn upsert_pushed_plan_limit(
+        &self,
+        status: LimitProviderStatus,
+    ) -> Result<MonitorSnapshot, String> {
+        let origin = pushed_store::normalize_plan_origin(
+            None,
+            status.console_url.as_deref(),
+            None,
+        );
+        self.push_plan_quota_with_meta(PlanPushRequest {
+            status,
+            binding_id: None,
+            seq: None,
+            explicit_bind: false,
+            origin,
+            source_host: None,
+        })
+        .map(|(_, snap)| snap)
+        .map_err(|e| e.message().to_string())
+    }
+
+    /// 桌面端停止同步并移除网页卡：原子落盘撤销墓碑，写盘失败绝不修改内存快照。
+    pub fn revoke_pushed_plan_binding(
+        &self,
+        provider_id: &str,
+        expected_binding_id: Option<&str>,
+        fallback_origin: Option<&str>,
+    ) -> Result<(PlanRevokeOutcome, MonitorSnapshot), crate::AppError> {
+        let _commit_guard = self
+            .limits_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let outcome = self.pushed_store.revoke_binding(
+            provider_id,
+            expected_binding_id,
+            fallback_origin,
+        )?;
+        let snap = self.refresh_snapshot_pushed_slice_locked();
+        Ok((outcome, snap))
     }
 
     pub fn remove_pushed_plan_limit(
         &self,
         provider_id: &str,
     ) -> Result<Option<LimitProviderStatus>, String> {
-        let norm_id = provider_id.trim().to_ascii_lowercase();
-        if !crate::config::is_valid_plan_provider_id(&norm_id) {
-            return Err("仅允许移除 webplan- 或 plan- 前缀的推送套餐 ID".into());
-        }
-        let removed = {
-            let mut map = self
-                .pushed_plan_limits
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            map.remove(&norm_id)
-        };
-        let (removed_from_snap, snap) = {
-            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
-            let before = g.limits.len();
-            g.limits
-                .retain(|l| !(l.id == norm_id && (removed.is_some() || l.credential_source == "browser_push")));
-            let changed = g.limits.len() != before;
-            (changed, g.clone())
-        };
-        if removed.is_some() || removed_from_snap {
-            self.persist_pushed_plans();
-            let mut disk_snap = snap;
-            disk_snap.loading = false;
-            self.persist_cache(&disk_snap);
-        }
-        Ok(removed)
+        let (outcome, _) = self
+            .revoke_pushed_plan_binding(provider_id, None, None)
+            .map_err(|e| e.to_string())?;
+        Ok(outcome.removed_binding.map(|b| b.status))
+    }
+
+    pub fn ack_plan_revocation(
+        &self,
+        req: PlanRevokeAckRequest,
+    ) -> Result<PlanRevokeAckOutcome, String> {
+        let _commit_guard = self
+            .limits_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.pushed_store
+            .ack_revocation(req)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_pending_plan_revocations(&self) -> Vec<PlanRevocationNotice> {
+        self.pushed_store.list_pending_revocation_notices()
     }
 
     pub fn list_pushed_plan_limits(&self) -> Vec<LimitProviderStatus> {
-        let map = self
-            .pushed_plan_limits
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut items: Vec<LimitProviderStatus> = map.values().cloned().collect();
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        items
+        self.pushed_store.list_active_limits()
     }
 
-    pub fn update_limits(&self, mut limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
-        let pushed_snapshot = self.list_pushed_plan_limits();
-        for pushed in pushed_snapshot {
-            if !crate::config::is_valid_plan_provider_id(&pushed.id) {
-                continue;
-            }
-            if let Some(existing) = limits.iter_mut().find(|l| l.id == pushed.id) {
-                // Only merge pushed snapshots onto browser_push entries; never overwrite
-                // configured non-browser_push probes (`custom_plan` / `manual` / `local_auto`).
-                if existing.credential_source == "browser_push"
-                    && (pushed.updated_at_ms >= existing.updated_at_ms
-                        || existing.status == "unavailable"
-                        || existing.status == "unconfigured")
-                {
-                    let fallback_url = existing.console_url.clone();
-                    let mut next = pushed;
-                    if next.console_url.is_none() {
-                        next.console_url = fallback_url;
-                    }
-                    *existing = next;
+    /// 四条异步额度刷新路径共用的代次感知统一提交器（R1）。
+    /// - 仅提交当前代次仍有效的非 `browser_push` 探针结果（拦截 A 先发后到覆盖 B 后发先到及已删直连套餐）；
+    /// - 无条件丢弃传入结果中陈旧的 `browser_push` 条目，按最新权威 `pushed_store` 与 `latest_custom_plans` 重建网页卡与未同步占位。
+    pub fn commit_limits_refresh(
+        &self,
+        ticket: &LimitsRefreshTicket,
+        incoming_limits: Vec<LimitProviderStatus>,
+        latest_custom_plans: &[CustomApiPlanConfig],
+    ) -> MonitorSnapshot {
+        let _commit_guard = self
+            .limits_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        *self
+            .configured_custom_plans
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(latest_custom_plans.to_vec());
+
+        let active_direct_custom_ids: HashSet<String> = latest_custom_plans
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && crate::config::is_valid_plan_provider_id(&p.id)
+                    && !p.mode.eq_ignore_ascii_case("browser_push")
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        let prev_non_push_map: HashMap<String, LimitProviderStatus> = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .limits
+            .iter()
+            .filter(|l| l.credential_source != "browser_push")
+            .map(|l| (l.id.clone(), l.clone()))
+            .collect();
+
+        let mut non_push_out: Vec<LimitProviderStatus> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        {
+            let mut gen_map = self
+                .provider_committed_gen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+
+            for lim in incoming_limits {
+                if lim.credential_source == "browser_push" {
+                    continue;
                 }
-            } else {
-                limits.push(pushed);
+                if crate::config::is_valid_plan_provider_id(&lim.id)
+                    && !active_direct_custom_ids.contains(&lim.id)
+                {
+                    continue;
+                }
+                let probed_by_ticket = match ticket.target_provider.as_deref() {
+                    Some(t) => lim.id.eq_ignore_ascii_case(t),
+                    None => true,
+                };
+                let committed_gen = gen_map.get(&lim.id).copied().unwrap_or(0);
+                if ticket.started_gen < committed_gen {
+                    if let Some(newer_prev) = prev_non_push_map.get(&lim.id) {
+                        if seen_ids.insert(newer_prev.id.clone()) {
+                            non_push_out.push(newer_prev.clone());
+                        }
+                    }
+                } else {
+                    if probed_by_ticket {
+                        gen_map.insert(lim.id.clone(), ticket.started_gen);
+                    }
+                    if seen_ids.insert(lim.id.clone()) {
+                        non_push_out.push(lim);
+                    }
+                }
+            }
+
+            // 保留在本轮旧刷新启动之后新增并已提交的较新探针条目（防止旧全量刷新漏掉在途新增的直连套餐）
+            for (id, prev_lim) in &prev_non_push_map {
+                if seen_ids.contains(id) {
+                    continue;
+                }
+                if crate::config::is_valid_plan_provider_id(id)
+                    && !active_direct_custom_ids.contains(id)
+                {
+                    continue;
+                }
+                let committed_gen = gen_map.get(id).copied().unwrap_or(0);
+                if committed_gen > ticket.started_gen {
+                    seen_ids.insert(id.clone());
+                    non_push_out.push(prev_lim.clone());
+                }
             }
         }
-        let today_date = current_local_stamp().date;
-        let now_ms = now_unix_ms();
-        let lb_today_tokens = self.last_lingoball_today_tokens.load(Ordering::Relaxed);
-        let snap = {
-            let mut g = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
-            let fx = g.usd_to_cny;
-            sort_limits_soonest_first(&mut limits, fx);
-            let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
-            let ds = {
-                let mut tr = self.daily_spend.lock().unwrap_or_else(|p| p.into_inner());
-                tr.ingest_limits_for_date(&limits, &today_date, now_ms);
-                tr.snapshot_for_date(&today_date, today_cost_usd, fx)
-            };
-            g.limits = limits;
-            g.daily_spend = ds;
-            g.clone()
-        };
-        let mut disk_snap = snap.clone();
-        disk_snap.loading = false;
-        self.persist_cache(&disk_snap);
-        snap
+
+        self.publish_projected_non_push_limits_locked(
+            non_push_out,
+            Some(latest_custom_plans),
+            Vec::new(),
+        )
+    }
+
+    pub fn update_limits(&self, limits: Vec<LimitProviderStatus>) -> MonitorSnapshot {
+        let _commit_guard = self
+            .limits_commit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let cfg_plans = self
+            .configured_custom_plans
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let active_direct_custom_ids: Option<HashSet<String>> = cfg_plans.as_ref().map(|plans| {
+            plans
+                .iter()
+                .filter(|p| {
+                    p.enabled
+                        && crate::config::is_valid_plan_provider_id(&p.id)
+                        && !p.mode.eq_ignore_ascii_case("browser_push")
+                })
+                .map(|p| p.id.clone())
+                .collect()
+        });
+
+        let mut non_push_limits = Vec::with_capacity(limits.len());
+        let mut fallback_placeholders = Vec::new();
+        for lim in limits {
+            if lim.credential_source == "browser_push" {
+                if cfg_plans.is_none() && lim.status == "unavailable" {
+                    fallback_placeholders.push(lim);
+                }
+                continue;
+            }
+            if let Some(ref allowed_direct) = active_direct_custom_ids {
+                if crate::config::is_valid_plan_provider_id(&lim.id)
+                    && !allowed_direct.contains(&lim.id)
+                {
+                    continue;
+                }
+            }
+            non_push_limits.push(lim);
+        }
+
+        self.publish_projected_non_push_limits_locked(
+            non_push_limits,
+            cfg_plans.as_deref(),
+            fallback_placeholders,
+        )
     }
 
     pub fn rebuild_from_cached_sources(
@@ -855,6 +1146,7 @@ impl MonitorEngine {
         let stamp = current_local_stamp();
         let lb_today_tokens = lingoball_stats.today.total_tokens;
         self.sync_lingoball_today_tokens(lb_today_tokens);
+        self.sync_configured_custom_plans(&cfg.monitor.custom_api_plans);
 
         let webquota_records = self.webquota_daily_records();
         let first_scan_done = self.first_scan_done.load(Ordering::Acquire);
@@ -1568,7 +1860,7 @@ impl MonitorEngine {
             g.local_runtimes = runtimes;
             g.last_scan_ms = now_ms;
             let scan_ok = scan_err.is_none();
-            g.last_error = scan_err;
+            g.last_error = scan_err.or_else(|| self.pushed_store.store_warning());
             g.fast_scan_active = fast_scan_active;
             g.scan_fallback_note = scan_fallback_note;
             let today_cost_usd = effective_today_estimated_usd(&g.periods, lb_today_tokens);
@@ -1654,38 +1946,21 @@ impl MonitorEngine {
         (cur.usd_to_cny, fallback_src)
     }
 
-    fn persist_pushed_plans(&self) {
-        let Some(ref path) = self.pushed_plans_path else {
-            return;
-        };
-        let _io_guard = self
-            .pushed_plans_persist_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut items: Vec<LimitProviderStatus> = {
-            let map = self
-                .pushed_plan_limits
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            map.values()
-                .cloned()
-                .filter_map(sanitize_pushed_plan_entry)
-                .collect()
-        };
-        items.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        items.truncate(MAX_PUSHED_PLANS);
-        items.sort_by(|a, b| a.id.cmp(&b.id));
-        let disk = PersistedPushedPlans { version: 1, items };
-        if let Ok(bytes) = serde_json::to_vec(&disk) {
-            let _ = crate::config::atomic_write_bytes(path, &bytes);
-        }
+    fn persist_cache(&self, snap: &MonitorSnapshot) {
+        let ver = self.cache_version_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.persist_cache_versioned(ver, snap);
     }
 
-    fn persist_cache(&self, snap: &MonitorSnapshot) {
+    fn persist_cache_versioned(&self, version: u64, snap: &MonitorSnapshot) {
+        let mut latest_guard = self
+            .cache_persist_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if version < *latest_guard {
+            return;
+        }
+        *latest_guard = version;
+
         if let Some(ref p) = self.cache_path {
             if let Ok(bytes) = serde_json::to_vec(snap) {
                 let _ = crate::config::atomic_write_bytes(p, &bytes);
@@ -4303,5 +4578,383 @@ mod pushed_plan_tests {
             .limits
             .iter()
             .any(|l| l.id == "webplan-site-32"));
+    }
+
+    #[test]
+    fn r1_refresh_commit_barrier_rejects_late_stale_probes_deleted_cards_and_isolates_rebind_spend() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let cache_path = data_dir.join("monitor_cache.json");
+        let engine = Arc::new(MonitorEngine::new(
+            None,
+            Some(data_dir.clone()),
+            Some(cache_path.clone()),
+            CurrencyCode::CNY,
+        ));
+
+        // Initial configured plans: 1 direct custom plan + 1 waiting browser_push placeholder
+        let mut active_plans = vec![
+            CustomApiPlanConfig {
+                id: "plan-direct-a".into(),
+                label: "Direct A".into(),
+                mode: "auto".into(),
+                endpoint_url: "https://api.example.com/v1/quota".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            CustomApiPlanConfig {
+                id: "webplan-wait".into(),
+                label: "Waiting Web".into(),
+                mode: "browser_push".into(),
+                endpoint_url: "https://wait.example.com/console".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        engine.sync_configured_custom_plans(&active_plans);
+
+        // Bind webplan-live explicitly (b1, payg balance $100 -> spend $0)
+        let mut p_b1 = sample_pushed("webplan-live", "Live Web", 100.0);
+        p_b1.billing_mode = "payg".into();
+        let (b1_out, _) = engine
+            .push_plan_quota_with_meta(PlanPushRequest {
+                status: p_b1.clone(),
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://live.example.com".into()),
+                source_host: Some("live.example.com".into()),
+            })
+            .expect("bind b1");
+
+        // 1. Refresh A starts first (ticket_a), Refresh B starts second (ticket_b)
+        let ticket_a = engine.begin_limits_refresh(None);
+        let ticket_b = engine.begin_limits_refresh(None);
+
+        // Refresh B finishes first with newer deepseek=$40 & plan-direct-a=$70
+        let mut ds_new = sample_pushed("deepseek", "DeepSeek", 40.0);
+        ds_new.credential_source = "manual".into();
+        ds_new.billing_mode = "payg".into();
+        let mut dir_new = sample_pushed("plan-direct-a", "Direct A", 70.0);
+        dir_new.credential_source = "custom_plan".into();
+        dir_new.billing_mode = "payg".into();
+
+        let snap_b = engine.commit_limits_refresh(
+            &ticket_b,
+            vec![ds_new, dir_new],
+            &active_plans,
+        );
+        assert!(snap_b.limits.iter().any(|l| l.id == "webplan-wait" && l.status == "unavailable"));
+        assert!(snap_b.limits.iter().any(|l| l.id == "webplan-live" && l.native_balance == Some(100.0)));
+
+        // Meanwhile, before Refresh A arrives:
+        // - User deletes `webplan-live` AND rebinds `webplan-live` to a different account `b2` ($30)
+        // - User deletes `plan-direct-a` and `webplan-wait` from config!
+        engine
+            .revoke_pushed_plan_binding("webplan-live", Some(&b1_out.binding_id), None)
+            .expect("revoke b1");
+        let mut p_b2 = sample_pushed("webplan-live", "Live Web Account 2", 30.0);
+        p_b2.billing_mode = "payg".into();
+        let (b2_out, snap_rebound) = engine
+            .push_plan_quota_with_meta(PlanPushRequest {
+                status: p_b2,
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://live.example.com".into()),
+                source_host: Some("live.example.com".into()),
+            })
+            .expect("rebind b2");
+        assert_ne!(b1_out.binding_id, b2_out.binding_id);
+        // Switching binding_id resets DailySpend baseline instead of counting $100 -> $30 ($70) as spend!
+        assert_eq!(snap_rebound.daily_spend.actual_usd, 0.0);
+
+        engine.invalidate_provider_generation("plan-direct-a");
+        active_plans.clear();
+
+        // Now Refresh A finishes LATE carrying stale deepseek=$999, deleted plan-direct-a=$999,
+        // deleted webplan-wait placeholder, and stale b1 webplan-live=$100!
+        let mut ds_stale = sample_pushed("deepseek", "DeepSeek", 999.0);
+        ds_stale.credential_source = "manual".into();
+        ds_stale.billing_mode = "payg".into();
+        let mut dir_stale = sample_pushed("plan-direct-a", "Direct A", 999.0);
+        dir_stale.credential_source = "custom_plan".into();
+        let mut wait_stale = sample_pushed("webplan-wait", "Waiting Web", 0.0);
+        wait_stale.status = "unavailable".into();
+
+        let snap_after_late_a = engine.commit_limits_refresh(
+            &ticket_a,
+            vec![ds_stale, dir_stale, wait_stale, p_b1],
+            &active_plans,
+        );
+
+        // B's newer deepseek ($40) stands; deleted plan-direct-a & webplan-wait are GONE; rebound b2 ($30) stands!
+        let ds_final = snap_after_late_a
+            .limits
+            .iter()
+            .find(|l| l.id == "deepseek")
+            .expect("deepseek present");
+        assert_eq!(ds_final.native_balance, Some(40.0));
+        assert!(snap_after_late_a.limits.iter().all(|l| l.id != "plan-direct-a"));
+        assert!(snap_after_late_a.limits.iter().all(|l| l.id != "webplan-wait"));
+        let live_final = snap_after_late_a
+            .limits
+            .iter()
+            .find(|l| l.id == "webplan-live")
+            .expect("rebound webplan-live present");
+        assert_eq!(live_final.native_balance, Some(30.0));
+        assert_eq!(snap_after_late_a.daily_spend.actual_usd, 0.0);
+
+        // Delete webplan-live completely, then run parallel barrier threads racing late refreshes against revocations
+        let ticket_race = engine.begin_limits_refresh(None);
+        let barrier = Arc::new(Barrier::new(2));
+        let eng_del = Arc::clone(&engine);
+        let bar_del = Arc::clone(&barrier);
+        let t_del = std::thread::spawn(move || {
+            bar_del.wait();
+            eng_del
+                .revoke_pushed_plan_binding("webplan-live", None, None)
+                .expect("concurrent revoke");
+        });
+        let eng_ref = Arc::clone(&engine);
+        let bar_ref = Arc::clone(&barrier);
+        let ticket_race_bg = ticket_race.clone();
+        let t_ref = std::thread::spawn(move || {
+            bar_ref.wait();
+            let stale_web = sample_pushed("webplan-live", "Ghost", 88.0);
+            eng_ref.commit_limits_refresh(&ticket_race_bg, vec![stale_web], &[]);
+        });
+        t_del.join().unwrap();
+        t_ref.join().unwrap();
+        // Run one post-barrier commit to ensure even after revoke completes, late stale refresh never revives it
+        let final_snap = engine.commit_limits_refresh(
+            &ticket_race,
+            vec![sample_pushed("webplan-live", "Ghost", 88.0)],
+            &[],
+        );
+        assert!(final_snap.limits.iter().all(|l| l.id != "webplan-live"));
+
+        // Cached snapshot on disk and fresh engine reload must also have zero ghost webplan-live!
+        let reloaded = MonitorEngine::new(
+            None,
+            Some(data_dir),
+            Some(cache_path),
+            CurrencyCode::CNY,
+        );
+        assert!(reloaded
+            .get_snapshot()
+            .limits
+            .iter()
+            .all(|l| l.id != "webplan-live"));
+    }
+
+    #[test]
+    fn r2_startup_never_resurrects_browser_push_from_cache_and_write_failure_keeps_snapshot_atomic() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("monitor_cache.json");
+
+        // Prepare a monitor_cache.json containing a stale browser_push card
+        let mut cached_snap = MonitorSnapshot::empty(CurrencyCode::CNY);
+        cached_snap
+            .limits
+            .push(sample_pushed("webplan-cached-ghost", "Cached Ghost", 42.0));
+        fs::write(&cache_path, serde_json::to_vec(&cached_snap).unwrap()).unwrap();
+
+        // Across NotCreated, ValidEmpty, Corrupted, and UnknownFutureVersion:
+        // MonitorEngine::new must NEVER resurrect `webplan-cached-ghost` from monitor_cache.json!
+        for (idx, pushed_bytes_opt) in [
+            None,
+            Some(&br#"{"version":2,"items":[],"revocations":[]}"#[..]),
+            Some(&b"{corrupted_json"[..]),
+            Some(&br#"{"version":7,"items":[]}"#[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sub_dir = dir.path().join(format!("case_{}", idx));
+            fs::create_dir_all(&sub_dir).unwrap();
+            let pushed_file = sub_dir.join(PUSHED_PLANS_FILE);
+            if let Some(raw) = pushed_bytes_opt {
+                fs::write(&pushed_file, raw).unwrap();
+            }
+            let eng = MonitorEngine::new(
+                None,
+                Some(sub_dir),
+                Some(cache_path.clone()),
+                CurrencyCode::CNY,
+            );
+            assert!(
+                eng.get_snapshot()
+                    .limits
+                    .iter()
+                    .all(|l| l.id != "webplan-cached-ghost"),
+                "case {} resurrected browser_push card from monitor_cache.json!",
+                idx
+            );
+            assert!(eng.list_pushed_plan_limits().is_empty());
+            if idx >= 2 {
+                assert!(
+                    eng.get_snapshot().last_error.is_some(),
+                    "case {} expected corruption/future-version warning in snapshot.last_error",
+                    idx
+                );
+                assert_eq!(
+                    fs::read(&pushed_file).unwrap(),
+                    pushed_bytes_opt.unwrap(),
+                    "case {} must preserve original pushed_plans.json untouched",
+                    idx
+                );
+            }
+        }
+
+        // Write failure injection on MonitorEngine: failing disk write leaves commit_version & snapshot untouched
+        let fail_flag = Arc::new(AtomicBool::new(false));
+        let mem_disk: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let r_disk = Arc::clone(&mem_disk);
+        let w_disk = Arc::clone(&mem_disk);
+        let w_fail = Arc::clone(&fail_flag);
+
+        let eng_io = MonitorEngine::new_with_pushed_store_io(
+            None,
+            None,
+            None,
+            CurrencyCode::CNY,
+            Arc::new(FnPushedStoreIo::new(
+                move || match r_disk.lock().unwrap().clone() {
+                    Some(b) => Ok(RawStoreRead::Bytes(b)),
+                    None => Ok(RawStoreRead::NotFound),
+                },
+                move |b| {
+                    if w_fail.load(Ordering::SeqCst) {
+                        return Err(crate::AppError::Io("simulated disk write failure".into()));
+                    }
+                    *w_disk.lock().unwrap() = Some(b.to_vec());
+                    Ok(())
+                },
+            )),
+        );
+
+        eng_io
+            .push_plan_quota_with_meta(PlanPushRequest {
+                status: sample_pushed("webplan-keep", "Keep", 25.0),
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://keep.example.com".into()),
+                source_host: Some("keep.example.com".into()),
+            })
+            .expect("initial push ok");
+        assert_eq!(eng_io.pushed_store().commit_version(), 1);
+
+        fail_flag.store(true, Ordering::SeqCst);
+        assert!(eng_io
+            .push_plan_quota_with_meta(PlanPushRequest {
+                status: sample_pushed("webplan-fail", "Fail", 99.0),
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://fail.example.com".into()),
+                source_host: Some("fail.example.com".into()),
+            })
+            .is_err());
+        assert_eq!(eng_io.pushed_store().commit_version(), 1);
+        assert!(eng_io
+            .get_snapshot()
+            .limits
+            .iter()
+            .all(|l| l.id != "webplan-fail"));
+
+        assert!(eng_io
+            .revoke_pushed_plan_binding("webplan-keep", None, None)
+            .is_err());
+        assert_eq!(eng_io.pushed_store().commit_version(), 1);
+        assert!(eng_io
+            .get_snapshot()
+            .limits
+            .iter()
+            .any(|l| l.id == "webplan-keep"));
+    }
+
+    #[test]
+    fn r4_evicting_33rd_pushed_card_preserves_same_id_direct_probe_and_revocation_tombstones() {
+        let engine = MonitorEngine::new_in_memory(CurrencyCode::CNY);
+        engine.sync_configured_custom_plans(&[CustomApiPlanConfig {
+            id: "plan-dual-0".into(),
+            label: "Direct Probe Dual 0".into(),
+            mode: "auto".into(),
+            endpoint_url: "https://api.example.com/v1/quota".into(),
+            enabled: true,
+            ..Default::default()
+        }]);
+
+        // Seed a tombstone so we verify 32+1 eviction never drops tombstones
+        engine
+            .push_plan_quota_with_meta(PlanPushRequest {
+                status: sample_pushed("webplan-revoked-keep", "Revoked", 5.0),
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://revoked.example.com".into()),
+                source_host: Some("revoked.example.com".into()),
+            })
+            .unwrap();
+        engine
+            .revoke_pushed_plan_binding("webplan-revoked-keep", None, None)
+            .unwrap();
+
+        // Seed oldest pushed card with same ID `plan-dual-0` as the direct custom probe
+        let mut oldest_web = sample_pushed("plan-dual-0", "Web Dual 0", 1.0);
+        oldest_web.updated_at_ms = 1_700_000_000_000;
+        engine
+            .push_plan_quota_with_meta(PlanPushRequest {
+                status: oldest_web,
+                binding_id: None,
+                seq: Some(1),
+                explicit_bind: true,
+                origin: Some("https://dual0.example.com".into()),
+                source_host: Some("dual0.example.com".into()),
+            })
+            .unwrap();
+
+        // Commit direct probe result for `plan-dual-0` ($88.0, credential_source = "custom_plan")
+        let mut direct_card = sample_pushed("plan-dual-0", "Direct Probe Dual 0", 88.0);
+        direct_card.credential_source = "custom_plan".into();
+        engine.update_limits(vec![direct_card]);
+
+        // Push 32 newer web cards to evict `plan-dual-0` from pushed_store
+        for i in 1..=32u64 {
+            let mut p = sample_pushed(
+                &format!("webplan-evict-{}", i),
+                &format!("Evict {}", i),
+                10.0,
+            );
+            p.updated_at_ms = 1_700_000_000_000 + i;
+            engine
+                .push_plan_quota_with_meta(PlanPushRequest {
+                    status: p,
+                    binding_id: None,
+                    seq: Some(1),
+                    explicit_bind: true,
+                    origin: Some(format!("https://evict-{}.example.com", i)),
+                    source_host: Some(format!("evict-{}.example.com", i)),
+                })
+                .unwrap();
+        }
+
+        // `plan-dual-0` was evicted from pushed_store, BUT the direct `custom_plan` card ($88) MUST still be in snapshot.limits!
+        assert!(!engine.pushed_store().has_active_provider("plan-dual-0"));
+        let snap = engine.get_snapshot();
+        let kept_direct = snap
+            .limits
+            .iter()
+            .find(|l| l.id == "plan-dual-0")
+            .expect("direct custom_plan card must survive web eviction");
+        assert_eq!(kept_direct.credential_source, "custom_plan");
+        assert_eq!(kept_direct.native_balance, Some(88.0));
+        assert_eq!(engine.list_pending_plan_revocations().len(), 1);
     }
 }

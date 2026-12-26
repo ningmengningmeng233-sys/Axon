@@ -74,6 +74,7 @@ pub(super) fn spawn(
                                 .clone();
                             let prev = st_mon.monitor.get_snapshot().limits;
                             let pushed_plans = st_mon.monitor.list_pushed_plan_limits();
+                            let ticket = st_mon.monitor.begin_limits_refresh(None);
                             let lims = crate::monitor::limits::refresh_all_limits_with_plans(
                                 &stored,
                                 &prev,
@@ -85,7 +86,18 @@ pub(super) fn spawn(
                                 &pushed_plans,
                             )
                             .await;
-                            let snap2 = st_mon.monitor.update_limits(lims);
+                            let latest_custom_plans = st_mon
+                                .config
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .monitor
+                                .custom_api_plans
+                                .clone();
+                            let snap2 = st_mon.monitor.commit_limits_refresh(
+                                &ticket,
+                                lims,
+                                &latest_custom_plans,
+                            );
                             if any_ui_visible {
                                 let _ = app_mon.emit(EVENT_MONITOR_UPDATED, &snap2);
                             }

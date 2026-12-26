@@ -9,7 +9,10 @@ mod newapi;
 mod zai;
 
 use crate::config::{is_valid_plan_provider_id, CustomApiPlanConfig, StoredLimitCredential};
-use crate::infra::http::is_loopback_url;
+use crate::infra::http::{
+    build_probe_http_client, is_loopback_url, resolve_probe_proxy_plan_async,
+    should_allow_auto_direct_fallback, ProbeFailureKind, ProbeProxyPlan,
+};
 use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
 use futures_util::future::join_all;
@@ -17,6 +20,7 @@ use http::{build_http_client, build_short_http_client};
 use newapi::probe_dsh_endpoint;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 pub use crate::infra::time::now_unix_ms;
 
@@ -441,17 +445,12 @@ pub async fn refresh_all_limits(
     .await
 }
 
-fn should_retry_direct_for_provider(
+fn is_builtin_target_local_or_loopback(
     id: &str,
-    has_proxy: bool,
-    fresh_status: &str,
     stored: &HashMap<String, StoredLimitCredential>,
 ) -> bool {
-    if !has_proxy || fresh_status != "error" {
-        return false;
-    }
     if id == "antigravity" {
-        return false;
+        return true;
     }
     if id == "ollama" {
         let has_cloud_cookie = resolve_stored_or_env(
@@ -461,18 +460,310 @@ fn should_retry_direct_for_provider(
         )
         .map(|(_, base, _)| !base.as_deref().is_some_and(is_loopback_url))
         .unwrap_or(false);
-        if !has_cloud_cookie {
-            return false;
-        }
+        return !has_cloud_cookie;
     }
     if stored
         .get(id)
         .and_then(|c| c.base_url.as_deref())
         .is_some_and(is_loopback_url)
     {
+        return true;
+    }
+    let env_base = match id {
+        "deepseek" => env_nonempty(&["DEEPSEEK_BASE_URL", "DEEPSEEK_API_BASE"]),
+        "openrouter" => env_nonempty(&["OPENROUTER_BASE_URL", "TOKEN_MONITOR_OPENROUTER_BASE_URL"]),
+        "thirdparty" => env_nonempty(&["TOKEN_MONITOR_NEWAPI_BASE_URL"]),
+        "zai" => env_nonempty(&["ZAI_API_BASE_URL", "ZCODE_API_BASE_URL"]),
+        _ => None,
+    };
+    env_base.as_deref().is_some_and(is_loopback_url)
+}
+
+fn is_confirmed_builtin_presend_connect_error(fresh: &LimitProviderStatus) -> bool {
+    if fresh.status != "error" {
         return false;
     }
-    true
+    let msg = fresh.error_message.as_deref().unwrap_or("");
+    let lower = msg.to_ascii_lowercase();
+    if msg.contains("超时")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || msg.contains("接口返回状态码")
+        || msg.contains("HTTP ")
+        || msg.contains("非 JSON")
+        || msg.contains("读取服务器返回数据")
+        || msg.contains("暂时无法读取余额结果")
+        || msg.contains("安全护栏")
+        || msg.contains("重定向")
+        || lower.contains("permissiondenied")
+    {
+        return false;
+    }
+    msg.contains("无法连接到目标服务器，请检查网络或代理设置")
+        || ((msg.contains("连接中转站失败:") || msg.contains("[技术详情]") || msg.contains("连接失败:"))
+            && lower.contains("client error (connect)"))
+}
+
+#[cfg(test)]
+fn should_retry_direct_for_provider(
+    id: &str,
+    has_proxy: bool,
+    fresh_status: &str,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> bool {
+    if !has_proxy || fresh_status != "error" {
+        return false;
+    }
+    !is_builtin_target_local_or_loopback(id, stored)
+}
+
+fn detect_external_builtin_cred_source(
+    id: &str,
+    stored: &HashMap<String, StoredLimitCredential>,
+) -> Option<String> {
+    let check_file_nonempty = |p: Option<std::path::PathBuf>| -> bool {
+        p.filter(|f| f.is_file())
+            .and_then(|f| std::fs::metadata(f).ok())
+            .is_some_and(|m| m.len() > 2)
+    };
+    match id {
+        "deepseek" => resolve_stored_or_env("deepseek", &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], stored)
+            .map(|(_, _, s)| s),
+        "minimax" => resolve_stored_or_env("minimax", &["MINIMAX_CODING_API_KEY"], stored)
+            .map(|(_, _, s)| s),
+        "kimi" => resolve_stored_or_env("kimi", &["KIMI_CODE_API_KEY", "KIMI_AUTH_TOKEN"], stored)
+            .map(|(_, _, s)| s),
+        "openrouter" => resolve_stored_or_env(
+            "openrouter",
+            &["TOKEN_MONITOR_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"],
+            stored,
+        )
+        .map(|(_, _, s)| s),
+        "copilot" => resolve_stored_or_env(
+            "copilot",
+            &["COPILOT_API_TOKEN", "GITHUB_COPILOT_TOKEN"],
+            stored,
+        )
+        .map(|(_, _, s)| s),
+        "thirdparty" => {
+            resolve_stored_or_env("thirdparty", &["TOKEN_MONITOR_NEWAPI_API_KEY"], stored)
+                .map(|(_, _, s)| s)
+        }
+        "ollama" => resolve_stored_or_env(
+            "ollama",
+            &["OLLAMA_COOKIE", "TOKEN_MONITOR_OLLAMA_COOKIE"],
+            stored,
+        )
+        .map(|(_, _, s)| s),
+        "claude" => {
+            if let Some((_, _, s)) =
+                resolve_stored_or_env("claude", &["CLAUDE_CODE_OAUTH_TOKEN"], stored)
+            {
+                return Some(s);
+            }
+            let p = env_nonempty(&["CLAUDE_CONFIG_DIR"])
+                .map(std::path::PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+                .map(|d| d.join(".credentials.json"));
+            check_file_nonempty(p).then(|| "local_auto".to_string())
+        }
+        "codex" => {
+            if let Some((_, _, s)) = resolve_stored_or_env("codex", &[], stored) {
+                return Some(s);
+            }
+            let p = env_nonempty(&["CODEX_HOME"])
+                .map(std::path::PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
+                .map(|d| d.join("auth.json"));
+            check_file_nonempty(p).then(|| "local_auto".to_string())
+        }
+        "cursor" => {
+            if let Some((_, _, s)) =
+                resolve_stored_or_env("cursor", &["CURSOR_SESSION_TOKEN"], stored)
+            {
+                return Some(s);
+            }
+            let p = env_nonempty(&["XDG_CONFIG_HOME"])
+                .map(std::path::PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+                .map(|d| d.join("tokscale").join("cursor-credentials.json"));
+            check_file_nonempty(p).then(|| "local_auto".to_string())
+        }
+        "zai" => {
+            if let Some((_, _, s)) = resolve_stored_or_env(
+                "zai",
+                &["ZAI_API_KEY", "Z_AI_API_KEY", "GLM_API_KEY", "ZHIPU_API_KEY"],
+                stored,
+            ) {
+                return Some(s);
+            }
+            let disc = crate::monitor::zcode_discovery::discover_zcode_connection();
+            (disc.entitled && disc.credential_token.is_some()).then(|| "local_auto".to_string())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DshProbeTarget {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub is_local: bool,
+    pub has_key: bool,
+    pub raw_key: String,
+}
+
+fn build_strict_probe_client_pair(
+    proxy_url: Option<&str>,
+) -> Result<(reqwest::Client, reqwest::Client), String> {
+    let _ = (build_http_client, build_short_http_client);
+    let cli = build_probe_http_client(proxy_url, Duration::from_secs(6), http::LIMIT_TIMEOUT)?;
+    let short_cli =
+        build_probe_http_client(proxy_url, Duration::from_secs(2), Duration::from_secs(3))?;
+    Ok((cli, short_cli))
+}
+
+async fn run_dsh_target_with_proxy_plan(
+    target: DshProbeTarget,
+    proxy_plan: &ProbeProxyPlan,
+    proxy_pair: Option<&Result<(reqwest::Client, reqwest::Client), String>>,
+    direct_pair: &Result<(reqwest::Client, reqwest::Client), String>,
+    prev_opt: Option<LimitProviderStatus>,
+) -> LimitProviderStatus {
+    let is_loopback = target.is_local || is_loopback_url(&target.base_url);
+    if !target.has_key || crate::fingerprint::is_placeholder_local_key(&target.raw_key) {
+        return unavailable_dsh_status(&target.id, &target.label, target.has_key, "这个渠道暂时查不到余额");
+    }
+    let host = extract_host_from_url(&target.base_url);
+    if host.is_empty()
+        || matches!(
+            host.as_str(),
+            "api.openai.com"
+                | "api.anthropic.com"
+                | "generativelanguage.googleapis.com"
+                | "aiplatform.googleapis.com"
+                | "api.x.ai"
+                | "api.groq.com"
+                | "api.mistral.ai"
+        )
+    {
+        return unavailable_dsh_status(&target.id, &target.label, true, "这个渠道暂时查不到余额");
+    }
+
+    if is_loopback {
+        let fresh = match direct_pair {
+            Ok((d_cli, s_d_cli)) => {
+                probe_dsh_endpoint(
+                    d_cli,
+                    s_d_cli,
+                    &target.id,
+                    &target.label,
+                    &target.base_url,
+                    target.is_local,
+                    target.has_key,
+                    &target.raw_key,
+                )
+                .await
+            }
+            Err(e) => error_status(&target.id, &target.label, "local_auto".into(), e.clone()),
+        };
+        return fallback_with_cache(fresh, prev_opt.as_ref());
+    }
+
+    let fresh = match proxy_plan {
+        ProbeProxyPlan::BlockedExternal(cfg_err) => error_status(
+            &target.id,
+            &target.label,
+            "local_auto".into(),
+            cfg_err.user_message(),
+        ),
+        ProbeProxyPlan::DirectOnly => match direct_pair {
+            Ok((d_cli, s_d_cli)) => {
+                probe_dsh_endpoint(
+                    d_cli,
+                    s_d_cli,
+                    &target.id,
+                    &target.label,
+                    &target.base_url,
+                    target.is_local,
+                    target.has_key,
+                    &target.raw_key,
+                )
+                .await
+            }
+            Err(e) => error_status(&target.id, &target.label, "local_auto".into(), e.clone()),
+        },
+        ProbeProxyPlan::ProxyStrict { .. } => match proxy_pair {
+            Some(Ok((cli, s_cli))) => {
+                probe_dsh_endpoint(
+                    cli,
+                    s_cli,
+                    &target.id,
+                    &target.label,
+                    &target.base_url,
+                    target.is_local,
+                    target.has_key,
+                    &target.raw_key,
+                )
+                .await
+            }
+            Some(Err(e)) => error_status(&target.id, &target.label, "local_auto".into(), e.clone()),
+            None => error_status(
+                &target.id,
+                &target.label,
+                "local_auto".into(),
+                "代理探测客户端未初始化".into(),
+            ),
+        },
+        ProbeProxyPlan::ProxyWithRestrictedAutoFallback { .. } => match proxy_pair {
+            Some(Ok((cli, s_cli))) => {
+                let primary = probe_dsh_endpoint(
+                    cli,
+                    s_cli,
+                    &target.id,
+                    &target.label,
+                    &target.base_url,
+                    target.is_local,
+                    target.has_key,
+                    &target.raw_key,
+                )
+                .await;
+                let fk = if is_confirmed_builtin_presend_connect_error(&primary) {
+                    ProbeFailureKind::ProxyPreSendConnect
+                } else {
+                    ProbeFailureKind::AmbiguousTransport
+                };
+                if should_allow_auto_direct_fallback(proxy_plan, false, "GET", fk) {
+                    if let Ok((d_cli, s_d_cli)) = direct_pair {
+                        probe_dsh_endpoint(
+                            d_cli,
+                            s_d_cli,
+                            &target.id,
+                            &target.label,
+                            &target.base_url,
+                            target.is_local,
+                            target.has_key,
+                            &target.raw_key,
+                        )
+                        .await
+                    } else {
+                        primary
+                    }
+                } else {
+                    primary
+                }
+            }
+            Some(Err(e)) => error_status(&target.id, &target.label, "local_auto".into(), e.clone()),
+            None => error_status(
+                &target.id,
+                &target.label,
+                "local_auto".into(),
+                "代理探测客户端未初始化".into(),
+            ),
+        },
+    };
+    fallback_with_cache(fresh, prev_opt.as_ref())
 }
 
 pub async fn refresh_all_limits_with_options(
@@ -507,18 +798,37 @@ pub async fn refresh_all_limits_with_plans(
     custom_plans: &[CustomApiPlanConfig],
     pushed_plans: &[LimitProviderStatus],
 ) -> Vec<LimitProviderStatus> {
-    let pm = proxy_mode.clone();
-    let proxy_url = tokio::task::spawn_blocking(move || {
-        crate::infra::http::resolve_proxy_url(&pm)
-    })
+    let proxy_plan = resolve_probe_proxy_plan_async(proxy_mode).await;
+    refresh_all_limits_with_proxy_plan(
+        stored,
+        previous,
+        target_provider,
+        enabled_providers,
+        &proxy_plan,
+        allow_cred_scan,
+        custom_plans,
+        pushed_plans,
+        None,
+    )
     .await
-    .ok()
-    .flatten();
-    let client = build_http_client(proxy_url.as_deref());
-    let direct_client = build_http_client(None);
-    let short_client = build_short_http_client(proxy_url.as_deref());
-    let short_direct_client = build_short_http_client(None);
-    let has_proxy = proxy_url.is_some();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refresh_all_limits_with_proxy_plan(
+    stored: &HashMap<String, StoredLimitCredential>,
+    previous: &[LimitProviderStatus],
+    target_provider: Option<&str>,
+    enabled_providers: &[String],
+    proxy_plan: &ProbeProxyPlan,
+    allow_cred_scan: bool,
+    custom_plans: &[CustomApiPlanConfig],
+    pushed_plans: &[LimitProviderStatus],
+    injected_dsh_targets: Option<Vec<DshProbeTarget>>,
+) -> Vec<LimitProviderStatus> {
+    let direct_pair = build_strict_probe_client_pair(None);
+    let proxy_pair = proxy_plan
+        .active_proxy_url()
+        .map(|px| build_strict_probe_client_pair(Some(px)));
     let prev_map: HashMap<&str, &LimitProviderStatus> =
         previous.iter().map(|p| (p.id.as_str(), p)).collect();
     let enabled_set: std::collections::HashSet<String> = enabled_providers
@@ -533,10 +843,9 @@ pub async fn refresh_all_limits_with_plans(
             Some(target) if !target.trim().is_empty() => desc.id == target.trim(),
             _ => enabled_set.is_empty() || enabled_set.contains(desc.id),
         };
-        let cli = client.clone();
-        let d_cli = direct_client.clone();
-        let s_cli = short_client.clone();
-        let s_d_cli = short_direct_client.clone();
+        let p_plan = proxy_plan.clone();
+        let p_pair = proxy_pair.clone();
+        let d_pair = direct_pair.clone();
         let stored_clone = stored.clone();
         let prev_opt = prev_map.get(desc.id).copied().cloned();
         let id = desc.id;
@@ -559,14 +868,78 @@ pub async fn refresh_all_limits_with_plans(
                 );
                 return uncfg;
             }
-            let mut fresh = probe_single_provider(&cli, &s_cli, id, label, &stored_clone).await;
-            if should_retry_direct_for_provider(id, has_proxy, &fresh.status, &stored_clone) {
-                let direct_retry =
-                    probe_single_provider(&d_cli, &s_d_cli, id, label, &stored_clone).await;
-                if direct_retry.status != "error" {
-                    fresh = direct_retry;
-                }
+
+            let is_local_or_loopback = is_builtin_target_local_or_loopback(id, &stored_clone);
+            if is_local_or_loopback {
+                let fresh = match d_pair {
+                    Ok((ref d_cli, ref s_d_cli)) => {
+                        probe_single_provider(d_cli, s_d_cli, id, label, &stored_clone).await
+                    }
+                    Err(e) => error_status(id, label, "local_auto".into(), e),
+                };
+                return fallback_with_cache(fresh, prev_opt.as_ref());
             }
+
+            let fresh = match p_plan {
+                ProbeProxyPlan::BlockedExternal(ref cfg_err) => {
+                    // Ollama 优先允许探测本机 127.0.0.1:11434 守护进程（本机回环例外），但绝不向 ollama.com 发外部请求
+                    if id == "ollama" {
+                        if let Ok((ref d_cli, _)) = d_pair {
+                            let local_only = local::probe_ollama(d_cli, &HashMap::new()).await;
+                            if local_only.status == "ok" {
+                                return local_only;
+                            }
+                        }
+                    }
+                    let cred_src = tokio::task::spawn_blocking({
+                        let st_check = stored_clone.clone();
+                        move || detect_external_builtin_cred_source(id, &st_check)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match cred_src {
+                        Some(src) => error_status(id, label, src, cfg_err.user_message()),
+                        None => return unconfigured(id, label),
+                    }
+                }
+                ProbeProxyPlan::DirectOnly => match d_pair {
+                    Ok((ref d_cli, ref s_d_cli)) => {
+                        probe_single_provider(d_cli, s_d_cli, id, label, &stored_clone).await
+                    }
+                    Err(e) => error_status(id, label, "none".into(), e),
+                },
+                ProbeProxyPlan::ProxyStrict { .. } => match p_pair {
+                    Some(Ok((ref cli, ref s_cli))) => {
+                        probe_single_provider(cli, s_cli, id, label, &stored_clone).await
+                    }
+                    Some(Err(e)) => error_status(id, label, "none".into(), e),
+                    None => error_status(id, label, "none".into(), "代理客户端未初始化".into()),
+                },
+                ProbeProxyPlan::ProxyWithRestrictedAutoFallback { .. } => match p_pair {
+                    Some(Ok((ref cli, ref s_cli))) => {
+                        let primary =
+                            probe_single_provider(cli, s_cli, id, label, &stored_clone).await;
+                        let fk = if is_confirmed_builtin_presend_connect_error(&primary) {
+                            ProbeFailureKind::ProxyPreSendConnect
+                        } else {
+                            ProbeFailureKind::AmbiguousTransport
+                        };
+                        if should_allow_auto_direct_fallback(&p_plan, false, "GET", fk) {
+                            if let Ok((ref d_cli, ref s_d_cli)) = d_pair {
+                                probe_single_provider(d_cli, s_d_cli, id, label, &stored_clone)
+                                    .await
+                            } else {
+                                primary
+                            }
+                        } else {
+                            primary
+                        }
+                    }
+                    Some(Err(e)) => error_status(id, label, "none".into(), e),
+                    None => error_status(id, label, "none".into(), "代理客户端未初始化".into()),
+                },
+            };
             fallback_with_cache(fresh, prev_opt.as_ref())
         });
     }
@@ -620,59 +993,60 @@ pub async fn refresh_all_limits_with_plans(
             return Vec::new();
         }
         let mut seen_host_keys = seen_host_keys;
-        let dsh_eps =
-            tokio::task::spawn_blocking(crate::fingerprint::discover_dsh_endpoints_for_limits)
+        let raw_targets: Vec<DshProbeTarget> = match injected_dsh_targets {
+            Some(list) => list,
+            None => tokio::task::spawn_blocking(crate::fingerprint::discover_dsh_endpoints_for_limits)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ep| {
+                    let info = ep.info().clone();
+                    let raw_key = ep.raw_key().trim().to_string();
+                    DshProbeTarget {
+                        id: info.id,
+                        label: info.label,
+                        base_url: info.base_url,
+                        is_local: info.is_local,
+                        has_key: info.has_key,
+                        raw_key,
+                    }
+                })
+                .collect(),
+        };
         let mut dsh_tasks = Vec::new();
-        for ep in dsh_eps {
-            let info = ep.info();
-            if info.id == "dsh-agy-link" {
+        for target in raw_targets {
+            if target.id == "dsh-agy-link" {
                 continue;
             }
             if let Some(t) = targeted {
-                if info.id != t {
+                if target.id != t {
                     continue;
                 }
             } else if !enabled_set.is_empty()
-                && !enabled_set.contains(&info.id.to_ascii_lowercase())
+                && !enabled_set.contains(&target.id.to_ascii_lowercase())
                 && !enabled_set.contains("dsh")
             {
                 continue;
             }
-            let host = extract_host_from_url(&info.base_url);
-            let raw_key = ep.raw_key().trim().to_string();
-            if !raw_key.is_empty() && !host.is_empty() {
-                if !seen_host_keys.insert((host.clone(), key_fingerprint(&raw_key))) {
+            let host = extract_host_from_url(&target.base_url);
+            if !target.raw_key.is_empty() && !host.is_empty() {
+                if !seen_host_keys.insert((host, key_fingerprint(&target.raw_key))) {
                     continue;
                 }
             }
-            let cli = client.clone();
-            let d_cli = direct_client.clone();
-            let s_cli = short_client.clone();
-            let s_d_cli = short_direct_client.clone();
-            let prev_opt = prev_map.get(info.id.as_str()).copied().cloned();
-            let id = info.id.clone();
-            let label = info.label.clone();
-            let base_url = info.base_url.clone();
-            let is_local = info.is_local;
-            let has_key = info.has_key;
+            let p_plan = proxy_plan.clone();
+            let p_pair = proxy_pair.clone();
+            let d_pair = direct_pair.clone();
+            let prev_opt = prev_map.get(target.id.as_str()).copied().cloned();
             dsh_tasks.push(async move {
-                let mut fresh = probe_dsh_endpoint(
-                    &cli, &s_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
+                run_dsh_target_with_proxy_plan(
+                    target,
+                    &p_plan,
+                    p_pair.as_ref(),
+                    &d_pair,
+                    prev_opt,
                 )
-                .await;
-                if has_proxy && !is_local && !is_loopback_url(&base_url) && fresh.status == "error"
-                {
-                    let direct_retry = probe_dsh_endpoint(
-                        &d_cli, &s_d_cli, &id, &label, &base_url, is_local, has_key, &raw_key,
-                    )
-                    .await;
-                    if direct_retry.status != "error" {
-                        fresh = direct_retry;
-                    }
-                }
-                fallback_with_cache(fresh, prev_opt.as_ref())
+                .await
             });
         }
         join_all(dsh_tasks).await
@@ -693,37 +1067,6 @@ pub async fn refresh_all_limits_with_plans(
         })
         .map(|p| p.id.clone())
         .collect();
-
-    // Lazily build SSRF-hardened clients only when at least one active non-browser_push custom plan exists.
-    let need_safe_clients = !non_push_custom_ids.is_empty();
-    let safe_clients: Option<Result<(reqwest::Client, reqwest::Client, reqwest::Client, reqwest::Client), String>> =
-        if need_safe_clients {
-            Some((|| {
-                let sc = custom_plans::build_safe_plan_http_client(
-                    proxy_url.as_deref(),
-                    std::time::Duration::from_secs(6),
-                    http::LIMIT_TIMEOUT,
-                )?;
-                let sdc = custom_plans::build_safe_plan_http_client(
-                    None,
-                    std::time::Duration::from_secs(6),
-                    http::LIMIT_TIMEOUT,
-                )?;
-                let ssc = custom_plans::build_safe_plan_http_client(
-                    proxy_url.as_deref(),
-                    std::time::Duration::from_secs(2),
-                    std::time::Duration::from_secs(4),
-                )?;
-                let ssdc = custom_plans::build_safe_plan_http_client(
-                    None,
-                    std::time::Duration::from_secs(2),
-                    std::time::Duration::from_secs(4),
-                )?;
-                Ok((sc, sdc, ssc, ssdc))
-            })())
-        } else {
-            None
-        };
 
     let mut custom_tasks = Vec::new();
     let mut seen_custom_ids: HashSet<String> = HashSet::new();
@@ -746,7 +1089,7 @@ pub async fn refresh_all_limits_with_plans(
         let pushed_opt = pushed_map.get(plan.id.as_str()).copied().cloned();
         let plan_clone = plan.clone();
         let secret_opt = stored.get(&plan.id).map(|c| c.secret.clone());
-        let safe_clients_clone = safe_clients.clone();
+        let p_plan = proxy_plan.clone();
 
         custom_tasks.push(async move {
             if plan_clone.mode.eq_ignore_ascii_case("browser_push") {
@@ -786,48 +1129,13 @@ pub async fn refresh_all_limits_with_plans(
                 }
                 return unconfigured(&plan_clone.id, &plan_clone.label);
             }
-            let (cli, d_cli, s_cli, s_d_cli) = match safe_clients_clone {
-                Some(Ok(tuple)) => tuple,
-                Some(Err(e)) => {
-                    return fallback_with_cache(
-                        error_status(&plan_clone.id, &plan_clone.label, "custom_plan".into(), e),
-                        prev_opt.as_ref(),
-                    );
-                }
-                None => {
-                    return fallback_with_cache(
-                        error_status(
-                            &plan_clone.id,
-                            &plan_clone.label,
-                            "custom_plan".into(),
-                            "安全探测客户端未就绪".into(),
-                        ),
-                        prev_opt.as_ref(),
-                    );
-                }
-            };
-            let mut fresh = custom_plans::probe_custom_api_plan(
-                &cli,
-                &s_cli,
+            let fresh = custom_plans::execute_custom_plan_with_proxy_plan(
                 &plan_clone,
                 secret_opt.as_deref(),
+                &p_plan,
             )
-            .await;
-            if has_proxy
-                && !is_loopback_url(&plan_clone.endpoint_url)
-                && fresh.status == "error"
-            {
-                let direct_retry = custom_plans::probe_custom_api_plan(
-                    &d_cli,
-                    &s_d_cli,
-                    &plan_clone,
-                    secret_opt.as_deref(),
-                )
-                .await;
-                if direct_retry.status != "error" {
-                    fresh = direct_retry;
-                }
-            }
+            .await
+            .status;
             fallback_with_cache(fresh, prev_opt.as_ref())
         });
     }
@@ -1482,5 +1790,347 @@ pub(self) mod tests {
         assert_ne!(claude.label, "Hijacked");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn r5_refresh_entries_builtin_dsh_and_custom_enforce_four_proxy_modes_and_post_no_retry() {
+        use crate::infra::http::{ProxyConfigError, ScopedTestDnsOverride};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 0 = 200 valid DeepSeek + SiliconFlow JSON, 1 = 500 Internal Error, 2 = malformed JSON
+        let proxy_mode_state = Arc::new(AtomicUsize::new(0));
+        let wire_ledger: Arc<Mutex<Vec<(String, String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let px_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let px_addr = px_listener.local_addr().unwrap();
+        let dir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir_addr = dir_listener.local_addr().unwrap();
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_px_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let led_px = Arc::clone(&wire_ledger);
+        let st_px = Arc::clone(&proxy_mode_state);
+        let px_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = px_listener.accept().await else {
+                    break;
+                };
+                let led = Arc::clone(&led_px);
+                let beh = st_px.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let uri = parts.next().unwrap_or("").to_string();
+                    led.lock().unwrap().push(("proxy".into(), method, uri.clone()));
+
+                    let (status, body) = match beh {
+                        0 => {
+                            if uri.contains("/user/balance") {
+                                (
+                                    "200 OK",
+                                    r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"51.00"}]}"#,
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    r#"{"code":20000,"status":true,"data":{"totalBalance":"61.00"}}"#,
+                                )
+                            }
+                        }
+                        1 => ("500 Internal Server Error", r#"{"error":"upstream failed"}"#),
+                        _ => ("200 OK", "{not_json"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let led_dir = Arc::clone(&wire_ledger);
+        let dir_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = dir_listener.accept().await else {
+                    break;
+                };
+                let led = Arc::clone(&led_dir);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let uri = parts.next().unwrap_or("").to_string();
+                    led.lock().unwrap().push(("direct".into(), method, uri.clone()));
+
+                    let body = if uri.contains("/user/balance") {
+                        r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"77.00"}]}"#
+                    } else {
+                        r#"{"code":20000,"status":true,"data":{"totalBalance":"87.00"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ext_host = format!("r5-refresh-{}.example.test", dir_addr.port());
+        let _dns_guard = ScopedTestDnsOverride::register(&ext_host, dir_addr);
+        let ext_base = format!("http://{}:{}/v1", ext_host, dir_addr.port());
+
+        let mut stored = HashMap::new();
+        stored.insert(
+            "deepseek".into(),
+            StoredLimitCredential {
+                secret: "sk-builtin-r5".into(),
+                base_url: Some(ext_base.clone()),
+                source: "manual".into(),
+            },
+        );
+        stored.insert(
+            "plan-r5-get".into(),
+            StoredLimitCredential {
+                secret: "sk-custom-get".into(),
+                base_url: None,
+                source: "custom_plan".into(),
+            },
+        );
+        stored.insert(
+            "plan-r5-post".into(),
+            StoredLimitCredential {
+                secret: "sk-custom-post".into(),
+                base_url: None,
+                source: "custom_plan".into(),
+            },
+        );
+
+        let custom_plans = vec![
+            CustomApiPlanConfig {
+                id: "plan-r5-get".into(),
+                label: "R5 Refresh GET".into(),
+                mode: "auto".into(),
+                endpoint_url: format!("{}/user/info", ext_base),
+                http_method: "GET".into(),
+                auth_kind: "bearer".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            CustomApiPlanConfig {
+                id: "plan-r5-post".into(),
+                label: "R5 Refresh POST".into(),
+                mode: "auto".into(),
+                endpoint_url: format!("{}/quota/post", ext_base),
+                http_method: "POST".into(),
+                request_body: Some(r#"{"q":1}"#.into()),
+                auth_kind: "bearer".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let mk_dsh = |local_loopback: bool| {
+            vec![DshProbeTarget {
+                id: "dsh-prov-deepseek".into(),
+                label: "DSH DeepSeek".into(),
+                base_url: if local_loopback {
+                    format!("http://127.0.0.1:{}/v1", dir_addr.port())
+                } else {
+                    ext_base.clone()
+                },
+                is_local: local_loopback,
+                has_key: true,
+                raw_key: "sk-dsh-r5-distinct".into(),
+            }]
+        };
+
+        let counts = || -> (usize, usize) {
+            let g = wire_ledger.lock().unwrap();
+            let px = g.iter().filter(|(r, _, _)| r == "proxy").count();
+            let dir = g.iter().filter(|(r, _, _)| r == "direct").count();
+            (px, dir)
+        };
+
+        // --- Entry 1 (Built-in: deepseek), Entry 2 (DSH: dsh-prov-deepseek), Entry 3 (Custom Refresh: plan-r5-get & plan-r5-post) ---
+
+        // A. System missing / Custom invalid -> ALL 3 external entries send 0 proxy & 0 direct requests!
+        let blocked = ProbeProxyPlan::BlockedExternal(ProxyConfigError::SystemProxyNotConfigured);
+        for target_id in ["deepseek", "dsh-prov-deepseek", "plan-r5-get", "plan-r5-post"] {
+            wire_ledger.lock().unwrap().clear();
+            let res = refresh_all_limits_with_proxy_plan(
+                &stored,
+                &[],
+                Some(target_id),
+                &[],
+                &blocked,
+                true,
+                &custom_plans,
+                &[],
+                Some(mk_dsh(false)),
+            )
+            .await;
+            let st = res.iter().find(|r| r.id == target_id).expect("target present");
+            assert_eq!(st.status, "error", "expected error under strict System no-proxy for {}", target_id);
+            assert_eq!(counts(), (0, 0), "strict System no-proxy must send 0 requests for {}", target_id);
+        }
+
+        // Loopback DSH exception under System missing -> still reaches local loopback (0, 1)!
+        wire_ledger.lock().unwrap().clear();
+        let res_lo_dsh = refresh_all_limits_with_proxy_plan(
+            &stored,
+            &[],
+            Some("dsh-prov-deepseek"),
+            &[],
+            &blocked,
+            true,
+            &custom_plans,
+            &[],
+            Some(mk_dsh(true)),
+        )
+        .await;
+        assert_eq!(
+            res_lo_dsh
+                .iter()
+                .find(|r| r.id == "dsh-prov-deepseek")
+                .unwrap()
+                .status,
+            "ok"
+        );
+        assert_eq!(counts(), (0, 1));
+
+        // B. ProxyStrict (Custom / System) with dead proxy OR live HTTP 500 proxy -> direct=0 across all 3 entries!
+        let strict_dead = ProbeProxyPlan::ProxyStrict {
+            proxy_url: format!("http://{}", dead_px_addr),
+        };
+        let strict_live = ProbeProxyPlan::ProxyStrict {
+            proxy_url: format!("http://{}", px_addr),
+        };
+        proxy_mode_state.store(1, Ordering::SeqCst); // HTTP 500
+        for target_id in ["deepseek", "dsh-prov-deepseek", "plan-r5-get", "plan-r5-post"] {
+            wire_ledger.lock().unwrap().clear();
+            let r1 = refresh_all_limits_with_proxy_plan(
+                &stored,
+                &[],
+                Some(target_id),
+                &[],
+                &strict_dead,
+                true,
+                &custom_plans,
+                &[],
+                Some(mk_dsh(false)),
+            )
+            .await;
+            assert_eq!(r1.iter().find(|r| r.id == target_id).unwrap().status, "error");
+            assert_eq!(counts(), (0, 0), "dead strict proxy must have direct=0 for {}", target_id);
+
+            wire_ledger.lock().unwrap().clear();
+            let r2 = refresh_all_limits_with_proxy_plan(
+                &stored,
+                &[],
+                Some(target_id),
+                &[],
+                &strict_live,
+                true,
+                &custom_plans,
+                &[],
+                Some(mk_dsh(false)),
+            )
+            .await;
+            assert_eq!(r2.iter().find(|r| r.id == target_id).unwrap().status, "error");
+            assert_eq!(counts(), (1, 0), "500 strict proxy must have proxy=1, direct=0 for {}", target_id);
+        }
+
+        // C. Auto with dead proxy (pre-send connect error): GET entries do 1 restricted direct retry; POST custom plan does 0 direct retries!
+        let auto_dead = ProbeProxyPlan::ProxyWithRestrictedAutoFallback {
+            proxy_url: format!("http://{}", dead_px_addr),
+        };
+        for get_target in ["deepseek", "dsh-prov-deepseek", "plan-r5-get"] {
+            wire_ledger.lock().unwrap().clear();
+            let res = refresh_all_limits_with_proxy_plan(
+                &stored,
+                &[],
+                Some(get_target),
+                &[],
+                &auto_dead,
+                true,
+                &custom_plans,
+                &[],
+                Some(mk_dsh(false)),
+            )
+            .await;
+            assert_eq!(
+                res.iter().find(|r| r.id == get_target).unwrap().status,
+                "ok",
+                "Auto dead-proxy GET should succeed via 1 direct fallback for {}",
+                get_target
+            );
+            assert_eq!(counts(), (0, 1), "expected 1 direct fallback for {}", get_target);
+        }
+
+        wire_ledger.lock().unwrap().clear();
+        let res_post = refresh_all_limits_with_proxy_plan(
+            &stored,
+            &[],
+            Some("plan-r5-post"),
+            &[],
+            &auto_dead,
+            true,
+            &custom_plans,
+            &[],
+            Some(mk_dsh(false)),
+        )
+        .await;
+        assert_eq!(
+            res_post.iter().find(|r| r.id == "plan-r5-post").unwrap().status,
+            "error"
+        );
+        assert_eq!(counts(), (0, 0), "Auto dead-proxy POST must NEVER fallback to direct");
+
+        // D. Auto with live proxy returning HTTP 500 or malformed JSON -> direct=0 across ALL 3 entries!
+        let auto_live = ProbeProxyPlan::ProxyWithRestrictedAutoFallback {
+            proxy_url: format!("http://{}", px_addr),
+        };
+        for beh in [1usize, 2] {
+            proxy_mode_state.store(beh, Ordering::SeqCst);
+            for target_id in ["deepseek", "dsh-prov-deepseek", "plan-r5-get"] {
+                wire_ledger.lock().unwrap().clear();
+                let res = refresh_all_limits_with_proxy_plan(
+                    &stored,
+                    &[],
+                    Some(target_id),
+                    &[],
+                    &auto_live,
+                    true,
+                    &custom_plans,
+                    &[],
+                    Some(mk_dsh(false)),
+                )
+                .await;
+                assert_eq!(res.iter().find(|r| r.id == target_id).unwrap().status, "error");
+                assert_eq!(
+                    counts(),
+                    (1, 0),
+                    "Auto live-proxy non-connect error (beh={}) must have direct=0 for {}",
+                    beh,
+                    target_id
+                );
+            }
+        }
+
+        px_srv.abort();
+        dir_srv.abort();
     }
 }
