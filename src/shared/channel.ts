@@ -85,7 +85,7 @@ const DREAMSKIN_PRESET: HubServiceProfile = {
   launch_args: [],
   exposure: 'none',
   tailscale_port: 0,
-  description: '跨 13 端动态壁纸、液态玻璃、莱茵终端与护眼换肤独立伴侣工作台（仅本机 17420）',
+  description: '跨 13 端动态壁纸、液态玻璃、莱茵终端与护眼换肤独立工作台（仅本机 17420）',
   guide_url: null,
   pinned_in_menu: false,
 };

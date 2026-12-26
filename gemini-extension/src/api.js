@@ -36,12 +36,12 @@ function classifyNativeError(rawMessage) {
   ) {
     return {
       code: "host_not_installed",
-      message: "未检测到本机智枢通信助手（请在智枢「连接 Gemini」向导中填入扩展 ID 一键注册）。",
+      message: "未检测到智枢桌面端本机通信（请在智枢「连接 Gemini」向导中填入扩展 ID 一键注册）。",
     };
   }
   return {
     code: "native_disconnected",
-    message: text || "无法连接到本机智枢助手。",
+    message: text || "无法连接到智枢桌面端。",
   };
 }
 

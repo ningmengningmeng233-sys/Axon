@@ -166,13 +166,13 @@ fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
 // Clean legacy / superseded zip & sha256 artifacts if present
 for (const entry of fs.readdirSync(outDir)) {
-  if (/^(LingoBall-v2-.*|LingoHub-v.*-win-x64-portable-.*|智枢试验版-.*|智枢-Gemini网页伴侣扩展)\.(zip|zip\.sha256)$/i.test(entry)) {
+  if (/^(LingoBall-v2-.*|LingoHub-v.*-win-x64-portable-.*|智枢试验版-.*|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展)\.(zip|zip\.sha256)$/i.test(entry)) {
     fs.rmSync(path.join(outDir, entry), { force: true });
   }
 }
 
 const APP_FOLDER_NAME = '智枢试验版';
-const EXT_FOLDER_NAME = '智枢-Gemini网页伴侣扩展';
+const EXT_FOLDER_NAME = '智枢-网页桥扩展';
 const MAX_LITE_ZIP_BYTES = 6 * 1024 * 1024; // 6,291,456 bytes (6 MiB, full-capability public portable)
 const TUTORIAL_SRC_DIR = path.join(root, 'docs', '新手教程');
 const TUTORIAL_ALLOWED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.txt']);
@@ -197,7 +197,7 @@ const quickStartTxt = [
   '3. 点「连接向导」即可按需接入：',
   '   * 连 Muse 云电脑：可选「装 Tailscale（网址固定最稳）」或「免注册线路（10 秒就通）」，连绿后一键复制连接地址；',
   '   * 把 Muse 接进微信：向导内一键复制话术给 Muse，并附带「出门 6 项防卡自检」（含插电不休眠检测）；',
-  '   * 连 Gemini 网页版 / 官方桌面端：单独签发专属私密网址，配合独立下载的「智枢-Gemini网页伴侣扩展.zip」使用；',
+  '   * 连 Gemini 网页版 / 官方桌面端：单独签发专属私密网址，配合独立下载的「智枢-网页桥扩展.zip」使用；',
   '   * 连手机：主推开源 Pinky 控苹果/安卓（按需下载不进轻量包），底部折叠保留极简安卓直连备用。',
   '   * 更多图文说明见同文件夹下的 docs/新手教程/（含 3 步打开、连 Muse/微信/Gemini/Pinky、看额度与花费、8 条自查表）。',
   '',
@@ -236,7 +236,7 @@ const FORBIDDEN_PATTERNS = [
 
 const LITE_ONLY_FORBIDDEN_PATTERNS = [
   { name: 'pinky_in_lite', re: /(?:^|\/)pinky(?:\.exe|ctl|$|\/)/i },
-  { name: 'gemini_ext_in_lite', re: /(?:gemini-extension|智枢-Gemini网页伴侣扩展|lingohub-gemini|bridge_overlay\.js|manifest\.(?:chromium|firefox)\.json)/i },
+  { name: 'gemini_ext_in_lite', re: /(?:gemini-extension|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|lingohub-gemini|bridge_overlay\.js|manifest\.(?:chromium|firefox)\.json)/i },
   { name: 'react_in_lite', re: /(?:^|\/)react(?:-dom)?(?:\.min|\.production)?\.js$/i },
   { name: 'webp_encoder_in_lite', re: /(?:cwebp|dwebp|libwebp|webp[-_]?enc)/i },
   { name: 'gemini_web2api_go_in_lite', re: /(?:^|\/)gemini-web2api-go(?:\.exe|$|\/)/i },
@@ -390,7 +390,7 @@ function assertCleanZip(zipPath, { allowCloudflaredBin = false, allowExtensionDi
   return entries;
 }
 
-// 0. Build standalone Gemini companion extension (Chromium + Firefox, NEVER inside lite ZIP)
+// 0. Build standalone Web Bridge extension (Chromium + Firefox, NEVER inside lite ZIP)
 const extBuildScript = path.join(root, 'gemini-extension', 'build.mjs');
 assert.ok(fs.existsSync(extBuildScript), `Missing Gemini extension build script: ${extBuildScript}`);
 execFileSync(process.execPath, [extBuildScript], { cwd: root, stdio: 'inherit' });
@@ -405,7 +405,7 @@ function stageGeminiExtensionFolder(destParentDir) {
   copyDirRecursive(extFirefoxDir, path.join(destExtDir, 'firefox'));
   fs.copyFileSync(thirdPartyPath, path.join(destExtDir, 'THIRD_PARTY_NOTICES.md'));
   const extReadme = [
-    `智枢 Gemini 网页伴侣扩展（v${version} · 独立附件包）`,
+    `智枢 · 网页桥扩展（v${version} · 独立附件包）`,
     '====================================================',
     '',
     '本扩展与 6 MiB 全能力轻量版完全分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。',
@@ -448,7 +448,7 @@ console.log(
   `PACKAGED LITE: ${liteZipName} (v${version}, commit=${gitCommit}, platform=${releasePlatform}, ${liteZipBytes} bytes / ${(liteZipBytes / 1048576).toFixed(3)} MiB <= 6 MiB [${MAX_LITE_ZIP_BYTES} B], ${liteEntries.length} entries, ${liteTutCopied.length} tutorial files)`,
 );
 
-// 2. Build standalone Gemini companion extension ZIP (智枢-Gemini网页伴侣扩展.zip)
+// 2. Build standalone Web Bridge extension ZIP (智枢-网页桥扩展.zip)
 const extStage = path.join(stageRoot, 'ext');
 stageGeminiExtensionFolder(extStage);
 const extZipName = `${EXT_FOLDER_NAME}.zip`;
@@ -507,7 +507,7 @@ if (cfBin) {
   }
   assert.ok(
     fullEntries.some((e) => e.replace(/\\/g, '/').endsWith(`${EXT_FOLDER_NAME}/chromium/manifest.json`)),
-    'full zip missing 智枢-Gemini网页伴侣扩展/chromium/manifest.json',
+    'full zip missing 智枢-网页桥扩展/chromium/manifest.json',
   );
   assert.ok(
     fullEntries.some((e) => e.replace(/\\/g, '/').startsWith(`${APP_FOLDER_NAME}/docs/新手教程/`) && /\.webp$/i.test(e)),

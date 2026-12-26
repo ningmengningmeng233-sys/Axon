@@ -1810,7 +1810,7 @@ button:disabled {
   font-size: 12px;
 }
 
-/* 独立桌面伴侣快捷条（仅桌面端显示） */
+/* 独立桌面端快捷条（仅桌面端显示） */
 .circle-btn[aria-pressed="true"] {
   background: var(--cobalt-soft);
   color: var(--cobalt-soft-ink);

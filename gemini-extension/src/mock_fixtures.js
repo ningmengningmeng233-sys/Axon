@@ -451,7 +451,7 @@ export class MockWorkbenchBackend {
     if (this.state.failTransport) {
       throw makeErr(
         this.state.failCode || "native_disconnected",
-        "未检测到本机智枢通信助手（预览模拟首次未安装状态）"
+        "未检测到智枢桌面端本机通信（预览模拟首次未安装状态）"
       );
     }
   }

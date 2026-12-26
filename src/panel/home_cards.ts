@@ -811,12 +811,12 @@ export function initHomeCards(ctx: PanelCtx): void {
       }
       const consoleUrl = isSafeConsoleUrl(provider.console_url) ? provider.console_url.trim() : null;
       if (consoleUrl) {
-        const openBtn = mkBusyBtn('原站', false, () => openExternalSafe(consoleUrl), inlineActs);
+        const openBtn = mkBusyBtn('控制台', false, () => openExternalSafe(consoleUrl), inlineActs);
         openBtn.title = '打开原站控制台查看明细/充值';
         inlineActs.append(openBtn);
       }
       if (isPush) {
-        const pushUnbindHint = '若扩展仍绑定该站，请在伴侣扩展内解绑以停止自动同步';
+        const pushUnbindHint = '若网页桥仍绑定该站，请在扩展内解绑以停止自动同步';
         const rmBtn = mkBusyBtn('移除', false, async () => {
           try {
             const limits = await ipc.deleteCustomApiPlan(provider.id);
@@ -1291,9 +1291,9 @@ export function initHomeCards(ctx: PanelCtx): void {
   let cpFormHost: HTMLElement | null = null;
 
   const openExternalSafe = async (url: string) => {
-    if (!isSafeConsoleUrl(url)) return toast('原站地址不安全');
+    if (!isSafeConsoleUrl(url)) return toast('控制台地址不安全');
     try { await ipc.openExternalUrl(url.trim()); }
-    catch (err) { failMsg('打开原站失败')(err); }
+    catch (err) { failMsg('打开控制台失败')(err); }
   };
 
   const loadCustomPlans = async () => {
@@ -1412,7 +1412,7 @@ export function initHomeCards(ctx: PanelCtx): void {
     evOn(area, 'input', () => { cpCurl = area.value; });
     const adv = mk('details', 'cp-adv');
     adv.open = Boolean(cpCurl.trim());
-    adv.append(mk('summary', undefined, '高级：粘贴 F12 cURL 一键导入'), area);
+    adv.append(mk('summary', undefined, '进阶：粘贴网络请求（cURL）导入'), area);
 
     const r1 = mk('div', 'cp-grid');
     r1.append(cI('label', '名称'), cS('mode', 'auto:自动识别,json:JSON路径,browser_push:网页同步', true));
@@ -1497,7 +1497,7 @@ export function initHomeCards(ctx: PanelCtx): void {
 
     const acts = mk('div', 'row-actions');
     acts.append(
-      domBtn('micro-btn', cpBusy === 'test' ? '试测中…' : '解析并试测', () => runForm('test')),
+      domBtn('micro-btn', cpBusy === 'test' ? '检测中…' : '检测额度', () => runForm('test')),
       domBtn('btn-pri', cpBusy === 'save' ? '保存中…' : '加密保存', () => runForm('save')),
       domBtn('micro-btn', '取消', () => { resetCp(false); cpRender(true); }),
     );
@@ -1513,7 +1513,7 @@ export function initHomeCards(ctx: PanelCtx): void {
       sec.dataset.searchItem = 'monitor';
       const head = mk('div', 'row-between');
       cpTBtn = domBtn('micro-btn', '+ 添加套餐', () => { if (!cpBusy) { resetCp(!cpOpen); cpRender(true); } });
-      head.append(mk('span', 'settings-item-label', '自定义 API Plan (cURL / JSON)'), cpTBtn);
+      head.append(mk('span', 'settings-item-label', '中转站与自定义套餐'), cpTBtn);
       const presets = mk('div', 'row-actions wrap');
       const pickPreset = (id: CustomPlanPresetId) => {
         if (cpBusy) return;
@@ -1526,14 +1526,14 @@ export function initHomeCards(ctx: PanelCtx): void {
       presets.append(
         domBtn('cc-preset-chip', '硅基流动', () => pickPreset('siliconflow')),
         domBtn('cc-preset-chip', 'New-API 中转站', () => pickPreset('newapi')),
-        domBtn('cc-preset-chip', 'OpenDesign / 网页台', () => {
+        domBtn('cc-preset-chip', '网页控制台（免填）', () => {
           if (cpBusy) return;
           cpGuideOpen = !cpGuideOpen;
           if (cpGuideOpen && cpOpen) resetCp(false);
           cpRender(true);
         }),
       );
-      const hint = mk('div', 'muted small', '网页台(open-design.ai / 火山方舟 / 阿里云百炼)打开后点伴侣扩展「绑定此站自动同步」自动推送');
+      const hint = mk('div', 'muted small', '网页控制台（OpenDesign / 火山方舟 / 阿里云百炼）打开后点网页桥扩展「自动同步此站」即可');
       cpListEl = mk('div', 'limit-creds-list');
       cpGuideEl = mk('div', 'limit-cred-item cp-guide');
       cpGuideEl.hidden = true;
@@ -1545,9 +1545,9 @@ export function initHomeCards(ctx: PanelCtx): void {
       const guideActs = mk('div', 'row-actions');
       guideActs.append(openOdBtn, domBtn('micro-btn', '收起', () => { cpGuideOpen = false; cpRender(false); }));
       cpGuideEl.append(
-        mk('div', 'small bold', '2 步免填接入网页控制台（全程免贴 cURL）'),
+        mk('div', 'small bold', '2 步免填接入网页控制台（免贴请求命令）'),
         mk('div', 'small', '① 打开目标控制台网页'),
-        mk('div', 'small', '② 点浏览器伴侣扩展「绑定此站自动同步」，全程免贴 cURL'),
+        mk('div', 'small', '② 点「智枢 · 网页桥」扩展的「自动同步此站」，自动定时更新'),
         guideActs,
       );
       cpFormHost = mk('div', 'limit-creds-list');

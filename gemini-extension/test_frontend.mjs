@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 智枢 Gemini 网页伴侣前端零依赖核心回归测试：
+// 智枢 · 网页桥前端零依赖核心回归测试：
 // 1) 网页确认卡识别器：同时覆盖扁平布局（按钮与标题同级）与嵌套布局（remy-confirmation-card-v2）及隐藏态接管；
 // 2) 权限摘要判定：确保高危/任务/插件设为自动放行时不再误报为「审批已启用」。
 
@@ -1570,7 +1570,7 @@ function makeDoc(...cards) {
   assert.equal(projects[0].isDefault, true, "移除原默认工作区后应自动将顺延工作区设为默认");
   assert.ok(topRm._shadow.querySelector(".gb-proj-trigger")?.textContent.includes("video-kit"), "移除当前选中工作区后应切换到顺延工作区");
 
-  // 总览面板（桌面伴侣/扩展侧栏）移除按钮与二次确认交互验证
+  // 总览面板（桌面端/扩展侧栏）移除按钮与二次确认交互验证
   const ovDoc = makeDoc();
   globalThis.document = ovDoc;
   const ovContainer = ovDoc.createElement("div");

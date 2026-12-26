@@ -791,7 +791,7 @@ export function createWebQuotaView(
         const roHint =
           cur.stage === 'reusing_external'
             ? '外部只读连接模式：只读展示，不支持启停'
-            : '在浏览器伴侣扩展的账号序号列表中管理启用状态';
+            : '在网页桥扩展的账号序号列表中管理启用状态';
         const roBadge = mk('span', 'wq-ro-badge', '只读');
         roBadge.title = roHint;
         const sw = mk('input', 'ios-switch');
@@ -799,7 +799,7 @@ export function createWebQuotaView(
         sw.checked = !isDisabled;
         sw.disabled = true;
         sw.title = roHint;
-        setAttr(sw, 'aria-label', `${acc.label || acc.authuser} 状态（只读，由浏览器伴侣扩展管理）`);
+        setAttr(sw, 'aria-label', `${acc.label || acc.authuser} 状态（只读，由网页桥扩展管理）`);
         right.append(roBadge, sw);
         row.append(info, right);
         accList.append(row);

@@ -1568,7 +1568,7 @@ export function createThrottleGate(windowMs = PLAN_TAB_THROTTLE_MS) {
 }
 
 /**
- * 查询当前活动标签页的基础脱敏信息，供侧栏「绑定此站自动同步」申请单站权限前调用。
+ * 查询当前活动标签页的基础脱敏信息，供侧栏「自动同步此站」申请单站权限前调用。
  * @param {Record<string, unknown>} [customExt]
  * @returns {Promise<{ tabId: number, origin: string, consoleUrl: string, host: string, title: string, originPattern: string, isHttps: boolean }>}
  */

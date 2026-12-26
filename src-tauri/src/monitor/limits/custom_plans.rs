@@ -2227,7 +2227,8 @@ async fn probe_custom_api_plan_with_body_inner(
             "unknown",
         );
         st.unavailable_reason = Some(
-            "等待伴侣扩展同步网页额度（打开控制台后点击扩展「同步当前页套餐额度」）".into(),
+            "等待网页桥扩展同步额度（打开控制台后点击扩展「同步当前页」或「自动同步此站」）"
+                .into(),
         );
         return (st, None);
     }

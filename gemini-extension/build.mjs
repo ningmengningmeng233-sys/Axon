@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
-// 智枢 Gemini 网页伴侣零依赖双端扩展构建器：
+// 智枢 · 网页桥（LingoHub Web Bridge）零依赖双端扩展构建器：
 // 从同一套 gemini-extension/src 源码产出：
 //   dist/firefox/   与 dist/lingohub-gemini-firefox.zip
 //   dist/chromium/  与 dist/lingohub-gemini-chromium.zip（适用于 Chrome / Edge / Brave）

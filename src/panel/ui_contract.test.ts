@@ -4240,7 +4240,7 @@ test('custom API plan IPC signatures, helpers, and browser_push/panel UI contrac
   assert.match(homeCardsSrc, /'重试'/);
   assert.match(homeCardsSrc, /网页同步/);
   assert.match(homeCardsSrc, /同步已过期/);
-  assert.match(homeCardsSrc, /网页台\(open-design\.ai \/ 火山方舟 \/ 阿里云百炼\)/);
+  assert.match(homeCardsSrc, /网页控制台（OpenDesign \/ 火山方舟 \/ 阿里云百炼）/);
   assert.doesNotMatch(panelCss.slice(panelCss.indexOf('.cp-grid')), /#[0-9a-fA-F]{3,8}\b|rgba?\(/);
 
   // Helper unit tests
@@ -4299,7 +4299,7 @@ test('custom API plan IPC signatures, helpers, and browser_push/panel UI contrac
   assert.equal(applied.draft.unit, 'credits');
 });
 
-test('console_url guard, home 原站/移除 buttons, and settings 快捷预设 + <details> cURL collapse', async () => {
+test('console_url guard, home 控制台/移除 buttons, and settings 快捷预设 + <details> cURL collapse', async () => {
   const {
     applyCustomPlanPreset,
     initHomeCards,
@@ -4498,14 +4498,14 @@ test('console_url guard, home 原站/移除 buttons, and settings 快捷预设 +
 
       const walk = (n: FakeDomNode): FakeDomNode[] => [n, ...n.children.flatMap(walk)];
       const limitNodes = walk(limitsList);
-      const openBtns = limitNodes.filter((n) => n.tagName === 'BUTTON' && n.textContent === '原站');
+      const openBtns = limitNodes.filter((n) => n.tagName === 'BUTTON' && n.textContent === '控制台');
       const removeBtns = limitNodes.filter((n) => n.tagName === 'BUTTON' && n.textContent === '移除');
-      assert.equal(openBtns.length, 1, 'only safe console_url renders 原站 button');
+      assert.equal(openBtns.length, 1, 'only safe console_url renders 控制台 button');
       assert.equal(openBtns[0].title, '打开原站控制台查看明细/充值');
       assert.equal(removeBtns.length, 1, 'only browser_push card renders 移除 button');
-      assert.match(removeBtns[0].title, /若扩展仍绑定该站，请在伴侣扩展内解绑以停止自动同步/);
+      assert.match(removeBtns[0].title, /若网页桥仍绑定该站，请在扩展内解绑以停止自动同步/);
 
-      // Click 原站 -> invokes open_external_url
+      // Click 控制台 -> invokes open_external_url
       openBtns[0].dispatch('click');
       await new Promise((r) => setTimeout(r, 5));
       assert.deepEqual(openedUrls, ['https://open-design.ai/cloud/dashboard?workspaceId=ws1']);
@@ -4526,7 +4526,7 @@ test('console_url guard, home 原站/移除 buttons, and settings 快捷预设 +
       const secNodes = () => walk(customPlanSec);
       const presetBtn = (txt: string) => secNodes().find((n) => n.tagName === 'BUTTON' && n.textContent === txt)!;
       assert.ok(customPlanSec.children[1]?.children.some((c) => c.textContent === '硅基流动'), 'presets row must be right after head');
-      assert.match(customPlanSec.children[2]?.textContent ?? '', /绑定此站自动同步/);
+      assert.match(customPlanSec.children[2]?.textContent ?? '', /自动同步此站/);
 
       // 1) 硅基流动 preset prefills form, collapses cURL in <details class="cp-adv">, focuses secret
       presetBtn('硅基流动').dispatch('click');
@@ -4534,7 +4534,7 @@ test('console_url guard, home 原站/移除 buttons, and settings 快捷预设 +
       assert.ok(advDetails, 'cURL box must be wrapped in <details class="cp-adv">');
       assert.equal((advDetails as unknown as { open?: boolean }).open, false, 'cURL <details> must start collapsed');
       const summary = secNodes().find((n) => n.tagName === 'SUMMARY');
-      assert.equal(summary?.textContent, '高级：粘贴 F12 cURL 一键导入');
+      assert.equal(summary?.textContent, '进阶：粘贴网络请求（cURL）导入');
       const inputs = secNodes().filter((n) => n.tagName === 'INPUT') as Array<FakeDomNode & { value?: string; type?: string }>;
       assert.equal(inputs.some((i) => i.value === '硅基流动'), true);
       assert.equal(inputs.some((i) => i.value === 'https://api.siliconflow.cn'), true);
@@ -4546,11 +4546,11 @@ test('console_url guard, home 原站/移除 buttons, and settings 快捷预设 +
       const inputsAfterNewApi = secNodes().filter((n) => n.tagName === 'INPUT') as Array<FakeDomNode & { placeholder?: string; value?: string }>;
       assert.ok(inputsAfterNewApi.some((i) => (i.placeholder ?? '').includes('中转站网址')));
 
-      // 3) OpenDesign / 网页台 shows 2-step guide + open console button
-      presetBtn('OpenDesign / 网页台').dispatch('click');
+      // 3) 网页控制台（免填） shows 2-step guide + open console button
+      presetBtn('网页控制台（免填）').dispatch('click');
       const guideBox = secNodes().find((n) => n.className.includes('cp-guide'));
       assert.ok(guideBox && !guideBox.hidden, 'OpenDesign guide must become visible');
-      assert.match(walk(guideBox).map((n) => n.textContent).join('\n'), /绑定此站自动同步/);
+      assert.match(walk(guideBox).map((n) => n.textContent).join('\n'), /自动同步此站/);
       const openOdBtn = walk(guideBox).find((n) => n.tagName === 'BUTTON' && n.textContent === '打开 OpenDesign 控制台');
       assert.ok(openOdBtn);
       openOdBtn.dispatch('click');

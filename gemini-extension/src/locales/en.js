@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (LingoHub)
-// English UI dictionary (primary fallback locale for LingoHub Gemini Companion)
+// English UI dictionary (primary fallback locale for LingoHub Web Bridge)
 
 export default Object.freeze({
   // Language switcher
@@ -41,7 +41,7 @@ export default Object.freeze({
   "callout.pending": "Actions waiting for approval",
   "callout.view": "View",
 
-  // Desktop companion bar
+  // Desktop quick bar
   "desktop.aria": "Desktop client quick actions",
   "desktop.collapseTitle": "Collapse connection & pairing bar",
   "desktop.collapseTitleExpand": "Expand connection & pairing bar",
@@ -217,9 +217,9 @@ export default Object.freeze({
   "panel.noteCancelFailed": "Failed to cancel note",
   "panel.workspaceRemoved": "Removed workspace \"{id}\" from list (local folder untouched)",
   "panel.workspaceRemoveFailed": "Failed to remove workspace",
-  "panel.transportError": "Unable to connect to local helper",
+  "panel.transportError": "Unable to connect to LingoHub desktop",
 
-  // Desktop companion dynamic controls & toasts
+  // Desktop dynamic controls & toasts
   "desktop.lifecycle.stopped": "Stopped",
   "desktop.lifecycle.starting": "Starting…",
   "desktop.lifecycle.running": "Running",
@@ -329,7 +329,7 @@ export default Object.freeze({
   "setup.stepReverseB": "Option B (Custom domain): Configure your public origin in LingoHub settings first",
   "setup.cmdServeOrigin": "Open LingoHub -> Enable Tunnel -> Connect Gemini",
   "setup.offlineTitle": "Local LingoHub service is not running",
-  "setup.offlineDesc": "Native Messaging helper is ready. Open LingoHub desktop, then click Re-check below.",
+  "setup.offlineDesc": "Native Messaging bridge is ready. Open LingoHub desktop, then click Re-check below.",
   "setup.offlineStep1": "Launch LingoHub desktop and enable the connection tunnel (recommended)",
   "setup.offlineStep2": "Ensure LingoHub is Connected (not Disconnected)",
   "setup.installTitle": "Connect Local LingoHub in 3 Steps",
@@ -643,7 +643,7 @@ export default Object.freeze({
   "overlay.setupOfflineStatus": "Status: Local LingoHub service not responding",
   "overlay.setupOfflineStep1": "Launch LingoHub desktop and enable the connection tunnel (recommended)",
   "overlay.setupOfflineStep2": "Confirm LingoHub is Connected (not Disconnected)",
-  "overlay.setupNotInstalledDesc": "Extension is ready! Register this browser extension in LingoHub desktop to manage live approvals and notes inside Gemini Web.",
+  "overlay.setupNotInstalledDesc": "LingoHub Web Bridge is ready! Register this browser extension in LingoHub desktop to manage live approvals and notes inside Gemini Web.",
   "overlay.setupNotInstalledStatus": "Status: LingoHub native host not detected",
   "overlay.setupNotInstalledStep1": "Open LingoHub \"Connect Gemini\" wizard and register this extension ID",
   "overlay.setupNotInstalledStep2": "Add and authorize a local workspace folder in LingoHub",

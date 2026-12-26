@@ -117,13 +117,13 @@
 
     <div id="global-banner" class="banner" hidden role="alert"></div>
 
-    <section id="webquota-sync-card" class="desktop-bar" aria-label="网页额度同步" data-collapsed="false">
+    <section id="webquota-sync-card" class="desktop-bar" aria-label="Gemini 额度中继" data-collapsed="false">
       <div class="desktop-collapse-head">
         <button id="webquota-sync-collapse" class="desktop-collapse-trigger" type="button" aria-expanded="true" aria-controls="webquota-sync-body">
           <svg class="desktop-collapse-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m6 9 6 6 6-6"/>
           </svg>
-          <span class="desktop-collapse-title" id="webquota-sync-title">网页额度同步</span>
+          <span class="desktop-collapse-title" id="webquota-sync-title">Gemini 额度中继</span>
           <span id="webquota-sync-summary" class="desktop-collapse-summary" data-state="stopped">已关闭</span>
         </button>
         <div class="desktop-collapse-actions">
@@ -134,7 +134,7 @@
       <div id="webquota-sync-body" class="desktop-bar-body">
         <label class="desktop-check">
           <input id="webquota-sync-toggle" type="checkbox">
-          <span id="webquota-sync-toggle-label">开启网页额度同步（默认关闭，仅同步至本机智枢）</span>
+          <span id="webquota-sync-toggle-label">开启 Gemini 额度中继同步（默认关闭，仅同步至智枢桌面端）</span>
         </label>
         <div id="webquota-sync-details" class="desktop-adv-grid" hidden>
           <div class="prefix-bar" style="padding:0;" aria-label="同步账号序号">
@@ -152,15 +152,15 @@
       </div>
     </section>
 
-    <section id="plan-sync-card" class="desktop-bar plan-sync-card" aria-label="同步当前页套餐额度">
+    <section id="plan-sync-card" class="desktop-bar plan-sync-card" aria-label="全站套餐同步">
       <div class="desktop-collapse-head plan-sync-head">
         <div class="plan-sync-head-info">
-          <span class="desktop-collapse-title" id="plan-sync-title">套餐额度同步</span>
+          <span class="desktop-collapse-title" id="plan-sync-title">全站套餐同步</span>
           <span id="plan-sync-badge" class="desktop-collapse-summary" data-state="stopped">待同步</span>
         </div>
         <div class="plan-sync-actions">
           <button id="plan-sync-now" class="desktop-btn primary plan-sync-btn" type="button">同步当前页</button>
-          <button id="plan-bind-site" class="desktop-btn plan-sync-btn" type="button">绑定此站自动同步</button>
+          <button id="plan-bind-site" class="desktop-btn plan-sync-btn" type="button">自动同步此站</button>
         </div>
       </div>
       <div id="plan-sync-result" class="plan-sync-result" data-state="idle">

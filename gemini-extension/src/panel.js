@@ -1120,12 +1120,12 @@ function renderWebQuotaSyncCard() {
   if (collapseLabel) collapseLabel.textContent = collapsed ? (en ? "Expand" : "展开") : (en ? "Collapse" : "收起");
 
   const titleEl = $("webquota-sync-title");
-  if (titleEl) titleEl.textContent = en ? "Web Quota Sync" : "网页额度同步";
+  if (titleEl) titleEl.textContent = en ? "Gemini Quota Relay" : "Gemini 额度中继";
   const toggleLabelEl = $("webquota-sync-toggle-label");
   if (toggleLabelEl) {
     toggleLabelEl.textContent = en
-      ? "Enable Web Quota Sync (off by default; syncs to local LingoHub only)"
-      : "开启网页额度同步（默认关闭，仅同步至本机智枢）";
+      ? "Enable Gemini Quota Relay Sync (off by default; syncs to LingoHub desktop only)"
+      : "开启 Gemini 额度中继同步（默认关闭，仅同步至智枢桌面端）";
   }
   const accountsLabelEl = $("webquota-accounts-label");
   if (accountsLabelEl) accountsLabelEl.textContent = en ? "Authuser indices:" : "账号序号：";
@@ -1330,7 +1330,7 @@ function renderPlanSyncCard() {
   const boundSites = Array.isArray(state.planBoundSites) ? state.planBoundSites : [];
 
   const titleEl = $("plan-sync-title");
-  if (titleEl) titleEl.textContent = en ? "Plan Quota Sync" : "套餐额度同步";
+  if (titleEl) titleEl.textContent = en ? "Site Plan Sync" : "全站套餐同步";
 
   const btnEl = $("plan-sync-now");
   if (btnEl) {
@@ -1345,7 +1345,7 @@ function renderPlanSyncCard() {
     bindBtnEl.disabled = isLoading || bindBusy;
     bindBtnEl.textContent = bindBusy
       ? (en ? "Binding…" : "绑定中…")
-      : (en ? "Bind Auto-Sync" : "绑定此站自动同步");
+      : (en ? "Auto-Sync Site" : "自动同步此站");
   }
 
   const badgeEl = $("plan-sync-badge");
@@ -1425,8 +1425,8 @@ function renderPlanSyncCard() {
       } else if (boundSites.length === 0) {
         boundStateEl.hidden = false;
         boundStateEl.textContent = en
-          ? "No bound sites yet. Open a relay or console tab and click Bind Auto-Sync for 5-min silent updates."
-          : "尚未绑定自动同步站点；打开中转站或控制台后点「绑定此站自动同步」，打开页面时每 5 分钟自动静默更新。";
+          ? "No bound sites yet. Open a relay or console tab and click Auto-Sync Site for 5-min silent updates."
+          : "尚未绑定自动同步站点；打开中转站或控制台后点「自动同步此站」，打开页面时每 5 分钟自动静默更新。";
       } else {
         boundStateEl.hidden = true;
       }
@@ -1807,10 +1807,10 @@ function setupControls() {
       if (enabled) {
         state.webquotaSyncState = await syncWebQuotaNow();
         if (state.webquotaSyncState?.ok) {
-          showToast(en ? "Web quota sync enabled and synced" : "已开启网页额度同步并完成首次同步");
+          showToast(en ? "Gemini quota relay sync enabled and synced" : "已开启 Gemini 额度中继并完成首次同步");
         }
       } else {
-        showToast(en ? "Web quota sync disabled" : "已关闭网页额度同步");
+        showToast(en ? "Gemini quota relay sync disabled" : "已关闭 Gemini 额度中继同步");
       }
     } catch (err) {
       showToast(err?.message || (en ? "Failed to update sync setting" : "更新同步开关失败"), "error");

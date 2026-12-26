@@ -41,7 +41,7 @@ export default Object.freeze({
   "callout.pending": "有操作等待确认",
   "callout.view": "查看",
 
-  // 桌面伴侣快捷栏
+  // 桌面端快捷栏
   "desktop.aria": "桌面客户端快捷操作",
   "desktop.collapseTitle": "收起连接与配对操作栏",
   "desktop.collapseTitleExpand": "展开连接与配对操作栏",
@@ -217,9 +217,9 @@ export default Object.freeze({
   "panel.noteCancelFailed": "撤回插话失败",
   "panel.workspaceRemoved": "已从列表移除工作区「{id}」（本地目录未删除）",
   "panel.workspaceRemoveFailed": "移除工作区失败",
-  "panel.transportError": "无法连接到本机助手",
+  "panel.transportError": "无法连接到智枢桌面端",
 
-  // 桌面伴侣动态控件与提示
+  // 桌面端动态控件与提示
   "desktop.lifecycle.stopped": "已停止",
   "desktop.lifecycle.starting": "启动中…",
   "desktop.lifecycle.running": "运行中",
@@ -329,7 +329,7 @@ export default Object.freeze({
   "setup.stepReverseB": "方式 B（自定义隧道）：在智枢设置配好公网访问后再填 Gemini 网页",
   "setup.cmdServeOrigin": "打开智枢 -> 开启连接隧道 -> 连接 Gemini",
   "setup.offlineTitle": "本机智枢服务未启动",
-  "setup.offlineDesc": "浏览器已识别智枢本机通信助手，打开智枢桌面端后点下方重新检测即可使用。",
+  "setup.offlineDesc": "浏览器已识别智枢本机通信，打开智枢桌面端后点下方重新检测即可使用。",
   "setup.offlineStep1": "打开智枢桌面端并开启电脑连接隧道（推荐）",
   "setup.offlineStep2": "确认智枢处于「已连接」而非「断开」状态",
   "setup.installTitle": "3 步连接本机智枢",
@@ -639,12 +639,12 @@ export default Object.freeze({
   "overlay.setupStepTunnelA": "方式 A（推荐）：在智枢主面板开启隧道并复制 Gemini 专用网址",
   "overlay.setupStepReverseProxyB": "方式 B（自定义域名）：在智枢配置公网域名后再填入 Gemini 网页",
   "overlay.setupCmdServeOrigin": "打开智枢 -> 开启隧道 -> 连接 Gemini",
-  "overlay.setupOfflineDesc": "浏览器已识别智枢通信助手，但本机智枢服务尚未运行。请打开智枢桌面端并点击下方「重新检测」。",
+  "overlay.setupOfflineDesc": "浏览器已识别智枢本机通信，但智枢桌面端尚未运行。请打开智枢桌面端并点击下方「重新检测」。",
   "overlay.setupOfflineStatus": "状态：本机智枢服务未响应",
   "overlay.setupOfflineStep1": "打开智枢桌面端并开启连接隧道（推荐）",
   "overlay.setupOfflineStep2": "确认智枢主面板未处于「断开」状态",
-  "overlay.setupNotInstalledDesc": "智枢浏览器扩展已就绪！按下面 3 步在智枢桌面端完成注册，即可在 Gemini 网页内实时审批与中途插话。",
-  "overlay.setupNotInstalledStatus": "状态：未检测到本机智枢助手",
+  "overlay.setupNotInstalledDesc": "智枢 · 网页桥已就绪！按下面 3 步在智枢桌面端完成注册，即可在 Gemini 网页内实时审批与中途插话。",
+  "overlay.setupNotInstalledStatus": "状态：未检测到智枢桌面端本机通信",
   "overlay.setupNotInstalledStep1": "打开智枢「连接 Gemini」向导，填入扩展 ID 一键注册本机通信",
   "overlay.setupNotInstalledStep2": "在智枢主面板选择并授权允许访问的工作区目录",
   "overlay.setupNotInstalledStep3": "在智枢开启隧道并复制私密网址贴入 Gemini 网页",

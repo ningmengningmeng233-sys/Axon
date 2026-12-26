@@ -207,7 +207,7 @@ export function applyDomI18n(root = globalThis.document) {
   }
 }
 
-// Initialize from synchronous local cache if available (prevents initial flash in desktop companion)
+// Initialize from synchronous local cache if available (prevents initial flash in desktop panel)
 const initialCached = readCachedPrefSync();
 if (initialCached) {
   currentPref = initialCached;

@@ -177,7 +177,7 @@ cat > "${README_TXT}" << EOF
    * 遇到删除或执行命令时，确认窗提供三按钮减负操作（「不同意」「始终允许此文件夹 / 允许同类命令」「同意这一次」），45 秒内点同意同轮直出结果。
    * 需要立刻暂停远程操作时，点「断开」（提示「立刻断开云端连接」），恢复点「已断开 · 点此恢复」。
 3. 点「复制」，将生成的连接地址粘贴到你的云电脑（如 Muse）或桌面 AI 客户端即可！
-   * 更多进阶能力：在主面板「工具箱」按需开启「本地网关」「网页额度中继（含媒体隐私清洗）」「环境隔离与沙盒」「远程连接」「模型校验与测速」「任务完成提醒」「变更历史与撤回」「外观与访问规则」，以及「4 大引擎中心」；配套提供独立「智枢-Gemini网页伴侣扩展.zip」（免装 Python），Pinky 手机控制与 WebQuota 网关均按需下载不塞入轻量包。
+   * 更多进阶能力：在主面板「工具箱」按需开启「本地网关」「网页额度中继（含媒体隐私清洗）」「环境隔离与沙盒」「远程连接」「模型校验与测速」「任务完成提醒」「变更历史与撤回」「外观与访问规则」，以及「4 大引擎中心」；配套提供独立「智枢-网页桥扩展.zip」（免装 Python），Pinky 手机控制与 WebQuota 网关均按需下载不塞入轻量包。
 
 【授权声明与防盗说明】
 - 本软件为「智枢 试验版」内部测试授权版，仅限受邀人员直接运行体验；
@@ -226,10 +226,10 @@ esac
 
 ZIP_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-便携压缩包.zip"
 DMG_NAME="智枢试验版-v${VERSION}-${ARCH_TAG}-安装包.dmg"
-EXT_FOLDER_NAME="智枢-Gemini网页伴侣扩展"
+EXT_FOLDER_NAME="智枢-网页桥扩展"
 EXT_ZIP_NAME="${EXT_FOLDER_NAME}.zip"
 
-echo "==> Verifying Gemini companion extension overlay & building ZIP: ${EXT_ZIP_NAME}"
+echo "==> Verifying Web Bridge extension overlay & building ZIP: ${EXT_ZIP_NAME}"
 node "${ROOT_DIR}/gemini-extension/build_overlay.mjs" --check
 node "${ROOT_DIR}/gemini-extension/build.mjs"
 EXT_STAGE="${OUT_DIR}/_ext_stage"
@@ -239,7 +239,7 @@ ditto "${ROOT_DIR}/gemini-extension/dist/chromium" "${EXT_STAGE}/${EXT_FOLDER_NA
 ditto "${ROOT_DIR}/gemini-extension/dist/firefox" "${EXT_STAGE}/${EXT_FOLDER_NAME}/firefox"
 cp -p "${THIRD_PARTY_FILE}" "${EXT_STAGE}/${EXT_FOLDER_NAME}/THIRD_PARTY_NOTICES.md"
 cat > "${EXT_STAGE}/${EXT_FOLDER_NAME}/扩展安装说明.txt" << EOF
-智枢 Gemini 网页伴侣扩展（v${VERSION} · 独立附件包）
+智枢 · 网页桥扩展（v${VERSION} · 独立附件包）
 ====================================================
 
 本扩展与智枢轻量安装包分离，免装 Python，支持 Chrome / Edge / Brave（chromium 目录）与 Firefox（firefox 目录）。
@@ -270,7 +270,7 @@ fi
 ditto -c -k --sequesterRsrc --keepParent "${ZIP_STAGE}/${APP_DISPLAY_NAME}" "${OUT_DIR}/${ZIP_NAME}"
 
 # Privacy & lightweight-boundary cleanliness check on zip
-if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
+if unzip -Z1 "${OUT_DIR}/${ZIP_NAME}" | grep -qiE "(config\.json|secrets\.enc|token_stats\.json|daily_spend\.json|bridge_peers\.json|remote_config\.json|activities\.jsonl|bg\.webp|\.log$|\.bak$|\.key$|\.pem$|\.db$|checkpoints/|^${APP_DISPLAY_NAME}/data/|e2e-test-hooks|gemini-extension|智枢-网页桥扩展|智枢-Gemini网页伴侣扩展|pinky|wm-verify|gemini-web2api-go|webquota_usage\.json|vendor/webquota|runtime/python|experiments/fusion|cage_trust)"; then
   echo "ERROR: privacy file or disallowed component leaked into ${ZIP_NAME}!" >&2
   exit 1
 fi

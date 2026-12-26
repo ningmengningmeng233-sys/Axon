@@ -2,7 +2,7 @@
 // 跨浏览器 MV3 后台代理（Firefox background.scripts 与 Chrome/Edge service_worker 通用）
 // 安全边界：
 // 1. 内容脚本消息严格校验来自本扩展在 https://gemini.google.com 顶层帧；
-// 2. 网页额度同步内部控制消息仅允许本扩展自身 UI 页面调用。
+// 2. Gemini 额度中继与全站套餐同步控制消息仅允许本扩展自身 UI 页面调用。
 
 import {
   cancelNote,
@@ -134,7 +134,7 @@ export function createMessageHandler(
     if (!isAllowedSender(sender, message, customExt?.runtime)) {
       sendResponse({
         ok: false,
-        error: { code: "forbidden_origin", message: "仅允许在 Gemini 网页上下文调用智枢伴侣。" },
+        error: { code: "forbidden_origin", message: "仅允许在 Gemini 网页上下文调用智枢 · 网页桥。" },
       });
       return false;
     }

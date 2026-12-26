@@ -1,4 +1,4 @@
-//! Gemini 网页版与桌面伴侣扩展 Native Messaging v1 宿主与独立 loopback 控制面。
+//! 智枢 · 网页桥（LingoHub Web Bridge）Native Messaging v1 宿主与独立 loopback 控制面。
 //! - `should_run_as_native_host(&args)` 在 `main()` 第一行识别浏览器传入的 `argv[1]`，直入无 GUI 4 字节小端 stdio 协议。
 //! - 独立 `127.0.0.1:0` 控制面令牌落盘于 `%LOCALAPPDATA%\LingoHub\native_ipc.json`，仅认 `X-Lingo-Native` 头并拒绝任意 `Origin` 头。
 //! - 首版安全收口仅放行 6 项核心 op，硬红线审批仅允许在桌面安全弹窗中亲自批准。
@@ -73,7 +73,7 @@ pub trait NativeControlBackend: Send + Sync + 'static {
     fn enqueue_note(&self, client_tag: Option<&str>, text: String, mode: &str, from: &str)
         -> Value;
     fn cancel_note(&self, id: &str) -> bool;
-    /// 写入伴侣扩展推送的脱敏网页套餐额度快照，返回更新时间戳（毫秒）。
+    /// 写入网页桥扩展推送的脱敏网页套餐额度快照，返回更新时间戳（毫秒）。
     fn push_plan_quota(&self, _status: LimitProviderStatus) -> Result<u64, String> {
         Err("当前环境未启用套餐额度推送写入".to_string())
     }
@@ -1155,7 +1155,7 @@ fn write_manifests_and_registry(
                 .collect();
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Gemini Companion Native Messaging Host",
+                "description": "LingoHub Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_origins": origins,
@@ -1169,7 +1169,7 @@ fn write_manifests_and_registry(
         if !firefox_ids.is_empty() {
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Gemini Companion Native Messaging Host",
+                "description": "LingoHub Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_extensions": firefox_ids,
@@ -1221,7 +1221,7 @@ fn write_manifests_and_registry(
                 .collect();
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Gemini Companion Native Messaging Host",
+                "description": "LingoHub Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_origins": origins,
@@ -1234,7 +1234,7 @@ fn write_manifests_and_registry(
         if !firefox_ids.is_empty() {
             let manifest = json!({
                 "name": NATIVE_HOST_NAME,
-                "description": "LingoHub Gemini Companion Native Messaging Host",
+                "description": "LingoHub Web Bridge Native Messaging Host",
                 "path": exe_path,
                 "type": "stdio",
                 "allowed_extensions": firefox_ids,
@@ -1324,6 +1324,7 @@ pub fn locate_gemini_extension_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("gemini-extension"));
+            candidates.push(dir.join("智枢-网页桥扩展"));
             candidates.push(dir.join("智枢-Gemini网页伴侣扩展"));
             candidates.push(dir.join("resources").join("gemini-extension"));
             if let Some(p1) = dir.parent() {
@@ -1371,7 +1372,7 @@ pub fn get_gemini_bridge_status(
 pub fn open_gemini_extension_folder() -> Result<(), AppError> {
     let dir = locate_gemini_extension_dir().ok_or_else(|| {
         AppError::Config(
-            "当前轻量版未内嵌浏览器扩展目录，请从开箱版或发布页获取「智枢-Gemini网页伴侣扩展.zip」解压后加载。"
+            "当前轻量版未内嵌浏览器扩展目录，请从开箱版或发布页获取「智枢-网页桥扩展.zip」解压后加载。"
                 .into(),
         )
     })?;

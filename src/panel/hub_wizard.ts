@@ -591,7 +591,7 @@ export function initHubWizard(opts: {
     const cards: ReadonlyArray<readonly [IconName, string, string, string, string, HubViewId]> = [
       ['cloud', '连接云电脑', '让 Muse 访问你选定的文件夹，按授权查看或修改文件。', bridgeOn ? '已连接' : '选线路连接', bridgeOn ? 'is-ok' : 'is-warn', 'cloud'],
       ['wechat', '用微信联系 Muse', '通过微信 iLink 接入，出门前检查连接和审批状态。', wechatReady.allPassed ? '出门就绪' : `${wechatReady.readyCount}/${wechatReady.totalCount} 就绪`, wechatReady.allPassed ? 'is-ok' : 'is-warn', 'wechat'],
-      ['gemini', '连接 Gemini', '为网页版或桌面端设置连接地址和伴侣扩展。', gemConfigured ? '已配置' : '未配置', gemConfigured ? 'is-ok' : '', 'gemini'],
+      ['gemini', '连接 Gemini', '为网页版或桌面端设置连接地址和网页桥扩展。', gemConfigured ? '已配置' : '未配置', gemConfigured ? 'is-ok' : '', 'gemini'],
       ['pinky', '用云电脑操作手机', '通过 Pinky 连接 iPhone 或安卓手机，安卓也可直连。', phoneBadge, pinky?.bridge_enabled || onlinePhones > 0 ? 'is-ok' : '', 'phone'],
       ['apps', '本机网关与常用工具', getHubAppsCardSubtitle(), runningApps.length > 0 ? `${runningApps.length} 项在线` : '一键管理', runningApps.length > 0 ? 'is-ok' : '', 'apps'],
     ];
@@ -911,10 +911,10 @@ export function initHubWizard(opts: {
     }
     root.append(tokCard);
 
-    // Card 2: Companion browser extension & Native Host one-click registration
+    // Card 2: Web Bridge browser extension & Native Host one-click registration
     const extCard = el('section', HC);
     const hostReady = Boolean(gem?.native_host_registered_chromium || gem?.native_host_registered_firefox);
-    const eHead = mkCardHead('link', '2. 网页伴侣扩展与本机通信注册', hostReady ? '已注册本机通信' : '待注册', hostReady ? 'is-ok' : '');
+    const eHead = mkCardHead('link', '2. 网页桥扩展与本机通信注册', hostReady ? '已注册本机通信' : '待注册', hostReady ? 'is-ok' : '');
 
     const statusGrid = mkStatusGrid([
       ['Chrome / Edge', gem?.native_host_registered_chromium ? `已注册 (${gem.registered_chromium_ids.length})` : '未注册', Boolean(gem?.native_host_registered_chromium)],
@@ -926,7 +926,7 @@ export function initHubWizard(opts: {
       el(
         'p',
         'hub-hint',
-        '第 1 步：打开浏览器扩展管理页开启「开发者模式」→ 加载「智枢-Gemini网页伴侣扩展」文件夹（轻量精简版用户可从开箱版或发布页单独下载扩展包）。',
+        '第 1 步：打开浏览器扩展管理页开启「开发者模式」→ 加载「智枢-网页桥扩展」文件夹（轻量精简版用户可从开箱版或发布页单独下载扩展包）。',
       ),
     );
 
@@ -934,7 +934,7 @@ export function initHubWizard(opts: {
     const bOpenDir = mkBtn(CB, '打开扩展文件夹');
     onClick(bOpenDir, () => {
       void ipc.openGeminiExtensionFolder().then(
-        () => opts.showToast('已打开 Gemini 伴侣扩展目录'),
+        () => opts.showToast('已打开网页桥扩展目录'),
         (e) => opts.showToast(formatIpcError(e)),
       );
     });
