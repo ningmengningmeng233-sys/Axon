@@ -1,15 +1,7 @@
 /* Lucian UX/UI Prompt #039,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { installBrandGuard } from '../shared/brand_guard.ts';
-import {
-  byId,
-  domEl,
-  evOn,
-  getUsagePeriodLabel,
-  localTodayKey,
-  setAttr,
-} from '../shared/format.ts';
-import { initGlisseGlass } from '../shared/glisse_glass.ts';
-import { isReducedMotion } from '../shared/glisse_glass.ts';
+import { byId, closestEl, domEl, evOn, getUsagePeriodLabel, localTodayKey, setAttr } from '../shared/format.ts';
+import { initGlisseGlass, isReducedMotion } from '../shared/glisse_glass.ts';
 import {
   DEFAULT_APPEARANCE_CONFIG,
   formatIpcError,
@@ -55,6 +47,7 @@ export { buildDashboardErrorBannerModel, buildLimitCardErrorHint, type Dashboard
 type FingerprintController = ReturnType<typeof createFingerprintController>;
 type BridgeFingerprintController = ReturnType<typeof createBridgeFingerprintController>;
 
+const TABS = ['overview', 'trends', 'clients', 'projects', 'fingerprint', 'sessions'] as const;
 let uiMomentDisposers: Array<() => void> = [];
 let fpCtrl: FingerprintController | null = null;
 let fpCtrlPromise: Promise<FingerprintController> | null = null;
@@ -66,6 +59,12 @@ let bridgeFpPending = false;
 let sessionReloadTimer = 0;
 let lastMonitorSig = '';
 let pillReady = false;
+
+const scrollPaneTop = () => document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
+const setMenu = (menu: HTMLElement | null, btn: HTMLElement | null, open: boolean) => {
+  if (menu) menu.hidden = !open;
+  setAttr(btn, 'aria-expanded', String(open));
+};
 
 function syncDashTabPill(anim: boolean): void {
   const pill = document.querySelector<HTMLElement>('.dash-tab-pill');
@@ -81,31 +80,23 @@ function syncDashTabPill(anim: boolean): void {
 }
 
 function ensureFpCtrl(): Promise<FingerprintController> {
-  if (fpCtrl) return Promise.resolve(fpCtrl);
-  if (!fpCtrlPromise) {
-    fpCtrlPromise = import('./fingerprint_view.ts').then((m) => {
-      const ctrl = m.createFingerprintController((msg) => showToast(msg));
-      fpCtrl = ctrl;
-      return ctrl;
-    });
-  }
-  return fpCtrlPromise;
+  return fpCtrl
+    ? Promise.resolve(fpCtrl)
+    : (fpCtrlPromise ??= import('./fingerprint_view.ts').then((m) => (fpCtrl = m.createFingerprintController(showToast))));
 }
-
-function refreshBridgeFp(): void { void ensureBridgeFpCtrl().then((ctrl) => ctrl.refresh()); }
 
 function ensureBridgeFpCtrl(): Promise<BridgeFingerprintController> {
-  if (bridgeFpCtrl) return Promise.resolve(bridgeFpCtrl);
-  if (!bridgeFpCtrlPromise) {
-    bridgeFpCtrlPromise = import('./bridge_fp_view.ts').then((m) => {
-      const ctrl = m.createBridgeFingerprintController((msg) => showToast(msg));
-      ctrl.bind();
-      bridgeFpCtrl = ctrl;
-      return ctrl;
-    });
-  }
-  return bridgeFpCtrlPromise;
+  return bridgeFpCtrl
+    ? Promise.resolve(bridgeFpCtrl)
+    : (bridgeFpCtrlPromise ??= import('./bridge_fp_view.ts').then((m) => {
+        const ctrl = m.createBridgeFingerprintController(showToast);
+        ctrl.bind();
+        return (bridgeFpCtrl = ctrl);
+      }));
 }
+
+const refreshBridgeFp = () => void ensureBridgeFpCtrl().then((c) => c.refresh());
+const syncOverviewWidgets = (active: boolean) => { wqDashCtrl?.setActive(active); cageDashCtrl?.setActive(active); };
 
 function renderAll(): void {
   hideTooltip();
@@ -121,22 +112,15 @@ function renderAll(): void {
   }
   syncDashTabPill(pillReady);
 
-  byId('overviewPane')?.classList.toggle('hidden', state.tab !== 'overview');
-  byId('trendsPane')?.classList.toggle('hidden', state.tab !== 'trends');
-  byId('clientsPane')?.classList.toggle('hidden', state.tab !== 'clients');
-  byId('projectsPane')?.classList.toggle('hidden', state.tab !== 'projects');
-  byId('fingerprintPane')?.classList.toggle('hidden', state.tab !== 'fingerprint');
-  byId('sessionsPane')?.classList.toggle('hidden', state.tab !== 'sessions');
+  for (const t of TABS) byId(`${t}Pane`)?.classList.toggle('hidden', state.tab !== t);
 
   const emptyEl = byId('dashEmpty');
   if (emptyEl) {
-    const showEmpty = !hasAnyUsageData() && state.tab !== 'sessions' && state.tab !== 'fingerprint' && !state.rf && !state.sn.loading;
-    emptyEl.hidden = !showEmpty;
+    emptyEl.hidden = !(!hasAnyUsageData() && state.tab !== 'sessions' && state.tab !== 'fingerprint' && !state.rf && !state.sn.loading);
   }
 
   fpCtrl?.setViewActive?.(state.tab === 'fingerprint');
-  wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
-  cageDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
+  syncOverviewWidgets(state.tab === 'overview' && !document.hidden);
 
   if (state.tab === 'overview') renderOverview();
   else if (state.tab === 'trends') renderTrends();
@@ -144,14 +128,11 @@ function renderAll(): void {
   else if (state.tab === 'projects') renderProjects();
   else if (state.tab === 'fingerprint') {
     if (fpCtrl) fpCtrl.render(state.sn);
-    else {
-      void ensureFpCtrl().then((ctrl) => {
-        ctrl.setViewActive?.(state.tab === 'fingerprint');
-        if (state.tab === 'fingerprint') ctrl.render(state.sn);
-      });
-    }
-  }
-  else renderSessions();
+    else void ensureFpCtrl().then((ctrl) => {
+      ctrl.setViewActive?.(state.tab === 'fingerprint');
+      if (state.tab === 'fingerprint') ctrl.render(state.sn);
+    });
+  } else renderSessions();
 }
 
 async function loadSessions(): Promise<void> {
@@ -166,25 +147,19 @@ async function loadSessions(): Promise<void> {
 }
 
 async function triggerRefresh(force = true): Promise<void> {
-  if (!isTauriRuntime()) {
-    showToast('当前为静态预览模式，桌面运行时可触发全机扫描');
-    return;
-  }
+  if (!isTauriRuntime()) return showToast('当前为静态预览模式，桌面运行时可触发全机扫描');
   if (state.rf) return;
   state.rf = true;
   updateHeaderStatus();
   try {
-    const [usageRes, limitsRes] = await Promise.allSettled([
-      ipc.refreshMonitorUsage(force),
-      ipc.refreshLimits(null),
-    ]);
+    const [usageRes, limitsRes] = await Promise.allSettled([ipc.refreshMonitorUsage(force), ipc.refreshLimits(null)]);
     if (usageRes.status === 'fulfilled') state.sn = usageRes.value;
     if (limitsRes.status === 'fulfilled') state.sn = { ...state.sn, limits: limitsRes.value };
-    if (usageRes.status === 'rejected' && limitsRes.status === 'rejected') {
-      showToast(`刷新失败：${formatIpcError(usageRes.reason)}`);
-    } else {
-      showToast('已更新本机 AI 用量与套餐额度');
-    }
+    showToast(
+      usageRes.status === 'rejected' && limitsRes.status === 'rejected'
+        ? `刷新失败：${formatIpcError(usageRes.reason)}`
+        : '已更新本机 AI 用量与套餐额度',
+    );
   } finally {
     state.rf = false;
     renderAll();
@@ -195,9 +170,7 @@ function disposeAllDashboard(): void {
   disposeOverview();
   disposeTrends();
   disposeSessionHoldButtons();
-  for (const dispose of uiMomentDisposers) {
-    try { dispose(); } catch {}
-  }
+  for (const d of uiMomentDisposers) { try { d(); } catch {} }
   uiMomentDisposers = [];
   fpCtrl?.dispose?.();
   wqDashCtrl?.dispose();
@@ -222,72 +195,53 @@ function bindEvents(): void {
       if (!isDashboardTab(tab) || state.tab === tab) return;
       state.tab = tab;
       renderAll();
-      document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
+      scrollPaneTop();
       if (tab === 'sessions') openSessionsSync();
     });
   }
 
   evOn(byId('currencyToggle'), 'click', (ev) => {
-    const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-currency]');
-    const next = target?.dataset.currency;
+    const next = closestEl(ev, '[data-currency]')?.dataset.currency;
     if (next === 'CNY' || next === 'USD') void applyCurrency(next);
   });
 
   const exportBtn = byId('exportMenuBtn');
   const exportMenu = byId('exportMenu');
+  const skinBtn = byId('dashSkinBtn');
+  const skinMenu = byId('dashSkinMenu');
+
   evOn(exportBtn, 'click', (ev) => {
     ev.stopPropagation();
     state.eo = !state.eo;
-    if (exportMenu) {
-      exportMenu.hidden = !state.eo;
-      if (state.eo) {
-        let note = exportMenu.querySelector('.dash-export-period');
-        if (!note) {
-          note = domEl('span', 'dash-export-period');
-          exportMenu.prepend(note);
-        }
-        const period = resolveExportPeriod();
-        note.textContent = state.tab === 'trends' && period === 'all' && state.rg !== 'all'
-          ? '此区间仅供看图，以下导出全部记录'
-          : '导出范围 · ' + getUsagePeriodLabel(period);
-        const skin = byId('dashSkinMenu');
-        if (skin) skin.hidden = true;
-        setAttr(byId('dashSkinBtn'), 'aria-expanded', 'false');
-      }
+    if (exportMenu && state.eo) {
+      let note = exportMenu.querySelector('.v8');
+      if (!note) { note = domEl('span', 'v8'); exportMenu.prepend(note); }
+      const period = resolveExportPeriod();
+      note.textContent = state.tab === 'trends' && period === 'all' && state.rg !== 'all'
+        ? '此区间仅供看图，以下导出全部记录'
+        : `导出范围 · ${getUsagePeriodLabel(period)}`;
+      setMenu(skinMenu, skinBtn, false);
     }
-    setAttr(exportBtn, 'aria-expanded', String(state.eo));
+    setMenu(exportMenu, exportBtn, state.eo);
   });
 
-  const skinBtn = byId('dashSkinBtn');
-  const skinMenu = byId('dashSkinMenu');
   evOn(skinBtn, 'click', (ev) => {
     ev.stopPropagation();
     if (!skinMenu) return;
     const willOpen = skinMenu.hidden;
-    if (exportMenu) exportMenu.hidden = true;
-    setAttr(exportBtn, 'aria-expanded', 'false');
     state.eo = false;
-    skinMenu.hidden = !willOpen;
-    setAttr(skinBtn, 'aria-expanded', String(willOpen));
+    setMenu(exportMenu, exportBtn, false);
+    setMenu(skinMenu, skinBtn, willOpen);
   });
 
   evOn(exportMenu, 'click', (ev) => {
-    const target = ev.target instanceof Element ? ev.target.closest('[data-export-format]') : null;
-    if (!(target instanceof HTMLElement)) return;
-    const fmt = target.dataset.exportFormat;
+    const fmt = closestEl(ev, '[data-export-format]')?.dataset.exportFormat;
     if (isExportFormat(fmt)) void handleExport(fmt);
   });
 
   evOn(document, 'click', () => {
-    if (state.eo) {
-      state.eo = false;
-      if (exportMenu) exportMenu.hidden = true;
-      setAttr(exportBtn, 'aria-expanded', 'false');
-    }
-    if (skinMenu && !skinMenu.hidden) {
-      skinMenu.hidden = true;
-      setAttr(skinBtn, 'aria-expanded', 'false');
-    }
+    if (state.eo) { state.eo = false; setMenu(exportMenu, exportBtn, false); }
+    if (skinMenu && !skinMenu.hidden) setMenu(skinMenu, skinBtn, false);
   });
 
   evOn(byId('refreshBtn'), 'click', () => void triggerRefresh(true));
@@ -297,8 +251,7 @@ function bindEvents(): void {
     state.rf = true;
     updateHeaderStatus();
     try {
-      const limits = await ipc.refreshLimits(null);
-      state.sn = { ...state.sn, limits };
+      state.sn = { ...state.sn, limits: await ipc.refreshLimits(null) };
       showToast('已刷新套餐额度');
     } catch (err) {
       showToast(`刷新额度失败：${formatIpcError(err)}`);
@@ -321,27 +274,23 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
-  hooks.renderAll = renderAll;
-  hooks.triggerRefresh = triggerRefresh;
-  hooks.loadSessions = loadSessions;
-  hooks.updateHeader = updateHeaderStatus;
-  hooks.openSessions = openSessionsSync;
-
+  Object.assign(hooks, { renderAll, triggerRefresh, loadSessions, updateHeader: updateHeaderStatus, openSessions: openSessionsSync });
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢', '试验版'] });
+
   const overviewPane = byId('overviewPane');
-  if (overviewPane && !byId('dashWebQuotaHost')) {
-    const wqHost = domEl('div');
-    wqHost.id = 'dashWebQuotaHost';
-    overviewPane.appendChild(wqHost);
-    wqDashCtrl = createDashboardWebQuotaSection(wqHost, { showToast });
-  }
-  if (overviewPane && !byId('dashCageHost')) {
-    const cageHost = domEl('div');
-    cageHost.id = 'dashCageHost';
-    cageHost.hidden = true;
-    overviewPane.appendChild(cageHost);
-    cageDashCtrl = createDashboardCageSection(cageHost);
-  }
+  const mountHost = (id: string, hidden = false) => {
+    if (!overviewPane || byId(id)) return null;
+    const h = domEl('div');
+    h.id = id;
+    h.hidden = hidden;
+    overviewPane.appendChild(h);
+    return h;
+  };
+  const wqHost = mountHost('dashWebQuotaHost');
+  if (wqHost) wqDashCtrl = createDashboardWebQuotaSection(wqHost, { showToast });
+  const cageHost = mountHost('dashCageHost', true);
+  if (cageHost) cageDashCtrl = createDashboardCageSection(cageHost);
+
   bindEvents();
   const tabsEl = document.querySelector<HTMLElement>('.dash-tabs');
   const tabsRo = typeof ResizeObserver < 'u' && tabsEl ? new ResizeObserver(() => syncDashTabPill(false)) : null;
@@ -360,14 +309,11 @@ async function boot(): Promise<void> {
   renderDashSkinMenu();
   const disposeGlisse = initGlisseGlass(document);
   const disposePrism = installPrismPointerFx(document);
+  const cleanupChrome = () => { disposeAllDashboard(); disposeGlisse(); disposePrism(); };
 
   if (!isTauriRuntime()) {
     renderAll();
-    evOn(window, 'beforeunload', () => {
-      disposeGlisse();
-      disposePrism();
-      disposeAllDashboard();
-    }, { once: true });
+    evOn(window, 'beforeunload', cleanupChrome, { once: true });
     return;
   }
 
@@ -377,11 +323,12 @@ async function boot(): Promise<void> {
       ipc.getMonitorSnapshot(),
       ipc.getActivitySessions(50),
     ]);
-    dashPrefs.ap = appState.config.appearance ?? {};
-    dashPrefs.sb = appState.config.show_ball ?? true;
-    dashPrefs.cs = appState.config.monitor?.allow_third_party_cred_scan ?? true;
-    dashPrefs.ba = appState.config.daily_budget_amount ?? 0;
-    dashPrefs.bc = appState.config.daily_budget_currency === 'USD' ? 'USD' : 'CNY';
+    const cfg = appState.config;
+    dashPrefs.ap = cfg.appearance ?? {};
+    dashPrefs.sb = cfg.show_ball ?? true;
+    dashPrefs.cs = cfg.monitor?.allow_third_party_cred_scan ?? true;
+    dashPrefs.ba = cfg.daily_budget_amount ?? 0;
+    dashPrefs.bc = cfg.daily_budget_currency === 'USD' ? 'USD' : 'CNY';
     applyAppearanceToDocument(dashPrefs.ap, appState.theme, document);
     void syncCustomBackground(dashPrefs.ap.background_image_rev ?? null, ipc.getBackgroundImage, document);
     renderDashSkinMenu();
@@ -397,81 +344,60 @@ async function boot(): Promise<void> {
   let dirtyDash = false;
   let dirtyDashSessions = false;
   let lastDashVisibleMs = Date.now();
+  const prefillFp = (hint?: string | null) => {
+    if (hint) void ensureFpCtrl().then((c) => c.ensureLoaded().then(() => c.prefillModel(hint)));
+  };
 
   const unlisteners = await Promise.all([
-    listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (snapshot) => {
-      const limitsSig = snapshot.limits
-        .map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}:${l.unavailable_reason ?? ''}:${l.error_message ?? ''}`)
-        .join(',');
-      const ds = snapshot.daily_spend;
-      const sig = `${snapshot.last_scan_ms}|${snapshot.currency}|${snapshot.usd_to_cny}|${snapshot.periods.all.total_tokens}|${snapshot.periods.all.cost_usd}|${snapshot.periods.today?.total_tokens ?? 0}|${snapshot.periods.today?.cost_usd ?? 0}|${snapshot.loading}|${snapshot.last_error ?? ''}|${ds?.actual_cny ?? 0}|${ds?.estimated_cny ?? 0}|${limitsSig}`;
-      state.sn = snapshot;
+    listenEvent<MonitorSnapshot>(TAURI_EVENTS.MONITOR_UPDATED, (sn) => {
+      const limitsSig = sn.limits.map((l) => `${l.id}:${l.status}:${l.updated_at_ms}:${l.windows.length}:${l.unavailable_reason ?? ''}:${l.error_message ?? ''}`).join(',');
+      const ds = sn.daily_spend;
+      const sig = `${sn.last_scan_ms}|${sn.currency}|${sn.usd_to_cny}|${sn.periods.all.total_tokens}|${sn.periods.all.cost_usd}|${sn.periods.today?.total_tokens ?? 0}|${sn.periods.today?.cost_usd ?? 0}|${sn.loading}|${sn.last_error ?? ''}|${ds?.actual_cny ?? 0}|${ds?.estimated_cny ?? 0}|${limitsSig}`;
+      state.sn = sn;
       if (document.hidden) { dirtyDash = true; return; }
       if (sig === lastMonitorSig) return;
       lastMonitorSig = sig;
       renderAll();
     }),
-    listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (payload) => {
-      dashPrefs.ap = payload.appearance;
-      applyAppearanceToDocument(payload.appearance, payload.theme, document);
-      void syncCustomBackground(payload.appearance.background_image_rev ?? null, ipc.getBackgroundImage, document);
-      if (!document.hidden) {
-        renderDashSkinMenu();
-        renderAll();
-      } else {
+    listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
+      dashPrefs.ap = p.appearance;
+      applyAppearanceToDocument(p.appearance, p.theme, document);
+      void syncCustomBackground(p.appearance.background_image_rev ?? null, ipc.getBackgroundImage, document);
+      if (document.hidden) dirtyDash = true;
+      else { renderDashSkinMenu(); renderAll(); }
+    }),
+    listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (v) => {
+      dashPrefs.sb = Boolean(v);
+      if (document.hidden) dirtyDash = true;
+      else renderDashSkinMenu();
+    }),
+    listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (p) => {
+      if (!isDashboardTab(p.tab)) return;
+      state.tab = p.tab;
+      if (document.hidden) {
         dirtyDash = true;
-      }
-    }),
-    listenEvent<boolean>(TAURI_EVENTS.BALL_VISIBILITY, (visible) => {
-      dashPrefs.sb = Boolean(visible);
-      if (!document.hidden) renderDashSkinMenu();
-      else dirtyDash = true;
-    }),
-    listenEvent<DashboardTabPayload>(TAURI_EVENTS.DASHBOARD_TAB, (payload) => {
-      if (isDashboardTab(payload.tab)) {
-        state.tab = payload.tab;
-        if (document.hidden) {
-          dirtyDash = true;
-          if (payload.tab === 'sessions') {
-            dirtyDashSessions = true;
-            bridgeFpPending = true;
-          }
-          if (payload.tab === 'fingerprint' && payload.model_hint) {
-            void ensureFpCtrl().then((ctrl) => ctrl.ensureLoaded().then(() => ctrl.prefillModel(payload.model_hint ?? '')));
-          }
-          return;
-        }
+        if (p.tab === 'sessions') { dirtyDashSessions = true; bridgeFpPending = true; }
+      } else {
         renderAll();
-        document.querySelector('.dash-pane:not(.hidden)')?.scrollTo({ top: 0 });
-        if (payload.tab === 'sessions') openSessionsSync();
-        if (payload.tab === 'fingerprint' && payload.model_hint) {
-          void ensureFpCtrl().then((ctrl) => ctrl.ensureLoaded().then(() => ctrl.prefillModel(payload.model_hint ?? '')));
-        }
+        scrollPaneTop();
+        if (p.tab === 'sessions') openSessionsSync();
       }
+      if (p.tab === 'fingerprint') prefillFp(p.model_hint);
     }),
     listenEvent(TAURI_EVENTS.ACTIVITY_EVENT, () => {
-      if (state.tab === 'sessions') {
-        if (document.hidden) dirtyDashSessions = true;
-        else {
-          window.clearTimeout(sessionReloadTimer);
-          sessionReloadTimer = window.setTimeout(() => void loadSessions(), 800);
-        }
+      if (state.tab !== 'sessions') return;
+      if (document.hidden) dirtyDashSessions = true;
+      else {
+        window.clearTimeout(sessionReloadTimer);
+        sessionReloadTimer = window.setTimeout(() => void loadSessions(), 800);
       }
     }),
     listenEvent(TAURI_EVENTS.BRIDGE_FINGERPRINT_UPDATED, () => {
-      if (state.tab === 'sessions' && !document.hidden) {
-        refreshBridgeFp();
-        bridgeFpPending = false;
-      } else {
-        bridgeFpPending = true;
-      }
+      if (state.tab === 'sessions' && !document.hidden) { refreshBridgeFp(); bridgeFpPending = false; }
+      else bridgeFpPending = true;
     }),
     listenEvent<string>(TAURI_EVENTS.WORKSPACE_CHANGED, () => {
-      if (document.hidden) {
-        dirtyDash = true;
-        dirtyDashSessions = true;
-        return;
-      }
+      if (document.hidden) { dirtyDash = dirtyDashSessions = true; return; }
       void ipc.getAppState().then((appState) => {
         syncWorkspaceMap(appState);
         if (state.tab === 'sessions') renderSessions();
@@ -483,35 +409,20 @@ async function boot(): Promise<void> {
   const dayTickTimer = window.setInterval(() => {
     if (document.hidden) return;
     const nowKey = localTodayKey();
-    if (nowKey !== lastDashDay) {
-      lastDashDay = nowKey;
-      void triggerRefresh(false);
-    }
+    if (nowKey !== lastDashDay) { lastDashDay = nowKey; void triggerRefresh(false); }
   }, 60_000);
   const onVisibilityChange = () => {
     if (document.hidden) {
       fpCtrl?.setViewActive?.(false);
-      wqDashCtrl?.setActive(false);
-      cageDashCtrl?.setActive(false);
+      syncOverviewWidgets(false);
       return;
     }
     if (document.visibilityState === 'visible') {
       fpCtrl?.setViewActive?.(state.tab === 'fingerprint');
-      wqDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
-      cageDashCtrl?.setActive(state.tab === 'overview' && !document.hidden);
-      if (dirtyDash) {
-        dirtyDash = false;
-        renderDashSkinMenu();
-        renderAll();
-      }
-      if (dirtyDashSessions) {
-        dirtyDashSessions = false;
-        if (state.tab === 'sessions') void loadSessions();
-      }
-      if (bridgeFpPending && state.tab === 'sessions') {
-        bridgeFpPending = false;
-        refreshBridgeFp();
-      }
+      syncOverviewWidgets(state.tab === 'overview' && !document.hidden);
+      if (dirtyDash) { dirtyDash = false; renderDashSkinMenu(); renderAll(); }
+      if (dirtyDashSessions) { dirtyDashSessions = false; if (state.tab === 'sessions') void loadSessions(); }
+      if (bridgeFpPending && state.tab === 'sessions') { bridgeFpPending = false; refreshBridgeFp(); }
       const nowKey = localTodayKey();
       const nowMs = Date.now();
       if (nowKey !== lastDashDay || nowMs - lastDashVisibleMs >= 180_000) {
@@ -527,26 +438,16 @@ async function boot(): Promise<void> {
   evOn(window, 'error', onError);
   evOn(window, 'unhandledrejection', onUnhandledRejection);
 
-  window.addEventListener(
-    'beforeunload',
-    () => {
-      for (const unlisten of unlisteners) {
-        try { unlisten(); } catch {}
-      }
-      window.clearInterval(dayTickTimer);
-      window.clearTimeout(sessionReloadTimer);
-      clearToastTimer();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('error', onError);
-      window.removeEventListener('unhandledrejection', onUnhandledRejection);
-      disposeAllDashboard();
-      disposeGlisse();
-      disposePrism();
-    },
-    { once: true },
-  );
+  window.addEventListener('beforeunload', () => {
+    for (const u of unlisteners) { try { u(); } catch {} }
+    window.clearInterval(dayTickTimer);
+    window.clearTimeout(sessionReloadTimer);
+    clearToastTimer();
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('error', onError);
+    window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    cleanupChrome();
+  }, { once: true });
 }
 
-if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  void boot();
-}
+if (typeof window !== 'undefined' && typeof document !== 'undefined') void boot();
