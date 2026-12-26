@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases">
+<a href="https://github.com/ningmengningmeng233-sys/Axon/releases">
   <img src="./docs/assets/hero.png" alt="智枢（Axon）— 面向 AI 新手的跨平台桌面安全连接与本机额度管家" width="100%" />
 </a>
 
@@ -8,7 +8,7 @@
 <br />
 
 <p>
-  <a href="https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases"><img src="https://img.shields.io/badge/Version-v2.3.0-10b981?style=for-the-badge" alt="Version v2.3.0" /></a>
+  <a href="https://github.com/ningmengningmeng233-sys/Axon/releases"><img src="https://img.shields.io/badge/Version-v2.3.0-10b981?style=for-the-badge" alt="Version v2.3.0" /></a>
   <img src="https://img.shields.io/badge/Windows-≤6MiB%20绿色便携版-0ea5e9?style=for-the-badge&logo=windows&logoColor=white" alt="Windows Portable <= 6 MiB" />
   <img src="https://img.shields.io/badge/macOS-通用版%20(M1~M4%20%2B%20Intel)-6366f1?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal" />
   <img src="https://img.shields.io/badge/Idle%20CPU-&lt;%200.5%25-14b8a6?style=for-the-badge" alt="Idle CPU < 0.5%" />
@@ -42,7 +42,7 @@
 
 ## 下载与 3 步上手
 
-前往 **[Releases 发布页](https://github.com/ningmengningmeng233-sys/LingoBall-v2/releases)** 选择对应系统的安装包或便携压缩包：
+前往 **[Releases 发布页](https://github.com/ningmengningmeng233-sys/Axon/releases)** 选择对应系统的安装包或便携压缩包：
 
 | 平台与产物 | 体积 / 架构说明 | 适合人群与说明 |
 | :--- | :---: | :--- |
