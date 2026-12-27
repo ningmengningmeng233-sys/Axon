@@ -1,7 +1,7 @@
 //! 智枢 · 网页桥（Axon Web Bridge）Native Messaging v1 宿主与独立 loopback 控制面。
 //! - `should_run_as_native_host(&args)` 在 `main()` 第一行识别浏览器传入的 `argv[1]`，直入无 GUI 4 字节小端 stdio 协议。
 //! - 独立 `127.0.0.1:0` 控制面令牌落盘于 `%LOCALAPPDATA%\Axon\native_ipc.json`，仅认 `X-Axon-Native` 头并拒绝任意 `Origin` 头。
-//! - 首版安全收口仅放行 6 项核心 op，硬红线审批仅允许在桌面安全弹窗中亲自批准。
+//! - 控制面仅放行经白名单校验的 v1 公开操作（仪表盘/审批/中止调用/留言/套餐同步与撤销回执）及按渠道启用的私有 op，硬红线审批仅允许在桌面安全弹窗中亲自批准。
 
 use crate::config::atomic_write_bytes;
 use crate::hub::HubActionResult;
@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -37,6 +37,10 @@ pub const NATIVE_HOST_NAME: &str = "com.axon.web_bridge";
 pub const DEFAULT_FIREFOX_EXTENSION_ID: &str = "web-bridge@axon.local";
 pub const MAX_NATIVE_REQUEST_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_NATIVE_REPLY_BYTES: usize = 1024 * 1024 - 1; // < 1 MiB
+const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 8 * 1024;
+const MAX_HTTP_RESPONSE_BODY_BYTES: usize = MAX_NATIVE_REQUEST_BYTES;
+const MAX_HTTP_CHUNKED_WIRE_OVERHEAD: usize = 64 * 1024;
+const HTTP_RESPONSE_TOTAL_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GeminiBridgeStatus {
@@ -1169,42 +1173,245 @@ fn forward_request_to_control_plane_at(ipc_path: &Path, req: &Value) -> Value {
         return native_error("unavailable", "与智枢本机控制面通信失败");
     }
 
-    let mut resp_bytes = Vec::new();
-    let _ = stream.take(MAX_NATIVE_REQUEST_BYTES as u64 + 8192).read_to_end(&mut resp_bytes);
-    let Some(split) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return native_error("unavailable", "智枢控制面返回无效响应");
-    };
-    let head = String::from_utf8_lossy(&resp_bytes[..split]);
-    let body_slice = &resp_bytes[split + 4..];
-    let parsed_body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked_http_body(body_slice)
-    } else {
-        body_slice.to_vec()
+    let deadline = Instant::now() + HTTP_RESPONSE_TOTAL_DEADLINE;
+    let parsed_body = match read_http_response_body_with_limits(
+        &mut stream,
+        MAX_HTTP_RESPONSE_HEADER_BYTES,
+        MAX_HTTP_RESPONSE_BODY_BYTES,
+        deadline,
+    ) {
+        Ok(bytes) => bytes,
+        Err(msg) => return native_error("unavailable", &msg),
     };
     serde_json::from_slice::<Value>(&parsed_body)
         .unwrap_or_else(|_| native_error("protocol", "智枢控制面响应 JSON 格式无效"))
 }
 
-fn decode_chunked_http_body(raw: &[u8]) -> Vec<u8> {
+fn read_chunk_strict<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, String> {
+    loop {
+        if Instant::now() > deadline {
+            return Err("读取智枢控制面响应超时".to_string());
+        }
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Err(format!("读取智枢控制面响应超时: {}", e));
+            }
+            Err(e) => return Err(format!("读取智枢控制面响应失败: {}", e)),
+        }
+    }
+}
+
+fn parse_strict_content_length(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("响应 Content-Length 格式无效".to_string());
+    }
+    trimmed
+        .parse::<usize>()
+        .map_err(|_| "响应 Content-Length 数值溢出".to_string())
+}
+
+fn read_http_response_body_with_limits<R: Read>(
+    reader: &mut R,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > max_header_bytes {
+                return Err("智枢控制面响应头超出大小上限".to_string());
+            }
+            break pos;
+        }
+        if raw.len() > max_header_bytes.saturating_add(4) {
+            return Err("智枢控制面响应头超出大小上限".to_string());
+        }
+        let n = read_chunk_strict(reader, &mut tmp, deadline)?;
+        if n == 0 {
+            return Err("智枢控制面响应头不完整（连接提前关闭）".to_string());
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| "智枢控制面响应头包含非法 UTF-8 字节".to_string())?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "智枢控制面响应缺少 HTTP 状态行".to_string())?;
+    let mut status_parts = status_line.splitn(3, ' ');
+    let http_ver = status_parts.next().unwrap_or("");
+    let status_code = status_parts.next().unwrap_or("");
+    if !matches!(http_ver, "HTTP/1.1" | "HTTP/1.0")
+        || status_code.len() != 3
+        || !status_code.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("智枢控制面返回无效 HTTP 状态行".to_string());
+    }
+
+    let mut transfer_encodings: Vec<String> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err("智枢控制面响应头格式无效".to_string());
+        };
+        let key = name.trim();
+        if key.is_empty() {
+            return Err("智枢控制面响应头名称为空".to_string());
+        }
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            for part in value.split(',') {
+                let coding = part.trim().to_ascii_lowercase();
+                if !coding.is_empty() {
+                    transfer_encodings.push(coding);
+                }
+            }
+        } else if key.eq_ignore_ascii_case("content-length") {
+            for part in value.split(',') {
+                let parsed = parse_strict_content_length(part)?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("智枢控制面响应包含冲突的 Content-Length 头".to_string());
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+        }
+    }
+
+    // RFC 9112 §6.3: Transfer-Encoding 与 Content-Length 共存视为协议冲突
+    if !transfer_encodings.is_empty() && content_length.is_some() {
+        return Err("智枢控制面响应同时包含 Transfer-Encoding 与 Content-Length".to_string());
+    }
+
+    let mut body_buf = raw[header_end + 4..].to_vec();
+
+    if !transfer_encodings.is_empty() {
+        if transfer_encodings.as_slice() != ["chunked"] {
+            return Err("智枢控制面响应包含不支持的 Transfer-Encoding".to_string());
+        }
+        let wire_cap = max_body_bytes
+            .saturating_add(MAX_HTTP_CHUNKED_WIRE_OVERHEAD)
+            .saturating_add(1);
+        while body_buf.len() <= wire_cap {
+            let n = read_chunk_strict(reader, &mut tmp, deadline)?;
+            if n == 0 {
+                break;
+            }
+            body_buf.extend_from_slice(&tmp[..n]);
+        }
+        if body_buf.len() > wire_cap {
+            return Err("智枢控制面 chunked 响应超出传输上限".to_string());
+        }
+        return decode_chunked_http_body(&body_buf, max_body_bytes);
+    }
+
+    if let Some(expected_len) = content_length {
+        if expected_len > max_body_bytes {
+            return Err("智枢控制面响应体超出大小上限".to_string());
+        }
+        if body_buf.len() > expected_len {
+            return Err("智枢控制面响应体超出 Content-Length 声明长度".to_string());
+        }
+        while body_buf.len() < expected_len {
+            let need = (expected_len - body_buf.len()).min(tmp.len());
+            let n = read_chunk_strict(reader, &mut tmp[..need], deadline)?;
+            if n == 0 {
+                return Err("智枢控制面响应体短读截断（未达到 Content-Length）".to_string());
+            }
+            body_buf.extend_from_slice(&tmp[..n]);
+        }
+        return Ok(body_buf);
+    }
+
+    // Close-delimited: 按上限 +1 字节检测超限
+    let hard_cap = max_body_bytes.saturating_add(1);
+    while body_buf.len() < hard_cap {
+        let remain = (hard_cap - body_buf.len()).min(tmp.len());
+        let n = read_chunk_strict(reader, &mut tmp[..remain], deadline)?;
+        if n == 0 {
+            break;
+        }
+        body_buf.extend_from_slice(&tmp[..n]);
+    }
+    if body_buf.len() > max_body_bytes {
+        return Err("智枢控制面响应体超出大小上限".to_string());
+    }
+    Ok(body_buf)
+}
+
+fn decode_chunked_http_body(raw: &[u8], max_body_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {
         let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err("chunked 响应缺少块头 CRLF 终止符".to_string());
         };
-        let size_str = String::from_utf8_lossy(&raw[pos..pos + rel_end]);
-        let hex_part = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            break;
-        };
-        pos += rel_end + 2;
-        if chunk_len == 0 || pos + chunk_len > raw.len() {
-            break;
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "chunked 块大小行包含非法字符".to_string())?;
+        let raw_size = size_line.split(';').next().unwrap_or("");
+        // RFC 9112 §7.1: chunk-size = 1*HEXDIG，仅允许分号前可选 BWS（SP/HTAB），不允许前导空白或正负号
+        let hex_part = raw_size.trim_end_matches([' ', '\t']);
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("chunked 块大小十六进制格式无效".to_string());
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| "chunked 块大小数值溢出".to_string())?;
+        pos += rel_end + 2;
+
+        if chunk_len == 0 {
+            // RFC 9112 §7.1: 0\r\n 后必须跟可选 trailer-section 与终结空行 \r\n
+            loop {
+                if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+                    pos += 2;
+                    if pos != raw.len() {
+                        return Err("chunked 终结块后存在非法尾随数据".to_string());
+                    }
+                    return Ok(out);
+                }
+                let Some(trailer_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    return Err("chunked 终结块缺少尾部 CRLF".to_string());
+                };
+                if trailer_end == 0 {
+                    pos += 2;
+                    if pos != raw.len() {
+                        return Err("chunked 终结块后存在非法尾随数据".to_string());
+                    }
+                    return Ok(out);
+                }
+                pos += trailer_end + 2;
+            }
+        }
+
+        if out.len().saturating_add(chunk_len) > max_body_bytes {
+            return Err("chunked 响应体超出大小上限".to_string());
+        }
+        let Some(data_end) = pos.checked_add(chunk_len) else {
+            return Err("chunked 块偏移溢出".to_string());
+        };
+        let Some(frame_end) = data_end.checked_add(2) else {
+            return Err("chunked 块边界偏移溢出".to_string());
+        };
+        if frame_end > raw.len() {
+            return Err("chunked 数据块短读截断".to_string());
+        }
+        if &raw[data_end..frame_end] != b"\r\n" {
+            return Err("chunked 数据块缺少 CRLF 边界".to_string());
+        }
+        out.extend_from_slice(&raw[pos..data_end]);
+        pos = frame_end;
     }
-    out
+    Err("chunked 响应缺少 0 终结块".to_string())
 }
 
 fn write_native_frame<W: Write>(writer: &mut W, reply: &Value) -> std::io::Result<()> {
@@ -2635,5 +2842,164 @@ mod tests {
             &backend,
         );
         assert_eq!(update_b2["ok"], true);
+    }
+
+    #[test]
+    fn rfc9112_chunked_decodes_multi_chunk_extensions_and_trailers() {
+        let raw_http = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "7;ext=1\r\n{\"v\":1,\r\n",
+            "A\r\n\"ok\":true}\r\n",
+            "0\r\n",
+            "X-Trailer: done\r\n",
+            "\r\n"
+        );
+        let mut cursor = Cursor::new(raw_http.as_bytes());
+        let body = read_http_response_body_with_limits(
+            &mut cursor,
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("valid chunked response with trailer should succeed");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["v"], 1);
+        assert_eq!(parsed["ok"], true);
+    }
+
+    #[test]
+    fn rfc9112_rejects_short_read_missing_zero_chunk_and_complete_json_with_truncated_transport() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 1. Short read inside chunk payload
+        let short_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"ok\":true}";
+        assert!(read_http_response_body_with_limits(
+            &mut Cursor::new(&short_chunk[..]),
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            deadline
+        )
+        .is_err());
+
+        // 2. Complete valid JSON in chunk 1, but missing 0\r\n\r\n terminating chunk!
+        let complete_json_no_zero =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n{\"v\":1,\"ok\":true}\r\n";
+        assert!(
+            read_http_response_body_with_limits(
+                &mut Cursor::new(&complete_json_no_zero[..]),
+                MAX_HTTP_RESPONSE_HEADER_BYTES,
+                1024,
+                deadline
+            )
+            .is_err(),
+            "valid JSON without terminating 0 chunk must be rejected as transport error"
+        );
+
+        // 3. Zero chunk present, but missing final trailing \r\n
+        let missing_final_crlf =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n{\"v\":1,\"ok\":true}\r\n0\r\n";
+        assert!(read_http_response_body_with_limits(
+            &mut Cursor::new(&missing_final_crlf[..]),
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            deadline
+        )
+        .is_err());
+
+        // 4. Content-Length short read
+        let cl_short = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"v\":1,\"ok\":true}";
+        assert!(read_http_response_body_with_limits(
+            &mut Cursor::new(&cl_short[..]),
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            deadline
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rfc9112_rejects_oversized_body_by_one_byte_and_header_conflicts() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limit = 16usize;
+
+        // 1. Close-delimited body exceeding limit by +1 byte
+        let over_close = format!("HTTP/1.1 200 OK\r\n\r\n{}", "a".repeat(limit + 1));
+        assert!(read_http_response_body_with_limits(
+            &mut Cursor::new(over_close.as_bytes()),
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            limit,
+            deadline
+        )
+        .is_err());
+
+        // 2. Chunked decoded body exceeding limit by +1 byte
+        let over_chunk = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            limit + 1,
+            "b".repeat(limit + 1)
+        );
+        assert!(read_http_response_body_with_limits(
+            &mut Cursor::new(over_chunk.as_bytes()),
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            limit,
+            deadline
+        )
+        .is_err());
+
+        // 3. Transfer-Encoding + Content-Length conflict (RFC 9112 §6.3)
+        let conflict = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 17\r\n\r\n11\r\n{\"v\":1,\"ok\":true}\r\n0\r\n\r\n";
+        assert!(read_http_response_body_with_limits(
+            &mut Cursor::new(&conflict[..]),
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            deadline
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rfc9112_propagates_stream_io_and_timeout_errors_strictly() {
+        struct FailAfterHeadReader {
+            head: Cursor<&'static [u8]>,
+            err_kind: std::io::ErrorKind,
+        }
+        impl Read for FailAfterHeadReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.head.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(self.err_kind, "simulated stream error"))
+            }
+        }
+
+        let mut timeout_reader = FailAfterHeadReader {
+            head: Cursor::new(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n{\"v\":1,\"ok\":true}\r\n"),
+            err_kind: std::io::ErrorKind::TimedOut,
+        };
+        let err = read_http_response_body_with_limits(
+            &mut timeout_reader,
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect_err("timeout error must not be swallowed");
+        assert!(err.contains("超时"), "unexpected error message: {}", err);
+
+        let mut reset_reader = FailAfterHeadReader {
+            head: Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n{\"v\":1,\"ok\":true}"),
+            err_kind: std::io::ErrorKind::ConnectionReset,
+        };
+        let err2 = read_http_response_body_with_limits(
+            &mut reset_reader,
+            MAX_HTTP_RESPONSE_HEADER_BYTES,
+            1024,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect_err("connection reset error must not be swallowed even after valid JSON");
+        assert!(err2.contains("失败"), "unexpected error message: {}", err2);
     }
 }
