@@ -5,10 +5,13 @@
 // 2. Gemini 额度中继与全站套餐同步控制消息仅允许本扩展自身 UI 页面调用。
 
 import {
+  answerWorkflowChoice,
   cancelNote,
+  cancelWorkflowChoice,
   decideApproval,
   enqueueNote,
   getDashboard,
+  getWorkflowState,
   listApprovals,
   stopCall,
 } from "./api.js";
@@ -86,6 +89,33 @@ export async function handleOperation(
       });
     case "notes.cancel":
       return cancelNote(message.id);
+    case "workflow.get":
+      return getWorkflowState();
+    case "workflow.answer": {
+      const payload = {
+        choiceId: message?.choiceId ?? message?.choice_id,
+        version: message?.version,
+        selectedValues: message?.selectedValues ?? message?.selected_values,
+        customText: message?.customText ?? message?.custom_text,
+      };
+      // 保留潜在非法审批字段以触发 api.js 显式拒收校验
+      for (const key of Object.keys(message ?? {})) {
+        if (key === "channel" || key === "op" || key in payload) continue;
+        payload[key] = message[key];
+      }
+      return answerWorkflowChoice(payload);
+    }
+    case "workflow.cancel": {
+      const payload = {
+        choiceId: message?.choiceId ?? message?.choice_id,
+        ...(message?.version !== undefined ? { version: message.version } : {}),
+      };
+      for (const key of Object.keys(message ?? {})) {
+        if (key === "channel" || key === "op" || key in payload) continue;
+        payload[key] = message[key];
+      }
+      return cancelWorkflowChoice(payload);
+    }
     case "sidebar.open":
       if (ext?.sidebarAction?.open) {
         await ext.sidebarAction.open();

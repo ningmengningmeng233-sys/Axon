@@ -43,6 +43,14 @@
   // 默认严格关闭自动跳过网页权限确认，开启前必须在页面内勾选风险告知
   const SKIP_KEY = "axon_web_bridge_skip_web_consent_v2";
   const CONNECTOR_NAME_KEY = "axon_web_bridge_connector_name";
+  const ENHANCEMENTS_KEY = "axon_ext_enhancements_v1";
+
+  function normalizeEnhancementsRaw(raw) {
+    return {
+      projectDockEnabled: Boolean(raw && typeof raw === "object" && raw.projectDockEnabled === true),
+      autoTaskModeEnabled: Boolean(raw && typeof raw === "object" && raw.autoTaskModeEnabled === true),
+    };
+  }
 
   function storageGetRaw(key, fallback) {
     const area = ext?.storage?.local;
@@ -114,7 +122,24 @@
         ...(options?.from ? { from: options.from } : {}),
       }),
     cancelNote: (id) => sendOp("notes.cancel", { id }),
+    getWorkflowState: () => sendOp("workflow.get"),
+    answerWorkflowChoice: ({ choiceId, version, selectedValues = [], customText = "" } = {}) =>
+      sendOp("workflow.answer", {
+        choiceId,
+        version,
+        selectedValues,
+        ...(customText ? { customText } : {}),
+      }),
+    cancelWorkflowChoice: (choiceIdOrPayload) =>
+      sendOp(
+        "workflow.cancel",
+        typeof choiceIdOrPayload === "string" ? { choiceId: choiceIdOrPayload } : (choiceIdOrPayload ?? {})
+      ),
     openSidebar: () => sendOp("sidebar.open").catch(() => ({ opened: false })),
+    getEnhancements: () => storageGetRaw(ENHANCEMENTS_KEY, null).then(normalizeEnhancementsRaw),
+    setEnhancements: (next) => storageSetRaw(ENHANCEMENTS_KEY, normalizeEnhancementsRaw(next)),
+    onEnhancementsChange: (listener) =>
+      storageOnChangeRaw(ENHANCEMENTS_KEY, (v) => listener(normalizeEnhancementsRaw(v))),
     getSkipWebConsent: () => storageGetRaw(SKIP_KEY, false).then(Boolean),
     setSkipWebConsent: (value) => storageSetRaw(SKIP_KEY, Boolean(value)),
     onSkipWebConsentChange: (listener) => storageOnChangeRaw(SKIP_KEY, (v) => listener(Boolean(v))),
