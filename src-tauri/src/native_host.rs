@@ -1,11 +1,12 @@
 //! 智枢 · 网页桥（Axon Web Bridge）Native Messaging v1 宿主与独立 loopback 控制面。
 //! - `should_run_as_native_host(&args)` 在 `main()` 第一行识别浏览器传入的 `argv[1]`，直入无 GUI 4 字节小端 stdio 协议。
 //! - 独立 `127.0.0.1:0` 控制面令牌落盘于 `%LOCALAPPDATA%\Axon\native_ipc.json`，仅认 `X-Axon-Native` 头并拒绝任意 `Origin` 头。
-//! - 控制面仅放行经白名单校验的 v1 公开操作（仪表盘/审批/中止调用/留言/套餐同步与撤销回执）及按渠道启用的私有 op，硬红线审批仅允许在桌面安全弹窗中亲自批准。
+//! - 控制面仅放行经白名单校验的 11 项 v1 公开操作（仪表盘/审批/中止调用/留言/套餐同步与撤销回执/非审批工作流进度与偏好选择）及按渠道启用的私有 op，硬红线审批仅允许在桌面安全弹窗中亲自批准。
 
 use crate::config::atomic_write_bytes;
 use crate::hub::HubActionResult;
 use crate::mcp::owner_notes::OwnerNoteItem;
+use crate::mcp::tools::workflow::{WorkflowAnswerRequest, WorkflowControlError};
 use crate::monitor::{
     LimitProviderStatus, LimitWindowItem, PlanPushOutcome, PlanPushRequest, PlanRevokeAckOutcome,
     PlanRevokeAckRequest, PushPlanError,
@@ -112,6 +113,24 @@ pub trait NativeControlBackend: Send + Sync + 'static {
         _req: PlanRevokeAckRequest,
     ) -> Result<PlanRevokeAckOutcome, String> {
         Err("当前环境未启用套餐撤销回执写入".to_string())
+    }
+    /// 获取当前活动工作区的非审批工作流进度与待答偏好选择卡快照。
+    fn workflow_get(&self) -> Result<Value, WorkflowControlError> {
+        Err(WorkflowControlError::Unavailable(
+            "当前环境未启用非审批工作流控制面".to_string(),
+        ))
+    }
+    /// 提交非审批偏好选择卡答案（严格校验 UUID、version 与候选范围，绝不授予任何安全审批权限）。
+    fn workflow_answer(&self, _req: WorkflowAnswerRequest) -> Result<Value, WorkflowControlError> {
+        Err(WorkflowControlError::Unavailable(
+            "当前环境未启用非审批工作流控制面".to_string(),
+        ))
+    }
+    /// 取消当前工作区的待答偏好选择卡。
+    fn workflow_cancel(&self, _choice_id: &str) -> Result<Value, WorkflowControlError> {
+        Err(WorkflowControlError::Unavailable(
+            "当前环境未启用非审批工作流控制面".to_string(),
+        ))
     }
     fn handle_private_native_op(&self, _op: &str, _payload: Value) -> Result<Value, String> {
         Err("当前扩展功能未启用".to_string())
@@ -414,11 +433,16 @@ pub fn normalize_dashboard_data(mut data: Value) -> Value {
                 Some(Value::Object(caps)) => {
                     caps.entry("plan_sync_v2".to_string())
                         .or_insert(Value::Bool(true));
+                    caps.entry("workflow_v1".to_string())
+                        .or_insert(Value::Bool(true));
                 }
                 _ => {
                     map.insert(
                         "capabilities".to_string(),
-                        json!({ "plan_sync_v2": true }),
+                        json!({
+                            "plan_sync_v2": true,
+                            "workflow_v1": true,
+                        }),
                     );
                 }
             }
@@ -469,6 +493,7 @@ pub fn build_approval_item_json(
     })
 }
 
+/// 仅放行 11 项经白名单校验的 v1 公开操作及按渠道启用的私有 op。
 pub fn is_allowed_v1_native_op(op: &str) -> bool {
     crate::ext::is_private_native_op(op)
         || matches!(
@@ -481,6 +506,9 @@ pub fn is_allowed_v1_native_op(op: &str) -> bool {
                 | "notes.cancel"
                 | "plan_sync.push"
                 | "plan_sync.ack_revoke"
+                | "workflow.get"
+                | "workflow.answer"
+                | "workflow.cancel"
         )
 }
 
@@ -843,6 +871,147 @@ fn native_push_plan_error(err: PushPlanError) -> Value {
     }
 }
 
+fn native_workflow_error(err: WorkflowControlError) -> Value {
+    native_error(err.code(), &err.message())
+}
+
+fn reject_workflow_approval_bypass_fields(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), WorkflowControlError> {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "decision",
+        "approve",
+        "approved",
+        "allow_once",
+        "allow_similar",
+        "allow_all",
+        "allowOptions",
+        "trust_workspace",
+        "trustWorkspace",
+        "full_auto",
+        "fullAuto",
+    ];
+    for key in FORBIDDEN_KEYS {
+        if obj.contains_key(*key) {
+            return Err(WorkflowControlError::ForbiddenField(format!(
+                "非审批工作流接口严禁携带审批或提权字段 '{}'",
+                key
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extract_workflow_choice_id(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<String, WorkflowControlError> {
+    let raw = obj
+        .get("choiceId")
+        .or_else(|| obj.get("choice_id"))
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WorkflowControlError::InvalidRequest("缺少非空的 choiceId 字段".to_string())
+        })?;
+    crate::mcp::tools::workflow::validate_choice_uuid(raw)
+}
+
+fn parse_workflow_answer_request(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<WorkflowAnswerRequest, WorkflowControlError> {
+    reject_workflow_approval_bypass_fields(obj)?;
+    let choice_id = extract_workflow_choice_id(obj)?;
+    let version = parse_optional_u64_field(obj, "version")
+        .map_err(WorkflowControlError::InvalidRequest)?
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            WorkflowControlError::InvalidRequest("缺少有效的正整数 version 字段".to_string())
+        })?;
+
+    let selected_raw = obj
+        .get("selectedValues")
+        .or_else(|| obj.get("selected_values"));
+    let mut selected_values = Vec::new();
+    if let Some(val) = selected_raw {
+        if !val.is_null() {
+            let arr = val.as_array().ok_or_else(|| {
+                WorkflowControlError::InvalidRequest(
+                    "selectedValues 必须为字符串数组".to_string(),
+                )
+            })?;
+            if arr.len() > crate::mcp::tools::workflow::MAX_CHOICE_OPTIONS {
+                return Err(WorkflowControlError::InvalidOption(format!(
+                    "selectedValues 数量不能超过 {} 项",
+                    crate::mcp::tools::workflow::MAX_CHOICE_OPTIONS
+                )));
+            }
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    WorkflowControlError::InvalidRequest(format!(
+                        "selectedValues[{}] 必须为字符串",
+                        idx
+                    ))
+                })?;
+                if s.chars().any(|c| c.is_control()) {
+                    return Err(WorkflowControlError::InvalidOption(
+                        "selectedValues 包含非法控制字符".to_string(),
+                    ));
+                }
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > crate::mcp::tools::workflow::MAX_OPTION_CHARS
+                {
+                    return Err(WorkflowControlError::InvalidOption(format!(
+                        "selectedValues[{}] 必须非空且不超过 {} 个字符",
+                        idx,
+                        crate::mcp::tools::workflow::MAX_OPTION_CHARS
+                    )));
+                }
+                selected_values.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let custom_raw = obj.get("customText").or_else(|| obj.get("custom_text"));
+    let custom_text = match custom_raw {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+            {
+                return Err(WorkflowControlError::InvalidRequest(
+                    "customText 包含非法控制字符".to_string(),
+                ));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > crate::mcp::tools::workflow::MAX_CUSTOM_TEXT_CHARS {
+                return Err(WorkflowControlError::InvalidRequest(format!(
+                    "customText 长度不能超过 {} 个字符",
+                    crate::mcp::tools::workflow::MAX_CUSTOM_TEXT_CHARS
+                )));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(WorkflowControlError::InvalidRequest(
+                "customText 必须为字符串".to_string(),
+            ));
+        }
+    };
+
+    Ok(WorkflowAnswerRequest {
+        choice_id,
+        version,
+        selected_values,
+        custom_text,
+    })
+}
+
 pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) -> Value {
     let Some(obj) = req.as_object() else {
         return native_error("invalid_request", "请求必须为 JSON 对象");
@@ -979,6 +1148,38 @@ pub fn dispatch_native_request(req: &Value, backend: &dyn NativeControlBackend) 
                     "permission_state": out.permission_state,
                 })),
                 Err(msg) => native_error("invalid_request", &msg),
+            }
+        }
+        "workflow.get" => {
+            if let Err(err) = reject_workflow_approval_bypass_fields(obj) {
+                return native_workflow_error(err);
+            }
+            match backend.workflow_get() {
+                Ok(data) => native_ok(data),
+                Err(err) => native_workflow_error(err),
+            }
+        }
+        "workflow.answer" => {
+            let ans_req = match parse_workflow_answer_request(obj) {
+                Ok(r) => r,
+                Err(err) => return native_workflow_error(err),
+            };
+            match backend.workflow_answer(ans_req) {
+                Ok(data) => native_ok(data),
+                Err(err) => native_workflow_error(err),
+            }
+        }
+        "workflow.cancel" => {
+            if let Err(err) = reject_workflow_approval_bypass_fields(obj) {
+                return native_workflow_error(err);
+            }
+            let cid = match extract_workflow_choice_id(obj) {
+                Ok(id) => id,
+                Err(err) => return native_workflow_error(err),
+            };
+            match backend.workflow_cancel(&cid) {
+                Ok(data) => native_ok(data),
+                Err(err) => native_workflow_error(err),
             }
         }
         other => {
@@ -2671,7 +2872,7 @@ mod tests {
             }
         }
 
-        // Verify all public v1 ops + plan_sync.ack_revoke remain allowed
+        // Verify all 11 public v1 ops remain allowed
         for op in [
             "dashboard.get",
             "approvals.list",
@@ -2681,6 +2882,9 @@ mod tests {
             "notes.cancel",
             "plan_sync.push",
             "plan_sync.ack_revoke",
+            "workflow.get",
+            "workflow.answer",
+            "workflow.cancel",
         ] {
             assert!(is_allowed_v1_native_op(op), "expected allowed op: {}", op);
         }
@@ -3204,5 +3408,176 @@ mod tests {
         assert_eq!(sync_resp["data"]["action"], "updated");
 
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn workflow_native_ops_validate_uuid_version_options_and_reject_approval_bypass_fields() {
+        use crate::mcp::tools::workflow::{AskUserChoiceArgs, WorkflowActiveContext, WorkflowStore};
+        use crate::security::path_guard::PathGuard;
+
+        struct WorkflowTestBackend {
+            store: WorkflowStore,
+            ctx: WorkflowActiveContext,
+        }
+
+        impl NativeControlBackend for WorkflowTestBackend {
+            fn dashboard_data(&self) -> Value {
+                json!({ "service": { "state": "ready" } })
+            }
+            fn list_pending_approvals(&self) -> Vec<ApprovalRequest> {
+                Vec::new()
+            }
+            fn is_hard_redline_request(&self, _req: &ApprovalRequest) -> bool {
+                false
+            }
+            fn resolve_approval_decision(&self, _id: &str, _approved: bool) -> bool {
+                false
+            }
+            fn stop_call(&self, _id: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn enqueue_note(
+                &self,
+                _client_tag: Option<&str>,
+                text: String,
+                mode: &str,
+                from: &str,
+            ) -> Value {
+                json!({ "id": "n1", "text": text, "mode": mode, "from": from })
+            }
+            fn cancel_note(&self, _id: &str) -> bool {
+                false
+            }
+            fn workflow_get(&self) -> Result<Value, WorkflowControlError> {
+                Ok(self.store.snapshot_for_control_plane(&self.ctx))
+            }
+            fn workflow_answer(
+                &self,
+                req: WorkflowAnswerRequest,
+            ) -> Result<Value, WorkflowControlError> {
+                self.store.answer_from_control_plane(req, &self.ctx)
+            }
+            fn workflow_cancel(&self, choice_id: &str) -> Result<Value, WorkflowControlError> {
+                self.store.cancel_from_control_plane(choice_id, &self.ctx)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(PathGuard::new(dir.path()).unwrap());
+        let backend = WorkflowTestBackend {
+            store: WorkflowStore::new(),
+            ctx: WorkflowActiveContext {
+                workspace_id: "ws-nh-1".into(),
+                workspace_gen: 1,
+                path_guard: guard,
+                is_trusted: false,
+                is_full_auto: false,
+                read_only: false,
+                kill_switched: false,
+            },
+        };
+
+        assert!(is_allowed_v1_native_op("workflow.get"));
+        assert!(is_allowed_v1_native_op("workflow.answer"));
+        assert!(is_allowed_v1_native_op("workflow.cancel"));
+
+        // Dashboard capability advertises workflow_v1
+        let dash = dispatch_native_request(&json!({"v": 1, "op": "dashboard.get"}), &backend);
+        assert_eq!(dash["data"]["capabilities"]["workflow_v1"], true);
+
+        let (created, _, _) = backend
+            .store
+            .create_or_get_choice(
+                "gemini",
+                &backend.ctx,
+                &AskUserChoiceArgs {
+                    action: None,
+                    operation_id: Some("op-nh-choice-1".into()),
+                    choice_id: None,
+                    title: Some("布局选择".into()),
+                    question: Some("请选择卡片密度".into()),
+                    options: Some(vec!["紧凑".into(), "标准".into()]),
+                    multi_select: Some(false),
+                    allow_custom: Some(true),
+                    wait_secs: None,
+                },
+            )
+            .unwrap();
+        let cid = created["choiceId"].as_str().unwrap().to_string();
+
+        // Invalid non-UUID choiceId rejected on workflow.answer and workflow.cancel
+        let bad_uuid = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": "not-a-uuid",
+                "version": 1,
+                "selectedValues": ["紧凑"]
+            }),
+            &backend,
+        );
+        assert_eq!(bad_uuid["ok"], false);
+        assert_eq!(bad_uuid["error"]["code"], "invalid_request");
+
+        // Missing or zero version rejected
+        let bad_ver = dispatch_native_request(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": cid,
+                "version": 0,
+                "selectedValues": ["紧凑"]
+            }),
+            &backend,
+        );
+        assert_eq!(bad_ver["ok"], false);
+        assert_eq!(bad_ver["error"]["code"], "invalid_request");
+
+        // Forbidden approval-bypass fields rejected across workflow ops
+        for forbidden_key in ["decision", "approve", "allow_all", "trust_workspace", "full_auto"] {
+            let mut body = serde_json::Map::new();
+            body.insert("v".into(), json!(1));
+            body.insert("op".into(), json!("workflow.get"));
+            body.insert(forbidden_key.into(), json!(true));
+            let rej = dispatch_native_request(&Value::Object(body), &backend);
+            assert_eq!(rej["ok"], false);
+            assert_eq!(rej["error"]["code"], "forbidden_field");
+        }
+
+        // Cancel a second card cleanly and verify idempotent cancel replay
+        let (created2, _, _) = backend
+            .store
+            .create_or_get_choice(
+                "gemini",
+                &backend.ctx,
+                &AskUserChoiceArgs {
+                    action: None,
+                    operation_id: Some("op-nh-choice-2".into()),
+                    choice_id: None,
+                    title: None,
+                    question: Some("要取消的偏好卡".into()),
+                    options: Some(vec!["A".into(), "B".into()]),
+                    multi_select: None,
+                    allow_custom: None,
+                    wait_secs: None,
+                },
+            )
+            .unwrap();
+        let cid2 = created2["choiceId"].as_str().unwrap().to_string();
+
+        let can1 = dispatch_native_request(
+            &json!({"v": 1, "op": "workflow.cancel", "choiceId": cid2}),
+            &backend,
+        );
+        assert_eq!(can1["ok"], true);
+        assert_eq!(can1["data"]["status"], "cancelled");
+        assert_eq!(can1["data"]["idempotentReplay"], false);
+
+        let can2 = dispatch_native_request(
+            &json!({"v": 1, "op": "workflow.cancel", "choiceId": cid2}),
+            &backend,
+        );
+        assert_eq!(can2["ok"], true);
+        assert_eq!(can2["data"]["idempotentReplay"], true);
     }
 }

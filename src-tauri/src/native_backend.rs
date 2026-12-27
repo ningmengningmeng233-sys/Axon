@@ -1,5 +1,6 @@
 use crate::approval_flow::approval_payload_from_request;
 use crate::events::{emit_ball_state, EVENT_APPROVAL_REQUEST, EVENT_MONITOR_UPDATED};
+use crate::mcp::tools::workflow::{WorkflowAnswerRequest, WorkflowControlError};
 use crate::monitor::{
     LimitProviderStatus, PlanPushOutcome, PlanPushRequest, PlanRevokeAckOutcome,
     PlanRevokeAckRequest, PushPlanError,
@@ -49,6 +50,7 @@ impl NativeControlBackend for AxonNativeBackend {
             "killSwitched": self.state.approval_gate.is_kill_switched(),
             "capabilities": {
                 "plan_sync_v2": true,
+                "workflow_v1": true,
             },
             "plan_revocations": plan_revocations,
             "plan_store_warning": plan_store_warning,
@@ -149,6 +151,24 @@ impl NativeControlBackend for AxonNativeBackend {
         self.state.monitor.ack_plan_revocation(req)
     }
 
+    fn workflow_get(&self) -> Result<serde_json::Value, WorkflowControlError> {
+        Ok(self.state.mcp_service.workflow_get())
+    }
+
+    fn workflow_answer(
+        &self,
+        req: WorkflowAnswerRequest,
+    ) -> Result<serde_json::Value, WorkflowControlError> {
+        self.state.mcp_service.workflow_answer(req)
+    }
+
+    fn workflow_cancel(
+        &self,
+        choice_id: &str,
+    ) -> Result<serde_json::Value, WorkflowControlError> {
+        self.state.mcp_service.workflow_cancel(choice_id)
+    }
+
     fn handle_private_native_op(
         &self,
         op: &str,
@@ -199,5 +219,123 @@ mod tests {
             .await
             .expect_err("unknown private op should fail");
         assert!(!err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn axon_native_backend_workflow_ops_enforce_b5_idempotency_and_forbid_approval_fields() {
+        use crate::mcp::tools::workflow::AskUserChoiceArgs;
+        use crate::native_host::dispatch_native_request_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = Arc::new(AppRuntimeState::new_for_test(&ws));
+        let backend = AxonNativeBackend::new(None, Arc::clone(&state));
+
+        // Create a pending choice via MCP WorkflowStore
+        let ctx = state.mcp_service.active_workflow_context();
+        let (card, _, _) = state
+            .mcp_service
+            .inner()
+            .workflow
+            .create_or_get_choice(
+                "gemini",
+                &ctx,
+                &AskUserChoiceArgs {
+                    action: None,
+                    operation_id: Some("op-native-1".into()),
+                    choice_id: None,
+                    title: Some("代码风格偏好".into()),
+                    question: Some("偏向紧凑还是详细注释？".into()),
+                    options: Some(vec!["紧凑".into(), "详细注释".into()]),
+                    multi_select: Some(false),
+                    allow_custom: Some(false),
+                    wait_secs: None,
+                },
+            )
+            .unwrap();
+        let cid = card["choiceId"].as_str().unwrap().to_string();
+
+        // 1. workflow.get lists the pending choice
+        let got = dispatch_native_request_async(&json!({"v": 1, "op": "workflow.get"}), &backend).await;
+        assert_eq!(got["ok"], true);
+        assert_eq!(got["data"]["choices"].as_array().unwrap().len(), 1);
+        assert_eq!(got["data"]["choices"][0]["choiceId"], cid);
+
+        // 2. Reject approval-bypass fields on workflow.answer
+        let bypass = dispatch_native_request_async(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": cid,
+                "version": 1,
+                "selectedValues": ["紧凑"],
+                "decision": "allow_all"
+            }),
+            &backend,
+        )
+        .await;
+        assert_eq!(bypass["ok"], false);
+        assert_eq!(bypass["error"]["code"], "forbidden_field");
+
+        // 3. Reject customText when allow_custom == false
+        let bad_custom = dispatch_native_request_async(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": cid,
+                "version": 1,
+                "selectedValues": ["紧凑"],
+                "customText": "额外文本"
+            }),
+            &backend,
+        )
+        .await;
+        assert_eq!(bad_custom["ok"], false);
+        assert_eq!(bad_custom["error"]["code"], "custom_disallowed");
+
+        // 4. Valid answer + double-click idempotent replay + conflict rejection
+        let ok1 = dispatch_native_request_async(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": cid,
+                "version": 1,
+                "selectedValues": ["紧凑"]
+            }),
+            &backend,
+        )
+        .await;
+        assert_eq!(ok1["ok"], true);
+        assert_eq!(ok1["data"]["status"], "answered");
+        assert_eq!(ok1["data"]["idempotentReplay"], false);
+
+        let ok_dup = dispatch_native_request_async(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": cid,
+                "version": 1,
+                "selectedValues": ["紧凑"]
+            }),
+            &backend,
+        )
+        .await;
+        assert_eq!(ok_dup["ok"], true);
+        assert_eq!(ok_dup["data"]["idempotentReplay"], true);
+
+        let conflict = dispatch_native_request_async(
+            &json!({
+                "v": 1,
+                "op": "workflow.answer",
+                "choiceId": cid,
+                "version": 2,
+                "selectedValues": ["详细注释"]
+            }),
+            &backend,
+        )
+        .await;
+        assert_eq!(conflict["ok"], false);
+        assert_eq!(conflict["error"]["code"], "answer_conflict");
     }
 }
