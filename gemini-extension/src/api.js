@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Sword-New-New (MIT License) — Adapted for 智枢 (Axon)
 // 跨浏览器 Native Messaging v1 客户端（兼容 Firefox browser.* 与 Chrome / Edge / Brave chrome.*）
-// 安全收敛：仅开放 6 项核心只读/审批/便签/暂停安全 op，高危远程策略/目录操作一律返回 unsupported。
+// 安全收敛：仅开放 9 项核心只读/审批/便签/暂停/额度同步安全 op，高危远程策略/目录操作一律返回 unsupported。
 
 export const HOST = "com.axon.web_bridge";
 
@@ -142,7 +142,20 @@ export const syncWebQuotaSession = (payload = {}) =>
     cookies: Array.isArray(payload?.cookies) ? payload.cookies : [],
   });
 
-const PLAN_PROVIDER_ID_RE = /^webplan-[a-z0-9_-]{1,40}$/;
+export const MAX_PLAN_PROVIDER_ID_LEN = 48;
+export const PLAN_PROVIDER_ID_RE = /^(?:plan-[a-z0-9_-]{1,43}|webplan-[a-z0-9_-]{1,40})$/;
+
+/**
+ * 规范化并校验自定义或网页推送的套餐 provider_id（对齐后端 subconfigs.rs）。
+ * 允许 `plan-`（最多 43 字符后缀）或 `webplan-`（最多 40 字符后缀），总长 <= 48，仅含 `[a-z0-9_-]`。
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizePlanProviderId(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  return norm.length <= MAX_PLAN_PROVIDER_ID_LEN && PLAN_PROVIDER_ID_RE.test(norm) ? norm : "";
+}
 const PLAN_BINDING_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const PLAN_ACK_PERMISSION_STATES = new Set([
   "removed",
@@ -352,7 +365,7 @@ export function normalizePlanHost(rawHost) {
 
 /**
  * 单一真源：防御性校验并脱敏 `plan_sync.push` 载荷。
- * - `provider_id` 必须以 `webplan-` 开头且仅含 `[a-z0-9_-]`（<= 48 字符）
+ * - `provider_id` 必须以 `plan-` 或 `webplan-` 开头、后缀非空且仅含 `[a-z0-9_-]`（总长 <= 48 字符）
  * - `used_percent` 有限且钳制 `0..=100`
  * - 严格剥离一切非白名单字段（Cookie/Token/Headers/原文等）
  * @param {Record<string, unknown>} raw
@@ -363,10 +376,10 @@ export function sanitizePlanPushPayload(raw) {
     throw Object.assign(new Error("无效的套餐额度载荷对象"), { code: "invalid_payload" });
   }
 
-  const providerId = typeof raw.provider_id === "string" ? raw.provider_id.trim().toLowerCase() : "";
-  if (!PLAN_PROVIDER_ID_RE.test(providerId)) {
+  const providerId = normalizePlanProviderId(raw.provider_id);
+  if (!providerId) {
     throw Object.assign(
-      new Error("provider_id 必须以 webplan- 开头且仅包含 [a-z0-9_-]（不超过 48 字符）"),
+      new Error("provider_id 必须以 plan- 或 webplan- 开头且仅包含 [a-z0-9_-]（不超过 48 字符）"),
       { code: "invalid_payload" }
     );
   }
@@ -499,8 +512,8 @@ export function sanitizePlanRevocationAck(raw = {}) {
     }
   }
   if (typeof raw.provider_id === "string") {
-    const pid = raw.provider_id.trim().toLowerCase();
-    if (PLAN_PROVIDER_ID_RE.test(pid)) {
+    const pid = normalizePlanProviderId(raw.provider_id);
+    if (pid) {
       clean.provider_id = pid;
     }
   }

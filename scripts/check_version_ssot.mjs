@@ -13,6 +13,11 @@ const WORKSPACE_MEMBERS = [
   'src-tauri/crates/axon-media-scrub/Cargo.toml',
 ];
 
+const EXTENSION_MANIFESTS = [
+  'gemini-extension/manifest.chromium.json',
+  'gemini-extension/manifest.firefox.json',
+];
+
 function parseTomlSections(content) {
   const sections = new Map();
   let current = '';
@@ -147,6 +152,25 @@ export function verifyVersionSsot(rootDir, opts = {}) {
     }
   }
 
+  for (const rel of EXTENSION_MANIFESTS) {
+    const manifestPath = path.join(rootDir, rel);
+    if (!fs.existsSync(manifestPath)) {
+      errors.push(`missing extension manifest: ${rel}`);
+      continue;
+    }
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const manifestVer = String(manifest.version || '').trim();
+      if (!SEMVER_RE.test(manifestVer)) {
+        errors.push(`${rel} version is not valid semver: "${manifestVer}"`);
+      } else if (pkgVersion && manifestVer !== pkgVersion) {
+        errors.push(`${rel} version (${manifestVer}) != package.json (${pkgVersion})`);
+      }
+    } catch (err) {
+      errors.push(`failed to parse ${rel}: ${err.message}`);
+    }
+  }
+
   if (checkPanelMain) {
     const panelMainPath = path.join(rootDir, 'src/panel/main.ts');
     if (!fs.existsSync(panelMainPath)) {
@@ -184,6 +208,8 @@ function writeFixture(baseDir, overrides = {}) {
     'src-tauri/crates/axon-media-scrub/Cargo.toml': '[package]\nname = "axon-media-scrub"\nversion.workspace = true\nedition.workspace = true\n',
     'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'Axon', version: '../package.json' }, null, 2),
     'src-tauri/tauri.public.conf.json': JSON.stringify({ build: { frontendDist: '../dist-public' } }, null, 2),
+    'gemini-extension/manifest.chromium.json': JSON.stringify({ manifest_version: 3, version: '2.3.0' }, null, 2),
+    'gemini-extension/manifest.firefox.json': JSON.stringify({ manifest_version: 3, version: '2.3.0' }, null, 2),
     'src/panel/main.ts': 'const verText = `智枢 v${__APP_VERSION__}`;\n',
     ...overrides,
   };
@@ -279,6 +305,22 @@ function runSelfTest() {
         },
         expectOk: false,
         expectErrRe: /productName must be "Axon"/,
+      },
+      {
+        name: 'rejects_chromium_manifest_version_mismatch',
+        overrides: {
+          'gemini-extension/manifest.chromium.json': JSON.stringify({ manifest_version: 3, version: '2.2.0' }),
+        },
+        expectOk: false,
+        expectErrRe: /manifest\.chromium\.json version \(2\.2\.0\) != package\.json \(2\.3\.0\)/,
+      },
+      {
+        name: 'rejects_firefox_manifest_version_mismatch',
+        overrides: {
+          'gemini-extension/manifest.firefox.json': JSON.stringify({ manifest_version: 3, version: '2.2.0' }),
+        },
+        expectOk: false,
+        expectErrRe: /manifest\.firefox\.json version \(2\.2\.0\) != package\.json \(2\.3\.0\)/,
       },
     ];
 

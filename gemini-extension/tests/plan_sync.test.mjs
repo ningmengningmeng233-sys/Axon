@@ -294,7 +294,7 @@ test("extractGenericConsoleQuotaFromText returns clear errors on invalid or non-
   }
 });
 
-test("sanitizePlanPushPayload validates webplan- prefix, clamps percentages, and strips sensitive fields", () => {
+test("sanitizePlanPushPayload validates plan-/webplan- prefix (<=48 chars), clamps percentages, and strips sensitive fields", () => {
   const dirty = {
     provider_id: "webplan-test-site",
     label: "Test Site",
@@ -345,7 +345,32 @@ test("sanitizePlanPushPayload validates webplan- prefix, clamps percentages, and
     { label: "7天窗口", used_percent: 0 },
   ]);
 
-  for (const badId of ["", "gemini", "plan-custom", "webplan-", "webplan-bad$id", `webplan-${"a".repeat(45)}`]) {
+  const maxPlanId = `plan-${"a".repeat(43)}`;
+  const maxWebPlanId = `webplan-${"b".repeat(40)}`;
+  assert.equal(maxPlanId.length, 48);
+  assert.equal(maxWebPlanId.length, 48);
+  for (const goodId of ["plan-custom", "PLAN-Local-Relay", maxPlanId, maxWebPlanId]) {
+    const out = sanitizePlanPushPayload({
+      provider_id: goodId,
+      label: "Good",
+      source_host: "example.com",
+      windows: [{ label: "5h", used_percent: 10 }],
+    });
+    assert.equal(out.provider_id, goodId.toLowerCase(), `expected acceptance for provider_id=${goodId}`);
+  }
+
+  for (const badId of [
+    "",
+    "gemini",
+    "custom-prefix",
+    "plan-",
+    "plan-bad$id",
+    `plan-${"a".repeat(44)}`,
+    "webplan-",
+    "webplan-bad$id",
+    `webplan-${"a".repeat(41)}`,
+    `webplan-${"a".repeat(45)}`,
+  ]) {
     assert.throws(
       () =>
         sanitizePlanPushPayload({
@@ -354,7 +379,7 @@ test("sanitizePlanPushPayload validates webplan- prefix, clamps percentages, and
           source_host: "example.com",
           windows: [{ label: "5h", used_percent: 10 }],
         }),
-      /webplan-/,
+      /plan- 或 webplan-/,
       `expected rejection for provider_id=${badId}`
     );
   }
@@ -409,12 +434,12 @@ test("api.js whitelists plan_sync.push and pushPlanQuota strips unexpected sensi
     await assert.rejects(
       () =>
         pushPlanQuota({
-          provider_id: "plan-not-webplan",
+          provider_id: `plan-${"x".repeat(44)}`,
           label: "Invalid",
           source_host: "example.com",
           windows: [{ label: "5h", used_percent: 10 }],
         }),
-      /webplan-/
+      /plan- 或 webplan-/
     );
   } finally {
     globalThis.chrome = prevChrome;
@@ -1538,4 +1563,160 @@ test("applyRepair invalidates in-flight tickets and revocation reports remove_fa
   assert.equal(acks.length, 2);
   assert.equal(acks[0].permission_state, "remove_failed");
   assert.equal(acks[1].permission_state, "shared");
+});
+
+test("plan-local-relay supports 48-char boundary and full bind -> push -> revoke lifecycle", async () => {
+  const exact48 = `plan-${"r".repeat(43)}`;
+  const over49 = `plan-${"r".repeat(44)}`;
+  assert.equal(exact48.length, 48);
+  assert.equal(over49.length, 49);
+
+  // sanitizeBoundPlanSite 保留合法 plan-（含 48 字符上限）并拒绝越界 49 字符
+  const kept48 = sanitizeBoundPlanSite({
+    id: exact48,
+    origin: "https://relay-48.example.org",
+    consoleUrl: "https://relay-48.example.org/panel",
+    label: "Relay 48",
+    bindingId: "bind_48",
+    syncSeq: 5,
+  });
+  assert.equal(kept48.id, exact48);
+  assert.equal(kept48.bindingId, "bind_48");
+  assert.equal(kept48.syncSeq, 5);
+
+  const fallback49 = sanitizeBoundPlanSite({
+    id: over49,
+    origin: "https://relay-49.example.org",
+    consoleUrl: "https://relay-49.example.org/panel",
+    label: "Relay 49",
+  });
+  assert.notEqual(fallback49.id, over49);
+
+  // plan-local-relay 完整生命周期：绑定 -> 首次推送 -> 增量同步（保留 binding_id 与单调 seq）-> 撤销停采回执
+  let rows = [];
+  const grantedOrigins = new Set(["http://127.0.0.1:8787/*"]);
+  const pushes = [];
+  const acks = [];
+  let alarmActive = false;
+
+  const ext = {
+    storage: {
+      local: {
+        async get() { return { [BOUND_PLAN_SITES_KEY]: structuredClone(rows) }; },
+        async set(obj) { rows = structuredClone(obj[BOUND_PLAN_SITES_KEY]); },
+      },
+    },
+    permissions: {
+      async contains({ origins }) { return origins.every((o) => grantedOrigins.has(o)); },
+      async remove({ origins }) {
+        for (const o of origins) grantedOrigins.delete(o);
+        return true;
+      },
+    },
+    tabs: {
+      async query() {
+        return [{ id: 101, active: true, url: "http://127.0.0.1:8787/console", title: "Local Relay" }];
+      },
+    },
+    alarms: {
+      async get() { return alarmActive ? { periodInMinutes: 5 } : undefined; },
+      create() { alarmActive = true; },
+      async clear() { alarmActive = false; return true; },
+    },
+  };
+
+  const radar = initPlanRadarSync(ext, {
+    now: () => 1720000400000,
+    ackPlanRevocation: async (rawAck) => {
+      const cleanAck = sanitizePlanRevocationAck(rawAck);
+      acks.push(cleanAck);
+      return { ok: true };
+    },
+    executeCollector: async () => ({
+      kind: "newapi_json",
+      statusJson: { success: true, data: { quota_per_unit: 500000, system_name: "Local Relay" } },
+      selfJson: { success: true, data: { quota: 15000000, used_quota: 5000000, group: "dev" } },
+      url: "http://127.0.0.1:8787/console",
+      title: "Local Relay",
+    }),
+    pushPlanQuota: async (rawPayload) => {
+      const cleanPayload = sanitizePlanPushPayload(rawPayload);
+      pushes.push(cleanPayload);
+      return {
+        provider_id: cleanPayload.provider_id,
+        binding_id: "bind_local_relay_1",
+        updated_at_ms: 1720000400000,
+      };
+    },
+  });
+
+  // 1. 绑定
+  const bound = await radar.bindSite({
+    id: "plan-local-relay",
+    origin: "http://127.0.0.1:8787",
+    consoleUrl: "http://127.0.0.1:8787/console",
+    label: "Local Relay",
+    adapterHint: "newapi",
+  });
+  assert.equal(bound.site.id, "plan-local-relay");
+  assert.equal(rows[0].id, "plan-local-relay");
+
+  // 2. 首次推送 -> seq: 1, explicit_bind: true
+  const initPayload = sanitizePlanPushPayload({
+    provider_id: "plan-local-relay",
+    label: "Local Relay",
+    source_host: "127.0.0.1",
+    console_url: "http://127.0.0.1:8787/console",
+    windows: [{ label: "5h 窗口", used_percent: 25 }],
+  });
+  const initRes = await radar.pushBoundSitePayload("http://127.0.0.1:8787", initPayload, { explicitBind: true });
+  assert.equal(initRes.ok, true);
+  assert.equal(initRes.binding_id, "bind_local_relay_1");
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].provider_id, "plan-local-relay");
+  assert.equal(pushes[0].explicit_bind, true);
+  assert.equal(pushes[0].seq, 1);
+
+  // 3. 常规增量推送 -> 保留 plan-local-relay、binding_id、单调递增 seq: 2
+  const nextPayload = sanitizePlanPushPayload({
+    provider_id: "plan-local-relay",
+    label: "Local Relay",
+    source_host: "127.0.0.1",
+    console_url: "http://127.0.0.1:8787/console",
+    windows: [{ label: "5h 窗口", used_percent: 40 }],
+  });
+  const syncRes = await radar.pushBoundSitePayload("http://127.0.0.1:8787", nextPayload, { explicitBind: false });
+  assert.equal(syncRes.ok, true);
+  assert.equal(pushes.length, 2);
+  assert.equal(pushes[1].provider_id, "plan-local-relay");
+  assert.equal(pushes[1].binding_id, "bind_local_relay_1");
+  assert.equal(pushes[1].seq, 2);
+  assert.equal(pushes[1].explicit_bind, false);
+
+  // 4. 撤销 -> 移除绑定、关闭闹钟、撤权并发送携带 plan-local-relay 的回执
+  const revRes = await radar.reconcileRevocations({
+    capabilities: { plan_sync_v2: true },
+    plan_revocations: [
+      {
+        binding_id: "bind_local_relay_1",
+        provider_id: "plan-local-relay",
+        origin: "http://127.0.0.1:8787",
+        revocation_version: 2,
+      },
+    ],
+  });
+  assert.equal(revRes.processed, 1);
+  assert.equal(revRes.acknowledged, 1);
+  assert.equal(rows.length, 0);
+  assert.equal(alarmActive, false);
+  assert.deepEqual(acks, [
+    {
+      binding_id: "bind_local_relay_1",
+      provider_id: "plan-local-relay",
+      origin: "http://127.0.0.1:8787",
+      revocation_version: 2,
+      stopped: true,
+      permission_state: "removed",
+    },
+  ]);
 });
