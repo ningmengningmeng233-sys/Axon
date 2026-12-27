@@ -2706,7 +2706,9 @@ $ USD（美元）	$ USD (US Dollar)
 请~c^C~y~0	Open client app to check connection
 ?.~9	Auto-detect model
 ~2=7={	Auto-fetch available models
-~2^L 1M ;M文与识;k记，@:现有%p~9	Configures 1M context & vision flags while preserving existing models
+按~9@o~2^j;M文与识图，&I!i^C~W=-^c~J	Syncs context & vision by model capability, paste local key in client on first setup for encrypted save
+@Y=M短 ID 重叠，!I在 AGY Lab ^g~J~9并~W=-	Legacy short-ID collision detected, re-save models in AGY Lab and paste local key
+!i AGY Lab ~9~0中~W=-以^B^c~J	Paste local key in AGY Lab Model Connections for OS-encrypted storage
 5 @C=.	5-Min Pairing Code
 5 @C%t=.	5-Minute Temporary Pairing PIN
 ~m~Q=Z	Checking connection routes

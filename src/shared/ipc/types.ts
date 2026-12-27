@@ -989,10 +989,36 @@ export interface WebQuotaTestPromptResult {
   reply_preview: string;
 }
 
+export type ClientKeyBindingState =
+  | 'pending_bind'
+  | 'pending_verify'
+  | 'verified'
+  | 'rebind_required'
+  | 'legacy_plaintext';
+
+export interface ClientApplyReport {
+  target?: string;
+  models_written?: string[];
+  needs_safe_storage_key_sync?: boolean;
+  key_binding_state?: ClientKeyBindingState | (string & {});
+  short_id_collision_detected?: boolean;
+}
+
+export interface ClientTargetStatus {
+  target: string;
+  managed_count?: number;
+  needs_safe_storage_key_sync?: boolean;
+  key_binding_state?: ClientKeyBindingState | (string & {});
+  short_id_collision_detected?: boolean;
+}
+
 export interface WebQuotaConnectResult {
   path: string;
   backup_path: string;
   models_written: string[];
+  needs_safe_storage_key_sync?: boolean;
+  key_binding_state?: ClientKeyBindingState | (string & {});
+  short_id_collision_detected?: boolean;
 }
 
 export interface WebQuotaRevertConflict {
@@ -1010,6 +1036,9 @@ export interface WebQuotaRevertPlan {
   conflicts: WebQuotaRevertConflict[];
   unknown_fields_preserved: boolean;
   snapshot_token: string;
+  needs_safe_storage_key_sync?: boolean;
+  key_binding_state?: ClientKeyBindingState | (string & {});
+  short_id_collision_detected?: boolean;
 }
 
 export type ClientTargetId = 'lab' | 'original';

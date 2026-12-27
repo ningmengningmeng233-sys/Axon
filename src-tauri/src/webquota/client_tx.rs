@@ -6,7 +6,9 @@ use crate::security::approval::{
 };
 use crate::security::cmd_guard::RiskLevel;
 use crate::security::write_policy::RestrictedTarget;
-use crate::webquota::normalize::{CHAT_MEDIA_EXCLUDE_KEYWORDS, DEFAULT_CONTEXT_LENGTH};
+use crate::webquota::normalize::{
+    CHAT_MEDIA_EXCLUDE_KEYWORDS, DEFAULT_CONTEXT_LENGTH, DEFAULT_LAB_CONTEXT_LENGTH,
+};
 use crate::webquota::slots::{
     analyze_orphan_slots, derive_short_id12, parse_json_array_with_format,
     parse_ordered_slots_with_format, remove_slot_keys, render_json_with_format, OrderedJsonObject,
@@ -108,13 +110,18 @@ pub(crate) fn build_local_http_client(
     connect_secs: u64,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-    let mut b = reqwest::Client::builder()
+    let total_secs = if timeout_secs > 0 {
+        timeout_secs
+    } else {
+        connect_secs.max(15)
+    };
+    reqwest::Client::builder()
         .no_proxy()
-        .connect_timeout(Duration::from_secs(connect_secs));
-    if timeout_secs > 0 {
-        b = b.timeout(Duration::from_secs(timeout_secs));
-    }
-    b.build().map_err(|e| fmt_err("初始化本地 HTTP 客户端失败", &e))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(total_secs))
+        .build()
+        .map_err(|e| fmt_err("初始化本地 HTTP 客户端失败", &e))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -216,6 +223,108 @@ pub struct CommitResult {
     pub state: CommitOutcomeState,
     pub generation: u64,
     pub verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientApplyReport {
+    pub target: String,
+    pub models_written: Vec<String>,
+    pub needs_safe_storage_key_sync: bool,
+    pub key_binding_state: String,
+    pub short_id_collision_detected: bool,
+}
+
+impl Default for ClientApplyReport {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            models_written: Vec::new(),
+            needs_safe_storage_key_sync: false,
+            key_binding_state: String::new(),
+            short_id_collision_detected: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientTargetStatus {
+    pub target: String,
+    pub managed_count: usize,
+    pub needs_safe_storage_key_sync: bool,
+    pub key_binding_state: String,
+    pub short_id_collision_detected: bool,
+}
+
+impl Default for ClientTargetStatus {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            managed_count: 0,
+            needs_safe_storage_key_sync: false,
+            key_binding_state: String::new(),
+            short_id_collision_detected: false,
+        }
+    }
+}
+
+pub fn compute_lab_default_context_tokens(provider_max: Option<u64>) -> u64 {
+    provider_max
+        .filter(|&m| m > 0)
+        .map_or(DEFAULT_LAB_CONTEXT_LENGTH, |m| m.min(DEFAULT_LAB_CONTEXT_LENGTH))
+}
+
+fn derive_managed_connection_id_salted(target: ClientTargetId, model: &str, salt: u32) -> String {
+    let trimmed = model.trim();
+    let mut h = crate::crypto_util::sha256_context();
+    h.update(b"axon-wq-id-v2\0");
+    h.update(target.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(trimmed.to_ascii_lowercase().as_bytes());
+    if salt > 0 {
+        h.update(b"\0");
+        h.update(&salt.to_le_bytes());
+    }
+    let hex = crate::crypto_util::hex_encode(h.finish().as_ref());
+    let slug: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    format!("{}-axon-{}", &hex[..12], slug)
+}
+
+/// Generates a deterministic, stable managed connection ID whose 12-character alphanumeric
+/// prefix (`derive_short_id12`) is strictly distinct per `(target, model)` and never collides
+/// with legacy `"axonwebquota"` / `"lingohubwebq"` prefixes.
+pub fn derive_managed_connection_id(target: ClientTargetId, model: &str) -> String {
+    derive_managed_connection_id_salted(target, model, 0)
+}
+
+fn derive_non_colliding_managed_id(
+    target: ClientTargetId,
+    model: &str,
+    taken_ids_lower: &mut HashSet<String>,
+    taken_short_ids_lower: &mut HashSet<String>,
+) -> String {
+    for salt in 0..256 {
+        let cand = derive_managed_connection_id_salted(target, model, salt);
+        let id_low = cand.to_ascii_lowercase();
+        let sid_low = derive_short_id12(&cand).to_ascii_lowercase();
+        if !taken_ids_lower.contains(&id_low) && !taken_short_ids_lower.contains(&sid_low) {
+            taken_ids_lower.insert(id_low);
+            taken_short_ids_lower.insert(sid_low);
+            return cand;
+        }
+    }
+    derive_managed_connection_id(target, model)
 }
 
 #[derive(Debug, Clone)]
@@ -815,6 +924,9 @@ struct OwnerLedger {
     h1_slots_bytes: Option<Vec<u8>>,
     managed_entries: Vec<ManagedEntrySnapshot>,
     evidenced_short_ids: Vec<String>,
+    key_binding_state: String,
+    bound_key_digest: Option<String>,
+    verified_key_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,6 +1007,11 @@ pub struct PreparedClientPlan {
     pub revert_kept_user_count: usize,
     pub revert_conflicts: Vec<RevertConflictDetail>,
     pub snapshot_token: String,
+    pub preview_connections_sha256: Option<String>,
+    pub preview_slots_sha256: Option<String>,
+    pub needs_safe_storage_key_sync: bool,
+    pub key_binding_state: String,
+    pub short_id_collision_detected: bool,
     mutations: Vec<TxFileMutation>,
     next_owner_ledger: Option<OwnerLedger>,
     confirm_conflicts: Vec<String>,
@@ -919,6 +1036,21 @@ pub struct ClientCommitDetails {
     pub kept_user_count: usize,
     pub preserved_conflicts: Vec<String>,
     pub legacy_backup_only: bool,
+    pub needs_safe_storage_key_sync: bool,
+    pub key_binding_state: String,
+    pub short_id_collision_detected: bool,
+}
+
+impl ClientCommitDetails {
+    pub fn apply_report(&self, target: ClientTargetId) -> ClientApplyReport {
+        ClientApplyReport {
+            target: target.as_str().to_string(),
+            models_written: self.models_written.clone(),
+            needs_safe_storage_key_sync: self.needs_safe_storage_key_sync,
+            key_binding_state: self.key_binding_state.clone(),
+            short_id_collision_detected: self.short_id_collision_detected,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1481,7 +1613,9 @@ impl ClientTxCoordinator {
         let epoch = self.current_epoch();
         let expires_at = now_unix_ms_i64() + PLAN_TTL_MS;
 
-        let plan = match action {
+        let slots_sha_opt = slots_raw_opt.as_deref().map(sha256_hex);
+
+        let mut plan = match action {
             ClientAction::Repair => self.build_repair_plan(
                 paths,
                 &target_id,
@@ -1520,6 +1654,7 @@ impl ClientTxCoordinator {
                     slots_parsed_opt.as_ref(),
                     owner_ledger.as_ref(),
                     legacy_manifest.as_ref(),
+                    confirm_conflicts.unwrap_or(&[]),
                     &mut evidenced_short_ids,
                     &snapshot_token,
                 )?
@@ -1541,6 +1676,8 @@ impl ClientTxCoordinator {
                 &snapshot_token,
             )?,
         };
+        plan.preview_connections_sha256 = Some(snapshot_token.clone());
+        plan.preview_slots_sha256 = slots_sha_opt;
 
         if plan.preview.plan_id.is_some() {
             let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
@@ -1638,8 +1775,15 @@ impl ClientTxCoordinator {
             None,
             Vec::new(),
         );
+        let slots_sha_opt = if paths.slots_path.is_file() {
+            fs::read(&paths.slots_path).ok().map(|b| sha256_hex(&b))
+        } else {
+            None
+        };
         plan.legacy_backup_only = true;
         plan.legacy_restore_source = Some(latest_backup);
+        plan.preview_connections_sha256 = old_sha;
+        plan.preview_slots_sha256 = slots_sha_opt;
         let mut guard = self.pending_plans.lock().unwrap_or_else(|p| p.into_inner());
         guard.insert(plan.plan_id.clone(), plan.clone());
         Ok(plan)
@@ -1684,6 +1828,15 @@ impl ClientTxCoordinator {
             revert_kept_user_count: kept_user_count,
             revert_conflicts: Vec::new(),
             snapshot_token: snapshot_token.to_string(),
+            preview_connections_sha256: if snapshot_token.is_empty() {
+                None
+            } else {
+                Some(snapshot_token.to_string())
+            },
+            preview_slots_sha256: None,
+            needs_safe_storage_key_sync: false,
+            key_binding_state: String::new(),
+            short_id_collision_detected: false,
             mutations: Vec::new(),
             next_owner_ledger: None,
             confirm_conflicts: Vec::new(),
@@ -1776,11 +1929,40 @@ impl ClientTxCoordinator {
     ) -> Result<PreparedClientPlan, FusionError> {
         let prior_by_id = collect_prior_by_id(owner_ledger, legacy_manifest);
 
-        let (mut cleaned_entries, removed_managed) =
-            split_managed_entries(entries, evidenced_short_ids);
+        let ledger_owned_ids = collect_ledger_owned_ids(owner_ledger, legacy_manifest);
+        let last_written_by_id = collect_last_written_by_id(owner_ledger, legacy_manifest);
+        let short_id_collision_detected = detect_short_id_collision(entries);
+
+        let (mut cleaned_entries, removed_managed, _) =
+            split_managed_entries(entries, &ledger_owned_ids, evidenced_short_ids);
         let mut removed_conn_ids = Vec::with_capacity(removed_managed.len());
         for item in &removed_managed {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                // In Repair, preserve user-linked connections and only restore/remove verified unmodified managed rows
+                if owner_ledger
+                    .and_then(|l| l.managed_entries.iter().find(|r| r.id == id))
+                    .is_some_and(|r| r.action == "user_linked")
+                {
+                    cleaned_entries.push(item.clone());
+                    continue;
+                }
+                if paths.target == ClientTargetId::Lab {
+                    if let Some(mut obj) = item.as_object().cloned() {
+                        let has_safe_key = obj
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let owned_legacy_key = last_written_by_id
+                            .get(id)
+                            .and_then(|w| w.get("apiKey"))
+                            .is_some_and(|wk| Some(wk) == obj.get("apiKey"));
+                        if has_safe_key && owned_legacy_key && obj.remove("apiKey").is_some() {
+                            cleaned_entries.push(Value::Object(obj));
+                            removed_conn_ids.push(id.to_string());
+                            continue;
+                        }
+                    }
+                }
                 if let Some(Some(prior)) = prior_by_id.get(id) {
                     cleaned_entries.push(prior.clone());
                 }
@@ -1835,7 +2017,7 @@ impl ClientTxCoordinator {
         }
 
         if mutations.is_empty() {
-            return Ok(self.make_noop_plan(
+            let mut noop = self.make_noop_plan(
                 paths,
                 target_id,
                 ClientAction::Repair,
@@ -1849,7 +2031,9 @@ impl ClientTxCoordinator {
                 Vec::new(),
                 snapshot_token,
                 Vec::new(),
-            ));
+            );
+            noop.short_id_collision_detected = short_id_collision_detected;
+            return Ok(noop);
         }
 
         let mut ev_vec: Vec<String> = evidenced_short_ids.iter().cloned().collect();
@@ -1866,7 +2050,7 @@ impl ClientTxCoordinator {
             &mut ev_vec,
         );
 
-        Ok(self.make_active_plan(
+        let mut active = self.make_active_plan(
             paths,
             target_id,
             ClientAction::Repair,
@@ -1880,7 +2064,9 @@ impl ClientTxCoordinator {
             mutations,
             Some(next_ledger),
             Vec::new(),
-        ))
+        );
+        active.short_id_collision_detected = short_id_collision_detected;
+        Ok(active)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1899,33 +2085,166 @@ impl ClientTxCoordinator {
         slots_parsed_opt: Option<&(OrderedJsonObject, TextFileFormat)>,
         owner_ledger: Option<&OwnerLedger>,
         legacy_manifest: Option<&LegacyConnectManifest>,
+        confirm_conflicts: &[String],
         evidenced_short_ids: &mut HashSet<String>,
         snapshot_token: &str,
     ) -> Result<PreparedClientPlan, FusionError> {
         let mut prior_by_id = collect_prior_by_id(owner_ledger, legacy_manifest);
+        let last_written_by_id = collect_last_written_by_id(owner_ledger, legacy_manifest);
+        let ledger_owned_ids = collect_ledger_owned_ids(owner_ledger, legacy_manifest);
 
-        let (kept_entries, existing_managed) = split_managed_entries(entries, evidenced_short_ids);
+        let (kept_entries, existing_managed, short_id_collision_detected) =
+            split_managed_entries(entries, &ledger_owned_ids, evidenced_short_ids);
+
+        let had_preexisting_unowned_axonwebquota = !evidenced_short_ids.contains("axonwebquota")
+            && (kept_entries.iter().any(|e| {
+                e.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| derive_short_id12(id).eq_ignore_ascii_case("axonwebquota"))
+            }) || slots_parsed_opt.is_some_and(|(obj, _)| {
+                obj.0.iter().any(|(k, _)| {
+                    crate::webquota::slots::parse_slot_key(k)
+                        .is_some_and(|r| r.short_id.eq_ignore_ascii_case("axonwebquota"))
+                })
+            }));
+
+        let mut taken_ids_lower = HashSet::new();
+        let mut taken_short_ids_lower = HashSet::new();
+        for ke in &kept_entries {
+            if let Some(kid) = ke.get("id").and_then(Value::as_str) {
+                taken_ids_lower.insert(kid.to_ascii_lowercase());
+                let ksid = derive_short_id12(kid).to_ascii_lowercase();
+                if !ksid.is_empty() {
+                    taken_short_ids_lower.insert(ksid);
+                }
+            }
+        }
+        // Preserve user_linked rows in kept_entries as-is
+        let mut user_linked_snapshots = Vec::new();
+        let mut remaining_existing_managed = Vec::with_capacity(existing_managed.len());
+        for em in existing_managed {
+            let em_id = em.get("id").and_then(Value::as_str).unwrap_or("");
+            if let Some(rec) = owner_ledger
+                .and_then(|l| l.managed_entries.iter().find(|r| r.id == em_id && r.action == "user_linked"))
+            {
+                taken_ids_lower.insert(em_id.to_ascii_lowercase());
+                let sid = derive_short_id12(em_id).to_ascii_lowercase();
+                if !sid.is_empty() {
+                    taken_short_ids_lower.insert(sid);
+                }
+                user_linked_snapshots.push((em, rec.clone()));
+            } else {
+                remaining_existing_managed.push(em);
+            }
+        }
 
         let clean_base = cfg.relay_base_v1.trim_end_matches('/');
         let chosen_models = collect_chat_models(&cfg.models);
         let mut next_entries = kept_entries.clone();
-        let mut managed_entries = Vec::with_capacity(chosen_models.len());
+        for (em, _) in &user_linked_snapshots {
+            next_entries.push(em.clone());
+        }
+        let mut managed_entries: Vec<ManagedEntrySnapshot> = user_linked_snapshots
+            .into_iter()
+            .map(|(_, rec)| rec)
+            .collect();
+
+        let existing_by_key = index_existing_managed(&remaining_existing_managed, paths.target);
+        let confirm_scrub_all = confirm_conflicts
+            .iter()
+            .any(|c| c == "scrub_legacy_plaintext_key" || c == "*");
+
+        let is_lab = paths.target == ClientTargetId::Lab;
+        let mut any_missing_lab_key = false;
+        let mut any_present_lab_key = false;
+        let mut any_legacy_plaintext_only = false;
+        let mut any_lab_key_ciphertext_changed = false;
+
+        let mut new_managed_short_ids = Vec::with_capacity(chosen_models.len());
 
         for model in &chosen_models {
-            let id = format!("axon-webquota-{}", model);
-            evidenced_short_ids.insert(derive_short_id12(&id).to_ascii_lowercase());
-            let entry_val = json!({
-                "id": id,
-                "baseUrl": clean_base,
-                "model": model,
-                "apiKey": cfg.api_key,
-                "contextTokens": DEFAULT_CONTEXT_LENGTH,
-                "providerContextTokens": DEFAULT_CONTEXT_LENGTH,
-                "supportsImages": true,
-            });
-            let prior_entry = prior_by_id.remove(&id).flatten();
+            let id = derive_non_colliding_managed_id(
+                paths.target,
+                model,
+                &mut taken_ids_lower,
+                &mut taken_short_ids_lower,
+            );
+            new_managed_short_ids.push(derive_short_id12(&id).to_ascii_lowercase());
+
+            let legacy_axon = format!("axon-webquota-{}", model);
+            let legacy_lh = format!("lingohub-webquota-{}", model);
+            let model_lookup = format!("model:{}", model.to_ascii_lowercase());
+            let matched_existing = existing_by_key
+                .get(&id)
+                .copied()
+                .or_else(|| existing_by_key.get(&legacy_axon).copied())
+                .or_else(|| existing_by_key.get(&legacy_lh).copied())
+                .or_else(|| existing_by_key.get(&model_lookup).copied());
+
+            let old_id_opt = matched_existing.and_then(|ex| ex.get("id").and_then(Value::as_str));
+            let last_written = old_id_opt.and_then(|oid| last_written_by_id.get(oid));
+
+            let provider_max_opt = matched_existing
+                .and_then(|ex| ex.get("providerContextTokens").and_then(Value::as_u64))
+                .filter(|&v| v > 0);
+            let proposed_base = build_proposed_managed_entry(
+                paths.target,
+                &id,
+                clean_base,
+                model,
+                &cfg.api_key,
+                provider_max_opt,
+            );
+
+            let confirm_this = confirm_scrub_all
+                || confirm_conflicts.iter().any(|c| {
+                    c == &id
+                        || old_id_opt.is_some_and(|oid| c == oid)
+                });
+            let entry_val = merge_managed_entry_three_way(
+                paths.target,
+                matched_existing,
+                last_written,
+                &proposed_base,
+                confirm_this,
+            );
+
+            if is_lab {
+                let cur_key = entry_val
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let prev_key = last_written
+                    .and_then(|w| w.get("key"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if cur_key.is_some() && cur_key != prev_key {
+                    any_lab_key_ciphertext_changed = true;
+                }
+                let has_plain_api_key = entry_val
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if cur_key.is_some() {
+                    any_present_lab_key = true;
+                } else if has_plain_api_key {
+                    any_legacy_plaintext_only = true;
+                } else {
+                    any_missing_lab_key = true;
+                }
+            }
+
+            let prior_entry = prior_by_id
+                .remove(&id)
+                .flatten()
+                .or_else(|| prior_by_id.remove(&legacy_axon).flatten())
+                .or_else(|| prior_by_id.remove(&legacy_lh).flatten());
             let entry_action = if prior_entry.is_some() {
                 "replaced".to_string()
+            } else if matched_existing.is_some() {
+                "updated".to_string()
             } else {
                 "created".to_string()
             };
@@ -1939,6 +2258,22 @@ impl ClientTxCoordinator {
             next_entries.push(entry_val);
         }
 
+        let current_key_digest = if cfg.api_key.trim().is_empty() {
+            None
+        } else {
+            Some(sha256_hex(cfg.api_key.trim().as_bytes()))
+        };
+        let (key_binding_state, needs_safe_storage_key_sync, next_bound_digest, next_verified_digest) =
+            resolve_next_key_binding_state(
+                paths.target,
+                owner_ledger,
+                current_key_digest.as_deref(),
+                any_present_lab_key,
+                any_missing_lab_key,
+                any_legacy_plaintext_only,
+                any_lab_key_ciphertext_changed,
+            );
+
         let entries_unchanged = entries.len() == next_entries.len()
             && entries
                 .iter()
@@ -1946,6 +2281,9 @@ impl ClientTxCoordinator {
                 .all(|(a, b)| canonical_value_hash(a) == canonical_value_hash(b));
         let ledger_synced = owner_ledger.is_some_and(|l| {
             l.owner_instance_id == self.instance_id
+                && l.key_binding_state == key_binding_state
+                && l.bound_key_digest == next_bound_digest
+                && l.verified_key_digest == next_verified_digest
                 && l.managed_entries.len() == managed_entries.len()
                 && l.managed_entries
                     .iter()
@@ -1954,7 +2292,7 @@ impl ClientTxCoordinator {
         });
 
         let has_prior_to_restore = managed_entries.iter().any(|r| r.prior_entry.is_some());
-        let (h1_conn_bytes, h1_conn_sha) = if existing_managed.is_empty() && !has_prior_to_restore {
+        let (h1_conn_bytes, h1_conn_sha) = if remaining_existing_managed.is_empty() && !has_prior_to_restore {
             (conn_raw.to_vec(), sha256_hex(conn_raw))
         } else if let Some(ledger) =
             owner_ledger.filter(|l| l.h1_connections_bytes.is_some())
@@ -1968,7 +2306,9 @@ impl ClientTxCoordinator {
         } else {
             let mut h1_entries = kept_entries.clone();
             for rec in &managed_entries {
-                if let Some(ref prior) = rec.prior_entry {
+                if rec.action == "user_linked" {
+                    h1_entries.push(rec.written_entry.clone());
+                } else if let Some(ref prior) = rec.prior_entry {
                     h1_entries.push(prior.clone());
                 }
             }
@@ -1996,8 +2336,15 @@ impl ClientTxCoordinator {
             }
         }
 
+        for sid in new_managed_short_ids {
+            evidenced_short_ids.insert(sid);
+        }
+        if !had_preexisting_unowned_axonwebquota {
+            evidenced_short_ids.insert("axonwebquota".to_string());
+        }
+
         if entries_unchanged && ledger_synced {
-            return Ok(self.make_noop_plan(
+            let mut p = self.make_noop_plan(
                 paths,
                 target_id,
                 action,
@@ -2011,7 +2358,11 @@ impl ClientTxCoordinator {
                 Vec::new(),
                 snapshot_token,
                 chosen_models,
-            ));
+            );
+            p.needs_safe_storage_key_sync = needs_safe_storage_key_sync;
+            p.key_binding_state = key_binding_state;
+            p.short_id_collision_detected = short_id_collision_detected;
+            return Ok(p);
         }
 
         if !entries_unchanged {
@@ -2043,7 +2394,7 @@ impl ClientTxCoordinator {
         }
 
         let mut ev_vec: Vec<String> = evidenced_short_ids.iter().cloned().collect();
-        let next_ledger = build_next_ledger(
+        let mut next_ledger = build_next_ledger(
             target_id,
             &self.instance_id,
             owner_ledger,
@@ -2055,8 +2406,11 @@ impl ClientTxCoordinator {
             managed_entries,
             &mut ev_vec,
         );
+        next_ledger.key_binding_state = key_binding_state.clone();
+        next_ledger.bound_key_digest = next_bound_digest;
+        next_ledger.verified_key_digest = next_verified_digest;
 
-        Ok(self.make_active_plan(
+        let mut plan = self.make_active_plan(
             paths,
             target_id,
             action,
@@ -2070,7 +2424,11 @@ impl ClientTxCoordinator {
             mutations,
             Some(next_ledger),
             chosen_models,
-        ))
+        );
+        plan.needs_safe_storage_key_sync = needs_safe_storage_key_sync;
+        plan.key_binding_state = key_binding_state;
+        plan.short_id_collision_detected = short_id_collision_detected;
+        Ok(plan)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2117,16 +2475,30 @@ impl ClientTxCoordinator {
             managed_list.iter().map(|r| (r.id.as_str(), r)).collect();
         let confirmed_set: HashSet<&str> = confirm_conflicts.iter().map(String::as_str).collect();
 
+        let short_id_collision_detected = detect_short_id_collision(entries);
         let mut to_remove = Vec::new();
         let mut to_keep_user_count = 0usize;
         let mut conflicts = Vec::new();
         let mut next_entries = Vec::with_capacity(entries.len());
         let mut preserved_conflicts = Vec::new();
         let mut will_remove_any = false;
+        let mut will_unlink_user_any = false;
 
         for entry in entries {
             if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
                 if let Some(rec) = managed_by_id.get(id) {
+                    if rec.action == "user_linked" {
+                        if confirmed_set.contains(id) {
+                            to_remove.push(id.to_string());
+                            will_remove_any = true;
+                        } else {
+                            // User-created connection: default withdraw only unlinks association!
+                            next_entries.push(entry.clone());
+                            to_keep_user_count += 1;
+                            will_unlink_user_any = true;
+                        }
+                        continue;
+                    }
                     let cur_hash = canonical_value_hash(entry);
                     if cur_hash == rec.written_hash {
                         to_remove.push(id.to_string());
@@ -2225,7 +2597,7 @@ impl ClientTxCoordinator {
             return Ok(plan);
         }
 
-        if !will_remove_any {
+        if !will_remove_any && !will_unlink_user_any {
             let outcome = if !conflicts.is_empty() {
                 CommitOutcomeState::Conflict
             } else {
@@ -2256,35 +2628,46 @@ impl ClientTxCoordinator {
                 Vec::new(),
             );
             plan.confirm_conflicts = confirm_conflicts.to_vec();
+            plan.short_id_collision_detected = short_id_collision_detected;
             return Ok(plan);
-        }
-
-        if next_conn_bytes.is_empty() {
-            next_conn_bytes =
-                render_json_with_format(&next_entries, conn_fmt).map_err(map_slots_err)?;
         }
 
         let mut mutations = Vec::new();
         let mut changes = Vec::new();
-        push_file_mutation(
-            &mut mutations,
-            &mut changes,
-            &paths.connections_path,
-            paths.target,
-            "withdraw",
-            "model-connections.json",
-            conn_raw,
-            next_conn_bytes.clone(),
-            if is_exact_h1 {
-                format!("精确撤回至干净基准 H1（保留 {} 项用户配置）", to_keep_user_count)
-            } else {
-                format!(
-                    "差量撤回 {} 项受管配置并合并保留 {} 项用户改动",
-                    to_remove.len() + (conflicts.len() - preserved_conflicts.len()),
-                    to_keep_user_count
-                )
-            },
-        );
+
+        if will_remove_any {
+            if next_conn_bytes.is_empty() {
+                next_conn_bytes =
+                    render_json_with_format(&next_entries, conn_fmt).map_err(map_slots_err)?;
+            }
+            push_file_mutation(
+                &mut mutations,
+                &mut changes,
+                &paths.connections_path,
+                paths.target,
+                "withdraw",
+                "model-connections.json",
+                conn_raw,
+                next_conn_bytes.clone(),
+                if is_exact_h1 {
+                    format!("精确撤回至干净基准 H1（保留 {} 项用户配置）", to_keep_user_count)
+                } else {
+                    format!(
+                        "差量撤回 {} 项受管配置并合并保留 {} 项用户改动",
+                        to_remove.len() + (conflicts.len() - preserved_conflicts.len()),
+                        to_keep_user_count
+                    )
+                },
+            );
+        } else {
+            next_conn_bytes = conn_raw.to_vec();
+            changes.push(SanitizedChange {
+                action: "withdraw".to_string(),
+                target_alias: paths.target.folder_name().to_string(),
+                relative_label: "owners".to_string(),
+                masked_diff: format!("解除用户自建连接关联（原样保留 {} 项配置）", to_keep_user_count),
+            });
+        }
 
         // Check native-model-slots.json against H1 baseline if we also hold H1 slots snapshot
         if let (Some(ledger), Some(slots_raw), Some((slots_obj, _))) =
@@ -2371,7 +2754,297 @@ impl ClientTxCoordinator {
         plan.revert_to_remove = to_remove;
         plan.revert_conflicts = conflicts;
         plan.confirm_conflicts = confirm_conflicts.to_vec();
+        plan.short_id_collision_detected = short_id_collision_detected;
         Ok(plan)
+    }
+
+    /// Re-reads BOTH `model-connections.json` and `native-model-slots.json` to ensure neither file
+    /// drifted between `preview` and post-approval `commit`.
+    pub fn verify_post_approval_snapshot(
+        &self,
+        conn_path: &Path,
+        slots_path: &Path,
+        expected_conn_sha: Option<&str>,
+        expected_slots_sha: Option<&str>,
+    ) -> Result<(), FusionError> {
+        let actual_conn_sha = read_file_sha256_opt(
+            conn_path,
+            FusionErrorCode::Unavailable,
+            "提交前复读模型配置校验失败",
+        )?;
+        if actual_conn_sha.as_deref() != expected_conn_sha {
+            return Err(ferr(
+                FusionErrorCode::Drift,
+                "目标配置文件在预览后已被外部修改，请重新预览",
+                false,
+                "re_preview",
+            ));
+        }
+        let actual_slots_sha = read_file_sha256_opt(
+            slots_path,
+            FusionErrorCode::Unavailable,
+            "提交前复读槽位配置校验失败",
+        )?;
+        if actual_slots_sha.as_deref() != expected_slots_sha {
+            return Err(ferr(
+                FusionErrorCode::Drift,
+                "目标槽位文件在预览后已被外部修改，请重新预览",
+                false,
+                "re_preview",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read-only inspection of the target's managed connections, `safeStorage` key binding state,
+    /// and legacy short-ID collision status (`0` writes).
+    pub fn inspect_target_status(
+        &self,
+        paths: &ClientTargetPaths,
+        current_local_key: Option<&str>,
+    ) -> Result<ClientTargetStatus, FusionError> {
+        paths.validate_restricted_targets()?;
+        let target_id = compute_target_id(
+            paths.target,
+            &paths.profile_name,
+            &paths.profile_dir,
+            &["model-connections.json", "native-model-slots.json"],
+        );
+        let owner_ledger = self.load_owner_ledger(&target_id)?;
+        let legacy_manifest = read_legacy_manifest_readonly(&paths.connections_path);
+        if !paths.connections_path.is_file() {
+            return Ok(ClientTargetStatus {
+                target: paths.target.as_str().to_string(),
+                managed_count: 0,
+                needs_safe_storage_key_sync: false,
+                key_binding_state: if paths.target == ClientTargetId::Lab {
+                    "pending_bind".to_string()
+                } else {
+                    "verified".to_string()
+                },
+                short_id_collision_detected: false,
+            });
+        }
+        let conn_raw = fs::read(&paths.connections_path)
+            .map_err(|e| ferr_u("读取模型配置失败", &e))?;
+        let (entries, _) = parse_json_array_with_format(&conn_raw).map_err(map_slots_err)?;
+        let ledger_owned_ids =
+            collect_ledger_owned_ids(owner_ledger.as_ref(), legacy_manifest.as_ref());
+        let last_written_by_id =
+            collect_last_written_by_id(owner_ledger.as_ref(), legacy_manifest.as_ref());
+        let mut dummy_ev = HashSet::new();
+        let (_, managed, short_id_collision_detected) =
+            split_managed_entries(&entries, &ledger_owned_ids, &mut dummy_ev);
+
+        if paths.target == ClientTargetId::Original {
+            return Ok(ClientTargetStatus {
+                target: paths.target.as_str().to_string(),
+                managed_count: managed.len(),
+                needs_safe_storage_key_sync: false,
+                key_binding_state: "verified".to_string(),
+                short_id_collision_detected,
+            });
+        }
+
+        let mut any_missing_lab_key = managed.is_empty();
+        let mut any_present_lab_key = false;
+        let mut any_legacy_plaintext_only = false;
+        let mut any_lab_key_ciphertext_changed = false;
+
+        for item in &managed {
+            let cur_key = item
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let prev_key = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| last_written_by_id.get(id))
+                .and_then(|w| w.get("key"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if cur_key.is_some() && cur_key != prev_key {
+                any_lab_key_ciphertext_changed = true;
+            }
+            let has_plain = item
+                .get("apiKey")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if cur_key.is_some() {
+                any_present_lab_key = true;
+            } else if has_plain {
+                any_legacy_plaintext_only = true;
+            } else {
+                any_missing_lab_key = true;
+            }
+        }
+
+        let key_digest = current_local_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| sha256_hex(k.as_bytes()));
+        let (key_binding_state, needs_safe_storage_key_sync, _, _) = resolve_next_key_binding_state(
+            paths.target,
+            owner_ledger.as_ref(),
+            key_digest.as_deref(),
+            any_present_lab_key,
+            any_missing_lab_key,
+            any_legacy_plaintext_only,
+            any_lab_key_ciphertext_changed,
+        );
+
+        Ok(ClientTargetStatus {
+            target: paths.target.as_str().to_string(),
+            managed_count: managed.len(),
+            needs_safe_storage_key_sync,
+            key_binding_state,
+            short_id_collision_detected,
+        })
+    }
+
+    /// Marks the target's `safeStorage` key binding as `"verified"` ONLY after an external read-only
+    /// `/v1/models` probe confirms the encrypted `row.key` authenticates against `verified_local_key`.
+    pub fn mark_target_key_verified(
+        &self,
+        paths: &ClientTargetPaths,
+        verified_local_key: &str,
+    ) -> Result<ClientTargetStatus, FusionError> {
+        let trimmed_key = verified_local_key.trim();
+        if trimmed_key.is_empty() {
+            return Err(ferr(
+                FusionErrorCode::Denied,
+                "待验证密钥不能为空",
+                false,
+                "check_key",
+            ));
+        }
+        paths.validate_restricted_targets()?;
+        let (target_id, _locks) = self.acquire_locks_for_paths(paths)?;
+        let mut ledger = self.load_owner_ledger(&target_id)?.ok_or_else(|| {
+            ferr(
+                FusionErrorCode::Unavailable,
+                "未找到目标客户端受管账本，请先执行接入",
+                false,
+                "attach_first",
+            )
+        })?;
+        if !paths.connections_path.is_file() {
+            return Err(ferr(
+                FusionErrorCode::Unavailable,
+                "没有找到该软件的模型配置",
+                false,
+                "check_client_installed",
+            ));
+        }
+        let conn_raw = fs::read(&paths.connections_path)
+            .map_err(|e| ferr_u("读取模型配置失败", &e))?;
+        let (entries, _) = parse_json_array_with_format(&conn_raw).map_err(map_slots_err)?;
+        let owned: HashSet<String> = ledger.managed_entries.iter().map(|r| r.id.clone()).collect();
+        let mut managed_on_disk = Vec::new();
+        for e in &entries {
+            if let Some(id) = e.get("id").and_then(Value::as_str) {
+                if owned.contains(id) {
+                    managed_on_disk.push((id.to_string(), e));
+                }
+            }
+        }
+        if managed_on_disk.is_empty() {
+            return Err(ferr(
+                FusionErrorCode::Conflict,
+                "当前配置文件中不存在受管连接条目",
+                false,
+                "attach_first",
+            ));
+        }
+        if paths.target == ClientTargetId::Lab {
+            let all_have_key = managed_on_disk.iter().all(|(_, e)| {
+                e.get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            if !all_have_key {
+                return Err(ferr(
+                    FusionErrorCode::Conflict,
+                    "AGY Lab 受管条目尚未写入 safeStorage 加密 key，无法标记为已验证",
+                    false,
+                    "bind_key_in_lab",
+                ));
+            }
+        }
+        for (id, disk_entry) in managed_on_disk {
+            if let Some(rec) = ledger.managed_entries.iter_mut().find(|r| r.id == id) {
+                rec.written_entry = (*disk_entry).clone();
+                rec.written_hash = canonical_value_hash(disk_entry);
+            }
+        }
+        let digest = sha256_hex(trimmed_key.as_bytes());
+        ledger.bound_key_digest = Some(digest.clone());
+        ledger.verified_key_digest = Some(digest);
+        ledger.key_binding_state = "verified".to_string();
+        self.save_owner_ledger(&ledger)?;
+        drop(_locks);
+        self.inspect_target_status(paths, Some(trimmed_key))
+    }
+
+    /// Associates an existing user-created native connection (e.g. UUID created inside AGY Lab)
+    /// in `OwnerLedger` with `action = "user_linked"` so `Withdraw` unlinks the association by
+    /// default without deleting the user's connection from `model-connections.json`.
+    pub fn link_user_created_connection(
+        &self,
+        paths: &ClientTargetPaths,
+        connection_id: &str,
+    ) -> Result<(), FusionError> {
+        let cid = connection_id.trim();
+        if cid.is_empty() {
+            return Err(ferr(
+                FusionErrorCode::Denied,
+                "连接 ID 不能为空",
+                false,
+                "check_input",
+            ));
+        }
+        paths.validate_restricted_targets()?;
+        let (target_id, _locks) = self.acquire_locks_for_paths(paths)?;
+        let conn_raw = fs::read(&paths.connections_path)
+            .map_err(|e| ferr_u("读取模型配置失败", &e))?;
+        let (entries, _) = parse_json_array_with_format(&conn_raw).map_err(map_slots_err)?;
+        let found = entries
+            .iter()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(cid))
+            .ok_or_else(|| {
+                ferr(
+                    FusionErrorCode::Unavailable,
+                    "未找到指定的用户自建连接条目",
+                    false,
+                    "check_input",
+                )
+            })?;
+        let mut ledger = self.load_owner_ledger(&target_id)?.unwrap_or_else(|| OwnerLedger {
+            version: 1,
+            target_id: target_id.clone(),
+            owner_instance_id: self.instance_id.clone(),
+            generation: 1,
+            h1_connections_sha256: Some(sha256_hex(&conn_raw)),
+            h1_connections_bytes: Some(conn_raw),
+            ..OwnerLedger::default()
+        });
+        if ledger.owner_instance_id.is_empty() {
+            ledger.owner_instance_id = self.instance_id.clone();
+        }
+        if !ledger.managed_entries.iter().any(|r| r.id == cid) {
+            ledger.managed_entries.push(ManagedEntrySnapshot {
+                id: cid.to_string(),
+                action: "user_linked".to_string(),
+                prior_entry: None,
+                written_hash: canonical_value_hash(found),
+                written_entry: found.clone(),
+            });
+            ledger.generation = ledger.generation.saturating_add(1).max(1);
+            self.save_owner_ledger(&ledger)?;
+        }
+        Ok(())
     }
 
     pub fn commit_with_receipt(
@@ -2438,6 +3111,9 @@ impl ClientTxCoordinator {
                 .map(|c| c.id.clone())
                 .collect(),
             legacy_backup_only: plan.legacy_backup_only,
+            needs_safe_storage_key_sync: plan.needs_safe_storage_key_sync,
+            key_binding_state: plan.key_binding_state,
+            short_id_collision_detected: plan.short_id_collision_detected,
         })
     }
 
@@ -2467,13 +3143,26 @@ impl ClientTxCoordinator {
             ));
         }
 
-        let file_refs: Vec<&Path> = plan.mutations.iter().map(|m| m.path.as_path()).collect();
+        let lock_file_refs: Vec<&Path> =
+            [&plan.target_paths.connections_path, &plan.target_paths.slots_path]
+                .into_iter()
+                .map(PathBuf::as_path)
+                .collect();
         let _locks = acquire_total_order_locks(
             &self.locks_dir(),
             &[&plan.target_id],
-            &file_refs,
+            &lock_file_refs,
             self.lock_timeout,
         )?;
+
+        if plan.preview_connections_sha256.is_some() || plan.preview_slots_sha256.is_some() {
+            self.verify_post_approval_snapshot(
+                &plan.target_paths.connections_path,
+                &plan.target_paths.slots_path,
+                plan.preview_connections_sha256.as_deref(),
+                plan.preview_slots_sha256.as_deref(),
+            )?;
+        }
 
         // Verify current disk bytes match pre-hash from preview (no TOCTOU drift!)
         for m in &plan.mutations {
@@ -2521,6 +3210,9 @@ impl ClientTxCoordinator {
                 kept_user_count: plan.revert_kept_user_count,
                 preserved_conflicts: Vec::new(),
                 legacy_backup_only: plan.legacy_backup_only,
+                needs_safe_storage_key_sync: plan.needs_safe_storage_key_sync,
+                key_binding_state: plan.key_binding_state,
+                short_id_collision_detected: plan.short_id_collision_detected,
             });
         }
 
@@ -2647,20 +3339,42 @@ impl ClientTxCoordinator {
             kept_user_count: plan.revert_kept_user_count,
             preserved_conflicts,
             legacy_backup_only: plan.legacy_backup_only,
+            needs_safe_storage_key_sync: plan.needs_safe_storage_key_sync,
+            key_binding_state: plan.key_binding_state,
+            short_id_collision_detected: plan.short_id_collision_detected,
         })
     }
 }
 
 #[inline(never)]
+fn detect_short_id_collision(entries: &[Value]) -> bool {
+    let mut seen = HashSet::with_capacity(entries.len());
+    for item in entries {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if id.starts_with("axon-webquota-") || id.starts_with("lingohub-webquota-") {
+                return true;
+            }
+            let sid = derive_short_id12(id).to_ascii_lowercase();
+            if !sid.is_empty() && !seen.insert(sid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
 fn split_managed_entries(
     entries: &[Value],
+    ledger_owned_ids: &HashSet<String>,
     evidenced_short_ids: &mut HashSet<String>,
-) -> (Vec<Value>, Vec<Value>) {
+) -> (Vec<Value>, Vec<Value>, bool) {
+    let collision = detect_short_id_collision(entries);
     let mut kept = Vec::with_capacity(entries.len());
     let mut managed = Vec::new();
     for item in entries {
-        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if id.starts_with("axon-webquota-") || id.starts_with("lingohub-webquota-") {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if ledger_owned_ids.contains(id) {
                 evidenced_short_ids.insert(derive_short_id12(id).to_ascii_lowercase());
                 managed.push(item.clone());
                 continue;
@@ -2668,7 +3382,281 @@ fn split_managed_entries(
         }
         kept.push(item.clone());
     }
-    (kept, managed)
+    (kept, managed, collision)
+}
+
+#[inline(never)]
+fn collect_ledger_owned_ids(
+    owner_ledger: Option<&OwnerLedger>,
+    legacy_manifest: Option<&LegacyConnectManifest>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(ledger) = owner_ledger {
+        for rec in &ledger.managed_entries {
+            out.insert(rec.id.clone());
+        }
+    }
+    if let Some(lm) = legacy_manifest {
+        for rec in &lm.managed_entries {
+            out.insert(rec.id.clone());
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn collect_last_written_by_id(
+    owner_ledger: Option<&OwnerLedger>,
+    legacy_manifest: Option<&LegacyConnectManifest>,
+) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    if let Some(lm) = legacy_manifest {
+        for rec in &lm.managed_entries {
+            out.insert(rec.id.clone(), rec.written_entry.clone());
+        }
+    }
+    if let Some(ledger) = owner_ledger {
+        for rec in &ledger.managed_entries {
+            out.insert(rec.id.clone(), rec.written_entry.clone());
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn index_existing_managed<'a>(
+    existing_managed: &'a [Value],
+    target: ClientTargetId,
+) -> HashMap<String, &'a Value> {
+    let mut map = HashMap::with_capacity(existing_managed.len() * 2);
+    for item in existing_managed {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            map.insert(id.to_string(), item);
+        }
+        if let Some(model) = item.get("model").and_then(Value::as_str) {
+            map.entry(format!("model:{}", model.to_ascii_lowercase()))
+                .or_insert(item);
+            map.entry(derive_managed_connection_id(target, model))
+                .or_insert(item);
+        }
+    }
+    map
+}
+
+#[inline(never)]
+fn build_proposed_managed_entry(
+    target: ClientTargetId,
+    id: &str,
+    clean_base: &str,
+    model: &str,
+    api_key: &str,
+    provider_max: Option<u64>,
+) -> Value {
+    let pmax = provider_max.filter(|&v| v > 0).unwrap_or(DEFAULT_CONTEXT_LENGTH);
+    match target {
+        ClientTargetId::Lab => {
+            let lab_ctx = compute_lab_default_context_tokens(Some(pmax));
+            json!({
+                "id": id,
+                "baseUrl": clean_base,
+                "model": model,
+                "contextTokens": lab_ctx,
+                "providerContextTokens": pmax,
+                "supportsImages": true,
+            })
+        }
+        ClientTargetId::Original => {
+            json!({
+                "id": id,
+                "baseUrl": clean_base,
+                "model": model,
+                "apiKey": api_key,
+                "contextTokens": pmax,
+                "providerContextTokens": pmax,
+                "supportsImages": true,
+            })
+        }
+    }
+}
+
+#[inline(never)]
+fn merge_managed_entry_three_way(
+    target: ClientTargetId,
+    current_opt: Option<&Value>,
+    last_written_opt: Option<&Value>,
+    proposed: &Value,
+    scrub_confirmed_legacy_plaintext: bool,
+) -> Value {
+    let Some(cur_obj) = current_opt.and_then(Value::as_object) else {
+        return proposed.clone();
+    };
+    let Some(prop_obj) = proposed.as_object() else {
+        return proposed.clone();
+    };
+    let last_obj = last_written_opt.and_then(Value::as_object);
+
+    // Start from current entry so `key` (safeStorage), `wireApi`, `orchestratorContextTokens`,
+    // `orchestratorOnly`, `effortOverride`, `fastMode`, `ultraFastMode`, `reasoningEfforts`,
+    // manual `contextTokens`, and ALL unknown fields are losslessly preserved!
+    let mut merged = cur_obj.clone();
+
+    if let Some(id_val) = prop_obj.get("id") {
+        merged.insert("id".to_string(), id_val.clone());
+    }
+    if let Some(m_val) = prop_obj.get("model") {
+        merged.insert("model".to_string(), m_val.clone());
+    }
+
+    if let Some(prop_base) = prop_obj.get("baseUrl") {
+        let user_changed_base = last_obj
+            .and_then(|l| l.get("baseUrl"))
+            .is_some_and(|lb| cur_obj.get("baseUrl") != Some(lb));
+        if !user_changed_base {
+            merged.insert("baseUrl".to_string(), prop_base.clone());
+        }
+    }
+
+    // Never overwrite existing contextTokens (whether Original 1M or user-tuned Lab value)!
+    if !merged.contains_key("contextTokens") || merged.get("contextTokens") == Some(&Value::Null) {
+        if let Some(ct) = prop_obj.get("contextTokens") {
+            merged.insert("contextTokens".to_string(), ct.clone());
+        }
+    }
+    if !merged.contains_key("providerContextTokens")
+        || merged.get("providerContextTokens") == Some(&Value::Null)
+    {
+        if let Some(pct) = prop_obj.get("providerContextTokens") {
+            merged.insert("providerContextTokens".to_string(), pct.clone());
+        }
+    }
+
+    if let Some(prop_img) = prop_obj.get("supportsImages") {
+        let user_changed_img = last_obj
+            .and_then(|l| l.get("supportsImages"))
+            .is_some_and(|li| cur_obj.get("supportsImages") != Some(li));
+        if !user_changed_img {
+            merged.insert("supportsImages".to_string(), prop_img.clone());
+        }
+    }
+
+    match target {
+        ClientTargetId::Original => {
+            if let Some(prop_key) = prop_obj.get("apiKey") {
+                let user_changed_key = last_obj
+                    .and_then(|l| l.get("apiKey"))
+                    .is_some_and(|lk| cur_obj.get("apiKey") != Some(lk));
+                if !user_changed_key {
+                    merged.insert("apiKey".to_string(), prop_key.clone());
+                }
+            }
+        }
+        ClientTargetId::Lab => {
+            // Never write a new plaintext apiKey to AGY Lab!
+            // If a legacy plaintext apiKey exists and belongs to Axon, clean it when confirmed.
+            if merged.contains_key("apiKey") && scrub_confirmed_legacy_plaintext {
+                let owned_by_axon = last_obj
+                    .and_then(|l| l.get("apiKey"))
+                    .is_some_and(|lk| cur_obj.get("apiKey") == Some(lk));
+                if owned_by_axon {
+                    merged.remove("apiKey");
+                }
+            }
+        }
+    }
+
+    Value::Object(merged)
+}
+
+#[inline(never)]
+fn resolve_next_key_binding_state(
+    target: ClientTargetId,
+    owner_ledger: Option<&OwnerLedger>,
+    current_key_digest: Option<&str>,
+    any_present_lab_key: bool,
+    any_missing_lab_key: bool,
+    any_legacy_plaintext_only: bool,
+    any_lab_key_ciphertext_changed: bool,
+) -> (String, bool, Option<String>, Option<String>) {
+    if target == ClientTargetId::Original {
+        let d = current_key_digest.map(str::to_string);
+        return ("verified".to_string(), false, d.clone(), d);
+    }
+
+    let prev_bound = owner_ledger.and_then(|l| l.bound_key_digest.as_deref());
+    let prev_verified = owner_ledger.and_then(|l| l.verified_key_digest.as_deref());
+
+    if any_legacy_plaintext_only {
+        return (
+            "legacy_plaintext".to_string(),
+            true,
+            current_key_digest.map(str::to_string),
+            None,
+        );
+    }
+
+    if any_missing_lab_key || !any_present_lab_key {
+        let rotated = prev_bound.is_some()
+            && current_key_digest.is_some()
+            && prev_bound != current_key_digest
+            && owner_ledger.is_some_and(|l| {
+                l.key_binding_state == "verified"
+                    || l.key_binding_state == "pending_verify"
+                    || l.key_binding_state == "rebind_required"
+            });
+        let state = if rotated {
+            "rebind_required"
+        } else {
+            "pending_bind"
+        };
+        return (
+            state.to_string(),
+            true,
+            current_key_digest.map(str::to_string),
+            None,
+        );
+    }
+
+    // All managed Lab rows have a non-empty `safeStorage` `row.key`!
+    if let (Some(cur_d), Some(prev_b)) = (current_key_digest, prev_bound) {
+        if cur_d != prev_b {
+            if any_lab_key_ciphertext_changed {
+                // User pasted the new key in AGY Lab after rotation -> moves to pending_verify
+                return (
+                    "pending_verify".to_string(),
+                    false,
+                    Some(cur_d.to_string()),
+                    None,
+                );
+            }
+            // Local key rotated in Axon, but AGY Lab `row.key` ciphertext has not been updated yet!
+            return (
+                "rebind_required".to_string(),
+                true,
+                Some(prev_b.to_string()),
+                None,
+            );
+        }
+    }
+
+    if let (Some(cur_d), Some(ver_d)) = (current_key_digest, prev_verified) {
+        if cur_d == ver_d && !any_lab_key_ciphertext_changed {
+            return (
+                "verified".to_string(),
+                false,
+                Some(cur_d.to_string()),
+                Some(ver_d.to_string()),
+            );
+        }
+    }
+
+    (
+        "pending_verify".to_string(),
+        false,
+        current_key_digest
+            .or(prev_bound)
+            .map(str::to_string),
+        None,
+    )
 }
 
 #[inline(never)]
@@ -2753,6 +3741,9 @@ fn build_next_ledger(
         h1_slots_bytes,
         managed_entries,
         evidenced_short_ids: std::mem::take(ev_vec),
+        key_binding_state: prev.map(|l| l.key_binding_state.clone()).unwrap_or_default(),
+        bound_key_digest: prev.and_then(|l| l.bound_key_digest.clone()),
+        verified_key_digest: prev.and_then(|l| l.verified_key_digest.clone()),
     }
 }
 
@@ -2946,6 +3937,9 @@ fn conflict_reason_masked(current: &Value, written: &Value) -> String {
         }
         changed_keys.sort();
         changed_keys.dedup();
+        if changed_keys.len() == 1 && changed_keys[0] == "key" && cur_obj.contains_key("key") {
+            return "AGY Lab 已写入系统加密密钥（变更字段：key）".to_string();
+        }
         if !changed_keys.is_empty() {
             return format!(
                 "条目在接入后被手工修改（变更字段：{}）",
@@ -3707,5 +4701,461 @@ mod tests {
         let rep = coord.recover_unfinished_transactions().unwrap();
         assert_eq!(rep.rolled_back, 1);
         assert_eq!(fs::read(&conn_path).unwrap(), b"[]\n");
+    }
+
+    #[test]
+    fn b1_default_three_models_have_zero_short_id_collision_and_never_autoclaim_unledgered_rows() {
+        let models = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"];
+        let mut lab_sids = HashSet::new();
+        let mut orig_sids = HashSet::new();
+        for m in models {
+            let lid = derive_managed_connection_id(ClientTargetId::Lab, m);
+            let oid = derive_managed_connection_id(ClientTargetId::Original, m);
+            let lsid = derive_short_id12(&lid);
+            let osid = derive_short_id12(&oid);
+            assert_eq!(lsid.len(), 12);
+            assert_eq!(osid.len(), 12);
+            assert_ne!(lsid, "axonwebquota");
+            assert_ne!(osid, "axonwebquota");
+            assert_ne!(lsid, osid, "Lab and Original short IDs must also differ");
+            assert!(lab_sids.insert(lsid), "Lab short_id12 collision for {}", m);
+            assert!(orig_sids.insert(osid), "Original short_id12 collision for {}", m);
+        }
+        assert_eq!(lab_sids.len(), 3);
+        assert_eq!(orig_sids.len(), 3);
+
+        // Unledgered user row with legacy `axon-webquota-*` prefix MUST NOT be auto-claimed!
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let lab_dir = tmp.path().join("AGY Lab");
+        fs::create_dir_all(&lab_dir).unwrap();
+        let conn_path = lab_dir.join("model-connections.json");
+        fs::write(
+            &conn_path,
+            serde_json::to_vec_pretty(&json!([
+                {
+                    "id": "axon-webquota-gemini-4-neon",
+                    "baseUrl": "https://user-owned.example/v1",
+                    "model": "gemini-4-neon",
+                    "key": "b64-user-safe-key"
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let coord = ClientTxCoordinator::new(&state_dir, "inst-no-autoclaim");
+        let gate = ApprovalGate::new_default();
+        let paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &conn_path);
+        let cfg = ClientAttachConfig {
+            relay_base_v1: "http://127.0.0.1:18084/v1".to_string(),
+            api_key: "lk-secret-1".to_string(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+        };
+
+        let plan = coord
+            .preview(&paths, ClientAction::Attach, Some(&cfg), None, None, None)
+            .unwrap();
+        assert!(
+            plan.short_id_collision_detected,
+            "legacy axon-webquota-* row must flag short_id_collision_detected"
+        );
+        assert_eq!(plan.key_binding_state, "pending_bind");
+        assert!(plan.needs_safe_storage_key_sync);
+        assert_eq!(
+            approve_plan_in_gate(&gate, &plan, "req-no-autoclaim"),
+            ApprovalDecision::ApprovedOnce
+        );
+        coord
+            .commit_with_receipt(&gate, &plan.plan_id, "req-no-autoclaim")
+            .unwrap();
+
+        let after: Vec<Value> = serde_json::from_slice(&fs::read(&conn_path).unwrap()).unwrap();
+        // Unledgered user row preserved at index 0 + 3 newly created distinct Lab rows = 4 rows
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0]["id"], "axon-webquota-gemini-4-neon");
+        assert_eq!(after[0]["baseUrl"], "https://user-owned.example/v1");
+        assert_eq!(after[0]["key"], "b64-user-safe-key");
+        for item in &after[1..] {
+            assert!(item.get("apiKey").is_none(), "Lab rows must never contain plaintext apiKey");
+            assert_eq!(item["contextTokens"], 512_000);
+            assert_eq!(item["providerContextTokens"], 1_000_000);
+        }
+    }
+
+    #[test]
+    fn b1_three_way_merge_migrates_legacy_colliding_rows_preserving_user_customizations_and_safe_storage_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let lab_dir = tmp.path().join("AGY Lab");
+        fs::create_dir_all(&lab_dir).unwrap();
+        let conn_path = lab_dir.join("model-connections.json");
+
+        // Legacy manifest proves these 2 colliding rows were originally written by Axon
+        let legacy_written_neon = json!({
+            "id": "axon-webquota-gemini-4-neon",
+            "baseUrl": "http://127.0.0.1:18084/v1",
+            "model": "gemini-4-neon",
+            "apiKey": "lk-old-plain",
+            "contextTokens": 1_000_000,
+            "providerContextTokens": 1_000_000,
+            "supportsImages": true
+        });
+        let legacy_written_carbon = json!({
+            "id": "axon-webquota-gemini-4-carbon",
+            "baseUrl": "http://127.0.0.1:18084/v1",
+            "model": "gemini-4-carbon",
+            "apiKey": "lk-old-plain",
+            "contextTokens": 1_000_000,
+            "providerContextTokens": 1_000_000,
+            "supportsImages": true
+        });
+        fs::write(
+            legacy_manifest_path(&conn_path),
+            serde_json::to_vec_pretty(&json!({
+                "version": 1,
+                "managed_entries": [
+                    {
+                        "id": "axon-webquota-gemini-4-neon",
+                        "action": "created",
+                        "prior_entry": null,
+                        "written_entry": legacy_written_neon,
+                        "written_hash": canonical_value_hash(&legacy_written_neon)
+                    },
+                    {
+                        "id": "axon-webquota-gemini-4-carbon",
+                        "action": "created",
+                        "prior_entry": null,
+                        "written_entry": legacy_written_carbon,
+                        "written_hash": canonical_value_hash(&legacy_written_carbon)
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // User customized neon in AGY Lab: added safeStorage `key`, `wireApi`, `orchestratorContextTokens`,
+        // `orchestratorOnly`, `effortOverride`, `fastMode`, `ultraFastMode`, `reasoningEfforts`, custom `contextTokens`, and unknown field!
+        fs::write(
+            &conn_path,
+            serde_json::to_vec_pretty(&json!([
+                {
+                    "id": "axon-webquota-gemini-4-neon",
+                    "baseUrl": "http://127.0.0.1:18084/v1",
+                    "model": "gemini-4-neon",
+                    "apiKey": "lk-old-plain",
+                    "key": "SAFE_STORAGE_B64_NEON",
+                    "wireApi": "responses",
+                    "contextTokens": 256000,
+                    "orchestratorContextTokens": 384000,
+                    "orchestratorOnly": true,
+                    "effortOverride": "xhigh",
+                    "fastMode": true,
+                    "ultraFastMode": false,
+                    "reasoningEfforts": ["low", "medium", "high", "xhigh"],
+                    "customUnknownMeta": {"tag": "keep"}
+                },
+                {
+                    "id": "axon-webquota-gemini-4-carbon",
+                    "baseUrl": "http://127.0.0.1:18084/v1",
+                    "model": "gemini-4-carbon",
+                    "apiKey": "lk-old-plain",
+                    "key": "SAFE_STORAGE_B64_CARBON",
+                    "contextTokens": 1000000,
+                    "providerContextTokens": 1000000,
+                    "supportsImages": true
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let coord = ClientTxCoordinator::new(&state_dir, "inst-3way");
+        let gate = ApprovalGate::new_default();
+        let paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &conn_path);
+        let cfg = ClientAttachConfig {
+            relay_base_v1: "http://127.0.0.1:28084/v1".to_string(),
+            api_key: "lk-current".to_string(),
+            models: vec![
+                "gemini-4-neon".to_string(),
+                "gemini-4-carbon".to_string(),
+                "gemini-4-hydrogen".to_string(),
+            ],
+        };
+
+        // Confirm scrubbing confirmed legacy plaintext `apiKey` during migration
+        let confirm_scrub = vec!["scrub_legacy_plaintext_key".to_string()];
+        let plan = coord
+            .preview(
+                &paths,
+                ClientAction::Attach,
+                Some(&cfg),
+                None,
+                Some(&confirm_scrub),
+                None,
+            )
+            .unwrap();
+        assert!(plan.short_id_collision_detected);
+        // neon & carbon had `key`, hydrogen is brand new without `key` -> overall pending_bind
+        assert_eq!(plan.key_binding_state, "pending_bind");
+        assert!(plan.needs_safe_storage_key_sync);
+
+        assert_eq!(
+            approve_plan_in_gate(&gate, &plan, "req-3way"),
+            ApprovalDecision::ApprovedOnce
+        );
+        coord
+            .commit_with_receipt(&gate, &plan.plan_id, "req-3way")
+            .unwrap();
+
+        let migrated: Vec<Value> = serde_json::from_slice(&fs::read(&conn_path).unwrap()).unwrap();
+        assert_eq!(migrated.len(), 3);
+        let sids: HashSet<String> = migrated
+            .iter()
+            .map(|e| derive_short_id12(e["id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(sids.len(), 3, "migrated 3 models must have 3 distinct short IDs");
+
+        let neon = &migrated[0];
+        assert_eq!(neon["id"], derive_managed_connection_id(ClientTargetId::Lab, "gemini-4-neon"));
+        assert_eq!(neon["baseUrl"], "http://127.0.0.1:28084/v1"); // updated since cur == last_written
+        assert_eq!(neon["key"], "SAFE_STORAGE_B64_NEON");
+        assert!(neon.get("apiKey").is_none(), "confirmed legacy plaintext apiKey must be scrubbed");
+        assert_eq!(neon["wireApi"], "responses");
+        assert_eq!(neon["contextTokens"], 256_000); // manual value preserved, NOT overwritten to 512K!
+        assert_eq!(neon["orchestratorContextTokens"], 384_000);
+        assert_eq!(neon["orchestratorOnly"], true);
+        assert_eq!(neon["effortOverride"], "xhigh");
+        assert_eq!(neon["fastMode"], true);
+        assert_eq!(neon["ultraFastMode"], false);
+        assert_eq!(neon["reasoningEfforts"], json!(["low", "medium", "high", "xhigh"]));
+        assert_eq!(neon["customUnknownMeta"]["tag"], "keep");
+
+        let carbon = &migrated[1];
+        assert_eq!(carbon["contextTokens"], 1_000_000); // existing 1M preserved, NOT forced to 512K!
+        assert_eq!(carbon["key"], "SAFE_STORAGE_B64_CARBON");
+        assert!(carbon.get("apiKey").is_none());
+
+        let hydrogen = &migrated[2];
+        assert_eq!(hydrogen["contextTokens"], 512_000); // ONLY brand-new Lab row defaults to 512K!
+        assert!(hydrogen.get("apiKey").is_none());
+
+        // Also check compute_lab_default_context_tokens(min(512_000, provider_max))
+        assert_eq!(compute_lab_default_context_tokens(Some(1_000_000)), 512_000);
+        assert_eq!(compute_lab_default_context_tokens(Some(128_000)), 128_000);
+        assert_eq!(compute_lab_default_context_tokens(None), 512_000);
+    }
+
+    #[test]
+    fn b2_lab_key_state_machine_and_physical_isolation_from_original_antigravity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let lab_dir = tmp.path().join("AGY Lab");
+        let orig_dir = tmp.path().join("Antigravity");
+        fs::create_dir_all(&lab_dir).unwrap();
+        fs::create_dir_all(&orig_dir).unwrap();
+
+        let lab_conn = lab_dir.join("model-connections.json");
+        let orig_conn = orig_dir.join("model-connections.json");
+        fs::write(&lab_conn, b"[]\n").unwrap();
+        fs::write(&orig_conn, b"[{\"id\":\"orig-user-1\",\"model\":\"claude\"}]\n").unwrap();
+        let orig_initial_bytes = fs::read(&orig_conn).unwrap();
+
+        let coord = ClientTxCoordinator::new(&state_dir, "inst-b2");
+        let gate = ApprovalGate::new_default();
+        let lab_paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &lab_conn);
+        let orig_paths = ClientTargetPaths::from_connections_path(ClientTargetId::Original, &orig_conn);
+
+        // 1. Attach Lab -> pending_bind (Original untouched to the exact byte!)
+        let cfg_v1 = ClientAttachConfig {
+            relay_base_v1: "http://127.0.0.1:18084/v1".to_string(),
+            api_key: "lk-v1".to_string(),
+            models: vec!["gemini-4-neon".to_string()],
+        };
+        let p_lab1 = coord
+            .preview(&lab_paths, ClientAction::Attach, Some(&cfg_v1), None, None, None)
+            .unwrap();
+        assert_eq!(p_lab1.key_binding_state, "pending_bind");
+        assert!(p_lab1.needs_safe_storage_key_sync);
+        approve_plan_in_gate(&gate, &p_lab1, "req-lab-1");
+        let d_lab1 = coord
+            .commit_with_receipt(&gate, &p_lab1.plan_id, "req-lab-1")
+            .unwrap();
+        let rep1 = d_lab1.apply_report(ClientTargetId::Lab);
+        assert_eq!(rep1.key_binding_state, "pending_bind");
+        assert!(rep1.needs_safe_storage_key_sync);
+        assert_eq!(
+            fs::read(&orig_conn).unwrap(),
+            orig_initial_bytes,
+            "Attaching Lab must not touch Original by even 1 byte"
+        );
+
+        // Cannot mark verified before AGY Lab writes safeStorage `row.key`
+        assert_eq!(
+            coord
+                .mark_target_key_verified(&lab_paths, "lk-v1")
+                .unwrap_err()
+                .code,
+            FusionErrorCode::Conflict
+        );
+
+        // 2. Simulate AGY Lab encrypting `lk-v1` into `row.key` via safeStorage -> state MUST be `pending_verify`, NOT `verified`!
+        let mut lab_arr: Vec<Value> = serde_json::from_slice(&fs::read(&lab_conn).unwrap()).unwrap();
+        lab_arr[0]["key"] = json!("B64_CIPHER_V1");
+        fs::write(&lab_conn, serde_json::to_vec_pretty(&lab_arr).unwrap()).unwrap();
+
+        let st_pending_ver = coord.inspect_target_status(&lab_paths, Some("lk-v1")).unwrap();
+        assert_eq!(st_pending_ver.key_binding_state, "pending_verify");
+        assert!(!st_pending_ver.needs_safe_storage_key_sync);
+
+        // 3. After read-only /v1/models verification passes -> mark_target_key_verified -> `verified` (persisted across coordinator restart)
+        let st_ver = coord.mark_target_key_verified(&lab_paths, "lk-v1").unwrap();
+        assert_eq!(st_ver.key_binding_state, "verified");
+        assert!(!st_ver.needs_safe_storage_key_sync);
+
+        let coord_restarted = ClientTxCoordinator::new(&state_dir, "inst-b2");
+        let st_after_restart = coord_restarted
+            .inspect_target_status(&lab_paths, Some("lk-v1"))
+            .unwrap();
+        assert_eq!(st_after_restart.key_binding_state, "verified");
+
+        // 4. Local key rotates `lk-v1` -> `lk-v2` while `row.key` is still `B64_CIPHER_V1` -> `rebind_required`!
+        let st_rotated = coord_restarted
+            .inspect_target_status(&lab_paths, Some("lk-v2"))
+            .unwrap();
+        assert_eq!(st_rotated.key_binding_state, "rebind_required");
+        assert!(st_rotated.needs_safe_storage_key_sync);
+
+        // 5. Simulate AGY Lab re-saving `row.key = "B64_CIPHER_V2"` + Update -> `pending_verify`!
+        lab_arr[0]["key"] = json!("B64_CIPHER_V2");
+        fs::write(&lab_conn, serde_json::to_vec_pretty(&lab_arr).unwrap()).unwrap();
+        let cfg_v2 = ClientAttachConfig {
+            api_key: "lk-v2".to_string(),
+            ..cfg_v1.clone()
+        };
+        let p_lab2 = coord_restarted
+            .preview(&lab_paths, ClientAction::Update, Some(&cfg_v2), None, None, None)
+            .unwrap();
+        assert_eq!(p_lab2.key_binding_state, "pending_verify");
+        assert!(!p_lab2.needs_safe_storage_key_sync);
+        approve_plan_in_gate(&gate, &p_lab2, "req-lab-2");
+        coord_restarted
+            .commit_with_receipt(&gate, &p_lab2.plan_id, "req-lab-2")
+            .unwrap();
+
+        // 6. Attach, rotate, and withdraw on Original Antigravity must NOT modify Lab by even 1 byte!
+        let lab_snapshot_bytes = fs::read(&lab_conn).unwrap();
+        let p_orig_att = coord_restarted
+            .preview(&orig_paths, ClientAction::Attach, Some(&cfg_v1), None, None, None)
+            .unwrap();
+        approve_plan_in_gate(&gate, &p_orig_att, "req-orig-1");
+        coord_restarted
+            .commit_with_receipt(&gate, &p_orig_att.plan_id, "req-orig-1")
+            .unwrap();
+        let orig_attached: Vec<Value> = serde_json::from_slice(&fs::read(&orig_conn).unwrap()).unwrap();
+        assert_eq!(orig_attached.len(), 2);
+        assert_eq!(orig_attached[1]["apiKey"], "lk-v1");
+        assert_eq!(orig_attached[1]["contextTokens"], 1_000_000);
+        assert_eq!(fs::read(&lab_conn).unwrap(), lab_snapshot_bytes);
+
+        let p_orig_wd = coord_restarted
+            .preview(&orig_paths, ClientAction::Withdraw, None, None, None, None)
+            .unwrap();
+        approve_plan_in_gate(&gate, &p_orig_wd, "req-orig-wd");
+        coord_restarted
+            .commit_with_receipt(&gate, &p_orig_wd.plan_id, "req-orig-wd")
+            .unwrap();
+        assert_eq!(fs::read(&orig_conn).unwrap(), orig_initial_bytes);
+        assert_eq!(
+            fs::read(&lab_conn).unwrap(),
+            lab_snapshot_bytes,
+            "Original attach/withdraw must leave Lab 100% byte-identical"
+        );
+
+        // 7. Withdraw on Lab when AGY Lab modified `row.key` after attach surfaces conflict without overwriting,
+        // and user_linked native UUID connection unlinks by default without deleting user connection!
+        let mut lab_with_user_uuid: Vec<Value> =
+            serde_json::from_slice(&fs::read(&lab_conn).unwrap()).unwrap();
+        lab_with_user_uuid[0]["key"] = json!("B64_CIPHER_V3_EDITED_IN_LAB");
+        lab_with_user_uuid.push(json!({
+            "id": "8f14e45f-ceea-467a-a838-123456789abc",
+            "baseUrl": "http://127.0.0.1:18084/v1",
+            "model": "gemini-4-carbon",
+            "key": "B64_USER_NATIVE_UUID"
+        }));
+        fs::write(
+            &lab_conn,
+            serde_json::to_vec_pretty(&lab_with_user_uuid).unwrap(),
+        )
+        .unwrap();
+        coord_restarted
+            .link_user_created_connection(&lab_paths, "8f14e45f-ceea-467a-a838-123456789abc")
+            .unwrap();
+
+        let wd_lab = coord_restarted
+            .preview(&lab_paths, ClientAction::Withdraw, None, None, None, None)
+            .unwrap();
+        assert_eq!(wd_lab.revert_conflicts.len(), 1);
+        assert!(wd_lab.revert_conflicts[0].reason.contains("key"));
+        assert!(!wd_lab.revert_conflicts[0].reason.contains("B64_CIPHER"));
+        approve_plan_in_gate(&gate, &wd_lab, "req-lab-unlink");
+        let wd_details = coord_restarted
+            .commit_with_receipt(&gate, &wd_lab.plan_id, "req-lab-unlink")
+            .unwrap();
+        assert_eq!(wd_details.preserved_conflicts.len(), 1);
+        let after_unlink: Vec<Value> =
+            serde_json::from_slice(&fs::read(&lab_conn).unwrap()).unwrap();
+        // Both the unconfirmed `row.key` entry AND the user's native UUID connection remain intact on disk!
+        assert_eq!(after_unlink.len(), 2);
+        assert_eq!(after_unlink[1]["id"], "8f14e45f-ceea-467a-a838-123456789abc");
+    }
+
+    #[test]
+    fn b2_post_approval_two_file_drift_rejects_commit_on_either_connections_or_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let lab_dir = tmp.path().join("AGY Lab");
+        fs::create_dir_all(&lab_dir).unwrap();
+        let conn_path = lab_dir.join("model-connections.json");
+        let slots_path = lab_dir.join("native-model-slots.json");
+        fs::write(&conn_path, b"[]\n").unwrap();
+        fs::write(&slots_path, b"{\"officialSlots\":{}}\n").unwrap();
+
+        let coord = ClientTxCoordinator::new(&state_dir, "inst-drift2");
+        let gate = ApprovalGate::new_default();
+        let paths = ClientTargetPaths::from_connections_path(ClientTargetId::Lab, &conn_path);
+        let cfg = ClientAttachConfig {
+            relay_base_v1: "http://127.0.0.1:18084/v1".to_string(),
+            api_key: "lk-drift".to_string(),
+            models: vec!["gemini-4-neon".to_string()],
+        };
+
+        // Case A: native-model-slots.json drifts AFTER preview/approval (even though Attach only mutates model-connections.json!)
+        let plan_a = coord
+            .preview(&paths, ClientAction::Attach, Some(&cfg), None, None, None)
+            .unwrap();
+        approve_plan_in_gate(&gate, &plan_a, "req-drift-slots");
+        fs::write(&slots_path, b"{\"officialSlots\":{\"m\":800}}\n").unwrap();
+        let err_slots = coord
+            .commit_with_receipt(&gate, &plan_a.plan_id, "req-drift-slots")
+            .unwrap_err();
+        assert_eq!(err_slots.code, FusionErrorCode::Drift);
+        assert_eq!(fs::read(&conn_path).unwrap(), b"[]\n", "0 bytes written on slots drift");
+
+        // Case B: model-connections.json drifts AFTER preview/approval
+        let plan_b = coord
+            .preview(&paths, ClientAction::Attach, Some(&cfg), None, None, None)
+            .unwrap();
+        approve_plan_in_gate(&gate, &plan_b, "req-drift-conn");
+        fs::write(&conn_path, b"[{\"id\":\"external-concurrent\"}]\n").unwrap();
+        let err_conn = coord
+            .commit_with_receipt(&gate, &plan_b.plan_id, "req-drift-conn")
+            .unwrap_err();
+        assert_eq!(err_conn.code, FusionErrorCode::Drift);
+        assert_eq!(
+            fs::read(&conn_path).unwrap(),
+            b"[{\"id\":\"external-concurrent\"}]\n"
+        );
     }
 }

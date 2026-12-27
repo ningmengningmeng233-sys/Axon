@@ -399,6 +399,9 @@ export function createWebQuotaView(
       holdLabel,
       onConfirm: () => runDesktopBusy(`rotate-${kind}`, '', async () => {
         setStatus(await ipc.webquotaRotateKey(kind));
+        if (kind === 'local' && connectResult && connectTargetLabel === 'AGY Lab') {
+          connectResult = { ...connectResult, needs_safe_storage_key_sync: true, key_binding_state: 'rebind_required' };
+        }
         toast(okMsg);
       }),
     }));
@@ -701,7 +704,7 @@ export function createWebQuotaView(
       );
 
     card.append(D('j5',
-      mkTargetCard('lab', 'AGY Lab', '自动写入 1M 上下文与识图标记，保留现有其他模型。', true),
+      mkTargetCard('lab', 'AGY Lab', '按模型能力自动同步上下文与识图，首次请在客户端粘贴本地密钥加密保存。', true),
       mkTargetCard('original', 'Antigravity 原版', '写入原版配置文件，随时可安全移除本次接入。', false),
     ));
 
@@ -769,6 +772,16 @@ export function createWebQuotaView(
 
     if (connectResult) {
       card.append(mk('div', 'qb', `最近已写入 ${connectTargetLabel}：${connectResult.models_written.join('、') || '默认模型'}（已自动备份并记录接入清单）`));
+    }
+    const hasCol = Boolean(connectResult?.short_id_collision_detected || revertPreview?.plan.short_id_collision_detected);
+    const needKey = Boolean(connectResult?.needs_safe_storage_key_sync || revertPreview?.plan.needs_safe_storage_key_sync);
+    if (hasCol || needKey) {
+      card.append(D('zd',
+        mk('span', 'zf', hasCol
+          ? '检测到旧版短 ID 重叠，建议在 AGY Lab 重新保存模型并粘贴本地密钥。'
+          : '请在 AGY Lab 模型连接中粘贴本地密钥以系统加密保存。'),
+        mkCopyBtn(MB, '复制本地密钥', (b) => copySecretKey('local', b)),
+      ));
     }
 
     const firstModel = cur.models[0] || 'gemini-2.5-pro', base = cur.local_base_url || DEFAULT_BASE;
