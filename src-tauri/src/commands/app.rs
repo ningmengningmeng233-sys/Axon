@@ -315,6 +315,11 @@ pub fn save_settings(
         let _ = app.emit(EVENT_BALL_PREFS_UPDATED, prefs);
     }
     if let Some(ref new_locale) = effects.locale_changed {
+        let parsed = crate::i18n::parse_locale(new_locale);
+        let connected = matches!(state.tunnel_manager.state(), TunnelState::Online { .. });
+        crate::i18n::set_current_locale(parsed);
+        crate::bootstrap::menu::refresh_system_tray_locale(&app, parsed, connected);
+        crate::bootstrap::menu::refresh_window_titles_locale(&app, parsed);
         let _ = app.emit(EVENT_LOCALE_CHANGED, new_locale);
     }
     state

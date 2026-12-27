@@ -25,6 +25,7 @@ import type {
 } from '../shared/ipc.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initWindowLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 
 const COLLAPSED_WIDTH = 32;
@@ -292,6 +293,7 @@ function scheduleCollapseDock(): void {
 }
 
 async function applyAppStateSnapshot(appState: AppStateSnapshot): Promise<void> {
+  syncConfigLocale(appState.config.ui_locale);
   const prevSide = state.side;
   state.side = appState.config.edge_dock_side === 'left' ? 'left' : 'right';
   const resolved = resolveWorkspaceDisplay(appState);
@@ -343,6 +345,7 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  void initWindowLocale();
   bindEvents();
   const disposeGlisse = initGlisseGlass(document, {
     rimSelector: '.edge-dock-shell, .edge-today-card, .edge-limit-item',

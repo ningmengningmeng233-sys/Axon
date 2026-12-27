@@ -1,5 +1,6 @@
 import { localTodayKey } from '../shared/format.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initWindowLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import type { AppearanceUpdatedPayload, BallPrefsPayload, BallProgressEvent, BallStateEvent, MonitorSnapshot, TaskCompletedEvent, TokenStatsSnapshot } from '../shared/ipc.ts';
 import { computeOrbMeter, computeOrbTelemetry, computeUsageColorPalette, createOrbCanvasController, formatOrbCompactTokens, normalizeOrbSize, normalizeOrbSkin } from './orb_canvas.ts';
@@ -239,7 +240,7 @@ function initBallUi(): void {
   const orb = cv ? createOrbCanvasController(cv) : null;
   const unlisteners: Array<() => void> = [];
   const trackListen = <T>(ev: string, fn: (p: T) => void) => {
-    void listenEvent<T>(ev, fn).then((u) => unlisteners.push(u)).catch(() => {});
+    listenEvent<T>(ev, fn).then((u) => unlisteners.push(u)).catch(() => {});
   };
   let peekOn = false, peekT: number | null = null, dropT: number | null = null;
   let hoverT: number | null = null, leaveT: number | null = null, hoverPillOn = false;
@@ -823,6 +824,7 @@ function initBallUi(): void {
   });
   trackListen<BallStateEvent>(TAURI_EVENTS.BALL_STATE, applyState);
   void ipc.getAppState().then((s) => {
+    syncConfigLocale(s.config.ui_locale);
     applyPresetClass(s.config.appearance?.theme_preset);
     budgetAmount = s.config.daily_budget_amount ?? 0;
     budgetCurrency = s.config.daily_budget_currency ?? 'CNY';
@@ -843,6 +845,7 @@ function initBallUi(): void {
 
 if (typeof document !== 'undefined') {
   const start = () => {
+    void initWindowLocale();
     installBrandGuard();
     initBallUi();
   };

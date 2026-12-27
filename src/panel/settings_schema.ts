@@ -48,6 +48,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<SettingGroupDef> = [
     items: [
       ['raw', rowItem('general', '呼出 快捷键 shortcut 热键 Ctrl+Shift+Space', '全局呼出快捷键', `<div class="inline-field"><input id="input-toggle-shortcut" type="text" value="Ctrl+Shift+Space" placeholder="如 Ctrl+Shift+Space 或 Ctrl+Shift+L" />${mb('btn-save-shortcut', '应用')}</div>`)],
       ['sel', 'sel-onboarding-profile', '使用场景', '场景 模式 引导 首页 额度 连接', [['quota', '看额度和花费'], ['bridge', '让 AI 安全操作文件夹'], ['full', '两个都要']]],
+      ['sel', 'sel-ui-locale', '界面语言', '语言 language locale', [['zh-CN', '简体中文（默认）'], ['en', 'English']]],
       ['raw', rowItem('general', '更新 升级 自动 版本 检查 update', '软件更新策略', `<div class="inline-field">${selHtml('sel-update-policy', [['notify', '发现新版本提醒（默认）'], ['auto', '自动检查并提示升级'], ['off', '关闭自动检查']])}${mb('btn-check-update', '检查更新')}</div>`)],
       ['sw', 'opt-autostart', '开机自动运行', '开机 自启 启动 autostart'],
       ['sw', 'opt-keep-awake', '连接或跑任务期间防止系统休眠', '防休眠 锁屏 断联 挂机 sleep', true],

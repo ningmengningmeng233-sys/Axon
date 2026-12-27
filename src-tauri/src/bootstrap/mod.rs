@@ -1,5 +1,5 @@
 mod loops;
-mod menu;
+pub(crate) mod menu;
 mod plugins;
 mod setup;
 mod shutdown;

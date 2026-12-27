@@ -1,5 +1,6 @@
 import { renderSettingsSections } from './settings_schema.ts';
 import { syncUpdatePolicyUi, triggerManualUpdateCheck } from './updater_ctrl.ts';
+import { getLocale, normalizeLocale, setLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import {
   askConfirm,
@@ -123,6 +124,7 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
   const optKeepAwake = inputById('opt-keep-awake');
   const selUpdatePolicy = selectById('sel-update-policy');
   const selOnboardingProfile = selectById('sel-onboarding-profile');
+  const selUiLocale = selectById('sel-ui-locale');
   const selDefaultPeriod = selectById('sel-default-period');
   const selCurrency = selectById('sel-currency');
   const selRefreshInterval = selectById('sel-refresh-interval');
@@ -481,6 +483,15 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
     }
   });
 
+  if (selUiLocale) evOn(selUiLocale, 'change', () => {
+    const val = normalizeLocale(selUiLocale.value);
+    void setLocale(val).then(() => {
+      const msg = val === 'en' ? 'Language switched to English' : '已切换为简体中文';
+      if (isTauriRuntime()) coreCtrl.runSnap(ipc.saveSettings({ ui_locale: val }), msg, '保存界面语言失败');
+      else toast(msg);
+    });
+  });
+
   onClick('btn-save-shortcut', () => {
     const val = inputToggleShortcut?.value.trim() || 'Ctrl+Shift+Space';
     void ipc.setToggleShortcut(val).then((snap) => {
@@ -820,6 +831,9 @@ export function initSettingsCtrl(ctx: PanelCtx): void {
       const prof = cfg.onboarding_profile ?? snap.onboarding_profile ?? 'full';
       selOnboardingProfile.value = prof === 'quota' || prof === 'bridge' || prof === 'full' ? prof : 'full';
     }
+    const rawLocale = cfg.ui_locale ?? snap.ui_locale;
+    if (selUiLocale) selUiLocale.value = rawLocale ? normalizeLocale(rawLocale) : getLocale();
+    syncConfigLocale(rawLocale);
     setChk(optKeepAwake, cfg.keep_awake_on_tunnel ?? true);
     setChk(optEdgeDock, Boolean(cfg.edge_dock_enabled));
     setHid('edge-dock-side-row', !cfg.edge_dock_enabled);

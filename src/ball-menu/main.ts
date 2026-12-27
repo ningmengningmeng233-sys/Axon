@@ -15,6 +15,7 @@ import {
   hasActiveBallMenuApp,
 } from '../shared/channel.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initWindowLocale } from '../shared/i18n/index.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import { renderIcon, renderIconHtml, type IconName } from '../shared/icons.ts';
 import type {
@@ -723,10 +724,10 @@ function init(): void {
   });
   window.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  void listenEvent<BallMenuState>(TAURI_EVENTS.BALL_MENU_OPEN, renderState)
+  listenEvent<BallMenuState>(TAURI_EVENTS.BALL_MENU_OPEN, renderState)
     .then((u) => unlisteners.push(u))
     .catch(() => {});
-  void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
+  listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
     applyAppearanceToDocument(p.appearance, p.theme, document);
   })
     .then((u) => unlisteners.push(u))
@@ -745,10 +746,12 @@ function init(): void {
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', () => {
+    void initWindowLocale();
     installBrandGuard();
     init();
   });
 } else {
+  void initWindowLocale();
   installBrandGuard();
   init();
 }

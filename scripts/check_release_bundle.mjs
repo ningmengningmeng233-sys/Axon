@@ -259,12 +259,47 @@ function collectDirAssets(dir, baseDir, acc = []) {
 }
 
 const assets = collectDirAssets(distDir, distDir).sort((a, b) => a.path.localeCompare(b.path));
-const distBytes = assets.reduce((sum, item) => sum + item.bytes, 0);
-const BUDGET_BYTES = 860160; // 840 KiB
+const LAZY_LOCALE_CHUNK_RE = /^a\/i18n-[^/]+\.js$/;
+const lazyLocaleAssets = assets.filter((item) => LAZY_LOCALE_CHUNK_RE.test(item.path));
+const coreAssets = assets.filter((item) => !LAZY_LOCALE_CHUNK_RE.test(item.path));
+const distBytes = coreAssets.reduce((sum, item) => sum + item.bytes, 0);
+const lazyLocaleBytes = lazyLocaleAssets.reduce((sum, item) => sum + item.bytes, 0);
+const totalWithLazyLocalesBytes = distBytes + lazyLocaleBytes;
+const BUDGET_BYTES = 860160; // 840 KiB core zh-CN bundle
+const LAZY_LOCALE_BUDGET_BYTES = 122880; // 120 KiB lazy locale pack budget
 assert.ok(
   distBytes <= BUDGET_BYTES,
-  `frontend ${distDirRel}/ must be <= 840 KiB (got ${distBytes} bytes)`,
+  `frontend core zh-CN bundle in ${distDirRel}/ (excluding lazy a/i18n-*.js) must be <= 840 KiB [860160 B] (got ${distBytes} bytes)`,
 );
+assert.ok(
+  lazyLocaleAssets.some((item) => item.path === 'a/i18n-en.js'),
+  `frontend ${distDirRel}/ must emit dedicated lazy English chunk a/i18n-en.js`,
+);
+assert.ok(
+  lazyLocaleBytes <= LAZY_LOCALE_BUDGET_BYTES,
+  `frontend lazy locale pack(s) in ${distDirRel}/a/i18n-*.js must be <= 120 KiB [122880 B] (got ${lazyLocaleBytes} bytes)`,
+);
+
+const staticI18nEnImportRe = /\bimport\s+(?:[^'"]*?\s+from\s+)?["']\.\/i18n-en\.js["']|\bexport\s+[^'"]*?\s+from\s+["']\.\/i18n-en\.js["']/;
+for (const coreJsRel of ['a/main.js', 'a/s-core.js', 'a/dashboard.js', 'a/approve.js', 'a/ball.js', 'a/ballMenu.js', 'a/edgeDock.js']) {
+  const coreJsPath = path.join(distDir, coreJsRel);
+  if (!fs.existsSync(coreJsPath)) continue;
+  const coreJsTxt = fs.readFileSync(coreJsPath, 'utf8');
+  assert.doesNotMatch(
+    coreJsTxt,
+    staticI18nEnImportRe,
+    `${distDirRel}/${coreJsRel} must NOT statically import ./i18n-en.js (must remain lazy dynamic import only)`,
+  );
+}
+for (const entryHtmlRel of ['index.html', 'dashboard.html', 'approve.html', 'ball.html', 'ball-menu.html', 'edge-dock.html']) {
+  const entryHtmlPath = path.join(distDir, entryHtmlRel);
+  if (!fs.existsSync(entryHtmlPath)) continue;
+  const entryHtmlTxt = fs.readFileSync(entryHtmlPath, 'utf8');
+  assert.ok(
+    !entryHtmlTxt.includes('i18n-en.js'),
+    `${distDirRel}/${entryHtmlRel} must NOT preload or statically reference i18n-en.js`,
+  );
+}
 
 // 4. Verify embedded channel.json matches expected channel & package.json version
 const channelJsonPath = path.join(distDir, 'channel.json');
@@ -440,7 +475,15 @@ const assetReport = {
   channel: expectedChannel,
   version: pkg.version,
   distDir: path.relative(root, distDir).replace(/\\/g, '/'),
+  coreBytes: distBytes,
+  coreBudgetBytes: BUDGET_BYTES,
+  coreMarginBytes: BUDGET_BYTES - distBytes,
+  lazyLocaleBytes,
+  lazyLocaleBudgetBytes: LAZY_LOCALE_BUDGET_BYTES,
+  lazyLocaleMarginBytes: LAZY_LOCALE_BUDGET_BYTES - lazyLocaleBytes,
+  lazyLocaleFiles: lazyLocaleAssets,
   totalBytes: distBytes,
+  totalWithLazyLocalesBytes,
   budgetBytes: BUDGET_BYTES,
   marginBytes: BUDGET_BYTES - distBytes,
   fileCount: assets.length,
@@ -451,7 +494,7 @@ fs.mkdirSync(path.dirname(reportPath), { recursive: true });
 fs.writeFileSync(reportPath, `${JSON.stringify(assetReport, null, 2)}\n`, 'utf8');
 
 console.log(
-  `check_release_bundle OK: channel=${expectedChannel}, dir=${distDirRel}, dist=${distBytes} bytes (${(distBytes / 1024).toFixed(2)} KiB <= 840 KiB [860160 B]), distFiles=${distFiles.length}, docsChecked=${fusionDocs.length}, scanned=${codeFiles.length} files, report=${path.relative(root, reportPath).replace(/\\/g, '/')}`,
+  `check_release_bundle OK: channel=${expectedChannel}, dir=${distDirRel}, core=${distBytes} bytes (${(distBytes / 1024).toFixed(2)} KiB <= 840 KiB [860160 B]), lazyLocales=${lazyLocaleBytes} bytes (${(lazyLocaleBytes / 1024).toFixed(2)} KiB <= 120 KiB [122880 B]), distFiles=${distFiles.length}, docsChecked=${fusionDocs.length}, scanned=${codeFiles.length} files, report=${path.relative(root, reportPath).replace(/\\/g, '/')}`,
 );
 }
 

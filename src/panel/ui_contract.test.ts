@@ -3467,6 +3467,10 @@ test('bundle_size_stays_under_840_kib_with_env_shield_views', () => {
         }
       } else if (cur.pathname.endsWith('.js')) {
         for (const m of txt.matchAll(/(?:from|import\s*\()\s*["'](\.[^"']+\.js)["']/g)) {
+          if (/\/i18n-[^/]+\.js$/.test(m[1])) {
+            assert.match(m[0], /^import\s*\(/, `lazy locale pack ${m[1]} must only be dynamically imported`);
+            continue;
+          }
           queue.push(new URL(m[1], cur));
         }
       }

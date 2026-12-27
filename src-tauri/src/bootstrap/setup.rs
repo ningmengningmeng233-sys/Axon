@@ -20,6 +20,7 @@ struct StartupSnapshot {
     kill_shortcut: String,
     toggle_shortcut: String,
     ui_zoom: u16,
+    ui_locale: String,
 }
 
 pub(super) fn run_setup(
@@ -100,8 +101,13 @@ pub(super) fn run_setup(
 
     let handle = app.handle().clone();
     let snap = read_startup_snapshot(&state);
+    let initial_locale = crate::i18n::parse_locale(&snap.ui_locale);
+    crate::i18n::set_current_locale(initial_locale);
     register_shortcuts(&handle, &snap.kill_shortcut, &snap.toggle_shortcut);
     configure_initial_windows(&handle, &state, &snap);
+    if initial_locale == crate::i18n::UiLocale::En {
+        super::menu::refresh_window_titles_locale(&handle, initial_locale);
+    }
     wire_runtime_sinks(&handle, &state, &stop_rx);
     build_system_tray(app);
 
@@ -131,6 +137,7 @@ fn read_startup_snapshot(state: &AppRuntimeState) -> StartupSnapshot {
         kill_shortcut: cfg.kill_switch_shortcut.clone(),
         toggle_shortcut: cfg.toggle_panel_shortcut.clone(),
         ui_zoom: cfg.appearance.ui_zoom,
+        ui_locale: cfg.ui_locale.clone(),
     }
 }
 

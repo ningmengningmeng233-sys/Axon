@@ -48,11 +48,12 @@ pub(crate) struct CoalescedNotification {
 
 impl CoalescedNotification {
     pub(crate) fn formatted_body(&self) -> String {
-        if self.merged_count > 1 {
-            format!("{}（已合并 {} 条通知）", self.body, self.merged_count)
-        } else {
-            self.body.clone()
-        }
+        crate::i18n::format_merged_notification(&self.body, self.merged_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn formatted_body_for(&self, locale: crate::i18n::UiLocale) -> String {
+        crate::i18n::format_merged_notification_for(locale, &self.body, self.merged_count)
     }
 }
 
@@ -328,4 +329,35 @@ fn notify_queue() -> &'static NotificationQueue {
 
 pub fn send_system_notification(title: &str, body: &str) {
     notify_queue().enqueue(title.to_string(), body.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoalescedNotification;
+    use crate::i18n::UiLocale;
+
+    #[test]
+    fn coalesced_notification_formats_merged_suffix_bilingually() {
+        let single = CoalescedNotification {
+            title: "Axon".to_string(),
+            body: "Ready".to_string(),
+            merged_count: 1,
+        };
+        assert_eq!(single.formatted_body_for(UiLocale::ZhCn), "Ready");
+        assert_eq!(single.formatted_body_for(UiLocale::En), "Ready");
+
+        let merged = CoalescedNotification {
+            title: "Axon".to_string(),
+            body: "Pending action".to_string(),
+            merged_count: 4,
+        };
+        assert_eq!(
+            merged.formatted_body_for(UiLocale::ZhCn),
+            "Pending action（已合并 4 条通知）"
+        );
+        assert_eq!(
+            merged.formatted_body_for(UiLocale::En),
+            "Pending action (4 notifications merged)"
+        );
+    }
 }

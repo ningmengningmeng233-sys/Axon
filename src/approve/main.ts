@@ -1,5 +1,6 @@
 import { ipc, listenEvent, TAURI_EVENTS } from '../shared/ipc.ts';
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initWindowLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { applyAppearanceToDocument } from '../shared/themes.ts';
 import { initGlisseGlass } from '../shared/glisse_glass.ts';
 import type { AppearanceUpdatedPayload, ApprovalKind, ApprovalRequestPayload, RiskLevel } from '../shared/ipc.ts';
@@ -440,6 +441,7 @@ function initApproveUi(): void {
   const syncTheme = () => {
     void ipc.getAppState().then((s) => {
       applyAppearanceToDocument(s.config.appearance, s.theme, document);
+      syncConfigLocale(s.config.ui_locale);
     }).catch(() => {});
   };
 
@@ -691,10 +693,10 @@ function initApproveUi(): void {
   addEventListener('keydown', onKeydown);
 
   syncTheme();
-  void listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
+  listenEvent<AppearanceUpdatedPayload>(TAURI_EVENTS.APPEARANCE_UPDATED, (p) => {
     applyAppearanceToDocument(p.appearance, p.theme, document);
   }).then((u) => unlisteners.push(u)).catch(() => {});
-  void listenEvent<ApprovalRequestPayload>(TAURI_EVENTS.APPROVAL_REQUEST, render)
+  listenEvent<ApprovalRequestPayload>(TAURI_EVENTS.APPROVAL_REQUEST, render)
     .then((u) => unlisteners.push(u))
     .catch(() => {});
   void ipc.getPendingApproval().then((r) => { if (r) render(r); }).catch(() => {});
@@ -710,6 +712,7 @@ function initApproveUi(): void {
 
 if (typeof document !== 'undefined') {
   const start = () => {
+    void initWindowLocale();
     installBrandGuard();
     initApproveUi();
   };

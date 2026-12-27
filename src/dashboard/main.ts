@@ -1,5 +1,6 @@
 /* Lucian UX/UI Prompt #039,#472 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/ */
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initWindowLocale, syncConfigLocale } from '../shared/i18n/index.ts';
 import { byId, closestEl, domEl, evOn, getUsagePeriodLabel, localTodayKey, setAttr } from '../shared/format.ts';
 import { initGlisseGlass, isReducedMotion } from '../shared/glisse_glass.ts';
 import {
@@ -274,6 +275,7 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  void initWindowLocale();
   Object.assign(hooks, { renderAll, triggerRefresh, loadSessions, updateHeader: updateHeaderStatus, openSessions: openSessionsSync });
   installBrandGuard({ brandSelector: '.dash-title', expectedTokens: ['智枢'] });
 
@@ -324,6 +326,7 @@ async function boot(): Promise<void> {
       ipc.getActivitySessions(50),
     ]);
     const cfg = appState.config;
+    syncConfigLocale(cfg.ui_locale);
     dashPrefs.ap = cfg.appearance ?? {};
     dashPrefs.sb = cfg.show_ball ?? true;
     dashPrefs.cs = cfg.monitor?.allow_third_party_cred_scan ?? true;

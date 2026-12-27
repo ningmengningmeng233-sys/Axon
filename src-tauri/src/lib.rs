@@ -7,6 +7,7 @@ pub mod env_shield;
 pub mod fs_ops;
 pub mod graceful_exit;
 pub mod hub;
+pub mod i18n;
 pub mod infra;
 pub mod log_vault;
 pub mod mcp;

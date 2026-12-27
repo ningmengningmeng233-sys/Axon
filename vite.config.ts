@@ -96,6 +96,9 @@ export default defineConfig({
         assetFileNames: 'a/[name][extname]',
         manualChunks(id) {
           const nid = id.replace(/\\/g, '/');
+          if (nid.includes('/src/shared/i18n/en.')) {
+            return 'i18n-en';
+          }
           if (
             nid.includes('/src/shared/analytics.') ||
             nid.includes('/src/shared/brand_icons.') ||

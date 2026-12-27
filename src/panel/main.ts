@@ -1,4 +1,5 @@
 import { installBrandGuard } from '../shared/brand_guard.ts';
+import { initWindowLocale } from '../shared/i18n/index.ts';
 import {
   DEFAULT_APPEARANCE_CONFIG,
   DEFAULT_HOME_MODULE_PREFS,
@@ -392,6 +393,7 @@ function initPanelUi(): void {
 
 if (typeof document !== 'undefined') {
   const start = () => {
+    void initWindowLocale();
     initPanelUi();
     installBrandGuard({ brandSelector: '.brand-mark', expectedTokens: ['智枢'] });
   };
