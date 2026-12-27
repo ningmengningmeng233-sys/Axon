@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-26T09:27:55.028Z",
+  "generatedAt": "2026-12-27T03:43:22.176Z",
   "parser": "typescript-5.9.3",
-  "totalFiles": 53,
+  "totalFiles": 63,
   "importedBy": {
     "src/shared/ipc.ts": [
       "src/approve/main.ts",
@@ -25,17 +25,26 @@
       "src/panel/engines_view.ts",
       "src/panel/env_shield_view.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_cards_limits.ts",
+      "src/panel/home_cards_order.ts",
+      "src/panel/home_cards_render.ts",
+      "src/panel/home_cards_sessions.ts",
+      "src/panel/home_creds_form.ts",
+      "src/panel/home_custom_plans.ts",
       "src/panel/home_trend_lite.ts",
       "src/panel/hub_wizard.ts",
       "src/panel/logic.ts",
       "src/panel/main.ts",
+      "src/panel/onboarding.ts",
       "src/panel/settings_ctrl.ts",
       "src/panel/subview_router.ts",
       "src/panel/toolbox_view.ts",
+      "src/panel/updater_ctrl.ts",
       "src/panel/webquota_view.ts",
       "src/shared/analytics.ts",
       "src/shared/brand_guard.ts",
       "src/shared/format.ts",
+      "src/shared/i18n/index.ts",
       "src/shared/themes.ts"
     ],
     "src/shared/brand_guard.ts": [
@@ -45,6 +54,16 @@
       "src/dashboard/main.ts",
       "src/edge-dock/main.ts",
       "src/panel/main.ts"
+    ],
+    "src/shared/i18n/index.ts": [
+      "src/approve/main.ts",
+      "src/ball-menu/main.ts",
+      "src/ball/main.ts",
+      "src/dashboard/main.ts",
+      "src/edge-dock/main.ts",
+      "src/panel/main.ts",
+      "src/panel/settings_ctrl.ts",
+      "src/shared/i18n/en.ts"
     ],
     "src/shared/themes.ts": [
       "src/approve/main.ts",
@@ -113,12 +132,20 @@
       "src/panel/bridge_ctrl.ts",
       "src/panel/ctx.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_cards_limits.ts",
+      "src/panel/home_cards_order.ts",
+      "src/panel/home_cards_render.ts",
+      "src/panel/home_cards_sessions.ts",
+      "src/panel/home_creds_form.ts",
+      "src/panel/home_custom_plans.ts",
       "src/panel/home_trend_lite.ts",
       "src/panel/hub_wizard.ts",
       "src/panel/logic.ts",
       "src/panel/main.ts",
+      "src/panel/onboarding.ts",
       "src/panel/settings_ctrl.ts",
       "src/panel/subview_router.ts",
+      "src/panel/updater_ctrl.ts",
       "src/panel/webquota_view.ts",
       "src/shared/analytics.ts",
       "src/shared/brand_icons.ts",
@@ -137,6 +164,8 @@
       "src/panel/analytics_views.ts",
       "src/panel/bridge_ctrl.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_cards_render.ts",
+      "src/panel/home_cards_sessions.ts",
       "src/panel/settings_ctrl.ts",
       "src/panel/webquota_view.ts"
     ],
@@ -159,7 +188,7 @@
       "src/dashboard/tooltips.ts",
       "src/dashboard/trends_view.ts",
       "src/panel/analytics_views.ts",
-      "src/panel/home_cards.ts",
+      "src/panel/home_cards_render.ts",
       "src/panel/home_trend_lite.ts",
       "src/panel/logic.ts",
       "src/panel/subview_router.ts"
@@ -178,7 +207,10 @@
       "src/dashboard/fingerprint_view.ts",
       "src/dashboard/overview_view.ts",
       "src/panel/analytics_views.ts",
-      "src/panel/home_cards.ts"
+      "src/panel/home_cards_limits.ts",
+      "src/panel/home_cards_render.ts",
+      "src/panel/home_creds_form.ts",
+      "src/panel/home_custom_plans.ts"
     ],
     "src/dashboard/ctx.ts": [
       "src/dashboard/clients_projects_view.ts",
@@ -229,7 +261,9 @@
       "src/panel/appearance_ctrl.ts",
       "src/panel/bridge_ctrl.ts",
       "src/panel/ctx.ts",
-      "src/panel/home_cards.ts",
+      "src/panel/home_cards_render.ts",
+      "src/panel/home_cards_sessions.ts",
+      "src/panel/home_creds_form.ts",
       "src/panel/settings_ctrl.ts",
       "src/panel/subview_router.ts"
     ],
@@ -237,9 +271,17 @@
       "src/panel/appearance_ctrl.ts",
       "src/panel/bridge_ctrl.ts",
       "src/panel/home_cards.ts",
+      "src/panel/home_cards_limits.ts",
+      "src/panel/home_cards_order.ts",
+      "src/panel/home_cards_render.ts",
+      "src/panel/home_cards_sessions.ts",
+      "src/panel/home_creds_form.ts",
+      "src/panel/home_custom_plans.ts",
       "src/panel/main.ts",
+      "src/panel/onboarding.ts",
       "src/panel/settings_ctrl.ts",
-      "src/panel/subview_router.ts"
+      "src/panel/subview_router.ts",
+      "src/panel/updater_ctrl.ts"
     ],
     "src/panel/subview_router.ts": [
       "src/panel/ctx.ts",
@@ -252,6 +294,25 @@
       "src/panel/ctx.ts",
       "src/panel/subview_router.ts"
     ],
+    "src/panel/home_cards_order.ts": [
+      "src/panel/home_cards.ts"
+    ],
+    "src/panel/home_cards_render.ts": [
+      "src/panel/home_cards.ts"
+    ],
+    "src/panel/home_cards_limits.ts": [
+      "src/panel/home_cards.ts"
+    ],
+    "src/panel/home_cards_sessions.ts": [
+      "src/panel/home_cards.ts"
+    ],
+    "src/panel/home_creds_form.ts": [
+      "src/panel/home_cards.ts"
+    ],
+    "src/panel/home_custom_plans.ts": [
+      "src/panel/home_cards.ts",
+      "src/panel/home_cards_limits.ts"
+    ],
     "src/panel/appearance_ctrl.ts": [
       "src/panel/main.ts"
     ],
@@ -262,6 +323,13 @@
       "src/panel/main.ts"
     ],
     "src/panel/settings_ctrl.ts": [
+      "src/panel/main.ts"
+    ],
+    "src/panel/updater_ctrl.ts": [
+      "src/panel/main.ts",
+      "src/panel/settings_ctrl.ts"
+    ],
+    "src/panel/onboarding.ts": [
       "src/panel/main.ts"
     ],
     "src/panel/settings_schema.ts": [
@@ -312,6 +380,7 @@
       "deps": [
         "src/shared/ipc.ts",
         "src/shared/brand_guard.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/themes.ts",
         "src/shared/glisse_glass.ts",
         "src/shared/diff.ts"
@@ -346,6 +415,7 @@
         "src/shared/ipc.ts",
         "src/shared/channel.ts",
         "src/shared/brand_guard.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/glisse_glass.ts",
         "src/shared/icons.ts",
         "src/shared/themes.ts"
@@ -358,6 +428,7 @@
       "deps": [
         "src/shared/format.ts",
         "src/shared/brand_guard.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/ipc.ts",
         "src/ball/orb_canvas.ts"
       ],
@@ -575,6 +646,7 @@
     "src/dashboard/main.ts": {
       "deps": [
         "src/shared/brand_guard.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/format.ts",
         "src/shared/glisse_glass.ts",
         "src/shared/ipc.ts",
@@ -702,6 +774,7 @@
         "src/shared/ipc.ts",
         "src/shared/themes.ts",
         "src/shared/brand_guard.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/glisse_glass.ts"
       ],
       "components": [],
@@ -807,17 +880,10 @@
         "renderTechErrorBox",
         "mkBusyBtn",
         "loadLazy",
-        "appSnap",
-        "monSnap",
-        "curView",
-        "curPer",
-        "curCur",
-        "setAppSnap",
-        "setMonSnap",
-        "setCurView",
-        "setCurPer",
-        "setCurCur",
         "createInitialPanelState",
+        "appStore",
+        "quotaStore",
+        "uiStore",
         "clearToastTimer",
         "classifyToastTone",
         "toast",
@@ -825,81 +891,19 @@
         "failMsg",
         "isStale",
         "confirmUndo",
-        "runSnap",
-        "commit",
-        "refresh",
-        "refreshAll",
-        "regCore",
-        "applyLook",
-        "applyPreset",
-        "syncSkinUi",
-        "syncSkinBtn",
-        "syncBallSize",
-        "syncBallToggle",
-        "syncWinBehav",
-        "pickOrbImg",
-        "disposeLook",
-        "regAppearance",
-        "applyMods",
-        "renderModPrefs",
-        "renderHeat",
-        "renderMonBar",
-        "syncCur",
-        "renderOver",
-        "renderLim",
-        "renderCli",
-        "renderSess",
-        "renderCreds",
-        "renderMon",
-        "applyCur",
-        "refreshMon",
-        "refreshSess",
-        "forceScan",
-        "loadCps",
-        "disposeHome",
-        "regHome",
-        "renderConn",
-        "renderTun",
-        "stopRec",
-        "syncBridge",
-        "renderWs",
-        "copyWithToast",
-        "applyRc",
-        "saveCfg",
-        "regBridge",
-        "withAnalytics",
-        "renderToolboxes",
-        "renderWqHome",
-        "refreshWqHome",
-        "refreshHub",
-        "syncWqPoll",
-        "refreshWq",
-        "openTrends",
-        "renderSub",
-        "goView",
-        "openHub",
-        "closeHub",
-        "isHubOpen",
-        "onHubTun",
-        "onHubRc",
-        "onHub401",
-        "ensureEng",
-        "exportDiag",
-        "cmdToggle",
-        "cmdIsOpen",
-        "cmdClose",
-        "disposeNav",
-        "regRouter",
-        "closeMenus",
-        "openSetDrawer",
-        "closeSetDrawer",
-        "syncSetSplit",
-        "openSetGroup",
-        "openMenuEd",
-        "closeMenuEd",
-        "renderSetSnap",
-        "invRules",
-        "regSettings"
+        "coreCtrl",
+        "registerCoreCtrl",
+        "appearanceCtrl",
+        "registerAppearanceCtrl",
+        "homeCtrl",
+        "registerHomeCtrl",
+        "bridgeCtrl",
+        "registerBridgeCtrl",
+        "routerCtrl",
+        "registerRouterCtrl",
+        "settingsCtrl",
+        "registerSettingsCtrl",
+        "resetPanelCtrls"
       ]
     },
     "src/panel/engines_view.ts": {
@@ -932,13 +936,106 @@
     },
     "src/panel/home_cards.ts": {
       "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/ui_moments.ts",
+        "src/shared/format.ts",
+        "src/panel/home_trend_lite.ts",
+        "src/panel/home_cards_order.ts",
+        "src/panel/home_cards_render.ts",
+        "src/panel/home_cards_limits.ts",
+        "src/panel/home_cards_sessions.ts",
+        "src/panel/home_creds_form.ts",
+        "src/panel/home_custom_plans.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "applyCustomPlanPreset",
+        "applyTestResultToDraft",
+        "buildCustomPlanId",
+        "createEmptyCustomPlan",
+        "isSafeConsoleUrl",
+        "OPENDESIGN_DASHBOARD_URL",
+        "CustomPlanPresetId",
+        "initHomeCards"
+      ]
+    },
+    "src/panel/home_cards_limits.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/shared/brand_icons.ts",
+        "src/panel/home_custom_plans.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "createHomeLimitsController"
+      ]
+    },
+    "src/panel/home_cards_order.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "createHomeCardsOrder"
+      ]
+    },
+    "src/panel/home_cards_render.ts": {
+      "deps": [
         "src/shared/analytics.ts",
         "src/shared/ipc.ts",
         "src/shared/ui_moments.ts",
         "src/shared/format.ts",
         "src/shared/brand_icons.ts",
-        "src/panel/home_trend_lite.ts",
         "src/panel/logic.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "createHomeCardsRenderer"
+      ]
+    },
+    "src/panel/home_cards_sessions.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/ui_moments.ts",
+        "src/shared/format.ts",
+        "src/panel/logic.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "createHomeSessionsController"
+      ]
+    },
+    "src/panel/home_creds_form.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/shared/brand_icons.ts",
+        "src/panel/logic.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "createHomeCredsForm"
+      ]
+    },
+    "src/panel/home_custom_plans.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/shared/brand_icons.ts",
         "src/panel/ctx.ts"
       ],
       "components": [],
@@ -950,7 +1047,7 @@
         "createEmptyCustomPlan",
         "buildCustomPlanId",
         "applyTestResultToDraft",
-        "initHomeCards"
+        "createHomeCustomPlansController"
       ]
     },
     "src/panel/home_trend_lite.ts": {
@@ -1036,6 +1133,7 @@
     "src/panel/main.ts": {
       "deps": [
         "src/shared/brand_guard.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/ipc.ts",
         "src/shared/format.ts",
         "src/panel/ctx.ts",
@@ -1043,15 +1141,38 @@
         "src/panel/home_cards.ts",
         "src/panel/bridge_ctrl.ts",
         "src/panel/subview_router.ts",
-        "src/panel/settings_ctrl.ts"
+        "src/panel/settings_ctrl.ts",
+        "src/panel/updater_ctrl.ts",
+        "src/panel/onboarding.ts"
       ],
       "components": [],
       "hooks": [],
       "exports": []
     },
+    "src/panel/onboarding.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "ONBOARDING_DONE_KEY",
+        "POSITIONING_TAGLINE",
+        "isOnboardingProfile",
+        "isLegacyUserConfig",
+        "getModulePrefsForProfile",
+        "applyOnboardingProfile",
+        "syncOnboardingFromSnapshot",
+        "initOnboarding"
+      ]
+    },
     "src/panel/settings_ctrl.ts": {
       "deps": [
         "src/panel/settings_schema.ts",
+        "src/panel/updater_ctrl.ts",
+        "src/shared/i18n/index.ts",
         "src/shared/icons.ts",
         "src/shared/ipc.ts",
         "src/shared/ui_moments.ts",
@@ -1070,6 +1191,7 @@
       "components": [],
       "hooks": [],
       "exports": [
+        "SETTINGS_GROUPS",
         "renderSettingsSections"
       ]
     },
@@ -1114,6 +1236,21 @@
         "renderToolboxView",
         "filterCommandItems",
         "createCommandPalette"
+      ]
+    },
+    "src/panel/updater_ctrl.ts": {
+      "deps": [
+        "src/shared/ipc.ts",
+        "src/shared/format.ts",
+        "src/panel/ctx.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "syncUpdatePolicyUi",
+        "triggerManualUpdateCheck",
+        "disposeUpdaterUi",
+        "initUpdaterUi"
       ]
     },
     "src/panel/webquota_view.ts": {
@@ -1306,6 +1443,40 @@
         "attachGlissePress",
         "initGlisseGlass",
         "attachSwitchPulse"
+      ]
+    },
+    "src/shared/i18n/en.ts": {
+      "deps": [
+        "src/shared/i18n/index.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "EN_DICT",
+        "EN_PATTERNS"
+      ]
+    },
+    "src/shared/i18n/index.ts": {
+      "deps": [
+        "src/shared/ipc.ts"
+      ],
+      "components": [],
+      "hooks": [],
+      "exports": [
+        "LOCALE_STORAGE_KEY",
+        "LOCALE_ERROR_EVENT",
+        "normalizeLocale",
+        "getLocale",
+        "onLocaleChange",
+        "setLocaleLoaderForTest",
+        "ensureLocaleLoaded",
+        "translateText",
+        "t",
+        "applyDomLocale",
+        "hydrateDom",
+        "setLocale",
+        "syncConfigLocale",
+        "initWindowLocale"
       ]
     },
     "src/shared/icons.ts": {

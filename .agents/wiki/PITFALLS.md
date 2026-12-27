@@ -73,3 +73,11 @@
 18. **[Panel/Focus-R7] 监控刷新禁整块 `replaceChildren()` 重建已展开凭据输入框**：
     - Why: 定时监控快照刷新若对 `#limit-creds-list` 整块调用 `replaceChildren()`，会销毁用户正在编辑的凭据 `<input>` DOM，导致丢焦点、选区归零及输入中断。
     - Rule: `#settings-drawer` 隐藏时仅置脏标记 `credsDirty` 延迟渲染（附 `MutationObserver` 打开即刷并纳入 `disposeHome`）；可见时仅首次或结构变化建 DOM，后续监控刷新仅就地更新 `.limit-status-tag`，严禁对已展开表单执行 `replaceChildren()`；密钥草稿严禁写入 `localStorage`/`sessionStorage`/日志，取消/折叠/保存时立即清空。
+
+19. **[i18n/DOM] 禁单字通配正则、必护游离节点与用户数据区，并隔离懒加载英文包**：
+    - Why: `EN_PATTERNS` 含单字锚定通配正则会劫持并篡改未知中文或路径文案；`applyDomLocale(null)` 回退 `document` 或处理游离节点会触发全量重扫与无效开销；无界缓存会随动态文案膨胀；英文包静态打入主包会击穿 `840 KiB` 核心门禁，动态加载失败不回滚会留下半残语言态。
+    - Rule: `EN_PATTERNS` 严禁单字通配正则（静态句一律进 `EN_DICT`，由 `i18n_parity.test.ts` 守门）；`applyDomLocale(null)` 与游离 `characterData` 节点直接跳过，跳过 `[data-i18n-skip]` / `.ws-name` / `.code-box` / `.log-box` / `CODE` / `PRE` 等用户数据区；`trCache` 上限 `2,000` 条且随 `setLocale` 清空；英文包严格隔离为懒加载 `a/i18n-en.js`（`<= 120 KiB`），动态 `import()` 失败须回滚至 `zh-CN` 并派发 `axon:locale-error`。
+
+20. **[Updater/Rollback] 仅 `Ready` 态可重启退出，禁吞回滚错误且绝不触碰 `data/`**：
+    - Why: `apply_app_update` 在 `UpToDate` 等非 `Ready` 态触发重启会导致无意义退出与体验断裂；吞掉 `restore_old_backup` 错误或被 `interactive === false` 隐藏会让最严重的自动回滚失败静默失声；误碰 `data/` 会损毁用户配置与本地凭据。
+    - Rule: `apply_app_update` 必须仅在 `state == UpdateStateKind::Ready` 时才执行重启/退出；严禁 `let _ = restore_old_backup(...)` 吞错，失败必须置显式 `rollback_failed` 状态且前端无论 `interactive` 标志均强制展示恢复横幅与手动还原 `Axon.exe.old` 指引；下载、解压与原子替换全程严禁读写或列举 `data/`。
