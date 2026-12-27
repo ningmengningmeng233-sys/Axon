@@ -15,10 +15,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
+#[cfg(feature = "personal-gateways")]
 pub const DEFAULT_MANIFEST_PRIMARY_URL: &str =
     "https://raw.githubusercontent.com/ningmengningmeng233-sys/Axon-releases/main/latest.json";
+#[cfg(not(feature = "personal-gateways"))]
+pub const DEFAULT_MANIFEST_PRIMARY_URL: &str =
+    "https://raw.githubusercontent.com/axon-hub/Axon-releases/main/latest.json";
+
+#[cfg(feature = "personal-gateways")]
 pub const DEFAULT_MANIFEST_FALLBACK_URL: &str =
     "https://github.com/ningmengningmeng233-sys/Axon-releases/releases/latest/download/latest.json";
+#[cfg(not(feature = "personal-gateways"))]
+pub const DEFAULT_MANIFEST_FALLBACK_URL: &str =
+    "https://github.com/axon-hub/Axon-releases/releases/latest/download/latest.json";
 
 pub const UPDATE_MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPDATE_MANIFEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
