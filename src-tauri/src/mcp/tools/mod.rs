@@ -1269,38 +1269,86 @@ impl AxonMcpService {
         self.notify_legal_tool_call(&ws, "find_files");
         let args_tokens = estimate_tokens(&args.pattern);
         let limit = args.limit.unwrap_or(200).clamp(1, 2000);
-        let pat = if args.pattern.trim().is_empty() {
+        let pat_owned = if args.pattern.trim().is_empty() {
             None
         } else {
-            Some(args.pattern.as_str())
+            Some(args.pattern.clone())
         };
-        match SearchEngine::find_files(&ws.path_guard, pat, limit) {
-            Ok(files) => {
-                self.record_activity(
+        static SEARCH_CONCURRENCY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = SEARCH_CONCURRENCY
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+            .clone();
+        let _permit = match sem.acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                return self.finish_err(
                     &ws,
                     "find_files",
-                    format!("found {} files for {}", files.len(), args.pattern),
-                    ActivityStatus::Success,
-                    None,
-                    None,
+                    args_tokens,
+                    "搜索并发信号量不可用",
+                    Some(ActivityStatus::Failed),
                 );
-                self.emit_progress("查找文件", "read", 3000);
-                self.finish_json(
+            }
+        };
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+        let guard = Arc::clone(&ws.path_guard);
+        let budget = crate::fs_ops::search::WalkBudget::with_cancel(cancel_flag);
+        let find_res = tokio::task::spawn_blocking(move || {
+            SearchEngine::find_files_with_budget(&guard, pat_owned.as_deref(), limit, &budget)
+        })
+        .await;
+        let outcome = match find_res {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                return self.finish_err(
+                    &ws,
                     "find_files",
                     args_tokens,
-                    serde_json::json!({ "count": files.len(), "files": files }),
-                    false,
-                    0,
-                )
+                    e,
+                    Some(ActivityStatus::Failed),
+                );
             }
-            Err(e) => self.finish_err(
-                &ws,
-                "find_files",
-                args_tokens,
-                e,
-                Some(ActivityStatus::Failed),
-            ),
-        }
+            Err(e) => {
+                return self.finish_err(
+                    &ws,
+                    "find_files",
+                    args_tokens,
+                    format!("搜索任务执行异常: {}", e),
+                    Some(ActivityStatus::Failed),
+                );
+            }
+        };
+        self.record_activity(
+            &ws,
+            "find_files",
+            format!("found {} files for {}", outcome.files.len(), args.pattern),
+            ActivityStatus::Success,
+            None,
+            None,
+        );
+        self.emit_progress("查找文件", "read", 3000);
+        self.finish_json(
+            "find_files",
+            args_tokens,
+            serde_json::json!({
+                "count": outcome.files.len(),
+                "files": outcome.files,
+                "truncated": outcome.truncated,
+                "truncated_reason": outcome.truncated_reason,
+                "scanned_files": outcome.scanned_files,
+                "complete": outcome.complete,
+            }),
+            false,
+            0,
+        )
     }
 
     async fn handle_search_text(&self, args: SearchTextArgs) -> Result<CallToolResult, ErrorData> {
@@ -1330,16 +1378,50 @@ impl AxonMcpService {
         let is_regex = args.is_regex.unwrap_or(false);
         let max_results = args.max_results.unwrap_or(100).clamp(1, 500);
         let context_lines = args.context_lines.unwrap_or(0).min(5);
-        match SearchEngine::search_text_bounded(
-            &ws.path_guard,
-            &args.query,
-            args.glob.as_deref(),
-            is_regex,
-            context_lines,
-            false,
-            max_results,
-        ) {
-            Ok(outcome) => {
+        static SEARCH_TEXT_CONCURRENCY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = SEARCH_TEXT_CONCURRENCY
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+            .clone();
+        let _permit = match sem.acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                return self.finish_err(
+                    &ws,
+                    "search_text",
+                    args_tokens,
+                    "搜索并发信号量不可用",
+                    Some(ActivityStatus::Failed),
+                );
+            }
+        };
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+        let guard = Arc::clone(&ws.path_guard);
+        let query_owned = args.query.clone();
+        let glob_owned = args.glob.clone();
+        let budget = crate::fs_ops::search::WalkBudget::with_cancel(cancel_flag);
+        let search_res = tokio::task::spawn_blocking(move || {
+            SearchEngine::search_text_with_budget(
+                &guard,
+                &query_owned,
+                glob_owned.as_deref(),
+                is_regex,
+                context_lines,
+                false,
+                max_results,
+                &budget,
+            )
+        })
+        .await;
+        match search_res {
+            Ok(Ok(outcome)) => {
                 self.record_activity(
                     &ws,
                     "search_text",
@@ -1354,6 +1436,9 @@ impl AxonMcpService {
                     args_tokens,
                     serde_json::json!({
                         "truncated": outcome.truncated,
+                        "truncated_reason": outcome.truncated_reason,
+                        "scanned_files": outcome.scanned_files,
+                        "complete": outcome.complete,
                         "count": outcome.match_count,
                         "matches_text": outcome.matches_text,
                     }),
@@ -1361,11 +1446,18 @@ impl AxonMcpService {
                     0,
                 )
             }
-            Err(e) => self.finish_err(
+            Ok(Err(e)) => self.finish_err(
                 &ws,
                 "search_text",
                 args_tokens,
                 e,
+                Some(ActivityStatus::Failed),
+            ),
+            Err(e) => self.finish_err(
+                &ws,
+                "search_text",
+                args_tokens,
+                format!("搜索任务执行异常: {}", e),
                 Some(ActivityStatus::Failed),
             ),
         }
