@@ -40,7 +40,7 @@ SOFTWARE.
 
 - **Repository**: https://github.com/Sword-New-New/Gemini-Bridge
 - **License**: MIT License
-- **Usage in Axon**: Companion WebExtension architecture (`gemini-extension/`), closed Shadow DOM isolation, `event.isTrusted` gating, native messaging protocol patterns, split-action approval interaction design, plus upstream `v0.3.0+` security/overlay hardenings (`#61` concurrent same-workspace mutating call escalation to approval and `#60` icon-stripped Gemini chat title auto-sync).
+- **Usage in Axon**: Companion WebExtension architecture (`gemini-extension/`), closed Shadow DOM isolation, `event.isTrusted` gating, native messaging protocol patterns, and split-action approval interaction design, adapted strictly from historical MIT-licensed commits (`<= v0.2.9` / `2854ea91` and pre-relicense parent commit `f757ca18`). Post-relicense `v0.3.0+` code is NOT incorporated: dead code from `#60` (`detectGeminiSessionTitle` / `maybeAutoSyncSessionTitle`) has been removed from this repository, and concurrent mutating call escalation to approval (`#61` concept) is an independent native Rust implementation in Axon rather than `Gemini-Bridge` source code. Single-browser extension ZIP distributions (`axon-web-bridge-{chromium,firefox}.zip`) bundle both `gemini-extension/LICENSE` and this `THIRD_PARTY_NOTICES.md`.
 
 ```text
 MIT License
@@ -275,3 +275,106 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## 11. gemini-mcp-hub (`shamisen-dev/gemini-mcp-hub`)
+
+- **Repository**: https://github.com/shamisen-dev/gemini-mcp-hub (Pinned Tag: `v2.0.0`, Commit: `4386e36d`)
+- **License**: MIT License
+- **Usage in Axon**: Ecosystem reference for Gemini MCP hub integration and interoperable tooling patterns; MIT notice preserved for attribution.
+
+```text
+MIT License
+
+Copyright (c) shamisen-dev/gemini-mcp-hub contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 12. agy-fast (`INK-Q/agy-fast`)
+
+- **Repository**: https://github.com/INK-Q/agy-fast (Pinned Tag: `v0.4.1`, Commit: `801003b7`)
+- **License**: MIT License
+- **Usage in Axon**: Ecosystem reference for Antigravity fast-launch and integration workflow patterns; MIT notice preserved for attribution.
+
+```text
+MIT License
+
+Copyright (c) INK-Q/agy-fast contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 13. dsh-agy-bridge (`HaGemi-11233/dsh-agy-bridge`)
+
+- **Repository**: https://github.com/HaGemi-11233/dsh-agy-bridge (Pinned Tag: `v0.4.1`, Commit: `bb0cfa62`)
+- **License**: MIT License
+- **Usage in Axon**: Ecosystem reference for optional AGY bridge detection, version display, and user-guided setup; MIT notice preserved for attribution.
+
+```text
+MIT License
+
+Copyright (c) HaGemi-11233/dsh-agy-bridge contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 14. MCP-SuperAssistant-G — External User-Installed Extension Only
+
+- **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Boundary in Axon**: Axon **does NOT** contain, link, derive from, or redistribute any `MCP-SuperAssistant-G` source code or package binary. It may only be installed independently by the user as a separate third-party browser extension interacting with Axon over the standard `/mcp` HTTP endpoint using a dedicated, revocable `/mcp` credential (not the WebQuota `8084` relay port).
