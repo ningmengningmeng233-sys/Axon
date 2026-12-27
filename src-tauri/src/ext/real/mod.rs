@@ -46,9 +46,11 @@ use crate::native_host::{native_error, native_ok, NativeControlBackend};
 use crate::state::AppRuntimeState;
 use crate::tunnel::TunnelState;
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as TokioMutex, Semaphore};
 
 pub(crate) fn setup_private_hooks(app: &AppHandle, state: &Arc<AppRuntimeState>) {
     let app_handle_for_shield = app.clone();
@@ -176,11 +178,74 @@ pub(crate) fn dispatch_private_native_op(
     Some(resp)
 }
 
-pub(crate) fn handle_private_native_op(
+#[derive(Clone)]
+struct AccountSyncGate {
+    latest_gen: Arc<AtomicU64>,
+    lock: Arc<TokioMutex<()>>,
+}
+
+struct AccountSyncCoordinator {
+    concurrency: Arc<Semaphore>,
+    gates: StdMutex<HashMap<String, AccountSyncGate>>,
+}
+
+impl AccountSyncCoordinator {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            gates: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn reserve(&self, account_key: &str) -> (AccountSyncGate, u64) {
+        let gate = {
+            let mut map = self.gates.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(account_key.to_string())
+                .or_insert_with(|| AccountSyncGate {
+                    latest_gen: Arc::new(AtomicU64::new(0)),
+                    lock: Arc::new(TokioMutex::new(())),
+                })
+                .clone()
+        };
+        let my_gen = gate.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        (gate, my_gen)
+    }
+
+    async fn run_serialized<F, Fut>(&self, account_key: &str, op_fn: F) -> Result<Value, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, String>>,
+    {
+        let (gate, my_gen) = self.reserve(account_key);
+        let _permit = self
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "网页额度会话同步并发调度器不可用".to_string())?;
+        let _acct_guard = gate.lock.lock().await;
+        if gate.latest_gen.load(Ordering::Acquire) != my_gen {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "superseded",
+                "generation": my_gen,
+            }));
+        }
+        op_fn().await
+    }
+}
+
+fn webquota_sync_coordinator() -> &'static AccountSyncCoordinator {
+    static COORD: OnceLock<AccountSyncCoordinator> = OnceLock::new();
+    COORD.get_or_init(|| AccountSyncCoordinator::new(4))
+}
+
+fn prepare_webquota_sync(
     state: &Arc<AppRuntimeState>,
     op: &str,
     raw_payload: Value,
-) -> Result<Value, String> {
+) -> Result<(crate::webquota::session::WebQuotaSessionPayload, Vec<String>, String, String), String>
+{
     if op != "webquota.sync_session" {
         return Err("智枢首版安全边界暂不支持此远程操作".to_string());
     }
@@ -201,31 +266,76 @@ pub(crate) fn handle_private_native_op(
         crate::webquota::session::sanitize_session_payload(payload)?
     };
 
-    let disabled = state
-        .config
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .webquota
-        .disabled_accounts
-        .clone();
-    let admin_token = state
-        .secrets
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .webquota_admin_token
-        .clone()
-        .unwrap_or_default();
+    // 锁内仅复制最小状态并立即释放，绝不跨 await 持锁
+    let disabled = {
+        state
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota
+            .disabled_accounts
+            .clone()
+    };
+    let admin_token = {
+        state
+            .secrets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .webquota_admin_token
+            .clone()
+            .unwrap_or_default()
+    };
+    let label_norm = payload.label.trim().to_ascii_lowercase();
+    let account_key = if label_norm.is_empty() {
+        format!("authuser:{}", payload.authuser)
+    } else {
+        label_norm
+    };
+    Ok((payload, disabled, admin_token, account_key))
+}
+
+pub(crate) async fn handle_private_native_op_async(
+    state: Arc<AppRuntimeState>,
+    op: String,
+    raw_payload: Value,
+) -> Result<Value, String> {
+    let (payload, disabled, admin_token, account_key) =
+        prepare_webquota_sync(&state, &op, raw_payload)?;
     let webquota = Arc::clone(&state.webquota);
-    let handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("创建同步运行时失败: {}", e))?;
-        rt.block_on(webquota.sync_session(payload, &disabled, &admin_token))
-    });
-    handle
-        .join()
-        .map_err(|_| "网页额度会话同步线程异常退出".to_string())?
+    webquota_sync_coordinator()
+        .run_serialized(&account_key, move || async move {
+            webquota.sync_session(payload, &disabled, &admin_token).await
+        })
+        .await
+}
+
+pub(crate) fn handle_private_native_op(
+    state: &Arc<AppRuntimeState>,
+    op: &str,
+    raw_payload: Value,
+) -> Result<Value, String> {
+    let state_cloned = Arc::clone(state);
+    let op_owned = op.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(handle_private_native_op_async(
+                    state_cloned,
+                    op_owned,
+                    raw_payload,
+                ))
+            });
+        }
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建同步运行时失败: {}", e))?;
+    rt.block_on(handle_private_native_op_async(
+        state_cloned,
+        op_owned,
+        raw_payload,
+    ))
 }
 
 #[cfg(test)]
@@ -324,5 +434,55 @@ mod tests {
         let err_resp = dispatch_native_request(&missing_req, &backend);
         assert_eq!(err_resp["ok"], false);
         assert_eq!(err_resp["error"]["code"], "invalid_request");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_sync_coordinator_serializes_and_supersedes_stale_generation() {
+        use super::AccountSyncCoordinator;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let coord = Arc::new(AccountSyncCoordinator::new(4));
+        let first_entered = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+
+        let c1 = Arc::clone(&coord);
+        let entered1 = Arc::clone(&first_entered);
+        let rel1 = Arc::clone(&first_release);
+        let t1 = tokio::spawn(async move {
+            c1.run_serialized("acc1", move || async move {
+                entered1.notify_one();
+                rel1.notified().await;
+                Ok(json!({ "ok": true, "seq": 1 }))
+            })
+            .await
+        });
+
+        first_entered.notified().await;
+
+        // Queue generation 2 and generation 3 while generation 1 holds the per-account lock
+        let c2 = Arc::clone(&coord);
+        let t2 = tokio::spawn(async move {
+            c2.run_serialized("acc1", || async { Ok(json!({ "ok": true, "seq": 2 })) })
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        let c3 = Arc::clone(&coord);
+        let t3 = tokio::spawn(async move {
+            c3.run_serialized("acc1", || async { Ok(json!({ "ok": true, "seq": 3 })) })
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        // Release generation 1: generation 2 must be superseded so stale write never runs, generation 3 runs
+        first_release.notify_one();
+
+        let r1 = t1.await.unwrap().unwrap();
+        let r2 = t2.await.unwrap().unwrap();
+        let r3 = t3.await.unwrap().unwrap();
+        assert_eq!(r1["seq"], 1);
+        assert_eq!(r2["action"], "superseded");
+        assert_eq!(r3["seq"], 3);
     }
 }

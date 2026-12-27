@@ -156,4 +156,48 @@ impl NativeControlBackend for AxonNativeBackend {
     ) -> Result<serde_json::Value, String> {
         crate::ext::handle_private_native_op(&self.state, op, payload)
     }
+
+    fn handle_private_native_op_async<'a>(
+        &'a self,
+        op: &'a str,
+        payload: serde_json::Value,
+    ) -> crate::native_host::PrivateNativeOpFuture<'a> {
+        let state = Arc::clone(&self.state);
+        let op_owned = op.to_string();
+        Box::pin(dispatch_axon_private_native_op(state, op_owned, payload))
+    }
+}
+
+pub(crate) async fn dispatch_axon_private_native_op(
+    state: Arc<AppRuntimeState>,
+    op: String,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "private-ext")]
+    {
+        crate::ext::handle_private_native_op_async(state, op, payload).await
+    }
+    #[cfg(not(feature = "private-ext"))]
+    {
+        crate::ext::handle_private_native_op(&state, &op, payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn dispatch_axon_private_native_op_rejects_unknown_op_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = Arc::new(AppRuntimeState::new_for_test(&ws));
+
+        let err = dispatch_axon_private_native_op(state, "unknown.op".to_string(), json!({}))
+            .await
+            .expect_err("unknown private op should fail");
+        assert!(!err.is_empty());
+    }
 }

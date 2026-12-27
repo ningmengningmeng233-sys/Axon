@@ -70,6 +70,9 @@ struct NativeHostRegistrations {
     firefox_ids: Vec<String>,
 }
 
+pub type PrivateNativeOpFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
+
 pub trait NativeControlBackend: Send + Sync + 'static {
     fn dashboard_data(&self) -> Value;
     fn list_pending_approvals(&self) -> Vec<ApprovalRequest>;
@@ -112,6 +115,16 @@ pub trait NativeControlBackend: Send + Sync + 'static {
     }
     fn handle_private_native_op(&self, _op: &str, _payload: Value) -> Result<Value, String> {
         Err("当前扩展功能未启用".to_string())
+    }
+    /// 异步执行私有 Native 控制面操作（默认回落到同步 `handle_private_native_op`）。
+    /// 实现方覆写此方法后，Axum 控制面可直接 `.await`，严禁在 worker 上同步阻塞线程或新建 Tokio runtime。
+    fn handle_private_native_op_async<'a>(
+        &'a self,
+        op: &'a str,
+        payload: Value,
+    ) -> PrivateNativeOpFuture<'a> {
+        let res = self.handle_private_native_op(op, payload);
+        Box::pin(async move { res })
     }
 }
 
@@ -990,28 +1003,25 @@ fn is_valid_loopback_host(host: &str, expected_port: u16) -> bool {
         || trimmed == format!("localhost:{}", expected_port)
 }
 
-async fn control_plane_handler(
-    State(state): State<ControlPlaneState>,
-    headers: HeaderMap,
-    req: Request,
-) -> impl IntoResponse {
+fn verify_control_plane_auth(
+    headers: &HeaderMap,
+    state: &ControlPlaneState,
+) -> Result<(), (StatusCode, Value)> {
     if headers.contains_key(header::ORIGIN) {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
-            Json(native_error("forbidden_origin", "拒绝携带 Origin 头的跨域请求")),
-        )
-            .into_response();
+            native_error("forbidden_origin", "拒绝携带 Origin 头的跨域请求"),
+        ));
     }
     let host_ok = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|h| is_valid_loopback_host(h, state.port));
     if !host_ok {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
-            Json(native_error("forbidden_host", "Host 头校验未通过")),
-        )
-            .into_response();
+            native_error("forbidden_host", "Host 头校验未通过"),
+        ));
     }
     let provided = headers
         .get("x-axon-native")
@@ -1020,30 +1030,80 @@ async fn control_plane_handler(
     let auth_ok = provided.len() == state.token.len()
         && bool::from(provided.as_bytes().ct_eq(state.token.as_bytes()));
     if !auth_ok {
-        return (
+        return Err((
             StatusCode::UNAUTHORIZED,
-            Json(native_error("unauthorized", "缺少或无效的 X-Axon-Native 凭证")),
-        )
-            .into_response();
+            native_error("unauthorized", "缺少或无效的 X-Axon-Native 凭证"),
+        ));
     }
+    Ok(())
+}
 
+async fn parse_control_plane_body(req: Request) -> Result<Value, (StatusCode, Value)> {
     let Ok(body_bytes) = axum::body::to_bytes(req.into_body(), MAX_NATIVE_REQUEST_BYTES).await
     else {
-        return (
+        return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(native_error("bad_length", "请求体积超出 1 MiB 上限")),
-        )
-            .into_response();
+            native_error("bad_length", "请求体积超出 1 MiB 上限"),
+        ));
     };
-    let Ok(parsed) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return (
+    serde_json::from_slice::<Value>(&body_bytes).map_err(|_| {
+        (
             StatusCode::BAD_REQUEST,
-            Json(native_error("invalid_json", "请求 JSON 解析失败")),
+            native_error("invalid_json", "请求 JSON 解析失败"),
         )
-            .into_response();
+    })
+}
+
+pub async fn dispatch_native_request_async(
+    req: &Value,
+    backend: &dyn NativeControlBackend,
+) -> Value {
+    let Some(obj) = req.as_object() else {
+        return native_error("invalid_request", "请求必须为 JSON 对象");
+    };
+    if obj.get("v").and_then(Value::as_i64) != Some(1) {
+        return native_error("version", "仅支持 Native Messaging v1 协议");
+    }
+    let Some(op) = obj.get("op").and_then(Value::as_str) else {
+        return native_error("invalid_request", "缺少有效的 op 字段");
+    };
+    if !is_allowed_v1_native_op(op) {
+        return native_error("unsupported", "智枢首版安全边界暂不支持此远程操作");
+    }
+    if crate::ext::is_private_native_op(op) {
+        let raw_payload = obj
+            .get("payload")
+            .filter(|v| v.is_object())
+            .unwrap_or(req)
+            .clone();
+        return match backend.handle_private_native_op_async(op, raw_payload).await {
+            Ok(val) => native_ok(val),
+            Err(msg) => {
+                if msg.contains("未启动") || msg.contains("未运行") {
+                    native_error("unavailable", &msg)
+                } else {
+                    native_error("invalid_request", &msg)
+                }
+            }
+        };
+    }
+    dispatch_native_request(req, backend)
+}
+
+async fn control_plane_handler(
+    State(state): State<ControlPlaneState>,
+    headers: HeaderMap,
+    req: Request,
+) -> impl IntoResponse {
+    if let Err((status, err_body)) = verify_control_plane_auth(&headers, &state) {
+        return (status, Json(err_body)).into_response();
+    }
+    let parsed = match parse_control_plane_body(req).await {
+        Ok(v) => v,
+        Err((status, err_body)) => return (status, Json(err_body)).into_response(),
     };
 
-    let reply = dispatch_native_request(&parsed, state.backend.as_ref());
+    let reply = dispatch_native_request_async(&parsed, state.backend.as_ref()).await;
     (StatusCode::OK, Json(reply)).into_response()
 }
 
@@ -3001,5 +3061,148 @@ mod tests {
         )
         .expect_err("connection reset error must not be swallowed even after valid JSON");
         assert!(err2.contains("失败"), "unexpected error message: {}", err2);
+    }
+
+    #[cfg(feature = "private-ext")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn control_plane_async_private_op_does_not_block_dashboard_or_approvals() {
+        struct SlowAsyncPrivateBackend {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl NativeControlBackend for SlowAsyncPrivateBackend {
+            fn dashboard_data(&self) -> Value {
+                json!({ "service": { "state": "ready" }, "pendingCount": 0 })
+            }
+            fn list_pending_approvals(&self) -> Vec<ApprovalRequest> {
+                Vec::new()
+            }
+            fn is_hard_redline_request(&self, _req: &ApprovalRequest) -> bool {
+                false
+            }
+            fn resolve_approval_decision(&self, _id: &str, _approved: bool) -> bool {
+                false
+            }
+            fn stop_call(&self, _id: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn enqueue_note(
+                &self,
+                _client_tag: Option<&str>,
+                _text: String,
+                _mode: &str,
+                _from: &str,
+            ) -> Value {
+                json!({})
+            }
+            fn cancel_note(&self, _id: &str) -> bool {
+                false
+            }
+            fn handle_private_native_op_async<'a>(
+                &'a self,
+                op: &'a str,
+                _payload: Value,
+            ) -> PrivateNativeOpFuture<'a> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                let op_name = op.to_string();
+                Box::pin(async move {
+                    assert_eq!(op_name, "webquota.sync_session");
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(json!({ "ok": true, "action": "updated" }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ipc_path = dir.path().join("native_ipc.json");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(SlowAsyncPrivateBackend {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let handle = start_native_control_plane_at(ipc_path.clone(), backend)
+            .await
+            .unwrap();
+
+        let ipc: NativeIpcInfo =
+            serde_json::from_slice(&std::fs::read(&ipc_path).unwrap()).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{}/native", ipc.port);
+
+        let sync_client = client.clone();
+        let sync_url = url.clone();
+        let sync_token = ipc.token.clone();
+        let sync_task = tokio::spawn(async move {
+            sync_client
+                .post(&sync_url)
+                .header("X-Axon-Native", &sync_token)
+                .json(&json!({
+                    "v": 1,
+                    "op": "webquota.sync_session",
+                    "authuser": 0,
+                    "label": "acc0",
+                    "cookies": [
+                        {"name": "__Secure-1PSID", "value": "v", "domain": ".google.com", "path": "/"}
+                    ]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+
+        // Wait until the slow async private op is actively suspended inside Axum
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("webquota.sync_session should start promptly");
+
+        // On a current_thread runtime, both dashboard.get and approvals.list MUST respond immediately
+        let dash = tokio::time::timeout(
+            Duration::from_millis(500),
+            client
+                .post(&url)
+                .header("X-Axon-Native", &ipc.token)
+                .json(&json!({"v": 1, "op": "dashboard.get"}))
+                .send(),
+        )
+        .await
+        .expect("dashboard.get must not be blocked by in-flight webquota.sync_session")
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(dash["ok"], true);
+
+        let approvals = tokio::time::timeout(
+            Duration::from_millis(500),
+            client
+                .post(&url)
+                .header("X-Axon-Native", &ipc.token)
+                .json(&json!({"v": 1, "op": "approvals.list"}))
+                .send(),
+        )
+        .await
+        .expect("approvals.list must not be blocked by in-flight webquota.sync_session")
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(approvals["ok"], true);
+
+        // Release the suspended private op and confirm it finishes cleanly
+        release.notify_one();
+        let sync_resp = tokio::time::timeout(Duration::from_secs(2), sync_task)
+            .await
+            .expect("sync task should finish after release")
+            .unwrap();
+        assert_eq!(sync_resp["ok"], true);
+        assert_eq!(sync_resp["data"]["action"], "updated");
+
+        handle.shutdown().await;
     }
 }
