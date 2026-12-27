@@ -1,11 +1,10 @@
 use crate::config::{BudgetMode, GuardMode};
 use crate::webquota::budget::apply_three_layer_budget;
-use crate::webquota::client_tx::{build_local_http_client, fmt_err};
+use crate::webquota::client_tx::fmt_err;
 use crate::webquota::discovery::bind_exclusive_tokio;
 use crate::webquota::guard::{
-    build_default_api_escape_payload, completion_json_to_sse_bytes, extract_declared_tool_names,
-    parse_tool_contract_spec, validate_nonstream_completion_contract, AttemptLedger,
-    SseStreamInspector, StreamOutcome, ToolContractSpec, MAX_TOOL_ARGS_TOTAL_BYTES,
+    extract_declared_tool_names, parse_tool_contract_spec, validate_nonstream_completion_contract,
+    AttemptLedger, SseStreamInspector, StreamOutcome, ToolContractSpec, MAX_TOOL_ARGS_TOTAL_BYTES,
 };
 use crate::webquota::instance::OwnConversationTracker;
 use crate::webquota::normalize::{
@@ -14,7 +13,9 @@ use crate::webquota::normalize::{
     normalize_chat_request_body_with_media_scrub, sanitize_upstream_400_message,
     DEFAULT_CONTEXT_LENGTH, MAX_INLINE_PROMPT_BYTES,
 };
-use crate::webquota::supervisor::{reset_cooled_proxies, tcp_probe_addr};
+use crate::webquota::supervisor::{
+    reset_cooled_proxies_detailed, tcp_probe_addr, ProxyCooldownResetOutcome,
+};
 use crate::webquota::usage::WebQuotaUsageStore;
 use axum::{
     body::Body,
@@ -52,6 +53,21 @@ const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn is_safe_idempotent_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn build_single_shot_upstream_client(
+    connect_timeout: Duration,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout);
+    if let Some(to) = timeout {
+        b = b.timeout(to);
+    }
+    b.build()
+        .map_err(|e| fmt_err("初始化网页额度中继单发 HTTP 客户端失败", &e))
 }
 
 pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -530,6 +546,7 @@ pub struct RelayRuntime {
     scrub_upload_metadata: AtomicBool,
     strict_media_scrub: AtomicBool,
     last_stream_outcome: Arc<RwLock<Option<StreamOutcome>>>,
+    recent_warnings: StdMutex<VecDeque<String>>,
 }
 
 impl RelayRuntime {
@@ -561,8 +578,7 @@ impl RelayRuntime {
         proxy_url: Option<&str>,
         transient_retry_delay: Duration,
     ) -> Result<Self, String> {
-        let http_client = build_local_http_client(5, 0)
-            .map_err(|e| fmt_err("初始化网页额度中继 HTTP 客户端失败", &e))?;
+        let http_client = build_single_shot_upstream_client(Duration::from_secs(5), None)?;
         Ok(Self {
             instance_id: RwLock::new("default".to_string()),
             upstream: upstream.trim_end_matches('/').to_string(),
@@ -583,6 +599,7 @@ impl RelayRuntime {
             scrub_upload_metadata: AtomicBool::new(true),
             strict_media_scrub: AtomicBool::new(false),
             last_stream_outcome: Arc::new(RwLock::new(None)),
+            recent_warnings: StdMutex::new(VecDeque::with_capacity(64)),
         })
     }
 
@@ -632,6 +649,28 @@ impl RelayRuntime {
             .last_stream_outcome
             .write()
             .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+    }
+
+    pub fn recent_warnings(&self) -> Vec<String> {
+        self.recent_warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn emit_relay_warn(&self, code: &str, detail: &str) {
+        let redacted =
+            crate::log_vault::LogVault::redact(&format!("[webquota_relay] {} {}", code, detail));
+        let mut guard = self
+            .recent_warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 64 {
+            guard.pop_front();
+        }
+        guard.push_back(redacted);
     }
 
     pub fn with_timeouts(mut self, request_timeout: Duration, stream_idle_timeout: Duration) -> Self {
@@ -689,12 +728,10 @@ impl RelayRuntime {
     }
 
     pub async fn probe_upstream_health(&self) -> bool {
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_millis(800))
-            .timeout(Duration::from_millis(800))
-            .build()
-        else {
+        let Ok(client) = build_single_shot_upstream_client(
+            Duration::from_millis(800),
+            Some(Duration::from_millis(800)),
+        ) else {
             return false;
         };
         let url = format!("{}/v1/models", self.upstream);
@@ -818,7 +855,8 @@ impl RelayRuntime {
         };
 
         let req_started = Instant::now();
-        let mut ledger = AttemptLedger::new();
+        let is_idempotent = is_safe_idempotent_method(&method);
+        let mut ledger = AttemptLedger::new_for_method(is_idempotent);
         let budget_mode = self.budget_mode();
         let guard_mode = self.guard_mode();
 
@@ -972,6 +1010,10 @@ impl RelayRuntime {
                     };
                     let addr = format!("{}:{}", probe_host, pport);
                     if !tcp_probe_addr(&addr) {
+                        self.emit_relay_warn(
+                            "proxy_cooldown_reset=skipped",
+                            "reason=local_proxy_unreachable",
+                        );
                         let msg = format!(
                             "本机代理 {}:{} 未连通，请检查本地代理软件（如 Clash Verge）是否已开启。",
                             phost, pport
@@ -984,10 +1026,44 @@ impl RelayRuntime {
                         );
                     }
                 }
-                if !self.admin_token.is_empty() {
-                    let _ = reset_cooled_proxies(&self.upstream, &self.admin_token).await;
+                match reset_cooled_proxies_detailed(&self.upstream, &self.admin_token).await {
+                    ProxyCooldownResetOutcome::Reset(_) => {}
+                    ProxyCooldownResetOutcome::Unconfigured => {
+                        self.emit_relay_warn(
+                            "proxy_cooldown_reset=unconfigured",
+                            "reason=missing_admin_token",
+                        );
+                    }
+                    ProxyCooldownResetOutcome::Skipped => {
+                        self.emit_relay_warn(
+                            "proxy_cooldown_reset=skipped",
+                            "reason=no_enabled_proxies",
+                        );
+                    }
+                    ProxyCooldownResetOutcome::Coalesced => {
+                        self.emit_relay_warn(
+                            "proxy_cooldown_reset=coalesced",
+                            "reason=debounced_within_window",
+                        );
+                    }
+                    ProxyCooldownResetOutcome::Failed(ref err) => {
+                        self.emit_relay_warn(
+                            "proxy_cooldown_reset=failed",
+                            &format!("reason={}", err),
+                        );
+                    }
                 }
-            } else if !is_safe_idempotent_method(&method) {
+                if !is_idempotent {
+                    // Cooldown reset above is solely to recover subsequent new requests;
+                    // current non-idempotent POST must NEVER be replayed automatically.
+                    return relay_err(
+                        StatusCode::BAD_GATEWAY,
+                        "generation_status_unknown",
+                        Some("proxy_unavailable"),
+                        "上游代理不可用或处于冷却状态（proxy_unavailable），已尝试为后续新请求恢复冷却，本次提交状态未确认，严禁自动重放 POST。",
+                    );
+                }
+            } else if !is_idempotent {
                 // Non-idempotent requests (e.g. POST /v1/chat/completions, POST /v1/images/generations)
                 // have already transmitted their body and lack guaranteed upstream deduplication;
                 // never auto-retry on 502 to prevent duplicate generation or double billing.
@@ -1051,6 +1127,23 @@ impl RelayRuntime {
         let status = StatusCode::from_u16(status_u16)
             .unwrap_or(StatusCode::BAD_GATEWAY);
 
+        if status.is_redirection() {
+            if !is_idempotent {
+                return relay_err(
+                    StatusCode::BAD_GATEWAY,
+                    "generation_status_unknown",
+                    Some("upstream_redirect_rejected"),
+                    "上游返回非预期 HTTP 重定向，已禁止自动跟随或重发 POST。",
+                );
+            }
+            return relay_err(
+                StatusCode::BAD_GATEWAY,
+                "upstream_redirect_rejected",
+                Some("upstream_redirect_rejected"),
+                "上游返回非预期 HTTP 重定向，已拒绝自动跟随。",
+            );
+        }
+
         if status == StatusCode::BAD_REQUEST {
             let err_body = tokio::time::timeout(self.request_timeout, final_resp.bytes())
                 .await
@@ -1084,7 +1177,18 @@ impl RelayRuntime {
                     "读取 /v1/models 响应超时。",
                 );
             };
-            let raw_body = raw_res.unwrap_or_default();
+            let raw_body = match raw_res {
+                Ok(b) => b,
+                Err(err) => {
+                    let msg = fmt_err("读取 /v1/models 响应体失败", &err);
+                    return relay_err(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_read_error",
+                        Some("upstream_read_error"),
+                        &msg,
+                    );
+                }
+            };
             let final_body = if status == StatusCode::OK {
                 enrich_models_response_body(&path_and_query, &raw_body, DEFAULT_CONTEXT_LENGTH)
                     .map(Bytes::from)
@@ -1121,7 +1225,27 @@ impl RelayRuntime {
                     "读取上游 JSON 响应体超时。",
                 );
             };
-            let resp_bytes = bytes_res.unwrap_or_default();
+            let resp_bytes = match bytes_res {
+                Ok(b) => b,
+                Err(err) => {
+                    if !is_idempotent {
+                        let msg = fmt_err("本次结果未确认，请检查后重试：读取上游响应体失败", &err);
+                        return relay_err(
+                            StatusCode::BAD_GATEWAY,
+                            "generation_status_unknown",
+                            Some("upstream_read_error"),
+                            &msg,
+                        );
+                    }
+                    let msg = fmt_err("读取上游 JSON 响应体失败", &err);
+                    return relay_err(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_read_error",
+                        Some("upstream_read_error"),
+                        &msg,
+                    );
+                }
+            };
             if is_chat_completion && status.is_success() {
                 if let Ok(val) = serde_json::from_slice::<Value>(&resp_bytes) {
                     self.record_owned_conversation_if_present(&val);
@@ -1191,16 +1315,11 @@ impl RelayRuntime {
                     .handle_mandatory_contract_sse(
                         final_resp,
                         out_headers,
-                        &method,
-                        &target_url,
-                        &req_headers,
-                        &forward_body,
                         &contract_spec,
                         &declared_tools,
                         guard_mode,
                         requested_model.as_deref(),
                         prompt_bytes,
-                        req_started,
                         &mut ledger,
                         _load_guard,
                     )
@@ -1212,15 +1331,8 @@ impl RelayRuntime {
                         final_resp,
                         status,
                         out_headers,
-                        &method,
-                        &target_url,
-                        &req_headers,
-                        &forward_body,
-                        &contract_spec,
-                        &declared_tools,
                         requested_model,
                         prompt_bytes,
-                        req_started,
                         &mut ledger,
                         _load_guard,
                     )
@@ -1245,6 +1357,7 @@ impl RelayRuntime {
             saw_output: false,
             saw_done: false,
             injected_empty_notice: false,
+            eof_handled: false,
             line_buf: String::new(),
             load: Arc::clone(&self.load),
             outcome_sink: Arc::clone(&self.last_stream_outcome),
@@ -1259,77 +1372,15 @@ impl RelayRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn try_background_default_api_escape(
-        &self,
-        method: &Method,
-        target_url: &str,
-        req_headers: &HeaderMap,
-        forward_body: &Bytes,
-        contract_spec: &ToolContractSpec,
-        req_started: Instant,
-        ledger: &mut AttemptLedger,
-    ) -> Option<Value> {
-        if ledger.is_headers_flushed() {
-            return None;
-        }
-        let orig_json: Value = serde_json::from_slice(forward_body).ok()?;
-        let stage1_payload = build_default_api_escape_payload(&orig_json, contract_spec, 1)?;
-        let stage1_bytes = Bytes::from(serde_json::to_vec(&stage1_payload).ok()?);
-
-        if !self.transient_retry_delay.is_zero() {
-            let max_wait = self.transient_retry_delay.min(Duration::from_secs(1));
-            let rem_before = self.request_timeout.saturating_sub(req_started.elapsed());
-            if rem_before <= max_wait {
-                ledger.mark_halted("deadline_expired");
-                return None;
-            }
-            tokio::time::sleep(max_wait).await;
-        }
-
-        let rem = self.request_timeout.saturating_sub(req_started.elapsed());
-        if !ledger.try_acquire(false, None, rem) {
-            return None;
-        }
-
-        let fb_resp = tokio::time::timeout(
-            rem,
-            self.send_upstream_once(method, target_url, req_headers, &stage1_bytes),
-        )
-        .await
-        .ok()?
-        .ok()?;
-
-        let fb_status = fb_resp.status().as_u16();
-        let rem_read = self.request_timeout.saturating_sub(req_started.elapsed());
-        let fb_bytes = tokio::time::timeout(rem_read.max(Duration::from_millis(50)), fb_resp.bytes())
-            .await
-            .ok()?
-            .ok()?;
-
-        if fb_status != 200 {
-            ledger.check_terminal_error(fb_status, &fb_bytes);
-            return None;
-        }
-        let parsed: Value = serde_json::from_slice(&fb_bytes).ok()?;
-        self.record_owned_conversation_if_present(&parsed);
-        Some(parsed)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     async fn handle_mandatory_contract_sse(
         self: &Arc<Self>,
         final_resp: reqwest::Response,
         out_headers: HeaderMap,
-        method: &Method,
-        target_url: &str,
-        req_headers: &HeaderMap,
-        forward_body: &Bytes,
         contract_spec: &ToolContractSpec,
         declared_tools: &HashSet<String>,
         guard_mode: GuardMode,
         requested_model: Option<&str>,
         prompt_bytes: usize,
-        req_started: Instant,
         ledger: &mut AttemptLedger,
         _load_guard: Option<InflightSlotGuard>,
     ) -> Response {
@@ -1390,59 +1441,19 @@ impl RelayRuntime {
                 build_sse_bytes_response(StatusCode::OK, out_headers, Bytes::from(combined))
             }
             StreamOutcome::EmptyFrameDefaultApiTrap => {
-                if let Some(fb_val) = self
-                    .try_background_default_api_escape(
-                        method,
-                        target_url,
-                        req_headers,
-                        forward_body,
-                        contract_spec,
-                        req_started,
-                        ledger,
-                    )
-                    .await
-                {
-                    match validate_nonstream_completion_contract(
-                        &fb_val,
-                        contract_spec,
-                        declared_tools,
-                    ) {
-                        Ok(()) => {
-                            if let Some(sse_bytes) = completion_json_to_sse_bytes(&fb_val) {
-                                if let Ok(fb_raw) = serde_json::to_vec(&fb_val) {
-                                    record_json_chat_usage(
-                                        &self.usage,
-                                        requested_model,
-                                        prompt_bytes,
-                                        &fb_raw,
-                                    );
-                                }
-                                self.set_last_stream_outcome(StreamOutcome::Ok);
-                                ledger.mark_headers_flushed();
-                                return build_sse_bytes_response(
-                                    StatusCode::OK,
-                                    out_headers,
-                                    sse_bytes,
-                                );
-                            }
-                        }
-                        Err(code) => {
-                            self.load.record_guard_contract_error();
-                            self.set_last_stream_outcome(StreamOutcome::GuardContractError(
-                                code.clone(),
-                            ));
-                            ledger.mark_headers_flushed();
-                            return relay_contract_422_err(&code);
-                        }
-                    }
-                }
+                // B3: Never submit a second background non-stream POST on empty stream;
+                // missing mandatory tool call strictly returns 422 before downstream headers commit.
                 self.load.record_empty_frame();
                 self.load.record_guard_contract_error();
-                self.set_last_stream_outcome(StreamOutcome::GuardContractError(
-                    "required_tool_call_missing".to_string(),
-                ));
+                let err_code = match contract_spec {
+                    ToolContractSpec::Named(expected) => {
+                        format!("named_tool_call_missing:{}", expected)
+                    }
+                    _ => "required_tool_call_missing".to_string(),
+                };
+                self.set_last_stream_outcome(StreamOutcome::GuardContractError(err_code.clone()));
                 ledger.mark_headers_flushed();
-                relay_contract_422_err("required_tool_call_missing")
+                relay_contract_422_err(&err_code)
             }
             StreamOutcome::GuardContractError(code) => {
                 self.load.record_guard_contract_error();
@@ -1471,15 +1482,8 @@ impl RelayRuntime {
         final_resp: reqwest::Response,
         status: StatusCode,
         out_headers: HeaderMap,
-        method: &Method,
-        target_url: &str,
-        req_headers: &HeaderMap,
-        forward_body: &Bytes,
-        contract_spec: &ToolContractSpec,
-        declared_tools: &HashSet<String>,
         requested_model: Option<String>,
         prompt_bytes: usize,
-        req_started: Instant,
         ledger: &mut AttemptLedger,
         load_guard: Option<InflightSlotGuard>,
     ) -> Response {
@@ -1489,6 +1493,7 @@ impl RelayRuntime {
         let mut prelude_chunks: Vec<Bytes> = Vec::new();
         let mut prelude_bytes = 0usize;
         let mut hit_empty_trap = false;
+        let mut prelude_read_error = false;
 
         loop {
             match tokio::time::timeout(self.stream_idle_timeout, upstream_stream.next()).await {
@@ -1510,68 +1515,41 @@ impl RelayRuntime {
                     break;
                 }
                 Ok(Some(Err(_))) | Err(_) => {
+                    prelude_read_error = true;
                     break;
                 }
             }
         }
 
-        if hit_empty_trap && !ledger.is_headers_flushed() {
-            if let Some(fb_val) = self
-                .try_background_default_api_escape(
-                    method,
-                    target_url,
-                    req_headers,
-                    forward_body,
-                    contract_spec,
-                    req_started,
-                    ledger,
-                )
-                .await
-            {
-                if let Err(code) = validate_nonstream_completion_contract(
-                    &fb_val,
-                    contract_spec,
-                    declared_tools,
-                ) {
-                    self.load.record_guard_contract_error();
-                    self.set_last_stream_outcome(StreamOutcome::GuardContractError(code.clone()));
-                    ledger.mark_headers_flushed();
-                    return relay_contract_422_err(&code);
-                }
-                if let Some(sse_bytes) = completion_json_to_sse_bytes(&fb_val) {
-                    if let Ok(fb_raw) = serde_json::to_vec(&fb_val) {
-                        record_json_chat_usage(
-                            &self.usage,
-                            requested_model.as_deref(),
-                            prompt_bytes,
-                            &fb_raw,
-                        );
-                    }
-                    self.set_last_stream_outcome(StreamOutcome::Ok);
-                    ledger.mark_headers_flushed();
-                    return build_sse_bytes_response(StatusCode::OK, out_headers, sse_bytes);
-                }
-            }
-
-            // Stage 2 收尾（总请求数严格 <= 2，不再发第 3 次上游请求）：向用户输出清晰的恢复引导
-            self.load.record_empty_frame();
-            self.set_last_stream_outcome(StreamOutcome::EmptyFrameDefaultApiTrap);
+        if prelude_read_error && prelude_chunks.is_empty() && !ledger.is_headers_flushed() {
+            self.load.record_incomplete_stream();
+            self.set_last_stream_outcome(StreamOutcome::IncompleteStream);
             ledger.mark_headers_flushed();
-            let recovery_notice = json!({
-                "id": "chatcmpl-escape-guidance",
-                "object": "chat.completion",
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "检测到网页端工具通道返回空响应帧（default_api 限制），已停止自动重放；请使用一条明确的具体指令继续。"
-                    },
-                    "finish_reason": "stop"
-                }]
-            });
-            if let Some(sse_bytes) = completion_json_to_sse_bytes(&recovery_notice) {
-                return build_sse_bytes_response(StatusCode::OK, out_headers, sse_bytes);
+            return relay_err(
+                StatusCode::BAD_GATEWAY,
+                "generation_status_unknown",
+                Some("incomplete_stream"),
+                "上游流式响应在首包到达前异常中断，本次结果未确认，严禁自动重放 POST。",
+            );
+        }
+
+        if hit_empty_trap && !ledger.is_headers_flushed() {
+            // B3: Never submit a second non-stream POST on empty stream;
+            // return a clear structured error without fabricating `[DONE]` or normal assistant reply.
+            self.load.record_empty_frame();
+            if !pre_inspector.saw_done() {
+                self.load.record_incomplete_stream();
+                self.set_last_stream_outcome(StreamOutcome::IncompleteStream);
+            } else {
+                self.set_last_stream_outcome(StreamOutcome::EmptyFrameDefaultApiTrap);
             }
+            ledger.mark_headers_flushed();
+            return relay_err(
+                StatusCode::BAD_GATEWAY,
+                "empty_response_frame",
+                Some("generation_status_unknown"),
+                "检测到网页端工具通道返回空响应帧（default_api 限制/无有效正文），本次结果未确认，已停止自动重放 POST，请检查后重试。",
+            );
         }
 
         // 已产生首个有效输出或超过前导阈值：锁定响应头并无缝接力流式透传，后续绝不重试
@@ -1594,6 +1572,7 @@ impl RelayRuntime {
             saw_output: false,
             saw_done: false,
             injected_empty_notice: false,
+            eof_handled: false,
             line_buf: String::new(),
             load: Arc::clone(&self.load),
             outcome_sink: Arc::clone(&self.last_stream_outcome),
@@ -1696,6 +1675,7 @@ struct UpstreamPassthroughStream {
     saw_output: bool,
     saw_done: bool,
     injected_empty_notice: bool,
+    eof_handled: bool,
     line_buf: String,
     load: Arc<GatewayLoadCounters>,
     outcome_sink: Arc<RwLock<Option<StreamOutcome>>>,
@@ -1791,6 +1771,11 @@ impl UpstreamPassthroughStream {
         }
 
         if triggered_empty_error {
+            *self
+                .outcome_sink
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) =
+                Some(StreamOutcome::EmptyFrameDefaultApiTrap);
             // Suppress usage recording for failed empty-frame streams.
             if let Some(ref mut t) = self.tracker {
                 t.suppress();
@@ -1852,13 +1837,24 @@ impl Stream for UpstreamPassthroughStream {
                         .write()
                         .unwrap_or_else(|p| p.into_inner()) = Some(StreamOutcome::IncompleteStream);
                 }
-                if let Some(ref mut tracker) = self.tracker {
+                if !self.saw_output {
+                    if let Some(ref mut t) = self.tracker {
+                        t.suppress();
+                    }
+                } else if let Some(ref mut tracker) = self.tracker {
                     tracker.flush();
                 }
+                self.tracker = None;
                 self._slot_guard = None;
                 Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
             }
             Poll::Ready(None) => {
+                if self.eof_handled {
+                    self._slot_guard = None;
+                    return Poll::Ready(None);
+                }
+                self.eof_handled = true;
+
                 if self.inspect_sse_empty && !self.line_buf.trim().is_empty() {
                     if let Some(rest) = self.line_buf.trim().strip_prefix("data:") {
                         if rest.trim() == "[DONE]" {
@@ -1869,17 +1865,27 @@ impl Stream for UpstreamPassthroughStream {
                 if self.inspect_sse_empty && !self.saw_output && !self.injected_empty_notice {
                     self.injected_empty_notice = true;
                     self.load.record_empty_frame();
-                    *self
-                        .outcome_sink
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner()) =
-                        Some(StreamOutcome::EmptyFrameDefaultApiTrap);
+                    if !self.saw_done {
+                        self.load.record_incomplete_stream();
+                        *self
+                            .outcome_sink
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(StreamOutcome::IncompleteStream);
+                    } else {
+                        *self
+                            .outcome_sink
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(StreamOutcome::EmptyFrameDefaultApiTrap);
+                    }
                     if let Some(ref mut t) = self.tracker {
                         t.suppress();
                     }
                     self.tracker = None;
+                    // 已提交下游响应头：仅发流内结构化错误事件，严禁追加第二个 HTTP 503 或伪造 `data: [DONE]`
                     return Poll::Ready(Some(Ok(Bytes::from_static(
-                        "data: {\"error\":{\"type\":\"empty_response_frame\",\"code\":\"generation_status_unknown\",\"message\":\"检测到上游返回空响应帧（无有效正文），本次结果未确认，请检查后重试。\"}}\n\ndata: [DONE]\n\n".as_bytes(),
+                        "data: {\"error\":{\"type\":\"empty_response_frame\",\"code\":\"generation_status_unknown\",\"message\":\"检测到上游返回空响应帧（无有效正文），本次结果未确认，请检查后重试。\"}}\n\n".as_bytes(),
                     ))));
                 }
                 if self.inspect_sse_empty {
@@ -1906,6 +1912,14 @@ impl Stream for UpstreamPassthroughStream {
             }
             Poll::Pending => {
                 if self.idle_sleep.as_mut().poll(cx).is_ready() {
+                    if self.inspect_sse_empty && !self.saw_done {
+                        self.load.record_incomplete_stream();
+                        *self
+                            .outcome_sink
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(StreamOutcome::IncompleteStream);
+                    }
                     if !self.saw_output {
                         if let Some(ref mut t) = self.tracker {
                             t.suppress();
@@ -2784,7 +2798,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let handle = start_local_relay(rt, 0).await.unwrap();
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let resp = client
             .post(format!("http://{}/v1/chat/completions", handle.bound_addr))
@@ -2793,12 +2807,25 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(chat_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let err_json: Value = resp.json().await.unwrap();
+        assert_eq!(err_json["error"]["type"], "generation_status_unknown");
+        assert_eq!(err_json["error"]["code"], "proxy_unavailable");
+        assert_eq!(
+            chat_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "B3: POST must never automatically replay on proxy_unavailable 502"
+        );
         assert_eq!(
             admin_hits.load(AtomicOrdering::SeqCst),
             0,
             "external relay reuse must never fire /admin/api/* without admin_token"
+        );
+        assert!(
+            rt.recent_warnings()
+                .iter()
+                .any(|w| w.contains("proxy_cooldown_reset=unconfigured")),
+            "must record searchable sanitized warning when admin_token is unconfigured"
         );
 
         handle.shutdown().await;
@@ -3407,7 +3434,8 @@ mod tests {
             .to_string();
         assert!(forwarded_old_tool.contains("[上下文预算L1折叠:"));
 
-        // 2) Pre-commit default_api empty-frame trap escapes once via non-stream without stripping required tools
+        // 2) B3: Pre-commit default_api empty-frame trap NEVER submits a second non-stream POST;
+        // missing mandatory Named("read_file") tool call returns HTTP 422 with up_hits == 2 (1 + 1).
         let r_esc = client
             .post(&chat_url)
             .header(reqwest::header::AUTHORIZATION, "Bearer loc-v23-key")
@@ -3421,11 +3449,22 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(r_esc.status(), reqwest::StatusCode::OK);
-        let esc_text = r_esc.text().await.unwrap();
-        assert!(esc_text.contains("\"name\":\"read_file\""));
-        assert!(esc_text.contains("data: [DONE]"));
-        assert_eq!(up_hits.load(AtomicOrdering::SeqCst), 3); // 1 from case 1 + 2 from case 2
+        assert_eq!(r_esc.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let esc_err: Value = r_esc.json().await.unwrap();
+        assert_eq!(esc_err["error"]["code"], "guard_contract_error");
+        assert!(
+            esc_err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("named_tool_call_missing:read_file"),
+            "expected named_tool_call_missing:read_file, got {:?}",
+            esc_err
+        );
+        assert_eq!(
+            up_hits.load(AtomicOrdering::SeqCst),
+            2,
+            "B3: empty-stream trap must NEVER fire a second POST"
+        );
 
         // 3) Mid-stream EOF after first chunk flushed: never retries, never fabricates `[DONE]`, marks IncompleteStream
         let r_inc = client
@@ -3449,7 +3488,7 @@ mod tests {
         );
         assert_eq!(
             up_hits.load(AtomicOrdering::SeqCst),
-            4,
+            3,
             "must NOT retry after headers/first chunk flushed"
         );
         assert_eq!(rt.last_stream_outcome(), Some(StreamOutcome::IncompleteStream));
@@ -3529,5 +3568,360 @@ mod tests {
 
         handle.shutdown().await;
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn b3_post_at_most_once_across_proxy502_redirects_empty_stream_abort_and_401_429() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Default)]
+        struct FakeGwState {
+            chat_hits: Arc<AtomicUsize>,
+            admin_list_hits: Arc<AtomicUsize>,
+            admin_reset_hits: Arc<AtomicUsize>,
+            admin_mode: Arc<AtomicUsize>,
+        }
+
+        let st = FakeGwState::default();
+        let up_app = Router::new()
+            .route(
+                "/admin/api/proxies",
+                get(|AxumState(s): AxumState<FakeGwState>| async move {
+                    s.admin_list_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    match s.admin_mode.load(AtomicOrdering::SeqCst) {
+                        0 => (StatusCode::OK, Json(json!({"items": [{"id": 1, "enabled": true}]}))).into_response(),
+                        1 => (StatusCode::OK, Json(json!({"items": []}))).into_response(),
+                        _ => (StatusCode::INTERNAL_SERVER_ERROR, "admin db locked admin_token=SECRET_ADM_B3").into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/admin/api/proxies/{id}/reset",
+                post(|AxumState(s): AxumState<FakeGwState>| async move {
+                    s.admin_reset_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|AxumState(s): AxumState<FakeGwState>, body: Bytes| async move {
+                    s.chat_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let tag = v["messages"][0]["content"].as_str().unwrap_or("");
+                    match tag {
+                        "case-proxy-502" => {
+                            (StatusCode::BAD_GATEWAY, "proxy_unavailable: cooldown").into_response()
+                        }
+                        "case-307" => Response::builder()
+                            .status(StatusCode::TEMPORARY_REDIRECT)
+                            .header(header::LOCATION, "/v1/chat/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                        "case-308" => Response::builder()
+                            .status(StatusCode::PERMANENT_REDIRECT)
+                            .header(header::LOCATION, "/v1/chat/completions")
+                            .body(Body::empty())
+                            .unwrap(),
+                        "case-empty-auto-tools" => {
+                            let s = futures_util::stream::iter(vec![
+                                Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                                    b"data: {\"error\":{\"type\":\"upstream_error\",\"message\":\"no content frame\"}}\n\n",
+                                )),
+                            ]);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(s))
+                                .unwrap()
+                        }
+                        "case-401" => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": {"type": "authentication_error", "message": "invalid key"}})),
+                        )
+                            .into_response(),
+                        "case-429" => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"error": {"type": "rate_limit_error", "message": "too many requests"}})),
+                        )
+                            .into_response(),
+                        _ => StatusCode::OK.into_response(),
+                    }
+                }),
+            )
+            .with_state(st.clone());
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let usage = Arc::new(WebQuotaUsageStore::load_or_init(None));
+        let rt = Arc::new(
+            RelayRuntime::new_with_retry_delay(
+                format!("http://{}", up_addr),
+                "SECRET_GW_B3".into(),
+                "SECRET_ADM_B3".into(),
+                "loc-b3-key".into(),
+                Arc::clone(&usage),
+                None,
+                Duration::from_millis(5),
+            )
+            .unwrap()
+            .with_v23_modes(BudgetMode::Apply, GuardMode::Observe),
+        );
+        let handle = start_local_relay(Arc::clone(&rt), 0).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let chat_url = format!("http://{}/v1/chat/completions", handle.bound_addr);
+
+        let send_case = |tag: &'static str, with_tools: bool| {
+            let cli = client.clone();
+            let url = chat_url.clone();
+            async move {
+                let mut payload = json!({
+                    "model": "gemini-4-neon",
+                    "stream": tag == "case-empty-auto-tools",
+                    "messages": [{"role": "user", "content": tag}]
+                });
+                if with_tools {
+                    payload["tools"] = json!([{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]);
+                }
+                cli.post(&url)
+                    .header(reqwest::header::AUTHORIZATION, "Bearer loc-b3-key")
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Proxy 502 with admin_token -> resets cooldown for future requests, does NOT replay current POST!
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_502 = send_case("case-proxy-502", false).await;
+        assert_eq!(r_502.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let j_502: Value = r_502.json().await.unwrap();
+        assert_eq!(j_502["error"]["code"], "proxy_unavailable");
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(st.admin_reset_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Immediate 2nd proxy 502 within debounce window -> logs coalesced warning, still 1 POST hit & preserves 502!
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_502_coal = send_case("case-proxy-502", false).await;
+        assert_eq!(r_502_coal.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+        assert!(rt
+            .recent_warnings()
+            .iter()
+            .any(|w| w.contains("proxy_cooldown_reset=coalesced")));
+
+        // Separate upstream port testing admin 500 failure -> redacted warning, never overwrites 502!
+        let up_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_a2 = up_l2.local_addr().unwrap();
+        let st2 = st.clone();
+        let up_app2 = Router::new()
+            .route(
+                "/admin/api/proxies",
+                get(|AxumState(s): AxumState<FakeGwState>| async move {
+                    s.admin_list_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "admin failed admin_token=SECRET_ADM_B3",
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|AxumState(s): AxumState<FakeGwState>| async move {
+                    s.chat_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    (StatusCode::BAD_GATEWAY, "proxy_unavailable: cooldown")
+                }),
+            )
+            .with_state(st2);
+        let up_t2 = tokio::spawn(async move {
+            let _ = axum::serve(up_l2, up_app2).await;
+        });
+        let rt_fail = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_a2),
+                "SECRET_GW_B3".into(),
+                "SECRET_ADM_B3".into(),
+                "loc-b3-fail".into(),
+                Arc::clone(&usage),
+                None,
+            )
+            .unwrap(),
+        );
+        let h_fail = start_local_relay(Arc::clone(&rt_fail), 0).await.unwrap();
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_adm_fail = client
+            .post(format!("http://{}/v1/chat/completions", h_fail.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-b3-fail")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_adm_fail.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let j_adm_fail: Value = r_adm_fail.json().await.unwrap();
+        assert_eq!(j_adm_fail["error"]["code"], "proxy_unavailable");
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+        let fail_warns = rt_fail.recent_warnings();
+        assert!(fail_warns
+            .iter()
+            .any(|w| w.contains("proxy_cooldown_reset=failed")));
+        assert!(fail_warns.iter().all(|w| !w.contains("SECRET_ADM_B3")));
+        h_fail.shutdown().await;
+        up_t2.abort();
+
+        // Separate upstream port testing empty proxy list (`skipped`) -> logs skipped warning, still 1 POST hit!
+        let up_l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_a3 = up_l3.local_addr().unwrap();
+        let st3 = st.clone();
+        let up_app3 = Router::new()
+            .route(
+                "/admin/api/proxies",
+                get(|| async { Json(json!({"items": []})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|AxumState(s): AxumState<FakeGwState>| async move {
+                    s.chat_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    (StatusCode::BAD_GATEWAY, "proxy_unavailable: cooldown")
+                }),
+            )
+            .with_state(st3);
+        let up_t3 = tokio::spawn(async move {
+            let _ = axum::serve(up_l3, up_app3).await;
+        });
+        let rt_skip = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", up_a3),
+                "SECRET_GW_B3".into(),
+                "SECRET_ADM_B3".into(),
+                "loc-b3-skip".into(),
+                Arc::clone(&usage),
+                None,
+            )
+            .unwrap(),
+        );
+        let h_skip = start_local_relay(Arc::clone(&rt_skip), 0).await.unwrap();
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_skip = client
+            .post(format!("http://{}/v1/chat/completions", h_skip.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-b3-skip")
+            .json(&json!({"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_skip.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+        assert!(rt_skip
+            .recent_warnings()
+            .iter()
+            .any(|w| w.contains("proxy_cooldown_reset=skipped")));
+        h_skip.shutdown().await;
+        up_t3.abort();
+
+        // 2. 307 and 308 redirects -> never followed, chat_hits == 1 each!
+        for redir_case in ["case-307", "case-308"] {
+            st.chat_hits.store(0, AtomicOrdering::SeqCst);
+            let r_redir = send_case(redir_case, false).await;
+            assert_eq!(r_redir.status(), reqwest::StatusCode::BAD_GATEWAY);
+            assert!(r_redir.headers().get(reqwest::header::LOCATION).is_none());
+            let j_redir: Value = r_redir.json().await.unwrap();
+            assert_eq!(j_redir["error"]["code"], "upstream_redirect_rejected");
+            assert_eq!(
+                st.chat_hits.load(AtomicOrdering::SeqCst),
+                1,
+                "{} must hit upstream strictly once",
+                redir_case
+            );
+        }
+
+        // 3. Empty stream under AutoOrNone with declared tools -> chat_hits == 1, clear 502 error
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_empty = send_case("case-empty-auto-tools", true).await;
+        assert_eq!(r_empty.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let j_empty: Value = r_empty.json().await.unwrap();
+        assert_eq!(j_empty["error"]["type"], "empty_response_frame");
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // 4. 401 and 429 -> chat_hits == 1, known 4xx status & body preserved
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_401 = send_case("case-401", false).await;
+        assert_eq!(r_401.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+
+        st.chat_hits.store(0, AtomicOrdering::SeqCst);
+        let r_429 = send_case("case-429", false).await;
+        assert_eq!(r_429.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(st.chat_hits.load(AtomicOrdering::SeqCst), 1);
+
+        handle.shutdown().await;
+        up_task.abort();
+
+        // 5. Raw TCP fake gateway: (a) SSE heartbeat flushed then disconnected -> no 2nd HTTP 503, no [DONE], IncompleteStream, hits == 1;
+        //    (b) Non-stream JSON truncated mid-body -> propagates 502 upstream_read_error instead of 200 empty bytes, hits == 1.
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+        let raw_hits = Arc::new(AtomicUsize::new(0));
+        let raw_hits_c = Arc::clone(&raw_hits);
+        let raw_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = raw_listener.accept().await {
+                let n_hit = raw_hits_c.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if n_hit == 0 {
+                    let sse_hb = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nF\r\n: keep-alive\n\n\n\r\n";
+                    let _ = sock.write_all(sse_hb.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let trunc_json = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"choices\":[";
+                    let _ = sock.write_all(trunc_json.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let rt_raw = Arc::new(
+            RelayRuntime::new(
+                format!("http://{}", raw_addr),
+                "gw".into(),
+                "".into(),
+                "loc-raw".into(),
+                usage,
+                None,
+            )
+            .unwrap(),
+        );
+        let h_raw = start_local_relay(Arc::clone(&rt_raw), 0).await.unwrap();
+
+        let r_hb = client
+            .post(format!("http://{}/v1/chat/completions", h_raw.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-raw")
+            .json(&json!({"model": "gemini-4-neon", "stream": true, "messages": [{"role": "user", "content": "hb"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_hb.status(), reqwest::StatusCode::OK);
+        let hb_body = r_hb.text().await.unwrap_or_default();
+        assert!(!hb_body.contains("[DONE]"), "must never fabricate [DONE] on heartbeat-then-abort");
+        assert!(!hb_body.contains("HTTP/1.1 503"), "must never append second HTTP 503 status");
+        assert_eq!(raw_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(rt_raw.last_stream_outcome(), Some(StreamOutcome::IncompleteStream));
+
+        let r_trunc = client
+            .post(format!("http://{}/v1/chat/completions", h_raw.bound_addr))
+            .header(reqwest::header::AUTHORIZATION, "Bearer loc-raw")
+            .json(&json!({"model": "gemini-4-neon", "stream": false, "messages": [{"role": "user", "content": "trunc"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_trunc.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let j_trunc: Value = r_trunc.json().await.unwrap();
+        assert_eq!(j_trunc["error"]["code"], "upstream_read_error");
+        assert_eq!(raw_hits.load(AtomicOrdering::SeqCst), 2);
+
+        h_raw.shutdown().await;
+        raw_task.abort();
     }
 }

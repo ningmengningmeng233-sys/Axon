@@ -8,10 +8,13 @@ mod local;
 mod newapi;
 mod zai;
 
-use crate::config::{is_valid_plan_provider_id, CustomApiPlanConfig, StoredLimitCredential};
+use crate::config::{
+    is_valid_plan_provider_id, CustomApiPlanConfig, ProxyMode, StoredLimitCredential,
+};
 use crate::infra::http::{
-    build_probe_http_client, is_loopback_url, resolve_probe_proxy_plan_async,
-    should_allow_auto_direct_fallback, ProbeFailureKind, ProbeProxyPlan,
+    build_probe_http_client, is_idempotent_readonly_probe_method, is_loopback_url,
+    resolve_probe_proxy_plan_async, should_allow_auto_direct_fallback, ProbeFailureKind,
+    ProbeProxyPlan,
 };
 use crate::log_vault::LogVault;
 use crate::monitor::{LimitProviderStatus, LimitWindowItem};
@@ -20,7 +23,10 @@ use http::{build_http_client, build_short_http_client};
 use newapi::probe_dsh_endpoint;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinHandle;
 
 pub use crate::infra::time::now_unix_ms;
 
@@ -479,29 +485,383 @@ fn is_builtin_target_local_or_loopback(
     env_base.as_deref().is_some_and(is_loopback_url)
 }
 
-fn is_confirmed_builtin_presend_connect_error(fresh: &LimitProviderStatus) -> bool {
-    if fresh.status != "error" {
-        return false;
+/// 四模式代理枚举标识（携带至结构化探测错误分类，确保 `Direct`/`Custom`/`System`/`Auto` 严格区分）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeProxyModeKind {
+    Direct,
+    Custom,
+    System,
+    Auto,
+}
+
+impl ProbeProxyModeKind {
+    pub fn from_proxy_mode(mode: &ProxyMode) -> Self {
+        match mode {
+            ProxyMode::Direct => Self::Direct,
+            ProxyMode::Custom(_) => Self::Custom,
+            ProxyMode::System => Self::System,
+            ProxyMode::Auto => Self::Auto,
+        }
     }
-    let msg = fresh.error_message.as_deref().unwrap_or("");
-    let lower = msg.to_ascii_lowercase();
-    if msg.contains("超时")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || msg.contains("接口返回状态码")
-        || msg.contains("HTTP ")
-        || msg.contains("非 JSON")
-        || msg.contains("读取服务器返回数据")
-        || msg.contains("暂时无法读取余额结果")
-        || msg.contains("安全护栏")
-        || msg.contains("重定向")
-        || lower.contains("permissiondenied")
-    {
-        return false;
+
+    pub fn infer_from_plan(plan: &ProbeProxyPlan) -> Self {
+        match plan {
+            ProbeProxyPlan::DirectOnly => Self::Direct,
+            ProbeProxyPlan::ProxyStrict { .. } => Self::Custom,
+            ProbeProxyPlan::ProxyWithRestrictedAutoFallback { .. } => Self::Auto,
+            ProbeProxyPlan::BlockedExternal(err) => match err {
+                crate::infra::http::ProxyConfigError::EmptyCustomProxy
+                | crate::infra::http::ProxyConfigError::InvalidCustomProxy(_) => Self::Custom,
+                crate::infra::http::ProxyConfigError::SystemProxyNotConfigured
+                | crate::infra::http::ProxyConfigError::SystemProxyDetectFailed(_)
+                | crate::infra::http::ProxyConfigError::InvalidSystemProxy(_) => Self::System,
+            },
+        }
     }
-    msg.contains("无法连接到目标服务器，请检查网络或代理设置")
-        || ((msg.contains("连接中转站失败:") || msg.contains("[技术详情]") || msg.contains("连接失败:"))
-            && lower.contains("client error (connect)"))
+}
+
+/// 探测传输阶段分类（严禁靠中英文错误文案子串猜测，未知阶段一律 fail-closed 不补发）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTransportStage {
+    /// 代理策略阻断或客户端构造失败（未发起外部连接）
+    BlockedByPolicy,
+    /// 连接代理服务器 TCP 握手阶段即失败（请求尚未发出任何字节）
+    ProxyPreSendConnect,
+    /// 连接或读写超时（阶段未知，请求可能已发出，严禁补发）
+    Timeout,
+    /// 已连上代理或已发出请求字节，但尚未收到完整响应头
+    RequestDispatched,
+    /// 已收到 HTTP 状态码响应
+    HttpResponse,
+    /// 收到响应头后读取或解析 JSON 失败
+    ResponseBodyOrParse,
+    /// 安全护栏、SSRF 或权限拦截
+    SecurityOrValidation,
+    /// 未知或未观测传输阶段（一律禁止直连补发）
+    Unknown,
+}
+
+/// M8 结构化探测错误分类（携带传输阶段、请求方法、是否已发、状态码与代理模式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredProbeErrorClassification {
+    pub stage: ProbeTransportStage,
+    pub http_method: String,
+    pub request_sent: bool,
+    pub status_code: Option<u16>,
+    pub proxy_mode: ProbeProxyModeKind,
+    pub target_is_loopback: bool,
+}
+
+impl StructuredProbeErrorClassification {
+    pub fn to_probe_failure_kind(&self) -> ProbeFailureKind {
+        if self.request_sent {
+            if let Some(code) = self.status_code {
+                return ProbeFailureKind::HttpStatus(code);
+            }
+            return match self.stage {
+                ProbeTransportStage::Timeout => ProbeFailureKind::AmbiguousTimeout,
+                ProbeTransportStage::ResponseBodyOrParse => ProbeFailureKind::PostResponseOrParse,
+                ProbeTransportStage::SecurityOrValidation => ProbeFailureKind::SecurityOrValidation,
+                _ => ProbeFailureKind::AmbiguousTransport,
+            };
+        }
+        if let Some(code) = self.status_code {
+            return ProbeFailureKind::HttpStatus(code);
+        }
+        match self.stage {
+            ProbeTransportStage::ProxyPreSendConnect => ProbeFailureKind::ProxyPreSendConnect,
+            ProbeTransportStage::Timeout => ProbeFailureKind::AmbiguousTimeout,
+            ProbeTransportStage::HttpResponse => ProbeFailureKind::AmbiguousTransport,
+            ProbeTransportStage::ResponseBodyOrParse => ProbeFailureKind::PostResponseOrParse,
+            ProbeTransportStage::SecurityOrValidation => ProbeFailureKind::SecurityOrValidation,
+            ProbeTransportStage::BlockedByPolicy => ProbeFailureKind::ProxyBlockedOrBuild,
+            ProbeTransportStage::RequestDispatched | ProbeTransportStage::Unknown => {
+                ProbeFailureKind::AmbiguousTransport
+            }
+        }
+    }
+
+    pub fn allows_restricted_auto_direct_fallback(&self, plan: &ProbeProxyPlan) -> bool {
+        if self.proxy_mode != ProbeProxyModeKind::Auto {
+            return false;
+        }
+        if self.target_is_loopback || self.request_sent || self.status_code.is_some() {
+            return false;
+        }
+        if self.stage != ProbeTransportStage::ProxyPreSendConnect {
+            return false;
+        }
+        if !is_idempotent_readonly_probe_method(&self.http_method) {
+            return false;
+        }
+        should_allow_auto_direct_fallback(
+            plan,
+            self.target_is_loopback,
+            &self.http_method,
+            self.to_probe_failure_kind(),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WitnessTelemetry {
+    attempts: usize,
+    any_proxy_connected: bool,
+    any_request_sent: bool,
+    any_timeout: bool,
+    observed_method: Option<String>,
+    saw_non_readonly_method: bool,
+    last_status_code: Option<u16>,
+    stage: ProbeTransportStage,
+}
+
+impl Default for WitnessTelemetry {
+    fn default() -> Self {
+        Self {
+            attempts: 0,
+            any_proxy_connected: false,
+            any_request_sent: false,
+            any_timeout: false,
+            observed_method: None,
+            saw_non_readonly_method: false,
+            last_status_code: None,
+            stage: ProbeTransportStage::Unknown,
+        }
+    }
+}
+
+fn parse_http_request_method(buf: &[u8]) -> Option<String> {
+    let line_end = buf.iter().position(|&b| b == b'\r' || b == b'\n').unwrap_or(buf.len());
+    let first_line = std::str::from_utf8(&buf[..line_end]).ok()?.trim();
+    let method = first_line.split_whitespace().next()?.trim();
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(method.to_string())
+}
+
+fn parse_http_response_status(buf: &[u8]) -> Option<u16> {
+    let line_end = buf.iter().position(|&b| b == b'\r' || b == b'\n').unwrap_or(buf.len());
+    let first_line = std::str::from_utf8(&buf[..line_end]).ok()?.trim();
+    if !first_line.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code_str = first_line.split_whitespace().nth(1)?;
+    code_str.parse::<u16>().ok()
+}
+
+/// 本地回环传输阶段见证器：仅在 `Auto` 模式首发代理探测时就地观测真实套接字握手与字节发送状态，
+/// 彻底消除对 `LimitProviderStatus.error_message` 中英文文案的脆弱子串匹配。
+struct ProxyAttemptWitness {
+    proxy_pair: (reqwest::Client, reqwest::Client),
+    telemetry: Arc<StdMutex<WitnessTelemetry>>,
+    accept_task: JoinHandle<()>,
+}
+
+impl Drop for ProxyAttemptWitness {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+impl ProxyAttemptWitness {
+    async fn start(upstream_proxy_url: &str) -> Option<Self> {
+        let parsed = reqwest::Url::parse(upstream_proxy_url.trim()).ok()?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        // TLS-to-proxy (`https://`) cannot terminate on 127.0.0.1 without cert mismatch -> fail-closed (`None` => `Unknown`).
+        if !matches!(scheme.as_str(), "http" | "socks5" | "socks5h" | "socks4") {
+            return None;
+        }
+        let host = parsed
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = parsed.port_or_known_default()?;
+        let is_http_proxy = scheme == "http";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let local_addr = listener.local_addr().ok()?;
+        let mut witness_url = parsed.clone();
+        let _ = witness_url.set_host(Some("127.0.0.1"));
+        let _ = witness_url.set_port(Some(local_addr.port()));
+
+        let proxy_pair = build_strict_probe_client_pair(Some(witness_url.as_str())).ok()?;
+        let telemetry = Arc::new(StdMutex::new(WitnessTelemetry::default()));
+        let tel_bg = Arc::clone(&telemetry);
+
+        let accept_task = tokio::spawn(async move {
+            while let Ok((mut local_sock, _)) = listener.accept().await {
+                let tel_conn = Arc::clone(&tel_bg);
+                let up_host = host.clone();
+                tokio::spawn(async move {
+                    {
+                        let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        g.attempts = g.attempts.saturating_add(1);
+                    }
+                    let connect_res = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect((up_host.as_str(), port)),
+                    )
+                    .await;
+
+                    let mut proxy_sock = match connect_res {
+                        Err(_) => {
+                            let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                            g.any_timeout = true;
+                            g.stage = ProbeTransportStage::Timeout;
+                            return;
+                        }
+                        Ok(Err(io_err)) => {
+                            let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                                g.any_timeout = true;
+                                g.stage = ProbeTransportStage::Timeout;
+                            } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                                g.stage = ProbeTransportStage::SecurityOrValidation;
+                            } else if !g.any_proxy_connected
+                                && !g.any_request_sent
+                                && !g.any_timeout
+                                && g.stage != ProbeTransportStage::SecurityOrValidation
+                            {
+                                g.stage = ProbeTransportStage::ProxyPreSendConnect;
+                            }
+                            return;
+                        }
+                        Ok(Ok(s)) => s,
+                    };
+
+                    {
+                        let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        g.any_proxy_connected = true;
+                        g.stage = ProbeTransportStage::RequestDispatched;
+                    }
+
+                    let mut first_req = [0u8; 4096];
+                    let n_req = match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        local_sock.read(&mut first_req),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) => return,
+                        Err(_) => {
+                            let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                            g.any_timeout = true;
+                            g.stage = ProbeTransportStage::Timeout;
+                            return;
+                        }
+                        Ok(Ok(n)) => n,
+                    };
+
+                    if is_http_proxy {
+                        if let Some(m) = parse_http_request_method(&first_req[..n_req]) {
+                            let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                            if m != "GET" && m != "CONNECT" {
+                                g.saw_non_readonly_method = true;
+                                g.observed_method = Some(m);
+                            } else if g.observed_method.is_none() {
+                                g.observed_method = Some("GET".to_string());
+                            }
+                        }
+                    }
+
+                    {
+                        let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                        g.any_request_sent = true;
+                        g.stage = ProbeTransportStage::RequestDispatched;
+                    }
+
+                    if proxy_sock.write_all(&first_req[..n_req]).await.is_err() {
+                        return;
+                    }
+
+                    let mut first_resp = [0u8; 4096];
+                    match tokio::time::timeout(
+                        http::LIMIT_TIMEOUT,
+                        proxy_sock.read(&mut first_resp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n_resp)) if n_resp > 0 => {
+                            if is_http_proxy {
+                                if let Some(code) = parse_http_response_status(&first_resp[..n_resp]) {
+                                    let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                                    g.last_status_code = Some(code);
+                                    g.stage = ProbeTransportStage::HttpResponse;
+                                }
+                            }
+                            if local_sock.write_all(&first_resp[..n_resp]).await.is_err() {
+                                return;
+                            }
+                            let _ = tokio::io::copy_bidirectional(&mut local_sock, &mut proxy_sock)
+                                .await;
+                        }
+                        Ok(Ok(_)) | Ok(Err(_)) => {}
+                        Err(_) => {
+                            let mut g = tel_conn.lock().unwrap_or_else(|p| p.into_inner());
+                            g.any_timeout = true;
+                            g.stage = ProbeTransportStage::Timeout;
+                        }
+                    }
+                });
+            }
+        });
+
+        Some(Self {
+            proxy_pair,
+            telemetry,
+            accept_task,
+        })
+    }
+
+    fn classify(
+        &self,
+        default_method: &str,
+        proxy_mode: ProbeProxyModeKind,
+        target_is_loopback: bool,
+        fresh: &LimitProviderStatus,
+    ) -> StructuredProbeErrorClassification {
+        let snap = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let http_method = if snap.saw_non_readonly_method {
+            snap.observed_method
+                .unwrap_or_else(|| "UNKNOWN".to_string())
+        } else {
+            snap.observed_method
+                .unwrap_or_else(|| default_method.to_string())
+        };
+
+        let request_sent = snap.any_request_sent || snap.any_proxy_connected;
+        let stage = if snap.attempts == 0 {
+            ProbeTransportStage::Unknown
+        } else if snap.any_timeout {
+            ProbeTransportStage::Timeout
+        } else if let Some(code) = snap.last_status_code {
+            if (200..300).contains(&code) && fresh.status == "error" {
+                ProbeTransportStage::ResponseBodyOrParse
+            } else {
+                ProbeTransportStage::HttpResponse
+            }
+        } else if request_sent {
+            ProbeTransportStage::RequestDispatched
+        } else {
+            snap.stage
+        };
+
+        StructuredProbeErrorClassification {
+            stage,
+            http_method,
+            request_sent,
+            status_code: snap.last_status_code,
+            proxy_mode,
+            target_is_loopback,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -627,6 +987,7 @@ fn build_strict_probe_client_pair(
 async fn run_dsh_target_with_proxy_plan(
     target: DshProbeTarget,
     proxy_plan: &ProbeProxyPlan,
+    proxy_mode: ProbeProxyModeKind,
     proxy_pair: Option<&Result<(reqwest::Client, reqwest::Client), String>>,
     direct_pair: &Result<(reqwest::Client, reqwest::Client), String>,
     prev_opt: Option<LimitProviderStatus>,
@@ -716,29 +1077,50 @@ async fn run_dsh_target_with_proxy_plan(
                 "代理探测客户端未初始化".into(),
             ),
         },
-        ProbeProxyPlan::ProxyWithRestrictedAutoFallback { .. } => match proxy_pair {
-            Some(Ok((cli, s_cli))) => {
-                let primary = probe_dsh_endpoint(
-                    cli,
-                    s_cli,
-                    &target.id,
-                    &target.label,
-                    &target.base_url,
-                    target.is_local,
-                    target.has_key,
-                    &target.raw_key,
-                )
-                .await;
-                let fk = if is_confirmed_builtin_presend_connect_error(&primary) {
-                    ProbeFailureKind::ProxyPreSendConnect
-                } else {
-                    ProbeFailureKind::AmbiguousTransport
-                };
-                if should_allow_auto_direct_fallback(proxy_plan, false, "GET", fk) {
-                    if let Ok((d_cli, s_d_cli)) = direct_pair {
+        ProbeProxyPlan::ProxyWithRestrictedAutoFallback { ref proxy_url } => {
+            match ProxyAttemptWitness::start(proxy_url).await {
+                Some(witness) => {
+                    let (ref w_cli, ref w_short) = witness.proxy_pair;
+                    let primary = probe_dsh_endpoint(
+                        w_cli,
+                        w_short,
+                        &target.id,
+                        &target.label,
+                        &target.base_url,
+                        target.is_local,
+                        target.has_key,
+                        &target.raw_key,
+                    )
+                    .await;
+                    let cls = witness.classify("GET", proxy_mode, is_loopback, &primary);
+                    if primary.status == "error"
+                        && cls.allows_restricted_auto_direct_fallback(proxy_plan)
+                    {
+                        if let Ok((d_cli, s_d_cli)) = direct_pair {
+                            probe_dsh_endpoint(
+                                d_cli,
+                                s_d_cli,
+                                &target.id,
+                                &target.label,
+                                &target.base_url,
+                                target.is_local,
+                                target.has_key,
+                                &target.raw_key,
+                            )
+                            .await
+                        } else {
+                            primary
+                        }
+                    } else {
+                        primary
+                    }
+                }
+                None => match proxy_pair {
+                    Some(Ok((cli, s_cli))) => {
+                        // Witness unavailable (e.g. TLS-to-proxy): stage is Unknown -> fail-closed, never fallback to direct!
                         probe_dsh_endpoint(
-                            d_cli,
-                            s_d_cli,
+                            cli,
+                            s_cli,
                             &target.id,
                             &target.label,
                             &target.base_url,
@@ -747,21 +1129,19 @@ async fn run_dsh_target_with_proxy_plan(
                             &target.raw_key,
                         )
                         .await
-                    } else {
-                        primary
                     }
-                } else {
-                    primary
-                }
+                    Some(Err(e)) => {
+                        error_status(&target.id, &target.label, "local_auto".into(), e.clone())
+                    }
+                    None => error_status(
+                        &target.id,
+                        &target.label,
+                        "local_auto".into(),
+                        "代理探测客户端未初始化".into(),
+                    ),
+                },
             }
-            Some(Err(e)) => error_status(&target.id, &target.label, "local_auto".into(), e.clone()),
-            None => error_status(
-                &target.id,
-                &target.label,
-                "local_auto".into(),
-                "代理探测客户端未初始化".into(),
-            ),
-        },
+        }
     };
     fallback_with_cache(fresh, prev_opt.as_ref())
 }
@@ -799,12 +1179,14 @@ pub async fn refresh_all_limits_with_plans(
     pushed_plans: &[LimitProviderStatus],
 ) -> Vec<LimitProviderStatus> {
     let proxy_plan = resolve_probe_proxy_plan_async(proxy_mode).await;
-    refresh_all_limits_with_proxy_plan(
+    let mode_kind = ProbeProxyModeKind::from_proxy_mode(proxy_mode);
+    refresh_all_limits_with_proxy_plan_and_mode(
         stored,
         previous,
         target_provider,
         enabled_providers,
         &proxy_plan,
+        mode_kind,
         allow_cred_scan,
         custom_plans,
         pushed_plans,
@@ -820,6 +1202,35 @@ pub(crate) async fn refresh_all_limits_with_proxy_plan(
     target_provider: Option<&str>,
     enabled_providers: &[String],
     proxy_plan: &ProbeProxyPlan,
+    allow_cred_scan: bool,
+    custom_plans: &[CustomApiPlanConfig],
+    pushed_plans: &[LimitProviderStatus],
+    injected_dsh_targets: Option<Vec<DshProbeTarget>>,
+) -> Vec<LimitProviderStatus> {
+    let mode_kind = ProbeProxyModeKind::infer_from_plan(proxy_plan);
+    refresh_all_limits_with_proxy_plan_and_mode(
+        stored,
+        previous,
+        target_provider,
+        enabled_providers,
+        proxy_plan,
+        mode_kind,
+        allow_cred_scan,
+        custom_plans,
+        pushed_plans,
+        injected_dsh_targets,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refresh_all_limits_with_proxy_plan_and_mode(
+    stored: &HashMap<String, StoredLimitCredential>,
+    previous: &[LimitProviderStatus],
+    target_provider: Option<&str>,
+    enabled_providers: &[String],
+    proxy_plan: &ProbeProxyPlan,
+    proxy_mode_kind: ProbeProxyModeKind,
     allow_cred_scan: bool,
     custom_plans: &[CustomApiPlanConfig],
     pushed_plans: &[LimitProviderStatus],
@@ -844,6 +1255,7 @@ pub(crate) async fn refresh_all_limits_with_proxy_plan(
             _ => enabled_set.is_empty() || enabled_set.contains(desc.id),
         };
         let p_plan = proxy_plan.clone();
+        let p_mode = proxy_mode_kind;
         let p_pair = proxy_pair.clone();
         let d_pair = direct_pair.clone();
         let stored_clone = stored.clone();
@@ -916,29 +1328,38 @@ pub(crate) async fn refresh_all_limits_with_proxy_plan(
                     Some(Err(e)) => error_status(id, label, "none".into(), e),
                     None => error_status(id, label, "none".into(), "代理客户端未初始化".into()),
                 },
-                ProbeProxyPlan::ProxyWithRestrictedAutoFallback { .. } => match p_pair {
-                    Some(Ok((ref cli, ref s_cli))) => {
-                        let primary =
-                            probe_single_provider(cli, s_cli, id, label, &stored_clone).await;
-                        let fk = if is_confirmed_builtin_presend_connect_error(&primary) {
-                            ProbeFailureKind::ProxyPreSendConnect
-                        } else {
-                            ProbeFailureKind::AmbiguousTransport
-                        };
-                        if should_allow_auto_direct_fallback(&p_plan, false, "GET", fk) {
-                            if let Ok((ref d_cli, ref s_d_cli)) = d_pair {
-                                probe_single_provider(d_cli, s_d_cli, id, label, &stored_clone)
-                                    .await
+                ProbeProxyPlan::ProxyWithRestrictedAutoFallback { ref proxy_url } => {
+                    match ProxyAttemptWitness::start(proxy_url).await {
+                        Some(witness) => {
+                            let (ref w_cli, ref w_short) = witness.proxy_pair;
+                            let primary =
+                                probe_single_provider(w_cli, w_short, id, label, &stored_clone)
+                                    .await;
+                            let cls =
+                                witness.classify("GET", p_mode, is_local_or_loopback, &primary);
+                            if primary.status == "error"
+                                && cls.allows_restricted_auto_direct_fallback(&p_plan)
+                            {
+                                if let Ok((ref d_cli, ref s_d_cli)) = d_pair {
+                                    probe_single_provider(d_cli, s_d_cli, id, label, &stored_clone)
+                                        .await
+                                } else {
+                                    primary
+                                }
                             } else {
                                 primary
                             }
-                        } else {
-                            primary
                         }
+                        None => match p_pair {
+                            Some(Ok((ref cli, ref s_cli))) => {
+                                // Witness unavailable: stage is Unknown -> fail-closed, never fallback to direct!
+                                probe_single_provider(cli, s_cli, id, label, &stored_clone).await
+                            }
+                            Some(Err(e)) => error_status(id, label, "none".into(), e),
+                            None => error_status(id, label, "none".into(), "代理客户端未初始化".into()),
+                        },
                     }
-                    Some(Err(e)) => error_status(id, label, "none".into(), e),
-                    None => error_status(id, label, "none".into(), "代理客户端未初始化".into()),
-                },
+                }
             };
             fallback_with_cache(fresh, prev_opt.as_ref())
         });
@@ -1035,6 +1456,7 @@ pub(crate) async fn refresh_all_limits_with_proxy_plan(
                 }
             }
             let p_plan = proxy_plan.clone();
+            let p_mode = proxy_mode_kind;
             let p_pair = proxy_pair.clone();
             let d_pair = direct_pair.clone();
             let prev_opt = prev_map.get(target.id.as_str()).copied().cloned();
@@ -1042,6 +1464,7 @@ pub(crate) async fn refresh_all_limits_with_proxy_plan(
                 run_dsh_target_with_proxy_plan(
                     target,
                     &p_plan,
+                    p_mode,
                     p_pair.as_ref(),
                     &d_pair,
                     prev_opt,
@@ -2132,5 +2555,81 @@ pub(self) mod tests {
 
         px_srv.abort();
         dir_srv.abort();
+    }
+
+    #[test]
+    fn m8_structured_probe_classification_rejects_unknown_stage_sent_requests_post_and_non_auto_modes() {
+        let auto_plan = ProbeProxyPlan::ProxyWithRestrictedAutoFallback {
+            proxy_url: "http://127.0.0.1:7890".into(),
+        };
+        let strict_plan = ProbeProxyPlan::ProxyStrict {
+            proxy_url: "http://127.0.0.1:7890".into(),
+        };
+
+        // Only confirmed Auto + GET + !request_sent + status_code=None + ProxyPreSendConnect + !loopback is allowed!
+        let valid_presend = StructuredProbeErrorClassification {
+            stage: ProbeTransportStage::ProxyPreSendConnect,
+            http_method: "GET".into(),
+            request_sent: false,
+            status_code: None,
+            proxy_mode: ProbeProxyModeKind::Auto,
+            target_is_loopback: false,
+        };
+        assert!(valid_presend.allows_restricted_auto_direct_fallback(&auto_plan));
+        assert!(!valid_presend.allows_restricted_auto_direct_fallback(&strict_plan));
+
+        // Non-Auto proxy modes (Direct / Custom / System) MUST NEVER allow fallback even on ProxyPreSendConnect
+        for mode in [
+            ProbeProxyModeKind::Direct,
+            ProbeProxyModeKind::Custom,
+            ProbeProxyModeKind::System,
+        ] {
+            let mut c = valid_presend.clone();
+            c.proxy_mode = mode;
+            assert!(
+                !c.allows_restricted_auto_direct_fallback(&auto_plan),
+                "mode {:?} must never fallback to direct",
+                mode
+            );
+        }
+
+        // Non-idempotent POST/PUT/PATCH/DELETE MUST NEVER fallback even on ProxyPreSendConnect
+        for method in ["POST", "PUT", "PATCH", "DELETE", "UNKNOWN"] {
+            let mut c = valid_presend.clone();
+            c.http_method = method.into();
+            assert!(
+                !c.allows_restricted_auto_direct_fallback(&auto_plan),
+                "method {} must never fallback to direct",
+                method
+            );
+        }
+
+        // Unknown / Timeout / RequestDispatched / HttpResponse / ResponseBodyOrParse / SecurityOrValidation / BlockedByPolicy MUST NEVER fallback
+        for stage in [
+            ProbeTransportStage::Unknown,
+            ProbeTransportStage::Timeout,
+            ProbeTransportStage::RequestDispatched,
+            ProbeTransportStage::HttpResponse,
+            ProbeTransportStage::ResponseBodyOrParse,
+            ProbeTransportStage::SecurityOrValidation,
+            ProbeTransportStage::BlockedByPolicy,
+        ] {
+            let mut c = valid_presend.clone();
+            c.stage = stage;
+            assert!(
+                !c.allows_restricted_auto_direct_fallback(&auto_plan),
+                "stage {:?} must fail closed without direct fallback",
+                stage
+            );
+        }
+
+        // Any sent byte (`request_sent = true`) or any observed status code (`Some(502)`) MUST NEVER fallback
+        let mut sent = valid_presend.clone();
+        sent.request_sent = true;
+        assert!(!sent.allows_restricted_auto_direct_fallback(&auto_plan));
+
+        let mut with_status = valid_presend;
+        with_status.status_code = Some(502);
+        assert!(!with_status.allows_restricted_auto_direct_fallback(&auto_plan));
     }
 }

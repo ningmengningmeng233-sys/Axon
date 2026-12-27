@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_RELAY_UPSTREAM_ATTEMPTS: u8 = 2;
+pub const MAX_NON_IDEMPOTENT_UPSTREAM_ATTEMPTS: u8 = 1;
 pub const MAX_TOOL_CALLS: usize = 16;
 pub const MAX_TOOL_ARGS_TOTAL_BYTES: usize = 256 * 1024;
 
@@ -42,20 +43,44 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// 请求级上游尝试账本：
-/// - 单请求在中继侧总上游发出次数严格 `<= 2`（502 恢复、空尾逃生、语义纠偏共享同一账本且互斥）；
+/// - 非幂等请求（如 `POST`）在中继侧总上游发出次数严格 `<= 1`；只读幂等请求（如 `GET`）严格 `<= 2`；
 /// - 一旦已向客户端刷出响应头、心跳或首个数据块（`headers_flushed == true`），永久禁止任何重试；
 /// - 遇到 `400/401/403/429` 或剩余截止时间为 0 时立即停手。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AttemptLedger {
     attempts_issued: u8,
+    max_attempts: u8,
     committed: bool,
     halted: bool,
     halt_reason: Option<String>,
 }
 
+impl Default for AttemptLedger {
+    fn default() -> Self {
+        Self {
+            attempts_issued: 0,
+            max_attempts: MAX_RELAY_UPSTREAM_ATTEMPTS,
+            committed: false,
+            halted: false,
+            halt_reason: None,
+        }
+    }
+}
+
 impl AttemptLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn new_for_method(is_safe_idempotent: bool) -> Self {
+        Self {
+            max_attempts: if is_safe_idempotent {
+                MAX_RELAY_UPSTREAM_ATTEMPTS
+            } else {
+                MAX_NON_IDEMPOTENT_UPSTREAM_ATTEMPTS
+            },
+            ..Self::default()
+        }
     }
 
     pub fn try_acquire(
@@ -83,7 +108,7 @@ impl AttemptLedger {
             self.halt_reason = Some("deadline_expired".to_string());
             return false;
         }
-        if self.attempts_issued >= MAX_RELAY_UPSTREAM_ATTEMPTS {
+        if self.attempts_issued >= self.max_attempts {
             return false;
         }
         self.attempts_issued += 1;
@@ -892,6 +917,12 @@ mod tests {
         assert!(l_exp.try_acquire(false, None, Duration::from_secs(5)));
         assert!(!l_exp.try_acquire(false, None, Duration::ZERO));
         assert_eq!(l_exp.attempts(), 1);
+
+        // Non-idempotent method ledger (POST) strictly caps attempts at 1 even on 502.
+        let mut l_post = AttemptLedger::new_for_method(false);
+        assert!(l_post.try_acquire(false, None, Duration::from_secs(10)));
+        assert!(!l_post.try_acquire(false, Some(502), Duration::from_secs(9)));
+        assert_eq!(l_post.attempts(), 1);
     }
 
     #[test]
