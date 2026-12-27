@@ -1751,7 +1751,7 @@ impl ClientTxCoordinator {
             path: paths.connections_path.clone(),
             allowlisted_kind: paths.target.allowlisted_kind().to_string(),
             before_state,
-            old_sha256: old_sha,
+            old_sha256: old_sha.clone(),
             new_bytes: Some(backup_bytes),
             new_sha256: Some(new_sha),
         }];
@@ -3197,6 +3197,12 @@ impl ClientTxCoordinator {
             if let Some(ref ledger) = plan.next_owner_ledger {
                 self.save_owner_ledger(ledger)?;
             }
+            let preserved_conflicts: Vec<String> = plan
+                .revert_conflicts
+                .iter()
+                .filter(|c| !plan.confirm_conflicts.contains(&c.id))
+                .map(|c| c.id.clone())
+                .collect();
             return Ok(ClientCommitDetails {
                 result: CommitResult {
                     state: plan.outcome_if_no_change,
@@ -3208,7 +3214,7 @@ impl ClientTxCoordinator {
                 models_written: plan.models_written,
                 removed: Vec::new(),
                 kept_user_count: plan.revert_kept_user_count,
-                preserved_conflicts: Vec::new(),
+                preserved_conflicts,
                 legacy_backup_only: plan.legacy_backup_only,
                 needs_safe_storage_key_sync: plan.needs_safe_storage_key_sync,
                 key_binding_state: plan.key_binding_state,
