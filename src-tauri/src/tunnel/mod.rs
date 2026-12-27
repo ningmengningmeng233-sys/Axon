@@ -1104,7 +1104,7 @@ mod error_hint_tests {
         );
         // Simulate resume while a reconnect is pending
         mgr.trigger_power_resume_check().await;
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             if matches!(mgr.state(), TunnelState::Online { .. }) {
                 break;

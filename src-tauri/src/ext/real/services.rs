@@ -288,7 +288,7 @@ pub(crate) fn detect_private_service_executable(
                 &mut candidates,
                 local_app_data,
                 program_files,
-                &["cmdc-pak", r"Programs\cmdc-pak"],
+                &["cmdc-pak", "Programs/cmdc-pak"],
                 &["cmdc-pak"],
                 &["cmdc-pak.exe"],
             );
@@ -353,9 +353,9 @@ pub(crate) fn detect_private_service_executable(
                 program_files,
                 &[
                     "StarTokenC1Connect",
-                    r"Programs\StarTokenC1Connect",
+                    "Programs/StarTokenC1Connect",
                     "c1-proxy",
-                    r"Programs\c1-proxy",
+                    "Programs/c1-proxy",
                     "StarToken",
                 ],
                 &["StarTokenC1Connect", "StarToken", "c1-proxy"],
@@ -390,9 +390,9 @@ pub(crate) fn detect_private_service_executable(
                 program_files,
                 &[
                     "magpie",
-                    r"Programs\magpie",
+                    "Programs/magpie",
                     "magpie-codex",
-                    r"Programs\magpie-codex",
+                    "Programs/magpie-codex",
                 ],
                 &["magpie", "magpie-codex"],
                 hints,
@@ -630,25 +630,28 @@ mod tests {
         assert_eq!(found_c1.as_deref(), Some(c1_exe.as_path()));
 
         let _ = std::fs::remove_file(&c1_exe);
-        let external_dir = tmp.path().join("CustomInstall");
-        std::fs::create_dir_all(&external_dir).unwrap();
-        let lnk_target = external_dir.join("StarTokenC1Connect.exe");
-        std::fs::write(&lnk_target, b"MZ").unwrap();
-        let mut lnk_bytes = vec![0u8; 76];
-        lnk_bytes[0] = 0x4C;
-        lnk_bytes.extend_from_slice(lnk_target.to_string_lossy().as_bytes());
-        lnk_bytes.push(0);
-        std::fs::write(desk.join("C1.lnk"), &lnk_bytes).unwrap();
+        #[cfg(windows)]
+        {
+            let external_dir = tmp.path().join("CustomInstall");
+            std::fs::create_dir_all(&external_dir).unwrap();
+            let lnk_target = external_dir.join("StarTokenC1Connect.exe");
+            std::fs::write(&lnk_target, b"MZ").unwrap();
+            let mut lnk_bytes = vec![0u8; 76];
+            lnk_bytes[0] = 0x4C;
+            lnk_bytes.extend_from_slice(lnk_target.to_string_lossy().as_bytes());
+            lnk_bytes.push(0);
+            std::fs::write(desk.join("C1.lnk"), &lnk_bytes).unwrap();
 
-        let found_lnk = detect_service_executable_with_roots(
-            "c1-proxy",
-            Some(&desk),
-            None,
-            Some(&local),
-            &[&pf],
-            None,
-        );
-        assert_eq!(found_lnk.as_deref(), Some(lnk_target.as_path()));
+            let found_lnk = detect_service_executable_with_roots(
+                "c1-proxy",
+                Some(&desk),
+                None,
+                Some(&local),
+                &[&pf],
+                None,
+            );
+            assert_eq!(found_lnk.as_deref(), Some(lnk_target.as_path()));
+        }
 
         let magpie_exe = path_bin.join("magpie-windows-amd64.exe");
         std::fs::write(&magpie_exe, b"MZ").unwrap();

@@ -1535,7 +1535,7 @@ mod tests {
   "q_number": 42,
   "q_animal": "cat",
   "q_code": "def is_prime(n: int) -> bool:\n    \"\"\"check prime\"\"\"\n    if n < 2:\n        return False\n    limit = math.isqrt(n)\n    for i in range(2, limit + 1):\n        if n % i == 0:\n            return False\n    return True",
-  "q_count": {"r": 3, "len": 14},
+  "q_count": {"r": 3, "len": 10},
   "q_constraint": "晚风轻拂树影斑驳。蝉声在绿叶间流转。人们围坐分享冰饮。",
   "q_style": "API就像餐厅的服务员，你照着菜单点菜，厨房做好后端上来，你不用关心锅碗瓢盆怎么运作，只要拿到想要的结果。",
   "q_self": {"claimed_model": "unknown", "knowledge_cutoff": "unknown", "platform": "unknown"}
@@ -1571,7 +1571,7 @@ mod tests {
         let engine = BridgeFingerprintEngine::new(None);
         let wrapped = r#"好的，这是我的答卷：
 ```json
-{"q_color":"green","q_number":42,"q_animal":"fox","q_code":"def is_prime(n):\n    return n > 1","q_count":{"r":3,"len":14},"q_constraint":"春水初生草木葱茏。微风拂过湖面粼粼。众人漫步其中心旷神怡。","q_style":"API就是应用程序之间约定好的沟通接口，一方发出请求，另一方按照约定返回结果，彼此不需要知道内部细节。","q_self":{"claimed_model":"unknown","knowledge_cutoff":"unknown","platform":"unknown"}}
+{"q_color":"green","q_number":42,"q_animal":"fox","q_code":"def is_prime(n):\n    return n > 1","q_count":{"r":3,"len":10},"q_constraint":"春水初生草木葱茏。微风拂过湖面粼粼。众人漫步其中心旷神怡。","q_style":"API就是应用程序之间约定好的沟通接口，一方发出请求，另一方按照约定返回结果，彼此不需要知道内部细节。","q_self":{"claimed_model":"unknown","knowledge_cutoff":"unknown","platform":"unknown"}}
 ```
 以上。"#;
         let report = engine

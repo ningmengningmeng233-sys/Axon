@@ -45,11 +45,19 @@ impl AppRuntimeState {
                     }
                 }
             } else {
+                let canonical_target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let raw_id = compute_workspace_id(&path);
+                let canon_id = compute_workspace_id(&canonical_target);
                 let Some((idx, path)) = next
                     .extra_workspaces
                     .iter()
                     .enumerate()
-                    .find(|&(_, p)| p == &path || compute_workspace_id(p) == compute_workspace_id(&path))
+                    .find(|&(_, p)| {
+                        p == &path
+                            || p == &canonical_target
+                            || compute_workspace_id(p) == raw_id
+                            || compute_workspace_id(p) == canon_id
+                    })
                 else {
                     return Err(AppError::Security("目录未授权".into()));
                 };
